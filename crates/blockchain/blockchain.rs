@@ -4909,7 +4909,10 @@ impl Blockchain {
         };
         let flat_state_budget = store.flat_state_cache_budget();
         init_block_telemetry(&store, blockchain_opts.perf_logs_enabled);
-        let witness_worker = if blockchain_opts.precompute_witnesses {
+        // EthrexDB keeps no trie nodes for the witness thread to replay against, so its
+        // witnesses are built while importing and it starts no witness thread.
+        let witness_worker = if blockchain_opts.precompute_witnesses && !store.is_inline_merkle_v2()
+        {
             witness::WitnessWorker::spawn(store.clone())
                 .inspect_err(|error| {
                     warn!(%error, "Failed to start the witness thread; witnesses are built while importing");
@@ -6014,10 +6017,6 @@ impl Blockchain {
                 })(),
             )
             .transpose()?;
-            #[cfg(feature = "rayon")]
-            if warm_handle.is_none() {
-                signals.warming_done.signal();
-            }
 
             // Guarantee the warmer (including Wave-2 conflict re-warming) is cancelled and woken
             // if dispatching the merkleizer fails, execution returns early, or anything panics.
@@ -10501,21 +10500,6 @@ impl Blockchain {
             deferred_teardown.finish();
         }
 
-        // Store any validated witness BEFORE staging the block (matching baseline error timing so
-        // a witness serialization/DB failure fails before staging block data or queuing trie
-        // updates).
-        if let Some(w) = generated_witness_to_store {
-            self.storage.store_witness(block_hash, block_number, w)?;
-        }
-
-        if let Some(encoded) = encoded_bal
-            && let Err(err) = self
-                .storage
-                .store_block_access_list_encoded(block_hash, encoded)
-        {
-            warn!("Failed to store block access list for block {block_hash}: {err}");
-        }
-
         // If a non-reorg speculative multi-block competing fork temporarily displaced an active
         // EthrexDB lineage that was serving the canonical head (either directly at the canonical
         // head OR at a speculative descendant extending the canonical head), restore `prev_v2_head`
@@ -10604,6 +10588,23 @@ impl Blockchain {
         } else {
             deferred_teardown.finish();
             v2_rollback_guard.rollback_now();
+        }
+        // A block's witness and access list are kept only once the block itself is stored, so
+        // a block rejected after its state root checked out leaves neither behind. Failing to
+        // keep either does not undo the stored block's import.
+        if result.is_ok() {
+            if let Some(w) = generated_witness_to_store
+                && let Err(err) = self.storage.store_witness(block_hash, block_number, w)
+            {
+                warn!("Failed to store execution witness for block {block_hash}: {err}");
+            }
+            if let Some(encoded) = encoded_bal
+                && let Err(err) = self
+                    .storage
+                    .store_block_access_list_encoded(block_hash, encoded)
+            {
+                warn!("Failed to store block access list for block {block_hash}: {err}");
+            }
         }
         // Only a block whose state root checked out AND storage succeeded moves the flat state
         // cache. Hand off `flat_state_changes` + `deferred_teardown` inside `PostValidCleanup` so
@@ -19251,6 +19252,112 @@ mod tests {
                 .is_none(),
             "written to the database"
         );
+    }
+
+    /// Imports, with its witness asked for, an Amsterdam block whose state root checks out
+    /// into `store`, after closing the store to new blocks so storing the block fails, and
+    /// checks the import fails there and leaves neither the block's witness, in memory or in
+    /// the database, nor its access list behind.
+    async fn assert_a_block_refused_by_its_store_leaves_no_witness_or_access_list(
+        mut store: Store,
+    ) {
+        let genesis_path = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/genesis/l1-bal.json"
+        ));
+        let genesis = Genesis::try_from(genesis_path).expect("Failed to load genesis");
+        store
+            .add_initial_state(genesis)
+            .await
+            .expect("Failed to add genesis");
+        let blockchain = Blockchain::new(
+            store.clone(),
+            BlockchainOptions {
+                precompute_witnesses: true,
+                ..Default::default()
+            },
+        );
+        blockchain.set_synced();
+        let genesis_header = store
+            .get_block_header(0)
+            .expect("genesis header read")
+            .expect("genesis header stored");
+        let args = BuildPayloadArgs {
+            parent: genesis_header.hash(),
+            timestamp: genesis_header.timestamp + 12,
+            fee_recipient: H160::zero(),
+            random: H256::zero(),
+            withdrawals: Some(Vec::new()),
+            beacon_root: Some(H256::zero()),
+            slot_number: Some(1),
+            version: 1,
+            elasticity_multiplier: ELASTICITY_MULTIPLIER,
+            gas_ceil: DEFAULT_BUILDER_GAS_CEIL,
+        };
+        let block_template = create_payload(&args, &store, Bytes::new()).expect("template");
+        let built = blockchain.build_payload(block_template).expect("payload");
+        assert!(
+            built.block_access_list.is_some(),
+            "an Amsterdam block has an access list"
+        );
+        let block = built.payload;
+        let hash = block.hash();
+
+        store.shutdown().await.expect("store closes");
+        match blockchain.add_block_pipeline_with_witness(block, None) {
+            Err(ChainError::StoreError(StoreError::Custom(message)))
+                if message == "store persist worker is shutting down" => {}
+            Err(other) => panic!("expected the store to refuse the block, got {other:?}"),
+            Ok(_) => panic!("a store closed to new blocks refuses the block"),
+        }
+        assert!(store.witness_cache().get(&hash).is_none(), "kept in memory");
+        assert!(
+            store
+                .read_persisted_witness_json(1, hash)
+                .expect("witness read")
+                .is_none(),
+            "written to the database"
+        );
+        assert!(
+            store
+                .get_block_access_list(hash)
+                .expect("access list read")
+                .is_none(),
+            "access list written to the database"
+        );
+    }
+
+    /// A block whose state root checks out but which its store then refuses, imported with
+    /// its witness asked for while witnesses are precomputed, SHALL leave neither its witness,
+    /// in memory or in the database, nor its access list behind.
+    #[tokio::test]
+    async fn a_block_refused_by_its_store_leaves_no_witness_or_access_list() {
+        let store = Store::new("store.db", EngineType::InMemory).expect("Failed to build store");
+        assert_a_block_refused_by_its_store_leaves_no_witness_or_access_list(store).await;
+    }
+
+    /// On EthrexDB, whose witnesses are built while importing, with no witness thread
+    /// started, a block whose state root checks out but which its store then refuses SHALL
+    /// leave neither its witness nor its access list behind.
+    #[cfg(feature = "ethrexdb")]
+    #[tokio::test]
+    async fn on_ethrexdb_a_block_refused_by_its_store_leaves_no_witness_or_access_list() {
+        let dir = tempfile::tempdir().expect("tempdir for ethrexdb store");
+        let store =
+            Store::new(dir.path(), EngineType::EthrexDbHybrid).expect("open ethrexdb store");
+        let blockchain = Blockchain::new(
+            store.clone(),
+            BlockchainOptions {
+                precompute_witnesses: true,
+                ..Default::default()
+            },
+        );
+        assert!(
+            blockchain.witness_worker.is_none(),
+            "EthrexDB starts no witness thread"
+        );
+        drop(blockchain);
+        assert_a_block_refused_by_its_store_leaves_no_witness_or_access_list(store).await;
     }
 
     /// A block imported with witnesses precomputed gets its witness built on the witness

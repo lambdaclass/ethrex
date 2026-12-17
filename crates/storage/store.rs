@@ -11925,17 +11925,18 @@ impl Store {
         self.store_witness_json(block_hash, block_number, rpc_witness.to_json_bytes().into())
     }
 
-    /// Stores the serialized witness of a block: kept in memory first, so requests for it are
-    /// answered at once, then written to the database, dropping the witnesses more than
-    /// [`MAX_WITNESSES`] blocks behind it.
+    /// Stores the serialized witness of a block: written to the database, dropping the
+    /// witnesses more than [`MAX_WITNESSES`] blocks behind it, then kept in memory, so a
+    /// witness the database did not take is never answered with.
     pub fn store_witness_json(
         &self,
         block_hash: BlockHash,
         block_number: u64,
         json: Bytes,
     ) -> Result<(), StoreError> {
-        self.witness_cache.insert(block_hash, json.clone());
-        self.persist_witness_json(block_hash, block_number, &json)
+        self.persist_witness_json(block_hash, block_number, &json)?;
+        self.witness_cache.insert(block_hash, json);
+        Ok(())
     }
 
     /// Writes the serialized witness of a block to the database, dropping the witnesses more
@@ -11977,10 +11978,11 @@ impl Store {
         let threshold = latest_block_number - MAX_WITNESSES;
 
         // Witness keys start with the block number, big-endian, so the blocks up to the
-        // threshold, forks included, are one key range.
-        if let Some(oldest_block_number) = self.get_oldest_witness_number()?
-            && oldest_block_number <= threshold
-        {
+        // threshold, forks included, are one key range. Before the first pruning records
+        // where the next one starts, that range starts at block 0, so the witnesses written
+        // before it are pruned too.
+        let oldest_block_number = self.get_oldest_witness_number()?.unwrap_or(0);
+        if oldest_block_number <= threshold {
             txn.delete_range(
                 EXECUTION_WITNESSES,
                 &oldest_block_number.to_be_bytes(),
@@ -30354,9 +30356,9 @@ mod in_memory_receipts_tests {
 mod witness_pruning_tests {
     use super::*;
 
-    /// Storing a witness prunes those more than `MAX_WITNESSES` blocks behind it, in one
-    /// pass: every block from the oldest kept one up to the threshold, every fork of those
-    /// blocks, and nothing above the threshold.
+    /// Storing a witness prunes those more than `MAX_WITNESSES` blocks behind it at once:
+    /// every block from the oldest kept one (block 0 before any pruning) up to the
+    /// threshold, every fork of those blocks, and nothing above the threshold.
     #[test]
     fn storing_a_witness_prunes_every_block_below_the_window() {
         let store = Store::new("", EngineType::InMemory).expect("in-memory store");
@@ -30374,12 +30376,19 @@ mod witness_pruning_tests {
                 .is_some()
         };
 
-        for (number, hash) in [(2, fork(1)), (3, fork(1)), (3, fork(2)), (4, fork(1))] {
+        for (number, hash) in [
+            (1, fork(1)),
+            (2, fork(1)),
+            (3, fork(1)),
+            (3, fork(2)),
+            (4, fork(1)),
+        ] {
             store_at(number, hash);
         }
-        // The first cleanup past the window only records where the next one starts,
-        // block 2, without deleting anything.
+        // The first cleanup past the window, with nothing recorded yet, prunes from block 0
+        // up to the threshold, block 1, and records where the next one starts, block 2.
         store_at(MAX_WITNESSES + 1, fork(1));
+        assert!(!kept(1, fork(1)));
         assert!(kept(2, fork(1)) && kept(3, fork(1)) && kept(3, fork(2)) && kept(4, fork(1)));
 
         // The window now starts at block 4: blocks 2 and 3 go, both forks of block 3
@@ -30391,6 +30400,37 @@ mod witness_pruning_tests {
         assert!(kept(4, fork(1)));
         assert!(kept(MAX_WITNESSES + 1, fork(1)));
         assert!(kept(MAX_WITNESSES + 3, fork(1)));
+    }
+
+    /// A witness the database does not take SHALL NOT be kept in memory either, so no
+    /// request is answered with it.
+    #[test]
+    fn a_witness_the_database_refuses_is_not_kept_in_memory() {
+        let store = Store::new("", EngineType::InMemory).expect("in-memory store");
+        // An unreadable pruning start makes writing any witness past the window fail.
+        store
+            .write(
+                MISC_VALUES,
+                b"oldest_witness_block_number".to_vec(),
+                vec![0x01],
+            )
+            .expect("pruning start written");
+        let hash = BlockHash::repeat_byte(0x01);
+        let number = MAX_WITNESSES + 1;
+
+        assert!(
+            store
+                .store_witness(hash, number, ExecutionWitness::default())
+                .is_err()
+        );
+        assert!(store.witness_cache().get(&hash).is_none(), "kept in memory");
+        assert!(
+            store
+                .read_persisted_witness_json(number, hash)
+                .expect("witness read")
+                .is_none(),
+            "written to the database"
+        );
     }
 }
 

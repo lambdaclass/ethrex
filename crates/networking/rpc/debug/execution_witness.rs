@@ -5,8 +5,10 @@ use std::sync::{
 use std::time::Duration;
 
 use bytes::Bytes;
-use ethrex_common::types::{BlockHash, BlockNumber, block_execution_witness::RpcExecutionWitness};
-use ethrex_storage::{WitnessPublisher, WitnessSlot};
+use ethrex_common::types::{
+    Block, BlockHash, BlockNumber, block_execution_witness::RpcExecutionWitness,
+};
+use ethrex_storage::{Store, WitnessPublisher, WitnessSlot};
 use serde_json::{Value, value::RawValue};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::debug;
@@ -82,13 +84,14 @@ impl RpcHandler for ExecutionWitnessRequest {
 
 impl RawRpcHandler for ExecutionWitnessRequest {
     /// The witness of one block named by number or as the latest, kept in memory, is
-    /// answered before any await. One such block whose witness is not kept is read, waited
-    /// for or built in a boxed future, without resolving the block again; anything else is
-    /// resolved first.
+    /// answered without yielding when the block's canonical hash is cached (a hash that is
+    /// not is read on a blocking thread). One such block whose witness is not kept is read,
+    /// waited for or built in a boxed future, without resolving the block again; anything
+    /// else is resolved first.
     async fn handle_raw(&self, context: RpcApiContext) -> Result<RpcOutput, RpcErr> {
         if self.to.is_none()
             && let Some(number) = self.from.number_in_memory(&context.storage)
-            && let Some(hash) = context.storage.get_canonical_block_hash_sync(number)?
+            && let Some(hash) = context.storage.get_canonical_block_hash(number).await?
         {
             if let Some(json) = context.storage.witness_cache().get(&hash) {
                 return Ok(RpcOutput::Raw(json));
@@ -162,20 +165,16 @@ impl ExecutionWitnessRequest {
         let deep_reorgs_held_off = blockchain.try_hold_off_deep_reorgs().ok_or_else(|| {
             RpcErr::Internal("A reorg is being applied; retry the request".to_string())
         })?;
+        // The range is the last block's chain, so a reorg while it is read cannot mix forks.
+        let to_hash = storage
+            .get_canonical_block_hash(to_block_number)
+            .await?
+            .ok_or(RpcErr::Internal("Could not get block header".to_string()))?;
         let runtime = tokio::runtime::Handle::current();
         let json = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let _deep_reorgs_held_off = deep_reorgs_held_off;
-            let mut blocks = Vec::new();
-            for block_number in from_block_number..=to_block_number {
-                let header = storage
-                    .get_block_header(block_number)?
-                    .ok_or(RpcErr::Internal("Could not get block header".to_string()))?;
-                let block = storage
-                    .get_block_by_hash_sync(header.hash())?
-                    .ok_or(RpcErr::Internal("Could not get block body".to_string()))?;
-                blocks.push(block);
-            }
+            let blocks = chain_ending_at(&storage, from_block_number, to_block_number, to_hash)?;
             let execution_witness = runtime
                 .block_on(blockchain.generate_witness_for_blocks(&blocks))
                 .map_err(|e| RpcErr::Internal(format!("Failed to build execution witness {e}")))?;
@@ -189,6 +188,40 @@ impl ExecutionWitnessRequest {
         .map_err(|e| RpcErr::Internal(format!("Execution witness build failed: {e}")))??;
         Ok(RpcOutput::Raw(json))
     }
+}
+
+/// The blocks numbered `start..=end` on the chain ending at block `end_hash`, oldest first:
+/// that block, then each parent by the hash its child names, every block checked to be the
+/// number and hash its child expects. Reading them by number instead could mix two forks
+/// when the canonical chain changes between reads.
+fn chain_ending_at(
+    storage: &Store,
+    start: BlockNumber,
+    end: BlockNumber,
+    end_hash: BlockHash,
+) -> Result<Vec<Block>, RpcErr> {
+    let mut blocks = Vec::new();
+    let mut number = end;
+    let mut hash = end_hash;
+    loop {
+        let block = storage
+            .get_block_by_hash_sync(hash)?
+            .ok_or(RpcErr::Internal("Could not get block body".to_string()))?;
+        if block.header.number != number || block.hash() != hash {
+            return Err(RpcErr::Internal(format!(
+                "Block {hash:#x} is not block {number} of the requested range"
+            )));
+        }
+        let parent_hash = block.header.parent_hash;
+        blocks.push(block);
+        if number <= start {
+            break;
+        }
+        number -= 1;
+        hash = parent_hash;
+    }
+    blocks.reverse();
+    Ok(blocks)
 }
 
 /// The serialized witness of block `hash`: the one kept in memory, the one being built (by
@@ -385,7 +418,9 @@ mod tests {
     use crate::debug::execution_witness_by_hash::ExecutionWitnessByBlockHashRequest;
     use crate::test_utils::{TestContext, default_context_with_storage, raw_params};
     use ethrex_blockchain::payload::{BuildPayloadArgs, create_payload};
-    use ethrex_common::types::{Block, DEFAULT_BUILDER_GAS_CEIL, ELASTICITY_MULTIPLIER, Genesis};
+    use ethrex_common::types::{
+        Block, BlockHeader, DEFAULT_BUILDER_GAS_CEIL, ELASTICITY_MULTIPLIER, Genesis,
+    };
     use ethrex_common::{H160, H256};
     use ethrex_storage::{EngineType, Store};
     use serde_json::json;
@@ -440,6 +475,66 @@ mod tests {
             blocks.push(block);
         }
         (context, blocks)
+    }
+
+    /// A range's blocks SHALL be read along its last block's parent hashes, whatever the
+    /// canonical chain holds at each height, and a block that is not the number or hash its
+    /// child expects SHALL fail the range: a reorg between reads cannot mix two forks.
+    #[tokio::test]
+    async fn a_range_is_read_along_its_last_blocks_chain() {
+        let (context, canonical) = context_with_imported_blocks(2).await;
+        let storage = &context.storage;
+        let genesis = storage
+            .get_block_header(0)
+            .expect("genesis header read")
+            .expect("genesis header stored");
+        let child_of = |parent: &BlockHeader, number: BlockNumber, salt: u8| {
+            Block::new(
+                BlockHeader {
+                    parent_hash: parent.hash(),
+                    number,
+                    timestamp: parent.timestamp + 12,
+                    extra_data: Bytes::from(vec![salt]),
+                    ..Default::default()
+                },
+                Default::default(),
+            )
+        };
+        let fork_1 = child_of(&genesis, 1, 0xf1);
+        let fork_2 = child_of(&fork_1.header, 2, 0xf2);
+        // Claims to be block 3 but sits on block 1.
+        let misnumbered = child_of(&fork_1.header, 3, 0xf3);
+        let mut orphan_header = child_of(&fork_1.header, 2, 0xf4).header;
+        orphan_header.parent_hash = H256::repeat_byte(0x99);
+        let _ = orphan_header.hash.take();
+        let orphan = Block::new(orphan_header, Default::default());
+        for block in [&fork_1, &fork_2, &misnumbered, &orphan] {
+            storage
+                .add_block(block.clone())
+                .await
+                .expect("block stored");
+        }
+        assert_eq!(
+            storage
+                .get_canonical_block_hash(1)
+                .await
+                .expect("canonical read"),
+            Some(canonical[0].hash()),
+            "the fork is not canonical"
+        );
+
+        let hashes = |blocks: Vec<Block>| blocks.iter().map(Block::hash).collect::<Vec<_>>();
+        assert_eq!(
+            hashes(chain_ending_at(storage, 1, 2, fork_2.hash()).expect("fork range")),
+            [fork_1.hash(), fork_2.hash()]
+        );
+        assert_eq!(
+            hashes(chain_ending_at(storage, 0, 2, canonical[1].hash()).expect("canonical range")),
+            [genesis.hash(), canonical[0].hash(), canonical[1].hash()]
+        );
+        assert!(chain_ending_at(storage, 1, 3, misnumbered.hash()).is_err());
+        assert!(chain_ending_at(storage, 1, 2, orphan.hash()).is_err());
+        assert!(chain_ending_at(storage, 1, 2, H256::repeat_byte(0x77)).is_err());
     }
 
     fn raw(output: RpcOutput) -> Bytes {
