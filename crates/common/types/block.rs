@@ -21,7 +21,10 @@ use ethrex_rlp::{
 };
 use ethrex_trie::Trie;
 #[cfg(feature = "rayon")]
-use rayon::iter::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator};
+use rayon::{
+    iter::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator},
+    slice::{ParallelSlice, ParallelSliceMut},
+};
 use rkyv::{Archive, Deserialize as RDeserialize, Serialize as RSerialize};
 use serde::{Deserialize, Serialize};
 
@@ -377,34 +380,63 @@ pub fn compute_transactions_root(transactions: &[Transaction], crypto: &dyn Cryp
     if transactions.is_empty() {
         return *crate::constants::EMPTY_TRIE_HASH;
     }
+    const LEAF_CHUNK: usize = 16;
     let trie = ethrex_trie::OrderedTrie::new(transactions.len());
     #[cfg(feature = "rayon")]
     if transactions.len() >= 16 {
-        let leaf_hashes: Vec<ethrex_trie::NodeHash> = transactions
-            .par_iter()
+        let mut leaf_hashes = vec![ethrex_trie::NodeHash::default(); transactions.len()];
+        transactions
+            .par_chunks(LEAF_CHUNK)
+            .zip(leaf_hashes.par_chunks_mut(LEAF_CHUNK))
             .enumerate()
-            .map_init(
-                || (Vec::with_capacity(512), Vec::with_capacity(512)),
-                |(rlp_buf, leaf_buf), (idx, tx)| {
-                    rlp_buf.clear();
-                    tx.encode_canonical(rlp_buf);
-                    trie.leaf_hash_into(idx, rlp_buf.as_slice(), leaf_buf, crypto)
+            .for_each_init(
+                || (Vec::with_capacity(512), Vec::with_capacity(8192)),
+                |(rlp_buf, leaf_buf), (chunk_idx, (tx_chunk, hash_chunk))| {
+                    let base = chunk_idx * LEAF_CHUNK;
+                    let mut ranges = [(0usize, 0usize); LEAF_CHUNK];
+                    leaf_buf.clear();
+                    for (j, tx) in tx_chunk.iter().enumerate() {
+                        rlp_buf.clear();
+                        tx.encode_canonical(rlp_buf);
+                        let start = leaf_buf.len();
+                        trie.append_leaf_into(base + j, rlp_buf.as_slice(), leaf_buf);
+                        ranges[j] = (start, leaf_buf.len());
+                    }
+                    ethrex_trie::OrderedTrie::hash_encoded_leaves(
+                        leaf_buf,
+                        &ranges[..tx_chunk.len()],
+                        hash_chunk,
+                        crypto,
+                    );
                 },
-            )
-            .collect();
+            );
         return trie.root(&leaf_hashes, crypto);
     }
     let mut rlp_buf = Vec::with_capacity(512);
-    let mut leaf_buf = Vec::with_capacity(512);
-    let leaf_hashes: Vec<ethrex_trie::NodeHash> = transactions
-        .iter()
+    let mut leaf_buf = Vec::with_capacity(4096);
+    let mut leaf_hashes = vec![ethrex_trie::NodeHash::default(); transactions.len()];
+    let mut ranges = [(0usize, 0usize); LEAF_CHUNK];
+    for (chunk_idx, (tx_chunk, hash_chunk)) in transactions
+        .chunks(LEAF_CHUNK)
+        .zip(leaf_hashes.chunks_mut(LEAF_CHUNK))
         .enumerate()
-        .map(|(idx, tx)| {
+    {
+        let base = chunk_idx * LEAF_CHUNK;
+        leaf_buf.clear();
+        for (j, tx) in tx_chunk.iter().enumerate() {
             rlp_buf.clear();
             tx.encode_canonical(&mut rlp_buf);
-            trie.leaf_hash_into(idx, rlp_buf.as_slice(), &mut leaf_buf, crypto)
-        })
-        .collect();
+            let start = leaf_buf.len();
+            trie.append_leaf_into(base + j, rlp_buf.as_slice(), &mut leaf_buf);
+            ranges[j] = (start, leaf_buf.len());
+        }
+        ethrex_trie::OrderedTrie::hash_encoded_leaves(
+            &leaf_buf,
+            &ranges[..tx_chunk.len()],
+            hash_chunk,
+            crypto,
+        );
+    }
     trie.root(&leaf_hashes, crypto)
 }
 
@@ -795,6 +827,20 @@ pub struct HashedReceiptChunk {
     layout_len: usize,
     entries: Vec<(usize, ethrex_trie::NodeHash)>,
     bloom: Bloom,
+}
+
+impl HashedReceiptChunk {
+    /// Combines two disjointly-hashed halves of the same [`ReceiptsOrderedLayout`] chunk.
+    pub fn merge(mut self, other: Self) -> Self {
+        assert_eq!(
+            self.layout_len, other.layout_len,
+            "HashedReceiptChunk layout mismatch: {} vs {}",
+            self.layout_len, other.layout_len
+        );
+        self.entries.extend(other.entries);
+        self.bloom |= other.bloom;
+        self
+    }
 }
 
 /// Shared, immutable precomputed trie layout for hashing ordered receipts concurrently across a

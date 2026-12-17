@@ -16,7 +16,9 @@ use crate::{
         connection::server::{ConnectionId, PeerConnection},
         p2p::Capability,
     },
-    snap::peer_scheduler::{HedgeGuard, PeerRequestTuning, SnapInFlightGuard, SnapPeerScheduler},
+    snap::peer_scheduler::{
+        HedgeGuard, PeerRequestTuning, SnapInFlightGuard, SnapPeerScheduler, SnapSlotReservation,
+    },
     types::{Node, NodeRecord},
     utils::distance,
 };
@@ -73,7 +75,7 @@ const MAX_REPLACEMENTS_PER_BUCKET: usize = 10;
 /// 10K matches what Reth and Nethermind use for their candidate pools.
 const MAX_CONNECTION_POOL_SIZE: usize = 10_000;
 /// Maximum number of snap-capable ENR node IDs prioritized ahead of random contacts.
-const MAX_SNAP_PRIORITY_POOL_SIZE: usize = 2_048;
+const MAX_SNAP_PRIORITY_POOL_SIZE: usize = 4_096;
 
 /// A single k-bucket in the Kademlia routing table.
 /// Each bucket stores contacts at a specific XOR distance range from the local node.
@@ -591,13 +593,16 @@ pub trait PeerTableServerProtocol: Send + Sync {
         capabilities: Vec<Capability>,
         scheduler: Arc<SnapPeerScheduler>,
         excluded: Vec<H256>,
+        reservation: SnapSlotReservation,
     ) -> Response<Option<SnapPeerSelection>>;
-    /// Selects a strictly higher-ranked peer than `primary_peer` to hedge a lingering snap request.
+    /// Selects a strictly higher-ranked peer than `primary_peer` to hedge a lingering snap request
+    /// evaluated at `probe_bytes` (e.g. 1 MiB for AccountRange, 512 KiB for StorageRanges).
     fn get_snap_hedge_peer(
         &self,
         capabilities: Vec<Capability>,
         scheduler: Arc<SnapPeerScheduler>,
         primary_peer: H256,
+        probe_bytes: u64,
     ) -> Response<Option<SnapHedgeSelection>>;
     /// Read-only predicate: is there any eligible peer matching `capabilities`?
     /// Does not reserve a slot; use for capacity/rotation probes only.
@@ -636,6 +641,9 @@ pub struct PeerTableServer {
     /// allows (k-buckets: 256 × 16 = 4,096 max; this pool: up to 50,000).
     /// K-buckets are still used for all Kademlia protocol operations.
     connection_pool: IndexMap<H256, Node>,
+    /// Highest accepted ENR sequence per node in [`Self::connection_pool`] so re-admitted ENRs
+    /// after K-bucket eviction never regress a pooled endpoint to an older sequence.
+    connection_pool_seqs: FxHashMap<H256, u64>,
     /// FIFO priority queue of fork-valid ENRs advertising the `snap` capability so
     /// outbound dialing connects to productive snap peers first during bootstrap.
     snap_priority_pool: VecDeque<H256>,
@@ -698,6 +706,7 @@ impl PeerTableServer {
             filter,
             sessions: Default::default(),
             connection_pool: IndexMap::with_capacity(MAX_CONNECTION_POOL_SIZE),
+            connection_pool_seqs: FxHashMap::default(),
             snap_priority_pool: VecDeque::new(),
             snap_priority_set: FxHashSet::default(),
             known_snap_candidates: IndexMap::new(),
@@ -1196,8 +1205,12 @@ impl PeerTableServer {
     ) -> Option<SnapPeerSelection> {
         #[cfg(all(test, feature = "rocksdb"))]
         SELECTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let candidates = self.snap_candidate_ids(&msg.capabilities, &msg.excluded);
-        let (peer_id, tuning, guard) = msg.scheduler.select_peer(&candidates, Instant::now())?;
+        let candidates = self.snap_candidates_with_capacity(&msg.capabilities, &msg.excluded);
+        let (peer_id, tuning, guard) = msg.scheduler.select_peer_with_reservation_and_capacity(
+            &candidates,
+            msg.reservation,
+            Instant::now(),
+        )?;
         let peer_data = self.peers.get_mut(&peer_id)?;
         let conn = peer_data.connection.clone()?;
         let connection_id = peer_data.connection_id;
@@ -1217,10 +1230,14 @@ impl PeerTableServer {
         msg: peer_table_server_protocol::GetSnapHedgePeer,
         ctx: &Context<Self>,
     ) -> Option<SnapHedgeSelection> {
-        let candidates = self.snap_candidate_ids(&msg.capabilities, &[]);
+        let candidates = self.snap_candidates_with_capacity(&msg.capabilities, &[]);
         let (peer_id, tuning, guard, hedge_guard) =
-            msg.scheduler
-                .select_hedge_peer(&candidates, msg.primary_peer, Instant::now())?;
+            msg.scheduler.select_hedge_peer_for_bytes_with_capacity(
+                &candidates,
+                msg.primary_peer,
+                msg.probe_bytes,
+                Instant::now(),
+            )?;
         let peer_data = self.peers.get_mut(&peer_id)?;
         let conn = peer_data.connection.clone()?;
         let connection_id = peer_data.connection_id;
@@ -1487,10 +1504,34 @@ impl PeerTableServer {
         if self.connection_pool.contains_key(&node_id) {
             return;
         }
-        if self.connection_pool.len() >= MAX_CONNECTION_POOL_SIZE {
-            self.connection_pool.shift_remove_index(0);
+        if self.connection_pool.len() >= MAX_CONNECTION_POOL_SIZE
+            && let Some((evicted_id, _)) = self.connection_pool.shift_remove_index(0)
+        {
+            self.connection_pool_seqs.remove(&evicted_id);
         }
         self.connection_pool.insert(node_id, node);
+    }
+
+    /// Sequence-aware connection pool upsert for authenticated ENRs: inserts if absent, or
+    /// refreshes the endpoint only when `seq` is strictly newer than any previously recorded
+    /// ENR sequence for `node_id` (preventing older re-admitted ENRs from regressing endpoints).
+    fn upsert_connection_pool_enr(&mut self, node_id: H256, node: Node, seq: u64) {
+        if let Some(&prev_seq) = self.connection_pool_seqs.get(&node_id)
+            && seq <= prev_seq
+        {
+            if !self.connection_pool.contains_key(&node_id) {
+                self.insert_to_connection_pool(node_id, node);
+            }
+            return;
+        }
+        if !self.connection_pool.contains_key(&node_id)
+            && self.connection_pool.len() >= MAX_CONNECTION_POOL_SIZE
+            && let Some((evicted_id, _)) = self.connection_pool.shift_remove_index(0)
+        {
+            self.connection_pool_seqs.remove(&evicted_id);
+        }
+        self.connection_pool.insert(node_id, node);
+        self.connection_pool_seqs.insert(node_id, seq);
     }
 
     /// Look up a contact by node ID in either the main or replacement list.
@@ -1541,14 +1582,23 @@ impl PeerTableServer {
         (*requests as f64) < max_requests
     }
 
-    fn snap_candidate_ids(&self, capabilities: &[Capability], excluded: &[H256]) -> Vec<H256> {
+    fn snap_candidates_with_capacity(
+        &self,
+        capabilities: &[Capability],
+        excluded: &[H256],
+    ) -> Vec<(H256, usize)> {
         // SnapPeerScheduler owns quarantine/ban expiration windows for snap selection,
-        // so we do not permanently filter peers here on MIN_SCORE_CRITICAL.
+        // so we do not permanently filter peers here on MIN_SCORE_CRITICAL. Keep peers with
+        // `remaining_permits == 0` in the snapshot so reservation accounting still sees their
+        // in-flight Snap slots without allowing them to be selected for new dispatches.
         self.peers
             .iter()
             .filter_map(|(id, peer_data)| {
+                let remaining_permits = usize::try_from(
+                    MAX_CONCURRENT_REQUESTS_PER_PEER.saturating_sub(peer_data.requests),
+                )
+                .unwrap_or(0);
                 if excluded.contains(id)
-                    || peer_data.requests >= MAX_CONCURRENT_REQUESTS_PER_PEER
                     || peer_data.connection.is_none()
                     || !capabilities
                         .iter()
@@ -1556,7 +1606,7 @@ impl PeerTableServer {
                 {
                     None
                 } else {
-                    Some(*id)
+                    Some((*id, remaining_permits))
                 }
             })
             .collect()
@@ -1999,10 +2049,28 @@ impl PeerTableServer {
                     continue;
                 }
 
+                let enr_seq = node_record.seq;
                 let has_snap = node_record.pairs().snap.is_some();
 
-                // Always add to the connection pool (regardless of k-bucket capacity)
-                self.insert_to_connection_pool(node_id, node.clone());
+                // Reject stale ENRs strictly older than the highest sequence already retained in
+                // EITHER `connection_pool_seqs` OR the K-bucket `Contact` so neither pool eviction
+                // nor K-bucket eviction can ever allow an older ENR to regress the dial endpoint.
+                let known_max_seq = self
+                    .connection_pool_seqs
+                    .get(&node_id)
+                    .copied()
+                    .into_iter()
+                    .chain(
+                        self.get_contact_or_replacement(&node_id)
+                            .and_then(|c| c.record.as_ref().map(|r| r.seq)),
+                    )
+                    .max();
+                if known_max_seq.is_some_and(|prev_seq| enr_seq < prev_seq) {
+                    continue;
+                }
+
+                // Sequence-aware upsert into `connection_pool` (updates endpoint only on newer seq).
+                self.upsert_connection_pool_enr(node_id, node.clone(), enr_seq);
 
                 if self.contact_exists(&node_id) {
                     // Check if we need to evaluate fork_id before taking
@@ -2017,7 +2085,6 @@ impl PeerTableServer {
                     // Filtered here, before the mutable borrow, and only when
                     // the record is newer than the one we already hold.
                     let passes_filter = should_update.then(|| self.filter.accepts(&node_record));
-                    let mut updated_node_for_pool = None;
                     if let Some(contact) = self.get_contact_or_replacement_mut(&node_id) {
                         contact.add_protocol(DiscoveryProtocol::Discv5);
                         if should_update {
@@ -2026,16 +2093,10 @@ impl PeerTableServer {
                                 contact.validation_timestamp = None;
                                 contact.ping_id = None;
                             }
-                            updated_node_for_pool = Some(node.clone());
                             contact.node = node;
                             contact.record = Some(node_record);
                             contact.passes_filter = passes_filter;
                         }
-                    }
-                    if let Some(updated_node) = updated_node_for_pool {
-                        // Refresh endpoint in `connection_pool` so evicted snap candidates never
-                        // fall back to stale pre-update IP/port pairs on requeue.
-                        self.connection_pool.insert(node_id, updated_node);
                     }
                     let (retained_has_snap, effective_passes, is_unwanted) = self
                         .get_contact_or_replacement(&node_id)

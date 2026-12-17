@@ -72,6 +72,39 @@ impl DecodedTransactionRlp {
         Ok(Self { tx, rlp_len })
     }
 
+    /// Batch variant of [`Self::decode_canonical_seeded`] that decodes every transaction in
+    /// `raws`, binds each exact canonical RLP length, and hashes BOTH transaction hashes and
+    /// ordered-trie leaf hashes in a single Keccak-block-bucketed SIMD pass.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decode_canonical_chunk_with_ordered_leaves(
+        trie_indices: &[usize],
+        raws: &[&[u8]],
+        trie: &ethrex_trie::OrderedTrie,
+        crypto: &dyn Crypto,
+        leaf_buf: &mut Vec<u8>,
+        tx_scratch: &mut Vec<Result<Transaction, RLPDecodeError>>,
+        out: &mut Vec<Result<Self, RLPDecodeError>>,
+        leaf_out: &mut [ethrex_trie::NodeHash],
+    ) {
+        Transaction::decode_canonical_chunk_with_ordered_leaves(
+            trie_indices,
+            raws,
+            trie,
+            crypto,
+            leaf_buf,
+            tx_scratch,
+            leaf_out,
+        );
+        out.clear();
+        out.reserve(raws.len());
+        for (&raw, res) in raws.iter().zip(tx_scratch.drain(..)) {
+            out.push(res.map(|tx| {
+                let rlp_len = decoded_transaction_rlp_length(raw, &tx);
+                Self { tx, rlp_len }
+            }));
+        }
+    }
+
     #[inline]
     pub fn tx(&self) -> &Transaction {
         &self.tx

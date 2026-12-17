@@ -202,7 +202,17 @@ pub(crate) fn spawn_rocksdb_metrics_collector(
             // keep that off the async runtime like the rest of the storage layer.
             let stats = {
                 let store = store.clone();
-                match tokio::task::spawn_blocking(move || store.rocksdb_stats()).await {
+                let cancelled = cancel_token.clone();
+                match tokio::task::spawn_blocking(move || {
+                    ethrex_common::utils::new_payload_priority_fence()
+                        .wait_until_idle_or_cancelled(|| cancelled.is_cancelled());
+                    if cancelled.is_cancelled() {
+                        return None;
+                    }
+                    store.rocksdb_stats()
+                })
+                .await
+                {
                     Ok(stats) => stats,
                     Err(e) => {
                         warn!("RocksDB metrics sample panicked: {e}");
@@ -210,6 +220,9 @@ pub(crate) fn spawn_rocksdb_metrics_collector(
                     }
                 }
             };
+            if cancel_token.is_cancelled() {
+                return;
+            }
             if let Some(stats) = stats {
                 let mut total_live_sst = 0u64;
                 for cf in &stats.cfs {
@@ -2702,9 +2715,8 @@ async fn regenerate_head_state_inner(
     info!("Regenerating state from block {last_state_number} to {head_block_number}");
 
     // Re-apply blocks from the last known state root to the head block.
-    // On Format v2 inline-Merkle storage, bound unsealed replay depth by the configured rollback
-    // window (`ETHREXDB_RING_CAPACITY`) so restarting with a smaller ring capacity than the prior
-    // checkpoint lag can still replay all already-canonical blocks without exhausting the ring.
+    // On Format v2 inline-Merkle storage, bound unsealed replay depth by the rollback window so
+    // restarting can still replay all already-canonical blocks without exhausting the ring.
     let v2_max_unsealed = if store.is_inline_merkle_v2() {
         store
             .inline_merkle_v2_rollback_window()

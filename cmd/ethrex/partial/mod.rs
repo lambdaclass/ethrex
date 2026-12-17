@@ -145,6 +145,7 @@ pub struct PartialOptions {
 impl PartialCommand {
     /// Runs the partial node until interrupted.
     pub async fn run(self) -> eyre::Result<()> {
+        crate::config::validate_effective_options(&self.opts)?;
         let (_filter, _guard) = init_tracing(&self.opts);
         let opts = self.opts;
         let partial = self.partial;

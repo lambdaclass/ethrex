@@ -116,6 +116,7 @@ ethereum-types = { version = "0.15.1", features = ["serialize"] }
 serde = { version = "1.0.203", features = ["derive", "rc"] }
 serde_with = "3.11.0"
 serde_json = { version = "1.0.117", features = ["raw_value"] }
+toml = "0.8"
 bytes = { version = "1.6.0", features = ["serde"] }
 tokio = { version = "1.41.1", default-features = false }
 thiserror = "2.0.9"

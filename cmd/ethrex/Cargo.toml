@@ -42,6 +42,7 @@ eyre.workspace = true
 directories = "5.0.1"
 serde.workspace = true
 serde_json.workspace = true
+toml.workspace = true
 tokio = { workspace = true, features = ["full"] }
 anyhow = "1.0.86"
 rand = "0.8.5"

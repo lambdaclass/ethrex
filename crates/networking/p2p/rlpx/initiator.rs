@@ -40,13 +40,54 @@ pub struct RLPxInitiator {
     ramp: Option<DialRamp>,
 }
 
-/// Maximum concurrent outbound RLPx handshakes allowed during active snap sync ramp.
-/// Bounded to avoid CPU or file-descriptor starvation while rapidly reaching 50–100 healthy
-/// snap peers under Mainnet dial failure / timeout rates.
-const MAX_CONCURRENT_RAMP_DIALS: usize = 96;
-/// Cooldown before re-dialing the same endpoint during ramp (matches handshake timeout window),
-/// preventing duplicate concurrent dials when a small candidate pool resets.
-const ENDPOINT_DIAL_DEDUP_WINDOW: Duration = Duration::from_secs(15);
+/// Maximum concurrent outbound RLPx handshakes allowed during active snap sync ramp on hosts
+/// with ample file-descriptor headroom (`RLIMIT_NOFILE >= 4,096`). Dynamically scaled down to
+/// `<= 64` under tight FD limits (e.g. `ulimit -n 1024`) so concurrent staging scans + dials
+/// never hit `EMFILE`.
+const MAX_CONCURRENT_RAMP_DIALS: usize = 192;
+const LOW_NOFILE_MAX_CONCURRENT_RAMP_DIALS: usize = 64;
+const FALLBACK_CONCURRENT_RAMP_DIALS: usize = 96;
+/// Cooldown before re-dialing the same endpoint during ramp. Strictly exceeds the full
+/// `2 * HANDSHAKE_TIMEOUT` (`20s`: cryptographic handshake + Hello/Status init) lifetime so a
+/// previous outbound attempt has always exited before the same identity can be dialed again.
+const ENDPOINT_DIAL_DEDUP_WINDOW: Duration = Duration::from_secs(25);
+
+/// Minimum free process file descriptors kept reserved before opening additional outbound ramp
+/// dial sockets so concurrent flat-staging scans + RocksDB never hit `EMFILE` under tight limits
+/// (e.g. `ulimit -n 1024`).
+const RAMP_DIAL_FD_HEADROOM_FLOOR: usize = 64;
+
+fn read_soft_nofile_limit() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let text = std::fs::read_to_string("/proc/self/limits").ok()?;
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("Max open files") {
+                let first = rest.split_whitespace().next()?;
+                if first == "unlimited" {
+                    return Some(u64::MAX);
+                }
+                return first.parse::<u64>().ok();
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+#[inline]
+fn ramp_dial_limit_for_nofile(soft_nofile: Option<u64>) -> usize {
+    match soft_nofile {
+        Some(soft) if soft >= 4_096 => MAX_CONCURRENT_RAMP_DIALS,
+        Some(soft) => usize::try_from(soft / 16)
+            .unwrap_or(LOW_NOFILE_MAX_CONCURRENT_RAMP_DIALS)
+            .clamp(16, LOW_NOFILE_MAX_CONCURRENT_RAMP_DIALS),
+        None => FALLBACK_CONCURRENT_RAMP_DIALS,
+    }
+}
 
 #[derive(Debug, Clone)]
 struct DialRamp {
@@ -56,8 +97,15 @@ struct DialRamp {
 
 impl DialRamp {
     fn new() -> Self {
+        Self::with_permit_limit(ramp_dial_limit_for_nofile(read_soft_nofile_limit()))
+    }
+
+    fn with_permit_limit(limit: usize) -> Self {
+        let cap = limit.max(1);
+        let permits = Arc::new(Semaphore::new(cap));
+        crate::sync::flat_staging::register_dial_ramp_semaphore(&permits, cap);
         Self {
-            permits: Arc::new(Semaphore::new(MAX_CONCURRENT_RAMP_DIALS)),
+            permits,
             recent_dials: FxHashMap::default(),
         }
     }
@@ -68,37 +116,42 @@ impl DialRamp {
         if remaining_slots == 0 {
             return 0;
         }
-        let raw = if progress < 0.65 {
-            12
-        } else if progress < 0.85 {
-            4
+        let raw = if progress < 0.75 {
+            24
+        } else if progress < 0.90 {
+            8
         } else {
-            1
+            2
         };
         raw.min(remaining_slots.max(1))
     }
 
-    /// Caps tick delay during active snap sync so peer discovery converges to 60–100+ snap peers
-    /// quickly instead of plateauing under Mainnet dial failure rates.
+    /// Caps tick delay during active snap sync so peer discovery converges to 100–140+ snap peers
+    /// within 2–3 minutes instead of plateauing under Mainnet dial failure rates.
     fn lookup_interval(&self, progress: f64, normal: Duration) -> Duration {
-        if progress < 0.65 {
+        if progress < 0.75 {
             normal.min(Duration::from_millis(100))
-        } else if progress < 0.85 {
+        } else if progress < 0.90 {
             normal.min(Duration::from_millis(200))
         } else {
             normal
         }
     }
 
-    /// Returns false if `node_id` was dialed within [`ENDPOINT_DIAL_DEDUP_WINDOW`].
-    fn mark_dial_attempt(&mut self, node_id: H256, now: Instant) -> bool {
+    /// Returns true if `node_id` was dialed within [`ENDPOINT_DIAL_DEDUP_WINDOW`].
+    fn is_recently_dialed(&mut self, node_id: H256, now: Instant) -> bool {
         if self.recent_dials.len() >= 1_024 {
             self.recent_dials
                 .retain(|_, ts| now.saturating_duration_since(*ts) < ENDPOINT_DIAL_DEDUP_WINDOW);
         }
-        if let Some(&last) = self.recent_dials.get(&node_id)
-            && now.saturating_duration_since(last) < ENDPOINT_DIAL_DEDUP_WINDOW
-        {
+        self.recent_dials
+            .get(&node_id)
+            .is_some_and(|&last| now.saturating_duration_since(last) < ENDPOINT_DIAL_DEDUP_WINDOW)
+    }
+
+    /// Record a dial attempt (returning false if already dialed within [`ENDPOINT_DIAL_DEDUP_WINDOW`]).
+    fn mark_dial_attempt(&mut self, node_id: H256, now: Instant) -> bool {
+        if self.is_recently_dialed(node_id, now) {
             return false;
         }
         self.recent_dials.insert(node_id, now);
@@ -130,8 +183,7 @@ fn is_snap_sync_ramp_active(context: &P2PContext) -> bool {
 #[actor(protocol = RlpxInitiatorProtocol)]
 impl RLPxInitiator {
     pub fn new(context: P2PContext) -> Self {
-        let ramp_disabled = std::env::var("ETHREXDB_SNAP_RAMP").is_ok_and(|v| v == "0");
-        let ramp = (!ramp_disabled && is_snap_sync_ramp_active(&context)).then(DialRamp::new);
+        let ramp = is_snap_sync_ramp_active(&context).then(DialRamp::new);
         Self { context, ramp }
     }
 
@@ -227,21 +279,37 @@ impl RLPxInitiator {
             if initiated >= budget {
                 break;
             }
+            // Fetch contact first, then atomically check FD headroom + acquire the ramp permit
+            // under the shared process FD coordinator right before `spawn_outbound` (zero `.await`
+            // between admission and spawning so staging reservations and pending dials cannot race).
+            if let Some(ramp) = &self.ramp
+                && ramp.permits.available_permits() == 0
+            {
+                break;
+            }
+            let Some(contact) = self.context.table.get_contact_to_initiate().await? else {
+                break;
+            };
+            if let Some(ramp) = &mut self.ramp
+                && ramp.is_recently_dialed(contact.node.node_id(), now)
+            {
+                continue;
+            }
             let permit = if let Some(ramp) = &self.ramp {
-                let Ok(permit) = ramp.permits.clone().try_acquire_owned() else {
+                let Some(permit) =
+                    crate::sync::flat_staging::try_acquire_fd_guarded_ramp_dial_permit(
+                        &ramp.permits,
+                        RAMP_DIAL_FD_HEADROOM_FLOOR,
+                    )
+                else {
                     break;
                 };
                 Some(permit)
             } else {
                 None
             };
-            let Some(contact) = self.context.table.get_contact_to_initiate().await? else {
-                break;
-            };
-            if let Some(ramp) = &mut self.ramp
-                && !ramp.mark_dial_attempt(contact.node.node_id(), now)
-            {
-                continue;
+            if let Some(ramp) = &mut self.ramp {
+                let _ = ramp.mark_dial_attempt(contact.node.node_id(), now);
             }
             PeerConnection::spawn_outbound(self.context.clone(), &contact.node, permit);
             METRICS.record_new_rlpx_conn_attempt().await;
@@ -276,23 +344,32 @@ mod tests {
     use super::*;
     #[test]
     fn dial_ramp_caps_concurrency_and_reverts_to_normal_cadence() {
-        let mut ramp = DialRamp::new();
-        assert_eq!(ramp.budget(0.1, 80), 12);
+        assert_eq!(ramp_dial_limit_for_nofile(Some(65_536)), 192);
+        assert_eq!(ramp_dial_limit_for_nofile(Some(4_096)), 192);
+        assert_eq!(ramp_dial_limit_for_nofile(Some(1_024)), 64);
+        assert_eq!(ramp_dial_limit_for_nofile(Some(256)), 16);
+        assert_eq!(
+            ramp_dial_limit_for_nofile(None),
+            FALLBACK_CONCURRENT_RAMP_DIALS
+        );
+
+        let mut ramp = DialRamp::with_permit_limit(MAX_CONCURRENT_RAMP_DIALS);
+        assert_eq!(ramp.budget(0.1, 80), 24);
         assert_eq!(ramp.budget(0.1, 2), 2);
         assert_eq!(ramp.budget(0.1, 0), 0);
-        assert_eq!(ramp.budget(0.64, 50), 12);
-        assert_eq!(ramp.budget(0.70, 30), 4);
-        assert_eq!(ramp.budget(0.85, 15), 1);
+        assert_eq!(ramp.budget(0.74, 50), 24);
+        assert_eq!(ramp.budget(0.80, 30), 8);
+        assert_eq!(ramp.budget(0.90, 15), 2);
         assert_eq!(
             ramp.lookup_interval(0.2, Duration::from_millis(500)),
             Duration::from_millis(100)
         );
         assert_eq!(
-            ramp.lookup_interval(0.75, Duration::from_millis(500)),
+            ramp.lookup_interval(0.80, Duration::from_millis(500)),
             Duration::from_millis(200)
         );
         assert_eq!(
-            ramp.lookup_interval(0.90, Duration::from_millis(500)),
+            ramp.lookup_interval(0.92, Duration::from_millis(500)),
             Duration::from_millis(500)
         );
         let now = Instant::now();

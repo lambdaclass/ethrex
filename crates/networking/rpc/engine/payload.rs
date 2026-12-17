@@ -18,7 +18,7 @@ use ethrex_p2p::sync_manager::SyncManager;
 use ethrex_rlp::{decode::RLPDecode, encode::RLPEncode, error::RLPDecodeError};
 use ethrex_storage::{Store, error::StoreError};
 use ethrex_vm::EvmError;
-use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
+use rayon::iter::{IndexedParallelIterator, IntoParallelIterator, ParallelIterator};
 use serde::Deserialize;
 use serde_json::{Value, value::RawValue};
 use std::ops::Range;
@@ -2314,18 +2314,29 @@ fn recover_sender_slice(txs: &[ethrex_common::types::Transaction], cancel: &Atom
     if txs.is_empty() || cancel.load(Ordering::Acquire) {
         return;
     }
-    txs.par_iter().for_each_init(
-        ethrex_common::utils::WorkerCore0YieldGuard::enter_warmer,
-        |yield_guard, tx| {
-            if cancel.load(Ordering::Acquire) {
-                return;
+    // Pull indices via an ascending `AtomicUsize` cursor so workers always prioritize the
+    // canonical prefix (`32, 33, ...`) ahead of Core 0 rather than bisecting toward the tail.
+    let cursor = AtomicUsize::new(0);
+    let n_workers = rayon::current_num_threads().min(txs.len()).max(1);
+    (0..n_workers)
+        .into_par_iter()
+        .with_min_len(1)
+        .for_each(|_| {
+            let mut yield_guard = ethrex_common::utils::WorkerCore0YieldGuard::enter_warmer();
+            loop {
+                if cancel.load(Ordering::Acquire) {
+                    break;
+                }
+                let idx = cursor.fetch_add(1, Ordering::Relaxed);
+                let Some(tx) = txs.get(idx) else {
+                    break;
+                };
+                yield_guard.sync(true);
+                if tx.cached_sender().is_none() {
+                    let _ = tx.sender(&NativeCrypto);
+                }
             }
-            yield_guard.sync(true);
-            if tx.cached_sender().is_none() {
-                let _ = tx.sender(&NativeCrypto);
-            }
-        },
-    );
+        });
 }
 
 fn recover_sender_batches(block: &Block, cancel: &AtomicBool) {
@@ -2364,10 +2375,15 @@ async fn handle_new_payload_v1_v2(
         return Ok(PayloadStatus::invalid_with_err(&error_msg));
     }
 
+    // Yield background P2P C-KZG verification while an active `engine_newPayload` runs so
+    // blob bursts cannot contend with early sender recovery, execution, or merkleization.
+    let is_snap_initial = syncer.sync_mode() == SyncMode::Snap;
+    let _kzg_fence = (!is_snap_initial).then(ethrex_blockchain::enter_new_payload_kzg_fence);
+
     // JWT-authenticated and block-hash verified: kick off bounded, non-blocking, cancellable
     // parallel ECDSA sender recovery (`0..32` then `32..N`) on `payload_pool` to overlap
     // ancestor checks, state checks, and executor handoff.
-    let cancel_recovery = (syncer.sync_mode() != SyncMode::Snap)
+    let cancel_recovery = (!is_snap_initial)
         .then(|| spawn_early_sender_recovery(block.block()))
         .flatten();
 

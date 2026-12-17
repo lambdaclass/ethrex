@@ -1226,21 +1226,28 @@ fn shard_queue() -> Option<&'static ShardQueue> {
     (SHARD_QUEUE.started_threads() > 0).then_some(&SHARD_QUEUE)
 }
 
-/// A shard-read thread. Production workers live as long as the process and register to run
-/// RocksDB batched reads themselves; isolated test workers pass `register_rocksdb = false` so
-/// short-lived test threads do not consume process-wide registration slots.
+/// A shard-read thread. Production workers live as long as the process and register lazily to
+/// run RocksDB batched reads themselves once a primary RocksDB backend is active (avoiding
+/// unused RocksDB `io_uring` rings on EthrexDB nodes while still supporting late RocksDB opens);
+/// isolated test workers pass `allow_rocksdb_registration = false` so short-lived test threads do
+/// not consume registration slots.
 fn serve_shard_reads(queue: &ShardQueue) {
     serve_shard_reads_inner(queue, true);
 }
 
-fn serve_shard_reads_inner(queue: &ShardQueue, register_rocksdb: bool) {
+fn serve_shard_reads_inner(queue: &ShardQueue, allow_rocksdb_registration: bool) {
     ON_SHARD_READ_THREAD.set(true);
     #[cfg(feature = "rocksdb")]
-    if register_rocksdb {
+    let mut rocksdb_registered = if allow_rocksdb_registration
+        && crate::backend::rocksdb::is_rocksdb_batched_reads_needed()
+    {
         crate::backend::rocksdb::read_batches_on_this_thread();
-    }
+        true
+    } else {
+        false
+    };
     #[cfg(not(feature = "rocksdb"))]
-    let _ = register_rocksdb;
+    let _ = allow_rocksdb_registration;
     struct SpeculativeRunGuard<'a>(&'a ShardQueue);
     impl Drop for SpeculativeRunGuard<'_> {
         fn drop(&mut self) {
@@ -1257,6 +1264,14 @@ fn serve_shard_reads_inner(queue: &ShardQueue, register_rocksdb: bool) {
             PoppedShard::Foreground(read) => {
                 drop(slots);
                 queue.foreground_room.notify_one();
+                #[cfg(feature = "rocksdb")]
+                if allow_rocksdb_registration
+                    && !rocksdb_registered
+                    && crate::backend::rocksdb::is_rocksdb_batched_reads_needed()
+                {
+                    crate::backend::rocksdb::read_batches_on_this_thread();
+                    rocksdb_registered = true;
+                }
                 if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(read)) {
                     dispose_panic_payload(payload);
                 }
@@ -1265,6 +1280,14 @@ fn serve_shard_reads_inner(queue: &ShardQueue, register_rocksdb: bool) {
             PoppedShard::Speculative(read) => {
                 drop(slots);
                 queue.speculative_room.notify_one();
+                #[cfg(feature = "rocksdb")]
+                if allow_rocksdb_registration
+                    && !rocksdb_registered
+                    && crate::backend::rocksdb::is_rocksdb_batched_reads_needed()
+                {
+                    crate::backend::rocksdb::read_batches_on_this_thread();
+                    rocksdb_registered = true;
+                }
                 let _spec_guard = SpeculativeRunGuard(queue);
                 if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(read)) {
                     dispose_panic_payload(payload);
@@ -2135,22 +2158,32 @@ pub enum V2StartupReconcileOutcome {
     },
 }
 
-/// Trimmed flat-state cache budget when running on EthrexDB Format v6 (which maintains its own
-/// S3-FIFO page cache and `.lidx` 1-hop index, avoiding double-buffering on 32 GiB SIGMA hosts).
+/// Flat-state cache budget when running on EthrexDB Format v6:
+/// - `< 28 GiB` ([`FLAT_STATE_CACHE_MID_MEMORY_MIN_BYTES`]) or unknown (`None`): conservative
+///   `384 MiB` slots + `128 MiB` accounts (`512 MiB` total).
+/// - `28 GiB..=32 GiB` (32 GiB SIGMA): `768 MiB` slots + `256 MiB` accounts (`1 GiB` total),
+///   paired with the 4 GiB EthrexDB page cache, 512 MiB bytecode cache, `.lidx`, and `.sflt`.
+/// - `32 GiB < mem < 48 GiB`: `1.5 GiB` slots + `512 MiB` accounts (`2 GiB` total).
+/// - `>= 48 GiB` (64 GiB UTILITY k3s pods, 96 GiB hosts, and 128+ GiB bare-metal hosts):
+///   `3 GiB` slots + `1 GiB` accounts (`4 GiB` total, matching RocksDB).
 pub fn ethrexdb_flat_state_cache_budget_for(memory_limit: Option<usize>) -> FlatStateCacheBudget {
     const MIB: usize = 1024 * 1024;
     match memory_limit {
-        Some(limit) if limit <= CONSTRAINED_MEMORY_MAX_BYTES => FlatStateCacheBudget {
+        Some(limit) if limit < FLAT_STATE_CACHE_MID_MEMORY_MIN_BYTES => FlatStateCacheBudget {
             slot_bytes: 384 * MIB,
             account_bytes: 128 * MIB,
         },
-        Some(limit) if limit <= 64 * GIB => FlatStateCacheBudget {
+        Some(limit) if limit <= CONSTRAINED_MEMORY_MAX_BYTES => FlatStateCacheBudget {
             slot_bytes: 768 * MIB,
             account_bytes: 256 * MIB,
         },
-        Some(_) => FlatStateCacheBudget {
+        Some(limit) if limit < 48 * GIB => FlatStateCacheBudget {
             slot_bytes: 1536 * MIB,
             account_bytes: 512 * MIB,
+        },
+        Some(_) => FlatStateCacheBudget {
+            slot_bytes: 3 * GIB,
+            account_bytes: GIB,
         },
         None => FlatStateCacheBudget {
             slot_bytes: 384 * MIB,
@@ -4998,8 +5031,8 @@ impl Store {
             ack_rx
                 .recv()
                 .map_err(|e| StoreError::Custom(format!("shutdown ack: {e}")))??;
-            // Worker has flushed block data to the WAL/memtables; make it durable
-            // and recovery-free while preserving the configured shallow-reorg window.
+            // Worker has flushed block data to the WAL/memtables; make canonical
+            // metadata and state durable for a clean restart.
             backend.flush_for_shutdown()
         })
         .await
@@ -5046,8 +5079,8 @@ impl Store {
         self.write_async(HEADERS, hash_key, header_value).await
     }
 
-    /// Add a batch of block headers
-    pub async fn add_block_headers(
+    /// Add a batch of block headers synchronously (safe to invoke from `tokio::task::spawn_blocking`).
+    pub fn add_block_headers_sync(
         &self,
         block_headers: Vec<BlockHeader>,
     ) -> Result<(), StoreError> {
@@ -5066,6 +5099,14 @@ impl Store {
         }
         txn.commit()?;
         Ok(())
+    }
+
+    /// Add a batch of block headers
+    pub async fn add_block_headers(
+        &self,
+        block_headers: Vec<BlockHeader>,
+    ) -> Result<(), StoreError> {
+        self.add_block_headers_sync(block_headers)
     }
 
     /// Obtain canonical block header
@@ -8905,17 +8946,13 @@ impl Store {
         self.backend.inline_merkle_v2_unsealed_depth()
     }
 
-    /// Configured FCU durable checkpoint lag (in blocks) behind `min(head, flushed_upto)`,
+    /// Default FCU durable checkpoint lag (in blocks) behind `min(head, flushed_upto)`,
     /// strictly bounded below `inline_merkle_v2_rollback_window` so FCU always advances durable
     /// checkpoints before speculative execution can exhaust the rollback window.
     pub fn inline_merkle_v2_fcu_checkpoint_lag(&self) -> u64 {
+        const DEFAULT_ETHREXDB_FCU_CHECKPOINT_LAG: u64 = 16;
         let max_fcu_lag = self.inline_merkle_v2_rollback_window().saturating_sub(1) as u64;
-        std::env::var("ETHREXDB_FCU_CHECKPOINT_LAG")
-            .or_else(|_| std::env::var("ETHREXDB_CHECKPOINT_LAG"))
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(16)
-            .min(max_fcu_lag)
+        DEFAULT_ETHREXDB_FCU_CHECKPOINT_LAG.min(max_fcu_lag)
     }
 
     /// Acquire the exclusive Format v2 branch-mutation lock when running on inline-Merkle v2
@@ -14530,7 +14567,10 @@ impl Store {
         if !warm_accounts.contains(&head_header.coinbase) {
             warm_accounts.push(head_header.coinbase);
         }
-        let _ = self.prefetch_trie_nodes_with_depth_ranges(&[], &warm_accounts, 0..=0, 0..=2, None);
+        if !self.backend.is_inline_merkle_v2() {
+            let _ =
+                self.prefetch_trie_nodes_with_depth_ranges(&[], &warm_accounts, 0..=0, 0..=2, None);
+        }
         if let Ok(Some(view)) = self.unshared_state_view(head_header.state_root) {
             let mut code_hashes = Vec::new();
             for &address in &warm_accounts {
@@ -18870,7 +18910,7 @@ fn flush_block_data(
             tx.put(
                 RECEIPTS_V2,
                 &receipt_key(&hash, index as u64),
-                &receipt.encode_to_vec(),
+                &receipt.encode_storage(),
             )?;
         }
         max_number = max_number.max(b.number);
@@ -26576,6 +26616,56 @@ mod account_code_tests {
             + (mid.slot_bytes + mid.account_bytes) as u64;
         assert_eq!(sigma_total_caches, (12 * GIB + 3 * GIB / 4) as u64);
         assert!(sigma_total_caches < (32 * GIB / 2) as u64);
+    }
+
+    #[test]
+    fn ethrexdb_flat_state_cache_tiers_and_monotonicity() {
+        const MIB: usize = 1024 * 1024;
+        let small = FlatStateCacheBudget {
+            slot_bytes: 384 * MIB,
+            account_bytes: 128 * MIB,
+        };
+        let sigma = FlatStateCacheBudget {
+            slot_bytes: 768 * MIB,
+            account_bytes: 256 * MIB,
+        };
+        let mid = FlatStateCacheBudget {
+            slot_bytes: 1536 * MIB,
+            account_bytes: 512 * MIB,
+        };
+        let full = FlatStateCacheBudget {
+            slot_bytes: 3 * GIB,
+            account_bytes: GIB,
+        };
+        let cases = [
+            (None, small),
+            (Some(16 * GIB), small),
+            (Some(28 * GIB - 1), small),
+            (Some(28 * GIB), sigma),
+            (Some(32 * GIB), sigma),
+            (Some(32 * GIB + 1), mid),
+            (Some(48 * GIB - 1), mid),
+            (Some(48 * GIB), full),
+            (Some(64 * GIB), full),
+            (Some(64 * GIB + 1), full),
+            (Some(96 * GIB), full),
+            (Some(112 * GIB - 1), full),
+            (Some(112 * GIB), full),
+            (Some(128 * GIB), full),
+        ];
+        for (limit, expected) in cases {
+            assert_eq!(
+                ethrexdb_flat_state_cache_budget_for(limit),
+                expected,
+                "{limit:?}"
+            );
+        }
+        for pair in cases[1..].windows(2) {
+            let a = ethrexdb_flat_state_cache_budget_for(pair[0].0);
+            let b = ethrexdb_flat_state_cache_budget_for(pair[1].0);
+            assert!(a.slot_bytes <= b.slot_bytes);
+            assert!(a.account_bytes <= b.account_bytes);
+        }
     }
 
     /// An in-memory store SHALL leave the flat state cache off and keep the full bytecode
@@ -40300,5 +40390,192 @@ mod durable_head_tests {
             store.durable_canonical_head_hash().await.unwrap(),
             Some(new_head)
         );
+    }
+
+    /// Regression test: deferred `flush_block_data` must persist receipts into `RECEIPTS_V2`
+    /// using `Receipt::encode_storage()` (NOT `encode_to_vec()`), preserving EIP-8141 frame
+    /// receipt top-level `succeeded` and aggregated `logs` identically to synchronous writes
+    /// across `get_receipt`, `get_receipts_for_block`, and `scan_block_logs_sync`.
+    #[tokio::test]
+    async fn deferred_flush_block_data_uses_receipt_encode_storage_for_frame_receipts() {
+        use ethrex_common::types::{
+            FRAME_RECEIPT_STATUS_FAILURE, FRAME_RECEIPT_STATUS_SUCCESS, FrameReceipt, Log, Receipt,
+            TxType,
+        };
+
+        let log_a = Log {
+            address: Address::from_low_u64_be(0x11),
+            topics: vec![H256::repeat_byte(0xAA)],
+            data: Bytes::from_static(b"frame-log-a"),
+        };
+        let log_b = Log {
+            address: Address::from_low_u64_be(0x22),
+            topics: vec![H256::repeat_byte(0xBB), H256::repeat_byte(0xCC)],
+            data: Bytes::from_static(b"frame-log-b"),
+        };
+        let log_eip1559 = Log {
+            address: Address::from_low_u64_be(0x33),
+            topics: vec![H256::repeat_byte(0xDD)],
+            data: Bytes::from_static(b"eip1559-log"),
+        };
+
+        let frame_ok = Receipt {
+            tx_type: TxType::Frame,
+            succeeded: true,
+            cumulative_gas_used: 42_000,
+            logs: vec![log_a.clone(), log_b.clone()],
+            payer: Some(Address::from_low_u64_be(0x99)),
+            frame_receipts: Some(vec![
+                FrameReceipt {
+                    status: FRAME_RECEIPT_STATUS_SUCCESS,
+                    gas_used: 21_000,
+                    logs: vec![log_a.clone()],
+                },
+                FrameReceipt {
+                    status: FRAME_RECEIPT_STATUS_SUCCESS,
+                    gas_used: 21_000,
+                    logs: vec![log_b.clone()],
+                },
+            ]),
+        };
+        let frame_failed = Receipt {
+            tx_type: TxType::Frame,
+            succeeded: false,
+            cumulative_gas_used: 63_000,
+            logs: vec![log_a.clone()],
+            payer: Some(Address::from_low_u64_be(0x77)),
+            frame_receipts: Some(vec![
+                FrameReceipt {
+                    status: FRAME_RECEIPT_STATUS_SUCCESS,
+                    gas_used: 15_000,
+                    logs: vec![log_a],
+                },
+                FrameReceipt {
+                    status: FRAME_RECEIPT_STATUS_FAILURE,
+                    gas_used: 6_000,
+                    logs: vec![],
+                },
+            ]),
+        };
+        let eip1559 = Receipt::new(TxType::EIP1559, true, 84_000, vec![log_eip1559]);
+        let receipts = vec![frame_ok, frame_failed, eip1559];
+
+        // Sanity check: for EIP-8141 frame receipts, `encode_storage` strictly differs from
+        // `encode_to_vec` (which omits top-level `succeeded` and aggregated `logs`).
+        assert_ne!(receipts[0].encode_storage(), receipts[0].encode_to_vec());
+        assert_ne!(receipts[1].encode_storage(), receipts[1].encode_to_vec());
+
+        let header = BlockHeader {
+            number: 1,
+            parent_hash: H256::zero(),
+            state_root: H256::from_low_u64_be(1),
+            ..Default::default()
+        };
+        let block_hash = header.hash();
+        let block = Block::new(header, Default::default());
+
+        // Store A: persisted through deferred `flush_block_data`.
+        let dir_a = tempfile::tempdir().expect("tempdir a");
+        let store_a = Store::from_backend_for_test(
+            Arc::new(InMemoryBackend::open().expect("open mem a")),
+            dir_a.path(),
+        )
+        .expect("store a");
+        store_a
+            .block_data_buffer
+            .write()
+            .expect("lock buffer")
+            .insert(block.clone(), receipts.clone(), vec![]);
+        store_a
+            .flush_block_data_for_test()
+            .expect("flush_block_data");
+        // Verify the block was evicted from the in-memory buffer so reads hit `RECEIPTS_V2`.
+        assert!(
+            store_a
+                .block_data_buffer
+                .read()
+                .expect("read buffer")
+                .get_receipts(&block_hash)
+                .is_none(),
+            "block must be evicted from block_data_buffer after flush_block_data"
+        );
+        store_a
+            .forkchoice_update(vec![(1, block_hash)], 1, block_hash, None, None)
+            .await
+            .expect("fcu a");
+
+        // Store B: persisted through synchronous `add_receipts`.
+        let dir_b = tempfile::tempdir().expect("tempdir b");
+        let store_b = Store::from_backend_for_test(
+            Arc::new(InMemoryBackend::open().expect("open mem b")),
+            dir_b.path(),
+        )
+        .expect("store b");
+        store_b.add_block(block).await.expect("add_block b");
+        store_b
+            .add_receipts(block_hash, receipts.clone())
+            .await
+            .expect("add_receipts b");
+        store_b
+            .forkchoice_update(vec![(1, block_hash)], 1, block_hash, None, None)
+            .await
+            .expect("fcu b");
+
+        // 1. Raw `RECEIPTS_V2` bytes on disk must match `encode_storage()` bit-for-bit.
+        let view_a = store_a.backend.begin_read().expect("begin_read a");
+        let view_b = store_b.backend.begin_read().expect("begin_read b");
+        for (idx, expected_receipt) in receipts.iter().enumerate() {
+            let key = receipt_key(&block_hash, idx as u64);
+            let raw_a = view_a
+                .get(RECEIPTS_V2, &key)
+                .expect("get raw a")
+                .expect("receipt present in store a");
+            let raw_b = view_b
+                .get(RECEIPTS_V2, &key)
+                .expect("get raw b")
+                .expect("receipt present in store b");
+            assert_eq!(raw_a, expected_receipt.encode_storage());
+            assert_eq!(raw_a, raw_b);
+        }
+
+        // 2. `get_receipt` round-trips every receipt identically to synchronous writes.
+        for (idx, expected) in receipts.iter().enumerate() {
+            let got_a = store_a
+                .get_receipt(1, idx as u64)
+                .await
+                .expect("get_receipt a")
+                .expect("receipt a present");
+            let got_b = store_b
+                .get_receipt(1, idx as u64)
+                .await
+                .expect("get_receipt b")
+                .expect("receipt b present");
+            assert_eq!(&got_a, expected);
+            assert_eq!(got_a, got_b);
+        }
+
+        // 3. `get_receipts_for_block` and `scan_block_logs_sync` match bit-for-bit.
+        let all_a = store_a
+            .get_receipts_for_block(&block_hash)
+            .await
+            .expect("get_receipts_for_block a");
+        let all_b = store_b
+            .get_receipts_for_block(&block_hash)
+            .await
+            .expect("get_receipts_for_block b");
+        assert_eq!(all_a, receipts);
+        assert_eq!(all_a, all_b);
+
+        let logs_a = store_a
+            .scan_block_logs_sync(&block_hash, |_, _| true)
+            .expect("scan_block_logs_sync a");
+        let logs_b = store_b
+            .scan_block_logs_sync(&block_hash, |_, _| true)
+            .expect("scan_block_logs_sync b");
+        // `scan_storage_logs` omits logs of failed receipts (`frame_failed` has `succeeded == false`),
+        // so `frame_ok` (2 logs) + `eip1559` (1 log) = 3 matched logs.
+        assert_eq!(logs_a.0, receipts.len());
+        assert_eq!(logs_a.1.len(), 3);
+        assert_eq!(logs_a, logs_b);
     }
 }

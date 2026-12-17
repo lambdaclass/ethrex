@@ -48,8 +48,8 @@ use crate::sync::flat_healing::{
     partition_healed_storage_for_bulk_redownload,
 };
 use crate::sync::flat_staging::{
-    ACCOUNT_HASH_CACHE_DEPTH, FLAT_STAGING_DIR_NAME, MAX_PARALLEL_ACCOUNT_SCAN_SHARDS, SHARD_COUNT,
-    SnapFlatStaging, VerifiedCodeSet, log_staging_summary,
+    ACCOUNT_HASH_CACHE_DEPTH, FLAT_STAGING_DIR_NAME, SHARD_COUNT, SnapFlatStaging, VerifiedCodeSet,
+    log_staging_summary,
 };
 use crate::sync::healing::{heal_state_trie_wrap_with_barrier, heal_storage_trie_with_barrier};
 use crate::sync::snap2::{
@@ -57,15 +57,19 @@ use crate::sync::snap2::{
     generate::{reconstruct_and_stage_ethrexdb_pivot, reconstruct_and_verify_staged_pivot},
 };
 use crate::sync::storage_ingest::{
-    CleanEmptyScope, EarlyFlatStoragePipeline, ParallelFlatAccountWriters,
-    StorageRangeDeferralMode, stream_storage_ranges_flat,
+    CleanEmptyScope, EarlyFlatStoragePipeline, ParallelFlatAccountWriters, PendingHistoryBridge,
+    StagingPendingStorageCursor, StorageRangeDeferralMode, stream_storage_ranges_flat,
+    stream_storage_ranges_flat_with_cursor_and_history,
 };
 use crate::utils::{
     current_unix_time, get_account_state_snapshots_dir, get_account_storages_snapshots_dir,
     get_code_hashes_snapshots_dir,
 };
 
-use super::{AccountStorageRoots, SyncError, snap_cycle_barrier, wait_for_snap_cycle_barrier};
+use super::{
+    AccountStorageRoots, SyncError, snap_cycle_barrier, snap_storage_response_budget,
+    wait_for_snap_cycle_barrier,
+};
 
 /// Outcome of validating and splicing a refreshed pivot header range into [`SnapBlockSyncState`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -171,6 +175,35 @@ impl SnapBlockSyncState {
 
     pub(crate) fn set_verified_canonical_anchor(&mut self, anchor: Option<(u64, H256)>) {
         self.verified_canonical_anchor = anchor;
+    }
+
+    /// Installs the complete verified header chain and contiguity metadata produced by
+    /// `anchored_history` atomically so subsequent pivot refreshes never fall back to allocating
+    /// a multi-hundred-MiB `HashMap<H256, usize>` over 25M+ headers (P1-2).
+    pub(crate) fn install_anchored_history(&mut self, history: AnchoredHistoryResult) {
+        self.block_hashes = history.block_hashes;
+        self.verified_base_parent = history.verified_base_parent;
+        self.verified_tip = history.verified_tip;
+        self.verified_canonical_anchor = history.verified_canonical_anchor;
+        self.verified_contiguous = history.verified_contiguous;
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn contiguity_metadata(
+        &self,
+    ) -> (
+        Option<(u64, H256)>,
+        Option<(u64, H256)>,
+        Option<(u64, H256)>,
+        bool,
+    ) {
+        (
+            self.verified_base_parent,
+            self.verified_tip,
+            self.verified_canonical_anchor,
+            self.verified_contiguous,
+        )
     }
 
     /// Seeds a single verified pivot header when recovery targets the current head or retained
@@ -349,17 +382,34 @@ impl SnapBlockSyncState {
         &self,
         headers: &[BlockHeader],
     ) -> (Vec<H256>, Option<(u64, H256)>, Option<(u64, H256)>, bool) {
+        Self::plan_header_contiguity_from(
+            headers,
+            self.verified_contiguous,
+            self.verified_tip,
+            self.verified_base_parent,
+            self.block_hashes.is_empty(),
+        )
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn plan_header_contiguity_from(
+        headers: &[BlockHeader],
+        initial_contiguous: bool,
+        initial_tip: Option<(u64, H256)>,
+        initial_base_parent: Option<(u64, H256)>,
+        base_is_empty: bool,
+    ) -> (Vec<H256>, Option<(u64, H256)>, Option<(u64, H256)>, bool) {
         let mut block_hashes = Vec::with_capacity(headers.len());
-        let mut batch_contiguous = self.verified_contiguous;
-        let mut prev_tip = self.verified_tip;
-        let mut first_base_parent = self.verified_base_parent;
+        let mut batch_contiguous = initial_contiguous;
+        let mut prev_tip = initial_tip;
+        let mut first_base_parent = initial_base_parent;
         for header in headers {
             let hash = header.hash();
             if let Some((prev_num, prev_hash)) = prev_tip {
                 if header.number != prev_num.saturating_add(1) || header.parent_hash != prev_hash {
                     batch_contiguous = false;
                 }
-            } else if self.block_hashes.is_empty() {
+            } else if base_is_empty {
                 first_base_parent = header
                     .number
                     .checked_sub(1)
@@ -386,15 +436,19 @@ impl SnapBlockSyncState {
         self.verified_contiguous = batch_contiguous;
     }
 
-    async fn process_incoming_headers_for_rev(
-        &mut self,
-        block_headers: impl Iterator<Item = BlockHeader>,
+    /// Persist `block_headers_vec` and (when `self.persist_checkpoint` is enabled) commit
+    /// `checkpoint` strictly under `fcu_lock` after revalidating `expected_rev`.
+    ///
+    /// Leaves all in-memory fields (`block_hashes`, `verified_*`, `staged_tip_header`) untouched
+    /// when authorization fails so callers (such as `validate_and_append_pivot_headers`) can
+    /// safely treat a benign same-epoch target revision tick as retryable without corrupting
+    /// local contiguity state or advancing `HeaderDownloadCheckpoint`.
+    async fn persist_headers_and_checkpoint_for_rev(
+        &self,
+        block_headers_vec: Vec<BlockHeader>,
+        checkpoint: H256,
         expected_rev: Option<u64>,
-    ) -> Result<(), SyncError> {
-        let block_headers_vec: Vec<BlockHeader> = block_headers.collect();
-        let (block_hashes, first_base_parent, prev_tip, batch_contiguous) =
-            self.plan_header_contiguity(&block_headers_vec);
-        let checkpoint = *block_hashes.last().ok_or(SyncError::InvalidRangeReceived)?;
+    ) -> Result<PersistHeadersOutcome, SyncError> {
         if self.persist_checkpoint {
             // Store the headers before the checkpoint that references them: a
             // crash after the headers commit only re-downloads a suffix, while a
@@ -413,25 +467,66 @@ impl SnapBlockSyncState {
                         None => self.store.fcu_epoch() == target.target_fcu_epoch,
                     };
                 if !authorized {
-                    return Err(SyncError::TargetSuperseded);
+                    let same_epoch_rev_advance = !target.is_cancelled()
+                        && self.store.is_snap_sync_active()
+                        && expected_rev.is_some_and(|rev| {
+                            target.is_same_epoch_rev_advance_under_fcu_lock(
+                                &self.store,
+                                &fcu_guard,
+                                rev,
+                            )
+                        });
+                    return Ok(if same_epoch_rev_advance {
+                        PersistHeadersOutcome::SameEpochRevChanged
+                    } else {
+                        PersistHeadersOutcome::HardSuperseded
+                    });
                 }
             }
             self.store
                 .set_header_download_checkpoint_locked(fcu_guard, checkpoint)
                 .await?;
+            Ok(PersistHeadersOutcome::Persisted(None))
         } else {
             // Uncommitted Full->Snap escalation preflight: stage forward headers in
             // `FULLSYNC_HEADERS` (never read by Engine API FCU) rather than `HEADERS`,
             // preserving bounded RAM and cross-retry progress while leaving Full mode untouched
             // if preflight aborts before invalidation commits.
-            self.staged_tip_header = block_headers_vec.last().cloned();
+            let staged_tip = block_headers_vec.last().cloned().map(Box::new);
             self.store.add_fullsync_batch(block_headers_vec).await?;
+            Ok(PersistHeadersOutcome::Persisted(staged_tip))
         }
-        self.block_hashes.extend_from_slice(&block_hashes);
-        self.verified_base_parent = first_base_parent;
-        self.verified_tip = prev_tip;
-        self.verified_contiguous = batch_contiguous;
-        Ok(())
+    }
+
+    async fn process_incoming_headers_for_rev(
+        &mut self,
+        block_headers: impl Iterator<Item = BlockHeader>,
+        expected_rev: Option<u64>,
+    ) -> Result<(), SyncError> {
+        let block_headers_vec: Vec<BlockHeader> = block_headers.collect();
+        let (block_hashes, first_base_parent, prev_tip, batch_contiguous) =
+            self.plan_header_contiguity(&block_headers_vec);
+        let checkpoint = *block_hashes.last().ok_or(SyncError::InvalidRangeReceived)?;
+        match self
+            .persist_headers_and_checkpoint_for_rev(block_headers_vec, checkpoint, expected_rev)
+            .await?
+        {
+            PersistHeadersOutcome::Persisted(staged_tip) => {
+                if !self.persist_checkpoint {
+                    self.staged_tip_header = staged_tip.map(|h| *h);
+                }
+                self.apply_header_contiguity(
+                    &block_hashes,
+                    first_base_parent,
+                    prev_tip,
+                    batch_contiguous,
+                );
+                Ok(())
+            }
+            PersistHeadersOutcome::SameEpochRevChanged | PersistHeadersOutcome::HardSuperseded => {
+                Err(SyncError::TargetSuperseded)
+            }
+        }
     }
 
     /// Validates that `block_headers` is strictly ascending in height, parent-hash linked,
@@ -543,9 +638,42 @@ impl SnapBlockSyncState {
                 .unwrap_or(false),
         };
         if connects_to_prefix {
-            self.process_incoming_headers_for_rev(block_headers.into_iter(), approved_rev)
-                .await?;
-            return Ok(PivotAppendOutcome::Accepted);
+            let (block_hashes, first_base_parent, prev_tip, batch_contiguous) =
+                self.plan_header_contiguity(&block_headers);
+            let checkpoint = *block_hashes.last().ok_or(SyncError::InvalidRangeReceived)?;
+            return match self
+                .persist_headers_and_checkpoint_for_rev(block_headers, checkpoint, approved_rev)
+                .await?
+            {
+                PersistHeadersOutcome::Persisted(staged_tip) => {
+                    if !self.persist_checkpoint {
+                        self.staged_tip_header = staged_tip.map(|h| *h);
+                    }
+                    self.apply_header_contiguity(
+                        &block_hashes,
+                        first_base_parent,
+                        prev_tip,
+                        batch_contiguous,
+                    );
+                    Ok(PivotAppendOutcome::Accepted)
+                }
+                PersistHeadersOutcome::SameEpochRevChanged => {
+                    warn!(
+                        pivot_number = pivot.number,
+                        pivot_hash = %format!("{:#x}", pivot.hash()),
+                        "Deferring Snap pivot refresh: target revision advanced while committing pivot headers at same epoch"
+                    );
+                    Ok(PivotAppendOutcome::InconclusiveAncestry)
+                }
+                PersistHeadersOutcome::HardSuperseded => {
+                    warn!(
+                        pivot_number = pivot.number,
+                        pivot_hash = %format!("{:#x}", pivot.hash()),
+                        "Aborting Snap pivot refresh: target superseded while committing pivot headers"
+                    );
+                    Ok(PivotAppendOutcome::PolicyOrTargetRejected)
+                }
+            };
         }
 
         // Replacement target forked below the previous pivot: walk backwards from
@@ -792,26 +920,82 @@ impl SnapBlockSyncState {
 
         bridge_desc.reverse();
         bridge_desc.extend(block_headers);
-        self.block_hashes.truncate(keep_len);
-        if keep_len == 0 {
-            self.verified_base_parent = None;
-            self.verified_tip = None;
-            self.verified_canonical_anchor = Some((rejoin_height, rejoin_hash));
-            self.verified_contiguous = true;
-        } else if let Some(&retained_tip_hash) = self.block_hashes.last()
+        // Compute post-splice contiguity and persist headers + checkpoint BEFORE mutating `self`,
+        // so a same-epoch target rev tick during `add_block_headers` leaves `self.block_hashes`
+        // and `self.verified_*` completely intact for a clean `update_pivot` retry.
+        let (post_base_parent, post_tip, post_canonical_anchor, post_contiguous) = if keep_len == 0
+        {
+            (None, None, Some((rejoin_height, rejoin_hash)), true)
+        } else if let Some(&retained_tip_hash) = self.block_hashes.get(keep_len - 1)
             && let Some(first_new) = bridge_desc.first()
             && first_new.parent_hash == retained_tip_hash
             && let Some(retained_num) = first_new.number.checked_sub(1)
         {
-            self.verified_tip = Some((retained_num, retained_tip_hash));
+            (
+                self.verified_base_parent,
+                Some((retained_num, retained_tip_hash)),
+                self.verified_canonical_anchor,
+                self.verified_contiguous,
+            )
         } else {
-            self.verified_tip = None;
-            self.verified_contiguous = false;
+            (
+                self.verified_base_parent,
+                None,
+                self.verified_canonical_anchor,
+                false,
+            )
+        };
+        let (new_hashes, next_base_parent, next_tip, next_contiguous) =
+            Self::plan_header_contiguity_from(
+                &bridge_desc,
+                post_contiguous,
+                post_tip,
+                post_base_parent,
+                keep_len == 0,
+            );
+        let checkpoint = *new_hashes.last().ok_or(SyncError::InvalidRangeReceived)?;
+        match self
+            .persist_headers_and_checkpoint_for_rev(bridge_desc, checkpoint, approved_rev)
+            .await?
+        {
+            PersistHeadersOutcome::Persisted(staged_tip) => {
+                self.block_hashes.truncate(keep_len);
+                self.verified_canonical_anchor = post_canonical_anchor;
+                if !self.persist_checkpoint {
+                    self.staged_tip_header = staged_tip.map(|h| *h);
+                }
+                self.apply_header_contiguity(
+                    &new_hashes,
+                    next_base_parent,
+                    next_tip,
+                    next_contiguous,
+                );
+                Ok(PivotAppendOutcome::Accepted)
+            }
+            PersistHeadersOutcome::SameEpochRevChanged => {
+                warn!(
+                    pivot_number = pivot.number,
+                    pivot_hash = %format!("{:#x}", pivot.hash()),
+                    "Deferring Snap pivot refresh: target revision advanced while committing divergent pivot splice at same epoch"
+                );
+                Ok(PivotAppendOutcome::InconclusiveAncestry)
+            }
+            PersistHeadersOutcome::HardSuperseded => {
+                warn!(
+                    pivot_number = pivot.number,
+                    pivot_hash = %format!("{:#x}", pivot.hash()),
+                    "Aborting Snap pivot refresh: target superseded while committing divergent pivot splice"
+                );
+                Ok(PivotAppendOutcome::PolicyOrTargetRejected)
+            }
         }
-        self.process_incoming_headers_for_rev(bridge_desc.into_iter(), approved_rev)
-            .await?;
-        Ok(PivotAppendOutcome::Accepted)
     }
+}
+
+enum PersistHeadersOutcome {
+    Persisted(Option<Box<BlockHeader>>),
+    SameEpochRevChanged,
+    HardSuperseded,
 }
 
 /// Decides whether an in-progress Snap header loop should switch down to FullSync.
@@ -832,12 +1016,23 @@ fn should_fallback_to_full_sync(
     Ok(head_found || head_close_to_0)
 }
 
+/// Complete verified header chain plus incremental contiguity metadata transferred from
+/// [`anchored_history`] to the active [`SnapBlockSyncState`] on handoff (P1-2).
+#[derive(Debug, Clone)]
+pub(crate) struct AnchoredHistoryResult {
+    pub(crate) block_hashes: Vec<H256>,
+    pub(crate) verified_base_parent: Option<(u64, H256)>,
+    pub(crate) verified_tip: Option<(u64, H256)>,
+    pub(crate) verified_canonical_anchor: Option<(u64, H256)>,
+    pub(crate) verified_contiguous: bool,
+}
+
 /// Account proofs can be fetched before historical headers arrive. No
 /// header checkpoint can be advanced by a pivot change until the original
 /// chain has reached the exact hash supplied by the consensus client.
 struct PendingHistory {
     head: BlockHeader,
-    hashes: tokio::sync::oneshot::Receiver<Vec<H256>>,
+    hashes: tokio::sync::oneshot::Receiver<AnchoredHistoryResult>,
 }
 
 async fn anchored_history(
@@ -846,7 +1041,8 @@ async fn anchored_history(
     head: &BlockHeader,
     diagnostics: &Arc<tokio::sync::RwLock<super::SyncDiagnostics>>,
     sync_target: &super::full::SyncTargetGuard,
-) -> Result<Vec<H256>, SyncError> {
+    mut tx: tokio::sync::oneshot::Sender<AnchoredHistoryResult>,
+) -> Result<(), SyncError> {
     /// Maximum duration `request_headers_at_height` may make zero header progress before we cancel
     /// the stalled fetch and retry (prevents unbounded livelock while completed flat accounts wait
     /// on the oneshot barrier, without falsely aborting slow-but-making-progress 500k batches).
@@ -863,7 +1059,90 @@ async fn anchored_history(
     let target = head.hash();
     let mut attempts = 0u64;
     let mut invalid_batches = 0u64;
+    struct PendingHeaderWrite {
+        retained: Vec<BlockHeader>,
+        batch_hashes: Vec<H256>,
+        next_base_parent: Option<(u64, H256)>,
+        next_tip: Option<(u64, H256)>,
+        next_contiguous: bool,
+        checkpoint_authorized: bool,
+        approved_rev: u64,
+        next_after: u64,
+    }
+
+    async fn flush_pending_header_write(
+        pw: PendingHeaderWrite,
+        state: &mut SnapBlockSyncState,
+        store: &Store,
+        diagnostics: &Arc<tokio::sync::RwLock<super::SyncDiagnostics>>,
+        sync_target: &super::full::SyncTargetGuard,
+    ) -> Result<(), SyncError> {
+        let store_bg = store.clone();
+        let retained = pw.retained;
+        // Offload the synchronous RLP-encoding + RocksDB WriteBatch commit to the blocking pool
+        // so concurrent header network fetches and account downloads never stall on Tokio workers.
+        tokio::task::spawn_blocking(move || store_bg.add_block_headers_sync(retained))
+            .await
+            .map_err(|e| {
+                SyncError::Store(StoreError::Custom(format!("header write join: {e}")))
+            })??;
+
+        let hard_superseded = || {
+            sync_target.is_cancelled()
+                || store.fcu_epoch() != sync_target.target_fcu_epoch
+                || !store.is_snap_sync_active()
+                || sync_target.current_rev_and_head().1.is_zero()
+        };
+
+        if pw.checkpoint_authorized {
+            let checkpoint = *pw
+                .batch_hashes
+                .last()
+                .ok_or(SyncError::InvalidRangeReceived)?;
+            let fcu_guard = store.lock_fcu().await;
+            let authorized = !sync_target.is_cancelled()
+                && store.is_snap_sync_active()
+                && sync_target.is_explicit_fcu_under_fcu_lock(&fcu_guard)
+                && sync_target.revalidate_under_fcu_lock(store, &fcu_guard, pw.approved_rev);
+            if authorized {
+                store
+                    .set_header_download_checkpoint_locked(fcu_guard, checkpoint)
+                    .await?;
+            } else {
+                drop(fcu_guard);
+                if hard_superseded() {
+                    return Err(SyncError::TargetSuperseded);
+                }
+            }
+        } else if hard_superseded() {
+            return Err(SyncError::TargetSuperseded);
+        }
+
+        state.apply_header_contiguity(
+            &pw.batch_hashes,
+            pw.next_base_parent,
+            pw.next_tip,
+            pw.next_contiguous,
+        );
+        diagnostics
+            .write()
+            .await
+            .phase_progress
+            .insert("headers_downloaded".into(), pw.next_after.saturating_sub(1));
+        Ok(())
+    }
+
+    enum FetchOutcome {
+        Batch(Option<Vec<BlockHeader>>),
+        Cancelled,
+    }
+
+    let mut pending_write: Option<PendingHeaderWrite> = None;
+
     while next <= head.number {
+        if tx.is_closed() {
+            return Ok(());
+        }
         if sync_target.is_cancelled()
             || store.fcu_epoch() != sync_target.target_fcu_epoch
             || !store.is_snap_sync_active()
@@ -871,7 +1150,12 @@ async fn anchored_history(
             return Err(SyncError::TargetSuperseded);
         }
         let _ = peers.peer_table.prune_table();
-        let batch_opt = {
+        let write_in_flight = pending_write.take();
+        // Overlap persisting the validated prior 500k-header batch into RocksDB concurrently
+        // with fetching the next 500k-header batch from peers (bounded to 1 in-flight batch via
+        // cooperative `tx.closed()` + `tokio::join!`: zero detached blocking writes even when
+        // account download fails mid-write, strict sequential checkpoints!).
+        let fetch_fut = async {
             let mut req_fut = Box::pin(peers.request_headers_at_height(
                 next,
                 target,
@@ -882,7 +1166,8 @@ async fn anchored_history(
             let mut last_progress = Instant::now();
             loop {
                 tokio::select! {
-                    res = &mut req_fut => break res?,
+                    _ = tx.closed() => break Ok(FetchOutcome::Cancelled),
+                    res = &mut req_fut => break res.map(FetchOutcome::Batch).map_err(SyncError::from),
                     _ = tokio::time::sleep(ANCHORED_HEADER_POLL_INTERVAL) => {
                         if sync_target.is_cancelled()
                             || store.fcu_epoch() != sync_target.target_fcu_epoch
@@ -901,11 +1186,25 @@ async fn anchored_history(
                                 stalled_secs = last_progress.elapsed().as_secs(),
                                 "Anchored header download made zero progress; cancelling stalled fetch"
                             );
-                            break None;
+                            break Ok(FetchOutcome::Batch(None));
                         }
                     }
                 }
             }
+        };
+        let persist_fut = async {
+            if let Some(pw) = write_in_flight {
+                flush_pending_header_write(pw, &mut state, store, diagnostics, sync_target).await?;
+            }
+            Ok::<_, SyncError>(())
+        };
+        // Wait for BOTH branches via `tokio::join!` so neither a fetch error nor consumer
+        // cancellation (`tx.closed()`) can drop or detach an already-started blocking header write.
+        let (fetch_res, persist_res) = tokio::join!(fetch_fut, persist_fut);
+        persist_res?;
+        let batch_opt = match fetch_res? {
+            FetchOutcome::Cancelled => return Ok(()),
+            FetchOutcome::Batch(b) => b,
         };
         let Some(batch) = batch_opt else {
             attempts = attempts.saturating_add(1);
@@ -924,7 +1223,10 @@ async fn anchored_history(
                 max_attempts = MAX_HEADER_FETCH_ATTEMPTS,
                 "Anchored header batch returned empty; retrying"
             );
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            tokio::select! {
+                _ = tx.closed() => return Ok(()),
+                _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+            }
             continue;
         };
         let Some((retained, new_parent, new_next, reached)) =
@@ -946,7 +1248,10 @@ async fn anchored_history(
                 invalid_batches,
                 "Anchored header batch failed contiguous parent-hash validation; retrying"
             );
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            tokio::select! {
+                _ = tx.closed() => return Ok(()),
+                _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+            }
             continue;
         };
         attempts = 0;
@@ -994,50 +1299,25 @@ async fn anchored_history(
                 }
             }
         }
-        if checkpoint_authorized {
-            // Save the same durable checkpoints as a sequential sync, bound to `approved_rev`.
-            match state
-                .process_incoming_headers_for_rev(retained.into_iter(), Some(approved_rev))
-                .await
-            {
-                Ok(()) => {}
-                Err(SyncError::TargetSuperseded) => {
-                    if sync_target.is_cancelled()
-                        || store.fcu_epoch() != sync_target.target_fcu_epoch
-                        || !store.is_snap_sync_active()
-                        || sync_target.current_rev_and_head().1.is_zero()
-                    {
-                        return Err(SyncError::TargetSuperseded);
-                    }
-                    // Target rev ticked during `add_block_headers` at the same `fcu_epoch`:
-                    // headers are already persisted in `HEADERS`; retain hashes & contiguity
-                    // in memory without advancing `HeaderDownloadCheckpoint`.
-                    state.apply_header_contiguity(
-                        &batch_hashes,
-                        next_base_parent,
-                        next_tip,
-                        next_contiguous,
-                    );
-                }
-                Err(err) => return Err(err),
-            }
-        } else {
-            store.add_block_headers(retained).await?;
-            state.apply_header_contiguity(
-                &batch_hashes,
-                next_base_parent,
-                next_tip,
-                next_contiguous,
-            );
-        }
-        diagnostics
-            .write()
-            .await
-            .phase_progress
-            .insert("headers_downloaded".into(), next.saturating_sub(1));
+        pending_write = Some(PendingHeaderWrite {
+            retained,
+            batch_hashes,
+            next_base_parent,
+            next_tip,
+            next_contiguous,
+            checkpoint_authorized,
+            approved_rev,
+            next_after: next,
+        });
         if reached {
             break;
         }
+    }
+    if tx.is_closed() {
+        return Ok(());
+    }
+    if let Some(pw) = pending_write.take() {
+        flush_pending_header_write(pw, &mut state, store, diagnostics, sync_target).await?;
     }
     if parent != target || next != head.number.saturating_add(1) {
         return Err(SyncError::InvalidRangeReceived);
@@ -1046,7 +1326,65 @@ async fn anchored_history(
         height = head.number,
         "Historical headers reached the snap pivot"
     );
-    Ok(state.block_hashes)
+    let _ = tx.send(AnchoredHistoryResult {
+        block_hashes: state.block_hashes,
+        verified_base_parent: state.verified_base_parent,
+        verified_tip: state.verified_tip,
+        verified_canonical_anchor: state.verified_canonical_anchor,
+        verified_contiguous: state.verified_contiguous,
+    });
+    Ok(())
+}
+
+/// Preferred maximum pivot header age (in seconds) when entering cold overlapped EthrexDB
+/// snap sync. Consensus clients performing checkpoint sync commonly emit their initial
+/// `forkchoiceUpdated` at a finalized checkpoint block that is already 10–20 minutes old
+/// (still inside the 1536s Mainnet staleness window) while catching up the final ~64–128
+/// beacon slots over the next 5–15 seconds. Waiting briefly within our bounded 20s cold
+/// overlap probe window for a fresher live head avoids adopting an already-aging checkpoint
+/// that would expire mid-accounts and stall waiting on `anchored_history`.
+const COLD_OVERLAP_PREFERRED_FRESH_AGE_SECS: u64 = 180;
+
+fn header_is_fresh_for_cold_overlap(header: &BlockHeader, now_unix: u64) -> bool {
+    let max_preferred_age = COLD_OVERLAP_PREFERRED_FRESH_AGE_SECS.min(staleness_window() / 2);
+    now_unix.saturating_sub(header.timestamp) <= max_preferred_age
+}
+
+fn should_wait_for_fresher_cold_overlap_head(header: &BlockHeader, now_unix: u64) -> bool {
+    header.number >= *MIN_FULL_BLOCKS
+        && header.block_access_list_hash.is_none()
+        && !header_is_fresh_for_cold_overlap(header, now_unix)
+}
+
+async fn fetch_cold_overlap_header(
+    store: &Store,
+    peers: &mut PeerHandler,
+    head_hash: H256,
+    attempts: &mut usize,
+) -> Result<Option<BlockHeader>, SyncError> {
+    let store_for_read = store.clone();
+    let local_hdr =
+        tokio::task::spawn_blocking(move || store_for_read.get_block_header_by_hash(head_hash))
+            .await??;
+    if let Some(hdr) = local_hdr
+        && hdr.hash() == head_hash
+    {
+        return Ok(Some(hdr));
+    }
+    if let Some(pending) = store.get_pending_block(head_hash).await?
+        && pending.header.hash() == head_hash
+    {
+        return Ok(Some(pending.header));
+    }
+    *attempts = attempts.saturating_add(1);
+    if let Ok(HeaderFetchOutcome::Headers(headers)) = peers
+        .request_block_headers_from_hash(head_hash, BlockRequestOrder::NewToOld)
+        .await
+        && let Some(hdr) = headers.into_iter().find(|h| h.hash() == head_hash)
+    {
+        return Ok(Some(hdr));
+    }
+    Ok(None)
 }
 
 fn eligible_probe(header: &BlockHeader, target: H256) -> bool {
@@ -1119,17 +1457,7 @@ async fn run_overlapped_snap_cycle_with_target(
         height = head.number,
         "Downloading snap/1 accounts alongside historical headers"
     );
-    let history = async {
-        // Stop the history walk if a local failure ends account download.
-        let mut tx = tx;
-        tokio::select! {
-            _ = tx.closed() => {},
-            result = anchored_history(&mut history_peers, store, &head, diagnostics, target) => {
-                let _ = tx.send(result?);
-            }
-        }
-        Ok::<_, SyncError>(())
-    };
+    let history = anchored_history(&mut history_peers, store, &head, diagnostics, target, tx);
     // History errors close the sender. Drain account file writers before
     // returning, so a new cycle cannot race the previous cycle's writes.
     let (history, accounts) = tokio::join!(
@@ -1256,13 +1584,11 @@ pub(crate) async fn sync_cycle_snap_with_target(
         blockchain.set_state_sync_needs_trie_nodes(desired_needs_trie_nodes);
     }
 
-    // Default-enable concurrent anchored header + flat account download on cold EthrexDB snap
-    // sync (opt out via `ETHREXDB_SNAP_OVERLAP=0`). Never overlaps if a persisted header
-    // checkpoint, flat staging manifest, or state recovery already exists so resumes and
-    // recoveries always use sequential resume with full preflight checks.
-    let overlap_enabled = !std::env::var("ETHREXDB_SNAP_OVERLAP").is_ok_and(|v| v == "0");
+    // Enable concurrent anchored header + flat account download on cold EthrexDB snap sync.
+    // Never overlaps if a persisted header checkpoint, flat staging manifest, or state recovery
+    // already exists so resumes and recoveries always use sequential resume with full preflight
+    // checks.
     if store.is_inline_merkle_v2()
-        && overlap_enabled
         && !uncommitted_escalation
         && !snap_recovery_in_progress.load(Ordering::Acquire)
         && !store.is_snap_recovery_in_progress()?
@@ -1276,43 +1602,180 @@ pub(crate) async fn sync_cycle_snap_with_target(
             .try_exists()
             .map_err(|e| SyncError::FileSystem(format!("check flat staging manifest: {e}")))?;
         if !manifest_exists {
-            if probe.as_ref().is_none_or(|h| h.hash() != sync_head) {
-                // Re-probe when `probe` was cleared by an advancing FCU revision at startup or
-                // missed while cold peers were still connecting, so cold EthrexDB snap sync
-                // reliably enters overlapped Header + Account download instead of falling back
-                // to sequential headers.
-                if let Some(hdr) = store.get_block_header_by_hash(sync_head)?
-                    && hdr.hash() == sync_head
-                {
-                    probe = Some(hdr);
-                } else if let Ok(Some(pending)) = store.get_pending_block(sync_head).await
-                    && pending.header.hash() == sync_head
-                {
-                    probe = Some(pending.header);
-                } else {
-                    const OVERLAP_REPROBE_ATTEMPTS: usize = 6;
-                    for attempt in 0..OVERLAP_REPROBE_ATTEMPTS {
+            let can_receive_fresher_fcu = target.has_shared_target();
+            let needs_overlap_probe = probe.as_ref().is_none_or(|h| {
+                h.hash() != sync_head
+                    || (can_receive_fresher_fcu
+                        && should_wait_for_fresher_cold_overlap_head(h, current_unix_time()))
+            });
+            if needs_overlap_probe {
+                // Re-probe when `probe` was cleared by an advancing FCU revision at startup,
+                // missed while cold peers were still connecting, or holds an already-aging
+                // checkpoint block (e.g. a consensus client's initial finalized checkpoint FCU
+                // ~10–20m old before catching up to the live tip). Adopting normal same-epoch
+                // advancing FCUs along the way lets cold EthrexDB snap sync start on a fresh
+                // live pivot instead of expiring mid-accounts or falling back to sequential snap.
+                // The deadline is established BEFORE the very first DB/FCU lookup and the ENTIRE
+                // probe loop runs inside ONE `sleep_until(probe_deadline)` raced against
+                // `cancel_token` (returning immediately on cancellation, P1-2).
+                const OVERLAP_REPROBE_MAX_WALL_TIME: Duration = Duration::from_secs(20);
+                const OVERLAP_REPROBE_RETRY_INTERVAL: Duration = Duration::from_millis(500);
+                let probe_start = tokio::time::Instant::now();
+                let probe_deadline = probe_start
+                    .checked_add(OVERLAP_REPROBE_MAX_WALL_TIME)
+                    .unwrap_or(probe_start);
+                let mut attempts = 0usize;
+                let mut logged_waiting_for_fresh = false;
+                let probe_loop = async {
+                    loop {
                         if cancel_token.is_cancelled()
                             || store.fcu_epoch() != target.target_fcu_epoch
                             || !store.is_snap_sync_active()
                         {
                             break;
                         }
-                        if let Ok(HeaderFetchOutcome::Headers(headers)) = peers
-                            .request_block_headers_from_hash(sync_head, BlockRequestOrder::NewToOld)
-                            .await
-                            && let Some(hdr) = headers.into_iter().find(|h| h.hash() == sync_head)
-                        {
-                            probe = Some(hdr);
-                            break;
-                        }
-                        if attempt.saturating_add(1) < OVERLAP_REPROBE_ATTEMPTS {
-                            tokio::select! {
-                                _ = cancel_token.cancelled() => break,
-                                _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                        let latest_rev_head = {
+                            let auth_guard = store.lock_fcu().await;
+                            if store.fcu_epoch() == target.target_fcu_epoch
+                                && store.is_snap_sync_active()
+                                && target.is_explicit_fcu_under_fcu_lock(&auth_guard)
+                            {
+                                let (cur_rev, cur_head) = target.current_rev_and_head();
+                                if cur_rev != target.target_rev && !cur_head.is_zero() {
+                                    Some((cur_rev, cur_head))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        };
+
+                        let have_matching_probe =
+                            probe.as_ref().is_some_and(|h| h.hash() == sync_head);
+                        if !have_matching_probe {
+                            if let Some((cur_rev, cur_head)) = latest_rev_head {
+                                target.rebind_target(cur_rev, cur_head);
+                                sync_head = cur_head;
+                            }
+                            if let Some(hdr) =
+                                fetch_cold_overlap_header(&store, peers, sync_head, &mut attempts)
+                                    .await?
+                            {
+                                let wait_for_fresh = can_receive_fresher_fcu
+                                    && should_wait_for_fresher_cold_overlap_head(
+                                        &hdr,
+                                        current_unix_time(),
+                                    );
+                                probe = Some(hdr);
+                                if !wait_for_fresh {
+                                    break;
+                                }
+                                if !logged_waiting_for_fresh && let Some(ref aging) = probe {
+                                    logged_waiting_for_fresh = true;
+                                    info!(
+                                        pivot_number = aging.number,
+                                        pivot_age_s =
+                                            current_unix_time().saturating_sub(aging.timestamp),
+                                        max_wait_secs = OVERLAP_REPROBE_MAX_WALL_TIME.as_secs(),
+                                        "Cold EthrexDB overlap probe received aging head; waiting briefly for live head"
+                                    );
+                                }
+                            }
+                        } else {
+                            if !logged_waiting_for_fresh && let Some(ref aging) = probe {
+                                logged_waiting_for_fresh = true;
+                                info!(
+                                    pivot_number = aging.number,
+                                    pivot_age_s =
+                                        current_unix_time().saturating_sub(aging.timestamp),
+                                    max_wait_secs = OVERLAP_REPROBE_MAX_WALL_TIME.as_secs(),
+                                    "Cold EthrexDB overlap probe received aging head; waiting briefly for live head"
+                                );
+                            }
+                            if let Some((cur_rev, cur_head)) = latest_rev_head {
+                                if cur_head == sync_head {
+                                    target.rebind_target(cur_rev, cur_head);
+                                } else if let Some(hdr) = fetch_cold_overlap_header(
+                                    &store,
+                                    peers,
+                                    cur_head,
+                                    &mut attempts,
+                                )
+                                .await?
+                                {
+                                    let wait_for_fresh = can_receive_fresher_fcu
+                                        && should_wait_for_fresher_cold_overlap_head(
+                                            &hdr,
+                                            current_unix_time(),
+                                        );
+                                    let hdr_number = hdr.number;
+                                    let hdr_age_s =
+                                        current_unix_time().saturating_sub(hdr.timestamp);
+                                    // Atomically advance `(target, sync_head, probe)` only after
+                                    // `cur_head`'s header is in hand so hitting `probe_deadline`
+                                    // mid-fetch can never leave `probe` mismatched with `sync_head`.
+                                    target.rebind_target(cur_rev, cur_head);
+                                    sync_head = cur_head;
+                                    probe = Some(hdr);
+                                    if !wait_for_fresh {
+                                        info!(
+                                            pivot_number = hdr_number,
+                                            pivot_age_s = hdr_age_s,
+                                            waited_ms = probe_start.elapsed().as_millis(),
+                                            "Cold EthrexDB overlap probe adopted fresh live head"
+                                        );
+                                        break;
+                                    }
+                                    continue;
+                                }
                             }
                         }
+                        tokio::time::sleep(OVERLAP_REPROBE_RETRY_INTERVAL).await;
                     }
+                    Ok::<(), SyncError>(())
+                };
+                let mut cancelled_during_probe = false;
+                let mut probe_err: Option<SyncError> = None;
+                tokio::select! {
+                    biased;
+                    _ = cancel_token.cancelled() => {
+                        cancelled_during_probe = true;
+                    }
+                    _ = tokio::time::sleep_until(probe_deadline) => {}
+                    res = probe_loop => {
+                        if let Err(err) = res {
+                            probe_err = Some(err);
+                        }
+                    }
+                }
+                if cancelled_during_probe
+                    || cancel_token.is_cancelled()
+                    || store.fcu_epoch() != target.target_fcu_epoch
+                    || !store.is_snap_sync_active()
+                    || target.current_rev_and_head().1.is_zero()
+                {
+                    return Ok(());
+                }
+                if let Some(err) = probe_err {
+                    return Err(err);
+                }
+                if probe.as_ref().is_none_or(|h| h.hash() != sync_head) {
+                    info!(
+                        %sync_head,
+                        attempts,
+                        "Cold EthrexDB overlap probe did not obtain head header within 20s; falling back to sequential snap"
+                    );
+                } else if let Some(ref hdr) = probe
+                    && can_receive_fresher_fcu
+                    && should_wait_for_fresher_cold_overlap_head(hdr, current_unix_time())
+                {
+                    info!(
+                        pivot_number = hdr.number,
+                        pivot_age_s = current_unix_time().saturating_sub(hdr.timestamp),
+                        attempts,
+                        "Cold EthrexDB overlap probe did not receive a fresher head within 20s; proceeding with available probe header"
+                    );
                 }
             }
             if let Some(head) = probe.filter(|h| eligible_probe(h, sync_head)) {
@@ -2601,15 +3064,14 @@ async fn snap_sync_with_history(
             .ok_or(SyncError::CorruptDB)?
     };
 
-    if block_is_stale(&pivot_header)
-        && let Some(history) = pending.take()
-    {
-        block_sync_state.block_hashes = history
-            .hashes
-            .await
-            .map_err(|_| SyncError::NoBlockHeaders)?;
-    }
     while block_is_stale(&pivot_header) {
+        if let Some(history) = pending.take() {
+            let hist = history
+                .hashes
+                .await
+                .map_err(|_| SyncError::NoBlockHeaders)?;
+            block_sync_state.install_anchored_history(hist);
+        }
         pivot_header = update_pivot(
             pivot_header.number,
             pivot_header.timestamp,
@@ -2764,6 +3226,207 @@ async fn cleanup_scratch_dir(dir: &Path) {
     }
 }
 
+/// Prune lifetime-wide recovery bookkeeping to accounts still live in `healed_accounts` or
+/// `accounts_with_storage_root` (retiring verified, deleted, pruned, and overflow-spilled entries;
+/// durable global exhaustion state is persisted in `account_flags` bits `0x40`/`0x80` and spilled
+/// with `healed_overflow`, P1-3).
+fn prune_recovery_bookkeeping(
+    storage_accounts: &AccountStorageRoots,
+    bulk_redownload_attempts: &mut HashMap<H256, (u8, u8)>,
+    bulk_exhausted: &mut HashSet<H256>,
+    heavy_escalation_count: &mut HashMap<H256, u8>,
+    escalated_on_current_pivot: &mut HashSet<H256>,
+) {
+    let is_live = |acct: &H256| -> bool {
+        storage_accounts.healed_accounts.contains(acct)
+            || storage_accounts
+                .accounts_with_storage_root
+                .contains_key(acct)
+    };
+    bulk_redownload_attempts.retain(|acct, _| is_live(acct));
+    bulk_exhausted.retain(|acct| is_live(acct));
+    heavy_escalation_count.retain(|acct, _| is_live(acct));
+    escalated_on_current_pivot.retain(|acct| is_live(acct));
+}
+
+/// Bounded mid-bulk healing drain shared between post-reconciliation saturation checks (P1-3) and
+/// post-round saturation / 3-retry transfer checks (P1-4). Returns `(drained_any, went_stale)`.
+#[allow(clippy::too_many_arguments)]
+async fn run_mid_bulk_healing_flush(
+    pivot_header: &BlockHeader,
+    staging: &Arc<SnapFlatStaging>,
+    storage_accounts: &mut AccountStorageRoots,
+    bulk_redownload_attempts: &mut HashMap<H256, (u8, u8)>,
+    bulk_exhausted: &mut HashSet<H256>,
+    escalated_on_current_pivot: &mut HashSet<H256>,
+    heavy_escalation_count: &mut HashMap<H256, u8>,
+    mid_bulk_heal_start_group: &mut usize,
+    peers: &mut PeerHandler,
+    global_storage_leafs_healed: &mut u64,
+    heal_timings: &mut FlatHealingTimings,
+) -> Result<(bool, bool), SyncError> {
+    if !storage_accounts.has_pending_healed_accounts() {
+        return Ok((false, false));
+    }
+    if storage_accounts.healed_accounts.is_empty() && storage_accounts.has_healed_overflow() {
+        storage_accounts
+            .refill_healed_accounts_from_overflow()
+            .map_err(|e| SyncError::FileSystem(format!("refill healed overflow: {e}")))?;
+    }
+    let before_healed = storage_accounts.healed_accounts.len();
+    let mut no_escalate: HashSet<H256> = HashSet::with_capacity(
+        bulk_exhausted
+            .len()
+            .saturating_add(escalated_on_current_pivot.len()),
+    );
+    no_escalate.extend(bulk_exhausted.iter().copied());
+    no_escalate.extend(escalated_on_current_pivot.iter().copied());
+    for (&acct, &count) in heavy_escalation_count.iter() {
+        if count >= 2 {
+            no_escalate.insert(acct);
+        }
+    }
+    for &acct in &storage_accounts.healed_accounts {
+        if storage_accounts.is_bulk_exhausted(&acct) || storage_accounts.is_heavy_exhausted(&acct) {
+            no_escalate.insert(acct);
+        }
+    }
+    info!(
+        healed_accounts = before_healed,
+        has_overflow = storage_accounts.has_healed_overflow(),
+        post_heal_deferred = storage_accounts.post_heal_deferred_count,
+        pivot = pivot_header.number,
+        "Recovery set saturated during sliding-window bulk storage; running bounded mid-bulk healing drain"
+    );
+    /// Maximum wall-clock seconds spent in a single mid-bulk recovery flush so slow/broken
+    /// trie-node peers can never monopolize a fresh pivot window and starve `GetStorageRanges`
+    /// bulk work (P1-6).
+    const MID_BULK_HEAL_MAX_SECONDS: u64 = 60;
+    let mid_bulk_deadline = calculate_staleness_timestamp(pivot_header.timestamp)
+        .min(current_unix_time().saturating_add(MID_BULK_HEAL_MAX_SECONDS));
+    let heal_res = heal_flat_storage(
+        pivot_header.state_root,
+        staging,
+        storage_accounts,
+        &no_escalate,
+        mid_bulk_heal_start_group,
+        peers,
+        mid_bulk_deadline,
+        global_storage_leafs_healed,
+        heal_timings,
+    )
+    .await?;
+    let (drained, went_stale) = match heal_res {
+        FlatStorageHealOutcome::Complete => (
+            storage_accounts.healed_accounts.len() < before_healed,
+            false,
+        ),
+        FlatStorageHealOutcome::Stale { escalated }
+        | FlatStorageHealOutcome::EscalatedHeavy(escalated) => {
+            let escalated_to_clear: Vec<H256> = escalated
+                .into_iter()
+                .filter(|a| !bulk_exhausted.contains(a))
+                .collect();
+            for &acct in &escalated_to_clear {
+                escalated_on_current_pivot.insert(acct);
+                let count = heavy_escalation_count
+                    .entry(acct)
+                    .and_modify(|c| *c = c.saturating_add(1))
+                    .or_insert(1);
+                if *count >= 2 {
+                    storage_accounts.mark_heavy_exhausted(acct);
+                }
+            }
+            if !escalated_to_clear.is_empty() {
+                clear_escalated_storage_accounts(staging, escalated_to_clear.clone(), heal_timings)
+                    .await?;
+            }
+            let pivot_actually_stale = block_is_stale(pivot_header);
+            // P2-3: Share the bounded escalation-to-bulk transfer across BOTH `EscalatedHeavy`
+            // and local-budget `Stale` whenever the pivot remains usable so cleared accounts
+            // return directly to fast bulk `GetStorageRanges` instead of repeating trie healing.
+            let mut escalated_moved = 0usize;
+            if !pivot_actually_stale {
+                let headroom = crate::sync::storage_ingest::SLIDING_WINDOW_MAX_ACCOUNTS
+                    .saturating_sub(storage_accounts.accounts_with_storage_root.len());
+                for acct in escalated_to_clear.into_iter().take(headroom) {
+                    storage_accounts.healed_accounts.remove(&acct);
+                    storage_accounts
+                        .accounts_with_storage_root
+                        .insert(acct, (None, Vec::new()));
+                    escalated_moved = escalated_moved.saturating_add(1);
+                }
+            }
+            // P1-4: Count ONLY genuine healing completions/prunes as progress, NOT shuffling
+            // escalated accounts back into the pending map!
+            (
+                storage_accounts
+                    .healed_accounts
+                    .len()
+                    .saturating_add(escalated_moved)
+                    < before_healed,
+                pivot_actually_stale,
+            )
+        }
+    };
+    if storage_accounts.has_healed_overflow()
+        && storage_accounts.healed_accounts.len() < crate::sync::MAX_HEALED_ACCOUNTS_RAM / 2
+    {
+        storage_accounts
+            .refill_healed_accounts_from_overflow()
+            .map_err(|e| SyncError::FileSystem(format!("refill healed overflow: {e}")))?;
+    }
+    // P1-2 + P1-3 + P1-5: Restore bulk admission headroom (`>= SLIDING_WINDOW_REFILL_BATCH`) AND
+    // free saturated `post_heal_deferred_count` via local overflow spill INDEPENDENTLY of pivot
+    // freshness (`went_stale`) so an expiring pivot or saturated deferred cap can NEVER block
+    // `disk_cursor` or initial bulk termination!
+    let target_ram_ceiling = crate::sync::storage_ingest::MAX_BULK_HEALED_CAP
+        .saturating_sub(crate::sync::storage_ingest::SLIDING_WINDOW_REFILL_BATCH);
+    let ram_excess = storage_accounts
+        .healed_accounts
+        .len()
+        .saturating_sub(target_ram_ceiling);
+    let deferred_excess = if storage_accounts.post_heal_deferred_count
+        >= crate::sync::storage_ingest::MAX_POST_HEAL_DEFERRED_ACCOUNTS
+    {
+        storage_accounts
+            .post_heal_deferred_count
+            .saturating_sub(crate::sync::storage_ingest::MAX_POST_HEAL_DEFERRED_ACCOUNTS / 2)
+    } else {
+        0
+    };
+    let spill_target = ram_excess.max(deferred_excess);
+    if spill_target > 0 {
+        // P2-2: Conservatively preserve partially consumed heavy-escalation budgets (`count >= 1`)
+        // in `account_flags` BEFORE spilling so spill/refill cycles can never reset escalation limits.
+        for (&acct, &count) in heavy_escalation_count.iter() {
+            if count >= 1 && storage_accounts.healed_accounts.contains(&acct) {
+                storage_accounts.mark_heavy_exhausted(acct);
+            }
+        }
+        let spilled = storage_accounts
+            .spill_healed_accounts_batch(spill_target)
+            .map_err(|e| SyncError::FileSystem(format!("spill saturated healed accounts: {e}")))?;
+        if spilled > 0 {
+            info!(
+                spilled,
+                remaining_healed_ram = storage_accounts.healed_accounts.len(),
+                remaining_post_heal_deferred = storage_accounts.post_heal_deferred_count,
+                "Spilled saturated healed accounts to disk overflow to guarantee bulk storage admission headroom"
+            );
+        }
+    }
+    prune_recovery_bookkeeping(
+        storage_accounts,
+        bulk_redownload_attempts,
+        bulk_exhausted,
+        heavy_escalation_count,
+        escalated_on_current_pivot,
+    );
+    // P2-4: Recheck pivot freshness after refill/spill disk work before returning.
+    Ok((drained, went_stale || block_is_stale(pivot_header)))
+}
+
 /// Direct EthrexDB Snap/1 sync pipeline:
 /// - Zero intermediate RocksDB trie (`snap1_trie_scratch` eliminated).
 /// - 16-shard parallel flat account & storage writers feeding [`SnapFlatStaging`].
@@ -2803,36 +3466,41 @@ async fn snap1_ethrexdb_direct_sync(
     })
     .await??;
 
-    let mut storage_accounts = AccountStorageRoots::default();
-    let mut history = pending.map(|h| h.hashes);
-    let mut account_download_ms = 0u64;
-    let mut storage_download_ms = 0u64;
-    let mut wait_peer_ms = 0u64;
-    let mut verify_cpu_ms = 0u64;
-    let mut disk_write_ms = 0u64;
-    let mut single_pivot = true;
-    let mut storage_touched_accounts: HashSet<H256> = HashSet::new();
-
     let has_resumed_manifest = resumed_progress.is_some();
-    let resumed_accounts = resumed_progress
-        .as_ref()
-        .is_some_and(|p| p.accounts_complete);
+    let mut manifest_saved = has_resumed_manifest;
+    let mut destroy_staging_on_exit = false;
+    let body_res: Result<bool, SyncError> = async {
+        let mut storage_accounts = AccountStorageRoots::default();
+        storage_accounts.set_spill_dir(staging.verified_roots_spill_dir());
+        storage_accounts.set_storage_response_budget(snap_storage_response_budget(datadir));
+        storage_accounts
+            .verified_storage_roots
+            .attach_staging(&staging);
+        let mut history = pending.map(|h| h.hashes);
+        let mut account_download_ms = 0u64;
+        let mut storage_download_ms = 0u64;
+        let mut wait_peer_ms = 0u64;
+        let mut verify_cpu_ms = 0u64;
+        let mut disk_write_ms = 0u64;
+        let mut single_pivot = true;
+
+        let resumed_accounts = resumed_progress
+            .as_ref()
+            .is_some_and(|p| p.accounts_complete);
 
     if resumed_accounts {
-        // P1-7: Move `verified_storage_roots` directly into the streaming scan (zero clone) and
-        // P1-5: Populate the destination pending storage BTreeMap directly inside `spawn_blocking`
-        // (eliminating any temporary `Vec<(H256, H256)>` duplicate allocation) and stream missing
-        // code hashes in bounded 4,096-hash chunks.
-        let verified_roots_map = resumed_progress
+        // Phase 2.5: Move `verified_storage_roots` directly into the streaming scan (zero clone)
+        // and stream ONLY missing code hashes + pending/reused counts — NEVER allocating the
+        // 29M-entry `accounts_with_storage_root` `BTreeMap` (~3.13 GiB) because the sliding-window
+        // `StagingPendingStorageCursor` streams unverified contracts straight from disk staging.
+        let mut verified_roots_map = resumed_progress
             .map(|p| p.verified_storage_roots)
             .unwrap_or_default();
-        let mut pending_map = std::mem::take(&mut storage_accounts.accounts_with_storage_root);
+        verified_roots_map.attach_staging(&staging);
         let staging_scan = staging.clone();
         let store_scan = store.clone();
         let (code_tx, mut code_rx) = tokio::sync::mpsc::channel::<Vec<H256>>(8);
-        type PendingStorageMap =
-            std::collections::BTreeMap<H256, (Option<H256>, Vec<(H256, H256)>)>;
-        type ResumedLists = (HashMap<H256, H256>, PendingStorageMap, u64);
+        type ResumedLists = (crate::sync::verified_roots::VerifiedStorageRoots, u64, u64);
         let resume_guard = snap_cycle_barrier(datadir).read_owned().await;
         let cancel_resume = Arc::new(AtomicBool::new(false));
         struct CancelResumeOnDrop(Arc<AtomicBool>);
@@ -2847,21 +3515,66 @@ async fn snap1_ethrexdb_direct_sync(
             tokio::task::spawn_blocking(move || -> Result<ResumedLists, SyncError> {
                 let _guard = resume_guard;
                 const RESUME_CODE_CHUNK: usize = 4_096;
-                type ShardScanOut = Result<(Vec<(H256, H256)>, u64), SyncError>;
+                const RESUME_VERIFY_BATCH: usize = 16_384;
+                type ShardScanOut = Result<(u64, u64), SyncError>;
                 let mut shard_results: Vec<ShardScanOut> = Vec::with_capacity(SHARD_COUNT);
-                for wave_start in (0..SHARD_COUNT).step_by(MAX_PARALLEL_ACCOUNT_SCAN_SHARDS) {
-                    let wave_end = wave_start
-                        .saturating_add(MAX_PARALLEL_ACCOUNT_SCAN_SHARDS)
-                        .min(SHARD_COUNT);
+                // Charge +1 FD per shard when `verified_roots_map` has spilled shards so
+                // concurrent `try_lookup_sorted_shard_batch` reads stay within live NOFILE headroom.
+                let extra_fds_per_shard = usize::from(verified_roots_map.has_spilled_shards());
+                let mut next_shard = 0usize;
+                while next_shard < SHARD_COUNT {
+                    let wave_width = staging_scan
+                        .adaptive_account_scan_wave_width_with_extra_fds(extra_fds_per_shard);
+                    let wave_start = next_shard;
+                    let wave_end = wave_start.saturating_add(wave_width).min(SHARD_COUNT);
+                    next_shard = wave_end;
                     let wave_res: Vec<ShardScanOut> = (wave_start..wave_end)
                         .into_par_iter()
                         .map(|shard| {
+                            let mut shard_pending = 0u64;
                             let mut shard_reused = 0u64;
-                            let mut shard_pending = Vec::new();
                             let mut code_chunk = Vec::with_capacity(RESUME_CODE_CHUNK);
                             let mut recent_codes = HashSet::with_capacity(RESUME_CODE_CHUNK * 2);
-                            for (scanned, entry) in
-                                staging_scan.iter_account_shard_all(shard)?.enumerate()
+                            let mut verify_chunk: Vec<(H256, H256)> =
+                                Vec::with_capacity(RESUME_VERIFY_BATCH);
+                            let flush_verify_chunk =
+                                |chunk: &mut Vec<(H256, H256)>,
+                                 pending: &mut u64,
+                                 reused: &mut u64,
+                                 pre_reserved: bool|
+                                 -> Result<(), SyncError> {
+                                    if chunk.is_empty() {
+                                        return Ok(());
+                                    }
+                                    let matches = if pre_reserved {
+                                        verified_roots_map
+                                            .try_lookup_sorted_shard_batch_pre_reserved(
+                                                shard, chunk,
+                                            )
+                                    } else {
+                                        verified_roots_map
+                                            .try_lookup_sorted_shard_batch(shard, chunk)
+                                    }
+                                    .map_err(|e| {
+                                        SyncError::FileSystem(format!(
+                                            "resumed verified roots batch read shard {shard}: {e}"
+                                        ))
+                                    })?;
+                                    for ((_, storage_root), matched) in chunk.drain(..).zip(matches)
+                                    {
+                                        if matched == Some(storage_root) {
+                                            *reused = reused.saturating_add(1);
+                                        } else {
+                                            *pending = pending.saturating_add(1);
+                                        }
+                                    }
+                                    Ok(())
+                                };
+                            let shard_extra_fds =
+                                usize::from(verified_roots_map.has_spilled_shard(shard));
+                            for (scanned, entry) in staging_scan
+                                .iter_account_shard_all_with_extra_fds(shard, shard_extra_fds)?
+                                .enumerate()
                             {
                                 if scanned.is_multiple_of(4_096)
                                     && cancel_resume_worker.load(Ordering::Acquire)
@@ -2870,12 +3583,14 @@ async fn snap1_ethrexdb_direct_sync(
                                 }
                                 let (acct_hash, acct) = entry?;
                                 if acct.storage_root != *EMPTY_TRIE_HASH {
-                                    if verified_roots_map.get(&acct_hash)
-                                        == Some(&acct.storage_root)
-                                    {
-                                        shard_reused = shard_reused.saturating_add(1);
-                                    } else {
-                                        shard_pending.push((acct_hash, acct.storage_root));
+                                    verify_chunk.push((acct_hash, acct.storage_root));
+                                    if verify_chunk.len() >= RESUME_VERIFY_BATCH {
+                                        flush_verify_chunk(
+                                            &mut verify_chunk,
+                                            &mut shard_pending,
+                                            &mut shard_reused,
+                                            true,
+                                        )?;
                                     }
                                 }
                                 if acct.code_hash != *EMPTY_KECCAK_HASH {
@@ -2898,6 +3613,12 @@ async fn snap1_ethrexdb_direct_sync(
                                     }
                                 }
                             }
+                            flush_verify_chunk(
+                                &mut verify_chunk,
+                                &mut shard_pending,
+                                &mut shard_reused,
+                                false,
+                            )?;
                             if !code_chunk.is_empty()
                                 && !cancel_resume_worker.load(Ordering::Acquire)
                             {
@@ -2912,15 +3633,14 @@ async fn snap1_ethrexdb_direct_sync(
                     }
                 }
 
+                let mut pending = 0u64;
                 let mut reused = 0u64;
                 for res in shard_results {
                     let (shard_pending, shard_reused) = res?;
+                    pending = pending.saturating_add(shard_pending);
                     reused = reused.saturating_add(shard_reused);
-                    for (acct_hash, storage_root) in shard_pending {
-                        pending_map.insert(acct_hash, (Some(storage_root), Vec::new()));
-                    }
                 }
-                Ok((verified_roots_map, pending_map, reused))
+                Ok((verified_roots_map, pending, reused))
             });
 
         while let Some(chunk) = code_rx.recv().await {
@@ -2929,18 +3649,16 @@ async fn snap1_ethrexdb_direct_sync(
             }
             code_hash_collector.flush_if_needed().await?;
         }
-        let (verified_roots_map, pending_map, reused_count) = scan_handle.await??;
+        let (verified_roots_map, resumed_pending_count, resumed_verified_estimate) =
+            scan_handle.await??;
 
         storage_accounts.verified_storage_roots = verified_roots_map;
-        storage_accounts.reused_storage_accounts = storage_accounts
-            .reused_storage_accounts
-            .saturating_add(reused_count);
-        storage_accounts.accounts_with_storage_root = pending_map;
+        storage_accounts.set_spill_dir(staging.verified_roots_spill_dir());
         single_pivot = false;
         info!(
-            pending_storage_accounts = storage_accounts.accounts_with_storage_root.len(),
-            reused_verified_storage = storage_accounts.reused_storage_accounts,
-            "Resumed EthrexDB Snap/1 flat staging from verified account checkpoint"
+            pending_storage_accounts = resumed_pending_count,
+            resumed_verified_estimate,
+            "Resumed EthrexDB Snap/1 flat staging from verified account checkpoint (disk-backed cursor)"
         );
     } else if history.is_some()
         || !std::env::var("SKIP_START_SNAP_SYNC").is_ok_and(|var| !var.is_empty())
@@ -2960,6 +3678,7 @@ async fn snap1_ethrexdb_direct_sync(
                     peers.clone(),
                     pivot_header.clone(),
                     staging.clone(),
+                    snap_storage_response_budget(datadir),
                 )
                 .await,
             )
@@ -2967,6 +3686,9 @@ async fn snap1_ethrexdb_direct_sync(
             None
         };
 
+        // Phase 2.5: Pass `None` for `AccountStorageRoots` so cold account download NEVER
+        // allocates a 29M-entry `accounts_with_storage_root` `BTreeMap` (~3.13 GiB RSS); the
+        // sliding-window bulk storage feeder streams pending contracts straight from flat staging.
         let dl_res = download_account_ranges_to_flat_staging(
             peers,
             H256::zero()..=H256::repeat_byte(0xff),
@@ -2975,7 +3697,7 @@ async fn snap1_ethrexdb_direct_sync(
             pivot_header,
             block_sync_state,
             diagnostics,
-            Some((&mut storage_accounts, &mut code_hash_collector)),
+            Some((None, &mut code_hash_collector)),
             &mut history,
         )
         .await;
@@ -2995,9 +3717,6 @@ async fn snap1_ethrexdb_direct_sync(
         single_pivot = match dl_res {
             Ok(sp) => sp,
             Err(err) => {
-                if has_pending_history && let Ok(st) = Arc::try_unwrap(staging) {
-                    let _ = st.destroy().await;
-                }
                 return Err(match err {
                     crate::snap::SnapError::TargetSuperseded => SyncError::TargetSuperseded,
                     crate::snap::SnapError::PivotUpdate(sync_err) => *sync_err,
@@ -3005,77 +3724,116 @@ async fn snap1_ethrexdb_direct_sync(
                 });
             }
         };
-        disk_write_ms = disk_write_ms.saturating_add(match writers_res {
-            Ok(ms) => ms,
-            Err(err) => {
-                if has_pending_history && let Ok(st) = Arc::try_unwrap(staging) {
-                    let _ = st.destroy().await;
-                }
-                return Err(err);
-            }
-        });
+        disk_write_ms = disk_write_ms.saturating_add(writers_res?);
 
         if let Some(early_out) = early_res {
             let early_out = early_out?;
             wait_peer_ms = wait_peer_ms.saturating_add(early_out.stats.wait_peer_ms);
             verify_cpu_ms = verify_cpu_ms.saturating_add(early_out.stats.verify_cpu_ms);
             disk_write_ms = disk_write_ms.saturating_add(early_out.stats.disk_write_ms);
-            let early_verified_accounts = early_out.verified_roots.len();
+            let early_verified_accounts = early_out.stats.accounts_completed;
             let early_slots = early_out.stats.slots_downloaded;
-            storage_touched_accounts.extend(early_out.touched_accounts);
-            for (acct, verified_root) in early_out.verified_roots {
-                storage_touched_accounts.insert(acct);
-                storage_accounts.record_verified_storage_root(acct, verified_root);
-                if let Some((Some(pending_root), ivs)) =
-                    storage_accounts.accounts_with_storage_root.get(&acct)
-                    && *pending_root == verified_root
-                    && ivs.is_empty()
-                {
-                    storage_accounts.accounts_with_storage_root.remove(&acct);
-                }
+            storage_accounts
+                .verified_storage_roots
+                .extend_from(early_out.verified_roots)
+                .map_err(|e| SyncError::FileSystem(format!("merge early verified roots: {e}")))?;
+            if !early_out.incomplete_accounts.is_empty() {
+                let incomplete_vec: Vec<H256> = early_out.incomplete_accounts.into_iter().collect();
+                let incomplete_count = incomplete_vec.len();
+                let mut clear_timings = FlatHealingTimings::default();
+                clear_escalated_storage_accounts(&staging, incomplete_vec, &mut clear_timings)
+                    .await?;
+                disk_write_ms = disk_write_ms.saturating_add(clear_timings.disk_write_ms);
+                info!(
+                    incomplete_count,
+                    clear_ms = clear_timings.disk_write_ms,
+                    "Cleared incomplete overlapped early multi-interval contracts before bulk storage"
+                );
             }
             if early_verified_accounts > 0 || early_slots > 0 {
                 info!(
                     early_verified_accounts,
                     early_slots,
-                    remaining_pending_storage = storage_accounts.accounts_with_storage_root.len(),
                     "Completed overlapped early Account->Storage download during account ranges"
                 );
             }
         }
 
-        // Wait for history anchor before writing anything into the target `store`.
-        if let Some(rx) = history {
-            diagnostics.write().await.current_phase = "headers".into();
-            match rx.await {
-                Ok(hashes) => block_sync_state.block_hashes = hashes,
-                Err(_) => {
-                    if let Ok(st) = Arc::try_unwrap(staging) {
-                        let _ = st.destroy().await;
-                    }
+        // Do NOT block Bulk Storage waiting for `anchored_history` (`0..pivot` historical headers):
+        // Bulk Storage writes strictly to isolated `snap1_flat_staging` (leaving incremental
+        // header persistence to `anchored_history` while keeping speculative bytecodes and state
+        // publication strictly gated until headers reach the anchor). We poll `history`
+        // non-blockingly during storage/healing and unconditionally `await` `history` before any
+        // `update_pivot`, first durable manifest on late completion, bytecode reconciliation,
+        // pivot body fetch, or pivot activation.
+        if let Some(rx) = history.as_mut() {
+            match rx.try_recv() {
+                Ok(hist) => {
+                    block_sync_state.install_anchored_history(hist);
+                    history = None;
+                }
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
                     return Err(SyncError::NoBlockHeaders);
                 }
             }
         }
 
         account_download_ms = u64::try_from(acct_t0.elapsed().as_millis()).unwrap_or(u64::MAX);
-        save_flat_staging_progress(
-            &staging,
-            datadir,
-            genesis_hash,
-            pivot_header,
-            &mut storage_accounts,
-            true,
-        )
-        .await?;
+        if history.is_none() {
+            save_flat_staging_progress(
+                &staging,
+                datadir,
+                genesis_hash,
+                pivot_header,
+                &mut storage_accounts,
+                true,
+            )
+            .await?;
+            manifest_saved = true;
+        }
     }
 
     // Detached speculative background bytecode downloader: bounded, cancellable, and never
     // blocks pivot refreshes or final activation on obsolete/abandoned-fork code hashes (P0-2).
+    // When `anchored_history` is still running concurrently with Bulk Storage, gate `bg_codes`
+    // behind `history_gate_rx` so zero speculative bytecode reads/writes touch `store` until
+    // headers reach the anchor, waking once headers complete.
     *METRICS.bytecode_download_start_time.lock().await = Some(SystemTime::now());
+    let (mut history_gate_tx, history_gate_rx) = if history.is_some() {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        (Some(tx), Some(rx))
+    } else {
+        (None, None)
+    };
     let bg_codes = code_hash_collector
-        .spawn_background_download(peers.clone(), store.clone(), true)
+        .spawn_background_download_gated(peers.clone(), store.clone(), true, history_gate_rx)
         .await?;
+
+    async fn await_pending_history_ready(
+        history: &mut Option<tokio::sync::oneshot::Receiver<AnchoredHistoryResult>>,
+        block_sync_state: &mut SnapBlockSyncState,
+        history_gate_tx: &mut Option<tokio::sync::oneshot::Sender<()>>,
+        diagnostics: &Arc<tokio::sync::RwLock<super::SyncDiagnostics>>,
+    ) -> Result<(), SyncError> {
+        let Some(rx) = history.take() else {
+            return Ok(());
+        };
+        diagnostics.write().await.current_phase = "headers".into();
+        match rx.await {
+            Ok(hist) => {
+                block_sync_state.install_anchored_history(hist);
+                if let Some(gate) = history_gate_tx.take() {
+                    let _ = gate.send(());
+                }
+                Ok(())
+            }
+            Err(_) => {
+                *history_gate_tx = None;
+                Err(SyncError::NoBlockHeaders)
+            }
+        }
+    }
 
     // P0 #1 + P0 #3 + P1: Pivot-decoupled parallel 16-shard flat storage download loop.
     let stor_t0 = Instant::now();
@@ -3086,10 +3844,19 @@ async fn snap1_ethrexdb_direct_sync(
     let mut global_state_leafs_healed: u64 = 0;
     let mut global_storage_leafs_healed: u64 = 0;
     let mut prebuilt_account_hash_index: Option<(
-        H256,
+        Option<H256>,
         crate::sync::flat_staging::FlatAccountHashIndex,
     )> = None;
 
+    let mut disk_cursor = StagingPendingStorageCursor::new();
+    let mut mid_bulk_heal_start_group = 0usize;
+    let mut pending_mid_bulk_healing_flush = false;
+    let mut skip_pre_bulk_recovery_once = false;
+    let mut bulk_redownload_attempts: HashMap<H256, (u8, u8)> = HashMap::new();
+    let mut bulk_exhausted: HashSet<H256> = HashSet::new();
+    let mut heavy_escalation_count: HashMap<H256, u8> = HashMap::new();
+    let mut escalated_on_current_pivot: HashSet<H256> = HashSet::new();
+    let mut cleared_empty_accounts: HashSet<H256> = HashSet::new();
     let mut storage_attempts = 0u64;
     let mut consecutive_no_progress_rounds = 0u32;
     let mut downloaded_storage_accounts = 0u64;
@@ -3097,19 +3864,51 @@ async fn snap1_ethrexdb_direct_sync(
     let mut pivot_refreshed = !single_pivot;
     let mut roots_fresh_for_current_pivot = single_pivot;
     let mut last_round_pivot_went_stale = false;
-    while !storage_accounts.accounts_with_storage_root.is_empty() {
+    while !disk_cursor.is_exhausted() || !storage_accounts.accounts_with_storage_root.is_empty() {
         let is_stale = block_is_stale(pivot_header) || last_round_pivot_went_stale;
         let proactive_entry_refresh = !is_stale
+            && history.is_none()
             && storage_attempts == 0
             && pivot_needs_proactive_storage_refresh(pivot_header, current_unix_time());
         if is_stale {
+            if let Err(err) = await_pending_history_ready(
+                &mut history,
+                block_sync_state,
+                &mut history_gate_tx,
+                diagnostics,
+            )
+            .await
+            {
+                let _ = bg_codes.cancel_and_drain().await;
+                return Err(err);
+            }
+            // P1-1: Commit the first durable manifest at the earliest writer-drained boundary
+            // after `anchored_history` succeeds, BEFORE attempting a fallible `update_pivot`,
+            // so a pivot-refresh failure never discards all staged accounts and storage.
+            if !manifest_saved {
+                if let Err(err) = save_flat_staging_progress(
+                    &staging,
+                    datadir,
+                    genesis_hash,
+                    pivot_header,
+                    &mut storage_accounts,
+                    true,
+                )
+                .await
+                {
+                    let _ = bg_codes.cancel_and_drain().await;
+                    return Err(err);
+                }
+                manifest_saved = true;
+            }
             let old_pivot = pivot_header.number;
             let pivot_age_s = current_unix_time().saturating_sub(pivot_header.timestamp);
             info!(
                 reason = "stale_during_storage",
                 old_pivot,
                 pivot_age_s,
-                pending_storage_accounts = storage_accounts.accounts_with_storage_root.len(),
+                pending_memory_storage_accounts = storage_accounts.accounts_with_storage_root.len(),
+                disk_cursor_exhausted = disk_cursor.is_exhausted(),
                 reused_storage_accounts = storage_accounts.reused_storage_accounts,
                 "Refreshing stale snap pivot immediately (decoupled from account trie and bytecodes)"
             );
@@ -3123,9 +3922,16 @@ async fn snap1_ethrexdb_direct_sync(
             .await
             {
                 Ok(new_pivot) => {
+                    if new_pivot.state_root != pivot_header.state_root {
+                        escalated_on_current_pivot.clear();
+                    }
                     *pivot_header = new_pivot;
                     pivot_refreshed = true;
                     roots_fresh_for_current_pivot = false;
+                    // P2-1: Clear the previous pivot's stale-round latch immediately after
+                    // installing the new pivot so a subsequent bounded recovery flush does not
+                    // spuriously re-trigger another pivot refresh.
+                    last_round_pivot_went_stale = false;
                 }
                 Err(err) => {
                     let _ = bg_codes.cancel_and_drain().await;
@@ -3144,6 +3950,7 @@ async fn snap1_ethrexdb_direct_sync(
             .await
             {
                 Ok(true) => {
+                    escalated_on_current_pivot.clear();
                     pivot_refreshed = true;
                     roots_fresh_for_current_pivot = false;
                 }
@@ -3155,27 +3962,691 @@ async fn snap1_ethrexdb_direct_sync(
             }
         }
 
-        // Phase 2A-1: Pre-Storage Flat State Heal!
-        // When the pivot rotated during account download or via `#1b` proactive pre-storage
-        // refresh, hot contracts (including multi-hundred-million-slot mega-contracts) hold
-        // stale `storage_root`s in `accounts_with_storage_root`. Running ONE fast (~40s) state
-        // heal pass right now updates ALL mutated contracts to the fresh pivot BEFORE Bulk
-        // Storage Round 1 begins, preventing stale-root deferrals and eliminating a separate
-        // 15m post-heal mega-contract bulk re-download pass.
-        if storage_attempts == 0 && !roots_fresh_for_current_pivot && !block_is_stale(pivot_header)
-        {
+        // Phase 2A-1 + Phase 2.5: Pre-Storage & Mid-Storage Incremental Flat State Heal!
+        // Whenever the pivot rotates (pre-storage OR mid-storage), run one fast state heal pass
+        // reusing `prebuilt_account_hash_index` (~10s incremental after first build) so all
+        // contracts behind `disk_cursor` enter Bulk Storage with fresh pivot roots (eliminating
+        // stale-root deferral storms and multi-minute post-heal bulk re-downloads).
+        if !roots_fresh_for_current_pivot && !block_is_stale(pivot_header) {
             let pre_heal_t0 = Instant::now();
             diagnostics.write().await.current_phase = "pre_storage_state_heal".to_string();
+            let (idx_root, mut account_hash_index) = if let Some(prebuilt) =
+                prebuilt_account_hash_index.take()
+            {
+                prebuilt
+            } else {
+                let hash_t0 = Instant::now();
+                let staging_for_idx = staging.clone();
+                let idx_guard = snap_cycle_barrier(datadir).read_owned().await;
+                let idx_res = tokio::task::spawn_blocking(move || {
+                    let _guard = idx_guard;
+                    staging_for_idx.flush_all_overlays()?;
+                    staging_for_idx.build_account_hash_index(ACCOUNT_HASH_CACHE_DEPTH)
+                })
+                .await;
+                let pair = match idx_res {
+                    Ok(Ok(pair)) => pair,
+                    Ok(Err(err)) => {
+                        let _ = bg_codes.cancel_and_drain().await;
+                        return Err(err);
+                    }
+                    Err(join_err) => {
+                        let _ = bg_codes.cancel_and_drain().await;
+                        return Err(SyncError::from(join_err));
+                    }
+                };
+                let hash_elapsed = hash_t0.elapsed();
+                verify_cpu_ms = verify_cpu_ms
+                    .saturating_add(u64::try_from(hash_elapsed.as_millis()).unwrap_or(u64::MAX));
+                SNAP_TELEMETRY.record_verify_cpu(hash_elapsed);
+                (Some(pair.0), pair.1)
+            };
+
+            // Track previously verified accounts invalidated by `mark_account_storage_changed`
+            // via `FLAG_DELTA_HEAL_ELIGIBLE` (zero duplicate `HashSet`, P1-5), while keeping
+            // `verified_storage_roots` live for `remove_deleted_account`, `mark_empty_storage`,
+            // and `is_verified_for_root`.
+            let state_done = if idx_root == Some(pivot_header.state_root) {
+                true
+            } else {
+                let _heal_timer = SNAP_TELEMETRY.time_healing();
+                // P1-3: Bind the active cursor position during mid-storage state heal so untouched
+                // ahead-of-cursor accounts are NOT inserted into `healed_accounts` only to be
+                // discarded during reconciliation.
+                storage_accounts.initial_bulk_cursor =
+                    Some((disk_cursor.position(), !has_resumed_manifest));
+                let state_res = heal_flat_state_wrap(
+                    pivot_header.state_root,
+                    &staging,
+                    &mut account_hash_index,
+                    peers,
+                    calculate_staleness_timestamp(pivot_header.timestamp),
+                    &mut global_state_leafs_healed,
+                    &mut storage_accounts,
+                    &mut code_hash_collector,
+                    &mut heal_timings,
+                )
+                .await;
+                storage_accounts.initial_bulk_cursor = None;
+                match state_res {
+                    Ok(done) => done,
+                    Err(err) => {
+                        let _ = bg_codes.cancel_and_drain().await;
+                        return Err(err);
+                    }
+                }
+            };
+            bg_codes.try_push(code_hash_collector.drain_buffer_hints());
+            if let Err(err) = storage_accounts.check_healthy() {
+                let _ = bg_codes.cancel_and_drain().await;
+                return Err(SyncError::FileSystem(format!(
+                    "storage roots spill I/O error during state heal: {err}"
+                )));
+            }
+
+            if state_done {
+                const MAX_RECONCILE_CHUNK: usize = 65_536;
+                // P1-3: Drain `healed_accounts` into a compact `Vec<H256>` (immediately freeing
+                // the old `HashSet` table before populating the new set) and pop chunks from the
+                // tail while shrinking so reconciliation NEVER holds two live `HashSet`s!
+                let mut pending_healed: Vec<H256> =
+                    std::mem::take(&mut storage_accounts.healed_accounts)
+                        .into_iter()
+                        .collect();
+                let mut reconcile_complete = true;
+                let mut refreshed_roots = 0usize;
+                let mut reused_early = 0usize;
+                let mut deferred_delta_heal = 0usize;
+                let mut pruned_empty = 0usize;
+                loop {
+                    if block_is_stale(pivot_header) {
+                        for acct in pending_healed {
+                            storage_accounts.insert_healed_account(acct);
+                        }
+                        reconcile_complete = false;
+                        break;
+                    }
+                    if pending_healed.is_empty() {
+                        break;
+                    }
+                    let split_at = pending_healed.len().saturating_sub(MAX_RECONCILE_CHUNK);
+                    let chunk = pending_healed.split_off(split_at);
+                    if pending_healed.capacity()
+                        >= pending_healed
+                            .len()
+                            .saturating_mul(2)
+                            .saturating_add(MAX_RECONCILE_CHUNK)
+                    {
+                        pending_healed.shrink_to_fit();
+                    }
+                    let staging_lookup = staging.clone();
+                    let lookup_guard = snap_cycle_barrier(datadir).read_owned().await;
+                    let resolved_res = tokio::task::spawn_blocking(move || {
+                        let _guard = lookup_guard;
+                        let mut by_shard: Vec<Vec<H256>> = (0
+                            ..crate::sync::flat_staging::SHARD_COUNT)
+                            .map(|_| Vec::new())
+                            .collect();
+                        for acct in chunk {
+                            let s = crate::sync::flat_staging::shard_for_account(acct);
+                            if let Some(bucket) = by_shard.get_mut(s) {
+                                bucket.push(acct);
+                            }
+                        }
+                        type ShardResolved = (usize, Vec<(H256, Option<H256>)>);
+                        let mut out: Vec<ShardResolved> = Vec::new();
+                        for (shard_idx, mut accts) in by_shard.into_iter().enumerate() {
+                            if accts.is_empty() {
+                                continue;
+                            }
+                            accts.sort_unstable();
+                            let mut cache =
+                                crate::sync::flat_staging::AccountShardReaderCache::new();
+                            let mut shard_out = Vec::with_capacity(accts.len());
+                            for acct in accts {
+                                let root = staging_lookup
+                                    .get_account_cached(&mut cache, acct)?
+                                    .map(|st| st.storage_root)
+                                    .filter(|r| *r != *EMPTY_TRIE_HASH);
+                                shard_out.push((acct, root));
+                            }
+                            out.push((shard_idx, shard_out));
+                        }
+                        Ok::<_, SyncError>(out)
+                    })
+                    .await;
+                    let resolved_by_shard = match resolved_res {
+                        Ok(Ok(v)) => v,
+                        Ok(Err(err)) => {
+                            for acct in pending_healed {
+                                storage_accounts.insert_healed_account(acct);
+                            }
+                            let _ = bg_codes.cancel_and_drain().await;
+                            return Err(err);
+                        }
+                        Err(join_err) => {
+                            for acct in pending_healed {
+                                storage_accounts.insert_healed_account(acct);
+                            }
+                            let _ = bg_codes.cancel_and_drain().await;
+                            return Err(SyncError::from(join_err));
+                        }
+                    };
+                    // P2-4: Batch verified-root lookups per sorted shard (one sequential 64 KiB
+                    // merge-scan per shard instead of per-account random 16 KiB point reads!).
+                    for (shard_idx, resolved_shard) in resolved_by_shard {
+                        let non_empty_keys: Vec<H256> = resolved_shard
+                            .iter()
+                            .filter_map(|&(acct, root)| root.map(|_| acct))
+                            .collect();
+                        let verified_roots_batch = if non_empty_keys.is_empty() {
+                            Vec::new()
+                        } else {
+                            match storage_accounts
+                                .verified_storage_roots
+                                .try_lookup_sorted_shard_keys(shard_idx, &non_empty_keys)
+                            {
+                                Ok(v) => v,
+                                Err(err) => {
+                                    for h in pending_healed {
+                                        storage_accounts.insert_healed_account(h);
+                                    }
+                                    let _ = bg_codes.cancel_and_drain().await;
+                                    return Err(SyncError::FileSystem(format!(
+                                        "verified storage roots shard {shard_idx} read during reconcile: {err}"
+                                    )));
+                                }
+                            }
+                        };
+                        let mut verified_iter = verified_roots_batch.into_iter();
+                        for (acct, new_root_opt) in resolved_shard {
+                            match new_root_opt {
+                                None => {
+                                    storage_accounts.accounts_with_storage_root.remove(&acct);
+                                    match storage_accounts.verified_storage_roots.try_remove(&acct)
+                                    {
+                                        Ok(Some(_)) => {
+                                            storage_accounts.mark_persisted_storage(acct);
+                                        }
+                                        Ok(None) => {}
+                                        Err(err) => {
+                                            for h in pending_healed {
+                                                storage_accounts.insert_healed_account(h);
+                                            }
+                                            let _ = bg_codes.cancel_and_drain().await;
+                                            return Err(SyncError::FileSystem(format!(
+                                                "verified storage roots remove during reconcile: {err}"
+                                            )));
+                                        }
+                                    }
+                                    storage_accounts.clear_delta_heal_eligible(&acct);
+                                    storage_accounts.clear_post_heal_deferred(&acct);
+                                    storage_accounts.clear_cross_pivot_retry(&acct);
+                                    storage_accounts.clear_exhaustion_flags(&acct);
+                                    if !has_resumed_manifest
+                                        && !storage_accounts.is_persisted_storage(&acct)
+                                        && !disk_cursor.has_passed(acct)
+                                    {
+                                        pruned_empty = pruned_empty.saturating_add(1);
+                                    } else {
+                                        storage_accounts.insert_healed_account(acct);
+                                    }
+                                }
+                                Some(new_root) => {
+                                    let verified_match =
+                                        verified_iter.next().flatten() == Some(new_root);
+                                    if verified_match {
+                                        storage_accounts.accounts_with_storage_root.remove(&acct);
+                                        storage_accounts.clear_delta_heal_eligible(&acct);
+                                        storage_accounts.clear_post_heal_deferred(&acct);
+                                        storage_accounts.clear_cross_pivot_retry(&acct);
+                                        storage_accounts.clear_exhaustion_flags(&acct);
+                                        reused_early = reused_early.saturating_add(1);
+                                    } else if storage_accounts.is_post_heal_deferred(&acct) {
+                                        // P1-2: Explicitly transferred to post-heal recovery (e.g.
+                                        // no-progress fallback or repeated fresh-pivot stale deferral);
+                                        // never re-admit into initial bulk so `disk_cursor` advances.
+                                        storage_accounts.accounts_with_storage_root.remove(&acct);
+                                        storage_accounts.insert_healed_account(acct);
+                                    } else if !storage_accounts
+                                        .incomplete_bulk_accounts
+                                        .contains(&acct)
+                                        && storage_accounts.is_delta_heal_eligible(&acct)
+                                    {
+                                        // P1-1 + P1-5: Contract already has a complete storage base on
+                                        // disk (previously verified at P0 -> P1 -> P2 or completed
+                                        // dirty multi-interval): keep it in `healed_accounts` with
+                                        // `delta_heal_eligible` + `persisted_storage` flags so it
+                                        // routes to delta healing and NEVER qualifies as clean-empty!
+                                        storage_accounts.accounts_with_storage_root.remove(&acct);
+                                        storage_accounts.mark_persisted_storage(acct);
+                                        storage_accounts.mark_delta_heal_eligible(acct);
+                                        storage_accounts.insert_healed_account(acct);
+                                        deferred_delta_heal = deferred_delta_heal.saturating_add(1);
+                                    } else if !disk_cursor.has_passed(acct)
+                                        && !storage_accounts
+                                            .accounts_with_storage_root
+                                            .contains_key(&acct)
+                                        && !storage_accounts
+                                            .incomplete_bulk_accounts
+                                            .contains(&acct)
+                                    {
+                                        // Contract lies ahead of `disk_cursor` and its fresh
+                                        // `storage_root` is already persisted in `SnapFlatStaging`:
+                                        // drop from `healed_accounts` so the disk-backed sliding
+                                        // window streams it directly with zero extra memory!
+                                        refreshed_roots = refreshed_roots.saturating_add(1);
+                                    } else {
+                                        let already_pending = storage_accounts
+                                            .accounts_with_storage_root
+                                            .contains_key(&acct);
+                                        if !already_pending
+                                            && storage_accounts.accounts_with_storage_root.len()
+                                                >= crate::sync::storage_ingest::SLIDING_WINDOW_MAX_ACCOUNTS
+                                        {
+                                            // P1-2: Enforce the 500k pending-map ceiling during
+                                            // reconciliation too; keep overflow in `healed_accounts`
+                                            // for bounded post-heal / recovery-flush processing.
+                                            storage_accounts.insert_healed_account(acct);
+                                        } else {
+                                            let keep_existing_ivs = storage_accounts
+                                                .accounts_with_storage_root
+                                                .get(&acct)
+                                                .is_some_and(|(old_root, ivs)| {
+                                                    *old_root == Some(new_root) && !ivs.is_empty()
+                                                });
+                                            if !keep_existing_ivs {
+                                                storage_accounts
+                                                    .accounts_with_storage_root
+                                                    .insert(acct, (Some(new_root), Vec::new()));
+                                            }
+                                            refreshed_roots = refreshed_roots.saturating_add(1);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if reconcile_complete {
+                    roots_fresh_for_current_pivot = true;
+                }
+                if let Err(err) = storage_accounts.check_healthy() {
+                    let _ = bg_codes.cancel_and_drain().await;
+                    return Err(SyncError::FileSystem(format!(
+                        "storage roots spill I/O error during reconcile: {err}"
+                    )));
+                }
+                if !skip_pre_bulk_recovery_once
+                    && (storage_accounts.healed_accounts.len()
+                        >= crate::sync::storage_ingest::MAX_BULK_HEALED_CAP
+                        || storage_accounts.post_heal_deferred_count
+                            >= crate::sync::storage_ingest::MAX_POST_HEAL_DEFERRED_ACCOUNTS)
+                {
+                    pending_mid_bulk_healing_flush = true;
+                }
+                info!(
+                    pivot = pivot_header.number,
+                    elapsed_ms =
+                        u64::try_from(pre_heal_t0.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    refreshed_roots,
+                    reused_early,
+                    deferred_delta_heal,
+                    pruned_empty,
+                    pending_memory_storage_accounts =
+                        storage_accounts.accounts_with_storage_root.len(),
+                    disk_cursor_exhausted = disk_cursor.is_exhausted(),
+                    "Completed flat state heal; all remaining bulk storage roots synchronized to fresh pivot"
+                );
+            }
+            // P2-3: Preserve `Option<H256>` directly from `root_hash()` — never coerce a dirty
+            // index (`None`) into `EMPTY_TRIE_HASH`!
+            let updated_root = account_hash_index.root_hash();
+            prebuilt_account_hash_index = Some((updated_root, account_hash_index));
+            diagnostics.write().await.current_phase = "storage_ranges".to_string();
+        }
+
+        // P1-3 + P1-4 + P2-1: If a previous round or mid-storage state heal saturated
+        // `healed_accounts` or `post_heal_deferred_count`, drain it on a FRESH pivot BEFORE
+        // re-entering bulk storage — UNLESS the immediately preceding recovery attempt expired
+        // with the previous pivot, in which case guarantee local headroom via spill and ONLY
+        // consume `skip_pre_bulk_recovery_once` once a fresh pivot actually enters bulk!
+        if skip_pre_bulk_recovery_once {
+            let target_ram_ceiling = crate::sync::storage_ingest::MAX_BULK_HEALED_CAP
+                .saturating_sub(crate::sync::storage_ingest::SLIDING_WINDOW_REFILL_BATCH);
+            let ram_excess = storage_accounts
+                .healed_accounts
+                .len()
+                .saturating_sub(target_ram_ceiling);
+            let deferred_excess = if storage_accounts.post_heal_deferred_count
+                >= crate::sync::storage_ingest::MAX_POST_HEAL_DEFERRED_ACCOUNTS
+            {
+                storage_accounts.post_heal_deferred_count.saturating_sub(
+                    crate::sync::storage_ingest::MAX_POST_HEAL_DEFERRED_ACCOUNTS / 2,
+                )
+            } else {
+                0
+            };
+            let spill_target = ram_excess.max(deferred_excess);
+            if spill_target > 0 {
+                for (&acct, &count) in &heavy_escalation_count {
+                    if count >= 1 && storage_accounts.healed_accounts.contains(&acct) {
+                        storage_accounts.mark_heavy_exhausted(acct);
+                    }
+                }
+                if let Err(err) = storage_accounts.spill_healed_accounts_batch(spill_target) {
+                    let _ = bg_codes.cancel_and_drain().await;
+                    return Err(SyncError::FileSystem(format!(
+                        "spill saturated healed accounts before bulk: {err}"
+                    )));
+                }
+                prune_recovery_bookkeeping(
+                    &storage_accounts,
+                    &mut bulk_redownload_attempts,
+                    &mut bulk_exhausted,
+                    &mut heavy_escalation_count,
+                    &mut escalated_on_current_pivot,
+                );
+            }
+            if !block_is_stale(pivot_header) {
+                skip_pre_bulk_recovery_once = false;
+                pending_mid_bulk_healing_flush = false;
+            }
+        } else if pending_mid_bulk_healing_flush
+            && storage_accounts.has_pending_healed_accounts()
+            && !block_is_stale(pivot_header)
+        {
+            match run_mid_bulk_healing_flush(
+                pivot_header,
+                &staging,
+                &mut storage_accounts,
+                &mut bulk_redownload_attempts,
+                &mut bulk_exhausted,
+                &mut escalated_on_current_pivot,
+                &mut heavy_escalation_count,
+                &mut mid_bulk_heal_start_group,
+                peers,
+                &mut global_storage_leafs_healed,
+                &mut heal_timings,
+            )
+            .await
+            {
+                Ok((_drained, went_stale)) => {
+                    if went_stale {
+                        last_round_pivot_went_stale = true;
+                        // P1-3: Ensure the next usable pivot dispatches bulk storage FIRST before
+                        // another potentially unsuccessful trie-node recovery attempt.
+                        skip_pre_bulk_recovery_once = true;
+                    }
+                    // P1-6: Always yield back to the bulk feeder after spending up to
+                    // `MID_BULK_HEAL_MAX_SECONDS` on a fresh pivot so broken trie-node peers can
+                    // never monopolize successive pivot windows (re-arms automatically if bulk
+                    // hits saturation again).
+                    pending_mid_bulk_healing_flush = false;
+                }
+                Err(err) => {
+                    let _ = bg_codes.cancel_and_drain().await;
+                    return Err(err);
+                }
+            }
+            if last_round_pivot_went_stale || block_is_stale(pivot_header) {
+                continue;
+            }
+        }
+
+        if disk_cursor.is_exhausted() && storage_accounts.accounts_with_storage_root.is_empty() {
+            break;
+        }
+
+        let pending_accounts = storage_accounts.accounts_with_storage_root.len();
+        storage_attempts = storage_attempts.saturating_add(1);
+        if disk_cursor.is_exhausted()
+            && storage_attempts >= MAX_STORAGE_RANGE_REQUEST_ATTEMPTS
+            && pending_accounts <= MAX_PENDING_ACCOUNTS_FOR_HEALING_FALLBACK
+        {
+            let heal_headroom = crate::sync::storage_ingest::MAX_BULK_HEALED_CAP
+                .saturating_sub(storage_accounts.healed_accounts.len());
+            if heal_headroom >= pending_accounts {
+                warn!(
+                    pending_accounts,
+                    attempts = storage_attempts,
+                    "Remaining flat storage accounts exceeded attempt cap; handing off to flat storage healing"
+                );
+                for &acc_hash in storage_accounts.accounts_with_storage_root.keys() {
+                    storage_accounts.healed_accounts.insert(acc_hash);
+                    storage_accounts.incomplete_bulk_accounts.insert(acc_hash);
+                }
+                storage_accounts.accounts_with_storage_root.clear();
+                break;
+            }
+            // P1-3: Recovery set is at capacity; drain up to `heal_headroom` and fall through so
+            // the recovery flush drains `healed_accounts` before completing the handoff.
+            let to_move: Vec<H256> = storage_accounts
+                .accounts_with_storage_root
+                .keys()
+                .take(heal_headroom)
+                .copied()
+                .collect();
+            for acc_hash in to_move {
+                storage_accounts
+                    .accounts_with_storage_root
+                    .remove(&acc_hash);
+                storage_accounts.healed_accounts.insert(acc_hash);
+                storage_accounts.incomplete_bulk_accounts.insert(acc_hash);
+            }
+        }
+
+        let replace_existing = has_resumed_manifest
+            || pivot_refreshed
+            || storage_accounts.has_any_persisted_storage()
+            || !storage_accounts.verified_storage_roots.is_empty();
+        let deferral_mode = if roots_fresh_for_current_pivot {
+            if pivot_refreshed {
+                StorageRangeDeferralMode::FreshRootsInitialBulk
+            } else {
+                StorageRangeDeferralMode::StrictFreshRoots
+            }
+        } else {
+            StorageRangeDeferralMode::StalePivotRoots
+        };
+        let initial_clean_empty = if !has_resumed_manifest {
+            CleanEmptyScope::All
+        } else {
+            CleanEmptyScope::None
+        };
+        let cursor_before = disk_cursor.position();
+        match stream_storage_ranges_flat_with_cursor_and_history(
+            peers,
+            &mut storage_accounts,
+            Some(&mut disk_cursor),
+            pivot_header,
+            &staging,
+            deferral_mode,
+            replace_existing,
+            initial_clean_empty,
+            Some(PendingHistoryBridge::new(
+                &mut history,
+                block_sync_state,
+                &mut history_gate_tx,
+            )),
+        )
+        .await
+        {
+            Ok(round_stats) => {
+                if round_stats.history_failed {
+                    let _ = bg_codes.cancel_and_drain().await;
+                    return Err(SyncError::NoBlockHeaders);
+                }
+                wait_peer_ms = wait_peer_ms.saturating_add(round_stats.wait_peer_ms);
+                verify_cpu_ms = verify_cpu_ms.saturating_add(round_stats.verify_cpu_ms);
+                disk_write_ms = disk_write_ms.saturating_add(round_stats.disk_write_ms);
+                downloaded_storage_accounts =
+                    downloaded_storage_accounts.saturating_add(round_stats.accounts_completed);
+                downloaded_storage_slots =
+                    downloaded_storage_slots.saturating_add(round_stats.slots_downloaded);
+                if history.is_none() {
+                    if let Err(err) = save_flat_staging_progress(
+                        &staging,
+                        datadir,
+                        genesis_hash,
+                        pivot_header,
+                        &mut storage_accounts,
+                        true,
+                    )
+                    .await
+                    {
+                        let _ = bg_codes.cancel_and_drain().await;
+                        return Err(err);
+                    }
+                    manifest_saved = true;
+                }
+                last_round_pivot_went_stale = round_stats.pivot_went_stale;
+                let mut flush_drained_healed = false;
+                if round_stats.needs_healing_flush
+                    || storage_accounts.healed_accounts.len()
+                        >= crate::sync::storage_ingest::MAX_BULK_HEALED_CAP
+                    || storage_accounts.post_heal_deferred_count
+                        >= crate::sync::storage_ingest::MAX_POST_HEAL_DEFERRED_ACCOUNTS
+                {
+                    pending_mid_bulk_healing_flush = true;
+                }
+                // P1-1 + P1-2 + P1-4: Run the bounded mid-bulk healing drain immediately if the
+                // current pivot is still fresh; otherwise `pending_mid_bulk_healing_flush` stays
+                // armed and drains right after the upcoming pivot refresh + state heal!
+                if pending_mid_bulk_healing_flush
+                    && storage_accounts.has_pending_healed_accounts()
+                    && !block_is_stale(pivot_header)
+                {
+                    match run_mid_bulk_healing_flush(
+                        pivot_header,
+                        &staging,
+                        &mut storage_accounts,
+                        &mut bulk_redownload_attempts,
+                        &mut bulk_exhausted,
+                        &mut escalated_on_current_pivot,
+                        &mut heavy_escalation_count,
+                        &mut mid_bulk_heal_start_group,
+                        peers,
+                        &mut global_storage_leafs_healed,
+                        &mut heal_timings,
+                    )
+                    .await
+                    {
+                        Ok((drained, went_stale)) => {
+                            flush_drained_healed = drained;
+                            if went_stale {
+                                last_round_pivot_went_stale = true;
+                                skip_pre_bulk_recovery_once = true;
+                            }
+                            // P2-2: Always consume the pending-flush latch after a bounded
+                            // recovery invocation so one saturation event never triggers two
+                            // consecutive 60-second healing attempts back-to-back!
+                            pending_mid_bulk_healing_flush = false;
+                        }
+                        Err(err) => {
+                            let _ = bg_codes.cancel_and_drain().await;
+                            return Err(err);
+                        }
+                    }
+                }
+                let cursor_advanced = disk_cursor.position() != cursor_before;
+                // P1-2: Count durable work (slots, completed/reused accounts, disk cursor
+                // advancement, or recovery-flush drain) as progress — NEVER repeated deferrals!
+                let made_progress = round_stats.slots_downloaded > 0
+                    || round_stats.accounts_completed > 0
+                    || round_stats.accounts_reused > 0
+                    || cursor_advanced
+                    || flush_drained_healed;
+                if made_progress {
+                    consecutive_no_progress_rounds = 0;
+                } else {
+                    consecutive_no_progress_rounds =
+                        consecutive_no_progress_rounds.saturating_add(1);
+                    if consecutive_no_progress_rounds >= 2 {
+                        if !storage_accounts.accounts_with_storage_root.is_empty() {
+                            let defer_budget =
+                                crate::sync::storage_ingest::MAX_POST_HEAL_DEFERRED_ACCOUNTS
+                                    .saturating_sub(storage_accounts.post_heal_deferred_count);
+                            let heal_headroom = crate::sync::storage_ingest::MAX_BULK_HEALED_CAP
+                                .saturating_sub(storage_accounts.healed_accounts.len());
+                            let drain_limit = defer_budget.min(heal_headroom);
+                            if drain_limit > 0 {
+                                warn!(
+                                    pending_accounts =
+                                        storage_accounts.accounts_with_storage_root.len(),
+                                    drain_limit,
+                                    disk_cursor_exhausted = disk_cursor.is_exhausted(),
+                                    consecutive_no_progress_rounds,
+                                    "Flat storage download made zero progress across consecutive rounds; transferring active pending accounts permanently to post-heal recovery"
+                                );
+                                let to_drain: Vec<H256> = storage_accounts
+                                    .accounts_with_storage_root
+                                    .keys()
+                                    .take(drain_limit)
+                                    .copied()
+                                    .collect();
+                                for acc_hash in to_drain {
+                                    storage_accounts
+                                        .accounts_with_storage_root
+                                        .remove(&acc_hash);
+                                    storage_accounts.healed_accounts.insert(acc_hash);
+                                    storage_accounts.incomplete_bulk_accounts.insert(acc_hash);
+                                    storage_accounts.mark_post_heal_deferred(acc_hash);
+                                }
+                            } else {
+                                // P1-2 + P1-4: Recovery-set cap reached under sustained global
+                                // peer outage; hold active pending accounts bounded in memory
+                                // while refreshing pivot instead of overflowing recovery sets.
+                                warn!(
+                                    pending_accounts =
+                                        storage_accounts.accounts_with_storage_root.len(),
+                                    healed_accounts = storage_accounts.healed_accounts.len(),
+                                    post_heal_deferred = storage_accounts.post_heal_deferred_count,
+                                    "Sustained zero-progress rounds hit recovery-set cap; waiting for healthy peers before advancing"
+                                );
+                            }
+                        }
+                        if disk_cursor.is_exhausted()
+                            && storage_accounts.accounts_with_storage_root.is_empty()
+                        {
+                            break;
+                        }
+                        // Unscanned accounts remain on disk: force pivot refresh and pause briefly
+                        // rather than draining millions of accounts into memory.
+                        consecutive_no_progress_rounds = 0;
+                        last_round_pivot_went_stale = true;
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                    }
+                }
+            }
+            Err(err) => {
+                let _ = bg_codes.cancel_and_drain().await;
+                return Err(err);
+            }
+        }
+    }
+    storage_download_ms = storage_download_ms
+        .saturating_add(u64::try_from(stor_t0.elapsed().as_millis()).unwrap_or(u64::MAX));
+    *METRICS.storage_tries_download_end_time.lock().await = Some(SystemTime::now());
+
+    // Flat State & Storage Healing (ZERO RocksDB trie!).
+    diagnostics.write().await.current_phase = "healing".to_string();
+    *METRICS.heal_start_time.lock().await = Some(SystemTime::now());
+
+    let (computed_root, mut account_hash_index) =
+        if let Some(prebuilt) = prebuilt_account_hash_index.take() {
+            prebuilt
+        } else {
             let hash_t0 = Instant::now();
             let staging_for_idx = staging.clone();
             let idx_guard = snap_cycle_barrier(datadir).read_owned().await;
-            let idx_res = tokio::task::spawn_blocking(move || {
+            let pair = match tokio::task::spawn_blocking(move || {
                 let _guard = idx_guard;
                 staging_for_idx.flush_all_overlays()?;
                 staging_for_idx.build_account_hash_index(ACCOUNT_HASH_CACHE_DEPTH)
             })
-            .await;
-            let (idx_root, mut account_hash_index) = match idx_res {
+            .await
+            {
                 Ok(Ok(pair)) => pair,
                 Ok(Err(err)) => {
                     let _ = bg_codes.cancel_and_drain().await;
@@ -3190,325 +4661,55 @@ async fn snap1_ethrexdb_direct_sync(
             verify_cpu_ms = verify_cpu_ms
                 .saturating_add(u64::try_from(hash_elapsed.as_millis()).unwrap_or(u64::MAX));
             SNAP_TELEMETRY.record_verify_cpu(hash_elapsed);
-
-            // Track accounts whose complete verified storage root is invalidated by
-            // `mark_account_storage_changed` during `heal_flat_state_wrap`, while keeping
-            // `verified_storage_roots` live so `remove_deleted_account`, `mark_empty_storage`,
-            // and `is_verified_for_root` apply cleanly in place.
-            storage_accounts.invalidated_verified_accounts.clear();
-
-            let state_done = if idx_root == pivot_header.state_root {
-                true
-            } else {
-                let _heal_timer = SNAP_TELEMETRY.time_healing();
-                match heal_flat_state_wrap(
-                    pivot_header.state_root,
-                    &staging,
-                    &mut account_hash_index,
-                    peers,
-                    calculate_staleness_timestamp(pivot_header.timestamp),
-                    &mut global_state_leafs_healed,
-                    &mut storage_accounts,
-                    &mut code_hash_collector,
-                    &mut heal_timings,
-                )
-                .await
-                {
-                    Ok(done) => done,
-                    Err(err) => {
-                        let _ = bg_codes.cancel_and_drain().await;
-                        return Err(err);
-                    }
-                }
-            };
-            let mutated_previously_verified =
-                std::mem::take(&mut storage_accounts.invalidated_verified_accounts);
-            bg_codes.try_push(code_hash_collector.drain_buffer_hints());
-
-            if state_done {
-                let healed_candidates: Vec<H256> =
-                    storage_accounts.healed_accounts.iter().copied().collect();
-                let mut refreshed_roots = 0usize;
-                let mut reused_early = 0usize;
-                let mut deferred_delta_heal = 0usize;
-                let mut pruned_empty = 0usize;
-                if !healed_candidates.is_empty() {
-                    let staging_lookup = staging.clone();
-                    let lookup_guard = snap_cycle_barrier(datadir).read_owned().await;
-                    let resolved_res = tokio::task::spawn_blocking(move || {
-                        let _guard = lookup_guard;
-                        let mut by_shard: Vec<Vec<H256>> = (0
-                            ..crate::sync::flat_staging::SHARD_COUNT)
-                            .map(|_| Vec::new())
-                            .collect();
-                        for acct in healed_candidates {
-                            let s = crate::sync::flat_staging::shard_for_account(acct);
-                            if let Some(bucket) = by_shard.get_mut(s) {
-                                bucket.push(acct);
-                            }
-                        }
-                        let mut out: Vec<(H256, Option<H256>)> = Vec::new();
-                        for mut accts in by_shard {
-                            if accts.is_empty() {
-                                continue;
-                            }
-                            accts.sort_unstable();
-                            let mut cache =
-                                crate::sync::flat_staging::AccountShardReaderCache::new();
-                            for acct in accts {
-                                let root = staging_lookup
-                                    .get_account_cached(&mut cache, acct)?
-                                    .map(|st| st.storage_root)
-                                    .filter(|r| *r != *EMPTY_TRIE_HASH);
-                                out.push((acct, root));
-                            }
-                        }
-                        Ok::<_, SyncError>(out)
-                    })
-                    .await;
-                    let resolved = match resolved_res {
-                        Ok(Ok(v)) => v,
-                        Ok(Err(err)) => {
-                            let _ = bg_codes.cancel_and_drain().await;
-                            return Err(err);
-                        }
-                        Err(join_err) => {
-                            let _ = bg_codes.cancel_and_drain().await;
-                            return Err(SyncError::from(join_err));
-                        }
-                    };
-                    for (acct, new_root_opt) in resolved {
-                        match new_root_opt {
-                            None => {
-                                storage_accounts.accounts_with_storage_root.remove(&acct);
-                                storage_accounts.verified_storage_roots.remove(&acct);
-                                if !has_resumed_manifest
-                                    && !storage_touched_accounts.contains(&acct)
-                                {
-                                    storage_accounts.healed_accounts.remove(&acct);
-                                    pruned_empty = pruned_empty.saturating_add(1);
-                                }
-                            }
-                            Some(new_root) => {
-                                if storage_accounts.verified_storage_roots.get(&acct)
-                                    == Some(&new_root)
-                                {
-                                    storage_accounts.accounts_with_storage_root.remove(&acct);
-                                    storage_accounts.healed_accounts.remove(&acct);
-                                    reused_early = reused_early.saturating_add(1);
-                                } else if !storage_accounts.incomplete_bulk_accounts.contains(&acct)
-                                    && mutated_previously_verified.contains(&acct)
-                                {
-                                    // Contract already has a complete verified storage download on
-                                    // disk from an earlier pivot (e.g. `#1c` early storage or a
-                                    // resumed checkpoint) and only mutated across pivots: keep it
-                                    // in `healed_accounts` for fast incremental `GetTrieNodes`
-                                    // delta-healing instead of re-downloading all slots via bulk
-                                    // `GetStorageRanges`.
-                                    storage_accounts.accounts_with_storage_root.remove(&acct);
-                                    storage_accounts.healed_accounts.insert(acct);
-                                    deferred_delta_heal = deferred_delta_heal.saturating_add(1);
-                                } else {
-                                    let keep_existing_ivs = storage_accounts
-                                        .accounts_with_storage_root
-                                        .get(&acct)
-                                        .is_some_and(|(old_root, ivs)| {
-                                            *old_root == Some(new_root) && !ivs.is_empty()
-                                        });
-                                    if !keep_existing_ivs {
-                                        storage_accounts
-                                            .accounts_with_storage_root
-                                            .insert(acct, (Some(new_root), Vec::new()));
-                                    }
-                                    storage_accounts.healed_accounts.remove(&acct);
-                                    refreshed_roots = refreshed_roots.saturating_add(1);
-                                }
-                            }
-                        }
-                    }
-                }
-                roots_fresh_for_current_pivot = true;
-                info!(
-                    pivot = pivot_header.number,
-                    elapsed_ms =
-                        u64::try_from(pre_heal_t0.elapsed().as_millis()).unwrap_or(u64::MAX),
-                    refreshed_roots,
-                    reused_early,
-                    deferred_delta_heal,
-                    pruned_empty,
-                    pending_storage_accounts = storage_accounts.accounts_with_storage_root.len(),
-                    "Completed pre-storage flat state heal; all bulk storage roots synchronized to fresh pivot"
-                );
-            }
-            let updated_root = account_hash_index.root_hash().unwrap_or(*EMPTY_TRIE_HASH);
-            prebuilt_account_hash_index = Some((updated_root, account_hash_index));
-            diagnostics.write().await.current_phase = "storage_ranges".to_string();
-        }
-
-        if storage_accounts.accounts_with_storage_root.is_empty() {
-            break;
-        }
-
-        let pending_accounts = storage_accounts.accounts_with_storage_root.len();
-        storage_attempts = storage_attempts.saturating_add(1);
-        if storage_attempts >= MAX_STORAGE_RANGE_REQUEST_ATTEMPTS
-            && pending_accounts <= MAX_PENDING_ACCOUNTS_FOR_HEALING_FALLBACK
-        {
-            warn!(
-                pending_accounts,
-                attempts = storage_attempts,
-                "Remaining flat storage accounts exceeded attempt cap; handing off to flat storage healing"
-            );
-            for &acc_hash in storage_accounts.accounts_with_storage_root.keys() {
-                storage_accounts.healed_accounts.insert(acc_hash);
-                storage_accounts.incomplete_bulk_accounts.insert(acc_hash);
-            }
-            storage_accounts.accounts_with_storage_root.clear();
-            break;
-        }
-
-        let replace_existing =
-            has_resumed_manifest || pivot_refreshed || !storage_touched_accounts.is_empty();
-        let deferral_mode = if roots_fresh_for_current_pivot {
-            if pivot_refreshed {
-                StorageRangeDeferralMode::FreshRootsInitialBulk
-            } else {
-                StorageRangeDeferralMode::StrictFreshRoots
-            }
-        } else {
-            StorageRangeDeferralMode::StalePivotRoots
+            (Some(pair.0), pair.1)
         };
-        // #4 Sound clean-empty scope across ALL remaining initial bulk candidates on fresh staging
-        // (including after proactive or mid-storage pivot refreshes!): any remaining candidate NOT
-        // in `storage_touched_accounts` has ZERO prior staged slots on disk, so multi-interval
-        // contracts completing `[0x00..=0xff]` cleanly promote directly to `verified_storage_roots`
-        // without redundant multi-GB re-scans during delta storage healing.
-        let initial_clean_empty = if !has_resumed_manifest {
-            if storage_touched_accounts.is_empty() {
-                CleanEmptyScope::All
-            } else {
-                CleanEmptyScope::AllExcept(&storage_touched_accounts)
+
+    let fast_path_clean = computed_root == Some(pivot_header.state_root)
+        && !storage_accounts.has_pending_healed_accounts()
+        && !block_is_stale(pivot_header);
+
+    if !fast_path_clean {
+        let mut healing_done = false;
+        let mut partition_start_shard: usize = 0;
+        let mut skip_partition_once = false;
+        let mut consecutive_zero_progress_bulk_rounds: u8 = 0;
+        let mut heal_group_cursor: usize = 0;
+        while !healing_done {
+            if !PendingHistoryBridge::new(&mut history, block_sync_state, &mut history_gate_tx)
+                .poll_nonblocking()
+            {
+                let _ = bg_codes.cancel_and_drain().await;
+                return Err(SyncError::NoBlockHeaders);
             }
-        } else {
-            CleanEmptyScope::None
-        };
-        match stream_storage_ranges_flat(
-            peers,
-            &mut storage_accounts,
-            pivot_header,
-            &staging,
-            deferral_mode,
-            replace_existing,
-            initial_clean_empty,
-        )
-        .await
-        {
-            Ok(round_stats) => {
-                wait_peer_ms = wait_peer_ms.saturating_add(round_stats.wait_peer_ms);
-                verify_cpu_ms = verify_cpu_ms.saturating_add(round_stats.verify_cpu_ms);
-                disk_write_ms = disk_write_ms.saturating_add(round_stats.disk_write_ms);
-                downloaded_storage_accounts =
-                    downloaded_storage_accounts.saturating_add(round_stats.accounts_completed);
-                downloaded_storage_slots =
-                    downloaded_storage_slots.saturating_add(round_stats.slots_downloaded);
-                storage_touched_accounts.extend(round_stats.touched_accounts);
-                if let Err(err) = save_flat_staging_progress(
-                    &staging,
-                    datadir,
-                    genesis_hash,
-                    pivot_header,
-                    &mut storage_accounts,
-                    true,
+            if block_is_stale(pivot_header) {
+                if let Err(err) = await_pending_history_ready(
+                    &mut history,
+                    block_sync_state,
+                    &mut history_gate_tx,
+                    diagnostics,
                 )
                 .await
                 {
                     let _ = bg_codes.cancel_and_drain().await;
                     return Err(err);
                 }
-                last_round_pivot_went_stale = round_stats.pivot_went_stale;
-                // P0-1: Exclude `pivot_went_stale` from progress! A round that downloaded zero
-                // slots, completed zero accounts, and deferred zero accounts MUST advance the
-                // no-progress counter even when the pivot expired.
-                let made_progress = round_stats.slots_downloaded > 0
-                    || round_stats.accounts_completed > 0
-                    || round_stats.accounts_deferred_stale_root > 0;
-                if made_progress {
-                    consecutive_no_progress_rounds = 0;
-                } else {
-                    consecutive_no_progress_rounds =
-                        consecutive_no_progress_rounds.saturating_add(1);
-                    // P0-1: No-progress fallback independent of pending count so large changed-root
-                    // cohorts can never livelock the range-download loop.
-                    if consecutive_no_progress_rounds >= 2
-                        && !storage_accounts.accounts_with_storage_root.is_empty()
+                // P1-1: Persist the first durable manifest before a fallible healing pivot refresh.
+                if !manifest_saved {
+                    if let Err(err) = save_flat_staging_progress(
+                        &staging,
+                        datadir,
+                        genesis_hash,
+                        pivot_header,
+                        &mut storage_accounts,
+                        true,
+                    )
+                    .await
                     {
-                        warn!(
-                            pending_accounts = storage_accounts.accounts_with_storage_root.len(),
-                            consecutive_no_progress_rounds,
-                            "Flat storage download made zero progress across consecutive rounds; transferring remaining accounts to healing"
-                        );
-                        let drained =
-                            std::mem::take(&mut storage_accounts.accounts_with_storage_root);
-                        for (acc_hash, _) in drained {
-                            storage_accounts.healed_accounts.insert(acc_hash);
-                            storage_accounts.incomplete_bulk_accounts.insert(acc_hash);
-                        }
-                        break;
+                        let _ = bg_codes.cancel_and_drain().await;
+                        return Err(err);
                     }
+                    manifest_saved = true;
                 }
-            }
-            Err(err) => {
-                let _ = bg_codes.cancel_and_drain().await;
-                return Err(err);
-            }
-        }
-    }
-    storage_download_ms = storage_download_ms
-        .saturating_add(u64::try_from(stor_t0.elapsed().as_millis()).unwrap_or(u64::MAX));
-    *METRICS.storage_tries_download_end_time.lock().await = Some(SystemTime::now());
-    drop(storage_touched_accounts);
-
-    // Flat State & Storage Healing (ZERO RocksDB trie!).
-    diagnostics.write().await.current_phase = "healing".to_string();
-    *METRICS.heal_start_time.lock().await = Some(SystemTime::now());
-
-    let (computed_root, mut account_hash_index) =
-        if let Some(prebuilt) = prebuilt_account_hash_index.take() {
-            prebuilt
-        } else {
-            let hash_t0 = Instant::now();
-            let staging_for_idx = staging.clone();
-            let idx_guard = snap_cycle_barrier(datadir).read_owned().await;
-            let pair = tokio::task::spawn_blocking(move || {
-                let _guard = idx_guard;
-                staging_for_idx.flush_all_overlays()?;
-                staging_for_idx.build_account_hash_index(ACCOUNT_HASH_CACHE_DEPTH)
-            })
-            .await??;
-            let hash_elapsed = hash_t0.elapsed();
-            verify_cpu_ms = verify_cpu_ms
-                .saturating_add(u64::try_from(hash_elapsed.as_millis()).unwrap_or(u64::MAX));
-            SNAP_TELEMETRY.record_verify_cpu(hash_elapsed);
-            pair
-        };
-
-    let fast_path_clean = computed_root == pivot_header.state_root
-        && storage_accounts.healed_accounts.is_empty()
-        && !block_is_stale(pivot_header);
-
-    if !fast_path_clean {
-        let mut healing_done = false;
-        let mut bulk_redownload_attempts: HashMap<H256, (u8, u8)> = HashMap::new();
-        let mut bulk_exhausted: HashSet<H256> = HashSet::new();
-        let mut heavy_escalation_count: HashMap<H256, u8> = HashMap::new();
-        let mut escalated_on_current_pivot: HashSet<H256> = HashSet::new();
-        let mut cleared_empty_accounts: HashSet<H256> = HashSet::new();
-        let mut partition_start_shard: usize = 0;
-        let mut skip_partition_once = false;
-        let mut consecutive_zero_progress_bulk_rounds: u8 = 0;
-        let mut heal_group_cursor: usize = 0;
-        while !healing_done {
-            if block_is_stale(pivot_header) {
                 let old_pivot = pivot_header.number;
                 let pivot_age_s = current_unix_time().saturating_sub(pivot_header.timestamp);
                 info!(
@@ -3575,11 +4776,34 @@ async fn snap1_ethrexdb_direct_sync(
             };
 
             // Forward newly discovered healing code hashes as non-blocking speculative hints.
-            storage_accounts.invalidated_verified_accounts.clear();
             bg_codes.try_push(code_hash_collector.drain_buffer_hints());
+            if let Err(err) = storage_accounts.check_healthy() {
+                let _ = bg_codes.cancel_and_drain().await;
+                return Err(SyncError::FileSystem(format!(
+                    "storage roots spill I/O error during final state heal: {err}"
+                )));
+            }
 
+            // P1-3 + P2-1: Prune retired/deleted accounts from recovery bookkeeping right after
+            // state healing (EVEN if state healing was interrupted and `!state_done`!).
+            prune_recovery_bookkeeping(
+                &storage_accounts,
+                &mut bulk_redownload_attempts,
+                &mut bulk_exhausted,
+                &mut heavy_escalation_count,
+                &mut escalated_on_current_pivot,
+            );
             if !state_done {
                 continue;
+            }
+            if storage_accounts.has_healed_overflow()
+                && storage_accounts.healed_accounts.len() < crate::sync::MAX_HEALED_ACCOUNTS_RAM / 2
+                && let Err(err) = storage_accounts.refill_healed_accounts_from_overflow()
+            {
+                let _ = bg_codes.cancel_and_drain().await;
+                return Err(SyncError::FileSystem(format!(
+                    "refill healed overflow during final heal: {err}"
+                )));
             }
 
             // Route empty-local-storage and incomplete-bulk accounts in `healed_accounts` through
@@ -3753,6 +4977,9 @@ async fn snap1_ethrexdb_direct_sync(
                         }
                         if *fresh_tries >= 2 || *total_tries >= 8 {
                             bulk_exhausted.insert(acct);
+                            if *total_tries >= 8 {
+                                storage_accounts.mark_bulk_exhausted(acct);
+                            }
                             storage_accounts.incomplete_bulk_accounts.remove(&acct);
                         } else if pivot_fresh {
                             any_retryable_bulk = true;
@@ -3763,6 +4990,7 @@ async fn snap1_ethrexdb_direct_sync(
                         *total_tries = total_tries.saturating_add(1);
                         if *total_tries >= 8 {
                             bulk_exhausted.insert(acct);
+                            storage_accounts.mark_bulk_exhausted(acct);
                             storage_accounts.incomplete_bulk_accounts.remove(&acct);
                         }
                     } else if !storage_accounts.incomplete_bulk_accounts.contains(&acct) {
@@ -3770,9 +4998,11 @@ async fn snap1_ethrexdb_direct_sync(
                     }
                 }
 
-                if (round_stats.accounts_completed >= 100
-                    || round_stats.slots_downloaded >= 100_000)
-                    && let Err(err) = save_flat_staging_progress(
+                if history.is_none()
+                    && (round_stats.accounts_completed >= 100
+                        || round_stats.slots_downloaded >= 100_000)
+                {
+                    if let Err(err) = save_flat_staging_progress(
                         &staging,
                         datadir,
                         genesis_hash,
@@ -3781,9 +5011,11 @@ async fn snap1_ethrexdb_direct_sync(
                         true,
                     )
                     .await
-                {
-                    let _ = bg_codes.cancel_and_drain().await;
-                    return Err(err);
+                    {
+                        let _ = bg_codes.cancel_and_drain().await;
+                        return Err(err);
+                    }
+                    manifest_saved = true;
                 }
 
                 let bulk_made_progress = round_stats.accounts_completed > 0
@@ -3804,6 +5036,16 @@ async fn snap1_ethrexdb_direct_sync(
                     }
                 }
 
+                // P1-3: Prune completed/retired accounts from recovery bookkeeping BEFORE any
+                // early `continue` on pivot expiration, partition timeout, or retryable waves!
+                prune_recovery_bookkeeping(
+                    &storage_accounts,
+                    &mut bulk_redownload_attempts,
+                    &mut bulk_exhausted,
+                    &mut heavy_escalation_count,
+                    &mut escalated_on_current_pivot,
+                );
+
                 if round_stats.pivot_went_stale
                     || block_is_stale(pivot_header)
                     || partition.timed_out
@@ -3813,6 +5055,13 @@ async fn snap1_ethrexdb_direct_sync(
                     continue;
                 }
             } else {
+                prune_recovery_bookkeeping(
+                    &storage_accounts,
+                    &mut bulk_redownload_attempts,
+                    &mut bulk_exhausted,
+                    &mut heavy_escalation_count,
+                    &mut escalated_on_current_pivot,
+                );
                 if partition.pruned_empty_or_missing > 0 || partition.reused_verified > 0 {
                     info!(
                         delta_heal_contracts = storage_accounts.healed_accounts.len(),
@@ -3844,6 +5093,13 @@ async fn snap1_ethrexdb_direct_sync(
             no_escalate.extend(escalated_on_current_pivot.iter().copied());
             for (&acct, &count) in &heavy_escalation_count {
                 if count >= 2 {
+                    no_escalate.insert(acct);
+                }
+            }
+            for &acct in &storage_accounts.healed_accounts {
+                if storage_accounts.is_bulk_exhausted(&acct)
+                    || storage_accounts.is_heavy_exhausted(&acct)
+                {
                     no_escalate.insert(acct);
                 }
             }
@@ -3880,10 +5136,33 @@ async fn snap1_ethrexdb_direct_sync(
             let is_stale_outcome = matches!(storage_outcome, FlatStorageHealOutcome::Stale { .. });
             match storage_outcome {
                 FlatStorageHealOutcome::Complete => {
-                    healing_done = true;
+                    prune_recovery_bookkeeping(
+                        &storage_accounts,
+                        &mut bulk_redownload_attempts,
+                        &mut bulk_exhausted,
+                        &mut heavy_escalation_count,
+                        &mut escalated_on_current_pivot,
+                    );
+                    if storage_accounts.has_healed_overflow() {
+                        if let Err(err) = storage_accounts.refill_healed_accounts_from_overflow() {
+                            let _ = bg_codes.cancel_and_drain().await;
+                            return Err(SyncError::FileSystem(format!(
+                                "refill healed overflow during final heal: {err}"
+                            )));
+                        }
+                    } else {
+                        healing_done = true;
+                    }
                 }
                 FlatStorageHealOutcome::Stale { escalated }
                 | FlatStorageHealOutcome::EscalatedHeavy(escalated) => {
+                    prune_recovery_bookkeeping(
+                        &storage_accounts,
+                        &mut bulk_redownload_attempts,
+                        &mut bulk_exhausted,
+                        &mut heavy_escalation_count,
+                        &mut escalated_on_current_pivot,
+                    );
                     if is_stale_outcome
                         && escalated.is_empty()
                         && storage_accounts.healed_accounts.len() >= healed_before_storage_heal
@@ -3898,14 +5177,20 @@ async fn snap1_ethrexdb_direct_sync(
                     if !escalated.is_empty() {
                         let escalated_to_clear: Vec<H256> = escalated
                             .into_iter()
-                            .filter(|a| !bulk_exhausted.contains(a))
+                            .filter(|a| {
+                                !bulk_exhausted.contains(a)
+                                    && !storage_accounts.is_bulk_exhausted(a)
+                            })
                             .collect();
                         for &acct in &escalated_to_clear {
                             escalated_on_current_pivot.insert(acct);
-                            heavy_escalation_count
+                            let count = heavy_escalation_count
                                 .entry(acct)
                                 .and_modify(|c| *c = c.saturating_add(1))
                                 .or_insert(1);
+                            if *count >= 2 {
+                                storage_accounts.mark_heavy_exhausted(acct);
+                            }
                         }
                         // Clear stale partial staged slots so the upcoming bulk `GetStorageRanges`
                         // pass produces an exact local storage root (even for multi-interval
@@ -3931,6 +5216,52 @@ async fn snap1_ethrexdb_direct_sync(
     wait_peer_ms = wait_peer_ms.saturating_add(heal_timings.wait_peer_ms);
     verify_cpu_ms = verify_cpu_ms.saturating_add(heal_timings.verify_cpu_ms);
     disk_write_ms = disk_write_ms.saturating_add(heal_timings.disk_write_ms);
+    // P2-2: Verify no spill/read I/O error was latched during final healing before discarding map.
+    if let Err(err) = storage_accounts.verified_storage_roots.check_healthy() {
+        let _ = bg_codes.cancel_and_drain().await;
+        return Err(SyncError::FileSystem(format!(
+            "verified storage roots I/O error during final healing: {err}"
+        )));
+    }
+    // Strictly await `anchored_history` BEFORE committing any late first durable manifest,
+    // reclaiming `verified_storage_roots`, bytecode reconciliation, pivot body fetch, EthrexDB v6
+    // bulk build, or canonical pivot activation (P1-1: guarantees a resumable `manifest.bin`
+    // exists even when history finishes after the final bulk storage round, while preserving
+    // clean unmanifested staging cleanup if header download fails).
+    if let Err(err) = await_pending_history_ready(
+        &mut history,
+        block_sync_state,
+        &mut history_gate_tx,
+        diagnostics,
+    )
+    .await
+    {
+        let _ = bg_codes.cancel_and_drain().await;
+        return Err(err);
+    }
+    if !manifest_saved {
+        if let Err(err) = save_flat_staging_progress(
+            &staging,
+            datadir,
+            genesis_hash,
+            pivot_header,
+            &mut storage_accounts,
+            true,
+        )
+        .await
+        {
+            let _ = bg_codes.cancel_and_drain().await;
+            return Err(err);
+        }
+        manifest_saved = true;
+    }
+
+    // Reclaim the 16-shard `verified_storage_roots` map (both hot RAM & temporary spill files)
+    // and auxiliary healing sets now that healing is complete and a durable manifest is committed,
+    // before bytecode reconciliation + 256-bucket EthrexDB v6 bulk build begin.
+    storage_accounts.verified_storage_roots =
+        crate::sync::verified_roots::VerifiedStorageRoots::new();
+    storage_accounts.clear_auxiliary_flags();
 
     // Crash-atomic pivot installation ordering (identical guarantees to `b22e5bfc`):
     // 1. P0-3 + P1-7: Cancel any in-flight speculative bytecode fetches, discard speculative spill
@@ -4048,8 +5379,8 @@ async fn snap1_ethrexdb_direct_sync(
                 }
                 _ => false,
             };
-            if should_destroy && let Ok(st) = Arc::try_unwrap(staging) {
-                let _ = st.destroy().await;
+            if should_destroy {
+                destroy_staging_on_exit = true;
             }
             return Err(err);
         }
@@ -4074,25 +5405,37 @@ async fn snap1_ethrexdb_direct_sync(
         debug_assert!(validate_state_root(store.clone(), pivot_header.state_root).await);
         debug_assert!(validate_storage_root(store.clone(), pivot_header.state_root).await);
         debug!("Finished direct EthrexDB snap/1 healing, activation, and canonical publication");
+        destroy_staging_on_exit = true;
+    }
+    Ok(published)
+    }
+    .await;
+
+    // P2-3: Centralized staging lifecycle cleanup after all local writers, index builders, and
+    // `bg_codes` have drained — destroys staging on publication, corruption, OR ANY error exit
+    // before a resumable `manifest.bin` was committed, while preserving committed generations.
+    if destroy_staging_on_exit || (body_res.is_err() && !manifest_saved) {
         match Arc::try_unwrap(staging) {
             Ok(st) => {
                 if let Err(err) = st.destroy().await {
-                    warn!(error = %err, "Failed to delete snap1_flat_staging after pivot activation");
+                    warn!(error = %err, "Failed to delete snap1_flat_staging during cleanup");
                 }
             }
             Err(_) => {
                 warn!(
-                    "Could not unwrap SnapFlatStaging after activation; cleanup deferred to startup GC"
+                    "Could not unwrap SnapFlatStaging during cleanup; cleanup deferred to startup GC"
                 );
             }
         }
+    }
+    if matches!(body_res, Ok(true)) {
         log_snap_sync_complete_telemetry(
             "snap/1-ethrexdb-direct",
             &telemetry_start,
             total_t0.elapsed(),
         );
     }
-    Ok(published)
+    body_res
 }
 
 async fn save_flat_staging_progress(
@@ -4606,7 +5949,8 @@ async fn snap1_download_and_heal(
         // before the original history is anchored to the consensus head.
         if let Some(rx) = history {
             diagnostics.write().await.current_phase = "headers".into();
-            block_sync_state.block_hashes = rx.await.map_err(|_| SyncError::NoBlockHeaders)?;
+            let hist = rx.await.map_err(|_| SyncError::NoBlockHeaders)?;
+            block_sync_state.install_anchored_history(hist);
         }
         debug!("Finished downloading account ranges from peers");
 
@@ -6426,6 +7770,23 @@ pub async fn update_pivot(
     }
 }
 
+/// Resolves the authoritative latest FCU head for pivot selection, preferring
+/// `peers.shared_sync_target` (`SyncManager`'s live `ArcSwap`) and consulting the legacy
+/// `latest_fcu_head` mutex only when no shared target is attached.
+fn resolve_pivot_fcu_head(peers: &PeerHandler, fallback: H256) -> H256 {
+    peers
+        .shared_sync_target
+        .get()
+        .map(|shared| shared.load().head)
+        .unwrap_or_else(|| {
+            peers
+                .latest_fcu_head
+                .try_lock()
+                .map(|head| *head)
+                .unwrap_or(fallback)
+        })
+}
+
 /// Network-only candidate discovery + validated header range fetch for pivot rotation.
 /// Does NOT mutate `block_sync_state` or `store`, so callers may bound this step with an
 /// independent timeout (e.g., best-effort proactive pre-storage refresh) without risking
@@ -6465,17 +7826,7 @@ async fn fetch_pivot_update_candidate(
     // shortened window (devnet runs that force pivot moves) from rejecting every
     // refresh; at the default `SNAP_LIMIT` the distance stays `PIVOT_DISTANCE`.
     let pivot_distance = PIVOT_DISTANCE.min(u64::try_from(*SNAP_LIMIT).unwrap_or(u64::MAX) / 2);
-    let fcu_head = peers
-        .shared_sync_target
-        .get()
-        .map(|shared| shared.load().head)
-        .unwrap_or_else(|| {
-            peers
-                .latest_fcu_head
-                .try_lock()
-                .map(|head| *head)
-                .unwrap_or_default()
-        });
+    let fcu_head = resolve_pivot_fcu_head(peers, H256::zero());
     debug!(
         "Current pivot is stale (number: {}, timestamp: {}). New pivot: {}",
         block_number,
@@ -6549,17 +7900,7 @@ async fn fetch_pivot_update_candidate(
 
         // Re-resolve the latest compatible FCU head AFTER backoff so an advancing chain updates
         // pivot refresh targets dynamically without querying an obsolete head.
-        let fcu_head = peers
-            .shared_sync_target
-            .get()
-            .map(|shared| shared.load().head)
-            .unwrap_or_else(|| {
-                peers
-                    .latest_fcu_head
-                    .try_lock()
-                    .map(|head| *head)
-                    .unwrap_or(fcu_head)
-            });
+        let fcu_head = resolve_pivot_fcu_head(peers, fcu_head);
 
         // One permit per attempt: consumed by `get_block_header` below.
         let Some((peer_id, mut connection, permit)) = peers
@@ -6635,12 +7976,9 @@ async fn fetch_pivot_update_candidate(
         }
 
         // Re-sample latest forkchoice head each attempt so head advancement during backoff
-        // immediately becomes visible to candidate selection.
-        let fcu_head = peers
-            .latest_fcu_head
-            .try_lock()
-            .map(|head| *head)
-            .unwrap_or(fcu_head);
+        // immediately becomes visible to candidate selection (always preferring `shared_sync_target`
+        // so the zero legacy `latest_fcu_head` mutex never clobbers the live FCU head).
+        let fcu_head = resolve_pivot_fcu_head(peers, fcu_head);
 
         // One attempt per peer per rotation. A peer that fails is excluded for
         // this rotation and will be retried (with backoff) in the next one.
@@ -8274,6 +9612,397 @@ mod block_sync_state_tests {
         assert!(!ok_3);
         sync_state.apply_header_contiguity(&hashes_3, base_3, tip_3, ok_3);
         assert!(!sync_state.verified_contiguous);
+    }
+
+    #[test]
+    fn cold_overlap_fresh_head_predicate_scales_with_staleness_window() {
+        let now = 1_800_000_000u64;
+        let max_preferred_age = COLD_OVERLAP_PREFERRED_FRESH_AGE_SECS.min(staleness_window() / 2);
+
+        let fresh = BlockHeader {
+            number: (*MIN_FULL_BLOCKS).saturating_add(100),
+            timestamp: now - max_preferred_age.min(12),
+            ..Default::default()
+        };
+        assert!(header_is_fresh_for_cold_overlap(&fresh, now));
+        assert!(!should_wait_for_fresher_cold_overlap_head(&fresh, now));
+
+        let at_boundary = BlockHeader {
+            number: (*MIN_FULL_BLOCKS).saturating_add(100),
+            timestamp: now - max_preferred_age,
+            ..Default::default()
+        };
+        assert!(header_is_fresh_for_cold_overlap(&at_boundary, now));
+        assert!(!should_wait_for_fresher_cold_overlap_head(
+            &at_boundary,
+            now
+        ));
+
+        // Aging finalized checkpoint (~18.6m old on Mainnet) should trigger bounded wait.
+        let aging_ckpt = BlockHeader {
+            number: (*MIN_FULL_BLOCKS).saturating_add(100),
+            timestamp: now - max_preferred_age - 1,
+            ..Default::default()
+        };
+        assert!(!header_is_fresh_for_cold_overlap(&aging_ckpt, now));
+        assert!(should_wait_for_fresher_cold_overlap_head(&aging_ckpt, now));
+
+        // Already-stale checkpoint should also trigger bounded wait so a fresh live FCU can rescue.
+        let stale_ckpt = BlockHeader {
+            number: (*MIN_FULL_BLOCKS).saturating_add(100),
+            timestamp: now - staleness_window() - 60,
+            ..Default::default()
+        };
+        assert!(!header_is_fresh_for_cold_overlap(&stale_ckpt, now));
+        assert!(should_wait_for_fresher_cold_overlap_head(&stale_ckpt, now));
+
+        // Low-height or post-Amsterdam BAL headers can never enter cold overlap; never wait.
+        let low_height = BlockHeader {
+            number: (*MIN_FULL_BLOCKS).saturating_sub(1),
+            timestamp: now - max_preferred_age - 60,
+            ..Default::default()
+        };
+        assert!(!should_wait_for_fresher_cold_overlap_head(&low_height, now));
+
+        let post_amsterdam = BlockHeader {
+            number: (*MIN_FULL_BLOCKS).saturating_add(100),
+            timestamp: now - max_preferred_age - 60,
+            block_access_list_hash: Some(H256::from_low_u64_be(1)),
+            ..Default::default()
+        };
+        assert!(!should_wait_for_fresher_cold_overlap_head(
+            &post_amsterdam,
+            now
+        ));
+
+        // Future timestamp must saturate cleanly to age 0.
+        let future = BlockHeader {
+            number: (*MIN_FULL_BLOCKS).saturating_add(100),
+            timestamp: now + 60,
+            ..Default::default()
+        };
+        assert!(header_is_fresh_for_cold_overlap(&future, now));
+        assert!(!should_wait_for_fresher_cold_overlap_head(&future, now));
+    }
+
+    #[tokio::test]
+    async fn validate_and_append_pivot_headers_defers_on_same_epoch_rev_advance_without_mutating_state()
+     {
+        use crate::network::P2PContext;
+        use crate::peer_table::PeerTableServer;
+        use crate::rlpx::initiator::RLPxInitiator;
+        use crate::sync::full::SyncTargetGuard;
+        use crate::sync_manager::SyncTargetState;
+        use crate::types::{NetworkConfig, Node};
+        use crate::utils::public_key_from_signing_key;
+        use bytes::Bytes;
+        use ethrex_common::types::Genesis;
+        use std::net::Ipv4Addr;
+        use tokio_util::task::TaskTracker;
+
+        let mut store = Store::new("", EngineType::InMemory).expect("store");
+        store
+            .add_initial_state(Genesis::default())
+            .await
+            .expect("genesis");
+        let genesis = store.get_block_header(0).unwrap().unwrap();
+        let h1 = BlockHeader {
+            parent_hash: genesis.hash(),
+            number: 1,
+            state_root: genesis.state_root,
+            timestamp: genesis.timestamp + 12,
+            extra_data: Bytes::from(vec![0x01]),
+            ..Default::default()
+        };
+        let h2 = BlockHeader {
+            parent_hash: h1.hash(),
+            number: 2,
+            state_root: genesis.state_root,
+            timestamp: h1.timestamp + 12,
+            extra_data: Bytes::from(vec![0x02]),
+            ..Default::default()
+        };
+        let h3 = BlockHeader {
+            parent_hash: h2.hash(),
+            number: 3,
+            state_root: genesis.state_root,
+            timestamp: h2.timestamp + 12,
+            extra_data: Bytes::from(vec![0x03]),
+            ..Default::default()
+        };
+        // Divergent fork off h1 for testing divergent-splice rollback safety.
+        let h2_alt = BlockHeader {
+            parent_hash: h1.hash(),
+            number: 2,
+            state_root: genesis.state_root,
+            timestamp: h1.timestamp + 12,
+            extra_data: Bytes::from(vec![0x2a]),
+            ..Default::default()
+        };
+        let h3_alt = BlockHeader {
+            parent_hash: h2_alt.hash(),
+            number: 3,
+            state_root: genesis.state_root,
+            timestamp: h2_alt.timestamp + 12,
+            extra_data: Bytes::from(vec![0x3a]),
+            ..Default::default()
+        };
+        store
+            .add_block_headers(vec![h1.clone(), h2.clone(), h3.clone()])
+            .await
+            .expect("seed headers");
+        store
+            .set_header_download_checkpoint(h1.hash())
+            .await
+            .expect("seed checkpoint");
+        store.set_snap_sync_active(true);
+
+        let signer = secp256k1::SecretKey::new(&mut rand::rngs::OsRng);
+        let node = Node::new(
+            Ipv4Addr::LOCALHOST.into(),
+            30303,
+            30303,
+            public_key_from_signing_key(&signer),
+        );
+        let table = PeerTableServer::spawn(node.node_id(), 10, store.clone());
+        let blockchain = Arc::new(Blockchain::default_with_store(store.clone()));
+        let ctx = P2PContext::new(
+            node.clone(),
+            NetworkConfig::from_node(&node),
+            TaskTracker::new(),
+            signer,
+            table.clone(),
+            store.clone(),
+            blockchain,
+            "ethrex/pivot-rev-test".into(),
+            None,
+            1000,
+            100.0,
+        )
+        .expect("ctx");
+        let initiator = RLPxInitiator::spawn(ctx);
+        let mut peers = PeerHandler::new(table, initiator);
+
+        let epoch = store.fcu_epoch();
+        let shared = Arc::new(arc_swap::ArcSwap::from_pointee(SyncTargetState {
+            rev: 1,
+            epoch,
+            head: h2.hash(),
+            is_explicit_fcu: true,
+        }));
+        let target = SyncTargetGuard::with_shared_target(epoch, 1, h2.hash(), true, shared.clone());
+        let mut sync_state = SnapBlockSyncState::new(store.clone()).with_target(target);
+        sync_state.block_hashes = vec![h1.hash()];
+        sync_state.verified_base_parent = Some((0, genesis.hash()));
+        sync_state.verified_tip = Some((1, h1.hash()));
+        sync_state.verified_contiguous = true;
+
+        // 1. Fast-path same-epoch rev tick while waiting on `fcu_lock` MUST defer as
+        // `InconclusiveAncestry` (not abort the cycle) and leave state & checkpoint unmutated.
+        let fcu_hold = store.lock_fcu().await;
+        let shared_bump = shared.clone();
+        let h3_hash = h3.hash();
+        let bump_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            shared_bump.store(Arc::new(SyncTargetState {
+                rev: 2,
+                epoch,
+                head: h3_hash,
+                is_explicit_fcu: true,
+            }));
+            drop(fcu_hold);
+        });
+        let outcome = sync_state
+            .validate_and_append_pivot_headers(&mut peers, &h2, vec![h2.clone()])
+            .await
+            .expect("same-epoch rev tick must not return Err(TargetSuperseded)");
+        bump_task.await.expect("bump task");
+        assert_eq!(outcome, PivotAppendOutcome::InconclusiveAncestry);
+        assert_eq!(sync_state.block_hashes, vec![h1.hash()]);
+        assert_eq!(sync_state.verified_tip, Some((1, h1.hash())));
+        assert_eq!(
+            store.get_header_download_checkpoint().await.unwrap(),
+            Some(h1.hash())
+        );
+
+        // Retry with no contention now commits cleanly against rev=2 (h3 extends h2).
+        let accepted = sync_state
+            .validate_and_append_pivot_headers(&mut peers, &h2, vec![h2.clone()])
+            .await
+            .expect("retry commit");
+        assert_eq!(accepted, PivotAppendOutcome::Accepted);
+        assert_eq!(sync_state.block_hashes, vec![h1.hash(), h2.hash()]);
+        assert_eq!(sync_state.verified_tip, Some((2, h2.hash())));
+        assert_eq!(
+            store.get_header_download_checkpoint().await.unwrap(),
+            Some(h2.hash())
+        );
+
+        // 2. Divergent-splice same-epoch rev tick MUST NOT truncate `block_hashes` or mutate checkpoint.
+        store
+            .add_block_headers(vec![h2_alt.clone(), h3_alt.clone()])
+            .await
+            .expect("alt headers");
+        shared.store(Arc::new(SyncTargetState {
+            rev: 3,
+            epoch,
+            head: h2_alt.hash(),
+            is_explicit_fcu: true,
+        }));
+        let fcu_hold_2 = store.lock_fcu().await;
+        let shared_bump_2 = shared.clone();
+        let h3_alt_hash = h3_alt.hash();
+        let bump_task_2 = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            shared_bump_2.store(Arc::new(SyncTargetState {
+                rev: 4,
+                epoch,
+                head: h3_alt_hash,
+                is_explicit_fcu: true,
+            }));
+            drop(fcu_hold_2);
+        });
+        let splice_outcome = sync_state
+            .validate_and_append_pivot_headers(&mut peers, &h2_alt, vec![h2_alt.clone()])
+            .await
+            .expect("divergent splice same-epoch rev tick");
+        bump_task_2.await.expect("bump task 2");
+        assert_eq!(splice_outcome, PivotAppendOutcome::InconclusiveAncestry);
+        assert_eq!(
+            sync_state.block_hashes,
+            vec![h1.hash(), h2.hash()],
+            "divergent splice must not truncate block_hashes on deferred rev tick"
+        );
+        assert_eq!(sync_state.verified_tip, Some((2, h2.hash())));
+        assert_eq!(
+            store.get_header_download_checkpoint().await.unwrap(),
+            Some(h2.hash())
+        );
+
+        // 3. Hard supersession (snap deactivated while waiting on `fcu_lock`) MUST reject cleanly.
+        let fcu_hold_3 = store.lock_fcu().await;
+        let store_deactivate = store.clone();
+        let deactivate_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            store_deactivate.set_snap_sync_active(false);
+            drop(fcu_hold_3);
+        });
+        let hard_outcome = sync_state
+            .validate_and_append_pivot_headers(&mut peers, &h2_alt, vec![h2_alt.clone()])
+            .await
+            .expect("hard supersession");
+        deactivate_task.await.expect("deactivate task");
+        assert_eq!(hard_outcome, PivotAppendOutcome::PolicyOrTargetRejected);
+        assert_eq!(sync_state.block_hashes, vec![h1.hash(), h2.hash()]);
+        assert_eq!(
+            store.get_header_download_checkpoint().await.unwrap(),
+            Some(h2.hash())
+        );
+
+        // 4. Successful divergent splice with `keep_len == 0` (forking back to canonical genesis)
+        // updates `block_hashes`, `verified_canonical_anchor`, `verified_tip`, and checkpoint.
+        store.set_snap_sync_active(true);
+        let h1_fork = BlockHeader {
+            parent_hash: genesis.hash(),
+            number: 1,
+            state_root: genesis.state_root,
+            timestamp: genesis.timestamp + 12,
+            extra_data: Bytes::from(vec![0xf1]),
+            ..Default::default()
+        };
+        let h2_fork = BlockHeader {
+            parent_hash: h1_fork.hash(),
+            number: 2,
+            state_root: genesis.state_root,
+            timestamp: h1_fork.timestamp + 12,
+            extra_data: Bytes::from(vec![0xf2]),
+            ..Default::default()
+        };
+        store
+            .add_block_headers(vec![h1_fork.clone(), h2_fork.clone()])
+            .await
+            .expect("fork headers");
+        shared.store(Arc::new(SyncTargetState {
+            rev: 5,
+            epoch,
+            head: h2_fork.hash(),
+            is_explicit_fcu: true,
+        }));
+        let full_splice = sync_state
+            .validate_and_append_pivot_headers(&mut peers, &h2_fork, vec![h2_fork.clone()])
+            .await
+            .expect("keep_len == 0 divergent splice");
+        assert_eq!(full_splice, PivotAppendOutcome::Accepted);
+        assert_eq!(
+            sync_state.block_hashes,
+            vec![h1_fork.hash(), h2_fork.hash()]
+        );
+        assert_eq!(
+            sync_state.verified_canonical_anchor,
+            Some((0, genesis.hash()))
+        );
+        assert_eq!(sync_state.verified_tip, Some((2, h2_fork.hash())));
+        assert!(sync_state.verified_contiguous);
+        assert_eq!(
+            store.get_header_download_checkpoint().await.unwrap(),
+            Some(h2_fork.hash())
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_pivot_fcu_head_prefers_shared_sync_target_over_zero_legacy_head() {
+        use crate::network::P2PContext;
+        use crate::peer_table::PeerTableServer;
+        use crate::rlpx::initiator::RLPxInitiator;
+        use crate::sync_manager::SyncTargetState;
+        use crate::types::{NetworkConfig, Node};
+        use crate::utils::public_key_from_signing_key;
+        use std::net::Ipv4Addr;
+        use tokio_util::task::TaskTracker;
+
+        let store = Store::new("", EngineType::InMemory).expect("store");
+        let signer = secp256k1::SecretKey::new(&mut rand::rngs::OsRng);
+        let node = Node::new(
+            Ipv4Addr::LOCALHOST.into(),
+            30303,
+            30303,
+            public_key_from_signing_key(&signer),
+        );
+        let table = PeerTableServer::spawn(node.node_id(), 10, store.clone());
+        let blockchain = Arc::new(Blockchain::default_with_store(store.clone()));
+        let ctx = P2PContext::new(
+            node.clone(),
+            NetworkConfig::from_node(&node),
+            TaskTracker::new(),
+            signer,
+            table.clone(),
+            store.clone(),
+            blockchain,
+            "ethrex/pivot-fcu-head-test".into(),
+            None,
+            1000,
+            100.0,
+        )
+        .expect("ctx");
+        let initiator = RLPxInitiator::spawn(ctx);
+        let peers = PeerHandler::new(table, initiator);
+
+        // Legacy `latest_fcu_head` stays zero (as in production with SyncManager), while
+        // `shared_sync_target` holds the live authoritative FCU head.
+        let live_head = H256::from_low_u64_be(0xCAFE_BABE);
+        let shared = Arc::new(arc_swap::ArcSwap::from_pointee(SyncTargetState {
+            rev: 7,
+            epoch: store.fcu_epoch(),
+            head: live_head,
+            is_explicit_fcu: true,
+        }));
+        let _ = peers.shared_sync_target.set(shared);
+        assert_eq!(*peers.latest_fcu_head.lock().await, H256::zero());
+        assert_eq!(
+            resolve_pivot_fcu_head(&peers, H256::zero()),
+            live_head,
+            "shared_sync_target must never be clobbered by the zero legacy latest_fcu_head mutex"
+        );
     }
 }
 

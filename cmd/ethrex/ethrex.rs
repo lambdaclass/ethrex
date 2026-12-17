@@ -1,4 +1,3 @@
-use clap::Parser;
 use ethrex::{
     cli::CLI,
     initializers::{init_l1, init_tracing},
@@ -7,6 +6,7 @@ use ethrex::{
 use ethrex_blockchain::Blockchain;
 use ethrex_p2p::{peer_table::PeerTable, types::SharedLocalNode};
 use ethrex_storage::Store;
+use eyre::Context as _;
 use serde::Deserialize;
 use std::{path::Path, time::Duration};
 use tokio::signal::unix::{SignalKind, signal};
@@ -290,30 +290,50 @@ fn resolve_tokio_thread_count_override(
             "TOKIO_WORKER_THREADS must be valid UTF-8 and a positive integer"
         )),
         Ok(value) => match value.parse::<usize>() {
-            Ok(n) if n > 0 => Ok(n),
+            Ok(n) if (1..=ethrex::config::MAX_RUNTIME_THREADS).contains(&n) => Ok(n),
             _ => Err(eyre::eyre!(
-                "invalid TOKIO_WORKER_THREADS={value:?}; expected a positive integer"
+                "invalid TOKIO_WORKER_THREADS={value:?}; expected an integer in 1..={}",
+                ethrex::config::MAX_RUNTIME_THREADS
             )),
         },
     }
 }
 
 /// Resolves Rayon's thread-count override matching `rayon`'s own precedence:
-/// `RAYON_NUM_THREADS` first (with `0` explicitly requesting automatic `default` sizing without
-/// consulting `RAYON_RS_NUM_CPUS`), then legacy `RAYON_RS_NUM_CPUS`, otherwise `default`.
+/// `RAYON_NUM_THREADS` first (with `0` explicitly requesting automatic `auto_default` sizing
+/// without consulting `RAYON_RS_NUM_CPUS`), then legacy `RAYON_RS_NUM_CPUS`, then an optional
+/// `ethrex.toml` `[runtime].rayon_threads` value, otherwise `auto_default`.
+fn resolve_rayon_thread_count(
+    primary: Option<&str>,
+    legacy: Option<&str>,
+    config_value: Option<usize>,
+    auto_default: usize,
+) -> eyre::Result<usize> {
+    let parse = |raw: Option<&str>| raw.and_then(|v| v.parse::<usize>().ok());
+    let resolved = if let Some(n) = parse(primary) {
+        if n == 0 { auto_default } else { n }
+    } else if let Some(n) = parse(legacy) {
+        if n == 0 { auto_default } else { n }
+    } else {
+        config_value.unwrap_or(auto_default)
+    };
+    if resolved == 0 || resolved > ethrex::config::MAX_RUNTIME_THREADS {
+        return Err(eyre::eyre!(
+            "invalid Rayon thread count {resolved}; expected an integer in 1..={}",
+            ethrex::config::MAX_RUNTIME_THREADS
+        ));
+    }
+    Ok(resolved)
+}
+
+#[cfg(test)]
 fn resolve_rayon_thread_count_override(
     primary: Option<&str>,
     legacy: Option<&str>,
     default: usize,
 ) -> usize {
-    let parse = |raw: Option<&str>| raw.and_then(|v| v.parse::<usize>().ok());
-    if let Some(n) = parse(primary) {
-        return if n == 0 { default } else { n };
-    }
-    if let Some(n) = parse(legacy) {
-        return if n == 0 { default } else { n };
-    }
-    default
+    resolve_rayon_thread_count(primary, legacy, None, default)
+        .expect("valid test rayon thread count")
 }
 
 /// Default global Rayon worker count: bounded by the fast/P-core CPU budget (`1..=16`) so hybrid
@@ -332,17 +352,21 @@ fn default_tokio_threads(fast_cpus: usize) -> usize {
 
 fn main() -> eyre::Result<()> {
     let _ = ethrex_metrics::init_boot_instant();
-    let CLI { opts, command } = CLI::parse();
+    let (CLI { opts, command, .. }, runtime_config) = CLI::parse_with_config()?;
 
     let fast_cpus = ethrex_common::utils::effective_fast_cpus();
-    let rayon_threads = resolve_rayon_thread_count_override(
+    let rayon_threads = resolve_rayon_thread_count(
         std::env::var("RAYON_NUM_THREADS").ok().as_deref(),
         std::env::var("RAYON_RS_NUM_CPUS").ok().as_deref(),
+        runtime_config.as_ref().and_then(|r| r.rayon_threads),
         default_rayon_threads(fast_cpus),
-    );
+    )?;
     let tokio_threads = resolve_tokio_thread_count_override(
         std::env::var("TOKIO_WORKER_THREADS"),
-        default_tokio_threads(fast_cpus),
+        runtime_config
+            .as_ref()
+            .and_then(|r| r.tokio_threads)
+            .unwrap_or_else(|| default_tokio_threads(fast_cpus)),
     )?;
 
     // Cap registered global Rayon workers to match `default_rayon_threads`'s upper bound so a
@@ -350,22 +374,36 @@ fn main() -> eyre::Result<()> {
     // threads of process-wide inline batched-read slots.
     const MAX_REGISTERED_RAYON_WORKERS: usize = 16;
 
-    // Register LEVM's process-lifetime warming workers (`read-ahead` and `warm-rewarm`) for
-    // inline RocksDB batched reads (`io_uring`) before any pool can be lazily initialized.
-    ethrex_vm::set_persistent_worker_start_hook(|| {
-        ethrex_storage::read_batches_on_this_thread();
-    });
+    let resolved_implicit_ethrexdb = command.is_none()
+        && opts.storage_backend.is_none()
+        && resolve_implicit_l1_is_ethrexdb(&opts);
+    let register_rocksdb_batched_reads = should_register_rocksdb_batched_reads(
+        opts.storage_backend,
+        command.is_some(),
+        resolved_implicit_ethrexdb,
+    );
 
-    rayon::ThreadPoolBuilder::new()
+    if register_rocksdb_batched_reads {
+        // Register LEVM's process-lifetime warming workers (`read-ahead` and `warm-rewarm`) for
+        // inline RocksDB batched reads (`io_uring`) before any pool can be lazily initialized.
+        ethrex_vm::set_persistent_worker_start_hook(|| {
+            ethrex_storage::read_batches_on_this_thread();
+        });
+    }
+
+    let mut rayon_builder = rayon::ThreadPoolBuilder::new()
         .num_threads(rayon_threads)
-        .thread_name(|i| format!("rayon-worker-{i}"))
-        .start_handler(|i| {
+        .thread_name(|i| format!("rayon-worker-{i}"));
+    if register_rocksdb_batched_reads {
+        rayon_builder = rayon_builder.start_handler(|i| {
             if i < MAX_REGISTERED_RAYON_WORKERS {
                 ethrex_storage::read_batches_on_this_thread();
             }
-        })
+        });
+    }
+    rayon_builder
         .build_global()
-        .expect("failed to build rayon threadpool");
+        .context("failed to build rayon threadpool")?;
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(tokio_threads)
@@ -449,9 +487,78 @@ async fn async_main(
     Ok(())
 }
 
+/// Resolves whether an L1 startup with omitted `--storage-backend` will open EthrexDB using
+/// the exact effective network-scoped datadir and `resolve_l1_storage_policy` rules. Falls back
+/// conservatively to `false` (preserving RocksDB registration) on any error.
+fn resolve_implicit_l1_is_ethrexdb(opts: &ethrex::cli::Options) -> bool {
+    let network = ethrex::initializers::get_network(opts);
+    let Ok(genesis) = network.get_genesis() else {
+        return false;
+    };
+    let effective_datadir = ethrex::cli::compute_effective_datadir_with_genesis(
+        &opts.datadir,
+        &network,
+        &genesis,
+        opts.dev,
+    );
+    ethrex::labs_self_heal::resolve_l1_storage_policy(
+        &effective_datadir,
+        is_memory_datadir(&effective_datadir),
+        None,
+        &opts.syncmode,
+        opts.dev,
+    )
+    .is_ok_and(|policy| policy.backend == "ethrexdb")
+}
+
+/// Returns whether global Rayon and persistent VM warming workers should register for inline
+/// RocksDB `io_uring` batched reads at process startup. When `ethrexdb` is selected (explicitly
+/// or via the resolved L1 storage policy), state I/O runs through EthrexDB's own `io_uring`
+/// worker pool and RocksDB serves only archival metadata via point reads without `io_uring`, so
+/// registering 16+ Rayon/VM threads for RocksDB `io_uring` would only consume unused slots.
+fn should_register_rocksdb_batched_reads(
+    storage_backend: Option<ethrex::cli::StorageBackendArg>,
+    has_subcommand: bool,
+    resolved_implicit_l1_ethrexdb: bool,
+) -> bool {
+    match storage_backend {
+        Some(ethrex::cli::StorageBackendArg::Rocksdb) => true,
+        Some(ethrex::cli::StorageBackendArg::Ethrexdb) => false,
+        None => has_subcommand || !resolved_implicit_l1_ethrexdb,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rocksdb_batched_read_registration_skips_ethrexdb_and_preserves_rocksdb() {
+        use ethrex::cli::StorageBackendArg;
+
+        // Explicit backend selection always wins.
+        assert!(!should_register_rocksdb_batched_reads(
+            Some(StorageBackendArg::Ethrexdb),
+            false,
+            false,
+        ));
+        assert!(!should_register_rocksdb_batched_reads(
+            Some(StorageBackendArg::Ethrexdb),
+            true,
+            false,
+        ));
+        assert!(should_register_rocksdb_batched_reads(
+            Some(StorageBackendArg::Rocksdb),
+            false,
+            true,
+        ));
+
+        // Omitted backend defers to the resolved L1 storage policy (and preserves RocksDB
+        // registration for subcommands whose backend is resolved per subcommand).
+        assert!(!should_register_rocksdb_batched_reads(None, false, true));
+        assert!(should_register_rocksdb_batched_reads(None, false, false));
+        assert!(should_register_rocksdb_batched_reads(None, true, true));
+    }
 
     #[test]
     fn thread_count_defaults_and_overrides_are_bounded() {
@@ -494,5 +601,27 @@ mod tests {
             resolve_rayon_thread_count_override(Some("8"), Some("3"), 12),
             8
         );
+
+        // Runtime TOML config sits below env vars and above auto defaults, while
+        // `RAYON_NUM_THREADS=0` still explicitly resets to auto sizing.
+        assert_eq!(
+            resolve_rayon_thread_count(None, None, Some(6), 12).unwrap(),
+            6
+        );
+        assert_eq!(
+            resolve_rayon_thread_count(Some("8"), None, Some(6), 12).unwrap(),
+            8
+        );
+        assert_eq!(
+            resolve_rayon_thread_count(None, Some("5"), Some(6), 12).unwrap(),
+            5
+        );
+        assert_eq!(
+            resolve_rayon_thread_count(Some("0"), None, Some(6), 12).unwrap(),
+            12
+        );
+        assert!(resolve_rayon_thread_count(Some("5000"), None, None, 12).is_err());
+        assert!(resolve_rayon_thread_count(None, Some("5000"), None, 12).is_err());
+        assert!(resolve_tokio_thread_count_override(Ok("5000".to_string()), 12).is_err());
     }
 }

@@ -13,6 +13,10 @@ use crate::{
     rlp::encode_leaf_into_vec,
 };
 
+/// Maximum leaves processed in one stack-allocated SIMD Keccak batch inside
+/// [`OrderedTrie::hash_encoded_leaves`].
+const LEAF_BATCH_STACK_CAP: usize = 32;
+
 /// The shape of an ordered trie with a given number of items.
 ///
 /// The keys of an ordered trie depend only on how many items it holds, and so does
@@ -130,11 +134,100 @@ impl OrderedTrie {
         buf: &mut Vec<u8>,
         crypto: &(impl Crypto + ?Sized),
     ) -> NodeHash {
+        buf.clear();
+        self.append_leaf_into(index, value, buf);
+        NodeHash::from_encoded(buf, crypto)
+    }
+
+    /// Appends the canonical RLP-encoded leaf for `index` with payload `value` to `buf`
+    /// without clearing `buf`, allowing callers to pack a chunk of leaves into one contiguous
+    /// scratch buffer and hash them via [`Self::hash_encoded_leaves`].
+    #[inline]
+    #[allow(clippy::indexing_slicing)]
+    pub fn append_leaf_into(&self, index: usize, value: &[u8], buf: &mut Vec<u8>) {
         let key = &self.keys[index];
         let partial = key.slice(self.leaf_depths[index], key.len());
-        buf.clear();
         encode_leaf_into_vec(&partial, value, buf);
-        NodeHash::from_encoded(buf, crypto)
+    }
+
+    /// Hashes a batch of packed RLP-encoded leaves (`encoded_buf[start..end]` for each
+    /// `(start, end)` in `ranges`) into `out`, using Keccak-block-bucketed SIMD batch hashing
+    /// (`keccak256_batch`) when supported by `crypto` while inlining leaves `< 32` bytes
+    /// identically to [`NodeHash::from_encoded`].
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    pub fn hash_encoded_leaves(
+        encoded_buf: &[u8],
+        ranges: &[(usize, usize)],
+        out: &mut [NodeHash],
+        crypto: &(impl Crypto + ?Sized),
+    ) {
+        assert_eq!(ranges.len(), out.len());
+        if !crypto.supports_keccak256_batch() || ranges.len() < 2 {
+            for (&(start, end), slot) in ranges.iter().zip(out.iter_mut()) {
+                *slot = NodeHash::from_encoded(&encoded_buf[start..end], crypto);
+            }
+            return;
+        }
+        let mut offset = 0;
+        while offset < ranges.len() {
+            let chunk_len = (ranges.len() - offset).min(LEAF_BATCH_STACK_CAP);
+            let chunk_ranges = &ranges[offset..offset + chunk_len];
+            let chunk_out = &mut out[offset..offset + chunk_len];
+
+            // Bucket `32..=1024`-byte leaves into 1-block (`<= 135`), 2-block (`136..=271`),
+            // and 3..=8-block (`272..=1024`) groups so common short/medium leaves share
+            // uniform block counts without `> 1024`-byte outliers triggering scalar fallback.
+            let mut b1 = [0usize; LEAF_BATCH_STACK_CAP];
+            let mut b1_len = 0usize;
+            let mut b2 = [0usize; LEAF_BATCH_STACK_CAP];
+            let mut b2_len = 0usize;
+            let mut b3 = [0usize; LEAF_BATCH_STACK_CAP];
+            let mut b3_len = 0usize;
+
+            for (i, &(start, end)) in chunk_ranges.iter().enumerate() {
+                let slice = &encoded_buf[start..end];
+                let len = slice.len();
+                if len < 32 {
+                    chunk_out[i] = NodeHash::from_slice(slice);
+                } else if len <= 135 {
+                    b1[b1_len] = i;
+                    b1_len += 1;
+                } else if len <= 271 {
+                    b2[b2_len] = i;
+                    b2_len += 1;
+                } else if len <= 1024 {
+                    b3[b3_len] = i;
+                    b3_len += 1;
+                } else {
+                    chunk_out[i] = NodeHash::Hashed(H256(crypto.keccak256(slice)));
+                }
+            }
+
+            let mut slices: [&[u8]; LEAF_BATCH_STACK_CAP] = [&[]; LEAF_BATCH_STACK_CAP];
+            let mut digests = [[0u8; 32]; LEAF_BATCH_STACK_CAP];
+            for (bucket, blen) in [(&b1, b1_len), (&b2, b2_len), (&b3, b3_len)] {
+                if blen == 0 {
+                    continue;
+                }
+                if blen == 1 {
+                    let idx = bucket[0];
+                    let (start, end) = chunk_ranges[idx];
+                    chunk_out[idx] =
+                        NodeHash::Hashed(H256(crypto.keccak256(&encoded_buf[start..end])));
+                    continue;
+                }
+                for (j, &idx) in bucket[..blen].iter().enumerate() {
+                    let (start, end) = chunk_ranges[idx];
+                    slices[j] = &encoded_buf[start..end];
+                }
+                crypto.keccak256_batch(&slices[..blen], &mut digests[..blen]);
+                for (j, &idx) in bucket[..blen].iter().enumerate() {
+                    chunk_out[idx] = NodeHash::Hashed(H256(digests[j]));
+                }
+            }
+
+            offset += chunk_len;
+        }
     }
 
     /// The root hash of the trie whose leaves have the given hashes, by index.
@@ -144,7 +237,7 @@ impl OrderedTrie {
         if self.keys.is_empty() {
             return EMPTY_TRIE_HASH;
         }
-        let mut buf = Vec::with_capacity(512);
+        let mut buf = Vec::with_capacity(1024);
         self.subtrie_hash(0, self.keys.len(), 0, leaf_hashes, &mut buf, crypto)
             .finalize(crypto)
     }
@@ -175,6 +268,40 @@ impl OrderedTrie {
         self.branch_hash(start, end, depth, leaf_hashes, buf, crypto)
     }
 
+    /// Encodes a branch whose children at nibble `depth` are all single leaves (no extensions
+    /// and no sub-branches) directly into `out_buf`, returning `true` iff the subtrie had that
+    /// exact shape. Leaves `out_buf` untouched when returning `false`.
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    fn try_encode_leaf_only_branch(
+        &self,
+        start: usize,
+        end: usize,
+        depth: usize,
+        leaf_hashes: &[NodeHash],
+        out_buf: &mut Vec<u8>,
+    ) -> bool {
+        if end - start <= 1 || end - start > 16 {
+            return false;
+        }
+        let first = &self.keys[self.sorted[start]];
+        if common_prefix_len(first, &self.keys[self.sorted[end - 1]]) > depth {
+            return false;
+        }
+        let mut choices = BranchNode::EMPTY_CHOICES;
+        let mut prev_choice = usize::MAX;
+        for pos in start..end {
+            let idx = self.sorted[pos];
+            let choice = self.keys[idx].at(depth);
+            if choice == prev_choice {
+                return false;
+            }
+            prev_choice = choice;
+            choices[choice] = NodeRef::Hash(leaf_hashes[idx]);
+        }
+        BranchNode::new(choices).encode_into_vec(out_buf);
+        true
+    }
+
     /// The hash of the branch at nibble `depth` over the leaves at sorted positions
     /// `start..end`.
     #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
@@ -187,7 +314,8 @@ impl OrderedTrie {
         buf: &mut Vec<u8>,
         crypto: &(impl Crypto + ?Sized),
     ) -> NodeHash {
-        let mut choices = BranchNode::EMPTY_CHOICES;
+        let mut children = [(0usize, 0usize, 0usize); 16];
+        let mut child_count = 0usize;
         let mut child_start = start;
         while child_start < end {
             let choice = self.keys[self.sorted[child_start]].at(depth);
@@ -195,15 +323,76 @@ impl OrderedTrie {
             while child_end < end && self.keys[self.sorted[child_end]].at(depth) == choice {
                 child_end += 1;
             }
-            choices[choice] = NodeRef::Hash(self.subtrie_hash(
-                child_start,
-                child_end,
-                depth + 1,
-                leaf_hashes,
-                buf,
-                crypto,
-            ));
+            children[child_count] = (choice, child_start, child_end);
+            child_count += 1;
             child_start = child_end;
+        }
+
+        let mut choices = BranchNode::EMPTY_CHOICES;
+
+        if crypto.supports_keccak256_batch() && child_count >= 2 {
+            buf.clear();
+            let mut batched = [(0usize, 0usize, 0usize); 16];
+            let mut batched_len = 0usize;
+            let mut remaining = [(0usize, 0usize, 0usize); 16];
+            let mut remaining_len = 0usize;
+
+            for &(choice, cs, ce) in &children[..child_count] {
+                if ce - cs == 1 {
+                    choices[choice] = NodeRef::Hash(leaf_hashes[self.sorted[cs]]);
+                } else {
+                    let off_start = buf.len();
+                    if self.try_encode_leaf_only_branch(cs, ce, depth + 1, leaf_hashes, buf) {
+                        batched[batched_len] = (choice, off_start, buf.len());
+                        batched_len += 1;
+                    } else {
+                        remaining[remaining_len] = (choice, cs, ce);
+                        remaining_len += 1;
+                    }
+                }
+            }
+
+            if batched_len == 1 {
+                let (choice, off_start, off_end) = batched[0];
+                choices[choice] =
+                    NodeRef::Hash(NodeHash::from_encoded(&buf[off_start..off_end], crypto));
+            } else if batched_len > 1 {
+                let mut hash_choices = [0usize; 16];
+                let mut slices: [&[u8]; 16] = [&[]; 16];
+                let mut hash_len = 0usize;
+                for &(choice, off_start, off_end) in &batched[..batched_len] {
+                    let slice = &buf[off_start..off_end];
+                    if slice.len() < 32 {
+                        choices[choice] = NodeRef::Hash(NodeHash::from_slice(slice));
+                    } else {
+                        hash_choices[hash_len] = choice;
+                        slices[hash_len] = slice;
+                        hash_len += 1;
+                    }
+                }
+                if hash_len == 1 {
+                    choices[hash_choices[0]] =
+                        NodeRef::Hash(NodeHash::Hashed(H256(crypto.keccak256(slices[0]))));
+                } else if hash_len > 1 {
+                    let mut digests = [[0u8; 32]; 16];
+                    crypto.keccak256_batch(&slices[..hash_len], &mut digests[..hash_len]);
+                    for j in 0..hash_len {
+                        choices[hash_choices[j]] =
+                            NodeRef::Hash(NodeHash::Hashed(H256(digests[j])));
+                    }
+                }
+            }
+
+            for &(choice, cs, ce) in &remaining[..remaining_len] {
+                choices[choice] =
+                    NodeRef::Hash(self.subtrie_hash(cs, ce, depth + 1, leaf_hashes, buf, crypto));
+            }
+            return BranchNode::new(choices).compute_hash_no_alloc(buf, crypto);
+        }
+
+        for &(choice, cs, ce) in &children[..child_count] {
+            choices[choice] =
+                NodeRef::Hash(self.subtrie_hash(cs, ce, depth + 1, leaf_hashes, buf, crypto));
         }
         BranchNode::new(choices).compute_hash_no_alloc(buf, crypto)
     }
@@ -329,6 +518,97 @@ mod tests {
                 root_from_trie(&values),
                 "case {case}: {count} items"
             );
+        }
+    }
+
+    #[derive(Debug)]
+    struct ScalarOnlyCrypto;
+
+    impl Crypto for ScalarOnlyCrypto {
+        fn keccak256(&self, input: &[u8]) -> [u8; 32] {
+            NativeCrypto.keccak256(input)
+        }
+
+        fn supports_keccak256_batch(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn hash_encoded_leaves_matches_scalar_across_buckets() {
+        // Cover every exact encoded-leaf bucket boundary: <32 (inlined), 32, 135, 136,
+        // 271, 272, 1024, and >1024 (scalar outlier), plus intermediate sizes.
+        let target_encoded_lens = [
+            4usize, 15, 31, 32, 33, 64, 135, 136, 200, 271, 272, 400, 1024, 1025, 2048,
+        ];
+        let trie = OrderedTrie::new(target_encoded_lens.len());
+        let mut values = Vec::with_capacity(target_encoded_lens.len());
+        let mut packed = Vec::new();
+        let mut ranges = Vec::with_capacity(target_encoded_lens.len());
+        let mut probe = Vec::new();
+        for (idx, &target_len) in target_encoded_lens.iter().enumerate() {
+            // Find a payload length whose RLP-encoded leaf length equals `target_len`
+            // (for tiny targets, fall back to empty payload).
+            let mut chosen_len = 0usize;
+            for cand_len in 0..=target_len {
+                probe.clear();
+                let cand = vec![(idx as u8).wrapping_mul(17).wrapping_add(3); cand_len];
+                trie.append_leaf_into(idx, &cand, &mut probe);
+                if probe.len() == target_len {
+                    chosen_len = cand_len;
+                    break;
+                }
+            }
+            let val = vec![(idx as u8).wrapping_mul(17).wrapping_add(3); chosen_len];
+            let start = packed.len();
+            trie.append_leaf_into(idx, &val, &mut packed);
+            let end = packed.len();
+            if target_len >= 15 {
+                assert_eq!(
+                    end - start,
+                    target_len,
+                    "fixture must hit exact encoded leaf boundary {target_len}"
+                );
+            }
+            ranges.push((start, end));
+            values.push(val);
+        }
+        let mut batched = vec![NodeHash::default(); values.len()];
+        OrderedTrie::hash_encoded_leaves(&packed, &ranges, &mut batched, &NativeCrypto);
+
+        let mut scalar_buf = Vec::new();
+        for (idx, val) in values.iter().enumerate() {
+            let expected = trie.leaf_hash_into(idx, val, &mut scalar_buf, &ScalarOnlyCrypto);
+            assert_eq!(batched[idx], expected, "leaf mismatch at idx={idx}");
+        }
+        assert_eq!(
+            trie.root(&batched, &NativeCrypto),
+            root_from_trie(&values),
+            "root from batched leaves must match reference Trie"
+        );
+    }
+
+    #[test]
+    fn simd_root_matches_scalar_crypto_across_sizes() {
+        for count in [0usize, 1, 2, 15, 16, 17, 50, 127, 128, 129, 300, 1185] {
+            let values: Vec<Vec<u8>> = (0..count)
+                .map(|i| vec![(i % 251) as u8; 1 + (i * 53) % 600])
+                .collect();
+            let trie = OrderedTrie::new(count);
+            let mut packed = Vec::new();
+            let mut ranges = Vec::with_capacity(count);
+            for (idx, val) in values.iter().enumerate() {
+                let start = packed.len();
+                trie.append_leaf_into(idx, val, &mut packed);
+                ranges.push((start, packed.len()));
+            }
+            let mut batched = vec![NodeHash::default(); count];
+            OrderedTrie::hash_encoded_leaves(&packed, &ranges, &mut batched, &NativeCrypto);
+
+            let simd_root = trie.root(&batched, &NativeCrypto);
+            let scalar_root = trie.root(&batched, &ScalarOnlyCrypto);
+            assert_eq!(simd_root, scalar_root, "count={count}");
+            assert_eq!(simd_root, root_from_trie(&values), "count={count}");
         }
     }
 }

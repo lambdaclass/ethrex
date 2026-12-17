@@ -398,8 +398,9 @@ struct Core0IsolationPlan {
     core0_cpu: usize,
     /// CPUs excluded from warming/rayon/read-ahead/receipts workers during sequential execution.
     warmer_excluded: Vec<usize>,
-    /// CPUs excluded from pre-drain merkle workers during sequential execution (empty on 3-core
-    /// hosts so concurrent merkleization is not starved; full physical-core sibling group on
+    /// CPUs excluded from pre-drain merkle workers during sequential execution (`core0_cpu` on
+    /// 3-physical-core hosts so `merkle-coord` cannot preempt Core 0 on `futex` wakeups while
+    /// leaving all remaining logical CPUs available; full physical-core sibling group on
     /// `>= 4`-physical-core hosts).
     merkle_excluded: Vec<usize>,
 }
@@ -411,7 +412,7 @@ struct Core0IsolationPlan {
 /// - `>= 4` allowed fast physical cores: reserves the full physical core (including SMT siblings)
 ///   from both warming and pre-drain merkle workers.
 /// - `3` allowed fast physical cores: reserves only Core 0's single logical CPU from warming
-///   workers while leaving all CPUs available for merkle workers.
+///   and pre-drain merkle workers while leaving all remaining logical CPUs available.
 /// - `< 3` allowed fast physical cores (or missing topology): returns `None`.
 #[cfg(any(target_os = "linux", test))]
 fn select_core0_isolation_plan(
@@ -475,7 +476,7 @@ fn select_core0_isolation_plan(
         return Some(Core0IsolationPlan {
             core0_cpu,
             warmer_excluded: vec![core0_cpu],
-            merkle_excluded: Vec::new(),
+            merkle_excluded: vec![core0_cpu],
         });
     }
 
@@ -1455,6 +1456,182 @@ pub mod backend_read_metrics {
     }
 }
 
+/// Default bounded anti-starvation safety cap for [`NewPayloadPriorityFence`].
+///
+/// Normal `engine_newPayload` execution completes in `~15 ms` (`0.12%` of a 12s slot);
+/// capping background yield waits at `200 ms` guarantees background maintenance tasks
+/// (`AutoSfltCoordinator`, single-flight FCU mempool pruning, datadir/RocksDB metrics
+/// samplers) can never starve even under pathological block stalls or back-to-back payload
+/// bursts.
+pub const NEW_PAYLOAD_PRIORITY_FENCE_MAX_WAIT: std::time::Duration =
+    std::time::Duration::from_millis(200);
+
+/// Sleep quantum used by background maintenance threads while yielding to an active
+/// `engine_newPayload` window. Because `NewPayloadPriorityGuard::drop` is strictly wait-free
+/// (a single atomic decrement with zero mutexes, zero condvars, and zero syscalls), background
+/// threads poll `active == 0` at a ~`1 ms` target sleep interval — incurring ~0% CPU while
+/// parked, zero lost-wakeup hazard, prompt cancellation checks, and zero possibility of a
+/// descheduled background thread blocking or priority-inverting `engine_newPayload`.
+const NEW_PAYLOAD_FENCE_POLL_STEP: std::time::Duration = std::time::Duration::from_millis(1);
+
+/// RAII guard marking an active latency-critical `engine_newPayload` execution window on a
+/// [`NewPayloadPriorityFence`].
+///
+/// Strictly wait-free and unwind-safe: acquiring and dropping (including during panic unwind
+/// or task cancellation) execute only a single atomic increment/decrement with **zero
+/// mutexes, zero condvars, zero syscalls, zero allocations, and zero actors**.
+pub struct NewPayloadPriorityGuard<'a> {
+    fence: &'a NewPayloadPriorityFence,
+}
+
+impl Drop for NewPayloadPriorityGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.fence
+            .active
+            .fetch_sub(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Wait-free-on-hot-path cooperative priority fence (`R1`) allowing latency-critical
+/// `engine_newPayload` windows to pre-empt the *start* of dedicated/single-flight background
+/// heavy CPU/IO maintenance work across crates (`ethrex-storage`, `ethrex-blockchain`,
+/// `ethrex-metrics`, `ethrex`) without ever acquiring a mutex or blocking on `newPayload`.
+pub struct NewPayloadPriorityFence {
+    active: std::sync::atomic::AtomicUsize,
+    max_wait: std::time::Duration,
+}
+
+impl NewPayloadPriorityFence {
+    /// Creates a new priority fence with the given bounded anti-starvation cap `max_wait`.
+    pub const fn new(max_wait: std::time::Duration) -> Self {
+        Self {
+            active: std::sync::atomic::AtomicUsize::new(0),
+            max_wait,
+        }
+    }
+
+    /// Marks an active `engine_newPayload` window. Wait-free (`fetch_add(1)`). Dropping the
+    /// returned RAII guard releases the fence wait-freely (`fetch_sub(1)`).
+    #[inline]
+    pub fn enter(&self) -> NewPayloadPriorityGuard<'_> {
+        self.active
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        NewPayloadPriorityGuard { fence: self }
+    }
+
+    /// Returns `true` if at least one `engine_newPayload` window is currently active.
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        self.active.load(std::sync::atomic::Ordering::Acquire) > 0
+    }
+
+    /// Returns the number of active nested `engine_newPayload` guards.
+    #[inline]
+    pub fn active_count(&self) -> usize {
+        self.active.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Returns the bounded anti-starvation safety cap for this fence.
+    #[inline]
+    pub const fn max_wait(&self) -> std::time::Duration {
+        self.max_wait
+    }
+
+    /// Computes a single shared absolute deadline (`Instant::now() + self.max_wait`) for
+    /// multi-phase background operations so successive yield points share one bounded budget
+    /// instead of resetting `max_wait` at each phase.
+    #[inline]
+    pub fn deadline_from_now(&self) -> std::time::Instant {
+        std::time::Instant::now() + self.max_wait
+    }
+
+    /// Yields the current synchronous background thread while an `engine_newPayload` window
+    /// is active, up to `self.max_wait`.
+    ///
+    /// Fast path (no active payload): a single `Acquire` atomic load (~1 ns).
+    /// Returns `true` if the fence is idle upon return, or `false` if the bounded
+    /// anti-starvation safety cap elapsed while a payload remained active.
+    #[inline]
+    pub fn wait_until_idle(&self) -> bool {
+        if self.active.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            return true;
+        }
+        self.wait_until_idle_slow(self.deadline_from_now(), || false)
+    }
+
+    /// Yields the current synchronous background thread while an `engine_newPayload` window
+    /// is active, up to a caller-supplied shared `deadline`.
+    #[inline]
+    pub fn wait_until_idle_before(&self, deadline: std::time::Instant) -> bool {
+        if self.active.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            return true;
+        }
+        self.wait_until_idle_slow(deadline, || false)
+    }
+
+    /// Yields the current synchronous background thread while an `engine_newPayload` window
+    /// is active, breaking out early (within `<= 1 ms`) if `cancel` becomes `true` or
+    /// `self.max_wait` elapses.
+    ///
+    /// Returns `true` if the fence is idle upon return, or `false` if `cancel` fired or the
+    /// bounded safety cap elapsed while a payload remained active.
+    #[inline]
+    pub fn wait_until_idle_or_cancel(&self, cancel: &std::sync::atomic::AtomicBool) -> bool {
+        self.wait_until_idle_or_cancelled(|| cancel.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    /// Yields the current synchronous background thread while an `engine_newPayload` window
+    /// is active, breaking out early (within `<= 1 ms`) if `is_cancelled()` returns `true` or
+    /// `self.max_wait` elapses.
+    #[inline]
+    pub fn wait_until_idle_or_cancelled(&self, is_cancelled: impl Fn() -> bool) -> bool {
+        if self.active.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            return true;
+        }
+        if is_cancelled() {
+            return false;
+        }
+        self.wait_until_idle_slow(self.deadline_from_now(), is_cancelled)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn wait_until_idle_slow(
+        &self,
+        deadline: std::time::Instant,
+        is_cancelled: impl Fn() -> bool,
+    ) -> bool {
+        loop {
+            if self.active.load(std::sync::atomic::Ordering::Acquire) == 0 {
+                return true;
+            }
+            if is_cancelled() {
+                return false;
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            std::thread::sleep(remaining.min(NEW_PAYLOAD_FENCE_POLL_STEP));
+        }
+    }
+}
+
+/// Process-wide [`NewPayloadPriorityFence`] singleton coordinating dedicated/single-flight
+/// background maintenance work (`AutoSfltCoordinator`, FCU mempool pruning, datadir/RocksDB
+/// metrics samplers) with active `engine_newPayload` windows.
+///
+/// Directly `const`-initialized as a `static` (zero `OnceLock` initialization path), making
+/// even the very first `engine_newPayload` call strictly wait-free.
+#[inline]
+pub fn new_payload_priority_fence() -> &'static NewPayloadPriorityFence {
+    static FENCE: NewPayloadPriorityFence =
+        NewPayloadPriorityFence::new(NEW_PAYLOAD_PRIORITY_FENCE_MAX_WAIT);
+    &FENCE
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1528,13 +1705,14 @@ mod tests {
         );
 
         // 3 physical cores (6 threads, e.g. nuc6t 0-2,16-18): picks highest core (2, away from
-        // CPU 0) and excludes only logical CPU 2 from warmer workers while leaving merkle open.
+        // CPU 0) and excludes only logical CPU 2 from warmer and pre-drain merkle workers while
+        // leaving all remaining 5 logical CPUs available.
         assert_eq!(
             select_core0_isolation_plan(&[18, 0, 2, 16, 1, 17], None, &smt32),
             Some(Core0IsolationPlan {
                 core0_cpu: 2,
                 warmer_excluded: vec![2],
-                merkle_excluded: vec![],
+                merkle_excluded: vec![2],
             })
         );
 
@@ -1891,5 +2069,301 @@ mod tests {
         handle
             .join()
             .expect("tls core0 cache test thread completed");
+    }
+
+    #[test]
+    fn new_payload_priority_fence_nested_guards_yield_and_wake_on_last_drop() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        let fence = Arc::new(super::NewPayloadPriorityFence::new(Duration::from_secs(2)));
+        // Uncontended fast path returns immediately.
+        assert!(!fence.is_active());
+        assert!(fence.wait_until_idle());
+
+        let g1 = fence.enter();
+        let g2 = fence.enter();
+        assert_eq!(fence.active_count(), 2);
+
+        let started = Arc::new(AtomicBool::new(false));
+        let resumed = Arc::new(AtomicBool::new(false));
+        let w_fence = Arc::clone(&fence);
+        let w_started = Arc::clone(&started);
+        let w_resumed = Arc::clone(&resumed);
+        let waiter = std::thread::spawn(move || {
+            w_started.store(true, Ordering::Release);
+            let cleared = w_fence.wait_until_idle();
+            w_resumed.store(true, Ordering::Release);
+            cleared
+        });
+
+        while !started.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(15));
+        assert!(
+            !resumed.load(Ordering::Acquire),
+            "waiter must stay parked while two guards are active"
+        );
+
+        // Dropping the outer guard alone must NOT wake the waiter.
+        drop(g1);
+        assert_eq!(fence.active_count(), 1);
+        std::thread::sleep(Duration::from_millis(15));
+        assert!(
+            !resumed.load(Ordering::Acquire),
+            "waiter must stay parked while inner guard is still active"
+        );
+
+        // Dropping the last guard must wake the waiter promptly (well below 2s max_wait).
+        let drop_t0 = Instant::now();
+        drop(g2);
+        assert_eq!(fence.active_count(), 0);
+        let cleared = waiter.join().expect("waiter thread joined");
+        assert!(cleared, "waiter should observe fence cleared");
+        assert!(
+            drop_t0.elapsed() < Duration::from_millis(500),
+            "waiter must wake promptly on last guard drop, took {:?}",
+            drop_t0.elapsed()
+        );
+    }
+
+    #[test]
+    fn new_payload_priority_fence_releases_and_wakes_waiter_on_panic_unwind() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        let fence = Arc::new(super::NewPayloadPriorityFence::new(Duration::from_secs(2)));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (panic_tx, panic_rx) = std::sync::mpsc::channel();
+
+        let holder_fence = Arc::clone(&fence);
+        let holder = std::thread::spawn(move || {
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _guard = holder_fence.enter();
+                let _ = entered_tx.send(());
+                let _ = panic_rx.recv();
+                panic!("simulated newPayload panic");
+            }));
+            assert!(res.is_err());
+        });
+
+        entered_rx.recv().expect("holder entered guard");
+        assert_eq!(fence.active_count(), 1);
+
+        let waiter_started = Arc::new(AtomicBool::new(false));
+        let waiter_done = Arc::new(AtomicBool::new(false));
+        let w_fence = Arc::clone(&fence);
+        let w_started = Arc::clone(&waiter_started);
+        let w_done = Arc::clone(&waiter_done);
+        let waiter = std::thread::spawn(move || {
+            w_started.store(true, Ordering::Release);
+            let cleared = w_fence.wait_until_idle();
+            w_done.store(true, Ordering::Release);
+            cleared
+        });
+
+        while !waiter_started.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(15));
+        assert!(
+            !waiter_done.load(Ordering::Acquire),
+            "waiter must remain parked while holder still holds guard before panic"
+        );
+        // Trigger panic unwind; RAII Drop must clear active count and wake the waiter.
+        let _ = panic_tx.send(());
+        holder.join().expect("holder joined");
+        let cleared = waiter.join().expect("waiter joined");
+        assert!(cleared, "panic unwind must release fence and wake waiter");
+        assert_eq!(fence.active_count(), 0);
+    }
+
+    #[test]
+    fn new_payload_priority_fence_anti_starvation_cap_breaks_stalled_and_turnover_guards() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        // Case 1: single stalled guard held longer than `max_wait`.
+        let fence = Arc::new(super::NewPayloadPriorityFence::new(Duration::from_millis(
+            25,
+        )));
+        let _stalled = fence.enter();
+        let t0 = Instant::now();
+        let cleared = fence.wait_until_idle();
+        assert!(!cleared, "stalled guard must trip bounded safety timeout");
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "bounded safety timeout must not block indefinitely"
+        );
+        drop(_stalled);
+
+        // Case 2: continuous overlapping guard turnover (`active >= 1` at all times, zero idle
+        // gaps) must strictly trip the bounded `max_wait` safety cap and return `false`.
+        let stop = Arc::new(AtomicBool::new(false));
+        let s_fence = Arc::clone(&fence);
+        let s_stop = Arc::clone(&stop);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let spinner = std::thread::spawn(move || {
+            let mut g1 = Some(s_fence.enter());
+            let mut g2 = Some(s_fence.enter());
+            let _ = tx.send(());
+            while !s_stop.load(Ordering::Relaxed) {
+                drop(g1.take());
+                g1 = Some(s_fence.enter());
+                drop(g2.take());
+                g2 = Some(s_fence.enter());
+                std::thread::yield_now();
+            }
+            drop(g1);
+            drop(g2);
+        });
+        rx.recv().expect("spinner started");
+        let t1 = Instant::now();
+        let cleared = fence.wait_until_idle();
+        let elapsed = t1.elapsed();
+        assert!(
+            !cleared,
+            "overlapping continuous guard turnover must return false on anti-starvation timeout"
+        );
+        assert!(
+            elapsed >= fence.max_wait(),
+            "waiter must not return before max_wait while overlapping guards stay active ({elapsed:?})"
+        );
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "waiter must exit promptly after max_wait under continuous guard turnover, took {elapsed:?}"
+        );
+        stop.store(true, Ordering::Relaxed);
+        spinner.join().expect("spinner joined");
+        assert_eq!(fence.active_count(), 0);
+
+        // Case 3: shared deadline across multi-phase `wait_until_idle_before` calls never
+        // resets the bounded budget (`10 * 25 ms = 250 ms` if reset vs `~25 ms` when shared).
+        let _held = fence.enter();
+        let shared_deadline = fence.deadline_from_now();
+        let t2 = Instant::now();
+        for _ in 0..10 {
+            assert!(!fence.wait_until_idle_before(shared_deadline));
+        }
+        assert!(
+            t2.elapsed() < Duration::from_millis(120),
+            "multi-phase shared deadline must not reset max_wait across phases, took {:?}",
+            t2.elapsed()
+        );
+    }
+
+    #[test]
+    fn new_payload_priority_fence_cancel_token_unblocks_promptly() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        let fence = Arc::new(super::NewPayloadPriorityFence::new(Duration::from_secs(5)));
+        let _held = fence.enter();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let started = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicBool::new(false));
+        let w_fence = Arc::clone(&fence);
+        let w_cancel = Arc::clone(&cancel);
+        let w_started = Arc::clone(&started);
+        let w_done = Arc::clone(&done);
+        let waiter = std::thread::spawn(move || {
+            w_started.store(true, Ordering::Release);
+            let cleared = w_fence.wait_until_idle_or_cancel(&w_cancel);
+            w_done.store(true, Ordering::Release);
+            cleared
+        });
+        while !started.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(15));
+        assert!(
+            !done.load(Ordering::Acquire),
+            "waiter must remain parked in slow path before cancel fires"
+        );
+        let cancel_at = Instant::now();
+        cancel.store(true, Ordering::Release);
+        let cleared = waiter.join().expect("waiter joined");
+        let after_cancel = cancel_at.elapsed();
+        assert!(!cleared, "cancelled wait while active must return false");
+        assert!(
+            after_cancel < Duration::from_millis(100),
+            "cancel token must unblock promptly well before 5s max_wait, took {after_cancel:?}"
+        );
+    }
+
+    #[test]
+    fn new_payload_priority_fence_concurrent_burst_zero_lost_wakeups() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Barrier};
+        use std::time::{Duration, Instant};
+
+        let fence = Arc::new(super::NewPayloadPriorityFence::new(Duration::from_secs(5)));
+        let done = Arc::new(AtomicBool::new(false));
+        // Synchronize all 4 drivers + 8 waiters so they genuinely overlap on the fence.
+        let start_barrier = Arc::new(Barrier::new(12));
+
+        // 4 concurrent payload enter/drop threads hammering rapid short windows.
+        let mut drivers = Vec::new();
+        for _ in 0..4 {
+            let f = Arc::clone(&fence);
+            let b = Arc::clone(&start_barrier);
+            drivers.push(std::thread::spawn(move || {
+                b.wait();
+                for _ in 0..100 {
+                    let _g = f.enter();
+                    std::thread::yield_now();
+                }
+            }));
+        }
+
+        // 8 concurrent background waiter threads waiting repeatedly until drivers finish.
+        // Assert BOTH `cleared == true`, per-wait elapsed `< 500 ms` (well below 5s safety cap),
+        // and that EVERY waiter individually completes at least one wait.
+        let mut waiters = Vec::new();
+        for _ in 0..8 {
+            let f = Arc::clone(&fence);
+            let d = Arc::clone(&done);
+            let b = Arc::clone(&start_barrier);
+            waiters.push(std::thread::spawn(move || {
+                b.wait();
+                let mut my_waits = 0usize;
+                loop {
+                    let t0 = Instant::now();
+                    let cleared = f.wait_until_idle();
+                    let elapsed = t0.elapsed();
+                    assert!(
+                        cleared,
+                        "short burst windows must never hit 5s timeout (elapsed={elapsed:?})"
+                    );
+                    assert!(
+                        elapsed < Duration::from_millis(500),
+                        "waiter must wake promptly after short burst window (elapsed={elapsed:?})"
+                    );
+                    my_waits += 1;
+                    if d.load(Ordering::Acquire) {
+                        break;
+                    }
+                }
+                my_waits
+            }));
+        }
+
+        for h in drivers {
+            h.join().expect("driver joined");
+        }
+        done.store(true, Ordering::Release);
+        for h in waiters {
+            let my_waits = h.join().expect("waiter joined");
+            assert!(
+                my_waits >= 1,
+                "every waiter must complete at least one wait"
+            );
+        }
+        assert_eq!(fence.active_count(), 0);
     }
 }

@@ -1,5 +1,5 @@
 use super::{
-    codec::RLPxCodec,
+    codec::{AwaitedResponses, RLPxCodec},
     server::{Initiator, Receiver},
 };
 #[cfg(feature = "l2")]
@@ -124,6 +124,7 @@ pub(crate) async fn perform(
     state: ConnectionState,
     eth_version: Arc<RwLock<EthCapVersion>>,
     snap_version: Arc<RwLock<Option<SnapCapVersion>>>,
+    awaited_responses: Arc<std::sync::Mutex<AwaitedResponses>>,
 ) -> Result<
     (
         Established,
@@ -155,7 +156,8 @@ pub(crate) async fn perform(
                 hashed_nonces,
                 eth_version,
                 snap_version,
-            )?;
+            )?
+            .with_awaited_responses(Arc::clone(&awaited_responses));
             trace!(peer=%node, "Completed handshake as initiator");
             let peer_socket = Arc::new(stream);
             let framed = Framed::new(ArcTcpStream(Arc::clone(&peer_socket)), codec);
@@ -183,7 +185,8 @@ pub(crate) async fn perform(
                 hashed_nonces,
                 eth_version,
                 snap_version,
-            )?;
+            )?
+            .with_awaited_responses(Arc::clone(&awaited_responses));
             let node = Node::new(
                 peer_addr.ip(),
                 peer_addr.port(),
@@ -224,6 +227,7 @@ pub(crate) async fn perform(
             signer: context.signer,
             outbound_tx,
             outbound_writer_timed_out,
+            awaited_responses,
             snap_serving_limiter: context.snap_serving_limiter.clone(),
             eth_serving_limiter: context.eth_serving_limiter.clone(),
             cells_serving_limiter: context.cells_serving_limiter.clone(),
