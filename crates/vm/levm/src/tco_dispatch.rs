@@ -71,6 +71,7 @@ const STACK_BYTES: isize = (STACK_LIMIT as isize) * WORD_BYTES;
 const FORK_SHANGHAI: u8 = 0;
 const FORK_CANCUN: u8 = 1;
 const FORK_OSAKA: u8 = 2;
+const FORK_HEGOTA: u8 = 3;
 
 const CANCEL_NONE: u8 = 0;
 const CANCEL_ATOMIC: u8 = 1;
@@ -2554,6 +2555,56 @@ extern "rust-preserve-none" fn op_keccak256(
     bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
 }
 
+extern "rust-preserve-none" fn op_keccakf1600(
+    vm: *mut VM<'_>,
+    code_ptr: *const u8,
+    ip: *const u8,
+    gas_rem: i64,
+    sp_bytes: isize,
+    stack_end: *mut U256,
+    table: *const TcoHandler,
+) -> TcoExit {
+    if sp_bytes < 0 {
+        unsafe {
+            if *addr_of!((*vm).tco_cache.is_native_keccak) {
+                let offset_u256 = *slot_ptr(stack_end, sp_bytes);
+                if (offset_u256.0[1] | offset_u256.0[2] | offset_u256.0[3]) == 0 {
+                    let off = offset_u256.0[0];
+                    let mem = &mut *addr_of_mut!((*vm).current_call_frame.memory);
+                    let mem_len = mem.len() as u64;
+                    if off <= u64::from(u32::MAX)
+                        && mem_len
+                            .checked_sub(gas_cost::KECCAKF1600_STATE_BYTES)
+                            .is_some_and(|last| off <= last)
+                    {
+                        const STATIC_COST: i64 = gas_cost::KECCAKF1600_STATIC as i64;
+                        if gas_rem >= STATIC_COST {
+                            let base = mem.cached_base.add(off as usize);
+                            let mut buf = [0u8; 200];
+                            core::ptr::copy_nonoverlapping(base, buf.as_mut_ptr(), 200);
+                            let mut lanes =
+                                crate::opcode_handlers::keccak::decode_keccak_state(&buf);
+                            ethrex_crypto::keccak::keccak_f1600(&mut lanes);
+                            let out = crate::opcode_handlers::keccak::encode_keccak_state(&lanes);
+                            core::ptr::copy_nonoverlapping(out.as_ptr(), base, 200);
+                            dispatch_next!(
+                                vm,
+                                code_ptr,
+                                ip,
+                                gas_rem - STATIC_COST,
+                                sp_bytes + WORD_BYTES,
+                                stack_end,
+                                table
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+    bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
+}
+
 #[inline(never)]
 unsafe fn sload_warm_lookup(vm: *mut VM<'_>, slot_u256: U256) -> Option<U256> {
     unsafe {
@@ -3059,6 +3110,9 @@ const fn build_table<const FORK_TIER: u8, const CANCEL_MODE: u8>() -> [TcoHandle
         t[0x1E] = TcoHandler(op_clz);
     }
     t[0x20] = TcoHandler(op_keccak256);
+    if FORK_TIER >= FORK_HEGOTA {
+        t[0x21] = TcoHandler(op_keccakf1600);
+    }
 
     t[0x30] = TcoHandler(op_address);
     t[0x32] = TcoHandler(op_origin);
@@ -3179,19 +3233,30 @@ const fn build_table<const FORK_TIER: u8, const CANCEL_MODE: u8>() -> [TcoHandle
 static TCO_TABLE_SHANGHAI: [TcoHandler; 256] = build_table::<FORK_SHANGHAI, CANCEL_NONE>();
 static TCO_TABLE_CANCUN: [TcoHandler; 256] = build_table::<FORK_CANCUN, CANCEL_NONE>();
 static TCO_TABLE_OSAKA: [TcoHandler; 256] = build_table::<FORK_OSAKA, CANCEL_NONE>();
+static TCO_TABLE_HEGOTA: [TcoHandler; 256] = build_table::<FORK_HEGOTA, CANCEL_NONE>();
 static TCO_TABLE_SHANGHAI_ATOMIC_CANCEL: [TcoHandler; 256] =
     build_table::<FORK_SHANGHAI, CANCEL_ATOMIC>();
 static TCO_TABLE_CANCUN_ATOMIC_CANCEL: [TcoHandler; 256] =
     build_table::<FORK_CANCUN, CANCEL_ATOMIC>();
 static TCO_TABLE_OSAKA_ATOMIC_CANCEL: [TcoHandler; 256] =
     build_table::<FORK_OSAKA, CANCEL_ATOMIC>();
+static TCO_TABLE_HEGOTA_ATOMIC_CANCEL: [TcoHandler; 256] =
+    build_table::<FORK_HEGOTA, CANCEL_ATOMIC>();
 static TCO_TABLE_SHANGHAI_CANCEL: [TcoHandler; 256] =
     build_table::<FORK_SHANGHAI, CANCEL_CALLBACK>();
 static TCO_TABLE_CANCUN_CANCEL: [TcoHandler; 256] = build_table::<FORK_CANCUN, CANCEL_CALLBACK>();
 static TCO_TABLE_OSAKA_CANCEL: [TcoHandler; 256] = build_table::<FORK_OSAKA, CANCEL_CALLBACK>();
+static TCO_TABLE_HEGOTA_CANCEL: [TcoHandler; 256] = build_table::<FORK_HEGOTA, CANCEL_CALLBACK>();
 
 #[inline(always)]
 fn select_tco_table(fork: Fork, cancel_mode: u8) -> *const TcoHandler {
+    if fork >= Fork::Hegota {
+        return match cancel_mode {
+            CANCEL_NONE => TCO_TABLE_HEGOTA.as_ptr(),
+            CANCEL_ATOMIC => TCO_TABLE_HEGOTA_ATOMIC_CANCEL.as_ptr(),
+            _ => TCO_TABLE_HEGOTA_CANCEL.as_ptr(),
+        };
+    }
     match (fork >= Fork::Osaka, fork >= Fork::Cancun, cancel_mode) {
         (true, _, CANCEL_NONE) => TCO_TABLE_OSAKA.as_ptr(),
         (true, _, CANCEL_ATOMIC) => TCO_TABLE_OSAKA_ATOMIC_CANCEL.as_ptr(),

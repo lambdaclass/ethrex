@@ -1157,6 +1157,20 @@ mod tests {
     /// (enabling basic-block fusion) and once with `H256::zero()` (bypassing fusion), asserting
     /// identical `ExecutionReport` (exit reason, `gas_used`, and `output`).
     fn assert_fused_matches_unfused(bytecode: &[u8], gas_limit: u64, calldata: &[u8]) {
+        assert_fused_matches_unfused_on_fork(
+            bytecode,
+            gas_limit,
+            calldata,
+            ethrex_common::types::Fork::Prague,
+        );
+    }
+
+    fn assert_fused_matches_unfused_on_fork(
+        bytecode: &[u8],
+        gas_limit: u64,
+        calldata: &[u8],
+        fork: ethrex_common::types::Fork,
+    ) {
         use crate::{
             Environment,
             db::{Database, gen_db::GeneralizedDatabase},
@@ -1167,8 +1181,7 @@ mod tests {
         use ethrex_common::{
             Address,
             types::{
-                AccountState, ChainConfig, CodeMetadata, EIP1559Transaction, Fork, Transaction,
-                TxKind,
+                AccountState, ChainConfig, CodeMetadata, EIP1559Transaction, Transaction, TxKind,
             },
         };
         use ethrex_crypto::NativeCrypto;
@@ -1257,7 +1270,7 @@ mod tests {
                 gas_price: U256::from(17_000_000_000u64),
                 ..Default::default()
             };
-            env.config.fork = Fork::Prague;
+            env.config.fork = fork;
             let mut vm = VM::new(
                 env,
                 &mut db,
@@ -1430,5 +1443,30 @@ mod tests {
         assert_fused_matches_unfused(&oog_ternary, 21_010, &[]);
         // Suppress unused mut warning if we keep Vec literal uniform.
         code.clear();
+    }
+
+    #[test]
+    fn keccakf1600_terminates_pure_block_fusion() {
+        // 0x21 writes 200 bytes to memory and must never be classified as pure.
+        assert!(
+            classify_pure_op(0x21).is_none(),
+            "KECCAKF1600 must terminate pure-block fusion"
+        );
+        let code = vec![
+            0x60, 0x01, 0x5F, 0x53, // MSTORE8(0, 0x01)
+            0x60, 0x80, 0x60, 0x87, 0x53, // MSTORE8(135, 0x80)
+            0x5F, 0x21, // KECCAKF1600(0)
+            0x5F, 0x51, // MLOAD(0) -> keccak256("")
+            0x59, // MSIZE -> 224
+            0x60, 0x20, 0x52, // MSTORE(32, MSIZE)
+            0x5F, 0x52, // MSTORE(0, MLOAD(0))
+            0x60, 0x40, 0x5F, 0xF3, // RETURN(0, 64)
+        ];
+        assert_fused_matches_unfused_on_fork(
+            &code,
+            200_000,
+            &[],
+            ethrex_common::types::Fork::Hegota,
+        );
     }
 }

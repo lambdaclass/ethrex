@@ -43,6 +43,26 @@ pub const SHR: u64 = 3;
 pub const SAR: u64 = 3;
 pub const KECCAK25_STATIC: u64 = 30;
 pub const KECCAK25_DYNAMIC_BASE: u64 = 6;
+pub const KECCAKF1600_STATIC: u64 = 60;
+pub const KECCAKF1600_STATE_BYTES: u64 = 200;
+
+/// Computes `(offset, end, total_gas)` for `KECCAKF1600` (`0x21`) over `[offset, offset + 200)`
+/// using exact checked arithmetic. Any offset or expansion overflow maps to `OutOfGas`.
+#[inline]
+pub fn keccakf1600(offset: U256, current_memory_size: u64) -> Result<(u64, u64, u64), VMError> {
+    let offset_u64 = u64::try_from(offset).map_err(|_| OutOfGas)?;
+    let end_u64 = offset_u64
+        .checked_add(KECCAKF1600_STATE_BYTES)
+        .ok_or(OutOfGas)?;
+    let gas = if end_u64 <= current_memory_size {
+        KECCAKF1600_STATIC
+    } else {
+        let new_memory_size = end_u64.checked_next_multiple_of(32).ok_or(OutOfGas)?;
+        let mem_exp = memory::expansion_cost_u64(new_memory_size, current_memory_size)?;
+        KECCAKF1600_STATIC.checked_add(mem_exp).ok_or(OutOfGas)?
+    };
+    Ok((offset_u64, end_u64, gas))
+}
 pub const CALLDATALOAD: u64 = 3;
 pub const CALLDATASIZE: u64 = 2;
 pub const CALLDATACOPY_STATIC: u64 = 3;

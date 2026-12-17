@@ -493,6 +493,12 @@ fn cases(fork: Fork, op: u8) -> Vec<Case> {
             ok(g::keccak256(32, 0, 32)),
             Some(ok(g::keccak256(32, 32, 32))),
         )],
+        0x21 => vec![exact(
+            "KECCAKF1600",
+            vals(&[0]),
+            ok(g::keccakf1600(U256::zero(), 0).map(|(_, _, gas)| gas)),
+            Some(ok(g::keccakf1600(U256::zero(), 224).map(|(_, _, gas)| gas))),
+        )],
         0x30 => vec![pure("ADDRESS", &[], g::ADDRESS)],
         0x31 => vec![exact(
             "BALANCE",
@@ -1054,7 +1060,7 @@ fn introduced_in(op: u8) -> Option<Fork> {
         0x49 | 0x4A | 0x5C | 0x5D | 0x5E => Some(Fork::Cancun),
         0x1E => Some(Fork::Osaka),
         0x4B | 0xE6 | 0xE7 | 0xE8 => Some(Fork::Amsterdam),
-        0xA7 | 0xAA | 0xB0..=0xB4 => Some(Fork::Hegota),
+        0x21 | 0xA7 | 0xAA | 0xB0..=0xB4 => Some(Fork::Hegota),
         _ => None,
     }
 }

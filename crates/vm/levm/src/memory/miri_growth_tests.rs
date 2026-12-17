@@ -318,8 +318,8 @@ enum Dispatch {
     Traced,
 }
 
-/// Runs a call to `ENTRY` (whose code is `entry`) and returns (success, output).
-fn run(entry: &[u8], dispatch: Dispatch) -> (bool, Vec<u8>) {
+/// Runs a call to `ENTRY` (whose code is `entry`) on `fork` and returns (success, output).
+fn run_on_fork(entry: &[u8], dispatch: Dispatch, fork: Fork) -> (bool, Vec<u8>) {
     let code = |bc: Vec<u8>| {
         let hash = H256(ethrex_crypto::keccak::keccak_hash(&bc));
         Code::from_bytecode_unchecked(Bytes::from(bc), hash)
@@ -352,8 +352,7 @@ fn run(entry: &[u8], dispatch: Dispatch) -> (bool, Vec<u8>) {
         chain_id: U256::from(1),
         ..Default::default()
     };
-    // Prague: has MCOPY, and is >= Shanghai, so `VM::execute` takes the TCO loop.
-    env.config.fork = Fork::Prague;
+    env.config.fork = fork;
     let mut vm = VM::new(
         env,
         &mut db,
@@ -401,18 +400,23 @@ fn run(entry: &[u8], dispatch: Dispatch) -> (bool, Vec<u8>) {
     }
 }
 
-/// Runs `entry` on every dispatch loop and checks each against the expected result.
-fn assert_all_dispatches(entry: &[u8], success: bool, output: &[u8]) {
+/// Runs `entry` on every dispatch loop at `fork` and checks each against the expected result.
+fn assert_all_dispatches_on_fork(entry: &[u8], fork: Fork, success: bool, output: &[u8]) {
     for dispatch in [
         Dispatch::Default,
         #[cfg(not(feature = "perf_opcode_timings"))]
         Dispatch::Fast,
         Dispatch::Traced,
     ] {
-        let (ok, out) = run(entry, dispatch);
-        assert_eq!(ok, success, "{dispatch:?}: success");
-        assert_eq!(out, output, "{dispatch:?}: output");
+        let (ok, out) = run_on_fork(entry, dispatch, fork);
+        assert_eq!(ok, success, "{fork:?} {dispatch:?}: success");
+        assert_eq!(out, output, "{fork:?} {dispatch:?}: output");
     }
+}
+
+/// Runs `entry` on every dispatch loop at Prague and checks each against the expected result.
+fn assert_all_dispatches(entry: &[u8], success: bool, output: &[u8]) {
+    assert_all_dispatches_on_fork(entry, Fork::Prague, success, output);
 }
 
 #[test]
@@ -530,4 +534,38 @@ fn nested_frames_all_see_reallocation_by_grandchild() {
         .ret(0, 0x80);
     let expected = [word(0xB0), word(0xD0), word(0xB0), word(0xA5)].concat();
     assert_all_dispatches(&entry, true, &expected);
+}
+
+#[test]
+fn keccakf1600_growth_reallocation_and_unaligned_cached_access() {
+    // 1. Expand memory via KECCAKF1600(25) from empty memory (MSIZE = 256).
+    // 2. Call CHILD_RETURNS to force backing Vec reallocation past capacity.
+    // 3. Run in-bounds cached KECCAKF1600(25) again and return all 256 bytes, verifying
+    //    both the chained permutation output and that prefix/suffix canaries stay untouched.
+    let mut expected = vec![0xFFu8; 256];
+    let mut state = [0u64; 25];
+    ethrex_crypto::keccak::keccak_f1600(&mut state);
+    ethrex_crypto::keccak::keccak_f1600(&mut state);
+    let out_bytes = crate::opcode_handlers::keccak::encode_keccak_state(&state);
+    expected[25..225].copy_from_slice(&out_bytes);
+
+    let mut asm = Asm::default().push(25).op(0x21); // cold growth: MSIZE = 256
+    for i in 0..25u64 {
+        asm = asm.mstore8(i, 0xFF);
+    }
+    for i in 225..256u64 {
+        asm = asm.mstore8(i, 0xFF);
+    }
+    let entry = asm
+        .call(CHILD_RETURNS, 0, 0) // reallocates shared backing Vec
+        .push(25)
+        .op(0x21) // cached in-bounds unaligned KECCAKF1600 after reallocation
+        .ret(0, 256);
+
+    assert_all_dispatches_on_fork(&entry, Fork::Hegota, true, &expected);
+
+    // Pre-Hegota forks (Osaka, Amsterdam) must reject 0x21 on every dispatch loop.
+    let pre_fork_probe = Asm::default().push(0).op(0x21).op(0x00);
+    assert_all_dispatches_on_fork(&pre_fork_probe.0, Fork::Osaka, false, &[]);
+    assert_all_dispatches_on_fork(&pre_fork_probe.0, Fork::Amsterdam, false, &[]);
 }

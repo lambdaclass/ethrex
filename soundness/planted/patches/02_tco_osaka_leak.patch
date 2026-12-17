@@ -1,0 +1,12 @@
+# Expect: inv_keccakf_02_tco_pre_hegota_in_bounds_isolation
+--- a/crates/vm/levm/src/tco_dispatch.rs
++++ b/crates/vm/levm/src/tco_dispatch.rs
+@@ -3110,7 +3110,7 @@
+         t[0x1E] = TcoHandler(op_clz);
+     }
+     t[0x20] = TcoHandler(op_keccak256);
+-    if FORK_TIER >= FORK_HEGOTA {
++    if FORK_TIER >= FORK_OSAKA {
+         t[0x21] = TcoHandler(op_keccakf1600);
+     }
+ 

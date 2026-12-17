@@ -1,0 +1,16 @@
+# Expect: inv_keccakf_09_unaligned_offsets_and_exact_200b_write_footprint
+--- a/crates/vm/levm/src/opcode_handlers/keccak.rs
++++ b/crates/vm/levm/src/opcode_handlers/keccak.rs
+@@ -380,9 +380,11 @@
+             let mut lanes = decode_keccak_state(&state_bytes);
+             ethrex_crypto::keccak::keccak_f1600(&mut lanes);
+             let out_bytes = encode_keccak_state(&lanes);
++            let mut over = [0u8; 201];
++            over[..200].copy_from_slice(&out_bytes);
+             vm.current_call_frame
+                 .memory
+-                .store_data(offset, &out_bytes)?;
++                .store_data(offset, &over)?;
+             vm.current_call_frame.increase_consumed_gas(gas)?;
+             let _ = vm.current_call_frame.stack.pop::<1>()?;
+             return Ok(OpcodeResult::Continue);

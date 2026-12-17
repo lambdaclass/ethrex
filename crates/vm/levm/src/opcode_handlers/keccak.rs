@@ -1,7 +1,8 @@
-//! # Keccak256 operations
+//! # Keccak operations
 //!
 //! Includes the following opcodes:
-//!   - `KECCAK256`
+//!   - `KECCAK256` (`0x20`)
+//!   - `KECCAKF1600` (`0x21`)
 
 use crate::{
     errors::{OpcodeResult, VMError},
@@ -31,6 +32,68 @@ fn keccak_native(bytes: &[u8]) -> [u8; 32] {
     match <&[u8; 64]>::try_from(bytes) {
         Ok(input) => keccak64(input, |input| ethrex_crypto::keccak::keccak_hash(input)).0,
         Err(_) => ethrex_crypto::keccak::keccak_hash(bytes),
+    }
+}
+
+/// Size in bytes of the Keccak-f[1600] state (`25 * 8 = 200`).
+const KECCAKF1600_STATE_LEN: usize = 200;
+
+/// Explicitly decodes a 200-byte EVM memory slice into 25 little-endian 64-bit lanes
+/// (`A[x][y] = lanes[x + 5 * y]`) without alignment or host-endianness assumptions.
+#[inline(always)]
+pub(crate) fn decode_keccak_state(bytes: &[u8; KECCAKF1600_STATE_LEN]) -> [u64; 25] {
+    let mut lanes = [0u64; 25];
+    let (chunks, _) = bytes.as_chunks::<8>();
+    for (lane, chunk) in lanes.iter_mut().zip(chunks) {
+        *lane = u64::from_le_bytes(*chunk);
+    }
+    lanes
+}
+
+/// Explicitly encodes 25 little-endian 64-bit lanes back into a 200-byte array.
+#[inline(always)]
+pub(crate) fn encode_keccak_state(lanes: &[u64; 25]) -> [u8; KECCAKF1600_STATE_LEN] {
+    let mut bytes = [0u8; KECCAKF1600_STATE_LEN];
+    let (chunks, _) = bytes.as_chunks_mut::<8>();
+    for (chunk, lane) in chunks.iter_mut().zip(lanes) {
+        *chunk = lane.to_le_bytes();
+    }
+    bytes
+}
+
+/// Rolls back speculative memory expansion, PC advancement, uncommitted trace entries, and
+/// (when external `Memory` clones exist) any live-frame bytes mutated through a retained alias
+/// if a custom `Crypto` provider panics or a post-callback memory refresh/write fails.
+struct KeccakUnwindGuard<'a> {
+    call_frame: &'a mut crate::call_frame::CallFrame,
+    opcode_tracer: &'a mut crate::opcode_tracer::LevmOpcodeTracer,
+    restore_len: Option<usize>,
+    restore_live_bytes: Option<(usize, Vec<u8>)>,
+    completed: bool,
+}
+
+impl Drop for KeccakUnwindGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        if !self.completed {
+            if let Some(old_len) = self.restore_len {
+                self.call_frame.memory.len = old_len;
+            }
+            if let Some((base, ref saved)) = self.restore_live_bytes
+                && let Ok(mut buf) = self.call_frame.memory.buffer.try_borrow_mut()
+            {
+                let end = base.saturating_add(saved.len());
+                if let Some(dst) = buf.get_mut(base..end) {
+                    dst.copy_from_slice(saved);
+                }
+            }
+            self.call_frame.pc = self.call_frame.pc.saturating_sub(1);
+            self.opcode_tracer.rollback_last_step();
+        }
+        // Truncates backing buffer back to `current_base + memory.len` (stripping any
+        // rolled-back growth or callback-appended tail past `old_len`) and refreshes
+        // `cached_base` without allocating.
+        self.call_frame.memory.refresh_cached_base_no_alloc();
     }
 }
 
@@ -126,28 +189,6 @@ impl OpcodeHandler for OpKeccak256Handler {
         // Custom `Crypto` provider: defer gas and stack commit until after `Crypto::keccak256`
         // returns so catching a panic leaves an exact, retryable pre-instruction checkpoint
         // (including rolling back any uncommitted `opcode_tracer` pre-step entry).
-        struct KeccakUnwindGuard<'a> {
-            call_frame: &'a mut crate::call_frame::CallFrame,
-            opcode_tracer: &'a mut crate::opcode_tracer::LevmOpcodeTracer,
-            restore_len: Option<usize>,
-            completed: bool,
-        }
-        impl Drop for KeccakUnwindGuard<'_> {
-            #[inline]
-            fn drop(&mut self) {
-                if !self.completed {
-                    if let Some(old_len) = self.restore_len {
-                        self.call_frame.memory.len = old_len;
-                    }
-                    self.call_frame.pc = self.call_frame.pc.saturating_sub(1);
-                    self.opcode_tracer.rollback_last_step();
-                }
-                // Truncates backing buffer back to `current_base + memory.len` (stripping any
-                // rolled-back growth or callback-appended tail past `old_len`) and refreshes
-                // `cached_base` without allocating.
-                self.call_frame.memory.refresh_cached_base_no_alloc();
-            }
-        }
 
         // When `has_external_memory_clones()` proves no external `Rc`/`Weak` clone of
         // `Memory::buffer` exists (covers all zkVM guest providers and normal execution), hash
@@ -171,6 +212,7 @@ impl OpcodeHandler for OpKeccak256Handler {
                 call_frame: &mut vm.current_call_frame,
                 opcode_tracer: &mut vm.opcode_tracer,
                 restore_len: Some(mem_len),
+                restore_live_bytes: None,
                 completed: false,
             };
             let out = {
@@ -216,6 +258,7 @@ impl OpcodeHandler for OpKeccak256Handler {
                     call_frame: &mut vm.current_call_frame,
                     opcode_tracer: &mut vm.opcode_tracer,
                     restore_len: Some(mem_len),
+                    restore_live_bytes: None,
                     completed: false,
                 };
                 let mut stack_buf = [0u8; STACK_BUF_LEN];
@@ -259,6 +302,7 @@ impl OpcodeHandler for OpKeccak256Handler {
                     call_frame: &mut vm.current_call_frame,
                     opcode_tracer: &mut vm.opcode_tracer,
                     restore_len: Some(mem_len),
+                    restore_live_bytes: None,
                     completed: false,
                 };
                 copy_resized(&guard.call_frame.memory, &mut scratch.buf)?;
@@ -272,6 +316,136 @@ impl OpcodeHandler for OpKeccak256Handler {
         vm.current_call_frame.increase_consumed_gas(gas)?;
         let _ = vm.current_call_frame.stack.pop::<1>()?;
         *vm.current_call_frame.stack.top_mut()? = u256_from_big_endian_const(digest);
+
+        Ok(OpcodeResult::Continue)
+    }
+}
+
+pub struct OpKeccakF1600Handler;
+impl OpcodeHandler for OpKeccakF1600Handler {
+    #[inline(always)]
+    fn eval(vm: &mut VM<'_>) -> Result<OpcodeResult, VMError> {
+        // Peek operand without popping so stack underflow is checked first and custom-provider
+        // panics leave an exact, retryable pre-instruction checkpoint.
+        let &[offset_val] = vm.current_call_frame.stack.peek::<1>()?;
+
+        let mem_len = vm.current_call_frame.memory.len();
+        let mem_len_u64 =
+            u64::try_from(mem_len).map_err(|_| crate::errors::InternalError::TypeConversion)?;
+        let (offset_u64, end_u64, gas) = gas_cost::keccakf1600(offset_val, mem_len_u64)?;
+
+        // Check gas BEFORE host-capacity `usize` conversion or any memory mutation so OOG
+        // never expands or modifies memory and never diverges across 32-bit / 64-bit hosts.
+        if vm.current_call_frame.check_gas(gas).is_err() {
+            let _ = vm.current_call_frame.increase_consumed_gas(gas);
+            return Err(crate::errors::ExceptionalHalt::OutOfGas.into());
+        }
+
+        let host_cap_err = || {
+            VMError::from(crate::errors::InternalError::Custom(
+                "EVM memory size exceeds host capacity".to_owned(),
+            ))
+        };
+        let offset = usize::try_from(offset_u64).map_err(|_| host_cap_err())?;
+        let end = usize::try_from(end_u64).map_err(|_| host_cap_err())?;
+        if end > mem_len {
+            let new_mem_size_u64 = end_u64
+                .checked_next_multiple_of(32)
+                .ok_or(crate::errors::ExceptionalHalt::OutOfGas)?;
+            let max_vec_len = usize::try_from(isize::MAX).unwrap_or(usize::MAX / 2);
+            let new_mem_size = usize::try_from(new_mem_size_u64).map_err(|_| host_cap_err())?;
+            let target_len = mem_len.max(new_mem_size);
+            if target_len > max_vec_len.saturating_sub(vm.current_call_frame.memory.current_base())
+            {
+                return Err(host_cap_err());
+            }
+        }
+
+        let borrow_err = || {
+            VMError::from(crate::errors::InternalError::Custom(
+                "memory buffer is currently borrowed".to_owned(),
+            ))
+        };
+
+        let copy_state =
+            |memory: &crate::memory::Memory| -> Result<[u8; KECCAKF1600_STATE_LEN], VMError> {
+                let start = memory
+                    .current_base()
+                    .checked_add(offset)
+                    .ok_or(crate::errors::ExceptionalHalt::OutOfBounds)?;
+                let slice_end = start
+                    .checked_add(KECCAKF1600_STATE_LEN)
+                    .ok_or(crate::errors::ExceptionalHalt::OutOfBounds)?;
+                let buf = memory.buffer.try_borrow().map_err(|_| borrow_err())?;
+                let src = buf
+                    .get(start..slice_end)
+                    .ok_or(crate::errors::ExceptionalHalt::OutOfBounds)?;
+                let mut state_bytes = [0u8; KECCAKF1600_STATE_LEN];
+                state_bytes.copy_from_slice(src);
+                Ok(state_bytes)
+            };
+
+        // Check native provider identity via the sealed process-wide singleton pointers
+        // (callback-free, non-overridable, and unforgeable in safe Rust).
+        let crypto = vm.crypto;
+        if crypto.is_native_keccak256() {
+            vm.current_call_frame.memory.resize(end)?;
+            let state_bytes = copy_state(&vm.current_call_frame.memory)?;
+            let mut lanes = decode_keccak_state(&state_bytes);
+            ethrex_crypto::keccak::keccak_f1600(&mut lanes);
+            let out_bytes = encode_keccak_state(&lanes);
+            vm.current_call_frame
+                .memory
+                .store_data(offset, &out_bytes)?;
+            vm.current_call_frame.increase_consumed_gas(gas)?;
+            let _ = vm.current_call_frame.stack.pop::<1>()?;
+            return Ok(OpcodeResult::Continue);
+        }
+
+        // Custom `Crypto` provider path: snapshot the full externally writable live prefix
+        // (`0..current_base + mem_len`, covering ancestor frames as well as the active frame)
+        // when external `Memory` aliases exist, expand before invoking the provider (so
+        // retained-clone `next_memory()` starts past `end`), drop every `RefCell` borrow before
+        // the callback, and keep `KeccakUnwindGuard` armed until refresh and write-back complete.
+        let live_prefix_end = vm
+            .current_call_frame
+            .memory
+            .current_base()
+            .checked_add(mem_len)
+            .ok_or(crate::errors::ExceptionalHalt::OutOfBounds)?;
+        let restore_live_bytes = if live_prefix_end > 0 && vm.has_external_memory_clones() {
+            let buf = vm
+                .current_call_frame
+                .memory
+                .buffer
+                .try_borrow()
+                .map_err(|_| borrow_err())?;
+            let live = buf
+                .get(..live_prefix_end)
+                .ok_or(crate::errors::ExceptionalHalt::OutOfBounds)?;
+            Some((0usize, live.to_vec()))
+        } else {
+            None
+        };
+        vm.current_call_frame.memory.resize(end)?;
+        let mut guard = KeccakUnwindGuard {
+            call_frame: &mut vm.current_call_frame,
+            opcode_tracer: &mut vm.opcode_tracer,
+            restore_len: Some(mem_len),
+            restore_live_bytes,
+            completed: false,
+        };
+        let state_bytes = copy_state(&guard.call_frame.memory)?;
+        let mut lanes = decode_keccak_state(&state_bytes);
+        crypto.keccak_f1600(&mut lanes);
+        guard.call_frame.memory.refresh_cached_base()?;
+        let out_bytes = encode_keccak_state(&lanes);
+        guard.call_frame.memory.store_data(offset, &out_bytes)?;
+        guard.completed = true;
+        drop(guard);
+
+        vm.current_call_frame.increase_consumed_gas(gas)?;
+        let _ = vm.current_call_frame.stack.pop::<1>()?;
 
         Ok(OpcodeResult::Continue)
     }
@@ -3058,5 +3232,382 @@ mod tests {
                 drop(live_mut);
             }
         }
+    }
+
+    #[test]
+    fn keccakf1600_custom_provider_fidelity_unwind_rollback_and_child_base() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        use std::sync::atomic::AtomicBool;
+
+        let sender = Address::from_low_u64_be(0x1001);
+        let target = Address::from_low_u64_be(0x2002);
+        let child = Address::from_low_u64_be(0x2003);
+
+        struct MapDb {
+            sender: Address,
+            contracts: Vec<(Address, Code)>,
+        }
+        impl Database for MapDb {
+            fn get_account_state(&self, addr: Address) -> Result<AccountState, DatabaseError> {
+                if addr == self.sender {
+                    return Ok(AccountState {
+                        nonce: 0,
+                        balance: U256::from(10u64.pow(18)),
+                        storage_root: *ethrex_common::constants::EMPTY_TRIE_HASH,
+                        code_hash: *EMPTY_KECCAK_HASH,
+                    });
+                }
+                for (c_addr, code) in &self.contracts {
+                    if *c_addr == addr {
+                        return Ok(AccountState {
+                            nonce: 1,
+                            balance: U256::zero(),
+                            storage_root: *ethrex_common::constants::EMPTY_TRIE_HASH,
+                            code_hash: code.hash,
+                        });
+                    }
+                }
+                Ok(AccountState::default())
+            }
+            fn get_storage_value(&self, _: Address, _: H256) -> Result<U256, DatabaseError> {
+                Ok(U256::zero())
+            }
+            fn get_block_hash(&self, _: u64) -> Result<H256, DatabaseError> {
+                Ok(H256::zero())
+            }
+            fn get_chain_config(&self) -> Result<ChainConfig, DatabaseError> {
+                Ok(ChainConfig::default())
+            }
+            fn get_account_code(&self, code_hash: H256) -> Result<Code, DatabaseError> {
+                for (_, code) in &self.contracts {
+                    if code.hash == code_hash {
+                        return Ok(code.clone());
+                    }
+                }
+                Ok(Code::default())
+            }
+            fn get_code_metadata(&self, code_hash: H256) -> Result<CodeMetadata, DatabaseError> {
+                let length = self
+                    .contracts
+                    .iter()
+                    .find(|(_, c)| c.hash == code_hash)
+                    .map_or(0, |(_, c)| c.len() as u64);
+                Ok(CodeMetadata { length })
+            }
+        }
+
+        let make_code = |bc: Vec<u8>| {
+            let hash = H256(ethrex_crypto::keccak::keccak_hash(&bc));
+            Code::from_bytecode_unchecked(Bytes::from(bc), hash)
+        };
+        let make_env = |gas_limit: u64| {
+            let mut env = Environment {
+                origin: sender,
+                gas_limit,
+                block_gas_limit: 30_000_000,
+                chain_id: U256::from(1),
+                ..Default::default()
+            };
+            env.config.fork = Fork::Hegota;
+            env
+        };
+        let make_tx = |gas_limit: u64| {
+            Transaction::EIP1559Transaction(EIP1559Transaction {
+                chain_id: 1,
+                max_fee_per_gas: 1,
+                gas_limit,
+                to: TxKind::Call(target),
+                ..Default::default()
+            })
+        };
+
+        // 1. Custom provider that XORs lane 0 with a sentinel must NEVER be bypassed
+        //    (neither in TCO nor canonical, even when wrapping the native singleton).
+        #[derive(Debug)]
+        struct SentinelCrypto {
+            calls: AtomicUsize,
+            mask: u64,
+        }
+        impl Crypto for SentinelCrypto {
+            fn keccak_f1600(&self, state: &mut [u64; 25]) {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                ethrex_crypto::keccak::keccak_f1600(state);
+                state[0] ^= self.mask;
+            }
+        }
+
+        let bc = vec![
+            0x5F, 0x21, // KECCAKF1600(0) -> expands to 224
+            0x5F, 0x21, // KECCAKF1600(0) -> in-bounds (tests TCO non-bypass!)
+            0x60, 0xC8, 0x5F, 0xF3, // RETURN(0, 200)
+        ];
+        let mut expected_lanes = [0u64; 25];
+        let mask = 0xA5A5_5A5A_1234_5678u64;
+        ethrex_crypto::keccak::keccak_f1600(&mut expected_lanes);
+        expected_lanes[0] ^= mask;
+        ethrex_crypto::keccak::keccak_f1600(&mut expected_lanes);
+        expected_lanes[0] ^= mask;
+        let expected_out = encode_keccak_state(&expected_lanes);
+
+        let custom = SentinelCrypto {
+            calls: AtomicUsize::new(0),
+            mask,
+        };
+        let mut db = GeneralizedDatabase::new(Arc::new(MapDb {
+            sender,
+            contracts: vec![(target, make_code(bc.clone()))],
+        }));
+        let tx = make_tx(500_000);
+        let mut vm = VM::new(
+            make_env(500_000),
+            &mut db,
+            &tx,
+            crate::tracing::LevmCallTracer::disabled(),
+            VMType::L1,
+            &custom,
+            None,
+        )
+        .unwrap();
+        let report = vm.execute().unwrap();
+        assert!(report.is_success());
+        assert_eq!(custom.calls.load(Ordering::Relaxed), 2);
+        assert_eq!(report.output.as_ref(), &expected_out[..]);
+
+        // 2. Custom provider that panics on first call must roll back memory expansion, pc,
+        //    stack, gas, and opcode_tracer entry cleanly, and retry cleanly on second step.
+        #[derive(Debug)]
+        struct PanicOnceCrypto {
+            should_panic: AtomicBool,
+        }
+        impl Crypto for PanicOnceCrypto {
+            fn keccak_f1600(&self, state: &mut [u64; 25]) {
+                if self.should_panic.swap(false, Ordering::SeqCst) {
+                    panic!("simulated provider panic");
+                }
+                ethrex_crypto::keccak::keccak_f1600(state);
+            }
+        }
+        let unwind_bc = vec![
+            0x5F, // pc=0: PUSH0 (2 gas)
+            0x21, // pc=1: KECCAKF1600(0) (81 gas)
+            0x60, 0xC8, 0x5F, 0xF3, // RETURN(0, 200)
+        ];
+        let panic_once = PanicOnceCrypto {
+            should_panic: AtomicBool::new(true),
+        };
+        let mut db2 = GeneralizedDatabase::new(Arc::new(MapDb {
+            sender,
+            contracts: vec![(target, make_code(unwind_bc))],
+        }));
+        let mut vm2 = VM::new(
+            make_env(500_000),
+            &mut db2,
+            &tx,
+            crate::tracing::LevmCallTracer::disabled(),
+            VMType::L1,
+            &panic_once,
+            None,
+        )
+        .unwrap();
+        vm2.opcode_tracer.active = true;
+        vm2.opcode_tracer.cfg.disable_storage = true;
+        vm2.prepare_execution().unwrap();
+        let initial_gas = vm2.current_call_frame.gas_remaining;
+
+        // First `run_execution` executes PUSH0 (pc=0, 2 gas), then panics inside KECCAKF1600
+        // (pc=1). Unwind must leave exact pre-KECCAKF1600 checkpoint: pc=1, gas=initial-2,
+        // memory.len=0, stack.len=1, and tracer has only the PUSH0 step (1 log).
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            let _ = vm2.run_execution();
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(vm2.current_call_frame.pc, 1);
+        assert_eq!(vm2.current_call_frame.gas_remaining, initial_gas - 2);
+        assert_eq!(vm2.current_call_frame.memory.len(), 0);
+        assert_eq!(vm2.current_call_frame.stack.len(), 1);
+        assert_eq!(vm2.opcode_tracer.logs.len(), 1);
+
+        // Resuming `run_execution` from the rolled-back checkpoint now succeeds and returns
+        // Case 1 output.
+        let resumed = vm2.run_execution().unwrap();
+        assert!(resumed.is_success());
+        let mut expected_zero = [0u64; 25];
+        ethrex_crypto::keccak::keccak_f1600(&mut expected_zero);
+        assert_eq!(
+            resumed.output.as_ref(),
+            &encode_keccak_state(&expected_zero)[..]
+        );
+
+        // 3. Child frame with nonzero `current_base` runs KECCAKF1600 without corrupting parent.
+        let child_bc = vec![
+            0x60, 0x06, 0x5F, 0x53, // MSTORE8(0, 0x06)
+            0x60, 0x80, 0x60, 0x87, 0x53, // MSTORE8(135, 0x80)
+            0x5F, 0x21, // KECCAKF1600(0) -> SHA3-256("")
+            0x60, 0x20, 0x5F, 0xF3, // RETURN(0, 32)
+        ];
+        // Parent writes 0xAA canary at [0..32], calls child, verifies parent[0..32] untouched,
+        // and returns parent[0..32] || child_returndata[0..32].
+        let mut parent_bc = vec![
+            0x7F, // PUSH32 0xAA..AA
+        ];
+        parent_bc.extend([0xAAu8; 32]);
+        parent_bc.extend([
+            0x5F, 0x52, // MSTORE(0, 0xAA..AA)
+            0x60, 0x20, 0x60, 0x20, 0x5F,
+            0x5F, // retSize=32, retOffset=32, argSize=0, argOff=0
+            0x61, 0x20, 0x03, // child addr
+            0x5A, // GAS
+            0xFA, // STATICCALL
+            0x50, // POP
+            0x60, 0x40, 0x5F, 0xF3, // RETURN(0, 64)
+        ]);
+        let mut db3 = GeneralizedDatabase::new(Arc::new(MapDb {
+            sender,
+            contracts: vec![(target, make_code(parent_bc)), (child, make_code(child_bc))],
+        }));
+        let mut vm3 = VM::new(
+            make_env(500_000),
+            &mut db3,
+            &tx,
+            crate::tracing::LevmCallTracer::disabled(),
+            VMType::L1,
+            ethrex_crypto::native_crypto(),
+            None,
+        )
+        .unwrap();
+        let report3 = vm3.execute().unwrap();
+        assert!(report3.is_success());
+        assert_eq!(report3.output.len(), 64);
+        assert_eq!(&report3.output[0..32], &[0xAAu8; 32]);
+        let sha3_empty = [
+            0xa7, 0xff, 0xc6, 0xf8, 0xbf, 0x1e, 0xd7, 0x66, 0x51, 0xc1, 0x47, 0x56, 0xa0, 0x61,
+            0xd6, 0x62, 0xf5, 0x80, 0xff, 0x4d, 0xe4, 0x3b, 0x49, 0xfa, 0x82, 0xd8, 0x0a, 0x4b,
+            0x80, 0xf8, 0x43, 0x4a,
+        ];
+        assert_eq!(&report3.output[32..64], &sha3_empty);
+
+        // 4. Retained `Memory` alias mutating a live canary byte before panicking must be rolled
+        // back completely on unwind so retrying `run_execution` observes the original memory.
+        thread_local! {
+            static KECCAKF_ALIAS: std::cell::RefCell<Option<crate::memory::Memory>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        #[derive(Debug)]
+        struct AliasMutatingPanicCrypto {
+            armed: AtomicBool,
+        }
+        impl Crypto for AliasMutatingPanicCrypto {
+            fn keccak_f1600(&self, state: &mut [u64; 25]) {
+                if self.armed.swap(false, Ordering::SeqCst) {
+                    KECCAKF_ALIAS.with(|slot| {
+                        if let Some(ref mem) = *slot.borrow() {
+                            mem.buffer.borrow_mut()[0] = 0xEE;
+                        }
+                    });
+                    panic!("simulated panic after retained-alias live-byte mutation");
+                }
+                ethrex_crypto::keccak::keccak_f1600(state);
+            }
+        }
+        let alias_bc = vec![
+            0x60, 0x06, 0x5F, 0x53, // MSTORE8(0, 0x06)
+            0x60, 0x80, 0x60, 0x87, 0x53, // MSTORE8(135, 0x80)
+            0x5F, 0x21, // KECCAKF1600(0) -> SHA3-256("")
+            0x60, 0x20, 0x5F, 0xF3, // RETURN(0, 32)
+        ];
+        let mut db4 = GeneralizedDatabase::new(Arc::new(MapDb {
+            sender,
+            contracts: vec![(target, make_code(alias_bc))],
+        }));
+        let alias_crypto = AliasMutatingPanicCrypto {
+            armed: AtomicBool::new(true),
+        };
+        let mut vm4 = VM::new(
+            make_env(500_000),
+            &mut db4,
+            &tx,
+            crate::tracing::LevmCallTracer::disabled(),
+            VMType::L1,
+            &alias_crypto,
+            None,
+        )
+        .unwrap();
+        vm4.prepare_execution().unwrap();
+        // Retain a live clone of `Memory` sharing the backing `Rc<RefCell<Vec<u8>>>`.
+        KECCAKF_ALIAS.with(|slot| {
+            *slot.borrow_mut() = Some(vm4.current_call_frame.memory.clone());
+        });
+        let panicked4 = catch_unwind(AssertUnwindSafe(|| {
+            let _ = vm4.run_execution();
+        }));
+        assert!(panicked4.is_err());
+        // Byte 0 MUST have been restored from 0xEE back to 0x06 (the pre-KECCAKF1600 value).
+        assert_eq!(vm4.current_call_frame.memory.buffer.borrow()[0], 0x06);
+        assert_eq!(vm4.current_call_frame.memory.len(), 160);
+        let resumed4 = vm4.run_execution().unwrap();
+        KECCAKF_ALIAS.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+        assert!(resumed4.is_success());
+        assert_eq!(resumed4.output.as_ref(), &sha3_empty);
+
+        // 5. Retained parent `Memory` alias mutating a parent byte below `child.current_base`
+        // during a child-frame `KECCAKF1600` panic (even while child memory is empty) must be
+        // restored completely on unwind so retrying observes the original parent memory.
+        let child_empty_bc = vec![
+            0x5F, 0x21, // KECCAKF1600(0) on empty child memory
+            0x60, 0x20, 0x5F, 0xF3, // RETURN(0, 32)
+        ];
+        let mut parent_child_bc = vec![0x7F];
+        parent_child_bc.extend([0xBBu8; 32]);
+        parent_child_bc.extend([
+            0x5F, 0x52, // MSTORE(0, 0xBB..BB)
+            0x60, 0x20, 0x60, 0x20, 0x5F, 0x5F, // retSize=32, retOff=32, argSize=0, argOff=0
+            0x61, 0x20, 0x03, // child addr
+            0x5A, // GAS
+            0xFA, // STATICCALL
+            0x50, // POP
+            0x60, 0x40, 0x5F, 0xF3, // RETURN(0, 64)
+        ]);
+        let mut db5 = GeneralizedDatabase::new(Arc::new(MapDb {
+            sender,
+            contracts: vec![
+                (target, make_code(parent_child_bc)),
+                (child, make_code(child_empty_bc)),
+            ],
+        }));
+        let alias_crypto5 = AliasMutatingPanicCrypto {
+            armed: AtomicBool::new(true),
+        };
+        let mut vm5 = VM::new(
+            make_env(500_000),
+            &mut db5,
+            &tx,
+            crate::tracing::LevmCallTracer::disabled(),
+            VMType::L1,
+            &alias_crypto5,
+            None,
+        )
+        .unwrap();
+        vm5.prepare_execution().unwrap();
+        KECCAKF_ALIAS.with(|slot| {
+            *slot.borrow_mut() = Some(vm5.current_call_frame.memory.clone());
+        });
+        let panicked5 = catch_unwind(AssertUnwindSafe(|| {
+            let _ = vm5.run_execution();
+        }));
+        assert!(panicked5.is_err());
+        // Parent byte 0 (below child's current_base) MUST be restored from 0xEE back to 0xBB.
+        assert_eq!(vm5.current_call_frame.memory.buffer.borrow()[0], 0xBB);
+        let resumed5 = vm5.run_execution().unwrap();
+        KECCAKF_ALIAS.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+        assert!(resumed5.is_success());
+        assert_eq!(&resumed5.output[0..32], &[0xBBu8; 32]);
+        assert_eq!(
+            &resumed5.output[32..64],
+            &encode_keccak_state(&expected_zero)[0..32]
+        );
     }
 }

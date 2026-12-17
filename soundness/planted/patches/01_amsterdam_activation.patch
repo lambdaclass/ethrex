@@ -1,0 +1,11 @@
+# Expect: inv_keccakf_01_fork_activation_all_forks
+--- a/crates/vm/levm/src/opcodes.rs
++++ b/crates/vm/levm/src/opcodes.rs
+@@ -671,6 +671,7 @@
+         opcode_table[Opcode::EXCHANGE as usize] = OpCodeFn::new::<OpExchangeHandler>();
+         // EIP-7843 opcode
+         opcode_table[Opcode::SLOTNUM as usize] = OpCodeFn::new::<OpSlotNumHandler>();
++        opcode_table[Opcode::KECCAKF1600 as usize] = OpCodeFn::new::<OpKeccakF1600Handler>();
+         opcode_table
+     }
+ 

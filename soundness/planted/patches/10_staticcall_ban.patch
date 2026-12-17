@@ -1,0 +1,13 @@
+# Expect: inv_keccakf_10_staticcall_and_eip8141_verify_permitted
+--- a/crates/vm/levm/src/opcode_handlers/keccak.rs
++++ b/crates/vm/levm/src/opcode_handlers/keccak.rs
+@@ -314,6 +314,9 @@
+     fn eval(vm: &mut VM<'_>) -> Result<OpcodeResult, VMError> {
+         // Peek operand without popping so stack underflow is checked first and custom-provider
+         // panics leave an exact, retryable pre-instruction checkpoint.
++        if vm.current_call_frame.is_static {
++            return Err(crate::errors::ExceptionalHalt::OpcodeNotAllowedInStaticContext.into());
++        }
+         let &[offset_val] = vm.current_call_frame.stack.peek::<1>()?;
+ 
+         let mem_len = vm.current_call_frame.memory.len();

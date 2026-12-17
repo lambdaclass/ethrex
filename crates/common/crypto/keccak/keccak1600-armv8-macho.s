@@ -217,8 +217,10 @@ Loop:
 	ret
 // .size	KeccakF1600_int,.-KeccakF1600_int
 
+.globl	_ethrex_keccak_f1600
 // .type	KeccakF1600,%function
 .align	5
+_ethrex_keccak_f1600:
 KeccakF1600:
 .inst	0xd503233f			// paciasp
 	stp	x29,x30,[sp,#-16*8]!
@@ -644,8 +646,10 @@ Loop_ce:
 	ret
 // .size	KeccakF1600_ce,.-KeccakF1600_ce
 
+.globl	_ethrex_keccak_f1600_cext
 // .type	KeccakF1600_cext,%function
 .align	5
+_ethrex_keccak_f1600_cext:
 KeccakF1600_cext:
 .inst	0xd503233f		// paciasp
 	stp	x29,x30,[sp,#-2*8 -64]!

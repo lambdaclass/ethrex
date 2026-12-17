@@ -1,0 +1,87 @@
+# Authoritative registry of enforced soundness invariants for KECCAKF1600 (0x21).
+
+[[invariant]]
+id = "KECCAKF-01"
+title = "Pre-Hegota forks reject 0x21 with InvalidOpcode on canonical and TCO dispatch"
+test = "inv_keccakf_01_fork_activation_all_forks"
+planted_patch = "01_amsterdam_activation.patch"
+spec_refs = ["EIPs#12961:Specification#Opcode"]
+
+[[invariant]]
+id = "KECCAKF-02"
+title = "TCO dispatch isolates 0x21 to Fork::Hegota and never leaks into Osaka/Amsterdam tables"
+test = "inv_keccakf_02_tco_pre_hegota_in_bounds_isolation"
+planted_patch = "02_tco_osaka_leak.patch"
+spec_refs = ["EIPs#12961:Specification#Opcode"]
+
+[[invariant]]
+id = "KECCAKF-03"
+title = "Stack underflow takes precedence over gas check even at zero remaining gas"
+test = "inv_keccakf_03_stack_underflow_precedence_at_zero_gas"
+planted_patch = "03_gas_before_stack.patch"
+spec_refs = ["EIPs#12961:Specification#Semantics#1"]
+
+[[invariant]]
+id = "KECCAKF-04"
+title = "Stack pops exactly 1 operand and PC advances by 1"
+test = "inv_keccakf_04_stack_and_pc_deltas"
+planted_patch = "04_skip_stack_pop.patch"
+spec_refs = ["EIPs#12961:Specification#Opcode"]
+
+[[invariant]]
+id = "KECCAKF-05"
+title = "Exact static gas (60), ceiling word rounding, incremental expansion, quadratic term, and no shrinking"
+test = "inv_keccakf_05_gas_rounding_incremental_quadratic_and_no_shrink"
+planted_patch = "05_static_gas_59.patch"
+spec_refs = ["EIPs#12961:Specification#Semantics#2-4"]
+
+[[invariant]]
+id = "KECCAKF-06"
+title = "Out-of-gas halts atomically without expanding or modifying memory"
+test = "inv_keccakf_06_oog_atomicity_and_exact_boundary"
+planted_patch = "06_resize_before_gas.patch"
+spec_refs = ["EIPs#12961:Specification#Semantics#3"]
+
+[[invariant]]
+id = "KECCAKF-07"
+title = "Fixed-width offset and expansion overflows map strictly to OutOfGas"
+test = "inv_keccakf_07_overflow_bounds_exact_oog_no_mutation"
+planted_patch = "07_u32_very_large_number.patch"
+spec_refs = ["EIPs#12961:Test-Cases#Case-5"]
+
+[[invariant]]
+id = "KECCAKF-08"
+title = "Permutation matches FIPS 202 and EthLib across all 1,600 single-bit, capacity, and chained states"
+test = "inv_keccakf_08_fips202_differential_single_bit_capacity_and_chains"
+planted_patch = "08_be_decode.patch"
+spec_refs = ["FIPS-202:Section-3.1.2-3.4", "EIPs#12961:Specification#Semantics#6-8"]
+ethlib_refs = ["EthLib/Cryptography/Hash/Keccak.lean", "EthLib/Cryptography/Exports/Keccak.lean"]
+
+[[invariant]]
+id = "KECCAKF-09"
+title = "Arbitrary byte-aligned offsets modify strictly [offset, offset + 200) with zero adjacent corruption"
+test = "inv_keccakf_09_unaligned_offsets_and_exact_200b_write_footprint"
+planted_patch = "09_state_size_199.patch"
+spec_refs = ["EIPs#12961:Specification#Semantics#4-8"]
+
+[[invariant]]
+id = "KECCAKF-10"
+title = "Permitted in STATICCALL and EIP-8141 VERIFY frames"
+test = "inv_keccakf_10_staticcall_and_eip8141_verify_permitted"
+planted_patch = "10_staticcall_ban.patch"
+spec_refs = ["EIPs#12961:Specification#Semantics"]
+
+[[invariant]]
+id = "KECCAKF-11"
+title = "Custom Crypto providers are never bypassed and panic unwinds restore exact pre-step state"
+test = "inv_keccakf_11_custom_provider_and_unwind_atomicity"
+planted_patch = "11_bypass_custom_provider.patch"
+spec_refs = ["EIPs#12961:Specification#Semantics#5-8"]
+
+[[invariant]]
+id = "KECCAKF-12"
+title = "TCO fast path, canonical dispatch, scalar asm, CE/SIMD, and portable backends are bit-identical"
+test = "inv_keccakf_12_tco_canonical_and_backend_equivalence"
+planted_patch = "12_tco_wrong_gas.patch"
+spec_refs = ["EIPs#12961:Specification#Semantics"]
+ethlib_refs = ["EthLib/Cryptography/Proofs/Exports/Keccak.lean"]

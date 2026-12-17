@@ -1,0 +1,11 @@
+# Expect: inv_keccakf_04_stack_and_pc_deltas
+--- a/crates/vm/levm/src/opcode_handlers/keccak.rs
++++ b/crates/vm/levm/src/opcode_handlers/keccak.rs
+@@ -384,7 +384,6 @@
+                 .memory
+                 .store_data(offset, &out_bytes)?;
+             vm.current_call_frame.increase_consumed_gas(gas)?;
+-            let _ = vm.current_call_frame.stack.pop::<1>()?;
+             return Ok(OpcodeResult::Continue);
+         }
+ 

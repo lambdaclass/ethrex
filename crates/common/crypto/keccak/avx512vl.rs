@@ -182,6 +182,19 @@ fn store_state(state: &mut State, lanes: [__m128i; 25]) {
     }
 }
 
+/// Single-state Keccak-f[1600] permutation using AVX-512F + AVX-512VL.
+///
+/// # Safety
+///
+/// The CPU must support AVX-512F and AVX-512VL, which dispatch checks before picking this.
+/// `state` must be valid, properly aligned, and not aliased for the duration of the call.
+#[target_feature(enable = "avx512f,avx512vl")]
+pub(super) unsafe extern "C" fn permute_state(state: *mut State) {
+    let state = unsafe { &mut *state };
+    let lanes = permute(load_state(state));
+    store_state(state, lanes);
+}
+
 /// Same contract as the assembly `SHA3_absorb`, for the 136-byte rate only.
 ///
 /// # Safety

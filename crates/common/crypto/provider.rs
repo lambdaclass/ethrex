@@ -187,6 +187,12 @@ pub trait Crypto: Send + Sync + core::fmt::Debug {
         crate::keccak::keccak_hash(input)
     }
 
+    /// Raw 24-round Keccak-f[1600] permutation in place on 25 little-endian 64-bit lanes.
+    /// Used by the KECCAKF1600 opcode (0x21).
+    fn keccak_f1600(&self, state: &mut [u64; 25]) {
+        crate::keccak::keccak_f1600(state);
+    }
+
     /// Whether `keccak256_batch` accelerates multi-input hashing (e.g. AVX-512/AVX2 SIMD).
     /// Scalar providers (including zkVM guests) return `false` so callers keep zero-allocation
     /// scalar traversal paths instead of allocating batch buffers.

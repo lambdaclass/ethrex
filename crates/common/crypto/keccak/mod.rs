@@ -1,11 +1,33 @@
-// Miri cannot execute assembly, so under `cfg(miri)` the portable tiny-keccak
-// implementation at the bottom of this file is used instead. This lets Miri run
-// the trie / RLP / common test suites, which hash through this module.
-#[cfg(all(target_arch = "aarch64", target_os = "linux", not(miri)))]
+// Miri cannot execute assembly, so under `cfg(miri)` (and on big-endian or other
+// unsupported targets) the portable tiny-keccak implementation at the bottom of this
+// file is used instead. This lets Miri run the trie / RLP / common / LEVM test suites.
+#[cfg(all(
+    target_arch = "aarch64",
+    target_os = "linux",
+    target_endian = "little",
+    not(miri)
+))]
 core::arch::global_asm!(include_str!("keccak1600-armv8-elf.s"), options(raw));
-#[cfg(all(target_arch = "aarch64", target_os = "macos", not(miri)))]
+#[cfg(all(
+    target_arch = "aarch64",
+    target_os = "macos",
+    target_endian = "little",
+    not(miri)
+))]
 core::arch::global_asm!(include_str!("keccak1600-armv8-macho.s"), options(raw));
-#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[cfg(all(
+    target_arch = "x86_64",
+    target_endian = "little",
+    any(
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+        target_os = "android"
+    ),
+    not(miri)
+))]
 core::arch::global_asm!(include_str!("keccak1600-x86_64.s"), options(att_syntax));
 
 pub use imp::*;
@@ -13,12 +35,55 @@ pub use imp::*;
 // Only ever reached through runtime CPU detection (see `imp::backend`), never through
 // compile-time target features: release builds target x86-64-v3 and must keep running on CPUs
 // without AVX-512. Detection needs `std`, so `no_std` builds keep the scalar code only.
-#[cfg(all(target_arch = "x86_64", feature = "std", not(miri)))]
+#[cfg(all(
+    target_arch = "x86_64",
+    target_endian = "little",
+    any(
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+        target_os = "android"
+    ),
+    feature = "std",
+    not(miri)
+))]
 mod avx512vl;
-#[cfg(all(target_arch = "x86_64", feature = "std", not(miri)))]
+#[cfg(all(
+    target_arch = "x86_64",
+    target_endian = "little",
+    any(
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+        target_os = "android"
+    ),
+    feature = "std",
+    not(miri)
+))]
 mod simd_batch;
 
-#[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(miri)))]
+#[cfg(all(
+    target_endian = "little",
+    not(miri),
+    any(
+        all(
+            target_arch = "x86_64",
+            any(
+                target_os = "linux",
+                target_os = "freebsd",
+                target_os = "netbsd",
+                target_os = "openbsd",
+                target_os = "dragonfly",
+                target_os = "android"
+            )
+        ),
+        all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos"))
+    )
+))]
 mod imp {
     pub(super) const BLOCK_SIZE: usize = 136;
 
@@ -29,6 +94,7 @@ mod imp {
     type AbsorbFn =
         unsafe extern "C" fn(state: *mut State, buf: *const u8, len: usize, r: usize) -> usize;
     type SqueezeFn = unsafe extern "C" fn(state: *mut State, buf: *mut u8, len: usize, r: usize);
+    type PermuteFn = unsafe extern "C" fn(state: *mut State);
 
     /// One assembly implementation of the sponge. Each `Keccak256` keeps the backend it started
     /// with, so a state is absorbed and squeezed by the same code from start to finish.
@@ -41,6 +107,15 @@ mod imp {
         #[link_name = "SHA3_absorb"]
         unsafe fn SHA3_absorb(state: *mut State, buf: *const u8, len: usize, r: usize) -> usize;
         unsafe fn SHA3_squeeze(state: *mut State, buf: *mut u8, len: usize, r: usize);
+        #[cfg(target_arch = "x86_64")]
+        #[link_name = "KeccakF1600"]
+        unsafe fn native_keccak_f1600_scalar(state: *mut State);
+        #[cfg(target_arch = "aarch64")]
+        #[link_name = "ethrex_keccak_f1600"]
+        unsafe fn native_keccak_f1600_scalar(state: *mut State);
+        #[cfg(all(target_arch = "aarch64", feature = "std"))]
+        #[link_name = "ethrex_keccak_f1600_cext"]
+        unsafe fn native_keccak_f1600_cext(state: *mut State);
     }
 
     static SCALAR: Backend = Backend {
@@ -57,6 +132,87 @@ mod imp {
     #[cfg(all(target_arch = "x86_64", feature = "std"))]
     fn avx512vl_supported() -> bool {
         std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx512vl")
+    }
+
+    #[cfg(all(target_arch = "aarch64", feature = "std"))]
+    fn aarch64_sha3_supported() -> bool {
+        std::arch::is_aarch64_feature_detected!("neon")
+            && std::arch::is_aarch64_feature_detected!("sha3")
+    }
+
+    #[cfg(all(target_arch = "x86_64", feature = "std"))]
+    fn permute_backend() -> (PermuteFn, &'static str) {
+        static SELECTED: std::sync::OnceLock<(PermuteFn, &'static str)> =
+            std::sync::OnceLock::new();
+        *SELECTED.get_or_init(|| {
+            if avx512vl_supported() {
+                (super::avx512vl::permute_state, "x86_64-avx512vl")
+            } else {
+                (native_keccak_f1600_scalar, "x86_64-scalar")
+            }
+        })
+    }
+
+    #[cfg(all(target_arch = "aarch64", feature = "std"))]
+    fn permute_backend() -> (PermuteFn, &'static str) {
+        static SELECTED: std::sync::OnceLock<(PermuteFn, &'static str)> =
+            std::sync::OnceLock::new();
+        *SELECTED.get_or_init(|| {
+            if aarch64_sha3_supported() {
+                (native_keccak_f1600_cext, "aarch64-sha3-ce")
+            } else {
+                (native_keccak_f1600_scalar, "aarch64-scalar")
+            }
+        })
+    }
+
+    #[cfg(not(feature = "std"))]
+    fn permute_backend() -> (PermuteFn, &'static str) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            (native_keccak_f1600_scalar, "x86_64-scalar")
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            (native_keccak_f1600_scalar, "aarch64-scalar")
+        }
+    }
+
+    /// Applies the 24-round `Keccak-f[1600]` (`KECCAK-p[1600, 24]`) permutation in place
+    /// to a 25-lane state (`A[x][y] = state[x + 5 * y]`) in native numerical lane form.
+    #[inline]
+    pub fn keccak_f1600(state: &mut [u64; 25]) {
+        let (permute_fn, _) = permute_backend();
+        // SAFETY: `State` is `#[repr(transparent)]` over `[u64; 25]`, `state` is valid,
+        // aligned, and uniquely borrowed, and `permute_backend()` checked CPU features.
+        unsafe {
+            permute_fn(core::ptr::from_mut(state).cast::<State>());
+        }
+    }
+
+    /// Name of the active `keccak_f1600` backend selected for the current host.
+    #[doc(hidden)]
+    #[inline]
+    pub fn keccak_f1600_backend_name() -> &'static str {
+        permute_backend().1
+    }
+
+    /// Forces the scalar assembly `keccak_f1600` kernel (for differential testing and benchmarks).
+    #[doc(hidden)]
+    #[inline]
+    pub fn keccak_f1600_scalar(state: &mut [u64; 25]) {
+        // SAFETY: `State` is `#[repr(transparent)]` over `[u64; 25]`, `state` is valid,
+        // aligned, and uniquely borrowed.
+        unsafe {
+            native_keccak_f1600_scalar(core::ptr::from_mut(state).cast::<State>());
+        }
+    }
+
+    /// Forces the portable `tiny_keccak::keccakf` kernel (for differential testing and benchmarks).
+    #[doc(hidden)]
+    #[inline]
+    pub fn keccak_f1600_portable(state: &mut [u64; 25]) {
+        tiny_keccak::keccakf(state);
     }
 
     /// Picks the backend once per process: the AVX-512VL code wherever it runs. On the
@@ -578,10 +734,130 @@ mod imp {
                 }
             }
         }
+
+        #[test]
+        fn keccak_f1600_all_backends_match_tiny_keccak_and_eip_vectors() {
+            // Case 1 from EIPs#12961: all-zero 200-byte state.
+            let zero_expected_bytes: [u8; 200] = [
+                0xe7, 0xdd, 0xe1, 0x40, 0x79, 0x8f, 0x25, 0xf1, 0x8a, 0x47, 0xc0, 0x33, 0xf9, 0xcc,
+                0xd5, 0x84, 0xee, 0xa9, 0x5a, 0xa6, 0x1e, 0x26, 0x98, 0xd5, 0x4d, 0x49, 0x80, 0x6f,
+                0x30, 0x47, 0x15, 0xbd, 0x57, 0xd0, 0x53, 0x62, 0x05, 0x4e, 0x28, 0x8b, 0xd4, 0x6f,
+                0x8e, 0x7f, 0x2d, 0xa4, 0x97, 0xff, 0xc4, 0x47, 0x46, 0xa4, 0xa0, 0xe5, 0xfe, 0x90,
+                0x76, 0x2e, 0x19, 0xd6, 0x0c, 0xda, 0x5b, 0x8c, 0x9c, 0x05, 0x19, 0x1b, 0xf7, 0xa6,
+                0x30, 0xad, 0x64, 0xfc, 0x8f, 0xd0, 0xb7, 0x5a, 0x93, 0x30, 0x35, 0xd6, 0x17, 0x23,
+                0x3f, 0xa9, 0x5a, 0xeb, 0x03, 0x21, 0x71, 0x0d, 0x26, 0xe6, 0xa6, 0xa9, 0x5f, 0x55,
+                0xcf, 0xdb, 0x16, 0x7c, 0xa5, 0x81, 0x26, 0xc8, 0x47, 0x03, 0xcd, 0x31, 0xb8, 0x43,
+                0x9f, 0x56, 0xa5, 0x11, 0x1a, 0x2f, 0xf2, 0x01, 0x61, 0xae, 0xd9, 0x21, 0x5a, 0x63,
+                0xe5, 0x05, 0xf2, 0x70, 0xc9, 0x8c, 0xf2, 0xfe, 0xbe, 0x64, 0x11, 0x66, 0xc4, 0x7b,
+                0x95, 0x70, 0x36, 0x61, 0xcb, 0x0e, 0xd0, 0x4f, 0x55, 0x5a, 0x7c, 0xb8, 0xc8, 0x32,
+                0xcf, 0x1c, 0x8a, 0xe8, 0x3e, 0x8c, 0x14, 0x26, 0x3a, 0xae, 0x22, 0x79, 0x0c, 0x94,
+                0xe4, 0x09, 0xc5, 0xa2, 0x24, 0xf9, 0x41, 0x18, 0xc2, 0x65, 0x04, 0xe7, 0x26, 0x35,
+                0xf5, 0x16, 0x3b, 0xa1, 0x30, 0x7f, 0xe9, 0x44, 0xf6, 0x75, 0x49, 0xa2, 0xec, 0x5c,
+                0x7b, 0xff, 0xf1, 0xea,
+            ];
+            let mut expected_lanes = [0u64; 25];
+            let (chunks, rem) = zero_expected_bytes.as_chunks::<8>();
+            debug_assert!(rem.is_empty());
+            for (lane, chunk) in expected_lanes.iter_mut().zip(chunks) {
+                *lane = u64::from_le_bytes(*chunk);
+            }
+
+            let mut state_dispatch = [0u64; 25];
+            keccak_f1600(&mut state_dispatch);
+            assert_eq!(state_dispatch, expected_lanes);
+
+            let mut state_scalar = [0u64; 25];
+            keccak_f1600_scalar(&mut state_scalar);
+            assert_eq!(state_scalar, expected_lanes);
+
+            let mut state_portable = [0u64; 25];
+            keccak_f1600_portable(&mut state_portable);
+            assert_eq!(state_portable, expected_lanes);
+
+            // Guard-canary struct to verify assembly kernels write strictly within 200 bytes.
+            #[repr(C)]
+            struct Guarded {
+                prefix: [u64; 4],
+                state: [u64; 25],
+                suffix: [u64; 4],
+            }
+            const CANARY: [u64; 4] = [
+                0xdead_beef_cafe_babe,
+                0x0123_4567_89ab_cdef,
+                0xfedc_ba98_7654_3210,
+                0x55aa_55aa_aa55_aa55,
+            ];
+
+            // Single-bit states across all 1,600 bits + seeded dense random states.
+            let mut rng = Rng(0x2026_1217_0021_f160);
+            for bit in 0..1600usize {
+                let mut input = [0u64; 25];
+                input[bit / 64] = 1u64 << (bit % 64);
+                let mut ref_out = input;
+                tiny_keccak::keccakf(&mut ref_out);
+
+                let mut g = Guarded {
+                    prefix: CANARY,
+                    state: input,
+                    suffix: CANARY,
+                };
+                keccak_f1600(&mut g.state);
+                assert_eq!(g.prefix, CANARY, "prefix canary corrupted at bit={bit}");
+                assert_eq!(g.suffix, CANARY, "suffix canary corrupted at bit={bit}");
+                assert_eq!(g.state, ref_out, "dispatch mismatch at bit={bit}");
+
+                let mut g_scalar = Guarded {
+                    prefix: CANARY,
+                    state: input,
+                    suffix: CANARY,
+                };
+                keccak_f1600_scalar(&mut g_scalar.state);
+                assert_eq!(g_scalar.prefix, CANARY);
+                assert_eq!(g_scalar.suffix, CANARY);
+                assert_eq!(g_scalar.state, ref_out, "scalar mismatch at bit={bit}");
+            }
+
+            for trial in 0..256usize {
+                let mut input = [0u64; 25];
+                for lane in &mut input {
+                    *lane = rng.next();
+                }
+                let mut ref_out = input;
+                tiny_keccak::keccakf(&mut ref_out);
+
+                let mut out_dispatch = input;
+                keccak_f1600(&mut out_dispatch);
+                assert_eq!(
+                    out_dispatch, ref_out,
+                    "random dispatch mismatch trial={trial}"
+                );
+
+                let mut out_scalar = input;
+                keccak_f1600_scalar(&mut out_scalar);
+                assert_eq!(out_scalar, ref_out, "random scalar mismatch trial={trial}");
+            }
+        }
     }
 }
 
-#[cfg(any(not(any(target_arch = "x86_64", target_arch = "aarch64")), miri))]
+#[cfg(not(all(
+    target_endian = "little",
+    not(miri),
+    any(
+        all(
+            target_arch = "x86_64",
+            any(
+                target_os = "linux",
+                target_os = "freebsd",
+                target_os = "netbsd",
+                target_os = "openbsd",
+                target_os = "dragonfly",
+                target_os = "android"
+            )
+        ),
+        all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos"))
+    )
+)))]
 mod imp {
     use tiny_keccak::{Hasher, Keccak};
 
@@ -591,6 +867,31 @@ mod imp {
         h.update(data.as_ref());
         h.finalize(&mut out);
         out
+    }
+
+    /// Applies the 24-round `Keccak-f[1600]` (`KECCAK-p[1600, 24]`) permutation in place
+    /// to a 25-lane state (`A[x][y] = state[x + 5 * y]`) in native numerical lane form.
+    #[inline]
+    pub fn keccak_f1600(state: &mut [u64; 25]) {
+        tiny_keccak::keccakf(state);
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn keccak_f1600_backend_name() -> &'static str {
+        "portable"
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn keccak_f1600_scalar(state: &mut [u64; 25]) {
+        tiny_keccak::keccakf(state);
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn keccak_f1600_portable(state: &mut [u64; 25]) {
+        tiny_keccak::keccakf(state);
     }
 
     pub fn keccak_hash_batch(inputs: &[&[u8]], outputs: &mut [[u8; 32]]) {

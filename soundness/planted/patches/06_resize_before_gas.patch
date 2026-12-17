@@ -1,0 +1,15 @@
+# Expect: inv_keccakf_06_oog_atomicity_and_exact_boundary
+--- a/crates/vm/levm/src/opcode_handlers/keccak.rs
++++ b/crates/vm/levm/src/opcode_handlers/keccak.rs
+@@ -321,8 +321,9 @@
+             u64::try_from(mem_len).map_err(|_| crate::errors::InternalError::TypeConversion)?;
+         let (offset_u64, end_u64, gas) = gas_cost::keccakf1600(offset_val, mem_len_u64)?;
+ 
+-        // Check gas BEFORE host-capacity `usize` conversion or any memory mutation so OOG
+-        // never expands or modifies memory and never diverges across 32-bit / 64-bit hosts.
++        if let Ok(end_early) = usize::try_from(end_u64) {
++            let _ = vm.current_call_frame.memory.resize(end_early);
++        }
+         if vm.current_call_frame.check_gas(gas).is_err() {
+             let _ = vm.current_call_frame.increase_consumed_gas(gas);
+             return Err(crate::errors::ExceptionalHalt::OutOfGas.into());

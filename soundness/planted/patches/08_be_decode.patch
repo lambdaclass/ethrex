@@ -1,0 +1,12 @@
+# Expect: inv_keccakf_08_fips202_differential_single_bit_capacity_and_chains
+--- a/crates/vm/levm/src/opcode_handlers/keccak.rs
++++ b/crates/vm/levm/src/opcode_handlers/keccak.rs
+@@ -45,7 +45,7 @@
+     let mut lanes = [0u64; 25];
+     let (chunks, _) = bytes.as_chunks::<8>();
+     for (lane, chunk) in lanes.iter_mut().zip(chunks) {
+-        *lane = u64::from_le_bytes(*chunk);
++        *lane = u64::from_be_bytes(*chunk);
+     }
+     lanes
+ }
