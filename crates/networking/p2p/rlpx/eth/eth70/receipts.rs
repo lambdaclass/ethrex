@@ -1,6 +1,6 @@
 use crate::rlpx::{
     message::RLPxMessage,
-    utils::{snappy_compress, snappy_decompress},
+    utils::{finish_exact, snappy_compress, snappy_decompress},
 };
 use bytes::BufMut;
 use ethrex_common::types::{BlockHash, Receipt};
@@ -55,7 +55,8 @@ impl RLPxMessage for GetReceipts70 {
         let (id, decoder): (u64, _) = decoder.decode_field("request-id")?;
         let (first_block_receipt_index, decoder): (u64, _) =
             decoder.decode_field("firstBlockReceiptIndex")?;
-        let (block_hashes, _): (Vec<BlockHash>, _) = decoder.decode_field("blockHashes")?;
+        let (block_hashes, decoder): (Vec<BlockHash>, _) = decoder.decode_field("blockHashes")?;
+        finish_exact(decoder)?;
 
         Ok(Self::new(id, first_block_receipt_index, block_hashes))
     }
@@ -101,7 +102,8 @@ impl RLPxMessage for Receipts70 {
         let (id, decoder): (u64, _) = decoder.decode_field("request-id")?;
         let (last_block_incomplete, decoder): (bool, _) =
             decoder.decode_field("lastBlockIncomplete")?;
-        let (receipts, _): (Vec<Vec<Receipt>>, _) = decoder.decode_field("receipts")?;
+        let (receipts, decoder): (Vec<Vec<Receipt>>, _) = decoder.decode_field("receipts")?;
+        finish_exact(decoder)?;
 
         Ok(Self::new(id, last_block_incomplete, receipts))
     }

@@ -408,21 +408,20 @@ impl RLPxMessage for DisconnectMessage {
         Ok(())
     }
 
-    #[allow(clippy::indexing_slicing)]
     fn decode(msg_data: &[u8]) -> Result<Self, RLPDecodeError> {
-        // decode disconnect message: [reason (optional)]
-        // The msg data may be compressed or not
-        let msg_data = if let Ok(decompressed) = snappy_decompress(msg_data) {
-            decompressed
-        } else {
-            msg_data.to_vec()
+        // The body is `[reason]`, or the empty list for no reason. Older peers send a reason
+        // as one bare byte, or as the bare RLP integer, where 0 is `0x80`. Either may be
+        // snappy-compressed or not, and the bare reason 0x00 is also how snappy writes no
+        // bytes at all, so it is read before decompressing.
+        let msg_data = match msg_data {
+            [0x00] => msg_data.to_vec(),
+            _ => snappy_decompress(msg_data).unwrap_or_else(|_| msg_data.to_vec()),
         };
-        // It seems that disconnect reason can be encoded in different ways:
-        let reason = match msg_data.len() {
-            0 => None,
-            // As a single u8
-            1 => Some(msg_data[0]),
-            // As an RLP encoded Vec<u8>
+        let reason = match msg_data.as_slice() {
+            [] => None,
+            [0x80] => Some(0),
+            // Any other byte below 0xc0 is not a list header.
+            &[reason] if reason < 0xc0 => Some(reason),
             _ => {
                 let decoder = Decoder::new(&msg_data)?;
                 let (reason, _): (Option<u8>, _) = decoder.decode_optional_field();
@@ -494,6 +493,69 @@ impl RLPxMessage for PongMessage {
 mod decode_tests {
     use super::*;
     use crate::rlpx::utils::snappy_compress;
+
+    /// The reason that a body decodes to, sent raw and sent compressed.
+    fn decoded(body: &[u8]) -> [Option<DisconnectReason>; 2] {
+        let compressed = snappy_compress(body.to_vec()).expect("compress");
+        [body, &compressed].map(|data| DisconnectMessage::decode(data).expect("decode").reason)
+    }
+
+    #[test]
+    fn disconnect_without_a_reason_round_trips() {
+        let mut encoded = vec![];
+        DisconnectMessage::new(None)
+            .encode(&mut encoded)
+            .expect("encode");
+        let message = DisconnectMessage::decode(&encoded).expect("decode");
+        assert_eq!(message.reason, None);
+        // The empty list, raw or compressed.
+        assert_eq!(decoded(&[0xc0]), [None, None]);
+        // No body at all. Its compressed form is the bare reason 0x00.
+        assert_eq!(
+            DisconnectMessage::decode(&[]).map(|message| message.reason),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn disconnect_reasons_round_trip() {
+        for reason in DisconnectReason::all() {
+            let mut encoded = vec![];
+            DisconnectMessage::new(Some(reason))
+                .encode(&mut encoded)
+                .expect("encode");
+            let message = DisconnectMessage::decode(&encoded).expect("decode");
+            assert_eq!(message.reason, Some(reason));
+        }
+    }
+
+    /// Every form peers send: a list holding the reason, the bare reason byte, or the bare RLP
+    /// integer, each raw or snappy-compressed. `0x80` is the RLP form of 0.
+    #[test]
+    fn disconnect_reasons_are_read_from_every_wire_form() {
+        let defined = DisconnectReason::all()
+            .into_iter()
+            .filter(|reason| *reason != DisconnectReason::InvalidReason);
+        for reason in defined {
+            let code = u8::from(reason);
+            assert_eq!(decoded(&[code]), [Some(reason); 2], "bare {code:#04x}");
+            let item = if code == 0 { 0x80 } else { code };
+            assert_eq!(decoded(&[item]), [Some(reason); 2], "bare {item:#04x}");
+            assert_eq!(
+                decoded(&[0xc1, item]),
+                [Some(reason); 2],
+                "list {item:#04x}"
+            );
+        }
+        // Bytes that are no reason, and not a list either.
+        for code in [0x0c, 0x0f, 0x11, 0x7f, 0x81, 0xbf] {
+            assert_eq!(
+                decoded(&[code]),
+                [Some(DisconnectReason::InvalidReason); 2],
+                "bare {code:#04x}"
+            );
+        }
+    }
 
     /// Found by the `p2p_message` and `rlpx_frame` fuzz targets: a ping or pong whose body
     /// was not the empty list hit an `assert_eq!` and panicked the connection task. Any
