@@ -246,13 +246,17 @@ const KZG_VERIFY_MAX_PENDING: usize = 16;
 #[cfg(feature = "c-kzg")]
 const KZG_NEW_PAYLOAD_FENCE_MAX_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
 
-/// RAII guard marking an active `engine_newPayload` execution window on [`KzgVerifyLimiter`].
+/// RAII guard marking an active `engine_newPayload` execution window on [`KzgVerifyLimiter`]
+/// and (when acquired via [`enter_new_payload_kzg_fence`] / [`enter_new_payload_priority_fence`])
+/// on the node-wide [`ethrex_common::utils::NewPayloadPriorityFence`].
 ///
 /// Unwind-safe: dropping (including during panic unwind or task cancellation) decrements the
-/// active count and wakes any parked KZG waiters once the count reaches zero.
+/// active count(s) and wakes any parked background KZG / maintenance waiters once active count
+/// reaches zero.
 #[cfg(feature = "c-kzg")]
 pub struct NewPayloadActiveGuard<'a> {
     limiter: &'a KzgVerifyLimiter,
+    _priority_fence: Option<ethrex_common::utils::NewPayloadPriorityGuard<'static>>,
 }
 
 #[cfg(feature = "c-kzg")]
@@ -273,22 +277,44 @@ impl Drop for NewPayloadActiveGuard<'_> {
     }
 }
 
-/// No-op RAII guard when `ethrex-blockchain` is compiled without the `c-kzg` feature.
+/// RAII guard marking an active `engine_newPayload` window on the node-wide
+/// [`ethrex_common::utils::NewPayloadPriorityFence`] when compiled without `c-kzg`.
 #[cfg(not(feature = "c-kzg"))]
-pub struct NewPayloadActiveGuard<'a>(std::marker::PhantomData<&'a ()>);
+pub struct NewPayloadActiveGuard<'a> {
+    _priority_fence: ethrex_common::utils::NewPayloadPriorityGuard<'static>,
+    _marker: std::marker::PhantomData<&'a ()>,
+}
 
 /// Acquires a node-wide RAII guard marking an active `engine_newPayload` execution window
-/// so background P2P C-KZG verification jobs yield CPU cores until the payload completes
-/// (or the bounded safety cap elapses).
+/// so background P2P C-KZG verification jobs and dedicated/single-flight background
+/// maintenance tasks (`AutoSfltCoordinator`, FCU mempool pruning, datadir/RocksDB metrics
+/// samplers) yield CPU/IO until the payload completes (or the `200 ms` anti-starvation
+/// safety cap elapses).
 pub fn enter_new_payload_kzg_fence() -> NewPayloadActiveGuard<'static> {
+    let priority_fence = ethrex_common::utils::new_payload_priority_fence().enter();
     #[cfg(feature = "c-kzg")]
     {
-        kzg_verify_limiter().enter_new_payload()
+        let limiter = kzg_verify_limiter();
+        limiter.new_payload_active.fetch_add(1, Ordering::AcqRel);
+        NewPayloadActiveGuard {
+            limiter,
+            _priority_fence: Some(priority_fence),
+        }
     }
     #[cfg(not(feature = "c-kzg"))]
     {
-        NewPayloadActiveGuard(std::marker::PhantomData)
+        NewPayloadActiveGuard {
+            _priority_fence: priority_fence,
+            _marker: std::marker::PhantomData,
+        }
     }
+}
+
+/// Alias for [`enter_new_payload_kzg_fence`] reflecting the unified node-wide `R1` priority
+/// fence shared by KZG verification and background heavy maintenance work.
+#[inline]
+pub fn enter_new_payload_priority_fence() -> NewPayloadActiveGuard<'static> {
+    enter_new_payload_kzg_fence()
 }
 
 /// Error returned when acquiring a slot on [`KzgVerifyLimiter`].
@@ -367,7 +393,10 @@ impl KzgVerifyLimiter {
     /// guard releases the fence and wakes any parked KZG waiters when the last guard drops.
     pub fn enter_new_payload(&self) -> NewPayloadActiveGuard<'_> {
         self.new_payload_active.fetch_add(1, Ordering::AcqRel);
-        NewPayloadActiveGuard { limiter: self }
+        NewPayloadActiveGuard {
+            limiter: self,
+            _priority_fence: None,
+        }
     }
 
     /// Waits until `new_payload_active == 0` or `deadline` elapses. Returns `true` if the
@@ -11754,6 +11783,12 @@ impl Blockchain {
             let Some((generation, work)) = next else {
                 return;
             };
+            // Cooperative `R1` yield: share one bounded `200 ms` anti-starvation deadline across
+            // both phases of this FCU maintenance item so mempool pruning & frame-tx revalidation
+            // yield during the ~15 ms `engine_newPayload` window without accumulating >200 ms.
+            let priority_fence = ethrex_common::utils::new_payload_priority_fence();
+            let fence_deadline = priority_fence.deadline_from_now();
+            priority_fence.wait_until_idle_before(fence_deadline);
             let block = match work {
                 FcuMaintenanceWork::Block(block) => *block,
                 FcuMaintenanceWork::DeferredHash(head_hash) => {
@@ -11777,6 +11812,7 @@ impl Blockchain {
             if self.current_fcu_generation() != generation {
                 continue;
             }
+            priority_fence.wait_until_idle_before(fence_deadline);
             if let Err(err) = self.revalidate_frame_txs_for_generation(&block, Some(generation)) {
                 warn!(
                     "Failed to revalidate pending frame txs from mempool after fork choice: {err}"
@@ -26168,6 +26204,52 @@ mod reorg_guard_tests {
         stop.store(true, Ordering::Relaxed);
         spinner.await.expect("spinner task join");
         drop(permit);
+    }
+
+    #[test]
+    fn enter_new_payload_priority_fence_arms_and_unwinds_global_priority_and_kzg_fences() {
+        let priority = ethrex_common::utils::new_payload_priority_fence();
+        let before_priority = priority.active_count();
+        #[cfg(feature = "c-kzg")]
+        let before_kzg = kzg_verify_limiter()
+            .new_payload_active
+            .load(Ordering::Acquire);
+
+        {
+            let _guard = enter_new_payload_priority_fence();
+            assert!(priority.active_count() > before_priority);
+            #[cfg(feature = "c-kzg")]
+            assert!(
+                kzg_verify_limiter()
+                    .new_payload_active
+                    .load(Ordering::Acquire)
+                    > before_kzg
+            );
+        }
+        assert_eq!(priority.active_count(), before_priority);
+        #[cfg(feature = "c-kzg")]
+        assert_eq!(
+            kzg_verify_limiter()
+                .new_payload_active
+                .load(Ordering::Acquire),
+            before_kzg
+        );
+
+        // Panic unwind must also cleanly release both fences.
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = enter_new_payload_kzg_fence();
+            assert!(priority.active_count() > before_priority);
+            panic!("simulated engine_newPayload unwind");
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(priority.active_count(), before_priority);
+        #[cfg(feature = "c-kzg")]
+        assert_eq!(
+            kzg_verify_limiter()
+                .new_payload_active
+                .load(Ordering::Acquire),
+            before_kzg
+        );
     }
 
     #[cfg(feature = "rayon")]

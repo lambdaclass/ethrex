@@ -109,8 +109,14 @@ pub async fn run_datadir_size_sampler<S, Fut>(
         let scan = std::sync::Arc::clone(&scanner);
         let scan_cancelled = std::sync::Arc::new(AtomicBool::new(false));
         let scan_cancelled_blocking = std::sync::Arc::clone(&scan_cancelled);
-        let mut scan_handle =
-            tokio::task::spawn_blocking(move || scan(&path, &scan_cancelled_blocking));
+        let mut scan_handle = tokio::task::spawn_blocking(move || {
+            ethrex_common::utils::new_payload_priority_fence()
+                .wait_until_idle_or_cancel(&scan_cancelled_blocking);
+            if scan_cancelled_blocking.load(Ordering::Acquire) {
+                return Err(io::Error::from(io::ErrorKind::Interrupted));
+            }
+            scan(&path, &scan_cancelled_blocking)
+        });
 
         let result = tokio::select! {
             biased;

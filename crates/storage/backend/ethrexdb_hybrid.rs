@@ -1676,6 +1676,15 @@ impl AutoSfltCoordinator {
                     worker_outcome.store(AUTO_SFLT_OUTCOME_CANCELLED, Ordering::Release);
                     return;
                 }
+                // Cooperative `R1` yield: defer starting heavy multi-worker `.sflt` storage scans
+                // while a latency-critical `engine_newPayload` window is active (capped at 200 ms
+                // and polling cancellation at ~1 ms intervals so shutdown/pivot cancels stay prompt).
+                ethrex_common::utils::new_payload_priority_fence()
+                    .wait_until_idle_or_cancel(&worker_cancel);
+                if worker_cancel.load(Ordering::Acquire) {
+                    worker_outcome.store(AUTO_SFLT_OUTCOME_CANCELLED, Ordering::Release);
+                    return;
+                }
                 let t0 = std::time::Instant::now();
                 let misses = target_store.database().empty_sload_total_misses();
                 let hot_contracts = target_store
