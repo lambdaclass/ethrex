@@ -18,7 +18,7 @@ use std::{
 use clap::{ArgMatches, parser::ValueSource};
 use ethrex_config::networks::Network;
 use ethrex_p2p::{
-    sync::{HistoryChain, SyncMode},
+    sync::{HistoryChain, SnapVersion, SyncMode},
     types::Node,
 };
 use eyre::{Context, bail};
@@ -184,6 +184,8 @@ impl HistoryChainValue {
 pub struct SyncConfig {
     /// Sync mode (`"snap"` or `"full"`).
     pub mode: Option<String>,
+    /// Snap protocol version a snap sync uses for state (`"auto"`, `"1"`, or `"2"`).
+    pub snap_version: Option<String>,
     /// Historical chain backfill policy (`"off"`, `"postmerge"`, `"all"`, or block number).
     pub history_chain: Option<HistoryChainValue>,
     /// Blocks of backfilled history to index transactions for (`0` = entire backfilled range).
@@ -311,6 +313,7 @@ struct ValidatedConfig {
     ethrexdb: ethrex_storage::EthrexDbConfig,
     self_heal: SelfHealConfig,
     sync_mode: Option<SyncMode>,
+    snap_version: Option<SnapVersion>,
     history_chain: Option<HistoryChain>,
     bootnodes: Option<Vec<Node>>,
     http_api: Option<Vec<ethrex_rpc::RpcNamespace>>,
@@ -588,6 +591,14 @@ impl EthrexConfig {
             None => None,
         };
 
+        let snap_version =
+            match self.sync.snap_version.as_deref() {
+                Some(raw) => Some(utils::parse_snap_version(raw).map_err(|e| {
+                    eyre::eyre!("invalid config value for `sync.snap_version`: {e}")
+                })?),
+                None => None,
+            };
+
         let history_chain =
             match &self.sync.history_chain {
                 Some(val) => Some(val.parse().map_err(|e| {
@@ -716,6 +727,7 @@ impl EthrexConfig {
             ethrexdb,
             self_heal,
             sync_mode,
+            snap_version,
             history_chain,
             bootnodes,
             http_api,
@@ -869,6 +881,11 @@ impl EthrexConfig {
             && !is_explicitly_set(matches, "syncmode")
         {
             opts.syncmode = mode;
+        }
+        if let Some(snap_version) = validated.snap_version
+            && !is_explicitly_set(matches, "snap_version")
+        {
+            opts.snap_version = snap_version;
         }
         if let Some(history_chain) = validated.history_chain
             && !is_explicitly_set(matches, "history_chain")
@@ -1224,6 +1241,7 @@ mod tests {
         "rocksdb_block_cache_size",
         "code_cache_size",
         "syncmode",
+        "snap_version",
         "history_chain",
         "history_transactions",
         "p2p_disabled",
@@ -1625,6 +1643,43 @@ port = 9191
     }
 
     #[test]
+    fn toml_snap_version_applies_unless_set_on_the_cli() {
+        for (raw, from_toml, cli_flag, from_cli) in [
+            ("auto", SnapVersion::Auto, "2", SnapVersion::V2),
+            ("1", SnapVersion::V1, "2", SnapVersion::V2),
+            ("2", SnapVersion::V2, "auto", SnapVersion::Auto),
+        ] {
+            let file = write_temp_config(&format!("[sync]\nsnap_version = \"{raw}\"\n"));
+            let path = file.path().to_str().unwrap();
+
+            let (cli, _) = CLI::try_parse_from_with_config(["ethrex", "--config", path]).unwrap();
+            assert_eq!(cli.opts.snap_version, from_toml, "snap_version = {raw:?}");
+
+            let (cli, _) = CLI::try_parse_from_with_config([
+                "ethrex",
+                "--config",
+                path,
+                "--snap-version",
+                cli_flag,
+            ])
+            .unwrap();
+            assert_eq!(
+                cli.opts.snap_version, from_cli,
+                "--snap-version {cli_flag} over snap_version = {raw:?}"
+            );
+        }
+
+        let bad = write_temp_config("[sync]\nsnap_version = \"snap2\"\n");
+        let Err(err) =
+            CLI::try_parse_from_with_config(["ethrex", "--config", bad.path().to_str().unwrap()])
+        else {
+            panic!("an unknown snap version must be rejected");
+        };
+        let msg = format!("{err:#}");
+        assert!(msg.contains("sync.snap_version"), "{msg}");
+    }
+
+    #[test]
     fn toml_ws_enabled_allows_cli_ws_addr_and_port() {
         let toml = r#"
 [rpc]
@@ -1725,6 +1780,7 @@ ws_enabled = true
             ),
             ("bad storage backend", "[storage]\nbackend = \"sqlite\"\n"),
             ("bad sync mode", "[sync]\nmode = \"warp\"\n"),
+            ("bad snap version", "[sync]\nsnap_version = \"3\"\n"),
             ("bad history chain", "[sync]\nhistory_chain = \"ancient\"\n"),
             ("bad bootnode", "[p2p]\nbootnodes = [\"not-an-enode\"]\n"),
             (
