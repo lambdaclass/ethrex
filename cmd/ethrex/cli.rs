@@ -128,9 +128,27 @@ impl CLI {
     /// Parses CLI arguments from `std::env::args_os()`, loads `--config <PATH>` if provided,
     /// applies strict `CLI > env > ethrex.toml > defaults` precedence, and validates cross-field
     /// option invariants.
+    ///
+    /// For `ethrex doctor`, non-help/version Clap parse errors (such as invalid CLI-backed env
+    /// vars like `ETHREX_STORAGE_BACKEND=bogus`) are captured into `DoctorConfigStatus::Error` so
+    /// `ethrex doctor --json` still emits a structured JSON error report before exiting non-zero.
     pub fn parse_with_config() -> eyre::Result<(Self, Option<RuntimeConfig>)> {
-        let matches = Self::command().get_matches();
-        Self::from_matches_with_config(&matches)
+        let raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+        match Self::command().try_get_matches_from(&raw_args) {
+            Ok(matches) => Self::from_matches_with_config(&matches),
+            Err(err) => {
+                if matches!(
+                    err.kind(),
+                    clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+                ) {
+                    err.exit();
+                }
+                if let Some(fallback_cli) = Self::doctor_fallback_on_clap_error(&raw_args, &err) {
+                    return Ok((fallback_cli, None));
+                }
+                err.exit();
+            }
+        }
     }
 
     /// Fallible variant of [`Self::parse_with_config`] over an explicit argument iterator.
@@ -139,14 +157,184 @@ impl CLI {
         I: IntoIterator<Item = T>,
         T: Into<std::ffi::OsString> + Clone,
     {
-        let matches = Self::command().try_get_matches_from(itr)?;
-        Self::from_matches_with_config(&matches)
+        let raw_args: Vec<std::ffi::OsString> = itr.into_iter().map(Into::into).collect();
+        match Self::command().try_get_matches_from(&raw_args) {
+            Ok(matches) => Self::from_matches_with_config(&matches),
+            Err(err) => {
+                if !matches!(
+                    err.kind(),
+                    clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+                ) && let Some(fallback_cli) =
+                    Self::doctor_fallback_on_clap_error(&raw_args, &err)
+                {
+                    return Ok((fallback_cli, None));
+                }
+                Err(err.into())
+            }
+        }
+    }
+
+    /// Detects a `doctor` subcommand invocation in raw argv when Clap fails (e.g. due to a
+    /// malformed `ETHREX_*` env var) and constructs a `Subcommand::Doctor` carrying the parse
+    /// error so `ethrex doctor --json` still emits valid machine-readable JSON.
+    fn doctor_fallback_on_clap_error(
+        raw_args: &[std::ffi::OsString],
+        err: &clap::Error,
+    ) -> Option<Self> {
+        let end = raw_args
+            .iter()
+            .position(|a| a.to_string_lossy() == "--")
+            .unwrap_or(raw_args.len());
+        let args = &raw_args[..end];
+
+        // Use Clap's own root command metadata to know which options take a value so an option
+        // argument like `--network doctor` is never misidentified as the `doctor` subcommand.
+        let cmd = Self::command();
+        let flag_takes_value = |token: &str| -> bool {
+            if let Some(long_name) = token.strip_prefix("--") {
+                if long_name.contains('=') {
+                    return false;
+                }
+                cmd.get_arguments()
+                    .find(|a| a.get_long() == Some(long_name))
+                    .is_some_and(|a| a.get_action().takes_values())
+            } else if let Some(short_str) = token.strip_prefix('-')
+                && short_str.chars().count() == 1
+            {
+                let ch = short_str.chars().next();
+                cmd.get_arguments()
+                    .find(|a| a.get_short() == ch)
+                    .is_some_and(|a| a.get_action().takes_values())
+            } else {
+                false
+            }
+        };
+
+        let mut doctor_idx: Option<usize> = None;
+        let mut datadir: Option<PathBuf> = None;
+        let mut idx = 1usize;
+        while idx < args.len() {
+            let arg = args[idx].to_string_lossy();
+            if doctor_idx.is_none() && arg == "doctor" {
+                doctor_idx = Some(idx);
+            } else if arg == "--datadir"
+                && idx + 1 < args.len()
+                && !args[idx + 1].to_string_lossy().starts_with('-')
+            {
+                datadir = Some(PathBuf::from(&args[idx + 1]));
+                idx += 1;
+            } else if let Some(val) = arg.strip_prefix("--datadir=") {
+                datadir = Some(PathBuf::from(val));
+            } else if doctor_idx.is_none()
+                && flag_takes_value(&arg)
+                && idx + 1 < args.len()
+                && !args[idx + 1].to_string_lossy().starts_with('-')
+            {
+                // Skip the value of a preceding root option (e.g. `--network doctor`).
+                idx += 1;
+            } else if doctor_idx.is_none()
+                && !arg.starts_with('-')
+                && cmd.get_subcommands().any(|sc| {
+                    sc.get_name() != "doctor"
+                        && (sc.get_name() == arg.as_ref()
+                            || sc.get_all_aliases().any(|alias| alias == arg.as_ref()))
+                })
+            {
+                // Another subcommand (e.g. `ethrex import doctor --bogus`) owns the remaining args.
+                return None;
+            }
+            idx += 1;
+        }
+        let doctor_pos = doctor_idx?;
+        // Detect `--json` independently of `--datadir` value scanning so malformed invocations
+        // like `ethrex doctor --datadir --json` still honor `--json`.
+        let json = args[doctor_pos + 1..]
+            .iter()
+            .any(|a| a.to_string_lossy() == "--json");
+        Some(Self {
+            config: None,
+            opts: Options::default(),
+            command: Some(Subcommand::Doctor {
+                datadir,
+                config: None,
+                json,
+                resolved_config: crate::doctor::DoctorConfigStatus::Error {
+                    summary: "CLI / environment argument validation failed".to_string(),
+                    details: vec![err.to_string().trim().to_string()],
+                },
+            }),
+        })
     }
 
     fn from_matches_with_config(
         matches: &clap::ArgMatches,
     ) -> eyre::Result<(Self, Option<RuntimeConfig>)> {
         let mut cli = Self::from_arg_matches(matches)?;
+
+        // For `ethrex doctor`, capture any `--config` validation errors into `DoctorConfigStatus`
+        // rather than failing before `doctor` runs, so `ethrex doctor --json` always emits a
+        // complete structured report before exiting non-zero on hard errors.
+        if let Some(Subcommand::Doctor {
+            config: doctor_config,
+            resolved_config,
+            ..
+        }) = &mut cli.command
+        {
+            let mut runtime_cfg = None;
+            match (cli.config.as_deref(), doctor_config.as_deref()) {
+                (Some(root), Some(sub)) if root != sub => {
+                    *resolved_config = crate::doctor::DoctorConfigStatus::Error {
+                        summary: format!(
+                            "conflicting --config paths specified: {} vs {}",
+                            root.display(),
+                            sub.display()
+                        ),
+                        details: vec![
+                            "Pass --config either before `doctor` or after `doctor`, or pass the same path."
+                                .to_string(),
+                        ],
+                    };
+                }
+                (Some(path), _) | (_, Some(path)) => {
+                    let path_buf = path.to_path_buf();
+                    match EthrexConfig::from_file_and_apply(&path_buf, &mut cli.opts, matches) {
+                        Ok(cfg) => {
+                            runtime_cfg = Some(cfg.runtime);
+                            if let Err(err) = validate_effective_options(&cli.opts) {
+                                *resolved_config = crate::doctor::DoctorConfigStatus::Error {
+                                    summary: format!(
+                                        "invalid effective options in {}",
+                                        path_buf.display()
+                                    ),
+                                    details: vec![format!("{err:#}")],
+                                };
+                            } else {
+                                *resolved_config =
+                                    crate::doctor::DoctorConfigStatus::Valid { path: path_buf };
+                            }
+                        }
+                        Err(err) => {
+                            *resolved_config = crate::doctor::DoctorConfigStatus::Error {
+                                summary: format!(
+                                    "failed to validate config {}",
+                                    path_buf.display()
+                                ),
+                                details: vec![format!("{err:#}")],
+                            };
+                        }
+                    }
+                }
+                (None, None) => {
+                    if let Err(err) = validate_effective_options(&cli.opts) {
+                        *resolved_config = crate::doctor::DoctorConfigStatus::Error {
+                            summary: "invalid effective CLI/env options".to_string(),
+                            details: vec![format!("{err:#}")],
+                        };
+                    }
+                }
+            }
+            return Ok((cli, runtime_cfg));
+        }
 
         let runtime_config = if let Some(config_path) = cli.config.as_deref() {
             #[cfg(feature = "l2")]
@@ -782,6 +970,12 @@ pub struct Options {
         env = "ETHREX_MAX_REORG_DEPTH"
     )]
     pub max_reorg_depth: Option<u64>,
+    /// Typed `[storage.ethrexdb]` overrides loaded from `ethrex.toml` (not a CLI flag).
+    #[arg(skip)]
+    pub ethrexdb_config: ethrex_storage::EthrexDbConfig,
+    /// Typed `[storage.self_heal]` overrides loaded from `ethrex.toml` (not a CLI flag).
+    #[arg(skip)]
+    pub self_heal_config: crate::config::SelfHealConfig,
 }
 
 impl Options {
@@ -896,6 +1090,8 @@ impl Default for Options {
             blob_sampling: false,
             blob_eager_provider: false,
             max_reorg_depth: None,
+            ethrexdb_config: Default::default(),
+            self_heal_config: Default::default(),
         }
     }
 }
@@ -1096,6 +1292,33 @@ pub enum Subcommand {
         #[arg(short = 'x', long)]
         execute: Option<String>,
     },
+    #[command(
+        name = "doctor",
+        about = "Run read-only host, storage, and configuration health diagnostics"
+    )]
+    Doctor {
+        #[arg(
+            long = "datadir",
+            value_name = "DATABASE_DIRECTORY",
+            help = "Base data directory to inspect (defaults to configured or default datadir)"
+        )]
+        datadir: Option<PathBuf>,
+        #[arg(
+            long = "config",
+            value_name = "CONFIG_FILE_PATH",
+            help = "Path to an ethrex.toml configuration file to validate and inspect"
+        )]
+        config: Option<PathBuf>,
+        #[arg(
+            long = "json",
+            action = ArgAction::SetTrue,
+            help = "Emit machine-readable JSON diagnostics report to stdout"
+        )]
+        json: bool,
+        /// Populated by `CLI::from_matches_with_config` (not a CLI flag).
+        #[arg(skip)]
+        resolved_config: crate::doctor::DoctorConfigStatus,
+    },
     #[cfg(feature = "l2")]
     #[command(name = "l2")]
     L2(crate::l2::L2Command),
@@ -1110,8 +1333,10 @@ pub enum Subcommand {
 
 impl Subcommand {
     pub async fn run(self, opts: &Options) -> eyre::Result<()> {
-        // L2 has its own init_tracing because of the ethrex monitor
+        // L2 has its own init_tracing because of the ethrex monitor; `doctor` prints clean
+        // stdout (including machine-readable `--json`) and never writes log files or locks datadir.
         let _guard = match &self {
+            Self::Doctor { .. } => None,
             #[cfg(feature = "l2")]
             Self::L2(_) => None,
             // The partial stateful node initializes tracing from its own flattened options.
@@ -1122,6 +1347,22 @@ impl Subcommand {
                 guard
             }
         };
+
+        if let Subcommand::Doctor {
+            datadir,
+            json,
+            resolved_config,
+            ..
+        } = self
+        {
+            return crate::doctor::run_doctor(crate::doctor::DoctorInputs {
+                effective_opts: opts.clone(),
+                doctor_datadir: datadir,
+                config_status: resolved_config,
+                runtime_config: None,
+                json,
+            });
+        }
 
         let network = get_network(opts);
         // For subcommands that touch a network-suffixed datadir, parse and validate `genesis`
@@ -1208,19 +1449,25 @@ impl Subcommand {
                 }
                 let genesis = validated_genesis.expect("validated genesis for Import");
                 let import_files = resolve_import_files(&path)?;
-                let _ = crate::labs_self_heal::requested_data_epoch_from_env_strict()?;
-                ethrex_storage::validate_ethrexdb_io_env()?;
+                let _ = crate::labs_self_heal::requested_data_epoch_from_env_or_config(
+                    &opts.self_heal_config,
+                )?;
+                ethrex_storage::validate_ethrexdb_io_config(&opts.ethrexdb_config)?;
                 if let Some(cache_size) = opts.rocksdb_block_cache_size {
                     ethrex_storage::validate_rocksdb_block_cache_size(cache_size)?;
                 }
                 if will_use_ethrexdb && !crate::utils::is_memory_datadir(&effective_datadir) {
                     if effective_datadir.exists() {
-                        ethrex_storage::probe_ethrexdb_io_capabilities(&effective_datadir)?;
+                        ethrex_storage::probe_ethrexdb_io_capabilities_with_config(
+                            &effective_datadir,
+                            &opts.ethrexdb_config,
+                        )?;
                     }
-                    crate::initializers::validate_external_code_slab_collisions(
+                    crate::initializers::validate_external_code_slab_collisions_with_config(
                         &effective_datadir,
                         &opts.authrpc_jwtsecret,
                         opts.ipc_path.as_deref(),
+                        &opts.ethrexdb_config,
                     )?;
                 }
                 let held_lock = if removedb {
@@ -1237,6 +1484,14 @@ impl Subcommand {
                     BlockchainType::L2(L2Config::default())
                 } else {
                     BlockchainType::L1
+                };
+                let store_config = ethrex_storage::StoreConfig {
+                    code_cache_size: opts.code_cache_size,
+                    ethrexdb: opts.ethrexdb_config.clone(),
+                    ..opts
+                        .rocksdb_block_cache_size
+                        .map(ethrex_storage::StoreConfig::with_rocksdb_block_cache_size)
+                        .unwrap_or_default()
                 };
                 // Carry the pre-removal backend decision through `--removedb` so wiping an
                 // existing EthrexDB datadir does not silently switch to RocksDB on empty-dir
@@ -1257,6 +1512,8 @@ impl Subcommand {
                     },
                     resolved_backend,
                     held_lock,
+                    store_config,
+                    &opts.self_heal_config,
                 )
                 .await?;
             }
@@ -1281,19 +1538,25 @@ impl Subcommand {
                 }
                 let genesis = validated_genesis.expect("validated genesis for ImportBench");
                 let import_files = resolve_import_files(&path)?;
-                let _ = crate::labs_self_heal::requested_data_epoch_from_env_strict()?;
-                ethrex_storage::validate_ethrexdb_io_env()?;
+                let _ = crate::labs_self_heal::requested_data_epoch_from_env_or_config(
+                    &opts.self_heal_config,
+                )?;
+                ethrex_storage::validate_ethrexdb_io_config(&opts.ethrexdb_config)?;
                 if let Some(cache_size) = opts.rocksdb_block_cache_size {
                     ethrex_storage::validate_rocksdb_block_cache_size(cache_size)?;
                 }
                 if will_use_ethrexdb && !crate::utils::is_memory_datadir(&effective_datadir) {
                     if effective_datadir.exists() {
-                        ethrex_storage::probe_ethrexdb_io_capabilities(&effective_datadir)?;
+                        ethrex_storage::probe_ethrexdb_io_capabilities_with_config(
+                            &effective_datadir,
+                            &opts.ethrexdb_config,
+                        )?;
                     }
-                    crate::initializers::validate_external_code_slab_collisions(
+                    crate::initializers::validate_external_code_slab_collisions_with_config(
                         &effective_datadir,
                         &opts.authrpc_jwtsecret,
                         opts.ipc_path.as_deref(),
+                        &opts.ethrexdb_config,
                     )?;
                 }
                 let held_lock = if removedb {
@@ -1314,6 +1577,7 @@ impl Subcommand {
                 };
                 let store_config = ethrex_storage::StoreConfig {
                     code_cache_size: opts.code_cache_size,
+                    ethrexdb: opts.ethrexdb_config.clone(),
                     ..opts
                         .rocksdb_block_cache_size
                         .map(ethrex_storage::StoreConfig::with_rocksdb_block_cache_size)
@@ -1342,6 +1606,7 @@ impl Subcommand {
                     with_bal.as_deref(),
                     resolved_backend,
                     held_lock,
+                    &opts.self_heal_config,
                 )
                 .await?;
             }
@@ -1353,18 +1618,27 @@ impl Subcommand {
                 if offline_command_will_use_ethrexdb(opts.storage_backend, &effective_datadir)?
                     && !crate::utils::is_memory_datadir(&effective_datadir)
                 {
-                    crate::initializers::validate_external_code_slab_collisions(
+                    crate::initializers::validate_external_code_slab_collisions_with_config(
                         &effective_datadir,
                         &opts.authrpc_jwtsecret,
                         opts.ipc_path.as_deref(),
+                        &opts.ethrexdb_config,
                     )?;
                 }
-                export_blocks_with_backend(
+                export_blocks_with_backend_and_config(
                     &path,
                     &effective_datadir,
                     first,
                     last,
                     opts.storage_backend.map(StorageBackendArg::as_str),
+                    ethrex_storage::StoreConfig {
+                        code_cache_size: opts.code_cache_size,
+                        ethrexdb: opts.ethrexdb_config.clone(),
+                        ..opts
+                            .rocksdb_block_cache_size
+                            .map(ethrex_storage::StoreConfig::with_rocksdb_block_cache_size)
+                            .unwrap_or_default()
+                    },
                 )
                 .await?;
             }
@@ -1414,6 +1688,7 @@ impl Subcommand {
                 )
                 .await;
             }
+            Subcommand::Doctor { .. } => unreachable!("handled before tracing/datadir init"),
             #[cfg(feature = "l2")]
             Subcommand::L2(command) => command.run().await?,
             #[cfg(feature = "partial")]
@@ -1655,10 +1930,13 @@ pub async fn import_blocks_with_backend(
         blockchain_opts,
         backend_override,
         None,
+        ethrex_storage::StoreConfig::default(),
+        &crate::config::SelfHealConfig::default(),
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn import_blocks_with_backend_and_lock(
     path: &str,
     import_files: (bool, Vec<PathBuf>),
@@ -1667,6 +1945,8 @@ async fn import_blocks_with_backend_and_lock(
     blockchain_opts: BlockchainOptions,
     backend_override: Option<&str>,
     held_lock: Option<crate::labs_self_heal::DatadirLock>,
+    store_config: ethrex_storage::StoreConfig,
+    self_heal_config: &crate::config::SelfHealConfig,
 ) -> Result<(), ChainError> {
     let start_time = Instant::now();
     let (is_dir, files) = import_files;
@@ -1714,12 +1994,13 @@ async fn import_blocks_with_backend_and_lock(
     };
     let is_l1 = matches!(blockchain_opts.r#type, BlockchainType::L1);
     let requested_epoch = if let Some(ref lock) = _datadir_lock {
-        let requested_epoch = crate::labs_self_heal::requested_data_epoch_from_env_strict()?
-            .or_else(|| {
-                (existing_backend.as_deref() == Some(effective_backend))
-                    .then_some(existing_epoch)
-                    .flatten()
-            });
+        let requested_epoch =
+            crate::labs_self_heal::requested_data_epoch_from_env_or_config(self_heal_config)?
+                .or_else(|| {
+                    (existing_backend.as_deref() == Some(effective_backend))
+                        .then_some(existing_epoch)
+                        .flatten()
+                });
         crate::labs_self_heal::prepare_datadir_non_destructive(
             lock,
             effective_backend,
@@ -1732,13 +2013,9 @@ async fn import_blocks_with_backend_and_lock(
     };
     let expected_chain_id = genesis.config.chain_id;
     let expected_genesis_hash = genesis.get_block().hash();
-    let store = init_store_with_config_and_backend(
-        datadir,
-        genesis,
-        ethrex_storage::StoreConfig::default(),
-        Some(effective_backend),
-    )
-    .await?;
+    let store =
+        init_store_with_config_and_backend(datadir, genesis, store_config, Some(effective_backend))
+            .await?;
     if let Some(ref lock) = _datadir_lock {
         let actual_genesis_hash = store
             .get_canonical_block_hash(0)
@@ -2469,6 +2746,7 @@ pub async fn import_blocks_bench_with_store_config_and_backend(
         with_bal_path,
         backend_override,
         None,
+        &crate::config::SelfHealConfig::default(),
     )
     .await
 }
@@ -2485,6 +2763,7 @@ async fn import_blocks_bench_with_store_config_and_backend_and_lock(
     with_bal_path: Option<&str>,
     backend_override: Option<&str>,
     held_lock: Option<crate::labs_self_heal::DatadirLock>,
+    self_heal_config: &crate::config::SelfHealConfig,
 ) -> Result<(), ChainError> {
     let start_time = Instant::now();
     let (is_dir, files) = import_files;
@@ -2529,12 +2808,13 @@ async fn import_blocks_bench_with_store_config_and_backend_and_lock(
     };
     let is_l1 = matches!(blockchain_opts.r#type, BlockchainType::L1);
     let requested_epoch = if let Some(ref lock) = _datadir_lock {
-        let requested_epoch = crate::labs_self_heal::requested_data_epoch_from_env_strict()?
-            .or_else(|| {
-                (existing_backend.as_deref() == Some(effective_backend))
-                    .then_some(existing_epoch)
-                    .flatten()
-            });
+        let requested_epoch =
+            crate::labs_self_heal::requested_data_epoch_from_env_or_config(self_heal_config)?
+                .or_else(|| {
+                    (existing_backend.as_deref() == Some(effective_backend))
+                        .then_some(existing_epoch)
+                        .flatten()
+                });
         crate::labs_self_heal::prepare_datadir_non_destructive(
             lock,
             effective_backend,
@@ -2847,6 +3127,25 @@ pub async fn export_blocks_with_backend(
     last_number: Option<u64>,
     backend_override: Option<&str>,
 ) -> eyre::Result<()> {
+    export_blocks_with_backend_and_config(
+        path,
+        datadir,
+        first_number,
+        last_number,
+        backend_override,
+        ethrex_storage::StoreConfig::default(),
+    )
+    .await
+}
+
+async fn export_blocks_with_backend_and_config(
+    path: &str,
+    datadir: &Path,
+    first_number: Option<u64>,
+    last_number: Option<u64>,
+    backend_override: Option<&str>,
+    store_config: ethrex_storage::StoreConfig,
+) -> eyre::Result<()> {
     init_datadir(datadir);
     let _datadir_lock = if !is_memory_datadir(datadir) {
         Some(
@@ -2885,13 +3184,9 @@ pub async fn export_blocks_with_backend(
     } else {
         None
     };
-    let store = load_store_with_config_and_backend(
-        datadir,
-        ethrex_storage::StoreConfig::default(),
-        effective_backend,
-    )
-    .await
-    .map_err(|err| eyre::eyre!("Failed to load Store due to: {err}"))?;
+    let store = load_store_with_config_and_backend(datadir, store_config, effective_backend)
+        .await
+        .map_err(|err| eyre::eyre!("Failed to load Store due to: {err}"))?;
     let start = first_number.unwrap_or_default();
 
     // If we have no latest block then we don't have any blocks to export
