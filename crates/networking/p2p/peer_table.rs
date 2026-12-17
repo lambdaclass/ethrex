@@ -28,7 +28,7 @@ use ethrex_storage::Store;
 use indexmap::IndexMap;
 use rand::distributions::WeightedIndex;
 use rand::prelude::Distribution;
-use rand::seq::{IteratorRandom, SliceRandom};
+use rand::seq::SliceRandom;
 use rustc_hash::{FxHashMap, FxHashSet};
 use spawned_concurrency::{
     actor,
@@ -38,7 +38,7 @@ use spawned_concurrency::{
 };
 use std::{
     collections::VecDeque,
-    net::IpAddr,
+    net::{IpAddr, SocketAddr},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -199,14 +199,16 @@ pub struct Contact {
     pub is_discv4: bool,
     /// Whether this contact is reachable via discv5 protocol.
     pub is_discv5: bool,
-    /// The timestamp when the contact was last sent a ping.
-    /// If None, the contact has never been pinged.
+    /// The timestamp when the contact was last sent a discv4 ping.
+    /// If None, the contact has never been pinged over discv4.
     pub validation_timestamp: Option<Instant>,
-    /// The identifier of the last unacknowledged ping sent to this contact, or
-    /// None if no ping was sent yet or it was already acknowledged.
-    /// - discv4: H256 hash converted to Bytes
-    /// - discv5: request ID as Bytes
+    /// The identifier of the last unacknowledged discv4 ping sent to this contact, or
+    /// None if no discv4 ping was sent yet or it was already acknowledged.
     pub ping_id: Option<Bytes>,
+    /// The timestamp when the contact was last sent a discv5 ping.
+    pub discv5_validation_timestamp: Option<Instant>,
+    /// The request ID of the last unacknowledged discv5 ping sent to this contact.
+    pub discv5_ping_id: Option<Bytes>,
 
     /// The hash of the last unacknowledged ENRRequest sent to this contact, or
     /// None if no request was sent yet or it was already acknowledged.
@@ -234,16 +236,73 @@ pub struct Contact {
 
 impl Contact {
     pub fn was_validated(&self) -> bool {
-        self.validation_timestamp.is_some() && !self.has_pending_ping()
+        self.was_validated_for(DiscoveryProtocol::Discv4)
+            || self.was_validated_for(DiscoveryProtocol::Discv5)
     }
 
-    pub fn has_pending_ping(&self) -> bool {
-        self.ping_id.is_some()
+    pub fn was_validated_for(&self, protocol: DiscoveryProtocol) -> bool {
+        match protocol {
+            DiscoveryProtocol::Discv4 => {
+                self.validation_timestamp.is_some() && self.ping_id.is_none()
+            }
+            DiscoveryProtocol::Discv5 => {
+                self.discv5_validation_timestamp.is_some() && self.discv5_ping_id.is_none()
+            }
+        }
     }
 
-    pub fn record_ping_sent(&mut self, ping_id: Bytes) {
-        self.validation_timestamp = Some(Instant::now());
-        self.ping_id = Some(ping_id);
+    pub fn validation_timestamp_for(&self, protocol: DiscoveryProtocol) -> Option<Instant> {
+        match protocol {
+            DiscoveryProtocol::Discv4 => self.validation_timestamp,
+            DiscoveryProtocol::Discv5 => self.discv5_validation_timestamp,
+        }
+    }
+
+    pub fn has_pending_ping_for(&self, protocol: DiscoveryProtocol) -> bool {
+        match protocol {
+            DiscoveryProtocol::Discv4 => self.ping_id.is_some(),
+            DiscoveryProtocol::Discv5 => self.discv5_ping_id.is_some(),
+        }
+    }
+
+    pub fn record_ping_sent_for(&mut self, protocol: DiscoveryProtocol, ping_id: Bytes) {
+        let now = Instant::now();
+        match protocol {
+            DiscoveryProtocol::Discv4 => {
+                self.validation_timestamp = Some(now);
+                self.ping_id = Some(ping_id);
+            }
+            DiscoveryProtocol::Discv5 => {
+                self.discv5_validation_timestamp = Some(now);
+                self.discv5_ping_id = Some(ping_id);
+            }
+        }
+    }
+
+    pub fn record_pong_received_for(&mut self, protocol: DiscoveryProtocol, ping_id: &Bytes) {
+        match protocol {
+            DiscoveryProtocol::Discv4 => {
+                if self.ping_id.as_ref().is_some_and(|value| value == ping_id) {
+                    self.ping_id = None;
+                }
+            }
+            DiscoveryProtocol::Discv5 => {
+                if self
+                    .discv5_ping_id
+                    .as_ref()
+                    .is_some_and(|value| value == ping_id)
+                {
+                    self.discv5_ping_id = None;
+                }
+            }
+        }
+    }
+
+    pub fn clear_validation(&mut self) {
+        self.validation_timestamp = None;
+        self.ping_id = None;
+        self.discv5_validation_timestamp = None;
+        self.discv5_ping_id = None;
     }
 
     pub fn record_enr_request_sent(&mut self, request_hash: H256) {
@@ -263,6 +322,13 @@ impl Contact {
             .take_if(|h| *h == request_hash)
             .is_some()
         {
+            if self
+                .record
+                .as_ref()
+                .is_some_and(|existing| record.seq <= existing.seq)
+            {
+                return false;
+            }
             self.record = Some(record);
             return true;
         }
@@ -282,6 +348,8 @@ impl Contact {
             is_discv5: protocol == DiscoveryProtocol::Discv5,
             validation_timestamp: None,
             ping_id: None,
+            discv5_validation_timestamp: None,
+            discv5_ping_id: None,
             enr_request_hash: None,
             record: None,
             disposable: false,
@@ -526,8 +594,20 @@ pub trait PeerTableServerProtocol: Send + Sync {
     fn record_success(&self, node_id: H256) -> Result<(), ActorError>;
     fn record_failure(&self, node_id: H256) -> Result<(), ActorError>;
     fn record_critical_failure(&self, node_id: H256) -> Result<(), ActorError>;
-    fn record_ping_sent(&self, node_id: H256, ping_id: Bytes) -> Result<(), ActorError>;
-    fn record_pong_received(&self, node_id: H256, ping_id: Bytes) -> Result<(), ActorError>;
+    fn record_ping_sent(
+        &self,
+        node_id: H256,
+        ping_id: Bytes,
+        protocol: DiscoveryProtocol,
+        endpoint: SocketAddr,
+    ) -> Result<(), ActorError>;
+    fn record_pong_received(
+        &self,
+        node_id: H256,
+        ping_id: Bytes,
+        protocol: DiscoveryProtocol,
+        endpoint: SocketAddr,
+    ) -> Result<(), ActorError>;
     fn record_enr_request_sent(&self, node_id: H256, request_hash: H256) -> Result<(), ActorError>;
     fn record_enr_response_received(
         &self,
@@ -579,14 +659,35 @@ pub trait PeerTableServerProtocol: Send + Sync {
     fn target_peers_reached(&self) -> Response<bool>;
     fn target_peers_completion(&self) -> Response<f64>;
     fn get_contact_to_initiate(&self) -> Response<Option<Box<Contact>>>;
+    /// Batch-fetch up to `max_count` contacts to dial in a single actor round-trip.
+    fn get_contacts_to_initiate_batch(&self, max_count: usize) -> Response<Vec<Contact>>;
     fn get_contact_for_enr_lookup(&self) -> Response<Option<Box<Contact>>>;
+    /// Batch-fetch up to `max_count` validated discv4 contacts missing an ENR.
+    fn get_contacts_for_enr_lookup_batch(&self, max_count: usize) -> Response<Vec<Contact>>;
     fn get_closest_from_pool(&self, target: H256, count: usize) -> Response<Vec<(H256, Node)>>;
+    /// Fetch up to `count` closest nodes for iterative lookup, preferring already-validated
+    /// (`bonded == true`) contacts supporting `protocol` before falling back to unvalidated
+    /// `connection_pool` entries (`bonded == false`).
+    fn get_closest_bonded_for_lookup(
+        &self,
+        target: H256,
+        count: usize,
+        protocol: DiscoveryProtocol,
+    ) -> Response<Vec<(H256, Node, bool)>>;
     fn get_contact(&self, node_id: H256) -> Response<Option<Box<Contact>>>;
     fn get_contact_to_revalidate(
         &self,
         revalidation_interval: Duration,
         protocol: DiscoveryProtocol,
     ) -> Response<Option<Box<Contact>>>;
+    /// Batch-fetch up to `max_count` contacts needing Ping revalidation, prioritizing
+    /// never-pinged contacts first so cold-start discovery establishes bonds rapidly.
+    fn get_contacts_to_revalidate_batch(
+        &self,
+        revalidation_interval: Duration,
+        protocol: DiscoveryProtocol,
+        max_count: usize,
+    ) -> Response<Vec<Contact>>;
     fn get_best_peer(
         &self,
         capabilities: Vec<Capability>,
@@ -627,7 +728,12 @@ pub trait PeerTableServerProtocol: Send + Sync {
     /// Every connected peer with the eth version negotiated for its session and its connection id.
     fn get_connected_peers(&self) -> Response<Vec<ConnectedPeer>>;
     fn insert_if_new(&self, node: Node, protocol: DiscoveryProtocol) -> Response<bool>;
-    fn validate_contact(&self, node_id: H256, sender_ip: IpAddr) -> Response<ContactValidation>;
+    fn validate_contact(
+        &self,
+        node_id: H256,
+        sender_ip: IpAddr,
+        protocol: DiscoveryProtocol,
+    ) -> Response<ContactValidation>;
     fn get_closest_nodes(&self, node_id: H256) -> Response<Vec<Node>>;
     fn get_nodes_at_distances(&self, distances: Vec<u32>) -> Response<Vec<NodeRecord>>;
     fn get_peers_data(&self) -> Response<Vec<PeerData>>;
@@ -930,7 +1036,7 @@ impl PeerTableServer {
         if let Some(contact) = self.get_contact_mut(&msg.node_id) {
             contact.unwanted = true;
         }
-        self.known_snap_candidates.shift_remove(&msg.node_id);
+        self.demote_snap_candidate(&msg.node_id);
     }
 
     #[send_handler]
@@ -979,8 +1085,11 @@ impl PeerTableServer {
         msg: peer_table_server_protocol::RecordPingSent,
         _ctx: &Context<Self>,
     ) {
-        if let Some(contact) = self.get_contact_mut(&msg.node_id) {
-            contact.record_ping_sent(msg.ping_id);
+        if let Some(contact) = self.get_contact_mut(&msg.node_id)
+            && contact.node.ip.to_canonical() == msg.endpoint.ip().to_canonical()
+            && contact.node.udp_port == msg.endpoint.port()
+        {
+            contact.record_ping_sent_for(msg.protocol, msg.ping_id);
         }
     }
 
@@ -991,13 +1100,10 @@ impl PeerTableServer {
         _ctx: &Context<Self>,
     ) {
         if let Some(contact) = self.get_contact_mut(&msg.node_id)
-            && contact
-                .ping_id
-                .as_ref()
-                .map(|value| *value == msg.ping_id)
-                .unwrap_or(false)
+            && contact.node.ip.to_canonical() == msg.endpoint.ip().to_canonical()
+            && contact.node.udp_port == msg.endpoint.port()
         {
-            contact.ping_id = None;
+            contact.record_pong_received_for(msg.protocol, &msg.ping_id);
         }
     }
 
@@ -1155,6 +1261,23 @@ impl PeerTableServer {
     }
 
     #[request_handler]
+    async fn handle_get_contacts_to_initiate_batch(
+        &mut self,
+        msg: peer_table_server_protocol::GetContactsToInitiateBatch,
+        _ctx: &Context<Self>,
+    ) -> Vec<Contact> {
+        let cap = msg.max_count.min(64);
+        let mut out = Vec::with_capacity(cap);
+        for _ in 0..cap {
+            let Some(contact) = self.do_get_contact_to_initiate() else {
+                break;
+            };
+            out.push(contact);
+        }
+        out
+    }
+
+    #[request_handler]
     async fn handle_get_closest_from_pool(
         &mut self,
         msg: peer_table_server_protocol::GetClosestFromPool,
@@ -1164,12 +1287,30 @@ impl PeerTableServer {
     }
 
     #[request_handler]
+    async fn handle_get_closest_bonded_for_lookup(
+        &mut self,
+        msg: peer_table_server_protocol::GetClosestBondedForLookup,
+        _ctx: &Context<Self>,
+    ) -> Vec<(H256, Node, bool)> {
+        self.do_get_closest_bonded_for_lookup(msg.target, msg.count, msg.protocol)
+    }
+
+    #[request_handler]
     async fn handle_get_contact_for_enr_lookup(
         &mut self,
         _msg: peer_table_server_protocol::GetContactForEnrLookup,
         _ctx: &Context<Self>,
     ) -> Option<Box<Contact>> {
         self.do_get_contact_for_enr_lookup().map(Box::new)
+    }
+
+    #[request_handler]
+    async fn handle_get_contacts_for_enr_lookup_batch(
+        &mut self,
+        msg: peer_table_server_protocol::GetContactsForEnrLookupBatch,
+        _ctx: &Context<Self>,
+    ) -> Vec<Contact> {
+        self.do_get_contacts_for_enr_lookup_batch(msg.max_count)
     }
 
     #[request_handler]
@@ -1188,6 +1329,19 @@ impl PeerTableServer {
         _ctx: &Context<Self>,
     ) -> Option<Box<Contact>> {
         self.do_get_contact_to_revalidate(msg.revalidation_interval, msg.protocol)
+    }
+
+    #[request_handler]
+    async fn handle_get_contacts_to_revalidate_batch(
+        &mut self,
+        msg: peer_table_server_protocol::GetContactsToRevalidateBatch,
+        _ctx: &Context<Self>,
+    ) -> Vec<Contact> {
+        self.do_get_contacts_to_revalidate_batch(
+            msg.revalidation_interval,
+            msg.protocol,
+            msg.max_count,
+        )
     }
 
     #[request_handler]
@@ -1384,7 +1538,7 @@ impl PeerTableServer {
         msg: peer_table_server_protocol::ValidateContact,
         _ctx: &Context<Self>,
     ) -> ContactValidation {
-        self.do_validate_contact(msg.node_id, msg.sender_ip)
+        self.do_validate_contact(msg.node_id, msg.sender_ip, msg.protocol)
     }
 
     #[request_handler]
@@ -1677,10 +1831,20 @@ impl PeerTableServer {
         if self.known_snap_candidates.contains_key(&node_id) {
             return;
         }
-        if self.known_snap_candidates.len() >= MAX_SNAP_PRIORITY_POOL_SIZE {
-            self.known_snap_candidates.shift_remove_index(0);
+        if self.known_snap_candidates.len() >= MAX_SNAP_PRIORITY_POOL_SIZE
+            && let Some((evicted, _)) = self.known_snap_candidates.shift_remove_index(0)
+            && self.snap_priority_set.remove(&evicted)
+        {
+            self.snap_priority_pool.retain(|id| *id != evicted);
         }
         self.known_snap_candidates.insert(node_id, ());
+    }
+
+    fn demote_snap_candidate(&mut self, node_id: &H256) {
+        self.known_snap_candidates.shift_remove(node_id);
+        if self.snap_priority_set.remove(node_id) {
+            self.snap_priority_pool.retain(|id| id != node_id);
+        }
     }
 
     fn do_requeue_snap_candidates(&mut self) {
@@ -1736,8 +1900,10 @@ impl PeerTableServer {
         }
         let mut eligible: Vec<H256> = eligible_set.into_iter().collect();
         eligible.shuffle(&mut rand::thread_rng());
+        eligible.truncate(MAX_SNAP_PRIORITY_POOL_SIZE);
         for node_id in eligible {
             self.already_tried_peers.remove(&node_id);
+            self.record_known_snap_candidate(node_id);
             self.enqueue_snap_priority(node_id);
         }
     }
@@ -1842,9 +2008,15 @@ impl PeerTableServer {
             self.snap_priority_set.remove(&node_id);
             if self.peers.contains_key(&node_id)
                 || self.already_tried_peers.contains(&node_id)
+                || !self.known_snap_candidates.contains_key(&node_id)
                 || self
                     .get_contact_or_replacement(&node_id)
-                    .map(|c| !c.knows_us || c.unwanted || c.passes_filter == Some(false))
+                    .map(|c| {
+                        !c.knows_us
+                            || c.unwanted
+                            || c.passes_filter == Some(false)
+                            || c.record.as_ref().is_some_and(|r| r.pairs().snap.is_none())
+                    })
                     .unwrap_or(false)
             {
                 continue;
@@ -1989,6 +2161,7 @@ impl PeerTableServer {
     /// Get the `count` closest nodes from the connection pool, sorted by XOR distance to `target`.
     #[allow(clippy::indexing_slicing)]
     fn do_get_closest_from_pool(&self, target: H256, count: usize) -> Vec<(H256, Node)> {
+        let count = count.min(64);
         let mut nodes: Vec<(H256, Node, H256)> = Vec::with_capacity(count);
 
         for (node_id, node) in &self.connection_pool {
@@ -2007,21 +2180,82 @@ impl PeerTableServer {
         nodes.into_iter().map(|(id, node, _)| (id, node)).collect()
     }
 
+    /// Prefer already-validated (`bonded == true`) contacts supporting `protocol` closest to
+    /// `target`, falling back to unvalidated `connection_pool` entries (`bonded == false`) only
+    /// when fewer than `count` validated contacts exist yet.
+    #[allow(clippy::indexing_slicing)]
+    fn do_get_closest_bonded_for_lookup(
+        &self,
+        target: H256,
+        count: usize,
+        protocol: DiscoveryProtocol,
+    ) -> Vec<(H256, Node, bool)> {
+        let count = count.min(64);
+        if count == 0 {
+            return Vec::new();
+        }
+        let mut bonded: Vec<(H256, Node, H256)> = Vec::with_capacity(count);
+        for (node_id, contact) in self.iter_contacts() {
+            if contact.disposable
+                || !contact.supports_protocol(protocol)
+                || !contact.was_validated_for(protocol)
+            {
+                continue;
+            }
+            let dist = xor_distance(&target, node_id);
+            if bonded.len() < count {
+                bonded.push((*node_id, contact.node.clone(), dist));
+            } else if let Some((farthest_idx, _)) =
+                bonded.iter().enumerate().max_by_key(|(_, (_, _, d))| *d)
+                && dist < bonded[farthest_idx].2
+            {
+                bonded[farthest_idx] = (*node_id, contact.node.clone(), dist);
+            }
+        }
+        bonded.sort_by_key(|a| a.2);
+        let mut out: Vec<(H256, Node, bool)> = bonded
+            .into_iter()
+            .map(|(id, node, _)| (id, node, true))
+            .collect();
+        if out.len() < count {
+            let mut seen: FxHashSet<H256> = out.iter().map(|(id, _, _)| *id).collect();
+            for (id, node) in self.do_get_closest_from_pool(target, count) {
+                if out.len() >= count {
+                    break;
+                }
+                if seen.insert(id) {
+                    out.push((id, node, false));
+                }
+            }
+        }
+        out
+    }
+
     /// Get contact for ENR lookup (discv4 only)
     fn do_get_contact_for_enr_lookup(&mut self) -> Option<Contact> {
-        self.iter_contacts()
+        self.do_get_contacts_for_enr_lookup_batch(1)
+            .into_iter()
+            .next()
+    }
+
+    fn do_get_contacts_for_enr_lookup_batch(&self, max_count: usize) -> Vec<Contact> {
+        let cap = max_count.min(16);
+        if cap == 0 {
+            return Vec::new();
+        }
+        let mut candidates: Vec<&Contact> = self
+            .iter_contacts()
             .filter(|(_, c)| {
                 c.is_discv4
-                    && c.was_validated()
+                    && c.was_validated_for(DiscoveryProtocol::Discv4)
                     && !c.has_pending_enr_request()
                     && c.record.is_none()
                     && !c.disposable
             })
             .map(|(_, c)| c)
-            .collect::<Vec<_>>()
-            .choose(&mut rand::rngs::OsRng)
-            .cloned()
-            .cloned()
+            .collect();
+        candidates.shuffle(&mut rand::rngs::OsRng);
+        candidates.into_iter().take(cap).cloned().collect()
     }
 
     fn do_get_contact_to_revalidate(
@@ -2029,22 +2263,69 @@ impl PeerTableServer {
         revalidation_interval: Duration,
         protocol: DiscoveryProtocol,
     ) -> Option<Box<Contact>> {
-        self.iter_contacts()
-            .filter(|(_, c)| {
-                c.supports_protocol(protocol)
-                    && Self::is_validation_needed(c, revalidation_interval)
-            })
-            .map(|(_, c)| c)
-            .choose(&mut rand::rngs::OsRng)
-            .cloned()
+        self.do_get_contacts_to_revalidate_batch(revalidation_interval, protocol, 1)
+            .into_iter()
+            .next()
             .map(Box::new)
     }
 
-    fn do_validate_contact(&self, node_id: H256, sender_ip: IpAddr) -> ContactValidation {
+    fn do_get_contacts_to_revalidate_batch(
+        &self,
+        revalidation_interval: Duration,
+        protocol: DiscoveryProtocol,
+        max_count: usize,
+    ) -> Vec<Contact> {
+        let cap = max_count.min(32);
+        if cap == 0 {
+            return Vec::new();
+        }
+        let mut fresh: Vec<&Contact> = Vec::new();
+        let mut stale: Vec<&Contact> = Vec::new();
+        for (_, c) in self.iter_contacts() {
+            if c.supports_protocol(protocol)
+                && Self::is_validation_needed(c, revalidation_interval, protocol)
+            {
+                if c.validation_timestamp_for(protocol).is_none() {
+                    fresh.push(c);
+                } else {
+                    stale.push(c);
+                }
+            }
+        }
+        let mut rng = rand::rngs::OsRng;
+        if cap == 1 {
+            // Steady-state single-contact pick: draw uniformly across all contacts needing
+            // validation so a continuous influx of fresh contacts never starves timed-out or
+            // expired contacts.
+            fresh.extend(stale);
+            fresh.shuffle(&mut rng);
+            return fresh.into_iter().take(1).cloned().collect();
+        }
+        // Cold-ramp batch pick: prioritize fresh contacts while reserving 1 slot for stale
+        // contacts whenever any exist so revalidation never starves under heavy discovery.
+        fresh.shuffle(&mut rng);
+        stale.shuffle(&mut rng);
+        let fresh_quota = if stale.is_empty() {
+            cap
+        } else {
+            cap.saturating_sub(1)
+        };
+        let mut out: Vec<Contact> = fresh.into_iter().take(fresh_quota).cloned().collect();
+        let rem = cap.saturating_sub(out.len());
+        out.extend(stale.into_iter().take(rem).cloned());
+        out
+    }
+
+    fn do_validate_contact(
+        &self,
+        node_id: H256,
+        sender_ip: IpAddr,
+        protocol: DiscoveryProtocol,
+    ) -> ContactValidation {
         let Some(contact) = self.get_contact(&node_id) else {
             return ContactValidation::UnknownContact;
         };
-        if !contact.was_validated() {
+        if !contact.was_validated_for(protocol) {
             return ContactValidation::InvalidContact;
         }
 
@@ -2155,15 +2436,75 @@ impl PeerTableServer {
         if !is_signed_record_of(&record, node_id) {
             return;
         }
+        // Guard against stale discv4 ENR responses regressing a newer DNS/discv5 record.
+        let enr_seq = record.seq;
+        let known_max_seq = self
+            .connection_pool_seqs
+            .get(&node_id)
+            .copied()
+            .into_iter()
+            .chain(
+                self.get_contact_or_replacement(&node_id)
+                    .and_then(|c| c.record.as_ref().map(|r| r.seq)),
+            )
+            .max();
+        let is_stale_vs_pool = known_max_seq.is_some_and(|prev_seq| enr_seq < prev_seq);
+        if is_stale_vs_pool {
+            // Consume matching pending request without mutating stored record, filter, or snap
+            // priority.
+            if let Some(contact) = self.get_contact_mut(&node_id) {
+                let _ = contact.enr_request_hash.take_if(|h| *h == request_hash);
+            }
+            return;
+        }
         // Filtered here, before the mutable borrow, so a record that reaches us
         // over discv4 is judged by the same filter as one that arrives over
         // discv5. The verdict is recorded only if the record was actually
         // stored, so it always describes the record the contact holds.
         let passes_filter = self.filter.accepts(&record);
+        let pairs = record.pairs();
+        let has_snap = pairs.snap.is_some();
+        let advertised_tcp = pairs.tcp_port;
+        let advertised_udp = pairs.udp_port;
+        let parsed_node = Node::from_enr(&record).ok();
+        let mut accepted = false;
+        let mut is_unwanted = false;
+        let mut updated_node: Option<Node> = None;
         if let Some(contact) = self.get_contact_mut(&node_id)
             && contact.record_enr_response_received(request_hash, record)
         {
+            if let Some(node) = parsed_node.as_ref() {
+                if contact.node.ip != node.ip || contact.node.udp_port != node.udp_port {
+                    contact.clear_validation();
+                }
+                contact.node = node.clone();
+            } else {
+                // Partial (IP-less) ENRs may still advertise updated TCP/UDP ports.
+                if let Some(tcp_port) = advertised_tcp {
+                    contact.node.tcp_port = tcp_port;
+                }
+                if let Some(udp_port) = advertised_udp
+                    && contact.node.udp_port != udp_port
+                {
+                    contact.node.udp_port = udp_port;
+                    contact.clear_validation();
+                }
+            }
+            updated_node = Some(contact.node.clone());
             contact.passes_filter = Some(passes_filter);
+            is_unwanted = contact.unwanted;
+            accepted = true;
+        }
+        if accepted {
+            if let Some(node) = updated_node {
+                self.upsert_connection_pool_enr(node_id, node, enr_seq);
+            }
+            if has_snap && passes_filter && !is_unwanted {
+                self.record_known_snap_candidate(node_id);
+                self.enqueue_snap_priority(node_id);
+            } else {
+                self.demote_snap_candidate(&node_id);
+            }
         }
     }
 
@@ -2216,11 +2557,13 @@ impl PeerTableServer {
                     let passes_filter = should_update.then(|| self.filter.accepts(&node_record));
                     if let Some(contact) = self.get_contact_or_replacement_mut(&node_id) {
                         contact.add_protocol(DiscoveryProtocol::Discv5);
+                        if node.udp_port > 0 {
+                            contact.add_protocol(DiscoveryProtocol::Discv4);
+                        }
                         if should_update {
                             if contact.node.ip != node.ip || contact.node.udp_port != node.udp_port
                             {
-                                contact.validation_timestamp = None;
-                                contact.ping_id = None;
+                                contact.clear_validation();
                             }
                             contact.node = node;
                             contact.record = Some(node_record);
@@ -2241,17 +2584,23 @@ impl PeerTableServer {
                         self.record_known_snap_candidate(node_id);
                         self.enqueue_snap_priority(node_id);
                     } else if should_update {
-                        self.known_snap_candidates.shift_remove(&node_id);
+                        self.demote_snap_candidate(&node_id);
                     }
                 } else {
                     let passes_filter = self.filter.accepts(&node_record);
+                    let has_udp = node.udp_port > 0;
                     let mut contact = Contact::new(node, DiscoveryProtocol::Discv5);
+                    if has_udp {
+                        contact.add_protocol(DiscoveryProtocol::Discv4);
+                    }
                     contact.passes_filter = Some(passes_filter);
                     contact.record = Some(node_record);
                     self.insert_contact(node_id, contact);
                     if has_snap && passes_filter {
                         self.record_known_snap_candidate(node_id);
                         self.enqueue_snap_priority(node_id);
+                    } else {
+                        self.demote_snap_candidate(&node_id);
                     }
                     METRICS.record_new_discovery().await;
                 }
@@ -2318,24 +2667,28 @@ impl PeerTableServer {
         Some((peers[idx].0, peers[idx].1.clone(), peers[idx].3.clone()))
     }
 
-    fn is_validation_needed(contact: &Contact, revalidation_interval: Duration) -> bool {
+    fn is_validation_needed(
+        contact: &Contact,
+        revalidation_interval: Duration,
+        protocol: DiscoveryProtocol,
+    ) -> bool {
         if contact.disposable {
             return false;
         }
 
         let sent_ping_ttl = Duration::from_secs(30);
 
-        if contact.has_pending_ping() {
+        if contact.has_pending_ping_for(protocol) {
             // Outstanding ping — only re-ping if it timed out (stale).
             contact
-                .validation_timestamp
+                .validation_timestamp_for(protocol)
                 .map(|ts| Instant::now().saturating_duration_since(ts) > sent_ping_ttl)
                 .unwrap_or(false)
         } else {
             // No pending ping — check if never validated or validation expired.
-            !contact.was_validated()
+            !contact.was_validated_for(protocol)
                 || contact
-                    .validation_timestamp
+                    .validation_timestamp_for(protocol)
                     .map(|ts| Instant::now().saturating_duration_since(ts) > revalidation_interval)
                     .unwrap_or(false)
         }
@@ -3278,5 +3631,176 @@ mod tests {
         server.peers.insert(snap_id, snap_peer);
         assert_eq!(server.reserved_snap_slots_remaining(), 0);
         assert!(!server.non_snap_registration_would_violate_snap_reserve());
+    }
+
+    #[tokio::test]
+    async fn bonded_lookup_seeding_batch_revalidation_and_discv4_enr_snap_promotion() {
+        use secp256k1::SecretKey;
+        use std::net::Ipv4Addr;
+
+        let mut server = table_with(FixedAnswer(true));
+
+        // 1. Add 4 discv4 contacts: validate 2 of them (bonded) and leave 2 unvalidated.
+        let mut bonded_ids = FxHashSet::default();
+        let mut unbonded_ids = FxHashSet::default();
+        for i in 1u8..=4 {
+            let sk = SecretKey::from_byte_array(&[i; 32]).unwrap();
+            let pk = crate::utils::public_key_from_signing_key(&sk);
+            let node = Node::new(IpAddr::V4(Ipv4Addr::new(10, 5, 0, i)), 30303, 30303, pk);
+            let id = node.node_id();
+            server
+                .do_new_contacts(vec![node], DiscoveryProtocol::Discv4)
+                .await;
+            if i <= 2 {
+                let contact = server.get_contact_mut(&id).expect("contact stored");
+                let ping_id = Bytes::from_static(b"ping");
+                contact.record_ping_sent_for(DiscoveryProtocol::Discv4, ping_id.clone());
+                contact.record_pong_received_for(DiscoveryProtocol::Discv4, &ping_id);
+                bonded_ids.insert(id);
+            } else {
+                unbonded_ids.insert(id);
+            }
+        }
+
+        // `do_get_closest_bonded_for_lookup` must return the 2 bonded contacts first (`bonded == true`),
+        // followed by unbonded pool fallbacks (`bonded == false`), and clamp oversized counts.
+        let seeds = server.do_get_closest_bonded_for_lookup(
+            H256::zero(),
+            10_000,
+            DiscoveryProtocol::Discv4,
+        );
+        assert_eq!(seeds.len(), 4);
+        assert!(seeds[0].2 && seeds[1].2, "first 2 seeds must be bonded");
+        assert!(bonded_ids.contains(&seeds[0].0) && bonded_ids.contains(&seeds[1].0));
+        assert!(
+            !seeds[2].2 && !seeds[3].2,
+            "remaining 2 seeds must be unbonded fallbacks"
+        );
+
+        // `do_get_contacts_to_revalidate_batch` with cap > 1 includes both fresh and stale
+        // contacts (reserving a slot for stale so revalidation never starves).
+        let stale_id = *bonded_ids.iter().next().unwrap();
+        server
+            .get_contact_mut(&stale_id)
+            .unwrap()
+            .validation_timestamp = Some(Instant::now() - Duration::from_secs(7200));
+        let reval = server.do_get_contacts_to_revalidate_batch(
+            Duration::from_secs(3600),
+            DiscoveryProtocol::Discv4,
+            2,
+        );
+        assert_eq!(reval.len(), 2);
+        let reval_ids: FxHashSet<H256> = reval.iter().map(|c| c.node.node_id()).collect();
+        assert!(
+            reval_ids.contains(&stale_id),
+            "batch revalidation must reserve a slot for stale contacts"
+        );
+        assert!(
+            reval_ids.iter().any(|id| unbonded_ids.contains(id)),
+            "batch revalidation must also include fresh contacts"
+        );
+
+        // 2. Discv4 ENRResponse with `snap` tag must promote the peer into `snap_priority_pool`.
+        let snap_sk = SecretKey::from_byte_array(&[1u8; 32]).unwrap();
+        let snap_pk = crate::utils::public_key_from_signing_key(&snap_sk);
+        let snap_node = Node::new(
+            IpAddr::V4(Ipv4Addr::new(10, 5, 0, 1)),
+            30303,
+            30303,
+            snap_pk,
+        );
+        let snap_id = snap_node.node_id();
+        let mut snap_enr = NodeRecord::from_node(&snap_node, 5, &snap_sk).unwrap();
+        snap_enr
+            .edit(&snap_sk, |p| {
+                p.snap = Some(vec![1]);
+            })
+            .unwrap();
+        let req_hash = H256::from_low_u64_be(77);
+        server.do_record_enr_request_sent(snap_id, req_hash);
+        server.do_record_enr_response_received(snap_id, req_hash, snap_enr.clone());
+        assert!(
+            server.snap_priority_set.contains(&snap_id),
+            "discv4 ENRResponse advertising snap must promote peer to snap_priority_pool"
+        );
+
+        // 2b. A stale ENRResponse (lower seq, without `snap`) MUST NOT overwrite record or demote.
+        let stale_enr = NodeRecord::from_node(&snap_node, 2, &snap_sk).unwrap();
+        let req_hash_stale = H256::from_low_u64_be(78);
+        server.do_record_enr_request_sent(snap_id, req_hash_stale);
+        server.do_record_enr_response_received(snap_id, req_hash_stale, stale_enr);
+        assert_eq!(
+            server
+                .get_contact(&snap_id)
+                .unwrap()
+                .record
+                .as_ref()
+                .unwrap()
+                .seq,
+            snap_enr.seq,
+            "stale discv4 ENRResponse must not overwrite a newer stored record"
+        );
+        assert!(
+            server.snap_priority_set.contains(&snap_id),
+            "stale discv4 ENRResponse must not demote snap priority"
+        );
+
+        // 2c. A strictly newer non-snap ENR with a new TCP port MUST update `contact.node` AND
+        // demote from BOTH known_snap_candidates AND snap_priority_pool / snap_priority_set.
+        let moved_snap_node = Node::new(
+            IpAddr::V4(Ipv4Addr::new(10, 5, 0, 1)),
+            30303,
+            30444,
+            snap_pk,
+        );
+        let newer_non_snap =
+            NodeRecord::from_node(&moved_snap_node, snap_enr.seq + 1, &snap_sk).unwrap();
+        let req_hash_demote = H256::from_low_u64_be(79);
+        server.do_record_enr_request_sent(snap_id, req_hash_demote);
+        server.do_record_enr_response_received(snap_id, req_hash_demote, newer_non_snap);
+        assert_eq!(
+            server.get_contact(&snap_id).unwrap().node.tcp_port,
+            30444,
+            "newer discv4 ENRResponse must update contact.node endpoint"
+        );
+        assert!(!server.known_snap_candidates.contains_key(&snap_id));
+        assert!(!server.snap_priority_set.contains(&snap_id));
+        assert!(!server.snap_priority_pool.contains(&snap_id));
+
+        // 3. DNS/ENR contact records with valid UDP port must be tagged for BOTH Discv4 and Discv5,
+        // and validating on Discv5 must NOT suppress Discv4 revalidation or qualify as a Discv4 seed.
+        let dns_sk = SecretKey::from_byte_array(&[44u8; 32]).unwrap();
+        let dns_pk = crate::utils::public_key_from_signing_key(&dns_sk);
+        let dns_node = Node::new(IpAddr::V4(Ipv4Addr::new(10, 6, 0, 1)), 30303, 30303, dns_pk);
+        let dns_id = dns_node.node_id();
+        let dns_enr = NodeRecord::from_node(&dns_node, 1, &dns_sk).unwrap();
+        server.do_new_contact_records(vec![dns_enr]).await;
+        {
+            let dns_contact = server.get_contact_mut(&dns_id).expect("dns contact stored");
+            assert!(dns_contact.is_discv4 && dns_contact.is_discv5);
+            let v5_ping = Bytes::from_static(b"v5ping");
+            dns_contact.record_ping_sent_for(DiscoveryProtocol::Discv5, v5_ping.clone());
+            dns_contact.record_pong_received_for(DiscoveryProtocol::Discv5, &v5_ping);
+            assert!(dns_contact.was_validated_for(DiscoveryProtocol::Discv5));
+            assert!(!dns_contact.was_validated_for(DiscoveryProtocol::Discv4));
+        }
+        let v4_reval = server.do_get_contacts_to_revalidate_batch(
+            Duration::from_secs(3600),
+            DiscoveryProtocol::Discv4,
+            32,
+        );
+        assert!(
+            v4_reval.iter().any(|c| c.node.node_id() == dns_id),
+            "discv5 validation must not suppress discv4 revalidation"
+        );
+        // `do_validate_contact` must honor the requested protocol independently.
+        assert!(matches!(
+            server.do_validate_contact(dns_id, dns_node.ip, DiscoveryProtocol::Discv5),
+            ContactValidation::Valid(_)
+        ));
+        assert!(matches!(
+            server.do_validate_contact(dns_id, dns_node.ip, DiscoveryProtocol::Discv4),
+            ContactValidation::InvalidContact
+        ));
     }
 }
