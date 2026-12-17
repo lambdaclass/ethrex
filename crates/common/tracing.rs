@@ -307,6 +307,7 @@ pub fn opcode_name(byte: u8) -> Option<&'static str> {
         0x1D => Some("SAR"),
         0x1E => Some("CLZ"),
         0x20 => Some("KECCAK256"),
+        0x21 => Some("KECCAKF1600"),
         0x30 => Some("ADDRESS"),
         0x31 => Some("BALANCE"),
         0x32 => Some("ORIGIN"),

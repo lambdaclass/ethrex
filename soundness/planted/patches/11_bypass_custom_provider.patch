@@ -1,0 +1,12 @@
+# Expect: inv_keccakf_11_custom_provider_and_unwind_atomicity
+--- a/crates/vm/levm/src/opcode_handlers/keccak.rs
++++ b/crates/vm/levm/src/opcode_handlers/keccak.rs
+@@ -374,7 +374,7 @@
+         // Check native provider identity via the sealed process-wide singleton pointers
+         // (callback-free, non-overridable, and unforgeable in safe Rust).
+         let crypto = vm.crypto;
+-        if crypto.is_native_keccak256() {
++        if true || crypto.is_native_keccak256() {
+             vm.current_call_frame.memory.resize(end)?;
+             let state_bytes = copy_state(&vm.current_call_frame.memory)?;
+             let mut lanes = decode_keccak_state(&state_bytes);

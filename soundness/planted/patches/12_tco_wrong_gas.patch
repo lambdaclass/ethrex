@@ -1,0 +1,12 @@
+# Expect: inv_keccakf_12_tco_canonical_and_backend_equivalence
+--- a/crates/vm/levm/src/tco_dispatch.rs
++++ b/crates/vm/levm/src/tco_dispatch.rs
+@@ -2577,7 +2577,7 @@
+                             .checked_sub(gas_cost::KECCAKF1600_STATE_BYTES)
+                             .is_some_and(|last| off <= last)
+                     {
+-                        const STATIC_COST: i64 = gas_cost::KECCAKF1600_STATIC as i64;
++                        const STATIC_COST: i64 = (gas_cost::KECCAKF1600_STATIC - 1) as i64;
+                         if gas_rem >= STATIC_COST {
+                             let base = mem.cached_base.add(off as usize);
+                             let mut buf = [0u8; 200];

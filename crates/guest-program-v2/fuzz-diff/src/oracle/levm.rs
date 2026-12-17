@@ -1002,7 +1002,9 @@ pub fn instructions(fork: Fork) -> BTreeSet<u8> {
 /// requires this to be exactly what LEVM's latest fork enables beyond the covered ones, so an
 /// instruction LEVM adds fails it until the generator runs it or it is listed here, and an
 /// entry LEVM drops fails it too.
-pub const NOT_FUZZED: [(u8, &str); 6] = [
+pub const NOT_FUZZED: [(u8, &str); 8] = [
+    (0x21, HEGOTA_KECCAKF1600),
+    (0xa7, HEGOTA_SETSELFDELEGATE),
     (0xaa, HEGOTA_FRAMES),
     (0xb0, HEGOTA_FRAMES),
     (0xb1, HEGOTA_FRAMES),
@@ -1010,6 +1012,12 @@ pub const NOT_FUZZED: [(u8, &str); 6] = [
     (0xb3, HEGOTA_FRAMES),
     (0xb4, HEGOTA_FRAMES),
 ];
+
+const HEGOTA_KECCAKF1600: &str = "KECCAKF1600 (0x21): Hegota, after Amsterdam, where the \
+    guest's EVM and the pinned spec (tests-zkevm@v21.0.7) stop";
+
+const HEGOTA_SETSELFDELEGATE: &str = "EIP-7851 SETSELFDELEGATE (0xa7): Hegota, after Amsterdam, \
+    where the guest's EVM and the pinned spec (tests-zkevm@v21.0.7) stop";
 
 const HEGOTA_FRAMES: &str = "EIP-8141 frame transaction instruction (APPROVE, TXPARAM, \
     FRAMEDATALOAD, FRAMEDATACOPY, FRAMEPARAM, SIGPARAM): Hegota, after Amsterdam, where the \
@@ -1110,7 +1118,7 @@ mod tests {
         }
     }
 
-    /// Codex's example: a child at base fee 17 with one blob's excess follows a parent at fee
+    /// Example: a child at base fee 17 with one blob's excess follows a parent at fee
     /// 16 that used its blob target and a little more than its gas target.
     #[test]
     fn a_parent_with_another_base_fee_reaches_the_case_s_header() {

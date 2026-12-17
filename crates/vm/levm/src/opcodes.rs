@@ -44,8 +44,9 @@ pub enum Opcode {
     SAR = 0x1D,
     CLZ = 0x1E,
 
-    // KECCAK256
+    // KECCAK256 & KECCAKF1600
     KECCAK256 = 0x20,
+    KECCAKF1600 = 0x21,
 
     // Environmental Information
     ADDRESS = 0x30,
@@ -233,6 +234,7 @@ impl From<u8> for Opcode {
             table[0x14] = Opcode::EQ;
             table[0x15] = Opcode::ISZERO;
             table[0x20] = Opcode::KECCAK256;
+            table[0x21] = Opcode::KECCAKF1600;
             table[0x30] = Opcode::ADDRESS;
             table[0x31] = Opcode::BALANCE;
             table[0x32] = Opcode::ORIGIN;
@@ -686,6 +688,8 @@ impl<'a> VM<'a> {
         // EIP-7851
         opcode_table[Opcode::SETSELFDELEGATE as usize] =
             OpCodeFn::new::<OpSetSelfDelegateHandler>();
+        // Keccak-f[1600] permutation opcode (0x21)
+        opcode_table[Opcode::KECCAKF1600 as usize] = OpCodeFn::new::<OpKeccakF1600Handler>();
 
         opcode_table
     }

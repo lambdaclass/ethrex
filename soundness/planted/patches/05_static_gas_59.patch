@@ -1,0 +1,12 @@
+# Expect: inv_keccakf_05_gas_rounding_incremental_quadratic_and_no_shrink
+--- a/crates/vm/levm/src/gas_cost.rs
++++ b/crates/vm/levm/src/gas_cost.rs
+@@ -43,7 +43,7 @@
+ pub const SAR: u64 = 3;
+ pub const KECCAK25_STATIC: u64 = 30;
+ pub const KECCAK25_DYNAMIC_BASE: u64 = 6;
+-pub const KECCAKF1600_STATIC: u64 = 60;
++pub const KECCAKF1600_STATIC: u64 = 59;
+ pub const KECCAKF1600_STATE_BYTES: u64 = 200;
+ 
+ /// Computes `(offset, end, total_gas)` for `KECCAKF1600` (`0x21`) over `[offset, offset + 200)`

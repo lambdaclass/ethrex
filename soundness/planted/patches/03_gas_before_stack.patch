@@ -1,0 +1,13 @@
+# Expect: inv_keccakf_03_stack_underflow_precedence_at_zero_gas
+--- a/crates/vm/levm/src/opcode_handlers/keccak.rs
++++ b/crates/vm/levm/src/opcode_handlers/keccak.rs
+@@ -312,8 +312,7 @@
+ impl OpcodeHandler for OpKeccakF1600Handler {
+     #[inline(always)]
+     fn eval(vm: &mut VM<'_>) -> Result<OpcodeResult, VMError> {
+-        // Peek operand without popping so stack underflow is checked first and custom-provider
+-        // panics leave an exact, retryable pre-instruction checkpoint.
++        vm.current_call_frame.check_gas(gas_cost::KECCAKF1600_STATIC)?;
+         let &[offset_val] = vm.current_call_frame.stack.peek::<1>()?;
+ 
+         let mem_len = vm.current_call_frame.memory.len();

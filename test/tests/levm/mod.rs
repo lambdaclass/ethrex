@@ -25,6 +25,7 @@ mod eip8141_verifier_delegation_tests;
 mod eip8151_tests;
 mod eip8151_vouch_tests;
 mod eip8246_tests;
+mod keccakf1600_tests;
 mod l2_fee_token_ratio_tests;
 mod l2_fee_token_tests;
 mod l2_gas_reservation_tests;
