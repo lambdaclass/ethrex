@@ -5846,16 +5846,12 @@ impl Drop for EthrexDbHybridReadView {
     }
 }
 
-fn code_slab_metadata_bytes(slab: &CodeSlab, key: &[u8]) -> Result<Option<[u8; 8]>, StoreError> {
+fn code_slab_metadata_bytes(slab: &CodeSlab, key: &[u8]) -> Option<[u8; 8]> {
     let Ok(h) = <[u8; 32]>::try_from(key) else {
-        return Ok(None);
+        return None;
     };
-    let Some(raw) = slab.get(H256(h)).map_err(map_db_err)? else {
-        return Ok(None);
-    };
-    let len = u64::try_from(raw.len())
-        .map_err(|_| StoreError::Custom("bytecode length overflow".to_string()))?;
-    Ok(Some(len.to_be_bytes()))
+    slab.get_len(H256(h))
+        .map(|len| u64::from(len).to_be_bytes())
 }
 
 impl StorageReadView for EthrexDbHybridReadView {
@@ -5875,7 +5871,7 @@ impl StorageReadView for EthrexDbHybridReadView {
         }
         if table == ACCOUNT_CODE_METADATA
             && let Some(ref slab) = self.code_slab
-            && let Some(meta) = code_slab_metadata_bytes(slab, key)?
+            && let Some(meta) = code_slab_metadata_bytes(slab, key)
         {
             return Ok(Some(meta.to_vec()));
         }
@@ -5911,7 +5907,7 @@ impl StorageReadView for EthrexDbHybridReadView {
         }
         if table == ACCOUNT_CODE_METADATA
             && let Some(ref slab) = self.code_slab
-            && let Some(meta) = code_slab_metadata_bytes(slab, key)?
+            && let Some(meta) = code_slab_metadata_bytes(slab, key)
         {
             f(&meta);
             return Ok(true);
@@ -6312,12 +6308,11 @@ impl StorageReadView for EthrexDbHybridReadView {
             let mut missing_indices: Vec<usize> = Vec::new();
             for (idx, &k) in keys.iter().enumerate() {
                 match code_slab_metadata_bytes(slab, k) {
-                    Ok(Some(meta)) => results.push(Ok(Some(meta.to_vec()))),
-                    Ok(None) => {
+                    Some(meta) => results.push(Ok(Some(meta.to_vec()))),
+                    None => {
                         results.push(Ok(None));
                         missing_indices.push(idx);
                     }
-                    Err(e) => results.push(Err(e)),
                 }
             }
             if !missing_indices.is_empty() {
@@ -6467,9 +6462,8 @@ impl StorageReadView for EthrexDbHybridReadView {
             let mut missing_indices: Vec<usize> = Vec::new();
             for (idx, &k) in keys.iter().enumerate() {
                 match code_slab_metadata_bytes(slab, k) {
-                    Ok(Some(meta)) => f(idx, Ok(Some(&meta))),
-                    Ok(None) => missing_indices.push(idx),
-                    Err(e) => f(idx, Err(e)),
+                    Some(meta) => f(idx, Ok(Some(&meta))),
+                    None => missing_indices.push(idx),
                 }
             }
             if !missing_indices.is_empty() {
@@ -7027,7 +7021,7 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         }
         if table == ACCOUNT_CODE_METADATA
             && let Some(slab) = self.state_store().code_slab()
-            && let Some(meta) = code_slab_metadata_bytes(&slab, key)?
+            && let Some(meta) = code_slab_metadata_bytes(&slab, key)
         {
             f(&meta);
             return Ok(true);
