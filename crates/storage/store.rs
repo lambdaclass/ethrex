@@ -4440,6 +4440,7 @@ impl FcuCommitContext {
                 txn.put(CHAIN_DATA, &finalized_key, &finalized.to_le_bytes())?;
 
                 if finalized > prev_finalized
+                    && !db.is_inline_merkle_v2()
                     && !journal_pruning_paused.load(std::sync::atomic::Ordering::Acquire)
                 {
                     let read = db.begin_read()?;
@@ -7503,8 +7504,11 @@ impl Store {
                 tx.delete(MISC_VALUES, FKV_COMPLETE_AT_HEIGHT_KEY)?;
                 // Discard stale old-chain journal entries so startup cannot misread them via
                 // `adopt_committed_head_above` or a future deep reorg after Snap overwrites disk state.
-                tx.delete_range(STATE_HISTORY, &0u64.to_be_bytes(), &u64::MAX.to_be_bytes())?;
-                tx.delete(STATE_HISTORY, &u64::MAX.to_be_bytes())?;
+                // EthrexDB v6 (`is_inline_merkle_v2()`) never writes `STATE_HISTORY` journal rows.
+                if !store.backend.is_inline_merkle_v2() {
+                    tx.delete_range(STATE_HISTORY, &0u64.to_be_bytes(), &u64::MAX.to_be_bytes())?;
+                    tx.delete(STATE_HISTORY, &u64::MAX.to_be_bytes())?;
+                }
                 tx.commit()
             })();
 
@@ -17444,6 +17448,9 @@ impl Store {
     ///
     /// O(1) via reverse seek on the column family's last key.
     pub fn highest_state_history_block_number(&self) -> Result<Option<BlockNumber>, StoreError> {
+        if self.is_inline_merkle_v2() {
+            return Ok(None);
+        }
         let read = self.backend.begin_read()?;
         let Some(key) = read.last_key(STATE_HISTORY)? else {
             return Ok(None);
@@ -17468,6 +17475,9 @@ impl Store {
         &self,
         block_number: BlockNumber,
     ) -> Result<Option<BlockHash>, StoreError> {
+        if self.is_inline_merkle_v2() {
+            return Ok(None);
+        }
         let read = self.backend.begin_read()?;
         let Some(bytes) = read.get(STATE_HISTORY, &block_number.to_be_bytes())? else {
             return Ok(None);
@@ -17482,6 +17492,9 @@ impl Store {
     ///
     /// O(1) via forward seek on the column family's first key.
     pub fn lowest_state_history_block_number(&self) -> Result<Option<BlockNumber>, StoreError> {
+        if self.is_inline_merkle_v2() {
+            return Ok(None);
+        }
         let read = self.backend.begin_read()?;
         let Some(key) = read.first_key(STATE_HISTORY)? else {
             return Ok(None);

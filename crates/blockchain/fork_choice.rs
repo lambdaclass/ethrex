@@ -740,6 +740,12 @@ async fn apply_fork_choice_with_hook(
 fn refresh_journal_length_metric(store: &Store) {
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    if store.is_inline_merkle_v2() {
+        use ethrex_metrics::reorg::METRICS_REORG;
+        METRICS_REORG.journal_length.set(0);
+        return;
+    }
+
     static REFRESHING: AtomicBool = AtomicBool::new(false);
 
     /// Lets the next refresh run once this one ends, even by a panic.

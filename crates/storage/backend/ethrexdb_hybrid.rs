@@ -5717,6 +5717,7 @@ struct EthrexDbHybridReadView {
     history_view: Arc<dyn StorageReadView>,
     state_snap: ReadSnapshot,
     code_slab: Option<Arc<CodeSlab>>,
+    is_inline_merkle_v2: bool,
     ira_enabled: bool,
     ira_recommended: bool,
     track_buffered_cold_reads: bool,
@@ -5845,6 +5846,18 @@ impl Drop for EthrexDbHybridReadView {
     }
 }
 
+fn code_slab_metadata_bytes(slab: &CodeSlab, key: &[u8]) -> Result<Option<[u8; 8]>, StoreError> {
+    let Ok(h) = <[u8; 32]>::try_from(key) else {
+        return Ok(None);
+    };
+    let Some(raw) = slab.get(H256(h)).map_err(map_db_err)? else {
+        return Ok(None);
+    };
+    let len = u64::try_from(raw.len())
+        .map_err(|_| StoreError::Custom("bytecode length overflow".to_string()))?;
+    Ok(Some(len.to_be_bytes()))
+}
+
 impl StorageReadView for EthrexDbHybridReadView {
     fn get(&self, table: &'static str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
         if is_ethrexdb_state_table(table) {
@@ -5859,6 +5872,12 @@ impl StorageReadView for EthrexDbHybridReadView {
             && let Some(raw) = slab.get(H256(h)).map_err(map_db_err)?
         {
             return Ok(Some(encode_raw_code_for_legacy_read(h, &raw)));
+        }
+        if table == ACCOUNT_CODE_METADATA
+            && let Some(ref slab) = self.code_slab
+            && let Some(meta) = code_slab_metadata_bytes(slab, key)?
+        {
+            return Ok(Some(meta.to_vec()));
         }
         self.history_view.get(table, key)
     }
@@ -5890,6 +5909,13 @@ impl StorageReadView for EthrexDbHybridReadView {
             f(&encoded);
             return Ok(true);
         }
+        if table == ACCOUNT_CODE_METADATA
+            && let Some(ref slab) = self.code_slab
+            && let Some(meta) = code_slab_metadata_bytes(slab, key)?
+        {
+            f(&meta);
+            return Ok(true);
+        }
         self.history_view.get_pinned_with(table, key, f)
     }
 
@@ -5905,12 +5931,28 @@ impl StorageReadView for EthrexDbHybridReadView {
         if table == ACCOUNT_CODES && self.code_slab.is_some() {
             return self.get_pinned_with(table, key, f);
         }
+        if table == ACCOUNT_CODE_METADATA
+            && let Some(ref slab) = self.code_slab
+            && let Ok(h) = <[u8; 32]>::try_from(key)
+            && slab.contains(H256(h))
+        {
+            // CodeSlab is authoritative for this hash (every cached read synthesizes length
+            // from CodeSlab, shadowing any legacy RocksDB metadata row). Return `Ok(false)`
+            // without calling `slab.get` so no-cache probes neither pollute CodeSlab's LRU
+            // nor observe dead shadowed legacy sidecar rows after bytecode repair.
+            return Ok(false);
+        }
         self.history_view.get_pinned_no_cache_with(table, key, f)
     }
 
     #[inline]
     fn supports_typed_flat_reads(&self) -> bool {
         true
+    }
+
+    #[inline]
+    fn is_inline_merkle_v2(&self) -> bool {
+        self.is_inline_merkle_v2
     }
 
     #[inline]
@@ -6262,6 +6304,33 @@ impl StorageReadView for EthrexDbHybridReadView {
             }
             return results;
         }
+        if table == ACCOUNT_CODE_METADATA
+            && let Some(ref slab) = self.code_slab
+        {
+            let mut results: Vec<Result<Option<Vec<u8>>, StoreError>> =
+                Vec::with_capacity(keys.len());
+            let mut missing_indices: Vec<usize> = Vec::new();
+            for (idx, &k) in keys.iter().enumerate() {
+                match code_slab_metadata_bytes(slab, k) {
+                    Ok(Some(meta)) => results.push(Ok(Some(meta.to_vec()))),
+                    Ok(None) => {
+                        results.push(Ok(None));
+                        missing_indices.push(idx);
+                    }
+                    Err(e) => results.push(Err(e)),
+                }
+            }
+            if !missing_indices.is_empty() {
+                let missing_keys: Vec<&[u8]> = missing_indices.iter().map(|&i| keys[i]).collect();
+                for (idx, res) in missing_indices
+                    .into_iter()
+                    .zip(self.history_view.multi_get(table, &missing_keys))
+                {
+                    results[idx] = res;
+                }
+            }
+            return results;
+        }
         self.history_view.multi_get(table, keys)
     }
 
@@ -6378,6 +6447,29 @@ impl StorageReadView for EthrexDbHybridReadView {
                     }
                 } else {
                     missing_indices.push(idx);
+                }
+            }
+            if !missing_indices.is_empty() {
+                let missing_keys: Vec<&[u8]> = missing_indices.iter().map(|&i| keys[i]).collect();
+                self.history_view.multi_get_pinned_with(
+                    table,
+                    &missing_keys,
+                    &mut |sub_idx, res| {
+                        f(missing_indices[sub_idx], res);
+                    },
+                );
+            }
+            return;
+        }
+        if table == ACCOUNT_CODE_METADATA
+            && let Some(ref slab) = self.code_slab
+        {
+            let mut missing_indices: Vec<usize> = Vec::new();
+            for (idx, &k) in keys.iter().enumerate() {
+                match code_slab_metadata_bytes(slab, k) {
+                    Ok(Some(meta)) => f(idx, Ok(Some(&meta))),
+                    Ok(None) => missing_indices.push(idx),
+                    Err(e) => f(idx, Err(e)),
                 }
             }
             if !missing_indices.is_empty() {
@@ -6532,9 +6624,15 @@ impl StorageLockedView for EthrexDbLockedView {
 
 struct EthrexDbHybridWriteBatch {
     history_tx: Box<dyn StorageWriteBatch + 'static>,
+    history_tx_dirty: bool,
     state_store: Arc<EthrexStateStore>,
     code_slab: Option<Arc<CodeSlab>>,
     staged_codes: Vec<(H256, Vec<u8>)>,
+    /// Deferred `ACCOUNT_CODE_METADATA` writes while `CodeSlab` is active. Flushed to
+    /// `self.history_tx` on `commit()` only for hashes absent from `CodeSlab` (preserving
+    /// legacy RocksDB metadata backfill for pre-`CodeSlab` upgraded datadirs while eliding
+    /// redundant sidecar writes for `CodeSlab`-owned bytecodes regardless of put ordering).
+    staged_code_metadata: Vec<(H256, Vec<u8>)>,
     commit_seq: Arc<AtomicU64>,
     has_state_writes: bool,
     new_state_root: Option<H256>,
@@ -6684,6 +6782,17 @@ impl StorageWriteBatch for EthrexDbHybridWriteBatch {
             self.staged_codes.push((H256(h), raw_code.to_vec()));
             return Ok(());
         }
+        if table == ACCOUNT_CODE_METADATA
+            && let Some(ref slab) = self.code_slab
+            && let Ok(h) = <[u8; 32]>::try_from(key)
+        {
+            let hash = H256(h);
+            if !slab.contains(hash) {
+                self.staged_code_metadata.push((hash, value.to_vec()));
+            }
+            return Ok(());
+        }
+        self.history_tx_dirty = true;
         self.history_tx.put(table, key, value)
     }
 
@@ -6707,6 +6816,27 @@ impl StorageWriteBatch for EthrexDbHybridWriteBatch {
             }
             return Ok(());
         }
+        if table == ACCOUNT_CODE_METADATA
+            && let Some(ref slab) = self.code_slab
+        {
+            let mut passthrough = Vec::new();
+            for (k, v) in batch {
+                if let Ok(h) = <[u8; 32]>::try_from(k.as_slice()) {
+                    let hash = H256(h);
+                    if !slab.contains(hash) {
+                        self.staged_code_metadata.push((hash, v));
+                    }
+                } else {
+                    passthrough.push((k, v));
+                }
+            }
+            if !passthrough.is_empty() {
+                self.history_tx_dirty = true;
+                self.history_tx.put_batch(table, passthrough)?;
+            }
+            return Ok(());
+        }
+        self.history_tx_dirty = true;
         self.history_tx.put_batch(table, batch)
     }
 
@@ -6714,6 +6844,15 @@ impl StorageWriteBatch for EthrexDbHybridWriteBatch {
         if is_ethrexdb_state_table(table) {
             return self.stage_state_kv(key, None);
         }
+        if table == ACCOUNT_CODE_METADATA
+            && self.code_slab.is_some()
+            && let Ok(h) = <[u8; 32]>::try_from(key)
+        {
+            let hash = H256(h);
+            self.staged_code_metadata
+                .retain(|(staged_h, _)| *staged_h != hash);
+        }
+        self.history_tx_dirty = true;
         self.history_tx.delete(table, key)
     }
 
@@ -6741,26 +6880,46 @@ impl StorageWriteBatch for EthrexDbHybridWriteBatch {
             }
             return Ok(());
         }
+        if table == ACCOUNT_CODE_METADATA && self.code_slab.is_some() {
+            self.staged_code_metadata.retain(|(staged_h, _)| {
+                let k = staged_h.as_bytes().as_slice();
+                !(k >= start && k < end)
+            });
+        }
+        self.history_tx_dirty = true;
         self.history_tx.delete_range(table, start, end)
     }
 
     fn merge(&mut self, table: &'static str, key: &[u8], operand: &[u8]) -> Result<(), StoreError> {
+        self.history_tx_dirty = true;
         self.history_tx.merge(table, key, operand)
     }
 
     fn commit(&mut self) -> Result<(), StoreError> {
-        if let Some(ref slab) = self.code_slab
-            && !self.staged_codes.is_empty()
-        {
-            let items: Vec<(H256, &[u8])> = self
-                .staged_codes
-                .iter()
-                .map(|(h, b)| (*h, b.as_slice()))
-                .collect();
-            slab.put_batch(&items).map_err(map_db_err)?;
-            self.staged_codes.clear();
+        if let Some(ref slab) = self.code_slab {
+            if !self.staged_codes.is_empty() {
+                let items: Vec<(H256, &[u8])> = self
+                    .staged_codes
+                    .iter()
+                    .map(|(h, b)| (*h, b.as_slice()))
+                    .collect();
+                slab.put_batch(&items).map_err(map_db_err)?;
+                self.staged_codes.clear();
+            }
+            if !self.staged_code_metadata.is_empty() {
+                for (h, val) in self.staged_code_metadata.drain(..) {
+                    if !slab.contains(h) {
+                        self.history_tx_dirty = true;
+                        self.history_tx
+                            .put(ACCOUNT_CODE_METADATA, h.as_bytes(), &val)?;
+                    }
+                }
+            }
         }
-        self.history_tx.commit()?;
+        if self.history_tx_dirty {
+            self.history_tx.commit()?;
+            self.history_tx_dirty = false;
+        }
         if !self.has_state_writes || self.state_store.database().is_format_v2() {
             return Ok(());
         }
@@ -6814,11 +6973,13 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
     fn begin_read(&self) -> Result<Arc<dyn StorageReadView>, StoreError> {
         let store = self.state_store();
         let history_view = self.history.begin_read()?;
+        let is_inline_merkle_v2 = store.database().is_format_v2();
         let state_snap = store.database().begin_read(At::Head).map_err(map_db_err)?;
         Ok(Arc::new(EthrexDbHybridReadView {
             history_view,
             state_snap,
             code_slab: store.code_slab(),
+            is_inline_merkle_v2,
             ira_enabled: false,
             ira_recommended: false,
             track_buffered_cold_reads: false,
@@ -6866,12 +7027,9 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         }
         if table == ACCOUNT_CODE_METADATA
             && let Some(slab) = self.state_store().code_slab()
-            && let Ok(h) = <[u8; 32]>::try_from(key)
-            && let Some(raw) = slab.get(H256(h)).map_err(map_db_err)?
+            && let Some(meta) = code_slab_metadata_bytes(&slab, key)?
         {
-            let len = u64::try_from(raw.len())
-                .map_err(|_| StoreError::Custom("bytecode length overflow".to_string()))?;
-            f(&len.to_be_bytes());
+            f(&meta);
             return Ok(true);
         }
         self.history.get_pinned_with(table, key, f)
@@ -6888,6 +7046,18 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         }
         if table == ACCOUNT_CODES && self.state_store().code_slab().is_some() {
             return self.get_pinned_with(table, key, f);
+        }
+        if table == ACCOUNT_CODE_METADATA
+            && let Some(slab) = self.state_store().code_slab()
+            && let Ok(h) = <[u8; 32]>::try_from(key)
+            && slab.contains(H256(h))
+        {
+            // CodeSlab is authoritative for this hash (every normal read synthesizes length
+            // from CodeSlab, shadowing any legacy RocksDB metadata row). Return `Ok(false)`
+            // without populating CodeSlab's cache so `verify_account_code_integrity` neither
+            // pollutes CodeSlab's LRU nor fails on a shadowed corrupt legacy sidecar row
+            // after authenticated bytecode repair.
+            return Ok(false);
         }
         self.history.get_pinned_no_cache_with(table, key, f)
     }
@@ -7851,11 +8021,13 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
     fn begin_snapshot_read(&self) -> Result<Arc<dyn StorageReadView>, StoreError> {
         let store = self.state_store();
         let history_view = self.history.begin_snapshot_read()?;
+        let is_inline_merkle_v2 = store.database().is_format_v2();
         let state_snap = store.database().begin_read(At::Head).map_err(map_db_err)?;
         Ok(Arc::new(EthrexDbHybridReadView {
             history_view,
             state_snap,
             code_slab: store.code_slab(),
+            is_inline_merkle_v2,
             ira_enabled: false,
             ira_recommended: false,
             track_buffered_cold_reads: false,
@@ -7880,7 +8052,8 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
             .begin_read(At::StateRoot(H256(state_root.0)))
             .map_err(map_db_err)?;
         let code_slab = store.code_slab();
-        let ira_enabled = store.database().is_format_v2()
+        let is_inline_merkle_v2 = store.database().is_format_v2();
+        let ira_enabled = is_inline_merkle_v2
             && match self.ira_enabled_override.load(Ordering::Relaxed) {
                 1 => false,
                 2 => true,
@@ -7902,6 +8075,7 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
             history_view,
             state_snap,
             code_slab,
+            is_inline_merkle_v2,
             ira_enabled,
             ira_recommended,
             track_buffered_cold_reads,
@@ -7920,9 +8094,11 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         let history_tx = self.history.begin_write()?;
         Ok(Box::new(EthrexDbHybridWriteBatch {
             history_tx,
+            history_tx_dirty: false,
             code_slab: store.code_slab(),
             state_store: store,
             staged_codes: Vec::new(),
+            staged_code_metadata: Vec::new(),
             commit_seq: Arc::clone(&self.commit_seq),
             has_state_writes: false,
             new_state_root: None,
@@ -9229,14 +9405,44 @@ mod tests {
         );
         assert_eq!(seen_legacy_nc.as_deref(), Some(legacy_len.as_slice()));
 
-        // 3. Snapshot views read RocksDB MVCC snapshots directly: pre-snapshot RocksDB metadata
-        //    is visible while post-snapshot commits remain isolated.
+        // 3. Read views & snapshots serve CodeSlab-owned metadata symmetrically (matching
+        //    `ACCOUNT_CODES` content-addressed semantics) with zero redundant RocksDB writes,
+        //    while legacy-only RocksDB metadata preserves RocksDB MVCC snapshot isolation.
+        let view = backend.begin_read().expect("begin_read");
+        assert_eq!(
+            view.get(ACCOUNT_CODE_METADATA, slab_hash.as_bytes())
+                .expect("view get slab metadata"),
+            Some(expected_slab_len.to_vec())
+        );
+        let mut seen_view = None;
+        assert!(
+            view.get_pinned_with(ACCOUNT_CODE_METADATA, slab_hash.as_bytes(), &mut |b| {
+                seen_view = Some(b.to_vec());
+            })
+            .expect("view get_pinned_with slab metadata")
+        );
+        assert_eq!(seen_view.as_deref(), Some(expected_slab_len.as_slice()));
+        let multi = view.multi_get(
+            ACCOUNT_CODE_METADATA,
+            &[slab_hash.as_bytes(), legacy_hash.as_bytes()],
+        );
+        assert_eq!(
+            multi[0].as_ref().expect("multi[0]"),
+            &Some(expected_slab_len.to_vec())
+        );
+        assert_eq!(
+            multi[1].as_ref().expect("multi[1]"),
+            &Some(legacy_len.to_vec())
+        );
+
         let snap = backend.begin_snapshot_read().expect("begin_snapshot_read");
         assert_eq!(
             snap.get(ACCOUNT_CODE_METADATA, legacy_hash.as_bytes())
-                .expect("snapshot pre-existing metadata"),
+                .expect("snapshot pre-existing legacy metadata"),
             Some(legacy_len.to_vec())
         );
+        let post_snap_legacy_hash = ethrex_common::H256::repeat_byte(0xcd);
+        let post_snap_legacy_len = 4242u64.to_be_bytes();
         let post_snap_code = ethrex_common::Bytes::from_static(b"\x60\x01\x60\x00\xf3");
         let post_snap_hash = ethrex_common::utils::keccak(&post_snap_code);
         let mut tx3 = backend.begin_write().expect("begin_write post snap");
@@ -9251,11 +9457,34 @@ mod tests {
             post_snap_hash.as_bytes(),
             &(post_snap_code.len() as u64).to_be_bytes(),
         )
-        .expect("put post snap metadata");
+        .expect("put post snap code metadata");
+        tx3.put(
+            ACCOUNT_CODE_METADATA,
+            post_snap_legacy_hash.as_bytes(),
+            &post_snap_legacy_len,
+        )
+        .expect("put post snap legacy metadata");
         tx3.commit().expect("commit post snap code");
+        // CodeSlab-owned code must NOT have written a redundant metadata row to RocksDB.
+        assert!(
+            !backend
+                .get_pinned_no_cache_with(
+                    ACCOUNT_CODE_METADATA,
+                    post_snap_hash.as_bytes(),
+                    &mut |_| {}
+                )
+                .expect("no-cache check post_snap_hash")
+        );
+        // Content-addressed CodeSlab metadata is visible via read view (symmetric with ACCOUNT_CODES).
         assert_eq!(
             snap.get(ACCOUNT_CODE_METADATA, post_snap_hash.as_bytes())
-                .expect("snapshot metadata lookup"),
+                .expect("snapshot CodeSlab metadata lookup"),
+            Some((post_snap_code.len() as u64).to_be_bytes().to_vec())
+        );
+        // Legacy-only RocksDB metadata written after `snap` remains MVCC-isolated.
+        assert_eq!(
+            snap.get(ACCOUNT_CODE_METADATA, post_snap_legacy_hash.as_bytes())
+                .expect("snapshot post-snap legacy metadata lookup"),
             None
         );
     }
@@ -10598,12 +10827,173 @@ mod tests {
     /// that records lifecycle hook invocations (`sync_wal`, `drop_obsolete_cfs`, `flush`)
     /// and supports injecting a `sync_wal` failure to verify barrier ordering.
     #[derive(Debug)]
+    struct SidecarTableCounters {
+        account_code_metadata_reads: AtomicU64,
+        account_code_metadata_writes: AtomicU64,
+        state_history_ops: AtomicU64,
+        write_batch_commits: AtomicU64,
+    }
+
+    impl SidecarTableCounters {
+        fn new() -> Self {
+            Self {
+                account_code_metadata_reads: AtomicU64::new(0),
+                account_code_metadata_writes: AtomicU64::new(0),
+                state_history_ops: AtomicU64::new(0),
+                write_batch_commits: AtomicU64::new(0),
+            }
+        }
+
+        fn record_read(&self, table: &'static str) {
+            if table == ACCOUNT_CODE_METADATA {
+                self.account_code_metadata_reads
+                    .fetch_add(1, Ordering::SeqCst);
+            } else if table == crate::api::tables::STATE_HISTORY {
+                self.state_history_ops.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        fn record_write(&self, table: &'static str) {
+            if table == ACCOUNT_CODE_METADATA {
+                self.account_code_metadata_writes
+                    .fetch_add(1, Ordering::SeqCst);
+            } else if table == crate::api::tables::STATE_HISTORY {
+                self.state_history_ops.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    struct CountingReadView {
+        inner: Arc<dyn StorageReadView>,
+        counters: Arc<SidecarTableCounters>,
+    }
+
+    impl StorageReadView for CountingReadView {
+        fn get(&self, table: &'static str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+            self.counters.record_read(table);
+            self.inner.get(table, key)
+        }
+
+        fn get_pinned_with(
+            &self,
+            table: &'static str,
+            key: &[u8],
+            f: &mut dyn FnMut(&[u8]),
+        ) -> Result<bool, StoreError> {
+            self.counters.record_read(table);
+            self.inner.get_pinned_with(table, key, f)
+        }
+
+        fn get_pinned_no_cache_with(
+            &self,
+            table: &'static str,
+            key: &[u8],
+            f: &mut dyn FnMut(&[u8]),
+        ) -> Result<bool, StoreError> {
+            self.counters.record_read(table);
+            self.inner.get_pinned_no_cache_with(table, key, f)
+        }
+
+        fn multi_get(
+            &self,
+            table: &'static str,
+            keys: &[&[u8]],
+        ) -> Vec<Result<Option<Vec<u8>>, StoreError>> {
+            self.counters.record_read(table);
+            self.inner.multi_get(table, keys)
+        }
+
+        fn multi_get_pinned_with(
+            &self,
+            table: &'static str,
+            keys: &[&[u8]],
+            f: &mut dyn FnMut(usize, crate::api::PinnedSliceResult<'_>),
+        ) {
+            self.counters.record_read(table);
+            self.inner.multi_get_pinned_with(table, keys, f);
+        }
+
+        fn prefix_iterator(
+            &self,
+            table: &'static str,
+            prefix: &[u8],
+        ) -> Result<Box<dyn Iterator<Item = crate::api::PrefixResult> + '_>, StoreError> {
+            self.counters.record_read(table);
+            self.inner.prefix_iterator(table, prefix)
+        }
+
+        fn first_key(&self, table: &'static str) -> Result<Option<Vec<u8>>, StoreError> {
+            self.counters.record_read(table);
+            self.inner.first_key(table)
+        }
+
+        fn last_key(&self, table: &'static str) -> Result<Option<Vec<u8>>, StoreError> {
+            self.counters.record_read(table);
+            self.inner.last_key(table)
+        }
+    }
+
+    struct CountingWriteBatch {
+        inner: Box<dyn StorageWriteBatch + 'static>,
+        counters: Arc<SidecarTableCounters>,
+    }
+
+    impl StorageWriteBatch for CountingWriteBatch {
+        fn put(&mut self, table: &'static str, key: &[u8], value: &[u8]) -> Result<(), StoreError> {
+            self.counters.record_write(table);
+            self.inner.put(table, key, value)
+        }
+
+        fn put_batch(
+            &mut self,
+            table: &'static str,
+            batch: Vec<(Vec<u8>, Vec<u8>)>,
+        ) -> Result<(), StoreError> {
+            self.counters.record_write(table);
+            self.inner.put_batch(table, batch)
+        }
+
+        fn delete(&mut self, table: &'static str, key: &[u8]) -> Result<(), StoreError> {
+            self.counters.record_write(table);
+            self.inner.delete(table, key)
+        }
+
+        fn delete_range(
+            &mut self,
+            table: &'static str,
+            start: &[u8],
+            end: &[u8],
+        ) -> Result<(), StoreError> {
+            self.counters.record_write(table);
+            self.inner.delete_range(table, start, end)
+        }
+
+        fn merge(
+            &mut self,
+            table: &'static str,
+            key: &[u8],
+            operand: &[u8],
+        ) -> Result<(), StoreError> {
+            self.counters.record_write(table);
+            self.inner.merge(table, key, operand)
+        }
+
+        fn commit(&mut self) -> Result<(), StoreError> {
+            self.counters
+                .write_batch_commits
+                .fetch_add(1, Ordering::SeqCst);
+            self.inner.commit()
+        }
+    }
+
+    #[derive(Debug)]
     struct RecordingInMemoryChainHistory {
         inner: crate::backend::in_memory::InMemoryBackend,
         sync_wal_calls: AtomicU64,
         fail_next_sync_wal: AtomicBool,
         drop_obsolete_cfs_calls: AtomicU64,
         flush_calls: AtomicU64,
+        table_counters: Arc<SidecarTableCounters>,
     }
 
     impl RecordingInMemoryChainHistory {
@@ -10615,21 +11005,56 @@ mod tests {
                 fail_next_sync_wal: AtomicBool::new(false),
                 drop_obsolete_cfs_calls: AtomicU64::new(0),
                 flush_calls: AtomicU64::new(0),
+                table_counters: Arc::new(SidecarTableCounters::new()),
             }
         }
     }
 
     impl StorageBackend for RecordingInMemoryChainHistory {
         fn clear_table(&self, table: &'static str) -> Result<(), StoreError> {
+            self.table_counters.record_write(table);
             self.inner.clear_table(table)
         }
 
         fn begin_read(&self) -> Result<Arc<dyn StorageReadView>, StoreError> {
-            self.inner.begin_read()
+            Ok(Arc::new(CountingReadView {
+                inner: self.inner.begin_read()?,
+                counters: Arc::clone(&self.table_counters),
+            }))
+        }
+
+        fn begin_snapshot_read(&self) -> Result<Arc<dyn StorageReadView>, StoreError> {
+            Ok(Arc::new(CountingReadView {
+                inner: self.inner.begin_snapshot_read()?,
+                counters: Arc::clone(&self.table_counters),
+            }))
+        }
+
+        fn get_pinned_with(
+            &self,
+            table: &'static str,
+            key: &[u8],
+            f: &mut dyn FnMut(&[u8]),
+        ) -> Result<bool, StoreError> {
+            self.table_counters.record_read(table);
+            self.inner.get_pinned_with(table, key, f)
+        }
+
+        fn get_pinned_no_cache_with(
+            &self,
+            table: &'static str,
+            key: &[u8],
+            f: &mut dyn FnMut(&[u8]),
+        ) -> Result<bool, StoreError> {
+            self.table_counters.record_read(table);
+            self.inner.get_pinned_no_cache_with(table, key, f)
         }
 
         fn begin_write(&self) -> Result<Box<dyn StorageWriteBatch + 'static>, StoreError> {
-            self.inner.begin_write()
+            Ok(Box::new(CountingWriteBatch {
+                inner: self.inner.begin_write()?,
+                counters: Arc::clone(&self.table_counters),
+            }))
         }
 
         fn begin_locked(
@@ -10999,5 +11424,461 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn code_slab_metadata_symmetry_elides_sidecar_traffic_and_preserves_legacy_fallback() {
+        use ethrex_common::{Bytes, H256 as CommonH256};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let history = Arc::new(RecordingInMemoryChainHistory::new());
+        let backend = EthrexDbHybridBackend::open_with_owned_history_and_code_slab_env(
+            dir.path(),
+            Arc::clone(&history),
+            0,
+            Some("1".to_string()),
+            None,
+            &crate::store::EthrexDbConfig::default(),
+        )
+        .expect("open hybrid backend with CodeSlab");
+        // Ignore the one-time startup `CODE_SLAB_PATH_META_KEY` persistence commit.
+        history
+            .table_counters
+            .write_batch_commits
+            .store(0, Ordering::SeqCst);
+
+        let code_a = Bytes::from_static(b"\x60\x01\x60\x00\x52\x60\x20\x60\x00\xf3");
+        let hash_a = ethrex_common::utils::keccak(&code_a);
+        let meta_a = (code_a.len() as u64).to_be_bytes();
+
+        let code_b = Bytes::from_static(b"\x60\x02\x60\x00\xf3");
+        let hash_b = ethrex_common::utils::keccak(&code_b);
+        let meta_b = (code_b.len() as u64).to_be_bytes();
+
+        let code_c = Bytes::from_static(b"\x60\x03\x60\x00\x55\x00");
+        let hash_c = ethrex_common::utils::keccak(&code_c);
+        let meta_c = (code_c.len() as u64).to_be_bytes();
+
+        // 1a. Same WriteBatch: ACCOUNT_CODES before ACCOUNT_CODE_METADATA.
+        let mut tx = backend.begin_write().expect("begin_write a");
+        tx.put(ACCOUNT_CODES, hash_a.as_bytes(), &code_a.encode_to_vec())
+            .expect("put code_a");
+        tx.put(ACCOUNT_CODE_METADATA, hash_a.as_bytes(), &meta_a)
+            .expect("put meta_a");
+        tx.commit().expect("commit a");
+
+        // 1b. Same WriteBatch reversed: ACCOUNT_CODE_METADATA before ACCOUNT_CODES.
+        let mut tx = backend.begin_write().expect("begin_write b");
+        tx.put(ACCOUNT_CODE_METADATA, hash_b.as_bytes(), &meta_b)
+            .expect("put meta_b");
+        tx.put(ACCOUNT_CODES, hash_b.as_bytes(), &code_b.encode_to_vec())
+            .expect("put code_b");
+        tx.commit().expect("commit b");
+
+        // 1c. Separate WriteBatches (matching `bal_healing::apply::store_code_sync`).
+        let mut tx = backend.begin_write().expect("begin_write c1");
+        tx.put(ACCOUNT_CODES, hash_c.as_bytes(), &code_c.encode_to_vec())
+            .expect("put code_c");
+        tx.commit().expect("commit c1");
+        let mut tx = backend.begin_write().expect("begin_write c2");
+        tx.put(ACCOUNT_CODE_METADATA, hash_c.as_bytes(), &meta_c)
+            .expect("put meta_c");
+        tx.commit().expect("commit c2");
+
+        // 1d. `put_batch` with already-CodeSlab-owned hashes must also skip sidecar writes.
+        let mut tx = backend.begin_write().expect("begin_write batch");
+        tx.put_batch(
+            ACCOUNT_CODE_METADATA,
+            vec![
+                (hash_a.as_bytes().to_vec(), meta_a.to_vec()),
+                (hash_b.as_bytes().to_vec(), meta_b.to_vec()),
+                (hash_c.as_bytes().to_vec(), meta_c.to_vec()),
+            ],
+        )
+        .expect("put_batch slab metadata");
+        tx.commit().expect("commit batch");
+
+        assert_eq!(
+            history
+                .table_counters
+                .account_code_metadata_writes
+                .load(Ordering::SeqCst),
+            0,
+            "CodeSlab-owned ACCOUNT_CODE_METADATA writes must never touch sidecar"
+        );
+        assert_eq!(
+            history
+                .table_counters
+                .write_batch_commits
+                .load(Ordering::SeqCst),
+            0,
+            "CodeSlab-only / elided-metadata batches must skip empty sidecar commits"
+        );
+
+        // 2. All read paths (backend + read view single/pinned/multi) must serve CodeSlab-owned
+        //    metadata with ZERO sidecar reads.
+        let view = backend.begin_read().expect("begin_read");
+        for (hash, expected) in [(hash_a, meta_a), (hash_b, meta_b), (hash_c, meta_c)] {
+            let mut pinned = None;
+            assert!(
+                backend
+                    .get_pinned_with(ACCOUNT_CODE_METADATA, hash.as_bytes(), &mut |b| {
+                        pinned = Some(b.to_vec());
+                    })
+                    .expect("backend get_pinned_with")
+            );
+            assert_eq!(pinned.as_deref(), Some(expected.as_slice()));
+
+            assert_eq!(
+                view.get(ACCOUNT_CODE_METADATA, hash.as_bytes())
+                    .expect("view get"),
+                Some(expected.to_vec())
+            );
+
+            let mut view_pinned = None;
+            assert!(
+                view.get_pinned_with(ACCOUNT_CODE_METADATA, hash.as_bytes(), &mut |b| {
+                    view_pinned = Some(b.to_vec());
+                })
+                .expect("view get_pinned_with")
+            );
+            assert_eq!(view_pinned.as_deref(), Some(expected.as_slice()));
+        }
+
+        let all_keys = [hash_a.as_bytes(), hash_b.as_bytes(), hash_c.as_bytes()];
+        let multi = view.multi_get(ACCOUNT_CODE_METADATA, &all_keys);
+        assert_eq!(
+            multi[0].as_ref().unwrap().as_deref(),
+            Some(meta_a.as_slice())
+        );
+        assert_eq!(
+            multi[1].as_ref().unwrap().as_deref(),
+            Some(meta_b.as_slice())
+        );
+        assert_eq!(
+            multi[2].as_ref().unwrap().as_deref(),
+            Some(meta_c.as_slice())
+        );
+
+        let mut pinned_multi = vec![None; 3];
+        view.multi_get_pinned_with(ACCOUNT_CODE_METADATA, &all_keys, &mut |idx, res| {
+            pinned_multi[idx] = res.expect("pinned multi ok").map(|s| s.to_vec());
+        });
+        assert_eq!(pinned_multi[0].as_deref(), Some(meta_a.as_slice()));
+        assert_eq!(pinned_multi[1].as_deref(), Some(meta_b.as_slice()));
+        assert_eq!(pinned_multi[2].as_deref(), Some(meta_c.as_slice()));
+
+        assert_eq!(
+            history
+                .table_counters
+                .account_code_metadata_reads
+                .load(Ordering::SeqCst),
+            0,
+            "CodeSlab-owned ACCOUNT_CODE_METADATA reads must never touch sidecar"
+        );
+
+        // 3. Legacy-only metadata (absent from CodeSlab) still persists to sidecar, respects
+        //    same-batch `put -> delete` and `put -> delete_range` ordering, and falls back on read.
+        let legacy_kept = CommonH256::repeat_byte(0x11);
+        let legacy_deleted = CommonH256::repeat_byte(0x22);
+        let legacy_ranged = CommonH256::repeat_byte(0x33);
+        let legacy_len = 777u64.to_be_bytes();
+
+        let mut tx = backend.begin_write().expect("begin_write legacy");
+        tx.put(ACCOUNT_CODE_METADATA, legacy_kept.as_bytes(), &legacy_len)
+            .expect("put legacy_kept");
+        tx.put(
+            ACCOUNT_CODE_METADATA,
+            legacy_deleted.as_bytes(),
+            &legacy_len,
+        )
+        .expect("put legacy_deleted");
+        tx.delete(ACCOUNT_CODE_METADATA, legacy_deleted.as_bytes())
+            .expect("delete legacy_deleted");
+        tx.put(ACCOUNT_CODE_METADATA, legacy_ranged.as_bytes(), &legacy_len)
+            .expect("put legacy_ranged");
+        tx.delete_range(
+            ACCOUNT_CODE_METADATA,
+            CommonH256::repeat_byte(0x30).as_bytes(),
+            CommonH256::repeat_byte(0x40).as_bytes(),
+        )
+        .expect("delete_range legacy_ranged");
+        tx.commit().expect("commit legacy");
+
+        let view2 = backend.begin_read().expect("begin_read legacy");
+        assert_eq!(
+            view2
+                .get(ACCOUNT_CODE_METADATA, legacy_kept.as_bytes())
+                .expect("read legacy_kept"),
+            Some(legacy_len.to_vec())
+        );
+        assert_eq!(
+            view2
+                .get(ACCOUNT_CODE_METADATA, legacy_deleted.as_bytes())
+                .expect("read legacy_deleted"),
+            None
+        );
+        assert_eq!(
+            view2
+                .get(ACCOUNT_CODE_METADATA, legacy_ranged.as_bytes())
+                .expect("read legacy_ranged"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn inline_merkle_v2_skips_all_state_history_sidecar_traffic() {
+        use crate::Store;
+        use crate::integrity::IntegrityOptions;
+        use ethrex_common::types::{Block, BlockBody, BlockHeader, Genesis};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let history = Arc::new(RecordingInMemoryChainHistory::new());
+        let backend = Arc::new(
+            EthrexDbHybridBackend::open_with_owned_history_and_code_slab_env(
+                dir.path(),
+                Arc::clone(&history),
+                0,
+                Some("1".to_string()),
+                None,
+                &crate::store::EthrexDbConfig::default(),
+            )
+            .expect("open v2 hybrid backend"),
+        );
+        assert!(backend.is_inline_merkle_v2());
+
+        let mut store =
+            Store::from_backend_for_test(backend.clone(), dir.path()).expect("Store from backend");
+        let genesis = Genesis::default();
+        store
+            .add_initial_state(genesis.clone())
+            .await
+            .expect("add_initial_state");
+
+        // Commit a real empty block 1 on EthrexDB v6 + store header/body so FCU finality can advance.
+        let genesis_header = genesis.get_block().header;
+        let genesis_hash = genesis_header.hash();
+        let genesis_root = backend
+            .inline_merkle_v2_head_root()
+            .expect("genesis v2 head root");
+        let b1_header = BlockHeader {
+            parent_hash: genesis_hash,
+            number: 1,
+            state_root: genesis_root,
+            gas_limit: genesis_header.gas_limit,
+            timestamp: genesis_header.timestamp + 12,
+            ..Default::default()
+        };
+        let b1_hash = b1_header.hash();
+        backend
+            .commit_flat_v2_block(0, genesis_hash, genesis_root, 1, b1_hash, None, &[])
+            .expect("commit block 1 v2");
+        store
+            .add_block(Block::new(b1_header, BlockBody::default()))
+            .await
+            .expect("add block 1");
+
+        // Reset counter after initial setup and exercise every STATE_HISTORY touchpoint.
+        history
+            .table_counters
+            .state_history_ops
+            .store(0, Ordering::SeqCst);
+
+        assert_eq!(
+            store
+                .highest_state_history_block_number()
+                .expect("highest_state_history_block_number"),
+            None
+        );
+        assert_eq!(
+            store
+                .lowest_state_history_block_number()
+                .expect("lowest_state_history_block_number"),
+            None
+        );
+        assert_eq!(
+            store
+                .get_state_history_block_hash(1)
+                .expect("get_state_history_block_hash"),
+            None
+        );
+
+        // Finality advancement (`finalized = 1 > prev_finalized = 0`) must skip STATE_HISTORY pruning.
+        store
+            .forkchoice_update(vec![], 1, b1_hash, Some(1), Some(1))
+            .await
+            .expect("forkchoice_update advancing finality");
+
+        // Integrity check via BOTH `Store::check_integrity` and direct `check_view` on a v2
+        // snapshot must skip STATE_HISTORY journal scans.
+        let opts = IntegrityOptions {
+            trie: false,
+            flat: false,
+            chain: false,
+            ..Default::default()
+        };
+        let _report = store.check_integrity(&opts).expect("check_integrity");
+        let snap_view = backend.begin_snapshot_read().expect("begin_snapshot_read");
+        let _view_report =
+            crate::integrity::check_view(snap_view.as_ref(), &opts).expect("check_view");
+
+        // An unexpected legacy `DeepReorgMarker` on v2 must fail closed without touching
+        // `STATE_HISTORY`.
+        let mut marker_tx = backend.begin_write().expect("begin_write marker");
+        let marker = crate::reorg_marker::DeepReorgMarker {
+            old_tip_number: 1,
+            old_tip_hash: b1_hash,
+            pivot_number: 0,
+            pivot_hash: genesis_hash,
+        };
+        marker_tx
+            .put(
+                MISC_VALUES,
+                crate::reorg_marker::DEEP_REORG_MARKER_KEY,
+                &marker.encode(),
+            )
+            .expect("put marker");
+        marker_tx.commit().expect("commit marker");
+        let marker_report = store
+            .check_integrity(&opts)
+            .expect("check_integrity with unexpected v2 marker");
+        assert!(
+            marker_report.problems.iter().any(|p| {
+                p.kind == crate::integrity::ProblemKind::HeadStateUnavailable
+                    && p.detail.contains("unexpected legacy deep-reorg marker")
+            }),
+            "expected fail-closed HeadStateUnavailable for unexpected legacy marker on v2, got: {:?}",
+            marker_report.problems
+        );
+
+        // Snap recovery invalidation must skip STATE_HISTORY range/point deletes on v2.
+        let fcu_guard = store.lock_fcu().await;
+        store
+            .invalidate_flatkeyvalue_for_snap_recovery_locked_with_callback(fcu_guard, None)
+            .await
+            .expect("invalidate_flatkeyvalue_for_snap_recovery");
+
+        assert_eq!(
+            history
+                .table_counters
+                .state_history_ops
+                .load(Ordering::SeqCst),
+            0,
+            "is_inline_merkle_v2() must generate zero STATE_HISTORY sidecar traffic"
+        );
+    }
+
+    #[tokio::test]
+    async fn corrupt_legacy_code_metadata_repairs_via_code_slab_and_survives_reopen() {
+        use crate::Store;
+        use ethrex_common::Bytes;
+        use ethrex_common::types::Code;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let raw_code = Bytes::from_static(b"\x60\x42\x60\x00\x52\x60\x20\x60\x00\xf3");
+        let code = Code::from_bytecode(raw_code.clone(), &ethrex_crypto::NativeCrypto);
+        let code_hash = code.hash;
+        let expected_len = raw_code.len() as u64;
+
+        // 1. Seed a legacy RocksDB-only bytecode + CORRUPT `ACCOUNT_CODE_METADATA` row BEFORE
+        //    enabling CodeSlab (simulating an upgraded datadir with corrupt metadata).
+        {
+            let legacy_backend = Arc::new(
+                EthrexDbHybridBackend::open_with_code_slab_env(
+                    dir.path(),
+                    16 * 1024 * 1024,
+                    Some("0".to_string()),
+                    None,
+                )
+                .expect("open hybrid backend without CodeSlab"),
+            );
+            let mut tx = legacy_backend.begin_write().expect("begin_write legacy");
+            let mut encoded_code = Vec::new();
+            raw_code.encode(&mut encoded_code);
+            code.jumpdests().encode(&mut encoded_code);
+            tx.put(ACCOUNT_CODES, code_hash.as_bytes(), &encoded_code)
+                .expect("put legacy code");
+            tx.put(
+                ACCOUNT_CODE_METADATA,
+                code_hash.as_bytes(),
+                &999_999u64.to_be_bytes(),
+            )
+            .expect("put corrupt legacy metadata");
+            tx.commit().expect("commit legacy corrupt metadata");
+            legacy_backend
+                .flush_for_shutdown()
+                .expect("flush legacy backend");
+        }
+
+        // 2. Reopen with CodeSlab enabled: corrupt legacy metadata MUST be detected by
+        //    `verify_account_code_integrity`, repaired via `write_account_code_batch` (which
+        //    persists authenticated code into CodeSlab), and pass verification immediately.
+        {
+            let backend = Arc::new(
+                EthrexDbHybridBackend::open_with_code_slab_env(
+                    dir.path(),
+                    16 * 1024 * 1024,
+                    Some("1".to_string()),
+                    None,
+                )
+                .expect("reopen with CodeSlab"),
+            );
+            let store = Store::from_backend_for_test(backend.clone(), dir.path())
+                .expect("Store from backend");
+            assert!(
+                !store
+                    .verify_account_code_integrity(code_hash)
+                    .expect("verify before repair"),
+                "corrupt legacy RocksDB metadata must fail integrity verification before repair"
+            );
+
+            store
+                .write_account_code_batch(vec![(code_hash, code.clone())])
+                .await
+                .expect("repair code via write_account_code_batch");
+
+            assert!(
+                store
+                    .verify_account_code_integrity(code_hash)
+                    .expect("verify after repair"),
+                "verify_account_code_integrity must succeed after CodeSlab repair"
+            );
+            assert_eq!(
+                store
+                    .get_code_metadata(code_hash)
+                    .expect("get_code_metadata after repair")
+                    .map(|m| m.length),
+                Some(expected_len)
+            );
+            backend.flush_for_shutdown().expect("flush repaired");
+        }
+
+        // 3. Cold reopen must preserve the repaired CodeSlab authority and integrity verdict.
+        {
+            let reopened = Arc::new(
+                EthrexDbHybridBackend::open_with_code_slab_env(
+                    dir.path(),
+                    16 * 1024 * 1024,
+                    Some("1".to_string()),
+                    None,
+                )
+                .expect("cold reopen after repair"),
+            );
+            let store = Store::from_backend_for_test(reopened, dir.path())
+                .expect("Store from reopened backend");
+            assert!(
+                store
+                    .verify_account_code_integrity(code_hash)
+                    .expect("verify after cold reopen"),
+                "repaired CodeSlab integrity must survive cold reopen"
+            );
+            assert_eq!(
+                store
+                    .get_code_metadata(code_hash)
+                    .expect("get_code_metadata after cold reopen")
+                    .map(|m| m.length),
+                Some(expected_len)
+            );
+        }
     }
 }
