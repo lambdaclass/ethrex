@@ -13007,10 +13007,13 @@ impl Store {
             let mut activated_pivot = false;
             if let Some(staged) = staged_pivot {
                 let _gen_guard = FkvTableGenGuard::enter(&ctx.fkv_table_gen);
-                if let Err(err) = ctx
+                let activated = ctx
                     .backend
-                    .activate_staged_inline_merkle_v2_pivot(staged, true)
-                {
+                    .activate_staged_inline_merkle_v2_pivot(staged, true);
+                // The live database may have been replaced, even by an activation that failed,
+                // so the head's state may no longer be held.
+                ctx.latest_block_header.forget_state_root_on_disk();
+                if let Err(err) = activated {
                     let activation_indeterminate = err
                         .to_string()
                         .contains("ethrexdb pivot activation indeterminate");
@@ -13026,8 +13029,6 @@ impl Store {
                     }
                     return Err(err);
                 }
-                // The live database was replaced, so the head's state may no longer be held.
-                ctx.latest_block_header.forget_state_root_on_disk();
                 if let Ok(mut guard) = ctx.v2_validated_blocks.write() {
                     guard.clear();
                 }
