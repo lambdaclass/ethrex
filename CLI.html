@@ -34,7 +34,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-5d471d16.js";
+            window.path_to_searchindex_js = "searchindex-3549eb1a.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-a6a3d26a.js"></script>
@@ -202,6 +202,9 @@ Options:
           Print version
 
 Node options:
+      --config &lt;CONFIG_FILE_PATH&gt;
+          Path to a TOML configuration file (ethrex.toml). Explicit CLI flags and ETHREX_* environment variables take precedence over values in this file.
+
       --network &lt;GENESIS_FILE_PATH&gt;
           Alternatively, the name of a known network can be provided instead to use its preset genesis file and include its preset bootnodes. The networks currently supported include sepolia, hoodi, plataberget and mainnet. If not specified, defaults to mainnet.
           

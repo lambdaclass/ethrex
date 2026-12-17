@@ -34,7 +34,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-5d471d16.js";
+            window.path_to_searchindex_js = "../../searchindex-3549eb1a.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-a6a3d26a.js"></script>
@@ -178,7 +178,47 @@
                     <main>
                         <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.4/dist/katex.min.css">
 <h1 id="configuration"><a class="header" href="#configuration">Configuration</a></h1>
-<p>This page covers the basic configuration options for running an L1 node with ethrex. Full list of options can be found at the <a href="../../CLI.html">CLI reference</a></p>
+<p>This page covers configuration options for running an L1 node with ethrex via CLI flags, environment variables, or a typed <code>ethrex.toml</code> configuration file. For the complete flag reference, see the <a href="../../CLI.html">CLI reference</a>.</p>
+<h2 id="configuration-file---config"><a class="header" href="#configuration-file---config">Configuration File (<code>--config</code>)</a></h2>
+<p>You can configure an L1 node (and L1 maintenance subcommands such as <code>import</code>, <code>export</code>, <code>check-db</code>, and <code>removedb</code>) with a strongly-typed TOML file:</p>
+<pre><code class="language-sh">ethrex --config /path/to/ethrex.toml
+</code></pre>
+<p>See the complete annotated template in <a href="./ethrex.toml.example">ethrex.toml.example</a>.</p>
+<h3 id="precedence-rules"><a class="header" href="#precedence-rules">Precedence Rules</a></h3>
+<p>Effective configuration is resolved strictly from highest to lowest precedence:</p>
+<ol>
+<li><strong>Explicit CLI flags</strong> (for example <code>--http.port 8545</code>, <code>--metrics</code>)</li>
+<li><strong>Explicit environment variables</strong> (for example <code>ETHREX_HTTP_PORT</code>, <code>RAYON_NUM_THREADS</code>, <code>TOKIO_WORKER_THREADS</code>)</li>
+<li><strong>Values in <code>ethrex.toml</code></strong> (loaded via <code>--config &lt;PATH&gt;</code>)</li>
+<li><strong>Built-in typed defaults</strong></li>
+</ol>
+<p>When <code>--config</code> is omitted, existing valid CLI and environment-variable invocations behave the same; cross-field dependencies (<code>metrics.profiling</code>, <code>ws.addr</code>/<code>ws.port</code>) and protocol limits (<code>builder.extra_data</code> &lt;= 32 bytes) are validated on the final effective values.</p>
+<h3 id="strict-validation-fail-closed"><a class="header" href="#strict-validation-fail-closed">Strict Validation (Fail-Closed)</a></h3>
+<ul>
+<li>Every section in <code>ethrex.toml</code> rejects unknown keys (<code>#[serde(deny_unknown_fields)]</code>), so typos or removed keys fail immediately at startup instead of being silently ignored.</li>
+<li>Range, enum, enode URL, port (<code>u16</code>), header <code>extra_data</code> (32-byte Ethereum limit), and cross-field constraints (such as <code>metrics.profiling = true</code> requiring <code>metrics.enabled = true</code>, <code>rpc.ws_addr</code> / <code>rpc.ws_port</code> requiring <code>rpc.ws_enabled = true</code>, and <code>node.dev = true</code> requiring a build with the <code>dev</code> Cargo feature) are validated before starting the node.</li>
+<li>Destructive one-shot flags such as <code>--force</code> are intentionally CLI-only and not accepted in <code>ethrex.toml</code>.</li>
+<li>Store <code>ethrex.toml</code> outside your base <code>datadir</code> (for example <code>/etc/ethrex/ethrex.toml</code>) so automatic migration of a legacy unsuffixed datadir does not relocate the configuration file.</li>
+</ul>
+<h3 id="sections-overview"><a class="header" href="#sections-overview">Sections Overview</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Section</th><th>Key Fields</th><th>Notes</th></tr>
+</thead>
+<tbody>
+<tr><td><code>[node]</code></td><td><code>network</code>, <code>datadir</code>, <code>dev</code>, <code>log_level</code>, <code>log_color</code>, <code>log_dir</code>, <code>no_migrate</code>, <code>skip_genesis_validation</code>, <code>precompute_witnesses</code>, <code>max_reorg_depth</code></td><td>Also includes benchmarking/debug toggles (<code>no_precompile_cache</code>, <code>no_bal_*</code>).</td></tr>
+<tr><td><code>[mempool]</code></td><td><code>max_size</code>, <code>min_tip</code>, <code>private</code>, <code>price_bump</code>, <code>blob_price_bump</code>, <code>gap_admit_occupancy_threshold</code>, <code>max_queued_txs_per_account</code></td><td><code>gap_admit_occupancy_threshold</code> must be in <code>0..=100</code>.</td></tr>
+<tr><td><code>[storage]</code></td><td><code>backend</code>, <code>rocksdb_block_cache_size</code>, <code>code_cache_size</code></td><td><code>backend</code> accepts <code>"ethrexdb"</code> or <code>"rocksdb"</code>.</td></tr>
+<tr><td><code>[sync]</code></td><td><code>mode</code>, <code>history_chain</code>, <code>history_transactions</code></td><td><code>history_chain</code> accepts <code>"off"</code>, <code>"postmerge"</code>, <code>"all"</code>, or a block number.</td></tr>
+<tr><td><code>[p2p]</code></td><td><code>disabled</code>, <code>addr</code>, <code>nat_extip</code>, <code>port</code>, <code>discovery_port</code>, <code>discv4</code>, <code>discv5</code>, <code>bootnodes</code>, <code>target_peers</code>, <code>tx_broadcasting_interval_ms</code>, <code>lookup_interval_ms</code>, <code>blob_sampling</code>, <code>blob_eager_provider</code></td><td>Ports are validated as <code>u16</code>; intervals must be <code>&gt; 0</code>.</td></tr>
+<tr><td><code>[rpc]</code></td><td><code>http_addr</code>, <code>http_port</code>, <code>http_api</code>, <code>gas_cap</code>, <code>ws_enabled</code>, <code>ws_addr</code>, <code>ws_port</code>, <code>ipc_path</code>, <code>max_blocks_per_filter</code>, <code>max_logs_per_response</code>, <code>max_log_query_work</code>, <code>log_query_work_budget</code>, <code>authrpc_addr</code>, <code>authrpc_port</code>, <code>authrpc_jwtsecret</code>, <code>authrpc_max_inflight_body_size</code></td><td><code>http_api</code> rejects <code>"engine"</code>; <code>authrpc_max_inflight_body_size &gt;= 134217728</code> (128 MiB).</td></tr>
+<tr><td><code>[metrics]</code></td><td><code>enabled</code>, <code>addr</code>, <code>port</code>, <code>profiling</code></td><td><code>profiling = true</code> requires effective <code>enabled = true</code>.</td></tr>
+<tr><td><code>[builder]</code></td><td><code>extra_data</code>, <code>gas_limit</code>, <code>max_blobs</code></td><td><code>max_blobs &gt;= 1</code>.</td></tr>
+<tr><td><code>[runtime]</code></td><td><code>rayon_threads</code>, <code>tokio_threads</code></td><td>Each <code>&gt;= 1</code>; overridden by <code>RAYON_NUM_THREADS</code> / <code>RAYON_RS_NUM_CPUS</code> and <code>TOKIO_WORKER_THREADS</code>.</td></tr>
+</tbody>
+</table>
+</div>
 <h2 id="sync-modes"><a class="header" href="#sync-modes">Sync Modes</a></h2>
 <p>Ethrex supports different sync modes for node operation:</p>
 <ul>
@@ -205,9 +245,9 @@
 <li><code>30303</code>: P2P networking (TCP/UDP)</li>
 <li><code>9090</code>: Metrics</li>
 </ul>
-<p>You can change ports with the corresponding flags: <code>--http.port</code>, <code>--authrpc.port</code>, <code>--p2p.port</code>, <code>--discovery.port</code>, <code>--metrics.port</code>.</p>
+<p>You can change ports with the corresponding flags: <code>--http.port</code>, <code>--authrpc.port</code>, <code>--p2p.port</code>, <code>--discovery.port</code>, <code>--metrics.port</code> (or their counterparts in <code>ethrex.toml</code>).</p>
 <p>The HTTP JSON-RPC and Auth RPC servers listen on <code>127.0.0.1</code> by default so a fresh install on a public host is not exposed to the open internet. P2P networking and metrics listen on <code>0.0.0.0</code>. Use the corresponding <code>--http.addr</code>, <code>--authrpc.addr</code>, <code>--metrics.addr</code> flags to override.</p>
-<p>The HTTP RPC also restricts which JSON-RPC namespaces it serves. By default only <code>eth</code>, <code>net</code>, and <code>web3</code> are reachable; enable <code>admin</code>, <code>debug</code>, or <code>txpool</code> explicitly with <code>--http.api</code>, for example:</p>
+<p>The HTTP RPC also restricts which JSON-RPC namespaces it serves. By default only <code>eth</code>, <code>net</code>, and <code>web3</code> are reachable; enable <code>admin</code>, <code>debug</code>, or <code>txpool</code> explicitly with <code>--http.api</code> (or <code>rpc.http_api</code> in <code>ethrex.toml</code>), for example:</p>
 <pre><code class="language-sh">ethrex --http.api eth,net,web3,debug
 </code></pre>
 <p><code>--http.api</code> is independent of <code>--http.addr</code>: it controls which methods are served on the port, not who can reach it. If you also need remote callers to reach the RPC port, pass <code>--http.addr 0.0.0.0</code> — only do so when the node sits behind a trusted firewall or reverse proxy, since the <code>admin_*</code>, <code>debug_*</code>, and <code>txpool_*</code> namespaces are unauthenticated.</p>
@@ -221,6 +261,22 @@
 <pre><code class="language-sh">ethrex --dev
 </code></pre>
 <p>This runs a local network with block production and no external peers. This network has a list of <a href="https://github.com/lambdaclass/ethrex/blob/main/fixtures/keys/private_keys_l1.txt">predefined accounts</a> with funds for testing purposes.</p>
+<h2 id="operational-environment-variable-inventory--migration-status"><a class="header" href="#operational-environment-variable-inventory--migration-status">Operational Environment Variable Inventory &amp; Migration Status</a></h2>
+<p><code>ethrex</code> is consolidating ad-hoc operational environment variables into <code>ethrex.toml</code> (Wave C). Standard CLI-backed <code>ETHREX_*</code> environment variables continue to work as documented in the CLI reference, with strict <code>CLI &gt; env &gt; ethrex.toml &gt; default</code> precedence.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Category</th><th>Environment Variables</th><th>Status / Migration Plan</th></tr>
+</thead>
+<tbody>
+<tr><td><strong>CLI &amp; runtime (migrated in Step 1)</strong></td><td>All <code>ETHREX_*</code> CLI flags, <code>RAYON_NUM_THREADS</code>, <code>RAYON_RS_NUM_CPUS</code>, <code>TOKIO_WORKER_THREADS</code></td><td><strong>Available in <code>ethrex.toml</code></strong> (<code>[node]</code>, <code>[mempool]</code>, <code>[storage]</code>, <code>[sync]</code>, <code>[p2p]</code>, <code>[rpc]</code>, <code>[metrics]</code>, <code>[builder]</code>, <code>[runtime]</code>). Existing env vars remain supported as overrides.</td></tr>
+<tr><td><strong>EthrexDB storage tuning (Wave C Step 2)</strong></td><td><code>ETHREXDB_CACHE_BYTES</code>, <code>ETHREXDB_WORKERS</code>, <code>ETHREXDB_IO_BACKEND</code>, <code>ETHREXDB_DIRECT_IO</code>, <code>ETHREXDB_CODE_SLAB</code>, <code>ETHREXDB_CODE_SLAB_PATH</code>, <code>ETHREXDB_LIDX</code>, <code>ETHREXDB_AUTO_SFLT</code>, <code>ETHREXDB_SFLT_PATH</code>, <code>ETHREXDB_PIN_BASE_SNAPSHOT</code>, <code>ETHREXDB_FLAT_CACHE_MIB</code>, <code>ETHREXDB_TIGHT_STREAM</code>, <code>ETHREX_IRA_ARENA</code></td><td>Kept backward-compatible in Step 1; planned for typed <code>[storage.ethrexdb]</code> config fields in Step 2 once storage defaults settle.</td></tr>
+<tr><td><strong>Fleet self-healing (Wave C Step 2)</strong></td><td><code>ETHREX_AUTO_RESET_ON_MISMATCH</code>, <code>ETHREX_AUTO_RESET_ON_CORRUPT</code>, <code>ETHREX_MAX_BOOT_FAILURES</code>, <code>ETHREX_DATA_EPOCH</code></td><td>Kept backward-compatible in Step 1; planned for typed <code>[recovery]</code> / <code>[node]</code> config fields in Step 2.</td></tr>
+<tr><td><strong>Legacy RocksDB tuning (Wave A removal)</strong></td><td><code>ETHREX_ROCKSDB_LOW_COMPACTION_PRIORITY</code>, <code>ETHREX_ROCKSDB_DIRECT_COMPACTION</code>, <code>ETHREX_ROCKSDB_STATISTICS</code>, <code>ETHREX_ROCKSDB_BLOCK_CACHE_ENTRY_CHARGE</code>, <code>ETHREX_ROCKSDB_RIBBON_FILTER</code></td><td>Legacy backend tuning; scheduled for retirement alongside RocksDB removal (Wave A) rather than adding new TOML surface.</td></tr>
+<tr><td><strong>System, release, diagnostic, &amp; emergency escape hatches (keep as env)</strong></td><td><code>RUST_LOG</code>, <code>ETHREX_CHANNEL</code>, <code>ETHREX_DISABLE_CPU_AFFINITY</code>, <code>ETHREX_GAS_DIAGNOSTICS</code>, <code>ETHREX_KECCAK64_STATS</code>, <code>ETHREX_IRA_TELEMETRY</code>, <code>ETHREXDB_M28_TELEMETRY</code>, <code>ETHREX_IMPORT_ALLOW_PARTIAL</code>, <code>ETHREX_STRICT_FKV_WIPE_CLEAN</code>, <code>ETHREX_VERIFY_V2_FINAL</code>, <code>ETHREX_STARTUP_REWIND_TO_DURABLE</code>, <code>SYNC_BLOCK_NUM</code>, <code>SKIP_START_SNAP_SYNC</code>, <code>ETHREX_FAILPOINT_REPORT</code>, <code>ETHREX_WATCHER_BRIDGE_ADDRESS</code>, <code>ETHREX_TDX_DEV_MODE</code></td><td>Intentionally kept as environment variables (build/release promotion, one-shot recovery/diagnostics, or test harnesses).</td></tr>
+</tbody>
+</table>
+</div>
 
                     </main>
 
