@@ -3090,11 +3090,16 @@ pub(crate) struct TrieCommits {
     /// `forkchoice_update_commit_owned` (read lock) so no forward FCU can overlap an ambiguous
     /// trie commit failure and publish a new canonical head after trie state turned indeterminate.
     commit_outcome_lock: RwLock<()>,
+    /// The canonical head, told to forget its state root found on disk and the synced answer
+    /// each time a writer ends: any write to the account trie on disk may replace the state
+    /// that root was found in. Held weakly, so the commits never keep the head, or the states
+    /// pinned for it, alive.
+    head: std::sync::Weak<LatestBlockHeader>,
 }
 
 impl Default for TrieCommits {
     fn default() -> Self {
-        Self::new(true)
+        Self::new(true, std::sync::Weak::new())
     }
 }
 
@@ -3116,8 +3121,8 @@ struct TrieCommitMarker {
 }
 
 /// A commit of trie layers (or direct `ACCOUNT_TRIE_NODES` write) in progress; ends when
-/// finished explicitly or dropped. Holds `writer_lock` through the backend write, cache swap,
-/// and marker publication.
+/// finished explicitly or dropped, either way making the head forget its state root found on
+/// disk. Holds `writer_lock` through the backend write, cache swap, and marker publication.
 pub(crate) struct TrieCommitInProgress<'a> {
     commits: &'a TrieCommits,
     _writer_guard: std::sync::MutexGuard<'a, ()>,
@@ -3125,7 +3130,7 @@ pub(crate) struct TrieCommitInProgress<'a> {
 }
 
 impl TrieCommits {
-    fn new(allow_disk_root_cache: bool) -> Self {
+    fn new(allow_disk_root_cache: bool, head: std::sync::Weak<LatestBlockHeader>) -> Self {
         Self {
             writer_lock: Mutex::new(()),
             inner: Mutex::new(TrieCommitMarker::default()),
@@ -3136,6 +3141,16 @@ impl TrieCommits {
             verified_flat_roots: VerifiedFlatRootsSeqlock::new(),
             commit_indeterminate: std::sync::atomic::AtomicBool::new(false),
             commit_outcome_lock: RwLock::new(()),
+            head,
+        }
+    }
+
+    /// Forgets the head's state root found on disk and the synced answer. Called once a
+    /// writer's write is visible and the marker lock is released, so a check that read the
+    /// disk before the write cannot be remembered after it.
+    fn forget_head_state_root(&self) {
+        if let Some(current) = self.head.upgrade() {
+            LatestBlockHeaderCache { current }.forget_state_root_on_disk();
         }
     }
 
@@ -3358,6 +3373,8 @@ impl TrieCommitInProgress<'_> {
             .generation
             .store(marker.generation, Ordering::SeqCst);
         self.commits.writer_done.notify_all();
+        drop(marker);
+        self.commits.forget_head_state_root();
     }
 }
 
@@ -3377,6 +3394,8 @@ impl Drop for TrieCommitInProgress<'_> {
             .generation
             .store(marker.generation, Ordering::SeqCst);
         self.commits.writer_done.notify_all();
+        drop(marker);
+        self.commits.forget_head_state_root();
     }
 }
 
@@ -8583,7 +8602,9 @@ impl Store {
         expected_generation: Option<u64>,
         updates: &[AccountUpdate],
     ) -> Result<V2CommitOutput, StoreError> {
-        self.backend.commit_flat_v2_block(
+        let rolls_back =
+            self.v2_head_is_not(parent_block_number, parent_block_hash, parent_state_root);
+        let committed = self.backend.commit_flat_v2_block(
             parent_block_number,
             parent_block_hash,
             parent_state_root,
@@ -8591,7 +8612,13 @@ impl Store {
             block_hash,
             expected_generation,
             updates,
-        )
+        );
+        // Committing on a parent below the EthrexDB head first rolls the head back to it,
+        // dropping the overlays that may hold the canonical head's state.
+        if rolls_back || committed.is_err() {
+            self.latest_block_header.forget_state_root_on_disk();
+        }
+        committed
     }
 
     /// Begin a streaming Format v2 Unified Inline-Merkle block commit session overlapping
@@ -8605,14 +8632,30 @@ impl Store {
         block_hash: H256,
         expected_generation: Option<u64>,
     ) -> Result<Box<dyn InlineMerkleV2Session + '_>, StoreError> {
-        self.backend.begin_inline_merkle_v2_session(
+        let rolls_back =
+            self.v2_head_is_not(parent_block_number, parent_block_hash, parent_state_root);
+        let session = self.backend.begin_inline_merkle_v2_session(
             parent_block_number,
             parent_block_hash,
             parent_state_root,
             block_number,
             block_hash,
             expected_generation,
-        )
+        );
+        // Starting on a parent below the EthrexDB head first rolls the head back to it,
+        // dropping the overlays that may hold the canonical head's state.
+        if rolls_back || session.is_err() {
+            self.latest_block_header.forget_state_root_on_disk();
+        }
+        session
+    }
+
+    /// Whether the Format v2 head is a block other than `(number, hash, state_root)`, so
+    /// building on that block first rolls the head back to it.
+    fn v2_head_is_not(&self, number: u64, hash: H256, state_root: H256) -> bool {
+        self.backend
+            .inline_merkle_v2_head_block()
+            .is_some_and(|head| head != (number, hash, state_root))
     }
 
     /// Current head `(block_number, block_hash, state_root)` of this Format v2 inline-Merkle backend.
@@ -9158,8 +9201,14 @@ impl Store {
         block_hash: H256,
         state_root: H256,
     ) -> Result<bool, StoreError> {
-        self.backend
-            .rollback_inline_merkle_v2_if_head(block_number, block_hash, state_root)
+        let rolled_back =
+            self.backend
+                .rollback_inline_merkle_v2_if_head(block_number, block_hash, state_root);
+        // Rolling back drops the overlay above the new head, which may hold the head's state.
+        if !matches!(rolled_back, Ok(false)) {
+            self.latest_block_header.forget_state_root_on_disk();
+        }
+        rolled_back
     }
 
     /// Roll back the Format v2 active head to an ancestor `(block_number, block_hash, state_root)`
@@ -9170,8 +9219,12 @@ impl Store {
         block_hash: H256,
         state_root: H256,
     ) -> Result<(), StoreError> {
-        self.backend
-            .rollback_inline_merkle_v2_to_block(block_number, block_hash, state_root)
+        let rolled_back =
+            self.backend
+                .rollback_inline_merkle_v2_to_block(block_number, block_hash, state_root);
+        // Rolling back drops the overlays above the new head, which may hold the head's state.
+        self.latest_block_header.forget_state_root_on_disk();
+        rolled_back
     }
 
     /// Returns `true` iff `header` is a validated block whose ancestor chain reaches an
@@ -9411,7 +9464,11 @@ impl Store {
             verify_merkle_after_load,
             accounts,
             slot_opener,
-        )?;
+        );
+        // The live database may have been replaced, even by a load that failed, so the head's
+        // state may no longer be held.
+        self.latest_block_header.forget_state_root_on_disk();
+        let root = root?;
         if let Ok(mut guard) = self.v2_validated_blocks.write() {
             guard.clear();
         }
@@ -9437,7 +9494,11 @@ impl Store {
             verify_merkle_after_load,
             accounts,
             slot_opener,
-        )?;
+        );
+        // The live database may have been replaced, even by a load that failed, so the head's
+        // state may no longer be held.
+        self.latest_block_header.forget_state_root_on_disk();
+        let root = root?;
         if let Ok(mut guard) = self.v2_validated_blocks.write() {
             guard.clear();
         }
@@ -9463,7 +9524,11 @@ impl Store {
                 expected_state_root,
                 verify_merkle_after_load,
                 source,
-            )?;
+            );
+        // The live database may have been replaced, even by a load that failed, so the head's
+        // state may no longer be held.
+        self.latest_block_header.forget_state_root_on_disk();
+        let root = root?;
         if let Ok(mut guard) = self.v2_validated_blocks.write() {
             guard.clear();
         }
@@ -9519,7 +9584,10 @@ impl Store {
         let _gen_guard = FkvTableGenGuard::enter(&self.fkv_table_gen);
         let root = self
             .backend
-            .activate_staged_inline_merkle_v2_pivot(staged, true)?;
+            .activate_staged_inline_merkle_v2_pivot(staged, true);
+        // The live database was replaced, so the head's state may no longer be held.
+        self.latest_block_header.forget_state_root_on_disk();
+        let root = root?;
         if let Ok(mut guard) = self.v2_validated_blocks.write() {
             guard.clear();
         }
@@ -9530,7 +9598,10 @@ impl Store {
     /// confirmed-not-landed RocksDB canonical publication failure.
     pub fn rollback_pending_pivot_installation(&self) -> Result<(), StoreError> {
         let _gen_guard = FkvTableGenGuard::enter(&self.fkv_table_gen);
-        self.backend.rollback_pending_pivot_installation()?;
+        let restored = self.backend.rollback_pending_pivot_installation();
+        // The live database was replaced, so the head's state may no longer be held.
+        self.latest_block_header.forget_state_root_on_disk();
+        restored?;
         if let Ok(mut guard) = self.v2_validated_blocks.write() {
             guard.clear();
         }
@@ -10306,7 +10377,10 @@ impl Store {
             Arc::new(std::sync::atomic::AtomicBool::new(has_snap_recovery_marker));
         let fcu_state_indeterminate = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let fcu_commit_gen = Arc::new(AtomicU64::new(0));
-        let trie_commits = Arc::new(TrieCommits::new(allow_disk_root_cache));
+        let trie_commits = Arc::new(TrieCommits::new(
+            allow_disk_root_cache,
+            Arc::downgrade(&latest_block_header.current),
+        ));
         let fkv_table_gen = Arc::new(AtomicU64::new(0));
         let v2_validated_blocks = Arc::new(RwLock::new(V2ValidatedBlocks::default()));
         let fcu_commit_ctx = Arc::new(FcuCommitContext {
@@ -10495,6 +10569,7 @@ impl Store {
         let persist_deep_reorg_marker_lock = store.deep_reorg_marker_lock.clone();
         let persist_fkv_table_gen = store.fkv_table_gen.clone();
         let persist_fkv_rebuild = store.fkv_rebuild_required.clone();
+        let persist_latest_block_header = store.latest_block_header.clone();
         let persist_last_flush_error = store.last_flush_error.clone();
         let persist_stats = store.persist_stats.clone();
         background_threads.push(std::thread::spawn(move || {
@@ -10538,6 +10613,7 @@ impl Store {
                             deep_reorg_marker_lock: &persist_deep_reorg_marker_lock,
                             table_gen: &persist_fkv_table_gen,
                             rebuild_required: &persist_fkv_rebuild,
+                            latest_block_header: &persist_latest_block_header,
                         }),
                         &trie,
                         root,
@@ -10689,6 +10765,7 @@ impl Store {
                                     deep_reorg_marker_lock: &persist_deep_reorg_marker_lock,
                                     table_gen: &persist_fkv_table_gen,
                                     rebuild_required: &persist_fkv_rebuild,
+                                    latest_block_header: &persist_latest_block_header,
                                 }),
                                 bp.parent_state_root,
                                 effective_commit_depth,
@@ -10765,6 +10842,7 @@ impl Store {
                                         deep_reorg_marker_lock: &persist_deep_reorg_marker_lock,
                                         table_gen: &persist_fkv_table_gen,
                                         rebuild_required: &persist_fkv_rebuild,
+                                        latest_block_header: &persist_latest_block_header,
                                     }),
                                     &trie,
                                     root,
@@ -12951,10 +13029,13 @@ impl Store {
             let mut activated_pivot = false;
             if let Some(staged) = staged_pivot {
                 let _gen_guard = FkvTableGenGuard::enter(&ctx.fkv_table_gen);
-                if let Err(err) = ctx
+                let activated = ctx
                     .backend
-                    .activate_staged_inline_merkle_v2_pivot(staged, true)
-                {
+                    .activate_staged_inline_merkle_v2_pivot(staged, true);
+                // The live database may have been replaced, even by an activation that failed,
+                // so the head's state may no longer be held.
+                ctx.latest_block_header.forget_state_root_on_disk();
+                if let Err(err) = activated {
                     let activation_indeterminate = err
                         .to_string()
                         .contains("ethrexdb pivot activation indeterminate");
@@ -13266,7 +13347,9 @@ impl Store {
             // can run against a potentially split disk/memory state until restart recovery runs.
             if commit_result.is_err() && activated_pivot && !commit_indeterminate {
                 let _gen_guard = FkvTableGenGuard::enter(&ctx.fkv_table_gen);
-                if let Err(rb_err) = ctx.backend.rollback_pending_pivot_installation() {
+                let restored = ctx.backend.rollback_pending_pivot_installation();
+                ctx.latest_block_header.forget_state_root_on_disk();
+                if let Err(rb_err) = restored {
                     ctx.fcu_state_indeterminate.store(true, Ordering::SeqCst);
                     commit_indeterminate = true;
                     warn!(
@@ -17681,6 +17764,8 @@ impl Store {
         let mut guard = self.trie_cache.write().map_err(|_| StoreError::LockError)?;
         *guard = Arc::new(fresh);
         self.trie_commits.bump_epoch();
+        // The fresh layers may no longer hold the head's state.
+        self.latest_block_header.forget_state_root_on_disk();
         Ok(())
     }
 
@@ -17782,6 +17867,8 @@ impl Store {
         updated.clear_overlay();
         *guard = Arc::new(updated);
         self.trie_commits.bump_epoch();
+        // The head's state may have been read through the dropped overlay.
+        self.latest_block_header.forget_state_root_on_disk();
         Ok(())
     }
 
@@ -22845,6 +22932,9 @@ struct FkvTrustRefs<'a> {
     deep_reorg_marker_lock: &'a Mutex<()>,
     table_gen: &'a AtomicU64,
     rebuild_required: &'a std::sync::atomic::AtomicBool,
+    /// Told to forget the head's state root found on disk when a commit drops the deep-reorg
+    /// overlay, which the head's state may have been read through.
+    latest_block_header: &'a LatestBlockHeaderCache,
 }
 
 /// RAII seqlock guard for flat-KV table clears/invalidations: increments `table_gen` to odd on
@@ -24054,7 +24144,8 @@ fn commit_to_disk_with_fkv_trust(
 
     // Clear the overlay once either reconciliation succeeded OR a disk-rooted commit advanced disk
     // past the base state the unrelated overlay was built against.
-    if overlay_for_reconciliation.is_some() || drop_unrelated_overlay {
+    let clears_overlay = overlay_for_reconciliation.is_some() || drop_unrelated_overlay;
+    if clears_overlay {
         trie_mut.clear_overlay();
     }
 
@@ -24066,6 +24157,10 @@ fn commit_to_disk_with_fkv_trust(
     #[cfg(test)]
     publish_hook::run(publish_hook::Point::Publish, trie_cache, trie);
     *trie_cache.write().map_err(|_| StoreError::LockError)? = Arc::new(trie_mut);
+    // The head's state may have been read through the dropped overlay.
+    if clears_overlay && let Some(trust) = fkv_trust {
+        trust.latest_block_header.forget_state_root_on_disk();
+    }
     let committed_disk_root = last_account_root_row.and_then(|row| {
         if row.is_some_and(|bytes| bytes.len() > MAX_TRIE_NODE_RLP_BYTES) {
             None
@@ -28202,6 +28297,419 @@ mod state_history_tests {
         assert!(store.trie_cache.read().unwrap().overlay().is_none());
     }
 
+    /// Puts a state whose root node is all it holds in a trie layer on top of the empty disk,
+    /// and returns its root: a state held only while that layer is.
+    fn state_held_in_a_layer(store: &Store) -> H256 {
+        let root = Node::from(ethrex_trie::node::LeafNode::new(
+            Nibbles::from_bytes(&[0x11; 32]),
+            vec![0x01; 40],
+        ));
+        let state_root = root.compute_hash(&NativeCrypto).finalize(&NativeCrypto);
+        let mut guard = store.trie_cache.write().unwrap();
+        let mut updated = (**guard).clone();
+        updated.put_batch(
+            EMPTY_TRIE_HASH,
+            state_root,
+            1,
+            H256::repeat_byte(0x01),
+            vec![(Nibbles::default(), root.encode_to_vec())],
+        );
+        *guard = Arc::new(updated);
+        state_root
+    }
+
+    /// Swapping the trie layers (aborting a deep reorg, installing its overlay, or clearing
+    /// it) SHALL forget the head's state root found on disk and the synced answer: once the
+    /// swap drops the layer the head's state was held in, the memoized check reads it as not
+    /// held.
+    #[tokio::test]
+    async fn trie_layer_swaps_forget_the_heads_state_root_and_synced_answer() {
+        for swap in ["abort", "overlay", "clear"] {
+            let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::open().unwrap());
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::from_backend(
+                backend.clone(),
+                dir.path().to_path_buf(),
+                4,
+                DEFAULT_PERSIST_CHANNEL_CAPACITY,
+            )
+            .unwrap();
+            if swap == "clear" {
+                seed_journal_entries(&backend, &[3, 4]);
+                store.install_overlay_for_reorg(4, 3, |_| None).unwrap();
+            }
+            let root = state_held_in_a_layer(&store);
+            store.latest_block_header.update(BlockHeader {
+                number: 1,
+                state_root: root,
+                ..Default::default()
+            });
+            assert!(store.has_state_root_memoized(root).unwrap(), "{swap}");
+            assert!(store.latest_state_root_known_on_disk(root), "{swap}");
+            store.remember_synced(store.sync_inputs_epoch());
+            assert!(store.is_known_synced(), "{swap}");
+
+            match swap {
+                "abort" => store.abort_reorg().unwrap(),
+                "overlay" => {
+                    seed_journal_entries(&backend, &[3, 4]);
+                    store.install_overlay_for_reorg(4, 3, |_| None).unwrap();
+                }
+                _ => store.clear_reorg_overlay().unwrap(),
+            }
+
+            assert!(!store.is_known_synced(), "{swap}");
+            assert!(!store.latest_state_root_known_on_disk(root), "{swap}");
+            if swap != "clear" {
+                // Clearing the overlay keeps the layers, so only the other swaps drop the
+                // state.
+                assert!(!store.has_state_root_memoized(root).unwrap(), "{swap}");
+            }
+        }
+    }
+
+    /// Rolling EthrexDB back below the head, to an ancestor or by its head block, SHALL
+    /// forget the head's state root found on disk and the synced answer: the rollback drops
+    /// the overlay that held the head's state, so the memoized check reads it as not held.
+    #[cfg(feature = "ethrexdb")]
+    #[tokio::test]
+    async fn ethrexdb_rollbacks_forget_the_heads_state_root_and_synced_answer() {
+        for rollback in ["to_block", "if_head"] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = Store::new(dir.path(), EngineType::EthrexDbHybrid).unwrap();
+            store.add_initial_state(Genesis::default()).await.unwrap();
+            let genesis = store.get_block_header(0).unwrap().unwrap();
+            let genesis_hash = genesis.hash();
+
+            let mut update = AccountUpdate::new(Address::repeat_byte(0x11));
+            update.info = Some(AccountInfo {
+                balance: U256::from(1),
+                ..Default::default()
+            });
+            let updates = [update];
+            let root = store
+                .preview_flat_v2_state_root(0, genesis_hash, genesis.state_root, &updates)
+                .unwrap()
+                .expect("a Format v2 store previews the root");
+            assert_ne!(root, genesis.state_root);
+            let head = BlockHeader {
+                parent_hash: genesis_hash,
+                number: 1,
+                state_root: root,
+                timestamp: genesis.timestamp + 12,
+                ..Default::default()
+            };
+            let head_hash = head.hash();
+            store.add_block_headers(vec![head.clone()]).await.unwrap();
+            {
+                let _v2_guard = store.lock_v2_branch_mutation().unwrap();
+                store
+                    .commit_flat_v2_block(
+                        0,
+                        genesis_hash,
+                        genesis.state_root,
+                        1,
+                        head_hash,
+                        None,
+                        &updates,
+                    )
+                    .unwrap();
+            }
+            store.latest_block_header.update(head);
+            assert!(store.has_state_root_memoized(root).unwrap(), "{rollback}");
+            assert!(store.latest_state_root_known_on_disk(root), "{rollback}");
+            store.remember_synced(store.sync_inputs_epoch());
+            assert!(store.is_known_synced(), "{rollback}");
+
+            if rollback == "to_block" {
+                store
+                    .rollback_inline_merkle_v2_to_block(0, genesis_hash, genesis.state_root)
+                    .unwrap();
+            } else {
+                assert!(
+                    store
+                        .rollback_inline_merkle_v2_if_head(1, head_hash, root)
+                        .unwrap()
+                );
+            }
+
+            assert!(!store.is_known_synced(), "{rollback}");
+            assert!(!store.latest_state_root_known_on_disk(root), "{rollback}");
+            assert!(!store.has_state_root_memoized(root).unwrap(), "{rollback}");
+        }
+    }
+
+    /// A commit to disk that drops the deep-reorg overlay SHALL forget the head's state root
+    /// found on disk and the synced answer while the head stays the same: the head's state
+    /// may have been read through that overlay.
+    #[tokio::test]
+    async fn a_commit_dropping_the_reorg_overlay_forgets_the_heads_state_root_and_synced_answer() {
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::open().unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::from_backend(
+            backend.clone(),
+            dir.path().to_path_buf(),
+            4,
+            DEFAULT_PERSIST_CHANNEL_CAPACITY,
+        )
+        .unwrap();
+        seed_journal_entries(&backend, &[3, 4]);
+        store.install_overlay_for_reorg(4, 3, |_| None).unwrap();
+        let root = state_held_in_a_layer(&store);
+        store.latest_block_header.update(BlockHeader {
+            number: 1,
+            state_root: root,
+            ..Default::default()
+        });
+        assert!(store.has_state_root_memoized(root).unwrap());
+        assert!(store.latest_state_root_known_on_disk(root));
+        store.remember_synced(store.sync_inputs_epoch());
+        assert!(store.is_known_synced());
+
+        // The layer does not descend from the overlay's pivot, so committing it drops the
+        // overlay.
+        let trie = store.trie_cache.read().unwrap().clone();
+        assert!(!trie.overlay_serves(root));
+        commit_to_disk_with_fkv_trust(
+            store.backend.as_ref(),
+            &store.flatkeyvalue_control_tx,
+            &store.trie_cache,
+            &store.trie_commits,
+            Some(FkvTrustRefs {
+                last_computed: &store.last_computed_flatkeyvalue,
+                complete: &store.fkv_complete,
+                wipe_clean: &store.fkv_wipe_clean,
+                legacy_allowed: &store.fkv_legacy_storage_reads_allowed,
+                deep_reorg_marker_active: &store.deep_reorg_marker_active,
+                deep_reorg_marker_lock: &store.deep_reorg_marker_lock,
+                table_gen: &store.fkv_table_gen,
+                rebuild_required: &store.fkv_rebuild_required,
+                latest_block_header: &store.latest_block_header,
+            }),
+            &trie,
+            root,
+            false,
+        )
+        .unwrap();
+
+        assert!(store.trie_cache.read().unwrap().overlay().is_none());
+        assert_eq!(store.latest_block_header.get().state_root, root);
+        assert!(!store.is_known_synced());
+        assert!(!store.latest_state_root_known_on_disk(root));
+    }
+
+    /// Each way of replacing EthrexDB's live state or rolling its head back below the
+    /// canonical head, while the canonical head stays the same, SHALL forget the head's
+    /// state root found on disk and the synced answer: committing or starting a block on a
+    /// parent below the EthrexDB head, and loading a flat state, staged or not, whether the
+    /// load succeeds or fails.
+    #[cfg(feature = "ethrexdb")]
+    #[tokio::test]
+    async fn ethrexdb_live_state_replacements_forget_the_heads_state_root_and_synced_answer() {
+        struct NoSlots;
+        impl crate::api::FlatStateSlotOpener for NoSlots {
+            fn open_slots<'a>(
+                &'a self,
+                _account_hash: H256,
+            ) -> Result<crate::api::BulkSlotIter<'a>, StoreError> {
+                Ok(Box::new(std::iter::empty()))
+            }
+        }
+        struct UnreadableShards;
+        impl crate::api::ShardedFlatStateSource for UnreadableShards {
+            fn shard_ranges(&self) -> &[(u8, u8)] {
+                &[(0, 255)]
+            }
+            fn open_shard<'a>(
+                &'a self,
+                _shard_idx: usize,
+                _bucket_lo: u8,
+                _bucket_hi: u8,
+            ) -> Result<
+                (
+                    BulkAccountIter<'a>,
+                    Box<dyn crate::api::ShardedFlatStateSlotOpener<'a> + 'a>,
+                ),
+                StoreError,
+            > {
+                Err(StoreError::Custom("shard unreadable".to_string()))
+            }
+        }
+        let one_account = || -> BulkAccountIter<'static> {
+            Box::new(std::iter::once(Ok((
+                H256::repeat_byte(0x22),
+                AccountState {
+                    nonce: 1,
+                    balance: U256::from(7),
+                    storage_root: EMPTY_TRIE_HASH,
+                    code_hash: *ethrex_common::constants::EMPTY_KECCAK_HASH,
+                },
+            ))))
+        };
+        let unreadable_accounts = || -> BulkAccountIter<'static> {
+            Box::new(std::iter::once(Err(StoreError::Custom(
+                "account unreadable".to_string(),
+            ))))
+        };
+        let updates_with_balance = |balance: u64| {
+            let mut update = AccountUpdate::new(Address::repeat_byte(0x11));
+            update.info = Some(AccountInfo {
+                balance: U256::from(balance),
+                ..Default::default()
+            });
+            [update]
+        };
+
+        for replacement in [
+            "flat_commit_on_the_parent",
+            "session_on_the_parent",
+            "load",
+            "failed_load",
+            "staged_load",
+            "failed_sharded_staged_load",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = Store::new(dir.path(), EngineType::EthrexDbHybrid).unwrap();
+            store.add_initial_state(Genesis::default()).await.unwrap();
+            let genesis = store.get_block_header(0).unwrap().unwrap();
+            let genesis_hash = genesis.hash();
+
+            let updates = updates_with_balance(1);
+            let root = store
+                .preview_flat_v2_state_root(0, genesis_hash, genesis.state_root, &updates)
+                .unwrap()
+                .expect("a Format v2 store previews the root");
+            let head = BlockHeader {
+                parent_hash: genesis_hash,
+                number: 1,
+                state_root: root,
+                timestamp: genesis.timestamp + 12,
+                ..Default::default()
+            };
+            let head_hash = head.hash();
+            store.add_block_headers(vec![head.clone()]).await.unwrap();
+            {
+                let _v2_guard = store.lock_v2_branch_mutation().unwrap();
+                store
+                    .commit_flat_v2_block(
+                        0,
+                        genesis_hash,
+                        genesis.state_root,
+                        1,
+                        head_hash,
+                        None,
+                        &updates,
+                    )
+                    .unwrap();
+            }
+            store.latest_block_header.update(head);
+            assert!(
+                store.has_state_root_memoized(root).unwrap(),
+                "{replacement}"
+            );
+            assert!(store.latest_state_root_known_on_disk(root), "{replacement}");
+            store.remember_synced(store.sync_inputs_epoch());
+            assert!(store.is_known_synced(), "{replacement}");
+
+            let sibling_hash = H256::repeat_byte(0x0b);
+            match replacement {
+                "flat_commit_on_the_parent" => {
+                    let _v2_guard = store.lock_v2_branch_mutation().unwrap();
+                    store
+                        .commit_flat_v2_block(
+                            0,
+                            genesis_hash,
+                            genesis.state_root,
+                            1,
+                            sibling_hash,
+                            None,
+                            &updates_with_balance(2),
+                        )
+                        .unwrap();
+                }
+                "session_on_the_parent" => {
+                    let _v2_guard = store.lock_v2_branch_mutation().unwrap();
+                    let session = store
+                        .begin_inline_merkle_v2_session(
+                            0,
+                            genesis_hash,
+                            genesis.state_root,
+                            1,
+                            sibling_hash,
+                            None,
+                        )
+                        .unwrap();
+                    drop(session);
+                }
+                "load" => {
+                    store
+                        .bulk_load_inline_merkle_v2(
+                            1,
+                            sibling_hash,
+                            None,
+                            true,
+                            one_account(),
+                            &NoSlots,
+                        )
+                        .unwrap();
+                }
+                "failed_load" => {
+                    store
+                        .bulk_load_inline_merkle_v2(
+                            1,
+                            sibling_hash,
+                            None,
+                            true,
+                            unreadable_accounts(),
+                            &NoSlots,
+                        )
+                        .unwrap_err();
+                }
+                "staged_load" => {
+                    store
+                        .bulk_load_inline_merkle_v2_staged_pivot(
+                            1,
+                            sibling_hash,
+                            None,
+                            true,
+                            one_account(),
+                            &NoSlots,
+                        )
+                        .unwrap();
+                }
+                _ => {
+                    store
+                        .bulk_load_inline_merkle_v2_sharded_staged_pivot(
+                            1,
+                            sibling_hash,
+                            None,
+                            true,
+                            &UnreadableShards,
+                        )
+                        .unwrap_err();
+                }
+            }
+
+            assert_eq!(
+                store.latest_block_header.get().hash(),
+                head_hash,
+                "{replacement}"
+            );
+            assert!(!store.is_known_synced(), "{replacement}");
+            assert!(
+                !store.latest_state_root_known_on_disk(root),
+                "{replacement}"
+            );
+            if !replacement.starts_with("failed") {
+                // Every replacement that went through no longer holds the head's state.
+                assert!(
+                    !store.has_state_root_memoized(root).unwrap(),
+                    "{replacement}"
+                );
+            }
+        }
+    }
+
     /// Regression test: journal entries written while the FKV generator
     /// was running lack flat-KV pre-images for keys past the generator frontier,
     /// and the generator's own flat-KV writes are never journaled. While an
@@ -30931,6 +31439,126 @@ mod trie_commit_tests {
         assert!(!store.can_extend_state_root(root_a).unwrap());
         assert!(store.can_extend_state_root(root_b).unwrap());
         assert_eq!(store.trie_commits.marker().disk_state_root, None);
+    }
+
+    /// An in-memory store whose head is block 1 with `state_root`, which the memoized check
+    /// found held, and whose last `eth_syncing` answer was synced.
+    fn store_remembering_the_heads_state_root(
+        prepare: impl FnOnce(&Store),
+        state_root: H256,
+    ) -> (Store, tempfile::TempDir) {
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::open().unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::from_backend(
+            backend,
+            dir.path().to_path_buf(),
+            4,
+            DEFAULT_PERSIST_CHANNEL_CAPACITY,
+        )
+        .unwrap();
+        prepare(&store);
+        store.latest_block_header.update(BlockHeader {
+            number: 1,
+            state_root,
+            ..Default::default()
+        });
+        assert!(store.has_state_root_memoized(state_root).unwrap());
+        assert!(store.latest_state_root_known_on_disk(state_root));
+        store.remember_synced(store.sync_inputs_epoch());
+        assert!(store.is_known_synced());
+        (store, dir)
+    }
+
+    /// A direct write that replaces the state trie's root on disk, through a direct state trie
+    /// as snap healing writes or through `Store::write_batch` as BAL healing writes, SHALL
+    /// forget the head's state root found on disk and the synced answer while the head stays
+    /// the same: the memoized check then reads the head's state as not held, as the disk does.
+    #[tokio::test]
+    async fn direct_account_trie_writes_forget_the_heads_state_root_and_synced_answer() {
+        for writer in ["direct_state_trie", "write_batch"] {
+            let (root, root_node) = state_root_node(0x71);
+            let (replacement, replacement_node) = state_root_node(0x72);
+            let (store, _dir) = store_remembering_the_heads_state_root(
+                |store| {
+                    store
+                        .write_batch(ACCOUNT_TRIE_NODES, vec![(Vec::new(), root_node)])
+                        .unwrap()
+                },
+                root,
+            );
+
+            if writer == "direct_state_trie" {
+                store
+                    .open_direct_state_trie(root)
+                    .unwrap()
+                    .db()
+                    .put_batch(vec![(Nibbles::default(), replacement_node)])
+                    .unwrap();
+            } else {
+                store
+                    .write_batch(ACCOUNT_TRIE_NODES, vec![(Vec::new(), replacement_node)])
+                    .unwrap();
+            }
+
+            assert_eq!(store.get_latest_block_header().state_root, root, "{writer}");
+            assert!(!store.is_known_synced(), "{writer}");
+            assert!(!store.latest_state_root_known_on_disk(root), "{writer}");
+            assert!(!store.has_state_root(root).unwrap(), "{writer}");
+            assert!(!store.has_state_root_memoized(root).unwrap(), "{writer}");
+            assert!(store.has_state_root(replacement).unwrap(), "{writer}");
+        }
+    }
+
+    /// A commit to disk by depth that keeps no reorg overlay, as the persist worker makes, SHALL
+    /// forget the head's state root found on disk and the synced answer while the head stays the
+    /// same: committing past the head takes the head's state out of the layers and off the disk.
+    #[tokio::test]
+    async fn a_commit_by_depth_past_the_head_forgets_its_state_root_and_synced_answer() {
+        let (head_root, head_node) = state_root_node(0x73);
+        let (child_root, child_node) = state_root_node(0x74);
+        let (store, _dir) = store_remembering_the_heads_state_root(
+            |store| {
+                let mut guard = store.trie_cache.write().unwrap();
+                let mut layers = (**guard).clone();
+                layers.put_batch(
+                    EMPTY_TRIE_HASH,
+                    head_root,
+                    1,
+                    H256::repeat_byte(0x01),
+                    vec![(Nibbles::default(), head_node)],
+                );
+                layers.put_batch(
+                    head_root,
+                    child_root,
+                    2,
+                    H256::repeat_byte(0x02),
+                    vec![(Nibbles::default(), child_node)],
+                );
+                *guard = Arc::new(layers);
+            },
+            head_root,
+        );
+
+        let (fkv_tx, _fkv_rx) = sync_channel(4);
+        commit_trie_if_due(
+            store.backend.as_ref(),
+            &store.trie_cache,
+            &store.trie_commits,
+            &fkv_tx,
+            None,
+            child_root,
+            Some(1),
+            false,
+        )
+        .unwrap();
+
+        assert!(store.trie_cache.read().unwrap().overlay().is_none());
+        assert_eq!(store.get_latest_block_header().state_root, head_root);
+        assert!(!store.is_known_synced());
+        assert!(!store.latest_state_root_known_on_disk(head_root));
+        assert!(!store.has_state_root(head_root).unwrap());
+        assert!(!store.has_state_root_memoized(head_root).unwrap());
+        assert!(store.has_state_root(child_root).unwrap());
     }
 }
 
@@ -37812,6 +38440,7 @@ mod canonical_cache_tests {
                     deep_reorg_marker_lock: &rebuild_store.deep_reorg_marker_lock,
                     table_gen: &rebuild_store.fkv_table_gen,
                     rebuild_required: &rebuild_store.fkv_rebuild_required,
+                    latest_block_header: &rebuild_store.latest_block_header,
                 }),
                 &trie,
                 b1_old_batch.state_trie_hash,
@@ -37927,6 +38556,7 @@ mod canonical_cache_tests {
                     deep_reorg_marker_lock: &rebuild_store.deep_reorg_marker_lock,
                     table_gen: &rebuild_store.fkv_table_gen,
                     rebuild_required: &rebuild_store.fkv_rebuild_required,
+                    latest_block_header: &rebuild_store.latest_block_header,
                 }),
                 &trie,
                 b1_new_batch.state_trie_hash,
@@ -38294,6 +38924,7 @@ mod canonical_cache_tests {
                         deep_reorg_marker_lock: &store.deep_reorg_marker_lock,
                         table_gen: &store.fkv_table_gen,
                         rebuild_required: &store.fkv_rebuild_required,
+                        latest_block_header: &store.latest_block_header,
                     }),
                     &trie,
                     b1_old_batch.state_trie_hash,
@@ -38370,6 +39001,7 @@ mod canonical_cache_tests {
                         deep_reorg_marker_lock: &store.deep_reorg_marker_lock,
                         table_gen: &store.fkv_table_gen,
                         rebuild_required: &store.fkv_rebuild_required,
+                        latest_block_header: &store.latest_block_header,
                     }),
                     &trie,
                     b1_new_batch.state_trie_hash,
@@ -38907,6 +39539,7 @@ mod canonical_cache_tests {
                     deep_reorg_marker_lock: &store.deep_reorg_marker_lock,
                     table_gen: &store.fkv_table_gen,
                     rebuild_required: &store.fkv_rebuild_required,
+                    latest_block_header: &store.latest_block_header,
                 }),
                 &trie,
                 old_b1_batch.state_trie_hash,
@@ -38991,6 +39624,7 @@ mod canonical_cache_tests {
                     deep_reorg_marker_lock: &store.deep_reorg_marker_lock,
                     table_gen: &store.fkv_table_gen,
                     rebuild_required: &store.fkv_rebuild_required,
+                    latest_block_header: &store.latest_block_header,
                 }),
                 &trie,
                 new_batch.state_trie_hash,

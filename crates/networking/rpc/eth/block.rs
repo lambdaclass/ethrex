@@ -25,6 +25,7 @@ use ethrex_common::{
 };
 use ethrex_crypto::NativeCrypto;
 use ethrex_storage::Store;
+use tokio::sync::OwnedSemaphorePermit;
 
 pub struct GetBlockByNumberRequest {
     pub block: BlockIdentifier,
@@ -111,20 +112,31 @@ impl TypedRpcHandler for GetBlockByNumberRequest {
 
 impl RawRpcHandler for GetBlockByNumberRequest {
     /// A block named by number or as the latest, canonical and kept serialized, is answered
-    /// from memory before any await; any other is resolved, read and built in a boxed
-    /// future, so a kept block is answered without allocating that future.
+    /// from memory, without yielding when its canonical hash is cached (a hash that is not
+    /// is read on a blocking thread); any other is resolved, read and built in a boxed
+    /// future, so a kept block is answered without allocating that future. A canonical hash
+    /// found for a block that is not kept is not read again.
     async fn handle_raw(&self, context: RpcApiContext) -> Result<RpcOutput, RpcErr> {
         debug!("Requested block with number: {}", self.block);
-        if let Some(number) = self.block.number_in_memory(&context.storage)
-            && let Some(hash) = context.storage.get_canonical_block_hash_sync(number)?
+        let in_memory_hash = match self.block.number_in_memory(&context.storage) {
+            Some(number) => context.storage.get_canonical_block_hash(number).await?,
+            None => None,
+        };
+        if let Some(hash) = in_memory_hash
             && let Some(block) = context.result_cache.cached_block(&hash, self.hydrated)
         {
             return Ok(RpcOutput::Raw(block));
         }
         Box::pin(async move {
-            let number = self.block.resolve_block_number(&context.storage).await?;
-            let Some(hash) = canonical_hash_at(&context.storage, number).await? else {
-                return Ok(null_output());
+            let hash = match in_memory_hash {
+                Some(hash) => hash,
+                None => {
+                    let number = self.block.resolve_block_number(&context.storage).await?;
+                    let Some(hash) = canonical_hash_at(&context.storage, number).await? else {
+                        return Ok(null_output());
+                    };
+                    hash
+                }
             };
             serialized_block(&context, hash, self.hydrated).await
         })
@@ -382,14 +394,16 @@ impl TypedRpcHandler for GetBlockReceiptsRequest {
 
 impl RawRpcHandler for GetBlockReceiptsRequest {
     /// The receipts of a block named by hash, by number or as the latest, kept serialized,
-    /// are answered from memory before any await; any others are resolved, read and built
-    /// in a boxed future, so kept receipts are answered without allocating that future.
+    /// are answered from memory, without yielding when the block's canonical hash is cached
+    /// (a hash that is not is read on a blocking thread); any others are resolved, read and
+    /// built in a boxed future, so kept receipts are answered without allocating that
+    /// future. A block hash found for receipts that are not kept is not read again.
     async fn handle_raw(&self, context: RpcApiContext) -> Result<RpcOutput, RpcErr> {
         debug!("Requested receipts for block: {}", self.block);
         let kept_hash = match &self.block {
             BlockIdentifierOrHash::Hash(hash) => Some(*hash),
             BlockIdentifierOrHash::Identifier(id) => match id.number_in_memory(&context.storage) {
-                Some(number) => context.storage.get_canonical_block_hash_sync(number)?,
+                Some(number) => context.storage.get_canonical_block_hash(number).await?,
                 None => None,
             },
         };
@@ -400,7 +414,11 @@ impl RawRpcHandler for GetBlockReceiptsRequest {
         }
         Box::pin(async move {
             let storage = &context.storage;
-            let Some(hash) = block_hash_of(storage, &self.block).await? else {
+            let hash = match kept_hash {
+                Some(hash) => Some(hash),
+                None => block_hash_of(storage, &self.block).await?,
+            };
+            let Some(hash) = hash else {
                 return Ok(null_output());
             };
             let receipts = context
@@ -639,7 +657,7 @@ async fn canonical_hash_at(
     let Some(number) = number else {
         return Ok(None);
     };
-    if let Some(hash) = storage.get_canonical_block_hash_sync(number)? {
+    if let Some(hash) = storage.get_canonical_block_hash(number).await? {
         return Ok(Some(hash));
     }
     ensure_history_retained(storage, number).await?;
@@ -878,8 +896,8 @@ pub(crate) async fn run_build<T: Send + 'static>(
     if inline {
         return build();
     }
-    let _permit = context.result_cache.build_permit().await?;
-    on_blocking_thread(build).await
+    let permit = context.result_cache.build_permit().await?;
+    on_blocking_thread(permit, build).await
 }
 
 /// Runs a scan over many blocks, or what finishes one, on a blocking thread once a scan
@@ -894,17 +912,24 @@ pub(crate) async fn run_scan<T: Send + 'static>(
     if inline {
         return scan();
     }
-    let _permit = context.result_cache.scan_permit().await?;
-    on_blocking_thread(scan).await
+    let permit = context.result_cache.scan_permit().await?;
+    on_blocking_thread(permit, scan).await
 }
 
-/// Runs `work` on a blocking thread of the async runtime and gives its result.
+/// Runs `work` on a blocking thread of the async runtime, holding `permit` there until it
+/// ends, and gives its result. Dropping the returned future does not stop `work`, which
+/// keeps its permit until it ends: a dropped request cannot let more work run than the
+/// permits allow.
 async fn on_blocking_thread<T: Send + 'static>(
+    permit: OwnedSemaphorePermit,
     work: impl FnOnce() -> Result<T, RpcErr> + Send + 'static,
 ) -> Result<T, RpcErr> {
-    tokio::task::spawn_blocking(work)
-        .await
-        .map_err(|error| RpcErr::Internal(error.to_string()))?
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        work()
+    })
+    .await
+    .map_err(|error| RpcErr::Internal(error.to_string()))?
 }
 
 /// `value` serialized, without spare capacity: a cache charges results by their length.
@@ -1650,6 +1675,64 @@ mod tests {
         for params in [json!(["0x1"]), json!([hash_param])] {
             let receipts = raw(&context, "eth_getBlockReceipts", params.clone());
             assert_eq!(receipts.await.unwrap(), expected, "{params}");
+        }
+    }
+
+    /// A build or scan whose request is dropped while its blocking work runs SHALL keep its
+    /// permit until that work ends, so dropped requests cannot run more work at once than
+    /// the permits allow.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropped_builds_and_scans_keep_their_permits_until_their_work_ends() {
+        use std::time::{Duration, Instant};
+        let store = setup_store().await;
+        let context = crate::test_utils::context_without_p2p(store);
+        for scan in [false, true] {
+            let available = || {
+                if scan {
+                    context.result_cache.available_scan_permits()
+                } else {
+                    context.result_cache.available_build_permits()
+                }
+            };
+            let before = available();
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let request = tokio::spawn({
+                let context = (*context).clone();
+                async move {
+                    let work = move || {
+                        entered_tx.send(()).unwrap();
+                        let _ = release_rx.recv();
+                        Ok(())
+                    };
+                    if scan {
+                        run_scan(&context, false, work).await
+                    } else {
+                        run_build(&context, false, work).await
+                    }
+                }
+            });
+            tokio::task::spawn_blocking(move || entered_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            request.abort();
+            assert!(request.await.unwrap_err().is_cancelled());
+            assert_eq!(
+                available(),
+                before - 1,
+                "scan {scan}: the work keeps its permit"
+            );
+
+            release_tx.send(()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while available() != before {
+                assert!(
+                    Instant::now() < deadline,
+                    "scan {scan}: the permit comes back"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
         }
     }
 
