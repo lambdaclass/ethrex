@@ -202,7 +202,17 @@ pub(crate) fn spawn_rocksdb_metrics_collector(
             // keep that off the async runtime like the rest of the storage layer.
             let stats = {
                 let store = store.clone();
-                match tokio::task::spawn_blocking(move || store.rocksdb_stats()).await {
+                let cancelled = cancel_token.clone();
+                match tokio::task::spawn_blocking(move || {
+                    ethrex_common::utils::new_payload_priority_fence()
+                        .wait_until_idle_or_cancelled(|| cancelled.is_cancelled());
+                    if cancelled.is_cancelled() {
+                        return None;
+                    }
+                    store.rocksdb_stats()
+                })
+                .await
+                {
                     Ok(stats) => stats,
                     Err(e) => {
                         warn!("RocksDB metrics sample panicked: {e}");
@@ -210,6 +220,9 @@ pub(crate) fn spawn_rocksdb_metrics_collector(
                     }
                 }
             };
+            if cancel_token.is_cancelled() {
+                return;
+            }
             if let Some(stats) = stats {
                 let mut total_live_sst = 0u64;
                 for cf in &stats.cfs {
