@@ -42,7 +42,10 @@ const FULL_SYNC_SUPERSEDED_MSG: &str = "full sync batch superseded";
 
 /// Peers asked for the same header before an ancestry walk gives up on it. The walk starts at
 /// the head the consensus client announced moments ago, which a random peer may not have yet.
-const MAX_ANCESTRY_PEER_ATTEMPTS: usize = 4;
+/// One more peer, asked after the store is checked again, covers a head still propagating.
+/// Callers that run the walk again multiply this bound, so a header nobody serves costs at most
+/// one extra request per walk.
+const MAX_ANCESTRY_PEER_ATTEMPTS: usize = 2;
 
 /// Wait between two peers asked for the same ancestry header, so the head can propagate.
 const ANCESTRY_PEER_RETRY_DELAY: Duration = Duration::from_millis(250);
