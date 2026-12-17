@@ -113,15 +113,18 @@ impl ExecutionWitnessRequest {
             .ok_or(RpcErr::Internal(
                 "Failed to resolve block number".to_string(),
             ))?;
-        let to_block_number = self
-            .to
-            .as_ref()
-            .unwrap_or(&self.from)
-            .resolve_block_number(&context.storage)
-            .await?
-            .ok_or(RpcErr::Internal(
-                "Failed to resolve block number".to_string(),
-            ))?;
+        // One block is the block `from` named when resolved: resolving a moving tag again
+        // could name another block.
+        let to_block_number = match &self.to {
+            Some(to) => {
+                to.resolve_block_number(&context.storage)
+                    .await?
+                    .ok_or(RpcErr::Internal(
+                        "Failed to resolve block number".to_string(),
+                    ))?
+            }
+            None => from_block_number,
+        };
 
         if from_block_number > to_block_number {
             return Err(RpcErr::BadParams(
@@ -668,6 +671,36 @@ mod tests {
             Err(RpcErr::Internal(message)) => assert_eq!(message, "Could not get block header"),
             Err(other) => panic!("expected a missing block, got {other:?}"),
             Ok(_) => panic!("expected a missing block"),
+        }
+    }
+
+    /// A request for one block named by a tag SHALL resolve the tag once: a tag that names a
+    /// lower block while the request runs cannot turn the request into a range ending below
+    /// its start.
+    #[tokio::test]
+    async fn a_one_block_request_resolves_its_tag_once() {
+        let (context, _blocks) = context_with_imported_blocks(2).await;
+        let request = ExecutionWitnessRequest {
+            from: BlockIdentifier::Tag(crate::types::block_identifier::BlockTag::Pending),
+            to: None,
+        };
+        let mut response = Box::pin(request.handle_raw((*context).clone()));
+        // With no pending block stored, `pending` names the latest, block 2. The request
+        // starts reading the pending block number, and once that read is done `pending`
+        // names block 1.
+        tokio::select! {
+            biased;
+            _ = &mut response => panic!("the request should wait for the pending block's read"),
+            _ = std::future::ready(()) => {}
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        context
+            .storage
+            .update_pending_block_number(1)
+            .await
+            .expect("pending block number");
+        if let Err(error) = response.await {
+            panic!("expected one block's witness, got {error:?}");
         }
     }
 
