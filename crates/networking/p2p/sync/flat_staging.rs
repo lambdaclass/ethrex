@@ -3302,13 +3302,159 @@ impl SnapFlatStaging {
         }
         Ok((out, None))
     }
+}
 
+/// Minimum tombstoned slot count in a single `clear_accounts_storage_for_replacement_batch` call
+/// that triggers immediate full-shard compaction (`max_runs = 1`, dropping all tombstones at
+/// `start_idx == 0`) so clearing an incomplete mega-contract immediately reclaims gigabytes of
+/// dead slots instead of dragging dead tombstone runs through Bulk Storage and EthrexDB v6 build.
+const MEGA_CLEAR_COMPACT_THRESHOLD: u64 = 250_000;
+
+/// Helper matching `CachedStorageRun::position_for_range` account range + Bloom pre-filter.
+#[inline]
+fn storage_run_may_contain_account(meta: &StorageRunMeta, acct: H256) -> bool {
+    if acct < meta.min_account || acct > meta.max_account {
+        return false;
+    }
+    meta.account_bloom
+        .as_ref()
+        .is_none_or(|bloom| bloom.may_contain(acct))
+}
+
+/// Single-pass O(1)-RAM streaming tombstone iterator across sorted `accounts` in one shard.
+///
+/// Opens each matching run file at most once and seeks forward sequentially per account, emitting
+/// `(account_hash, slot_hash, None)` in strictly ascending `(account_hash, slot_hash)` order for
+/// every currently live slot belonging to `accounts`.
+struct MultiAccountTombstoneIter<'a> {
+    runs: &'a mut [CachedStorageRun],
+    accounts: &'a [H256],
+    acct_idx: usize,
+    heap: BinaryHeap<StorageHeapItem>,
+    hi: (H256, H256),
+    failed: bool,
+    tombstoned_slots: &'a mut u64,
+    touched_byte_mask: &'a mut u16,
+}
+
+impl<'a> MultiAccountTombstoneIter<'a> {
+    fn new(
+        runs: &'a mut [CachedStorageRun],
+        accounts: &'a [H256],
+        tombstoned_slots: &'a mut u64,
+        touched_byte_mask: &'a mut u16,
+    ) -> Self {
+        Self {
+            runs,
+            accounts,
+            acct_idx: 0,
+            heap: BinaryHeap::new(),
+            hi: (H256::zero(), H256::zero()),
+            failed: false,
+            tombstoned_slots,
+            touched_byte_mask,
+        }
+    }
+
+    fn seed_next_account(&mut self) -> Result<bool, SyncError> {
+        while let Some(&acct) = self.accounts.get(self.acct_idx) {
+            self.acct_idx = self.acct_idx.saturating_add(1);
+            let lo = (acct, H256::zero());
+            let hi = (acct, H256::repeat_byte(0xff));
+            self.hi = hi;
+            self.heap.clear();
+            for (idx, run) in self.runs.iter_mut().enumerate() {
+                if run.position_for_range(lo, hi)?
+                    && let Some((a, s, v)) = run.advance()?
+                {
+                    self.heap.push(StorageHeapItem {
+                        key: (a, s),
+                        seq: run.seq,
+                        source_idx: idx,
+                        value: v,
+                    });
+                }
+            }
+            if !self.heap.is_empty() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn refill(&mut self, source_idx: usize) -> Result<(), SyncError> {
+        let run = self
+            .runs
+            .get_mut(source_idx)
+            .ok_or(SyncError::FlatStatePoisoned)?;
+        if run.peeked.is_some_and(|(a, s, _)| (a, s) <= self.hi)
+            && let Some((a, s, v)) = run.advance()?
+        {
+            self.heap.push(StorageHeapItem {
+                key: (a, s),
+                seq: run.seq,
+                source_idx,
+                value: v,
+            });
+        }
+        Ok(())
+    }
+}
+
+impl Iterator for MultiAccountTombstoneIter<'_> {
+    type Item = Result<(H256, H256, Option<U256>), SyncError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.failed {
+            return None;
+        }
+        loop {
+            if self.heap.is_empty() {
+                match self.seed_next_account() {
+                    Ok(true) => {}
+                    Ok(false) => return None,
+                    Err(err) => {
+                        self.failed = true;
+                        return Some(Err(err));
+                    }
+                }
+            }
+            let Some(winner) = self.heap.pop() else {
+                continue;
+            };
+            if let Err(err) = self.refill(winner.source_idx) {
+                self.failed = true;
+                return Some(Err(err));
+            }
+            while self.heap.peek().is_some_and(|top| top.key == winner.key) {
+                if let Some(dup) = self.heap.pop()
+                    && let Err(err) = self.refill(dup.source_idx)
+                {
+                    self.failed = true;
+                    return Some(Err(err));
+                }
+            }
+            if winner.value.is_some() {
+                *self.tombstoned_slots = self.tombstoned_slots.saturating_add(1);
+                let sub = u16::from(winner.key.0.0[0] & 0x0f);
+                *self.touched_byte_mask |= 1u16 << sub;
+                return Some(Ok((winner.key.0, winner.key.1, None)));
+            }
+        }
+    }
+}
+
+impl SnapFlatStaging {
     /// Batched storage tombstone replacement for a single shard:
-    /// opens the shard's run files AT MOST ONCE across all accounts in `accounts` (releasing the
-    /// cache before any intermediate or final overlay flush so tight `RLIMIT_NOFILE` never starves
-    /// its own flush), stream-tombstones previously staged slots in O(1) RAM chunks (P2-2), and
-    /// flushes the shard overlay if any live slots were tombstoned OR any replaced account had
-    /// existing overlay tombstones (P2-3).
+    /// opens matching run files AT MOST ONCE under `storage_io_lock(shard)` and streams all live
+    /// slots for `accounts` directly into ONE single sorted compact-v3 tombstone run file (using
+    /// an O(matching runs) merge heap plus the sorted accounts slice and standard 72B/1024-slot
+    /// output sparse index, eliminating the O(N²) 16,384-slot overlay flush + tiered compaction
+    /// storm when clearing multi-million-slot mega-contracts). When `>= MEGA_CLEAR_COMPACT_THRESHOLD`
+    /// slots are tombstoned, immediately compacts the shard to `1` run (`start_idx == 0`, dropping
+    /// all tombstones) so zero dead tombstone gigabytes linger through Bulk Storage or EthrexDB v6
+    /// shard building. Falls back to the bounded sequential overlay-tombstone path if extreme
+    /// low-FD headroom (`effective_avail == matching_count < 3`) prevents simultaneous read+write.
     pub fn clear_accounts_storage_for_replacement_batch(
         &self,
         shard: usize,
@@ -3320,15 +3466,16 @@ impl SnapFlatStaging {
         let mut sorted: Vec<H256> = accounts.to_vec();
         sorted.sort_unstable();
         sorted.dedup();
-        // Use a transient (waitable `Streaming`) reader cache: this self-contained scan always
-        // clears or drops `cache` before any flush / `io_lock` / nested FD reservation, so
-        // concurrent replacement scans serialize cleanly under tight `RLIMIT_NOFILE` instead of
-        // aborting each other.
-        let mut cache = StorageShardReaderCache::new_transient();
-        let mut needs_overlay_flush = false;
 
-        // P2-3: Check whether any replaced account already has overlay entries (including
-        // tombstones masking earlier runs) that must be flushed before the replacement run.
+        let io_guard = self
+            .storage_io_lock(shard)?
+            .lock()
+            .map_err(|_| SyncError::FlatStatePoisoned)?;
+
+        // P2-3: Flush any existing overlay entries (live slots OR existing tombstones) for
+        // `sorted` accounts to disk FIRST so all live slots live in sorted runs and existing
+        // overlay tombstones remain strictly ordered before the replacement run.
+        let mut needs_overlay_flush = false;
         {
             let guard = self
                 .storage_shard(shard)?
@@ -3345,34 +3492,204 @@ impl SnapFlatStaging {
                 }
             }
         }
-
-        for acct in sorted {
-            let mut cursor = Some(H256::zero());
-            while let Some(slot_lo) = cursor {
-                let (chunk, next_lo) = self.collect_live_slots_chunk_cached(
-                    &mut cache,
-                    shard,
-                    acct,
-                    slot_lo,
-                    H256::repeat_byte(0xff),
-                    None,
-                    DELETE_STREAM_BATCH_SIZE,
-                )?;
-                if !chunk.is_empty() {
-                    needs_overlay_flush = true;
-                    self.tombstone_storage_chunk_releasing_cache(&mut cache, shard, acct, chunk)?;
-                }
-                cursor = next_lo;
-            }
-        }
-        // Release all cached reader FDs BEFORE flushing the overlay (which may trigger compaction).
-        drop(cache);
         if needs_overlay_flush {
-            self.flush_storage_overlay(shard)?;
+            self.flush_storage_overlay_locked(shard)?;
         }
+
+        // Reserve `matching_runs.len()` reader FDs + 1 output writer FD atomically, auto-compacting
+        // under tight `RLIMIT_NOFILE` headroom just like `StorageShardReaderCache::prepare_shard`.
+        let mut compacted = false;
+        let mut use_low_fd_sequential_fallback = false;
+        let streaming_reservation = loop {
+            let matching_count = {
+                let guard = self
+                    .storage_shard(shard)?
+                    .read()
+                    .map_err(|_| SyncError::FlatStatePoisoned)?;
+                guard
+                    .runs
+                    .iter()
+                    .filter(|r| {
+                        sorted
+                            .iter()
+                            .any(|&a| storage_run_may_contain_account(r, a))
+                    })
+                    .count()
+            };
+            if matching_count == 0 {
+                return Ok(());
+            }
+            let needed = matching_count.saturating_add(1);
+            match self.try_reserve_fds(true, shard, needed, needed)? {
+                FdReserveOutcome::Granted(fd_guard) => {
+                    let mut guard = self
+                        .storage_shard(shard)?
+                        .write()
+                        .map_err(|_| SyncError::FlatStatePoisoned)?;
+                    let matching: Vec<StorageRunMeta> = guard
+                        .runs
+                        .iter()
+                        .filter(|r| {
+                            sorted
+                                .iter()
+                                .any(|&a| storage_run_may_contain_account(r, a))
+                        })
+                        .map(|r| {
+                            let mut cloned = r.clone();
+                            cloned.pending_sync_file = None;
+                            cloned
+                        })
+                        .collect();
+                    if matching.is_empty() {
+                        return Ok(());
+                    }
+                    if matching.len() > matching_count {
+                        drop(guard);
+                        drop(fd_guard);
+                        continue;
+                    }
+                    let file_id = guard.next_file_id;
+                    let seq = guard.next_seq;
+                    guard.next_file_id = guard.next_file_id.saturating_add(1);
+                    guard.next_seq = guard.next_seq.saturating_add(1);
+                    break Some((matching, fd_guard, file_id, seq));
+                }
+                FdReserveOutcome::InsufficientHeadroom {
+                    effective_avail,
+                    compact_target,
+                    err,
+                } => {
+                    let runs_len = self
+                        .storage_shard(shard)?
+                        .read()
+                        .map_err(|_| SyncError::FlatStatePoisoned)?
+                        .runs
+                        .len();
+                    if !compacted && runs_len > 1 && effective_avail >= 3 {
+                        compacted = true;
+                        // `compact_target` already accounts for the output writer FD.
+                        let target_cap = compact_target
+                            .unwrap_or(1)
+                            .max(1)
+                            .min(runs_len.saturating_sub(1));
+                        self.compact_storage_shard_to_limit_locked(shard, false, target_cap)?;
+                        self.flush_excess_unsynced_storage_fds_locked(shard)?;
+                        continue;
+                    }
+                    // Extreme low-FD fallback (e.g. `effective_avail == 2` with `2` runs): drop
+                    // `io_guard` and stream-tombstone via the bounded overlay path which releases
+                    // reader FDs before opening the single output writer FD.
+                    if effective_avail >= matching_count {
+                        use_low_fd_sequential_fallback = true;
+                        break None;
+                    }
+                    return Err(err);
+                }
+            }
+        };
+
+        if use_low_fd_sequential_fallback {
+            drop(io_guard);
+            let mut cache = StorageShardReaderCache {
+                active: None,
+                lease_kind: ReaderLeaseKind::Streaming,
+            };
+            let mut flush_overlay = false;
+            for acct in sorted {
+                let mut cursor = Some(H256::zero());
+                while let Some(slot_lo) = cursor {
+                    let (chunk, next_lo) = self.collect_live_slots_chunk_cached(
+                        &mut cache,
+                        shard,
+                        acct,
+                        slot_lo,
+                        H256::repeat_byte(0xff),
+                        None,
+                        DELETE_STREAM_BATCH_SIZE,
+                    )?;
+                    if !chunk.is_empty() {
+                        flush_overlay = true;
+                        self.tombstone_storage_chunk_releasing_cache(
+                            &mut cache, shard, acct, chunk,
+                        )?;
+                    }
+                    cursor = next_lo;
+                }
+            }
+            drop(cache);
+            if flush_overlay {
+                self.flush_storage_overlay(shard)?;
+            }
+            return Ok(());
+        }
+
+        let Some((matching_runs, fd_guard, file_id, seq)) = streaming_reservation else {
+            return Ok(());
+        };
+
+        let mut tombstoned_slots = 0u64;
+        let mut touched_byte_mask = 0u16;
+        let new_meta = {
+            let mut open_runs = Vec::with_capacity(matching_runs.len());
+            for meta in &matching_runs {
+                open_runs.push(CachedStorageRun::open(meta)?);
+            }
+            let mut tombstone_iter = MultiAccountTombstoneIter::new(
+                &mut open_runs,
+                &sorted,
+                &mut tombstoned_slots,
+                &mut touched_byte_mask,
+            );
+            match tombstone_iter.next() {
+                None => None,
+                Some(Err(err)) => return Err(err),
+                Some(Ok(first_item)) => {
+                    let dir = storage_shard_dir(&self.root_dir, shard);
+                    let mut chained = std::iter::once(Ok(first_item)).chain(&mut tombstone_iter);
+                    write_storage_run_file_fallible_opt(&dir, file_id, seq, &mut chained)?
+                }
+            }
+        };
+
+        let Some(mut meta) = new_meta else {
+            drop(fd_guard);
+            return Ok(());
+        };
+
+        let runs_len = {
+            let mut guard = self
+                .storage_shard(shard)?
+                .write()
+                .map_err(|_| SyncError::FlatStatePoisoned)?;
+            fd_guard.attach_writer_lease(&mut meta.pending_sync_file);
+            guard.runs.push(meta);
+            guard.runs.sort_by_key(|r| r.seq);
+            guard.runs_epoch = guard.runs_epoch.wrapping_add(1);
+            let shard_hi = u8::try_from(shard).unwrap_or(0) << 4;
+            for off in 0u8..16 {
+                if (touched_byte_mask & (1u16 << u16::from(off))) != 0 {
+                    self.bump_byte_shard_gen(shard_hi | off);
+                }
+            }
+            if let Some(ep) = self.stor_phys_epoch.get(shard) {
+                ep.fetch_add(2, Ordering::SeqCst);
+            }
+            guard.runs.len()
+        };
+
+        if tombstoned_slots >= MEGA_CLEAR_COMPACT_THRESHOLD && runs_len > 1 {
+            self.compact_storage_shard_to_limit_locked(shard, false, 1)?;
+        } else if let Some(cap) = self.headroom_run_cap_for_runs(runs_len) {
+            self.compact_storage_shard_to_limit_locked(shard, false, cap.min(MAX_RUNS_PER_SHARD))?;
+        } else if runs_len > MAX_RUNS_PER_SHARD {
+            self.compact_storage_shard_locked(shard, true)?;
+        }
+        self.flush_excess_unsynced_storage_fds_locked(shard)?;
         Ok(())
     }
+}
 
+impl SnapFlatStaging {
     /// Scan all live storage slots for `account_hash` in inclusive `[slot_lo, slot_hi]`
     /// in strictly ascending `slot_hash` order.
     #[cfg(test)]
@@ -5377,6 +5694,64 @@ impl SnapFlatStaging {
             dir_size_bytes(&storage_shard_dir(&self.root_dir, top_shard)),
         )
     }
+
+    /// Estimate exact active byte-shard (`0x00..=0xff`) staging weights directly from in-memory
+    /// active run metadata and sparse-index byte spans (zero disk I/O, excludes retired committed
+    /// segments) for LPT heaviest-first burst dispatch.
+    pub fn active_byte_shard_weight_bytes(&self) -> [u64; V6_SHARD_COUNT] {
+        let mut weights = [0u64; V6_SHARD_COUNT];
+        for top in 0..SHARD_COUNT {
+            if let Ok(lock) = self.storage_shard(top)
+                && let Ok(guard) = lock.read()
+            {
+                for run in &guard.runs {
+                    if run.sparse_index.is_empty() {
+                        let b = usize::from(run.min_account.0[0]);
+                        if let Some(w) = weights.get_mut(b) {
+                            *w = w.saturating_add(run.size_bytes);
+                        }
+                        continue;
+                    }
+                    for (i, &(acct, _, off)) in run.sparse_index.iter().enumerate() {
+                        let next_off = run
+                            .sparse_index
+                            .get(i.saturating_add(1))
+                            .map_or(run.size_bytes, |&(_, _, o)| o);
+                        let span = next_off.saturating_sub(off);
+                        let b = usize::from(acct.0[0]);
+                        if let Some(w) = weights.get_mut(b) {
+                            *w = w.saturating_add(span);
+                        }
+                    }
+                }
+            }
+            if let Ok(lock) = self.account_shard(top)
+                && let Ok(guard) = lock.read()
+            {
+                for run in &guard.runs {
+                    if run.sparse_index.is_empty() {
+                        let b = usize::from(run.min_key.0[0]);
+                        if let Some(w) = weights.get_mut(b) {
+                            *w = w.saturating_add(run.size_bytes);
+                        }
+                        continue;
+                    }
+                    for (i, &(acct, off)) in run.sparse_index.iter().enumerate() {
+                        let next_off = run
+                            .sparse_index
+                            .get(i.saturating_add(1))
+                            .map_or(run.size_bytes, |&(_, o)| o);
+                        let span = next_off.saturating_sub(off);
+                        let b = usize::from(acct.0[0]);
+                        if let Some(w) = weights.get_mut(b) {
+                            *w = w.saturating_add(span);
+                        }
+                    }
+                }
+            }
+        }
+        weights
+    }
 }
 
 /// Number of single-byte prefix shards (`0x00..=0xff`) used by EthrexDB v6 streaming bulk load.
@@ -5404,9 +5779,11 @@ const MIN_SOFT_NOFILE_FOR_BG_V6_BUILD: u64 = 4_096;
 /// Binds strictly to `(staging_instance_id, store_instance_token)`, the exact `256`-entry staging
 /// mutation generation snapshot, AND the per-byte-shard SHA-256 commitment over all ordered
 /// `(account_hash, code_hash)` pairs observed during reconciliation so silent staging corruption
-/// between background shard build and reconciliation is caught fail-closed. Uncached on-disk
-/// `CodeSlab::scrub_all()` (`Store::scrub_code_slab_on_disk`) runs unconditionally in
-/// [`StreamingV6BulkCoordinator::finish`] right after the final shard burst.
+/// between background shard build and reconciliation is caught fail-closed. Once reconciliation
+/// finishes, `ethrexdb.code` is immutable and [`StreamingV6BulkCoordinator::finish`] runs an
+/// unconditional uncached on-disk `CodeSlab::scrub_all()` (`Store::scrub_code_slab_on_disk`)
+/// concurrently with the final shard burst (or directly when zero burst shards remain) and joins
+/// it fail-closed before stitching/publication.
 pub struct ReconciledFlatBytecodes {
     reconciled: u64,
     verified_codes: Arc<VerifiedCodeSet>,
@@ -5686,9 +6063,10 @@ type BuiltShardGens = Arc<Mutex<Box<[Option<(u64, [u8; 32])>]>>>;
 /// hot-page-cache per-shard on-disk cryptographic verification immediately after each shard build.
 ///
 /// - **Overlap concurrency & memory:** Spawns `2` background workers on `<= 40 GiB` (or unknown
-///   RAM) hosts (`max_workers <= 8`) or `4` on confirmed `> 40 GiB` UTILITY hosts (`<= 32 MiB`
-///   EthrexDB anchor/bucket scratch plus bounded staging reader buffers & rewind caches), and `0`
-///   under tight FD headroom (`ulimit -n < 4096`).
+///   RAM) hosts (`max_workers <= 8`), `4` on `40..48 GiB` UTILITY hosts, or `8` on confirmed
+///   `>= 48 GiB` UTILITY hosts with `max_workers > 16` (where EthrexDB uses `4+4 = 8 MiB/worker`
+///   -> `<= 64 MiB` aggregate EthrexDB scratch plus bounded staging reader buffers & rewind
+///   caches), stepping down (`8 -> 4 -> 2 -> 0`) under tight FD headroom (`ulimit -n < 4096`).
 /// - **Snapshot & dirty-shard tracking:** Snapshots [`SnapFlatStaging::byte_shard_gen`] and
 ///   independent account/storage physical overlay-flush epochs in strict seqlock order before &
 ///   after every background build; any mutated or torn shard is rebuilt at [`Self::finish`].
@@ -5696,12 +6074,13 @@ type BuiltShardGens = Arc<Mutex<Box<[Option<(u64, [u8; 32])>]>>>;
 ///   disposable session errors and propagated fail-closed.
 /// - **Verification & durability boundary:** Every shard's flat and Merkle pages are verified
 ///   cryptographically from disk immediately after construction via `build_and_verify_shard` while
-///   hot in OS page cache; [`Self::finish`] performs an unconditional uncached on-disk
-///   `CodeSlab::scrub_all()` right after the final burst, stitches the 256 verified shard
-///   summaries, verifies the top-level fanout pages & exact expected state root fail-closed, and
-///   `fsync`s before runtime open. Post-verification silent bitrot of already-verified leaf pages
-///   prior to activation is outside the bulk-load verification boundary and is detected on runtime
-///   page CRC32C reads.
+///   hot in OS page cache. During [`Self::finish`], `ethrexdb.code` is immutable (zero concurrent
+///   writes) and an unconditional uncached on-disk `CodeSlab::scrub_all()` runs concurrently with
+///   the final shard burst (or directly when `burst_workers == 0`) and joins fail-closed BEFORE
+///   stitching the 256 verified shard summaries, verifying top-level fanout pages & exact expected
+///   state root fail-closed, and calling `fsync` before runtime open. Post-verification silent
+///   bitrot of already-verified immutable leaf or CodeSlab records prior to activation is outside
+///   the bulk-load verification boundary and is detected on runtime page/record CRC32C reads.
 /// - **Non-blocking cancellation-safe lifecycle:** Every background worker owns a clone of the
 ///   `snap_cycle_barrier` read guard so cancelling any future can never release the barrier while a
 ///   worker is still touching staging. [`Drop`] offloads worker join + `.staging.*` cleanup onto
@@ -5786,26 +6165,39 @@ impl StreamingV6BulkCoordinator {
     ) -> Vec<std::thread::JoinHandle<()>> {
         let (soft_limit, open_fds) = probe_fd_limits_atomic();
         let max_workers = session.max_workers();
+        // Confirmed >= 48 GiB UTILITY hosts with `max_workers > 16` (where EthrexDB selects the
+        // 4 + 4 = 8 MiB/worker scratch budget) spawn 8 background workers (8 * 8 MiB = 64 MiB
+        // exact aggregate EthrexDB scratch -> overlaps ~190-220/256 shards during Bulk Storage
+        // while staying comfortably <= 4.8 GiB VmHWM); 40..48 GiB or `max_workers == 16` uses 4;
+        // <= 40 GiB SIGMA or unknown RAM stays conservatively at 2.
+        const BG_V6_UTILITY_8_MIN_RAM_BYTES: usize = 48 * 1024 * 1024 * 1024;
+        let is_confirmed_large_utility = ethrex_storage::detected_memory_limit_bytes()
+            .is_some_and(|limit| limit >= BG_V6_UTILITY_8_MIN_RAM_BYTES);
         let planned_bg = if soft_limit.is_some_and(|s| s < MIN_SOFT_NOFILE_FOR_BG_V6_BUILD) {
             0
         } else if max_workers <= 8 {
             2
+        } else if is_confirmed_large_utility && max_workers > 16 {
+            8
         } else {
             4
         };
-        let bg_ingest_limit = compute_ingest_run_limit_for_workers(
-            soft_limit,
-            open_fds,
-            FD_PROBE_SUPPORTED,
-            planned_bg.max(1),
-        );
-        let bg_workers = if planned_bg == 0
-            || bg_ingest_limit.is_none_or(|lim| lim < MAX_INGEST_RUNS_PER_SHARD)
-        {
-            0
-        } else {
-            planned_bg
-        };
+        let mut bg_workers = 0usize;
+        for cand in [planned_bg, 4, 2] {
+            if cand == 0 || cand > planned_bg {
+                continue;
+            }
+            let lim = compute_ingest_run_limit_for_workers(
+                soft_limit,
+                open_fds,
+                FD_PROBE_SUPPORTED,
+                cand,
+            );
+            if lim.is_some_and(|l| l >= MAX_INGEST_RUNS_PER_SHARD) {
+                bg_workers = cand;
+                break;
+            }
+        }
         let mut handles = Vec::with_capacity(bg_workers);
 
         for worker_idx in 0..bg_workers {
@@ -6550,6 +6942,10 @@ impl StreamingV6BulkCoordinator {
         let failed_attempts = self.bg_failed_attempts.load(Ordering::Acquire);
         let abandoned_builds = self.bg_abandoned_builds.load(Ordering::Acquire);
         let flat_bytes = self.staging.disk_usage_bytes();
+        // Query all 16 top-shard staging sizes once for both bloat projection and LPT heaviest-
+        // first burst dispatch.
+        let top_shard_sizes: [u64; SHARD_COUNT] =
+            std::array::from_fn(|top| self.staging.top_shard_disk_usage_bytes(top));
         // P1-3 (Pass #5): Project worst-case remaining allocations for ALL shards in
         // `remaining_shards` — BOTH dirty rebuilds AND unbuilt first-builds — before admitting
         // session reuse, since superseded extents are not reclaimed until finalization.
@@ -6561,9 +6957,8 @@ impl StreamingV6BulkCoordinator {
             }
         }
         let mut remaining_est_bytes = 0u64;
-        for top in 0..SHARD_COUNT {
+        for (top, &top_bytes) in top_shard_sizes.iter().enumerate() {
             if (remaining_top_mask & (1u16 << top)) != 0 {
-                let top_bytes = self.staging.top_shard_disk_usage_bytes(top);
                 remaining_est_bytes =
                     remaining_est_bytes.saturating_add(top_bytes.saturating_mul(2));
             }
@@ -6669,6 +7064,17 @@ impl StreamingV6BulkCoordinator {
             }
         }
 
+        // LPT (Longest-Processing-Time-First) scheduling: dispatch byte-shards descending by
+        // exact active per-byte-shard sparse-index byte weight (excluding retired committed runs)
+        // so any mega-contract byte-shard launches FIRST at T=0 across all burst workers instead
+        // of waiting behind smaller siblings in ascending `0..255` order.
+        let byte_shard_weights = self.staging.active_byte_shard_weight_bytes();
+        remaining_shards.sort_unstable_by(|&a, &b| {
+            let weight_a = byte_shard_weights.get(a).copied().unwrap_or(0);
+            let weight_b = byte_shard_weights.get(b).copied().unwrap_or(0);
+            weight_b.cmp(&weight_a).then_with(|| a.cmp(&b))
+        });
+
         // Step 5: Re-probe live FD headroom after compaction (fail-closed on Linux probe failure
         // or insufficient 1-worker headroom, P2-2) and clamp burst concurrency safely against
         // actual combined account + storage runs per shard.
@@ -6722,13 +7128,19 @@ impl StreamingV6BulkCoordinator {
             };
             fd_capped_workers.min(remaining_shards.len()).max(1)
         };
-        if burst_workers > 0 {
+        let scrub_ms = if burst_workers > 0 {
             let next_idx = AtomicUsize::new(0);
             let abort_flag = AtomicBool::new(false);
             let first_err: Mutex<Option<SyncError>> = Mutex::new(None);
             // P1-3: Preserve authoritative non-recoverable `SnapFlatStaging` failures during the
             // final burst instead of downgrading them to recoverable `SyncError::Store`.
             let burst_staging_err: Arc<Mutex<Option<SyncError>>> = Arc::new(Mutex::new(None));
+            // Phase 6.5: Run the mandatory uncached on-disk `CodeSlab::scrub_all()` concurrently
+            // with the final shard burst (zero writes happen to `CodeSlab` during burst, and
+            // `CodeSlab::get` only takes read locks), hiding the ~50s sequential scrub behind
+            // `burst_ms` while still completing fail-closed BEFORE `finish_inline_merkle_v2_sharded_bulk_session`.
+            let scrub_err: Mutex<Option<SyncError>> = Mutex::new(None);
+            let scrub_ms_atomic = AtomicU64::new(0);
             let ranges = shard_ranges_256();
             let session_ref: &dyn ShardedBulkLoadSession = &*session;
             let staging_ref: &SnapFlatStaging = &self.staging;
@@ -6736,8 +7148,33 @@ impl StreamingV6BulkCoordinator {
             let remaining_ref: &[usize] = &remaining_shards;
             let verified_ref: &Arc<VerifiedCodeSet> = &verified_codes;
             let burst_staging_err_ref: &Arc<Mutex<Option<SyncError>>> = &burst_staging_err;
+            let scrub_err_ref: &Mutex<Option<SyncError>> = &scrub_err;
+            let scrub_ms_ref: &AtomicU64 = &scrub_ms_atomic;
 
             std::thread::scope(|scope| {
+                let abort_flag_scrub = &abort_flag;
+                let run_scrub = move || {
+                    let t0 = Instant::now();
+                    if let Err(err) = store_ref.scrub_code_slab_on_disk() {
+                        abort_flag_scrub.store(true, Ordering::Release);
+                        if let Ok(mut slot) = scrub_err_ref.lock()
+                            && slot.is_none()
+                        {
+                            *slot = Some(SyncError::FileSystem(format!(
+                                "ethrexdb CodeSlab integrity scrub failed before pivot activation: {err}"
+                            )));
+                        }
+                    }
+                    scrub_ms_ref.store(
+                        u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX),
+                        Ordering::Release,
+                    );
+                };
+                let scrub_handle = std::thread::Builder::new()
+                    .name("v6-codeslab-scrub".to_string())
+                    .spawn_scoped(scope, run_scrub)
+                    .ok();
+
                 let mut burst_handles = Vec::with_capacity(burst_workers);
                 for worker_idx in 0..burst_workers {
                     let next_idx = &next_idx;
@@ -6781,6 +7218,9 @@ impl StreamingV6BulkCoordinator {
                         Err(_) => run_worker(),
                     }
                 }
+                if scrub_handle.is_none() {
+                    run_scrub();
+                }
                 for h in burst_handles {
                     if h.join().is_err() {
                         abort_flag.store(true, Ordering::Release);
@@ -6791,9 +7231,20 @@ impl StreamingV6BulkCoordinator {
                         }
                     }
                 }
+                if let Some(h) = scrub_handle
+                    && h.join().is_err()
+                {
+                    abort_flag.store(true, Ordering::Release);
+                    if let Ok(mut slot) = scrub_err_ref.lock()
+                        && slot.is_none()
+                    {
+                        *slot = Some(SyncError::FlatStatePoisoned);
+                    }
+                }
             });
-            // P1-3: Inspect authoritative staging errors FIRST so non-recoverable I/O/corruption
-            // failures are never masked by a disposable `SyncError::Store` wrapper.
+            let scrub_elapsed = scrub_ms_atomic.load(Ordering::Acquire);
+            // P1-3 + P1-1: Inspect authoritative non-recoverable staging and CodeSlab scrub
+            // errors FIRST so they are never masked by a disposable `SyncError::Store` wrapper.
             if let Some(staging_err) = burst_staging_err
                 .lock()
                 .map_err(|_| SyncError::FlatStatePoisoned)?
@@ -6801,25 +7252,31 @@ impl StreamingV6BulkCoordinator {
             {
                 return Err(staging_err);
             }
+            if let Some(err) = scrub_err
+                .into_inner()
+                .map_err(|_| SyncError::FlatStatePoisoned)?
+            {
+                return Err(err);
+            }
             if let Some(err) = first_err
                 .into_inner()
                 .map_err(|_| SyncError::FlatStatePoisoned)?
             {
                 return Err(err);
             }
-        }
+            scrub_elapsed
+        } else {
+            // All 256 shards were pre-built cleanly: still run mandatory uncached on-disk
+            // `CodeSlab::scrub_all()` right before stitching/publication.
+            let scrub_t0 = Instant::now();
+            self.store.scrub_code_slab_on_disk().map_err(|err| {
+                SyncError::FileSystem(format!(
+                    "ethrexdb CodeSlab integrity scrub failed before pivot activation: {err}"
+                ))
+            })?;
+            u64::try_from(scrub_t0.elapsed().as_millis()).unwrap_or(u64::MAX)
+        };
         let burst_ms = u64::try_from(burst_t0.elapsed().as_millis()).unwrap_or(u64::MAX);
-
-        // P1-1: Mandatory uncached on-disk `CodeSlab::scrub_all()` immediately after the final
-        // burst and right before stitching/publication, eliminating any temporal gap between
-        // earlier bytecode reconciliation and pivot activation even if valid bytes remain cached
-        // in SIEVE RAM. Classify confirmed persistent slab corruption as non-recoverable
-        // (`SyncError::FileSystem`) so the sync loop never retries forever against a corrupt slab.
-        self.store.scrub_code_slab_on_disk().map_err(|err| {
-            SyncError::FileSystem(format!(
-                "ethrexdb CodeSlab integrity scrub failed before pivot activation: {err}"
-            ))
-        })?;
 
         // Step 6: Stitch 256 shards (~5–20 ms), verify exact state root fail-closed, fsync, open
         // in runtime I/O mode, and attach `.lidx` (each shard was verified hot on disk immediately
@@ -6859,6 +7316,7 @@ impl StreamingV6BulkCoordinator {
             drain_ms,
             compact_ms,
             burst_ms,
+            scrub_ms,
             finalize_ms,
             total_ms,
             "Finished streaming EthrexDB v6 sharded bulk-load session"
@@ -8277,17 +8735,6 @@ impl StorageShardReaderCache {
         Self {
             active: None,
             lease_kind: ReaderLeaseKind::Cached,
-        }
-    }
-
-    /// Create a transient cache whose open reader FDs are classified as `ReaderLeaseKind::Streaming`
-    /// (waitable by `reserve_fds`). ONLY for self-contained finite operations (e.g.
-    /// `clear_accounts_storage_for_replacement_batch`) that strictly release `clear()` / `drop()`
-    /// before any flush, `io_lock`, or nested FD reservation and never invoke external callbacks.
-    pub(crate) fn new_transient() -> Self {
-        Self {
-            active: None,
-            lease_kind: ReaderLeaseKind::Streaming,
         }
     }
 
@@ -14472,5 +14919,72 @@ mod tests {
             "subsequent startup sweep must reclaim interrupted trash dir"
         );
         assert!(!interrupted_dir.exists());
+    }
+
+    #[test]
+    fn clear_accounts_storage_for_replacement_streams_single_run_and_reclaims_mega_contract() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let st = SnapFlatStaging::open_fresh(dir.path().join("staging")).expect("open_fresh");
+
+        // Place a mega-contract (300,000 slots > MEGA_CLEAR_COMPACT_THRESHOLD across 3 runs)
+        // alongside a live sibling contract in shard 1.
+        let mut mega_acct = keccak(b"phase6.5-mega-contract");
+        mega_acct.0[0] = (mega_acct.0[0] & 0x0f) | (1u8 << 4); // shard 1
+        let mut sibling_acct = keccak(b"phase6.5-sibling-contract");
+        sibling_acct.0[0] = (sibling_acct.0[0] & 0x0f) | (1u8 << 4); // shard 1
+
+        let sibling_slots: Vec<(H256, H256, U256)> = (0u64..128)
+            .map(|i| {
+                (
+                    sibling_acct,
+                    keccak((1_000_000u64 + i).to_be_bytes()),
+                    U256::from(i + 1),
+                )
+            })
+            .collect();
+        st.write_storage_batch(1, sibling_slots)
+            .expect("write sibling");
+
+        for batch_idx in 0u64..3 {
+            let start = batch_idx.saturating_mul(100_000);
+            let end = start.saturating_add(100_000);
+            let slots: Vec<(H256, H256, U256)> = (start..end)
+                .map(|i| (mega_acct, keccak(i.to_be_bytes()), U256::from(i + 1)))
+                .collect();
+            st.write_storage_batch(1, slots).expect("write mega batch");
+        }
+        let size_before = st.top_shard_disk_usage_bytes(1);
+        assert!(
+            size_before > 5 * 1024 * 1024,
+            "300k slots must occupy > 5 MiB before clearing (got {size_before})"
+        );
+
+        let gen_before = st.byte_shard_gen(mega_acct.0[0]);
+        st.clear_accounts_storage_for_replacement_batch(1, &[mega_acct])
+            .expect("clear mega contract");
+        assert!(
+            st.byte_shard_gen(mega_acct.0[0]) > gen_before,
+            "byte_shard_gen must advance on streaming replacement clear"
+        );
+
+        // Auto-compaction (`max_runs = 1`, `start_idx == 0`) MUST physically erase all 300k dead
+        // slots + 300k tombstones from disk, shrinking shard 1 back to just the 128 sibling slots!
+        let runs_after = st.storage_shards[1].read().expect("read").runs.len();
+        assert_eq!(runs_after, 1, "mega clear must compact shard 1 to 1 run");
+        let size_after = st.top_shard_disk_usage_bytes(1);
+        assert!(
+            size_after < 64 * 1024,
+            "shard 1 must shrink below 64 KiB after reclaiming 300k mega-contract slots (got {size_after})"
+        );
+
+        let mut cache = StorageShardReaderCache::new();
+        assert!(
+            !st.account_has_any_storage_cached(&mut cache, mega_acct)
+                .expect("check mega cleared")
+        );
+        let got_sibling = st
+            .scan_slots_range(sibling_acct, H256::zero(), H256::repeat_byte(0xff))
+            .expect("scan sibling");
+        assert_eq!(got_sibling.len(), 128);
     }
 }
