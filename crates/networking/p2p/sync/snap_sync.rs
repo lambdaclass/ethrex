@@ -149,6 +149,9 @@ pub async fn sync_cycle_snap(
         diag.current_phase = "headers".to_string();
         diag.sync_mode = "snap".to_string();
     }
+    METRICS
+        .current_step
+        .set(CurrentStepValue::DownloadingHeaders);
     debug!(
         "Syncing from current head {:?} to sync_head {:?}",
         current_head, sync_head
@@ -740,6 +743,15 @@ async fn snap2_sync(
         Err(err) => return Err(discard_partial_state(flat, datadir, err).await),
     };
 
+    // Derive mandatory missing bytecodes strictly from the final caught-up `flat` state so
+    // obsolete or cleared code hashes (e.g. cleared EIP-7702 delegations from earlier pivots)
+    // accumulated during download can never stall bytecode fetching indefinitely.
+    if let Err(err) =
+        populate_mandatory_flat_code_hashes(store, &flat, &mut code_hash_collector).await
+    {
+        return Err(discard_partial_state(flat, datadir, err).await);
+    }
+
     diagnostics.write().await.current_phase = "snap2_reconstruction".to_string();
     enter_snap2_reconstruction();
     *METRICS.heal_start_time.lock().await = Some(SystemTime::now());
@@ -772,6 +784,32 @@ fn enter_snap2_reconstruction() {
     METRICS
         .current_step
         .set(CurrentStepValue::Snap2ReconstructingState);
+}
+
+/// Discard pre-catchup speculative code hashes and repopulate `code_hash_collector`
+/// strictly with missing bytecodes still referenced by the final caught-up `flat` state.
+async fn populate_mandatory_flat_code_hashes(
+    store: &Store,
+    flat: &FlatState,
+    code_hash_collector: &mut CodeHashCollector,
+) -> Result<(), SyncError> {
+    code_hash_collector.clear_spilled().await?;
+    let mut seen = HashSet::new();
+    for (idx, entry) in flat.iter_accounts().enumerate() {
+        if idx & 4095 == 0 {
+            tokio::task::yield_now().await;
+        }
+        let (_account_hash, encoded) = entry?;
+        let account = AccountState::decode(&encoded)?;
+        if account.code_hash != *EMPTY_KECCAK_HASH
+            && seen.insert(account.code_hash)
+            && store.get_account_code(account.code_hash)?.is_none()
+        {
+            code_hash_collector.add(account.code_hash);
+            code_hash_collector.flush_if_needed().await?;
+        }
+    }
+    Ok(())
 }
 
 /// Throw away everything a failed snap/2 attempt downloaded, and return the
@@ -818,6 +856,11 @@ async fn finish_snap_sync(
     // Finish code hash collection
     code_hash_collector.finish().await?;
 
+    METRICS.bytecodes_to_download.store(0, Ordering::Relaxed);
+    METRICS.downloaded_bytecodes.store(0, Ordering::Relaxed);
+    METRICS
+        .current_step
+        .set(CurrentStepValue::RequestingBytecodes);
     *METRICS.bytecode_download_start_time.lock().await = Some(SystemTime::now());
 
     let code_hashes_dir = get_code_hashes_snapshots_dir(datadir);
@@ -833,8 +876,8 @@ async fn finish_snap_sync(
             .map_err(|_| SyncError::CodeHashesSnapshotDecodeError(file_path))?;
 
         for hash in code_hashes {
-            // If we haven't seen the code hash yet, add it to the list of hashes to download
-            if seen_code_hashes.insert(hash) {
+            // If we haven't seen the code hash yet and it is not already stored, add it.
+            if seen_code_hashes.insert(hash) && store.get_account_code(hash)?.is_none() {
                 code_hashes_to_download.push(hash);
 
                 if code_hashes_to_download.len() >= BYTECODE_CHUNK_SIZE {
