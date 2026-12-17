@@ -9004,6 +9004,14 @@ impl Blockchain {
         let mut prior_storage_roots: Vec<(Address, H256)> = Vec::new();
         let mut recorded_prior: FxHashSet<Address> = Default::default();
 
+        // Yield off Core 0 (and its SMT sibling on >= 4-physical-core hosts) AFTER
+        // `begin_inline_merkle_v2_session` (so any lazily initialized backend worker pools inherit
+        // the full host affinity mask) while streaming updates during sequential execution so
+        // futex-woken `merkle-coord` never preempts Core 0 on `send_compact()`, then restore full
+        // host affinity immediately after the channel closes before entering drain.
+        let mut coord_pin = ethrex_common::utils::WorkerCore0YieldGuard::new_merkle();
+        coord_pin.sync(true);
+
         let mut rx_disconnected = false;
         while !rx_disconnected {
             let first_batch = match rx.recv() {
@@ -9013,6 +9021,10 @@ impl Blockchain {
             let mut buffered_for_v2 = false;
             let mut cur_batch = Some(first_batch);
             while let Some(mut batch) = cur_batch.take() {
+                // Re-sync on each received batch (including drained `try_recv()` backlogs) so a
+                // concurrent Core-0 isolation lease change or release updates this thread's mask
+                // promptly (single atomic generation check on the steady-state fast path).
+                coord_pin.sync(true);
                 let current_length = queue_length.fetch_sub(1, Ordering::Acquire);
                 *max_queue_length = current_length.max(*max_queue_length);
                 if !batch.is_empty() {
@@ -9096,6 +9108,10 @@ impl Blockchain {
                 session.flush_buffered_wave();
             }
         }
+
+        // Restore full host CPU affinity as soon as execution closes the streaming channel so
+        // `prepare_finish()` and `finish()` use every available core during merkle drain.
+        coord_pin.sync(false);
 
         // Pure-memory pre-finalization (materializing `FlatBlockUpdate` and freeing per-session
         // hash caches) runs BEFORE `v2_commit_gate` so it overlaps Core-0 post-tx validation
@@ -11388,6 +11404,7 @@ impl Blockchain {
             }
         };
 
+        let signer_promotion = transaction.prepare_global_signer_cache_promotion(&NativeCrypto);
         let mempool_tx = MempoolTransaction::new(transaction, sender);
         if broadcast {
             self.mempool.add_blob_transaction(
@@ -11407,6 +11424,11 @@ impl Blockchain {
                 frame_reservation,
                 sender_admission,
             )?;
+        }
+        // Promote strictly after locked mempool admission succeeds so rejected transactions never
+        // displace active mempool entries from `GLOBAL_SIGNER_CACHE`'s protected tier.
+        if let Some(promotion) = signer_promotion {
+            promotion.promote();
         }
         Ok(hash)
     }
@@ -11491,6 +11513,7 @@ impl Blockchain {
         frame_reservation: Option<FramePaymasterReservation>,
         sender_admission: Option<SenderAdmission>,
     ) -> Result<H256, MempoolError> {
+        let signer_promotion = transaction.prepare_global_signer_cache_promotion(&NativeCrypto);
         let mempool_tx = MempoolTransaction::new(transaction, sender);
         if broadcast {
             self.mempool.add_transaction(
@@ -11508,6 +11531,11 @@ impl Blockchain {
                 frame_reservation,
                 sender_admission,
             )?;
+        }
+        // Promote strictly after locked mempool admission succeeds so rejected transactions never
+        // displace active mempool entries from `GLOBAL_SIGNER_CACHE`'s protected tier.
+        if let Some(promotion) = signer_promotion {
+            promotion.promote();
         }
 
         Ok(hash)

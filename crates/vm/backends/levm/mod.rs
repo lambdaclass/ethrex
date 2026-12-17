@@ -12023,12 +12023,13 @@ fn try_hash_batch_with_helper(
 fn try_hash_items_with_helper(
     work_queue: &Arc<ReceiptsWorkQueue>,
     items: &[(usize, SharedReceiptBatch)],
+    check_aborted: bool,
     rlp_buf: &mut Vec<u8>,
     leaf_buf: &mut Vec<u8>,
 ) -> Option<Option<Vec<(usize, HashedReceiptChunk)>>> {
     if items.len() == 1 {
         let (chunk_id, batch) = &items[0];
-        return try_hash_batch_with_helper(work_queue, batch, true, rlp_buf, leaf_buf)
+        return try_hash_batch_with_helper(work_queue, batch, check_aborted, rlp_buf, leaf_buf)
             .map(|res| res.map(|chunk| vec![(*chunk_id, chunk)]));
     }
     if RECEIPTS_HELPER_BUSY
@@ -12067,20 +12068,18 @@ fn try_hash_items_with_helper(
     let job: ReceiptsHelperJob = Box::new(move |h_rlp, h_leaf| {
         let lease = lease;
         let _core0_guard = ethrex_common::utils::WorkerCore0YieldGuard::enter_warmer();
+        let abort_flag = check_aborted.then_some(&wq_h.aborted);
         let mut out = Vec::with_capacity(right_items.len());
         for (chunk_id, batch) in right_items {
-            if wq_h.aborted.load(Ordering::Acquire) {
+            if check_aborted && wq_h.aborted.load(Ordering::Acquire) {
                 drop(lease);
                 let _ = done_tx.send(None);
                 return;
             }
-            let Some(chunk) = wq_h.layout.hash_batch_sequential(
-                &batch,
-                &NativeCrypto,
-                Some(&wq_h.aborted),
-                h_rlp,
-                h_leaf,
-            ) else {
+            let Some(chunk) =
+                wq_h.layout
+                    .hash_batch_sequential(&batch, &NativeCrypto, abort_flag, h_rlp, h_leaf)
+            else {
                 drop(lease);
                 let _ = done_tx.send(None);
                 return;
@@ -12095,16 +12094,17 @@ fn try_hash_items_with_helper(
     }
     #[cfg(test)]
     TEST_RECEIPTS_PARALLEL_BURSTS.fetch_add(1, Ordering::Relaxed);
+    let abort_flag = check_aborted.then_some(&work_queue.aborted);
     let mut left_out = Some(Vec::with_capacity(best_mid));
     for (chunk_id, batch) in &items[..best_mid] {
-        if work_queue.aborted.load(Ordering::Acquire) {
+        if check_aborted && work_queue.aborted.load(Ordering::Acquire) {
             left_out = None;
             break;
         }
         match work_queue.layout.hash_batch_sequential(
             batch,
             &NativeCrypto,
-            Some(&work_queue.aborted),
+            abort_flag,
             rlp_buf,
             leaf_buf,
         ) {
@@ -12128,7 +12128,7 @@ fn try_hash_items_with_helper(
                 if let Some(chunk) = work_queue.layout.hash_batch_sequential(
                     batch,
                     &NativeCrypto,
-                    Some(&work_queue.aborted),
+                    abort_flag,
                     rlp_buf,
                     leaf_buf,
                 ) {
@@ -12368,6 +12368,7 @@ impl StreamingReceiptsHasher {
                             && let Some(hashed_chunks) = try_hash_items_with_helper(
                                 &worker_queue,
                                 &items,
+                                true,
                                 &mut rlp_buf,
                                 &mut leaf_buf,
                             )
@@ -12539,13 +12540,38 @@ impl StreamingReceiptsHasher {
                 if !stolen.is_empty() {
                     rlp_buf.reserve(512);
                     leaf_buf.reserve(512);
-                    for (chunk_id, batch) in stolen.drain(..) {
-                        completed[chunk_id] = Some(Self::hash_chunk_on_core0(
+                    let total_stolen_logs: usize = stolen
+                        .iter()
+                        .flat_map(|(_, b)| b.iter())
+                        .map(|(_, r, _)| r.logs.len())
+                        .sum();
+                    let parallel_steal = stolen.len() >= 2
+                        && (total_stolen_logs >= Self::PARALLEL_BURST_MIN_LOGS
+                            || (stolen.len() >= 4 && total_stolen_logs >= 128));
+                    if parallel_steal
+                        && let Some(res) = try_hash_items_with_helper(
                             &self.queue,
-                            &batch,
+                            &stolen,
+                            false,
                             &mut rlp_buf,
                             &mut leaf_buf,
-                        ));
+                        )
+                    {
+                        let hashed_chunks =
+                            res.expect("unaborted parallel receipt steal always returns Some");
+                        for (chunk_id, chunk) in hashed_chunks {
+                            completed[chunk_id] = Some(Arc::new(chunk));
+                        }
+                        stolen.clear();
+                    } else {
+                        for (chunk_id, batch) in stolen.drain(..) {
+                            completed[chunk_id] = Some(Self::hash_chunk_on_core0(
+                                &self.queue,
+                                &batch,
+                                &mut rlp_buf,
+                                &mut leaf_buf,
+                            ));
+                        }
                     }
                 }
                 if completed.iter().any(Option::is_none) {
@@ -19851,7 +19877,17 @@ impl LEVM {
                                 }
                             }
                             let _mid_abort_on_unwind = AbortOnUnwind(&head_abort);
-                            for mid_lane in 0..mid_workers {
+                            // On low-core (`<= 8`-CPU) hosts, spawn only 1 ascending mid-window
+                            // worker before tail sender recovery so `recover_tx_slice_senders`
+                            // (`mid_end..N`) is never starved to 1 thread while Core 0 races
+                            // past `mid_end`; launch any remaining `mid_workers` immediately
+                            // after tail sender recovery completes.
+                            let pre_tail_mid_workers = if fast_cpus <= 8 {
+                                1.min(mid_workers)
+                            } else {
+                                mid_workers
+                            };
+                            let spawn_mid_worker = |use_heavy: bool| {
                                 prelaunch_remaining.fetch_add(1, Ordering::AcqRel);
                                 let mid_units_ref = &mid_units;
                                 let mid_heavy_ref = &mid_heavy;
@@ -19898,7 +19934,7 @@ impl LEVM {
                                                 writes.on_event(WarmWritesEvent::Flush);
                                             }
                                         };
-                                        if mid_lane < mid_heavy_workers {
+                                        if use_heavy {
                                             while let Some(&idx) = mid_heavy_ref.get(
                                                 mid_next_heavy_ref.fetch_add(1, Ordering::Relaxed),
                                             ) {
@@ -19932,6 +19968,11 @@ impl LEVM {
                                         dispose_panic_payload(payload);
                                     }
                                 });
+                            };
+                            for mid_lane in 0..pre_tail_mid_workers {
+                                spawn_mid_worker(
+                                    pre_tail_mid_workers > 1 && mid_lane < mid_heavy_workers,
+                                );
                             }
 
                             let Some(tail_with_sender) = (match recover_tx_slice_senders(
@@ -19950,6 +19991,11 @@ impl LEVM {
                                 head_abort.store(true, Ordering::Release);
                                 return Ok(());
                             };
+                            for mid_lane in pre_tail_mid_workers..mid_workers {
+                                spawn_mid_worker(
+                                    mid_lane < pre_tail_mid_workers + mid_heavy_workers,
+                                );
+                            }
                             let mut txs_with_sender = Vec::with_capacity(txs.len());
                             txs_with_sender.extend_from_slice(&head_with_sender);
                             txs_with_sender.extend_from_slice(&mid_with_sender);
@@ -28004,6 +28050,77 @@ mod reuse_tests {
             steal_queue.test_stolen_chunks.load(Ordering::Relaxed),
             5,
             "Core 0 must have deterministically stolen all 5 queued chunks while worker was paused"
+        );
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn streaming_receipts_hasher_parallel_multi_chunk_steal_matches_canonical() {
+        let _test_guard = STREAMING_RECEIPTS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        use ethrex_common::types::compute_receipts_root_and_logs_bloom;
+
+        // 32 receipts (4 chunks of 8) x 5 logs = 160 logs total (>= 128 across >= 4 chunks,
+        // while each individual chunk has only 40 logs < PARALLEL_BURST_MIN_LOGS).
+        let receipts: Vec<Receipt> = (0..32usize)
+            .map(|i| {
+                let logs = (0..5u64)
+                    .map(|j| Log {
+                        address: Address::from_low_u64_be(0x3000 + i as u64),
+                        topics: vec![H256::from_low_u64_be((i as u64) * 16 + j)],
+                        data: Bytes::from(vec![(i as u8).wrapping_add(j as u8); 32]),
+                    })
+                    .collect();
+                Receipt::new(TxType::EIP1559, i % 3 != 0, (i as u64 + 1) * 21_000, logs)
+            })
+            .collect();
+        let expected = compute_receipts_root_and_logs_bloom(&receipts, &NativeCrypto);
+
+        let pause_gate = Arc::new((Mutex::new(true), Condvar::new()));
+        struct UnpauseOnDrop(Arc<(Mutex<bool>, Condvar)>);
+        impl Drop for UnpauseOnDrop {
+            fn drop(&mut self) {
+                let mut paused = self.0.0.lock().unwrap_or_else(PoisonError::into_inner);
+                *paused = false;
+                self.0.1.notify_all();
+            }
+        }
+        let _unpause = UnpauseOnDrop(Arc::clone(&pause_gate));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut hasher = loop {
+            if let Some(h) = StreamingReceiptsHasher::try_start_inner(
+                receipts.len(),
+                Some(Arc::clone(&pause_gate)),
+            ) {
+                break h;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out acquiring paused StreamingReceiptsHasher"
+            );
+            std::thread::yield_now();
+        };
+        let queue = Arc::clone(&hasher.queue);
+        for (idx, r) in receipts.iter().cloned().enumerate() {
+            hasher.push(idx, r, None);
+        }
+        let bursts_before = TEST_RECEIPTS_PARALLEL_BURSTS.load(Ordering::Acquire);
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(hasher.finish());
+        });
+        let (out_receipts, root, bloom) = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("parallel multi-chunk steal finish timed out")
+            .expect("parallel multi-chunk steal finish returned None");
+        handle.join().expect("steal thread panicked");
+        assert_eq!(out_receipts, receipts);
+        assert_eq!((root, bloom), expected);
+        assert_eq!(queue.test_stolen_chunks.load(Ordering::Relaxed), 4);
+        assert!(
+            TEST_RECEIPTS_PARALLEL_BURSTS.load(Ordering::Acquire) > bursts_before,
+            "multi-chunk tail steal (>= 4 chunks, >= 128 logs) must dispatch parallel slice hashing"
         );
     }
 
