@@ -35,7 +35,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-970f1052.js";
+            window.path_to_searchindex_js = "searchindex-bf5b6970.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-a46ef6d5.js"></script>
@@ -1673,7 +1673,7 @@ docker compose up
 <tr><td><code>[storage]</code></td><td><code>backend</code>, <code>rocksdb_block_cache_size</code>, <code>code_cache_size</code></td><td><code>backend</code> accepts <code>"ethrexdb"</code> or <code>"rocksdb"</code>.</td></tr>
 <tr><td><code>[storage.ethrexdb]</code></td><td><code>cache_bytes</code>, <code>workers</code>, <code>io_backend</code>, <code>direct_io</code>, <code>code_slab</code>, <code>code_slab_path</code>, <code>lidx</code>, <code>auto_sflt</code>, <code>sflt_path</code>, <code>pin_base_snapshot</code>, <code>flat_cache_mib</code>, <code>tight_stream</code>, <code>ira_arena</code></td><td>Overridden by explicit <code>ETHREXDB_*</code> / <code>ETHREX_IRA_ARENA</code> env vars; <code>io_backend</code> accepts <code>"posix"</code>, <code>"uring-buffered"</code>, or <code>"uring-direct"</code>.</td></tr>
 <tr><td><code>[storage.self_heal]</code></td><td><code>auto_reset_on_mismatch</code>, <code>auto_reset_on_corrupt</code>, <code>max_boot_failures</code>, <code>data_epoch</code></td><td>Overridden by explicit <code>ETHREX_AUTO_RESET_*</code> / <code>ETHREX_MAX_BOOT_FAILURES</code> / <code>ETHREX_DATA_EPOCH</code> env vars; <code>max_boot_failures &gt;= 1</code>.</td></tr>
-<tr><td><code>[sync]</code></td><td><code>mode</code>, <code>history_chain</code>, <code>history_transactions</code></td><td><code>history_chain</code> accepts <code>"off"</code>, <code>"postmerge"</code>, <code>"all"</code>, or a block number.</td></tr>
+<tr><td><code>[sync]</code></td><td><code>mode</code>, <code>snap_version</code>, <code>history_chain</code>, <code>history_transactions</code></td><td><code>snap_version</code> accepts <code>"auto"</code> (default), <code>"1"</code>, or <code>"2"</code>, and is overridden by <code>--snap-version</code> / <code>ETHREX_SNAP_VERSION</code>; <code>history_chain</code> accepts <code>"off"</code>, <code>"postmerge"</code>, <code>"all"</code>, or a block number.</td></tr>
 <tr><td><code>[p2p]</code></td><td><code>disabled</code>, <code>addr</code>, <code>nat_extip</code>, <code>port</code>, <code>discovery_port</code>, <code>discv4</code>, <code>discv5</code>, <code>bootnodes</code>, <code>target_peers</code>, <code>tx_broadcasting_interval_ms</code>, <code>lookup_interval_ms</code>, <code>blob_sampling</code>, <code>blob_eager_provider</code></td><td>Ports are validated as <code>u16</code>; intervals must be <code>&gt; 0</code>.</td></tr>
 <tr><td><code>[rpc]</code></td><td><code>http_addr</code>, <code>http_port</code>, <code>http_api</code>, <code>gas_cap</code>, <code>ws_enabled</code>, <code>ws_addr</code>, <code>ws_port</code>, <code>ipc_path</code>, <code>max_blocks_per_filter</code>, <code>max_logs_per_response</code>, <code>max_log_query_work</code>, <code>log_query_work_budget</code>, <code>authrpc_addr</code>, <code>authrpc_port</code>, <code>authrpc_jwtsecret</code>, <code>authrpc_max_inflight_body_size</code></td><td><code>http_api</code> rejects <code>"engine"</code>; <code>authrpc_max_inflight_body_size &gt;= 134217728</code> (128 MiB).</td></tr>
 <tr><td><code>[metrics]</code></td><td><code>enabled</code>, <code>addr</code>, <code>port</code>, <code>profiling</code></td><td><code>profiling = true</code> requires effective <code>enabled = true</code>.</td></tr>
@@ -15308,6 +15308,12 @@ P2P options:
           [env: ETHREX_SYNCMODE=]
           [default: snap]
 
+      --snap-version &lt;SNAP_VERSION&gt;
+          One of "auto" (default), "1" or "2". "auto" uses snap/2 once Amsterdam is active and a snap/2 peer connects, and snap/1 otherwise. "1" always uses snap/1 with trie healing, even after Amsterdam. "2" always uses snap/2 and fails the sync cycle, to be retried, instead of falling back to snap/1. Only applies with --syncmode snap.
+
+          [env: ETHREX_SNAP_VERSION=]
+          [default: auto]
+
       --history.chain &lt;HISTORY_CHAIN&gt;
           Optionally backfill historical block bodies and receipts after snap sync so the node can serve historical block, transaction, receipt and log queries. One of "off" (default: headers-only below the pivot), "postmerge" (backfill down to the merge block), "all" (as far back as receipts are decodable — down to the Byzantium block, not genesis — best-effort as many peers no longer serve pre-merge history), or an explicit BLOCK NUMBER to backfill down to only that block — use this to keep a recent slice of history instead of everything back to the merge. A block number below the merge block is honoured but is best-effort like "all", and anything below Byzantium is clamped up to it. Enabling this adds substantial disk usage. It does not enable historical state queries (this is not an archive node).
           
@@ -15614,6 +15620,12 @@ P2P options:
 
           [env: ETHREX_SYNCMODE=]
           [default: snap]
+
+      --snap-version &lt;SNAP_VERSION&gt;
+          One of "auto" (default), "1" or "2". "auto" uses snap/2 once Amsterdam is active and a snap/2 peer connects, and snap/1 otherwise. "1" always uses snap/1 with trie healing, even after Amsterdam. "2" always uses snap/2 and fails the sync cycle, to be retried, instead of falling back to snap/1. Only applies with --syncmode snap.
+
+          [env: ETHREX_SNAP_VERSION=]
+          [default: auto]
 
       --p2p.disabled
 
