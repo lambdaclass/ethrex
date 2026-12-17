@@ -24,9 +24,26 @@ use ethrex_crypto::NativeCrypto;
 use ethrex_rlp::{decode::RLPDecode, encode::RLPEncode};
 use ethrex_storage::{Store, store::StorageUpdates};
 use ethrex_trie::trie_sorted::trie_from_sorted_accounts_wrap;
+use std::sync::atomic::Ordering;
 use tracing::{debug, info};
 
-use crate::sync::{SyncError, snap2::FlatState};
+use crate::{
+    metrics::METRICS,
+    sync::{SyncError, snap2::FlatState},
+};
+
+/// Count one account written into the rebuilt state trie, for the progress
+/// report.
+fn count_account_inserted() {
+    METRICS
+        .account_tries_inserted
+        .fetch_add(1, Ordering::Relaxed);
+}
+
+/// Count one slot written into a rebuilt storage trie, for the progress report.
+fn count_slot_inserted() {
+    METRICS.storage_leaves_inserted.inc();
+}
 
 /// Rebuild every trie from `flat` and check the resulting state root against
 /// `pivot`.
@@ -110,6 +127,7 @@ async fn build_storage_tries(
             let mut trie = trie;
             for (slot_hash, value) in head {
                 trie.insert(slot_hash.0.to_vec(), value)?;
+                count_slot_inserted();
             }
             let (storage_root, changes) = trie.collect_changes_since_last_hash(&NativeCrypto);
             pending_nodes += changes.len();
@@ -124,7 +142,10 @@ async fn build_storage_tries(
         } else {
             // The bulk builder writes through the trie's own db, so these nodes
             // never join the batch above.
-            let mut sorted = head.into_iter().chain(slots);
+            let mut sorted = head
+                .into_iter()
+                .chain(slots)
+                .inspect(|_| count_slot_inserted());
             trie_from_sorted_accounts_wrap(trie.db(), &mut sorted)
                 .map_err(SyncError::TrieGenerationError)?
         };
@@ -163,6 +184,7 @@ fn build_state_trie(
                 return None;
             }
         };
+        count_account_inserted();
         let Some(root) = storage_roots.get(&account_hash) else {
             return Some((account_hash, encoded));
         };

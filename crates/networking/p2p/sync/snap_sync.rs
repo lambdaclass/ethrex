@@ -741,6 +741,7 @@ async fn snap2_sync(
     };
 
     diagnostics.write().await.current_phase = "snap2_reconstruction".to_string();
+    enter_snap2_reconstruction();
     *METRICS.heal_start_time.lock().await = Some(SystemTime::now());
     if let Err(err) = reconstruct_and_verify(store, &flat, &pivot_header).await {
         return Err(discard_partial_state(flat, datadir, err).await);
@@ -761,6 +762,16 @@ async fn snap2_sync(
         diagnostics,
     )
     .await
+}
+
+/// Report the snap/2 trie reconstruction as the current step, counting its
+/// insertions from zero so a retried attempt does not show the last one's.
+fn enter_snap2_reconstruction() {
+    METRICS.account_tries_inserted.store(0, Ordering::Relaxed);
+    METRICS.storage_leaves_inserted.reset();
+    METRICS
+        .current_step
+        .set(CurrentStepValue::Snap2ReconstructingState);
 }
 
 /// Throw away everything a failed snap/2 attempt downloaded, and return the
