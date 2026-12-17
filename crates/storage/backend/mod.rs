@@ -1,7 +1,10 @@
 //! This module contains the implementations of the [`StorageBackend`](crate::api::StorageBackend) trait for our
 //! different databases.
 
-/// Hybrid Smart Shortcut backend (ethrexdb Format v2 inline-Merkle / v1 live state + RocksDB cold tables)
+/// Zero-overhead [`ChainHistoryStore`](chain_history::ChainHistoryStore) trait boundary decoupling
+/// cold chain-history & metadata persistence from RocksDB.
+pub mod chain_history;
+/// Hybrid Smart Shortcut backend (ethrexdb Format v2 inline-Merkle / v1 live state + pluggable `ChainHistoryStore` sidecar)
 #[cfg(feature = "ethrexdb")]
 pub mod ethrexdb_hybrid;
 /// In memory backend - most useful for testing

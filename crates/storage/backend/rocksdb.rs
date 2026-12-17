@@ -3006,7 +3006,6 @@ impl RocksDBBackend {
     /// bodies, receipts, block numbers — no live state/trie), capping background compaction
     /// threads and write bandwidth so `rocksdb:low` compactions never steal foreground CPU
     /// or L3 cache from live block execution.
-    #[cfg(feature = "ethrexdb")]
     pub(crate) fn open_archival_sidecar(
         path: impl AsRef<Path>,
         block_cache_size: usize,
@@ -3014,7 +3013,6 @@ impl RocksDBBackend {
         Self::open_inner(path, block_cache_size, false, true)
     }
 
-    #[cfg(feature = "ethrexdb")]
     pub(crate) fn sync_wal(&self) -> Result<(), StoreError> {
         self.db
             .flush_wal(true)
