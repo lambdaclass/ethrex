@@ -346,6 +346,27 @@ pub enum Fork {
     LStar = 27,
 }
 
+/// Every fork scheduled by timestamp, in schedule order.
+///
+/// NOTE: every timestamp-based fork MUST appear here. Omitting a fork makes
+/// `ChainConfig::next_fork` and `eth_config` silently skip it. Forks activating at the
+/// same timestamp resolve by position, so the order also encodes the canonical
+/// schedule independent of the `Fork` enum's discriminants.
+pub const TIMESTAMP_SCHEDULED_FORKS: [Fork; 12] = [
+    Fork::Shanghai,
+    Fork::Cancun,
+    Fork::Prague,
+    Fork::Osaka,
+    Fork::BPO1,
+    Fork::BPO2,
+    Fork::BPO3,
+    Fork::BPO4,
+    Fork::BPO5,
+    Fork::Amsterdam,
+    Fork::Hegota,
+    Fork::LStar,
+];
+
 impl From<Fork> for &str {
     fn from(fork: Fork) -> Self {
         match fork {
@@ -504,6 +525,30 @@ impl ChainConfig {
         }
     }
 
+    /// The named fork in force at `block_timestamp`: [`Self::get_fork`] without the BPO
+    /// forks, which change only the blob parameters (EIP-7892), so the named fork before them
+    /// stays in force. On a chain that schedules a BPO fork without Osaka, the named fork at
+    /// that BPO fork is the one before Osaka.
+    pub fn get_named_fork(&self, block_timestamp: u64) -> Fork {
+        if self.is_lstar_activated(block_timestamp) {
+            Fork::LStar
+        } else if self.is_hegota_activated(block_timestamp) {
+            Fork::Hegota
+        } else if self.is_amsterdam_activated(block_timestamp) {
+            Fork::Amsterdam
+        } else if self.is_osaka_activated(block_timestamp) {
+            Fork::Osaka
+        } else if self.is_prague_activated(block_timestamp) {
+            Fork::Prague
+        } else if self.is_cancun_activated(block_timestamp) {
+            Fork::Cancun
+        } else if self.is_shanghai_activated(block_timestamp) {
+            Fork::Shanghai
+        } else {
+            Fork::Paris
+        }
+    }
+
     pub fn get_fork_blob_schedule(&self, block_timestamp: u64) -> Option<ForkBlobSchedule> {
         // EIP-7892: from Prague onward the blob schedule only changes at BPO forks.
         // Named forks (Osaka, Amsterdam, Hegotá, LStar) carry no blob params of their own
@@ -548,34 +593,18 @@ impl ChainConfig {
         // Pick the scheduled fork with the smallest activation timestamp strictly
         // greater than `block_timestamp`. Iterating all timestamp-based forks avoids
         // bugs when intermediate forks (e.g. BPOs) are skipped in a network's schedule.
-        //
-        // NOTE: every timestamp-based fork MUST appear here in chronological order.
-        // Omitting a fork will silently cause `next_fork` to skip it; ties are
-        // broken by array position, so the order also encodes the canonical
-        // schedule independent of the `Fork` enum's discriminants.
-        [
-            Fork::Shanghai,
-            Fork::Cancun,
-            Fork::Prague,
-            Fork::Osaka,
-            Fork::BPO1,
-            Fork::BPO2,
-            Fork::BPO3,
-            Fork::BPO4,
-            Fork::BPO5,
-            Fork::Amsterdam,
-            Fork::Hegota,
-            Fork::LStar,
-        ]
-        .into_iter()
-        .enumerate()
-        .filter_map(|(pos, fork)| {
-            self.get_activation_timestamp_for_fork(fork)
-                .filter(|&t| t > block_timestamp)
-                .map(|t| (fork, t, pos))
-        })
-        .min_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2)))
-        .map(|(fork, _, _)| fork)
+        // Forks scheduled at one timestamp activate together, so a tie goes to the later
+        // one in `TIMESTAMP_SCHEDULED_FORKS`, the fork in force from that timestamp on.
+        TIMESTAMP_SCHEDULED_FORKS
+            .into_iter()
+            .enumerate()
+            .filter_map(|(pos, fork)| {
+                self.get_activation_timestamp_for_fork(fork)
+                    .filter(|&t| t > block_timestamp)
+                    .map(|t| (fork, t, pos))
+            })
+            .min_by(|a, b| a.1.cmp(&b.1).then_with(|| b.2.cmp(&a.2)))
+            .map(|(fork, _, _)| fork)
     }
 
     pub fn get_last_scheduled_fork(&self) -> Fork {
@@ -606,8 +635,12 @@ impl ChainConfig {
         }
     }
 
+    /// The activation timestamp of a timestamp-scheduled fork. `None` when the fork is
+    /// not scheduled, or is activated by block number (Paris and earlier), since a block
+    /// number is not a timestamp.
     pub fn get_activation_timestamp_for_fork(&self, fork: Fork) -> Option<u64> {
         match fork {
+            Fork::Shanghai => self.shanghai_time,
             Fork::Cancun => self.cancun_time,
             Fork::Prague => self.prague_time,
             Fork::Osaka => self.osaka_time,
@@ -619,19 +652,6 @@ impl ChainConfig {
             Fork::Amsterdam => self.amsterdam_time,
             Fork::Hegota => self.hegota_time,
             Fork::LStar => self.lstar_time,
-            Fork::Homestead => self.homestead_block,
-            Fork::DaoFork => self.dao_fork_block,
-            Fork::Byzantium => self.byzantium_block,
-            Fork::Constantinople => self.constantinople_block,
-            Fork::Petersburg => self.petersburg_block,
-            Fork::Istanbul => self.istanbul_block,
-            Fork::MuirGlacier => self.muir_glacier_block,
-            Fork::Berlin => self.berlin_block,
-            Fork::London => self.london_block,
-            Fork::ArrowGlacier => self.arrow_glacier_block,
-            Fork::GrayGlacier => self.gray_glacier_block,
-            Fork::Paris => self.merge_netsplit_block,
-            Fork::Shanghai => self.shanghai_time,
             _ => None,
         }
     }
@@ -691,6 +711,7 @@ impl ChainConfig {
             self.bpo5_time,
             self.amsterdam_time,
             self.hegota_time,
+            self.lstar_time,
             self.verkle_time,
         ]
         .into_iter()
@@ -1554,6 +1575,67 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(config.next_fork(0), None);
+    }
+
+    #[test]
+    fn block_number_forks_have_no_activation_timestamp() {
+        let config = ChainConfig {
+            london_block: Some(5),
+            merge_netsplit_block: Some(7),
+            shanghai_time: Some(100),
+            ..Default::default()
+        };
+        assert_eq!(config.get_activation_timestamp_for_fork(Fork::London), None);
+        assert_eq!(config.get_activation_timestamp_for_fork(Fork::Paris), None);
+        assert_eq!(
+            config.get_activation_timestamp_for_fork(Fork::Shanghai),
+            Some(100)
+        );
+    }
+
+    #[test]
+    fn next_fork_at_a_shared_timestamp_is_the_later_one() {
+        let config = ChainConfig {
+            shanghai_time: Some(0),
+            cancun_time: Some(0),
+            prague_time: Some(200),
+            osaka_time: Some(200),
+            ..Default::default()
+        };
+        assert_eq!(config.next_fork(100), Some(Fork::Osaka));
+    }
+
+    #[test]
+    fn named_fork_leaves_out_bpo_forks() {
+        let config = ChainConfig {
+            shanghai_time: Some(0),
+            cancun_time: Some(0),
+            prague_time: Some(0),
+            bpo3_time: Some(2000),
+            ..Default::default()
+        };
+        assert_eq!(config.get_fork(2000), Fork::BPO3);
+        assert_eq!(config.get_named_fork(2000), Fork::Prague);
+        let config = ChainConfig {
+            osaka_time: Some(0),
+            bpo1_time: Some(1000),
+            amsterdam_time: Some(3000),
+            ..config
+        };
+        assert_eq!(config.get_named_fork(1000), Fork::Osaka);
+        assert_eq!(config.get_named_fork(2000), Fork::Osaka);
+        assert_eq!(config.get_named_fork(3000), Fork::Amsterdam);
+    }
+
+    #[test]
+    fn lstar_time_is_a_fork_id_fork() {
+        let config = ChainConfig {
+            amsterdam_time: Some(0),
+            lstar_time: Some(1000),
+            ..Default::default()
+        };
+        let (_, timestamp_forks) = config.gather_forks(BlockHeader::default());
+        assert_eq!(timestamp_forks, vec![1000]);
     }
 
     #[test]

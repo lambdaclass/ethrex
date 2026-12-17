@@ -5935,6 +5935,353 @@ mod tests {
         assert_eq!(rpc_response.to_string(), expected_response.to_string())
     }
 
+    mod eth_config_tests {
+        use super::*;
+        use ethrex_blockchain::{BlockchainOptions, BlockchainType, L2Config};
+        use ethrex_common::types::{Block, BlockBody, ForkBlobSchedule, ForkId};
+
+        async fn eth_config(storage: Store) -> Value {
+            let context = default_context_with_storage(storage).await;
+            eth_config_on(context.clone()).await
+        }
+
+        async fn eth_config_on(context: RpcApiContext) -> Value {
+            let request: RpcRequest = serde_json::from_str(
+                r#"{"jsonrpc":"2.0","method":"eth_config","params":[],"id":1}"#,
+            )
+            .unwrap();
+            map_http_requests(&request, context).await.unwrap()
+        }
+
+        fn l1_genesis() -> Genesis {
+            serde_json::from_str(include_str!("../../../fixtures/genesis/l1.json")).unwrap()
+        }
+
+        /// `l1.json`'s chain (every block-number fork at genesis) with no timestamp fork
+        /// scheduled; each test schedules its own.
+        fn merged_chain_config() -> ChainConfig {
+            ChainConfig {
+                shanghai_time: None,
+                cancun_time: None,
+                prague_time: None,
+                osaka_time: None,
+                ..l1_genesis().config
+            }
+        }
+
+        /// A store on `config` with its genesis at `genesis_timestamp` and, when
+        /// `head_timestamp` is set, one canonical block on top at that time.
+        async fn store_with(
+            config: ChainConfig,
+            genesis_timestamp: u64,
+            head_timestamp: Option<u64>,
+        ) -> Store {
+            let genesis = Genesis {
+                config,
+                timestamp: genesis_timestamp,
+                ..l1_genesis()
+            };
+            let mut storage = Store::new("eth-config-test", EngineType::InMemory).unwrap();
+            storage.add_initial_state(genesis).await.unwrap();
+            if let Some(timestamp) = head_timestamp {
+                let header = BlockHeader {
+                    number: 1,
+                    parent_hash: storage.get_latest_block_header().hash(),
+                    timestamp,
+                    ..Default::default()
+                };
+                let block = Block::new(header, BlockBody::default());
+                let hash = block.hash();
+                storage.add_block(block).await.unwrap();
+                storage
+                    .forkchoice_update(vec![(1, hash)], 1, hash, None, None)
+                    .await
+                    .unwrap();
+            }
+            storage
+        }
+
+        fn has_key(object: &Value, key: &str) -> bool {
+            object.as_object().unwrap().contains_key(key)
+        }
+
+        /// At Sepolia's genesis block the head is on Paris, behind the block-number
+        /// merge netsplit fork: `forkId` still folds that fork in, no configuration
+        /// before Cancun lists the beacon roots contract, and the deposit contract is
+        /// Sepolia's own.
+        #[tokio::test]
+        async fn sepolia_at_genesis() {
+            let storage = Store::new_from_genesis(
+                Path::new("temp.db"),
+                EngineType::InMemory,
+                "../../../cmd/ethrex/networks/sepolia/genesis.json",
+            )
+            .await
+            .unwrap();
+            let config = eth_config(storage).await;
+
+            let current = &config["current"];
+            assert_eq!(current["activationTime"], 0);
+            assert_eq!(current["forkId"], "0xb96cbd13");
+            assert_eq!(current["systemContracts"], serde_json::json!({}));
+
+            let next = &config["next"];
+            assert_eq!(next["activationTime"], 1677557088);
+            assert_eq!(next["forkId"], "0xf7f9bc08");
+            assert_eq!(next["systemContracts"], serde_json::json!({}));
+
+            let last = &config["last"];
+            assert_eq!(last["activationTime"], 1791294816);
+            assert_eq!(
+                last["systemContracts"]["DEPOSIT_CONTRACT_ADDRESS"],
+                "0x7f02c3e3c98b133055b8b348b2ac625669ed295d"
+            );
+            assert_eq!(
+                last["systemContracts"]["BEACON_ROOTS_ADDRESS"],
+                "0x000f3df6d732807ef1319fb7b8bb8522d0beac02"
+            );
+        }
+
+        /// A fork activated before the genesis timestamp reports activation time 0, and a
+        /// block-number fork the head has not reached yet is still in `forkId`.
+        #[tokio::test]
+        async fn genesis_activated_fork_reports_time_zero() {
+            let config = ChainConfig {
+                london_block: Some(5),
+                shanghai_time: Some(500),
+                cancun_time: Some(800),
+                prague_time: Some(2000),
+                deposit_contract_address: H160::repeat_byte(0x42),
+                ..merged_chain_config()
+            };
+            let storage = store_with(config, 1000, None).await;
+            let genesis = storage.get_block_header(0).unwrap().unwrap();
+            let result = eth_config(storage).await;
+
+            let current = &result["current"];
+            assert_eq!(current["activationTime"], 0);
+            let past_london = ForkId::new(config, genesis.clone(), 1000, 5).fork_hash;
+            let before_london = ForkId::new(config, genesis, 1000, 0).fork_hash;
+            assert_ne!(past_london, before_london);
+            assert_eq!(
+                current["forkId"],
+                serde_json::to_value(past_london).unwrap()
+            );
+            assert!(has_key(&current["systemContracts"], "BEACON_ROOTS_ADDRESS"));
+            assert!(!has_key(
+                &current["systemContracts"],
+                "DEPOSIT_CONTRACT_ADDRESS"
+            ));
+
+            let next = &result["next"];
+            assert_eq!(next["activationTime"], 2000);
+            assert_eq!(
+                next["systemContracts"]["DEPOSIT_CONTRACT_ADDRESS"],
+                "0x4242424242424242424242424242424242424242"
+            );
+        }
+
+        /// Forks scheduled at the same timestamp activate together: the configuration
+        /// from then on is the later fork's.
+        #[tokio::test]
+        async fn forks_at_the_same_timestamp_report_the_later_one() {
+            let config = ChainConfig {
+                shanghai_time: Some(0),
+                cancun_time: Some(0),
+                prague_time: Some(2000),
+                osaka_time: Some(2000),
+                ..merged_chain_config()
+            };
+            let osaka_blob_schedule = config.blob_schedule.osaka;
+            let result = eth_config(store_with(config, 1000, None).await).await;
+
+            let next = &result["next"];
+            assert_eq!(next["activationTime"], 2000);
+            assert!(has_key(&next["precompiles"], "P256VERIFY"));
+            assert_eq!(
+                next["blobSchedule"],
+                serde_json::to_value(osaka_blob_schedule).unwrap()
+            );
+            assert_eq!(result["last"], *next);
+        }
+
+        /// BPO3 scheduled after Amsterdam changes only the blob parameters: it keeps
+        /// Amsterdam's precompiles and system contracts, is `next` and `last` while
+        /// pending, and is `current`, with nothing after it, once active.
+        #[tokio::test]
+        async fn bpo_fork_after_amsterdam_keeps_amsterdam_contracts() {
+            let bpo3_blob_schedule = ForkBlobSchedule {
+                target: 20,
+                max: 30,
+                base_fee_update_fraction: 12_345_678,
+            };
+            let mut config = ChainConfig {
+                shanghai_time: Some(0),
+                cancun_time: Some(0),
+                prague_time: Some(0),
+                osaka_time: Some(0),
+                amsterdam_time: Some(1000),
+                bpo3_time: Some(2000),
+                ..merged_chain_config()
+            };
+            config.blob_schedule.bpo3 = Some(bpo3_blob_schedule);
+            let bpo3_blob_schedule = serde_json::to_value(bpo3_blob_schedule).unwrap();
+
+            let result = eth_config(store_with(config, 100, Some(1500)).await).await;
+            let current = &result["current"];
+            assert_eq!(current["activationTime"], 1000);
+            assert!(has_key(
+                &current["systemContracts"],
+                "BUILDER_DEPOSIT_CONTRACT_ADDRESS"
+            ));
+            let next = &result["next"];
+            assert_eq!(next["activationTime"], 2000);
+            assert_eq!(next["blobSchedule"], bpo3_blob_schedule);
+            assert_eq!(next["precompiles"], current["precompiles"]);
+            assert_eq!(next["systemContracts"], current["systemContracts"]);
+            assert_eq!(result["last"], *next);
+
+            let result = eth_config(store_with(config, 100, Some(2500)).await).await;
+            let current = &result["current"];
+            assert_eq!(current["activationTime"], 2000);
+            assert_eq!(current["blobSchedule"], bpo3_blob_schedule);
+            assert!(has_key(
+                &current["systemContracts"],
+                "BUILDER_DEPOSIT_CONTRACT_ADDRESS"
+            ));
+            assert_eq!(result["next"], Value::Null);
+            assert_eq!(result["last"], Value::Null);
+        }
+
+        /// BPO3 on a chain that never schedules Osaka changes only the blob parameters:
+        /// pending or active, it does not bring Osaka's P256VERIFY.
+        #[tokio::test]
+        async fn bpo_fork_without_osaka_keeps_the_named_fork_precompiles() {
+            let bpo3_blob_schedule = ForkBlobSchedule {
+                target: 20,
+                max: 30,
+                base_fee_update_fraction: 12_345_678,
+            };
+            let mut config = ChainConfig {
+                shanghai_time: Some(0),
+                cancun_time: Some(0),
+                prague_time: Some(0),
+                bpo3_time: Some(2000),
+                ..merged_chain_config()
+            };
+            config.blob_schedule.bpo3 = Some(bpo3_blob_schedule);
+            let bpo3_blob_schedule = serde_json::to_value(bpo3_blob_schedule).unwrap();
+
+            let result = eth_config(store_with(config, 100, None).await).await;
+            let next = &result["next"];
+            assert_eq!(next["activationTime"], 2000);
+            assert_eq!(next["blobSchedule"], bpo3_blob_schedule);
+            assert!(!has_key(&next["precompiles"], "P256VERIFY"));
+            assert_eq!(next["precompiles"], result["current"]["precompiles"]);
+
+            let result = eth_config(store_with(config, 100, Some(2500)).await).await;
+            let current = &result["current"];
+            assert_eq!(current["activationTime"], 2000);
+            assert_eq!(current["blobSchedule"], bpo3_blob_schedule);
+            assert!(!has_key(&current["precompiles"], "P256VERIFY"));
+        }
+
+        /// LStar scheduled after an Amsterdam genesis is a fork of its own in the fork
+        /// hash. The expected values are CRC32 (IEEE) checksums computed outside ethrex:
+        /// of the genesis hash, then of the genesis hash followed by LStar's timestamp as
+        /// 8 big-endian bytes.
+        #[tokio::test]
+        async fn lstar_after_amsterdam_changes_the_fork_id() {
+            let config = ChainConfig {
+                amsterdam_time: Some(0),
+                lstar_time: Some(1000),
+                ..l1_genesis().config
+            };
+            let storage = store_with(config, 100, None).await;
+            let genesis_hash = storage.get_block_header(0).unwrap().unwrap().hash();
+            assert_eq!(
+                genesis_hash,
+                H256::from_str(
+                    "0x35fab63d191641d805fb0c586214153693d466a6435f47deb12122d380c4eff6"
+                )
+                .unwrap()
+            );
+            let result = eth_config(storage).await;
+            assert_eq!(result["current"]["forkId"], "0xcf7dd8e9");
+            let next = &result["next"];
+            assert_eq!(next["activationTime"], 1000);
+            assert_eq!(next["forkId"], "0x3894f49d");
+        }
+
+        /// Precompiles are listed as the VM dispatches them on the chain served: on L1,
+        /// P256VERIFY from Osaka and EXECUTE from LStar; on an L2, P256VERIFY from genesis
+        /// and never EXECUTE.
+        #[tokio::test]
+        async fn precompiles_follow_the_chain_type() {
+            let config = ChainConfig {
+                shanghai_time: Some(0),
+                cancun_time: Some(0),
+                prague_time: Some(0),
+                lstar_time: Some(1000),
+                ..merged_chain_config()
+            };
+            let execute = "0x0000000000000000000000000000000000000101";
+            let p256verify = "0x0000000000000000000000000000000000000100";
+
+            let storage = store_with(config, 100, None).await;
+            let result = eth_config(storage.clone()).await;
+            let (current, next) = (&result["current"], &result["next"]);
+            assert!(!has_key(&current["precompiles"], "P256VERIFY"));
+            assert!(!has_key(&current["precompiles"], "EXECUTE"));
+            assert_eq!(next["precompiles"]["P256VERIFY"], p256verify);
+            assert_eq!(next["precompiles"]["EXECUTE"], execute);
+
+            let mut context = default_context_with_storage(storage.clone()).await;
+            context.blockchain = Arc::new(Blockchain::new(
+                storage,
+                BlockchainOptions {
+                    r#type: BlockchainType::L2(L2Config::default()),
+                    ..Default::default()
+                },
+            ));
+            let result = eth_config_on(context.clone()).await;
+            let (current, next) = (&result["current"], &result["next"]);
+            assert_eq!(current["precompiles"]["P256VERIFY"], p256verify);
+            assert_eq!(next["precompiles"]["P256VERIFY"], p256verify);
+            assert!(!has_key(&next["precompiles"], "EXECUTE"));
+        }
+
+        /// Only headers are read: a store holding the genesis header without its body
+        /// still answers.
+        #[tokio::test]
+        async fn genesis_without_its_body_still_answers() {
+            let config = ChainConfig {
+                shanghai_time: Some(0),
+                cancun_time: Some(0),
+                prague_time: Some(2000),
+                ..merged_chain_config()
+            };
+            let genesis = store_with(config, 1000, None)
+                .await
+                .get_block_header(0)
+                .unwrap()
+                .unwrap();
+            let genesis_hash = genesis.hash();
+            let mut storage = Store::new("eth-config-header-only", EngineType::InMemory).unwrap();
+            storage.set_chain_config(&config).await.unwrap();
+            storage.add_block_headers(vec![genesis]).await.unwrap();
+            storage
+                .forkchoice_update(vec![], 0, genesis_hash, None, None)
+                .await
+                .unwrap();
+            assert!(storage.get_block_body(0).await.unwrap().is_none());
+
+            let result = eth_config(storage).await;
+            assert_eq!(result["current"]["activationTime"], 0);
+            assert_eq!(result["next"]["activationTime"], 2000);
+        }
+    }
+
     fn web3_sha3_request(params: &str) -> RpcRequest {
         serde_json::from_str(&format!(
             r#"{{"jsonrpc":"2.0","method":"web3_sha3","params":{params},"id":1}}"#
