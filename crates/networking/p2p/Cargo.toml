@@ -62,6 +62,8 @@ arc-swap = "1.9.2"
 [dev-dependencies]
 hex-literal.workspace = true
 tempfile = "3"
+# Paused clock for the snap/2 download tests, which run its timeouts in simulated time.
+tokio = { workspace = true, features = ["full", "test-util"] }
 criterion = { version = "0.7.0", features = ["html_reports"] }
 
 [lib]
