@@ -278,53 +278,10 @@ async fn periodically_check_version_update() {
     }
 }
 
-/// Resolves `TOKIO_WORKER_THREADS`: uses `default` when absent, and returns an error on zero or
-/// unparseable values to match Tokio's own startup validation.
-fn resolve_tokio_thread_count_override(
-    raw: Result<String, std::env::VarError>,
-    default: usize,
-) -> eyre::Result<usize> {
-    match raw {
-        Err(std::env::VarError::NotPresent) => Ok(default),
-        Err(std::env::VarError::NotUnicode(_)) => Err(eyre::eyre!(
-            "TOKIO_WORKER_THREADS must be valid UTF-8 and a positive integer"
-        )),
-        Ok(value) => match value.parse::<usize>() {
-            Ok(n) if (1..=ethrex::config::MAX_RUNTIME_THREADS).contains(&n) => Ok(n),
-            _ => Err(eyre::eyre!(
-                "invalid TOKIO_WORKER_THREADS={value:?}; expected an integer in 1..={}",
-                ethrex::config::MAX_RUNTIME_THREADS
-            )),
-        },
-    }
-}
-
-/// Resolves Rayon's thread-count override matching `rayon`'s own precedence:
-/// `RAYON_NUM_THREADS` first (with `0` explicitly requesting automatic `auto_default` sizing
-/// without consulting `RAYON_RS_NUM_CPUS`), then legacy `RAYON_RS_NUM_CPUS`, then an optional
-/// `ethrex.toml` `[runtime].rayon_threads` value, otherwise `auto_default`.
-fn resolve_rayon_thread_count(
-    primary: Option<&str>,
-    legacy: Option<&str>,
-    config_value: Option<usize>,
-    auto_default: usize,
-) -> eyre::Result<usize> {
-    let parse = |raw: Option<&str>| raw.and_then(|v| v.parse::<usize>().ok());
-    let resolved = if let Some(n) = parse(primary) {
-        if n == 0 { auto_default } else { n }
-    } else if let Some(n) = parse(legacy) {
-        if n == 0 { auto_default } else { n }
-    } else {
-        config_value.unwrap_or(auto_default)
-    };
-    if resolved == 0 || resolved > ethrex::config::MAX_RUNTIME_THREADS {
-        return Err(eyre::eyre!(
-            "invalid Rayon thread count {resolved}; expected an integer in 1..={}",
-            ethrex::config::MAX_RUNTIME_THREADS
-        ));
-    }
-    Ok(resolved)
-}
+use ethrex::config::{
+    default_rayon_threads, default_tokio_threads, resolve_rayon_thread_count,
+    resolve_tokio_thread_count_override,
+};
 
 #[cfg(test)]
 fn resolve_rayon_thread_count_override(
@@ -336,23 +293,37 @@ fn resolve_rayon_thread_count_override(
         .expect("valid test rayon thread count")
 }
 
-/// Default global Rayon worker count: bounded by the fast/P-core CPU budget (`1..=16`) so hybrid
-/// NUCs avoid spawning extra Rayon workers beyond their P-core capacity and high-core servers do
-/// not oversubscribe SMT threads alongside dedicated merkle, warming, and Tokio pools.
-fn default_rayon_threads(fast_cpus: usize) -> usize {
-    fast_cpus.clamp(1, 16)
-}
-
-/// Default Tokio multi-thread worker count: bounded to `2..=8` (`fast_cpus / 2`) since Engine API
-/// executes on its dedicated `block_executor` thread and CPU-heavy RPC runs on `spawn_blocking`,
-/// avoiding excess idle async worker threads alongside execution, merkle, and warming pools.
-fn default_tokio_threads(fast_cpus: usize) -> usize {
-    (fast_cpus / 2).clamp(2, 8)
-}
-
 fn main() -> eyre::Result<()> {
     let _ = ethrex_metrics::init_boot_instant();
     let (CLI { opts, command, .. }, runtime_config) = CLI::parse_with_config()?;
+
+    // Dispatch synchronous read-only `ethrex doctor` BEFORE Rayon/Tokio threadpool setup so
+    // invalid runtime env vars (`TOKIO_WORKER_THREADS=0`, excessive `RAYON_NUM_THREADS`, etc.)
+    // are reported cleanly inside `doctor`'s structured report (including `--json`).
+    if let Some(ethrex::cli::Subcommand::Doctor {
+        datadir,
+        json,
+        resolved_config,
+        ..
+    }) = command
+    {
+        return ethrex::doctor::run_doctor(ethrex::doctor::DoctorInputs {
+            effective_opts: opts,
+            doctor_datadir: datadir,
+            config_status: resolved_config,
+            runtime_config,
+            json,
+        });
+    }
+
+    // Apply typed `[storage.ethrexdb]` process-wide defaults before any execution or storage work
+    // begins (explicit `ETHREX_IRA_ARENA` / `ETHREXDB_TIGHT_STREAM` env vars still take precedence).
+    if let Some(ira_arena) = opts.ethrexdb_config.ira_arena {
+        ethrex_storage::set_ira_arena_default(ira_arena);
+    }
+    if let Some(tight_stream) = opts.ethrexdb_config.tight_stream {
+        ethrex_vm::set_ethrexdb_tight_stream_default(tight_stream);
+    }
 
     let fast_cpus = ethrex_common::utils::effective_fast_cpus();
     let rayon_threads = resolve_rayon_thread_count(
@@ -501,12 +472,13 @@ fn resolve_implicit_l1_is_ethrexdb(opts: &ethrex::cli::Options) -> bool {
         &genesis,
         opts.dev,
     );
-    ethrex::labs_self_heal::resolve_l1_storage_policy(
+    ethrex::labs_self_heal::resolve_l1_storage_policy_with_config(
         &effective_datadir,
         is_memory_datadir(&effective_datadir),
         None,
         &opts.syncmode,
         opts.dev,
+        &opts.self_heal_config,
     )
     .is_ok_and(|policy| policy.backend == "ethrexdb")
 }

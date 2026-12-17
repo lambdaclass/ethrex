@@ -17,6 +17,7 @@ Commands:
   compute-state-root  Compute the state root from a genesis file
   check-db            Check the database for consistency (run it on a stopped node)
   repl                Interactive REPL for Ethereum JSON-RPC
+  doctor              Run read-only host, storage, and configuration health diagnostics
   help                Print this message or the help of the given subcommand(s)
 
 Options:

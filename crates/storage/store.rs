@@ -2201,6 +2201,32 @@ pub fn code_cache_size_for(memory_limit: Option<usize>) -> u64 {
     }
 }
 
+/// Host and container memory limits observed by ethrex at runtime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostMemoryInfo {
+    /// Physical host RAM from `/proc/meminfo` (`MemTotal`), if readable.
+    pub physical_bytes: Option<usize>,
+    /// Effective cgroup v2 (`memory.max`) or v1 (`memory.limit_in_bytes`) limit, if set.
+    pub cgroup_limit_bytes: Option<usize>,
+    /// Effective memory ceiling (`min(physical_bytes, cgroup_limit_bytes)`).
+    pub effective_limit_bytes: Option<usize>,
+}
+
+/// Detects physical host RAM, cgroup memory limit, and effective memory ceiling.
+pub fn host_memory_info() -> HostMemoryInfo {
+    let physical_bytes = physical_memory_bytes();
+    let cgroup_limit_bytes = cgroup_memory_limit_bytes();
+    let effective_limit_bytes = match (physical_bytes, cgroup_limit_bytes) {
+        (Some(phys), Some(cg)) => Some(phys.min(cg)),
+        (phys, cg) => phys.or(cg),
+    };
+    HostMemoryInfo {
+        physical_bytes,
+        cgroup_limit_bytes,
+        effective_limit_bytes,
+    }
+}
+
 /// `MemTotal` from `/proc/meminfo`, in bytes.
 fn physical_memory_bytes() -> Option<usize> {
     let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
@@ -2270,11 +2296,66 @@ fn cgroup_limit_up_to_root(mount: &Path, relative: &str, file: &str) -> Option<u
     }
 }
 
+/// Explicit I/O backend selection for EthrexDB (`[storage.ethrexdb].io_backend`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EthrexDbIoBackend {
+    /// Portable synchronous POSIX pread/pwrite I/O.
+    Posix,
+    /// Linux buffered `io_uring` (fail-closed if `io_uring_setup` is unavailable).
+    UringBuffered,
+    /// Linux `O_DIRECT` `io_uring` (fail-closed if `io_uring_setup` / `O_DIRECT` is unavailable).
+    UringDirect,
+}
+
+impl EthrexDbIoBackend {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Posix => "posix",
+            Self::UringBuffered => "uring-buffered",
+            Self::UringDirect => "uring-direct",
+        }
+    }
+}
+
+/// Typed EthrexDB operational tuning defaults (populated from `ethrex.toml` `[storage.ethrexdb]`).
+///
+/// Every field is optional; when `None`, the built-in default applies. Explicit `ETHREXDB_*` /
+/// `ETHREX_IRA_ARENA` environment variables always take precedence over values in this struct.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct EthrexDbConfig {
+    /// EthrexDB page cache size in bytes (`ETHREXDB_CACHE_BYTES`).
+    pub cache_bytes: Option<usize>,
+    /// `io_uring` worker thread count (`ETHREXDB_WORKERS`).
+    pub workers: Option<usize>,
+    /// Explicit I/O backend (`ETHREXDB_IO_BACKEND`).
+    pub io_backend: Option<EthrexDbIoBackend>,
+    /// Request `O_DIRECT` `io_uring` (`ETHREXDB_DIRECT_IO`).
+    pub direct_io: Option<bool>,
+    /// Enable/disable the EthrexDB bytecode slab (`ETHREXDB_CODE_SLAB`).
+    pub code_slab: Option<bool>,
+    /// External bytecode slab file path (`ETHREXDB_CODE_SLAB_PATH`).
+    pub code_slab_path: Option<PathBuf>,
+    /// Enable/disable the 1-hop `.lidx` leaf directory sidecar (`ETHREXDB_LIDX`).
+    pub lidx: Option<bool>,
+    /// Enable/disable background `.sflt` Ribbon filter auto-build (`ETHREXDB_AUTO_SFLT`).
+    pub auto_sflt: Option<bool>,
+    /// Custom `.sflt` storage slot filter sidecar path (`ETHREXDB_SFLT_PATH`).
+    pub sflt_path: Option<PathBuf>,
+    /// Pin the base snapshot in memory (`ETHREXDB_PIN_BASE_SNAPSHOT`).
+    pub pin_base_snapshot: Option<bool>,
+    /// Flat state cache budget in MiB (`ETHREXDB_FLAT_CACHE_MIB`).
+    pub flat_cache_mib: Option<usize>,
+    /// Enable tight streaming flush threshold in LEVM (`ETHREXDB_TIGHT_STREAM`).
+    pub tight_stream: Option<bool>,
+    /// Enable/disable the Ira shared read arena (`ETHREX_IRA_ARENA`).
+    pub ira_arena: Option<bool>,
+}
+
 /// Tunable configuration for [`Store::new_with_config`] and related constructors.
 ///
 /// Use [`StoreConfig::default()`] for production-tuned defaults; callers that
 /// don't need to override anything should keep calling [`Store::new`] directly.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct StoreConfig {
     /// Size in bytes of the RocksDB shared block cache. With
     /// `cache_index_and_filter_blocks` enabled (the ethrex default), this is
@@ -2289,6 +2370,9 @@ pub struct StoreConfig {
     /// blocks — that is the backpressure that throttles `newPayload`.
     /// Clamped to `max(1)` at construction (0 would make a rendezvous channel).
     pub persist_channel_capacity: usize,
+    /// Typed EthrexDB operational defaults loaded from `ethrex.toml` `[storage.ethrexdb]`.
+    /// Environment variables (`ETHREXDB_*`) take precedence when set.
+    pub ethrexdb: EthrexDbConfig,
 }
 
 impl StoreConfig {
@@ -2301,6 +2385,7 @@ impl StoreConfig {
             rocksdb_block_cache_size,
             code_cache_size: None,
             persist_channel_capacity: DEFAULT_PERSIST_CHANNEL_CAPACITY,
+            ethrexdb: EthrexDbConfig::default(),
         }
     }
 }
@@ -9848,18 +9933,24 @@ impl Store {
                 code_cache_size_for(memory_limit)
             }
         });
+        let flat_cache_mib_config = config.ethrexdb.flat_cache_mib;
         let mut store = Self::open_with_config(path, engine_type, config)?;
         // Nothing has read through the store yet, so the cache is still empty.
         store.account_code_cache = Arc::new(ShardedCodeCache::new(code_cache_size));
         info!(cache_bytes = code_cache_size, "sized bytecode cache");
         // In-memory stores serve tests and tools, which opt in to the flat state cache.
         if engine_type != EngineType::InMemory {
-            store.flat_state_cache_budget = if is_ethrexdb
-                && let Ok(mib_str) = std::env::var("ETHREXDB_FLAT_CACHE_MIB")
-                && let Ok(mib) = mib_str.trim().parse::<usize>()
-            {
+            let flat_cache_mib_override = if is_ethrexdb {
+                std::env::var("ETHREXDB_FLAT_CACHE_MIB")
+                    .ok()
+                    .and_then(|s| s.trim().parse::<usize>().ok())
+                    .or(flat_cache_mib_config)
+            } else {
+                None
+            };
+            store.flat_state_cache_budget = if let Some(mib) = flat_cache_mib_override {
                 let total = mib.saturating_mul(1024 * 1024);
-                let slot_bytes = (total * 3) / 4;
+                let slot_bytes = (total / 4).saturating_mul(3);
                 FlatStateCacheBudget {
                     slot_bytes,
                     account_bytes: total.saturating_sub(slot_bytes),
@@ -9997,7 +10088,11 @@ impl Store {
             }
             #[cfg(feature = "ethrexdb")]
             EngineType::EthrexDbHybrid => {
-                let hybrid = EthrexDbHybridBackend::open(&path, config.rocksdb_block_cache_size)?;
+                let hybrid = EthrexDbHybridBackend::open_with_config(
+                    &path,
+                    config.rocksdb_block_cache_size,
+                    &config.ethrexdb,
+                )?;
                 let backend: Arc<dyn StorageBackend> = Arc::new(hybrid);
                 let mut store = Self::from_backend(
                     backend,
@@ -25306,6 +25401,329 @@ pub fn inspect_rocksdb_identity_components_read_only(
     }
 }
 
+/// Strictly read-only validation of RocksDB's stored genesis header, durable head recovery
+/// (`FLUSHED_UPTO_KEY` + canonical header/body walk), and forkchoice pointers (`SafeBlockNumber` /
+/// `FinalizedBlockNumber`) for `ethrex doctor` (mirrors `Store::add_initial_state_inner` +
+/// `Store::anchor_to_durable_head` without locks or writes, regardless of
+/// `--skip-genesis-validation`).
+///
+/// Returns `Ok(Some(recovered_durable_head))` when `LatestBlockNumber` is populated so callers can
+/// pass the recovered durable height directly into `validate_v2_reconcile_head_read_only`.
+pub fn validate_rocksdb_genesis_header_read_only(path: &Path) -> Result<Option<u64>, StoreError> {
+    #[cfg(feature = "rocksdb")]
+    {
+        let has_current = path.join("CURRENT").try_exists().map_err(|e| {
+            StoreError::Custom(format!(
+                "failed to stat {}/CURRENT during read-only genesis header check: {e}",
+                path.display()
+            ))
+        })?;
+        if !has_current {
+            return Ok(None);
+        }
+        let backend = RocksDBBackend::open_read_only(path)?;
+        let view = backend.begin_snapshot_read()?;
+
+        let existing_latest = match view.get(
+            CHAIN_DATA,
+            &chain_data_key(ChainDataIndex::LatestBlockNumber),
+        )? {
+            Some(bytes) => Some(decode_block_number(bytes)?),
+            None => None,
+        };
+        let canonical_zero = match view.get(CANONICAL_BLOCK_HASHES, &0u64.to_le_bytes())? {
+            Some(bytes) => Some(H256::decode(&bytes)?),
+            None => None,
+        };
+
+        let stored_genesis_header = match canonical_zero {
+            Some(hash) => match view.get(HEADERS, &encode_h256_rlp_stack(hash))? {
+                Some(bytes) => {
+                    let header = BlockHeader::decode(&bytes)?;
+                    if header.number != 0 || header.hash() != hash {
+                        return Err(StoreError::Custom(format!(
+                            "corrupt stored genesis header in {}: number={} hash={:#x} (expected number=0 hash={hash:#x})",
+                            path.display(),
+                            header.number,
+                            header.hash()
+                        )));
+                    }
+                    Some(header)
+                }
+                None => None,
+            },
+            None => None,
+        };
+
+        if stored_genesis_header.is_none() && existing_latest.is_some() {
+            return Err(StoreError::Custom(
+                "inconsistent existing database: LatestBlockNumber present without stored genesis header"
+                    .to_string(),
+            ));
+        }
+        if canonical_zero.is_some() && stored_genesis_header.is_none() {
+            return Err(StoreError::Custom(format!(
+                "inconsistent existing database {}: canonical block 0 hash exists without stored genesis header",
+                path.display()
+            )));
+        }
+
+        // Mirror `Store::anchor_to_durable_head`: validate `FLUSHED_UPTO_KEY` decoding, confirm a
+        // resolvable durable head header (and body via canonical lookup hash when marker present),
+        // and decode persisted `SafeBlockNumber` / `FinalizedBlockNumber` pointers.
+        let marker = match view.get(MISC_VALUES, FLUSHED_UPTO_KEY)? {
+            Some(bytes) => Some(decode_block_number(bytes)?),
+            None => None,
+        };
+        let recovered_head = if let Some(latest) = existing_latest {
+            let mut head = match marker {
+                Some(flushed) => flushed.min(latest),
+                None => latest,
+            };
+            loop {
+                let canonical_hash = match view.get(CANONICAL_BLOCK_HASHES, &head.to_le_bytes())? {
+                    Some(bytes) => Some(H256::decode(&bytes)?),
+                    None => None,
+                };
+                let resolved = match canonical_hash {
+                    Some(hash) => match view.get(HEADERS, &encode_h256_rlp_stack(hash))? {
+                        Some(bytes) => {
+                            let _hdr = BlockHeader::decode(&bytes)?;
+                            Some(hash)
+                        }
+                        None => None,
+                    },
+                    None => None,
+                };
+                match resolved {
+                    Some(canon_hash) => {
+                        if marker.is_some() && head > 0 {
+                            let hash_key = canon_hash.encode_to_vec();
+                            let has_body = view.get(BODIES, &hash_key)?.is_some();
+                            if !has_body {
+                                head -= 1;
+                                continue;
+                            }
+                        }
+                        break;
+                    }
+                    None if marker.is_none() || head == 0 => {
+                        return Err(StoreError::MissingLatestBlockNumber);
+                    }
+                    None => {
+                        head -= 1;
+                    }
+                }
+            }
+            // Startup unconditionally decodes both forkchoice pointers at `store.rs:18579-18593`.
+            let _ = view
+                .get(CHAIN_DATA, &chain_data_key(ChainDataIndex::SafeBlockNumber))?
+                .map(decode_block_number)
+                .transpose()?;
+            let _ = view
+                .get(
+                    CHAIN_DATA,
+                    &chain_data_key(ChainDataIndex::FinalizedBlockNumber),
+                )?
+                .map(decode_block_number)
+                .transpose()?;
+            Some(head)
+        } else {
+            None
+        };
+        Ok(recovered_head)
+    }
+    #[cfg(not(feature = "rocksdb"))]
+    {
+        let _ = path;
+        Ok(None)
+    }
+}
+
+/// Strictly read-only mirror of `Store::reconcile_v2_head_on_startup` header/root validation for
+/// `ethrex doctor` (catches missing `ethrexdb.dat` beside a populated RocksDB genesis as well as
+/// retained EthrexDB heads whose RocksDB header/state_root is missing or disagrees).
+pub fn validate_v2_reconcile_head_read_only(
+    path: &Path,
+    retained_head: Option<(u64, H256, H256)>,
+    recovered_rocks_latest: Option<u64>,
+) -> Result<(), StoreError> {
+    #[cfg(feature = "rocksdb")]
+    {
+        let has_current = path.join("CURRENT").try_exists().map_err(|e| {
+            StoreError::Custom(format!(
+                "failed to stat {}/CURRENT during read-only v2 head reconciliation check: {e}",
+                path.display()
+            ))
+        })?;
+        if !has_current {
+            return Ok(());
+        }
+        let backend = RocksDBBackend::open_read_only(path)?;
+        let view = backend.begin_snapshot_read()?;
+        let rocks_latest = match recovered_rocks_latest {
+            Some(h) => h,
+            None => {
+                let Some(latest_bytes) = view.get(
+                    CHAIN_DATA,
+                    &chain_data_key(ChainDataIndex::LatestBlockNumber),
+                )?
+                else {
+                    return Ok(());
+                };
+                decode_block_number(latest_bytes)?
+            }
+        };
+        if read_canonical_hash_bounded(view.as_ref(), rocks_latest, rocks_latest)?.is_none() {
+            return Ok(());
+        }
+        // When `ethrexdb.dat` is absent, startup creates an empty v6 state file anchored at
+        // `(0, H256::zero(), EMPTY_TRIE_HASH)`.
+        let (d_num, d_hash, d_root) =
+            retained_head.unwrap_or((0, H256::zero(), *ethrex_common::constants::EMPTY_TRIE_HASH));
+        let (target_num, target_hash, target_header) = if d_num == 0 && d_hash == H256::zero() {
+            let Some(gen_hash) = read_canonical_hash_bounded(view.as_ref(), rocks_latest, 0)?
+            else {
+                return Ok(());
+            };
+            let Some(gen_hdr_bytes) = view.get(HEADERS, &encode_h256_rlp_stack(gen_hash))? else {
+                return Err(StoreError::Custom(
+                    "reconcile_v2_head_on_startup: genesis header missing in RocksDB".to_string(),
+                ));
+            };
+            let gen_hdr = BlockHeader::decode(&gen_hdr_bytes)?;
+            let gen_computed_hash = gen_hdr.compute_block_hash(&ethrex_crypto::NativeCrypto);
+            if gen_hdr.number != 0 || gen_computed_hash != gen_hash || gen_hdr.state_root != d_root
+            {
+                return Err(StoreError::Custom(format!(
+                    "reconcile_v2_head_on_startup: empty EthrexDB root {d_root:#x} disagrees with RocksDB genesis ({}, computed={gen_computed_hash:#x}, expected={gen_hash:#x}, root={:#x})",
+                    gen_hdr.number, gen_hdr.state_root
+                )));
+            }
+            (0u64, gen_hash, gen_hdr)
+        } else {
+            let Some(hdr_bytes) = view.get(HEADERS, &encode_h256_rlp_stack(d_hash))? else {
+                return Err(StoreError::Custom(format!(
+                    "reconcile_v2_head_on_startup: EthrexDB durable head block {d_num} ({d_hash:#x}) header missing in RocksDB"
+                )));
+            };
+            let hdr = BlockHeader::decode(&hdr_bytes)?;
+            let computed_hash = hdr.compute_block_hash(&ethrex_crypto::NativeCrypto);
+            if hdr.number != d_num || hdr.state_root != d_root || computed_hash != d_hash {
+                return Err(StoreError::Custom(format!(
+                    "reconcile_v2_head_on_startup: EthrexDB durable head ({d_num}, {d_hash:#x}, {d_root:#x}) disagrees with RocksDB header ({}, {computed_hash:#x}, {:#x})",
+                    hdr.number, hdr.state_root
+                )));
+            }
+            (d_num, d_hash, hdr)
+        };
+
+        // Mirror `reconcile_v2_head_on_startup:8782-8894` fallible read-only checks (intermediate
+        // replayable-lag canonical mapping reads when `!force_rewind` + bounded 4096-step fork
+        // ancestor walk).
+        let force_rewind = std::env::var("ETHREX_STARTUP_REWIND_TO_DURABLE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "on" | "ON"));
+        let target_is_canonical =
+            read_canonical_hash_bounded(view.as_ref(), rocks_latest, target_num)?
+                == Some(target_hash);
+        if rocks_latest > target_num && target_is_canonical && !force_rewind {
+            let flushed_ok = match view.get(MISC_VALUES, FLUSHED_UPTO_KEY)? {
+                Some(bytes) => decode_block_number(bytes)? >= rocks_latest,
+                None => true,
+            };
+            if flushed_ok {
+                let mut prev_replay_hash = target_hash;
+                for n in (target_num + 1)..=rocks_latest {
+                    let Some(h) = read_canonical_hash_bounded(view.as_ref(), rocks_latest, n)?
+                    else {
+                        break;
+                    };
+                    let key = encode_h256_rlp_stack(h);
+                    let Some(hdr_bytes) = view.get(HEADERS, &key)? else {
+                        break;
+                    };
+                    if view.get(BODIES, &key)?.is_none() {
+                        break;
+                    }
+                    let Ok(hdr) = BlockHeader::decode(&hdr_bytes) else {
+                        break;
+                    };
+                    if hdr.number != n
+                        || hdr.parent_hash != prev_replay_hash
+                        || hdr.compute_block_hash(&ethrex_crypto::NativeCrypto) != h
+                    {
+                        break;
+                    }
+                    prev_replay_hash = h;
+                }
+            }
+        }
+        if !target_is_canonical {
+            const MAX_FORK_RECONCILE_WALK: usize = 4096;
+            let mut walked = 0usize;
+            let mut cursor_num = target_header.number;
+            let mut cursor_parent = target_header.parent_hash;
+            let mut cursor_hash = target_hash;
+            loop {
+                if walked >= MAX_FORK_RECONCILE_WALK {
+                    return Err(StoreError::Custom(format!(
+                        "reconcile_v2_head_on_startup: EthrexDB durable head {target_num} ({target_hash:#x}) did not link to RocksDB canonical chain within {MAX_FORK_RECONCILE_WALK} blocks"
+                    )));
+                }
+                walked += 1;
+                if cursor_num == 0 {
+                    if let Some(existing_genesis) =
+                        read_canonical_hash_bounded(view.as_ref(), rocks_latest, 0)?
+                        && existing_genesis != cursor_hash
+                    {
+                        return Err(StoreError::IncompatibleChainConfig);
+                    }
+                    break;
+                }
+                let parent_hash = cursor_parent;
+                let parent_num = cursor_num - 1;
+                if read_canonical_hash_bounded(view.as_ref(), rocks_latest, parent_num)?
+                    == Some(parent_hash)
+                {
+                    break;
+                }
+                if parent_num == 0
+                    && let Some(existing_genesis) =
+                        read_canonical_hash_bounded(view.as_ref(), rocks_latest, 0)?
+                    && existing_genesis != parent_hash
+                {
+                    return Err(StoreError::IncompatibleChainConfig);
+                }
+                let Some(parent_bytes) = view.get(HEADERS, &encode_h256_rlp_stack(parent_hash))?
+                else {
+                    return Err(StoreError::Custom(format!(
+                        "reconcile_v2_head_on_startup: missing ancestor header {parent_num} ({parent_hash:#x}) while reconciling EthrexDB durable head"
+                    )));
+                };
+                let parent_hdr = BlockHeader::decode(&parent_bytes)?;
+                let parent_computed_hash =
+                    parent_hdr.compute_block_hash(&ethrex_crypto::NativeCrypto);
+                if parent_hdr.number != parent_num || parent_computed_hash != parent_hash {
+                    return Err(StoreError::Custom(format!(
+                        "reconcile_v2_head_on_startup: ancestor header identity mismatch: expected ({parent_num}, {parent_hash:#x}), loaded ({}, {parent_computed_hash:#x})",
+                        parent_hdr.number
+                    )));
+                }
+                cursor_num = parent_num;
+                cursor_parent = parent_hdr.parent_hash;
+                cursor_hash = parent_hash;
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(feature = "rocksdb"))]
+    {
+        let _ = (path, retained_head, recovered_rocks_latest);
+        Ok(())
+    }
+}
+
 /// Inspects readable RocksDB chain ID and canonical genesis hash strictly read-only without
 /// consulting `metadata.json`. Used both by [`inspect_db_identity_read_only`] (after schema
 /// validation) and by callers requiring both identity fields to decode cleanly.
@@ -25330,6 +25748,27 @@ pub fn verify_ethrexdb_head_ancestry_read_only(
     d_hash: H256,
     d_root: H256,
     expected_genesis_hash: H256,
+) -> Result<(), StoreError> {
+    verify_ethrexdb_head_ancestry_at_latest_read_only(
+        path,
+        d_num,
+        d_hash,
+        d_root,
+        expected_genesis_hash,
+        None,
+    )
+}
+
+/// Variant of [`verify_ethrexdb_head_ancestry_read_only`] that bounds canonical lookups to an
+/// already-recovered durable RocksDB height (`recovered_rocks_latest`), matching startup after
+/// `anchor_to_durable_head` truncates stale canonical entries above the recovered head.
+pub fn verify_ethrexdb_head_ancestry_at_latest_read_only(
+    path: &Path,
+    d_num: u64,
+    d_hash: H256,
+    d_root: H256,
+    expected_genesis_hash: H256,
+    recovered_rocks_latest: Option<u64>,
 ) -> Result<(), StoreError> {
     if d_hash.is_zero() {
         // Only a positively empty bootstrap database (block 0, zero hash, zero or empty-trie root)
@@ -25366,17 +25805,22 @@ pub fn verify_ethrexdb_head_ancestry_read_only(
         }
         let backend = RocksDBBackend::open_read_only(path)?;
         let view = backend.begin_snapshot_read()?;
-        let Some(latest_bytes) = view.get(
-            CHAIN_DATA,
-            &chain_data_key(ChainDataIndex::LatestBlockNumber),
-        )?
-        else {
-            return Err(StoreError::Custom(format!(
-                "inconclusive ethrexdb ancestry: missing LatestBlockNumber in {} for nonzero head #{d_num} ({d_hash:#x})",
-                path.display()
-            )));
+        let rocks_latest = match recovered_rocks_latest {
+            Some(h) => h,
+            None => {
+                let Some(latest_bytes) = view.get(
+                    CHAIN_DATA,
+                    &chain_data_key(ChainDataIndex::LatestBlockNumber),
+                )?
+                else {
+                    return Err(StoreError::Custom(format!(
+                        "inconclusive ethrexdb ancestry: missing LatestBlockNumber in {} for nonzero head #{d_num} ({d_hash:#x})",
+                        path.display()
+                    )));
+                };
+                decode_block_number(latest_bytes)?
+            }
         };
-        let rocks_latest = decode_block_number(latest_bytes)?;
         if read_canonical_hash_bounded(view.as_ref(), rocks_latest, d_num)? == Some(d_hash) {
             return Ok(());
         }
@@ -25419,7 +25863,13 @@ pub fn verify_ethrexdb_head_ancestry_read_only(
     }
     #[cfg(not(feature = "rocksdb"))]
     {
-        let _ = (path, d_num, d_hash, expected_genesis_hash);
+        let _ = (
+            path,
+            d_num,
+            d_hash,
+            expected_genesis_hash,
+            recovered_rocks_latest,
+        );
         Ok(())
     }
 }

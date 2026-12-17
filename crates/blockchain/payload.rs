@@ -8082,8 +8082,9 @@ mod payload_lifecycle_tests {
             rocksdb_block_cache_size: 32 * 1024 * 1024,
             ..Default::default()
         };
-        let mut store_off = Store::new_with_config(dir_off.path(), EngineType::EthrexDbHybrid, cfg)
-            .expect("open store_off");
+        let mut store_off =
+            Store::new_with_config(dir_off.path(), EngineType::EthrexDbHybrid, cfg.clone())
+                .expect("open store_off");
         let mut store_on = Store::new_with_config(dir_on.path(), EngineType::EthrexDbHybrid, cfg)
             .expect("open store_on");
         store_off
@@ -8447,8 +8448,9 @@ mod payload_lifecycle_tests {
             rocksdb_block_cache_size: 32 * 1024 * 1024,
             ..Default::default()
         };
-        let mut store_off = Store::new_with_config(dir_off.path(), EngineType::EthrexDbHybrid, cfg)
-            .expect("open store_off");
+        let mut store_off =
+            Store::new_with_config(dir_off.path(), EngineType::EthrexDbHybrid, cfg.clone())
+                .expect("open store_off");
         let mut store_on = Store::new_with_config(dir_on.path(), EngineType::EthrexDbHybrid, cfg)
             .expect("open store_on");
         store_off

@@ -5611,6 +5611,52 @@ pub fn set_persistent_worker_start_hook(_hook: fn()) -> bool {
     false
 }
 
+/// Process-wide typed default for EthrexDB tight streaming flush threshold
+/// (`0 = unset`, `1 = false`, `2 = true`), populated from `ethrex.toml`
+/// `[storage.ethrexdb].tight_stream`.
+static ETHREXDB_TIGHT_STREAM_CONFIG_DEFAULT: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
+
+/// Sets the process-wide default for EthrexDB tight streaming flush threshold from typed
+/// configuration (`ethrex.toml` `[storage.ethrexdb].tight_stream`). Explicit
+/// `ETHREXDB_TIGHT_STREAM` environment variables always take precedence.
+pub fn set_ethrexdb_tight_stream_default(enabled: bool) {
+    ETHREXDB_TIGHT_STREAM_CONFIG_DEFAULT.store(
+        if enabled { 2 } else { 1 },
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+#[inline]
+fn ethrexdb_tight_stream_enabled() -> bool {
+    #[cfg(feature = "ethrexdb")]
+    {
+        static ENV_TIGHT_STREAM: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+        if let Some(env_val) = *ENV_TIGHT_STREAM.get_or_init(|| {
+            std::env::var("ETHREXDB_TIGHT_STREAM")
+                .ok()
+                .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "on" | "ON"))
+        }) {
+            return env_val;
+        }
+        match ETHREXDB_TIGHT_STREAM_CONFIG_DEFAULT.load(std::sync::atomic::Ordering::Relaxed) {
+            1 => return false,
+            2 => return true,
+            _ => {}
+        }
+        static ENV_BACKEND_ETHREXDB: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENV_BACKEND_ETHREXDB.get_or_init(|| {
+            std::env::var("ETHREX_STORAGE_BACKEND")
+                .ok()
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("ethrexdb"))
+        })
+    }
+    #[cfg(not(feature = "ethrexdb"))]
+    {
+        false
+    }
+}
+
 /// Eagerly initializes process-wide LEVM execution and warming runtime structures (CPU topology,
 /// secp256k1 order constants, persistent warming thread pools, streaming receipts hasher thread,
 /// and callable-stub bytecode hash) at node startup so the first `engine_newPayload` incurs zero
@@ -15903,24 +15949,7 @@ impl LEVM {
             }
 
             let remaining_txs = n_txs.saturating_sub(tx_idx + 1);
-            let tight_stream = {
-                #[cfg(feature = "ethrexdb")]
-                {
-                    static TIGHT_STREAM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                    *TIGHT_STREAM.get_or_init(|| {
-                        if let Ok(v) = std::env::var("ETHREXDB_TIGHT_STREAM") {
-                            return matches!(v.trim(), "1" | "true" | "TRUE" | "on" | "ON");
-                        }
-                        std::env::var("ETHREX_STORAGE_BACKEND")
-                            .ok()
-                            .is_some_and(|v| v.trim().eq_ignore_ascii_case("ethrexdb"))
-                    })
-                }
-                #[cfg(not(feature = "ethrexdb"))]
-                {
-                    false
-                }
-            };
+            let tight_stream = ethrexdb_tight_stream_enabled();
             let flush_threshold = if tight_stream {
                 if remaining_txs <= 16 { 0 } else { 1 }
             } else if remaining_txs <= 16 {

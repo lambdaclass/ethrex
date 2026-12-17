@@ -1353,13 +1353,14 @@ fn is_directory_form_path_str(raw: &str) -> bool {
 /// `--authrpc.jwtsecret`, `node.key`, and `--ipcpath` (checking equality, ancestor/descendant
 /// nesting, AND existing hard-link `(dev, ino)` identity) before any destructive wipe or
 /// EthrexDB open. Shared by L1 startup AND offline `import` / `import-bench` commands.
-pub(crate) fn validate_external_code_slab_collisions(
+pub(crate) fn validate_external_code_slab_collisions_with_config(
     datadir: &Path,
     jwt_secret_path: &str,
     ipc_path: Option<&Path>,
+    ethrexdb_cfg: &ethrex_storage::EthrexDbConfig,
 ) -> eyre::Result<()> {
     let external_slab_paths: Vec<PathBuf> =
-        ethrex_storage::configured_external_code_slab_paths(datadir)?
+        ethrex_storage::configured_external_code_slab_paths_with_config(datadir, ethrexdb_cfg)?
             .into_iter()
             .map(|p| normalize_path_for_collision_check(&p))
             .collect();
@@ -1746,15 +1747,16 @@ pub async fn init_l1(
             "Address family mismatch between --p2p.addr ({p2p_ip}) and --nat.extip ({nat_ip})"
         ));
     }
-    ethrex_storage::validate_ethrexdb_io_env()?;
+    ethrex_storage::validate_ethrexdb_io_config(&opts.ethrexdb_config)?;
 
-    let storage_policy = crate::labs_self_heal::resolve_l1_storage_policy(
+    let storage_policy = crate::labs_self_heal::resolve_l1_storage_policy_with_config(
         &datadir,
         is_memory_datadir(&datadir),
         opts.storage_backend
             .map(crate::cli::StorageBackendArg::as_str),
         &opts.syncmode,
         opts.dev,
+        &opts.self_heal_config,
     )?;
     let requested_backend = storage_policy.backend;
     let requested_epoch = storage_policy.data_epoch.clone();
@@ -1788,7 +1790,10 @@ pub async fn init_l1(
     }
 
     if requested_backend == "ethrexdb" && !is_memory_datadir(&datadir) {
-        ethrex_storage::probe_ethrexdb_io_capabilities(&datadir)?;
+        ethrex_storage::probe_ethrexdb_io_capabilities_with_config(
+            &datadir,
+            &opts.ethrexdb_config,
+        )?;
     }
 
     // Reject `--ipcpath` colliding with any reserved storage/identity artifact OR nested inside a
@@ -1804,10 +1809,11 @@ pub async fn init_l1(
     // `--authrpc.jwtsecret`, `node.key`, and `--ipcpath` ONLY when EthrexDB is selected so
     // RocksDB startup is unaffected by unused `ETHREXDB_CODE_SLAB_PATH`.
     if requested_backend == "ethrexdb" && !is_memory_datadir(&datadir) {
-        validate_external_code_slab_collisions(
+        validate_external_code_slab_collisions_with_config(
             &datadir,
             &opts.authrpc_jwtsecret,
             opts.ipc_path.as_deref(),
+            &opts.ethrexdb_config,
         )?;
     }
 
@@ -1930,6 +1936,7 @@ pub async fn init_l1(
     // it once and logs the derivation.
     let store_config = StoreConfig {
         code_cache_size: opts.code_cache_size,
+        ethrexdb: opts.ethrexdb_config.clone(),
         ..opts
             .rocksdb_block_cache_size
             .map(StoreConfig::with_rocksdb_block_cache_size)
@@ -1958,7 +1965,7 @@ pub async fn init_l1(
             }
         }
     };
-    let mut store_result = open_l1_store(genesis.clone(), store_config).await;
+    let mut store_result = open_l1_store(genesis.clone(), store_config.clone()).await;
     if let Err(ref err) = store_result
         && crate::labs_self_heal::maybe_reset_on_corrupt_open_error_with_identity(
             err,
@@ -1969,7 +1976,7 @@ pub async fn init_l1(
             &expected_identity,
         )?
     {
-        store_result = open_l1_store(genesis.clone(), store_config).await;
+        store_result = open_l1_store(genesis.clone(), store_config.clone()).await;
     }
     let mut store = match store_result {
         Ok(store) => store,
@@ -2360,6 +2367,198 @@ pub async fn init_l1(
         blockchain,
         p2p_context,
     ))
+}
+
+/// Strictly read-only subset of `validate_existing_identity_files` + `--ipcpath` reserved-artifact
+/// collision checks for `ethrex doctor` (never creates files or probes directory writability via
+/// temp files).
+pub(crate) fn validate_reserved_identity_and_ipc_paths_readonly(
+    datadir: &Path,
+    jwt_secret_path: &str,
+    ipc_path: Option<&Path>,
+) -> eyre::Result<()> {
+    if is_directory_form_path_str(jwt_secret_path) {
+        eyre::bail!(
+            "Invalid --authrpc.jwtsecret '{jwt_secret_path}': must specify a file path, not a directory"
+        );
+    }
+    if !is_memory_datadir(datadir) {
+        let key_path = datadir.join("node.key");
+        let norm_key = normalize_path_for_collision_check(&key_path);
+        let norm_jwt = normalize_path_for_collision_check(Path::new(jwt_secret_path));
+        if norm_key == norm_jwt {
+            eyre::bail!(
+                "--authrpc.jwtsecret ({jwt_secret_path}) cannot point to the node identity key path {}",
+                key_path.display()
+            );
+        }
+        reject_datadir_artifact_collision(
+            "--authrpc.jwtsecret",
+            Path::new(jwt_secret_path),
+            datadir,
+            true,
+        )?;
+        if let Some(ipc) = ipc_path {
+            reject_datadir_artifact_collision("--ipcpath", ipc, datadir, false)?;
+        }
+        match fs::symlink_metadata(&key_path) {
+            Ok(sym_meta) if sym_meta.file_type().is_symlink() => {
+                let first_hop = fs::read_link(&key_path).map_err(|e| {
+                    eyre::eyre!(
+                        "Failed to read node identity key symlink {}: {e}",
+                        key_path.display()
+                    )
+                })?;
+                let hop_path = if first_hop.is_absolute() {
+                    first_hop
+                } else {
+                    datadir.join(first_hop)
+                };
+                reject_datadir_artifact_collision("node.key symlink", &hop_path, datadir, false)?;
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                eyre::bail!(
+                    "Failed to inspect node identity key path {}: {e}",
+                    key_path.display()
+                );
+            }
+        }
+        match fs::read(&key_path) {
+            Ok(bytes) => {
+                SecretKey::from_slice(&bytes).map_err(|e| {
+                    eyre::eyre!(
+                        "Invalid existing node identity key at {}: {e}",
+                        key_path.display()
+                    )
+                })?;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if fs::symlink_metadata(&key_path).is_ok() {
+                    eyre::bail!(
+                        "Existing node identity key path {} is a dangling symlink",
+                        key_path.display()
+                    );
+                }
+            }
+            Err(err) => {
+                eyre::bail!(
+                    "Failed to read existing node identity key at {}: {err}",
+                    key_path.display()
+                );
+            }
+        }
+    }
+    match fs::read_to_string(jwt_secret_path) {
+        Ok(contents) => {
+            let trimmed = contents
+                .strip_prefix("0x")
+                .unwrap_or(&contents)
+                .trim_end_matches('\n');
+            let secret = hex::decode(trimmed).map_err(|e| {
+                eyre::eyre!("Invalid hex in existing JWT secret file {jwt_secret_path}: {e}")
+            })?;
+            if secret.len() != crate::decode::JWT_SECRET_LEN {
+                eyre::bail!(
+                    "Invalid existing JWT secret file {jwt_secret_path}: must be {} bytes ({} hex characters), got {} bytes",
+                    crate::decode::JWT_SECRET_LEN,
+                    crate::decode::JWT_SECRET_LEN * 2,
+                    secret.len()
+                );
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if fs::symlink_metadata(jwt_secret_path).is_ok() {
+                eyre::bail!(
+                    "Existing JWT secret file path {jwt_secret_path} is a dangling symlink"
+                );
+            }
+        }
+        Err(err) => {
+            eyre::bail!("Failed to read existing JWT secret file {jwt_secret_path}: {err}");
+        }
+    }
+    Ok(())
+}
+
+/// Pure in-memory validation of L1 RPC, WebSocket, and P2P listener/NAT options shared with
+/// `ethrex doctor` (never binds sockets or touches the filesystem).
+pub(crate) fn validate_l1_network_addrs(opts: &Options) -> eyre::Result<()> {
+    let http_socket = parse_socket_addr(&opts.http_addr, &opts.http_port)?;
+    let authrpc_socket = parse_socket_addr(&opts.authrpc_addr, &opts.authrpc_port)?;
+    let ws_socket = if opts.ws_enabled {
+        let ws_addr = opts.ws_addr.as_deref().unwrap_or(&opts.http_addr);
+        let ws_port = opts.ws_port.as_deref().unwrap_or(&opts.http_port);
+        Some(parse_socket_addr(ws_addr, ws_port)?)
+    } else {
+        None
+    };
+    validate_rpc_addrs(http_socket, Some(authrpc_socket), ws_socket)?;
+    validate_dual_stack_rpc_conflicts(http_socket, authrpc_socket, ws_socket)?;
+    let _p2p_port: u16 = opts
+        .p2p_port
+        .parse()
+        .map_err(|e| eyre::eyre!("Invalid --p2p.port '{}': {e}", opts.p2p_port))?;
+    let _discovery_port: u16 = opts
+        .discovery_port
+        .parse()
+        .map_err(|e| eyre::eyre!("Invalid --discovery.port '{}': {e}", opts.discovery_port))?;
+    let parsed_p2p_ip = if let Some(ref addr) = opts.p2p_addr {
+        Some(
+            addr.parse::<IpAddr>()
+                .map_err(|e| eyre::eyre!("Invalid --p2p.addr '{addr}': {e}"))?,
+        )
+    } else {
+        None
+    };
+    let parsed_nat_ip = if let Some(ref extip) = opts.nat_extip {
+        Some(
+            extip
+                .parse::<IpAddr>()
+                .map_err(|e| eyre::eyre!("Invalid --nat.extip '{extip}': {e}"))?,
+        )
+    } else {
+        None
+    };
+    if let (Some(p2p_ip), Some(nat_ip)) = (parsed_p2p_ip, parsed_nat_ip)
+        && p2p_ip.is_ipv4() != nat_ip.is_ipv4()
+    {
+        return Err(eyre::eyre!(
+            "Address family mismatch between --p2p.addr ({p2p_ip}) and --nat.extip ({nat_ip})"
+        ));
+    }
+    Ok(())
+}
+
+/// Strictly read-only check for whether `base_datadir` contains a legacy unsuffixed database with
+/// a matching chain ID that startup would migrate into `network_datadir` (used by `ethrex doctor`).
+/// Uses `inspect_rocksdb_identity_components_read_only` so it never opens RocksDB read-write or
+/// creates temporary probe files.
+pub(crate) fn has_legacy_unsuffixed_db(
+    base_datadir: &Path,
+    network_datadir: &Path,
+    expected_chain_id: Option<u64>,
+) -> bool {
+    if base_datadir == network_datadir {
+        return false;
+    }
+    let Some(expected_cid) = expected_chain_id else {
+        return false;
+    };
+    if has_valid_db(network_datadir) || !has_valid_db(base_datadir) {
+        return false;
+    }
+    for suffix in Network::all_datadir_suffixes() {
+        let subdir = base_datadir.join(suffix);
+        if subdir.exists() && subdir.is_dir() {
+            return false;
+        }
+    }
+    ethrex_storage::inspect_rocksdb_identity_components_read_only(base_datadir)
+        .ok()
+        .and_then(|(cid_res, _)| cid_res.ok().flatten())
+        == Some(expected_cid)
 }
 
 /// Migrates data from a pre-suffix datadir layout to the new network-specific

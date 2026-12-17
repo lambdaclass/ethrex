@@ -279,9 +279,883 @@ pub fn requested_data_epoch_from_env_strict() -> Result<Option<String>, StoreErr
         .filter(|v| !v.is_empty()))
 }
 
+/// Resolves the requested data epoch combining `ETHREX_DATA_EPOCH` (higher precedence) and
+/// `ethrex.toml` `[storage.self_heal].data_epoch`.
+pub fn requested_data_epoch_from_env_or_config(
+    self_heal: &crate::config::SelfHealConfig,
+) -> Result<Option<String>, StoreError> {
+    Ok(requested_data_epoch_from_env_strict()?.or_else(|| {
+        self_heal
+            .data_epoch
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+    }))
+}
+
 /// Resolves the effective L1 storage backend, data epoch, and self-healing flags for `init_l1`.
 /// Rejects malformed or non-UTF-8 `ETHREX_AUTO_RESET_*` / `ETHREX_MAX_BOOT_FAILURES` /
 /// `ETHREX_DATA_EPOCH` values before any destructive preparation can run.
+/// Strictly read-only assessment of how L1 startup will handle an existing datadir under a
+/// resolved [`L1StoragePolicy`] (for `ethrex doctor`). Never acquires locks or modifies disk state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DatadirTransitionAssessment {
+    /// Datadir is fresh or already matches the effective backend and data epoch.
+    Ready,
+    /// Startup will complete an interrupted transition or wipe & resync the datadir.
+    /// `pre_open_wipe` is `true` when the wipe happens *before* `Store::open` (interrupted
+    /// transition marker or authorized backend/epoch mismatch), and `false` for post-open resets
+    /// (such as the crash-loop circuit breaker, which only triggers after `Store::open` succeeds).
+    PendingReset { reason: String, pre_open_wipe: bool },
+    /// Startup will refuse to open the datadir without operator intervention.
+    Refused { reason: String },
+}
+
+/// Evaluates an existing datadir against `policy` and `expected_identity` without writing or
+/// locking any files, mirroring the read-only guard checks in
+/// `prepare_datadir_for_l1_policy_with_identity` and `crash_loop_threshold_reached`.
+pub fn assess_datadir_transition_readonly(
+    datadir: &Path,
+    policy: &L1StoragePolicy,
+    expected_identity: Option<&ExpectedDbIdentity>,
+    skip_genesis_validation: bool,
+) -> Result<DatadirTransitionAssessment, StoreError> {
+    if !datadir.exists() {
+        return Ok(DatadirTransitionAssessment::Ready);
+    }
+
+    // 1) Startup unconditionally refuses L1 operation against a datadir with L2 artifacts.
+    if has_l2_datadir_artifacts(datadir)? {
+        return Ok(DatadirTransitionAssessment::Refused {
+            reason: format!(
+                "datadir {} contains L2 rollup/checkpoint artifacts; refusing L1 storage initialization",
+                datadir.display()
+            ),
+        });
+    }
+
+    // 2) Startup rejects a directory or non-regular file blocking `ethrex_boot_failures.json`.
+    let boot_failures_path = datadir.join(BOOT_FAILURES_FILENAME);
+    match fs::symlink_metadata(&boot_failures_path) {
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Ok(DatadirTransitionAssessment::Refused {
+                reason: format!(
+                    "boot failure state path {} exists and is not a regular file",
+                    boot_failures_path.display()
+                ),
+            });
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(StoreError::Custom(format!(
+                "failed to stat boot failure state path {}: {e}",
+                boot_failures_path.display()
+            )));
+        }
+    }
+
+    // 3) Interrupted transition marker check (mirrors `prepare_datadir_for_l1_policy_with_identity`
+    //    Step 0 strictly read-only, without acquiring locks or mutating files).
+    let marker_path = datadir.join(TRANSITION_MARKER_FILENAME);
+    if path_exists_checked(&marker_path)? {
+        let existing_marker = read_transition_marker_strict(datadir)?;
+        let resume_authorized = match existing_marker.reset_kind {
+            TransitionKind::Mismatch => policy.auto_reset_on_mismatch,
+            TransitionKind::Corrupt => policy.auto_reset_on_corrupt,
+        };
+        if !resume_authorized {
+            return Ok(DatadirTransitionAssessment::Refused {
+                reason: format!(
+                    "datadir {} has an interrupted {:?} transition marker ({TRANSITION_MARKER_FILENAME}); startup will refuse to resume under current policy",
+                    datadir.display(),
+                    existing_marker.reset_kind
+                ),
+            });
+        }
+
+        if let Some(expected) = expected_identity {
+            let Some(marker_cid) = existing_marker.target_chain_id else {
+                return Ok(DatadirTransitionAssessment::Refused {
+                    reason: format!(
+                        "interrupted transition marker {} is missing required target_chain_id (startup will refuse recovery)",
+                        marker_path.display()
+                    ),
+                });
+            };
+            let Some(marker_ghash_raw) = existing_marker.target_genesis_hash.as_deref() else {
+                return Ok(DatadirTransitionAssessment::Refused {
+                    reason: format!(
+                        "interrupted transition marker {} is missing required target_genesis_hash (startup will refuse recovery)",
+                        marker_path.display()
+                    ),
+                });
+            };
+            let marker_ghash = match parse_hex_h256_strict(marker_ghash_raw) {
+                Ok(h) => h,
+                Err(err) => {
+                    return Ok(DatadirTransitionAssessment::Refused {
+                        reason: format!("invalid transition marker target_genesis_hash: {err}"),
+                    });
+                }
+            };
+            let Some(marker_mode) = existing_marker.target_sync_mode.as_deref() else {
+                return Ok(DatadirTransitionAssessment::Refused {
+                    reason: format!(
+                        "interrupted transition marker {} is missing required target_sync_mode (startup will refuse recovery)",
+                        marker_path.display()
+                    ),
+                });
+            };
+            if !matches!(marker_mode, "snap" | "full" | "dev") {
+                return Ok(DatadirTransitionAssessment::Refused {
+                    reason: format!(
+                        "interrupted transition marker {} has invalid target_sync_mode '{marker_mode}' (startup will refuse recovery)",
+                        marker_path.display()
+                    ),
+                });
+            }
+            if marker_cid != expected.chain_id || marker_ghash != expected.genesis_hash {
+                return Ok(DatadirTransitionAssessment::Refused {
+                    reason: format!(
+                        "interrupted transition marker in {} targets chain_id={marker_cid} genesis={marker_ghash:#x}, which does not match configured chain_id={} genesis={:#x}",
+                        datadir.display(),
+                        expected.chain_id,
+                        expected.genesis_hash
+                    ),
+                });
+            }
+            let allow_protected_modes = match existing_marker.reset_kind {
+                TransitionKind::Mismatch => policy.explicit_mismatch_opt_in,
+                TransitionKind::Corrupt => false,
+            };
+            if marker_mode != "snap" && !allow_protected_modes {
+                return Ok(DatadirTransitionAssessment::Refused {
+                    reason: format!(
+                        "interrupted transition marker targets protected mode '{marker_mode}'; startup will refuse automatic resume"
+                    ),
+                });
+            }
+            if expected.sync_mode != "snap" && !allow_protected_modes {
+                return Ok(DatadirTransitionAssessment::Refused {
+                    reason: format!(
+                        "startup will refuse to resume interrupted transition in protected mode '{}'",
+                        expected.sync_mode
+                    ),
+                });
+            }
+
+            let meta_path = datadir.join(STORAGE_META_FILENAME);
+            match fs::read(&meta_path) {
+                Ok(raw) => {
+                    if let Ok(meta) = serde_json::from_slice::<StorageDatadirMeta>(&raw) {
+                        if let Some(meta_cid) = meta.chain_id
+                            && meta_cid != expected.chain_id
+                        {
+                            return Ok(DatadirTransitionAssessment::Refused {
+                                reason: format!(
+                                    "storage metadata in {} records chain_id={meta_cid}, mismatching configured chain_id={}",
+                                    datadir.display(),
+                                    expected.chain_id
+                                ),
+                            });
+                        }
+                        if let Some(meta_ghash) = meta.genesis_hash.as_deref() {
+                            match parse_hex_h256_strict(meta_ghash) {
+                                Ok(h) if h != expected.genesis_hash => {
+                                    return Ok(DatadirTransitionAssessment::Refused {
+                                        reason: format!(
+                                            "storage metadata in {} records genesis={h:#x}, mismatching configured genesis={:#x}",
+                                            datadir.display(),
+                                            expected.genesis_hash
+                                        ),
+                                    });
+                                }
+                                Err(err) => {
+                                    return Ok(DatadirTransitionAssessment::Refused {
+                                        reason: format!(
+                                            "invalid genesis_hash in storage metadata {}: {err}",
+                                            meta_path.display()
+                                        ),
+                                    });
+                                }
+                                Ok(_) => {}
+                            }
+                        }
+                        if !allow_protected_modes
+                            && let Some(prev_mode) = meta.sync_mode.as_deref()
+                            && prev_mode != "snap"
+                        {
+                            return Ok(DatadirTransitionAssessment::Refused {
+                                reason: format!(
+                                    "datadir {} metadata indicates protected mode '{prev_mode}'; startup will refuse automatic resume",
+                                    datadir.display()
+                                ),
+                            });
+                        }
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(StoreError::Custom(format!(
+                        "failed to read storage metadata {} during transition assessment: {e}",
+                        meta_path.display()
+                    )));
+                }
+            }
+
+            match ethrex_storage::inspect_rocksdb_identity_components_read_only(datadir) {
+                Ok((cid_res, ghash_res)) => {
+                    if let Ok(Some(cid)) = &cid_res
+                        && *cid != expected.chain_id
+                    {
+                        return Ok(DatadirTransitionAssessment::Refused {
+                            reason: format!(
+                                "existing RocksDB in {} has chain_id={cid}, mismatching configured chain_id={}",
+                                datadir.display(),
+                                expected.chain_id
+                            ),
+                        });
+                    }
+                    if let Ok(Some(ghash)) = &ghash_res
+                        && *ghash != expected.genesis_hash
+                    {
+                        return Ok(DatadirTransitionAssessment::Refused {
+                            reason: format!(
+                                "existing RocksDB in {} has genesis={ghash:#x}, mismatching configured genesis={:#x}",
+                                datadir.display(),
+                                expected.genesis_hash
+                            ),
+                        });
+                    }
+                    if let Err(err) = cid_res
+                        && !is_interrupted_wipe_remnant_error(&err)
+                    {
+                        return Ok(DatadirTransitionAssessment::Refused {
+                            reason: format!(
+                                "failed to verify RocksDB chain_id in {}: {err}",
+                                datadir.display()
+                            ),
+                        });
+                    }
+                    if let Err(err) = ghash_res
+                        && !is_interrupted_wipe_remnant_error(&err)
+                    {
+                        return Ok(DatadirTransitionAssessment::Refused {
+                            reason: format!(
+                                "failed to verify RocksDB genesis_hash in {}: {err}",
+                                datadir.display()
+                            ),
+                        });
+                    }
+                }
+                Err(err) if !is_interrupted_wipe_remnant_error(&err) => {
+                    return Ok(DatadirTransitionAssessment::Refused {
+                        reason: format!(
+                            "failed to inspect RocksDB identity in {}: {err}",
+                            datadir.display()
+                        ),
+                    });
+                }
+                Err(_) => {}
+            }
+
+            if let Err(err) = verify_ethrexdb_head_identity(datadir, expected, false, true) {
+                return Ok(DatadirTransitionAssessment::Refused {
+                    reason: format!(
+                        "existing EthrexDB head identity check failed in {}: {err}",
+                        datadir.display()
+                    ),
+                });
+            }
+        }
+
+        if let Some(found) = ethrex_storage::store::read_store_schema_version(datadir)?
+            && (found == 0 || found > ethrex_storage::STORE_SCHEMA_VERSION)
+        {
+            return Ok(DatadirTransitionAssessment::Refused {
+                reason: format!(
+                    "datadir {} has incompatible DB schema version {found} (expected <= {})",
+                    datadir.display(),
+                    ethrex_storage::STORE_SCHEMA_VERSION
+                ),
+            });
+        }
+
+        if let Err(err) = validate_identity_symlinks_for_wipe(datadir) {
+            return Ok(DatadirTransitionAssessment::Refused {
+                reason: format!(
+                    "startup will refuse transition wipe in {}: {err}",
+                    datadir.display()
+                ),
+            });
+        }
+
+        return Ok(DatadirTransitionAssessment::PendingReset {
+            reason: format!(
+                "interrupted {:?} transition marker present in {} (orig_target='{}'); startup will complete crash-atomic wipe and resync to backend='{}' epoch={:?}",
+                existing_marker.reset_kind,
+                datadir.display(),
+                existing_marker.target_backend,
+                policy.backend,
+                policy.data_epoch
+            ),
+            pre_open_wipe: true,
+        });
+    }
+
+    // 4) Normal (no transition marker) state & schema check.
+    //    Use `inspect_db_schema_version_read_only` (not only `read_store_schema_version`) so
+    //    legacy RocksDB markers (`CURRENT` / `MANIFEST-*`) missing `metadata.json` (`NotFoundDBVersion`),
+    //    schema 0, and downgrade (`found > STORE_SCHEMA_VERSION`) are all caught consistently.
+    let existing_meta = read_storage_meta_checked(datadir)?;
+    let (existing_backend, existing_epoch, _) = detect_existing_datadir_state(datadir)?;
+    let Some(existing_backend) = existing_backend else {
+        if let Err(err) = ethrex_storage::inspect_db_schema_version_read_only(datadir) {
+            return Ok(DatadirTransitionAssessment::Refused {
+                reason: format!(
+                    "datadir {} has incompatible or missing DB schema metadata: {err}",
+                    datadir.display()
+                ),
+            });
+        }
+        // Even in a fresh/unpopulated datadir, a surviving `ethrex_boot_failures.json` at
+        // threshold will trigger the crash-loop circuit breaker once startup initializes metadata.
+        let fresh_corrupt_eligible = expected_identity.is_none_or(|e| e.sync_mode == "snap");
+        if fresh_corrupt_eligible
+            && let Some((prior_failures, threshold)) = crash_loop_threshold_reached(
+                datadir,
+                policy.auto_reset_on_corrupt,
+                policy.max_boot_failures,
+            )
+        {
+            if let Err(err) = validate_identity_symlinks_for_wipe(datadir) {
+                return Ok(DatadirTransitionAssessment::Refused {
+                    reason: format!(
+                        "datadir {} reached crash-loop threshold ({prior_failures}/{threshold}), but startup will refuse automatic wipe: {err}",
+                        datadir.display()
+                    ),
+                });
+            }
+            return Ok(DatadirTransitionAssessment::PendingReset {
+                reason: format!(
+                    "datadir {} has {prior_failures} recorded consecutive boot failure(s) (threshold={threshold}) with auto_reset_on_corrupt=true; next startup will trigger crash-loop wipe and resync",
+                    datadir.display()
+                ),
+                pre_open_wipe: false,
+            });
+        }
+        return Ok(DatadirTransitionAssessment::Ready);
+    };
+
+    let backend_mismatch = existing_backend != policy.backend;
+    let epoch_mismatch = existing_epoch.as_deref() != policy.data_epoch.as_deref();
+
+    if backend_mismatch || epoch_mismatch {
+        if let Some(found) = ethrex_storage::store::read_store_schema_version(datadir)?
+            && (found == 0 || found > ethrex_storage::STORE_SCHEMA_VERSION)
+        {
+            return Ok(DatadirTransitionAssessment::Refused {
+                reason: format!(
+                    "datadir {} has incompatible DB schema version {found} (expected <= {})",
+                    datadir.display(),
+                    ethrex_storage::STORE_SCHEMA_VERSION
+                ),
+            });
+        }
+        if !policy.auto_reset_on_mismatch {
+            return Ok(DatadirTransitionAssessment::Refused {
+                reason: format!(
+                    "datadir {} has existing backend='{existing_backend}' epoch={:?}, mismatching effective backend='{}' epoch={:?} with auto_reset_on_mismatch=false; startup will refuse to open",
+                    datadir.display(),
+                    existing_epoch,
+                    policy.backend,
+                    policy.data_epoch
+                ),
+            });
+        }
+
+        // Mirror `verify_identity_before_reset` + `validate_identity_symlinks_for_wipe` read-only.
+        if let Err(err) = verify_identity_before_reset_readonly(
+            datadir,
+            expected_identity,
+            existing_meta.as_ref(),
+            true,
+            policy.explicit_mismatch_opt_in,
+            false,
+        ) {
+            return Ok(DatadirTransitionAssessment::Refused {
+                reason: format!(
+                    "datadir {} has mismatched state (existing backend='{existing_backend}' epoch={:?} vs effective backend='{}' epoch={:?}), and startup will refuse automatic reset: {err}",
+                    datadir.display(),
+                    existing_epoch,
+                    policy.backend,
+                    policy.data_epoch
+                ),
+            });
+        }
+        if let Err(err) = validate_identity_symlinks_for_wipe(datadir) {
+            return Ok(DatadirTransitionAssessment::Refused {
+                reason: format!(
+                    "startup will refuse automatic reset in {}: {err}",
+                    datadir.display()
+                ),
+            });
+        }
+
+        return Ok(DatadirTransitionAssessment::PendingReset {
+            reason: format!(
+                "datadir {} has existing backend='{existing_backend}' epoch={:?}, mismatching effective backend='{}' epoch={:?}; startup will automatically wipe and resync (auto_reset_on_mismatch=true)",
+                datadir.display(),
+                existing_epoch,
+                policy.backend,
+                policy.data_epoch
+            ),
+            pre_open_wipe: true,
+        });
+    }
+
+    // Backend and epoch match (normal open path):
+    // 1) Validate schema version via `inspect_db_schema_version_read_only` (catches legacy
+    //    `CURRENT`/`MANIFEST-*` missing `metadata.json`, schema 0, downgrade, and older schemas
+    //    selected for EthrexDB).
+    match ethrex_storage::inspect_db_schema_version_read_only(datadir) {
+        Ok(Some(found))
+            if policy.backend == "ethrexdb" && found < ethrex_storage::STORE_SCHEMA_VERSION =>
+        {
+            return Ok(DatadirTransitionAssessment::Refused {
+                reason: format!(
+                    "datadir {} has older DB schema version {found} (EthrexDB requires schema version {})",
+                    datadir.display(),
+                    ethrex_storage::STORE_SCHEMA_VERSION
+                ),
+            });
+        }
+        Ok(_) => {}
+        Err(err) => {
+            return Ok(DatadirTransitionAssessment::Refused {
+                reason: format!("datadir {} schema check failed: {err}", datadir.display()),
+            });
+        }
+    }
+
+    // 2) Unconditional sidecar `chain_id` guard (mirrors `init_l1:1923-1933`, applies regardless
+    //    of `--skip-genesis-validation` and regardless of RocksDB identity).
+    if let (Some(expected), Some(meta)) = (expected_identity, existing_meta.as_ref())
+        && let Some(meta_cid) = meta.chain_id
+        && meta_cid != expected.chain_id
+    {
+        return Ok(DatadirTransitionAssessment::Refused {
+            reason: format!(
+                "datadir {} storage metadata records chain_id={meta_cid}, mismatching configured chain_id={}",
+                datadir.display(),
+                expected.chain_id
+            ),
+        });
+    }
+
+    let mode_eligible_for_corrupt_reset = expected_identity.is_none_or(|expected| {
+        is_corrupt_reset_eligible_for_datadir(datadir, expected.sync_mode).unwrap_or(false)
+    });
+    // Strictly read-only mirror of production's corruption-reset identity gate (requires positive
+    // chain_id + genesis_hash verification, rejects contradictory readable identity, enforces
+    // protected mode & wipe-symlink checks).
+    let can_auto_reset_corrupt_open = || -> bool {
+        policy.auto_reset_on_corrupt
+            && mode_eligible_for_corrupt_reset
+            && verify_identity_before_reset_readonly(
+                datadir,
+                expected_identity,
+                existing_meta.as_ref(),
+                true,
+                false,
+                true,
+            )
+            .is_ok()
+            && validate_identity_symlinks_for_wipe(datadir).is_ok()
+    };
+
+    let mut stored_genesis: Option<ethrex_common::H256> = None;
+
+    if let Some(expected) = expected_identity {
+        // 3) Authoritative read-only RocksDB identity check.
+        //    Preserves operational/decode errors on canonical genesis regardless of
+        //    `--skip-genesis-validation` (only the configured-genesis equality comparison is
+        //    waived by `--skip-genesis-validation`).
+        match ethrex_storage::inspect_rocksdb_identity_components_read_only(datadir) {
+            Ok((cid_res, ghash_res)) => {
+                match cid_res {
+                    Ok(Some(db_cid)) => {
+                        if !skip_genesis_validation && db_cid != expected.chain_id {
+                            return Ok(DatadirTransitionAssessment::Refused {
+                                reason: format!(
+                                    "datadir {} RocksDB records chain_id={db_cid}, mismatching configured chain_id={}",
+                                    datadir.display(),
+                                    expected.chain_id
+                                ),
+                            });
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        if !skip_genesis_validation {
+                            if is_rocksdb_read_only_corruption_error(&err)
+                                && can_auto_reset_corrupt_open()
+                            {
+                                return Ok(DatadirTransitionAssessment::PendingReset {
+                                    reason: format!(
+                                        "datadir {} RocksDB ChainConfig appears corrupt ({err}); startup will auto-reset (auto_reset_on_corrupt=true)",
+                                        datadir.display()
+                                    ),
+                                    pre_open_wipe: false,
+                                });
+                            }
+                            return Ok(DatadirTransitionAssessment::Refused {
+                                reason: format!(
+                                    "datadir {} RocksDB ChainConfig inspection failed: {err}",
+                                    datadir.display()
+                                ),
+                            });
+                        }
+                    }
+                }
+                match ghash_res {
+                    Ok(Some(db_ghash)) => {
+                        stored_genesis = Some(db_ghash);
+                        if !skip_genesis_validation && db_ghash != expected.genesis_hash {
+                            return Ok(DatadirTransitionAssessment::Refused {
+                                reason: format!(
+                                    "datadir {} RocksDB records genesis={db_ghash:#x}, mismatching configured genesis={:#x}",
+                                    datadir.display(),
+                                    expected.genesis_hash
+                                ),
+                            });
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        if is_rocksdb_read_only_corruption_error(&err)
+                            && can_auto_reset_corrupt_open()
+                        {
+                            return Ok(DatadirTransitionAssessment::PendingReset {
+                                reason: format!(
+                                    "datadir {} RocksDB canonical genesis read failed with corruption ({err}); startup will auto-reset (auto_reset_on_corrupt=true)",
+                                    datadir.display()
+                                ),
+                                pre_open_wipe: false,
+                            });
+                        }
+                        return Ok(DatadirTransitionAssessment::Refused {
+                            reason: format!(
+                                "datadir {} RocksDB canonical genesis inspection failed: {err}",
+                                datadir.display()
+                            ),
+                        });
+                    }
+                }
+            }
+            Err(err) => {
+                if is_rocksdb_read_only_corruption_error(&err) && can_auto_reset_corrupt_open() {
+                    return Ok(DatadirTransitionAssessment::PendingReset {
+                        reason: format!(
+                            "datadir {} RocksDB open failed with corruption ({err}); startup will auto-reset (auto_reset_on_corrupt=true)",
+                            datadir.display()
+                        ),
+                        pre_open_wipe: false,
+                    });
+                }
+                return Ok(DatadirTransitionAssessment::Refused {
+                    reason: format!(
+                        "datadir {} RocksDB read-only open failed: {err}",
+                        datadir.display()
+                    ),
+                });
+            }
+        }
+
+        // 3b) Authoritative read-only RocksDB genesis header, durable head recovery
+        //     (`FLUSHED_UPTO_KEY` walk), and forkchoice pointer (`Safe`/`Finalized`) check
+        //     (mirrors `Store::add_initial_state_inner` + `Store::anchor_to_durable_head`, applies
+        //     regardless of `--skip-genesis-validation`).
+        let recovered_rocks_latest = match ethrex_storage::validate_rocksdb_genesis_header_read_only(
+            datadir,
+        ) {
+            Ok(head) => head,
+            Err(err) => {
+                if is_auto_resettable_open_error(&err) && can_auto_reset_corrupt_open() {
+                    return Ok(DatadirTransitionAssessment::PendingReset {
+                        reason: format!(
+                            "datadir {} RocksDB genesis/durable-head validation failed with corruption ({err}); startup will auto-reset (auto_reset_on_corrupt=true)",
+                            datadir.display()
+                        ),
+                        pre_open_wipe: false,
+                    });
+                }
+                return Ok(DatadirTransitionAssessment::Refused {
+                    reason: format!(
+                        "datadir {} RocksDB genesis/durable-head validation failed: {err}",
+                        datadir.display()
+                    ),
+                });
+            }
+        };
+
+        // 4) Separate read-only EthrexDB pivot-manifest & state-file integrity check (typed
+        //    verdict: empty existing file, < 8192 B, page alignment, EOF-filtered root selection,
+        //    physical_root / merkle_root / free-list validation, and pivot recovery retention).
+        //    Retains the exact surviving head startup will open for step 5 ancestry validation.
+        let retained_ethrexdb_head = if policy.backend == "ethrexdb" {
+            match ethrex_storage::validate_ethrexdb_state_file_readonly(datadir) {
+                ethrex_storage::EthrexDbStateIntegrity::Ok { head } => head,
+                ethrex_storage::EthrexDbStateIntegrity::CorruptResettable { reason } => {
+                    if can_auto_reset_corrupt_open() {
+                        return Ok(DatadirTransitionAssessment::PendingReset {
+                            reason: format!(
+                                "datadir {} EthrexDB state file failed integrity check ({reason}); startup will auto-reset on corrupt open (auto_reset_on_corrupt=true)",
+                                datadir.display()
+                            ),
+                            pre_open_wipe: false,
+                        });
+                    }
+                    return Ok(DatadirTransitionAssessment::Refused {
+                        reason: format!(
+                            "datadir {} EthrexDB state file failed integrity check: {reason}",
+                            datadir.display()
+                        ),
+                    });
+                }
+                ethrex_storage::EthrexDbStateIntegrity::HardError { reason } => {
+                    return Ok(DatadirTransitionAssessment::Refused {
+                        reason: format!(
+                            "datadir {} EthrexDB state/pivot validation failed: {reason}",
+                            datadir.display()
+                        ),
+                    });
+                }
+            }
+        } else {
+            None
+        };
+
+        // 5) Authoritative read-only EthrexDB cross-DB genesis/ancestry check against the exact
+        //    surviving/retained head from step 4 (`Store::verify_v2_genesis_compatibility` runs
+        //    at `initializers.rs:2012-2014` BEFORE the crash-loop circuit breaker).
+        let cross_db_genesis = if skip_genesis_validation {
+            stored_genesis.unwrap_or(expected.genesis_hash)
+        } else {
+            expected.genesis_hash
+        };
+        if let Some((_pivot, d_num, d_hash, d_root)) = retained_ethrexdb_head {
+            match ethrex_storage::verify_ethrexdb_head_ancestry_at_latest_read_only(
+                datadir,
+                d_num,
+                d_hash,
+                d_root,
+                cross_db_genesis,
+                recovered_rocks_latest,
+            ) {
+                Ok(()) => {}
+                Err(err @ StoreError::IncompatibleChainConfig) => {
+                    return Ok(DatadirTransitionAssessment::Refused {
+                        reason: format!(
+                            "datadir {} EthrexDB head ancestry does not match canonical genesis ({cross_db_genesis:#x}): {err}",
+                            datadir.display()
+                        ),
+                    });
+                }
+                Err(err) => {
+                    // `Store::verify_v2_genesis_compatibility` runs at `initializers.rs:2013`
+                    // OUTSIDE the corrupt-open auto-recovery handler; any error aborts startup.
+                    return Ok(DatadirTransitionAssessment::Refused {
+                        reason: format!(
+                            "datadir {} EthrexDB head ancestry inspection failed: {err}",
+                            datadir.display()
+                        ),
+                    });
+                }
+            }
+        }
+
+        // 6) Crash-loop circuit-breaker eligibility (mirrors `initializers.rs:2020-2060`, which
+        //    runs AFTER `verify_v2_genesis_compatibility` and BEFORE `reconcile_v2_head_on_startup`).
+        let out_of_band_genesis =
+            stored_genesis.is_some_and(|actual| actual != expected.genesis_hash);
+        let corrupt_reset_eligible = !out_of_band_genesis && mode_eligible_for_corrupt_reset;
+        if corrupt_reset_eligible
+            && let Some((prior_failures, threshold)) = crash_loop_threshold_reached(
+                datadir,
+                policy.auto_reset_on_corrupt,
+                policy.max_boot_failures,
+            )
+        {
+            if let Err(err) = validate_identity_symlinks_for_wipe(datadir) {
+                return Ok(DatadirTransitionAssessment::Refused {
+                    reason: format!(
+                        "datadir {} reached crash-loop threshold ({prior_failures}/{threshold}), but startup will refuse automatic wipe: {err}",
+                        datadir.display()
+                    ),
+                });
+            }
+            return Ok(DatadirTransitionAssessment::PendingReset {
+                reason: format!(
+                    "datadir {} has {prior_failures} recorded consecutive boot failure(s) (threshold={threshold}) with auto_reset_on_corrupt=true; next startup will trigger crash-loop wipe and resync",
+                    datadir.display()
+                ),
+                pre_open_wipe: false,
+            });
+        }
+
+        // 7) Post-open EthrexDB head reconciliation check (mirrors `initializers.rs:2661` /
+        //    `Store::reconcile_v2_head_on_startup`, which runs AFTER crash-loop evaluation and
+        //    is NOT wrapped in corrupt-open auto-recovery — errors abort startup deterministically).
+        if policy.backend == "ethrexdb"
+            && let Err(err) = ethrex_storage::validate_v2_reconcile_head_read_only(
+                datadir,
+                retained_ethrexdb_head.map(|(_, n, h, r)| (n, h, r)),
+                recovered_rocks_latest,
+            )
+        {
+            return Ok(DatadirTransitionAssessment::Refused {
+                reason: format!(
+                    "datadir {} EthrexDB head reconciliation failed: {err}",
+                    datadir.display()
+                ),
+            });
+        }
+
+        return Ok(DatadirTransitionAssessment::Ready);
+    }
+
+    // No `expected_identity` (e.g. caller passed `None` in direct unit test): still evaluate
+    // crash-loop circuit breaker if eligible.
+    if mode_eligible_for_corrupt_reset
+        && let Some((prior_failures, threshold)) = crash_loop_threshold_reached(
+            datadir,
+            policy.auto_reset_on_corrupt,
+            policy.max_boot_failures,
+        )
+    {
+        if let Err(err) = validate_identity_symlinks_for_wipe(datadir) {
+            return Ok(DatadirTransitionAssessment::Refused {
+                reason: format!(
+                    "datadir {} reached crash-loop threshold ({prior_failures}/{threshold}), but startup will refuse automatic wipe: {err}",
+                    datadir.display()
+                ),
+            });
+        }
+        return Ok(DatadirTransitionAssessment::PendingReset {
+            reason: format!(
+                "datadir {} has {prior_failures} recorded consecutive boot failure(s) (threshold={threshold}) with auto_reset_on_corrupt=true; next startup will trigger crash-loop wipe and resync",
+                datadir.display()
+            ),
+            pre_open_wipe: false,
+        });
+    }
+
+    Ok(DatadirTransitionAssessment::Ready)
+}
+
+/// Strictly read-only mirror of `verify_identity_before_reset` for `ethrex doctor` (never acquires
+/// locks or modifies files on disk).
+fn verify_identity_before_reset_readonly(
+    datadir: &Path,
+    expected_identity: Option<&ExpectedDbIdentity>,
+    existing_meta: Option<&StorageDatadirMeta>,
+    has_populated_db_files: bool,
+    explicit_mismatch_opt_in: bool,
+    allow_corrupt_rocksdb: bool,
+) -> Result<(), StoreError> {
+    let mut verified_chain_id: Option<u64> = None;
+    let mut verified_genesis_hash: Option<ethrex_common::H256> = None;
+
+    if !explicit_mismatch_opt_in
+        && let Some(expected) = expected_identity
+        && expected.sync_mode != "snap"
+    {
+        return Err(StoreError::Custom(format!(
+            "refusing automatic reset in protected mode '{}'",
+            expected.sync_mode
+        )));
+    }
+
+    if let Some(meta) = existing_meta {
+        if !explicit_mismatch_opt_in
+            && let Some(prev_mode) = meta.sync_mode.as_deref()
+            && prev_mode != "snap"
+        {
+            return Err(StoreError::Custom(format!(
+                "datadir {} was initialized in '{prev_mode}' mode; refusing automatic snap transition (set ETHREX_AUTO_RESET_ON_MISMATCH=1 to override)",
+                datadir.display()
+            )));
+        }
+        if let Some(meta_cid) = meta.chain_id {
+            if let Some(expected) = expected_identity
+                && meta_cid != expected.chain_id
+            {
+                return Err(StoreError::IncompatibleChainConfig);
+            }
+            verified_chain_id = Some(meta_cid);
+        }
+        if let Some(meta_ghash_raw) = meta.genesis_hash.as_deref() {
+            let meta_ghash = parse_hex_h256_strict(meta_ghash_raw)?;
+            if let Some(expected) = expected_identity
+                && meta_ghash != expected.genesis_hash
+            {
+                return Err(StoreError::IncompatibleChainConfig);
+            }
+            verified_genesis_hash = Some(meta_ghash);
+        }
+    }
+
+    if let Some(expected) = expected_identity {
+        if ethrex_storage::inspect_db_schema_version_read_only(datadir)?.is_some() {
+            match ethrex_storage::inspect_rocksdb_identity_components_read_only(datadir) {
+                Ok((cid_res, ghash_res)) => {
+                    if let Ok(Some(db_cid)) = &cid_res {
+                        if *db_cid != expected.chain_id {
+                            return Err(StoreError::IncompatibleChainConfig);
+                        }
+                        verified_chain_id = Some(*db_cid);
+                    }
+                    if let Ok(Some(db_ghash)) = &ghash_res {
+                        if *db_ghash != expected.genesis_hash {
+                            return Err(StoreError::IncompatibleChainConfig);
+                        }
+                        verified_genesis_hash = Some(*db_ghash);
+                    }
+                    if let Err(err) = cid_res
+                        && !(allow_corrupt_rocksdb && is_rocksdb_read_only_corruption_error(&err))
+                    {
+                        return Err(err);
+                    }
+                    if let Err(err) = ghash_res
+                        && !(allow_corrupt_rocksdb && is_rocksdb_read_only_corruption_error(&err))
+                    {
+                        return Err(err);
+                    }
+                }
+                Err(err)
+                    if allow_corrupt_rocksdb && is_rocksdb_read_only_corruption_error(&err) => {}
+                Err(err) => return Err(err),
+            }
+        }
+
+        verify_ethrexdb_head_identity(datadir, expected, allow_corrupt_rocksdb, false)?;
+
+        if has_populated_db_files
+            && (verified_chain_id.is_none() || verified_genesis_hash.is_none())
+        {
+            return Err(StoreError::Custom(format!(
+                "cannot positively verify chain_id and genesis_hash of populated datadir {} (chain_id={verified_chain_id:?}, genesis_hash={verified_genesis_hash:?}); refusing automatic reset",
+                datadir.display()
+            )));
+        }
+    }
+
+    Ok(())
+}
+
 pub fn resolve_l1_storage_policy(
     datadir: &Path,
     is_memory: bool,
@@ -289,11 +1163,43 @@ pub fn resolve_l1_storage_policy(
     syncmode: &SyncMode,
     dev: bool,
 ) -> Result<L1StoragePolicy, StoreError> {
-    let env_mismatch = env_flag_override("ETHREX_AUTO_RESET_ON_MISMATCH")?;
-    let env_corrupt = env_flag_override("ETHREX_AUTO_RESET_ON_CORRUPT")?;
+    resolve_l1_storage_policy_with_config(
+        datadir,
+        is_memory,
+        explicit_backend,
+        syncmode,
+        dev,
+        &crate::config::SelfHealConfig::default(),
+    )
+}
+
+/// Resolves the effective L1 storage policy with optional `ethrex.toml` `[storage.self_heal]`
+/// defaults. Explicit `ETHREX_AUTO_RESET_*` / `ETHREX_MAX_BOOT_FAILURES` / `ETHREX_DATA_EPOCH`
+/// environment variables always take precedence over TOML values.
+pub fn resolve_l1_storage_policy_with_config(
+    datadir: &Path,
+    is_memory: bool,
+    explicit_backend: Option<&str>,
+    syncmode: &SyncMode,
+    dev: bool,
+    self_heal: &crate::config::SelfHealConfig,
+) -> Result<L1StoragePolicy, StoreError> {
+    let env_mismatch =
+        env_flag_override("ETHREX_AUTO_RESET_ON_MISMATCH")?.or(self_heal.auto_reset_on_mismatch);
+    let env_corrupt =
+        env_flag_override("ETHREX_AUTO_RESET_ON_CORRUPT")?.or(self_heal.auto_reset_on_corrupt);
     let env_max_raw = read_env_utf8_strict("ETHREX_MAX_BOOT_FAILURES")?;
-    let max_boot_failures = parse_max_boot_failures(env_max_raw.as_deref())?;
-    let env_epoch = requested_data_epoch_from_env_strict()?;
+    let max_boot_failures = match env_max_raw
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => parse_max_boot_failures(Some(raw))?,
+        None => self_heal
+            .max_boot_failures
+            .unwrap_or(DEFAULT_MAX_BOOT_FAILURES),
+    };
+    let env_epoch = requested_data_epoch_from_env_or_config(self_heal)?;
     resolve_l1_storage_policy_with_inputs(
         datadir,
         is_memory,
