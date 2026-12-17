@@ -51,6 +51,31 @@ const PRUNE_INTERVAL: Duration = Duration::from_secs(5);
 /// longer intervals to produce similar per-second traffic.
 const ITERATIVE_LOOKUP_INITIAL_MS: f64 = 250.0; // 12 FindNode/sec at cold startup (alpha=3 × 4 ticks/sec)
 const ITERATIVE_LOOKUP_INTERVAL_MS: f64 = 10_000.0; // ~6 lookups/min at steady-state
+/// Brisk cold-ramp iterative discovery cadence while peer slots are still mostly empty,
+/// discovering fresh live peers quickly without extra FDs (reuses the single UDP discovery socket).
+const COLD_RAMP_LOOKUP_FAST_MS: u64 = 100;
+const COLD_RAMP_LOOKUP_MEDIUM_MS: u64 = 200;
+
+fn discovery_lookup_interval_for_completion(peer_completion: f64) -> Duration {
+    // Guard against NaN (e.g. target_peers == 0 -> 0/0) and out-of-range completion ratios.
+    let progress = if peer_completion.is_finite() {
+        peer_completion.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let normal = lookup_interval_function(
+        progress,
+        ITERATIVE_LOOKUP_INITIAL_MS,
+        ITERATIVE_LOOKUP_INTERVAL_MS,
+    );
+    if progress < 0.50 {
+        normal.min(Duration::from_millis(COLD_RAMP_LOOKUP_FAST_MS))
+    } else if progress < 0.75 {
+        normal.min(Duration::from_millis(COLD_RAMP_LOOKUP_MEDIUM_MS))
+    } else {
+        normal
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum DiscoveryServerError {
@@ -474,11 +499,7 @@ impl DiscoveryServer {
             .target_peers_completion()
             .await
             .unwrap_or_default();
-        lookup_interval_function(
-            peer_completion,
-            ITERATIVE_LOOKUP_INITIAL_MS,
-            ITERATIVE_LOOKUP_INTERVAL_MS,
-        )
+        discovery_lookup_interval_for_completion(peer_completion)
     }
     /// Republish the ENR when the network layer reports a new fork id.
     ///
@@ -675,6 +696,52 @@ mod tests {
         assert_eq!(
             guard.node.ip, unspecified,
             "shared Arc must not be updated when locked"
+        );
+    }
+
+    #[test]
+    fn cold_ramp_discovery_lookup_interval_scales_with_peer_completion() {
+        assert_eq!(
+            discovery_lookup_interval_for_completion(0.0),
+            Duration::from_millis(COLD_RAMP_LOOKUP_FAST_MS)
+        );
+        assert_eq!(
+            discovery_lookup_interval_for_completion(0.49),
+            Duration::from_millis(COLD_RAMP_LOOKUP_FAST_MS)
+        );
+        assert_eq!(
+            discovery_lookup_interval_for_completion(0.50),
+            Duration::from_millis(COLD_RAMP_LOOKUP_MEDIUM_MS)
+        );
+        assert_eq!(
+            discovery_lookup_interval_for_completion(0.74),
+            Duration::from_millis(COLD_RAMP_LOOKUP_MEDIUM_MS)
+        );
+        // At >= 75% peer completion, reverts cleanly to the standard easing curve.
+        assert_eq!(
+            discovery_lookup_interval_for_completion(0.75),
+            lookup_interval_function(
+                0.75,
+                ITERATIVE_LOOKUP_INITIAL_MS,
+                ITERATIVE_LOOKUP_INTERVAL_MS
+            )
+        );
+        assert_eq!(
+            discovery_lookup_interval_for_completion(1.0),
+            Duration::from_millis(10_000)
+        );
+        // Non-finite and out-of-range inputs are clamped cleanly instead of returning 0 ms.
+        assert_eq!(
+            discovery_lookup_interval_for_completion(f64::NAN),
+            Duration::from_millis(10_000)
+        );
+        assert_eq!(
+            discovery_lookup_interval_for_completion(-0.5),
+            Duration::from_millis(COLD_RAMP_LOOKUP_FAST_MS)
+        );
+        assert_eq!(
+            discovery_lookup_interval_for_completion(2.0),
+            Duration::from_millis(10_000)
         );
     }
 }

@@ -29,16 +29,18 @@ const MAX_RECORDS: usize = 2_560;
 const TOPUP_MAX_QUERIES: usize = 1_024;
 const TOPUP_MAX_RECORDS: usize = 1_024;
 const DNS_CONCURRENCY: usize = 64;
-const TARGET_HEALTHY_SNAP_PEERS: usize = 144;
+const TARGET_HEALTHY_SNAP_PEERS: usize = 192;
 /// Fast-ramp healthy snap peer floor: while below this threshold with free slots, poll DNS
 /// aggressively so a cold node reaches 100+ healthy snap peers within 2–3 minutes.
-const FAST_RAMP_HEALTHY_SNAP_PEERS: usize = 120;
+const FAST_RAMP_HEALTHY_SNAP_PEERS: usize = 160;
 const FAST_TOPUP_INTERVAL: Duration = Duration::from_secs(10);
 const TOPUP_INTERVAL: Duration = Duration::from_secs(20);
 /// Minimum interval between `requeue_snap_candidates` calls so mostly-full/dead ENRs from the
 /// ~998-node snap list never flood `snap_priority_pool` every few seconds and starve fresh
 /// `all.mainnet.ethdisco.net.` / `discv4` / `discv5` peers in `connection_pool`.
 const REQUEUE_COOLDOWN: Duration = Duration::from_secs(60);
+const FAST_RAMP_REQUEUE_COOLDOWN: Duration = Duration::from_secs(45);
+const FAST_RAMP_REQUEUE_HEALTHY_FLOOR: usize = 60;
 /// Reset the dedup set once we have walked across both signed Mainnet lists (or whenever a full
 /// multi-tree walk yields zero new identities) so discovery never stalls at `submitted=0`.
 const SEEN_RESET_THRESHOLD: usize = 4_096;
@@ -76,8 +78,17 @@ fn allocate_domain_slice(
     (queries, records, domain_deadline)
 }
 
-fn should_requeue_snap_candidates(last_requeue: Option<Instant>, now: Instant) -> bool {
-    last_requeue.is_none_or(|prev| now.saturating_duration_since(prev) >= REQUEUE_COOLDOWN)
+fn should_requeue_snap_candidates(
+    last_requeue: Option<Instant>,
+    now: Instant,
+    healthy_snap_peers: usize,
+) -> bool {
+    let cooldown = if healthy_snap_peers < FAST_RAMP_REQUEUE_HEALTHY_FLOOR {
+        FAST_RAMP_REQUEUE_COOLDOWN
+    } else {
+        REQUEUE_COOLDOWN
+    };
+    last_requeue.is_none_or(|prev| now.saturating_duration_since(prev) >= cooldown)
 }
 
 fn topup_interval_for(healthy_snap_peers: usize, remaining_slots: usize) -> Duration {
@@ -485,7 +496,7 @@ pub(crate) async fn bootstrap_and_maintain(table: PeerTable, blockchain: Arc<Blo
                 && requeue_now < round_deadline
             {
                 walk_state.seen_identities.clear();
-                if should_requeue_snap_candidates(last_requeue, requeue_now) {
+                if should_requeue_snap_candidates(last_requeue, requeue_now, healthy_snap_peers) {
                     last_requeue = Some(requeue_now);
                     let _ = table.requeue_snap_candidates();
                 }
@@ -513,13 +524,13 @@ pub(crate) async fn bootstrap_and_maintain(table: PeerTable, blockchain: Arc<Blo
                 )
             {
                 walk_state.seen_identities.clear();
-                if should_requeue_snap_candidates(last_requeue, requeue_now) {
+                if should_requeue_snap_candidates(last_requeue, requeue_now, healthy_snap_peers) {
                     last_requeue = Some(requeue_now);
                     let _ = table.requeue_snap_candidates();
                 }
             } else if !first_res.stopped_by_caller
                 && submitted == 0
-                && should_requeue_snap_candidates(last_requeue, requeue_now)
+                && should_requeue_snap_candidates(last_requeue, requeue_now, healthy_snap_peers)
             {
                 // Decouple cooldown-bounded snap candidate requeueing from full-tree dedup resets
                 // so large stable trees (> TOPUP_MAX_QUERIES) still periodically retry previously
@@ -617,15 +628,28 @@ mod tests {
         assert_eq!(r2, 412);
         assert_eq!(d2, deadline);
 
-        // Requeue throttling prevents 998 dead snap ENRs from flooding `snap_priority_pool`.
-        assert!(should_requeue_snap_candidates(None, t0));
+        // Requeue throttling prevents 998 dead snap ENRs from flooding `snap_priority_pool`,
+        // using a 45s cooldown while starved (< 60 healthy snap peers) and 60s once ramped.
+        assert!(should_requeue_snap_candidates(None, t0, 10));
         assert!(!should_requeue_snap_candidates(
             Some(t0),
-            t0 + Duration::from_secs(30)
+            t0 + Duration::from_secs(30),
+            10
         ));
         assert!(should_requeue_snap_candidates(
             Some(t0),
-            t0 + REQUEUE_COOLDOWN
+            t0 + FAST_RAMP_REQUEUE_COOLDOWN,
+            10
+        ));
+        assert!(!should_requeue_snap_candidates(
+            Some(t0),
+            t0 + FAST_RAMP_REQUEUE_COOLDOWN,
+            FAST_RAMP_REQUEUE_HEALTHY_FLOOR
+        ));
+        assert!(should_requeue_snap_candidates(
+            Some(t0),
+            t0 + REQUEUE_COOLDOWN,
+            FAST_RAMP_REQUEUE_HEALTHY_FLOOR
         ));
 
         // While starved (< FAST_RAMP_HEALTHY_SNAP_PEERS with open slots), top up at fast cadence.

@@ -1221,19 +1221,21 @@ const MIN_CURSOR_RAW_SCAN_CHUNK: usize = 16_384;
 
 /// Decoupled in-flight network worker cap + codec-enforced peak decoding & response budget:
 /// `rlpx/snap/codec.rs` pre-counts every `StorageRanges` and calls `reserve_exact` once. Outgoing
-/// `GetStorageRanges.response_bytes` is clamped to `512 KiB` (`MAX_STORAGE_RANGE_REQUEST_BYTES`,
-/// matching Geth's client-side `maxRequestSize`), bounding per-message size-class decode peak to
-/// `3.689 MiB` (budgeted at `4.75 MiB` = `76 × 64 KiB` per primary or hedge request).
+/// `GetStorageRanges.response_bytes` scales adaptively up to `1 MiB`
+/// (`MAX_STORAGE_RANGE_REQUEST_BYTES`, well within Geth/Reth's 2 MiB server `softResponseLimit`),
+/// bounding per-message size-class decode peak to `6.75 MiB` (budgeted at `7.50 MiB` =
+/// `120 × 64 KiB` per primary or hedge request).
 ///
-/// With on-demand hedge permit acquisition (hedges acquire `76` permits ONLY when a straggler
-/// actually hedges instead of pre-reserving `2×` on every worker), `19,760 × 64 KiB = 1,235 MiB`
-/// supports **224 concurrent primary bulk storage workers** (`1,064 MiB`) plus up to **36
-/// simultaneous straggler hedges** (`171 MiB`, zero unused remainder), scaling bulk peer fan-out
-/// cleanly within the `<= 5.2 GiB` snap-sync `VmHWM` ceiling.
-const MAX_INFLIGHT_STORAGE_WORKERS: usize = 224;
-pub(crate) const STORAGE_RESPONSE_BUDGET_PERMITS: usize = 19_760; // 260 * 76 * 64 KiB = 1,235 MiB
-const STORAGE_WORKER_PRIMARY_PERMITS: u32 = 76; // 4.75 MiB single-request decode budget
-const EARLY_STORAGE_WORKER_WORST_CASE_PERMITS: u32 = 76; // 4.75 MiB unhedged decode budget
+/// With on-demand hedge permit acquisition (hedges acquire `120` permits ONLY when a straggler
+/// actually hedges instead of pre-reserving `2×` on every worker), `26,880 × 64 KiB = 1,680 MiB`
+/// supports **200 concurrent primary bulk storage workers** (`1,500 MiB`, up to `200 MiB` wire
+/// payload in flight — +79% over 224 × 512 KiB with half the Merkle proof overhead!) plus up to
+/// **24 simultaneous straggler hedges** (`180 MiB`, zero unused remainder), staying strictly
+/// within the `<= 5.2 GiB` snap-sync `VmHWM` ceiling even under codec worst-case responses.
+const MAX_INFLIGHT_STORAGE_WORKERS: usize = 200;
+pub(crate) const STORAGE_RESPONSE_BUDGET_PERMITS: usize = 26_880; // 224 * 120 * 64 KiB = 1,680 MiB
+const STORAGE_WORKER_PRIMARY_PERMITS: u32 = 120; // 7.50 MiB codec worst-case decode budget
+const EARLY_STORAGE_WORKER_WORST_CASE_PERMITS: u32 = 120; // 7.50 MiB unhedged codec worst-case decode budget
 
 /// Bounded cross-window cache of cryptographically verified small shared proxy storage tries.
 /// Pre-allocates a fixed `16_384`-entry table (~1.53 MiB buckets + control bytes) and caps
@@ -6060,9 +6062,10 @@ mod tests {
             estimate_snap_verify_permits(&max_valid_storage).expect("max valid storage fits");
         assert!(max_valid_permits > normal_permits && max_valid_permits <= 2_048);
 
-        // 2b. Honest Geth worst-case response for a 512 KiB request with full 10% finish-account
-        //     slack (17,477 1-byte slots) round-trips cleanly through the Snappy/RLP wire codec!
-        let geth_max_slots: Vec<StorageSlot> = (1usize..=17_477)
+        // 2b. Honest Geth worst-case response for a 1 MiB request with full 10% finish-account
+        //     slack (`ceil(1,153,433 / 33) = 34,953` 1-byte slots) round-trips cleanly through
+        //     the Snappy/RLP wire codec!
+        let geth_max_slots: Vec<StorageSlot> = (1usize..=34_953)
             .map(|i| StorageSlot {
                 hash: H256::from_low_u64_be(u64::try_from(i).unwrap_or(0)),
                 data: U256::from(1u64),
@@ -6078,7 +6081,7 @@ mod tests {
             .expect("encode geth response");
         let geth_decoded: StorageRanges = crate::rlpx::message::RLPxMessage::decode(&geth_wire)
             .expect("honest Geth 10%-slack response must decode cleanly");
-        assert_eq!(geth_decoded.slots[0].len(), 17_477);
+        assert_eq!(geth_decoded.slots[0].len(), 34_953);
         assert!(estimate_snap_verify_permits(&RLPxMessage::StorageRanges(geth_decoded)).is_ok());
 
         // 3. Oversized slot count (> 18,432) is rejected cleanly as TimeoutOrEmpty (no false peer ban).
