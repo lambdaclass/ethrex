@@ -485,60 +485,75 @@ pub(crate) enum TxDecodeError {
     BadRlp(RLPDecodeError),
 }
 
+/// A JSON string borrowed from the input buffer (`Cow::Borrowed`) when it has no JSON
+/// escapes, and copied (`Cow::Owned`) only when it has some.
+///
+/// serde's default `Deserialize` impl for `Cow<'de, str>` uses `deserialize_string`, which
+/// always copies into an owned `String`, even under `#[serde(borrow)]`.
+struct BorrowedCowStr<'a>(Cow<'a, str>);
+
+impl<'de> Deserialize<'de> for BorrowedCowStr<'de> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct CowStrVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for CowStrVisitor {
+            type Value = BorrowedCowStr<'de>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("a string")
+            }
+
+            fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(BorrowedCowStr(Cow::Borrowed(v)))
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(BorrowedCowStr(Cow::Owned(v.to_owned())))
+            }
+
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(BorrowedCowStr(Cow::Owned(v)))
+            }
+        }
+
+        deserializer.deserialize_str(CowStrVisitor)
+    }
+}
+
+/// Deserializes an optional JSON string as a [`BorrowedCowStr`]: borrowed from the input
+/// buffer unless it has JSON escapes. `null` reads as `None`.
+fn deserialize_borrowed_str_opt<'de, D>(deserializer: D) -> Result<Option<Cow<'de, str>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<BorrowedCowStr<'de>>::deserialize(deserializer)?.map(|BorrowedCowStr(text)| text))
+}
+
 /// Deserializes a JSON array of strings, borrowing each unescaped element directly from
 /// the input buffer (`Cow::Borrowed`) and only allocating (`Cow::Owned`) when an element
 /// contains JSON escapes.
 ///
-/// A bare `#[serde(borrow)] Vec<Cow<'a, str>>` does NOT borrow elements because serde's
-/// default `Deserialize` impl for `Cow<'de, str>` uses `deserialize_string`, which copies
-/// into an owned `String`. Using a per-element `visit_borrowed_str` visitor avoids every
+/// A bare `#[serde(borrow)] Vec<Cow<'a, str>>` does NOT borrow elements (see
+/// [`BorrowedCowStr`]). Using a per-element `visit_borrowed_str` visitor avoids every
 /// per-transaction heap allocation on the `engine_newPayloadV3/V4` hot path.
-fn deserialize_borrowed_str_vec<'de, D>(deserializer: D) -> Result<Vec<Cow<'de, str>>, D::Error>
+pub(crate) fn deserialize_borrowed_str_vec<'de, D>(
+    deserializer: D,
+) -> Result<Vec<Cow<'de, str>>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    struct BorrowedCowStr<'a>(Cow<'a, str>);
-
-    impl<'de> Deserialize<'de> for BorrowedCowStr<'de> {
-        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-        where
-            D: serde::Deserializer<'de>,
-        {
-            struct CowStrVisitor;
-
-            impl<'de> serde::de::Visitor<'de> for CowStrVisitor {
-                type Value = BorrowedCowStr<'de>;
-
-                fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-                    formatter.write_str("a string")
-                }
-
-                fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E>
-                where
-                    E: serde::de::Error,
-                {
-                    Ok(BorrowedCowStr(Cow::Borrowed(v)))
-                }
-
-                fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
-                where
-                    E: serde::de::Error,
-                {
-                    Ok(BorrowedCowStr(Cow::Owned(v.to_owned())))
-                }
-
-                fn visit_string<E>(self, v: String) -> Result<Self::Value, E>
-                where
-                    E: serde::de::Error,
-                {
-                    Ok(BorrowedCowStr(Cow::Owned(v)))
-                }
-            }
-
-            deserializer.deserialize_str(CowStrVisitor)
-        }
-    }
-
     struct BorrowedStrVecVisitor;
 
     impl<'de> serde::de::Visitor<'de> for BorrowedStrVecVisitor {
@@ -612,8 +627,8 @@ pub(crate) struct BorrowedExecutionPayload<'a> {
 /// as the hex text it arrived as: the header commits to exactly the bytes that text
 /// encodes, so they are hashed as received and decoded only once, by the caller.
 ///
-/// A list given as `null` reads as absent, and one written with JSON escapes fails to
-/// deserialize; both are left to the request's standard handling.
+/// A list given as `null` reads as absent. The text is borrowed from the request body, and
+/// copied only when it is written with JSON escapes.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct BorrowedExecutionPayloadV5<'a> {
@@ -646,8 +661,8 @@ pub(crate) struct BorrowedExecutionPayloadV5<'a> {
     pub(crate) excess_blob_gas: Option<u64>,
     #[serde(with = "serde_utils::u64::hex_str_opt", default)]
     pub(crate) slot_number: Option<u64>,
-    #[serde(borrow, default)]
-    pub(crate) block_access_list: Option<&'a str>,
+    #[serde(borrow, default, deserialize_with = "deserialize_borrowed_str_opt")]
+    pub(crate) block_access_list: Option<Cow<'a, str>>,
     #[serde(with = "serde_utils::u64::hex_str_opt", default)]
     pub(crate) burned_fees: Option<u64>,
 }
@@ -655,7 +670,9 @@ pub(crate) struct BorrowedExecutionPayloadV5<'a> {
 impl<'a> BorrowedExecutionPayloadV5<'a> {
     /// Splits off the block access list text, leaving the rest of the payload as a
     /// [`BorrowedExecutionPayload`] without one.
-    pub(crate) fn split_block_access_list(self) -> (BorrowedExecutionPayload<'a>, Option<&'a str>) {
+    pub(crate) fn split_block_access_list(
+        self,
+    ) -> (BorrowedExecutionPayload<'a>, Option<Cow<'a, str>>) {
         let payload = BorrowedExecutionPayload {
             parent_hash: self.parent_hash,
             fee_recipient: self.fee_recipient,
@@ -1539,6 +1556,44 @@ mod test {
         let (_, escaped_root) =
             decode_hex_transactions_with_root(&borrowed_escaped.transactions).unwrap();
         assert_eq!(escaped_root, expected_block.header.transactions_root);
+    }
+
+    /// The V5 block access list text is borrowed from the request body without JSON escapes
+    /// and unescaped into a copy with them, so both read as the same text. `null` and a
+    /// missing member read as no list.
+    #[test]
+    fn borrowed_v5_payload_reads_the_block_access_list_with_or_without_escapes() {
+        let mut payload = serde_json::to_value(payload_with_transactions(1)).unwrap();
+        payload["blockAccessList"] = "0xc0".into();
+        let raw = serde_json::to_string(&payload).unwrap();
+        let borrowed: BorrowedExecutionPayloadV5<'_> = serde_json::from_str(&raw).unwrap();
+        assert!(matches!(
+            borrowed.block_access_list,
+            Some(Cow::Borrowed("0xc0"))
+        ));
+
+        let escaped = raw.replacen(
+            r#""blockAccessList":"0x"#,
+            r#""blockAccessList":"\u0030x"#,
+            1,
+        );
+        assert_ne!(escaped, raw, "test must escape the block access list");
+        let borrowed: BorrowedExecutionPayloadV5<'_> = serde_json::from_str(&escaped).unwrap();
+        assert!(
+            matches!(&borrowed.block_access_list, Some(Cow::Owned(text)) if text == "0xc0"),
+            "{:?}",
+            borrowed.block_access_list
+        );
+
+        payload["blockAccessList"] = serde_json::Value::Null;
+        let raw = serde_json::to_string(&payload).unwrap();
+        let borrowed: BorrowedExecutionPayloadV5<'_> = serde_json::from_str(&raw).unwrap();
+        assert!(borrowed.block_access_list.is_none());
+
+        payload.as_object_mut().unwrap().remove("blockAccessList");
+        let raw = serde_json::to_string(&payload).unwrap();
+        let borrowed: BorrowedExecutionPayloadV5<'_> = serde_json::from_str(&raw).unwrap();
+        assert!(borrowed.block_access_list.is_none());
     }
 
     /// The status written with sorted keys SHALL be byte for byte the status turned into
