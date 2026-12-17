@@ -3,6 +3,7 @@
 # Introduction
 
 - [Overview](./landing.md)
+- [Live Mainnet Metrics](./live_metrics.md)
 - [Getting started](./getting-started/README.md)
   - [Hardware requirements](./getting-started/hardware_requirements.md)
   - [Installation](./getting-started/installation/README.md)
