@@ -3094,6 +3094,12 @@ async fn sequential_snap(
     // destructive invalidation (holding `fcu_guard` through the blocking invalidation transaction)
     // so a competing explicit FCU or staleness expiry during draining can never cause stale invalidation.
     store.wait_for_persistence_idle().await?;
+    // The last snap/2 peer can leave while the pivot is reproven or persistence drains. Ask again
+    // outside `Store::lock_fcu`, so a cycle with no snap/2 peer left fails here, withdrawing the
+    // snap offer, instead of dropping the journal and then timing out waiting for one.
+    let peer_handler: &PeerHandler = peers;
+    check_snap2_peer_before_recovery(snap_version, move || snap2_peer_available(peer_handler))
+        .await?;
     let invalidation_guard = store.lock_fcu().await;
     let superseded_or_cancelled = cancel_token.is_cancelled()
         || !store.is_snap_sync_active()
@@ -9410,6 +9416,28 @@ async fn snap2_peer_available(peers: &PeerHandler) -> bool {
         .unwrap_or(false)
 }
 
+/// Fails a cycle pinned to snap/2 with [`SyncError::Snap2Unavailable`] when no snap/2 peer is
+/// connected right before it takes `Store::lock_fcu` to enter snap recovery.
+///
+/// [`preflight_snap2_recovery`] found a peer, but the pivot reproof and the persistence drain run
+/// after it. Without a peer, the cycle would drop the journal and then fail waiting for one.
+/// `snap2_peer_connected` is only asked for a cycle pinned to snap/2.
+async fn check_snap2_peer_before_recovery<P, Fut>(
+    snap_version: SnapVersion,
+    snap2_peer_connected: P,
+) -> Result<(), SyncError>
+where
+    P: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    if snap_version != SnapVersion::V2 || snap2_peer_connected().await {
+        return Ok(());
+    }
+    Err(SyncError::Snap2Unavailable(
+        "no snap/2 peer connected before snap recovery".to_string(),
+    ))
+}
+
 #[allow(clippy::expect_used)]
 pub async fn validate_state_root(store: Store, state_root: H256) -> bool {
     info!("Starting validate_state_root");
@@ -11700,6 +11728,108 @@ mod snap_version_tests {
         assert!(snap_enabled.load(Ordering::Acquire));
         assert_eq!(state_sync_flags(&blockchain), (true, false));
         assert_eq!(rotations.into_inner(), 0);
+    }
+
+    /// A snap/2 peer that the wait found but that leaves before snap recovery
+    /// is entered, here while persistence drains, SHALL fail a cycle pinned to
+    /// snap/2 before anything is dropped: the journal stays, no recovery marker
+    /// is written, and the snap offer is withdrawn. A peer still connected
+    /// lets the cycle enter snap recovery.
+    #[tokio::test(start_paused = true)]
+    async fn a_snap2_peer_that_leaves_before_recovery_keeps_the_journal() {
+        for still_connected in [false, true] {
+            let store = store_with_journal().await;
+            let blockchain = Arc::new(blockchain());
+            let (target, _latest) = approved_target(&store);
+            let peer_connected = AtomicBool::new(true);
+            let snap_recovery_in_progress = Arc::new(AtomicBool::new(false));
+
+            let preflight = preflight_snap2_recovery(
+                &blockchain,
+                true,
+                || {},
+                || std::future::ready(peer_connected.load(Ordering::Acquire)),
+                &store,
+                &target,
+                &tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .expect("a snap/2 peer is connected");
+            let Snap2Preflight::Ready { offer, .. } = preflight else {
+                panic!("the cycle was not superseded");
+            };
+            assert!(offer.is_some());
+
+            peer_connected.store(still_connected, Ordering::Release);
+            store.wait_for_persistence_idle().await.expect("drain");
+
+            // The cycle from here on: the offer lives until snap recovery
+            // commits, and an error drops it.
+            let entered = async {
+                check_snap2_peer_before_recovery(SnapVersion::V2, || {
+                    std::future::ready(peer_connected.load(Ordering::Acquire))
+                })
+                .await?;
+                enter_snap_recovery(
+                    &store,
+                    store.lock_fcu().await,
+                    SnapVersion::V2,
+                    &pivot(true),
+                    enter_snap_recovery_on_commit(
+                        Arc::clone(&blockchain),
+                        Arc::clone(&snap_recovery_in_progress),
+                        Arc::new(AtomicBool::new(false)),
+                        false,
+                        offer.as_ref().map(Snap2Offer::commit_handle),
+                    ),
+                )
+                .await?;
+                drop(offer);
+                Ok::<(), SyncError>(())
+            }
+            .await;
+
+            let case = format!("peer still connected: {still_connected}");
+            if still_connected {
+                entered.unwrap_or_else(|err| panic!("{case}: {err}"));
+                assert!(snap_recovery_in_progress.load(Ordering::Acquire), "{case}");
+                assert!(
+                    store.is_snap_recovery_in_progress().expect("marker"),
+                    "{case}"
+                );
+                assert_eq!(state_sync_flags(&blockchain), (true, false), "{case}");
+            } else {
+                let err = entered.expect_err(&case);
+                assert!(
+                    matches!(err, SyncError::Snap2Unavailable(_)),
+                    "{case}: {err:?}"
+                );
+                assert!(err.is_recoverable(), "{case}");
+                assert!(!snap_recovery_in_progress.load(Ordering::Acquire), "{case}");
+                assert!(kept_its_journal(&store), "{case}");
+                assert_eq!(state_sync_flags(&blockchain), (false, false), "{case}");
+            }
+        }
+    }
+
+    /// Only a cycle pinned to snap/2 asks for a snap/2 peer right before snap
+    /// recovery; any other goes ahead without asking, even with no peer.
+    #[tokio::test]
+    async fn only_a_snap2_pin_asks_for_a_peer_before_recovery() {
+        for (snap_version, asks) in [
+            (SnapVersion::Auto, 0),
+            (SnapVersion::V1, 0),
+            (SnapVersion::V2, 1),
+        ] {
+            let asked = AtomicUsize::new(0);
+            let checked = check_snap2_peer_before_recovery(snap_version, || {
+                asked.fetch_add(1, Ordering::Relaxed);
+                std::future::ready(snap_version == SnapVersion::V2)
+            })
+            .await;
+            checked.unwrap_or_else(|err| panic!("{snap_version}: {err}"));
+            assert_eq!(asked.into_inner(), asks, "{snap_version}");
+        }
     }
 
     /// What ends a snap/2 peer wait early.
