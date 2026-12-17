@@ -4506,3 +4506,321 @@ mod tests {
         assert!(mapped.is_recoverable());
     }
 }
+
+#[cfg(test)]
+pub(crate) mod storage_range_tail_tests {
+    use super::*;
+    use crate::{
+        network::P2PContext,
+        peer_table::PeerTableServer,
+        rlpx::{
+            connection::server::{ConnectionId, OutboundItem, tx_announcement_tests::session},
+            initiator::RLPxInitiator,
+            p2p::Capability,
+            snap::StorageSlot,
+        },
+        snap::process_storage_ranges_request,
+        sync::calculate_staleness_timestamp,
+        types::{NetworkConfig, Node},
+        utils::current_unix_time,
+    };
+    use ethrex_blockchain::Blockchain;
+    use ethrex_common::{
+        Address,
+        types::{Genesis, GenesisAccount},
+    };
+    use ethrex_crypto::keccak::keccak_hash;
+    use ethrex_storage::EngineType;
+    use secp256k1::SecretKey;
+    use std::sync::{Arc, atomic::AtomicUsize};
+    use tokio::sync::{Semaphore, mpsc};
+    use tokio_util::task::TaskTracker;
+
+    /// A state with one account holding storage.
+    pub(crate) struct State {
+        pub(crate) store: Store,
+        pub(crate) root: H256,
+        pub(crate) account: H256,
+        pub(crate) storage_root: H256,
+        /// The hashes of the slots, in trie order.
+        pub(crate) slots: Vec<H256>,
+    }
+
+    /// A state whose account holds `slots` storage slots.
+    pub(crate) async fn state(slots: u64) -> State {
+        let address = Address::from_low_u64_be(0x1001);
+        let genesis = Genesis {
+            alloc: [(
+                address,
+                GenesisAccount {
+                    code: Bytes::new(),
+                    storage: (1..=slots)
+                        .map(|key| (U256::from(key), U256::from(key * 100)))
+                        .collect(),
+                    balance: U256::one(),
+                    nonce: 0,
+                },
+            )]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
+        let mut store = Store::new("memory", EngineType::InMemory).expect("store");
+        store.add_initial_state(genesis).await.expect("genesis");
+        let root = store
+            .get_block_header(0)
+            .expect("header")
+            .expect("genesis")
+            .state_root;
+        let account = H256(keccak_hash(address.as_bytes()));
+        let (_, account_state) = store
+            .iter_accounts(root)
+            .expect("accounts")
+            .find(|(hash, _)| *hash == account)
+            .expect("account");
+        let slots = store
+            .iter_storage(root, account)
+            .expect("storage")
+            .expect("account")
+            .map(|(hash, _)| hash)
+            .collect();
+        State {
+            store,
+            root,
+            account,
+            storage_root: account_state.storage_root,
+            slots,
+        }
+    }
+
+    pub(crate) fn after(hash: H256) -> H256 {
+        H256::from_uint(&(U256::from_big_endian(&hash.0) + 1))
+    }
+
+    pub(crate) fn before(hash: H256) -> H256 {
+        H256::from_uint(&(U256::from_big_endian(&hash.0) - 1))
+    }
+
+    /// A handler connected to one snap/1 peer, with the peer's id, its connection, and the
+    /// receiving end of what the handler sends it.
+    pub(crate) async fn connect_peer(
+        store: &Store,
+    ) -> (
+        PeerHandler,
+        H256,
+        PeerConnection,
+        mpsc::Receiver<OutboundItem>,
+    ) {
+        let (session_state, outbound) = session(68);
+        let peer = session_state.node.clone();
+        let connection = PeerConnection::start_established_for_test(session_state);
+
+        let peer_table = PeerTableServer::spawn(H256::zero(), 10, store.clone());
+        let registered = peer_table
+            .new_connected_peer(
+                peer.clone(),
+                connection.clone(),
+                ConnectionId::next(),
+                vec![Capability::snap(1)],
+                vec![Capability::snap(1)],
+                None,
+                false,
+            )
+            .await
+            .expect("register peer");
+        assert!(registered.is_some());
+        let local_node = Node::new(
+            "127.0.0.1".parse().expect("address"),
+            30303,
+            30303,
+            Default::default(),
+        );
+        let context = P2PContext::new(
+            local_node.clone(),
+            NetworkConfig::from_node(&local_node),
+            TaskTracker::default(),
+            SecretKey::from_byte_array(&[0xcd; 32]).expect("32 bytes, within curve order"),
+            peer_table.clone(),
+            store.clone(),
+            Arc::new(Blockchain::for_test_harness(store.clone())),
+            String::new(),
+            None,
+            3_600_000,
+            100.0,
+        )
+        .expect("p2p context");
+        let peers = PeerHandler::new(peer_table, RLPxInitiator::spawn_on_thread(context));
+        (peers, peer.node_id(), connection, outbound)
+    }
+
+    /// What a download of one pending interval left behind.
+    struct Download {
+        roots: AccountStorageRoots,
+        /// The `GetStorageRanges` requests the peer answered.
+        requests: usize,
+        peer_score: i64,
+    }
+
+    /// Downloads the interval of `state`'s account from `start` to the last hash, from one
+    /// snap/1 peer. The peer answers as a node holding `state` does, through
+    /// `process_storage_ranges_request`, after `alter` changes the reply to the request of
+    /// that index.
+    async fn download_interval(
+        state: &State,
+        start: H256,
+        alter: impl Fn(usize, &mut StorageRanges) + Send + 'static,
+    ) -> Download {
+        download_interval_until(state, start, current_unix_time(), usize::MAX, alter).await
+    }
+
+    /// [`download_interval`] under a pivot of `pivot_timestamp`, which ends the download once
+    /// it is stale, from a peer that answers the first `answers` requests only.
+    async fn download_interval_until(
+        state: &State,
+        start: H256,
+        pivot_timestamp: u64,
+        answers: usize,
+        alter: impl Fn(usize, &mut StorageRanges) + Send + 'static,
+    ) -> Download {
+        let (mut peers, peer_id, connection, mut outbound) = connect_peer(&state.store).await;
+
+        let requests = Arc::new(AtomicUsize::new(0));
+        let server_store = state.store.clone();
+        let answered = requests.clone();
+        let server = tokio::spawn(async move {
+            let permits = Arc::new(Semaphore::new(1));
+            while let Some(item) = outbound.recv().await {
+                let RLPxMessage::GetStorageRanges(request) = item.message else {
+                    continue;
+                };
+                if answered.load(Ordering::Relaxed) == answers {
+                    continue;
+                }
+                let mut reply = process_storage_ranges_request(request, server_store.clone())
+                    .await
+                    .expect("storage ranges");
+                alter(answered.fetch_add(1, Ordering::Relaxed), &mut reply);
+                let permit = permits.clone().acquire_owned().await.expect("permit");
+                connection
+                    .incoming_message_for_test(RLPxMessage::StorageRanges(reply), permit)
+                    .expect("deliver the reply");
+            }
+        });
+
+        let mut roots = AccountStorageRoots::default();
+        roots.accounts_with_storage_root.insert(
+            state.account,
+            (Some(state.storage_root), vec![(start, HASH_MAX)]),
+        );
+        let mut pivot = BlockHeader {
+            state_root: state.root,
+            timestamp: pivot_timestamp,
+            ..Default::default()
+        };
+        let snapshots = tempfile::tempdir().expect("tempdir");
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            request_storage_ranges(
+                &mut peers,
+                &mut roots,
+                snapshots.path(),
+                0,
+                &mut pivot,
+                state.store.clone(),
+            ),
+        )
+        .await
+        .expect("the download must end")
+        .expect("the download must succeed");
+        server.abort();
+
+        Download {
+            roots,
+            requests: requests.load(Ordering::Relaxed),
+            peer_score: peers
+                .peer_table
+                .get_score(peer_id)
+                .await
+                .expect("peer score"),
+        }
+    }
+
+    /// An interval that starts past the account's last slot is answered with the account's
+    /// empty slot list and the proof that no slot is left. That completes it: the account is
+    /// done after one request, and the peer is credited for its answer. So it is when the peer
+    /// leaves the empty list out.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_interval_past_the_last_slot_completes_on_its_proof() {
+        for slots in [1, 4] {
+            let state = state(slots).await;
+            let past_the_last = after(*state.slots.last().expect("slot"));
+            for leave_the_list_out in [false, true] {
+                let download = download_interval(&state, past_the_last, move |_, reply| {
+                    assert!(matches!(reply.slots.as_slice(), [list] if list.is_empty()));
+                    assert!(!reply.proof.is_empty());
+                    if leave_the_list_out {
+                        reply.slots.clear();
+                    }
+                })
+                .await;
+                assert_eq!(download.requests, 1);
+                assert!(download.roots.accounts_with_storage_root.is_empty());
+                assert!(download.roots.healed_accounts.contains(&state.account));
+                assert_eq!(download.peer_score, 1);
+            }
+        }
+    }
+
+    /// An empty reply whose proof holds a slot of the interval does not complete it, though the
+    /// path to that slot is a prefix of the interval's start: the interval stays pending as it
+    /// was, and the peer is not credited. With one slot the storage root is that slot's leaf;
+    /// with four, the leaf is under a branch.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_interval_stays_pending_when_the_proof_of_an_empty_reply_holds_a_slot() {
+        // Long enough for the first reply to be handled before the pivot is stale.
+        let seconds_left = 3;
+        let single = state(1).await;
+        let several = state(4).await;
+        let pivot_timestamp = current_unix_time() + seconds_left - calculate_staleness_timestamp(0);
+        let refused = async |state: &State, emptied: Vec<Vec<StorageSlot>>| {
+            let start = before(*state.slots.last().expect("slot"));
+            let download =
+                download_interval_until(state, start, pivot_timestamp, 1, move |_, reply| {
+                    assert_eq!(reply.slots.len(), 1);
+                    assert_eq!(reply.slots[0].len(), 1);
+                    assert!(!reply.proof.is_empty());
+                    reply.slots = emptied.clone();
+                })
+                .await;
+            assert_eq!(download.requests, 1);
+            let (_, pending) = &download.roots.accounts_with_storage_root[&state.account];
+            assert_eq!(pending, &vec![(start, HASH_MAX)]);
+            assert!(download.peer_score < 0);
+        };
+        tokio::join!(
+            refused(&single, vec![]),
+            refused(&single, vec![vec![]]),
+            refused(&several, vec![]),
+            refused(&several, vec![vec![]]),
+        );
+    }
+
+    /// An empty slot list is believed only with a proof that no slot is left: one without a
+    /// proof leaves the interval to be requested again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_empty_slot_list_without_its_proof_is_requested_again() {
+        let state = state(4).await;
+        let download = download_interval(&state, after(state.slots[1]), |index, reply| {
+            assert_eq!(reply.slots.len(), 1);
+            assert_eq!(reply.slots[0].len(), 2);
+            if index == 0 {
+                reply.slots.clear();
+                reply.proof.clear();
+            }
+        })
+        .await;
+        assert_eq!(download.requests, 2);
+        assert!(download.roots.accounts_with_storage_root.is_empty());
+        assert!(download.roots.healed_accounts.contains(&state.account));
+    }
+}

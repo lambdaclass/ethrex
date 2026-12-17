@@ -781,3 +781,135 @@ async fn collect_inflight(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        peer_table::MIN_SCORE_CRITICAL,
+        rlpx::snap::StorageRanges,
+        snap::client::storage_range_tail_tests::{State, state},
+        sync::snap2::worker::tests::{before_the_last_slot, past_the_last_slot, request_slots},
+    };
+
+    /// Where a resumed contract stands once the peer's answer is folded into its range.
+    struct Folded {
+        cursor: DownloadCursor,
+        /// The contract's slots still to be requested, from this hash on.
+        owed: Option<H256>,
+        peer_score: i64,
+        invalid_proofs: u32,
+        ranges_served: u64,
+        ranges_unverified: u64,
+    }
+
+    /// Resumes the contract of `state` at `start`, and folds into its range the peer's answer
+    /// to that request, changed by `alter`.
+    async fn resume(state: &State, start: H256, alter: impl FnOnce(&mut StorageRanges)) -> Folded {
+        let (peers, outcome) =
+            request_slots(state, vec![state.account], state.storage_root, start, alter).await;
+        let peer_id = outcome.peer_id;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut writer = ChunkWriter::new(dir.path().join("accounts"), dir.path().join("storages"))
+            .await
+            .expect("chunk writer");
+        let mut cursor = DownloadCursor::new(1);
+        cursor.open_storage_ranges(state.account, vec![HashRange::new(start, HASH_MAX)]);
+        let mut task = RangeTask::new(HashRange::new(H256::zero(), HASH_MAX));
+        task.storage_inflight = 1;
+        let mut tasks = BTreeMap::from([(0, task)]);
+        let diagnostics = Arc::default();
+        handle_response(
+            Response::Storage {
+                range: 0,
+                requested: vec![(
+                    state.account,
+                    StorageWork {
+                        root: state.storage_root,
+                        next_slot: start,
+                    },
+                )],
+                outcome: Box::new(outcome),
+            },
+            &peers,
+            &mut tasks,
+            &mut writer,
+            &mut cursor,
+            &mut CodeHashCollector::new(dir.path().to_path_buf()),
+            &diagnostics,
+        )
+        .await
+        .expect("fold the answer");
+
+        assert!(writer.storages.is_empty());
+        assert_eq!(tasks[&0].storage_inflight, 0);
+        let diagnostics = diagnostics.read().await;
+        Folded {
+            cursor,
+            owed: tasks[&0]
+                .awaiting_storage
+                .get(&state.account)
+                .map(|work| work.next_slot),
+            peer_score: peers
+                .peer_table
+                .get_score(peer_id)
+                .await
+                .expect("peer score"),
+            invalid_proofs: peers
+                .snap_scheduler
+                .stats_for(peer_id)
+                .expect("peer stats")
+                .invalid_proof_strikes,
+            ranges_served: diagnostics.snap2_ranges_served,
+            ranges_unverified: diagnostics.snap2_ranges_unverified,
+        }
+    }
+
+    /// A contract whose last slot is before the saved cursor at the new pivot is done once the
+    /// peer proves that no slot is left, with its empty slot list or without it, and the peer
+    /// is credited for the answer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_contract_resumed_past_its_last_slot_is_done_on_the_proof() {
+        let state = state(4).await;
+        for leave_the_list_out in [false, true] {
+            let folded = resume(&state, past_the_last_slot(&state), |reply| {
+                if leave_the_list_out {
+                    reply.slots.clear();
+                }
+            })
+            .await;
+            assert!(folded.cursor.is_storage_complete(state.account));
+            assert_eq!(folded.cursor.storage_ranges(state.account), None);
+            assert_eq!(folded.owed, None);
+            assert_eq!(folded.peer_score, 1);
+            assert_eq!(folded.invalid_proofs, 0);
+            assert_eq!((folded.ranges_served, folded.ranges_unverified), (1, 0));
+        }
+    }
+
+    /// An empty answer whose proof holds a slot that is left does not complete the contract:
+    /// the cursor stays where it was, the same slots are owed, and the peer is scored for an
+    /// invalid proof.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_contract_with_a_slot_left_stays_owed_on_an_empty_answer() {
+        let state = state(4).await;
+        let start = before_the_last_slot(&state);
+        for emptied in [vec![], vec![vec![]]] {
+            let folded = resume(&state, start, |reply| {
+                assert!(!reply.proof.is_empty());
+                reply.slots = emptied;
+            })
+            .await;
+            assert!(!folded.cursor.is_storage_complete(state.account));
+            assert_eq!(
+                folded.cursor.storage_ranges(state.account),
+                Some([HashRange::new(start, HASH_MAX)].as_slice())
+            );
+            assert_eq!(folded.owed, Some(start));
+            assert_eq!(folded.peer_score, MIN_SCORE_CRITICAL);
+            assert_eq!(folded.invalid_proofs, 1);
+            assert_eq!((folded.ranges_served, folded.ranges_unverified), (0, 1));
+        }
+    }
+}

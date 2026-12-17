@@ -228,6 +228,42 @@ pub async fn request_storage_ranges(
         debug!(%peer_id, "snap/2 storage range request failed");
         return failed(accounts, false);
     };
+    // A contract resumed part-way through its slots may have none left from `start` on, once
+    // the pivot has moved. The peer then answers with the contract's empty slot list, or with
+    // no list at all, and the proof of that. Only a proof that no slot is left completes the
+    // contract.
+    let no_slots =
+        slots.is_empty() || (slots.len() == 1 && slots.first().is_some_and(Vec::is_empty));
+    if no_slots
+        && !proof.is_empty()
+        && let (&[account_hash], &[root]) = (accounts.as_slice(), roots.as_slice())
+    {
+        let verify_start = Instant::now();
+        let wire_bytes =
+            u64::try_from(slots.length().saturating_add(proof.length())).unwrap_or(u64::MAX);
+        let none_left = matches!(
+            verify_range(root, &start, &[], &[], &encodable_to_proof(&proof)),
+            Ok(false)
+        );
+        SNAP_TELEMETRY.record_verify_cpu(verify_start.elapsed());
+        if !none_left {
+            debug!(%peer_id, "snap/2 empty storage range failed verification");
+            return failed(accounts, true);
+        }
+        return StorageRangeOutcome {
+            peer_id,
+            served: vec![StorageServed {
+                account_hash,
+                slots: Vec::new(),
+                remaining: None,
+            }],
+            unserved: Vec::new(),
+            verified: true,
+            invalid_proof: false,
+            verified_bytes: wire_bytes,
+            rtt,
+        };
+    }
     if slots.is_empty() {
         return failed(accounts, false);
     }
@@ -301,5 +337,211 @@ pub async fn request_storage_ranges(
         invalid_proof: false,
         verified_bytes: wire_bytes,
         rtt,
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+    use crate::{
+        peer_handler::PeerHandler,
+        rlpx::{p2p::SUPPORTED_SNAP_CAPABILITIES, snap::StorageSlot},
+        snap::{
+            client::storage_range_tail_tests::{State, after, before, connect_peer, state},
+            process_storage_ranges_request,
+        },
+    };
+    use std::sync::Arc;
+    use tokio::sync::Semaphore;
+
+    /// Requests the slots of `accounts` from `start` on, each verified against `storage_root`,
+    /// from one peer. The peer answers as a node holding `state` does, through
+    /// `process_storage_ranges_request`, after `alter` changes the reply.
+    pub(in crate::sync::snap2) async fn request_slots(
+        state: &State,
+        accounts: Vec<H256>,
+        storage_root: H256,
+        start: H256,
+        alter: impl FnOnce(&mut StorageRanges),
+    ) -> (PeerHandler, StorageRangeOutcome) {
+        let (peers, _, replies, mut outbound) = connect_peer(&state.store).await;
+        let (peer_id, connection, permit, tuning, _in_flight) = peers
+            .select_snap_peer(&SUPPORTED_SNAP_CAPABILITIES)
+            .await
+            .expect("peer table")
+            .expect("a peer");
+        let pivot = BlockHeader {
+            state_root: state.root,
+            ..Default::default()
+        };
+        let answer = async {
+            let request = loop {
+                let item = outbound.recv().await.expect("a storage range request");
+                if let RLPxMessage::GetStorageRanges(request) = item.message {
+                    break request;
+                }
+            };
+            let mut reply = process_storage_ranges_request(request, state.store.clone())
+                .await
+                .expect("storage ranges");
+            alter(&mut reply);
+            let permit = Arc::new(Semaphore::new(1))
+                .acquire_owned()
+                .await
+                .expect("permit");
+            replies
+                .incoming_message_for_test(RLPxMessage::StorageRanges(reply), permit)
+                .expect("deliver the reply");
+        };
+        let roots = vec![storage_root; accounts.len()];
+        let (outcome, ()) = tokio::join!(
+            request_storage_ranges(
+                peer_id, connection, permit, tuning, &pivot, accounts, roots, start
+            ),
+            answer
+        );
+        (peers, outcome)
+    }
+
+    /// The hash after the account's last slot, where a contract whose storage shrank resumes.
+    pub(in crate::sync::snap2) fn past_the_last_slot(state: &State) -> H256 {
+        after(*state.slots.last().expect("slot"))
+    }
+
+    /// The hash right before the account's last slot, so one slot is left.
+    pub(in crate::sync::snap2) fn before_the_last_slot(state: &State) -> H256 {
+        before(*state.slots.last().expect("slot"))
+    }
+
+    /// The contract is complete: served with no slot and nothing left to resume.
+    fn assert_complete(state: &State, outcome: StorageRangeOutcome) {
+        assert!(outcome.verified);
+        assert!(!outcome.invalid_proof);
+        assert!(outcome.verified_bytes > 0);
+        assert!(outcome.unserved.is_empty());
+        let [served] = outcome.served.as_slice() else {
+            panic!("one account must be served, got {}", outcome.served.len());
+        };
+        assert_eq!(served.account_hash, state.account);
+        assert!(served.slots.is_empty());
+        assert_eq!(served.remaining, None);
+    }
+
+    /// Nothing is served, and every requested account is still owed.
+    fn assert_refused(outcome: &StorageRangeOutcome, accounts: &[H256], invalid_proof: bool) {
+        assert!(!outcome.verified);
+        assert_eq!(outcome.invalid_proof, invalid_proof);
+        assert!(outcome.served.is_empty());
+        assert_eq!(outcome.unserved, accounts);
+    }
+
+    /// A contract resumed past its last slot is complete on its empty slot list and the proof
+    /// that no slot is left, as the storage-range server answers.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_empty_slot_list_with_its_proof_completes_the_contract() {
+        for slots in [1, 4] {
+            let state = state(slots).await;
+            let start = past_the_last_slot(&state);
+            let (_, outcome) = request_slots(
+                &state,
+                vec![state.account],
+                state.storage_root,
+                start,
+                |reply| {
+                    assert!(matches!(reply.slots.as_slice(), [list] if list.is_empty()));
+                    assert!(!reply.proof.is_empty());
+                },
+            )
+            .await;
+            assert_complete(&state, outcome);
+        }
+    }
+
+    /// So it is when the peer sends the proof alone, with no slot list.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_proof_without_a_slot_list_completes_the_contract() {
+        for slots in [1, 4] {
+            let state = state(slots).await;
+            let start = past_the_last_slot(&state);
+            let (_, outcome) = request_slots(
+                &state,
+                vec![state.account],
+                state.storage_root,
+                start,
+                |reply| {
+                    reply.slots.clear();
+                    assert!(!reply.proof.is_empty());
+                },
+            )
+            .await;
+            assert_complete(&state, outcome);
+        }
+    }
+
+    /// Asks for the slots from right before the last one, and from past it against another
+    /// storage root, and has the peer answer both with `slots` and its honest proof: one holds
+    /// a slot of the range, the other is not of the root.
+    async fn assert_invalid_proofs_are_refused(slots: Vec<Vec<StorageSlot>>) {
+        for count in [1, 4] {
+            let state = state(count).await;
+            for (storage_root, start) in [
+                (state.storage_root, before_the_last_slot(&state)),
+                (H256::repeat_byte(0x42), past_the_last_slot(&state)),
+            ] {
+                let accounts = vec![state.account];
+                let (_, outcome) =
+                    request_slots(&state, accounts.clone(), storage_root, start, |reply| {
+                        assert!(!reply.proof.is_empty());
+                        reply.slots = slots.clone();
+                    })
+                    .await;
+                assert_refused(&outcome, &accounts, true);
+            }
+        }
+    }
+
+    /// An empty slot list is not believed when its proof shows a slot at or after the first
+    /// one requested, or does not verify.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_empty_slot_list_with_an_invalid_proof_is_refused() {
+        assert_invalid_proofs_are_refused(vec![vec![]]).await;
+    }
+
+    /// Nor is such a proof without a slot list.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_invalid_proof_without_a_slot_list_is_refused() {
+        assert_invalid_proofs_are_refused(vec![]).await;
+    }
+
+    /// An empty answer without a proof completes nothing, and neither does one to a request of
+    /// several accounts, though its proof shows that the first has no slot left.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn only_a_proven_answer_for_one_account_completes_it() {
+        let state = state(4).await;
+        let start = past_the_last_slot(&state);
+        let one = vec![state.account];
+        let (_, outcome) = request_slots(&state, one.clone(), state.storage_root, start, |reply| {
+            reply.slots.clear();
+            reply.proof.clear();
+        })
+        .await;
+        assert_refused(&outcome, &one, false);
+
+        let mut proof = Vec::new();
+        request_slots(&state, one, state.storage_root, start, |reply| {
+            proof = reply.proof.clone();
+        })
+        .await;
+        assert!(!proof.is_empty());
+        let two = vec![state.account; 2];
+        for (slots, invalid_proof) in [(vec![], false), (vec![vec![]], true)] {
+            let (_, outcome) =
+                request_slots(&state, two.clone(), state.storage_root, start, |reply| {
+                    reply.slots = slots;
+                    reply.proof = proof.clone();
+                })
+                .await;
+            assert_refused(&outcome, &two, invalid_proof);
+        }
     }
 }
