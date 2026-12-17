@@ -454,6 +454,9 @@ pub trait PeerTableServerProtocol: Send + Sync {
     fn set_disposable(&self, node_id: H256) -> Result<(), ActorError>;
     fn mark_knows_us(&self, node_id: H256) -> Result<(), ActorError>;
     fn prune_table(&self) -> Result<(), ActorError>;
+    /// Disconnects every connected peer that did not negotiate snap/2, including peers that
+    /// negotiated only snap/1, so a sync that needs snap/2 can fill their slots.
+    fn disconnect_non_snap2_peers(&self) -> Result<(), ActorError>;
     fn shutdown(&self) -> Result<(), ActorError>;
 
     // Request (call) methods
@@ -822,6 +825,16 @@ impl PeerTableServer {
         _ctx: &Context<Self>,
     ) {
         self.prune();
+    }
+
+    #[send_handler]
+    async fn handle_disconnect_non_snap2_peers(
+        &mut self,
+        _msg: peer_table_server_protocol::DisconnectNonSnap2Peers,
+        _ctx: &Context<Self>,
+    ) {
+        let to_disconnect = self.take_connected_peers_without(negotiated_snap2);
+        Self::request_disconnect(to_disconnect).await;
     }
 
     #[send_handler]
@@ -1704,6 +1717,42 @@ impl PeerTableServer {
                     .unwrap_or(false)
         }
     }
+
+    /// The connected peers whose negotiated capabilities `keep` rejects, forgotten as already
+    /// tried so the node may dial them again later.
+    fn take_connected_peers_without(
+        &mut self,
+        keep: fn(&[Capability]) -> bool,
+    ) -> Vec<(H256, PeerConnection)> {
+        let to_disconnect: Vec<(H256, PeerConnection)> = self
+            .peers
+            .iter()
+            .filter(|(_, peer)| !keep(&peer.negotiated_capabilities))
+            .filter_map(|(node_id, peer)| peer.connection.clone().map(|conn| (*node_id, conn)))
+            .collect();
+        for (node_id, _) in &to_disconnect {
+            self.already_tried_peers.remove(node_id);
+        }
+        to_disconnect
+    }
+
+    /// Asks each peer in `peers` to disconnect, which frees its slot once its connection closes.
+    async fn request_disconnect(peers: Vec<(H256, PeerConnection)>) {
+        for (_, mut conn) in peers {
+            let _ = conn
+                .outgoing_message(crate::rlpx::message::Message::Disconnect(
+                    crate::rlpx::p2p::DisconnectMessage {
+                        reason: Some(crate::rlpx::p2p::DisconnectReason::DisconnectRequested),
+                    },
+                ))
+                .await;
+        }
+    }
+}
+
+/// Whether a peer negotiated snap/2.
+fn negotiated_snap2(negotiated: &[Capability]) -> bool {
+    negotiated.contains(&Capability::snap(2))
 }
 
 pub type PeerTable = ActorRef<PeerTableServer>;
@@ -1751,6 +1800,43 @@ mod tests {
         peer.negotiated_capabilities = negotiated;
         server.peers.insert(node_id, peer);
         server
+    }
+
+    /// A sync that needs snap/2 SHALL rotate out every connected peer that
+    /// cannot serve it, a peer that negotiated only snap/1 included, and forget
+    /// those peers as tried so they can be dialled again.
+    #[tokio::test]
+    async fn the_snap2_rotation_also_drops_peers_that_negotiated_only_snap1() {
+        let mut table = PeerTableServer::new(H256::zero(), 10, Box::new(FixedAnswer(true)));
+        let mut add = |seed, negotiated: Vec<Capability>| {
+            let (id, contact) = dummy_contact(seed);
+            let mut peer = PeerData::new(
+                contact.node,
+                None,
+                Some(PeerConnection::unestablished()),
+                negotiated.clone(),
+                None,
+            );
+            peer.negotiated_capabilities = negotiated;
+            table.peers.insert(id, peer);
+            table.already_tried_peers.insert(id);
+            id
+        };
+        let eth_only = add(1, vec![Capability::eth(71)]);
+        let snap1_only = add(2, vec![Capability::eth(71), Capability::snap(1)]);
+        let snap2 = add(3, vec![Capability::eth(71), Capability::snap(2)]);
+        let mut rotated: Vec<H256> = table
+            .take_connected_peers_without(negotiated_snap2)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        rotated.sort();
+        let mut expected = vec![eth_only, snap1_only];
+        expected.sort();
+        assert_eq!(rotated, expected);
+        assert!(table.already_tried_peers.contains(&snap2));
+        assert!(!table.already_tried_peers.contains(&eth_only));
+        assert!(!table.already_tried_peers.contains(&snap1_only));
     }
 
     /// snap/2 removes `GetTrieNodes` (EIP-8189), so a peer that advertises both

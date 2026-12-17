@@ -22,7 +22,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::{
     peer_handler::PeerHandler,
     sync::{
-        BackfillConfig, HistoryChain, SyncDiagnostics, SyncMode, Syncer,
+        BackfillConfig, HistoryChain, SnapVersion, SyncDiagnostics, SyncMode, Syncer,
         reconcile_history_bounds_when_synced, run_history_backfill, sync_head_executed,
     },
     utils::current_unix_time,
@@ -49,6 +49,8 @@ const RECENT_TIP_MAX_AGE_SECS: u64 = 30;
 /// Abstraction to interact with the active sync process without disturbing it
 #[derive(Debug)]
 pub struct SyncManager {
+    /// Configured snap protocol version for state sync (`--snap-version`).
+    snap_version: SnapVersion,
     /// This is also held by the Syncer and allows tracking it's latest syncmode
     /// It is a READ_ONLY value, as modifications will disrupt the current active sync progress
     snap_enabled: Arc<AtomicBool>,
@@ -67,10 +69,40 @@ pub struct SyncManager {
 }
 
 impl SyncManager {
+    /// A sync manager whose snap syncs pick the snap protocol version on their own
+    /// ([`SnapVersion::Auto`]).
     #[allow(clippy::too_many_arguments)]
     pub async fn new(
         peer_handler: PeerHandler,
         sync_mode: &SyncMode,
+        cancel_token: CancellationToken,
+        blockchain: Arc<Blockchain>,
+        store: Store,
+        datadir: PathBuf,
+        backfill_config: BackfillConfig,
+        tracker: TaskTracker,
+    ) -> Self {
+        Self::new_with_snap_version(
+            peer_handler,
+            sync_mode,
+            SnapVersion::Auto,
+            cancel_token,
+            blockchain,
+            store,
+            datadir,
+            backfill_config,
+            tracker,
+        )
+        .await
+    }
+
+    /// Like [`Self::new`], with the snap protocol version state syncs use fixed by the
+    /// operator.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn new_with_snap_version(
+        peer_handler: PeerHandler,
+        sync_mode: &SyncMode,
+        snap_version: SnapVersion,
         cancel_token: CancellationToken,
         blockchain: Arc<Blockchain>,
         store: Store,
@@ -92,6 +124,7 @@ impl SyncManager {
 
         let needs_trie_nodes = state_sync_needs_trie_nodes(
             snap_enabled.load(Ordering::Relaxed),
+            snap_version,
             &store.get_chain_config(),
             current_unix_time(),
         );
@@ -139,6 +172,7 @@ impl SyncManager {
             peer_handler,
             snap_enabled.clone(),
             snap_permitted,
+            snap_version,
             cancel_token,
             blockchain,
             datadir,
@@ -169,6 +203,7 @@ impl SyncManager {
         }
         let fcu_head = Arc::new(ArcSwap::from_pointee(*last_fcu_head.lock().await));
         let sync_manager = Self {
+            snap_version,
             snap_enabled,
             blockchain: blockchain_for_manager,
             syncer,
@@ -203,6 +238,11 @@ impl SyncManager {
         } else {
             SyncMode::Full
         }
+    }
+
+    /// The snap protocol version state sync is configured to use.
+    pub fn snap_version(&self) -> SnapVersion {
+        self.snap_version
     }
 
     /// Disables snapsync mode
@@ -412,12 +452,22 @@ async fn wait_for_newpayload_heal(store: &Store, fcu_head: &ArcSwap<H256>) -> bo
 /// snap/2 path permanently: withholding snap/2 means never negotiating it, which means never
 /// finding a snap/2 peer, which means always falling back to snap/1 and never clearing the
 /// flag.
+/// An operator pin overrides the fork check: [`SnapVersion::V1`] always syncs with snap/1,
+/// so it needs trie nodes after the fork too, and [`SnapVersion::V2`] never does.
 pub(crate) fn state_sync_needs_trie_nodes(
     snap_enabled: bool,
+    snap_version: SnapVersion,
     chain_config: &ChainConfig,
     now: u64,
 ) -> bool {
-    snap_enabled && !chain_config.is_amsterdam_activated(now)
+    if !snap_enabled {
+        return false;
+    }
+    match snap_version {
+        SnapVersion::Auto => !chain_config.is_amsterdam_activated(now),
+        SnapVersion::V1 => true,
+        SnapVersion::V2 => false,
+    }
 }
 
 #[cfg(test)]
@@ -436,6 +486,7 @@ mod trie_node_dependency_tests {
         for amsterdam_time in [None, Some(2_000)] {
             assert!(state_sync_needs_trie_nodes(
                 true,
+                SnapVersion::Auto,
                 &config_with_amsterdam_at(amsterdam_time),
                 1_000
             ));
@@ -446,6 +497,7 @@ mod trie_node_dependency_tests {
     fn a_snap_sync_after_the_fork_does_not_need_trie_nodes() {
         assert!(!state_sync_needs_trie_nodes(
             true,
+            SnapVersion::Auto,
             &config_with_amsterdam_at(Some(1_000)),
             1_000
         ));
@@ -455,8 +507,39 @@ mod trie_node_dependency_tests {
     fn a_full_sync_never_needs_trie_nodes() {
         assert!(!state_sync_needs_trie_nodes(
             false,
+            SnapVersion::Auto,
             &config_with_amsterdam_at(None),
             1_000
         ));
+    }
+
+    /// Pinning the snap version decides the answer on both sides of the fork, and a
+    /// node that is not snap syncing never needs trie nodes, whatever the pin.
+    #[test]
+    fn the_snap_version_pin_overrides_the_fork_check() {
+        let before_fork = config_with_amsterdam_at(Some(2_000));
+        let after_fork = config_with_amsterdam_at(Some(1_000));
+        for (snap_version, before, after) in [
+            (SnapVersion::Auto, true, false),
+            (SnapVersion::V1, true, true),
+            (SnapVersion::V2, false, false),
+        ] {
+            assert_eq!(
+                state_sync_needs_trie_nodes(true, snap_version, &before_fork, 1_000),
+                before,
+                "{snap_version} before the fork"
+            );
+            assert_eq!(
+                state_sync_needs_trie_nodes(true, snap_version, &after_fork, 1_000),
+                after,
+                "{snap_version} after the fork"
+            );
+            for config in [&before_fork, &after_fork] {
+                assert!(
+                    !state_sync_needs_trie_nodes(false, snap_version, config, 1_000),
+                    "{snap_version} without snap sync"
+                );
+            }
+        }
     }
 }

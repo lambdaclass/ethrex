@@ -4,7 +4,7 @@ use directories::ProjectDirs;
 use ethrex_common::types::{Block, Genesis};
 use ethrex_p2p::{
     peer_table::{PeerTable, PeerTableServerProtocol as _},
-    sync::{HistoryChain, SyncMode},
+    sync::{HistoryChain, SnapVersion, SyncMode},
     types::{Node, NodeRecord},
 };
 use hex::FromHexError;
@@ -108,6 +108,10 @@ pub fn parse_sync_mode(s: &str) -> eyre::Result<SyncMode> {
             "Invalid syncmode {other:?} expected either snap or full",
         )),
     }
+}
+
+pub fn parse_snap_version(s: &str) -> eyre::Result<SnapVersion> {
+    s.parse::<SnapVersion>().map_err(|err| eyre::eyre!(err))
 }
 
 pub fn parse_history_chain(s: &str) -> eyre::Result<HistoryChain> {
