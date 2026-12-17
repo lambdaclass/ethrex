@@ -194,13 +194,18 @@ impl Deposit {
             INDEX_SIZE,
         ];
 
+        // An offset or a size is a 32-byte big-endian word, so its high bytes count too.
+        let word = |value: u32| {
+            let mut word = [0u8; WORD];
+            word[U32_TAIL..].copy_from_slice(&value.to_be_bytes());
+            word
+        };
+
         // Validate Offsets & Sizes
         for (i, (expected_offset, expected_size)) in OFFSETS.into_iter().zip(SIZES).enumerate() {
             let offset = fixed_bytes::<WORD>(data, i * WORD)?;
             let size = fixed_bytes::<WORD>(data, expected_offset as usize)?;
-            if offset[U32_TAIL..] != expected_offset.to_be_bytes()
-                || size[U32_TAIL..] != expected_size.to_be_bytes()
-            {
+            if offset != word(expected_offset) || size != word(expected_size) {
                 return None;
             }
         }
@@ -265,4 +270,68 @@ pub fn compute_requests_hash(requests: &[EncodedRequests]) -> H256 {
         }
     }
     H256::from_slice(&hasher.finalize())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WORD: usize = 32;
+    /// Offset, value and padded length of each field of a deposit event.
+    const FIELDS: [(u64, &[u8], usize); 5] = [
+        (160, &[0x11; 48], 64),
+        (256, &[0x22; 32], 32),
+        (320, &32_000_000_000u64.to_le_bytes(), 32),
+        (384, &[0x33; 96], 96),
+        (512, &7u64.to_le_bytes(), 32),
+    ];
+
+    /// The data of a deposit event in the layout of the Solidity ABI.
+    fn deposit_event_data() -> Vec<u8> {
+        let mut data = Vec::with_capacity(576);
+        for (offset, _, _) in FIELDS {
+            data.extend_from_slice(&[0; WORD - 8]);
+            data.extend_from_slice(&offset.to_be_bytes());
+        }
+        for (_, value, padded_len) in FIELDS {
+            data.extend_from_slice(&[0; WORD - 8]);
+            data.extend_from_slice(&(value.len() as u64).to_be_bytes());
+            data.extend_from_slice(value);
+            data.resize(data.len() + padded_len - value.len(), 0);
+        }
+        data
+    }
+
+    #[test]
+    fn deposit_event_in_the_abi_layout_is_parsed() {
+        let data = deposit_event_data();
+        assert_eq!(data.len(), 576);
+        let deposit = Deposit::from_abi_byte_array(&data).expect("canonical layout");
+        assert_eq!(deposit.pub_key, [0x11; 48]);
+        assert_eq!(deposit.withdrawal_credentials, [0x22; 32]);
+        assert_eq!(deposit.amount, 32_000_000_000);
+        assert_eq!(deposit.signature, [0x33; 96]);
+        assert_eq!(deposit.index, 7);
+    }
+
+    /// Every bit of every offset and size word counts, the high 28 bytes included: a set
+    /// bit anywhere makes the word another number, and EIP-6110 makes the block invalid.
+    #[test]
+    fn deposit_event_with_any_bit_flipped_in_an_offset_or_size_word_is_rejected() {
+        let canonical = deposit_event_data();
+        for (field, (offset, _, _)) in FIELDS.into_iter().enumerate() {
+            let offset_word = field * WORD;
+            let size_word = usize::try_from(offset).expect("fits");
+            for (what, start) in [("offset", offset_word), ("size", size_word)] {
+                for bit in 0..WORD * 8 {
+                    let mut data = canonical.clone();
+                    data[start + bit / 8] ^= 0x80 >> (bit % 8);
+                    assert!(
+                        Deposit::from_abi_byte_array(&data).is_none(),
+                        "field {field}: {what} word with bit {bit} flipped"
+                    );
+                }
+            }
+        }
+    }
 }
