@@ -247,6 +247,7 @@ pub async fn download_state(
     code_hash_collector: &mut CodeHashCollector,
     datadir: &Path,
     diagnostics: &Arc<tokio::sync::RwLock<SyncDiagnostics>>,
+    cancel_token: &tokio_util::sync::CancellationToken,
 ) -> Result<BlockHeader, SyncError> {
     let accounts_dir = get_account_state_snapshots_dir(datadir);
     let storages_dir = get_account_storages_snapshots_dir(datadir);
@@ -406,8 +407,10 @@ pub async fn download_state(
     }
 
     publish(&mut writer, flat, &accounts_dir, &storages_dir).await?;
-    async_fs::remove_dir_all(&accounts_dir).await?;
-    async_fs::remove_dir_all(&storages_dir).await?;
+    crate::sync::remove_dir_under_cycle_barrier_cancellable(accounts_dir, cancel_token.clone())
+        .await?;
+    crate::sync::remove_dir_under_cycle_barrier_cancellable(storages_dir, cancel_token.clone())
+        .await?;
 
     info!(
         block = pivot.number,

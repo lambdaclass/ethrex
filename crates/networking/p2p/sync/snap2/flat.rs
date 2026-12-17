@@ -188,20 +188,56 @@ mod rocksdb_impl {
             }
         }
 
-        /// Drop the flat state and the space it occupies. Called once the tries
-        /// are built and verified.
-        pub async fn destroy(self) -> Result<(), SyncError> {
+        /// Drop the flat state and the space it occupies under the persistent cycle barrier using
+        /// shutdown-cancellable no-follow directory removal.
+        pub async fn destroy_cancellable(
+            self,
+            cancel: tokio_util::sync::CancellationToken,
+        ) -> Result<(), SyncError> {
             let Self {
                 accounts,
                 storages,
                 accounts_dir,
                 storages_dir,
             } = self;
+            let barrier =
+                crate::sync::snap_cycle_barrier(accounts_dir.parent().unwrap_or(&accounts_dir));
+            let destroy_guard = barrier.read_owned().await;
             drop(accounts);
             drop(storages);
-            async_fs::remove_dir_all(&accounts_dir).await?;
-            async_fs::remove_dir_all(&storages_dir).await?;
+            tokio::task::spawn_blocking(move || -> Result<(), SyncError> {
+                let _guard = destroy_guard;
+                for dir in [&accounts_dir, &storages_dir] {
+                    if cancel.is_cancelled() {
+                        return Err(SyncError::TargetSuperseded);
+                    }
+                    match ethrex_storage::remove_dir_all_cancellable_nofollow(dir, || {
+                        cancel.is_cancelled()
+                    }) {
+                        Ok(false) if cancel.is_cancelled() => {
+                            return Err(SyncError::TargetSuperseded);
+                        }
+                        Ok(_) => {}
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(err) => {
+                            return Err(SyncError::RocksDBError(format!(
+                                "remove snap/2 flat dir {}: {err}",
+                                dir.display()
+                            )));
+                        }
+                    }
+                }
+                Ok(())
+            })
+            .await??;
             Ok(())
+        }
+
+        /// Drop the flat state and the space it occupies. Called once the tries
+        /// are built and verified.
+        pub async fn destroy(self) -> Result<(), SyncError> {
+            self.destroy_cancellable(tokio_util::sync::CancellationToken::new())
+                .await
         }
     }
 
@@ -415,6 +451,16 @@ mod memory_impl {
                 Err(err) => vec![Err(err)],
             }
             .into_iter()
+        }
+
+        pub async fn destroy_cancellable(
+            self,
+            cancel: tokio_util::sync::CancellationToken,
+        ) -> Result<(), SyncError> {
+            if cancel.is_cancelled() {
+                return Err(SyncError::TargetSuperseded);
+            }
+            Ok(())
         }
 
         pub async fn destroy(self) -> Result<(), SyncError> {

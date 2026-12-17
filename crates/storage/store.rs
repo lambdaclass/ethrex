@@ -4510,6 +4510,46 @@ impl FcuCommitContext {
     }
 }
 
+/// Lifetime-scoped owner of an optional background post-snap CF flush thread.
+///
+/// Declared BEFORE `Store::backend` so when the final `Store` clone drops, Rust drops
+/// `BgFlushGuard` FIRST — signaling cooperative cancellation and joining the background thread
+/// BEFORE `backend` drops and closes RocksDB (eliminating any `LOCK` contention on immediate
+/// restart or test reopen). The background thread holds ONLY a `Weak<dyn StorageBackend>` and
+/// `cancel: Arc<AtomicBool>`, never `Arc<BgFlushGuard>` or `Store`, so joining is deadlock-free.
+#[derive(Debug)]
+struct BgFlushGuard {
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    active: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl BgFlushGuard {
+    fn new() -> Self {
+        Self {
+            cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            active: Mutex::new(None),
+        }
+    }
+
+    fn cancel_and_join(&self) {
+        self.cancel.store(true, Ordering::Release);
+        let handle = self
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(handle) = handle {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for BgFlushGuard {
+    fn drop(&mut self) {
+        self.cancel_and_join();
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Store {
     /// Path to the database directory.
@@ -4519,6 +4559,23 @@ pub struct Store {
     /// by this Store without re-resolving `db_path` by pathname.
     #[cfg(unix)]
     datadir_fd: Option<Arc<rustix::fd::OwnedFd>>,
+    /// Must be declared BEFORE `backend` so dropping the last `Store` clone cancels and joins
+    /// any background CF flush thread before `backend` closes RocksDB.
+    bg_flush_guard: Arc<BgFlushGuard>,
+    /// Latched `true` whenever a post-pivot canonical RocksDB WAL synchronization fails so
+    /// subsequent sync cycles and direct fork-choice admission (`is_snap_sync_active`) cannot
+    /// bypass durability, reopen Full execution, or discard flat staging until
+    /// `confirm_canonical_wal_sync()` succeeds (or process restart recovers).
+    pending_canonical_wal_sync: Arc<AtomicBool>,
+    /// Deferred `(pivot_number, pivot_hash, pivot_state_root)` manifest completion captured when
+    /// post-commit canonical WAL sync fails, so a subsequent cycle's successful WAL retry also
+    /// finishes `complete_pivot_installation` and recovery flag teardown cleanly.
+    pending_pivot_manifest: Arc<Mutex<Option<(u64, BlockHash, H256)>>>,
+    /// Serializes deferred canonical WAL finalization across concurrent retries (e.g. if an
+    /// awaiting future is dropped mid-retry while another retry begins) so manifest reconciliation
+    /// and recovery flag teardown never race and a late failure cannot reassert the latch after
+    /// an earlier retry succeeded.
+    canonical_wal_finalize_lock: Arc<Mutex<()>>,
     /// Storage backend (InMemory or RocksDB).
     backend: Arc<dyn StorageBackend>,
     /// `true` when `backend` may use copy-on-write in-memory snapshots (`EngineType::InMemory`),
@@ -5013,6 +5070,10 @@ impl Store {
     pub async fn shutdown(&self) -> Result<(), StoreError> {
         // A pinned state holds a database snapshot.
         self.latest_block_header.release_pinned_states(|_| true);
+        // Signal any background post-snap CF flush immediately so it exits at the next CF
+        // boundary instead of contending with graceful shutdown.
+        self.bg_flush_guard.cancel.store(true, Ordering::Release);
+        let bg_flush_guard = self.bg_flush_guard.clone();
         let persist_tx = self.persist_tx.clone();
         let backend = self.backend.clone();
         tokio::task::spawn_blocking(move || {
@@ -5031,6 +5092,8 @@ impl Store {
             ack_rx
                 .recv()
                 .map_err(|e| StoreError::Custom(format!("shutdown ack: {e}")))??;
+            // Reap any cancelled background CF flush before the authoritative shutdown flush.
+            bg_flush_guard.cancel_and_join();
             // Worker has flushed block data to the WAL/memtables; make canonical
             // metadata and state durable for a clean restart.
             backend.flush_for_shutdown()
@@ -7229,12 +7292,14 @@ impl Store {
         self.snap_sync_active.store(active, Ordering::SeqCst);
     }
 
-    /// Returns `true` when an active Snap sync / recovery cycle is running OR destructive Snap
-    /// recovery is latched on disk/in-flight (fail-closed across async cancellation).
+    /// Returns `true` when an active Snap sync / recovery cycle is running, destructive Snap
+    /// recovery is latched on disk/in-flight, OR a post-pivot canonical WAL sync failed and has
+    /// not yet been confirmed (fail-closed across async cancellation and direct fork-choice calls).
     #[inline]
     pub fn is_snap_sync_active(&self) -> bool {
         self.snap_sync_active.load(Ordering::Acquire)
             || self.snap_recovery_latched.load(Ordering::Acquire)
+            || self.pending_canonical_wal_sync.load(Ordering::Acquire)
     }
 
     /// Sets or clears the persistent recovery latch (used on startup fail-closed verification
@@ -10175,6 +10240,10 @@ impl Store {
             db_path,
             #[cfg(unix)]
             datadir_fd,
+            bg_flush_guard: Arc::new(BgFlushGuard::new()),
+            pending_canonical_wal_sync: Arc::new(AtomicBool::new(false)),
+            pending_pivot_manifest: Arc::new(Mutex::new(None)),
+            canonical_wal_finalize_lock: Arc::new(Mutex::new(())),
             backend,
             uses_cow_snapshots: true,
             chain_config: Default::default(),
@@ -17687,6 +17756,178 @@ impl Store {
             self.drain_persist_worker_sync()?;
         }
         self.backend.flush()
+    }
+
+    /// Fsyncs the RocksDB write-ahead log (WAL) without waiting for SST materialization.
+    /// Fast (`~1 ms`) durability barrier ensuring canonical pivot commits and post-publication
+    /// metadata updates survive immediate power loss before retiring staging or starting
+    /// asynchronous background CF flushes.
+    pub fn sync_wal(&self) -> Result<(), StoreError> {
+        self.backend.sync_wal()
+    }
+
+    /// Confirms RocksDB WAL durability for a newly published canonical snap pivot, latching
+    /// [`Self::is_canonical_wal_sync_pending`] on failure so no subsequent sync cycle or direct
+    /// fork-choice call can reopen Full execution or discard flat staging until WAL
+    /// synchronization succeeds. If `deferred_manifest` is provided and WAL sync fails, records
+    /// the pivot coordinates so a later cycle's successful WAL retry can finish manifest
+    /// reconciliation too.
+    pub fn confirm_canonical_wal_sync(&self) -> Result<(), StoreError> {
+        self.confirm_canonical_wal_sync_with_manifest(None)
+    }
+
+    /// Serialized, cancellation-safe finalizer for a pending canonical pivot WAL sync.
+    ///
+    /// Acquires `canonical_wal_finalize_lock` and rechecks `pending_canonical_wal_sync` under the
+    /// lock so concurrent retries (e.g. after dropping an awaiting future) never race manifest
+    /// reconciliation or recovery flag teardown, and a late failure can never reassert the latch
+    /// after another retry already succeeded. Returns `Ok(true)` if this call performed the
+    /// finalization, `Ok(false)` if another serialized caller already finished it, or `Err`
+    /// (keeping the latch set) if `sync_wal()` failed.
+    pub fn finalize_pending_canonical_wal<F>(
+        &self,
+        deferred_manifest: Option<(u64, BlockHash, H256)>,
+        on_wal_synced: F,
+    ) -> Result<bool, StoreError>
+    where
+        F: FnOnce(),
+    {
+        let _guard = self
+            .canonical_wal_finalize_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !self.pending_canonical_wal_sync.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        if let Err(err) = self.backend.sync_wal() {
+            if let Some(coords) = deferred_manifest {
+                *self
+                    .pending_pivot_manifest
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(coords);
+            }
+            return Err(err);
+        }
+        let manifest_coords = self.take_pending_pivot_manifest().or(deferred_manifest);
+        if let Some((pivot_num, pivot_hash, pivot_state_root)) = manifest_coords
+            && let Err(err) =
+                self.complete_pivot_installation(pivot_num, pivot_hash, pivot_state_root)
+        {
+            tracing::warn!(
+                pivot = pivot_num,
+                error = %err,
+                "Deferred complete_pivot_installation failed after WAL sync retry (canonical WAL confirmed; startup/checkpoint reconciliation will clean up)"
+            );
+        }
+        on_wal_synced();
+        self.pending_canonical_wal_sync
+            .store(false, Ordering::Release);
+        Ok(true)
+    }
+
+    /// Latches `pending_canonical_wal_sync` and records any `deferred_manifest` coordinates under
+    /// `canonical_wal_finalize_lock` when an initial post-commit WAL sync fails.
+    pub fn confirm_canonical_wal_sync_with_manifest(
+        &self,
+        deferred_manifest: Option<(u64, BlockHash, H256)>,
+    ) -> Result<(), StoreError> {
+        let _guard = self
+            .canonical_wal_finalize_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match self.backend.sync_wal() {
+            Ok(()) => {
+                self.pending_canonical_wal_sync
+                    .store(false, Ordering::Release);
+                Ok(())
+            }
+            Err(err) => {
+                if let Some(coords) = deferred_manifest {
+                    *self
+                        .pending_pivot_manifest
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(coords);
+                }
+                self.pending_canonical_wal_sync
+                    .store(true, Ordering::Release);
+                Err(err)
+            }
+        }
+    }
+
+    /// Takes any deferred `(pivot_number, pivot_hash, pivot_state_root)` manifest recorded when
+    /// a prior post-commit WAL sync failed.
+    pub fn take_pending_pivot_manifest(&self) -> Option<(u64, BlockHash, H256)> {
+        self.pending_pivot_manifest
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
+    /// Returns `true` if a prior canonical pivot WAL sync failed and has not yet succeeded.
+    pub fn is_canonical_wal_sync_pending(&self) -> bool {
+        self.pending_canonical_wal_sync.load(Ordering::Acquire)
+    }
+
+    /// Spawns a single deduplicated, cooperatively cancellable background thread to flush all
+    /// column families' memtables to SST files after a snap pivot has already been durably
+    /// WAL-synced (`Store::sync_wal`) and published. Returns `Ok(true)` if a new background flush
+    /// thread was spawned, `Ok(false)` if skipped (in-memory store, shutdown already signalled,
+    /// or a background flush is already running).
+    ///
+    /// Lifecycle safety: the background thread holds ONLY `Weak<dyn StorageBackend>` and
+    /// `cancel`, and `Store::bg_flush_guard` cancels and joins the thread on both
+    /// `Store::shutdown()` and final `Store::drop` BEFORE `backend` closes RocksDB. Note that
+    /// cooperative cancellation checks `cancel` between column families; an in-flight RocksDB
+    /// `flush_cf()` for the current column family finishes before the thread exits.
+    pub fn spawn_background_flush_all_cfs(&self) -> Result<bool, StoreError> {
+        if self.uses_cow_snapshots || self.bg_flush_guard.cancel.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let mut active = self
+            .bg_flush_guard
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.bg_flush_guard.cancel.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        if let Some(existing) = active.as_ref() {
+            if !existing.is_finished() {
+                return Ok(false);
+            }
+            if let Some(done) = active.take() {
+                let _ = done.join();
+            }
+        }
+        let backend_weak = Arc::downgrade(&self.backend);
+        let cancel = Arc::clone(&self.bg_flush_guard.cancel);
+        let handle = std::thread::Builder::new()
+            .name("ethrex-bg-flush".to_string())
+            .spawn(move || {
+                let t0 = std::time::Instant::now();
+                let Some(backend) = backend_weak.upgrade() else {
+                    return;
+                };
+                match backend.flush_cancellable(&cancel) {
+                    Ok(()) => {
+                        tracing::info!(
+                            elapsed_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX),
+                            cancelled = cancel.load(Ordering::Acquire),
+                            "Background post-snap RocksDB CF flush finished"
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            elapsed_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX),
+                            "Background post-snap RocksDB CF flush failed (pivot already WAL-durable): {err}"
+                        );
+                    }
+                }
+            })
+            .map_err(|e| StoreError::Custom(format!("spawn ethrex-bg-flush thread: {e}")))?;
+        *active = Some(handle);
+        Ok(true)
     }
 
     /// Flushes and compacts all column families to the bottommost level (materializing
@@ -40577,5 +40818,163 @@ mod durable_head_tests {
         assert_eq!(logs_a.0, receipts.len());
         assert_eq!(logs_a.1.len(), 3);
         assert_eq!(logs_a, logs_b);
+    }
+
+    #[test]
+    fn spawn_background_flush_all_cfs_cancels_and_joins_before_backend_drop() {
+        use std::sync::atomic::AtomicUsize;
+
+        #[derive(Debug)]
+        struct BlockingFlushBackend {
+            inner: InMemoryBackend,
+            flush_entered: Arc<std::sync::Barrier>,
+            flush_exited: Arc<std::sync::atomic::AtomicBool>,
+            flush_calls: Arc<AtomicUsize>,
+            backend_dropped_after_exit: Arc<std::sync::atomic::AtomicBool>,
+        }
+
+        impl Drop for BlockingFlushBackend {
+            fn drop(&mut self) {
+                self.backend_dropped_after_exit
+                    .store(self.flush_exited.load(Ordering::Acquire), Ordering::Release);
+            }
+        }
+
+        impl StorageBackend for BlockingFlushBackend {
+            fn clear_table(&self, table: &'static str) -> Result<(), StoreError> {
+                self.inner.clear_table(table)
+            }
+            fn begin_read(&self) -> Result<Arc<dyn StorageReadView>, StoreError> {
+                self.inner.begin_read()
+            }
+            fn begin_write(&self) -> Result<Box<dyn StorageWriteBatch + 'static>, StoreError> {
+                self.inner.begin_write()
+            }
+            fn begin_locked(
+                &self,
+                table_name: &'static str,
+            ) -> Result<Box<dyn StorageLockedView + 'static>, StoreError> {
+                self.inner.begin_locked(table_name)
+            }
+            fn create_checkpoint(&self, path: &Path) -> Result<(), StoreError> {
+                self.inner.create_checkpoint(path)
+            }
+            fn flush_cancellable(
+                &self,
+                cancel: &std::sync::atomic::AtomicBool,
+            ) -> Result<(), StoreError> {
+                self.flush_calls.fetch_add(1, Ordering::AcqRel);
+                self.flush_entered.wait();
+                while !cancel.load(Ordering::Acquire) {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                self.flush_exited.store(true, Ordering::Release);
+                Ok(())
+            }
+        }
+
+        let flush_entered = Arc::new(std::sync::Barrier::new(2));
+        let flush_exited = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flush_calls = Arc::new(AtomicUsize::new(0));
+        let backend_dropped_after_exit = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let backend = Arc::new(BlockingFlushBackend {
+            inner: InMemoryBackend::open().unwrap(),
+            flush_entered: Arc::clone(&flush_entered),
+            flush_exited: Arc::clone(&flush_exited),
+            flush_calls: Arc::clone(&flush_calls),
+            backend_dropped_after_exit: Arc::clone(&backend_dropped_after_exit),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::from_backend_for_test(backend, dir.path()).unwrap();
+        // Simulate persistent store (InMemory returns false immediately).
+        assert!(!store.spawn_background_flush_all_cfs().unwrap());
+        store.uses_cow_snapshots = false;
+
+        assert!(store.spawn_background_flush_all_cfs().unwrap());
+        // Wait until the background flush thread is actively inside `flush_cancellable`.
+        flush_entered.wait();
+        // Deduplication: a second call while active MUST NOT spawn another thread.
+        assert!(!store.spawn_background_flush_all_cfs().unwrap());
+        assert_eq!(flush_calls.load(Ordering::Acquire), 1);
+
+        // Dropping the last Store clone MUST signal cancel, join the flush thread, and only
+        // THEN drop the underlying backend!
+        drop(store);
+        assert!(flush_exited.load(Ordering::Acquire));
+        assert!(
+            backend_dropped_after_exit.load(Ordering::Acquire),
+            "background flush thread must exit BEFORE StorageBackend drops"
+        );
+    }
+
+    #[test]
+    fn confirm_canonical_wal_sync_latches_on_failure_and_clears_on_success() {
+        #[derive(Debug)]
+        struct FlakyWalBackend {
+            inner: InMemoryBackend,
+            fail_wal: Arc<AtomicBool>,
+        }
+
+        impl StorageBackend for FlakyWalBackend {
+            fn clear_table(&self, table: &'static str) -> Result<(), StoreError> {
+                self.inner.clear_table(table)
+            }
+            fn begin_read(&self) -> Result<Arc<dyn StorageReadView>, StoreError> {
+                self.inner.begin_read()
+            }
+            fn begin_write(&self) -> Result<Box<dyn StorageWriteBatch + 'static>, StoreError> {
+                self.inner.begin_write()
+            }
+            fn begin_locked(
+                &self,
+                table_name: &'static str,
+            ) -> Result<Box<dyn StorageLockedView + 'static>, StoreError> {
+                self.inner.begin_locked(table_name)
+            }
+            fn create_checkpoint(&self, path: &Path) -> Result<(), StoreError> {
+                self.inner.create_checkpoint(path)
+            }
+            fn sync_wal(&self) -> Result<(), StoreError> {
+                if self.fail_wal.load(Ordering::Acquire) {
+                    Err(StoreError::Custom("injected WAL sync failure".to_string()))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        let fail_wal = Arc::new(AtomicBool::new(true));
+        let backend = Arc::new(FlakyWalBackend {
+            inner: InMemoryBackend::open().unwrap(),
+            fail_wal: Arc::clone(&fail_wal),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::from_backend_for_test(backend, dir.path()).unwrap();
+        let store_clone = store.clone();
+        assert!(!store.is_canonical_wal_sync_pending());
+        assert!(!store.is_snap_sync_active());
+        assert!(
+            store
+                .confirm_canonical_wal_sync_with_manifest(Some((
+                    42,
+                    H256::from_low_u64_be(1),
+                    H256::from_low_u64_be(2)
+                )))
+                .is_err()
+        );
+        // Latch is shared across Store clones AND keeps `is_snap_sync_active()` fail-closed so
+        // neither direct fork-choice calls nor subsequent sync cycles can bypass durability.
+        assert!(store_clone.is_canonical_wal_sync_pending());
+        assert!(store_clone.is_snap_sync_active());
+
+        fail_wal.store(false, Ordering::Release);
+        assert!(store_clone.confirm_canonical_wal_sync().is_ok());
+        assert!(!store.is_canonical_wal_sync_pending());
+        assert!(!store.is_snap_sync_active());
+        assert_eq!(
+            store.take_pending_pivot_manifest(),
+            Some((42, H256::from_low_u64_be(1), H256::from_low_u64_be(2)))
+        );
     }
 }

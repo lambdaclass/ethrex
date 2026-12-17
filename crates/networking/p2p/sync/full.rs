@@ -169,6 +169,9 @@ pub(crate) fn sync_head_executed_verified(
     store: &Store,
     sync_head: H256,
 ) -> Result<bool, SyncError> {
+    if store.is_canonical_wal_sync_pending() {
+        return Ok(false);
+    }
     let Some(header) = store.get_block_header_by_hash(sync_head)? else {
         return Ok(false);
     };
@@ -397,6 +400,10 @@ impl SyncTargetGuard {
     pub(crate) fn with_cancel_token(mut self, cancel_token: CancellationToken) -> Self {
         self.cancel_token = cancel_token;
         self
+    }
+
+    pub(crate) fn cancel_token(&self) -> &CancellationToken {
+        &self.cancel_token
     }
 
     /// Rebinds this guard to a newly adopted target `(new_rev, new_head)` at the same `fcu_epoch`,
