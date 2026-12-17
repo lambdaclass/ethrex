@@ -653,7 +653,8 @@ impl LogQueryReservation {
 }
 
 /// A log query's hold on its [`LogQueryReservation`]. Dropping it, as dropping the query
-/// does, tells the query's scans still running to stop at their next block run or wave.
+/// does, tells the query's scans still running to stop before their next block run or
+/// group of blocks read in parallel.
 struct LogQueryHold(Arc<LogQueryReservation>);
 
 impl LogQueryHold {
@@ -1040,7 +1041,8 @@ struct ChunkScan {
     end: BlockNumber,
     max_logs: Option<usize>,
     /// The query's reservation, held until the chunk is done, and whether the query was
-    /// dropped, in which case the chunk stops at its next block run or wave.
+    /// dropped, in which case the chunk stops before its next block run or group of blocks
+    /// read in parallel.
     reservation: Arc<LogQueryReservation>,
 }
 

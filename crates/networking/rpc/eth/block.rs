@@ -112,12 +112,13 @@ impl TypedRpcHandler for GetBlockByNumberRequest {
 
 impl RawRpcHandler for GetBlockByNumberRequest {
     /// A block named by number or as the latest, canonical and kept serialized, is answered
-    /// from memory before any await; any other is resolved, read and built in a boxed
+    /// from memory, without yielding when its canonical hash is cached (a hash that is not
+    /// is read on a blocking thread); any other is resolved, read and built in a boxed
     /// future, so a kept block is answered without allocating that future.
     async fn handle_raw(&self, context: RpcApiContext) -> Result<RpcOutput, RpcErr> {
         debug!("Requested block with number: {}", self.block);
         if let Some(number) = self.block.number_in_memory(&context.storage)
-            && let Some(hash) = context.storage.get_canonical_block_hash_sync(number)?
+            && let Some(hash) = context.storage.get_canonical_block_hash(number).await?
             && let Some(block) = context.result_cache.cached_block(&hash, self.hydrated)
         {
             return Ok(RpcOutput::Raw(block));

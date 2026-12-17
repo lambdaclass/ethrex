@@ -8583,7 +8583,9 @@ impl Store {
         expected_generation: Option<u64>,
         updates: &[AccountUpdate],
     ) -> Result<V2CommitOutput, StoreError> {
-        self.backend.commit_flat_v2_block(
+        let rolls_back =
+            self.v2_head_is_not(parent_block_number, parent_block_hash, parent_state_root);
+        let committed = self.backend.commit_flat_v2_block(
             parent_block_number,
             parent_block_hash,
             parent_state_root,
@@ -8591,7 +8593,13 @@ impl Store {
             block_hash,
             expected_generation,
             updates,
-        )
+        );
+        // Committing on a parent below the EthrexDB head first rolls the head back to it,
+        // dropping the overlays that may hold the canonical head's state.
+        if rolls_back || committed.is_err() {
+            self.latest_block_header.forget_state_root_on_disk();
+        }
+        committed
     }
 
     /// Begin a streaming Format v2 Unified Inline-Merkle block commit session overlapping
@@ -8605,14 +8613,30 @@ impl Store {
         block_hash: H256,
         expected_generation: Option<u64>,
     ) -> Result<Box<dyn InlineMerkleV2Session + '_>, StoreError> {
-        self.backend.begin_inline_merkle_v2_session(
+        let rolls_back =
+            self.v2_head_is_not(parent_block_number, parent_block_hash, parent_state_root);
+        let session = self.backend.begin_inline_merkle_v2_session(
             parent_block_number,
             parent_block_hash,
             parent_state_root,
             block_number,
             block_hash,
             expected_generation,
-        )
+        );
+        // Starting on a parent below the EthrexDB head first rolls the head back to it,
+        // dropping the overlays that may hold the canonical head's state.
+        if rolls_back || session.is_err() {
+            self.latest_block_header.forget_state_root_on_disk();
+        }
+        session
+    }
+
+    /// Whether the Format v2 head is a block other than `(number, hash, state_root)`, so
+    /// building on that block first rolls the head back to it.
+    fn v2_head_is_not(&self, number: u64, hash: H256, state_root: H256) -> bool {
+        self.backend
+            .inline_merkle_v2_head_block()
+            .is_some_and(|head| head != (number, hash, state_root))
     }
 
     /// Current head `(block_number, block_hash, state_root)` of this Format v2 inline-Merkle backend.
@@ -9421,7 +9445,11 @@ impl Store {
             verify_merkle_after_load,
             accounts,
             slot_opener,
-        )?;
+        );
+        // The live database may have been replaced, even by a load that failed, so the head's
+        // state may no longer be held.
+        self.latest_block_header.forget_state_root_on_disk();
+        let root = root?;
         if let Ok(mut guard) = self.v2_validated_blocks.write() {
             guard.clear();
         }
@@ -9447,7 +9475,11 @@ impl Store {
             verify_merkle_after_load,
             accounts,
             slot_opener,
-        )?;
+        );
+        // The live database may have been replaced, even by a load that failed, so the head's
+        // state may no longer be held.
+        self.latest_block_header.forget_state_root_on_disk();
+        let root = root?;
         if let Ok(mut guard) = self.v2_validated_blocks.write() {
             guard.clear();
         }
@@ -9473,7 +9505,11 @@ impl Store {
                 expected_state_root,
                 verify_merkle_after_load,
                 source,
-            )?;
+            );
+        // The live database may have been replaced, even by a load that failed, so the head's
+        // state may no longer be held.
+        self.latest_block_header.forget_state_root_on_disk();
+        let root = root?;
         if let Ok(mut guard) = self.v2_validated_blocks.write() {
             guard.clear();
         }
@@ -10511,6 +10547,7 @@ impl Store {
         let persist_deep_reorg_marker_lock = store.deep_reorg_marker_lock.clone();
         let persist_fkv_table_gen = store.fkv_table_gen.clone();
         let persist_fkv_rebuild = store.fkv_rebuild_required.clone();
+        let persist_latest_block_header = store.latest_block_header.clone();
         let persist_last_flush_error = store.last_flush_error.clone();
         let persist_stats = store.persist_stats.clone();
         background_threads.push(std::thread::spawn(move || {
@@ -10554,6 +10591,7 @@ impl Store {
                             deep_reorg_marker_lock: &persist_deep_reorg_marker_lock,
                             table_gen: &persist_fkv_table_gen,
                             rebuild_required: &persist_fkv_rebuild,
+                            latest_block_header: &persist_latest_block_header,
                         }),
                         &trie,
                         root,
@@ -10705,6 +10743,7 @@ impl Store {
                                     deep_reorg_marker_lock: &persist_deep_reorg_marker_lock,
                                     table_gen: &persist_fkv_table_gen,
                                     rebuild_required: &persist_fkv_rebuild,
+                                    latest_block_header: &persist_latest_block_header,
                                 }),
                                 bp.parent_state_root,
                                 effective_commit_depth,
@@ -10781,6 +10820,7 @@ impl Store {
                                         deep_reorg_marker_lock: &persist_deep_reorg_marker_lock,
                                         table_gen: &persist_fkv_table_gen,
                                         rebuild_required: &persist_fkv_rebuild,
+                                        latest_block_header: &persist_latest_block_header,
                                     }),
                                     &trie,
                                     root,
@@ -22869,6 +22909,9 @@ struct FkvTrustRefs<'a> {
     deep_reorg_marker_lock: &'a Mutex<()>,
     table_gen: &'a AtomicU64,
     rebuild_required: &'a std::sync::atomic::AtomicBool,
+    /// Told to forget the head's state root found on disk when a commit drops the deep-reorg
+    /// overlay, which the head's state may have been read through.
+    latest_block_header: &'a LatestBlockHeaderCache,
 }
 
 /// RAII seqlock guard for flat-KV table clears/invalidations: increments `table_gen` to odd on
@@ -24078,7 +24121,8 @@ fn commit_to_disk_with_fkv_trust(
 
     // Clear the overlay once either reconciliation succeeded OR a disk-rooted commit advanced disk
     // past the base state the unrelated overlay was built against.
-    if overlay_for_reconciliation.is_some() || drop_unrelated_overlay {
+    let clears_overlay = overlay_for_reconciliation.is_some() || drop_unrelated_overlay;
+    if clears_overlay {
         trie_mut.clear_overlay();
     }
 
@@ -24090,6 +24134,10 @@ fn commit_to_disk_with_fkv_trust(
     #[cfg(test)]
     publish_hook::run(publish_hook::Point::Publish, trie_cache, trie);
     *trie_cache.write().map_err(|_| StoreError::LockError)? = Arc::new(trie_mut);
+    // The head's state may have been read through the dropped overlay.
+    if clears_overlay && let Some(trust) = fkv_trust {
+        trust.latest_block_header.forget_state_root_on_disk();
+    }
     let committed_disk_root = last_account_root_row.and_then(|row| {
         if row.is_some_and(|bytes| bytes.len() > MAX_TRIE_NODE_RLP_BYTES) {
             None
@@ -28365,6 +28413,277 @@ mod state_history_tests {
             assert!(!store.is_known_synced(), "{rollback}");
             assert!(!store.latest_state_root_known_on_disk(root), "{rollback}");
             assert!(!store.has_state_root_memoized(root).unwrap(), "{rollback}");
+        }
+    }
+
+    /// A commit to disk that drops the deep-reorg overlay SHALL forget the head's state root
+    /// found on disk and the synced answer while the head stays the same: the head's state
+    /// may have been read through that overlay.
+    #[tokio::test]
+    async fn a_commit_dropping_the_reorg_overlay_forgets_the_heads_state_root_and_synced_answer() {
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::open().unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::from_backend(
+            backend.clone(),
+            dir.path().to_path_buf(),
+            4,
+            DEFAULT_PERSIST_CHANNEL_CAPACITY,
+        )
+        .unwrap();
+        seed_journal_entries(&backend, &[3, 4]);
+        store.install_overlay_for_reorg(4, 3, |_| None).unwrap();
+        let root = state_held_in_a_layer(&store);
+        store.latest_block_header.update(BlockHeader {
+            number: 1,
+            state_root: root,
+            ..Default::default()
+        });
+        assert!(store.has_state_root_memoized(root).unwrap());
+        assert!(store.latest_state_root_known_on_disk(root));
+        store.remember_synced(store.sync_inputs_epoch());
+        assert!(store.is_known_synced());
+
+        // The layer does not descend from the overlay's pivot, so committing it drops the
+        // overlay.
+        let trie = store.trie_cache.read().unwrap().clone();
+        assert!(!trie.overlay_serves(root));
+        commit_to_disk_with_fkv_trust(
+            store.backend.as_ref(),
+            &store.flatkeyvalue_control_tx,
+            &store.trie_cache,
+            &store.trie_commits,
+            Some(FkvTrustRefs {
+                last_computed: &store.last_computed_flatkeyvalue,
+                complete: &store.fkv_complete,
+                wipe_clean: &store.fkv_wipe_clean,
+                legacy_allowed: &store.fkv_legacy_storage_reads_allowed,
+                deep_reorg_marker_active: &store.deep_reorg_marker_active,
+                deep_reorg_marker_lock: &store.deep_reorg_marker_lock,
+                table_gen: &store.fkv_table_gen,
+                rebuild_required: &store.fkv_rebuild_required,
+                latest_block_header: &store.latest_block_header,
+            }),
+            &trie,
+            root,
+            false,
+        )
+        .unwrap();
+
+        assert!(store.trie_cache.read().unwrap().overlay().is_none());
+        assert_eq!(store.latest_block_header.get().state_root, root);
+        assert!(!store.is_known_synced());
+        assert!(!store.latest_state_root_known_on_disk(root));
+    }
+
+    /// Each way of replacing EthrexDB's live state or rolling its head back below the
+    /// canonical head, while the canonical head stays the same, SHALL forget the head's
+    /// state root found on disk and the synced answer: committing or starting a block on a
+    /// parent below the EthrexDB head, and loading a flat state, staged or not, whether the
+    /// load succeeds or fails.
+    #[cfg(feature = "ethrexdb")]
+    #[tokio::test]
+    async fn ethrexdb_live_state_replacements_forget_the_heads_state_root_and_synced_answer() {
+        struct NoSlots;
+        impl crate::api::FlatStateSlotOpener for NoSlots {
+            fn open_slots<'a>(
+                &'a self,
+                _account_hash: H256,
+            ) -> Result<crate::api::BulkSlotIter<'a>, StoreError> {
+                Ok(Box::new(std::iter::empty()))
+            }
+        }
+        struct UnreadableShards;
+        impl crate::api::ShardedFlatStateSource for UnreadableShards {
+            fn shard_ranges(&self) -> &[(u8, u8)] {
+                &[(0, 255)]
+            }
+            fn open_shard<'a>(
+                &'a self,
+                _shard_idx: usize,
+                _bucket_lo: u8,
+                _bucket_hi: u8,
+            ) -> Result<
+                (
+                    BulkAccountIter<'a>,
+                    Box<dyn crate::api::ShardedFlatStateSlotOpener<'a> + 'a>,
+                ),
+                StoreError,
+            > {
+                Err(StoreError::Custom("shard unreadable".to_string()))
+            }
+        }
+        let one_account = || -> BulkAccountIter<'static> {
+            Box::new(std::iter::once(Ok((
+                H256::repeat_byte(0x22),
+                AccountState {
+                    nonce: 1,
+                    balance: U256::from(7),
+                    storage_root: EMPTY_TRIE_HASH,
+                    code_hash: *ethrex_common::constants::EMPTY_KECCAK_HASH,
+                },
+            ))))
+        };
+        let unreadable_accounts = || -> BulkAccountIter<'static> {
+            Box::new(std::iter::once(Err(StoreError::Custom(
+                "account unreadable".to_string(),
+            ))))
+        };
+        let updates_with_balance = |balance: u64| {
+            let mut update = AccountUpdate::new(Address::repeat_byte(0x11));
+            update.info = Some(AccountInfo {
+                balance: U256::from(balance),
+                ..Default::default()
+            });
+            [update]
+        };
+
+        for replacement in [
+            "flat_commit_on_the_parent",
+            "session_on_the_parent",
+            "load",
+            "failed_load",
+            "staged_load",
+            "failed_sharded_staged_load",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = Store::new(dir.path(), EngineType::EthrexDbHybrid).unwrap();
+            store.add_initial_state(Genesis::default()).await.unwrap();
+            let genesis = store.get_block_header(0).unwrap().unwrap();
+            let genesis_hash = genesis.hash();
+
+            let updates = updates_with_balance(1);
+            let root = store
+                .preview_flat_v2_state_root(0, genesis_hash, genesis.state_root, &updates)
+                .unwrap()
+                .expect("a Format v2 store previews the root");
+            let head = BlockHeader {
+                parent_hash: genesis_hash,
+                number: 1,
+                state_root: root,
+                timestamp: genesis.timestamp + 12,
+                ..Default::default()
+            };
+            let head_hash = head.hash();
+            store.add_block_headers(vec![head.clone()]).await.unwrap();
+            {
+                let _v2_guard = store.lock_v2_branch_mutation().unwrap();
+                store
+                    .commit_flat_v2_block(
+                        0,
+                        genesis_hash,
+                        genesis.state_root,
+                        1,
+                        head_hash,
+                        None,
+                        &updates,
+                    )
+                    .unwrap();
+            }
+            store.latest_block_header.update(head);
+            assert!(
+                store.has_state_root_memoized(root).unwrap(),
+                "{replacement}"
+            );
+            assert!(store.latest_state_root_known_on_disk(root), "{replacement}");
+            store.remember_synced(store.sync_inputs_epoch());
+            assert!(store.is_known_synced(), "{replacement}");
+
+            let sibling_hash = H256::repeat_byte(0x0b);
+            match replacement {
+                "flat_commit_on_the_parent" => {
+                    let _v2_guard = store.lock_v2_branch_mutation().unwrap();
+                    store
+                        .commit_flat_v2_block(
+                            0,
+                            genesis_hash,
+                            genesis.state_root,
+                            1,
+                            sibling_hash,
+                            None,
+                            &updates_with_balance(2),
+                        )
+                        .unwrap();
+                }
+                "session_on_the_parent" => {
+                    let _v2_guard = store.lock_v2_branch_mutation().unwrap();
+                    let session = store
+                        .begin_inline_merkle_v2_session(
+                            0,
+                            genesis_hash,
+                            genesis.state_root,
+                            1,
+                            sibling_hash,
+                            None,
+                        )
+                        .unwrap();
+                    drop(session);
+                }
+                "load" => {
+                    store
+                        .bulk_load_inline_merkle_v2(
+                            1,
+                            sibling_hash,
+                            None,
+                            true,
+                            one_account(),
+                            &NoSlots,
+                        )
+                        .unwrap();
+                }
+                "failed_load" => {
+                    store
+                        .bulk_load_inline_merkle_v2(
+                            1,
+                            sibling_hash,
+                            None,
+                            true,
+                            unreadable_accounts(),
+                            &NoSlots,
+                        )
+                        .unwrap_err();
+                }
+                "staged_load" => {
+                    store
+                        .bulk_load_inline_merkle_v2_staged_pivot(
+                            1,
+                            sibling_hash,
+                            None,
+                            true,
+                            one_account(),
+                            &NoSlots,
+                        )
+                        .unwrap();
+                }
+                _ => {
+                    store
+                        .bulk_load_inline_merkle_v2_sharded_staged_pivot(
+                            1,
+                            sibling_hash,
+                            None,
+                            true,
+                            &UnreadableShards,
+                        )
+                        .unwrap_err();
+                }
+            }
+
+            assert_eq!(
+                store.latest_block_header.get().hash(),
+                head_hash,
+                "{replacement}"
+            );
+            assert!(!store.is_known_synced(), "{replacement}");
+            assert!(
+                !store.latest_state_root_known_on_disk(root),
+                "{replacement}"
+            );
+            if !replacement.starts_with("failed") {
+                // Every replacement that went through no longer holds the head's state.
+                assert!(
+                    !store.has_state_root_memoized(root).unwrap(),
+                    "{replacement}"
+                );
+            }
         }
     }
 
@@ -37978,6 +38297,7 @@ mod canonical_cache_tests {
                     deep_reorg_marker_lock: &rebuild_store.deep_reorg_marker_lock,
                     table_gen: &rebuild_store.fkv_table_gen,
                     rebuild_required: &rebuild_store.fkv_rebuild_required,
+                    latest_block_header: &rebuild_store.latest_block_header,
                 }),
                 &trie,
                 b1_old_batch.state_trie_hash,
@@ -38093,6 +38413,7 @@ mod canonical_cache_tests {
                     deep_reorg_marker_lock: &rebuild_store.deep_reorg_marker_lock,
                     table_gen: &rebuild_store.fkv_table_gen,
                     rebuild_required: &rebuild_store.fkv_rebuild_required,
+                    latest_block_header: &rebuild_store.latest_block_header,
                 }),
                 &trie,
                 b1_new_batch.state_trie_hash,
@@ -38460,6 +38781,7 @@ mod canonical_cache_tests {
                         deep_reorg_marker_lock: &store.deep_reorg_marker_lock,
                         table_gen: &store.fkv_table_gen,
                         rebuild_required: &store.fkv_rebuild_required,
+                        latest_block_header: &store.latest_block_header,
                     }),
                     &trie,
                     b1_old_batch.state_trie_hash,
@@ -38536,6 +38858,7 @@ mod canonical_cache_tests {
                         deep_reorg_marker_lock: &store.deep_reorg_marker_lock,
                         table_gen: &store.fkv_table_gen,
                         rebuild_required: &store.fkv_rebuild_required,
+                        latest_block_header: &store.latest_block_header,
                     }),
                     &trie,
                     b1_new_batch.state_trie_hash,
@@ -39073,6 +39396,7 @@ mod canonical_cache_tests {
                     deep_reorg_marker_lock: &store.deep_reorg_marker_lock,
                     table_gen: &store.fkv_table_gen,
                     rebuild_required: &store.fkv_rebuild_required,
+                    latest_block_header: &store.latest_block_header,
                 }),
                 &trie,
                 old_b1_batch.state_trie_hash,
@@ -39157,6 +39481,7 @@ mod canonical_cache_tests {
                     deep_reorg_marker_lock: &store.deep_reorg_marker_lock,
                     table_gen: &store.fkv_table_gen,
                     rebuild_required: &store.fkv_rebuild_required,
+                    latest_block_header: &store.latest_block_header,
                 }),
                 &trie,
                 new_batch.state_trie_hash,
