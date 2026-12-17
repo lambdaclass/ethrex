@@ -273,29 +273,9 @@ impl RLPxInitiator {
             1
         };
         let now = Instant::now();
-        let max_probes = budget.saturating_mul(2);
-        let mut initiated = 0usize;
-        for _ in 0..max_probes {
-            if initiated >= budget {
-                break;
-            }
-            // Fetch contact first, then atomically check FD headroom + acquire the ramp permit
-            // under the shared process FD coordinator right before `spawn_outbound` (zero `.await`
-            // between admission and spawning so staging reservations and pending dials cannot race).
-            if let Some(ramp) = &self.ramp
-                && ramp.permits.available_permits() == 0
-            {
-                break;
-            }
-            let Some(contact) = self.context.table.get_contact_to_initiate().await? else {
-                break;
-            };
-            if let Some(ramp) = &mut self.ramp
-                && ramp.is_recently_dialed(contact.node.node_id(), now)
-            {
-                continue;
-            }
-            let permit = if let Some(ramp) = &self.ramp {
+        let mut permits = if let Some(ramp) = &self.ramp {
+            let mut acquired = Vec::with_capacity(budget);
+            for _ in 0..budget {
                 let Some(permit) =
                     crate::sync::flat_staging::try_acquire_fd_guarded_ramp_dial_permit(
                         &ramp.permits,
@@ -304,16 +284,64 @@ impl RLPxInitiator {
                 else {
                     break;
                 };
-                Some(permit)
-            } else {
-                None
-            };
-            if let Some(ramp) = &mut self.ramp {
-                let _ = ramp.mark_dial_attempt(contact.node.node_id(), now);
+                acquired.push(permit);
             }
-            PeerConnection::spawn_outbound(self.context.clone(), &contact.node, permit);
-            METRICS.record_new_rlpx_conn_attempt().await;
-            initiated = initiated.saturating_add(1);
+            if acquired.is_empty() {
+                return Ok(());
+            }
+            Some(acquired)
+        } else {
+            None
+        };
+
+        let target_dials = permits.as_ref().map_or(budget, Vec::len);
+        if target_dials == 0 {
+            return Ok(());
+        }
+        let max_probes = target_dials.saturating_mul(2);
+        let mut remaining_dials = target_dials;
+        let mut total_probed = 0usize;
+
+        // Fetch contacts in a batched PeerTable actor RPC (at most 2 batches per tick if cooldown
+        // skips leave unused permits, preserving the 2x replacement probe cap) while holding
+        // pre-acquired FD-guarded permits so FD denial NEVER consumes undialed candidates.
+        for _ in 0..2 {
+            let batch_req = remaining_dials.min(max_probes.saturating_sub(total_probed));
+            if batch_req == 0 {
+                break;
+            }
+            let contacts = self
+                .context
+                .table
+                .get_contacts_to_initiate_batch(batch_req)
+                .await?;
+            if contacts.is_empty() {
+                break;
+            }
+            let fetched = contacts.len();
+            total_probed = total_probed.saturating_add(fetched);
+            let mut skipped_cooldown = 0usize;
+            for contact in contacts {
+                if let Some(ramp) = &mut self.ramp
+                    && ramp.is_recently_dialed(contact.node.node_id(), now)
+                {
+                    skipped_cooldown = skipped_cooldown.saturating_add(1);
+                    continue;
+                }
+                let permit = permits.as_mut().and_then(Vec::pop);
+                if self.ramp.is_some() && permit.is_none() {
+                    break;
+                }
+                if let Some(ramp) = &mut self.ramp {
+                    let _ = ramp.mark_dial_attempt(contact.node.node_id(), now);
+                }
+                PeerConnection::spawn_outbound(self.context.clone(), &contact.node, permit);
+                METRICS.record_new_rlpx_conn_attempt().await;
+                remaining_dials = remaining_dials.saturating_sub(1);
+            }
+            if remaining_dials == 0 || skipped_cooldown == 0 || fetched < batch_req {
+                break;
+            }
         }
         Ok(())
     }

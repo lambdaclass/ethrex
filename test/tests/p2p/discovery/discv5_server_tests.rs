@@ -219,7 +219,7 @@ async fn test_enr_update_request_on_pong() {
     };
     let initial_pending_count = discv5(&mut server).pending_by_nonce.len();
     server
-        .discv5_handle_pong(pong_same_seq, remote_node_id)
+        .discv5_handle_pong(pong_same_seq, remote_node_id, contact.node.udp_addr())
         .await
         .expect("handle_pong failed for matching enr_seq");
     assert_eq!(
@@ -234,7 +234,7 @@ async fn test_enr_update_request_on_pong() {
         recipient_addr: "127.0.0.1:30303".parse().unwrap(),
     };
     server
-        .discv5_handle_pong(pong_higher_seq, remote_node_id)
+        .discv5_handle_pong(pong_higher_seq, remote_node_id, contact.node.udp_addr())
         .await
         .expect("handle_pong failed for higher enr_seq");
     assert_eq!(
@@ -249,7 +249,7 @@ async fn test_enr_update_request_on_pong() {
         recipient_addr: "127.0.0.1:30303".parse().unwrap(),
     };
     server
-        .discv5_handle_pong(pong_lower_seq, remote_node_id)
+        .discv5_handle_pong(pong_lower_seq, remote_node_id, contact.node.udp_addr())
         .await
         .expect("handle_pong failed for lower enr_seq");
     assert_eq!(
@@ -336,7 +336,7 @@ async fn test_handle_pong_same_ip_does_not_bump_enr_seq() {
 
     for i in 1..=3u64 {
         server
-            .discv5_handle_pong(make_pong(), H256::from_low_u64_be(i))
+            .discv5_handle_pong(make_pong(), H256::from_low_u64_be(i), recipient_addr)
             .await
             .unwrap();
     }
