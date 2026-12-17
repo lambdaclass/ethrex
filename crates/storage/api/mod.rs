@@ -638,6 +638,12 @@ pub trait StorageBackend: Debug + Send + Sync {
     /// commit land partway through, such as checking that a state root is held
     /// and then reading that state. Backends whose `begin_read` already reads a
     /// snapshot keep this default.
+    ///
+    /// Note: content-addressed immutable bytecode and bytecode-length lookups
+    /// (`ACCOUNT_CODES` / `ACCOUNT_CODE_METADATA`) served from an append-only `CodeSlab`
+    /// are keyed strictly by `keccak256(bytecode)` and therefore resolve identically
+    /// regardless of snapshot epoch, while account/storage state and sidecar tables remain
+    /// strictly snapshot-isolated.
     fn begin_snapshot_read(&self) -> Result<Arc<dyn StorageReadView>, StoreError> {
         self.begin_read()
     }
@@ -807,6 +813,12 @@ pub trait StorageReadView: Send + Sync {
 
     /// Returns `true` iff this read view implements native zero-RLP typed flat-KV reads.
     fn supports_typed_flat_reads(&self) -> bool {
+        false
+    }
+
+    /// Returns `true` iff this read view belongs to an inline-Merkle v2 (EthrexDB v6) backend
+    /// that maintains its own rollback ring and never writes `STATE_HISTORY` journal rows.
+    fn is_inline_merkle_v2(&self) -> bool {
         false
     }
 
