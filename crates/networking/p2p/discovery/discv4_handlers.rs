@@ -67,6 +67,12 @@ impl DiscoveryServer {
             }
             Message::Pong(pong_message) => {
                 trace!(protocol = "discv4", received = "Pong", msg = ?pong_message, from = %format!("{:#x}", sender_public_key));
+
+                if is_msg_expired(pong_message.expiration) {
+                    trace!(protocol = "discv4", "Pong expired, skipped");
+                    return Ok(());
+                }
+
                 let node_id = node_id(&sender_public_key);
                 self.discv4_handle_pong(pong_message, node_id).await?;
             }
