@@ -10,7 +10,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use clap::{ArgAction, Parser as ClapParser, Subcommand as ClapSubcommand};
+use clap::{
+    ArgAction, CommandFactory, FromArgMatches, Parser as ClapParser, Subcommand as ClapSubcommand,
+};
 use ethrex_blockchain::{
     Blockchain, BlockchainOptions, BlockchainType, DEFAULT_BLOB_PRICE_BUMP_PERCENT,
     DEFAULT_GAP_ADMIT_OCCUPANCY_THRESHOLD, DEFAULT_MAX_QUEUED_TXS_PER_ACCOUNT, DEFAULT_MIN_TIP_WEI,
@@ -31,6 +33,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{Level, error, info, warn};
 
 use crate::{
+    config::{EthrexConfig, RuntimeConfig, is_explicitly_set, validate_effective_options},
     initializers::{
         get_network, init_blockchain, init_store_with_config_and_backend, init_tracing,
         load_store_with_config_and_backend, regenerate_head_state,
@@ -108,10 +111,93 @@ pub fn compute_effective_datadir_with_genesis(
 #[derive(ClapParser)]
 #[command(name="ethrex", author = "Lambdaclass", version=get_client_version_string(), about = "ethrex Execution client", args_override_self = true)]
 pub struct CLI {
+    #[arg(
+        long = "config",
+        value_name = "CONFIG_FILE_PATH",
+        help = "Path to a TOML configuration file (ethrex.toml). Explicit CLI flags and ETHREX_* environment variables take precedence over values in this file.",
+        help_heading = "Node options"
+    )]
+    pub config: Option<PathBuf>,
     #[command(flatten)]
     pub opts: Options,
     #[command(subcommand)]
     pub command: Option<Subcommand>,
+}
+
+impl CLI {
+    /// Parses CLI arguments from `std::env::args_os()`, loads `--config <PATH>` if provided,
+    /// applies strict `CLI > env > ethrex.toml > defaults` precedence, and validates cross-field
+    /// option invariants.
+    pub fn parse_with_config() -> eyre::Result<(Self, Option<RuntimeConfig>)> {
+        let matches = Self::command().get_matches();
+        Self::from_matches_with_config(&matches)
+    }
+
+    /// Fallible variant of [`Self::parse_with_config`] over an explicit argument iterator.
+    pub fn try_parse_from_with_config<I, T>(itr: I) -> eyre::Result<(Self, Option<RuntimeConfig>)>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<std::ffi::OsString> + Clone,
+    {
+        let matches = Self::command().try_get_matches_from(itr)?;
+        Self::from_matches_with_config(&matches)
+    }
+
+    fn from_matches_with_config(
+        matches: &clap::ArgMatches,
+    ) -> eyre::Result<(Self, Option<RuntimeConfig>)> {
+        let mut cli = Self::from_arg_matches(matches)?;
+
+        let runtime_config = if let Some(config_path) = cli.config.as_deref() {
+            #[cfg(feature = "l2")]
+            if matches!(cli.command, Some(Subcommand::L2(_))) {
+                eyre::bail!("--config is not yet supported with the `l2` subcommand");
+            }
+            #[cfg(feature = "partial")]
+            if matches!(cli.command, Some(Subcommand::PartialStatefulNode(_))) {
+                eyre::bail!(
+                    "--config is not yet supported with the `partial-stateful-node` subcommand"
+                );
+            }
+
+            let config = EthrexConfig::from_file_and_apply(config_path, &mut cli.opts, matches)?;
+
+            // Keep `ethrex --config ethrex.toml removedb` targeting the configured datadir unless
+            // the operator explicitly overrides `--datadir` on the CLI or via `ETHREX_DATADIR`.
+            if let Some(Subcommand::RemoveDB { datadir, .. }) = &mut cli.command
+                && let Some((_, sub_matches)) = matches.subcommand()
+                && !is_explicitly_set(sub_matches, "datadir")
+            {
+                if is_explicitly_set(matches, "datadir") {
+                    *datadir = cli.opts.datadir.clone();
+                } else if let Some(config_datadir) = config.node.datadir.as_ref() {
+                    *datadir = config_datadir.clone();
+                }
+            }
+
+            Some(config.runtime)
+        } else {
+            None
+        };
+
+        match &cli.command {
+            #[cfg(feature = "partial")]
+            Some(Subcommand::PartialStatefulNode(psn_cmd)) => {
+                validate_effective_options(&psn_cmd.opts)?;
+            }
+            #[cfg(feature = "l2")]
+            Some(Subcommand::L2(l2_cmd)) => {
+                if let Some(l2_opts) = &l2_cmd.opts {
+                    validate_effective_options(&l2_opts.node_opts)?;
+                }
+            }
+            _ => {
+                validate_effective_options(&cli.opts)?;
+            }
+        }
+
+        Ok((cli, runtime_config))
+    }
 }
 
 #[derive(ClapParser, Debug, Clone)]
@@ -244,7 +330,6 @@ pub struct Options {
     #[arg(
         long = "metrics.profiling",
         action = ArgAction::SetTrue,
-        requires = "metrics_enabled",
         help = "Also time every state read during block execution (`function_duration_seconds` for Account read, Storage read, ...). Adds work to each read, so it is off by default; block-level timings come with --metrics alone.",
         help_heading = "Node options",
         env = "ETHREX_METRICS_PROFILING"
@@ -449,7 +534,6 @@ pub struct Options {
     #[arg(
         long = "ws.addr",
         value_name = "ADDRESS",
-        requires = "ws_enabled",
         help = "Listening address for the websocket rpc server. Defaults to the http.addr value.",
         long_help = "Listening address for the WebSocket JSON-RPC server. When unset it inherits `--http.addr` (loopback by default). Set it equal to the HTTP address to serve HTTP and WebSocket on a single listener.",
         help_heading = "RPC options",
@@ -459,7 +543,6 @@ pub struct Options {
     #[arg(
         long = "ws.port",
         value_name = "PORT",
-        requires = "ws_enabled",
         help = "Listening port for the websocket rpc server. Defaults to the http.port value.",
         long_help = "Listening port for the WebSocket JSON-RPC server. When unset it inherits `--http.port`, so an enabled WebSocket shares the HTTP listener unless a different port is given.",
         help_heading = "RPC options",
@@ -797,7 +880,7 @@ impl Default for Options {
             mempool_blob_price_bump: DEFAULT_BLOB_PRICE_BUMP_PERCENT,
             mempool_gap_admit_occupancy_threshold: DEFAULT_GAP_ADMIT_OCCUPANCY_THRESHOLD,
             mempool_max_queued_txs_per_account: DEFAULT_MAX_QUEUED_TXS_PER_ACCOUNT,
-            tx_broadcasting_time_interval: Default::default(),
+            tx_broadcasting_time_interval: BROADCAST_INTERVAL_MS,
             target_peers: Default::default(),
             lookup_interval: INITIAL_LOOKUP_INTERVAL_MS,
             extra_data: get_minimal_client_version(),

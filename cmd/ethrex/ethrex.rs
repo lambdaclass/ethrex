@@ -1,4 +1,3 @@
-use clap::Parser;
 use ethrex::{
     cli::CLI,
     initializers::{init_l1, init_tracing},
@@ -7,6 +6,7 @@ use ethrex::{
 use ethrex_blockchain::Blockchain;
 use ethrex_p2p::{peer_table::PeerTable, types::SharedLocalNode};
 use ethrex_storage::Store;
+use eyre::Context as _;
 use serde::Deserialize;
 use std::{path::Path, time::Duration};
 use tokio::signal::unix::{SignalKind, signal};
@@ -290,30 +290,50 @@ fn resolve_tokio_thread_count_override(
             "TOKIO_WORKER_THREADS must be valid UTF-8 and a positive integer"
         )),
         Ok(value) => match value.parse::<usize>() {
-            Ok(n) if n > 0 => Ok(n),
+            Ok(n) if (1..=ethrex::config::MAX_RUNTIME_THREADS).contains(&n) => Ok(n),
             _ => Err(eyre::eyre!(
-                "invalid TOKIO_WORKER_THREADS={value:?}; expected a positive integer"
+                "invalid TOKIO_WORKER_THREADS={value:?}; expected an integer in 1..={}",
+                ethrex::config::MAX_RUNTIME_THREADS
             )),
         },
     }
 }
 
 /// Resolves Rayon's thread-count override matching `rayon`'s own precedence:
-/// `RAYON_NUM_THREADS` first (with `0` explicitly requesting automatic `default` sizing without
-/// consulting `RAYON_RS_NUM_CPUS`), then legacy `RAYON_RS_NUM_CPUS`, otherwise `default`.
+/// `RAYON_NUM_THREADS` first (with `0` explicitly requesting automatic `auto_default` sizing
+/// without consulting `RAYON_RS_NUM_CPUS`), then legacy `RAYON_RS_NUM_CPUS`, then an optional
+/// `ethrex.toml` `[runtime].rayon_threads` value, otherwise `auto_default`.
+fn resolve_rayon_thread_count(
+    primary: Option<&str>,
+    legacy: Option<&str>,
+    config_value: Option<usize>,
+    auto_default: usize,
+) -> eyre::Result<usize> {
+    let parse = |raw: Option<&str>| raw.and_then(|v| v.parse::<usize>().ok());
+    let resolved = if let Some(n) = parse(primary) {
+        if n == 0 { auto_default } else { n }
+    } else if let Some(n) = parse(legacy) {
+        if n == 0 { auto_default } else { n }
+    } else {
+        config_value.unwrap_or(auto_default)
+    };
+    if resolved == 0 || resolved > ethrex::config::MAX_RUNTIME_THREADS {
+        return Err(eyre::eyre!(
+            "invalid Rayon thread count {resolved}; expected an integer in 1..={}",
+            ethrex::config::MAX_RUNTIME_THREADS
+        ));
+    }
+    Ok(resolved)
+}
+
+#[cfg(test)]
 fn resolve_rayon_thread_count_override(
     primary: Option<&str>,
     legacy: Option<&str>,
     default: usize,
 ) -> usize {
-    let parse = |raw: Option<&str>| raw.and_then(|v| v.parse::<usize>().ok());
-    if let Some(n) = parse(primary) {
-        return if n == 0 { default } else { n };
-    }
-    if let Some(n) = parse(legacy) {
-        return if n == 0 { default } else { n };
-    }
-    default
+    resolve_rayon_thread_count(primary, legacy, None, default)
+        .expect("valid test rayon thread count")
 }
 
 /// Default global Rayon worker count: bounded by the fast/P-core CPU budget (`1..=16`) so hybrid
@@ -332,17 +352,21 @@ fn default_tokio_threads(fast_cpus: usize) -> usize {
 
 fn main() -> eyre::Result<()> {
     let _ = ethrex_metrics::init_boot_instant();
-    let CLI { opts, command } = CLI::parse();
+    let (CLI { opts, command, .. }, runtime_config) = CLI::parse_with_config()?;
 
     let fast_cpus = ethrex_common::utils::effective_fast_cpus();
-    let rayon_threads = resolve_rayon_thread_count_override(
+    let rayon_threads = resolve_rayon_thread_count(
         std::env::var("RAYON_NUM_THREADS").ok().as_deref(),
         std::env::var("RAYON_RS_NUM_CPUS").ok().as_deref(),
+        runtime_config.as_ref().and_then(|r| r.rayon_threads),
         default_rayon_threads(fast_cpus),
-    );
+    )?;
     let tokio_threads = resolve_tokio_thread_count_override(
         std::env::var("TOKIO_WORKER_THREADS"),
-        default_tokio_threads(fast_cpus),
+        runtime_config
+            .as_ref()
+            .and_then(|r| r.tokio_threads)
+            .unwrap_or_else(|| default_tokio_threads(fast_cpus)),
     )?;
 
     // Cap registered global Rayon workers to match `default_rayon_threads`'s upper bound so a
@@ -379,7 +403,7 @@ fn main() -> eyre::Result<()> {
     }
     rayon_builder
         .build_global()
-        .expect("failed to build rayon threadpool");
+        .context("failed to build rayon threadpool")?;
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(tokio_threads)
@@ -577,5 +601,27 @@ mod tests {
             resolve_rayon_thread_count_override(Some("8"), Some("3"), 12),
             8
         );
+
+        // Runtime TOML config sits below env vars and above auto defaults, while
+        // `RAYON_NUM_THREADS=0` still explicitly resets to auto sizing.
+        assert_eq!(
+            resolve_rayon_thread_count(None, None, Some(6), 12).unwrap(),
+            6
+        );
+        assert_eq!(
+            resolve_rayon_thread_count(Some("8"), None, Some(6), 12).unwrap(),
+            8
+        );
+        assert_eq!(
+            resolve_rayon_thread_count(None, Some("5"), Some(6), 12).unwrap(),
+            5
+        );
+        assert_eq!(
+            resolve_rayon_thread_count(Some("0"), None, Some(6), 12).unwrap(),
+            12
+        );
+        assert!(resolve_rayon_thread_count(Some("5000"), None, None, 12).is_err());
+        assert!(resolve_rayon_thread_count(None, Some("5000"), None, 12).is_err());
+        assert!(resolve_tokio_thread_count_override(Ok("5000".to_string()), 12).is_err());
     }
 }
