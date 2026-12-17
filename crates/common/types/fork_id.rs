@@ -559,6 +559,76 @@ mod tests {
     }
 
     #[test]
+    fn mainnet_test_cases() {
+        let genesis_file = std::fs::File::open("../../cmd/ethrex/networks/mainnet/genesis.json")
+            .expect("Failed to open genesis file");
+        let genesis_reader = BufReader::new(genesis_file);
+        let genesis: Genesis =
+            serde_json::from_reader(genesis_reader).expect("Failed to read genesis file");
+        let genesis_header = genesis.get_block().header;
+        // (head, time, fork hash, fork next). Up to BPO2, see
+        // https://github.com/ethereum/go-ethereum/blob/30fb5148b2290869cc6f4bdc1a394b22aca85ab9/core/forkid/forkid_test.go#L48
+        // Amsterdam at 1800974423 (eth-clients/mainnet#20): CRC32 continued
+        // from BPO2's 0x07c9462e over the big-endian timestamp.
+        let rows: [(u64, u64, &str, u64); 41] = [
+            (0, 0, "0xfc64ec04", 1150000),                    // Unsynced
+            (1149999, 0, "0xfc64ec04", 1150000),              // Last Frontier block
+            (1150000, 0, "0x97c2c34c", 1920000),              // First Homestead block
+            (1919999, 0, "0x97c2c34c", 1920000),              // Last Homestead block
+            (1920000, 0, "0x91d1f948", 2463000),              // First DAO block
+            (2462999, 0, "0x91d1f948", 2463000),              // Last DAO block
+            (2463000, 0, "0x7a64da13", 2675000),              // First Tangerine block
+            (2674999, 0, "0x7a64da13", 2675000),              // Last Tangerine block
+            (2675000, 0, "0x3edd5b10", 4370000),              // First Spurious block
+            (4369999, 0, "0x3edd5b10", 4370000),              // Last Spurious block
+            (4370000, 0, "0xa00bc324", 7280000),              // First Byzantium block
+            (7279999, 0, "0xa00bc324", 7280000),              // Last Byzantium block
+            (7280000, 0, "0x668db0af", 9069000), // First Constantinople/Petersburg block
+            (9068999, 0, "0x668db0af", 9069000), // Last Petersburg block
+            (9069000, 0, "0x879d6e30", 9200000), // First Istanbul block
+            (9199999, 0, "0x879d6e30", 9200000), // Last Istanbul block
+            (9200000, 0, "0xe029e991", 12244000), // First Muir Glacier block
+            (12243999, 0, "0xe029e991", 12244000), // Last Muir Glacier block
+            (12244000, 0, "0x0eb440f6", 12965000), // First Berlin block
+            (12964999, 0, "0x0eb440f6", 12965000), // Last Berlin block
+            (12965000, 0, "0xb715077d", 13773000), // First London block
+            (13772999, 0, "0xb715077d", 13773000), // Last London block
+            (13773000, 0, "0x20c327fc", 15050000), // First Arrow Glacier block
+            (15049999, 0, "0x20c327fc", 15050000), // Last Arrow Glacier block
+            (15050000, 0, "0xf0afd0e3", 1681338455), // First Gray Glacier block
+            (20000000, 1681338454, "0xf0afd0e3", 1681338455), // Last Gray Glacier block
+            (20000000, 1681338455, "0xdce96c2d", 1710338135), // First Shanghai block
+            (30000000, 1710338134, "0xdce96c2d", 1710338135), // Last Shanghai block
+            (30000000, 1710338135, "0x9f3d2254", 1746612311), // First Cancun block
+            (30000000, 1746612310, "0x9f3d2254", 1746612311), // Last Cancun block
+            (30000000, 1746612311, "0xc376cf8b", 1764798551), // First Prague block
+            (30000000, 1764798550, "0xc376cf8b", 1764798551), // Last Prague block
+            (30000000, 1764798551, "0x5167e2a6", 1765290071), // First Osaka block
+            (30000000, 1765290070, "0x5167e2a6", 1765290071), // Last Osaka block
+            (30000000, 1765290071, "0xcba2a1c0", 1767747671), // First BPO1 block
+            (30000000, 1767747670, "0xcba2a1c0", 1767747671), // Last BPO1 block
+            (30000000, 1767747671, "0x07c9462e", 1800974423), // First BPO2 block
+            (30000000, 1800974422, "0x07c9462e", 1800974423), // Last BPO2 block
+            (30000000, 1800974423, "0xb58019c7", 0), // First Amsterdam block
+            (50000000, 2000000000, "0xb58019c7", 0), // Future Amsterdam block
+            (50000000, 2740434112, "0xb58019c7", 0), // Far future Amsterdam block
+        ];
+        let test_cases = rows
+            .into_iter()
+            .map(|(head, time, fork_hash, fork_next)| TestCase {
+                head,
+                time,
+                fork_id: ForkId {
+                    fork_hash: H32::from_str(fork_hash).unwrap(),
+                    fork_next,
+                },
+                is_valid: true,
+            })
+            .collect();
+        assert_test_cases(test_cases, genesis.config, genesis_header);
+    }
+
+    #[test]
     fn remote_next_fork_passed_locally() {
         let local_head_block_number = 1000;
         let local_a = ForkId {
