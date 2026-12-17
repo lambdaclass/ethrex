@@ -240,11 +240,7 @@ async fn apply_fork_choice_with_hook(
             // chain (0..=head.number) BEFORE taking the finalized-ancestor shortcut or
             // advancing `fcu_epoch`, so a disconnected safe/finalized block still returns
             // `-38002 InvalidForkChoice::Disconnected`.
-            if !finalized_hash.is_zero() && safe_hash.is_zero() && finalized_res.is_none() {
-                return Err(InvalidForkChoice::ElementNotFound(
-                    ForkChoiceElement::Finalized,
-                ));
-            }
+            check_finalized_block_known(finalized_hash, &finalized_res)?;
             if let Some(ref finalized) = finalized_res
                 && !(is_canonical(store, finalized.number, finalized_hash)?
                     && finalized.number <= head.number)
@@ -316,16 +312,6 @@ async fn apply_fork_choice_with_hook(
                 limit: ceiling,
             });
         }
-    }
-
-    // Without a safe block, an unknown finalized hash is not dropped: it is answered like a
-    // known finalized block off the head's chain, at the same point (`-38002`, paris.md,
-    // engine_forkchoiceUpdatedV1). A head whose ancestry is missing or cannot link has
-    // already been answered above. (With a safe block, `check_order` answered it.)
-    if !finalized_hash.is_zero() && safe_hash.is_zero() && finalized_res.is_none() {
-        return Err(InvalidForkChoice::ElementNotFound(
-            ForkChoiceElement::Finalized,
-        ));
     }
 
     // Check that finalized and safe blocks are part of the new canonical chain.
@@ -418,6 +404,9 @@ async fn apply_fork_choice_with_hook(
             && !store.inline_merkle_v2_can_extend_block(head.number, head_hash, head.state_root)
             && store.is_block_validated(head.number, head_hash, head.state_root)?
         {
+            // This node executed the head, so it is VALID: an unknown finalized block is
+            // rejected before the EthrexDB head moves to a head this update does not publish.
+            check_finalized_block_known(finalized_hash, &finalized_res)?;
             let latest_num = store.get_latest_block_number()?;
             let canon_hdr = match store.get_canonical_block_hash_sync(latest_num)? {
                 Some(h) => store.get_block_header_by_hash(h)?,
@@ -575,6 +564,8 @@ async fn apply_fork_choice_with_hook(
         );
         return Err(InvalidForkChoice::StateNotReachable);
     }
+
+    check_finalized_block_known(finalized_hash, &finalized_res)?;
 
     // Finished all validations. Invalidate any in-flight mempool maintenance for the old
     // canonical head right before committing the new head (never on rejected FCUs), and
@@ -800,6 +791,22 @@ fn check_order(
         }
         _ => Err(InvalidForkChoice::Syncing),
     }
+}
+
+/// Rejects an unknown finalized block: it cannot belong to the chain of a VALID head
+/// (execution-apis paris.md, engine_forkchoiceUpdatedV1, point 5). Called only once the head
+/// is known to be VALID, so a head that cannot be validated yet answers SYNCING instead
+/// (point 9). With a non-zero safe hash, `check_order` has rejected it already.
+fn check_finalized_block_known(
+    finalized_hash: H256,
+    finalized_res: &Option<BlockHeader>,
+) -> Result<(), InvalidForkChoice> {
+    if !finalized_hash.is_zero() && finalized_res.is_none() {
+        return Err(InvalidForkChoice::ElementNotFound(
+            ForkChoiceElement::Finalized,
+        ));
+    }
+    Ok(())
 }
 
 // Find branch of the blockchain connecting a block with the canonical chain. Returns the
@@ -1565,6 +1572,11 @@ async fn reorg_apply_deep(
             } else {
                 None
             };
+            // The head is VALID now that it has been executed.
+            if let Err(err) = check_finalized_block_known(finalized_hash, &finalized_res) {
+                restore_v2_stashed_branch(v2_stashed_undo);
+                return Err(err);
+            }
             let (saved_gen, saved_pending) =
                 blockchain.invalidate_fcu_pool_maintenance_returning_pending();
             if let Err(err) = store
@@ -1807,6 +1819,10 @@ async fn reorg_apply_deep(
         );
         return Err(InvalidForkChoice::Syncing);
     }
+
+    // The head is VALID now that it has been executed. Rejecting it drops `abort_guard`,
+    // which discards the overlay.
+    check_finalized_block_known(finalized_hash, &finalized_res)?;
 
     // Invalidate any in-flight mempool maintenance right before committing the reorged head,
     // restoring any pending sweep if the DB commit fails.
