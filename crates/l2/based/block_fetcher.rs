@@ -240,7 +240,12 @@ impl BlockFetcher {
 
     async fn store_batch(&self, batch: &[Block]) -> Result<(), BlockFetcherError> {
         for block in batch.iter() {
-            self.blockchain.add_block(block.clone())?;
+            let mut normalized = block.clone();
+            ethrex_common::types::normalize_legacy_withdrawals(
+                &normalized.header,
+                &mut normalized.body,
+            );
+            self.blockchain.add_block(normalized)?;
 
             let block_hash = block.hash();
 
