@@ -3858,12 +3858,13 @@ impl<'a> VM<'a> {
         }
 
         let is_protocol_verifier = ethrex_common::types::is_protocol_verifier(&target);
+        let is_active_precompile = self.address_is_precompile(&target);
         // EIP-8141 dispatch: a protocol verifier, then an active precompile; then a
         // target without code, or delegated to `DEFAULT_ACCOUNT`, runs the default
         // code. That delegation is not followed: nothing is loaded from
         // `DEFAULT_ACCOUNT`, which is neither charged, warmed nor recorded.
         let runs_default_code = !is_protocol_verifier
-            && !self.address_is_precompile(&target)
+            && !is_active_precompile
             && (self.db.get_account(target)?.info.code_hash
                 == *ethrex_common::constants::EMPTY_KECCAK_HASH
                 || ethrex_common::types::is_default_account_delegation(
@@ -3939,10 +3940,12 @@ impl<'a> VM<'a> {
             fail_frame!(self, budget);
         }
 
-        // Any other default code runs as empty code. Everything else resolves its
+        // Any other default code runs as empty code. An active precompile runs at
+        // its own address: a delegation indicator stored there is not followed, so
+        // no delegate is charged, read or recorded. Everything else resolves its
         // code, following an EIP-7702 or EIP-7851 delegation.
         let (is_delegation_7702, delegation_access_cost, code_address, bytecode) =
-            if runs_default_code {
+            if runs_default_code || is_active_precompile {
                 (false, 0, target, Code::default())
             } else {
                 crate::utils::eip7702_get_code(

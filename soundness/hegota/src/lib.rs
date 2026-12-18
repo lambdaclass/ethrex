@@ -66,13 +66,30 @@ pub fn dispatcher() -> &'static str {
 }
 
 /// A backing store with nothing in it: every account a test touches is seeded.
-struct EmptyStore;
+/// Reading an account of `missing` fails, as reading an account fails when a
+/// block's execution witness omits it.
+struct EmptyStore {
+    missing: Vec<Address>,
+}
+
+impl EmptyStore {
+    fn read(&self, address: Address) -> Result<(), DatabaseError> {
+        if self.missing.contains(&address) {
+            return Err(DatabaseError::Custom(format!(
+                "{address:#x} is not in the state"
+            )));
+        }
+        Ok(())
+    }
+}
 
 impl Database for EmptyStore {
-    fn get_account_state(&self, _: Address) -> Result<AccountState, DatabaseError> {
+    fn get_account_state(&self, address: Address) -> Result<AccountState, DatabaseError> {
+        self.read(address)?;
         Ok(AccountState::default())
     }
-    fn get_storage_value(&self, _: Address, _: H256) -> Result<U256, DatabaseError> {
+    fn get_storage_value(&self, address: Address, _: H256) -> Result<U256, DatabaseError> {
+        self.read(address)?;
         Ok(U256::zero())
     }
     fn get_block_hash(&self, _: u64) -> Result<H256, DatabaseError> {
@@ -131,6 +148,12 @@ impl Seed {
 
 /// A state holding `accounts`, with block access list recording on.
 pub fn state(accounts: &[(Address, Seed)]) -> GeneralizedDatabase {
+    state_missing(accounts, &[])
+}
+
+/// A state holding `accounts` in which reading any account of `missing` fails,
+/// with block access list recording on.
+pub fn state_missing(accounts: &[(Address, Seed)], missing: &[Address]) -> GeneralizedDatabase {
     let mut cache: FxHashMap<Address, Account> = FxHashMap::default();
     for (address, seed) in accounts {
         cache.insert(
@@ -143,7 +166,10 @@ pub fn state(accounts: &[(Address, Seed)]) -> GeneralizedDatabase {
             ),
         );
     }
-    let mut db = GeneralizedDatabase::new_with_account_state(Arc::new(EmptyStore), cache);
+    let store = EmptyStore {
+        missing: missing.to_vec(),
+    };
+    let mut db = GeneralizedDatabase::new_with_account_state(Arc::new(store), cache);
     db.enable_bal_recording();
     db
 }

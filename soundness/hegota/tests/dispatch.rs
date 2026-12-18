@@ -1,6 +1,6 @@
-//! Dispatcher equivalence for the Hegota instructions, the pure context, EIP-8163
-//! `EXTENSION`, and a bounded exhaustive check of frame sequences (invariants
-//! `DSP-*`, `EXT-001`, `SM-*`).
+//! Dispatcher equivalence for the Hegota instructions, the pure context, the
+//! resolution of a frame's target, EIP-8163 `EXTENSION`, and a bounded exhaustive
+//! check of frame sequences (invariants `DSP-*`, `EXT-001`, `SM-*`).
 
 use bytes::Bytes;
 use ethrex_common::{
@@ -573,4 +573,50 @@ fn a_report_is_never_produced_for_an_unpaid_transaction() {
         "SM-002 an unpaid transaction was not invalid: {result:?}"
     );
     let _: &GeneralizedDatabase = &db;
+}
+
+// ==================== Frame target resolution ====================
+
+#[test]
+fn active_precompile_frame_ignores_a_delegation_indicator() {
+    // An active precompile is dispatched before any code is resolved: a
+    // delegation indicator stored at its address is not followed. The frame runs
+    // the precompile at its own address, pays its warm access and the
+    // precompile's price, and never charges, reads or records the delegate, which
+    // the state here does not even hold.
+    const DELEGATE: Address = Address::repeat_byte(0xDE);
+    let identity = Address::from_low_u64_be(4);
+    // A precompile is warm, and the identity precompile costs 15 plus 3 per word.
+    let expected_gas = WARM + 15 + 3;
+    for (delegation, indicator) in [
+        ("EIP-7702", eip7702_indicator(DELEGATE)),
+        ("EIP-7851", ecdsa_disabled_indicator(DELEGATE)),
+    ] {
+        let tx = frame_tx(
+            SENDER,
+            vec![
+                verify(None, 3),
+                default_frame(Some(identity), Bytes::from_static(b"hegota")),
+            ],
+        );
+        let mut db = state_missing(
+            &[
+                (SENDER, Seed::with_code(approve_code(3))),
+                (identity, Seed::with_code(indicator)),
+            ],
+            &[DELEGATE],
+        );
+        let report = run(&mut db, &tx).unwrap_or_else(|err| {
+            panic!("DSP-003 {delegation}: the precompile frame read the delegate: {err:?}")
+        });
+        assert_eq!(
+            receipt(&report, 1),
+            (1, expected_gas, 0),
+            "DSP-003 {delegation}: the frame did not run the precompile at its own address"
+        );
+        assert!(
+            !bal_lists(&bal(&mut db), DELEGATE),
+            "DSP-003 {delegation}: the delegate was recorded"
+        );
+    }
 }
