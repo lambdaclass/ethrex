@@ -124,6 +124,10 @@ pub fn init_tracing(
 
     tracing::subscriber::set_global_default(subscriber).expect("setting default subscriber failed");
 
+    // Emit once-per-process deprecation warnings for any legacy `ETHREX_*` / `ETHREXDB_*` env vars
+    // that have been migrated to `ethrex.toml` (or scheduled for Wave A removal).
+    crate::config::emit_deprecated_env_warnings_once();
+
     (filter_handle, guard)
 }
 
