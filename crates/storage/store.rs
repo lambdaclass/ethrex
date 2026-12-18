@@ -6,8 +6,8 @@ use crate::{
     STORE_METADATA_FILENAME, STORE_SCHEMA_VERSION,
     api::{
         BulkAccountIter, BulkSlotIter, FlatStateSlotOpener, InlineMerkleV2Session,
-        SpeculativeBatchResult, SstFilterProbe, StorageBackend, StorageReadView, StorageWriteBatch,
-        V2CommitOutput,
+        SaveHotPagesOutcome, SpeculativeBatchResult, SstFilterProbe, StorageBackend,
+        StorageReadView, StorageWriteBatch, V2CommitOutput,
         tables::{
             ACCOUNT_CODE_METADATA, ACCOUNT_CODES, ACCOUNT_FLATKEYVALUE, ACCOUNT_TRIE_NODES,
             BAD_BLOCKS, BLOCK_ACCESS_LISTS, BLOCK_NUMBERS, BODIES, CANONICAL_BLOCK_HASHES,
@@ -6151,6 +6151,18 @@ impl Store {
     ) -> Result<Option<(usize, usize, bool)>, StoreError> {
         self.backend
             .warm_hot_pages_cancellable(max_bytes, cancel, on_batch_yield)
+    }
+
+    /// Atomically persist the backend's hot-page cache hints for periodic `SIGKILL`-resilient
+    /// checkpointing (EthrexDB only), yielding/cancelling cooperatively whenever `cancel` or
+    /// `on_chunk_yield` indicates foreground traffic or shutdown.
+    pub fn save_hot_pages_cancellable(
+        &self,
+        cancel: &std::sync::atomic::AtomicBool,
+        on_chunk_yield: &mut dyn FnMut() -> bool,
+    ) -> Result<SaveHotPagesOutcome, StoreError> {
+        self.backend
+            .save_hot_pages_cancellable(cancel, on_chunk_yield)
     }
 
     /// Whether the flat key-value table has been generated in full.
