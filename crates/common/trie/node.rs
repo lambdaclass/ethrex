@@ -197,7 +197,7 @@ pub enum NodeRef {
 
 impl NodeRef {
     #[inline]
-    fn single_node_in_memory_bytes(node: &Node) -> Option<usize> {
+    pub(crate) fn single_node_in_memory_bytes(node: &Node) -> Option<usize> {
         const ARC_HEADER_BYTES: usize = 2 * core::mem::size_of::<usize>();
         #[inline]
         fn alloc_bound(bytes: usize) -> usize {
@@ -1517,6 +1517,15 @@ impl NodeRef {
             hash.take();
         }
     }
+
+    /// Recursively resets all memoized hashes in this [`NodeRef`] and any in-memory descendant
+    /// [`NodeRef::Node`] subtrees, using an explicit stack to avoid call-stack overflow.
+    pub fn clear_cached_hashes_recursive(&mut self) {
+        if let NodeRef::Node(arc, hash) = self {
+            hash.take();
+            Arc::make_mut(arc).clear_cached_hashes_recursive();
+        }
+    }
 }
 
 impl Default for NodeRef {
@@ -1745,6 +1754,61 @@ impl Node {
             Node::Branch(n) => n.get_path(db, path, node_path),
             Node::Extension(n) => n.get_path(db, path, node_path),
             Node::Leaf(n) => n.get_path(node_path),
+        }
+    }
+
+    /// Iteratively dismantles `self` and any last-remaining embedded `Arc<Node>` descendants
+    /// using an explicit heap stack so dropping deeply nested malformed tries — even concurrently
+    /// across cloned witnesses — cannot overflow the call stack.
+    pub fn dispose_iteratively(self) {
+        let mut stack = vec![self];
+        while let Some(node) = stack.pop() {
+            match node {
+                Node::Branch(mut branch) => {
+                    for choice in &mut branch.choices {
+                        let prev = core::mem::take(choice);
+                        if let NodeRef::Node(arc, _) = prev
+                            && let Some(inner) = Arc::into_inner(arc)
+                        {
+                            stack.push(inner);
+                        }
+                    }
+                }
+                Node::Extension(mut ext) => {
+                    let prev = core::mem::take(&mut ext.child);
+                    if let NodeRef::Node(arc, _) = prev
+                        && let Some(inner) = Arc::into_inner(arc)
+                    {
+                        stack.push(inner);
+                    }
+                }
+                Node::Leaf(_) => {}
+            }
+        }
+    }
+
+    /// Recursively resets all memoized hashes in in-memory child [`NodeRef::Node`] entries using
+    /// an explicit stack so deep tries cannot overflow the call stack.
+    pub fn clear_cached_hashes_recursive(&mut self) {
+        let mut stack: Vec<&mut Node> = vec![self];
+        while let Some(node) = stack.pop() {
+            match node {
+                Node::Branch(branch) => {
+                    for choice in &mut branch.choices {
+                        if let NodeRef::Node(arc, hash) = choice {
+                            hash.take();
+                            stack.push(Arc::make_mut(arc));
+                        }
+                    }
+                }
+                Node::Extension(ext) => {
+                    if let NodeRef::Node(arc, hash) = &mut ext.child {
+                        hash.take();
+                        stack.push(Arc::make_mut(arc));
+                    }
+                }
+                Node::Leaf(_) => {}
+            }
         }
     }
 

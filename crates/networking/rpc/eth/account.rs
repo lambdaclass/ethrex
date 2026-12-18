@@ -20,6 +20,35 @@ use ethrex_common::constants::EMPTY_KECCAK_HASH;
 use ethrex_common::types::{AccountState, BlockHeader, BlockNumber};
 use ethrex_common::{Address, BigEndianHash, H256, U256, serde_utils};
 use ethrex_storage::{StateView, Store, error::StoreError};
+use ethrex_vm::VmDatabase;
+
+/// Fast-path resolver for active Instant Sync (`--syncmode witness`) live head reads.
+/// Returns `None` in a single `OnceLock::get()` load under `--syncmode full`/`snap` or once
+/// witness sync has handed off to local storage.
+///
+/// While in stateless witness mode (background Snap Sync active, local mempool block building
+/// disabled), both `latest` and `pending` resolve to the verified witness head snapshot, along
+/// with explicit queries targeting the exact witness head block number or block hash. Historical
+/// selectors below the witness head fall through to local storage.
+#[inline]
+pub(crate) fn resolve_witness_head_db(
+    context: &RpcApiContext,
+    block: &BlockIdentifierOrHash,
+) -> Option<ethrex_blockchain::witness_sync::WitnessOverlayVmDb> {
+    let ws = context.blockchain.active_witness_sync()?;
+    let snap = ws.head_snapshot()?;
+    let matches = match block {
+        BlockIdentifierOrHash::Identifier(BlockIdentifier::Tag(
+            BlockTag::Latest | BlockTag::Pending,
+        )) => true,
+        BlockIdentifierOrHash::Identifier(BlockIdentifier::Number(num)) => {
+            *num == snap.block_number()
+        }
+        BlockIdentifierOrHash::Hash(hash) => *hash == snap.block_hash(),
+        _ => false,
+    };
+    matches.then(|| snap.vm_db())
+}
 
 pub struct GetBalanceRequest {
     pub address: Address,
@@ -499,6 +528,14 @@ impl TypedRpcHandler for GetBalanceRequest {
             self.address, self.block
         );
 
+        if let Some(witness_db) = resolve_witness_head_db(context, &self.block) {
+            let account = witness_db
+                .get_account_state(self.address)
+                .map_err(|err| RpcErr::Internal(err.to_string()))?;
+            let balance = account.map(|acc| acc.balance).unwrap_or_default();
+            return Ok(HexQuantity(balance));
+        }
+
         let target = resolve_state_root(context, &self.block).await?;
         let Some(account) = context
             .storage
@@ -543,6 +580,20 @@ impl TypedRpcHandler for GetCodeRequest {
             self.address, self.block
         );
 
+        if let Some(witness_db) = resolve_witness_head_db(context, &self.block) {
+            let account = witness_db
+                .get_account_state(self.address)
+                .map_err(|err| RpcErr::Internal(err.to_string()))?;
+            let code = match account {
+                Some(account) if account.code_hash != *EMPTY_KECCAK_HASH => witness_db
+                    .get_account_code(account.code_hash)
+                    .map_err(|err| RpcErr::Internal(err.to_string()))?
+                    .code_bytes(),
+                _ => Default::default(),
+            };
+            return Ok(format!("0x{}", hex::encode(&code)));
+        }
+
         let target = resolve_state_root(context, &self.block).await?;
         let Some(account) = context
             .storage
@@ -570,6 +621,22 @@ impl RawRpcHandler for GetCodeRequest {
             "Requested code of account {} at block {}",
             self.address, self.block
         );
+
+        if let Some(witness_db) = resolve_witness_head_db(context, &self.block) {
+            let account = witness_db
+                .get_account_state(self.address)
+                .map_err(|err| RpcErr::Internal(err.to_string()))?;
+            let encoded = match account {
+                Some(account) if account.code_hash != *EMPTY_KECCAK_HASH => {
+                    let code = witness_db
+                        .get_account_code(account.code_hash)
+                        .map_err(|err| RpcErr::Internal(err.to_string()))?;
+                    encode_hex_json_bytes(&code.code_bytes())
+                }
+                _ => Bytes::from_static(b"\"0x\""),
+            };
+            return Ok(RpcOutput::Raw(encoded));
+        }
 
         let target = resolve_state_root(context, &self.block).await?;
         let Some(account) = context
@@ -626,6 +693,14 @@ impl TypedRpcHandler for GetStorageAtRequest {
             self.storage_slot, self.address, self.block
         );
 
+        if let Some(witness_db) = resolve_witness_head_db(context, &self.block) {
+            let slot = witness_db
+                .get_storage_slot(self.address, self.storage_slot)
+                .map_err(|err| RpcErr::Internal(err.to_string()))?;
+            let storage_value = H256::from_uint(&slot.unwrap_or_default());
+            return Ok(format!("{storage_value:#x}"));
+        }
+
         let target = resolve_state_root(context, &self.block).await?;
         let Some(slot) = context.storage.pinned_storage_at(
             target.state_root(),
@@ -646,6 +721,14 @@ impl RawRpcHandler for GetStorageAtRequest {
             "Requested storage slot {} of account {} at block {}",
             self.storage_slot, self.address, self.block
         );
+
+        if let Some(witness_db) = resolve_witness_head_db(context, &self.block) {
+            let slot = witness_db
+                .get_storage_slot(self.address, self.storage_slot)
+                .map_err(|err| RpcErr::Internal(err.to_string()))?;
+            let storage_value = H256::from_uint(&slot.unwrap_or_default());
+            return Ok(RpcOutput::Raw(encode_h256_json_bytes(storage_value)));
+        }
 
         let target = resolve_state_root(context, &self.block).await?;
         let Some(slot) = context.storage.pinned_storage_at(
@@ -694,9 +777,20 @@ impl TypedRpcHandler for GetTransactionCountRequest {
             self.address, self.block
         );
 
-        // Resolve the nonce for the requested block first. `Pending` counts from the latest
-        // block: the stored pending height can lag behind the head, and its state would give
-        // a nonce that a canonical transaction already used.
+        // Resolve the nonce for the requested block first. Under active witness mode, return the
+        // verified witness nonce directly (do NOT mix with the local mempool, which tracks local
+        // storage while Snap Sync is still in progress).
+        if let Some(witness_db) = resolve_witness_head_db(context, &self.block) {
+            let nonce = witness_db
+                .get_account_state(self.address)
+                .map_err(|err| RpcErr::Internal(err.to_string()))?
+                .map(|acc| acc.nonce)
+                .unwrap_or_default();
+            return Ok(HexQuantity(nonce));
+        }
+
+        // `Pending` counts from the latest block: the stored pending height can lag behind the
+        // head, and its state would give a nonce that a canonical transaction already used.
         let is_pending = self.block == BlockTag::Pending;
         let target = if is_pending {
             ResolvedStateTarget::Latest(context.storage.try_get_latest_block_header()?)
@@ -3144,5 +3238,406 @@ mod tests {
             }
             other => panic!("expected block 1's state to be gone, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn witness_sync_serves_live_head_rpcs_and_hands_off_cleanly_to_local_store() {
+        use crate::eth::block::BlockNumberRequest;
+        use crate::eth::transaction::CallRequest;
+        use ethrex_blockchain::Blockchain;
+        use ethrex_blockchain::fork_choice::apply_fork_choice_with_deep_reorg;
+        use ethrex_blockchain::payload::{BuildPayloadArgs, create_payload};
+        use ethrex_blockchain::witness_sync::{WitnessSyncConfig, WitnessSyncCoordinator};
+        use ethrex_common::types::{
+            DEFAULT_BUILDER_GAS_CEIL, EIP1559Transaction, ELASTICITY_MULTIPLIER,
+            GenericTransaction, Genesis, GenesisAccount, Transaction, TxKind, TxType,
+        };
+        use ethrex_common::utils::keccak;
+        use ethrex_rlp::encode::PayloadRLPEncode;
+        use ethrex_storage::{EngineType, Store};
+        use secp256k1::SecretKey;
+        use std::sync::Arc;
+
+        let sk = SecretKey::from_slice(&[0x33; 32]).unwrap();
+        let public = sk.public_key(secp256k1::SECP256K1);
+        let sender = Address::from(keccak(&public.serialize_uncompressed()[1..]));
+        let contract = Address::repeat_byte(0x44);
+        let recipient = Address::repeat_byte(0x88);
+        // Empty calldata -> increment slot 1; non-empty calldata -> return 96 bytes:
+        // [slot 1 (32B), NUMBER (32B), TIMESTAMP (32B)].
+        let code = Bytes::from_static(&[
+            0x36, 0x60, 0x0f, 0x57, 0x60, 0x01, 0x54, 0x60, 0x01, 0x01, 0x60, 0x01, 0x55, 0x00,
+            0xfe, 0x5b, 0x60, 0x01, 0x54, 0x60, 0x00, 0x52, 0x43, 0x60, 0x20, 0x52, 0x42, 0x60,
+            0x40, 0x52, 0x60, 0x60, 0x60, 0x00, 0xf3,
+        ]);
+
+        let mut genesis = Genesis::default();
+        genesis.config.chain_id = 1;
+        genesis.config.london_block = Some(0);
+        genesis.config.shanghai_time = Some(0);
+        genesis.config.cancun_time = Some(0);
+        genesis.gas_limit = 30_000_000;
+        genesis.timestamp = 1_700_000_000;
+        genesis.base_fee_per_gas = Some(1_000_000_000);
+        genesis.alloc.insert(
+            sender,
+            GenesisAccount {
+                balance: U256::from(100u64) * U256::exp10(18),
+                nonce: 0,
+                code: Bytes::new(),
+                storage: BTreeMap::new(),
+            },
+        );
+        genesis.alloc.insert(
+            contract,
+            GenesisAccount {
+                balance: U256::zero(),
+                nonce: 1,
+                code: code.clone(),
+                storage: BTreeMap::new(),
+            },
+        );
+
+        // Seed untouched funded accounts across many trie branches so `b2`'s witness prunes
+        // untouched subtrees to `Node::Hash`, allowing us to assert fail-closed behavior.
+        let untouched_addrs: Vec<Address> = (0u64..48)
+            .map(|i| Address::from_low_u64_be(0x10_0000 + i))
+            .collect();
+        for &addr in &untouched_addrs {
+            genesis.alloc.insert(
+                addr,
+                GenesisAccount {
+                    balance: U256::from(999_999u64),
+                    nonce: 1,
+                    code: Bytes::new(),
+                    storage: BTreeMap::new(),
+                },
+            );
+        }
+
+        let mut producer_store = Store::new("", EngineType::InMemory).unwrap();
+        producer_store
+            .add_initial_state(genesis.clone())
+            .await
+            .unwrap();
+        let producer_bc = Arc::new(Blockchain::default_with_store(producer_store.clone()));
+
+        let sign = |nonce: u64, to: Address, value: u64| {
+            let mut tx = EIP1559Transaction {
+                chain_id: 1,
+                nonce,
+                max_priority_fee_per_gas: U256::from(1_000_000_000_u64),
+                max_fee_per_gas: U256::from(5_000_000_000_u64),
+                gas_limit: 100_000,
+                to: TxKind::Call(to),
+                value: U256::from(value),
+                ..Default::default()
+            };
+            let mut payload = vec![TxType::EIP1559 as u8];
+            payload.extend(tx.encode_payload_to_vec());
+            let message = secp256k1::Message::from_digest(keccak(payload).0);
+            let (rec_id, sig) = secp256k1::SECP256K1
+                .sign_ecdsa_recoverable(&message, &sk)
+                .serialize_compact();
+            tx.signature_r = U256::from_big_endian(&sig[..32]);
+            tx.signature_s = U256::from_big_endian(&sig[32..]);
+            tx.signature_y_parity = U256::from(i32::from(rec_id));
+            Transaction::EIP1559Transaction(tx)
+        };
+
+        let g0 = producer_store.get_block_header(0).unwrap().unwrap();
+        let build_blk = |parent: &BlockHeader, ts: u64, txs: Vec<Transaction>| {
+            let args = BuildPayloadArgs {
+                parent: parent.hash(),
+                timestamp: ts,
+                fee_recipient: Address::repeat_byte(0x01),
+                random: H256::zero(),
+                withdrawals: Some(Vec::new()),
+                beacon_root: Some(H256::zero()),
+                slot_number: None,
+                version: 3,
+                elasticity_multiplier: ELASTICITY_MULTIPLIER,
+                gas_ceil: DEFAULT_BUILDER_GAS_CEIL,
+            };
+            let template = create_payload(&args, &producer_store, Bytes::new()).unwrap();
+            producer_bc
+                .build_payload_with_transactions(template, txs)
+                .unwrap()
+                .payload
+        };
+
+        let b1 = build_blk(&g0, g0.timestamp + 12, vec![sign(0, contract, 0)]);
+        producer_bc.add_block(b1.clone()).unwrap();
+        apply_fork_choice_with_deep_reorg(&producer_bc, b1.hash(), H256::zero(), H256::zero())
+            .await
+            .unwrap();
+        let w1 = producer_bc
+            .generate_witness_for_blocks(std::slice::from_ref(&b1))
+            .await
+            .unwrap();
+
+        let b2 = build_blk(
+            &b1.header,
+            b1.header.timestamp + 12,
+            vec![sign(1, recipient, 77_777)],
+        );
+        producer_bc.add_block(b2.clone()).unwrap();
+        apply_fork_choice_with_deep_reorg(&producer_bc, b2.hash(), H256::zero(), H256::zero())
+            .await
+            .unwrap();
+        let w2 = producer_bc
+            .generate_witness_for_blocks(std::slice::from_ref(&b2))
+            .await
+            .unwrap();
+
+        // Follower node is still at genesis locally (Snap Sync in progress), with witness sync active!
+        let mut follower_store = Store::new("", EngineType::InMemory).unwrap();
+        let chain_config = genesis.config;
+        follower_store.add_initial_state(genesis).await.unwrap();
+        let context = crate::test_utils::context_without_p2p(follower_store.clone());
+        let ws = Arc::new(WitnessSyncCoordinator::new(
+            chain_config,
+            WitnessSyncConfig::default(),
+        ));
+        context
+            .blockchain
+            .enable_witness_sync(Arc::clone(&ws))
+            .unwrap();
+
+        let crypto = ethrex_crypto::native_crypto_arc();
+        ws.validate_and_apply_witness_block(&b1, w1, crypto.clone())
+            .unwrap();
+        ws.validate_and_apply_witness_block(&b2, w2, crypto)
+            .unwrap();
+
+        // Local store is STILL at genesis (#0), yet live RPCs serve verified witness head #2!
+        assert_eq!(follower_store.get_latest_block_number().unwrap(), 0);
+
+        let blk_num = BlockNumberRequest.handle_typed(&context).await.unwrap();
+        assert_eq!(blk_num.0, 2);
+
+        let bal = GetBalanceRequest {
+            address: recipient,
+            block: BlockIdentifierOrHash::default(),
+        }
+        .handle_typed(&context)
+        .await
+        .unwrap();
+        assert_eq!(bal.0, U256::from(77_777u64));
+
+        let slot = GetStorageAtRequest {
+            address: contract,
+            storage_slot: H256::from_low_u64_be(1),
+            block: BlockIdentifierOrHash::default(),
+        }
+        .handle_typed(&context)
+        .await
+        .unwrap();
+        assert_eq!(slot, format!("{:#x}", H256::from_low_u64_be(1)));
+
+        let code_hex = GetCodeRequest {
+            address: contract,
+            block: BlockIdentifierOrHash::default(),
+        }
+        .handle_typed(&context)
+        .await
+        .unwrap();
+        assert_eq!(code_hex, format!("0x{}", hex::encode(&code)));
+
+        let nonce = GetTransactionCountRequest {
+            address: sender,
+            block: BlockIdentifierOrHash::default(),
+        }
+        .handle_typed(&context)
+        .await
+        .unwrap();
+        assert_eq!(nonce.0, 2);
+
+        // Exercise explicit block selectors (`pending`, exact witness block number, exact witness
+        // block hash) AND raw handlers (`handle_raw`), historical fallback (`#0`), and fail-closed
+        // rejection on unproven addresses!
+        for selector in [
+            BlockIdentifierOrHash::Identifier(BlockIdentifier::Tag(BlockTag::Pending)),
+            BlockIdentifierOrHash::Identifier(BlockIdentifier::Number(2)),
+            BlockIdentifierOrHash::Hash(b2.hash()),
+        ] {
+            let bal_sel = GetBalanceRequest {
+                address: recipient,
+                block: selector.clone(),
+            }
+            .handle_typed(&context)
+            .await
+            .unwrap();
+            assert_eq!(bal_sel.0, U256::from(77_777u64));
+
+            let raw_slot = GetStorageAtRequest {
+                address: contract,
+                storage_slot: H256::from_low_u64_be(1),
+                block: selector.clone(),
+            }
+            .handle_raw(&context)
+            .await
+            .unwrap();
+            let RpcOutput::Raw(raw_slot_bytes) = raw_slot else {
+                panic!("expected Raw output for GetStorageAtRequest");
+            };
+            assert_eq!(
+                serde_json::from_slice::<String>(&raw_slot_bytes).unwrap(),
+                format!("{:#x}", H256::from_low_u64_be(1))
+            );
+
+            let raw_code = GetCodeRequest {
+                address: contract,
+                block: selector,
+            }
+            .handle_raw(&context)
+            .await
+            .unwrap();
+            let RpcOutput::Raw(raw_code_bytes) = raw_code else {
+                panic!("expected Raw output for GetCodeRequest");
+            };
+            assert_eq!(
+                serde_json::from_slice::<String>(&raw_code_bytes).unwrap(),
+                format!("0x{}", hex::encode(&code))
+            );
+        }
+
+        // Historical selector (#0) falls through to local store (genesis balance of recipient = 0).
+        let genesis_bal = GetBalanceRequest {
+            address: recipient,
+            block: BlockIdentifierOrHash::Identifier(BlockIdentifier::Number(0)),
+        }
+        .handle_typed(&context)
+        .await
+        .unwrap();
+        assert_eq!(genesis_bal.0, U256::zero());
+
+        // Untouched accounts in pruned witness subtrees MUST fail closed (Err), never fabricate 0!
+        let mut pruned_fail_closed_count = 0usize;
+        for &addr in &untouched_addrs {
+            let res = GetBalanceRequest {
+                address: addr,
+                block: BlockIdentifierOrHash::default(),
+            }
+            .handle_typed(&context)
+            .await;
+            match res {
+                Err(_) => pruned_fail_closed_count += 1,
+                Ok(val) => assert_eq!(
+                    val.0,
+                    U256::from(999_999u64),
+                    "untouched funded account must either be proven at 999_999 or fail closed, never return 0"
+                ),
+            }
+        }
+        assert!(
+            pruned_fail_closed_count > 0,
+            "expected at least one untouched account in a pruned witness subtree to fail closed"
+        );
+
+        // `eth_call` on verified witness head #2 executes real LEVM against `contract`!
+        let expected_96 = |slot1: u64, number: u64, ts: u64| {
+            let mut buf = Vec::with_capacity(96);
+            buf.extend_from_slice(H256::from_low_u64_be(slot1).as_bytes());
+            buf.extend_from_slice(H256::from_low_u64_be(number).as_bytes());
+            buf.extend_from_slice(H256::from_low_u64_be(ts).as_bytes());
+            format!("0x{}", hex::encode(buf))
+        };
+        let call_req = CallRequest {
+            transaction: GenericTransaction {
+                from: sender,
+                to: TxKind::Call(contract),
+                input: Bytes::from_static(&[0x01]),
+                ..Default::default()
+            },
+            block: Some(BlockIdentifierOrHash::default()),
+            state_overrides: None,
+            block_overrides: None,
+        };
+        let call_out = call_req.handle_typed(&context).await.unwrap();
+        assert_eq!(call_out, expected_96(1, 2, b2.header.timestamp));
+
+        // Exercise owned public `RpcHandler::handle` dispatch AND assert BOTH `StateOverride`
+        // AND `BlockOverride` (`number` + `time`) genuinely take effect on the witness head!
+        let state_overrides: crate::types::state_override::StateOverrideSet =
+            serde_json::from_value(serde_json::json!({
+                format!("{contract:#x}"): {
+                    "stateDiff": {
+                        format!("{:#x}", H256::from_low_u64_be(1)): format!("{:#x}", H256::from_low_u64_be(0x42))
+                    }
+                }
+            }))
+            .unwrap();
+        let block_overrides: crate::types::block_override::BlockOverrideSet =
+            serde_json::from_value(serde_json::json!({
+                "number": "0x2a",
+                "time": "0x6553f120"
+            }))
+            .unwrap();
+        let call_override_req = CallRequest {
+            transaction: GenericTransaction {
+                from: sender,
+                to: TxKind::Call(contract),
+                input: Bytes::from_static(&[0x01]),
+                ..Default::default()
+            },
+            block: Some(BlockIdentifierOrHash::Identifier(BlockIdentifier::Number(
+                2,
+            ))),
+            state_overrides: Some(state_overrides),
+            block_overrides: Some(block_overrides),
+        };
+        let call_override_val = call_override_req.handle(context.clone()).await.unwrap();
+        assert_eq!(
+            call_override_val,
+            Value::String(expected_96(0x42, 0x2a, 0x6553_f120))
+        );
+
+        // Verify `rpc_gas_cap` is enforced on witness-backed `eth_call`!
+        let mut capped_ctx = context.clone();
+        capped_ctx.rpc_gas_cap = 21_500;
+        let capped_err = call_req.handle_typed(&capped_ctx).await;
+        assert!(
+            capped_err.is_err(),
+            "rpc_gas_cap must bound gas on witness-backed eth_call"
+        );
+
+        // Now complete local DB sync through block #2 and atomically hand off!
+        for blk in [&b1, &b2] {
+            context.blockchain.add_block(blk.clone()).unwrap();
+            apply_fork_choice_with_deep_reorg(
+                &context.blockchain,
+                blk.hash(),
+                H256::zero(),
+                H256::zero(),
+            )
+            .await
+            .unwrap();
+        }
+        ws.complete_handoff_to_local_store(&follower_store)
+            .await
+            .unwrap();
+        assert!(context.blockchain.active_witness_sync().is_none());
+
+        // Post-handoff RPCs serve identical values strictly from local Store!
+        assert_eq!(
+            BlockNumberRequest.handle_typed(&context).await.unwrap().0,
+            2
+        );
+        assert_eq!(
+            GetBalanceRequest {
+                address: recipient,
+                block: BlockIdentifierOrHash::default(),
+            }
+            .handle_typed(&context)
+            .await
+            .unwrap()
+            .0,
+            U256::from(77_777u64)
+        );
+        assert_eq!(
+            call_req.handle_typed(&context).await.unwrap(),
+            expected_96(1, 2, b2.header.timestamp)
+        );
     }
 }

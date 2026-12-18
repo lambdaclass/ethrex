@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![recursion_limit = "256"]
 
 //! Read-only horizontal JSON-RPC replica sharing an on-disk EthrexDB or RocksDB datadir.
 //!

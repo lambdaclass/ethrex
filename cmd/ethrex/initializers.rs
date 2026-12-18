@@ -2539,11 +2539,32 @@ pub async fn init_l1(
 
     blockchain.warm_up_for_execution();
 
+    let effective_syncmode = if opts.dev {
+        SyncMode::Full
+    } else {
+        opts.syncmode.clone()
+    };
+
+    if effective_syncmode == SyncMode::Witness {
+        let chain_config = store.get_chain_config();
+        let coordinator = Arc::new(
+            ethrex_blockchain::witness_sync::WitnessSyncCoordinator::new(
+                chain_config,
+                ethrex_blockchain::witness_sync::WitnessSyncConfig::default(),
+            ),
+        );
+        let _ = blockchain.enable_witness_sync(coordinator);
+        info!(
+            chain_id = chain_config.chain_id,
+            "Instant Sync (--syncmode witness) enabled: stateless witness validation + background snap sync"
+        );
+    }
+
     // Read the snap-recovery marker UNCONDITIONALLY BEFORE arming `record_in_flight_boot` so an
     // operational DB read error here (in either Full or Snap mode) can never increment the
     // crash-loop counter without protected restoration, and reuse the result during regeneration.
     let snap_recovery_in_progress = store.is_snap_recovery_in_progress()?;
-    let should_generate_fkv = opts.syncmode == SyncMode::Full && !snap_recovery_in_progress;
+    let should_generate_fkv = effective_syncmode == SyncMode::Full && !snap_recovery_in_progress;
 
     // Record this validated boot in flight strictly right before genuine DB recovery work
     // (`generate_flatkeyvalue` + `regenerate_head_state`). Never arm crash-loop counting on an

@@ -3311,4 +3311,28 @@ data_epoch = "v2-2026"
             _ => panic!("expected RemoveDB subcommand"),
         }
     }
+
+    #[test]
+    fn witness_sync_mode_parses_via_toml_and_cli() {
+        let file = write_temp_config("[sync]\nmode = \"witness\"\n");
+        let (cli, _) =
+            CLI::try_parse_from_with_config(["ethrex", "--config", file.path().to_str().unwrap()])
+                .expect("parse witness mode from TOML");
+        assert_eq!(cli.opts.syncmode, SyncMode::Witness);
+
+        let (cli_flag, _) = CLI::try_parse_from_with_config(["ethrex", "--syncmode", "witness"])
+            .expect("parse --syncmode witness");
+        assert_eq!(cli_flag.opts.syncmode, SyncMode::Witness);
+
+        // CLI overrides TOML cleanly.
+        let (cli_override, _) = CLI::try_parse_from_with_config([
+            "ethrex",
+            "--config",
+            file.path().to_str().unwrap(),
+            "--syncmode",
+            "full",
+        ])
+        .expect("CLI overrides witness mode");
+        assert_eq!(cli_override.opts.syncmode, SyncMode::Full);
+    }
 }

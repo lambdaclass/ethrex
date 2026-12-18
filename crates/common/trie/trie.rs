@@ -217,6 +217,256 @@ impl Default for Trie {
 }
 
 impl Trie {
+    /// Estimates the heap bytes retained by this [`Trie`] (struct size, `dirty` and
+    /// `pending_removal` hash sets with their [`Nibbles`] buffers, in-memory [`NodeRef::Node`]
+    /// subtrees, and conservative backing `TrieDB` allocation overhead), stopping early and
+    /// returning `None` if the running total exceeds `budget`.
+    #[allow(clippy::arithmetic_side_effects)]
+    pub fn estimated_bytes_bounded(&self, budget: usize) -> Option<usize> {
+        #[inline]
+        fn alloc_bound(bytes: usize) -> usize {
+            if bytes == 0 {
+                0
+            } else {
+                let overhead = if bytes >= 64 * 1024 { 4096 } else { 32 };
+                bytes
+                    .max(16)
+                    .checked_next_power_of_two()
+                    .unwrap_or(usize::MAX)
+                    .saturating_add(overhead)
+            }
+        }
+        #[inline]
+        fn hash_set_table_bytes<T>(cap: usize) -> usize {
+            if cap == 0 {
+                return 0;
+            }
+            let buckets = if cap < 4 {
+                4
+            } else if cap < 8 {
+                8
+            } else {
+                cap.saturating_mul(8)
+                    .saturating_div(7)
+                    .checked_next_power_of_two()
+                    .unwrap_or(usize::MAX / 2)
+            };
+            alloc_bound(
+                buckets
+                    .saturating_mul(core::mem::size_of::<T>().saturating_add(1))
+                    .saturating_add(16)
+                    .saturating_add(core::mem::align_of::<T>()),
+            )
+        }
+
+        let pending_cap = self
+            .pending_removal_peak_cap
+            .max(self.pending_removal.capacity());
+        // Include struct size + conservative per-trie boxed `InMemoryTrieDB` overhead.
+        let base_overhead = core::mem::size_of::<Self>().saturating_add(256);
+        let root_min = self.root.root_self_in_memory_bytes()?;
+        let mut total = base_overhead
+            .checked_add(hash_set_table_bytes::<Nibbles>(pending_cap))?
+            .checked_add(hash_set_table_bytes::<Nibbles>(self.dirty.capacity()))?;
+        if total.checked_add(root_min).is_none_or(|n| n > budget) {
+            return None;
+        }
+        let path_budget = budget - root_min;
+        for nib in &self.pending_removal {
+            total = total.checked_add(nib.heap_bytes())?;
+            if total > path_budget {
+                return None;
+            }
+        }
+        for nib in &self.dirty {
+            total = total.checked_add(nib.heap_bytes())?;
+            if total > path_budget {
+                return None;
+            }
+        }
+        let root_bytes = self
+            .root
+            .estimated_in_memory_bytes_bounded(budget - total)?;
+        total.checked_add(root_bytes)
+    }
+
+    /// Validates an already-constructed embedded [`Node`] tree against canonical secured-MPT
+    /// structural invariants (exact `key_nibbles` depth at every leaf, valid nibble domains `< 16`,
+    /// mandatory leaf terminator `16` on `LeafNode` and absence on `ExtensionNode`, branch empty
+    /// value and `>= 2` valid children, extension non-empty prefix with branch child, and valid
+    /// inline children) strictly read-only while enforcing a bounded byte budget BEFORE any
+    /// copy-on-write traversal. Returns `Ok(Some(bytes))` if valid and within `max_bytes`,
+    /// `Ok(None)` if valid so far but exceeding `max_bytes`, or `Err(TrieError)` if malformed.
+    #[allow(clippy::arithmetic_side_effects)]
+    pub fn validate_embedded_secured_node(
+        root: &Node,
+        key_nibbles: usize,
+        max_bytes: usize,
+    ) -> Result<Option<usize>, TrieError> {
+        fn check_leaf_nibbles(leaf: &LeafNode, remaining: usize) -> Result<(), TrieError> {
+            let slice = leaf.partial.as_ref();
+            let Some((&_term, key_part)) = slice.split_last() else {
+                return Err(TrieError::MalformedNode("leaf path missing terminator"));
+            };
+            if !leaf.partial.is_leaf() {
+                return Err(TrieError::MalformedNode("leaf path missing terminator"));
+            }
+            if key_part.iter().any(|&n| n >= 16) {
+                return Err(TrieError::MalformedNode("leaf nibble out of range"));
+            }
+            if key_part.len() != remaining {
+                return Err(TrieError::KeyLengthMismatch);
+            }
+            Ok(())
+        }
+
+        fn check_inline_length(node_ref: &NodeRef) -> Result<(), TrieError> {
+            if let NodeRef::Hash(NodeHash::Inline((slice, len))) = node_ref
+                && usize::from(*len) > slice.len()
+            {
+                return Err(TrieError::MalformedNode(
+                    "inline node hash length exceeds 31 bytes",
+                ));
+            }
+            Ok(())
+        }
+
+        fn check_branch(branch: &BranchNode, remaining: usize) -> Result<(), TrieError> {
+            if remaining == 0 {
+                return Err(TrieError::KeyLengthMismatch);
+            }
+            if !branch.value.is_empty() {
+                return Err(TrieError::MalformedNode("branch holds a value"));
+            }
+            for choice in &branch.choices {
+                check_inline_length(choice)?;
+            }
+            if branch.choices.iter().filter(|c| c.is_valid()).count() < 2 {
+                return Err(TrieError::MalformedNode(
+                    "branch has fewer than two children",
+                ));
+            }
+            Ok(())
+        }
+
+        fn check_extension(ext: &ExtensionNode, remaining: usize) -> Result<usize, TrieError> {
+            let slice = ext.prefix.as_ref();
+            if slice.is_empty() {
+                return Err(TrieError::MalformedNode("extension has an empty path"));
+            }
+            if ext.prefix.is_leaf() || slice.iter().any(|&n| n >= 16) {
+                return Err(TrieError::MalformedNode(
+                    "extension path contains leaf terminator or invalid nibble",
+                ));
+            }
+            if slice.len() >= remaining {
+                return Err(TrieError::KeyLengthMismatch);
+            }
+            check_inline_length(&ext.child)?;
+            if !ext.child.is_valid() {
+                return Err(TrieError::MalformedNode("extension has no child"));
+            }
+            Ok(remaining - slice.len())
+        }
+
+        #[cold]
+        fn check_inline(encoded: &NodeHash, remaining: usize) -> Result<bool, TrieError> {
+            let Some(raw) = encoded.inline_bytes_checked() else {
+                return Err(TrieError::MalformedNode("invalid inline node hash length"));
+            };
+            let decoded = Node::decode(raw)?;
+            let reencoded = decoded.encode_to_vec();
+            if reencoded.len() >= 32 || reencoded.as_slice() != raw {
+                return Err(TrieError::MalformedNode(
+                    "non-canonical inline node encoding",
+                ));
+            }
+            match decoded {
+                Node::Leaf(leaf) => {
+                    check_leaf_nibbles(&leaf, remaining)?;
+                    Ok(false)
+                }
+                Node::Extension(ext) => {
+                    let next_rem = check_extension(&ext, remaining)?;
+                    if let NodeRef::Hash(child @ NodeHash::Inline(_)) = ext.child {
+                        if !check_inline(&child, next_rem)? {
+                            return Err(TrieError::MalformedNode(
+                                "extension child is not a branch",
+                            ));
+                        }
+                    } else if matches!(ext.child, NodeRef::Hash(NodeHash::Hashed(_))) {
+                        return Err(TrieError::MalformedNode(
+                            "inline extension references non-inline child",
+                        ));
+                    }
+                    Ok(false)
+                }
+                Node::Branch(branch) => {
+                    check_branch(&branch, remaining)?;
+                    for choice in &branch.choices {
+                        if let NodeRef::Hash(child @ NodeHash::Inline(_)) = *choice
+                            && child.is_valid()
+                        {
+                            check_inline(&child, remaining - 1)?;
+                        }
+                    }
+                    Ok(true)
+                }
+            }
+        }
+
+        let mut total_bytes = 0usize;
+        let mut stack: Vec<(&Node, usize, bool)> = vec![(root, key_nibbles, false)];
+        while let Some((node, remaining, must_be_branch)) = stack.pop() {
+            if must_be_branch && !matches!(node, Node::Branch(_)) {
+                return Err(TrieError::MalformedNode("extension child is not a branch"));
+            }
+            let Some(node_bytes) = NodeRef::single_node_in_memory_bytes(node) else {
+                return Ok(None);
+            };
+            total_bytes = match total_bytes.checked_add(node_bytes) {
+                Some(n) if n <= max_bytes => n,
+                _ => return Ok(None),
+            };
+            match node {
+                Node::Leaf(leaf) => {
+                    check_leaf_nibbles(leaf, remaining)?;
+                }
+                Node::Extension(ext) => {
+                    let next_rem = check_extension(ext, remaining)?;
+                    match &ext.child {
+                        NodeRef::Node(child, _) => {
+                            stack.push((child.as_ref(), next_rem, true));
+                        }
+                        NodeRef::Hash(child @ NodeHash::Inline(_)) => {
+                            if !check_inline(child, next_rem)? {
+                                return Err(TrieError::MalformedNode(
+                                    "extension child is not a branch",
+                                ));
+                            }
+                        }
+                        NodeRef::Hash(NodeHash::Hashed(_)) => {}
+                    }
+                }
+                Node::Branch(branch) => {
+                    check_branch(branch, remaining)?;
+                    for choice in &branch.choices {
+                        match choice {
+                            NodeRef::Node(child, _) => {
+                                stack.push((child.as_ref(), remaining - 1, false));
+                            }
+                            NodeRef::Hash(child @ NodeHash::Inline(_)) if child.is_valid() => {
+                                check_inline(child, remaining - 1)?;
+                            }
+                            NodeRef::Hash(_) => {}
+                        }
+                    }
+                }
+            }
+        }
+        Ok(Some(total_bytes))
+    }
+
     /// Creates a new Trie from a clean DB
     pub fn new(db: Box<dyn TrieDB>) -> Self {
         Self {

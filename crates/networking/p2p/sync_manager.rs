@@ -70,8 +70,11 @@ pub struct SyncManager {
     /// Engine API FCU publication and sync cycles gated fail-closed until a subsequent DB read
     /// succeeds and establishes whether an interrupted Snap recovery is present.
     recovery_status_unknown: Arc<AtomicBool>,
-    /// Configured operator Snap permission (`matches!(sync_mode, SyncMode::Snap)`).
+    /// Configured operator Snap permission (`matches!(sync_mode, SyncMode::Snap | SyncMode::Witness)`).
     snap_permitted: bool,
+    /// True when operator configured `--syncmode witness` (stateless witness validation paired
+    /// with background Snap Sync until atomic handoff to full local storage).
+    witness_mode_configured: bool,
     /// Configured snap protocol version for state sync (`--snap-version`).
     snap_version: SnapVersion,
     blockchain: Arc<Blockchain>,
@@ -183,7 +186,8 @@ impl SyncManager {
         // into snap. If an interrupted Snap recovery marker is already on disk, initialize
         // `snap_enabled = true` so the interrupted recovery completes on restart without
         // permanently overriding `--syncmode full` for future unrelated failures.
-        let snap_permitted = matches!(sync_mode, SyncMode::Snap);
+        let witness_mode_configured = matches!(sync_mode, SyncMode::Witness);
+        let snap_permitted = matches!(sync_mode, SyncMode::Snap | SyncMode::Witness);
         // Configured Snap mode (`snap_enabled`) is distinct from `store.is_snap_sync_active()`:
         // `store.is_snap_sync_active()` is only raised while an actual Snap sync or Full->Snap
         // recovery cycle is running (or fail-closed when startup recovery status is unknown), so
@@ -255,9 +259,12 @@ impl SyncManager {
             if cleanup_ok {
                 checkpoint_cleared_or_absent = true;
                 info!("Node has synced state (block {latest_block}), switching to full sync");
-                snap_enabled.store(false, Ordering::Relaxed);
-                blockchain.set_state_sync_active(false);
-                blockchain.set_state_sync_needs_trie_nodes(false);
+                crate::sync::complete_snap_to_full_transition(
+                    &snap_enabled,
+                    None,
+                    &store,
+                    &blockchain,
+                );
             }
         }
         // Bind the 25% snap-peer slot reserve directly to `blockchain.is_state_sync_active()` so
@@ -331,6 +338,86 @@ impl SyncManager {
         }
         let syncer = Arc::new(Mutex::new(syncer_inner));
 
+        if witness_mode_configured {
+            let watcher_store = store.clone();
+            let watcher_blockchain = blockchain_for_manager.clone();
+            let watcher_cancel = backfill_cancel.clone();
+            tracker.spawn(async move {
+                use ethrex_blockchain::witness_sync::WitnessSyncError;
+                const INITIAL_RETRY_BACKOFF: Duration = Duration::from_millis(250);
+                const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(5);
+                let mut commit_rx = watcher_store.canonical_commit_changes();
+                let mut transient_backoff: Option<Duration> = None;
+                while let Some(ws) = watcher_blockchain.active_witness_sync() {
+                    let notified = ws.handoff_notify().notified();
+                    tokio::pin!(notified);
+                    // Register waiter BEFORE inspecting `is_handoff_pending()` so a concurrent
+                    // `arm_handoff_pending()` wakeup between the check and `select!` is never lost.
+                    notified.as_mut().enable();
+                    if ws.is_handoff_pending() {
+                        // Cancellation-aware wait on `store.lock_fcu().await` (P2-R4-04): if
+                        // `watcher_cancel` fires while waiting for FCU lock, exit immediately;
+                        // if `complete_handoff_to_local_store` has already spawned its blocking
+                        // task with `fcu_guard`, dropping the JoinHandle detaches cleanly so the
+                        // blocking task finishes holding `fcu_guard` and drops displaced witness
+                        // state outside the lock.
+                        let outcome = tokio::select! {
+                            biased;
+                            _ = watcher_cancel.cancelled() => break,
+                            res = ws.complete_handoff_to_local_store(&watcher_store) => res,
+                        };
+                        if !ws.is_stateless_live() {
+                            break;
+                        }
+                        match outcome {
+                            Ok(_) => break,
+                            Err(
+                                WitnessSyncError::Store(_)
+                                | WitnessSyncError::HandoffConcurrentChange,
+                            ) => {
+                                let next = transient_backoff.map_or(INITIAL_RETRY_BACKOFF, |d| {
+                                    d.saturating_mul(2).min(MAX_RETRY_BACKOFF)
+                                });
+                                transient_backoff = Some(next);
+                            }
+                            Err(_) => {
+                                transient_backoff = None;
+                            }
+                        }
+                    } else {
+                        transient_backoff = None;
+                    }
+                    if let Some(delay) = transient_backoff {
+                        tokio::select! {
+                            biased;
+                            _ = watcher_cancel.cancelled() => break,
+                            _ = &mut notified => {
+                                transient_backoff = None;
+                            }
+                            changed = commit_rx.changed() => {
+                                if changed.is_err() {
+                                    break;
+                                }
+                                transient_backoff = None;
+                            }
+                            _ = tokio::time::sleep(delay) => {}
+                        }
+                    } else {
+                        tokio::select! {
+                            biased;
+                            _ = watcher_cancel.cancelled() => break,
+                            _ = &mut notified => {}
+                            changed = commit_rx.changed() => {
+                                if changed.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
         // Spawn the optional historical-chain backfill task. It idles until
         // initial sync finishes, then fills bodies/receipts below the pivot down
         // to the configured floor, resuming across restarts via the persisted
@@ -358,6 +445,7 @@ impl SyncManager {
             snap_enabled,
             recovery_status_unknown: Arc::new(AtomicBool::new(recovery_status_unknown)),
             snap_permitted,
+            witness_mode_configured,
             blockchain: blockchain_for_manager,
             syncer,
             fcu_head,
@@ -626,7 +714,11 @@ impl SyncManager {
     /// destructive invalidation runs.
     pub fn sync_mode(&self) -> SyncMode {
         if self.snap_enabled.load(Ordering::Acquire) || self.store.is_snap_sync_active() {
-            SyncMode::Snap
+            if self.witness_mode_configured {
+                SyncMode::Witness
+            } else {
+                SyncMode::Snap
+            }
         } else {
             SyncMode::Full
         }
@@ -646,10 +738,12 @@ impl SyncManager {
             warn!("Ignoring disable_snap() while committed Snap recovery is in progress");
             return;
         }
-        self.snap_enabled.store(false, Ordering::Release);
-        self.store.set_snap_sync_active(false);
-        self.blockchain.set_state_sync_active(false);
-        self.blockchain.set_state_sync_needs_trie_nodes(false);
+        crate::sync::complete_snap_to_full_transition(
+            &self.snap_enabled,
+            None,
+            &self.store,
+            &self.blockchain,
+        );
     }
 
     /// Returns a snapshot of the current sync diagnostics with live values.
@@ -874,18 +968,32 @@ async fn resolve_unknown_recovery_status(
                 false
             };
             let use_snap = snap_permitted && !is_synced;
-            snap_enabled.store(use_snap, Ordering::SeqCst);
-            blockchain.set_state_sync_active(use_snap);
-            blockchain.set_state_sync_needs_trie_nodes(state_sync_needs_trie_nodes(
-                use_snap,
-                syncer.snap_version(),
-                &chain_config,
-                current_unix_time(),
-            ));
-            recovery_status_unknown.store(false, Ordering::Release);
-            store.set_snap_recovery_latched(false);
-            if !use_snap && let Err(e) = store.clear_snap_state_locked(_fcu_guard).await {
-                warn!("Failed to clear stale snap state after recovery probe: {e}");
+            if use_snap {
+                snap_enabled.store(true, Ordering::SeqCst);
+                blockchain.set_state_sync_active(true);
+                blockchain.set_state_sync_needs_trie_nodes(state_sync_needs_trie_nodes(
+                    true,
+                    syncer.snap_version(),
+                    &chain_config,
+                    current_unix_time(),
+                ));
+                recovery_status_unknown.store(false, Ordering::Release);
+                store.set_snap_recovery_latched(false);
+            } else {
+                if let Err(e) = store.clear_snap_state_locked(_fcu_guard).await {
+                    warn!(
+                        "Failed to clear stale snap state after recovery probe; preserving snap state: {e}"
+                    );
+                    return false;
+                }
+                recovery_status_unknown.store(false, Ordering::Release);
+                store.set_snap_recovery_latched(false);
+                crate::sync::complete_snap_to_full_transition(
+                    snap_enabled,
+                    None,
+                    store,
+                    blockchain,
+                );
             }
             true
         }
@@ -950,21 +1058,27 @@ fn spawn_sync_loop(
                 // serialized, cancellation-safe blocking closure.
                 if store.is_canonical_wal_sync_pending() {
                     let store_for_wal = store.clone();
+                    let store_for_cb = store.clone();
                     let snap_recovery = syncer.snap_recovery_flag();
                     let snap_enabled_cb = snap_enabled.clone();
                     let blockchain_cb = blockchain.clone();
-                    let finalize_res = tokio::task::spawn_blocking(move || {
-                        store_for_wal.finalize_pending_canonical_wal(None, || {
-                            snap_recovery.store(false, Ordering::Release);
-                            snap_enabled_cb.store(false, Ordering::Release);
-                            store_for_wal.set_snap_sync_active(false);
-                            blockchain_cb.set_state_sync_active(false);
-                            blockchain_cb.set_state_sync_needs_trie_nodes(false);
-                        })
-                    })
+                    let blockchain_post_wal = blockchain_cb.clone();
+                    let finalize_res = crate::sync::finalize_pending_canonical_wal_and_notify(
+                        store_for_wal,
+                        None,
+                        Some(blockchain_post_wal),
+                        move || {
+                            crate::sync::complete_snap_to_full_transition(
+                                &snap_enabled_cb,
+                                Some(&snap_recovery),
+                                &store_for_cb,
+                                &blockchain_cb,
+                            );
+                        },
+                    )
                     .await;
                     match finalize_res {
-                        Ok(Ok(finalized)) => {
+                        Ok(finalized) => {
                             committed_recovery_backoff = Duration::from_millis(500);
                             if finalized {
                                 let datadir = syncer.datadir().to_path_buf();
@@ -997,7 +1111,7 @@ fn spawn_sync_loop(
                                 .await;
                             }
                         }
-                        Ok(Err(err)) => {
+                        Err(err) => {
                             warn!(
                                 error = %err,
                                 "Deferred canonical WAL sync retry failed; backing off independently of sync target"
@@ -1009,13 +1123,6 @@ fn spawn_sync_loop(
                                 _ = syncer.cancel_token().cancelled() => return,
                                 _ = tokio::time::sleep(delay) => {}
                             }
-                            continue;
-                        }
-                        Err(err) => {
-                            warn!(
-                                error = %err,
-                                "Deferred canonical WAL sync task panicked/cancelled; retrying"
-                            );
                             continue;
                         }
                     }

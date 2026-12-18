@@ -22,6 +22,10 @@ pub use db::{DynVmDatabase, VmAccountStateWithRootHint, VmDatabase, VmStorageRoo
 pub use errors::{EvmError, SimulationTxError};
 pub use ethrex_levm::StatelessValidator;
 pub use ethrex_levm::basic_block;
+/// Allocator-rounded retained heap size estimators shared with stateless witness accounting.
+pub use ethrex_levm::db::{
+    alloc_size_bound, bytes_heap_bytes, code_heap_bytes, hash_map_table_bytes,
+};
 
 /// Returns `true` when LEVM selects `run_dispatch_tco` (with the 7 in-place TCO fusions)
 /// on `Fork::Shanghai+`, and `false` when it selects `run_dispatch_fast` (compiled BB-IR).
