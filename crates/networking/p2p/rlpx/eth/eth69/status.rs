@@ -1,6 +1,9 @@
 use crate::rlpx::{
     error::PeerConnectionError,
-    eth::status::{StatusDataPost68, StatusMessage},
+    eth::{
+        status::{StatusDataPost68, StatusMessage},
+        update::BlockRangeUpdate,
+    },
     message::RLPxMessage,
 };
 use bytes::BufMut;
@@ -44,5 +47,9 @@ impl StatusMessage for StatusMessage69 {
 
     fn get_genesis(&self) -> BlockHash {
         self.0.genesis
+    }
+
+    fn get_block_range(&self) -> Option<BlockRangeUpdate> {
+        Some(self.0.block_range())
     }
 }
