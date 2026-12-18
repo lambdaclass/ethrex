@@ -8889,13 +8889,19 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         cancel: &std::sync::atomic::AtomicBool,
         on_batch_yield: &mut dyn FnMut() -> bool,
     ) -> Result<Option<(usize, usize, bool)>, StoreError> {
+        // Check shutdown, foreground cancellation, and cooperative yield BEFORE loading
+        // `state_store()` or acquiring `S3FifoPageCache` shard read locks in `db.cache_stats()`.
+        if max_bytes < 4096
+            || self.hot_pages_periodic.is_shutting_down()
+            || cancel.load(Ordering::Acquire)
+            || !on_batch_yield()
+        {
+            return Ok(Some((0, 0, true)));
+        }
         let store = self.state_store();
         let db = store.database();
         // Never allow background warming to fill more than half of the live page cache,
         // preserving >= 50% headroom for incoming foreground blocks across every RAM tier.
-        if max_bytes < 4096 {
-            return Ok(Some((0, 0, true)));
-        }
         let cache_stats = db.cache_stats();
         let target_frames = cache_stats.capacity_frames / 2;
         let remaining_frames = target_frames.saturating_sub(cache_stats.resident_frames);
@@ -8903,15 +8909,22 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
             // Cache already holds >= 50% resident hot pages (`>= max_save_pages` cap).
             return Ok(Some((0, 0, false)));
         }
+        // Re-check cancellation/shutdown AFTER `cache_stats()` and BEFORE opening or reading a
+        // large `.hotpages` file (up to 33.5 MiB on 20 GiB UTILITY pods).
+        if self.hot_pages_periodic.is_shutting_down()
+            || cancel.load(Ordering::Acquire)
+            || !on_batch_yield()
+        {
+            return Ok(Some((0, 0, true)));
+        }
         let effective_max_bytes = max_bytes.min(remaining_frames.saturating_mul(4096));
         let hints_path = ethrexdb::default_hot_pages_path(&self.dir.join(ETHREXDB_STATE_FILENAME));
         let stats = db
-            .warm_cache_from_hints_with_yield(
-                &hints_path,
-                effective_max_bytes,
-                cancel,
-                on_batch_yield,
-            )
+            .warm_cache_from_hints_with_yield(&hints_path, effective_max_bytes, cancel, &mut || {
+                !self.hot_pages_periodic.is_shutting_down()
+                    && !cancel.load(Ordering::Acquire)
+                    && on_batch_yield()
+            })
             .map_err(|e| StoreError::Custom(format!("ethrexdb warm_cache_from_hints: {e}")))?;
         Ok(Some((
             stats.pages_admitted,
@@ -13512,5 +13525,161 @@ mod tests {
         gate.signal_shutdown();
         assert!(gate.is_shutting_down());
         assert!(gate.try_enter().is_none());
+    }
+
+    #[test]
+    fn warm_hot_pages_cancellable_preempts_immediately_on_foreground_cancel_and_shutdown() {
+        const HOT_PAGES_HEADER_LEN: usize = 72;
+        const HOT_PAGES_ENTRY_LEN: usize = 16;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_path = dir.path().join(ETHREXDB_STATE_FILENAME);
+        let hints_path = ethrexdb::default_hot_pages_path(&state_path);
+
+        // Populate enough storage slots across 16 accounts (16 × 600 = 9,600 slots) so the
+        // persisted `.hotpages` file genuinely spans > 128 pages (> 1 `WARM_BATCH_PAGES` batch).
+        let saved_hints = {
+            let backend =
+                EthrexDbHybridBackend::open(dir.path(), 64 * 1024 * 1024).expect("open hybrid");
+            let mut raw_accts = Vec::new();
+            let mut slot_map: HashMap<ethrex_common::H256, Vec<(ethrex_common::H256, CommonU256)>> =
+                HashMap::new();
+            let mut read_targets = Vec::new();
+            for i in 1u8..=16 {
+                let addr = Address::from_slice(&[i; 20]);
+                let acct_hash = ethrex_common::H256::from(hash_address(&addr.0).0.0);
+                let mut acct_slots = Vec::with_capacity(600);
+                for s in 0u32..600 {
+                    let mut raw = [0u8; 32];
+                    raw[0] = i;
+                    raw[28..32].copy_from_slice(&s.to_be_bytes());
+                    let raw_slot = ethrex_common::H256::from(raw);
+                    let slot_hash = ethrex_common::H256::from(hash_slot(&raw_slot.0).0.0);
+                    let val = CommonU256::from((u64::from(i) << 16) + u64::from(s) + 1);
+                    acct_slots.push((slot_hash, val));
+                    read_targets.push((acct_hash, raw_slot));
+                }
+                acct_slots.sort_by_key(|(k, _)| *k);
+                slot_map.insert(acct_hash, acct_slots);
+                raw_accts.push((
+                    acct_hash,
+                    ethrex_common::types::AccountState {
+                        nonce: u64::from(i),
+                        balance: CommonU256::from(u64::from(i) * 1_000_000),
+                        storage_root: ethrex_common::H256::from(EMPTY_TRIE_HASH.0),
+                        code_hash: ethrex_common::H256::from(ethrexdb::EMPTY_KECCAK_HASH.0),
+                    },
+                ));
+            }
+            raw_accts.sort_by_key(|(k, _)| *k);
+            let slot_opener = MapSlotOpener { slots: slot_map };
+            backend
+                .bulk_load_inline_merkle_v2(
+                    100,
+                    ethrex_common::H256::from([0xCD; 32]),
+                    None,
+                    true,
+                    Box::new(raw_accts.iter().cloned().map(Ok)),
+                    &slot_opener,
+                )
+                .expect("bulk load format v6");
+            let snap = backend
+                .state_store()
+                .database()
+                .begin_read(At::Head)
+                .expect("begin_read");
+            for _ in 0..2 {
+                for &(acct_hash, raw_slot) in &read_targets {
+                    let db_acct = AccountHash(H256(acct_hash.0));
+                    let db_slot = hash_slot(&raw_slot.0);
+                    let _ = snap.get_storage_direct(db_acct, db_slot).expect("read");
+                }
+            }
+            drop(snap);
+            backend.flush_for_shutdown().expect("flush_for_shutdown");
+            let file_len = std::fs::metadata(&hints_path).expect("meta").len() as usize;
+            assert!(file_len > HOT_PAGES_HEADER_LEN);
+            assert_eq!((file_len - HOT_PAGES_HEADER_LEN) % HOT_PAGES_ENTRY_LEN, 0);
+            (file_len - HOT_PAGES_HEADER_LEN) / HOT_PAGES_ENTRY_LEN
+        };
+        assert!(
+            saved_hints > 128,
+            "fixture must persist > 128 hint pages to exercise multi-batch preemption, got {saved_hints}"
+        );
+
+        let reopened =
+            EthrexDbHybridBackend::open(dir.path(), 64 * 1024 * 1024).expect("reopen hybrid");
+
+        // 1. Pre-cancelled call must return immediately without admitting any pages or even
+        //    invoking the yield callback.
+        let pre_cancel = std::sync::atomic::AtomicBool::new(true);
+        let mut yield_calls = 0usize;
+        let (admitted, already, stopped_early) = reopened
+            .warm_hot_pages_cancellable(32 * 1024 * 1024, &pre_cancel, &mut || {
+                yield_calls += 1;
+                true
+            })
+            .expect("pre-cancelled warm")
+            .expect("EthrexDB returns Some");
+        assert_eq!((admitted, already, stopped_early), (0, 0, true));
+        assert_eq!(yield_calls, 0);
+
+        // 2. Yield returning `false` on the very first check (before opening the `.hotpages` file)
+        //    must short-circuit immediately with 0 admissions and `stopped_early = true`.
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let mut early_calls = 0usize;
+        let (admitted, already, stopped_early) = reopened
+            .warm_hot_pages_cancellable(32 * 1024 * 1024, &cancel, &mut || {
+                early_calls += 1;
+                false
+            })
+            .expect("yield-cancelled warm")
+            .expect("EthrexDB returns Some");
+        assert_eq!((admitted, already, stopped_early), (0, 0, true));
+        assert_eq!(early_calls, 1);
+
+        // 3. Real mid-stream foreground cancellation AFTER the first batch actually admits pages
+        //    into `S3FifoPageCache` (detected deterministically via `resident_frames` growth) must
+        //    preempt immediately at the next batch boundary with partial admissions.
+        let initial_resident = reopened
+            .state_store()
+            .database()
+            .cache_stats()
+            .resident_frames;
+        let (admitted, _already, stopped_early) = reopened
+            .warm_hot_pages_cancellable(32 * 1024 * 1024, &cancel, &mut || {
+                let cur_resident = reopened
+                    .state_store()
+                    .database()
+                    .cache_stats()
+                    .resident_frames;
+                if cur_resident > initial_resident {
+                    // Flip `cancel` while returning `true` to verify atomic cancel preemption
+                    // independently of the yield-callback boolean return path tested in (2).
+                    cancel.store(true, Ordering::Release);
+                }
+                true
+            })
+            .expect("mid-cancelled warm")
+            .expect("EthrexDB returns Some");
+        assert!(stopped_early, "mid-stream cancel must report stopped_early");
+        assert!(
+            admitted > 0 && admitted < saved_hints,
+            "mid-stream cancel after first admitted batch must admit a strict prefix of {saved_hints} hints, got {admitted}"
+        );
+
+        // 4. Shutdown signal must permanently preempt warm_hot_pages_cancellable with 0 admissions.
+        cancel.store(false, Ordering::Release);
+        reopened.hot_pages_periodic.signal_shutdown();
+        let mut shutdown_calls = 0usize;
+        let (admitted, already, stopped_early) = reopened
+            .warm_hot_pages_cancellable(32 * 1024 * 1024, &cancel, &mut || {
+                shutdown_calls += 1;
+                true
+            })
+            .expect("post-shutdown warm")
+            .expect("EthrexDB returns Some");
+        assert_eq!((admitted, already, stopped_early), (0, 0, true));
+        assert_eq!(shutdown_calls, 0);
     }
 }

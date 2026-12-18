@@ -1673,17 +1673,21 @@ async fn validate_ancestors(
 
     // Check if the parent block has already been invalidated
     if let Some(latest_valid_hash) = parent_invalid {
-        // Invalidate child too
-        let receiving = receiving.take();
-        let storage = context.storage.clone();
-        tokio::spawn(async move {
-            let _receiving = receiving;
-            storage
-                .set_latest_valid_ancestor(block_hash, latest_valid_hash)
-                .await
-        })
-        .await
-        .map_err(|e| RpcErr::Internal(format!("invalid ancestor record task failed: {e}")))??;
+        // Invalidate child too, gated by the Auth-RPC shutdown tracker so a detached invalid
+        // ancestor write cannot race `store.shutdown()` during graceful teardown.
+        if let Some(write_token) = context.block_worker_channel.try_reserve_executor_job() {
+            let receiving = receiving.take();
+            let storage = context.storage.clone();
+            tokio::spawn(async move {
+                let _write_token = write_token;
+                let _receiving = receiving;
+                storage
+                    .set_latest_valid_ancestor(block_hash, latest_valid_hash)
+                    .await
+            })
+            .await
+            .map_err(|e| RpcErr::Internal(format!("invalid ancestor record task failed: {e}")))??;
+        }
         return Ok(Some(
             super::fork_choice::invalid_payload_status_with_normalized_ancestor(
                 &context.storage,

@@ -2498,6 +2498,29 @@ pub fn prepare_datadir_non_destructive(
     )
 }
 
+/// Read-only check returning `true` iff [`prepare_datadir_for_backend_and_epoch_checked`] could
+/// perform a destructive datadir transition or wipe (an interrupted transition marker is present,
+/// or the existing datadir backend/epoch differs from the requested target).
+///
+/// Returns `false` on normal matching restarts and empty datadirs so startup does not enter
+/// `TCP_LISTEN` on Auth-RPC before storage open, sidecar loading, and head reconciliation finish.
+pub fn prepare_datadir_may_wipe(
+    datadir: &Path,
+    requested_backend: &str,
+    requested_epoch: Option<&str>,
+) -> Result<bool, StoreError> {
+    let requested_backend = normalize_storage_backend_name(Some(requested_backend))?;
+    if path_exists_checked(&datadir.join(TRANSITION_MARKER_FILENAME))? {
+        return Ok(true);
+    }
+    let (existing_backend, existing_epoch, _) = detect_existing_datadir_state(datadir)?;
+    let backend_mismatch = existing_backend
+        .as_deref()
+        .is_some_and(|existing| existing != requested_backend);
+    let epoch_mismatch = existing_backend.is_some() && existing_epoch.as_deref() != requested_epoch;
+    Ok(backend_mismatch || epoch_mismatch)
+}
+
 /// Production datadir preparation with full fail-closed schema, continuous native RocksDB lock,
 /// L2, sync-mode, chain-ID, genesis-hash, and versioned transition-marker validation.
 ///

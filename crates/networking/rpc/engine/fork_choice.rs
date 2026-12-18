@@ -621,6 +621,7 @@ enum InvalidAncestorsCheck {
 /// records the head as invalid too. For any other head, hands back the header it read.
 async fn check_invalid_ancestors(
     storage: &Store,
+    block_worker_channel: Option<&crate::rpc::BlockWorkerChannel>,
     head_hash: H256,
 ) -> Result<InvalidAncestorsCheck, RpcErr> {
     let head_block = storage.get_block_header_by_hash(head_hash)?;
@@ -644,10 +645,32 @@ async fn check_invalid_ancestors(
     if let Some(head_block) = &head_block
         && let Some(latest_valid_hash) = parent_invalid
     {
-        // Invalidate the child too
-        storage
-            .set_latest_valid_ancestor(head_block.hash(), latest_valid_hash)
-            .await?;
+        // Invalidate the child too, gated by the Auth-RPC shutdown tracker in a
+        // cancellation-independent task so an HTTP disconnect cannot detach an untracked DB write
+        // past `AuthRpcClassifierGate::close_and_drain()`.
+        match block_worker_channel {
+            Some(channel) => {
+                if let Some(write_token) = channel.try_reserve_executor_job() {
+                    let child_hash = head_block.hash();
+                    let write_storage = storage.clone();
+                    tokio::spawn(async move {
+                        let _write_token = write_token;
+                        write_storage
+                            .set_latest_valid_ancestor(child_hash, latest_valid_hash)
+                            .await
+                    })
+                    .await
+                    .map_err(|e| {
+                        RpcErr::Internal(format!("invalid ancestor record task failed: {e}"))
+                    })??;
+                }
+            }
+            None => {
+                storage
+                    .set_latest_valid_ancestor(head_block.hash(), latest_valid_hash)
+                    .await?;
+            }
+        }
         return Ok(InvalidAncestorsCheck::Invalid(invalid_ancestor_response(
             storage,
             latest_valid_hash,
@@ -704,8 +727,12 @@ pub(crate) async fn handle_forkchoice_with_wait_timeout(
     // to be invalid, as in the normal flow, and `SYNCING` otherwise. No sync is started, as
     // it would compete with the reorg, which is rewriting the state.
     if context.blockchain.is_reorg_in_progress() {
-        if let InvalidAncestorsCheck::Invalid(invalid) =
-            check_invalid_ancestors(&context.storage, fork_choice_state.head_block_hash).await?
+        if let InvalidAncestorsCheck::Invalid(invalid) = check_invalid_ancestors(
+            &context.storage,
+            Some(&context.block_worker_channel),
+            fork_choice_state.head_block_hash,
+        )
+        .await?
         {
             return Ok((None, invalid));
         }
@@ -729,8 +756,12 @@ pub(crate) async fn handle_forkchoice_with_wait_timeout(
             ?wait_timeout,
             "Timed out waiting for earlier forkchoice updates",
         );
-        if let InvalidAncestorsCheck::Invalid(invalid) =
-            check_invalid_ancestors(&context.storage, fork_choice_state.head_block_hash).await?
+        if let InvalidAncestorsCheck::Invalid(invalid) = check_invalid_ancestors(
+            &context.storage,
+            Some(&context.block_worker_channel),
+            fork_choice_state.head_block_hash,
+        )
+        .await?
         {
             return Ok((None, invalid));
         }
@@ -751,11 +782,16 @@ pub(crate) async fn handle_forkchoice_with_wait_timeout(
         .await;
     }
 
-    let head_block =
-        match check_invalid_ancestors(&context.storage, fork_choice_state.head_block_hash).await? {
-            InvalidAncestorsCheck::Clear(head_block) => head_block,
-            InvalidAncestorsCheck::Invalid(invalid) => return Ok((None, invalid)),
-        };
+    let head_block = match check_invalid_ancestors(
+        &context.storage,
+        Some(&context.block_worker_channel),
+        fork_choice_state.head_block_hash,
+    )
+    .await?
+    {
+        InvalidAncestorsCheck::Clear(head_block) => head_block,
+        InvalidAncestorsCheck::Invalid(invalid) => return Ok((None, invalid)),
+    };
 
     // Ignore any FCU during snap-sync.
     // Processing the FCU while snap-syncing can result in reading inconsistent data
@@ -784,99 +820,126 @@ pub(crate) async fn handle_forkchoice_with_wait_timeout(
     // only moves the safe or finalized block, or repeats the last one) does not notify it
     // again. A reorg always changes the head's hash, even at the same height.
     let previous_head_hash = context.storage.get_latest_block_header().hash();
-    let (fcu_result, fcu_guard) =
-        match apply_fork_choice_with_deep_reorg_given_head_arc_with_deadline(
-            context.blockchain.clone(),
-            fcu_guard,
-            fork_choice_state.head_block_hash,
-            head_block,
-            fork_choice_state.safe_block_hash,
-            fork_choice_state.finalized_block_hash,
-            Some(wait_deadline),
-        )
-        .await
-        {
-            Ok(pair) => pair,
-            Err(join_err) => {
-                return Err(RpcErr::Internal(format!(
-                    "Forkchoice update failed internally: {join_err}"
-                )));
-            }
-        };
-    match fcu_result {
-        Ok(head) => {
-            // Fork Choice was succesful, the node is up to date with the current chain.
+    // Track canonical forkchoice commits (including `spawn_blocking` storage commits, deep
+    // reorgs, and essential post-commit head/newHeads/warm-start publication) in the Auth-RPC
+    // shutdown tracker so even if the HTTP handler future is dropped or cancelled mid-FCU,
+    // `close_and_drain()` waits for the mutation to finish and post-commit notifications are
+    // never lost.
+    let Some(fcu_write_token) = context.block_worker_channel.try_reserve_executor_job() else {
+        return Err(RpcErr::Internal(
+            "Auth-RPC server is shutting down; refusing forkchoice update".to_string(),
+        ));
+    };
+    let fcu_blockchain = context.blockchain.clone();
+    let fcu_storage = context.storage.clone();
+    let fcu_syncer = Arc::clone(syncer);
+    let fcu_ws = context.ws.clone();
+    let head_hash = fork_choice_state.head_block_hash;
+    let safe_hash = fork_choice_state.safe_block_hash;
+    let finalized_hash = fork_choice_state.finalized_block_hash;
+    let (fcu_result, fcu_guard, pool_cleanup_res) = match tokio::spawn(async move {
+        let _fcu_write_token = fcu_write_token;
+        let (fcu_result, fcu_guard) =
+            apply_fork_choice_with_deep_reorg_given_head_arc_with_deadline(
+                fcu_blockchain.clone(),
+                fcu_guard,
+                head_hash,
+                head_block,
+                safe_hash,
+                finalized_hash,
+                Some(wait_deadline),
+            )
+            .await?;
+        let mut pool_cleanup_res: Result<(), RpcErr> = Ok(());
+        if let Ok(ref head) = fcu_result {
+            // Fork Choice was successful, the node is up to date with the current chain.
             // Marked before newHeads goes out, so a subscriber that asks eth_syncing as soon
             // as it hears of the first head already finds the node synced.
-            syncer.clear_superseded_sync_target();
-            context.blockchain.set_synced();
+            fcu_syncer.clear_superseded_sync_target();
+            fcu_blockchain.set_synced();
             // Always publish a monotonically versioned canonical-head snapshot to warm-start
             // (including on repeated FCU for the already-canonical head) so any out-of-order
             // sync notification is superseded immediately.
-            let (head_version, canonical_head) = context.storage.canonical_head_snapshot();
-            context
-                .blockchain
-                .notify_canonical_head_advanced(head_version, canonical_head);
+            let (head_version, canonical_head) = fcu_storage.canonical_head_snapshot();
+            fcu_blockchain.notify_canonical_head_advanced(head_version, canonical_head);
             // Notify all eth_subscribe("newHeads") subscribers as soon as a new head is
-            // canonical, before any subsequent `.await` so dropping a cancelled FCU cannot
-            // suppress `newHeads` or background pool maintenance.
+            // canonical, inside this cancellation-independent task so dropping a cancelled
+            // HTTP request cannot suppress `newHeads`, superseded payload cancellation, or
+            // background pool maintenance.
             if head.hash() != previous_head_hash
-                && let Some(ws) = &context.ws
+                && let Some(ws) = &fcu_ws
             {
                 let _ = ws.subscription_manager.new_head(head.clone());
             }
-            // Capture the post-transition generation (invalidating again in case a concurrent
-            // FCU raced) before scheduling background mempool housekeeping for this head.
-            let fcu_generation = context.blockchain.invalidate_fcu_pool_maintenance();
-            // Without a payload to build on this head, reading its block and removing its
-            // transactions from the pool are left to the background housekeeping too, so
-            // the response waits for neither. A failure there is logged, not answered.
+            let fcu_generation = fcu_blockchain.invalidate_fcu_pool_maintenance();
+            // Reconcile active speculative payload-building loops against the committed
+            // canonical snapshot inside the `payloads` registry mutex (covering extensions,
+            // equal-height reorgs, and repeated FCUs after a sync-driven head advance).
+            // Lock order remains `fcu_lock` → `payloads` registry.
+            fcu_blockchain.cancel_superseded_payload_builds().await;
             if !has_payload_attributes {
-                context
-                    .blockchain
-                    .enqueue_fcu_pool_maintenance_by_hash(fcu_generation, head.hash());
-                // Reconcile active speculative payload-building loops against the committed
-                // canonical snapshot inside the `payloads` registry mutex (covering extensions,
-                // equal-height reorgs, and repeated FCUs after a sync-driven head advance).
-                // Lock order remains `fcu_lock` → `payloads` registry.
-                context.blockchain.cancel_superseded_payload_builds().await;
-                return Ok((
-                    Some((head, fcu_guard, wait_deadline)),
-                    ForkChoiceResponse::from(PayloadStatus::valid_with_hash(
-                        fork_choice_state.head_block_hash,
-                    )),
-                ));
+                // Without a payload to build on this head, reading its block and removing its
+                // transactions from the pool are left to the background housekeeping too, so
+                // the response waits for neither. A failure there is logged, not answered.
+                fcu_blockchain.enqueue_fcu_pool_maintenance_by_hash(fcu_generation, head.hash());
+            } else {
+                // Remove included transactions from the mempool after we accept the fork choice
+                // TODO(#797): The remove of transactions from the mempool could be incomplete (i.e. REORGS)
+                match fcu_storage.get_block_by_hash(head.hash()).await {
+                    Ok(Some(block)) => {
+                        // Remove executed transactions from mempool under a single write lock.
+                        if let Err(err) = fcu_blockchain.remove_block_transactions_from_pool(&block)
+                        {
+                            pool_cleanup_res = Err(err.into());
+                        } else {
+                            // Run full-pool stale-nonce pruning and EIP-8141 frame-tx revalidation
+                            // on a single bounded latest-head background worker (generation-guarded
+                            // against reorgs) so FCU responds immediately without awaiting full-pool
+                            // RocksDB batch reads or EVM frame re-simulations.
+                            fcu_blockchain.enqueue_fcu_pool_maintenance(fcu_generation, block);
+                        }
+                    }
+                    Ok(None) => {
+                        warn!(
+                            "Couldn't get block by hash to remove transactions from the mempool. This is expected in a reconstruted network"
+                        )
+                    }
+                    Err(_) => {
+                        pool_cleanup_res = Err(RpcErr::Internal(
+                            "Failed to get block by hash to remove transactions from the mempool"
+                                .to_string(),
+                        ));
+                    }
+                }
             }
-            context.blockchain.cancel_superseded_payload_builds().await;
-            // Remove included transactions from the mempool after we accept the fork choice
-            // TODO(#797): The remove of transactions from the mempool could be incomplete (i.e. REORGS)
-            match context.storage.get_block_by_hash(head.hash()).await {
-                Ok(Some(block)) => {
-                    // Remove executed transactions from mempool under a single write lock.
-                    context
-                        .blockchain
-                        .remove_block_transactions_from_pool(&block)?;
-                    // Run full-pool stale-nonce pruning and EIP-8141 frame-tx revalidation
-                    // on a single bounded latest-head background worker (generation-guarded
-                    // against reorgs) so FCU responds immediately without awaiting full-pool
-                    // RocksDB batch reads or EVM frame re-simulations.
-                    context
-                        .blockchain
-                        .enqueue_fcu_pool_maintenance(fcu_generation, block);
-                }
-                Ok(None) => {
-                    warn!(
-                        "Couldn't get block by hash to remove transactions from the mempool. This is expected in a reconstruted network"
-                    )
-                }
-                Err(_) => {
-                    return Err(RpcErr::Internal(
-                        "Failed to get block by hash to remove transactions from the mempool"
-                            .to_string(),
-                    ));
-                }
-            };
-
+        } else if matches!(fcu_result, Err(InvalidForkChoice::NewHeadAlreadyCanonical)) {
+            // `apply_fork_choice_with_hook` already bumped `fcu_epoch` under `fcu_lock` for
+            // this authoritative VALID ancestor outcome; publish sync-target cleanup, synced
+            // status, and canonical-head snapshot inside the cancellation-independent task too.
+            fcu_syncer.clear_superseded_sync_target();
+            fcu_blockchain.set_synced();
+            let (head_ver, head_hdr) = fcu_storage.canonical_head_snapshot();
+            fcu_blockchain.notify_canonical_head_advanced(head_ver, head_hdr);
+        }
+        Ok::<_, InvalidForkChoice>((fcu_result, fcu_guard, pool_cleanup_res))
+    })
+    .await
+    {
+        Ok(Ok(triple)) => triple,
+        Ok(Err(err)) => {
+            return Err(RpcErr::Internal(format!(
+                "Forkchoice update failed internally: {err}"
+            )));
+        }
+        Err(join_err) => {
+            return Err(RpcErr::Internal(format!(
+                "Forkchoice update task failed internally: {join_err}"
+            )));
+        }
+    };
+    match fcu_result {
+        Ok(head) => {
+            pool_cleanup_res?;
             Ok((
                 Some((head, fcu_guard, wait_deadline)),
                 ForkChoiceResponse::from(PayloadStatus::valid_with_hash(
@@ -891,14 +954,9 @@ pub(crate) async fn handle_forkchoice_with_wait_timeout(
                     // the latest known finalized block, return VALID + null payloadId
                     // and MUST NOT begin a payload build process. We return `None` for
                     // the head header so the V3/V4 dispatch short-circuits the
-                    // build_payload call. (`fcu_epoch` was already bumped under `fcu_lock`
-                    // inside `apply_fork_choice_with_hook`.)
-                    syncer.clear_superseded_sync_target();
-                    context.blockchain.set_synced();
-                    let (head_ver, head_hdr) = context.storage.canonical_head_snapshot();
-                    context
-                        .blockchain
-                        .notify_canonical_head_advanced(head_ver, head_hdr);
+                    // build_payload call. (`fcu_epoch`, sync-target cleanup, `set_synced`,
+                    // and `notify_canonical_head_advanced` were already published inside the
+                    // cancellation-independent FCU task above.)
                     Ok((
                         None,
                         ForkChoiceResponse::from(PayloadStatus::valid_with_hash(
@@ -928,7 +986,15 @@ pub(crate) async fn handle_forkchoice_with_wait_timeout(
                     Ok((None, ForkChoiceResponse::from(PayloadStatus::syncing())))
                 }
                 ForkChoiceErrorAction::FetchBodies(hashes) => {
-                    syncer.fetch_block_bodies(hashes, fork_choice_state.head_block_hash);
+                    if let Some(fetch_token) =
+                        context.block_worker_channel.try_reserve_executor_job()
+                    {
+                        syncer.fetch_block_bodies_with_guard(
+                            hashes,
+                            fork_choice_state.head_block_hash,
+                            fetch_token,
+                        );
+                    }
                     Ok((None, ForkChoiceResponse::from(PayloadStatus::syncing())))
                 }
                 ForkChoiceErrorAction::Respond(forkchoice_response) => {

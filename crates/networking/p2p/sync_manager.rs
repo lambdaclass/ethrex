@@ -109,6 +109,9 @@ pub struct SyncManager {
     runtime: tokio::runtime::Handle,
     /// Peers to fetch missing side-chain block bodies from ([`Self::fetch_block_bodies`]).
     peers: PeerHandler,
+    /// Node-wide shutdown token so background body fetches stop immediately on SIGTERM instead
+    /// of initiating late `store.add_block_body` writes after Auth-RPC teardown.
+    cancel_token: CancellationToken,
     /// Set while a [`Self::fetch_block_bodies`] fetch runs, so at most one does.
     body_fetch_in_flight: Arc<AtomicBool>,
     /// How many [`Self::fetch_block_bodies`] fetches have started.
@@ -194,6 +197,7 @@ impl SyncManager {
         let body_peers = peer_handler.clone();
         let backfill_cancel = cancel_token.clone();
         let recovery_cancel = cancel_token.clone();
+        let body_fetch_cancel = cancel_token.clone();
         let backfill_blockchain = blockchain.clone();
 
         let snap_active = snap_enabled.load(Ordering::Relaxed);
@@ -366,6 +370,7 @@ impl SyncManager {
             diagnostics,
             runtime: tokio::runtime::Handle::current(),
             peers: body_peers,
+            cancel_token: body_fetch_cancel,
             body_fetch_in_flight: Arc::new(AtomicBool::new(false)),
             body_fetches_started: Arc::default(),
         };
@@ -433,6 +438,7 @@ impl SyncManager {
                                 bg_reorg_rejected_rev,
                                 bg_retry_requested,
                                 bg_diagnostics,
+                                recovery_cancel,
                             );
                         }
                         return;
@@ -476,13 +482,36 @@ impl SyncManager {
     /// these bodies, and by the time the fetch ends a later forkchoice update may have
     /// chosen another head. The next update that still needs them fetches them again.
     pub fn fetch_block_bodies(self: &Arc<Self>, hashes: Vec<H256>, head: H256) {
+        self.fetch_block_bodies_with_guard(hashes, head, ());
+    }
+
+    /// Variant of [`Self::fetch_block_bodies`] holding a caller-supplied completion `guard`
+    /// (such as an Auth-RPC shutdown drain token) until peer fetching and any in-flight
+    /// `store.add_block_body` writes finish, and aborting promptly when `cancel_token` fires.
+    pub fn fetch_block_bodies_with_guard<G: Send + 'static>(
+        self: &Arc<Self>,
+        hashes: Vec<H256>,
+        head: H256,
+        guard: G,
+    ) {
+        if self.cancel_token.is_cancelled() {
+            return;
+        }
         if self.body_fetch_in_flight.swap(true, Ordering::AcqRel) {
             return;
         }
         self.body_fetches_started.fetch_add(1, Ordering::Relaxed);
         let manager = Arc::clone(self);
         self.runtime.spawn(async move {
-            match fetch_and_store_bodies(&manager.peers, &manager.store, &hashes).await {
+            let _guard = guard;
+            match fetch_and_store_bodies(
+                &manager.peers,
+                &manager.store,
+                &hashes,
+                &manager.cancel_token,
+            )
+            .await
+            {
                 Ok(true) => info!(
                     bodies = hashes.len(),
                     %head,
@@ -789,6 +818,7 @@ impl SyncManager {
             self.reorg_rejected_rev.clone(),
             self.retry_requested.clone(),
             self.diagnostics.clone(),
+            self.cancel_token.clone(),
         );
     }
 
@@ -875,11 +905,18 @@ fn spawn_sync_loop(
     reorg_rejected_rev: Arc<AtomicU64>,
     retry_requested: Arc<AtomicBool>,
     diagnostics: Arc<tokio::sync::RwLock<SyncDiagnostics>>,
+    cancel_token: CancellationToken,
 ) {
+    if cancel_token.is_cancelled() {
+        return;
+    }
     runtime.spawn(async move {
         // Wake-after-release loop: if a replacement target arrives just before we drop
         // the `syncer` guard, re-acquire it so no target is ever stranded.
         loop {
+            if cancel_token.is_cancelled() {
+                return;
+            }
             // If we can't get hold of the syncer, then it means that there is an active sync in process
             let Ok(mut syncer) = syncer.try_lock() else {
                 return;
@@ -1030,7 +1067,7 @@ fn spawn_sync_loop(
                 if !heal_wait_done && !committed_recovery_active && was_recently_at_tip(&store).await
                 {
                     heal_wait_done = true;
-                    if wait_for_newpayload_heal(&store, &fcu_head).await {
+                    if wait_for_newpayload_heal(&store, &fcu_head, &cancel_token).await {
                         break;
                     }
                     // The wait expired: re-read the latest head (it may have advanced
@@ -1137,6 +1174,9 @@ fn spawn_sync_loop(
                 }
             }
             drop(syncer);
+            if cancel_token.is_cancelled() {
+                return;
+            }
             // Re-check after releasing the lock so a replacement target or late matching
             // payload hint published just before `drop(syncer)` cannot be stranded.
             let SyncTargetState {
@@ -1192,9 +1232,16 @@ async fn was_recently_at_tip(store: &Store) -> bool {
 /// sync cycle would be wasted work. Re-reads the head on every poll so newer FCUs arriving
 /// during the wait are accounted for.
 #[allow(clippy::arithmetic_side_effects)]
-async fn wait_for_newpayload_heal(store: &Store, fcu_head: &ArcSwap<SyncTargetState>) -> bool {
+async fn wait_for_newpayload_heal(
+    store: &Store,
+    fcu_head: &ArcSwap<SyncTargetState>,
+    cancel_token: &CancellationToken,
+) -> bool {
     let deadline = tokio::time::Instant::now() + NEWPAYLOAD_HEAL_WAIT;
     while tokio::time::Instant::now() < deadline {
+        if cancel_token.is_cancelled() {
+            return true;
+        }
         let SyncTargetState {
             epoch: target_epoch,
             head,
@@ -1220,7 +1267,11 @@ async fn wait_for_newpayload_heal(store: &Store, fcu_head: &ArcSwap<SyncTargetSt
                 return false;
             }
         }
-        sleep(NEWPAYLOAD_HEAL_POLL).await;
+        tokio::select! {
+            biased;
+            () = cancel_token.cancelled() => return true,
+            () = sleep(NEWPAYLOAD_HEAL_POLL) => {}
+        }
     }
     false
 }
@@ -1264,9 +1315,16 @@ async fn fetch_and_store_bodies(
     peers: &PeerHandler,
     store: &Store,
     hashes: &[H256],
+    cancel_token: &CancellationToken,
 ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+    if cancel_token.is_cancelled() {
+        return Ok(false);
+    }
     let mut headers = Vec::with_capacity(hashes.len());
     for hash in hashes {
+        if cancel_token.is_cancelled() {
+            return Ok(false);
+        }
         match store.get_block_header_by_hash(*hash)? {
             Some(header) => headers.push(header),
             None => return Ok(false),
@@ -1275,9 +1333,17 @@ async fn fetch_and_store_bodies(
     let mut peers = peers.clone();
     let mut remaining = headers.as_slice();
     while !remaining.is_empty() {
+        if cancel_token.is_cancelled() {
+            return Ok(false);
+        }
         let chunk = &remaining[..remaining.len().min(MAX_BLOCK_BODIES_TO_REQUEST)];
         // Bodies come back validated against their headers, as a leading run.
-        let Some(bodies) = peers.request_block_bodies(chunk).await? else {
+        let bodies_opt = tokio::select! {
+            biased;
+            () = cancel_token.cancelled() => return Ok(false),
+            res = peers.request_block_bodies(chunk) => res?,
+        };
+        let Some(bodies) = bodies_opt else {
             return Ok(false);
         };
         if bodies.is_empty() {
@@ -1285,6 +1351,9 @@ async fn fetch_and_store_bodies(
         }
         let served = bodies.len();
         for (header, body) in chunk.iter().zip(bodies) {
+            if cancel_token.is_cancelled() {
+                return Ok(false);
+            }
             store.add_block_body(header.hash(), body).await?;
         }
         remaining = &remaining[served..];
@@ -1353,6 +1422,24 @@ mod trie_node_dependency_tests {
                 );
             }
         }
+    }
+    #[tokio::test]
+    async fn wait_for_newpayload_heal_exits_immediately_on_cancel() {
+        let store = Store::new("", ethrex_storage::EngineType::InMemory).unwrap();
+        let fcu_head = ArcSwap::from_pointee(SyncTargetState {
+            rev: 1,
+            epoch: store.fcu_epoch(),
+            head: H256::repeat_byte(0x42),
+            is_explicit_fcu: true,
+        });
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let started = tokio::time::Instant::now();
+        assert!(wait_for_newpayload_heal(&store, &fcu_head, &cancel).await);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "cancelled heal wait must exit promptly instead of sleeping NEWPAYLOAD_HEAL_WAIT"
+        );
     }
 }
 
