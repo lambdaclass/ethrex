@@ -89,6 +89,24 @@ pub trait ForkBaseState: Send + Sync {
         Ok(None)
     }
 
+    /// Optional exhaustive enumeration of all non-zero storage slots present in the base state
+    /// for `address`.
+    ///
+    /// Returns `Some(slots)` when the backend can exhaustively list inherited storage slots (e.g.
+    /// `GenesisBase`), or `None` when exhaustive enumeration is unavailable (e.g. remote RPC or
+    /// flat DB backends).
+    fn enumerate_storage_slots(&self, _address: Address) -> Option<Vec<H256>> {
+        None
+    }
+
+    /// Returns `true` when `AccountState::storage_root` returned by `get_account_state` is
+    /// authoritative (i.e. `EMPTY_TRIE_HASH` proves zero inherited storage slots). Returns `false`
+    /// on unverified remote RPC forks (`--no-verify-rpc`) where `storage_root` is synthesized as
+    /// `EMPTY_TRIE_HASH`.
+    fn has_authoritative_storage_root(&self) -> bool {
+        true
+    }
+
     /// Restricted, lock-retaining read-only `ethrexdb` handle when backed by `EthrexDbHybrid`,
     /// enabling `7.5 ns` `ReadOnlyStateBranch` forks with real inline Merkle roots and `eth_getProof`.
     #[cfg(feature = "ethrexdb")]
@@ -224,6 +242,11 @@ impl ForkBaseState for GenesisBase {
 
     fn get_account_state(&self, address: Address) -> Result<Option<AccountState>, ForkError> {
         Ok(self.accounts.get(&address).copied())
+    }
+
+    fn enumerate_storage_slots(&self, _address: Address) -> Option<Vec<H256>> {
+        // Genesis accounts start with empty storage tries.
+        Some(Vec::new())
     }
 
     fn get_storage_slot(&self, _address: Address, _slot: H256) -> Result<U256, ForkError> {
@@ -527,9 +550,13 @@ impl ForkBaseState for LocalStoreBase {
     }
 }
 
-/// Persistent on-disk cache record for a verified RPC fork block.
+/// Persistent on-disk cache record for a remote RPC fork block.
 #[derive(Default, Serialize, Deserialize)]
 struct DiskRpcCache {
+    /// True only when written by a cryptographically verified (`verify_rpc = true`) session whose
+    /// `storage_root` values are authoritative MPT-verified roots.
+    #[serde(default)]
+    verified: bool,
     accounts: BTreeMap<String, Option<CachedAccount>>,
     storage: BTreeMap<String, String>,
     codes: BTreeMap<String, String>,
@@ -635,8 +662,10 @@ impl VerifiedRpcBase {
         let hardfork = hardfork_override.unwrap_or("osaka");
         let chain_config = chain_config_for_hardfork(chain_id, hardfork)?;
 
+        let mode_dir = if verify_rpc { "verified" } else { "unverified" };
         let cache_file = cache_dir.map(|dir| {
             dir.join(format!("{chain_id}"))
+                .join(mode_dir)
                 .join(format!("{:#x}.json", base_header.hash()))
         });
 
@@ -668,6 +697,7 @@ impl VerifiedRpcBase {
             }
             && let Ok(bytes) = std::fs::read(path)
             && let Ok(disk) = serde_json::from_slice::<DiskRpcCache>(&bytes)
+            && (!verify_rpc || disk.verified)
         {
             for (addr_s, acct_opt) in disk.accounts {
                 if let Ok(addr) = parse_hex_address(&addr_s) {
@@ -737,7 +767,10 @@ impl VerifiedRpcBase {
         if !guard.dirty {
             return;
         }
-        let mut disk = DiskRpcCache::default();
+        let mut disk = DiskRpcCache {
+            verified: self.verify_rpc,
+            ..Default::default()
+        };
         for (addr, acct) in &guard.accounts {
             disk.accounts.insert(
                 format!("{addr:#x}"),
@@ -924,6 +957,10 @@ impl ForkBaseState for VerifiedRpcBase {
         } else {
             "unverified-rpc"
         }
+    }
+
+    fn has_authoritative_storage_root(&self) -> bool {
+        self.verify_rpc
     }
 
     fn fork_url(&self) -> Option<&str> {
