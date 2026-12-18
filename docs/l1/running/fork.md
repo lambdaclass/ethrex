@@ -91,7 +91,7 @@ networks: {
 }
 ```
 
-See runnable scripts in [`examples/fork/`](https://github.com/lambdaclass/ethrex/tree/main/examples/fork).
+See runnable scripts in `examples/fork/`.
 
 ---
 
