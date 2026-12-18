@@ -2355,7 +2355,9 @@ impl Transaction {
                 // no EIP-8141 hash. Decoding rejects such a frame, so only a
                 // transaction built in memory reaches here; it takes the hash of
                 // its encoding, whose preimage is a 7-item list and so never
-                // equals the 2-item preimage of a valid identifying hash.
+                // equals the 2-item preimage of a valid identifying hash. That
+                // hash is never cached (see `hash`), and `try_hash` reports the
+                // claim's error instead.
             }
             _ => {}
         }
@@ -2746,6 +2748,14 @@ impl Transaction {
         if !Self::crypto_allows_tx_cache(crypto) {
             return self.compute_hash(crypto);
         }
+        // A frame transaction without an EIP-8141 hash gets the hash of its encoding,
+        // which is not cached: it is no identity, and must not outlive a repaired claim.
+        if let Transaction::FrameTransaction(tx) = self
+            && tx.inner_hash.get().is_none()
+            && tx.check_claims().is_err()
+        {
+            return self.compute_hash(crypto);
+        }
         let inner_hash = match self {
             Transaction::LegacyTransaction(tx) => &tx.inner_hash,
             Transaction::EIP2930Transaction(tx) => &tx.inner_hash,
@@ -2770,6 +2780,17 @@ impl Transaction {
             let _ = inner_hash.set(hash);
             hash
         }
+    }
+
+    /// The transaction hash, or why a frame transaction has none: a proof frame
+    /// without a well-formed claim gives it no EIP-8141 hash. Decoding rejects
+    /// such a frame, so only a transaction built in memory lacks the hash;
+    /// [`Transaction::hash`] answers the hash of its encoding instead, uncached.
+    pub fn try_hash(&self, crypto: &dyn Crypto) -> Result<H256, ProofClaimError> {
+        if let Transaction::FrameTransaction(tx) = self {
+            tx.check_claims()?;
+        }
+        Ok(self.hash(crypto))
     }
 
     /// Decodes a canonical transaction from `raw` and, when `crypto` opts into transaction
@@ -3658,6 +3679,8 @@ pub enum ProofClaimError {
     },
     /// Every byte of the key is zero.
     ZeroKey,
+    /// The frame is not a proof frame, so it holds no claim.
+    NotAProofFrame,
 }
 
 impl Display for ProofClaimError {
@@ -3678,6 +3701,7 @@ impl Display for ProofClaimError {
                 "data of {data_length} bytes cannot hold a {claim_length}-byte claim"
             ),
             ProofClaimError::ZeroKey => write!(f, "key must not be zero"),
+            ProofClaimError::NotAProofFrame => write!(f, "the frame is not a proof frame"),
         }
     }
 }
@@ -4181,6 +4205,38 @@ impl FrameTransaction {
             .encode_field(&witness_hash)
             .finish();
         Ok(keccak(&buf))
+    }
+
+    /// Whether every proof frame opens with a well-formed claim, which is what
+    /// gives the transaction an EIP-8141 hash (see
+    /// [`FrameTransaction::compute_tx_hash`]). Decoding and static validation
+    /// reject a transaction without one.
+    pub fn check_claims(&self) -> Result<(), ProofClaimError> {
+        for frame in self.frames.iter().filter(|frame| frame.is_proof()) {
+            frame.proof_parts()?;
+        }
+        Ok(())
+    }
+
+    /// Replace the proof of the proof frame at `frame_index`, keeping its claim.
+    /// The transaction hash and the canonical encoding commit to the proof, so
+    /// their cached values are dropped. Fails, changing nothing, unless that
+    /// frame is a proof frame with a well-formed claim.
+    pub fn replace_proof(
+        &mut self,
+        frame_index: usize,
+        proof: &[u8],
+    ) -> Result<(), ProofClaimError> {
+        let frame = self
+            .frames
+            .get_mut(frame_index)
+            .filter(|frame| frame.is_proof())
+            .ok_or(ProofClaimError::NotAProofFrame)?;
+        let data = [frame.proof_parts()?.claim, proof].concat();
+        frame.data = Bytes::from(data);
+        self.inner_hash = OnceCell::new();
+        self.cached_canonical = OnceCell::new();
+        Ok(())
     }
 
     /// Number of proof frames. Static validation makes them the first frames.
@@ -8407,13 +8463,78 @@ mod tests {
         let mut buf = Vec::new();
         bad.encode(&mut buf);
         assert!(FrameTransaction::decode(&buf).is_ok());
-        // Nothing fabricates an identity for the malformed claim.
+        // Nothing fabricates an identity for the malformed claim: every hash
+        // fails with the claim's error, and `hash` answers the hash of the
+        // encoding, a 7-item list no EIP-8141 hash preimage equals, uncached.
         let mut in_memory = tx.clone();
         in_memory.frames[0].data = Bytes::from(vec![32u8, 32]);
-        assert!(in_memory.compute_sig_hash_40().is_err());
-        assert!(in_memory.compute_tx_hash().is_err());
+        let error = ProofClaimError::Truncated {
+            claim_length: 66,
+            data_length: 2,
+        };
+        assert_eq!(in_memory.check_claims(), Err(error));
+        assert_eq!(in_memory.compute_sig_hash_40().err(), Some(error));
+        assert_eq!(in_memory.compute_tx_hash(), Err(error));
         let as_tx = Transaction::FrameTransaction(in_memory);
-        assert_ne!(as_tx.hash(&NativeCrypto), tx.compute_tx_hash().unwrap());
+        assert_eq!(as_tx.try_hash(&NativeCrypto), Err(error));
+        let fallback = as_tx.hash(&NativeCrypto);
+        assert_eq!(fallback, keccak(as_tx.encode_canonical_to_vec()));
+        assert_ne!(fallback, tx.compute_tx_hash().unwrap());
+        let Transaction::FrameTransaction(in_memory) = &as_tx else {
+            unreachable!("a frame transaction")
+        };
+        assert!(
+            in_memory.inner_hash.get().is_none(),
+            "the hash of the encoding was cached"
+        );
+    }
+
+    #[test]
+    fn replacing_a_proof_drops_the_cached_hash_and_encoding() {
+        let mut as_tx = Transaction::FrameTransaction(make_test_frame_tx_with_proof());
+        let hash = as_tx.hash(&NativeCrypto);
+        let encoding = as_tx.encode_canonical_to_vec();
+        let Transaction::FrameTransaction(tx) = &mut as_tx else {
+            unreachable!("a frame transaction")
+        };
+        assert_eq!(tx.inner_hash.get(), Some(&hash));
+        let sig_hash = tx.compute_sig_hash().unwrap();
+        tx.replace_proof(0, &[0x02u8; 65]).unwrap();
+        // The claim is kept, so the signature hash is too; the identity is not.
+        assert_eq!(tx.compute_sig_hash().unwrap(), sig_hash);
+        assert_eq!(tx.frames[0].proof_parts().unwrap().proof, &[0x02u8; 65][..]);
+        let replaced = tx.compute_tx_hash().unwrap();
+        assert_ne!(replaced, hash);
+        assert_eq!(as_tx.hash(&NativeCrypto), replaced);
+        assert_eq!(as_tx.try_hash(&NativeCrypto), Ok(replaced));
+        assert_ne!(as_tx.encode_canonical_to_vec(), encoding);
+        let mut fresh = Vec::new();
+        as_tx.encode_canonical(&mut fresh);
+        assert_eq!(as_tx.encode_canonical_to_vec(), fresh);
+
+        // Only a proof frame's proof is replaced, and a failure changes nothing.
+        let Transaction::FrameTransaction(tx) = &mut as_tx else {
+            unreachable!("a frame transaction")
+        };
+        let before = tx.frames.clone();
+        assert_eq!(
+            tx.replace_proof(1, &[0u8; 65]),
+            Err(ProofClaimError::NotAProofFrame)
+        );
+        assert_eq!(
+            tx.replace_proof(tx.frames.len(), &[0u8; 65]),
+            Err(ProofClaimError::NotAProofFrame)
+        );
+        assert_eq!(tx.frames, before);
+        tx.frames[0].data = Bytes::from(vec![32u8, 32]);
+        assert_eq!(
+            tx.replace_proof(0, &[0u8; 65]),
+            Err(ProofClaimError::Truncated {
+                claim_length: 66,
+                data_length: 2,
+            })
+        );
+        assert_eq!(tx.frames[0].data, Bytes::from(vec![32u8, 32]));
     }
 
     #[test]

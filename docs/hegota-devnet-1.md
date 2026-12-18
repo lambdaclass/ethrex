@@ -37,7 +37,7 @@ sig_hash    = sig_hash_40[..32]
 tx_hash     = keccak256(0x06 || rlp([sig_hash, witness_hash]))
 ```
 
-`elided_tx` replaces each proof frame's proof with its length, keeping its claim. `witness_hash` is unchanged from devnet-0. `FrameTransaction::compute_sig_hash_40`, `compute_sig_hash` and `compute_tx_hash` return an error instead of hashing a transaction with a malformed claim.
+`elided_tx` replaces each proof frame's proof with its length, keeping its claim. `witness_hash` is unchanged from devnet-0. `FrameTransaction::compute_sig_hash_40`, `compute_sig_hash` and `compute_tx_hash` return an error instead of hashing a transaction with a malformed claim, and so does `Transaction::try_hash`. Decoding rejects such a transaction, so only one built in memory has it; `Transaction::hash` answers the hash of its encoding for it and never caches that hash. `FrameTransaction::replace_proof` replaces a proof and drops the cached hash and encoding, which commit to it.
 
 ### Protocol verifiers
 

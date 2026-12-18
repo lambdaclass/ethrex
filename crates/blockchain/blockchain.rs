@@ -11190,7 +11190,7 @@ impl Blockchain {
     ) -> Result<H256, MempoolError> {
         let fork = self.current_fork()?;
 
-        let hash = transaction.hash(&NativeCrypto);
+        let hash = admission_hash(&transaction)?;
         if self.mempool.contains_tx(hash)? {
             if !broadcast {
                 warn!(%hash, "tx already public; --mempool.private cannot retroactively un-broadcast");
@@ -11369,7 +11369,7 @@ impl Blockchain {
                 limit: MAX_TX_SIZE,
             });
         }
-        let hash = transaction.hash(&NativeCrypto);
+        let hash = admission_hash(transaction)?;
         if self.mempool.contains_tx(hash)? {
             if !broadcast {
                 warn!(%hash, "tx already public; --mempool.private cannot retroactively un-broadcast");
@@ -17946,6 +17946,15 @@ fn attach_stateless_validator(evm: &mut Evm) {
 /// The signer dependencies of a pending frame transaction (EIP-8151): the
 /// addresses its validation prefix recovered, other than its sender, each listed
 /// once, whichever frame recovered them and over whatever digest.
+/// The hash a transaction enters the pool under. A frame transaction built in
+/// memory with a malformed claim has no EIP-8141 hash: it is rejected here
+/// instead of being pooled under the hash of its encoding.
+fn admission_hash(transaction: &Transaction) -> Result<H256, MempoolError> {
+    transaction
+        .try_hash(&NativeCrypto)
+        .map_err(|err| MempoolError::InvalidFrameTransaction(err.to_string()))
+}
+
 /// `kind`, or `CanonicalPaymaster` when the custom paymaster's `code` is the
 /// canonical paymaster code.
 fn canonical_or(kind: PayerKind, code: &[u8]) -> PayerKind {
