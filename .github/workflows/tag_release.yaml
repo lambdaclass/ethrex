@@ -2,12 +2,20 @@ name: Ethrex Release
 
 on:
   push:
-    # On tags, this generates a release and pushes docker images with the tag name
+    # On tags, this generates a release and pushes docker images with the tag name.
+    # GitHub Actions does not evaluate `paths-ignore` for tag pushes, so release tags
+    # (`v*.*.*-*`) still trigger unconditionally even if the tagged commit only touched docs.
     tags:
       - "v*.*.*-*"
     # On pushes to main, this silently builds and pushes docker images tagged as 'main'
     branches:
       - main
+    # Skip 75-minute release/Labs Docker builds for docs-only merges to `main`.
+    paths-ignore:
+      - "README.md"
+      - "ROADMAP.md"
+      - "docs/**"
+      - "**/*.md"
   workflow_dispatch:
 
 # Ensure back-to-back pushes to `main` cancel superseded `:main` image builds so an
