@@ -1,0 +1,519 @@
+//! EIP-8141 claims, signature hashes, `HASCLAIM`, `TXPARAM` and the protocol
+//! verifiers (invariants `CLM-*`).
+
+use bytes::Bytes;
+use ethrex_common::{
+    Address, H256, U256,
+    types::{
+        FrameMode, FrameTransaction, LEANSPHINCS_VERIFIER_GAS, ProofClaimError, ProofParts,
+        Transaction, claim_length,
+    },
+};
+use ethrex_rlp::{decode::RLPDecode, encode::RLPEncode};
+use ethrex_soundness_hegota::*;
+
+/// The EIP's transaction hash vectors, the mixed-signature vector last.
+const VECTORS: &str =
+    include_str!("../../../crates/common/types/testdata/eip8141_transaction_hash_vectors.json");
+
+/// The contract the reader frames run.
+const READER: Address = Address::repeat_byte(0xB4);
+/// A sender whose code approves both scopes unconditionally.
+const SENDER: Address = Address::repeat_byte(0x5E);
+
+fn hex(value: &serde_json::Value) -> Vec<u8> {
+    let text = value.as_str().expect("a hex string");
+    (2..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(text.get(i..i + 2).expect("two digits"), 16).expect("hex"))
+        .collect()
+}
+
+/// `[proofs, VERIFY(sender), DEFAULT(READER)]` from a sender that approves
+/// unconditionally, with `reader` as `READER`'s code. Returns the report and the
+/// state after it.
+fn run_reader(
+    proofs: Vec<ethrex_common::types::Frame>,
+    signers: &Signers,
+    reader: Bytes,
+) -> (
+    Result<ethrex_levm::errors::ExecutionReport, ethrex_levm::errors::VMError>,
+    ethrex_levm::db::gen_db::GeneralizedDatabase,
+    FrameTransaction,
+) {
+    let mut frames = proofs;
+    frames.push(verify(None, 3));
+    frames.push(default_frame(Some(READER), Bytes::new()));
+    let mut tx = frame_tx(SENDER, frames);
+    sign(&mut tx, signers);
+    let mut db = state(&[
+        (SENDER, Seed::with_code(approve_code(3))),
+        (READER, Seed::with_code(reader)),
+    ]);
+    let result = run(&mut db, &tx);
+    (result, db, tx)
+}
+
+/// Code storing, in slot `i`, the result of the `i`-th query: `HASCLAIM` of
+/// `claim` under `verifier`, with the claim written at memory offset 0.
+fn hasclaim_queries(queries: &[(U256, Vec<u8>)]) -> Bytes {
+    let mut code = Vec::new();
+    for (index, (verifier, claim)) in queries.iter().enumerate() {
+        code.extend_from_slice(&mstore_bytes(claim));
+        code.extend_from_slice(&push32(U256::from(claim.len())));
+        code.extend_from_slice(&push32(U256::zero()));
+        code.extend_from_slice(&push32(*verifier));
+        code.push(0xB4);
+        code.extend_from_slice(&[0x60, u8::try_from(index).expect("few queries"), 0x55]);
+    }
+    code.push(0x00);
+    Bytes::from(code)
+}
+
+fn word(address: Address) -> U256 {
+    U256::from_big_endian(H256::from(address).as_bytes())
+}
+
+#[test]
+fn claim_header_bounds_and_nonzero_key() {
+    let key = [0x11u8; 64];
+    for k in 0..=255u8 {
+        for m in [0u8, 31, 32, 40, 64, 65, 255] {
+            let mut data = vec![k, m];
+            data.extend_from_slice(&key);
+            data.extend_from_slice(&key);
+            data.extend_from_slice(&key);
+            data.extend_from_slice(&key);
+            let in_bounds = (32..=64).contains(&k) && (32..=64).contains(&m);
+            let parsed = claim_length(&data);
+            assert_eq!(
+                parsed.is_ok(),
+                in_bounds,
+                "CLM-001 header bounds: k={k} m={m} gave {parsed:?}"
+            );
+            if in_bounds {
+                assert_eq!(parsed, Ok(2 + usize::from(k) + usize::from(m)));
+            }
+        }
+    }
+    // The claim must be complete, and its key not all zero.
+    let data = claim(&key[..32], &key[..32]);
+    assert_eq!(
+        claim_length(data.get(..65).expect("65 bytes")),
+        Err(ProofClaimError::Truncated {
+            claim_length: 66,
+            data_length: 65
+        }),
+        "CLM-001 truncated claim"
+    );
+    assert_eq!(
+        claim_length(&claim(&[0u8; 40], &key[..32])),
+        Err(ProofClaimError::ZeroKey),
+        "CLM-001 zero key"
+    );
+    assert_eq!(claim_length(&[32]), Err(ProofClaimError::MissingLengths));
+
+    // Decoding rejects such a proof frame, so nothing can hash it.
+    let mut tx = frame_tx(SENDER, vec![secp_proof(SENDER), verify(None, 3)]);
+    let mut data = tx.frames[0].data.to_vec();
+    data[0] = 31;
+    tx.frames[0].data = Bytes::from(data);
+    let encoded = Transaction::FrameTransaction(tx.clone()).encode_canonical_to_vec();
+    assert!(
+        Transaction::decode_canonical(&encoded).is_err(),
+        "CLM-001 decoding accepted a 31-byte key"
+    );
+    assert!(tx.compute_sig_hash_40().is_err());
+    assert!(tx.validate_static_constraints().is_err());
+}
+
+#[test]
+fn shake320_matches_elided_rlp_vectors() {
+    let vectors: Vec<serde_json::Value> = serde_json::from_str(VECTORS).expect("vectors");
+    assert_eq!(vectors.len(), 12);
+    for vector in &vectors {
+        let name = vector["name"].as_str().expect("a name");
+        let raw = hex(&vector["rawTransaction"]);
+        let Ok(Transaction::FrameTransaction(tx)) = Transaction::decode_canonical(&raw) else {
+            panic!("CLM-002 {name}: not a frame transaction");
+        };
+        let wide = tx.compute_sig_hash_40().expect("well-formed claims");
+        assert_eq!(
+            wide.as_bytes().to_vec(),
+            hex(&vector["wideSigHash"]),
+            "CLM-002 {name}: SHAKE256/320 signature hash"
+        );
+        assert_eq!(
+            tx.compute_sig_hash().expect("hash").as_bytes().to_vec(),
+            hex(&vector["sigHash"]),
+            "CLM-002 {name}: 32-byte prefix"
+        );
+        assert_eq!(
+            tx.compute_tx_hash().expect("hash").as_bytes().to_vec(),
+            hex(&vector["txHash"]),
+            "CLM-002 {name}: identifying hash"
+        );
+        if vector.get("signingPreimage").is_some() {
+            assert_eq!(
+                tx.signing_preimage().expect("preimage"),
+                hex(&vector["signingPreimage"]),
+                "CLM-002 {name}: elided preimage"
+            );
+        }
+    }
+}
+
+#[test]
+fn hasclaim_zero_message_resolves_both_lengths() {
+    let (secp_secret, secp_signer) = secp_key(0x42);
+    let (lean_secret, lean_pk) = lean_key(0x51);
+    let proofs = vec![secp_proof(secp_signer), lean_proof(&lean_pk)];
+    let secp_word = word(FRAME_TX_SECP256K1_VERIFIER);
+    let lean_word = word(FRAME_TX_LEANSPHINCS_VERIFIER);
+    let secp_key_bytes = H256::from(secp_signer);
+    // The signature hash is fixed by the frames, not by the reader's code.
+    let mut probe_tx = frame_tx(
+        SENDER,
+        [
+            proofs.clone(),
+            vec![verify(None, 3), default_frame(Some(READER), Bytes::new())],
+        ]
+        .concat(),
+    );
+    sign(
+        &mut probe_tx,
+        &Signers {
+            secp: vec![secp_secret],
+            lean: vec![lean_secret],
+        },
+    );
+    let sig_hash = probe_tx.compute_sig_hash_40().expect("hash");
+    let queries = vec![
+        // 0: the 32-byte zero sentinel: the secp256k1 claim over the 32-byte hash.
+        (secp_word, claim(secp_key_bytes.as_bytes(), &[0u8; 32])),
+        // 1: the same claim with the hash written out.
+        (
+            secp_word,
+            claim(secp_key_bytes.as_bytes(), &sig_hash.as_bytes()[..32]),
+        ),
+        // 2: the 40-byte zero sentinel: the leanSPHINCS claim over the 40-byte hash.
+        (lean_word, claim(&lean_pk, &[0u8; 40])),
+        // 3: the same claim with the 40-byte hash written out.
+        (lean_word, claim(&lean_pk, sig_hash.as_bytes())),
+        // 4: a 40-byte zero message is the 40-byte hash, which secp256k1 never signs.
+        (secp_word, claim(secp_key_bytes.as_bytes(), &[0u8; 40])),
+        // 5: 33 zero bytes are a literal message, which nobody signed.
+        (secp_word, claim(secp_key_bytes.as_bytes(), &[0u8; 33])),
+        // 6: the 32-byte hash under the leanSPHINCS key is no claim either.
+        (lean_word, claim(&lean_pk, &[0u8; 32])),
+    ];
+    let (result, db, _) = run_reader(
+        proofs,
+        &Signers {
+            secp: vec![secp_secret],
+            lean: vec![lean_secret],
+        },
+        hasclaim_queries(&queries),
+    );
+    let report = result.expect("both claims hold");
+    assert_eq!(receipt(&report, 3).0, 1, "the reader ran");
+    let expected = [1u64, 1, 1, 1, 0, 0, 0];
+    for (index, expected) in expected.iter().enumerate() {
+        assert_eq!(
+            slot(&db, READER, H256::from_low_u64_be(index as u64)),
+            U256::from(*expected),
+            "CLM-003 sentinel resolution mismatch at query {index}"
+        );
+    }
+}
+
+/// Code measuring one `HASCLAIM(verifier, offset, length)`: slot 0 gets the
+/// result, slot 1 the gas the four instructions between two `GAS` reads cost
+/// (three `PUSH32` and the `HASCLAIM`, plus the second `GAS`), slot 2 `MSIZE`.
+fn hasclaim_meter(prelude: &[u8], verifier: U256, offset: U256, length: U256) -> Bytes {
+    let mut code = prelude.to_vec();
+    code.push(0x5A); // GAS
+    code.extend_from_slice(&push32(length));
+    code.extend_from_slice(&push32(offset));
+    code.extend_from_slice(&push32(verifier));
+    code.extend_from_slice(&[
+        0xB4, // HASCLAIM
+        0x5A, // GAS
+        0x90, // SWAP1: [before, after, result]
+        0x60, 0x00, 0x55, // SSTORE(0, result)
+        0x90, // SWAP1: [after, before]
+        0x03, // SUB: before - after
+        0x60, 0x01, 0x55, // SSTORE(1, cost)
+        0x59, // MSIZE
+        0x60, 0x02, 0x55, // SSTORE(2, msize)
+        0x00,
+    ]);
+    Bytes::from(code)
+}
+
+#[test]
+fn hasclaim_invalid_length_never_expands_memory() {
+    let (secret, signer) = secp_key(0x42);
+    let signers = Signers {
+        secp: vec![secret],
+        lean: vec![],
+    };
+    let verifier = word(FRAME_TX_SECP256K1_VERIFIER);
+    // Out of range: 3 gas, no memory, whatever the offset, even the largest.
+    for length in [U256::zero(), U256::from(65), U256::from(131), U256::MAX] {
+        let (result, db, _) = run_reader(
+            vec![secp_proof(signer)],
+            &signers,
+            hasclaim_meter(&[], verifier, U256::MAX, length),
+        );
+        let report = result.expect("valid transaction");
+        assert_eq!(
+            receipt(&report, 2).0,
+            1,
+            "CLM-004 an out-of-range length halted (length {length})"
+        );
+        assert_eq!(slot(&db, READER, H256::zero()), U256::zero());
+        assert_eq!(
+            slot(&db, READER, H256::from_low_u64_be(1)),
+            U256::from(3 * 3 + 3 + 2),
+            "CLM-004 an out-of-range length cost more than 3 gas (length {length})"
+        );
+        assert_eq!(
+            slot(&db, READER, H256::from_low_u64_be(2)),
+            U256::zero(),
+            "CLM-004 an out-of-range length expanded memory"
+        );
+    }
+    // In range but not a well-formed claim: the miss still pays for and expands
+    // the 66 bytes, three words.
+    let (result, db, _) = run_reader(
+        vec![secp_proof(signer)],
+        &signers,
+        hasclaim_meter(&[], verifier, U256::zero(), U256::from(66)),
+    );
+    result.expect("valid transaction");
+    assert_eq!(slot(&db, READER, H256::zero()), U256::zero());
+    assert_eq!(
+        slot(&db, READER, H256::from_low_u64_be(1)),
+        U256::from(3 * 3 + (3 + 3 * 3 + 3 * 3) + 2),
+        "CLM-004 an in-range miss is charged its words and its expansion"
+    );
+    assert_eq!(slot(&db, READER, H256::from_low_u64_be(2)), U256::from(96));
+    // A well-formed claim of another length than `length` is no claim.
+    let held = claim(H256::from(signer).as_bytes(), &[0u8; 32]);
+    let (result, db, _) = run_reader(
+        vec![secp_proof(signer)],
+        &signers,
+        hasclaim_meter(&mstore_bytes(&held), verifier, U256::zero(), U256::from(67)),
+    );
+    result.expect("valid transaction");
+    assert_eq!(
+        slot(&db, READER, H256::zero()),
+        U256::zero(),
+        "CLM-004 a claim shorter than length matched"
+    );
+    // In range with an unreachable offset: an exceptional halt of the reader.
+    let (result, db, _) = run_reader(
+        vec![secp_proof(signer)],
+        &signers,
+        hasclaim_meter(&[], verifier, U256::MAX, U256::from(66)),
+    );
+    let report = result.expect("only the reader frame fails");
+    assert_eq!(receipt(&report, 2).0, 0);
+    assert_eq!(
+        receipt(&report, 2).1,
+        500_000,
+        "the halt consumed the frame"
+    );
+    assert_eq!(slot(&db, READER, H256::from_low_u64_be(1)), U256::zero());
+}
+
+#[test]
+fn hasclaim_preserves_verifier_high_bits() {
+    let (secret, signer) = secp_key(0x42);
+    let held = claim(H256::from(signer).as_bytes(), &[0u8; 32]);
+    let exact = word(FRAME_TX_SECP256K1_VERIFIER);
+    let dirty_high = exact | (U256::one() << 200);
+    let dirty_top = exact | (U256::one() << 255);
+    let (result, db, _) = run_reader(
+        vec![secp_proof(signer)],
+        &Signers {
+            secp: vec![secret],
+            lean: vec![],
+        },
+        hasclaim_queries(&[
+            (exact, held.clone()),
+            (dirty_high, held.clone()),
+            (dirty_top, held),
+        ]),
+    );
+    result.expect("valid transaction");
+    assert_eq!(slot(&db, READER, H256::zero()), U256::one());
+    for index in [1u64, 2] {
+        assert_eq!(
+            slot(&db, READER, H256::from_low_u64_be(index)),
+            U256::zero(),
+            "CLM-005 a verifier word with high bits set matched (query {index})"
+        );
+    }
+}
+
+#[test]
+fn proof_replacement_preserves_signing_changes_identity() {
+    let base = |first: &[u8], second: &[u8]| {
+        let key = [0x22u8; 32];
+        frame_tx(
+            SENDER,
+            vec![
+                proof_frame(
+                    Address::repeat_byte(0x7E),
+                    &claim(&key, &[1u8; 32]),
+                    first,
+                    50_000,
+                ),
+                proof_frame(
+                    Address::repeat_byte(0x7E),
+                    &claim(&key, &[2u8; 32]),
+                    second,
+                    50_000,
+                ),
+                verify(None, 3),
+            ],
+        )
+    };
+    let a = base(&[1u8; 8], &[3u8; 8]);
+    // The same proof lengths, other bytes, in either proof.
+    for other in [base(&[2u8; 8], &[3u8; 8]), base(&[1u8; 8], &[4u8; 8])] {
+        assert_eq!(a.compute_sig_hash_40(), other.compute_sig_hash_40());
+        assert_ne!(
+            a.compute_tx_hash().expect("hash"),
+            other.compute_tx_hash().expect("hash"),
+            "CLM-006 replacing a proof kept the identifying hash"
+        );
+    }
+    // Another proof length is another signature hash.
+    assert_ne!(
+        a.compute_sig_hash_40(),
+        base(&[1u8; 9], &[3u8; 8]).compute_sig_hash_40()
+    );
+    // No proof frame, one empty proof and two empty proofs are three witnesses.
+    let none = frame_tx(SENDER, vec![verify(None, 3)]);
+    let one = frame_tx(
+        SENDER,
+        vec![
+            proof_frame(
+                Address::repeat_byte(0x7E),
+                &claim(&[1u8; 32], &[0u8; 32]),
+                &[],
+                50_000,
+            ),
+            verify(None, 3),
+        ],
+    );
+    let mut two = one.clone();
+    two.frames.insert(0, two.frames[0].clone());
+    let empty = ethrex_common::utils::keccak([]);
+    assert_eq!(none.witness_hash(), Ok(empty));
+    assert_eq!(
+        one.witness_hash(),
+        Ok(ethrex_common::utils::keccak(empty.as_bytes()))
+    );
+    assert_eq!(
+        two.witness_hash(),
+        Ok(ethrex_common::utils::keccak(
+            [empty.as_bytes(), empty.as_bytes()].concat()
+        )),
+        "CLM-006 a duplicate proof was not counted"
+    );
+}
+
+#[test]
+fn leansphincs_exact_wire_and_gas_boundary() {
+    let (secret, pk) = lean_key(0x51);
+    let run_at = |gas: u64| {
+        let mut proof = lean_proof(&pk);
+        proof.gas_limit = gas;
+        let (result, _, tx) = run_reader(
+            vec![proof],
+            &Signers {
+                secp: vec![],
+                lean: vec![secret],
+            },
+            Bytes::from_static(&[0x00]),
+        );
+        (result, tx)
+    };
+    // The verifier's 23,500 gas plus the warm verifier access, exactly.
+    let (result, tx) = run_at(23_600);
+    let report = result.expect("CLM-007 the claim holds at exactly 23,600 gas");
+    assert_eq!(receipt(&report, 0), (1, 23_600, 0));
+    let parts = tx.frames[0].proof_parts().expect("claim");
+    assert_eq!((parts.key.len(), parts.msg.len()), (40, 40));
+    assert_eq!(
+        parts.proof.len(),
+        6772,
+        "CLM-007 unpadded 6,772-byte signature"
+    );
+    let (result, _) = run_at(23_599);
+    assert!(
+        is_invalid(&result),
+        "CLM-007 the claim held one gas short of the verifier: {result:?}"
+    );
+    assert_eq!(
+        LEANSPHINCS_VERIFIER_GAS, 23_500,
+        "CLM-007 the leanSPHINCS verifier gas"
+    );
+}
+
+#[test]
+fn txparam_removed_selectors_halt() {
+    let (secret, signer) = secp_key(0x42);
+    let signers = Signers {
+        secp: vec![secret],
+        lean: vec![],
+    };
+    // TXPARAM(param), then SSTORE(0, value); STOP.
+    let txparam = |param: u8| Bytes::from(vec![0x60, param, 0xB0, 0x60, 0x00, 0x55, 0x00]);
+    for removed in [0x08u8, 0x10] {
+        let (result, db, _) = run_reader(vec![secp_proof(signer)], &signers, txparam(removed));
+        let report = result.expect("only the reader frame fails");
+        assert_eq!(
+            receipt(&report, 2).0,
+            0,
+            "CLM-008 TXPARAM({removed:#04x}) did not halt"
+        );
+        assert_eq!(receipt(&report, 2).1, 500_000, "a halt consumes the frame");
+        assert_eq!(slot(&db, READER, H256::zero()), U256::zero());
+    }
+    // The frame count is still a parameter.
+    let (result, db, _) = run_reader(vec![secp_proof(signer)], &signers, txparam(0x09));
+    assert_eq!(receipt(&result.expect("valid"), 2).0, 1);
+    assert_eq!(slot(&db, READER, H256::zero()), U256::from(3));
+    // FRAMEPARAM(0x08) is the frame value, not a signature hash.
+    let frameparam_value = Bytes::from(vec![0x60, 0x08, 0x60, 0x02, 0xB3, 0x60, 0x00, 0x55, 0x00]);
+    let (result, db, _) = run_reader(vec![secp_proof(signer)], &signers, frameparam_value);
+    assert_eq!(receipt(&result.expect("valid"), 2).0, 1);
+    assert_eq!(slot(&db, READER, H256::zero()), U256::zero());
+}
+
+#[test]
+fn round_trip_keeps_every_claim_byte() {
+    // Decoding and encoding a proof frame keeps both length bytes and the proof.
+    let (_, pk) = lean_key(0x51);
+    let tx = frame_tx(SENDER, vec![lean_proof(&pk), verify(None, 3)]);
+    let frame = &tx.frames[0];
+    let encoded = frame.encode_to_vec();
+    let decoded = ethrex_common::types::Frame::decode(&encoded).expect("decodes");
+    assert_eq!(&decoded, frame, "CLM-009 the round trip changed the frame");
+    let parts = ProofParts::parse(&decoded.data).expect("claim");
+    assert_eq!(
+        parts.claim.get(..2),
+        Some(&[40u8, 40][..]),
+        "CLM-009 the length bytes"
+    );
+    assert_eq!(
+        decoded.execution_mode(),
+        FrameMode::Proof,
+        "CLM-009 the frame mode"
+    );
+}

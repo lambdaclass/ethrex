@@ -1,0 +1,40 @@
+[package]
+name = "ethrex-soundness-hegota"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+# The default build runs LEVM with its tail-call dispatcher, as the node ships it.
+# `--no-default-features` runs the same invariants on the portable dispatcher:
+# `ethrex-levm` is declared here directly, without its default features, so no other
+# dependency can switch the tail-call dispatcher back on.
+default = ["tco", "mempool"]
+tco = ["ethrex-levm/nightly-tco"]
+# The mempool invariants need `ethrex-blockchain`, whose default features turn the
+# tail-call dispatcher on, so the portable profile leaves them out.
+mempool = ["dep:ethrex-blockchain"]
+
+[dependencies]
+bytes.workspace = true
+ethrex-blockchain = { workspace = true, optional = true }
+ethrex-common.workspace = true
+ethrex-crypto = { path = "../../crates/common/crypto", features = ["leansphincs"] }
+ethrex-levm = { path = "../../crates/vm/levm", default-features = false, features = ["secp256k1", "leansphincs"] }
+ethrex-rlp.workspace = true
+lean_sphincs = { git = "https://github.com/leanEthereum/leanVM", rev = "9e2be15fa108cebd2b374f20e7e5955af6cacdbf" }
+rustc-hash.workspace = true
+secp256k1.workspace = true
+
+[dev-dependencies]
+ethrex-vm = { path = "../../crates/vm", default-features = false }
+serde_json.workspace = true
+
+[[test]]
+name = "mempool"
+required-features = ["mempool"]
+
+[lints]
+workspace = true

@@ -2128,6 +2128,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "ethrex-soundness-hegota"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "ethrex-blockchain",
+ "ethrex-common",
+ "ethrex-crypto",
+ "ethrex-levm",
+ "ethrex-rlp",
+ "ethrex-vm",
+ "lean_sphincs",
+ "rustc-hash",
+ "secp256k1 0.30.0",
+ "serde_json",
+]
+
+[[package]]
 name = "ethrex-soundness-kani"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,365 @@
+# Hegotá execution-layer invariants.
+#
+# Each invariant is one test of `package`, `test = "<target>::<function>"`, run in
+# each of `profiles`: `tco` is the tail-call dispatcher the node ships, `portable`
+# is `--no-default-features`.
+
+[[invariant]]
+id = "CLM-001"
+spec = "EIP-8141 §Claims, claim_length"
+statement = "A claim opens with k and m, each 32 to 64, holds all 2 + k + m bytes and has a non-zero key; decoding rejects any other proof frame."
+package = "ethrex-soundness-hegota"
+test = "claims::claim_header_bounds_and_nonzero_key"
+profiles = ["tco", "portable"]
+
+[[invariant]]
+id = "CLM-002"
+spec = "EIP-8141 §Signature hash"
+statement = "The 40-byte signature hash is SHAKE256(0x06 || rlp(elided_tx), 40) with FIPS 202 padding, its first 32 bytes are the signature hash, and both match the reference vectors."
+package = "ethrex-soundness-hegota"
+test = "claims::shake320_matches_elided_rlp_vectors"
+profiles = ["tco", "portable"]
+
+[[invariant]]
+id = "CLM-003"
+spec = "EIP-8141 §HASCLAIM, resolve_claim"
+statement = "HASCLAIM resolves a zero message of 32 or 40 bytes to the signature hash of that length on the query side as on the proof side."
+package = "ethrex-soundness-hegota"
+test = "claims::hasclaim_zero_message_resolves_both_lengths"
+profiles = ["tco", "portable"]
+
+[[invariant]]
+id = "CLM-004"
+spec = "EIP-8141 §HASCLAIM"
+statement = "A length outside 66 to 130 costs 3 gas, pushes 0 and neither converts the offset nor touches memory; an in-range query pays its words and its memory expansion, and a claim shorter than the length never matches."
+package = "ethrex-soundness-hegota"
+test = "claims::hasclaim_invalid_length_never_expands_memory"
+profiles = ["tco", "portable"]
+
+[[invariant]]
+id = "CLM-005"
+spec = "EIP-8141 §HASCLAIM"
+statement = "HASCLAIM compares the whole 32-byte verifier word, so a word with bits above the address set never matches."
+package = "ethrex-soundness-hegota"
+test = "claims::hasclaim_preserves_verifier_high_bits"
+profiles = ["tco", "portable"]
+
+[[invariant]]
+id = "CLM-006"
+spec = "EIP-8141 §Transaction hash"
+statement = "Replacing a proof keeps the signature hash and changes the identifying hash, which commits to the digest of every proof, duplicates included."
+package = "ethrex-soundness-hegota"
+test = "claims::proof_replacement_preserves_signing_changes_identity"
+profiles = ["tco", "portable"]
+
+[[invariant]]
+id = "CLM-007"
+spec = "EIP-8141 §Protocol verifiers"
+statement = "The leanSPHINCS verifier takes a [40, 40] header, exactly 6,854 bytes and 23,500 gas: the claim holds with the proof frame budget and fails one gas short."
+package = "ethrex-soundness-hegota"
+test = "claims::leansphincs_exact_wire_and_gas_boundary"
+profiles = ["tco", "portable"]
+
+[[invariant]]
+id = "CLM-008"
+spec = "EIP-8141 §TXPARAM"
+statement = "TXPARAM 0x08 and 0x10 are not parameters and halt."
+package = "ethrex-soundness-hegota"
+test = "claims::txparam_removed_selectors_halt"
+profiles = ["tco", "portable"]
+
+[[invariant]]
+id = "CLM-009"
+spec = "EIP-8141 §Claims"
+statement = "A proof frame decodes and re-encodes with every claim byte, both length bytes included."
+package = "ethrex-soundness-hegota"
+test = "claims::round_trip_keeps_every_claim_byte"
+profiles = ["tco", "portable"]
+
+[[invariant]]
+id = "NON-001"
+spec = "EIP-8141 §APPROVE"
+statement = "A payment approval increments the sender's nonce, creating a sender that does not exist, so a sponsored transaction never replays."
+package = "ethrex-soundness-hegota"
+test = "rollback::created_sender_cannot_replay_sponsored_transaction"
+profiles = ["tco", "portable"]
+
+[[invariant]]
+id = "NON-002"
+spec = "EIP-8141 §APPROVE"
+statement = "A sender created by its deploy frame and paying for itself ends at nonce 2: the creation and the payment are two increments."
+package = "ethrex-soundness-hegota"
+test = "rollback::selfpaid_created_sender_retains_nonce_two"
+profiles = ["tco", "portable"]
+
+[[invariant]]
+id = "NON-003"
+spec = "EIP-8141 §APPROVE"
+statement = "A payment approval at nonce 2^64 - 1 is refused before any of its effects, so the nonce never wraps."
+package = "ethrex-soundness-hegota"
+test = "rollback::payment_nonce_ceiling_never_wraps"
+profiles = ["tco", "portable"]
+
+[[invariant]]
+id = "RBK-001"
+spec = "EIP-8141 §SELFDESTRUCT"
+statement = "In a frame transaction SELFDESTRUCT reverts its call frame with empty output before reading the stack, checking the static context or charging gas."
+package = "ethrex-soundness-hegota"
+test = "rollback::selfdestruct_reverts_before_static_stack_and_gas"
+profiles = ["tco", "portable"]
+
+[[invariant]]
+id = "RBK-002"
+spec = "EIP-8141 §Frame execution"
+statement = "A call that halts exceptionally takes back the approvals made under it."
+package = "ethrex-soundness-hegota"
+test = "rollback::exceptional_halt_restores_nested_approval"
+profiles = ["tco", "portable"]
+
+[[invariant]]
+id = "RBK-003"
+spec = "EIP-8141 §Frame execution"
+statement = "A halting frame and a reverting frame lose the same state, logs, refunds and state gas, and differ only in the execution gas charged."
+package = "ethrex-soundness-hegota"
+test = "rollback::halting_and_reverting_frames_differ_only_in_gas"
+profiles = ["tco", "portable"]
+
+[[invariant]]
+id = "RBK-004"
+spec = "EIP-8141 §Atomic batches"
+statement = "Every frame of the tail of a failed atomic batch is skipped: it does not run, opens no checkpoint and gets a zero-usage receipt."
+package = "ethrex-soundness-hegota"
+test = "rollback::failed_batch_tail_is_skipped_without_a_checkpoint"
+profiles = ["tco", "portable"]
+
+[[invariant]]
+id = "RBK-005"
+spec = "EIP-8141 §Frame execution; EIP-7928"
+statement = "A reverted frame leaves its storage slots cold but its reads in the block access list."
+package = "ethrex-soundness-hegota"
+test = "rollback::reverted_storage_is_cold_but_bal_read_remains"
+profiles = ["tco", "portable"]
+
+[[invariant]]
+id = "RBK-006"
+spec = "EIP-8141 §Validity; EIP-7928"
+statement = "A transaction a late VERIFY frame invalidates leaves no state, nonce or block access list entry."
+package = "ethrex-soundness-hegota"
+test = "rollback::invalid_late_verify_restores_entire_transaction"
+profiles = ["tco", "portable"]
+
+[[invariant]]
+id = "KEY-001"
+spec = "EIP-8141 §Default code"
+statement = "A target delegated to DEFAULT_ACCOUNT runs the default code natively, and DEFAULT_ACCOUNT is never charged, warmed or recorded."
+package = "ethrex-soundness-hegota"
+test = "default_account::native_default_dispatch_never_accesses_delegate"
+profiles = ["tco", "portable"]
+
+[[invariant]]
+id = "KEY-002"
+spec = "EIP-8141 §Set-key operation"
+statement = "The set-key operation needs proofs of both the current key and the new one."
+package = "ethrex-soundness-hegota"
+test = "default_account::key_rotation_requires_current_and_new_proofs"
+profiles = ["tco", "portable"]
+
+[[invariant]]
+id = "KEY-003"
+spec = "EIP-8141 §Account key"
+statement = "A key of up to 43 bytes takes two storage words and a longer one three; a third word a two-word key does not use is neither read nor cleared."
+package = "ethrex-soundness-hegota"
+test = "default_account::key_layout_boundary_and_unused_third_word"
+profiles = ["tco", "portable"]
+
+[[invariant]]
+id = "KEY-004"
+spec = "EIP-8141 §Set-key operation; EIP-7851"
+statement = "Replacing an existing delegation indicator is not charged as code growth."
+package = "ethrex-soundness-hegota"
+test = "default_account::enabled_indicator_has_no_code_growth_charge"
+profiles = ["tco", "portable"]
+
+[[invariant]]
+id = "KEY-005"
+spec = "EIP-8141 §Set-key operation; EIP-2200"
+statement = "The native key writes are SSTOREs: each needs more than the 2,300-gas stipend left, after the key reads."
+package = "ethrex-soundness-hegota"
+test = "default_account::native_sstore_obeys_stipend_and_read_order"
+profiles = ["tco", "portable"]
+
+[[invariant]]
+id = "KEY-006"
+spec = "EIP-8141 §Set-key operation"
+statement = "A set-key frame that halts on a key write is charged its whole budget and keeps neither the first word nor the indicator."
+package = "ethrex-soundness-hegota"
+test = "default_account::failed_key_word_restores_first_and_indicator"
+profiles = ["tco", "portable"]
+
+[[invariant]]
+id = "KEY-007"
+spec = "EIP-8141 §Set-delegate operation"
+statement = "The set-delegate operation rejects the zero address and DEFAULT_ACCOUNT as the delegate."
+package = "ethrex-soundness-hegota"
+test = "default_account::set_delegate_rejects_default_account"
+profiles = ["tco", "portable"]
+
+[[invariant]]
+id = "KEY-008"
+spec = "EIP-8141 §Proof frames"
+statement = "A verifier whose code is a delegation indicator, to DEFAULT_ACCOUNT included, never proves a claim."
+package = "ethrex-soundness-hegota"
+test = "default_account::proof_frame_never_runs_default_code"
+profiles = ["tco", "portable"]
+
+[[invariant]]
+id = "DEL-001"
+spec = "EIP-7851 §Construction"
+statement = "DELEGATECALL and CALLCODE from a constructor keep the authority to SETSELFDELEGATE the account under construction."
+package = "ethrex-soundness-hegota"
+test = "delegation::constructor_delegatecall_and_callcode_keep_authority"
+profiles = ["tco", "portable"]
+
+[[invariant]]
+id = "DEL-002"
+spec = "EIP-7851 §Construction"
+statement = "A creation that leaves a pending indicator and returns code halts exceptionally and leaves no account."
+package = "ethrex-soundness-hegota"
+test = "delegation::constructor_pending_indicator_rejects_runtime_bytes"
+profiles = ["tco", "portable"]
+
+[[invariant]]
+id = "DEL-003"
+spec = "EIP-7851 §Construction"
+statement = "The deposited indicator is charged as 23 bytes of code."
+package = "ethrex-soundness-hegota"
+test = "delegation::constructor_deposit_charges_exactly_twenty_three_bytes"
+profiles = ["tco", "portable"]
+
+[[invariant]]
+id = "DEL-004"
+spec = "EIP-7851 §Construction"
+statement = "A nested creation consumes only its own pending indicator."
+package = "ethrex-soundness-hegota"
+test = "delegation::nested_creation_consumes_only_own_pending_indicator"
+profiles = ["tco", "portable"]
+
+[[invariant]]
+id = "DEL-005"
+spec = "EIP-7851; EIP-6780"
+statement = "Pending delegations are written before the EIP-6780 deletions, so a deleted account keeps no indicator."
+package = "ethrex-soundness-hegota"
+test = "delegation::ordinary_delegation_commits_before_6780_deletion"
+profiles = ["tco", "portable"]
+
+[[invariant]]
+id = "DEL-006"
+spec = "EIP-7851"
+statement = "Fresh execution writes pending delegations as execute does."
+package = "ethrex-soundness-hegota"
+test = "delegation::fresh_execution_commits_delegation_like_execute"
+profiles = ["tco", "portable"]
+
+[[invariant]]
+id = "MPL-001"
+spec = "EIP-7851 §Mempool; EIP-8141 §Mempool"
+statement = "SETSELFDELEGATE is admitted in a validation prefix only in the deploy frame, by the sender, while the sender is under construction."
+package = "ethrex-soundness-hegota"
+test = "delegation::deploy_exception_requires_sender_under_construction"
+profiles = ["tco", "portable"]
+
+[[invariant]]
+id = "MPL-002"
+spec = "EIP-8141 §Mempool"
+statement = "The key reads of a keyed payer's default code are admitted and recorded as dependencies, and a rotated key invalidates the prefix."
+package = "ethrex-soundness-hegota"
+test = "default_account::keyed_sponsor_key_reads_are_tracked_dependencies"
+profiles = ["tco", "portable"]
+
+[[invariant]]
+id = "MPL-003"
+spec = "EIP-8151 §Mempool"
+statement = "Pending transactions whose prefixes recover one address share one limit of FRAME_TX_MAX_PENDING_PER_SIGNER, and removing one frees its place."
+package = "ethrex-soundness-hegota"
+test = "mempool::recovery_dependencies_share_one_address_limit"
+profiles = ["tco"]
+
+[[invariant]]
+id = "REC-001"
+spec = "EIP-8151"
+statement = "ecrecover costs 2,800 at Hegota: a failed recovery pays 2,800, a cold signer 5,900 and a warm one 3,000; EIP-7702 authority recovery keeps 7,816."
+package = "ethrex-soundness-hegota"
+test = "recovery::recovery_failure_warm_cold_and_auth_costs"
+profiles = ["tco", "portable"]
+
+[[invariant]]
+id = "REC-002"
+spec = "EIP-8151; EIP-7928"
+statement = "An unpaid code check of the recovered address halts out of gas without recording the address in the block access list."
+package = "ethrex-soundness-hegota"
+test = "recovery::unpaid_recovery_check_leaves_no_bal_read"
+profiles = ["tco", "portable"]
+
+[[invariant]]
+id = "PQ-001"
+spec = "EIP-8483; EIP-7997"
+statement = "The registration queues and the leanXMSS verifier sit at their CREATE2 addresses with the runtime code EIP-8483 fixes, and only the two queues are system contracts."
+package = "ethrex-soundness-hegota"
+test = "registration::pq_runtime_hashes_and_create2_addresses_match"
+profiles = ["tco", "portable"]
+
+[[invariant]]
+id = "BAL-001"
+spec = "EIP-7928; EIP-8483"
+statement = "From Hegota both block access list validators accept gas_limit / 2,000 + 12,000 items and no more."
+package = "ethrex-soundness-hegota"
+test = "registration::hegota_bal_boundary_matches_both_validators"
+profiles = ["tco", "portable"]
+
+[[invariant]]
+id = "BAL-002"
+spec = "EIP-7928"
+statement = "Before Hegota the block access list holds at most gas_limit / 2,000 items."
+package = "ethrex-soundness-hegota"
+test = "registration::amsterdam_has_no_system_item_allowance"
+profiles = ["tco", "portable"]
+
+[[invariant]]
+id = "EXT-001"
+spec = "EIP-8163"
+statement = "EXTENSION (0xae) halts exactly as INVALID does and hides no JUMPDEST."
+package = "ethrex-soundness-hegota"
+test = "dispatch::extension_matches_invalid_and_preserves_jumpdest"
+profiles = ["tco", "portable"]
+
+[[invariant]]
+id = "DSP-001"
+spec = "EIP-8141; EIP-7851"
+statement = "The runtime dispatcher and the canonical loop agree on every Hegota instruction."
+package = "ethrex-soundness-hegota"
+test = "dispatch::hegota_tco_slow_ops_match_canonical"
+profiles = ["tco", "portable"]
+
+[[invariant]]
+id = "DSP-002"
+spec = "EIP-8141 §Pure context"
+statement = "A verifier's environment, block and storage reads halt under every dispatcher."
+package = "ethrex-soundness-hegota"
+test = "dispatch::proof_context_never_executes_compiled_environment_reads"
+profiles = ["tco", "portable"]
+
+[[invariant]]
+id = "SM-001"
+spec = "EIP-8141"
+statement = "Every sequence of up to three body frames, batched or not, paid early or late or not at all, keeps replay protection, one payment and batch rollback, under both dispatchers."
+package = "ethrex-soundness-hegota"
+test = "dispatch::bounded_frame_sequences_keep_replay_payment_rollback_and_dispatch"
+profiles = ["tco", "portable"]
+
+[[invariant]]
+id = "SM-002"
+spec = "EIP-8141 §Validity"
+statement = "A frame transaction without a payer is invalid."
+package = "ethrex-soundness-hegota"
+test = "dispatch::a_report_is_never_produced_for_an_unpaid_transaction"
+profiles = ["tco", "portable"]
