@@ -3452,6 +3452,11 @@ impl<'a> VM<'a> {
         }
         let mut open_batch: Option<OpenBatch> = None;
         let mut skip_batch = false;
+        // Every frame starts with the substate checkpoints of the transaction, plus
+        // the one of the atomic batch it belongs to, if open. A checkpoint left
+        // behind would be committed blindly at the end of the transaction, so any
+        // drift is an internal error rather than silently tolerated.
+        let base_backup_depth = self.substate.backup_depth();
         // Execution and state gas left unspent in the frames' budgets, the
         // `tx_unused_gas` of EIP-8141 §Transaction settlement, are derived from the
         // final receipts once every frame has run.
@@ -3460,6 +3465,29 @@ impl<'a> VM<'a> {
         for (frame_idx, frame) in frame_tx.frames.iter().enumerate() {
             self.frame_ctx_mut()?.current_frame_index = frame_idx;
             let has_batch_flag = frame.is_atomic_batch();
+            let expected_backup_depth =
+                base_backup_depth.saturating_add(usize::from(open_batch.is_some()));
+            if self.substate.backup_depth() != expected_backup_depth {
+                return Err(InternalError::msg("frame substate checkpoint depth drifted").into());
+            }
+
+            // The rest of a failed atomic batch is skipped before anything else:
+            // no batch is opened for a frame that never executes.
+            if skip_batch {
+                debug_assert!(open_batch.is_none(), "a failed batch was already unrolled");
+                // A frame of a failed atomic batch never executes; its zero-usage
+                // receipt makes its allotted gas, in both dimensions, count as unused.
+                self.frame_ctx_mut()?.frame_results.push((
+                    FRAME_RECEIPT_STATUS_SKIPPED,
+                    0,
+                    0,
+                    Vec::new(),
+                ));
+                if !has_batch_flag {
+                    skip_batch = false;
+                }
+                continue;
+            }
 
             if has_batch_flag && open_batch.is_none() {
                 self.substate.push_backup();
@@ -3474,22 +3502,6 @@ impl<'a> VM<'a> {
                     frame_results_len: frame_idx,
                     state_gas_used: self.state_gas_used,
                 });
-            }
-
-            if skip_batch {
-                // A frame of a failed atomic batch never executes; its zero-usage
-                // receipt makes its allotted gas, in both dimensions, count as unused.
-                self.frame_ctx_mut()?.frame_results.push((
-                    FRAME_RECEIPT_STATUS_SKIPPED,
-                    0,
-                    0,
-                    Vec::new(),
-                ));
-                if !has_batch_flag {
-                    open_batch = None;
-                    skip_batch = false;
-                }
-                continue;
             }
 
             let mode = frame.execution_mode();
@@ -3639,9 +3651,12 @@ impl<'a> VM<'a> {
             self.increase_account_balance(self.env.coinbase, settlement.priority_fee_paid)?;
         }
 
-        // Accounts self-destructed in the transaction they were created in are
-        // deleted at its end, as for any other transaction.
-        crate::hooks::default_hook::delete_self_destruct_accounts(self)?;
+        // SELFDESTRUCT reverts in a frame transaction, so no account is ever marked
+        // for deletion and there is nothing to delete at its end.
+        debug_assert!(
+            !self.substate.has_selfdestruct(),
+            "a frame transaction marked an account for deletion"
+        );
 
         // A frame transaction's logs are its frames' logs, in frame order.
         let logs: Vec<Log> = ctx

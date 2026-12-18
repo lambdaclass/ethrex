@@ -1110,6 +1110,14 @@ pub struct OpSelfDestructHandler;
 impl OpcodeHandler for OpSelfDestructHandler {
     #[inline(always)]
     fn eval(vm: &mut VM<'_>) -> Result<OpcodeResult, VMError> {
+        // EIP-8141: in a frame transaction, at any call depth, SELFDESTRUCT reverts
+        // the current call frame with empty return data before it reads the stack,
+        // checks the static context or charges gas. Nothing is accessed,
+        // transferred, deleted or logged, and the caller keeps the unused gas.
+        if vm.frame_tx_context.is_some() {
+            vm.current_call_frame.output = ReturnData::default();
+            return Err(VMError::RevertOpcode);
+        }
         if vm.current_call_frame.is_static {
             return Err(ExceptionalHalt::OpcodeNotAllowedInStaticContext.into());
         }

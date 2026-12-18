@@ -124,6 +124,13 @@ pub fn attempt_approval(vm: &mut VM<'_>, scope: u8) -> Result<bool, VMError> {
         if vm.db.get_account(resolved_target)?.info.balance < max_cost {
             return Ok(false);
         }
+        // The payment increments the sender's current nonce, which execution may
+        // already have raised past the transaction's (a CREATE of the sender's own
+        // code). A nonce that cannot be incremented refuses the approval before
+        // any of its effects, rather than wrapping or failing midway.
+        if vm.db.get_account(sender)?.info.nonce == u64::MAX {
+            return Ok(false);
+        }
         // EIP-8037 existence rule: incrementing the nonce of a sender that does not
         // exist creates it, which the frame's state gas pays for.
         if vm.db.get_account(sender)?.is_empty() {
