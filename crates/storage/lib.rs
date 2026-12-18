@@ -85,13 +85,16 @@ pub mod utils;
 pub mod witness_cache;
 
 pub use api::{CfStats, RocksDbStats, SaveHotPagesOutcome, SpeculativeBatchResult, SstFilterProbe};
+pub use backend::read_only::ReadOnlyBackend;
+#[cfg(feature = "ethrexdb")]
+pub use backend::read_only::{ReadOnlyEthrexDb, ReadOnlyStateBranch};
 #[cfg(feature = "ethrexdb")]
 pub use ethrexdb;
 pub use layering::apply_prefix;
 pub use store::{
     AccountUpdatesList, BATCH_COMMIT_THRESHOLD, BackfilledBlock, CONSTRAINED_CODE_CACHE_SIZE,
-    CONSTRAINED_MEMORY_MAX_BYTES, CONSTRAINED_ROCKSDB_BLOCK_CACHE_MAX_BYTES, DB_COMMIT_THRESHOLD,
-    DbIdentity, EngineType, EthrexDbConfig, EthrexDbIoBackend,
+    CONSTRAINED_MEMORY_MAX_BYTES, CONSTRAINED_ROCKSDB_BLOCK_CACHE_MAX_BYTES, DATADIR_LOCK_FILENAME,
+    DB_COMMIT_THRESHOLD, DatadirLock, DbIdentity, EngineType, EthrexDbConfig, EthrexDbIoBackend,
     FLAT_STATE_CACHE_MID_MEMORY_MIN_BYTES, FLAT_STATE_CACHE_MIN_MEMORY_BYTES, FlatStateCacheBudget,
     HostMemoryInfo, MAX_ROCKSDB_BLOCK_CACHE_SIZE_BYTES, MAX_TRIE_NODE_RLP_BYTES,
     MIN_ROCKSDB_BLOCK_CACHE_SIZE_BYTES, PersistStats, PersistStatsSnapshot, PersistTelemetryHooks,

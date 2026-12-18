@@ -593,13 +593,12 @@ impl ForkEngine {
         #[cfg(feature = "ethrexdb")]
         if let Some(ref branch) = state.ethrexdb_branch {
             use ethrex_storage::ethrexdb::{AccountHash, H256 as DbH256, SlotHash};
-            let snap = branch.snapshot();
             let acct_hash = AccountHash(DbH256(keccak_hash(address.as_bytes())));
             let slot_hashes: Vec<SlotHash> = slots
                 .iter()
                 .map(|s| SlotHash(DbH256(keccak_hash(s.as_bytes()))))
                 .collect();
-            if let Ok(proof) = snap.get_proof_v6(acct_hash, &slot_hashes) {
+            if let Ok(proof) = branch.get_proof_v6(acct_hash, &slot_hashes) {
                 let acct = state
                     .resolve_account(base.as_ref(), address)?
                     .unwrap_or_default();
@@ -2425,7 +2424,6 @@ impl ForkEngine {
         #[cfg(feature = "ethrexdb")]
         if let Some(ref br) = rec.pre_state.ethrexdb_branch {
             use ethrex_storage::ethrexdb::{AccountHash, H256 as DbH256, SlotHash};
-            let snap = br.snapshot();
             for &addr in accounts_map.keys() {
                 let addr_slots: Vec<SlotHash> = slots_map
                     .keys()
@@ -2433,7 +2431,7 @@ impl ForkEngine {
                     .map(|(_, s)| SlotHash(DbH256(keccak_hash(s.as_bytes()))))
                     .collect();
                 let acct_h = AccountHash(DbH256(keccak_hash(addr.as_bytes())));
-                if let Ok(proof) = snap.get_proof_v6(acct_h, &addr_slots) {
+                if let Ok(proof) = br.get_proof_v6(acct_h, &addr_slots) {
                     for n in proof.account_proof {
                         mpt_state_nodes.insert(format!("0x{}", hex::encode(&n)));
                     }

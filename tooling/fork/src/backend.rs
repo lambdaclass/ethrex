@@ -4,8 +4,6 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-#[cfg(feature = "ethrexdb")]
-use std::sync::Arc;
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -91,10 +89,10 @@ pub trait ForkBaseState: Send + Sync {
         Ok(None)
     }
 
-    /// Underlying read-only `ethrexdb::Database` handle when backed by `EthrexDbHybrid`,
-    /// enabling `7.5 ns` `StateBranch` forks with real inline Merkle roots and `eth_getProof`.
+    /// Restricted, lock-retaining read-only `ethrexdb` handle when backed by `EthrexDbHybrid`,
+    /// enabling `7.5 ns` `ReadOnlyStateBranch` forks with real inline Merkle roots and `eth_getProof`.
     #[cfg(feature = "ethrexdb")]
-    fn ethrexdb_database(&self) -> Option<Arc<ethrex_storage::ethrexdb::Database>> {
+    fn read_only_ethrexdb(&self) -> Option<ethrex_storage::ReadOnlyEthrexDb> {
         None
     }
 }
@@ -297,15 +295,38 @@ impl LocalStoreBase {
             .get_latest_block_number()
             .map_err(|e| ForkError::Storage(format!("read latest block number: {e}")))?;
         let target_num = fork_block_number.unwrap_or(latest);
-        let base_header = store
-            .get_block_header(target_num)
-            .map_err(|e| ForkError::Storage(format!("read header {target_num}: {e}")))?
+        if target_num > latest {
+            return Err(ForkError::NotFound(format!(
+                "block #{target_num} exceeds durable canonical head #{latest} in datadir {} (omit --fork-block-number to fork at head)",
+                path.display()
+            )));
+        }
+        let canonical_hash = store
+            .get_canonical_block_hash_sync(target_num)
+            .map_err(|e| ForkError::Storage(format!("read canonical hash {target_num}: {e}")))?
             .ok_or_else(|| {
                 ForkError::NotFound(format!(
-                    "block header {target_num} not found in datadir {} (latest retained head=#{latest}; omit --fork-block-number to fork at head)",
+                    "canonical hash for block #{target_num} not found in datadir {} (latest retained head=#{latest}; omit --fork-block-number to fork at head)",
                     path.display()
                 ))
             })?;
+        let base_header = store
+            .get_block_header_by_hash(canonical_hash)
+            .map_err(|e| ForkError::Storage(format!("read header {target_num}: {e}")))?
+            .ok_or_else(|| {
+                ForkError::NotFound(format!(
+                    "block header {target_num} ({canonical_hash:#x}) not found in datadir {} (latest retained head=#{latest}; omit --fork-block-number to fork at head)",
+                    path.display()
+                ))
+            })?;
+        let computed_hash = base_header.compute_block_hash(&NativeCrypto);
+        if base_header.number != target_num || computed_hash != canonical_hash {
+            return Err(ForkError::Storage(format!(
+                "canonical header mismatch at block #{target_num} in datadir {} (canonical {canonical_hash:#x}, header #{} {computed_hash:#x})",
+                path.display(),
+                base_header.number
+            )));
+        }
 
         let mut chain_config = store.get_chain_config();
         if let Some(cid) = chain_id_override {
@@ -313,15 +334,54 @@ impl LocalStoreBase {
         }
 
         #[cfg(feature = "ethrexdb")]
-        let is_ethrexdb = store.ethrexdb_database().is_some();
+        let is_ethrexdb = if let Some(db) = store.read_only_ethrexdb() {
+            let db_head = db.head_block();
+            let db_hash = H256::from(db_head.hash.0);
+            let db_root = H256::from(db_head.state_root.0);
+            if base_header.number != db_head.number
+                || computed_hash != db_hash
+                || base_header.state_root != db_root
+            {
+                return Err(ForkError::InvalidParams(format!(
+                    "EthrexDB local datadir mount only supports forking at durable head #{} ({:#x}, root {:#x}); requested block #{target_num} ({:#x}, root {:#x}) does not match",
+                    db_head.number, db_hash, db_root, computed_hash, base_header.state_root
+                )));
+            }
+            true
+        } else {
+            false
+        };
         #[cfg(not(feature = "ethrexdb"))]
         let is_ethrexdb = false;
+
+        if !is_ethrexdb {
+            if !store.has_state_root(base_header.state_root).map_err(|e| {
+                ForkError::Storage(format!("check state root for #{target_num}: {e}"))
+            })? {
+                return Err(ForkError::NotFound(format!(
+                    "state root {:#x} for block #{target_num} is not available in datadir {}",
+                    base_header.state_root,
+                    path.display()
+                )));
+            }
+            if base_header.number > 0
+                && store
+                    .get_block_body_by_hash_sync(computed_hash)
+                    .map_err(|e| ForkError::Storage(format!("check body for #{target_num}: {e}")))?
+                    .is_none()
+            {
+                return Err(ForkError::NotFound(format!(
+                    "block body for #{target_num} is not available in datadir {}",
+                    path.display()
+                )));
+            }
+        }
 
         info!(
             datadir = %path.display(),
             backend = if is_ethrexdb { "ethrexdb-readonly-lock-sh" } else { "rocksdb-readonly" },
             fork_block = base_header.number,
-            fork_hash = %base_header.hash(),
+            fork_hash = %computed_hash,
             state_root = %base_header.state_root,
             chain_id = chain_config.chain_id,
             "Mounted local datadir strictly read-only"
@@ -376,17 +436,29 @@ impl ForkBaseState for LocalStoreBase {
         let code = self
             .store
             .get_account_code(code_hash)
-            .map_err(|e| ForkError::Storage(format!("get_account_code {code_hash:#x}: {e}")))?;
-        Ok(code.unwrap_or_default())
+            .map_err(|e| ForkError::Storage(format!("get_account_code {code_hash:#x}: {e}")))?
+            .ok_or_else(|| {
+                ForkError::Storage(format!(
+                    "missing bytecode for non-empty code_hash {code_hash:#x} in mounted datadir"
+                ))
+            })?;
+        Ok(code)
     }
 
     fn get_code_by_hash(&self, code_hash: H256) -> Result<Option<Code>, ForkError> {
         if code_hash == *EMPTY_KECCAK_HASH {
             return Ok(Some(Code::default()));
         }
-        self.store
+        let code = self
+            .store
             .get_account_code(code_hash)
-            .map_err(|e| ForkError::Storage(format!("get_account_code {code_hash:#x}: {e}")))
+            .map_err(|e| ForkError::Storage(format!("get_account_code {code_hash:#x}: {e}")))?
+            .ok_or_else(|| {
+                ForkError::Storage(format!(
+                    "missing bytecode for non-empty code_hash {code_hash:#x} in mounted datadir"
+                ))
+            })?;
+        Ok(Some(code))
     }
 
     fn get_block_hash(&self, block_number: u64) -> Result<Option<H256>, ForkError> {
@@ -450,8 +522,8 @@ impl ForkBaseState for LocalStoreBase {
     }
 
     #[cfg(feature = "ethrexdb")]
-    fn ethrexdb_database(&self) -> Option<Arc<ethrex_storage::ethrexdb::Database>> {
-        self.store.ethrexdb_database()
+    fn read_only_ethrexdb(&self) -> Option<ethrex_storage::ReadOnlyEthrexDb> {
+        self.store.read_only_ethrexdb()
     }
 }
 

@@ -4261,11 +4261,19 @@ pub struct EthrexDbHybridBackend<H: ChainHistoryStore = RocksDbChainHistory> {
     ira_recommended_override: std::sync::atomic::AtomicU8,
     auto_sflt: Arc<AutoSfltCoordinator>,
     lidx_enabled: bool,
+    /// Immutable flag set strictly `true` by [`Self::open_read_only`] so every mutating,
+    /// staging, bulk-load, pivot-activation, rollback, checkpoint, flush, and sidecar-save entry
+    /// point fails closed unconditionally even if called directly outside `ReadOnlyBackend`.
+    read_only: bool,
     /// Lock-free cached `S3FifoPageCache::capacity_frames` of the active `state_store`, updated
     /// on open and on every `state_store` swap so periodic and shutdown hot-page hint saves never
     /// acquire shard read locks via `db.cache_stats()`.
     page_cache_capacity_frames: AtomicUsize,
     hot_pages_periodic: HotPagesPeriodicGate,
+    /// Optional datadir lock guard retained on both writable (`LOCK_EX`) and read-only (`LOCK_SH`)
+    /// backends. Declared LAST so `history` and `state_store` close BEFORE the OS lock is
+    /// released, and propagated to escaping read views, read-only handles, and staging sessions.
+    _datadir_lock: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 impl<H: ChainHistoryStore> Drop for EthrexDbHybridBackend<H> {
@@ -4396,11 +4404,21 @@ impl EthrexDbHybridBackend<RocksDbChainHistory> {
         ethrexdb_cfg: &crate::store::EthrexDbConfig,
     ) -> Result<Self, StoreError> {
         let dir = path.as_ref().to_path_buf();
+        let datadir_lock: Arc<dyn std::any::Any + Send + Sync> =
+            Arc::new(crate::store::ReadOnlyDatadirLock::try_acquire_shared(&dir)?);
         let state_path = dir.join(ETHREXDB_STATE_FILENAME);
         if !path_try_exists(&state_path, "stat ethrexdb state file")? {
             return Err(StoreError::Custom(format!(
                 "ethrexdb state file missing at {}",
                 state_path.display()
+            )));
+        }
+        let manifest_path = pivot_manifest_path(&dir);
+        if path_try_exists(&manifest_path, "stat pivot installation manifest")? {
+            return Err(StoreError::Custom(format!(
+                "datadir {} has an unresolved snap-sync pivot installation manifest ({}); start and cleanly shut down the node to complete recovery before mounting read-only",
+                dir.display(),
+                manifest_path.display()
             )));
         }
 
@@ -4510,14 +4528,136 @@ impl EthrexDbHybridBackend<RocksDbChainHistory> {
         );
 
         let managed_code_path = dir.join(ETHREXDB_CODE_FILENAME);
+        let normalize_slab_path = |p: PathBuf| -> Result<PathBuf, StoreError> {
+            if p.is_absolute() {
+                Ok(p)
+            } else {
+                std::env::current_dir()
+                    .map(|cwd| cwd.join(&p))
+                    .map_err(|err| {
+                        StoreError::Custom(format!(
+                            "failed to resolve relative CodeSlab path {}: {err}",
+                            p.display()
+                        ))
+                    })
+            }
+        };
+        let persisted_code_slab: Option<(PathBuf, bool)> = history
+            .begin_read()?
+            .get(MISC_VALUES, CODE_SLAB_PATH_META_KEY)?
+            .map(|raw| -> Result<(PathBuf, bool), StoreError> {
+                let s = String::from_utf8(raw).map_err(|err| {
+                    StoreError::Custom(format!("invalid UTF-8 in persisted CodeSlab path: {err}"))
+                })?;
+                if s == CHECKPOINT_MANAGED_CODE_SLAB_SENTINEL {
+                    Ok((managed_code_path.clone(), true))
+                } else if s == MANAGED_CODE_SLAB_SENTINEL {
+                    Ok((managed_code_path.clone(), false))
+                } else if s.trim().is_empty() {
+                    Err(StoreError::Custom(
+                        "persisted CodeSlab path metadata is empty or whitespace-only".to_string(),
+                    ))
+                } else {
+                    Ok((PathBuf::from(s), false))
+                }
+            })
+            .transpose()?;
+        let code_slab_env = std::env::var("ETHREXDB_CODE_SLAB")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                ethrexdb_cfg
+                    .code_slab
+                    .map(|b| if b { "1" } else { "0" }.to_string())
+            });
+        let env_code_slab_path_raw = std::env::var("ETHREXDB_CODE_SLAB_PATH")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                ethrexdb_cfg
+                    .code_slab_path
+                    .as_deref()
+                    .and_then(|p| p.to_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string)
+            });
+        let env_code_slab_path = env_code_slab_path_raw
+            .filter(|v| !v.trim().is_empty())
+            .map(|v| normalize_slab_path(PathBuf::from(v)))
+            .transpose()?;
+        let parsed_code_slab = parse_code_slab_env(code_slab_env.as_deref())?;
+        let explicit_disable_code_slab = parsed_code_slab == Some(false);
+
+        let is_persisted_code_slab = persisted_code_slab.is_some();
+        let resolved_code_path = if let Some((ref persisted, is_checkpoint_managed)) =
+            persisted_code_slab
+        {
+            if explicit_disable_code_slab {
+                return Err(StoreError::Custom(format!(
+                    "refusing to disable EthrexDB CodeSlab on read-only mount while datadir metadata binds persisted slab {} (would hide persisted bytecodes)",
+                    persisted.display()
+                )));
+            }
+            if !is_checkpoint_managed
+                && let Some(ref requested) = env_code_slab_path
+                && requested != persisted
+            {
+                return Err(StoreError::Custom(format!(
+                    "refusing to switch ETHREXDB_CODE_SLAB_PATH on read-only mount from persisted {} to {} (would hide persisted bytecodes)",
+                    persisted.display(),
+                    requested.display()
+                )));
+            }
+            let meta = std::fs::metadata(persisted).map_err(|err| {
+                StoreError::Custom(format!(
+                    "persisted EthrexDB CodeSlab {} is missing or unreadable on disk ({err}); refusing read-only mount with hidden bytecodes",
+                    persisted.display()
+                ))
+            })?;
+            if meta.len() == 0 {
+                return Err(StoreError::Custom(format!(
+                    "persisted EthrexDB CodeSlab {} is empty/truncated (0 bytes); refusing read-only mount with hidden bytecodes",
+                    persisted.display()
+                )));
+            }
+            Some(persisted.clone())
+        } else {
+            let candidate = env_code_slab_path.unwrap_or_else(|| managed_code_path.clone());
+            let non_empty = match std::fs::metadata(&candidate) {
+                Ok(meta) => meta.len() > 0,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+                Err(err) => {
+                    return Err(StoreError::Custom(format!(
+                        "failed to stat code slab {}: {err}",
+                        candidate.display()
+                    )));
+                }
+            };
+            if explicit_disable_code_slab && non_empty {
+                return Err(StoreError::Custom(format!(
+                    "refusing to disable EthrexDB CodeSlab on read-only mount while non-empty {} exists on disk (would hide persisted bytecodes)",
+                    candidate.display()
+                )));
+            }
+            if non_empty { Some(candidate) } else { None }
+        };
+
         let mut code_slab_enabled = false;
         let mut code_slab_path = None;
-        if path_try_exists(&managed_code_path, "stat managed code slab")? {
-            state_store
-                .attach_code_slab_read_only(&managed_code_path, DEFAULT_CODE_SLAB_CACHE_BYTES)
+        if let Some(slab_path) = resolved_code_path {
+            let stats = state_store
+                .attach_code_slab_read_only(&slab_path, DEFAULT_CODE_SLAB_CACHE_BYTES)
                 .map_err(map_db_err)?;
+            if stats.truncated_tail_bytes > 0 {
+                return Err(StoreError::Custom(format!(
+                    "EthrexDB CodeSlab {} has {} truncated tail bytes (persisted={}); start and cleanly shut down the node to recover before mounting read-only",
+                    slab_path.display(),
+                    stats.truncated_tail_bytes,
+                    is_persisted_code_slab
+                )));
+            }
             code_slab_enabled = true;
-            code_slab_path = Some(managed_code_path);
+            code_slab_path = Some(slab_path);
         }
 
         let head = state_store.database().head_block();
@@ -4576,9 +4716,22 @@ impl EthrexDbHybridBackend<RocksDbChainHistory> {
             ira_recommended_override: std::sync::atomic::AtomicU8::new(0),
             auto_sflt,
             lidx_enabled,
+            read_only: true,
             page_cache_capacity_frames: AtomicUsize::new(page_cache_capacity_frames),
             hot_pages_periodic: HotPagesPeriodicGate::new(),
+            _datadir_lock: Some(datadir_lock),
         })
+    }
+
+    /// Attaches a lifetime-scoped exclusive datadir lock guard to this writable backend and its
+    /// underlying chain-history sidecar so `LOCK_EX` stays held until the backend, its sidecar,
+    /// and all escaping handles have closed.
+    pub(crate) fn set_exclusive_datadir_lock(
+        &mut self,
+        lock: Arc<dyn std::any::Any + Send + Sync>,
+    ) {
+        self.history.set_exclusive_datadir_lock(Arc::clone(&lock));
+        self._datadir_lock = Some(lock);
     }
 
     pub fn open(path: impl AsRef<Path>, block_cache_size: usize) -> Result<Self, StoreError> {
@@ -5036,8 +5189,10 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             ira_recommended_override: std::sync::atomic::AtomicU8::new(0),
             auto_sflt,
             lidx_enabled,
+            read_only: false,
             page_cache_capacity_frames: AtomicUsize::new(page_cache_capacity_frames),
             hot_pages_periodic: HotPagesPeriodicGate::new(),
+            _datadir_lock: None,
         })
     }
 
@@ -5684,6 +5839,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             verify_ms,
             fsync_ms,
             verify_merkle_after_load,
+            _datadir_lock: self._datadir_lock.clone(),
         })
     }
 
@@ -5754,6 +5910,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             staging_guard,
             max_bulk_workers,
             shard_ranges: shard_ranges.to_vec(),
+            _datadir_lock: self._datadir_lock.clone(),
         })
     }
 
@@ -5893,6 +6050,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             verify_ms: finish_ms,
             fsync_ms,
             verify_merkle_after_load: true,
+            _datadir_lock: self._datadir_lock.clone(),
         })
     }
 
@@ -6301,6 +6459,9 @@ struct EthrexDbShardedBulkSession {
     staging_guard: StagingFileGuard,
     max_bulk_workers: usize,
     shard_ranges: Vec<(u8, u8)>,
+    // Declared LAST so `session` and `staging_guard` finish closing and unlinking BEFORE
+    // releasing `.ethrex_datadir.lock` (`LOCK_EX`).
+    _datadir_lock: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 impl ShardedBulkLoadSession for EthrexDbShardedBulkSession {
@@ -6401,6 +6562,9 @@ struct StagedEthrexDbPivot {
     verify_ms: f64,
     fsync_ms: f64,
     verify_merkle_after_load: bool,
+    // Declared LAST so `new_state_store` and staging unlink guards finish BEFORE releasing
+    // `.ethrex_datadir.lock` (`LOCK_EX`).
+    _datadir_lock: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 impl StagedInlineMerkleV2Pivot for StagedEthrexDbPivot {
@@ -6428,6 +6592,9 @@ struct EthrexDbHybridReadView {
     view_cancelled: std::sync::atomic::AtomicBool,
     view_lifecycle: Mutex<bool>,
     ira_arena: std::sync::OnceLock<Arc<IraReadArena>>,
+    // Declared LAST so `history_view`, `state_snap`, `code_slab`, and `ira_arena` drop BEFORE
+    // releasing `.ethrex_datadir.lock`.
+    _datadir_lock: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 impl EthrexDbHybridReadView {
@@ -7306,6 +7473,8 @@ impl StorageReadView for EthrexDbHybridReadView {
 
 struct EthrexDbLockedView {
     state_snap: ReadSnapshot,
+    // Declared LAST so `state_snap` drops BEFORE releasing `.ethrex_datadir.lock`.
+    _datadir_lock: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 impl StorageLockedView for EthrexDbLockedView {
@@ -7313,6 +7482,18 @@ impl StorageLockedView for EthrexDbLockedView {
         self.state_snap
             .trie_db_get_with(key, |opt| opt.map(|slice| slice.to_vec()))
             .map_err(map_db_err)
+    }
+}
+
+struct EthrexDbHistoryLockedView {
+    inner: Box<dyn StorageLockedView + 'static>,
+    // Declared LAST so `inner` drops BEFORE releasing `.ethrex_datadir.lock`.
+    _datadir_lock: Option<Arc<dyn std::any::Any + Send + Sync>>,
+}
+
+impl StorageLockedView for EthrexDbHistoryLockedView {
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        self.inner.get(key)
     }
 }
 
@@ -7656,12 +7837,29 @@ impl StorageWriteBatch for EthrexDbHybridWriteBatch {
     }
 }
 
+impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
+    #[inline]
+    fn ensure_writable(&self, op: &str) -> Result<(), StoreError> {
+        if self.read_only || self.state_store().database().is_read_only() {
+            return Err(StoreError::Custom(format!(
+                "cannot {op}: EthrexDbHybridBackend opened read-only"
+            )));
+        }
+        Ok(())
+    }
+}
+
 impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
-    fn ethrexdb_database(&self) -> Option<Arc<ethrexdb::Database>> {
-        Some(self.state_store().database_arc())
+    fn read_only_ethrexdb(&self) -> Option<crate::backend::read_only::ReadOnlyEthrexDb> {
+        if !self.read_only {
+            return None;
+        }
+        crate::backend::read_only::ReadOnlyEthrexDb::new(self.state_store().database_arc())
+            .map(|handle| handle.with_lock_guard(self._datadir_lock.clone()))
     }
 
     fn clear_table(&self, table: &'static str) -> Result<(), StoreError> {
+        self.ensure_writable("clear_table")?;
         if is_ethrexdb_state_table(table) {
             return Ok(());
         }
@@ -7688,6 +7886,7 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
             view_cancelled: std::sync::atomic::AtomicBool::new(false),
             view_lifecycle: Mutex::new(false),
             ira_arena: std::sync::OnceLock::new(),
+            _datadir_lock: self._datadir_lock.clone(),
         }))
     }
 
@@ -7833,6 +8032,9 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
 
     #[inline]
     fn inline_merkle_v2_can_extend_root(&self, state_root: ethrex_common::H256) -> bool {
+        if self.read_only {
+            return false;
+        }
         let store = self.state_store();
         store.database().is_format_v2() && store.can_extend_state_root(H256(state_root.0))
     }
@@ -7876,6 +8078,9 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         block_hash: ethrex_common::H256,
         state_root: ethrex_common::H256,
     ) -> bool {
+        if self.read_only {
+            return false;
+        }
         let store = self.state_store();
         let db = store.database();
         if !db.is_format_v2() {
@@ -7916,6 +8121,9 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
 
     #[inline]
     fn inline_merkle_v2_rollback_window(&self) -> usize {
+        if self.read_only {
+            return 0;
+        }
         self.base_cfg.checkpoint_lag.unwrap_or(1)
     }
 
@@ -7955,6 +8163,7 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
 
     #[inline]
     fn lock_v2_branch_mutation(&self) -> Result<Option<std::sync::MutexGuard<'_, ()>>, StoreError> {
+        self.ensure_writable("lock_v2_branch_mutation")?;
         self.v2_branch_lock
             .lock()
             .map(Some)
@@ -8060,6 +8269,7 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         block_hash: ethrex_common::H256,
         state_root: ethrex_common::H256,
     ) -> Result<bool, StoreError> {
+        self.ensure_writable("rollback_inline_merkle_v2_if_head")?;
         let _fence = self.pub_fence.acquire_shared()?;
         let store = self.state_store();
         if !store.database().is_format_v2() {
@@ -8080,6 +8290,7 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         block_hash: ethrex_common::H256,
         state_root: ethrex_common::H256,
     ) -> Result<(), StoreError> {
+        self.ensure_writable("rollback_inline_merkle_v2_to_block")?;
         let _fence = self.pub_fence.acquire_shared()?;
         let store = self.state_store();
         if !store.database().is_format_v2() {
@@ -8093,10 +8304,12 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         &self,
         block_hash: ethrex_common::H256,
     ) -> Result<(), StoreError> {
+        self.ensure_writable("checkpoint_inline_merkle_v2_through")?;
         self.flush_or_checkpoint_canonical(Some(block_hash), false)
     }
 
     fn flush_code_slab(&self) -> Result<(), StoreError> {
+        self.ensure_writable("flush_code_slab")?;
         let _fence = self.pub_fence.acquire_shared()?;
         self.state_store().flush_code_slab().map_err(map_db_err)
     }
@@ -8110,6 +8323,7 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         accounts: BulkAccountIter<'_>,
         slot_opener: &dyn FlatStateSlotOpener,
     ) -> Result<ethrex_common::H256, StoreError> {
+        self.ensure_writable("bulk_load_inline_merkle_v2")?;
         self.bulk_load_inline_merkle_v2_inner(
             block_number,
             block_hash,
@@ -8130,6 +8344,7 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         accounts: BulkAccountIter<'_>,
         slot_opener: &dyn FlatStateSlotOpener,
     ) -> Result<ethrex_common::H256, StoreError> {
+        self.ensure_writable("bulk_load_inline_merkle_v2_staged_pivot")?;
         self.bulk_load_inline_merkle_v2_inner(
             block_number,
             block_hash,
@@ -8149,6 +8364,7 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         verify_merkle_after_load: bool,
         source: &dyn ShardedFlatStateSource,
     ) -> Result<ethrex_common::H256, StoreError> {
+        self.ensure_writable("bulk_load_inline_merkle_v2_sharded_staged_pivot")?;
         self.bulk_load_inline_merkle_v2_sharded_inner(
             block_number,
             block_hash,
@@ -8168,6 +8384,7 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         accounts: BulkAccountIter<'_>,
         slot_opener: &dyn FlatStateSlotOpener,
     ) -> Result<Box<dyn StagedInlineMerkleV2Pivot>, StoreError> {
+        self.ensure_writable("stage_inline_merkle_v2_pivot")?;
         let staged = self.stage_inline_merkle_v2_inner(
             block_number,
             block_hash,
@@ -8187,6 +8404,7 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         verify_merkle_after_load: bool,
         source: &dyn ShardedFlatStateSource,
     ) -> Result<Box<dyn StagedInlineMerkleV2Pivot>, StoreError> {
+        self.ensure_writable("stage_inline_merkle_v2_sharded_pivot")?;
         let staged = self.stage_inline_merkle_v2_sharded_inner(
             block_number,
             block_hash,
@@ -8201,6 +8419,7 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         &self,
         shard_ranges: &[(u8, u8)],
     ) -> Result<Box<dyn ShardedBulkLoadSession>, StoreError> {
+        self.ensure_writable("open_inline_merkle_v2_sharded_bulk_session")?;
         let session = self.open_inline_merkle_v2_sharded_bulk_session_inner(shard_ranges)?;
         Ok(Box::new(session))
     }
@@ -8212,6 +8431,7 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         block_hash: ethrex_common::H256,
         expected_state_root: Option<ethrex_common::H256>,
     ) -> Result<Box<dyn StagedInlineMerkleV2Pivot>, StoreError> {
+        self.ensure_writable("finish_inline_merkle_v2_sharded_bulk_session")?;
         let session = session
             .into_any()
             .downcast::<EthrexDbShardedBulkSession>()
@@ -8234,6 +8454,7 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         staged: Box<dyn StagedInlineMerkleV2Pivot>,
         keep_manifest: bool,
     ) -> Result<ethrex_common::H256, StoreError> {
+        self.ensure_writable("activate_staged_inline_merkle_v2_pivot")?;
         let staged = staged
             .into_any()
             .downcast::<StagedEthrexDbPivot>()
@@ -8249,7 +8470,9 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
 
     fn scrub_code_slab_on_disk(&self) -> Result<(), StoreError> {
         let existing_store = self.state_store();
-        existing_store.flush_code_slab().map_err(map_db_err)?;
+        if !self.read_only {
+            existing_store.flush_code_slab().map_err(map_db_err)?;
+        }
         if let Some(slab) = existing_store.code_slab() {
             slab.scrub_all().map_err(map_db_err)?;
         }
@@ -8257,6 +8480,7 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
     }
 
     fn rollback_pending_pivot_installation(&self) -> Result<(), StoreError> {
+        self.ensure_writable("rollback_pending_pivot_installation")?;
         let _swap_guard = self
             .swap_lock
             .lock()
@@ -8395,6 +8619,7 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         block_hash: ethrex_common::H256,
         state_root: ethrex_common::H256,
     ) -> Result<(), StoreError> {
+        self.ensure_writable("complete_pivot_installation")?;
         let _swap_guard = self
             .swap_lock
             .lock()
@@ -8509,6 +8734,7 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         expected_generation: Option<u64>,
         updates: &[ethrex_common::types::AccountUpdate],
     ) -> Result<V2CommitOutput, StoreError> {
+        self.ensure_writable("commit_flat_v2_block")?;
         let fence = self.pub_fence.acquire_shared()?;
         if let Some(exp) = expected_generation
             && fence.generation != exp
@@ -8646,6 +8872,7 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         block_hash: ethrex_common::H256,
         expected_generation: Option<u64>,
     ) -> Result<Box<dyn InlineMerkleV2Session + '_>, StoreError> {
+        self.ensure_writable("begin_inline_merkle_v2_session")?;
         let fence_guard = self.pub_fence.acquire_shared()?;
         if let Some(exp) = expected_generation
             && fence_guard.generation != exp
@@ -8788,6 +9015,7 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
             view_cancelled: std::sync::atomic::AtomicBool::new(false),
             view_lifecycle: Mutex::new(false),
             ira_arena: std::sync::OnceLock::new(),
+            _datadir_lock: self._datadir_lock.clone(),
         }))
     }
 
@@ -8836,10 +9064,12 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
             view_cancelled: std::sync::atomic::AtomicBool::new(false),
             view_lifecycle: Mutex::new(false),
             ira_arena: std::sync::OnceLock::new(),
+            _datadir_lock: self._datadir_lock.clone(),
         }))
     }
 
     fn begin_write(&self) -> Result<Box<dyn StorageWriteBatch + 'static>, StoreError> {
+        self.ensure_writable("begin_write")?;
         let store = self.state_store();
         let history_tx = self.history.begin_write()?;
         Ok(Box::new(EthrexDbHybridWriteBatch {
@@ -8866,12 +9096,24 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         if is_ethrexdb_state_table(table_name) {
             let store = self.state_store();
             let state_snap = store.database().begin_read(At::Head).map_err(map_db_err)?;
-            return Ok(Box::new(EthrexDbLockedView { state_snap }));
+            return Ok(Box::new(EthrexDbLockedView {
+                state_snap,
+                _datadir_lock: self._datadir_lock.clone(),
+            }));
         }
-        self.history.begin_locked(table_name)
+        let inner = self.history.begin_locked(table_name)?;
+        if let Some(lock) = &self._datadir_lock {
+            Ok(Box::new(EthrexDbHistoryLockedView {
+                inner,
+                _datadir_lock: Some(Arc::clone(lock)),
+            }))
+        } else {
+            Ok(inner)
+        }
     }
 
     fn create_checkpoint(&self, path: &Path) -> Result<(), StoreError> {
+        self.ensure_writable("create_checkpoint")?;
         // Pause and join any background `.sflt` build BEFORE taking `ckpt_lock` / `pub_fence` so
         // its sidecar save cannot deadlock against `pub_fence(exclusive)`.
         let _sflt_pause = self.auto_sflt.pause_and_join();
@@ -8962,14 +9204,17 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
     }
 
     fn flush(&self) -> Result<(), StoreError> {
+        self.ensure_writable("flush")?;
         self.flush_or_checkpoint_canonical(None, true)
     }
 
     fn sync_wal(&self) -> Result<(), StoreError> {
+        self.ensure_writable("sync_wal")?;
         self.history.sync_wal()
     }
 
     fn flush_cancellable(&self, cancel: &std::sync::atomic::AtomicBool) -> Result<(), StoreError> {
+        self.ensure_writable("flush_cancellable")?;
         // Post-snap background maintenance only needs to flush sidecar CF memtables to SSTs:
         // `complete_pivot_installation` already fsynced EthrexDB + sidecar WAL at the pivot, so
         // avoiding `ckpt_lock` / `pub_fence` / `checkpoint_through` keeps live catchup blocks and
@@ -8978,6 +9223,7 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
     }
 
     fn flush_for_shutdown(&self) -> Result<(), StoreError> {
+        self.ensure_writable("flush_for_shutdown")?;
         // 1. Non-blocking shutdown signal FIRST: permanently close future auto-sflt spawns and
         //    periodic hot-page saves, and request cooperative cancellation of any in-flight
         //    background work WITHOUT delaying the authoritative canonical durability flush below.
@@ -9053,6 +9299,7 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
     }
 
     fn compact_all_cfs(&self) -> Result<(), StoreError> {
+        self.ensure_writable("compact_all_cfs")?;
         self.flush()?;
         self.history.compact_all_cfs()
     }
@@ -9125,6 +9372,7 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         cancel: &std::sync::atomic::AtomicBool,
         on_chunk_yield: &mut dyn FnMut() -> bool,
     ) -> Result<SaveHotPagesOutcome, StoreError> {
+        self.ensure_writable("save_hot_pages_cancellable")?;
         // Check shutdown, cancellation, and cooperative deadline BEFORE taking any lock or
         // touching `state_store()` / `S3FifoPageCache`.
         if self.hot_pages_periodic.is_shutting_down()

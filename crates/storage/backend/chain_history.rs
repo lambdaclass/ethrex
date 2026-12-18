@@ -126,6 +126,11 @@ pub trait ChainHistoryStore: StorageBackend + 'static {
         table: &'static str,
         key: &[u8],
     ) -> Result<Option<Vec<u8>>, StoreError>;
+
+    /// Attaches a lifetime-scoped exclusive datadir lock guard to the underlying sidecar handle
+    /// so escaping read views or transactions cannot release `.ethrex_datadir.lock` (`LOCK_EX`)
+    /// before the sidecar fully closes.
+    fn set_exclusive_datadir_lock(&self, _lock: std::sync::Arc<dyn std::any::Any + Send + Sync>) {}
 }
 
 /// Default production [`ChainHistoryStore`] implementation backed by `RocksDBBackend`
@@ -141,6 +146,10 @@ impl ChainHistoryStore for RocksDBBackend {
 
     fn drop_obsolete_cfs(&self, dir: &Path) {
         RocksDBBackend::drop_obsolete_cfs(self, dir);
+    }
+
+    fn set_exclusive_datadir_lock(&self, lock: std::sync::Arc<dyn std::any::Any + Send + Sync>) {
+        RocksDBBackend::set_exclusive_datadir_lock(self, lock);
     }
 
     fn rebind_checkpoint_metadata(

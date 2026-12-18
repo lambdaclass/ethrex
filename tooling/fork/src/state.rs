@@ -41,16 +41,16 @@ pub struct ForkStateLayer {
     pub codes: SeededHashMap<H256, Code>,
     /// Address -> code_hash index for fast `get_account_code` fallback on RPC backends.
     pub code_owners: SeededHashMap<H256, Address>,
-    /// Optional real `ethrexdb::StateBranch` pinned at this layer (when backed by EthrexDB with
-    /// real inline Merkle state roots enabled!).
+    /// Optional real `ReadOnlyStateBranch` pinned at this layer (when backed by EthrexDB with
+    /// real inline Merkle state roots enabled!) while retaining the shared datadir lock guard.
     #[cfg(feature = "ethrexdb")]
-    pub ethrexdb_branch: Option<Arc<ethrex_storage::ethrexdb::StateBranch>>,
+    pub ethrexdb_branch: Option<Arc<ethrex_storage::ReadOnlyStateBranch>>,
 }
 
 impl ForkStateLayer {
     pub fn empty(
         #[cfg(feature = "ethrexdb")] ethrexdb_branch: Option<
-            Arc<ethrex_storage::ethrexdb::StateBranch>,
+            Arc<ethrex_storage::ReadOnlyStateBranch>,
         >,
     ) -> Arc<Self> {
         Arc::new(Self {
@@ -72,9 +72,7 @@ impl ForkStateLayer {
     pub fn with_updates(
         self: &Arc<Self>,
         updates: Vec<AccountUpdate>,
-        #[cfg(feature = "ethrexdb")] next_branch: Option<
-            Arc<ethrex_storage::ethrexdb::StateBranch>,
-        >,
+        #[cfg(feature = "ethrexdb")] next_branch: Option<Arc<ethrex_storage::ReadOnlyStateBranch>>,
     ) -> Arc<Self> {
         if updates.is_empty() {
             #[cfg(feature = "ethrexdb")]
@@ -402,7 +400,7 @@ impl ForkWorldState {
         let head_hash = head_header.hash();
 
         #[cfg(feature = "ethrexdb")]
-        let initial_branch = base.ethrexdb_database().and_then(|db| {
+        let initial_branch = base.read_only_ethrexdb().and_then(|db| {
             let limits = ethrex_storage::ethrexdb::BranchLimits {
                 max_depth: 1024,
                 max_overlay_bytes: 512 * 1024 * 1024,
@@ -759,15 +757,16 @@ impl<Inner: VmDatabase + Clone> VmDatabase for RecordingVmDb<Inner> {
     }
 }
 
-/// Apply `AccountUpdate`s to an `ethrexdb::StateBranch` to obtain a real inline Merkle `state_root`
-/// and a new immutable `Arc<StateBranch>` in microseconds!
+/// Apply `AccountUpdate`s to a `ReadOnlyStateBranch` to obtain a real inline Merkle `state_root`
+/// and a new immutable `Arc<ReadOnlyStateBranch>` in microseconds while preserving the shared
+/// datadir lock guard!
 #[cfg(feature = "ethrexdb")]
 pub fn apply_updates_to_ethrexdb_branch(
-    branch: &ethrex_storage::ethrexdb::StateBranch,
+    branch: &ethrex_storage::ReadOnlyStateBranch,
     next_height: u64,
     candidate_label: H256,
     updates: &[AccountUpdate],
-) -> Result<Arc<ethrex_storage::ethrexdb::StateBranch>, ForkError> {
+) -> Result<Arc<ethrex_storage::ReadOnlyStateBranch>, ForkError> {
     use ethrex_storage::ethrexdb::{
         AccountState as DbAcct, EMPTY_TRIE_HASH as DB_EMPTY_TRIE, EthrexAccountUpdate,
         H256 as DbH256, U256 as DbU256, build_flat_block_update_from_account_updates,

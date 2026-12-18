@@ -1449,6 +1449,12 @@ mod db_handle {
         pinned_point_read_calls: std::sync::atomic::AtomicUsize,
         #[cfg(test)]
         native_multi_get_calls: std::sync::atomic::AtomicUsize,
+        /// Optional exclusive datadir lock guard retained on writable RocksDB instances.
+        /// Declared LAST so `RocksDBHandle::drop` finishes `cancel_all_background_work(true)` and
+        /// closes the underlying `DB` BEFORE Rust drops this field and releases `LOCK_EX`.
+        /// Because `RocksDBBackend`, `RocksDBReadTx`, and escaping tries all hold
+        /// `Arc<RocksDBHandle>`, `LOCK_EX` cannot be released until the final handle drops.
+        exclusive_datadir_lock: std::sync::OnceLock<Arc<dyn std::any::Any + Send + Sync>>,
     }
 
     // SAFETY: `db` uniquely owns a heap-allocated `DBWithThreadMode<MultiThreaded>` (which is
@@ -1474,7 +1480,15 @@ mod db_handle {
                 pinned_point_read_calls: std::sync::atomic::AtomicUsize::new(0),
                 #[cfg(test)]
                 native_multi_get_calls: std::sync::atomic::AtomicUsize::new(0),
+                exclusive_datadir_lock: std::sync::OnceLock::new(),
             }
+        }
+
+        pub(super) fn set_exclusive_datadir_lock(
+            &self,
+            lock: Arc<dyn std::any::Any + Send + Sync>,
+        ) {
+            let _ = self.exclusive_datadir_lock.set(lock);
         }
 
         /// Returns and resets `(copying_point_reads, pinned_point_reads, native_multi_gets)`.
@@ -3536,6 +3550,13 @@ impl RocksDBBackend {
             range_deletes: Arc::new(range_deletes),
             batched_async_io,
         })
+    }
+
+    /// Attaches a lifetime-scoped exclusive datadir lock guard directly to the underlying
+    /// `RocksDBHandle` so `LOCK_EX` stays held until the last `Arc<RocksDBHandle>` (including
+    /// escaping `RocksDBReadTx` / `BackendTrieDB` handles) finishes closing RocksDB.
+    pub(crate) fn set_exclusive_datadir_lock(&self, lock: Arc<dyn std::any::Any + Send + Sync>) {
+        self.db.set_exclusive_datadir_lock(lock);
     }
 
     /// Opens an existing database read-only, for offline inspection.

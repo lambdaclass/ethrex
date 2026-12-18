@@ -23,7 +23,7 @@ use ethrex_p2p::sync::SyncMode;
 use ethrex_storage::error::StoreError;
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
@@ -32,7 +32,7 @@ use tracing::{error, info, warn};
 
 pub const STORAGE_META_FILENAME: &str = "ethrex_storage_meta.json";
 pub const BOOT_FAILURES_FILENAME: &str = "ethrex_boot_failures.json";
-pub const DATADIR_LOCK_FILENAME: &str = ".ethrex_datadir.lock";
+pub use ethrex_storage::{DATADIR_LOCK_FILENAME, DatadirLock};
 /// Crash-atomic transition marker written & fsynced before any DB state file is deleted, and
 /// removed only after the wipe + fresh `ethrex_storage_meta.json` write complete and are fsynced.
 pub const TRANSITION_MARKER_FILENAME: &str = ".ethrex_transition_in_progress";
@@ -41,59 +41,6 @@ pub const TRANSITION_MARKER_FILENAME: &str = ".ethrex_transition_in_progress";
 /// changes. Overridable via `ETHREX_DATA_EPOCH`.
 pub const COMPILED_DATA_EPOCH: &str = "ethrexdb-v6-default-1";
 pub const DEFAULT_MAX_BOOT_FAILURES: u32 = 3;
-
-/// Lifetime-scoped exclusive OS lock on `<datadir>/.ethrex_datadir.lock`.
-///
-/// Must be acquired before any destructive datadir recovery operation and held for the entire
-/// lifetime of the node so an overlapping startup on the same datadir can never treat lock
-/// contention as corruption or delete files underneath a live process.
-#[derive(Debug)]
-pub struct DatadirLock {
-    datadir: PathBuf,
-    _file: File,
-}
-
-impl DatadirLock {
-    pub fn try_acquire(datadir: &Path) -> Result<Self, StoreError> {
-        fs::create_dir_all(datadir).map_err(|e| {
-            StoreError::Custom(format!(
-                "failed to create datadir {} before acquiring lock: {e}",
-                datadir.display()
-            ))
-        })?;
-        let lock_path = datadir.join(DATADIR_LOCK_FILENAME);
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&lock_path)
-            .map_err(|e| {
-                StoreError::Custom(format!(
-                    "failed to open datadir lock {}: {e}",
-                    lock_path.display()
-                ))
-            })?;
-        match file.try_lock() {
-            Ok(()) => Ok(Self {
-                datadir: datadir.to_path_buf(),
-                _file: file,
-            }),
-            Err(fs::TryLockError::WouldBlock) => Err(StoreError::Custom(format!(
-                "datadir {} is already exclusively locked by another running ethrex process",
-                datadir.display()
-            ))),
-            Err(fs::TryLockError::Error(e)) => Err(StoreError::Custom(format!(
-                "failed to lock datadir {}: {e}",
-                lock_path.display()
-            ))),
-        }
-    }
-
-    pub fn datadir(&self) -> &Path {
-        &self.datadir
-    }
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StorageDatadirMeta {

@@ -12,6 +12,8 @@ pub mod in_memory;
 /// Ira Shared Physical Read Arena for EthrexDB Format v2/v6
 #[cfg(feature = "ethrexdb")]
 pub mod ira_arena;
+/// Fail-closed read-only backend wrapper for zero-write mounts
+pub mod read_only;
 /// RocksDB backend
 #[cfg(feature = "rocksdb")]
 pub mod rocksdb;

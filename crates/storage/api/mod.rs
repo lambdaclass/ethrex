@@ -755,11 +755,12 @@ pub trait StorageBackend: Debug + Send + Sync {
         Ok(())
     }
 
-    /// Returns the underlying read-only or live [`ethrexdb::Database`] handle when backed by
-    /// `EthrexDbHybridBackend`, enabling private CoW `StateBranch` forks (`7.5 ns`) with real
-    /// inline Merkle roots and `eth_getProof` witnesses.
+    /// Returns a restricted, lock-retaining read-only handle to the underlying `ethrexdb` database
+    /// when opened read-only via `EthrexDbHybridBackend::open_read_only`, enabling private CoW
+    /// `ReadOnlyStateBranch` forks (`7.5 ns`) with real inline Merkle roots and `eth_getProof`
+    /// witnesses without exposing raw database persistence APIs.
     #[cfg(feature = "ethrexdb")]
-    fn ethrexdb_database(&self) -> Option<Arc<ethrexdb::Database>> {
+    fn read_only_ethrexdb(&self) -> Option<crate::backend::read_only::ReadOnlyEthrexDb> {
         None
     }
 
