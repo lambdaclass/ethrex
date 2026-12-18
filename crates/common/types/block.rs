@@ -11,7 +11,7 @@ use crate::{
     types::{Receipt, Transaction},
 };
 use bytes::Bytes;
-use ethereum_types::Bloom;
+use ethereum_types::{Bloom, U512};
 use ethrex_crypto::{Crypto, CryptoError, NativeCrypto};
 use ethrex_rlp::{
     decode::RLPDecode,
@@ -1168,7 +1168,7 @@ impl RLPDecode for Withdrawal {
 fn check_gas_limit(gas_limit: u64, parent_gas_limit: u64) -> bool {
     let max_adjustment_delta = parent_gas_limit / GAS_LIMIT_ADJUSTMENT_FACTOR;
 
-    gas_limit < parent_gas_limit + max_adjustment_delta
+    u128::from(gas_limit) < u128::from(parent_gas_limit) + u128::from(max_adjustment_delta)
         && gas_limit > parent_gas_limit - max_adjustment_delta
         && gas_limit >= GAS_LIMIT_MINIMUM
 }
@@ -1188,10 +1188,13 @@ pub fn calculate_base_fee_per_blob_gas(parent_excess_blob_gas: u64, update_fract
     .unwrap_or_default()
 }
 
-/// Approximates factor * e ** (numerator / denominator) using Taylor expansion
-/// https://eips.ethereum.org/EIPS/eip-4844#helpers
-/// 400_000_000 numerator is the limit for this operation to work with U256,
-/// it will overflow with a larger numerator
+/// Approximates `factor * e ** (numerator / denominator)` using Taylor expansion
+/// (`https://eips.ethereum.org/EIPS/eip-4844#helpers`).
+///
+/// Uses a native `u128` fast path for normal values and falls back to exact `U512`
+/// intermediates so every mathematically representable `U256` result succeeds without
+/// premature intermediate overflow (matching EELS and `ethrex-guest-v2`), returning `Err`
+/// if and only if `denominator == 0` or the true result exceeds `U256::MAX`.
 pub fn fake_exponential(
     factor: U256,
     numerator: U256,
@@ -1205,8 +1208,8 @@ pub fn fake_exponential(
         return Ok(factor);
     }
 
-    // Fast path using native u128 arithmetic (avoids software U256::div_mod on every
-    // Taylor iteration). Falls back to exact U256 math on any intermediate u128 overflow.
+    // Fast path using native u128 arithmetic (avoids multi-word div_mod on every
+    // Taylor iteration). Falls back to exact U512 math on any intermediate u128 overflow.
     if factor <= U256::from(u128::MAX) && numerator <= U256::from(u128::MAX) {
         let factor_u128 = factor.as_u128();
         let numerator_u128 = numerator.as_u128();
@@ -1244,40 +1247,56 @@ pub fn fake_exponential(
         }
     }
 
-    let mut output: U256 = U256::zero();
-    let denominator_u256: U256 = denominator.into();
-
-    // Initial multiplication: factor * denominator
-    let mut numerator_accum = factor
-        .checked_mul(denominator_u256)
-        .ok_or(FakeExponentialError::CheckedMul)?;
-
-    let mut denominator_by_i = denominator_u256;
+    // Exact U512 fallback: since `denominator <= u64::MAX`,
+    // `max_output = (U256::MAX + 1) * denominator < 2^320` fits comfortably in `U512`, and
+    // any `U512` overflow of `numerator_accum * numerator` proves the next term exceeds
+    // `(U256::MAX + 1) * denominator` (so the exact result strictly exceeds `U256::MAX`).
+    let denominator_u512 = U512::from(denominator);
+    let numerator_u512 = U512::from(numerator);
+    #[expect(
+        clippy::arithmetic_side_effects,
+        reason = "denominator <= u64::MAX and factor <= U256::MAX, so both products are < 2^320 < 2^512"
+    )]
+    let max_output = (U512::from(U256::MAX) + U512::one()) * denominator_u512;
+    let mut output = U512::zero();
+    #[expect(
+        clippy::arithmetic_side_effects,
+        reason = "factor <= U256::MAX and denominator <= u64::MAX, so product < 2^320 < 2^512"
+    )]
+    let mut numerator_accum = U512::from(factor) * denominator_u512;
+    let mut denominator_by_i = denominator_u512;
 
     #[expect(
         clippy::arithmetic_side_effects,
-        reason = "division can't overflow since denominator is not 0"
+        reason = "denominator_by_i is strictly positive and non-zero"
     )]
     {
         while !numerator_accum.is_zero() {
-            // Safe addition to output
             output = output
                 .checked_add(numerator_accum)
                 .ok_or(FakeExponentialError::CheckedAdd)?;
-
-            // Safe multiplication and division within loop
+            if output >= max_output {
+                return Err(FakeExponentialError::CheckedAdd);
+            }
             numerator_accum = numerator_accum
-                .checked_mul(numerator)
+                .checked_mul(numerator_u512)
                 .ok_or(FakeExponentialError::CheckedMul)?
                 / denominator_by_i;
-
-            // denominator comes from a u64 value, will never overflow before other variables.
-            denominator_by_i += denominator_u256;
+            denominator_by_i = denominator_by_i
+                .checked_add(denominator_u512)
+                .ok_or(FakeExponentialError::CheckedAdd)?;
         }
 
-        output
-            .checked_div(denominator.into())
-            .ok_or(FakeExponentialError::CheckedDiv)
+        let quotient = output / denominator_u512;
+        if quotient.0[4] != 0 || quotient.0[5] != 0 || quotient.0[6] != 0 || quotient.0[7] != 0 {
+            return Err(FakeExponentialError::CheckedAdd);
+        }
+        Ok(U256([
+            quotient.0[0],
+            quotient.0[1],
+            quotient.0[2],
+            quotient.0[3],
+        ]))
     }
 }
 
@@ -1304,11 +1323,14 @@ pub fn calculate_base_fee_per_gas(
 ) -> Option<u64> {
     // Check gas limit, if the check passes we can also rest assured that none of the
     // following divisions will have zero as a divider
-    if !check_gas_limit(block_gas_limit, parent_gas_limit) {
+    if elasticity_multiplier == 0 || !check_gas_limit(block_gas_limit, parent_gas_limit) {
         return None;
     }
 
     let parent_gas_target = parent_gas_limit / elasticity_multiplier;
+    if parent_gas_target == 0 {
+        return None;
+    }
 
     match parent_gas_used.cmp(&parent_gas_target) {
         Ordering::Equal => Some(parent_base_fee_per_gas),
@@ -1440,7 +1462,7 @@ pub fn validate_block_header(
         return Err(InvalidBlockHeaderError::TimestampNotGreaterThanParent);
     }
 
-    if header.number != parent_header.number + 1 {
+    if parent_header.number.checked_add(1) != Some(header.number) {
         return Err(InvalidBlockHeaderError::BlockNumberNotOneGreater);
     }
 
@@ -1644,12 +1666,15 @@ fn validate_excess_blob_gas(
     parent_header: &BlockHeader,
     chain_config: &ChainConfig,
 ) -> Result<(), InvalidBlockHeaderError> {
-    let expected_excess_blob_gas = chain_config
-        .get_fork_blob_schedule(header.timestamp)
-        .map(|schedule| {
-            calc_excess_blob_gas(parent_header, schedule, chain_config.fork(header.timestamp))
-        })
-        .unwrap_or_default();
+    let expected_excess_blob_gas = match chain_config.get_fork_blob_schedule(header.timestamp) {
+        Some(schedule) => checked_calc_excess_blob_gas(
+            parent_header,
+            schedule,
+            chain_config.fork(header.timestamp),
+        )
+        .ok_or(InvalidBlockHeaderError::ExcessBlobGasIncorrect)?,
+        None => 0,
+    };
     if header
         .excess_blob_gas
         .is_none_or(|header_excess_blob_gas| header_excess_blob_gas != expected_excess_blob_gas)
@@ -1659,31 +1684,64 @@ fn validate_excess_blob_gas(
     Ok(())
 }
 
-pub fn calc_excess_blob_gas(parent: &BlockHeader, schedule: ForkBlobSchedule, fork: Fork) -> u64 {
+/// Checked EIP-4844 / EIP-7918 `excess_blob_gas` calculation matching Osaka EELS (`U64`
+/// checked intermediates) and `ethrex-guest-v2`: returns `None` on intermediate or final `u64`
+/// overflow, or when an EIP-7918 schedule parameter required for the calculation is invalid
+/// (`base_fee_update_fraction == 0`, `max == 0`, or `max < target`).
+pub fn checked_calc_excess_blob_gas(
+    parent: &BlockHeader,
+    schedule: ForkBlobSchedule,
+    fork: Fork,
+) -> Option<u64> {
     let parent_blob_gas_used = parent.blob_gas_used.unwrap_or_default();
     let parent_base_fee_per_gas = parent.base_fee_per_gas.unwrap_or_default();
     let parent_excess_blob_gas = parent.excess_blob_gas.unwrap_or_default();
 
-    let excess_blob_gas = parent_excess_blob_gas + parent_blob_gas_used;
-    let target_blob_gas_per_block = (schedule.target * GAS_PER_BLOB) as u64;
+    // Match Osaka EELS (`U64`) and `guest-program-v2` checked intermediate arithmetic.
+    let excess_blob_gas = parent_excess_blob_gas.checked_add(parent_blob_gas_used)?;
+    let target_blob_gas_per_block =
+        u64::from(schedule.target).checked_mul(u64::from(GAS_PER_BLOB))?;
     if excess_blob_gas < target_blob_gas_per_block {
-        return 0;
+        return Some(0);
     }
 
-    if fork >= Fork::Osaka
-        && U256::from(BLOB_BASE_COST) * U256::from(parent_base_fee_per_gas)
-            > (U256::from(GAS_PER_BLOB))
-                * calculate_base_fee_per_blob_gas(
-                    parent_excess_blob_gas,
-                    schedule.base_fee_update_fraction,
-                )
-    {
-        return parent_excess_blob_gas
-            + parent_blob_gas_used * (schedule.max as u64 - schedule.target as u64)
-                / schedule.max as u64;
+    if fork >= Fork::Osaka {
+        // EIP-7918: BLOB_BASE_COST * parent_base_fee_per_gas > GAS_PER_BLOB * blob_base_fee.
+        // Because `parent_base_fee_per_gas` is `u64`, `base_blob_tx_price < 2^77`.
+        // Whenever `fake_exponential(1, parent_excess_blob_gas, update_fraction)` overflows
+        // `U256` (intermediate `accum * numerator >= 2^256`, which only happens once the
+        // exponent exceeds ~128 so `blob_base_fee > e^128 > 2^184`), or when
+        // `GAS_PER_BLOB * blob_base_fee >= 2^256`, the true mathematical `target_blob_gas_price`
+        // strictly exceeds `2^77 > base_blob_tx_price`, so reserve pricing does NOT apply (`false`).
+        if schedule.base_fee_update_fraction == 0 {
+            return None;
+        }
+        let base_blob_tx_price = U256::from(BLOB_BASE_COST) * U256::from(parent_base_fee_per_gas);
+        let reserve_price_applies = match fake_exponential(
+            U256::from(MIN_BASE_FEE_PER_BLOB_GAS),
+            U256::from(parent_excess_blob_gas),
+            schedule.base_fee_update_fraction,
+        ) {
+            Ok(blob_base_fee) => U256::from(GAS_PER_BLOB)
+                .checked_mul(blob_base_fee)
+                .is_some_and(|target_price| base_blob_tx_price > target_price),
+            Err(_) => false,
+        };
+        if reserve_price_applies {
+            if schedule.max == 0 || schedule.max < schedule.target {
+                return None;
+            }
+            let delta = u64::from(schedule.max - schedule.target);
+            let scaled = parent_blob_gas_used.checked_mul(delta)? / u64::from(schedule.max);
+            return parent_excess_blob_gas.checked_add(scaled);
+        }
     }
 
-    excess_blob_gas - target_blob_gas_per_block
+    Some(excess_blob_gas - target_blob_gas_per_block)
+}
+
+pub fn calc_excess_blob_gas(parent: &BlockHeader, schedule: ForkBlobSchedule, fork: Fork) -> u64 {
+    checked_calc_excess_blob_gas(parent, schedule, fork).unwrap_or(u64::MAX)
 }
 
 #[cfg(test)]
@@ -2622,5 +2680,176 @@ mod test {
                 "OrderedTrie compute_transactions_root diverged from reference MPT at count={count}"
             );
         }
+    }
+
+    #[test]
+    fn test_eip7918_excess_blob_gas_high_fee_never_flips_or_panics() {
+        let schedule = ForkBlobSchedule {
+            base_fee_update_fraction: 5_007_716,
+            target: 6,
+            max: 9,
+        };
+        let g = u64::from(GAS_PER_BLOB);
+        let target_gas = u64::from(schedule.target) * g;
+        // Use non-max blob count (7 blobs != max=9) so normal branch (E + 7G - 6G = E + G)
+        // and reserve branch (E + floor(7G * 3 / 9) = E + floor(7G / 3)) are STRICTLY DISTINCT!
+        let used_7 = 7 * g;
+        let normal_delta = used_7 - target_gas; // +1 * G = 131_072
+        let reserve_delta = (used_7 * 3) / 9; // 305_834 != 131_072
+        assert_ne!(normal_delta, reserve_delta);
+
+        // 1. Exact EIP-7918 crossover at excess = 0 (blob_fee = 1 -> GAS_PER_BLOB * 1 = 131_072 = 8192 * 16):
+        //    base_fee == 16 -> normal branch; base_fee == 17 -> reserve branch!
+        let parent_bf16 = BlockHeader {
+            excess_blob_gas: Some(0),
+            blob_gas_used: Some(used_7),
+            base_fee_per_gas: Some(16),
+            ..Default::default()
+        };
+        let parent_bf17 = BlockHeader {
+            excess_blob_gas: Some(0),
+            blob_gas_used: Some(used_7),
+            base_fee_per_gas: Some(17),
+            ..Default::default()
+        };
+        assert_eq!(
+            checked_calc_excess_blob_gas(&parent_bf16, schedule, Fork::Osaka),
+            Some(normal_delta)
+        );
+        assert_eq!(
+            checked_calc_excess_blob_gas(&parent_bf17, schedule, Fork::Osaka),
+            Some(reserve_delta)
+        );
+
+        // 2. Genuine `GAS_PER_BLOB.checked_mul(blob_base_fee) == None` branch on the REAL Osaka
+        //    schedule (`excess = 850_000_000`): `fake_exponential` SUCCEEDS (`Ok(fee)`) in `U256`
+        //    with `fee > U256::MAX / GAS_PER_BLOB`, so `GAS_PER_BLOB * fee` overflows `U256`!
+        let exp_osaka_high = fake_exponential(
+            U256::from(MIN_BASE_FEE_PER_BLOB_GAS),
+            U256::from(850_000_000u64),
+            schedule.base_fee_update_fraction,
+        )
+        .expect("fake_exponential(1, 850_000_000, 5_007_716) must succeed in U256");
+        assert!(
+            U256::from(GAS_PER_BLOB)
+                .checked_mul(exp_osaka_high)
+                .is_none(),
+            "prerequisite: GAS_PER_BLOB * exp_osaka_high must overflow U256"
+        );
+        let parent_mul_ovf = BlockHeader {
+            excess_blob_gas: Some(850_000_000),
+            blob_gas_used: Some(used_7),
+            base_fee_per_gas: Some(u64::MAX),
+            ..Default::default()
+        };
+        assert_eq!(
+            checked_calc_excess_blob_gas(&parent_mul_ovf, schedule, Fork::Osaka),
+            Some(850_000_000 + normal_delta)
+        );
+
+        // 3. Genuine `fake_exponential` U256 overflow (`Err`) on Osaka schedule:
+        //    previously `.unwrap_or_default()` returned 0 and inverted EIP-7918 into reserve branch!
+        assert!(
+            fake_exponential(
+                U256::from(MIN_BASE_FEE_PER_BLOB_GAS),
+                U256::from(1_000_000_000u64),
+                schedule.base_fee_update_fraction,
+            )
+            .is_err()
+        );
+        let parent_huge = BlockHeader {
+            excess_blob_gas: Some(1_000_000_000),
+            blob_gas_used: Some(used_7),
+            base_fee_per_gas: Some(1_000_000_000),
+            ..Default::default()
+        };
+        assert_eq!(
+            checked_calc_excess_blob_gas(&parent_huge, schedule, Fork::Osaka),
+            Some(1_000_000_000 + normal_delta)
+        );
+
+        // 4. Intermediate `u64` overflow in `parent_excess + parent_blob_gas_used` MUST return None
+        //    even though subtracting `target_gas` (786_432) from `(u64::MAX - 10) + 20` would fit
+        //    back in `u64` in infinite precision (matching Osaka EELS `U64` & guest-v2!).
+        let parent_interm_ovf = BlockHeader {
+            excess_blob_gas: Some(u64::MAX - 10),
+            blob_gas_used: Some(20),
+            base_fee_per_gas: Some(1),
+            ..Default::default()
+        };
+        assert_eq!(
+            checked_calc_excess_blob_gas(&parent_interm_ovf, schedule, Fork::Osaka),
+            None
+        );
+
+        // 5. Intermediate `u64` overflow in `parent_blob_gas_used * (max - target)` on reserve branch
+        //    MUST return None (matching EELS & guest-v2!).
+        let parent_mul_delta_ovf = BlockHeader {
+            excess_blob_gas: Some(0),
+            blob_gas_used: Some(u64::MAX / 2),
+            base_fee_per_gas: Some(100),
+            ..Default::default()
+        };
+        assert_eq!(
+            checked_calc_excess_blob_gas(&parent_mul_delta_ovf, schedule, Fork::Osaka),
+            None
+        );
+    }
+
+    #[test]
+    fn test_check_gas_limit_and_base_fee_boundaries_never_overflow_or_panic() {
+        // Near u64::MAX: `parent_gas_limit + max_adjustment_delta` exceeds u64::MAX, so any
+        // `gas_limit > parent_gas_limit - delta` fits below the mathematical upper bound.
+        assert!(check_gas_limit(u64::MAX, u64::MAX - 10));
+        assert_eq!(
+            calculate_base_fee_per_gas(u64::MAX, u64::MAX - 10, (u64::MAX - 10) / 2, 100, 2),
+            Some(100)
+        );
+        // Hostile zero elasticity must return None.
+        assert_eq!(
+            calculate_base_fee_per_gas(30_000_000, 30_000_000, 0, 100, 0),
+            None
+        );
+        // Valid parent/child gas_limit pair (`check_gas_limit(5000, 5000) == true`) with
+        // `elasticity_multiplier > parent_gas_limit` genuinely exercises `parent_gas_target == 0` guard!
+        assert!(check_gas_limit(5_000, 5_000));
+        assert_eq!(
+            calculate_base_fee_per_gas(5_000, 5_000, 0, 100, 5_001),
+            None
+        );
+    }
+
+    #[test]
+    fn fake_exponential_high_excess_matches_eels_and_guest_v2() {
+        // Amsterdam update fraction (`11_684_671`) reference vectors from EELS / guest-program-v2
+        // that previously failed prematurely on `U256` intermediate overflow even though the true
+        // EIP-4844 blob base fee fits in `U256`!
+        const AMS_FRAC: u64 = 11_684_671;
+        assert_eq!(
+            fake_exponential(U256::one(), U256::from(2_000_000_000u64), AMS_FRAC),
+            Ok(U256::from_str_radix(
+                "7a9f19b74dbc094c6231e23741ccee6aef097c08e70dba49dded7f703d1dc9",
+                16
+            )
+            .expect("hex"))
+        );
+        assert_eq!(
+            fake_exponential(U256::one(), U256::from(2_040_997_583u64), AMS_FRAC),
+            Ok(U256::from_str_radix(
+                "ffffff7684092a7f6bcd745ba5121492190a763bdb8f404769d70926ee50327",
+                16
+            )
+            .expect("hex"))
+        );
+        assert_eq!(
+            fake_exponential(U256::one(), U256::from(2_040_997_584u64), AMS_FRAC),
+            Ok(U256::from_str_radix(
+                "1000000e618c1d68663bd3d04834805a0bac366b2cace7628dbd3fc583e60f15",
+                16
+            )
+            .expect("hex"))
+        );
+        // True result exceeds `U256::MAX` -> cleanly returns Err without hanging.
+        assert!(fake_exponential(U256::one(), U256::from(3_000_000_000u64), AMS_FRAC).is_err());
     }
 }
