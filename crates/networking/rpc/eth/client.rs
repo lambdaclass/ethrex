@@ -431,7 +431,9 @@ mod tests {
     }
 
     /// On a Hegota chain `eth_config` lists the nine system contracts of the fork,
-    /// with EIP-8483's post-quantum registration predeploys at their addresses.
+    /// with EIP-8483's post-quantum registration predeploys at their addresses. The
+    /// leanXMSS verifier the predeploys call is not a system contract, so it is not
+    /// listed.
     #[tokio::test]
     async fn eth_config_lists_the_hegota_system_contracts() {
         let genesis: ethrex_common::types::Genesis =
@@ -453,15 +455,20 @@ mod tests {
         for (name, address) in [
             (
                 "VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS",
-                "0x0000a087e18201adfab5f03b33cb571f7e158344",
+                "0x8874c93c00294137fc7f76089058d1cdf40a8483",
             ),
             (
                 "BUILDER_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS",
-                "0x00001d225e8c1148b8f9c412a514727f9808ee20",
+                "0xb02e5e352e1abbd14ebb6968110cac90270b8483",
             ),
         ] {
             assert_eq!(contracts[name], serde_json::json!(address), "{name}");
         }
+        let verifier = serde_json::json!("0x0435cdb9d078c10dd7bf49838f916c1a260c8483");
+        assert!(
+            contracts.values().all(|address| *address != verifier),
+            "{contracts:?}"
+        );
     }
 
     /// The snap-sync pivot reads the forkchoice head under a lock; `eth_syncing` must

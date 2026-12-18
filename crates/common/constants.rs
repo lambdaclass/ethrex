@@ -107,3 +107,10 @@ pub const TX_MAX_TOTAL_GAS_LIMIT_AMSTERDAM: u64 = u32::MAX as u64; // 4,294,967,
 /// GAS_BLOCK_ACCESS_LIST_ITEM: a flat per-item charge, independent of the
 /// EIP-8038 access-list repricing.
 pub const BAL_ITEM_COST: u64 = 2000;
+
+// === EIP-8483 BAL size cap allowance ===
+/// BAL_SYSTEM_ITEMS: block access list items allowed on top of the
+/// `gas_limit / BAL_ITEM_COST` the block gas limit pays for, from the fork that
+/// activates EIP-8483. They absorb the items of system calls, which pay no block
+/// gas; the largest is a full dequeue of both post-quantum registration queues.
+pub const BAL_SYSTEM_ITEMS: u64 = 12_000;
