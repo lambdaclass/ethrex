@@ -3933,6 +3933,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "ethrex-gigagas-bench"
+version = "33.0.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "clap",
+ "ethrex-blockchain",
+ "ethrex-common",
+ "ethrex-crypto",
+ "ethrex-storage",
+ "ethrex-vm",
+ "rayon",
+ "secp256k1 0.30.0",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "ethrex-guest-program"
 version = "33.0.0"
 dependencies = [
