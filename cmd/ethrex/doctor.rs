@@ -31,8 +31,9 @@ use crate::{
         resolve_tokio_thread_count_override,
     },
     initializers::{
-        get_network, has_legacy_unsuffixed_db, validate_external_code_slab_collisions_with_config,
+        get_network, has_legacy_unsuffixed_db, validate_external_code_slab_collisions_with_stream,
         validate_l1_network_addrs, validate_reserved_identity_and_ipc_paths_readonly,
+        validate_stream_socket_paths_readonly,
     },
     labs_self_heal::{
         DatadirTransitionAssessment, ExpectedDbIdentity, assess_datadir_transition_readonly,
@@ -460,15 +461,44 @@ pub fn collect_doctor_report(inputs: &DoctorInputs) -> DoctorReport {
         }
     };
 
-    // Deterministic read-only startup storage, identity, and IPC preflight checks:
-    if !clap_fallback_empty_opts
-        && let Err(err) = validate_reserved_identity_and_ipc_paths_readonly(
+    let effective_stream_socket = if !clap_fallback_empty_opts && effective_opts.stream_enabled {
+        if in_memory && effective_opts.stream_socket.is_none() {
+            config_errors.push(
+                "--stream.enabled with --datadir memory requires an explicit --stream.socket path"
+                    .to_string(),
+            );
+            None
+        } else {
+            Some(
+                effective_opts
+                    .stream_socket
+                    .clone()
+                    .unwrap_or_else(|| assessment_datadir.join("ethrex-stream.sock")),
+            )
+        }
+    } else {
+        None
+    };
+
+    // Deterministic read-only startup storage, identity, IPC, and Streams preflight checks:
+    if !clap_fallback_empty_opts {
+        if let Err(err) = validate_reserved_identity_and_ipc_paths_readonly(
             assessment_datadir,
             &effective_opts.authrpc_jwtsecret,
             effective_opts.ipc_path.as_deref(),
-        )
-    {
-        config_errors.push(format!("{err:#}"));
+        ) {
+            config_errors.push(format!("{err:#}"));
+        }
+        if let Some(stream_socket) = effective_stream_socket.as_deref()
+            && let Err(err) = validate_stream_socket_paths_readonly(
+                assessment_datadir,
+                &effective_opts.authrpc_jwtsecret,
+                effective_opts.ipc_path.as_deref(),
+                stream_socket,
+            )
+        {
+            config_errors.push(format!("{err:#}"));
+        }
     }
     if let Some(cache_size) = effective_opts.rocksdb_block_cache_size
         && let Err(err) = ethrex_storage::validate_rocksdb_block_cache_size(cache_size)
@@ -483,10 +513,11 @@ pub fn collect_doctor_report(inputs: &DoctorInputs) -> DoctorReport {
         ) {
             config_errors.push(format!("{err}"));
         }
-        if let Err(err) = validate_external_code_slab_collisions_with_config(
+        if let Err(err) = validate_external_code_slab_collisions_with_stream(
             assessment_datadir,
             &effective_opts.authrpc_jwtsecret,
             effective_opts.ipc_path.as_deref(),
+            effective_stream_socket.as_deref(),
             ethrexdb_cfg,
         ) {
             config_errors.push(format!("{err:#}"));

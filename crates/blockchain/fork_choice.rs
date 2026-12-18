@@ -118,6 +118,29 @@ pub async fn apply_fork_choice(
     .await
 }
 
+/// Applies fork choice while notifying the provided [`Blockchain`] (mempool maintenance + optional
+/// Ethrex Streams). Used by `debug_setHead` so manual head rewinds emit canonical stream events.
+pub async fn apply_fork_choice_for_blockchain(
+    blockchain: &Blockchain,
+    head_hash: H256,
+    safe_hash: H256,
+    finalized_hash: H256,
+    max_reorg_depth: Option<u64>,
+) -> Result<BlockHeader, InvalidForkChoice> {
+    apply_fork_choice_with_hook(
+        &blockchain.storage,
+        head_hash,
+        None,
+        safe_hash,
+        finalized_hash,
+        max_reorg_depth,
+        Some(blockchain),
+        false,
+        None,
+    )
+    .await
+}
+
 async fn acquire_store_fcu_guard(
     store: &Store,
     deadline: Option<tokio::time::Instant>,
@@ -576,17 +599,26 @@ async fn apply_fork_choice_with_hook(
         return Err(InvalidForkChoice::StateNotReachable);
     }
 
-    // Finished all validations. Invalidate any in-flight mempool maintenance for the old
-    // canonical head right before committing the new head (never on rejected FCUs), and
-    // restore any queued sweep if the DB write fails and rolls back the head.
+    // Finished all validations. Prepare optional canonical stream callback BEFORE mutating
+    // canonical mappings (zero work when `--stream.enabled` is off; infallible so stream errors
+    // can never abort FCU or bypass v2 rollback), and invalidate any in-flight mempool maintenance
+    // for the old canonical head right before committing.
+    let (on_stream_committed, stream_notified) = make_stream_commit_callback(
+        before_commit.and_then(Blockchain::stream_hub),
+        store,
+        Some(latest),
+        canonical_link_height,
+        (head.number, head_hash),
+        &new_canonical_blocks,
+    );
     let saved_maintenance =
         before_commit.map(Blockchain::invalidate_fcu_pool_maintenance_returning_pending);
 
-    // Pass `safe_commit_quiesce` into the blocking commit task so failure restoration runs
-    // inside `Store::lock_fcu` (both serialized against subsequent reorgs and cancellation-safe
-    // if this future is dropped mid-commit).
+    // Pass `safe_commit_quiesce` and `on_stream_committed` into the blocking commit task so
+    // failure restoration and ordered stream enqueueing BOTH run inside `Store::lock_fcu` (both
+    // serialized against subsequent reorgs and cancellation-safe if this future is dropped).
     if let Err(err) = store
-        .forkchoice_update_locked_with_head_and_quiesce(
+        .forkchoice_update_locked_with_head_quiesce_and_stream(
             fcu_guard,
             new_canonical_blocks,
             head.number,
@@ -596,6 +628,8 @@ async fn apply_fork_choice_with_hook(
             finalized_res.map(|h| h.number),
             None,
             safe_commit_quiesce,
+            on_stream_committed,
+            stream_notified,
         )
         .await
     {
@@ -1565,10 +1599,18 @@ async fn reorg_apply_deep(
             } else {
                 None
             };
+            let (on_stream_committed, stream_notified) = make_stream_commit_callback(
+                blockchain.stream_hub(),
+                store,
+                None,
+                pivot_number,
+                (head.number, head_hash),
+                &new_canonical_blocks,
+            );
             let (saved_gen, saved_pending) =
                 blockchain.invalidate_fcu_pool_maintenance_returning_pending();
             if let Err(err) = store
-                .forkchoice_update_locked_with_marker(
+                .forkchoice_update_locked_with_marker_callback_and_stream(
                     fcu_guard,
                     new_canonical_blocks,
                     head.number,
@@ -1576,6 +1618,10 @@ async fn reorg_apply_deep(
                     safe_res.map(|h| h.number),
                     finalized_res.map(|h| h.number),
                     None,
+                    None,
+                    None,
+                    on_stream_committed,
+                    stream_notified,
                 )
                 .await
             {
@@ -1808,6 +1854,15 @@ async fn reorg_apply_deep(
         return Err(InvalidForkChoice::Syncing);
     }
 
+    let (on_stream_committed, stream_notified) = make_stream_commit_callback(
+        blockchain.stream_hub(),
+        store,
+        None,
+        pivot_number,
+        (head.number, head_hash),
+        &new_canonical_blocks,
+    );
+
     // Invalidate any in-flight mempool maintenance right before committing the reorged head,
     // restoring any pending sweep if the DB commit fails.
     let (saved_gen, saved_pending) = blockchain.invalidate_fcu_pool_maintenance_returning_pending();
@@ -1830,6 +1885,10 @@ async fn reorg_apply_deep(
                 error!(error = %e, "deep-reorg: abort_reorg failed after commit error");
             }
         }
+    });
+
+    let _stream_arm_guard = (on_stream_committed.is_some() || stream_notified).then(|| {
+        store.arm_locked_fcu_stream_notification(&fcu_guard, on_stream_committed, stream_notified)
     });
 
     if let Err(err) = store
@@ -2128,6 +2187,143 @@ fn map_chain_error_for_fcu(err: ChainError, last_valid_hash: H256) -> InvalidFor
             InvalidForkChoice::StoreError(StoreError::Custom(msg))
         }
     }
+}
+
+fn make_stream_commit_callback(
+    hub: Option<&Arc<crate::streams::StreamHub>>,
+    store: &Store,
+    known_old_latest: Option<BlockNumber>,
+    common_ancestor_number: BlockNumber,
+    new_head: (BlockNumber, BlockHash),
+    new_canonical_blocks: &[(BlockNumber, BlockHash)],
+) -> (Option<Box<dyn FnOnce() + Send + 'static>>, bool) {
+    let Some(hub) = hub else {
+        return (None, false);
+    };
+    let old_latest = known_old_latest.or_else(|| store.get_latest_block_number().ok());
+    let transition = prepare_stream_transition(
+        store,
+        old_latest,
+        common_ancestor_number,
+        new_head,
+        new_canonical_blocks,
+        hub.config().buffer_blocks,
+    );
+    match transition {
+        Some(transition) => {
+            let hub_clone = Arc::clone(hub);
+            (
+                Some(Box::new(move || {
+                    hub_clone.enqueue_transition(transition);
+                })),
+                true,
+            )
+        }
+        // Safe/finalized-only reaffirmation on unchanged canonical head: leave callback `None` so
+        // `Store`'s unchanged-FCU fast path stays enabled, while marking `stream_notified = true`
+        // so the external commit hook does not spuriously invalidate continuity.
+        None => (None, true),
+    }
+}
+
+/// Prepares a canonical stream transition descriptor infallibly: any missing canonical mapping,
+/// storage read error, or transition whose reverted + committed block count exceeds
+/// `max_transition_blocks` degrades immediately to `PendingStreamTransition::Invalidate` (fail-
+/// closed for subscribers) in O(1) without copying/sorting large branches and NEVER alters FCU.
+fn prepare_stream_transition(
+    store: &Store,
+    old_latest: Option<BlockNumber>,
+    common_ancestor_number: BlockNumber,
+    new_head: (BlockNumber, BlockHash),
+    new_canonical_blocks: &[(BlockNumber, BlockHash)],
+    max_transition_blocks: usize,
+) -> Option<crate::streams::PendingStreamTransition> {
+    use crate::streams::PendingStreamTransition;
+
+    let Some(old_latest) = old_latest else {
+        return Some(PendingStreamTransition::Invalidate {
+            new_head: Some(new_head),
+            reason: "failed to read prior canonical head height",
+        });
+    };
+
+    // Bound BOTH reverted and committed branch lengths BEFORE cloning, sorting, or querying
+    // canonical hashes so huge transitions degrade in O(1) on the FCU thread.
+    let reorg_depth = old_latest.saturating_sub(common_ancestor_number);
+    let committed_upper = new_head.0.saturating_sub(common_ancestor_number);
+    if reorg_depth.saturating_add(committed_upper) > max_transition_blocks as u64
+        || new_canonical_blocks.len() > max_transition_blocks.saturating_add(1)
+    {
+        return Some(PendingStreamTransition::Invalidate {
+            new_head: Some(new_head),
+            reason: "canonical transition exceeds stream buffer capacity",
+        });
+    }
+
+    let expected_prev_head = match store.get_canonical_block_hash_sync(old_latest) {
+        Ok(Some(hash)) => Some((old_latest, hash)),
+        _ => {
+            return Some(PendingStreamTransition::Invalidate {
+                new_head: Some(new_head),
+                reason: "missing prior canonical head hash",
+            });
+        }
+    };
+
+    let mut committed: Vec<(BlockNumber, BlockHash)> = new_canonical_blocks.to_vec();
+    // `find_link_with_canonical_chain` returns non-canonical ancestors strictly below `new_head`,
+    // whereas `forkchoice_update_locked_*` commits `new_head` alongside `new_canonical_blocks`.
+    // Include `new_head` whenever it lies above the shared canonical ancestor.
+    if new_head.0 > common_ancestor_number && !committed.contains(&new_head) {
+        committed.push(new_head);
+    }
+    committed.sort_by_key(|(num, _)| *num);
+    committed.dedup();
+    if reorg_depth.saturating_add(committed.len() as u64) > max_transition_blocks as u64 {
+        return Some(PendingStreamTransition::Invalidate {
+            new_head: Some(new_head),
+            reason: "canonical transition exceeds stream buffer capacity",
+        });
+    }
+
+    if reorg_depth > 0 {
+        let common_ancestor_hash = match store.get_canonical_block_hash_sync(common_ancestor_number)
+        {
+            Ok(Some(hash)) => hash,
+            _ => {
+                return Some(PendingStreamTransition::Invalidate {
+                    new_head: Some(new_head),
+                    reason: "missing common ancestor canonical hash",
+                });
+            }
+        };
+        let mut reverted = Vec::with_capacity(usize::try_from(reorg_depth).unwrap_or(0));
+        for n in (common_ancestor_number.saturating_add(1)..=old_latest).rev() {
+            match store.get_canonical_block_hash_sync(n) {
+                Ok(Some(hash)) => reverted.push((n, hash)),
+                _ => {
+                    return Some(PendingStreamTransition::Invalidate {
+                        new_head: Some(new_head),
+                        reason: "missing reverted canonical hash during reorg",
+                    });
+                }
+            }
+        }
+        return Some(PendingStreamTransition::Reorg {
+            expected_prev_head,
+            common_ancestor_number,
+            common_ancestor_hash,
+            reverted,
+            committed,
+        });
+    }
+    if committed.is_empty() {
+        return None;
+    }
+    Some(PendingStreamTransition::Commit {
+        expected_prev_head,
+        committed,
+    })
 }
 
 #[cfg(test)]

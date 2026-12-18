@@ -541,6 +541,36 @@ pub struct Options {
     )]
     pub metrics_profiling: bool,
     #[arg(
+        long = "stream.enabled",
+        action = ArgAction::SetTrue,
+        help = "Enable the out-of-process Ethrex Streams NDJSON Unix domain socket server (no stream allocations or locks when disabled).",
+        help_heading = "Stream options"
+    )]
+    pub stream_enabled: bool,
+    #[arg(
+        long = "stream.socket",
+        value_name = "SOCKET_PATH",
+        help = "Unix domain socket path for Ethrex Streams (defaults to <datadir>/ethrex-stream.sock; required when --datadir memory).",
+        help_heading = "Stream options"
+    )]
+    pub stream_socket: Option<PathBuf>,
+    #[arg(
+        long = "stream.buffer-blocks",
+        default_value_t = ethrex_blockchain::streams::DEFAULT_STREAM_BUFFER_BLOCKS,
+        value_name = "BLOCKS",
+        help = "Number of recent canonical blocks retained in the in-memory replay ring buffer (1..=4096).",
+        help_heading = "Stream options"
+    )]
+    pub stream_buffer_blocks: usize,
+    #[arg(
+        long = "stream.max-subscribers",
+        default_value_t = ethrex_blockchain::streams::DEFAULT_STREAM_MAX_SUBSCRIBERS,
+        value_name = "SUBSCRIBERS",
+        help = "Maximum concurrent Ethrex Streams subscribers (1..=1024).",
+        help_heading = "Stream options"
+    )]
+    pub stream_max_subscribers: usize,
+    #[arg(
         long = "dev",
         action = ArgAction::SetTrue,
         help = "Used to create blocks without requiring a Consensus Client",
@@ -1083,6 +1113,10 @@ impl Default for Options {
             metrics_port: Default::default(),
             metrics_enabled: Default::default(),
             metrics_profiling: false,
+            stream_enabled: false,
+            stream_socket: None,
+            stream_buffer_blocks: ethrex_blockchain::streams::DEFAULT_STREAM_BUFFER_BLOCKS,
+            stream_max_subscribers: ethrex_blockchain::streams::DEFAULT_STREAM_MAX_SUBSCRIBERS,
             dev: Default::default(),
             force: false,
             mempool_max_size: Default::default(),
