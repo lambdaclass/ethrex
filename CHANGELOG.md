@@ -4,6 +4,10 @@
 
 See [`soundness/CHANGELOG.md`](./soundness/CHANGELOG.md) for the full detailed soundness changelog, permanent bug-and-audit ledger, invariant history, and verification notes.
 
+### Unreleased
+
+- **Hegotá devnet-1 invariants (`hegota-devnet-1`):** `soundness/hegota/` checks 45 Hegotá execution-layer invariants, registered in `soundness/invariants.toml`, under both the tail-call and the portable LEVM dispatcher; `soundness/planted/check_hegota.sh` requires each of 42 planted regressions to be killed by its invariant test.
+
 ### 2026-12-16
 
 - **100% of P0 Soundness (`P0.G1`–`P0.G6`) + `P1.G1` + `P1.G2` merged on `main`:**
