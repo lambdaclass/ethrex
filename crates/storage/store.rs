@@ -5812,6 +5812,61 @@ impl Store {
         Ok(header)
     }
 
+    /// Read-only lookup of a block header by hash that never inserts into `recent_headers` or
+    /// fills backend block caches.
+    pub fn get_block_header_by_hash_no_cache(
+        &self,
+        block_hash: BlockHash,
+    ) -> Result<Option<BlockHeader>, StoreError> {
+        let latest = self.latest_block_header.get();
+        if block_hash == latest.hash() {
+            return Ok(Some((*latest).clone()));
+        }
+        if let Some(h) = self.buffer()?.get_header(&block_hash) {
+            return Ok(Some(h));
+        }
+        if let Some(header) = self.recent_headers.get_by_hash(&block_hash) {
+            return Ok(Some((*header).clone()));
+        }
+        self.load_block_header_by_hash_no_cache(block_hash)
+    }
+
+    /// Read-only lookup of a canonical block header by number that never inserts into
+    /// `recent_headers`, `canonical_hashes`, or backend block caches.
+    pub fn get_block_header_no_cache(
+        &self,
+        block_number: BlockNumber,
+    ) -> Result<Option<BlockHeader>, StoreError> {
+        self.check_fcu_state_determinate()?;
+        let latest = self.latest_block_header.get();
+        if block_number == latest.number {
+            return Ok(Some((*latest).clone()));
+        }
+        let block_hash = if let Some(hash) = self.canonical.get(block_number) {
+            Some(hash)
+        } else {
+            read_canonical_under_fcu_gen(
+                &self.fcu_state_indeterminate,
+                &self.fcu_commit_gen,
+                || {
+                    let mut decoded: Option<Result<BlockHash, StoreError>> = None;
+                    self.backend.get_pinned_no_cache_with(
+                        CANONICAL_BLOCK_HASHES,
+                        block_number.to_le_bytes().as_slice(),
+                        &mut |bytes| {
+                            decoded = Some(H256::decode(bytes).map_err(StoreError::from));
+                        },
+                    )?;
+                    decoded.transpose()
+                },
+            )?
+        };
+        let Some(block_hash) = block_hash else {
+            return Ok(None);
+        };
+        self.get_block_header_by_hash_no_cache(block_hash)
+    }
+
     /// The header of `block_hash`, the canonical block at `block_number`, read as
     /// [`Self::get_block_header_by_hash`] reads it but found among the recent headers by
     /// its height, which a lookup by hash alone may miss.
@@ -5986,6 +6041,28 @@ impl Store {
         read_canonical_under_fcu_gen(&self.fcu_state_indeterminate, &self.fcu_commit_gen, || {
             canonical_transaction_location(self.backend.as_ref(), transaction_hash, &buffered)
         })
+    }
+
+    /// Returns all known `(block_number, block_hash, tx_index)` locations for `transaction_hash`
+    /// across both the in-memory write buffer and persisted storage, without filtering by the live
+    /// canonical chain.
+    ///
+    /// Intended for pinned fork sessions that validate membership against their own immutable
+    /// parent-hash ancestor chain rather than the mutable live canonical head.
+    pub fn get_transaction_locations_all_sync(
+        &self,
+        transaction_hash: H256,
+    ) -> Result<Vec<(BlockNumber, BlockHash, Index)>, StoreError> {
+        let mut locations = self.buffer()?.get_tx_locations(&transaction_hash);
+        let tx = self.backend.begin_read()?;
+        if let Some(bytes) = tx.get(TRANSACTION_LOCATIONS, transaction_hash.as_bytes())? {
+            for loc in <Vec<(BlockNumber, BlockHash, Index)>>::decode(&bytes)? {
+                if !locations.contains(&loc) {
+                    locations.push(loc);
+                }
+            }
+        }
+        Ok(locations)
     }
 
     /// The one of `locations` in the head block or in an ancestor of it still buffered,
@@ -6830,6 +6907,60 @@ impl Store {
         // Check DB without copying the bytecode value into a Vec<u8>.
         self.backend
             .get_pinned_with(ACCOUNT_CODES, code_hash.as_bytes(), &mut |_| {})
+    }
+
+    /// Strictly read-only bytecode metadata lookup that NEVER populates canonical caches and
+    /// NEVER spawns background metadata/legacy-jumpdest write backfills (used by isolated fork
+    /// sessions). Preserves `CodeSlab` + legacy `ACCOUNT_CODES` fallback.
+    pub fn get_code_metadata_no_cache(
+        &self,
+        code_hash: H256,
+    ) -> Result<Option<CodeMetadata>, StoreError> {
+        use ethrex_common::constants::EMPTY_KECCAK_HASH;
+
+        if code_hash == *EMPTY_KECCAK_HASH {
+            return Ok(Some(CodeMetadata { length: 0 }));
+        }
+        if let Some(code) = self.buffer()?.get_code(&code_hash) {
+            return Ok(Some(CodeMetadata {
+                length: code.len() as u64,
+            }));
+        }
+        if let Some(metadata) = self
+            .code_metadata_cache
+            .shard(&code_hash)?
+            .peek(&code_hash)
+            .copied()
+        {
+            return Ok(Some(metadata));
+        }
+        if let Ok(Some(length)) = self.account_code_cache.code_len(&code_hash) {
+            return Ok(Some(CodeMetadata { length }));
+        }
+        let mut decoded_meta: Option<Result<CodeMetadata, StoreError>> = None;
+        self.backend.get_pinned_no_cache_with(
+            ACCOUNT_CODE_METADATA,
+            code_hash.as_bytes(),
+            &mut |bytes| {
+                decoded_meta = Some(
+                    <[u8; 8]>::try_from(bytes)
+                        .map(|arr| CodeMetadata {
+                            length: u64::from_be_bytes(arr),
+                        })
+                        .map_err(|_| {
+                            StoreError::Custom("Invalid metadata length encoding".to_string())
+                        }),
+                );
+            },
+        )?;
+        if let Some(res) = decoded_meta {
+            return res.map(Some);
+        }
+        Ok(self
+            .get_account_code_no_cache(code_hash)?
+            .map(|code| CodeMetadata {
+                length: code.len() as u64,
+            }))
     }
 
     /// Get code metadata (length) by its hash.
@@ -11271,6 +11402,21 @@ impl Store {
         Ok(self
             .apply_account_updates_batch(block_hash, account_updates)?
             .map(|applied| applied.state_trie_hash))
+    }
+
+    /// Open a private, read-only [`crate::api::ForkStateBranch`] pinned at `(block_number,
+    /// block_hash, state_root)` for an isolated in-process fork session.
+    ///
+    /// Returns `Ok(None)` on backends without native inline-Merkle `StateBranch` support
+    /// (RocksDB / InMemory).
+    pub fn open_fork_state_branch(
+        &self,
+        block_number: u64,
+        block_hash: BlockHash,
+        state_root: H256,
+    ) -> Result<Option<Box<dyn crate::api::ForkStateBranch>>, StoreError> {
+        self.backend
+            .open_fork_state_branch(block_number, block_hash, state_root)
     }
 
     /// Apply `account_updates` for a block being committed (`block_number`, `block_hash`) on top
@@ -18275,6 +18421,24 @@ impl Store {
         let mut header = decoded.transpose()?;
         header.as_mut().inspect(|h| {
             // Set the hash so we avoid recomputing it later
+            let _ = h.hash.set(block_hash);
+        });
+        Ok(header)
+    }
+
+    /// Load a block header directly from storage without populating backend block caches.
+    fn load_block_header_by_hash_no_cache(
+        &self,
+        block_hash: BlockHash,
+    ) -> Result<Option<BlockHeader>, StoreError> {
+        let hash_key = encode_h256_rlp(&block_hash);
+        let mut decoded: Option<Result<BlockHeader, StoreError>> = None;
+        self.backend
+            .get_pinned_no_cache_with(HEADERS, &hash_key, &mut |bytes| {
+                decoded = Some(BlockHeader::decode(bytes).map_err(StoreError::from));
+            })?;
+        let mut header = decoded.transpose()?;
+        header.as_mut().inspect(|h| {
             let _ = h.hash.set(block_hash);
         });
         Ok(header)

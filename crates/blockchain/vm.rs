@@ -567,6 +567,42 @@ impl SimulationOverlay {
     pub fn get_update(&self, address: &Address) -> Option<&AccountUpdate> {
         self.updates.get(address)
     }
+
+    pub fn base_block_number(&self) -> BlockNumber {
+        self.base_block_number
+    }
+
+    pub fn get_code(&self, code_hash: &H256) -> Option<&Code> {
+        self.codes.get(code_hash)
+    }
+
+    /// Estimated heap bytes retained by this overlay, including account updates, storage slots,
+    /// all retained bytecodes in `codes` (including superseded entries), and block hashes.
+    pub fn estimated_bytes(&self) -> usize {
+        let updates_bytes: usize = self
+            .updates
+            .values()
+            .map(|u| {
+                std::mem::size_of::<AccountUpdate>()
+                    .saturating_add(48)
+                    .saturating_add(u.added_storage.len().saturating_mul(96))
+                    .saturating_add(u.code.as_ref().map_or(0, |c| c.code().len()))
+            })
+            .fold(0usize, usize::saturating_add);
+        let codes_bytes: usize = self
+            .codes
+            .values()
+            .map(|c| {
+                std::mem::size_of::<Code>()
+                    .saturating_add(64)
+                    .saturating_add(c.code().len())
+            })
+            .fold(0usize, usize::saturating_add);
+        let hashes_bytes = self.block_hashes.len().saturating_mul(48);
+        updates_bytes
+            .saturating_add(codes_bytes)
+            .saturating_add(hashes_bytes)
+    }
 }
 
 /// Folds `update` into `entry`, everything merged for the same address so far, and

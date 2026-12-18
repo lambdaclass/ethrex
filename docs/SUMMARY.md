@@ -18,6 +18,7 @@
   - [Connecting to a consensus client](./l1/running/consensus_client.md)
   - [Node startup](./l1/running/startup.md)
   - [Configuration](./l1/running/configuration.md)
+  - [Local Fork Mode](./l1/running/fork.md)
   - [Monitoring and metrics](./l1/running/monitoring.md)
 - [Architecture](./l1/architecture/README.md)
   - [System Overview](./l1/architecture/overview.md)

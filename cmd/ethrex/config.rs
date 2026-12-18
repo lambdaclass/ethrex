@@ -40,6 +40,7 @@ pub struct EthrexConfig {
     pub sync: SyncConfig,
     pub p2p: P2pConfig,
     pub rpc: RpcConfig,
+    pub fork: ForkConfig,
     pub metrics: MetricsConfig,
     pub builder: BuilderConfig,
     pub runtime: RuntimeConfig,
@@ -258,6 +259,19 @@ pub struct RpcConfig {
     pub authrpc_jwtsecret: Option<String>,
     /// Maximum concurrent request body bytes held by Auth-RPC (`>= 128 MiB`).
     pub authrpc_max_inflight_body_size: Option<u64>,
+}
+
+#[derive(Debug, Default, Clone, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct ForkConfig {
+    /// Enable the isolated in-process local fork JSON-RPC server.
+    pub enabled: Option<bool>,
+    /// Listening address for the fork JSON-RPC server (loopback by default).
+    pub addr: Option<String>,
+    /// Listening port for the fork JSON-RPC server (default `8546`).
+    pub port: Option<u16>,
+    /// Automatically impersonate all senders on fork `eth_sendTransaction` requests.
+    pub auto_impersonate: Option<bool>,
 }
 
 #[derive(Debug, Default, Clone, Deserialize, PartialEq, Eq)]
@@ -688,6 +702,7 @@ impl EthrexConfig {
         }
 
         validate_non_empty_str("metrics.addr", self.metrics.addr.as_deref())?;
+        validate_non_empty_str("fork.addr", self.fork.addr.as_deref())?;
 
         if let Some(extra_data) = &self.builder.extra_data
             && extra_data.len() > MAX_EXTRA_DATA_BYTES
@@ -1047,6 +1062,28 @@ impl EthrexConfig {
             opts.authrpc_max_inflight_body_size = size;
         }
 
+        // [fork]
+        if let Some(enabled) = self.fork.enabled
+            && !is_explicitly_set(matches, "fork_enabled")
+        {
+            opts.fork_enabled = enabled;
+        }
+        if let Some(addr) = &self.fork.addr
+            && !is_explicitly_set(matches, "fork_addr")
+        {
+            opts.fork_addr = addr.clone();
+        }
+        if let Some(port) = self.fork.port
+            && !is_explicitly_set(matches, "fork_port")
+        {
+            opts.fork_port = port.to_string();
+        }
+        if let Some(auto_impersonate) = self.fork.auto_impersonate
+            && !is_explicitly_set(matches, "fork_auto_impersonate")
+        {
+            opts.fork_auto_impersonate = auto_impersonate;
+        }
+
         // [metrics]
         if let Some(enabled) = self.metrics.enabled
             && !is_explicitly_set(matches, "metrics_enabled")
@@ -1104,6 +1141,11 @@ pub fn validate_effective_options(opts: &Options) -> eyre::Result<()> {
     if (opts.ws_addr.is_some() || opts.ws_port.is_some()) && !opts.ws_enabled {
         bail!(
             "WebSocket listener options (`--ws.addr`/`--ws.port` or `rpc.ws_addr`/`rpc.ws_port`) require WebSocket RPC to be enabled (`--ws.enabled` / `rpc.ws_enabled = true`)"
+        );
+    }
+    if opts.fork_auto_impersonate && !opts.fork_enabled {
+        bail!(
+            "fork auto-impersonation (`--fork.auto-impersonate` / `fork.auto_impersonate = true`) requires the fork server to be enabled (`--fork.enabled` / `fork.enabled = true`)"
         );
     }
     if opts.extra_data.len() > MAX_EXTRA_DATA_BYTES {
@@ -2229,6 +2271,71 @@ data_epoch = "v2-2026"
         assert!(
             status.success(),
             "child psn nested override test failed with status {status}"
+        );
+    }
+
+    #[test]
+    fn fork_config_toml_cli_precedence_and_validation() {
+        let toml_cfg = r#"
+[fork]
+enabled = true
+addr = "127.0.0.1"
+port = 9546
+auto_impersonate = true
+"#;
+        let file = write_temp_config(toml_cfg);
+        let (cli, _) =
+            CLI::try_parse_from_with_config(["ethrex", "--config", file.path().to_str().unwrap()])
+                .expect("valid [fork] config");
+        assert!(cli.opts.fork_enabled);
+        assert_eq!(cli.opts.fork_addr, "127.0.0.1");
+        assert_eq!(cli.opts.fork_port, "9546");
+        assert!(cli.opts.fork_auto_impersonate);
+
+        // Explicit CLI flags override [fork] TOML values.
+        let (cli_override, _) = CLI::try_parse_from_with_config([
+            "ethrex",
+            "--config",
+            file.path().to_str().unwrap(),
+            "--fork.port",
+            "9999",
+        ])
+        .expect("CLI override");
+        assert_eq!(cli_override.opts.fork_port, "9999");
+
+        // Unknown field in [fork] fails closed.
+        let bad_unknown = write_temp_config("[fork]\nenabled = true\ntypo_key = 1\n");
+        assert!(
+            CLI::try_parse_from_with_config([
+                "ethrex",
+                "--config",
+                bad_unknown.path().to_str().unwrap(),
+            ])
+            .is_err()
+        );
+
+        // auto_impersonate = true without enabled = true fails closed.
+        let bad_auto = write_temp_config("[fork]\nauto_impersonate = true\n");
+        assert!(
+            CLI::try_parse_from_with_config([
+                "ethrex",
+                "--config",
+                bad_auto.path().to_str().unwrap(),
+            ])
+            .is_err()
+        );
+
+        // Fork port colliding with HTTP RPC fails address validation.
+        let bad_collision = write_temp_config("[fork]\nenabled = true\nport = 8545\n");
+        let (cli_colliding, _) = CLI::try_parse_from_with_config([
+            "ethrex",
+            "--config",
+            bad_collision.path().to_str().unwrap(),
+        ])
+        .expect("parses before addr check");
+        assert!(
+            crate::initializers::validate_l1_network_addrs(&cli_colliding.opts).is_err(),
+            "fork port colliding with HTTP 8545 must be rejected"
         );
     }
 }

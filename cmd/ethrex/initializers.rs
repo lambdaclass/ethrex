@@ -1002,6 +1002,15 @@ pub(crate) fn validate_rpc_addrs(
     authrpc: Option<SocketAddr>,
     ws: Option<SocketAddr>,
 ) -> eyre::Result<()> {
+    validate_rpc_addrs_with_fork(http, authrpc, ws, None)
+}
+
+pub(crate) fn validate_rpc_addrs_with_fork(
+    http: SocketAddr,
+    authrpc: Option<SocketAddr>,
+    ws: Option<SocketAddr>,
+    fork: Option<SocketAddr>,
+) -> eyre::Result<()> {
     use ethrex_rpc::RpcRole;
 
     // WS equal to HTTP shares the HTTP listener instead of binding its own.
@@ -1010,10 +1019,14 @@ pub(crate) fn validate_rpc_addrs(
     let http = (RpcRole::Http, http);
     let authrpc = authrpc.map(|addr| (RpcRole::AuthRpc, addr));
     let ws = ws.map(|addr| (RpcRole::Ws, addr));
+    let fork = fork.map(|addr| (RpcRole::Fork, addr));
     let pairs = [
         authrpc.map(|authrpc| (http, authrpc)),
         ws.map(|ws| (http, ws)),
+        fork.map(|fork| (http, fork)),
         authrpc.zip(ws),
+        authrpc.zip(fork),
+        ws.zip(fork),
     ];
     for ((role_a, a), (role_b, b)) in pairs.into_iter().flatten() {
         if !rpc_addrs_conflict(a, b) {
@@ -1039,10 +1052,20 @@ pub(crate) fn validate_rpc_addrs(
 /// On Linux with `net.ipv6.bindv6only=0` (the default), an IPv6 wildcard (`[::]:P`) binds dual-stack
 /// and conflicts with any IPv4 listener on the same port `P`. Checking this in L1 startup preflight
 /// prevents a destructive datadir transition from running right before TCP bind fails.
+#[cfg(test)]
 fn validate_dual_stack_rpc_conflicts(
     http: SocketAddr,
     authrpc: SocketAddr,
     ws: Option<SocketAddr>,
+) -> eyre::Result<()> {
+    validate_dual_stack_rpc_conflicts_with_fork(http, authrpc, ws, None)
+}
+
+fn validate_dual_stack_rpc_conflicts_with_fork(
+    http: SocketAddr,
+    authrpc: SocketAddr,
+    ws: Option<SocketAddr>,
+    fork: Option<SocketAddr>,
 ) -> eyre::Result<()> {
     #[cfg(target_os = "linux")]
     {
@@ -1055,10 +1078,14 @@ fn validate_dual_stack_rpc_conflicts(
             let http = (RpcRole::Http, http);
             let authrpc = (RpcRole::AuthRpc, authrpc);
             let ws = ws.map(|addr| (RpcRole::Ws, addr));
+            let fork = fork.map(|addr| (RpcRole::Fork, addr));
             let pairs = [
                 Some((http, authrpc)),
                 ws.map(|w| (http, w)),
                 ws.map(|w| (authrpc, w)),
+                fork.map(|f| (http, f)),
+                fork.map(|f| (authrpc, f)),
+                ws.zip(fork),
             ];
             for ((role_a, a), (role_b, b)) in pairs.into_iter().flatten() {
                 if a.port() == 0 || a.port() != b.port() || a.is_ipv4() == b.is_ipv4() {
@@ -1082,7 +1109,7 @@ fn validate_dual_stack_rpc_conflicts(
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (http, authrpc, ws);
+        let _ = (http, authrpc, ws, fork);
     }
     Ok(())
 }
@@ -1713,8 +1740,18 @@ pub async fn init_l1(
     } else {
         None
     };
-    validate_rpc_addrs(http_socket, Some(authrpc_socket), ws_socket)?;
-    validate_dual_stack_rpc_conflicts(http_socket, authrpc_socket, ws_socket)?;
+    let fork_socket = if opts.fork_enabled {
+        Some(parse_socket_addr(&opts.fork_addr, &opts.fork_port)?)
+    } else {
+        None
+    };
+    validate_rpc_addrs_with_fork(http_socket, Some(authrpc_socket), ws_socket, fork_socket)?;
+    validate_dual_stack_rpc_conflicts_with_fork(
+        http_socket,
+        authrpc_socket,
+        ws_socket,
+        fork_socket,
+    )?;
     validate_existing_identity_files(&datadir, &opts.authrpc_jwtsecret)?;
     let p2p_port: u16 = opts
         .p2p_port
@@ -1852,6 +1889,10 @@ pub async fn init_l1(
             ws,
             ipc,
         }
+    };
+    let prebound_fork_listener = match fork_socket {
+        Some(addr) => Some(ethrex_rpc::bind_listener(ethrex_rpc::RpcRole::Fork, addr).await?),
+        None => None,
     };
     let bound_authrpc_addr = prebound_rpc.authrpc_addr;
 
@@ -2286,6 +2327,27 @@ pub async fn init_l1(
     )
     .await?;
 
+    if let Some(fork_listener) = prebound_fork_listener {
+        let fork_cfg = ethrex_rpc::ForkSessionConfig {
+            fork_block_number: None,
+            auto_impersonate: opts.fork_auto_impersonate,
+            rpc_gas_cap: opts.rpc_gas_cap,
+            log_query_limits: get_log_query_limits(&opts),
+            client_version: get_client_version_string(),
+            ..Default::default()
+        };
+        let bound_fork = ethrex_rpc::bind_fork_server_with_listener(
+            fork_listener,
+            store.clone(),
+            blockchain.clone(),
+            fork_cfg,
+            cancel_token.clone(),
+        )
+        .await?;
+        // Isolated non-fatal sidecar: a fork server error must never down the canonical node.
+        spawn_logged(&tracker, "fork RPC server", bound_fork.serve());
+    }
+
     if opts.metrics_enabled {
         init_metrics(&opts, &network, tracker.clone());
         spawn_rocksdb_metrics_collector(store.clone(), &tracker, cancel_token.clone());
@@ -2495,8 +2557,18 @@ pub(crate) fn validate_l1_network_addrs(opts: &Options) -> eyre::Result<()> {
     } else {
         None
     };
-    validate_rpc_addrs(http_socket, Some(authrpc_socket), ws_socket)?;
-    validate_dual_stack_rpc_conflicts(http_socket, authrpc_socket, ws_socket)?;
+    let fork_socket = if opts.fork_enabled {
+        Some(parse_socket_addr(&opts.fork_addr, &opts.fork_port)?)
+    } else {
+        None
+    };
+    validate_rpc_addrs_with_fork(http_socket, Some(authrpc_socket), ws_socket, fork_socket)?;
+    validate_dual_stack_rpc_conflicts_with_fork(
+        http_socket,
+        authrpc_socket,
+        ws_socket,
+        fork_socket,
+    )?;
     let _p2p_port: u16 = opts
         .p2p_port
         .parse()

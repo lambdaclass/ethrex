@@ -31,10 +31,10 @@ use crate::api::tables::{
     STORAGE_TRIE_NODES,
 };
 use crate::api::{
-    BulkAccountIter, FlatStateSlotOpener, InlineMerkleV2PrefetchHandle, InlineMerkleV2Session,
-    PinnedSliceResult, PrefixResult, RocksDbStats, ShardedFlatStateSource, SpeculativeBatchResult,
-    SstFilterProbe, StagedInlineMerkleV2Pivot, StorageBackend, StorageLockedView, StorageReadView,
-    StorageWriteBatch, V2CommitOutput,
+    BulkAccountIter, FlatStateSlotOpener, ForkStateBranch, InlineMerkleV2PrefetchHandle,
+    InlineMerkleV2Session, PinnedSliceResult, PrefixResult, RocksDbStats, ShardedFlatStateSource,
+    SpeculativeBatchResult, SstFilterProbe, StagedInlineMerkleV2Pivot, StorageBackend,
+    StorageLockedView, StorageReadView, StorageWriteBatch, V2CommitOutput,
 };
 use crate::backend::chain_history::{ChainHistoryStore, RocksDbChainHistory};
 use crate::backend::ira_arena::{
@@ -49,12 +49,12 @@ use rustc_hash::FxHashMap;
 
 use ethrexdb::codec::{FlatAccountRow, rlp_decode_u256, rlp_encode_u256_stack};
 use ethrexdb::{
-    AccountHash, AccountState, At, BlockId, BranchLimits, BulkConfig, BulkError, CodeSlab, Config,
-    Database, EMPTY_TRIE_HASH, EthrexSessionPrefetchHandle, EthrexStateStore, FlatBlockUpdate,
-    H256, IoError, KeyTag, LeafDirStats, NibblePath, NodeKey, PageStore, PathUpdate,
-    PosixFileStore, ReadSnapshot, SlotHash, StateDiff, StorageFilterStats, TranslatedEthrexKey,
-    U256 as DbU256, V2BlockCommitSession, default_lidx_path, hash_address, hash_slot, keccak256,
-    translate_ethrex_key,
+    AccountHash, AccountState, At, BlockId, BranchError, BranchLimits, BulkConfig, BulkError,
+    CodeSlab, Config, Database, EMPTY_TRIE_HASH, EthrexSessionPrefetchHandle, EthrexStateStore,
+    FlatBlockUpdate, H256, IoError, KeyTag, LeafDirStats, NibblePath, NodeKey, PageStore,
+    PathUpdate, PosixFileStore, ReadSnapshot, SlotHash, StateBranch, StateDiff, StorageFilterStats,
+    TranslatedEthrexKey, U256 as DbU256, V2BlockCommitSession, default_lidx_path, hash_address,
+    hash_slot, keccak256, translate_ethrex_key,
 };
 
 #[cfg(target_os = "linux")]
@@ -5713,6 +5713,121 @@ impl StagedInlineMerkleV2Pivot for StagedEthrexDbPivot {
     }
 }
 
+/// Maximum private overlay depth along a single fork [`StateBranch`] before
+/// transparently rebasing from the pinned fork base using the cumulative overlay.
+const FORK_BRANCH_MAX_DEPTH: usize = 64;
+
+/// Approximate per-publication memory overhead of a private `EthrexDB::StateBranch` tip
+/// (160 KiB `WideFlatOverlayBloom` plus `Published` / `Level2` metadata).
+const FORK_BRANCH_PUBLICATION_OVERHEAD_BYTES: usize = 192 * 1024;
+
+struct EthrexDbForkBranch {
+    base: StateBranch,
+    current: Arc<StateBranch>,
+}
+
+impl EthrexDbForkBranch {
+    fn apply_on(
+        branch: &StateBranch,
+        updates: &[ethrex_common::types::AccountUpdate],
+    ) -> Result<StateBranch, BranchError> {
+        let parent = branch.block();
+        let next_number = parent
+            .number
+            .checked_add(1)
+            .ok_or(BranchError::InvalidHeight {
+                parent: parent.number,
+                number: u64::MAX,
+            })?;
+        let (accounts, storage, wiped_storages) = collapse_account_updates_to_flat(updates);
+        branch.apply(&FlatBlockUpdate {
+            parent,
+            block_number: next_number,
+            block_hash: H256::ZERO,
+            accounts,
+            storage,
+            wiped_storages,
+        })
+    }
+}
+
+impl ForkStateBranch for EthrexDbForkBranch {
+    fn fork_branch(&self) -> Box<dyn ForkStateBranch> {
+        Box::new(Self {
+            base: self.base.fork(),
+            current: Arc::clone(&self.current),
+        })
+    }
+
+    fn state_root(&self) -> ethrex_common::H256 {
+        ethrex_common::H256::from(self.current.state_root().0)
+    }
+
+    fn depth(&self) -> usize {
+        self.current.depth()
+    }
+
+    fn identity_ptr(&self) -> usize {
+        Arc::as_ptr(&self.current) as usize
+    }
+
+    fn estimated_memory_bytes(&self) -> usize {
+        if self.current.depth() == 0 {
+            return 0;
+        }
+        self.current
+            .estimated_overlay_bytes()
+            .saturating_add(FORK_BRANCH_PUBLICATION_OVERHEAD_BYTES)
+    }
+
+    fn account_storage_root(
+        &self,
+        address: ethrex_common::Address,
+    ) -> Result<Option<ethrex_common::H256>, StoreError> {
+        let hashed = crate::hash_address(&address);
+        let mut hashed_bytes = [0u8; 32];
+        hashed_bytes.copy_from_slice(&hashed);
+        self.current
+            .snapshot()
+            .get_account_by_bytes(&hashed_bytes)
+            .map(|opt| opt.map(|acc| ethrex_common::H256::from(acc.storage_root.0)))
+            .map_err(|e| StoreError::Custom(format!("ethrexdb fork account lookup error: {e}")))
+    }
+
+    fn apply_updates_or_rebase(
+        &self,
+        delta: &[ethrex_common::types::AccountUpdate],
+        cumulative_fn: &dyn Fn() -> Vec<ethrex_common::types::AccountUpdate>,
+    ) -> Result<Box<dyn ForkStateBranch>, StoreError> {
+        if delta.is_empty() {
+            return Ok(self.fork_branch());
+        }
+        match Self::apply_on(&self.current, delta) {
+            Ok(child) => Ok(Box::new(Self {
+                base: self.base.fork(),
+                current: Arc::new(child),
+            })),
+            Err(BranchError::DepthLimit { .. } | BranchError::OverlayLimit { .. }) => {
+                let cumulative = cumulative_fn();
+                let rebased = if cumulative.is_empty() {
+                    self.base.fork()
+                } else {
+                    Self::apply_on(&self.base, &cumulative).map_err(|e| {
+                        StoreError::Custom(format!("ethrexdb fork branch rebase error: {e}"))
+                    })?
+                };
+                Ok(Box::new(Self {
+                    base: self.base.fork(),
+                    current: Arc::new(rebased),
+                }))
+            }
+            Err(e) => Err(StoreError::Custom(format!(
+                "ethrexdb fork branch apply error: {e}"
+            ))),
+        }
+    }
+}
+
 struct EthrexDbHybridReadView {
     history_view: Arc<dyn StorageReadView>,
     state_snap: ReadSnapshot,
@@ -7881,6 +7996,63 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         Ok(Some(ethrex_common::H256::from(child.state_root().0)))
     }
 
+    fn open_fork_state_branch(
+        &self,
+        block_number: u64,
+        block_hash: ethrex_common::H256,
+        state_root: ethrex_common::H256,
+    ) -> Result<Option<Box<dyn ForkStateBranch>>, StoreError> {
+        let _fence = self.pub_fence.acquire_shared()?;
+        let store = self.state_store();
+        let db = store.database();
+        if !db.is_format_v2() {
+            return Ok(None);
+        }
+        let expected = BlockId {
+            number: block_number,
+            hash: H256(block_hash.0),
+            state_root: H256(state_root.0),
+        };
+        let limits = BranchLimits {
+            max_depth: FORK_BRANCH_MAX_DEPTH,
+            max_overlay_bytes: self.base_cfg.overlay_budget_bytes.max(512 * 1024 * 1024),
+        };
+        let branch = match db.begin_branch(At::BlockHash(expected.hash), limits) {
+            Ok(b) if b.block() == expected => b,
+            Ok(_) | Err(ethrexdb::DbError::StateUnavailable) => {
+                // Fallback for state-root-addressed snapshots or fresh block-0 DBs before
+                // genesis hash binding (which use `H256::ZERO` as their initial block hash).
+                match db.begin_branch(At::StateRoot(expected.state_root), limits) {
+                    Ok(b) if b.state_root() == expected.state_root => b,
+                    Ok(_) | Err(ethrexdb::DbError::StateUnavailable) => {
+                        let head = db.head_block();
+                        if block_number == 0
+                            && head.number == 0
+                            && head.hash == H256::ZERO
+                            && head.state_root == expected.state_root
+                        {
+                            match db.begin_branch(At::Head, limits) {
+                                Ok(b) if b.block() == head => b,
+                                Ok(_) | Err(ethrexdb::DbError::StateUnavailable) => {
+                                    return Ok(None);
+                                }
+                                Err(e) => return Err(map_db_err(e)),
+                            }
+                        } else {
+                            return Ok(None);
+                        }
+                    }
+                    Err(e) => return Err(map_db_err(e)),
+                }
+            }
+            Err(e) => return Err(map_db_err(e)),
+        };
+        Ok(Some(Box::new(EthrexDbForkBranch {
+            base: branch.fork(),
+            current: Arc::new(branch),
+        })))
+    }
+
     fn begin_inline_merkle_v2_session(
         &self,
         parent_block_number: u64,
@@ -9161,6 +9333,234 @@ mod tests {
         assert_eq!(
             backend.inline_merkle_v2_head_block(),
             Some((52, block_b1_hash, committed_root_b1))
+        );
+    }
+
+    #[test]
+    fn fork_state_branch_o1_clone_compaction_and_canonical_isolation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend =
+            EthrexDbHybridBackend::open(dir.path(), 32 * 1024 * 1024).expect("open hybrid");
+        let (accts, slot_opener, _) = sample_bulk_accounts();
+        let parent_hash = ethrex_common::H256::from([0x20; 32]);
+        let parent_root = backend
+            .bulk_load_inline_merkle_v2(
+                50,
+                parent_hash,
+                None,
+                true,
+                Box::new(accts.iter().cloned().map(Ok)),
+                &slot_opener,
+            )
+            .expect("bulk load parent");
+
+        let open_start = std::time::Instant::now();
+        let mut branch = backend
+            .open_fork_state_branch(50, parent_hash, parent_root)
+            .expect("open fork branch")
+            .expect("ethrexdb must provide native ForkStateBranch");
+        let open_elapsed = open_start.elapsed();
+        assert!(
+            open_elapsed.as_millis() < 50,
+            "open_fork_state_branch took {:?}, expected < 50 ms",
+            open_elapsed
+        );
+        assert_eq!(branch.state_root(), parent_root);
+        assert_eq!(branch.depth(), 0);
+
+        // O(1) snapshot clone before mutations.
+        let snapshot = branch.fork_branch();
+        assert_eq!(snapshot.state_root(), parent_root);
+
+        // Apply 70 consecutive fork deltas (> FORK_BRANCH_MAX_DEPTH = 64) to exercise both
+        // incremental `StateBranch::apply` and automatic compaction/rebase onto `base`.
+        let mut cumulative: std::collections::BTreeMap<
+            Address,
+            ethrex_common::types::AccountUpdate,
+        > = std::collections::BTreeMap::new();
+        let mut compacted_seen = false;
+        for step in 1u64..=70 {
+            let target = Address::from_slice(&[0xD0; 20]);
+            let upd = make_update(
+                target,
+                Some(AccountInfo {
+                    nonce: step,
+                    balance: CommonU256::from(step * 1_000),
+                    code_hash: ethrex_common::H256::from(ethrexdb::EMPTY_KECCAK_HASH.0),
+                }),
+                &[(
+                    ethrex_common::H256::from_low_u64_be(step % 8),
+                    CommonU256::from(step * 17),
+                )],
+                false,
+            );
+            let entry = cumulative
+                .entry(target)
+                .or_insert_with(|| ethrex_common::types::AccountUpdate::new(target));
+            entry.info = upd.info.clone();
+            entry.added_storage.extend(upd.added_storage.clone());
+            let prev_depth = branch.depth();
+            branch = branch
+                .apply_updates_or_rebase(&[upd], &|| cumulative.values().cloned().collect())
+                .expect("apply fork update");
+            if prev_depth == FORK_BRANCH_MAX_DEPTH && branch.depth() == 1 {
+                compacted_seen = true;
+            }
+        }
+        assert!(
+            compacted_seen,
+            "expected transparent depth-{FORK_BRANCH_MAX_DEPTH} compaction onto pinned base"
+        );
+        assert_ne!(branch.state_root(), parent_root);
+
+        // Also test terminal account deletion (`removed = true` with non-None `info` as LEVM can
+        // emit) followed by recreation across rebase, asserting bit-identical roots!
+        let target = Address::from_slice(&[0xD0; 20]);
+        let mut del_upd = ethrex_common::types::AccountUpdate::removed(target);
+        del_upd.info = Some(AccountInfo::default());
+        cumulative.insert(target, ethrex_common::types::AccountUpdate::removed(target));
+        branch = branch
+            .apply_updates_or_rebase(&[del_upd], &|| cumulative.values().cloned().collect())
+            .expect("apply deletion");
+        let after_delete_root = backend
+            .preview_flat_v2_state_root(
+                50,
+                parent_hash,
+                parent_root,
+                &cumulative.values().cloned().collect::<Vec<_>>(),
+            )
+            .expect("preview after deletion")
+            .expect("parent available");
+        assert_eq!(
+            branch.state_root(),
+            after_delete_root,
+            "fork branch root after deletion must match preview"
+        );
+
+        // Recreate deleted account with new storage, and also delete a second account so we can
+        // prove both deletion and recreation survive a subsequent compaction/rebase cycle.
+        let deleted_forever = Address::from_slice(&[0xD1; 20]);
+        let seed_d1 = make_update(
+            deleted_forever,
+            Some(AccountInfo {
+                nonce: 2,
+                balance: CommonU256::from(999),
+                code_hash: ethrex_common::H256::from(ethrexdb::EMPTY_KECCAK_HASH.0),
+            }),
+            &[(
+                ethrex_common::H256::from_low_u64_be(1),
+                CommonU256::from(42),
+            )],
+            false,
+        );
+        cumulative.insert(deleted_forever, seed_d1.clone());
+        branch = branch
+            .apply_updates_or_rebase(&[seed_d1], &|| cumulative.values().cloned().collect())
+            .expect("seed second account");
+        assert!(
+            branch
+                .account_storage_root(deleted_forever)
+                .expect("read storage root")
+                .is_some_and(|r| r != *ethrex_common::constants::EMPTY_TRIE_HASH),
+            "seeded account must have non-empty authenticated storage root"
+        );
+
+        let del_d1 = ethrex_common::types::AccountUpdate::removed(deleted_forever);
+        cumulative.insert(deleted_forever, del_d1.clone());
+        branch = branch
+            .apply_updates_or_rebase(&[del_d1], &|| cumulative.values().cloned().collect())
+            .expect("delete second account");
+        assert_eq!(
+            branch
+                .account_storage_root(deleted_forever)
+                .expect("read deleted account storage root"),
+            None
+        );
+
+        let recreate_upd = make_update(
+            target,
+            Some(AccountInfo {
+                nonce: 1,
+                balance: CommonU256::from(555),
+                code_hash: ethrex_common::H256::from(ethrexdb::EMPTY_KECCAK_HASH.0),
+            }),
+            &[(
+                ethrex_common::H256::from_low_u64_be(9),
+                CommonU256::from(77),
+            )],
+            true,
+        );
+        cumulative.insert(target, recreate_upd.clone());
+        branch = branch
+            .apply_updates_or_rebase(&[recreate_upd], &|| cumulative.values().cloned().collect())
+            .expect("apply recreation");
+
+        // Run one more full compaction cycle after deletion + recreation to prove both survive
+        // rebase with bit-identical state roots and authenticated storage roots.
+        let mut post_recreate_compacted = false;
+        let churn_addr = Address::from_slice(&[0xD2; 20]);
+        for step in 1u64..=(FORK_BRANCH_MAX_DEPTH as u64 + 2) {
+            let upd = make_update(
+                churn_addr,
+                Some(AccountInfo {
+                    nonce: step,
+                    balance: CommonU256::from(step * 10),
+                    code_hash: ethrex_common::H256::from(ethrexdb::EMPTY_KECCAK_HASH.0),
+                }),
+                &[],
+                false,
+            );
+            cumulative.insert(churn_addr, upd.clone());
+            let prev_depth = branch.depth();
+            branch = branch
+                .apply_updates_or_rebase(&[upd], &|| cumulative.values().cloned().collect())
+                .expect("apply post-recreate update");
+            if prev_depth == FORK_BRANCH_MAX_DEPTH && branch.depth() == 1 {
+                post_recreate_compacted = true;
+            }
+        }
+        assert!(
+            post_recreate_compacted,
+            "expected post-deletion/recreation compaction onto pinned base"
+        );
+        assert_eq!(
+            branch
+                .account_storage_root(deleted_forever)
+                .expect("deleted account stays absent after rebase"),
+            None
+        );
+        assert!(
+            branch
+                .account_storage_root(target)
+                .expect("recreated account storage root after rebase")
+                .is_some_and(|r| r != *ethrex_common::constants::EMPTY_TRIE_HASH)
+        );
+
+        // Resulting authenticated root must be 100% bit-identical to previewing cumulative updates.
+        let cum_vec: Vec<_> = cumulative.values().cloned().collect();
+        let expected_root = backend
+            .preview_flat_v2_state_root(50, parent_hash, parent_root, &cum_vec)
+            .expect("preview cumulative")
+            .expect("parent available");
+        assert_eq!(branch.state_root(), expected_root);
+
+        // O(1) snapshot clone still holds the original root untouched.
+        assert_eq!(snapshot.state_root(), parent_root);
+        assert_eq!(snapshot.depth(), 0);
+
+        // Canonical DB must remain 100% untouched at block 50.
+        assert_eq!(
+            backend.inline_merkle_v2_head_block(),
+            Some((50, parent_hash, parent_root))
+        );
+        let target_hash = hash_address(&[0xD0; 20]);
+        assert!(
+            backend
+                .get_flat_account_typed(&target_hash.0.0)
+                .expect("typed read")
+                .expect("ok")
+                .is_none(),
+            "fork-only account must NEVER leak into canonical EthrexDB"
         );
     }
 

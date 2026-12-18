@@ -2805,6 +2805,7 @@ pub enum RpcRole {
     Http,
     Ws,
     AuthRpc,
+    Fork,
 }
 
 impl std::fmt::Display for RpcRole {
@@ -2813,6 +2814,7 @@ impl std::fmt::Display for RpcRole {
             RpcRole::Http => "HTTP-RPC server",
             RpcRole::Ws => "WebSocket server",
             RpcRole::AuthRpc => "Auth-RPC server",
+            RpcRole::Fork => "Fork-RPC server",
         })
     }
 }
@@ -2824,6 +2826,7 @@ impl RpcRole {
             RpcRole::Http => "--http.port (or --http.addr)",
             RpcRole::Ws => "--ws.port (or --ws.addr)",
             RpcRole::AuthRpc => "--authrpc.port (or --authrpc.addr)",
+            RpcRole::Fork => "--fork.port (or --fork.addr)",
         }
     }
 }

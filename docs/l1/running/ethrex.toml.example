@@ -163,6 +163,17 @@ authrpc_jwtsecret = "jwt.hex"
 # Maximum concurrent Auth-RPC request body bytes across all connections (>= 134217728 / 128 MiB).
 authrpc_max_inflight_body_size = 536870912
 
+[fork]
+# Enable the isolated in-process local fork JSON-RPC server (Anvil/Hardhat cheatcodes).
+# Disabled by default with zero overhead on the canonical node.
+enabled = false
+# Fork JSON-RPC listen address (keep loopback unless behind a trusted firewall).
+addr = "127.0.0.1"
+# Fork JSON-RPC listen port (must not collide with http_port, authrpc_port, or ws_port).
+port = 8546
+# Automatically impersonate all senders on fork eth_sendTransaction calls (requires `enabled = true`).
+auto_impersonate = false
+
 [metrics]
 # Enable Prometheus metrics collection and HTTP exposition.
 enabled = false

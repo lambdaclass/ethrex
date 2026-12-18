@@ -67,6 +67,7 @@ mod connection;
 pub mod debug;
 pub mod engine;
 mod eth;
+pub mod fork;
 #[cfg(unix)]
 pub mod ipc;
 #[cfg(not(unix))]
@@ -88,6 +89,10 @@ pub mod utils;
 pub use cache::RpcResultCache;
 pub use clients::{EngineClient, EthClient};
 
+pub use fork::{
+    BoundForkServer, FORK_MAX_BODY_SIZE, ForkRpcState, ForkSession, ForkSessionConfig,
+    bind_fork_server, bind_fork_server_with_listener, dispatch_fork_method, fork_router,
+};
 pub use ipc::{IpcBindError, IpcListener};
 pub use rpc::{
     AUTHRPC_MAX_BODY_SIZE, AUTHRPC_MAX_SHUTDOWN_TIMEOUT, BoundRpc,

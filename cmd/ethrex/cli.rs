@@ -842,6 +842,39 @@ pub struct Options {
         env = "ETHREX_AUTHRPC_MAX_INFLIGHT_BODY_SIZE"
     )]
     pub authrpc_max_inflight_body_size: u64,
+    #[arg(
+        long = "fork.enabled",
+        default_value = "false",
+        action = ArgAction::SetTrue,
+        help = "Enable the isolated in-process local fork JSON-RPC server (Anvil/Hardhat cheatcodes). Disabled by default.",
+        long_help = "Enable a dedicated, isolated in-process local fork JSON-RPC server pinned to a read-only snapshot of the node's canonical state. Supports Anvil/Hardhat cheatcodes (evm_snapshot, evm_revert, evm_mine, evm_increaseTime, evm_setNextBlockTimestamp, anvil_*/hardhat_* state overrides and impersonation, anvil_reset/hardhat_reset) without ever mutating canonical storage, mempool, or P2P state. Disabled by default with zero overhead.",
+        help_heading = "Fork options"
+    )]
+    pub fork_enabled: bool,
+    #[arg(
+        long = "fork.addr",
+        default_value = "127.0.0.1",
+        value_name = "ADDRESS",
+        help = "Listening address for the isolated fork JSON-RPC server (loopback by default).",
+        help_heading = "Fork options"
+    )]
+    pub fork_addr: String,
+    #[arg(
+        long = "fork.port",
+        default_value = "8546",
+        value_name = "PORT",
+        help = "Listening port for the isolated fork JSON-RPC server.",
+        help_heading = "Fork options"
+    )]
+    pub fork_port: String,
+    #[arg(
+        long = "fork.auto-impersonate",
+        default_value = "false",
+        action = ArgAction::SetTrue,
+        help = "Automatically impersonate all senders on fork eth_sendTransaction requests (requires --fork.enabled).",
+        help_heading = "Fork options"
+    )]
+    pub fork_auto_impersonate: bool,
     #[arg(long = "p2p.disabled", default_value = "false", value_name = "P2P_DISABLED", action = ArgAction::SetTrue, help_heading = "P2P options", env = "ETHREX_P2P_DISABLED")]
     pub p2p_disabled: bool,
     #[arg(
@@ -1060,6 +1093,10 @@ impl Default for Options {
             authrpc_jwtsecret: Default::default(),
             authrpc_max_inflight_body_size: ethrex_rpc::DEFAULT_AUTHRPC_MAX_INFLIGHT_BODY_SIZE
                 as u64,
+            fork_enabled: false,
+            fork_addr: "127.0.0.1".to_owned(),
+            fork_port: "8546".to_owned(),
+            fork_auto_impersonate: false,
             p2p_disabled: Default::default(),
             p2p_addr: None,
             nat_extip: None,

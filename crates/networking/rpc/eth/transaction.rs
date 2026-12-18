@@ -1196,7 +1196,7 @@ fn max_blob_gas_cost(blob_versioned_hashes: &[H256], max_fee_per_blob_gas: Optio
 /// "an empty override object" the same way. The fork comes from the *effective* header
 /// because a `time` block override can cross a fork boundary and so change which
 /// addresses are precompiles.
-fn convert_state_overrides(
+pub(crate) fn convert_state_overrides(
     set: Option<StateOverrideSet>,
     blockchain: &Blockchain,
     chain_config: &ChainConfig,
@@ -1220,7 +1220,7 @@ fn convert_state_overrides(
 /// both cases no balance bounds the gas: the ceiling is returned unchanged. Checked here
 /// rather than at the call site so no caller can reach the division with a zero divisor,
 /// which is the same split this function's `fee_cap` argument exists to close.
-fn recap_with_balance(
+pub(crate) fn recap_with_balance(
     highest_gas_limit: u64,
     transaction: &GenericTransaction,
     fee_cap: U256,
@@ -1334,11 +1334,11 @@ pub(crate) fn simulate_tx_with_overrides(
 
 /// [`simulate_tx_with_overrides`] over `inner`, a database of `real_header`'s state the
 /// caller already holds, so repeated simulations against one block share its reads.
-pub(crate) fn simulate_tx_with_db(
+pub(crate) fn simulate_tx_with_db<D: VmDatabase + Clone + 'static>(
     transaction: &GenericTransaction,
     real_header: &BlockHeader,
     effective_header: Option<&BlockHeader>,
-    inner: StoreVmDatabase,
+    inner: D,
     blockchain: &Blockchain,
     state_overrides: Option<&Arc<BTreeMap<Address, StateOverride>>>,
     execution_gas_cap: ExecutionGasCap,

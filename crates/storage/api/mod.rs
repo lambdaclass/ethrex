@@ -205,6 +205,50 @@ pub struct InlineMerkleV2Proof {
     pub storage_proofs: Vec<(ethrex_common::H256, ethrex_common::U256, Vec<Vec<u8>>)>,
 }
 
+/// Private, read-only, authenticated state branch pinned at a canonical fork block.
+///
+/// Cloning via [`Self::fork_branch`] is O(1) (`Arc::clone` on `EthrexDB::StateBranch`) and
+/// holds the underlying snapshot generation pin without ever writing to canonical storage or
+/// sharing mutable canonical caches.
+pub trait ForkStateBranch: Send + Sync {
+    /// Clone this immutable branch handle in O(1) time (for `evm_snapshot` / `evm_revert`).
+    fn fork_branch(&self) -> Box<dyn ForkStateBranch>;
+
+    /// Authenticated Yellow Paper state root of this branch tip.
+    fn state_root(&self) -> ethrex_common::H256;
+
+    /// Current private overlay depth above the pinned canonical fork block.
+    fn depth(&self) -> usize;
+
+    /// Stable identity pointer of the underlying immutable branch tip, shared across
+    /// [`Self::fork_branch`] clones so callers can deduplicate retained memory across snapshots.
+    fn identity_ptr(&self) -> usize;
+
+    /// Estimated heap memory (bytes) retained by this branch tip's private overlays and
+    /// publication structures (`0` at depth 0).
+    fn estimated_memory_bytes(&self) -> usize;
+
+    /// Returns the authenticated storage root for `address` at this branch tip, or `None` if the
+    /// account does not exist. Reads only from the private branch snapshot without mutating any
+    /// canonical cache.
+    fn account_storage_root(
+        &self,
+        address: ethrex_common::Address,
+    ) -> Result<Option<ethrex_common::H256>, StoreError>;
+
+    /// Compute a private child branch by applying `delta` on top of this branch, returning a new
+    /// immutable branch handle with its authenticated Yellow Paper `state_root`. If the private
+    /// overlay chain reaches its depth or byte budget, lazily invokes `cumulative_fn` to rebase
+    /// from the pinned fork base.
+    ///
+    /// Never mutates `self` or canonical storage.
+    fn apply_updates_or_rebase(
+        &self,
+        delta: &[ethrex_common::types::AccountUpdate],
+        cumulative_fn: &dyn Fn() -> Vec<ethrex_common::types::AccountUpdate>,
+    ) -> Result<Box<dyn ForkStateBranch>, StoreError>;
+}
+
 /// This trait provides a minimal set of operations required from a database backend.
 /// Implementations should focus on providing efficient access to the underlying storage
 /// without implementing business logic.
@@ -580,6 +624,21 @@ pub trait StorageBackend: Debug + Send + Sync {
         Err(StoreError::Custom(
             "preview_flat_v2_state_root not supported by backend".to_string(),
         ))
+    }
+
+    /// Open a private, read-only [`ForkStateBranch`] pinned at `(block_number, block_hash,
+    /// state_root)` for an isolated in-process fork session.
+    ///
+    /// Returns `Ok(None)` for backends without native inline-Merkle `StateBranch` support
+    /// (RocksDB / InMemory), where fork sessions use a caller-private pinned `StateView` plus
+    /// in-memory working tries.
+    fn open_fork_state_branch(
+        &self,
+        _block_number: u64,
+        _block_hash: ethrex_common::H256,
+        _state_root: ethrex_common::H256,
+    ) -> Result<Option<Box<dyn ForkStateBranch>>, StoreError> {
+        Ok(None)
     }
 
     /// Begin a streaming Format v2 Unified Inline-Merkle block commit session overlapping page

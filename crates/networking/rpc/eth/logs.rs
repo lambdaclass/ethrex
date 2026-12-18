@@ -484,8 +484,17 @@ impl LogQueryLimits {
         }
     }
 
+    /// Most logs a query spanning several blocks may return; `None` for no limit.
+    pub(crate) fn max_logs_per_response(&self) -> Option<usize> {
+        self.max_logs_per_response
+    }
+
     /// Rejects a range query spanning more blocks than allowed, with reth's message.
-    fn check_block_range(&self, from: BlockNumber, to: BlockNumber) -> Result<(), RpcErr> {
+    pub(crate) fn check_block_range(
+        &self,
+        from: BlockNumber,
+        to: BlockNumber,
+    ) -> Result<(), RpcErr> {
         match self.max_blocks_per_filter {
             Some(max) if to - from > max => Err(RpcErr::InvalidParams(format!(
                 "query exceeds max block range {max}"
@@ -495,7 +504,7 @@ impl LogQueryLimits {
     }
 
     /// Rejects a query whose work estimate is over the limit.
-    fn check_work(&self, work: &LogQueryWork) -> Result<(), RpcErr> {
+    pub(crate) fn check_work(&self, work: &LogQueryWork) -> Result<(), RpcErr> {
         match self.max_log_query_work {
             Some(max) if work.total() > max && work.unfiltered => {
                 Err(RpcErr::LimitExceeded(format!(
@@ -524,7 +533,10 @@ impl LogQueryLimits {
     /// Takes the query's work from the budget for as long as the returned permit lives.
     /// Light queries take nothing. Fails at once when the budget has no room, instead of
     /// queueing.
-    fn reserve(&self, work: &LogQueryWork) -> Result<Option<OwnedSemaphorePermit>, RpcErr> {
+    pub(crate) fn reserve(
+        &self,
+        work: &LogQueryWork,
+    ) -> Result<Option<OwnedSemaphorePermit>, RpcErr> {
         let work = work.total();
         if work <= LIGHT_LOG_QUERY_WORK {
             return Ok(None);
@@ -583,7 +595,7 @@ impl Default for LogQueryLimits {
 /// receipts read. Only the largest OR-set counts: topic positions are ANDed, so another
 /// constrained position can only narrow the matches. A query with no filter at all
 /// matches every block, so its blocks count [`UNFILTERED_BLOCK_WORK`] each.
-struct LogQueryWork {
+pub(crate) struct LogQueryWork {
     blocks: u64,
     /// Distinct addresses, at least 1.
     addresses: u64,
@@ -594,7 +606,7 @@ struct LogQueryWork {
 }
 
 impl LogQueryWork {
-    fn new(blocks: u64, addresses: &HashSet<&H160>, topics: &[TopicFilter]) -> Self {
+    pub(crate) fn new(blocks: u64, addresses: &HashSet<&H160>, topics: &[TopicFilter]) -> Self {
         let largest_or_set = topics
             .iter()
             .map(|position| match position {
@@ -679,7 +691,7 @@ impl Drop for LogQueryHold {
 
 impl LogsFilter {
     /// The filter's addresses, without repeats; empty when it has none.
-    fn address_set(&self) -> HashSet<&H160> {
+    pub(crate) fn address_set(&self) -> HashSet<&H160> {
         match &self.address_filters {
             Some(AddressFilter::Single(address)) => std::iter::once(address).collect(),
             Some(AddressFilter::Many(addresses)) => addresses.iter().collect(),
