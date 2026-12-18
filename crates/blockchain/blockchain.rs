@@ -58,6 +58,7 @@ pub mod tracing;
 pub mod vm;
 pub mod warm_start;
 mod witness;
+pub mod witness_sync;
 
 use ::tracing::{info, instrument, warn};
 use bytes::Bytes;
@@ -2615,6 +2616,10 @@ pub struct Blockchain {
     /// Builds the witnesses `--precompute-witnesses` stores, off the payload's path. `None`
     /// when witnesses are not precomputed.
     witness_worker: Option<witness::WitnessWorker>,
+    /// Opt-in Instant Sync (`--syncmode witness`) stateless validator & verified head overlay.
+    /// Remains uninitialized (`None`) under `--syncmode full` and `--syncmode snap` for zero
+    /// hot-path overhead.
+    witness_sync: OnceLock<Arc<witness_sync::WitnessSyncCoordinator>>,
 }
 
 /// Compile-time flag indicating whether block/payload Prometheus telemetry is enabled.
@@ -4943,6 +4948,7 @@ impl Blockchain {
             foreground: Arc::new(warm_start::ForegroundCoordinator::new()),
             warm_start: OnceLock::new(),
             witness_worker,
+            witness_sync: OnceLock::new(),
         }
     }
 
@@ -4988,6 +4994,7 @@ impl Blockchain {
             foreground: Arc::new(warm_start::ForegroundCoordinator::new()),
             warm_start: OnceLock::new(),
             witness_worker: None,
+            witness_sync: OnceLock::new(),
         }
     }
 
@@ -5054,6 +5061,7 @@ impl Blockchain {
             foreground: Arc::new(warm_start::ForegroundCoordinator::new()),
             warm_start: OnceLock::new(),
             witness_worker: None,
+            witness_sync: OnceLock::new(),
         }
     }
 
@@ -5318,14 +5326,7 @@ impl Blockchain {
         if !matches!(self.options.r#type, BlockchainType::L1) {
             return Ok(());
         }
-        for tx in &block.body.transactions {
-            if tx.tx_type().is_l2_only() {
-                return Err(ChainError::InvalidBlock(
-                    InvalidBlockError::UnsupportedTransactionType(tx.tx_type() as u8),
-                ));
-            }
-        }
-        Ok(())
+        validate_l1_transaction_types_for_block(block)
     }
 
     /// Returns a reference to the underlying [`Store`]. Used by the deep-reorg
@@ -12675,6 +12676,63 @@ impl Blockchain {
         })
     }
 
+    /// Attaches an Instant Sync (`--syncmode witness`) coordinator to this [`Blockchain`].
+    ///
+    /// Called strictly at startup when `--syncmode witness` is active; remains uninitialized under
+    /// `--syncmode full` and `--syncmode snap` for zero hot-path overhead.
+    pub fn enable_witness_sync(
+        &self,
+        coordinator: Arc<witness_sync::WitnessSyncCoordinator>,
+    ) -> Result<(), Arc<witness_sync::WitnessSyncCoordinator>> {
+        self.witness_sync.set(coordinator)
+    }
+
+    /// Returns the attached Instant Sync coordinator, if configured (including after handoff).
+    #[inline]
+    pub fn witness_sync(&self) -> Option<&Arc<witness_sync::WitnessSyncCoordinator>> {
+        self.witness_sync.get()
+    }
+
+    /// Fast-path accessor returning the Instant Sync coordinator ONLY while it is actively
+    /// serving stateless witness state (`StatelessLive` phase). Single `OnceLock::get()` load when
+    /// disabled, plus a single `AtomicBool::load(Acquire)` once handed off to local storage.
+    #[inline]
+    pub fn active_witness_sync(&self) -> Option<&Arc<witness_sync::WitnessSyncCoordinator>> {
+        self.witness_sync.get().filter(|ws| ws.is_stateless_live())
+    }
+
+    /// Signals that background Snap Sync has completed and local storage is eligible for verified
+    /// handoff. Arms `handoff_pending` atomically and wakes `SyncManager`'s FCU-serialized watcher
+    /// (zero unguarded DB reads and zero lock contention on synchronous callbacks).
+    pub fn notify_witness_handoff_ready(&self) {
+        if let Some(ws) = self.active_witness_sync() {
+            ws.arm_handoff_pending();
+        }
+    }
+
+    /// Non-blocking wakeup for deadline-sensitive RPC forkchoice updates: if witness handoff is
+    /// already pending, notifies `SyncManager`'s FCU-serialized watcher without blocking the RPC
+    /// deadline or holding the RPC FCU guard.
+    #[inline]
+    pub fn notify_witness_handoff_if_pending(&self) {
+        if let Some(ws) = self.active_witness_sync()
+            && ws.is_handoff_pending()
+        {
+            ws.handoff_notify().notify_one();
+        }
+    }
+
+    /// Crate-internal FCU-serialized async retry hook invoked by non-deadline canonical commits:
+    /// acquires `store.lock_fcu().await` across handoff verification and phase transition so no
+    /// concurrent canonical commit can interleave between verification and cutover.
+    pub(crate) async fn retry_pending_witness_handoff_async(&self, store: &Store) {
+        if let Some(ws) = self.active_witness_sync()
+            && ws.is_handoff_pending()
+        {
+            ws.try_handoff_or_arm_retry_async(store).await;
+        }
+    }
+
     pub fn new_evm<D: VmDatabase + 'static>(&self, vm_db: D) -> Result<Evm, EvmError> {
         new_evm(&self.options.r#type, vm_db)
     }
@@ -17751,22 +17809,43 @@ pub fn vm_type_for(blockchain_type: &BlockchainType) -> Result<VMType, EvmError>
     })
 }
 
+pub(crate) fn validate_l1_transaction_types_for_block(block: &Block) -> Result<(), ChainError> {
+    for tx in &block.body.transactions {
+        if tx.tx_type().is_l2_only() {
+            return Err(ChainError::InvalidBlock(
+                InvalidBlockError::UnsupportedTransactionType(tx.tx_type() as u8),
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn new_l1_evm_with_crypto<D: VmDatabase + 'static>(
+    vm_db: D,
+    crypto: Arc<dyn ethrex_crypto::Crypto + Send + Sync>,
+) -> Evm {
+    let mut evm = Evm::new_for_l1(vm_db, crypto.clone());
+    evm.stateless_validator = Some(Arc::new(stateless::StatelessExecutor { crypto }));
+    evm
+}
+
 pub fn new_evm<D: VmDatabase + 'static>(
     blockchain_type: &BlockchainType,
     vm_db: D,
 ) -> Result<Evm, EvmError> {
-    let mut evm = match blockchain_type {
-        BlockchainType::L1 => Evm::new_for_l1(vm_db, ethrex_crypto::native_crypto_arc()),
+    let evm = match blockchain_type {
+        BlockchainType::L1 => new_l1_evm_with_crypto(vm_db, ethrex_crypto::native_crypto_arc()),
         BlockchainType::L2(l2_config) => {
             let fee_config = *l2_config
                 .fee_config
                 .read()
                 .map_err(|_| EvmError::Internal("Fee config lock was poisoned".to_string()))?;
 
-            Evm::new_for_l2(vm_db, fee_config, ethrex_crypto::native_crypto_arc())?
+            let mut evm = Evm::new_for_l2(vm_db, fee_config, ethrex_crypto::native_crypto_arc())?;
+            attach_stateless_validator(&mut evm);
+            evm
         }
     };
-    attach_stateless_validator(&mut evm);
     Ok(evm)
 }
 

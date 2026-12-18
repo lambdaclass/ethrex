@@ -181,6 +181,7 @@ fn sync_mode_lock(mode: &SyncMode) -> &'static str {
     match mode {
         SyncMode::Full => "Full",
         SyncMode::Snap => "Snap",
+        SyncMode::Witness => "Witness",
     }
 }
 
@@ -721,6 +722,7 @@ fn compile_time_exhaustive_enum_and_struct_surface_lock() {
     // 4. SyncMode + error enum locks
     assert_eq!(sync_mode_lock(&SyncMode::Full), "Full");
     assert_eq!(sync_mode_lock(&SyncMode::Snap), "Snap");
+    assert_eq!(sync_mode_lock(&SyncMode::Witness), "Witness");
     assert_eq!(
         chain_error_lock(&ChainError::InvalidBlock(
             InvalidBlockError::StateRootMismatch

@@ -72,6 +72,31 @@ impl GuestProgramStateWrapper {
         self.write_lock()?
             .initialize_block_header_hashes(blocks, self.crypto.as_ref())
     }
+
+    /// Strictly read-only account state lookup (never takes a write lock or mutates internal caches).
+    pub fn get_account_state_readonly(
+        &self,
+        address: Address,
+    ) -> Result<Option<AccountState>, EvmError> {
+        self.read_lock()
+            .map_err(|_| EvmError::DB("Failed to lock db".to_string()))?
+            .get_account_state_readonly(address, self.crypto.as_ref())
+            .map_err(|e| EvmError::DB(e.to_string()))
+    }
+
+    /// Strictly read-only, cache-neutral storage slot lookup (never takes a write lock, never
+    /// inserts into `account_hashes_by_address` or `verified_storage_roots`, and verifies current
+    /// account existence before reading any storage trie).
+    pub fn get_storage_slot_readonly(
+        &self,
+        address: Address,
+        key: H256,
+    ) -> Result<Option<U256>, EvmError> {
+        self.read_lock()
+            .map_err(|_| EvmError::DB("Failed to lock db".to_string()))?
+            .get_storage_slot_readonly(address, key, self.crypto.as_ref())
+            .map_err(|e| EvmError::DB(e.to_string()))
+    }
 }
 
 impl VmDatabase for GuestProgramStateWrapper {

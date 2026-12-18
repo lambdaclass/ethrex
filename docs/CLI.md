@@ -173,13 +173,13 @@ P2P options:
           [env: ETHREX_BOOTNODES=]
 
       --syncmode <SYNC_MODE>
-          Can be either "full" or "snap" with "snap" as default value.
+          Can be "full", "snap", or "witness" (Instant Sync: stateless witness validation + background snap sync) with "snap" as default value.
           
           [env: ETHREX_SYNCMODE=]
           [default: snap]
 
       --snap-version <SNAP_VERSION>
-          One of "auto" (default), "1" or "2". "auto" uses snap/2 once Amsterdam is active and a snap/2 peer connects, and snap/1 otherwise. "1" always uses snap/1 with trie healing, even after Amsterdam. "2" always uses snap/2 and fails the sync cycle, to be retried, instead of falling back to snap/1. Only applies with --syncmode snap.
+          One of "auto" (default), "1" or "2". "auto" uses snap/2 once Amsterdam is active and a snap/2 peer connects, and snap/1 otherwise. "1" always uses snap/1 with trie healing, even after Amsterdam. "2" always uses snap/2 and fails the sync cycle, to be retried, instead of falling back to snap/1. Applies with --syncmode snap and --syncmode witness.
           
           [env: ETHREX_SNAP_VERSION=]
           [default: auto]
@@ -489,13 +489,13 @@ P2P options:
           [env: ETHREX_BOOTNODES=]
 
       --syncmode <SYNC_MODE>
-          Can be either "full" or "snap" with "snap" as default value.
+          Can be "full", "snap", or "witness" (Instant Sync: stateless witness validation + background snap sync) with "snap" as default value.
 
           [env: ETHREX_SYNCMODE=]
           [default: snap]
 
       --snap-version <SNAP_VERSION>
-          One of "auto" (default), "1" or "2". "auto" uses snap/2 once Amsterdam is active and a snap/2 peer connects, and snap/1 otherwise. "1" always uses snap/1 with trie healing, even after Amsterdam. "2" always uses snap/2 and fails the sync cycle, to be retried, instead of falling back to snap/1. Only applies with --syncmode snap.
+          One of "auto" (default), "1" or "2". "auto" uses snap/2 once Amsterdam is active and a snap/2 peer connects, and snap/1 otherwise. "1" always uses snap/1 with trie healing, even after Amsterdam. "2" always uses snap/2 and fails the sync cycle, to be retried, instead of falling back to snap/1. Applies with --syncmode snap and --syncmode witness.
 
           [env: ETHREX_SNAP_VERSION=]
           [default: auto]
