@@ -9594,6 +9594,44 @@ impl Store {
         )
     }
 
+    /// Open an incremental, thread-safe Format v6 sharded bulk-load session backed by a private
+    /// temporary staging file.
+    pub fn open_inline_merkle_v2_sharded_bulk_session(
+        &self,
+        shard_ranges: &[(u8, u8)],
+    ) -> Result<Box<dyn crate::api::ShardedBulkLoadSession>, StoreError> {
+        self.backend
+            .open_inline_merkle_v2_sharded_bulk_session(shard_ranges)
+    }
+
+    /// Finalize an incremental sharded bulk-load session into an off-line verified staged pivot
+    /// handle ready for [`Self::activate_staged_inline_merkle_v2_pivot`].
+    pub fn finish_inline_merkle_v2_sharded_bulk_session(
+        &self,
+        session: Box<dyn crate::api::ShardedBulkLoadSession>,
+        block_number: u64,
+        block_hash: H256,
+        expected_state_root: Option<H256>,
+    ) -> Result<Box<dyn crate::api::StagedInlineMerkleV2Pivot>, StoreError> {
+        self.backend.finish_inline_merkle_v2_sharded_bulk_session(
+            session,
+            block_number,
+            block_hash,
+            expected_state_root,
+        )
+    }
+
+    /// Opaque per-instance ownership token for this store's backing [`StorageBackend`].
+    pub fn backend_instance_token(&self) -> Option<Arc<()>> {
+        self.backend.backend_instance_token()
+    }
+
+    /// Flush and cryptographically verify every persisted `CodeSlab` record directly from disk
+    /// (bypassing the in-memory SIEVE cache). No-op on backends without `CodeSlab`.
+    pub fn scrub_code_slab_on_disk(&self) -> Result<(), StoreError> {
+        self.backend.scrub_code_slab_on_disk()
+    }
+
     /// Atomically activate a staged inline-Merkle v2 pivot handle into the live database (keeping
     /// the durable pivot manifest and `.prev` backup until [`Self::complete_pivot_installation`]).
     pub fn activate_staged_inline_merkle_v2_pivot(

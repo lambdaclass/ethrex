@@ -1930,7 +1930,23 @@ pub(crate) async fn request_bytecodes_speculative_streaming(
             let write_start = Instant::now();
             store.write_account_code_batch(batch).await?;
             SNAP_TELEMETRY.record_disk_write(write_start.elapsed());
-            for hash in hashes {
+            // P1-1: Verify persistent code integrity before adding to `verified_codes` so a
+            // pre-existing corrupt entry deduplicated by `CodeSlab::put_batch` can never bypass
+            // final reconciliation.
+            let verify_store = store.clone();
+            let verified_hashes = tokio::task::spawn_blocking(move || {
+                let mut ok_hashes = Vec::with_capacity(hashes.len());
+                for hash in hashes {
+                    if verify_store.verify_account_code_integrity(hash)? {
+                        ok_hashes.push(hash);
+                    }
+                }
+                Ok::<_, ethrex_storage::error::StoreError>(ok_hashes)
+            })
+            .await
+            .map_err(crate::sync::SyncError::JoinHandle)?
+            .map_err(crate::sync::SyncError::Store)?;
+            for hash in verified_hashes {
                 verified_codes.insert(hash);
             }
             METRICS
@@ -2307,6 +2323,28 @@ async fn flush_streaming_code_batch(
     let write_start = Instant::now();
     store.write_account_code_batch(batch).await?;
     SNAP_TELEMETRY.record_disk_write(write_start.elapsed());
+    // P1-1 + P1-3: Verify every bounded write batch incrementally off the Tokio executor BEFORE
+    // marking hashes persisted (eliminating any unbounded global reconciliation Vec while
+    // failing closed on corrupt/unrepaired legacy RocksDB entries).
+    let verify_store = store.clone();
+    let hashes_to_verify = flushed_hashes.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), crate::sync::SyncError> {
+        for hash in hashes_to_verify {
+            if !verify_store
+                .verify_account_code_integrity(hash)
+                .map_err(crate::sync::SyncError::Store)?
+            {
+                return Err(crate::sync::SyncError::Store(
+                    ethrex_storage::error::StoreError::Custom(format!(
+                        "reconciled bytecode {:x} failed persistent integrity verification after write",
+                        hash
+                    )),
+                ));
+            }
+        }
+        Ok(())
+    })
+    .await??;
     for hash in flushed_hashes {
         in_flight_or_queued.remove(&hash);
         if persisted_this_run.len() >= PERSISTED_CACHE_CAP {

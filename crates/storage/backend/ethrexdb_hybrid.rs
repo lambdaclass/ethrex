@@ -32,9 +32,9 @@ use crate::api::tables::{
 };
 use crate::api::{
     BulkAccountIter, FlatStateSlotOpener, InlineMerkleV2PrefetchHandle, InlineMerkleV2Session,
-    PinnedSliceResult, PrefixResult, RocksDbStats, ShardedFlatStateSource, SpeculativeBatchResult,
-    SstFilterProbe, StagedInlineMerkleV2Pivot, StorageBackend, StorageLockedView, StorageReadView,
-    StorageWriteBatch, V2CommitOutput,
+    PinnedSliceResult, PrefixResult, RocksDbStats, ShardedBulkLoadSession, ShardedFlatStateSource,
+    SpeculativeBatchResult, SstFilterProbe, StagedInlineMerkleV2Pivot, StorageBackend,
+    StorageLockedView, StorageReadView, StorageWriteBatch, V2CommitOutput,
 };
 use crate::backend::chain_history::{ChainHistoryStore, RocksDbChainHistory};
 use crate::backend::ira_arena::{
@@ -53,8 +53,8 @@ use ethrexdb::{
     Database, EMPTY_TRIE_HASH, EthrexSessionPrefetchHandle, EthrexStateStore, FlatBlockUpdate,
     H256, IoError, KeyTag, LeafDirStats, NibblePath, NodeKey, PageStore, PathUpdate,
     PosixFileStore, ReadSnapshot, SlotHash, StateDiff, StorageFilterStats, TranslatedEthrexKey,
-    U256 as DbU256, V2BlockCommitSession, default_lidx_path, hash_address, hash_slot, keccak256,
-    translate_ethrex_key,
+    U256 as DbU256, V2BlockCommitSession, V6ShardedBulkSession, default_lidx_path, hash_address,
+    hash_slot, keccak256, translate_ethrex_key,
 };
 
 #[cfg(target_os = "linux")]
@@ -4071,6 +4071,9 @@ struct PendingPrevStore {
 
 pub struct EthrexDbHybridBackend<H: ChainHistoryStore = RocksDbChainHistory> {
     dir: PathBuf,
+    /// Opaque per-instance ownership token verified before finalizing a [`EthrexDbShardedBulkSession`]
+    /// or activating a [`StagedEthrexDbPivot`] so cross-backend handoffs fail closed.
+    instance_token: Arc<()>,
     history: Arc<H>,
     state_store: ArcSwap<EthrexStateStore>,
     /// Strict global lock hierarchy (never acquire out of order):
@@ -4655,6 +4658,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
 
         Ok(Self {
             dir,
+            instance_token: Arc::new(()),
             history,
             state_store: ArcSwap::new(state_store),
             swap_lock: Mutex::new(()),
@@ -5015,14 +5019,12 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
                     BulkError::Io(IoError::Injected(msg))
                 }
 
-                let max_bulk_workers = match crate::store::detected_memory_limit_bytes() {
-                    Some(limit) if limit <= 40 * 1024 * 1024 * 1024 => 8,
-                    _ => 16,
-                };
-                let bulk_workers = std::thread::available_parallelism()
-                    .map(usize::from)
-                    .unwrap_or(4)
-                    .clamp(1, max_bulk_workers);
+                // Legacy `bulk_load_v6_sharded_parallel` uses EthrexDB's default per-category
+                // scratch budgets (capped at 256 MiB each = 512 MiB aggregate across 16 workers),
+                // so preserve the pre-Phase-6 16-worker cap here. The Phase 6
+                // `V6ShardedBulkSession` path uses explicit 4+4 MiB/worker budgets up to 32
+                // workers (<= 256 MiB total).
+                let bulk_workers = compute_max_bulk_workers().min(16);
                 let bulk_cfg = BulkConfig::default().with_workers(bulk_workers);
                 let shard_ranges = source.shard_ranges();
 
@@ -5139,6 +5141,11 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             .async_checkpoint(false)
             .auto_checkpoint(false);
 
+        // Stitch all 256 per-shard hot-verified Merkle summaries into the top-level fanout,
+        // verify the stitched fanout pages and exact expected state root fail-closed, and fsync
+        // before runtime open (post-verification silent bitrot of previously verified leaf pages
+        // before activation is outside the bulk-load verification boundary and is detected on
+        // runtime page CRC32C reads).
         let expected_db_root = expected_state_root.map(|r| H256(r.0));
         let build_t0 = std::time::Instant::now();
         let (staging_db, stats, computed_root) =
@@ -5314,6 +5321,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
 
         Ok(StagedEthrexDbPivot {
             new_state_store,
+            owner_token: Arc::clone(&self.instance_token),
             staging_path,
             staging_lidx_path,
             staging_guard,
@@ -5329,11 +5337,226 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
         })
     }
 
+    fn open_inline_merkle_v2_sharded_bulk_session_inner(
+        &self,
+        shard_ranges: &[(u8, u8)],
+    ) -> Result<EthrexDbShardedBulkSession, StoreError> {
+        let nonce = STAGING_NONCE.fetch_add(1, Ordering::Relaxed);
+        let staging_path = self.dir.join(format!(
+            "{ETHREXDB_STATE_FILENAME}.staging.{}.{nonce}",
+            std::process::id()
+        ));
+        let bulk_io_workers = compute_bulk_io_workers(self.workers);
+        let staging_io_mode = self.io_mode.staging_mode();
+        let (staging_store, _) = open_page_store_with_params(
+            &staging_path,
+            PageStoreOpenMode::CreateExclusive,
+            staging_io_mode,
+            self.queue_depth,
+            bulk_io_workers,
+        )
+        .map_err(|e| StoreError::Custom(format!("sharded bulk session staging create: {e}")))?;
+        let staging_guard = StagingFileGuard::new(staging_path.clone());
+
+        let staging_cfg = Config::default()
+            .cache_bytes(32 * 1024 * 1024)
+            .pin_upper_branches(false)
+            .preallocate_page_frames(false)
+            .disable_storage_row_cache()
+            .async_checkpoint(false)
+            .auto_checkpoint(false);
+
+        let max_bulk_workers = compute_max_bulk_workers();
+        let bulk_cfg = BulkConfig::default().with_workers(max_bulk_workers);
+        let is_confirmed_utility = crate::store::detected_memory_limit_bytes()
+            .is_some_and(|limit| limit > 40 * 1024 * 1024 * 1024);
+        // Bound EthrexDB anchor + bucket-account scratch explicitly per worker regardless of host
+        // core count so even a 32-worker final burst stays comfortably below the 5.0–5.2 GiB Snap
+        // Sync VmHWM ceiling alongside staging readers & rewind caches:
+        // - Confirmed > 40 GiB UTILITY with > 16 workers: 4 MiB + 4 MiB = 8 MiB/worker
+        //   (<= 32 MiB for 4 bg workers, <= 256 MiB for 32 burst workers).
+        // - Confirmed > 40 GiB UTILITY with <= 16 workers: 8 MiB + 8 MiB = 16 MiB/worker
+        //   (<= 256 MiB for 16 burst workers).
+        // - <= 40 GiB SIGMA or unknown memory limit: 16 MiB + 16 MiB = 32 MiB/worker
+        //   (<= 64 MiB for 2 bg workers, <= 256 MiB for 8 burst workers).
+        let per_worker_budget = if !is_confirmed_utility {
+            16 * 1024 * 1024
+        } else if max_bulk_workers > 16 {
+            4 * 1024 * 1024
+        } else {
+            8 * 1024 * 1024
+        };
+        let session = V6ShardedBulkSession::create_with_budgets(
+            staging_store,
+            staging_cfg,
+            bulk_cfg,
+            shard_ranges,
+            per_worker_budget,
+            per_worker_budget,
+        )
+        .map_err(map_db_err)?;
+
+        Ok(EthrexDbShardedBulkSession {
+            session,
+            owner_token: Arc::clone(&self.instance_token),
+            owner_dir: self.dir.clone(),
+            staging_path,
+            staging_guard,
+            max_bulk_workers,
+            shard_ranges: shard_ranges.to_vec(),
+        })
+    }
+
+    fn finish_inline_merkle_v2_sharded_bulk_session_inner(
+        &self,
+        session_handle: EthrexDbShardedBulkSession,
+        block_number: u64,
+        block_hash: ethrex_common::H256,
+        expected_state_root: Option<ethrex_common::H256>,
+    ) -> Result<StagedEthrexDbPivot, StoreError> {
+        // Validate instance ownership BEFORE destructuring `session_handle` so an early-return
+        // drop still destroys `session` before `staging_guard` (preserving PageStore close order).
+        if !Arc::ptr_eq(&session_handle.owner_token, &self.instance_token) {
+            let owner_dir = session_handle.owner_dir.display().to_string();
+            drop(session_handle);
+            return Err(StoreError::Custom(format!(
+                "sharded bulk session belongs to backend instance at {owner_dir} but finish was called on {}",
+                self.dir.display()
+            )));
+        }
+        let EthrexDbShardedBulkSession {
+            session,
+            staging_path,
+            staging_guard,
+            ..
+        } = session_handle;
+
+        // Pause any background `.sflt` scan across finalization & runtime open so it cannot
+        // contend with peak snap-sync RSS/I/O.
+        let _sflt_pause = self.auto_sflt.pause_and_join();
+
+        // Stitch all 256 per-shard hot-verified Merkle summaries into the top-level fanout,
+        // verify the stitched fanout pages and exact expected state root fail-closed, and fsync
+        // before runtime open (post-verification silent bitrot of previously verified leaf pages
+        // before activation is outside the bulk-load verification boundary and is detected on
+        // runtime page CRC32C reads).
+        let expected_db_root = expected_state_root.map(|r| H256(r.0));
+        let finish_t0 = std::time::Instant::now();
+        let completed_shards = session.completed_shards();
+        let (staging_db, stats, computed_root) = session
+            .finish(block_number, H256(block_hash.0), expected_db_root)
+            .map_err(|e| match e {
+                ethrexdb::DbError::Bulk(BulkError::StateRootMismatch { expected, actual }) => {
+                    StoreError::StateRootMismatch(Box::new((
+                        ethrex_common::H256::from(expected.0),
+                        ethrex_common::H256::from(actual.0),
+                    )))
+                }
+                other => map_db_err(other),
+            })?;
+        let computed_h256 = ethrex_common::H256::from(computed_root.0);
+        if let Some(expected) = expected_state_root
+            && computed_h256 != expected
+        {
+            let _ = staging_db.shutdown();
+            drop(staging_db);
+            return Err(StoreError::StateRootMismatch(Box::new((
+                expected,
+                computed_h256,
+            ))));
+        }
+        staging_db.shutdown().map_err(map_db_err)?;
+        drop(staging_db);
+        let finish_ms = finish_t0.elapsed().as_secs_f64() * 1000.0;
+
+        let expected_head = BlockId {
+            number: block_number,
+            hash: H256(block_hash.0),
+            state_root: computed_root,
+        };
+        let staging_lidx_path = default_lidx_path(&staging_path);
+        let staging_lidx_guard = StagingFileGuard::new(staging_lidx_path.clone());
+
+        // Flush staging file data durably before opening in runtime mode.
+        let fsync_t0 = std::time::Instant::now();
+        std::fs::File::open(&staging_path)
+            .and_then(|f| f.sync_all())
+            .map_err(|e| StoreError::Custom(format!("fsync sharded staging file: {e}")))?;
+        let fsync_ms = fsync_t0.elapsed().as_secs_f64() * 1000.0;
+
+        // Open and validate the staged database in its intended runtime configuration BEFORE
+        // touching the live destination file.
+        let open_t0 = std::time::Instant::now();
+        let existing_store = self.state_store();
+        existing_store.flush_code_slab().map_err(map_db_err)?;
+        let existing_code_slab = existing_store.code_slab();
+        let new_db = open_existing_database_with_mode(
+            &staging_path,
+            self.base_cfg,
+            self.io_mode,
+            self.queue_depth,
+            self.workers,
+        )?;
+        if new_db.head_block() != expected_head {
+            let actual = new_db.head_block();
+            let _ = new_db.shutdown();
+            return Err(StoreError::Custom(format!(
+                "runtime-opened sharded staging head mismatch: expected {expected_head:?}, got {actual:?}"
+            )));
+        }
+        let lidx_t0 = std::time::Instant::now();
+        attach_or_build_leaf_directory(&new_db, &staging_lidx_path, false, true, self.lidx_enabled);
+        let lidx_ms = lidx_t0.elapsed().as_secs_f64() * 1000.0;
+        let staged_lidx_ready = staging_lidx_path.exists();
+        let open_ms = open_t0.elapsed().as_secs_f64() * 1000.0;
+        let physical_mb = (stats.total_pages.saturating_mul(4096)) / (1024 * 1024);
+        info!(
+            block_number,
+            completed_shards,
+            entries = stats.entries,
+            total_pages = stats.total_pages,
+            physical_mb,
+            finish_ms = format_args!("{finish_ms:.1}"),
+            fsync_ms = format_args!("{fsync_ms:.1}"),
+            lidx_ms = format_args!("{lidx_ms:.1}"),
+            open_ms = format_args!("{open_ms:.1}"),
+            staged_lidx_ready,
+            "EthrexDB v6 streaming sharded bulk-load finish timings"
+        );
+        let new_state_store = Arc::new(EthrexStateStore::with_shared_code_slab(
+            new_db,
+            existing_code_slab,
+        ));
+
+        Ok(StagedEthrexDbPivot {
+            new_state_store,
+            owner_token: Arc::clone(&self.instance_token),
+            staging_path,
+            staging_lidx_path,
+            staging_guard,
+            staging_lidx_guard,
+            staged_lidx_ready,
+            block_number,
+            block_hash,
+            computed_h256,
+            stats,
+            verify_ms: finish_ms,
+            fsync_ms,
+            verify_merkle_after_load: true,
+        })
+    }
+
     fn activate_staged_ethrexdb_pivot(
         &self,
         mut staged: StagedEthrexDbPivot,
         keep_manifest: bool,
     ) -> Result<ethrex_common::H256, StoreError> {
+        if !Arc::ptr_eq(&staged.owner_token, &self.instance_token) {
+            return Err(StoreError::Custom(format!(
+                "staged ethrexdb pivot does not belong to backend instance at {}",
+                self.dir.display()
+            )));
+        }
         let _swap_guard = self
             .swap_lock
             .lock()
@@ -5686,6 +5909,110 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
     }
 }
 
+/// Compute bounded Format v6 bulk-load worker concurrency: up to `32` when available memory is
+/// positively confirmed `> 40 GiB` (UTILITY hosts), and conservatively capped at `8` on `<= 40 GiB`
+/// SIGMA hosts or when memory detection is unavailable.
+fn compute_max_bulk_workers() -> usize {
+    let cap = match crate::store::detected_memory_limit_bytes() {
+        Some(limit) if limit > 40 * 1024 * 1024 * 1024 => 32,
+        _ => 8,
+    };
+    std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(4)
+        .clamp(1, cap)
+}
+
+struct EthrexDbShardedBulkSession {
+    // Field drop order is load-bearing: `session` MUST drop BEFORE `staging_guard` so the
+    // underlying `PageStore` and `StoreLease` are released before unlinking `staging_path`.
+    session: V6ShardedBulkSession,
+    owner_token: Arc<()>,
+    owner_dir: PathBuf,
+    staging_path: PathBuf,
+    staging_guard: StagingFileGuard,
+    max_bulk_workers: usize,
+    shard_ranges: Vec<(u8, u8)>,
+}
+
+impl ShardedBulkLoadSession for EthrexDbShardedBulkSession {
+    fn max_workers(&self) -> usize {
+        self.max_bulk_workers
+    }
+
+    fn completed_shards(&self) -> usize {
+        self.session.completed_shards()
+    }
+
+    fn is_shard_completed(&self, shard_idx: usize) -> bool {
+        self.session.is_shard_completed(shard_idx)
+    }
+
+    fn staging_file_bytes(&self) -> Option<u64> {
+        std::fs::metadata(&self.staging_path).ok().map(|m| m.len())
+    }
+
+    fn build_and_verify_shard(
+        &self,
+        shard_idx: usize,
+        source: &dyn ShardedFlatStateSource,
+    ) -> Result<(), StoreError> {
+        let &(b_lo, b_hi) = self.shard_ranges.get(shard_idx).ok_or_else(|| {
+            StoreError::Custom(format!(
+                "shard_idx {shard_idx} out of bounds for {} shards",
+                self.shard_ranges.len()
+            ))
+        })?;
+        let source_err: Mutex<Option<StoreError>> = Mutex::new(None);
+        let source_err_ref = &source_err;
+        fn record_err(slot: &Mutex<Option<StoreError>>, e: StoreError) -> BulkError {
+            let msg = e.to_string();
+            let mut guard = slot.lock().unwrap_or_else(|p| p.into_inner());
+            if guard.is_none() {
+                *guard = Some(e);
+            }
+            BulkError::Io(IoError::Injected(msg))
+        }
+
+        let (accounts, mut opener) = source.open_shard(shard_idx, b_lo, b_hi)?;
+        let accounts_iter = accounts.map(move |res| match res {
+            Ok((acct_hash, st)) => Ok::<_, BulkError>((
+                AccountHash(H256(acct_hash.0)),
+                AccountState {
+                    nonce: st.nonce,
+                    balance: convert_u256_to_db(st.balance),
+                    code_hash: H256(st.code_hash.0),
+                    storage_root: H256(st.storage_root.0),
+                },
+            )),
+            Err(e) => Err(record_err(source_err_ref, e)),
+        });
+        let open_slots = move |acct: AccountHash| {
+            let h = ethrex_common::H256::from(acct.0.0);
+            match opener.open_slots(h) {
+                Ok(iter) => Ok::<_, BulkError>(iter.map(move |res| match res {
+                    Ok((slot_hash, val)) => {
+                        Ok::<_, BulkError>((SlotHash(H256(slot_hash.0)), convert_u256_to_db(val)))
+                    }
+                    Err(e) => Err(record_err(source_err_ref, e)),
+                })),
+                Err(e) => Err(record_err(source_err_ref, e)),
+            }
+        };
+        let build_res = self
+            .session
+            .build_and_verify_shard(shard_idx, accounts_iter, open_slots);
+        if let Some(err) = source_err.into_inner().unwrap_or_else(|p| p.into_inner()) {
+            return Err(err);
+        }
+        build_res.map_err(map_db_err)
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn std::any::Any + Send + Sync> {
+        self
+    }
+}
+
 /// Private staged Format v6 database handle.
 ///
 /// Field declaration order is significant: `new_state_store` MUST be declared before
@@ -5693,6 +6020,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
 /// the guards unlink it.
 struct StagedEthrexDbPivot {
     new_state_store: Arc<EthrexStateStore>,
+    owner_token: Arc<()>,
     staging_path: PathBuf,
     staging_lidx_path: PathBuf,
     staging_guard: StagingFileGuard,
@@ -7497,6 +7825,38 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         Ok(Box::new(staged))
     }
 
+    fn open_inline_merkle_v2_sharded_bulk_session(
+        &self,
+        shard_ranges: &[(u8, u8)],
+    ) -> Result<Box<dyn ShardedBulkLoadSession>, StoreError> {
+        let session = self.open_inline_merkle_v2_sharded_bulk_session_inner(shard_ranges)?;
+        Ok(Box::new(session))
+    }
+
+    fn finish_inline_merkle_v2_sharded_bulk_session(
+        &self,
+        session: Box<dyn ShardedBulkLoadSession>,
+        block_number: u64,
+        block_hash: ethrex_common::H256,
+        expected_state_root: Option<ethrex_common::H256>,
+    ) -> Result<Box<dyn StagedInlineMerkleV2Pivot>, StoreError> {
+        let session = session
+            .into_any()
+            .downcast::<EthrexDbShardedBulkSession>()
+            .map_err(|_| {
+                StoreError::Custom(
+                    "invalid EthrexDB sharded bulk-load session handle type".to_string(),
+                )
+            })?;
+        let staged = self.finish_inline_merkle_v2_sharded_bulk_session_inner(
+            *session,
+            block_number,
+            block_hash,
+            expected_state_root,
+        )?;
+        Ok(Box::new(staged))
+    }
+
     fn activate_staged_inline_merkle_v2_pivot(
         &self,
         staged: Box<dyn StagedInlineMerkleV2Pivot>,
@@ -7509,6 +7869,19 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
                 StoreError::Custom("invalid staged EthrexDB pivot handle type".to_string())
             })?;
         self.activate_staged_ethrexdb_pivot(*staged, keep_manifest)
+    }
+
+    fn backend_instance_token(&self) -> Option<Arc<()>> {
+        Some(Arc::clone(&self.instance_token))
+    }
+
+    fn scrub_code_slab_on_disk(&self) -> Result<(), StoreError> {
+        let existing_store = self.state_store();
+        existing_store.flush_code_slab().map_err(map_db_err)?;
+        if let Some(slab) = existing_store.code_slab() {
+            slab.scrub_all().map_err(map_db_err)?;
+        }
+        Ok(())
     }
 
     fn rollback_pending_pivot_installation(&self) -> Result<(), StoreError> {
@@ -12041,5 +12414,513 @@ mod tests {
             assert_eq!(admitted2, 0);
             assert!(already2 >= admitted);
         }
+    }
+
+    #[test]
+    fn sharded_bulk_session_builds_rebuilds_dirty_shard_and_activates_exact_state() {
+        use std::collections::BTreeMap;
+
+        struct MemShardedSource {
+            ranges: Vec<(u8, u8)>,
+            accounts: BTreeMap<ethrex_common::H256, ethrex_common::types::AccountState>,
+            slots: BTreeMap<ethrex_common::H256, Vec<(ethrex_common::H256, ethrex_common::U256)>>,
+        }
+
+        struct MemSlotOpener<'a> {
+            slots:
+                &'a BTreeMap<ethrex_common::H256, Vec<(ethrex_common::H256, ethrex_common::U256)>>,
+        }
+
+        impl<'a> crate::api::ShardedFlatStateSlotOpener<'a> for MemSlotOpener<'a> {
+            fn open_slots(
+                &mut self,
+                account_hash: ethrex_common::H256,
+            ) -> Result<crate::api::BulkSlotIter<'a>, StoreError> {
+                let iter = self
+                    .slots
+                    .get(&account_hash)
+                    .map(|v| v.iter().copied())
+                    .into_iter()
+                    .flatten()
+                    .map(Ok);
+                Ok(Box::new(iter))
+            }
+        }
+
+        impl crate::api::ShardedFlatStateSource for MemShardedSource {
+            fn shard_ranges(&self) -> &[(u8, u8)] {
+                &self.ranges
+            }
+
+            fn open_shard<'a>(
+                &'a self,
+                _shard_idx: usize,
+                bucket_lo: u8,
+                bucket_hi: u8,
+            ) -> Result<
+                (
+                    crate::api::BulkAccountIter<'a>,
+                    Box<dyn crate::api::ShardedFlatStateSlotOpener<'a> + 'a>,
+                ),
+                StoreError,
+            > {
+                let mut lo = [0u8; 32];
+                lo[0] = bucket_lo;
+                let mut hi = [0xffu8; 32];
+                hi[0] = bucket_hi;
+                let accounts = Box::new(
+                    self.accounts
+                        .range(ethrex_common::H256(lo)..=ethrex_common::H256(hi))
+                        .map(|(&k, &v)| Ok((k, v))),
+                );
+                let opener = Box::new(MemSlotOpener { slots: &self.slots });
+                Ok((accounts, opener))
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend = Arc::new(
+            EthrexDbHybridBackend::open_with_code_slab_env(
+                dir.path(),
+                16 * 1024 * 1024,
+                Some("1".to_string()),
+                None,
+            )
+            .expect("open hybrid backend"),
+        );
+        let store = crate::Store::from_backend_for_test(backend.clone(), dir.path())
+            .expect("Store from backend");
+
+        let ranges: Vec<(u8, u8)> = (0u8..=255).map(|b| (b, b)).collect();
+        let mut initial_accounts = BTreeMap::new();
+        let mut initial_slots = BTreeMap::new();
+        let mut dirty_acct = ethrex_common::H256::zero();
+        for b in [0x00u8, 0x12, 0x7f, 0xff] {
+            let mut key = [0u8; 32];
+            key[0] = b;
+            key[31] = 1;
+            let acct_hash = ethrex_common::H256(key);
+            if b == 0x12 {
+                dirty_acct = acct_hash;
+            }
+            let slot_key = ethrex_common::H256([b.wrapping_add(1); 32]);
+            let slot_val = ethrex_common::U256::from(u64::from(b) + 100);
+            let mut st_trie = ethrex_trie::Trie::new_temp();
+            st_trie
+                .insert(
+                    slot_key.as_bytes().to_vec(),
+                    ethrex_rlp::encode::RLPEncode::encode_to_vec(&slot_val),
+                )
+                .expect("insert slot");
+            let storage_root = st_trie.hash_no_commit(&ethrex_crypto::NativeCrypto);
+            initial_accounts.insert(
+                acct_hash,
+                ethrex_common::types::AccountState {
+                    nonce: u64::from(b) + 1,
+                    balance: ethrex_common::U256::from(1000u64 + u64::from(b)),
+                    storage_root,
+                    code_hash: *ethrex_common::constants::EMPTY_KECCAK_HASH,
+                },
+            );
+            initial_slots.insert(acct_hash, vec![(slot_key, slot_val)]);
+        }
+
+        let initial_source = MemShardedSource {
+            ranges: ranges.clone(),
+            accounts: initial_accounts.clone(),
+            slots: initial_slots.clone(),
+        };
+
+        let session = store
+            .open_inline_merkle_v2_sharded_bulk_session(&ranges)
+            .expect("open sharded bulk session");
+        for shard_idx in 0..256 {
+            session
+                .build_and_verify_shard(shard_idx, &initial_source)
+                .expect("build initial shard");
+            assert!(session.is_shard_completed(shard_idx));
+        }
+
+        // Mutate shard 0x12 and rebuild ONLY shard 0x12 in-place!
+        let mut updated_accounts = initial_accounts;
+        let mut updated_slots = initial_slots;
+        let new_slot_key = ethrex_common::H256([0x42; 32]);
+        let new_slot_val = ethrex_common::U256::from(999_999u64);
+        let mut st_trie = ethrex_trie::Trie::new_temp();
+        st_trie
+            .insert(
+                new_slot_key.as_bytes().to_vec(),
+                ethrex_rlp::encode::RLPEncode::encode_to_vec(&new_slot_val),
+            )
+            .expect("insert updated slot");
+        let new_storage_root = st_trie.hash_no_commit(&ethrex_crypto::NativeCrypto);
+        updated_accounts.insert(
+            dirty_acct,
+            ethrex_common::types::AccountState {
+                nonce: 77,
+                balance: ethrex_common::U256::from(777_777u64),
+                storage_root: new_storage_root,
+                code_hash: *ethrex_common::constants::EMPTY_KECCAK_HASH,
+            },
+        );
+        updated_slots.insert(dirty_acct, vec![(new_slot_key, new_slot_val)]);
+
+        let mut acct_trie = ethrex_trie::Trie::new_temp();
+        for (&k, acct) in &updated_accounts {
+            acct_trie
+                .insert(
+                    k.as_bytes().to_vec(),
+                    ethrex_rlp::encode::RLPEncode::encode_to_vec(acct),
+                )
+                .expect("insert account");
+        }
+        let expected_root = acct_trie.hash_no_commit(&ethrex_crypto::NativeCrypto);
+
+        let updated_source = MemShardedSource {
+            ranges: ranges.clone(),
+            accounts: updated_accounts.clone(),
+            slots: updated_slots.clone(),
+        };
+        session
+            .build_and_verify_shard(0x12, &updated_source)
+            .expect("rebuild dirty shard 0x12");
+
+        let block_hash = ethrex_common::H256([0xab; 32]);
+        let staged = store
+            .finish_inline_merkle_v2_sharded_bulk_session(
+                session,
+                42,
+                block_hash,
+                Some(expected_root),
+            )
+            .expect("finish sharded session");
+        assert_eq!(staged.computed_root(), expected_root);
+        let activated_root = store
+            .activate_staged_inline_merkle_v2_pivot(staged)
+            .expect("activate staged pivot");
+        assert_eq!(activated_root, expected_root);
+
+        let view = backend.begin_read().expect("begin_read");
+        for (&acct_hash, expected_acct) in &updated_accounts {
+            let got = view
+                .get_flat_account_typed(&acct_hash.0)
+                .expect("typed reads supported")
+                .expect("read account");
+            assert_eq!(got, Some(*expected_acct));
+        }
+        let got_slot = view
+            .get_flat_storage_typed(&dirty_acct.0, &new_slot_key.0)
+            .expect("typed reads supported")
+            .expect("read updated slot");
+        assert_eq!(got_slot, Some(new_slot_val));
+    }
+
+    #[test]
+    fn sharded_bulk_session_drop_unlinks_staging_and_mismatch_fails_closed() {
+        struct EmptySource(Vec<(u8, u8)>);
+        struct EmptySlots;
+        impl<'a> crate::api::ShardedFlatStateSlotOpener<'a> for EmptySlots {
+            fn open_slots(
+                &mut self,
+                _account_hash: ethrex_common::H256,
+            ) -> Result<crate::api::BulkSlotIter<'a>, StoreError> {
+                Ok(Box::new(std::iter::empty()))
+            }
+        }
+        impl crate::api::ShardedFlatStateSource for EmptySource {
+            fn shard_ranges(&self) -> &[(u8, u8)] {
+                &self.0
+            }
+            fn open_shard<'a>(
+                &'a self,
+                _shard_idx: usize,
+                _bucket_lo: u8,
+                _bucket_hi: u8,
+            ) -> Result<
+                (
+                    crate::api::BulkAccountIter<'a>,
+                    Box<dyn crate::api::ShardedFlatStateSlotOpener<'a> + 'a>,
+                ),
+                StoreError,
+            > {
+                Ok((Box::new(std::iter::empty()), Box::new(EmptySlots)))
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend = Arc::new(
+            EthrexDbHybridBackend::open_with_code_slab_env(
+                dir.path(),
+                16 * 1024 * 1024,
+                Some("1".to_string()),
+                None,
+            )
+            .expect("open hybrid backend"),
+        );
+        let store =
+            crate::Store::from_backend_for_test(backend, dir.path()).expect("Store from backend");
+        let ranges: Vec<(u8, u8)> = (0u8..=255).map(|b| (b, b)).collect();
+        let count_staging_files = || -> usize {
+            std::fs::read_dir(dir.path())
+                .expect("read_dir")
+                .filter_map(Result::ok)
+                .filter(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .starts_with("ethrexdb.dat.staging.")
+                })
+                .count()
+        };
+
+        // 1. Dropping an unfinished session MUST unlink its staging file immediately.
+        {
+            let session = store
+                .open_inline_merkle_v2_sharded_bulk_session(&ranges)
+                .expect("open session");
+            assert!(count_staging_files() >= 1);
+            drop(session);
+        }
+        assert_eq!(count_staging_files(), 0);
+
+        // 2. Finishing with a wrong expected_state_root MUST fail closed with StateRootMismatch
+        //    and unlink its staging file.
+        let source = EmptySource(ranges.clone());
+        let session = store
+            .open_inline_merkle_v2_sharded_bulk_session(&ranges)
+            .expect("open session 2");
+        for shard_idx in 0..256 {
+            session
+                .build_and_verify_shard(shard_idx, &source)
+                .expect("build empty shard");
+        }
+        let wrong_root = ethrex_common::H256([0xde; 32]);
+        let res = store.finish_inline_merkle_v2_sharded_bulk_session(
+            session,
+            7,
+            ethrex_common::H256([0x11; 32]),
+            Some(wrong_root),
+        );
+        assert!(
+            matches!(res, Err(StoreError::StateRootMismatch(_))),
+            "expected StateRootMismatch, got {:?}",
+            res.err()
+        );
+        assert_eq!(count_staging_files(), 0);
+    }
+
+    #[test]
+    fn sharded_bulk_session_and_staged_pivot_reject_wrong_owner_backend() {
+        struct EmptySource(Vec<(u8, u8)>);
+        struct EmptySlots;
+        impl<'a> crate::api::ShardedFlatStateSlotOpener<'a> for EmptySlots {
+            fn open_slots(
+                &mut self,
+                _account_hash: ethrex_common::H256,
+            ) -> Result<crate::api::BulkSlotIter<'a>, StoreError> {
+                Ok(Box::new(std::iter::empty()))
+            }
+        }
+        impl crate::api::ShardedFlatStateSource for EmptySource {
+            fn shard_ranges(&self) -> &[(u8, u8)] {
+                &self.0
+            }
+            fn open_shard<'a>(
+                &'a self,
+                _shard_idx: usize,
+                _bucket_lo: u8,
+                _bucket_hi: u8,
+            ) -> Result<
+                (
+                    crate::api::BulkAccountIter<'a>,
+                    Box<dyn crate::api::ShardedFlatStateSlotOpener<'a> + 'a>,
+                ),
+                StoreError,
+            > {
+                Ok((Box::new(std::iter::empty()), Box::new(EmptySlots)))
+            }
+        }
+
+        let dir_a = tempfile::tempdir().expect("tempdir a");
+        let dir_b = tempfile::tempdir().expect("tempdir b");
+        let backend_a = Arc::new(
+            EthrexDbHybridBackend::open_with_code_slab_env(
+                dir_a.path(),
+                16 * 1024 * 1024,
+                Some("1".to_string()),
+                None,
+            )
+            .expect("open backend a"),
+        );
+        let backend_b = Arc::new(
+            EthrexDbHybridBackend::open_with_code_slab_env(
+                dir_b.path(),
+                16 * 1024 * 1024,
+                Some("1".to_string()),
+                None,
+            )
+            .expect("open backend b"),
+        );
+        let head_a_before = backend_a.state_store().database().head_block();
+        let head_b_before = backend_b.state_store().database().head_block();
+        let store_a =
+            crate::Store::from_backend_for_test(backend_a.clone(), dir_a.path()).expect("store a");
+        let store_b =
+            crate::Store::from_backend_for_test(backend_b.clone(), dir_b.path()).expect("store b");
+
+        let ranges: Vec<(u8, u8)> = (0u8..=255).map(|b| (b, b)).collect();
+        let source = EmptySource(ranges.clone());
+
+        // 1. Fully built session opened on store_a MUST be rejected by store_b::finish with the
+        //    explicit ownership error (NOT incomplete-shards!), unlink cleanly, and preserve heads.
+        let session_a = store_a
+            .open_inline_merkle_v2_sharded_bulk_session(&ranges)
+            .expect("open session a");
+        for shard_idx in 0..256 {
+            session_a
+                .build_and_verify_shard(shard_idx, &source)
+                .expect("build empty shard for wrong-owner finish");
+        }
+        let finish_wrong = store_b.finish_inline_merkle_v2_sharded_bulk_session(
+            session_a,
+            1,
+            ethrex_common::H256([0x11; 32]),
+            Some(*ethrex_common::constants::EMPTY_TRIE_HASH),
+        );
+        let finish_err = match finish_wrong {
+            Ok(_) => panic!("wrong-owner finish must fail"),
+            Err(err) => err.to_string(),
+        };
+        assert!(
+            finish_err.contains("belongs to backend instance"),
+            "expected explicit ownership error, got: {finish_err}"
+        );
+        assert_eq!(
+            backend_a.state_store().database().head_block(),
+            head_a_before
+        );
+        assert_eq!(
+            backend_b.state_store().database().head_block(),
+            head_b_before
+        );
+        let left_a = std::fs::read_dir(dir_a.path())
+            .expect("read_dir a")
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("ethrexdb.dat.staging.")
+            })
+            .count();
+        assert_eq!(
+            left_a, 0,
+            "wrong-owner finish must unlink session staging file"
+        );
+
+        // 2. Staged pivot finished on store_a MUST be rejected by store_b::activate AND unlink cleanly.
+        let session_a2 = store_a
+            .open_inline_merkle_v2_sharded_bulk_session(&ranges)
+            .expect("open session a2");
+        for shard_idx in 0..256 {
+            session_a2
+                .build_and_verify_shard(shard_idx, &source)
+                .expect("build empty shard");
+        }
+        let staged_a = store_a
+            .finish_inline_merkle_v2_sharded_bulk_session(
+                session_a2,
+                1,
+                ethrex_common::H256([0x22; 32]),
+                Some(*ethrex_common::constants::EMPTY_TRIE_HASH),
+            )
+            .expect("finish on store_a");
+        let activate_wrong = store_b.activate_staged_inline_merkle_v2_pivot(staged_a);
+        let activate_err = activate_wrong
+            .expect_err("wrong-owner activate must fail")
+            .to_string();
+        assert!(
+            activate_err.contains("does not belong to backend instance"),
+            "expected explicit activation ownership error, got: {activate_err}"
+        );
+        assert_eq!(
+            backend_a.state_store().database().head_block(),
+            head_a_before
+        );
+        assert_eq!(
+            backend_b.state_store().database().head_block(),
+            head_b_before
+        );
+        let left_a2 = std::fs::read_dir(dir_a.path())
+            .expect("read_dir a2")
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("ethrexdb.dat.staging.")
+            })
+            .count();
+        assert_eq!(
+            left_a2, 0,
+            "wrong-owner activation must unlink staged pivot file"
+        );
+    }
+
+    #[tokio::test]
+    async fn scrub_code_slab_on_disk_detects_corrupt_backing_record_despite_valid_ram_cache() {
+        use std::io::{Seek, SeekFrom, Write};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend = Arc::new(
+            EthrexDbHybridBackend::open_with_code_slab_env(
+                dir.path(),
+                16 * 1024 * 1024,
+                Some("1".to_string()),
+                None,
+            )
+            .expect("open hybrid backend with CodeSlab"),
+        );
+        let store =
+            crate::Store::from_backend_for_test(backend.clone(), dir.path()).expect("store");
+        let raw_code = ethrex_common::Bytes::from_static(&[0x60, 0x2a, 0x60, 0x00, 0x52, 0x00]);
+        let code =
+            ethrex_common::types::Code::from_bytecode(raw_code, &ethrex_crypto::NativeCrypto);
+        let code_hash = code.hash;
+        store
+            .write_account_code_batch(vec![(code_hash, code)])
+            .await
+            .expect("write code");
+        store.scrub_code_slab_on_disk().expect("clean scrub passes");
+
+        // Corrupt the final byte of the persisted bytecode record in `ethrexdb.code` WHILE the
+        // valid bytecode remains cached in CodeSlab's SIEVE RAM cache!
+        let code_path = dir.path().join("ethrexdb.code");
+        let mut f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&code_path)
+            .expect("open ethrexdb.code");
+        let len = f.metadata().expect("meta").len();
+        assert!(len > 64);
+        f.seek(SeekFrom::Start(len - 1)).expect("seek last byte");
+        f.write_all(&[0xff]).expect("corrupt last byte");
+        f.sync_all().expect("sync corrupt file");
+        drop(f);
+
+        // Cached read still succeeds, proving the corruption is hidden behind SIEVE cache!
+        assert!(
+            store
+                .verify_account_code_integrity(code_hash)
+                .expect("cached verify"),
+            "SIEVE RAM cache masks on-disk corruption"
+        );
+        // Uncached on-disk scrub MUST detect the corrupted backing record fail-closed!
+        let scrub_err = store
+            .scrub_code_slab_on_disk()
+            .expect_err("scrub_code_slab_on_disk MUST catch corrupt backing record");
+        assert!(
+            scrub_err.to_string().contains("CRC32C")
+                || scrub_err.to_string().contains("keccak256")
+                || scrub_err.to_string().contains("mismatch"),
+            "unexpected scrub error: {scrub_err}"
+        );
     }
 }

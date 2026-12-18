@@ -48,7 +48,8 @@ use crate::snap::peer_scheduler::{
 use crate::snap::telemetry::SNAP_TELEMETRY;
 use crate::snap::{SnapError, encodable_to_proof};
 use crate::sync::flat_staging::{
-    AccountShardReaderCache, SHARD_COUNT, SnapFlatStaging, shard_for_account,
+    AccountShardReaderCache, SHARD_COUNT, SnapFlatStaging, StreamingV6BulkCoordinator,
+    shard_for_account,
 };
 use crate::sync::verified_roots::VerifiedStorageRoots;
 use crate::sync::{
@@ -475,13 +476,18 @@ struct FlatStorageWriteMsg {
     replace_account: bool,
 }
 
+enum FlatStorageWriterCmd {
+    Write(FlatStorageWriteMsg),
+    FlushAndAck(tokio::sync::oneshot::Sender<Result<(), SyncError>>),
+}
+
 /// 16 parallel account-hash-partitioned storage writers for [`SnapFlatStaging`].
 ///
 /// Every batch for a given `account_hash` routes to the exact same shard writer
 /// (`shard_for_account(account_hash)`) in strict FIFO order, preserving per-account
 /// write ordering while eliminating the single capacity-1 writer bottleneck.
 pub struct ParallelFlatStorageWriters {
-    senders: [Option<mpsc::Sender<FlatStorageWriteMsg>>; SHARD_COUNT],
+    senders: [Option<mpsc::Sender<FlatStorageWriterCmd>>; SHARD_COUNT],
     handles: Vec<JoinHandle<Result<(), SyncError>>>,
     queue_mem_sem: Arc<tokio::sync::Semaphore>,
     /// Shared cycle-barrier read guard held across all 16 shard writers AND any auxiliary
@@ -506,13 +512,26 @@ impl Drop for ParallelFlatStorageWriters {
 
 impl ParallelFlatStorageWriters {
     pub async fn spawn(staging: Arc<SnapFlatStaging>) -> Self {
-        let barrier = snap_cycle_barrier(staging.root_dir().parent().unwrap_or(staging.root_dir()));
-        let shared_cycle_guard = Arc::new(barrier.read_owned().await);
+        Self::spawn_with_cycle_guard(staging, None).await
+    }
+
+    pub async fn spawn_with_cycle_guard(
+        staging: Arc<SnapFlatStaging>,
+        existing_cycle_guard: Option<Arc<tokio::sync::OwnedRwLockReadGuard<()>>>,
+    ) -> Self {
+        let shared_cycle_guard = match existing_cycle_guard {
+            Some(guard) => guard,
+            None => {
+                let barrier =
+                    snap_cycle_barrier(staging.root_dir().parent().unwrap_or(staging.root_dir()));
+                Arc::new(barrier.read_owned().await)
+            }
+        };
         let cancelled = Arc::new(AtomicBool::new(false));
         let queue_depth = Arc::new(AtomicUsize::new(0));
         let disk_write_us = Arc::new(AtomicU64::new(0));
         let slots_written = Arc::new(AtomicU64::new(0));
-        let mut senders: [Option<mpsc::Sender<FlatStorageWriteMsg>>; SHARD_COUNT] =
+        let mut senders: [Option<mpsc::Sender<FlatStorageWriterCmd>>; SHARD_COUNT] =
             Default::default();
         let mut handles = Vec::with_capacity(SHARD_COUNT);
         // Bound concurrent replacement scans across all 16 shard writers to at most 4
@@ -531,7 +550,7 @@ impl ParallelFlatStorageWriters {
 
         for (shard, slot) in senders.iter_mut().enumerate() {
             let cycle_guard = Arc::clone(&shared_cycle_guard);
-            let (tx, mut rx) = mpsc::channel::<FlatStorageWriteMsg>(FLAT_WRITER_SHARD_QUEUE_DEPTH);
+            let (tx, mut rx) = mpsc::channel::<FlatStorageWriterCmd>(FLAT_WRITER_SHARD_QUEUE_DEPTH);
             *slot = Some(tx);
             let staging = staging.clone();
             let cancelled = cancelled.clone();
@@ -542,22 +561,173 @@ impl ParallelFlatStorageWriters {
             let mem_sem = flush_mem_sem.clone();
 
             handles.push(tokio::spawn(async move {
-                let _cycle_guard = cycle_guard;
                 let mut buf: Vec<(H256, H256, U256)> = Vec::new();
                 let mut buf_accounts: HashSet<H256> = HashSet::new();
                 let mut buf_needs_stable_sort = false;
                 let mut pending_replaces: HashSet<H256> = HashSet::new();
                 let mut prev_flush: Option<JoinHandle<Result<u64, SyncError>>> = None;
                 let mut marked_insert_start = false;
-                while let Some(msg) = rx.recv().await {
-                    qdepth.fetch_sub(1, Ordering::Relaxed);
-                    if cancelled.load(Ordering::Acquire) {
-                        buf.clear();
-                        buf_accounts.clear();
-                        buf_needs_stable_sort = false;
-                        pending_replaces.clear();
-                        break;
-                    }
+                while let Some(cmd) = rx.recv().await {
+                    let msg = match cmd {
+                        FlatStorageWriterCmd::Write(msg) => {
+                            qdepth.fetch_sub(1, Ordering::Relaxed);
+                            if cancelled.load(Ordering::Acquire) {
+                                buf.clear();
+                                buf_accounts.clear();
+                                buf_needs_stable_sort = false;
+                                pending_replaces.clear();
+                                break;
+                            }
+                            msg
+                        }
+                        FlatStorageWriterCmd::FlushAndAck(ack) => {
+                            if cancelled.load(Ordering::Acquire) {
+                                buf.clear();
+                                buf_accounts.clear();
+                                buf_needs_stable_sort = false;
+                                pending_replaces.clear();
+                                let _ = ack.send(Err(SyncError::TargetSuperseded));
+                                break;
+                            }
+                            if let Some(handle) = prev_flush.take() {
+                                match handle.await {
+                                    Ok(Ok(flushed_count)) => {
+                                        sw.fetch_add(flushed_count, Ordering::Relaxed);
+                                        SNAP_TELEMETRY.record_persisted_slots(flushed_count);
+                                        METRICS.storage_leaves_inserted.inc_by(flushed_count);
+                                    }
+                                    Ok(Err(err)) => {
+                                        let ack_err = match &err {
+                                            SyncError::FlatStatePoisoned => {
+                                                SyncError::FlatStatePoisoned
+                                            }
+                                            SyncError::TargetSuperseded => {
+                                                SyncError::TargetSuperseded
+                                            }
+                                            _ => SyncError::FileSystem(format!(
+                                                "flat storage shard {shard} flush failed: {err}"
+                                            )),
+                                        };
+                                        let _ = ack.send(Err(ack_err));
+                                        return Err(err);
+                                    }
+                                    Err(join_err) => {
+                                        let _ = ack.send(Err(SyncError::FileSystem(format!(
+                                            "flat storage shard {shard} flush join failed: {join_err}"
+                                        ))));
+                                        return Err(SyncError::JoinHandle(join_err));
+                                    }
+                                }
+                            }
+                            if !buf.is_empty() || !pending_replaces.is_empty() {
+                                let to_flush = std::mem::take(&mut buf);
+                                let needs_stable_sort = std::mem::take(&mut buf_needs_stable_sort);
+                                buf_accounts.clear();
+                                buf_accounts.shrink_to_fit();
+                                let replaces: Vec<H256> =
+                                    std::mem::take(&mut pending_replaces).into_iter().collect();
+                                let flushed_count =
+                                    u64::try_from(to_flush.len()).unwrap_or(u64::MAX);
+                                let sort_mult = if needs_stable_sort { 2 } else { 1 };
+                                let flush_kib = u32::try_from(
+                                    to_flush
+                                        .capacity()
+                                        .saturating_mul(std::mem::size_of::<(H256, H256, U256)>())
+                                        .saturating_mul(sort_mult)
+                                        .saturating_add(replaces.len().saturating_mul(64))
+                                        .saturating_add(1024 * 1024)
+                                        .div_ceil(1024)
+                                        .clamp(1, MAX_STORAGE_WRITER_INFLIGHT_FLUSH_KIB),
+                                )
+                                .unwrap_or(u32::MAX);
+                                let mem_permit = match mem_sem
+                                    .clone()
+                                    .acquire_many_owned(flush_kib)
+                                    .await
+                                {
+                                    Ok(p) => p,
+                                    Err(_) => {
+                                        let _ = ack.send(Err(SyncError::FlatStatePoisoned));
+                                        return Err(SyncError::FlatStatePoisoned);
+                                    }
+                                };
+                                let st = staging.clone();
+                                let dus_inner = dus.clone();
+                                let guard_inner = Arc::clone(&cycle_guard);
+                                let replace_permit = if !replaces.is_empty() {
+                                    match replace_sem.clone().acquire_owned().await {
+                                        Ok(p) => Some(p),
+                                        Err(_) => {
+                                            let _ = ack.send(Err(SyncError::FlatStatePoisoned));
+                                            return Err(SyncError::FlatStatePoisoned);
+                                        }
+                                    }
+                                } else {
+                                    None
+                                };
+                                let flush_res = tokio::task::spawn_blocking(
+                                    move || -> Result<(), SyncError> {
+                                        let _cycle_guard = guard_inner;
+                                        let _mem_permit = mem_permit;
+                                        let t0 = Instant::now();
+                                        if !replaces.is_empty() {
+                                            st.clear_accounts_storage_for_replacement_batch(
+                                                shard, &replaces,
+                                            )?;
+                                            drop(replace_permit);
+                                        }
+                                        if !to_flush.is_empty() {
+                                            st.write_storage_batch_sorted_mode(
+                                                shard,
+                                                to_flush,
+                                                needs_stable_sort,
+                                            )?;
+                                        }
+                                        let elapsed = t0.elapsed();
+                                        dus_inner.fetch_add(
+                                            u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX),
+                                            Ordering::Relaxed,
+                                        );
+                                        SNAP_TELEMETRY.record_disk_write(elapsed);
+                                        Ok(())
+                                    },
+                                )
+                                .await;
+                                match flush_res {
+                                    Ok(Ok(())) => {
+                                        if flushed_count > 0 {
+                                            sw.fetch_add(flushed_count, Ordering::Relaxed);
+                                            SNAP_TELEMETRY.record_persisted_slots(flushed_count);
+                                            METRICS.storage_leaves_inserted.inc_by(flushed_count);
+                                        }
+                                    }
+                                    Ok(Err(err)) => {
+                                        let ack_err = match &err {
+                                            SyncError::FlatStatePoisoned => {
+                                                SyncError::FlatStatePoisoned
+                                            }
+                                            SyncError::TargetSuperseded => {
+                                                SyncError::TargetSuperseded
+                                            }
+                                            _ => SyncError::FileSystem(format!(
+                                                "flat storage shard {shard} sync flush failed: {err}"
+                                            )),
+                                        };
+                                        let _ = ack.send(Err(ack_err));
+                                        return Err(err);
+                                    }
+                                    Err(join_err) => {
+                                        let _ = ack.send(Err(SyncError::FileSystem(format!(
+                                            "flat storage shard {shard} sync flush join failed: {join_err}"
+                                        ))));
+                                        return Err(SyncError::JoinHandle(join_err));
+                                    }
+                                }
+                            }
+                            let _ = ack.send(Ok(()));
+                            continue;
+                        }
+                    };
                     if !marked_insert_start {
                         marked_insert_start = true;
                         METRICS
@@ -644,6 +814,7 @@ impl ParallelFlatStorageWriters {
                                 .map_err(|_| SyncError::FlatStatePoisoned)?;
                             let st = staging.clone();
                             let dus_inner = dus.clone();
+                            let guard_inner = Arc::clone(&cycle_guard);
                             let replace_permit = if !replaces.is_empty() {
                                 Some(
                                     replace_sem
@@ -657,6 +828,7 @@ impl ParallelFlatStorageWriters {
                             };
                             prev_flush = Some(tokio::task::spawn_blocking(
                                 move || -> Result<u64, SyncError> {
+                                    let _cycle_guard = guard_inner;
                                     let _mem_permit = mem_permit;
                                     let t0 = Instant::now();
                                     if !replaces.is_empty() {
@@ -716,6 +888,7 @@ impl ParallelFlatStorageWriters {
                         .map_err(|_| SyncError::FlatStatePoisoned)?;
                     let st = staging.clone();
                     let dus_inner = dus.clone();
+                    let guard_inner = Arc::clone(&cycle_guard);
                     let replace_permit = if !replaces.is_empty() {
                         Some(
                             replace_sem
@@ -728,6 +901,7 @@ impl ParallelFlatStorageWriters {
                         None
                     };
                     tokio::task::spawn_blocking(move || -> Result<(), SyncError> {
+                        let _cycle_guard = guard_inner;
                         let _mem_permit = mem_permit;
                         let t0 = Instant::now();
                         if !replaces.is_empty() {
@@ -864,14 +1038,38 @@ impl ParallelFlatStorageWriters {
             ));
         };
         self.queue_depth.fetch_add(1, Ordering::Relaxed);
-        tx.send(FlatStorageWriteMsg {
+        tx.send(FlatStorageWriterCmd::Write(FlatStorageWriteMsg {
             account,
             slots,
             _payload_permit: payload_permit,
             replace_account,
-        })
+        }))
         .await
         .map_err(|_| SnapError::InternalError("flat storage shard writer stopped".into()))
+    }
+
+    /// Flush all queued & buffered writes for a single `shard` (`0..16`) to [`SnapFlatStaging`]
+    /// and wait until the on-disk write completes (used before handing a quiescent shard to
+    /// [`StreamingV6BulkCoordinator`] for overlapped EthrexDB v6 building).
+    pub async fn flush_shard_sync(&self, shard: usize) -> Result<(), SyncError> {
+        let Some(Some(tx)) = self.senders.get(shard) else {
+            return Err(SyncError::Snap(SnapError::InternalError(
+                "flat storage shard writer closed".into(),
+            )));
+        };
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        tx.send(FlatStorageWriterCmd::FlushAndAck(ack_tx))
+            .await
+            .map_err(|_| {
+                SyncError::Snap(SnapError::InternalError(
+                    "flat storage shard writer stopped".into(),
+                ))
+            })?;
+        ack_rx.await.map_err(|_| {
+            SyncError::Snap(SnapError::InternalError(
+                "flat storage shard writer dropped before flush ack".into(),
+            ))
+        })?
     }
 
     pub fn queue_depth(&self) -> usize {
@@ -1292,11 +1490,11 @@ impl SharedRootCache {
     }
 }
 
-/// Number of flat account shards streamed concurrently per wave (2 waves: `0..8`, then `8..16`)
-/// so 8 `ParallelFlatStorageWriters` shard tasks sort, compact, and flush in parallel instead of
-/// bottlenecking all 224 download workers onto 1 active shard writer at a time (`144 MiB` active
-/// buffers per wave; up to `16 × 18 MiB = 288 MiB` logical ceiling across a wave transition).
-const CURSOR_SHARD_WAVE_WIDTH: usize = 8;
+/// Number of flat account shards streamed concurrently per wave (4 waves: `0..4`, `4..8`,
+/// `8..12`, `12..16`) so 4 `ParallelFlatStorageWriters` shard tasks sort, compact, and flush in
+/// parallel (`72 MiB` active buffers per wave) while releasing Wave 0 at 25% of Bulk Storage for
+/// immediate overlapped EthrexDB v6 streaming shard builds.
+const CURSOR_SHARD_WAVE_WIDTH: usize = 4;
 
 /// Zero-RAM wave-interleaved streaming cursor over the 16 sorted account shards of
 /// [`SnapFlatStaging`]. Eliminates both the 29M-entry `accounts_with_storage_root` `BTreeMap`
@@ -2070,6 +2268,7 @@ pub async fn stream_storage_ranges_flat_with_cursor(
         replace_existing_slots,
         clean_empty_scope,
         None,
+        None,
     )
     .await
 }
@@ -2077,7 +2276,8 @@ pub async fn stream_storage_ranges_flat_with_cursor(
 /// Same as [`stream_storage_ranges_flat_with_cursor`], optionally polling an overlapped
 /// [`PendingHistoryBridge`] non-blockingly so `0..pivot` historical header downloads overlap
 /// completely with Bulk Storage while immediately waking the background bytecode downloader once
-/// headers arrive (or aborting Bulk Storage immediately if header download fails).
+/// headers arrive (or aborting Bulk Storage immediately if header download fails), and optionally
+/// notifying a [`StreamingV6BulkCoordinator`] as each top-nibble shard becomes quiescent.
 #[allow(
     clippy::arithmetic_side_effects,
     clippy::as_conversions,
@@ -2094,6 +2294,7 @@ pub async fn stream_storage_ranges_flat_with_cursor_and_history(
     replace_existing_slots: bool,
     clean_empty_scope: CleanEmptyScope<'_>,
     mut pending_history: Option<PendingHistoryBridge<'_>>,
+    mut v6_stream: Option<&mut StreamingV6BulkCoordinator>,
 ) -> Result<StorageIngestStats, SyncError> {
     let allow_bounded_deferral = deferral_mode.allow_bounded_deferral();
     let roots_may_be_stale = deferral_mode.roots_may_be_stale();
@@ -2121,7 +2322,13 @@ pub async fn stream_storage_ranges_flat_with_cursor_and_history(
     account_storage_roots
         .verified_storage_roots
         .attach_staging(staging);
-    let writers = ParallelFlatStorageWriters::spawn(staging.clone()).await;
+    let writers = ParallelFlatStorageWriters::spawn_with_cycle_guard(
+        staging.clone(),
+        v6_stream
+            .as_deref()
+            .and_then(StreamingV6BulkCoordinator::cycle_guard),
+    )
+    .await;
 
     let mut worker_set: JoinSet<(FlatStorageTaskResult, Option<Arc<OwnedSemaphorePermit>>)> =
         JoinSet::new();
@@ -2142,6 +2349,7 @@ pub async fn stream_storage_ranges_flat_with_cursor_and_history(
     );
 
     let mut progress_window = Instant::now();
+    let mut last_v6_quiescent_check = Instant::now();
     let mut telemetry_window_start = SNAP_TELEMETRY.snapshot();
     let mut serving_peers: HashSet<H256> = HashSet::new();
     let mut failed_batches = 0u64;
@@ -2562,6 +2770,70 @@ pub async fn stream_storage_ranges_flat_with_cursor_and_history(
 
             let more_pending = !account_storage_roots.accounts_with_storage_root.is_empty()
                 || disk_cursor.as_ref().is_some_and(|c| !c.is_exhausted());
+            let round_finishing =
+                tasks_queue_not_started.is_empty() && outstanding == 0 && !more_pending;
+            if (round_finishing || last_v6_quiescent_check.elapsed() >= Duration::from_secs(3))
+                && let Some(stream) = v6_stream.as_deref_mut()
+                && stream.is_background_active()
+                && stream.pivot_state_root() == pivot_header.state_root
+                && !roots_may_be_stale
+                && !block_is_stale(pivot_header)
+                && !mass_stale_triggered
+                && !account_storage_roots.has_healed_overflow()
+                && let Some(cursor) = disk_cursor.as_deref()
+            {
+                last_v6_quiescent_check = Instant::now();
+                let cursor_pos = cursor.position();
+                let mut candidates = [false; SHARD_COUNT];
+                let mut any_candidate = false;
+                for (s, pos) in cursor_pos.iter().enumerate() {
+                    if pos.is_none() && !stream.is_top_shard_submitted(s) {
+                        candidates[s] = true;
+                        any_candidate = true;
+                    }
+                }
+                if any_candidate {
+                    for &acct in &slab.active_accounts {
+                        candidates[shard_for_account(acct)] = false;
+                    }
+                    for &acct in account_storage_roots.accounts_with_storage_root.keys() {
+                        candidates[shard_for_account(acct)] = false;
+                    }
+                    let mut healed_byte_mask = [0u64; 4];
+                    for &acct in &account_storage_roots.healed_accounts {
+                        let b = usize::from(acct.0[0]);
+                        healed_byte_mask[b >> 6] |= 1u64 << (b & 63);
+                    }
+                    for (s, is_ready) in candidates.iter().enumerate() {
+                        if !*is_ready {
+                            continue;
+                        }
+                        let base = u8::try_from(s.saturating_mul(16)).unwrap_or(0);
+                        let mut clean_bytes = Vec::with_capacity(16);
+                        for offset in 0u8..16 {
+                            let b = base.saturating_add(offset);
+                            let b_idx = usize::from(b);
+                            let is_healed =
+                                (healed_byte_mask[b_idx >> 6] & (1u64 << (b_idx & 63))) != 0;
+                            if !is_healed {
+                                clean_bytes.push(b);
+                            }
+                        }
+                        if !clean_bytes.is_empty() {
+                            writers.flush_shard_sync(s).await?;
+                            let submitted_bytes = clean_bytes.len();
+                            if stream.submit_quiescent_top_shard(s, clean_bytes) {
+                                info!(
+                                    top_shard = s,
+                                    submitted_bytes,
+                                    v6_prebuilt_shards = stream.pre_built_count(),
+                                    "Submitted quiescent storage shard for overlapped EthrexDB v6 build+verify"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
             if tasks_queue_not_started.is_empty() && outstanding == 0 {
                 if !more_pending {
                     break;
@@ -2621,6 +2893,9 @@ pub async fn stream_storage_ranges_flat_with_cursor_and_history(
                     shared_cache_roots = shared_root_cache.entries.len(),
                     writer_queue_depth = writers.queue_depth(),
                     reused_accounts = stats.accounts_reused,
+                    v6_prebuilt_shards = v6_stream
+                        .as_deref()
+                        .map_or(0, StreamingV6BulkCoordinator::pre_built_count),
                     "Snap flat storage download progress"
                 );
                 serving_peers.clear();
@@ -3478,6 +3753,15 @@ pub async fn stream_storage_ranges_flat_with_cursor_and_history(
 
     // P1-6: Always drain all 16 parallel shard writers BEFORE returning on EVERY path!
     let finish_res = writers.finish().await;
+    // Pause background v6 shard workers and release the shared cycle-barrier read guard before
+    // returning to `save_flat_staging_progress` / `flat_healing` (preserving all pre-built shards
+    // inside `v6_stream` while guaranteeing zero nested `snap_cycle_barrier` read acquisitions and
+    // propagating any authoritative staging compaction/durability error fail-closed, P1-3).
+    let v6_pause_res = if let Some(stream) = v6_stream {
+        stream.pause_bg_workers_async().await
+    } else {
+        Ok(())
+    };
 
     // Reconcile any remaining active slab entries (`<= SLIDING_WINDOW_MAX_ACCOUNTS = 500k` max)
     // before propagating errors or returning on staleness/mass-stale exit.
@@ -3599,11 +3883,21 @@ pub async fn stream_storage_ranges_flat_with_cursor_and_history(
         .check_healthy()
         .map_err(|e| SyncError::FileSystem(format!("storage roots spill I/O error: {e}")))?;
 
+    // P1-3: Preserve authoritative non-recoverable V6 staging errors even if `finish_res` also
+    // returned a recoverable error.
+    let v6_recoverable_err = match v6_pause_res {
+        Ok(()) => None,
+        Err(err) if !err.is_recoverable() => return Err(err),
+        Err(err) => Some(err),
+    };
+    let (disk_write_ms, _written_slots) = finish_res?;
+    if let Some(err) = v6_recoverable_err {
+        return Err(err);
+    }
     loop_res?;
     if let Some(err) = loop_err {
         return Err(err);
     }
-    let (disk_write_ms, _written_slots) = finish_res?;
     stats.disk_write_ms = disk_write_ms;
     stats.elapsed_ms = round_start.elapsed().as_millis() as u64;
     Ok(stats)
@@ -6587,7 +6881,7 @@ mod tests {
         roots.set_spill_dir(staging.verified_roots_spill_dir());
         let active = FxHashSet::default();
 
-        // First batch of 16 must draw strictly from Wave 0 (shards 0..8), 2 contracts per shard!
+        // First batch of 16 must draw strictly from Wave 0 (shards 0..4), 4 contracts per shard!
         let (batch1, reused1) = cursor
             .next_pending_batch(&staging, None, &mut roots, &active, u64::MAX, 16)
             .await
