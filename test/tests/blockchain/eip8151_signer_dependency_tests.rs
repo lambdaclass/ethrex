@@ -21,7 +21,7 @@ use ethrex_common::{
     Address, H160, H256, U256,
     types::{
         Block, BlockHeader, DEFAULT_BUILDER_GAS_CEIL, EIP1559Transaction, ELASTICITY_MULTIPLIER,
-        FRAME_TX_MAX_PENDING_PER_SIGNER_OTHER_DIGEST, Frame, FrameMode, FrameTransaction, Genesis,
+        FRAME_TX_MAX_PENDING_PER_SIGNER, Frame, FrameMode, FrameTransaction, Genesis,
         GenesisAccount, Transaction, TxKind,
     },
     utils::keccak,
@@ -201,12 +201,8 @@ fn sponsored(chain_id: u64, sender: Address, paymaster: Address) -> Transaction 
     )
 }
 
-fn other_digest(signer: Address, paymaster: Option<Address>) -> SignerDependency {
-    SignerDependency {
-        signer,
-        over_sig_hash: false,
-        paymaster,
-    }
+fn depends_on(signer: Address) -> SignerDependency {
+    SignerDependency { signer }
 }
 
 /// Builds on `parent`, from a pool of its own, a block whose only transaction
@@ -280,7 +276,7 @@ async fn admission_records_signer_dependencies_and_limits_each_signer() {
     let shared = signature(0x11);
     let own = signature(0x12);
     let paymasters = signature(0x13);
-    let limit = FRAME_TX_MAX_PENDING_PER_SIGNER_OTHER_DIGEST as u64;
+    let limit = FRAME_TX_MAX_PENDING_PER_SIGNER as u64;
     let mut wallets: Vec<(Address, GenesisAccount)> = (1..=limit + 1)
         .map(|seed| (wallet_address(seed), wallet(0x03, &shared)))
         .collect();
@@ -306,15 +302,13 @@ async fn admission_records_signer_dependencies_and_limits_each_signer() {
             .expect("within the signer's share");
         assert_eq!(
             pool.mempool.frame_tx_signer_dependencies(&hash).unwrap(),
-            Some(vec![other_digest(shared.signer, None)])
+            Some(vec![depends_on(shared.signer)])
         );
         hashes.push(hash);
     }
     assert_eq!(
-        pool.mempool
-            .signer_pending_txs(shared.signer, false)
-            .unwrap(),
-        FRAME_TX_MAX_PENDING_PER_SIGNER_OTHER_DIGEST
+        pool.mempool.signer_pending_txs(shared.signer).unwrap(),
+        FRAME_TX_MAX_PENDING_PER_SIGNER
     );
     let result = pool
         .add_transaction_to_pool(self_funded(chain_id, wallet_address(limit + 1)))
@@ -324,18 +318,15 @@ async fn admission_records_signer_dependencies_and_limits_each_signer() {
         "got {result:?}"
     );
 
-    // A sponsored transaction depends on its sender's signer and, apart, on the
-    // signer its paymaster's pay frame recovers.
+    // A sponsored transaction depends on its sender's signer and on the signer
+    // its paymaster's pay frame recovers, each against the same per-address limit.
     let hash = pool
         .add_transaction_to_pool(sponsored(chain_id, sponsored_sender, paymaster))
         .await
         .expect("a sponsored transaction");
     assert_eq!(
         pool.mempool.frame_tx_signer_dependencies(&hash).unwrap(),
-        Some(vec![
-            other_digest(own.signer, None),
-            other_digest(paymasters.signer, Some(paymaster)),
-        ])
+        Some(vec![depends_on(own.signer), depends_on(paymasters.signer),])
     );
 
     // Removing a transaction frees its place in the share.
@@ -350,7 +341,7 @@ async fn revalidation_moves_a_signer_dependency_or_evicts_past_the_share() {
     let full = signature(0x21);
     let before = signature(0x22);
     let after = signature(0x23);
-    let limit = FRAME_TX_MAX_PENDING_PER_SIGNER_OTHER_DIGEST as u64;
+    let limit = FRAME_TX_MAX_PENDING_PER_SIGNER as u64;
     let moving = wallet_address(100);
     let mut wallets: Vec<(Address, GenesisAccount)> = (1..=limit)
         .map(|seed| (wallet_address(seed), wallet(0x03, &full)))
@@ -368,7 +359,7 @@ async fn revalidation_moves_a_signer_dependency_or_evicts_past_the_share() {
         .add_transaction_to_pool(self_funded(chain_id, moving))
         .await
         .expect("the moving transaction");
-    let pending = |signer: Address| pool.mempool.signer_pending_txs(signer, false).unwrap();
+    let pending = |signer: Address| pool.mempool.signer_pending_txs(signer).unwrap();
     assert_eq!(pending(before.signer), 1);
 
     // A block makes the prefix recover another signer: the dependency moves.
@@ -377,14 +368,11 @@ async fn revalidation_moves_a_signer_dependency_or_evicts_past_the_share() {
     pool.revalidate_frame_txs_after_block(&block).unwrap();
     assert_eq!(
         pool.mempool.frame_tx_signer_dependencies(&hash).unwrap(),
-        Some(vec![other_digest(after.signer, None)])
+        Some(vec![depends_on(after.signer)])
     );
     assert_eq!(pending(before.signer), 0, "the old signer's place is freed");
     assert_eq!(pending(after.signer), 1);
-    assert_eq!(
-        pending(full.signer),
-        FRAME_TX_MAX_PENDING_PER_SIGNER_OTHER_DIGEST
-    );
+    assert_eq!(pending(full.signer), FRAME_TX_MAX_PENDING_PER_SIGNER);
 
     // A block makes it recover a signer whose share is full: the transaction goes.
     let block = block_rewriting(&store, &block.header, chain_id, 1, moving, &full).await;
@@ -397,8 +385,5 @@ async fn revalidation_moves_a_signer_dependency_or_evicts_past_the_share() {
         "evicted past the share"
     );
     assert_eq!(pending(after.signer), 0);
-    assert_eq!(
-        pending(full.signer),
-        FRAME_TX_MAX_PENDING_PER_SIGNER_OTHER_DIGEST
-    );
+    assert_eq!(pending(full.signer), FRAME_TX_MAX_PENDING_PER_SIGNER);
 }

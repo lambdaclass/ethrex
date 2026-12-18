@@ -1,9 +1,10 @@
 //! Tests for EIP-8151: Account Code Restricted ecRecover.
 //!
-//! From Hegota a successful ecrecover pays for an account access and a code read of the recovered
-//! address (3100 gas cold, 200 warm, on top of the base 3000), warms it, records it in the block
-//! access list, and returns empty output unless the address's raw code is empty or exactly an
-//! EIP-7702 delegation designation. A failed recovery still costs 3000 and reads nothing.
+//! From Hegota the base cost of ecrecover is 2800, and a successful recovery pays on top of it for
+//! an account access and a code read of the recovered address (3100 gas cold, 200 warm: 5900 and
+//! 3000 in all), warms it, records it in the block access list, and returns empty output unless
+//! the address's raw code is empty or exactly an EIP-7702 delegation designation. A failed
+//! recovery costs the 2800 base and reads nothing.
 //!
 //! Each test calls a probe contract that STATICCALLs ecrecover once per gas value it was built
 //! with, storing for call `i` the success flag at slot `3i`, the output word at `3i + 1` (left at
@@ -34,9 +35,12 @@ const PROBE: u64 = 0x2000;
 const GAS_LIMIT: u64 = 1_000_000;
 const SENTINEL: u8 = 0xff;
 
-const COLD_CHECKED_RECOVERY: u32 = 6100;
-const WARM_CHECKED_RECOVERY: u32 = 3200;
-const BASE_RECOVERY: u32 = 3000;
+const COLD_CHECKED_RECOVERY: u32 = 5900;
+const WARM_CHECKED_RECOVERY: u32 = 3000;
+/// The precompile's base cost from Hegota: `3000 - 2 * WARM_ACCESS`.
+const BASE_RECOVERY: u32 = 2800;
+/// The base cost before Hegota.
+const PRE_HEGOTA_BASE_RECOVERY: u32 = 3000;
 
 struct Signed {
     signer: Address,
@@ -370,7 +374,7 @@ fn malformed_delegation_is_withheld() {
 }
 
 #[test]
-fn failed_recovery_costs_3000_and_reads_nothing() {
+fn failed_recovery_costs_2800_and_reads_nothing() {
     let Signed { signer, input } = signed_input();
     let mut bad_v = input.to_vec();
     bad_v[63] = 29;
@@ -393,7 +397,7 @@ fn amsterdam_recovery_ignores_signer_code() {
     let code = Bytes::from_static(&[0x00]);
     let mut run = Run::new(
         Fork::Amsterdam,
-        &[BASE_RECOVERY],
+        &[PRE_HEGOTA_BASE_RECOVERY],
         input,
         signer,
         Some(code),

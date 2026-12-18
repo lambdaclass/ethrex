@@ -37,8 +37,6 @@ pub struct RecoveredSigner {
     pub address: Address,
     /// Index of the frame that recovered it.
     pub frame_index: usize,
-    /// Whether the recovered digest is the transaction's signature hash.
-    pub over_sig_hash: bool,
 }
 
 /// A validation-trace rule violation detected during prefix simulation.
@@ -121,9 +119,8 @@ pub struct ValidationObserver {
     /// slots.
     pub key_slots: Vec<(Address, H256)>,
     /// The addresses `ecrecover` recovered and checked the code of (EIP-8151),
-    /// other than the sender, each with the index of the frame that recovered it
-    /// and whether the recovery was over the transaction's signature hash. The
-    /// pool limits how many pending transactions depend on one such address.
+    /// other than the sender, each with the index of the frame that recovered it.
+    /// The pool limits how many pending transactions depend on one such address.
     pub recovered_signers: Vec<RecoveredSigner>,
     /// First violation observed, if any.
     pub violation: Option<FrameSimViolation>,
@@ -177,14 +174,13 @@ impl ValidationObserver {
 
     /// Records an address `ecrecover` recovered in the current frame, unless it
     /// is the sender, whose code the transaction already depends on.
-    pub fn record_recovered_signer(&mut self, address: Address, over_sig_hash: bool) {
+    pub fn record_recovered_signer(&mut self, address: Address) {
         if address == self.sender {
             return;
         }
         let signer = RecoveredSigner {
             address,
             frame_index: self.current_frame_index,
-            over_sig_hash,
         };
         if !self.recovered_signers.contains(&signer) {
             self.recovered_signers.push(signer);

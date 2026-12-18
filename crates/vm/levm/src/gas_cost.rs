@@ -367,6 +367,20 @@ pub fn recipient_regular_gas(to: &TxKind, value: U256, sender: Address, fork: Fo
 
 // Precompile costs
 pub const ECRECOVER_COST: u64 = 3000;
+/// EIP-8151: from Hegota the `ecrecover` base cost is `3000 - 2 * WARM_ACCESS`,
+/// leaving room for the code check a successful recovery pays on top of it.
+pub const ECRECOVER_COST_HEGOTA: u64 = 2800;
+
+/// The base cost of the `ecrecover` precompile at `fork`. EIP-7702's authority
+/// recovery is not a call of the precompile and keeps its 3000-gas component of
+/// `EXECUTION_PER_AUTH_BASE_COST`.
+pub fn ecrecover_cost(fork: Fork) -> u64 {
+    if fork >= Fork::Hegota {
+        ECRECOVER_COST_HEGOTA
+    } else {
+        ECRECOVER_COST
+    }
+}
 pub const BLS12_381_G1ADD_COST: u64 = 375;
 pub const BLS12_381_G2ADD_COST: u64 = 600;
 pub const BLS12_381_MAP_FP_TO_G1_COST: u64 = 5500;

@@ -2510,7 +2510,7 @@ mod validation_observer_tests {
     }
 
     /// EIP-8151: a prefix depends on the code of each address `ecrecover`
-    /// recovers, so the observer records it with the digest kind.
+    /// recovers, so the observer records it, whatever the digest.
     #[test]
     fn the_observer_records_the_signers_ecrecover_recovers() {
         for over_sig_hash in [true, false] {
@@ -2521,7 +2521,6 @@ mod validation_observer_tests {
                 vec![ethrex_levm::validation_observer::RecoveredSigner {
                     address: signer,
                     frame_index: 0,
-                    over_sig_hash,
                 }]
             );
         }

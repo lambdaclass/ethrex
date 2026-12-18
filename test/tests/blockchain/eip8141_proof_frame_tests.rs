@@ -142,8 +142,7 @@ fn blockchain(store: Store) -> Blockchain {
 /// frame claiming the account's key for the 40-byte signature hash, the account's
 /// validation frame, and a call to `RECIPIENT`. The proof is `signer`'s signature.
 fn proof_transaction(chain_id: u64, key: &Key, signer: &Key) -> FrameTransaction {
-    let claim = claim(&key.public, &[0u8; 40]);
-    let mut placeholder = claim.clone();
+    let mut placeholder = claim(&key.public, &[0u8; 40]);
     placeholder.extend_from_slice(&[0u8; SIGNATURE_SIZE]);
     let mut tx = FrameTransaction {
         chain_id,

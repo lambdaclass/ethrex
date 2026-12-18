@@ -899,12 +899,10 @@ fn bls12_msm_pairing_crypto_error(e: CryptoError) -> VMError {
 pub fn ecrecover(
     calldata: &[u8],
     gas_remaining: &mut u64,
-    _fork: Fork,
+    fork: Fork,
     crypto: &dyn Crypto,
 ) -> Result<Bytes, VMError> {
-    use crate::gas_cost::ECRECOVER_COST;
-
-    increase_precompile_consumed_gas(ECRECOVER_COST, gas_remaining)?;
+    increase_precompile_consumed_gas(crate::gas_cost::ecrecover_cost(fork), gas_remaining)?;
 
     const INPUT_LEN: usize = 128;
     const WORD: usize = 32;

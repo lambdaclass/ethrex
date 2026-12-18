@@ -15,8 +15,8 @@ use ethrex_common::{
     types::{
         BYTES_PER_CELL, Blob, BlobTuple, BlobsBundle, BlockHeader, CELLS_PER_EXT_BLOB, ChainConfig,
         Commitment, FRAME_TX_MAX_PENDING_NONCANONICAL_PAYMASTER, FRAME_TX_MAX_PENDING_PER_SIGNER,
-        FRAME_TX_MAX_PENDING_PER_SIGNER_OTHER_DIGEST, Fork, MempoolTransaction, P2PTransaction,
-        Proof, Transaction, TxType, kzg_commitment_to_versioned_hash,
+        Fork, MempoolTransaction, P2PTransaction, Proof, Transaction, TxType,
+        kzg_commitment_to_versioned_hash,
     },
     utils::keccak,
 };
@@ -185,26 +185,6 @@ pub struct FramePaymasterReservation {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SignerDependency {
     pub signer: Address,
-    /// Whether the recovery was over the transaction's signature hash, which
-    /// only the key holder can produce; other recoveries take a smaller share.
-    pub over_sig_hash: bool,
-    /// The paymaster whose pay frame made the recovery, if a pay frame made it:
-    /// such recoveries count once per paymaster, apart from the others.
-    pub paymaster: Option<Address>,
-}
-
-impl SignerDependency {
-    fn share(&self) -> (Address, bool) {
-        (self.signer, self.over_sig_hash)
-    }
-
-    fn limit(&self) -> usize {
-        if self.over_sig_hash {
-            FRAME_TX_MAX_PENDING_PER_SIGNER
-        } else {
-            FRAME_TX_MAX_PENDING_PER_SIGNER_OTHER_DIGEST
-        }
-    }
 }
 
 /// A pending frame transaction's revalidation descriptor: `(hash, sender,
@@ -368,14 +348,10 @@ struct MempoolInner {
     /// removal path can decrement the other maps and the post-block revalidation
     /// can bound its affected set. Populated on insert; removed on removal.
     frame_tx_paymaster: SeededHashMap<H256, FramePaymasterReservation>,
-    /// Pending frame txs whose prefix recovers an address outside a pay frame,
-    /// per `(address, over_sig_hash)` share (EIP-8151). Updated with
-    /// `frame_tx_paymaster`.
-    signer_pending_txs: SeededHashMap<(Address, bool), usize>,
-    /// Paymasters whose pay frames recover an address, per `(address,
-    /// over_sig_hash)` share, each with how many of its pending txs do
-    /// (EIP-8151). The share counts paymasters, not transactions.
-    signer_pending_paymasters: SeededHashMap<(Address, bool), SeededHashMap<Address, usize>>,
+    /// How many pending frame txs depend on each address their validation
+    /// prefix recovers with `ecrecover` (EIP-8151), at most
+    /// `FRAME_TX_MAX_PENDING_PER_SIGNER` each. Updated with `frame_tx_paymaster`.
+    signer_pending_txs: SeededHashMap<Address, usize>,
 }
 
 /// Charges `peer` one announced hash against `MAX_ANNOUNCED_HASHES_PER_PEER`.
@@ -415,40 +391,22 @@ impl MempoolInner {
         }
     }
 
-    /// Rejects `dependencies` when one would take an address past its share,
-    /// not counting what the replaced transaction's `released` dependencies free.
+    /// Rejects `dependencies` when one would take an address past
+    /// `FRAME_TX_MAX_PENDING_PER_SIGNER`, not counting what the replaced
+    /// transaction's `released` dependencies free.
     fn check_signer_dependencies(
         &self,
         dependencies: &[SignerDependency],
         released: &[SignerDependency],
     ) -> Result<(), MempoolError> {
         for dependency in dependencies {
-            let share = dependency.share();
-            let pending = match dependency.paymaster {
-                None => self
-                    .signer_pending_txs
-                    .get(&share)
-                    .copied()
-                    .unwrap_or(0)
-                    .saturating_sub(usize::from(released.contains(dependency))),
-                Some(paymaster) => {
-                    let Some(paymasters) = self.signer_pending_paymasters.get(&share) else {
-                        continue;
-                    };
-                    // A paymaster already counted for the address takes no new share.
-                    if paymasters.contains_key(&paymaster) {
-                        continue;
-                    }
-                    let freed = released
-                        .iter()
-                        .filter(|old| old.share() == share)
-                        .filter_map(|old| old.paymaster)
-                        .filter(|old| paymasters.get(old) == Some(&1))
-                        .count();
-                    paymasters.len().saturating_sub(freed)
-                }
-            };
-            if pending >= dependency.limit() {
+            let pending = self
+                .signer_pending_txs
+                .get(&dependency.signer)
+                .copied()
+                .unwrap_or(0)
+                .saturating_sub(usize::from(released.contains(dependency)));
+            if pending >= FRAME_TX_MAX_PENDING_PER_SIGNER {
                 return Err(MempoolError::FrameTxSignerDependencyLimit);
             }
         }
@@ -457,48 +415,20 @@ impl MempoolInner {
 
     fn add_signer_dependencies(&mut self, dependencies: &[SignerDependency]) {
         for dependency in dependencies {
-            let count = match dependency.paymaster {
-                None => self
-                    .signer_pending_txs
-                    .entry(dependency.share())
-                    .or_insert(0),
-                Some(paymaster) => self
-                    .signer_pending_paymasters
-                    .entry(dependency.share())
-                    .or_default()
-                    .entry(paymaster)
-                    .or_insert(0),
-            };
+            let count = self
+                .signer_pending_txs
+                .entry(dependency.signer)
+                .or_insert(0);
             *count = count.saturating_add(1);
         }
     }
 
     fn remove_signer_dependencies(&mut self, dependencies: &[SignerDependency]) {
         for dependency in dependencies {
-            let share = dependency.share();
-            match dependency.paymaster {
-                None => {
-                    if let Entry::Occupied(mut entry) = self.signer_pending_txs.entry(share) {
-                        *entry.get_mut() = entry.get().saturating_sub(1);
-                        if *entry.get() == 0 {
-                            entry.remove();
-                        }
-                    }
-                }
-                Some(paymaster) => {
-                    if let Entry::Occupied(mut paymasters) =
-                        self.signer_pending_paymasters.entry(share)
-                    {
-                        if let Entry::Occupied(mut entry) = paymasters.get_mut().entry(paymaster) {
-                            *entry.get_mut() = entry.get().saturating_sub(1);
-                            if *entry.get() == 0 {
-                                entry.remove();
-                            }
-                        }
-                        if paymasters.get().is_empty() {
-                            paymasters.remove();
-                        }
-                    }
+            if let Entry::Occupied(mut entry) = self.signer_pending_txs.entry(dependency.signer) {
+                *entry.get_mut() = entry.get().saturating_sub(1);
+                if *entry.get() == 0 {
+                    entry.remove();
                 }
             }
         }
@@ -1628,18 +1558,13 @@ impl Mempool {
             .map(|reservation| reservation.signer_dependencies.clone()))
     }
 
-    /// How many pending frame transactions depend on `signer` through
-    /// recoveries outside a pay frame, in the share of `over_sig_hash`
-    /// (EIP-8151).
-    pub fn signer_pending_txs(
-        &self,
-        signer: Address,
-        over_sig_hash: bool,
-    ) -> Result<usize, StoreError> {
+    /// How many pending frame transactions depend on `signer`, an address their
+    /// validation prefix recovers (EIP-8151).
+    pub fn signer_pending_txs(&self, signer: Address) -> Result<usize, StoreError> {
         Ok(self
             .read()?
             .signer_pending_txs
-            .get(&(signer, over_sig_hash))
+            .get(&signer)
             .copied()
             .unwrap_or(0))
     }

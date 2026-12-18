@@ -5777,8 +5777,8 @@ impl<'a> VM<'a> {
     /// as the account can write there. Looking up the vouch costs no gas, warms
     /// nothing and is no storage access for the block access list.
     ///
-    /// During mempool simulation the observer records the signer checked, with
-    /// whether the first input word, the digest, is the transaction's signature hash.
+    /// During mempool simulation the observer records the signer checked, whatever
+    /// the digest it was recovered over.
     pub(crate) fn check_ecrecover_signer_code(
         &mut self,
         code_address: Address,
@@ -5822,15 +5822,7 @@ impl<'a> VM<'a> {
             recorder.record_touched_address(signer);
         }
         if self.validation_observer.active {
-            let over_sig_hash = input
-                .and_then(|input| input.get(..32).map(H256::from_slice))
-                .is_some_and(|digest| {
-                    self.frame_tx_context
-                        .as_ref()
-                        .is_some_and(|ctx| ctx.sig_hash_40.sig_hash() == digest)
-                });
-            self.validation_observer
-                .record_recovered_signer(signer, over_sig_hash);
+            self.validation_observer.record_recovered_signer(signer);
         }
         let code = self.db.get_account_code(signer)?.code();
         let permitted = code.is_empty() || ethrex_common::types::is_eip7702_delegation(code);
@@ -6125,7 +6117,8 @@ impl<'a> VM<'a> {
                     (len == 160 && crate::gas_cost::P256_VERIFY_COST <= avail_gas).then_some(len)
                 }
                 a if a == precompiles::ECRECOVER.address => {
-                    (crate::gas_cost::ECRECOVER_COST <= avail_gas).then_some(len.min(128))
+                    (crate::gas_cost::ecrecover_cost(self.env.config.fork) <= avail_gas)
+                        .then_some(len.min(128))
                 }
                 a if a == precompiles::ECADD.address => {
                     (crate::gas_cost::ECADD_COST <= avail_gas).then_some(len.min(128))

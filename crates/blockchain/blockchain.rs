@@ -84,8 +84,7 @@ use ethrex_common::types::fee_config::FeeConfig;
 use ethrex_common::types::{
     AccountInfo, AccountState, AccountUpdate, BalSynthesisBatch, Block, BlockHash, BlockHeader,
     BlockNumber, Code, CompactAccountUpdateBatch, CompactBalSynthesisItem, FRAME_TX_MAX_VERIFY_GAS,
-    FrozenAccountUpdateBatch, PrefixShape, Transaction, ValidationPrefix,
-    synthesize_bal_updates_flat, validate_block_body,
+    FrozenAccountUpdateBatch, Transaction, synthesize_bal_updates_flat, validate_block_body,
 };
 #[cfg(test)]
 use ethrex_common::types::{BalSynthesisItem, synthesize_bal_updates};
@@ -11996,8 +11995,7 @@ impl Blockchain {
                             // the prefix recovers. Move the transaction's signer
                             // dependencies to the new ones, or evict it when that
                             // would take an address past its share.
-                            let dependencies =
-                                signer_dependencies(&prefix, paymaster, &outcome.recovered_signers);
+                            let dependencies = signer_dependencies(&outcome.recovered_signers);
                             match update_signers_if_current(&hash, dependencies)? {
                                 None => return Ok(()),
                                 Some(false) => {
@@ -12621,8 +12619,7 @@ impl Blockchain {
                 // availability + the non-canonical limit under the write lock
                 // (this unlocked check is a pre-filter). A tx failing any later
                 // admission check must not leak a reservation.
-                let signer_dependencies =
-                    signer_dependencies(&prefix, paymaster, &outcome.recovered_signers);
+                let signer_dependencies = signer_dependencies(&outcome.recovered_signers);
 
                 pending_paymaster = Some(PendingFramePaymasterCheck {
                     paymaster,
@@ -17934,25 +17931,12 @@ fn attach_stateless_validator(evm: &mut Evm) {
 
 /// The signer dependencies of a pending frame transaction (EIP-8151): the
 /// addresses its validation prefix recovered, other than its sender, each listed
-/// once. A recovery in the pay frame of a prefix with a separate paymaster is the
-/// paymaster's own, so it counts against `paymaster`.
-fn signer_dependencies(
-    prefix: &ValidationPrefix,
-    paymaster: Address,
-    recovered: &[RecoveredSigner],
-) -> Vec<SignerDependency> {
-    let pay_frame = matches!(
-        prefix.shape,
-        PrefixShape::OnlyVerifyPay | PrefixShape::DeployOnlyVerifyPay
-    )
-    .then_some(prefix.pay_index)
-    .flatten();
+/// once, whichever frame recovered them and over whatever digest.
+fn signer_dependencies(recovered: &[RecoveredSigner]) -> Vec<SignerDependency> {
     let mut dependencies: Vec<SignerDependency> = Vec::new();
     for recovered in recovered {
         let dependency = SignerDependency {
             signer: recovered.address,
-            over_sig_hash: recovered.over_sig_hash,
-            paymaster: (Some(recovered.frame_index) == pay_frame).then_some(paymaster),
         };
         if !dependencies.contains(&dependency) {
             dependencies.push(dependency);
