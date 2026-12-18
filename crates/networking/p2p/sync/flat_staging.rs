@@ -23,7 +23,7 @@
 //!   state materialization) and streaming bounded-memory range deletions.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -5696,58 +5696,88 @@ impl SnapFlatStaging {
         )
     }
 
+    /// Estimate exact active byte-shard (`0..16` low-nibble offsets within `top`) staging weights
+    /// directly from in-memory active run metadata and sparse-index byte spans (zero disk I/O,
+    /// excludes retired committed segments) for LPT heaviest-first dispatch.
+    pub fn active_byte_shard_weight_bytes_for_top_shard(&self, top: usize) -> [u64; 16] {
+        let mut weights = [0u64; 16];
+        if let Ok(lock) = self.storage_shard(top)
+            && let Ok(guard) = lock.read()
+        {
+            for run in &guard.runs {
+                if run.sparse_index.is_empty() {
+                    if usize::from(run.min_account.0[0] >> 4) == top {
+                        let off = usize::from(run.min_account.0[0] & 0x0f);
+                        if let Some(w) = weights.get_mut(off) {
+                            *w = w.saturating_add(run.size_bytes);
+                        }
+                    }
+                    continue;
+                }
+                for (i, &(acct, _, off)) in run.sparse_index.iter().enumerate() {
+                    let next_off = run
+                        .sparse_index
+                        .get(i.saturating_add(1))
+                        .map_or(run.size_bytes, |&(_, _, o)| o);
+                    let span = next_off.saturating_sub(off);
+                    if usize::from(acct.0[0] >> 4) == top {
+                        let nibble = usize::from(acct.0[0] & 0x0f);
+                        if let Some(w) = weights.get_mut(nibble) {
+                            *w = w.saturating_add(span);
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(lock) = self.account_shard(top)
+            && let Ok(guard) = lock.read()
+        {
+            for run in &guard.runs {
+                if run.sparse_index.is_empty() {
+                    if usize::from(run.min_key.0[0] >> 4) == top {
+                        let off = usize::from(run.min_key.0[0] & 0x0f);
+                        if let Some(w) = weights.get_mut(off) {
+                            *w = w.saturating_add(run.size_bytes);
+                        }
+                    }
+                    continue;
+                }
+                for (i, &(acct, off)) in run.sparse_index.iter().enumerate() {
+                    let next_off = run
+                        .sparse_index
+                        .get(i.saturating_add(1))
+                        .map_or(run.size_bytes, |&(_, o)| o);
+                    let span = next_off.saturating_sub(off);
+                    if usize::from(acct.0[0] >> 4) == top {
+                        let nibble = usize::from(acct.0[0] & 0x0f);
+                        if let Some(w) = weights.get_mut(nibble) {
+                            *w = w.saturating_add(span);
+                        }
+                    }
+                }
+            }
+        }
+        weights
+    }
+
+    /// Total active in-memory account + storage run bytes for `top_shard` (`0..16`), zero disk I/O.
+    pub fn top_shard_active_weight_bytes(&self, top: usize) -> u64 {
+        self.active_byte_shard_weight_bytes_for_top_shard(top)
+            .into_iter()
+            .fold(0u64, u64::saturating_add)
+    }
+
     /// Estimate exact active byte-shard (`0x00..=0xff`) staging weights directly from in-memory
     /// active run metadata and sparse-index byte spans (zero disk I/O, excludes retired committed
     /// segments) for LPT heaviest-first burst dispatch.
     pub fn active_byte_shard_weight_bytes(&self) -> [u64; V6_SHARD_COUNT] {
         let mut weights = [0u64; V6_SHARD_COUNT];
         for top in 0..SHARD_COUNT {
-            if let Ok(lock) = self.storage_shard(top)
-                && let Ok(guard) = lock.read()
-            {
-                for run in &guard.runs {
-                    if run.sparse_index.is_empty() {
-                        let b = usize::from(run.min_account.0[0]);
-                        if let Some(w) = weights.get_mut(b) {
-                            *w = w.saturating_add(run.size_bytes);
-                        }
-                        continue;
-                    }
-                    for (i, &(acct, _, off)) in run.sparse_index.iter().enumerate() {
-                        let next_off = run
-                            .sparse_index
-                            .get(i.saturating_add(1))
-                            .map_or(run.size_bytes, |&(_, _, o)| o);
-                        let span = next_off.saturating_sub(off);
-                        let b = usize::from(acct.0[0]);
-                        if let Some(w) = weights.get_mut(b) {
-                            *w = w.saturating_add(span);
-                        }
-                    }
-                }
-            }
-            if let Ok(lock) = self.account_shard(top)
-                && let Ok(guard) = lock.read()
-            {
-                for run in &guard.runs {
-                    if run.sparse_index.is_empty() {
-                        let b = usize::from(run.min_key.0[0]);
-                        if let Some(w) = weights.get_mut(b) {
-                            *w = w.saturating_add(run.size_bytes);
-                        }
-                        continue;
-                    }
-                    for (i, &(acct, off)) in run.sparse_index.iter().enumerate() {
-                        let next_off = run
-                            .sparse_index
-                            .get(i.saturating_add(1))
-                            .map_or(run.size_bytes, |&(_, o)| o);
-                        let span = next_off.saturating_sub(off);
-                        let b = usize::from(acct.0[0]);
-                        if let Some(w) = weights.get_mut(b) {
-                            *w = w.saturating_add(span);
-                        }
-                    }
+            let sub = self.active_byte_shard_weight_bytes_for_top_shard(top);
+            let base = top.saturating_mul(16);
+            for (i, w) in sub.into_iter().enumerate() {
+                if let Some(slot) = weights.get_mut(base.saturating_add(i)) {
+                    *slot = w;
                 }
             }
         }
@@ -6089,12 +6119,27 @@ impl ShardedFlatStateSource for SnapStagingShardedSource<'_> {
 
 #[derive(Default)]
 struct BgV6ShardQueue {
-    /// Quiescent top-nibble shards `(top_shard, byte_shards)` awaiting one-time compaction before
-    /// fanning out `byte_shards` into `ready_byte_shards`.
-    pending_top_shards: VecDeque<(usize, Vec<u8>)>,
-    /// Compacted byte-shards (`0x00..=0xff`) ready for `build_and_verify_shard`.
-    ready_byte_shards: VecDeque<u8>,
+    /// Quiescent top-nibble shards `(weight_bytes, top_shard, byte_shards)` awaiting one-time
+    /// compaction before fanning out `byte_shards` into `ready_byte_shards`, popped heaviest-first.
+    pending_top_shards: Vec<(u64, usize, Vec<u8>)>,
+    /// Compacted byte-shards `(weight_bytes, byte_shard)` prioritized heaviest-first (LPT) so
+    /// giant mega-contract byte-shards build concurrently during Bulk Storage instead of tailing
+    /// solo during finalization.
+    ready_byte_shards: BinaryHeap<(u64, u8)>,
     closed: bool,
+}
+
+impl BgV6ShardQueue {
+    fn pop_heaviest_pending_top_shard(&mut self) -> Option<(usize, Vec<u8>)> {
+        let best_idx = self
+            .pending_top_shards
+            .iter()
+            .enumerate()
+            .max_by(|(_, (wa, ta, _)), (_, (wb, tb, _))| wa.cmp(wb).then_with(|| tb.cmp(ta)))
+            .map(|(idx, _)| idx)?;
+        let (_, top_shard, bytes) = self.pending_top_shards.swap_remove(best_idx);
+        Some((top_shard, bytes))
+    }
 }
 
 type BuiltShardGens = Arc<Mutex<Box<[Option<(u64, [u8; 32])>]>>>;
@@ -6282,11 +6327,14 @@ impl StreamingV6BulkCoordinator {
                             if w_cancel.load(Ordering::Acquire) {
                                 break None;
                             }
-                            if let Some(byte_shard) = q.ready_byte_shards.pop_front() {
-                                break Some(Err(byte_shard));
-                            }
-                            if let Some((top_shard, bytes)) = q.pending_top_shards.pop_front() {
+                            // Compact newly quiescent top-shards FIRST (heaviest first) so all
+                            // their byte-shards enter the global LPT max-heap before workers grab
+                            // smaller byte-shards from an earlier top-shard.
+                            if let Some((top_shard, bytes)) = q.pop_heaviest_pending_top_shard() {
                                 break Some(Ok((top_shard, bytes)));
+                            }
+                            if let Some((_weight, byte_shard)) = q.ready_byte_shards.pop() {
+                                break Some(Err(byte_shard));
                             }
                             if q.closed {
                                 break None;
@@ -6328,12 +6376,18 @@ impl StreamingV6BulkCoordinator {
                             if w_cancel.load(Ordering::Acquire) {
                                 break;
                             }
+                            let byte_weights =
+                                w_staging.active_byte_shard_weight_bytes_for_top_shard(top_shard);
                             let (lock, cvar) = &*w_work;
                             if let Ok(mut q) = lock.lock()
                                 && !w_cancel.load(Ordering::Acquire)
                             {
                                 for b in byte_shards {
-                                    q.ready_byte_shards.push_back(b);
+                                    let weight = byte_weights
+                                        .get(usize::from(b & 0x0f))
+                                        .copied()
+                                        .unwrap_or(0);
+                                    q.ready_byte_shards.push((weight, b));
                                 }
                                 cvar.notify_all();
                             }
@@ -6824,11 +6878,12 @@ impl StreamingV6BulkCoordinator {
         if filtered.is_empty() {
             return false;
         }
+        let top_weight = self.staging.top_shard_active_weight_bytes(top_shard);
         let (lock, cvar) = &*self.work;
         if let Ok(mut q) = lock.lock()
             && !self.cancel.load(Ordering::Acquire)
         {
-            q.pending_top_shards.push_back((top_shard, filtered));
+            q.pending_top_shards.push((top_weight, top_shard, filtered));
             cvar.notify_all();
             return true;
         }
@@ -15115,6 +15170,63 @@ mod tests {
         assert!(
             err_sink.lock().expect("lock").is_none(),
             "hard_cancel must never latch an authoritative staging_err_sink error"
+        );
+    }
+
+    #[test]
+    fn bg_v6_shard_queue_dispatches_heaviest_top_and_byte_shards_first() {
+        let mut q = BgV6ShardQueue::default();
+        q.pending_top_shards.push((100, 3, vec![0x30]));
+        q.pending_top_shards.push((500, 1, vec![0x10]));
+        q.pending_top_shards.push((500, 0, vec![0x00]));
+        q.pending_top_shards.push((250, 2, vec![0x20]));
+        // Heaviest first, deterministic smallest top_shard tie-break.
+        assert_eq!(q.pop_heaviest_pending_top_shard(), Some((0, vec![0x00])));
+        assert_eq!(q.pop_heaviest_pending_top_shard(), Some((1, vec![0x10])));
+        assert_eq!(q.pop_heaviest_pending_top_shard(), Some((2, vec![0x20])));
+        assert_eq!(q.pop_heaviest_pending_top_shard(), Some((3, vec![0x30])));
+        assert_eq!(q.pop_heaviest_pending_top_shard(), None);
+
+        q.ready_byte_shards.push((1_024, 0x01));
+        q.ready_byte_shards.push((9_000_000, 0x7a));
+        q.ready_byte_shards.push((500_000, 0x12));
+        assert_eq!(q.ready_byte_shards.pop(), Some((9_000_000, 0x7a)));
+        assert_eq!(q.ready_byte_shards.pop(), Some((500_000, 0x12)));
+        assert_eq!(q.ready_byte_shards.pop(), Some((1_024, 0x01)));
+        assert_eq!(q.ready_byte_shards.pop(), None);
+
+        // Verify per-top-shard helper matches full 256-shard weight array bit-for-bit.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let st =
+            SnapFlatStaging::open_fresh(dir.path().join("staging")).expect("open fresh staging");
+        let mut heavy = [0u8; 32];
+        heavy[0] = 0x2a;
+        let heavy_acct = H256::from(heavy);
+        let mut light = [0u8; 32];
+        light[0] = 0x20;
+        let light_acct = H256::from(light);
+        st.write_storage_batch(
+            2,
+            (0..2_048u64)
+                .map(|i| (heavy_acct, H256::from_low_u64_be(i), U256::from(i + 1)))
+                .collect(),
+        )
+        .expect("write heavy");
+        st.write_storage_batch(
+            2,
+            vec![(light_acct, H256::from_low_u64_be(1), U256::from(7u64))],
+        )
+        .expect("write light");
+        st.flush_all_overlays().expect("flush");
+
+        let full = st.active_byte_shard_weight_bytes();
+        let top2 = st.active_byte_shard_weight_bytes_for_top_shard(2);
+        assert_eq!(&full[0x20..0x30], &top2[..]);
+        assert!(
+            top2[0x0a] > top2[0x00] * 10,
+            "heavy byte-shard 0x2a ({}) must strictly outweigh light 0x20 ({})",
+            top2[0x0a],
+            top2[0x00]
         );
     }
 }
