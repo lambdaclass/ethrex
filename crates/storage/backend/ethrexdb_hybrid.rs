@@ -13,9 +13,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
-#[cfg(target_os = "linux")]
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
@@ -32,9 +30,9 @@ use crate::api::tables::{
 };
 use crate::api::{
     BulkAccountIter, FlatStateSlotOpener, InlineMerkleV2PrefetchHandle, InlineMerkleV2Session,
-    PinnedSliceResult, PrefixResult, RocksDbStats, ShardedBulkLoadSession, ShardedFlatStateSource,
-    SpeculativeBatchResult, SstFilterProbe, StagedInlineMerkleV2Pivot, StorageBackend,
-    StorageLockedView, StorageReadView, StorageWriteBatch, V2CommitOutput,
+    PinnedSliceResult, PrefixResult, RocksDbStats, SaveHotPagesOutcome, ShardedBulkLoadSession,
+    ShardedFlatStateSource, SpeculativeBatchResult, SstFilterProbe, StagedInlineMerkleV2Pivot,
+    StorageBackend, StorageLockedView, StorageReadView, StorageWriteBatch, V2CommitOutput,
 };
 use crate::backend::chain_history::{ChainHistoryStore, RocksDbChainHistory};
 use crate::backend::ira_arena::{
@@ -4069,6 +4067,148 @@ struct PendingPrevStore {
     sealed_rollback_floor: u64,
 }
 
+/// Coordinates periodic background hot-page hint saves against authoritative shutdown publication
+/// and database-generation swaps (pivot activation / rollback).
+///
+/// - `signal_shutdown()`, `begin_swap()`, and `end_swap()` are 100% lock-free (`SeqCst` atomics),
+///   so neither `flush_for_shutdown()` Step 1 nor pivot/rollback `swap_lock` critical sections
+///   ever block on background hot-page I/O or delay canonical database durability.
+/// - `try_enter()` uses non-blocking `try_lock()` and checks `shutdown` + `swap_epoch` while
+///   holding the lock (with a `SeqCst` fence before unlocking on entry), returning `None`
+///   immediately without any blocking lock acquisition when busy, shutting down, or swapping.
+/// - `swap_epoch` uses seqlock parity (even = steady, odd = swap in progress): periodic saves
+///   verify an identical even `swap_epoch` before and after loading `state_store()` and on every
+///   chunk yield so they can never capture a new epoch with an old database handle.
+/// - `wait_until_quiescent()` runs strictly AFTER canonical database durability in
+///   `flush_for_shutdown()` to enforce periodic-save quiescence before authoritative shutdown
+///   hot-page publication.
+struct HotPagesPeriodicGate {
+    shutdown: AtomicBool,
+    swap_epoch: AtomicU64,
+    active: Mutex<usize>,
+    idle: Condvar,
+}
+
+impl HotPagesPeriodicGate {
+    fn new() -> Self {
+        Self {
+            shutdown: AtomicBool::new(false),
+            swap_epoch: AtomicU64::new(0),
+            active: Mutex::new(0),
+            idle: Condvar::new(),
+        }
+    }
+
+    #[inline]
+    fn is_shutting_down(&self) -> bool {
+        self.shutdown.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn swap_epoch(&self) -> u64 {
+        self.swap_epoch.load(Ordering::SeqCst)
+    }
+
+    /// Marks the start of a `state_store` swap (lock-free, odd epoch). Must be paired with
+    /// [`Self::end_swap`] after the swap completes.
+    #[inline]
+    fn begin_swap(&self) -> HotPagesSwapGuard<'_> {
+        let prev = self.swap_epoch.fetch_add(1, Ordering::SeqCst);
+        debug_assert_eq!(prev & 1, 0, "nested state_store swaps must be serialized");
+        HotPagesSwapGuard { gate: self }
+    }
+
+    fn try_enter(&self) -> Option<(HotPagesPeriodicGuard<'_>, u64)> {
+        if self.shutdown.load(Ordering::SeqCst) {
+            return None;
+        }
+        let epoch0 = self.swap_epoch.load(Ordering::SeqCst);
+        if (epoch0 & 1) == 1 {
+            return None;
+        }
+        let mut active = match self.active.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        if *active > 0 || self.shutdown.load(Ordering::SeqCst) {
+            return None;
+        }
+        let epoch1 = self.swap_epoch.load(Ordering::SeqCst);
+        if (epoch1 & 1) == 1 {
+            return None;
+        }
+        *active = 1;
+        // SeqCst fence while STILL holding `active` (strictly non-blocking even on raced shutdown):
+        // paired with `signal_shutdown()` (`SeqCst` store) followed by `wait_until_quiescent()`
+        // (`active.lock()`). If shutdown raced, reset `*active = 0` before dropping the lock.
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if self.shutdown.load(Ordering::SeqCst) || self.swap_epoch.load(Ordering::SeqCst) != epoch1
+        {
+            *active = 0;
+            return None;
+        }
+        drop(active);
+        Some((HotPagesPeriodicGuard { gate: self }, epoch1))
+    }
+
+    #[inline]
+    fn signal_shutdown(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+    }
+
+    fn wait_until_quiescent(&self, timeout: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        while *active > 0 {
+            let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return false;
+            };
+            if rem.is_zero() {
+                return false;
+            }
+            let (next_active, wait_res) = self
+                .idle
+                .wait_timeout(active, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            active = next_active;
+            if wait_res.timed_out() && *active > 0 {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+struct HotPagesSwapGuard<'a> {
+    gate: &'a HotPagesPeriodicGate,
+}
+
+impl Drop for HotPagesSwapGuard<'_> {
+    fn drop(&mut self) {
+        let prev = self.gate.swap_epoch.fetch_add(1, Ordering::SeqCst);
+        debug_assert_eq!(
+            prev & 1,
+            1,
+            "end_swap must transition from odd to even epoch"
+        );
+    }
+}
+
+struct HotPagesPeriodicGuard<'a> {
+    gate: &'a HotPagesPeriodicGate,
+}
+
+impl Drop for HotPagesPeriodicGuard<'_> {
+    fn drop(&mut self) {
+        let mut active = self.gate.active.lock().unwrap_or_else(|e| e.into_inner());
+        *active = active.saturating_sub(1);
+        if *active == 0 {
+            self.gate.idle.notify_all();
+        }
+    }
+}
+
 pub struct EthrexDbHybridBackend<H: ChainHistoryStore = RocksDbChainHistory> {
     dir: PathBuf,
     /// Opaque per-instance ownership token verified before finalizing a [`EthrexDbShardedBulkSession`]
@@ -4121,10 +4261,16 @@ pub struct EthrexDbHybridBackend<H: ChainHistoryStore = RocksDbChainHistory> {
     ira_recommended_override: std::sync::atomic::AtomicU8,
     auto_sflt: Arc<AutoSfltCoordinator>,
     lidx_enabled: bool,
+    /// Lock-free cached `S3FifoPageCache::capacity_frames` of the active `state_store`, updated
+    /// on open and on every `state_store` swap so periodic and shutdown hot-page hint saves never
+    /// acquire shard read locks via `db.cache_stats()`.
+    page_cache_capacity_frames: AtomicUsize,
+    hot_pages_periodic: HotPagesPeriodicGate,
 }
 
 impl<H: ChainHistoryStore> Drop for EthrexDbHybridBackend<H> {
     fn drop(&mut self) {
+        self.hot_pages_periodic.signal_shutdown();
         self.auto_sflt.join_after_shutdown();
     }
 }
@@ -4660,6 +4806,8 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             sflt_loaded,
         ));
 
+        let page_cache_capacity_frames = state_store.database().cache_stats().capacity_frames;
+
         Ok(Self {
             dir,
             instance_token: Arc::new(()),
@@ -4692,6 +4840,8 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             ira_recommended_override: std::sync::atomic::AtomicU8::new(0),
             auto_sflt,
             lidx_enabled,
+            page_cache_capacity_frames: AtomicUsize::new(page_cache_capacity_frames),
+            hot_pages_periodic: HotPagesPeriodicGate::new(),
         })
     }
 
@@ -5811,7 +5961,14 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
                             restored_db,
                             existing_code_slab,
                         ));
-                        let old = self.state_store.swap(restored_store);
+                        let restored_cap = restored_store.database().cache_stats().capacity_frames;
+                        let old = {
+                            let _swap_epoch_guard = self.hot_pages_periodic.begin_swap();
+                            let old = self.state_store.swap(restored_store);
+                            self.page_cache_capacity_frames
+                                .store(restored_cap, Ordering::Release);
+                            old
+                        };
                         let restored_gen = excl_fence.bump_generation()?;
                         sflt_pause.reset_for_new_generation(restored_gen);
                         drop(old);
@@ -5840,7 +5997,18 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
         }
 
         let prev_sealed_floor = self.sealed_rollback_floor.load(Ordering::Acquire);
-        let old_store = self.state_store.swap(staged.new_state_store.clone());
+        let new_cap = staged
+            .new_state_store
+            .database()
+            .cache_stats()
+            .capacity_frames;
+        let old_store = {
+            let _swap_epoch_guard = self.hot_pages_periodic.begin_swap();
+            let old_store = self.state_store.swap(staged.new_state_store.clone());
+            self.page_cache_capacity_frames
+                .store(new_cap, Ordering::Release);
+            old_store
+        };
         let new_gen = excl_fence.bump_generation()?;
         sflt_pause.reset_for_new_generation(new_gen);
         self.commit_seq.store(block_number, Ordering::SeqCst);
@@ -7993,7 +8161,14 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         };
         // Commit the in-memory swap immediately once `prev_path -> live_path` rename succeeded so
         // an `fsync` error below can never leave disk restored while memory holds the abandoned pivot.
-        let old_store = self.state_store.swap(restored_store);
+        let restored_cap = restored_store.database().cache_stats().capacity_frames;
+        let old_store = {
+            let _swap_epoch_guard = self.hot_pages_periodic.begin_swap();
+            let old_store = self.state_store.swap(restored_store);
+            self.page_cache_capacity_frames
+                .store(restored_cap, Ordering::Release);
+            old_store
+        };
         let restored_gen = excl_fence.bump_generation()?;
         sflt_pause.reset_for_new_generation(restored_gen);
         self.commit_seq
@@ -8604,13 +8779,14 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
 
     fn flush_for_shutdown(&self) -> Result<(), StoreError> {
         // 1. Non-blocking shutdown signal FIRST: permanently close future auto-sflt spawns and
-        //    request cooperative cancellation of any active build WITHOUT delaying the
-        //    authoritative canonical durability flush below.
+        //    periodic hot-page saves, and request cooperative cancellation of any in-flight
+        //    background work WITHOUT delaying the authoritative canonical durability flush below.
+        self.hot_pages_periodic.signal_shutdown();
         self.auto_sflt.signal_shutdown();
         // 2. Authoritative canonical durability flush runs FIRST so a container SIGKILL deadline
-        //    can never lose canonical state while waiting on an optional `.sflt` accelerator.
-        //    On graceful SIGTERM/SIGINT shutdown, seal through the exact canonical tip so restarts
-        //    resume with a 0-block gap (< 3s).
+        //    can never lose canonical state while waiting on an optional `.sflt` or hot-page
+        //    accelerator. On graceful SIGTERM/SIGINT shutdown, seal through the exact canonical
+        //    tip so restarts resume with a 0-block gap (< 3s).
         let started = std::time::Instant::now();
         let res = self.flush_or_checkpoint_canonical(None, true);
         let store = self.state_store();
@@ -8626,29 +8802,40 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         }
         // 5. Best-effort persistence of hot `S3FifoPageCache` page hints so restarts rehydrate
         //    the hot working set at NVMe speed in seconds instead of a 1–2 hour cold ramp.
+        //    Wait for periodic-save quiescence strictly AFTER canonical durability is persisted so
+        //    an in-flight periodic save can never overlap authoritative shutdown publication.
         if res.is_ok() {
-            let cap_frames = db.cache_stats().capacity_frames;
-            let max_save_pages = (cap_frames / 2).min(2_097_152);
-            if max_save_pages > 0 {
-                let hints_path =
-                    ethrexdb::default_hot_pages_path(&self.dir.join(ETHREXDB_STATE_FILENAME));
-                match db.save_hot_page_hints(&hints_path, max_save_pages) {
-                    Ok(saved) if saved > 0 => {
-                        info!(
-                            saved_pages = saved,
-                            path = %hints_path.display(),
-                            "Saved EthrexDB hot-page cache hints on graceful shutdown"
-                        );
-                    }
-                    Ok(_) => {}
-                    Err(err) => {
-                        warn!(
-                            error = %err,
-                            path = %hints_path.display(),
-                            "Failed to save EthrexDB hot-page cache hints on shutdown (non-fatal)"
-                        );
+            if self
+                .hot_pages_periodic
+                .wait_until_quiescent(std::time::Duration::from_secs(5))
+            {
+                let cap_frames = self.page_cache_capacity_frames.load(Ordering::Acquire);
+                let max_save_pages = (cap_frames / 2).min(2_097_152);
+                if max_save_pages > 0 {
+                    let hints_path =
+                        ethrexdb::default_hot_pages_path(&self.dir.join(ETHREXDB_STATE_FILENAME));
+                    match db.save_hot_page_hints(&hints_path, max_save_pages) {
+                        Ok(saved) if saved > 0 => {
+                            info!(
+                                saved_pages = saved,
+                                path = %hints_path.display(),
+                                "Saved EthrexDB hot-page cache hints on graceful shutdown"
+                            );
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            warn!(
+                                error = %err,
+                                path = %hints_path.display(),
+                                "Failed to save EthrexDB hot-page cache hints on shutdown (non-fatal)"
+                            );
+                        }
                     }
                 }
+            } else {
+                warn!(
+                    "Periodic EthrexDB hot-page hint save did not quiesce within shutdown budget; skipping authoritative shutdown hint save (canonical state is already durable)"
+                );
             }
         }
         let head = db.head_block();
@@ -8706,13 +8893,17 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         let db = store.database();
         // Never allow background warming to fill more than half of the live page cache,
         // preserving >= 50% headroom for incoming foreground blocks across every RAM tier.
+        if max_bytes < 4096 {
+            return Ok(Some((0, 0, true)));
+        }
         let cache_stats = db.cache_stats();
         let target_frames = cache_stats.capacity_frames / 2;
         let remaining_frames = target_frames.saturating_sub(cache_stats.resident_frames);
-        let effective_max_bytes = max_bytes.min(remaining_frames.saturating_mul(4096));
-        if effective_max_bytes < 4096 {
+        if remaining_frames == 0 {
+            // Cache already holds >= 50% resident hot pages (`>= max_save_pages` cap).
             return Ok(Some((0, 0, false)));
         }
+        let effective_max_bytes = max_bytes.min(remaining_frames.saturating_mul(4096));
         let hints_path = ethrexdb::default_hot_pages_path(&self.dir.join(ETHREXDB_STATE_FILENAME));
         let stats = db
             .warm_cache_from_hints_with_yield(
@@ -8727,6 +8918,56 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
             stats.pages_already_cached,
             stats.stopped_early,
         )))
+    }
+
+    fn save_hot_pages_cancellable(
+        &self,
+        cancel: &std::sync::atomic::AtomicBool,
+        on_chunk_yield: &mut dyn FnMut() -> bool,
+    ) -> Result<SaveHotPagesOutcome, StoreError> {
+        // Check shutdown, cancellation, and cooperative deadline BEFORE taking any lock or
+        // touching `state_store()` / `S3FifoPageCache`.
+        if self.hot_pages_periodic.is_shutting_down()
+            || cancel.load(Ordering::Acquire)
+            || !on_chunk_yield()
+        {
+            return Ok(SaveHotPagesOutcome::Cancelled);
+        }
+        let Some((_periodic_guard, start_epoch)) = self.hot_pages_periodic.try_enter() else {
+            return Ok(SaveHotPagesOutcome::Cancelled);
+        };
+        if self.hot_pages_periodic.is_shutting_down()
+            || self.hot_pages_periodic.swap_epoch() != start_epoch
+            || cancel.load(Ordering::Acquire)
+            || !on_chunk_yield()
+        {
+            return Ok(SaveHotPagesOutcome::Cancelled);
+        }
+        let store = self.state_store();
+        let cap_frames = self.page_cache_capacity_frames.load(Ordering::Acquire);
+        // Seqlock validation: `start_epoch` is even and unchanged after loading both `store` and
+        // `cap_frames`, guaranteeing neither handle came from across a concurrent `state_store` swap.
+        if self.hot_pages_periodic.swap_epoch() != start_epoch {
+            return Ok(SaveHotPagesOutcome::Cancelled);
+        }
+        let max_save_pages = (cap_frames / 2).min(2_097_152);
+        if max_save_pages == 0 {
+            return Ok(SaveHotPagesOutcome::Saved(0));
+        }
+        let db = store.database();
+        let hints_path = ethrexdb::default_hot_pages_path(&self.dir.join(ETHREXDB_STATE_FILENAME));
+        match db
+            .save_hot_page_hints_with_yield(&hints_path, max_save_pages, cancel, &mut || {
+                !self.hot_pages_periodic.is_shutting_down()
+                    && self.hot_pages_periodic.swap_epoch() == start_epoch
+                    && !cancel.load(Ordering::Acquire)
+                    && on_chunk_yield()
+            })
+            .map_err(|e| StoreError::Custom(format!("ethrexdb save_hot_page_hints: {e}")))?
+        {
+            ethrexdb::SaveHintsOutcome::Saved(saved) => Ok(SaveHotPagesOutcome::Saved(saved)),
+            ethrexdb::SaveHintsOutcome::Cancelled => Ok(SaveHotPagesOutcome::Cancelled),
+        }
     }
 }
 
@@ -12926,5 +13167,350 @@ mod tests {
                 || scrub_err.to_string().contains("mismatch"),
             "unexpected scrub error: {scrub_err}"
         );
+    }
+
+    #[test]
+    fn periodic_save_hot_pages_cancellable_persists_cancels_and_survives_sigkill_reopen() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_path = dir.path().join(ETHREXDB_STATE_FILENAME);
+        let hints_path = ethrexdb::default_hot_pages_path(&state_path);
+
+        let persisted_bytes = {
+            let backend =
+                EthrexDbHybridBackend::open(dir.path(), 32 * 1024 * 1024).expect("open hybrid");
+            let (accts, slot_opener, samples) = sample_bulk_accounts();
+            backend
+                .bulk_load_inline_merkle_v2(
+                    100,
+                    ethrex_common::H256::from([0xCC; 32]),
+                    None,
+                    true,
+                    Box::new(accts.iter().cloned().map(Ok)),
+                    &slot_opener,
+                )
+                .expect("bulk load format v6");
+
+            // Touch accounts & storage twice so S3-FIFO promotes hot pages into main queue.
+            let snap = backend
+                .state_store()
+                .database()
+                .begin_read(At::Head)
+                .expect("begin_read");
+            for _ in 0..2 {
+                for &(_addr, acct_hash, raw_slot, expected_val) in &samples {
+                    let db_acct = AccountHash(H256(acct_hash.0));
+                    let db_slot = hash_slot(&raw_slot.0);
+                    let got = snap
+                        .get_storage_direct(db_acct, db_slot)
+                        .expect("get_storage_direct");
+                    assert_eq!(got, Some(convert_u256_to_db(expected_val).0));
+                }
+            }
+            drop(snap);
+
+            // 1. Pre-cancelled save must return Cancelled and create no file or temp artifact.
+            let cancel = std::sync::atomic::AtomicBool::new(true);
+            assert_eq!(
+                backend
+                    .save_hot_pages_cancellable(&cancel, &mut || true)
+                    .expect("pre-cancelled save"),
+                SaveHotPagesOutcome::Cancelled
+            );
+            assert!(!hints_path.exists());
+
+            // 2. Periodic cancellable save succeeds and writes valid ethrexdb.dat.hotpages.
+            //    Count total yield callbacks so step 3 can cancel strictly AFTER temp-file creation
+            //    (right before `sync_data` / atomic rename).
+            cancel.store(false, Ordering::Release);
+            let mut total_yields = 0usize;
+            let saved = match backend
+                .save_hot_pages_cancellable(&cancel, &mut || {
+                    total_yields += 1;
+                    true
+                })
+                .expect("periodic save")
+            {
+                SaveHotPagesOutcome::Saved(n) => n,
+                other => panic!("expected Saved, got {other:?}"),
+            };
+            assert!(saved > 0, "periodic save must persist > 0 hot pages");
+            assert!(
+                total_yields >= 5,
+                "expected multiple cooperative yield points across scan/CRC/write, got {total_yields}"
+            );
+            let committed = std::fs::read(&hints_path).expect("read committed hotpages");
+            assert!(!committed.is_empty());
+
+            // 3a. Mid-write / pre-`sync_data` cancellation (yield `total_yields - 1`, after
+            //     temp-file creation and payload write, strictly before `sync_data`) AND
+            // 3b. Pre-publication cancellation (yield `total_yields`, after `sync_data`, strictly
+            //     before `hot_pages_save.try_lock()` / atomic rename).
+            //     Both must return Cancelled, preserve the committed hints verbatim, and clean up
+            //     every temp file.
+            for cancel_at in [total_yields - 1, total_yields] {
+                let mut calls = 0usize;
+                assert_eq!(
+                    backend
+                        .save_hot_pages_cancellable(&cancel, &mut || {
+                            calls += 1;
+                            calls < cancel_at
+                        })
+                        .expect("late-yield cancelled save"),
+                    SaveHotPagesOutcome::Cancelled
+                );
+                assert_eq!(calls, cancel_at);
+                assert_eq!(
+                    std::fs::read(&hints_path).expect("read hotpages after late cancel"),
+                    committed,
+                    "cancelled periodic save at yield {cancel_at} must never alter committed hints"
+                );
+                for entry in std::fs::read_dir(dir.path()).expect("read_dir") {
+                    let name = entry.expect("entry").file_name();
+                    let name = name.to_string_lossy();
+                    assert!(
+                        !crate::is_ethrexdb_hotpages_temp_filename(&name),
+                        "cancelled periodic save at yield {cancel_at} leaked temp file {name}"
+                    );
+                }
+            }
+
+            // 4. Simulate SIGKILL mid-temp-write (orphaned truncated temp file left beside valid
+            //    committed hints) and drop WITHOUT calling `flush_for_shutdown()`.
+            let sigkill_tmp = dir
+                .path()
+                .join(".ethrexdb.dat.hotpages.tmp.12345678-1234-1234-1234-123456789abc");
+            std::fs::write(&sigkill_tmp, b"TRUNCATED_SIGKILL_PAYLOAD").expect("write stale tmp");
+            committed
+        };
+
+        assert_eq!(
+            std::fs::read(&hints_path).expect("hints persist after drop"),
+            persisted_bytes
+        );
+
+        let reopened =
+            EthrexDbHybridBackend::open(dir.path(), 32 * 1024 * 1024).expect("reopen after drop");
+        for entry in std::fs::read_dir(dir.path()).expect("read_dir after reopen") {
+            let name = entry.expect("entry").file_name();
+            let name = name.to_string_lossy();
+            assert!(
+                !crate::is_ethrexdb_hotpages_temp_filename(&name),
+                "reopen must clean orphaned SIGKILL temp file {name}"
+            );
+        }
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let (admitted, _already, stopped_early) = reopened
+            .warm_hot_pages_cancellable(16 * 1024 * 1024, &cancel, &mut || true)
+            .expect("warm after periodic save")
+            .expect("EthrexDB backend returns Some");
+        assert!(!stopped_early);
+        assert!(
+            admitted > 0,
+            "reopen after SIGKILL-style drop must rehydrate > 0 pages from periodic hints"
+        );
+    }
+
+    #[test]
+    fn periodic_save_hot_pages_quiesces_after_canonical_durability_on_shutdown() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_path = dir.path().join(ETHREXDB_STATE_FILENAME);
+        let hints_path = ethrexdb::default_hot_pages_path(&state_path);
+        let backend = Arc::new(
+            EthrexDbHybridBackend::open(dir.path(), 32 * 1024 * 1024).expect("open hybrid"),
+        );
+        let (accts, slot_opener, samples) = sample_bulk_accounts();
+        let parent_hash = ethrex_common::H256::from([0xDD; 32]);
+        let parent_root = backend
+            .bulk_load_inline_merkle_v2(
+                100,
+                parent_hash,
+                None,
+                true,
+                Box::new(accts.iter().cloned().map(Ok)),
+                &slot_opener,
+            )
+            .expect("bulk load format v6");
+
+        // Commit an uncheckpointed canonical block 101 (durable_head stays at 100) so we can
+        // deterministically verify canonical durability advances to 101 WHILE the periodic save
+        // is still blocked in-flight!
+        let addr_a = Address::from_slice(&[0x01; 20]);
+        let b101_hash = ethrex_common::H256::from([0xDE; 32]);
+        let upd = make_update(
+            addr_a,
+            Some(AccountInfo {
+                nonce: 41,
+                balance: CommonU256::from(4001),
+                code_hash: ethrex_common::H256::from(ethrexdb::EMPTY_KECCAK_HASH.0),
+            }),
+            &[],
+            false,
+        );
+        let _ = backend
+            .commit_flat_v2_block(100, parent_hash, parent_root, 101, b101_hash, None, &[upd])
+            .expect("commit 101");
+        {
+            let mut rtx = backend.history.begin_write().expect("history tx");
+            rtx.put(
+                CHAIN_DATA,
+                &chain_data_key(ChainDataIndex::LatestBlockNumber),
+                &101u64.to_le_bytes(),
+            )
+            .expect("put latest");
+            rtx.put(
+                CANONICAL_BLOCK_HASHES,
+                &101u64.to_le_bytes(),
+                &b101_hash.encode_to_vec(),
+            )
+            .expect("put canon hash");
+            rtx.put(HEADERS, &b101_hash.encode_to_vec(), &[1u8])
+                .expect("put header marker");
+            rtx.commit().expect("commit rocks canon 101");
+        }
+        assert_eq!(
+            backend.state_store().database().durable_head().block.number,
+            100
+        );
+
+        let snap = backend
+            .state_store()
+            .database()
+            .begin_read(At::Head)
+            .expect("begin_read");
+        for _ in 0..2 {
+            for &(_addr, acct_hash, raw_slot, expected_val) in &samples {
+                let db_acct = AccountHash(H256(acct_hash.0));
+                let db_slot = hash_slot(&raw_slot.0);
+                let got = snap
+                    .get_storage_direct(db_acct, db_slot)
+                    .expect("get_storage_direct");
+                assert_eq!(got, Some(convert_u256_to_db(expected_val).0));
+            }
+        }
+        drop(snap);
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let periodic_exited = Arc::new(AtomicBool::new(false));
+        let bg_backend = Arc::clone(&backend);
+        let bg_exited = Arc::clone(&periodic_exited);
+        let handle = std::thread::spawn(move || {
+            let cancel = AtomicBool::new(false);
+            let mut call_idx = 0usize;
+            let res = bg_backend.save_hot_pages_cancellable(&cancel, &mut || {
+                call_idx += 1;
+                if call_idx == 2 {
+                    // 2nd call runs strictly inside `HotPagesPeriodicGate`.
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                }
+                true
+            });
+            bg_exited.store(true, Ordering::Release);
+            res
+        });
+
+        // Wait until the periodic save is actively inside `HotPagesPeriodicGate`.
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("periodic save entered gate");
+
+        // Concurrent second periodic save must reject immediately without blocking.
+        let cancel2 = AtomicBool::new(false);
+        assert_eq!(
+            backend
+                .save_hot_pages_cancellable(&cancel2, &mut || true)
+                .expect("concurrent periodic save"),
+            SaveHotPagesOutcome::Cancelled
+        );
+
+        // Start `flush_for_shutdown()` on another thread.
+        let shutdown_backend = Arc::clone(&backend);
+        let shutdown_done = Arc::new(AtomicBool::new(false));
+        let shutdown_done_bg = Arc::clone(&shutdown_done);
+        let shutdown_handle = std::thread::spawn(move || {
+            let res = shutdown_backend.flush_for_shutdown();
+            shutdown_done_bg.store(true, Ordering::Release);
+            res
+        });
+
+        // Deterministically wait until canonical durability advances to 101 WHILE the periodic
+        // save is STILL blocked — proving canonical durability NEVER waits on periodic hot-page
+        // I/O, and proving shutdown is parked at Step 5 quiescence before authoritative save!
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while backend.state_store().database().durable_head().block.number < 101 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "canonical durability must advance to 101 while periodic save is blocked"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(backend.hot_pages_periodic.is_shutting_down());
+        assert!(
+            !shutdown_done.load(Ordering::Acquire),
+            "flush_for_shutdown must wait for in-flight periodic save quiescence before authoritative hint save"
+        );
+        assert!(
+            !hints_path.exists(),
+            "authoritative shutdown hint save must not publish before periodic save quiesces"
+        );
+
+        // Release the blocked periodic yield; it observes shutdown and returns Cancelled,
+        // unblocking Step 5 to persist authoritative shutdown hints.
+        release_tx.send(()).expect("release periodic yield");
+        let periodic_res = handle
+            .join()
+            .expect("periodic thread")
+            .expect("periodic result");
+        assert_eq!(periodic_res, SaveHotPagesOutcome::Cancelled);
+        assert!(periodic_exited.load(Ordering::Acquire));
+
+        shutdown_handle
+            .join()
+            .expect("shutdown thread")
+            .expect("flush_for_shutdown");
+        assert!(
+            hints_path.exists(),
+            "authoritative shutdown save persisted hints"
+        );
+
+        // Post-shutdown periodic saves must always return Cancelled immediately.
+        assert_eq!(
+            backend
+                .save_hot_pages_cancellable(&cancel2, &mut || true)
+                .expect("post-shutdown periodic save"),
+            SaveHotPagesOutcome::Cancelled
+        );
+    }
+
+    #[test]
+    fn hot_pages_periodic_gate_timeout_and_swap_epoch_fencing() {
+        let gate = HotPagesPeriodicGate::new();
+        assert_eq!(gate.swap_epoch(), 0);
+        let (guard, epoch0) = gate.try_enter().expect("first entry succeeds");
+        assert_eq!(epoch0, 0);
+        // Non-blocking re-entry rejects while active.
+        assert!(gate.try_enter().is_none());
+        // Quiescence wait times out cleanly while guard is held.
+        assert!(!gate.wait_until_quiescent(std::time::Duration::from_millis(20)));
+        // Swap begins lock-free even while a periodic save is active (odd epoch invalidates it).
+        let swap_guard = gate.begin_swap();
+        assert_eq!(gate.swap_epoch(), 1);
+        assert_ne!(gate.swap_epoch(), epoch0);
+        drop(guard);
+        // While swap is in progress (odd epoch), new entries MUST be rejected so they can never
+        // observe the old database with the new epoch.
+        assert!(gate.try_enter().is_none());
+        // Ending swap transitions to next even epoch (2) and re-allows fresh entries.
+        drop(swap_guard);
+        assert_eq!(gate.swap_epoch(), 2);
+        let (guard2, epoch2) = gate.try_enter().expect("entry succeeds after swap");
+        assert_eq!(epoch2, 2);
+        drop(guard2);
+        assert!(gate.wait_until_quiescent(std::time::Duration::from_millis(20)));
+        // Lock-free shutdown permanently prevents new entries.
+        gate.signal_shutdown();
+        assert!(gate.is_shutting_down());
+        assert!(gate.try_enter().is_none());
     }
 }

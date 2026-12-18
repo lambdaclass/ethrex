@@ -84,7 +84,7 @@ pub mod trie_handoff;
 pub mod utils;
 pub mod witness_cache;
 
-pub use api::{CfStats, RocksDbStats, SpeculativeBatchResult, SstFilterProbe};
+pub use api::{CfStats, RocksDbStats, SaveHotPagesOutcome, SpeculativeBatchResult, SstFilterProbe};
 pub use layering::apply_prefix;
 pub use store::{
     AccountUpdatesList, BATCH_COMMIT_THRESHOLD, BackfilledBlock, CONSTRAINED_CODE_CACHE_SIZE,

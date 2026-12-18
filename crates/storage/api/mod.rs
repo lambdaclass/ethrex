@@ -818,6 +818,22 @@ pub trait StorageBackend: Debug + Send + Sync {
         Ok(None)
     }
 
+    /// Atomically persist the backend's hot-page cache hints for periodic `SIGKILL`-resilient
+    /// checkpointing (EthrexDB only).
+    ///
+    /// Cancellation and cooperative deadlines are checked before backend work and between bounded
+    /// shard-snapshot chunks, CRC chunks, and `64 KiB` write chunks (outside cache locks), as well
+    /// as immediately before `sync_data()` and atomic rename. Note that OS `sync_data()`/`fsync()`
+    /// syscalls cannot be interrupted once entered; callers should gate admission with headroom
+    /// before any latency-critical window.
+    fn save_hot_pages_cancellable(
+        &self,
+        _cancel: &std::sync::atomic::AtomicBool,
+        _on_chunk_yield: &mut dyn FnMut() -> bool,
+    ) -> Result<SaveHotPagesOutcome, StoreError> {
+        Ok(SaveHotPagesOutcome::Unsupported)
+    }
+
     /// Best-effort non-blocking, cancellable SST filter warmup batch on a live (non-snapshot)
     /// view. Returns `(hits, attempted, completed)`.
     fn warm_sst_probe_batch_until(
@@ -845,6 +861,20 @@ pub trait StorageBackend: Debug + Send + Sync {
     fn scrub_code_slab_on_disk(&self) -> Result<(), StoreError> {
         Ok(())
     }
+}
+
+/// Outcome of a cooperative periodic hot-page cache hint checkpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveHotPagesOutcome {
+    /// Atomically persisted `n` hot-page hints (`0` when the cache has no resident pages or is
+    /// disabled, leaving any existing hints file untouched).
+    Saved(usize),
+    /// Cancelled cooperatively because foreground traffic, shutdown, or an authoritative save
+    /// preempted the background checkpoint; any existing hints file is untouched and any temp
+    /// file has been cleaned up.
+    Cancelled,
+    /// Backend does not support hot-page cache hint persistence.
+    Unsupported,
 }
 
 /// Best-effort SST filter/index warmup probe key for one live L1..L6 table file.
