@@ -3007,7 +3007,10 @@ mod frame_validation_prefix_tests {
             "a self_verify prefix that sets a payer must pass, got {:?}",
             outcome.violation
         );
-        assert_eq!(outcome.accessed_paymaster, Some((sender, false)));
+        assert_eq!(
+            outcome.accessed_paymaster,
+            Some((sender, ethrex_vm::PayerKind::CustomPaymaster))
+        );
     }
 
     /// The paymaster reservation is the transaction's `max_fee`, not the `max_cost`
@@ -3109,7 +3112,7 @@ mod frame_validation_prefix_tests {
         );
         assert_eq!(
             outcome.accessed_paymaster,
-            Some((sponsor, false)),
+            Some((sponsor, ethrex_vm::PayerKind::CustomPaymaster)),
             "the sponsor must be identified as the paymaster"
         );
     }

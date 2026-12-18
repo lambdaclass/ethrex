@@ -23773,13 +23773,33 @@ impl LEVM {
         let touched_sender_slots = vm.validation_observer.touched_sender_slots.clone();
         let recovered_signers = vm.validation_observer.recovered_signers.clone();
         let key_slots = vm.validation_observer.key_slots.clone();
-        // The payer established by the prefix is the paymaster (OQ2: the
-        // APPROVE-payment address is treated uniformly as "paymaster", including
-        // the self-funded sender). Its canonical flag is always false (OQ1: no
-        // canonical paymaster bytecode is resolvable), which is also why
-        // `_canonical_paymaster_code_hash` is unused. The observer carries no
-        // distinct paymaster, so derive it from the established payer.
-        let accessed_paymaster = sim.payer_address.map(|payer| (payer, false));
+        // The payer established by the prefix, the self-funded sender included,
+        // classified by the code it approved with: the default code (no code, or
+        // a delegation to `DEFAULT_ACCOUNT`) makes it a default account, any
+        // other code a custom paymaster. No canonical paymaster bytecode is
+        // resolvable here (OQ1), which is also why
+        // `_canonical_paymaster_code_hash` is unused.
+        let accessed_paymaster = match sim.payer_address {
+            Some(payer) => {
+                let runs_default_code = vm
+                    .db
+                    .get_account(payer)
+                    .map_err(VMError::from)?
+                    .info
+                    .code_hash
+                    == *ethrex_common::constants::EMPTY_KECCAK_HASH
+                    || ethrex_common::types::is_default_account_delegation(
+                        vm.db.get_account_code(payer).map_err(VMError::from)?.code(),
+                    );
+                let kind = if runs_default_code {
+                    crate::backends::PayerKind::DefaultAccount
+                } else {
+                    crate::backends::PayerKind::CustomPaymaster
+                };
+                Some((payer, kind))
+            }
+            None => None,
+        };
 
         // Assertion: a recorded trace violation fails validation.
         if let Some(violation) = &vm.validation_observer.violation {

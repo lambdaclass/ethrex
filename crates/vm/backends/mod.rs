@@ -537,6 +537,30 @@ pub fn compute_burned_fees(
         .saturating_add(blob_base_fee.saturating_mul(blob_gas_used))
 }
 
+/// How the public mempool accounts for the payer a frame transaction's
+/// validation prefix establishes (EIP-8141 §Replacement and Eviction). Every
+/// payer's pending transactions are bounded by its balance; only a custom
+/// paymaster is also limited to `MAX_PENDING_TXS_USING_NON_CANONICAL_PAYMASTER`
+/// pending transactions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PayerKind {
+    /// A canonical paymaster instance.
+    CanonicalPaymaster,
+    /// An account that runs the default code: one without code, or delegated to
+    /// `DEFAULT_ACCOUNT`. It is not a paymaster.
+    DefaultAccount,
+    /// An account with any other code.
+    CustomPaymaster,
+}
+
+impl PayerKind {
+    /// Whether the payer counts toward the pending limit of a non-canonical
+    /// paymaster.
+    pub fn is_pending_limited(self) -> bool {
+        self == PayerKind::CustomPaymaster
+    }
+}
+
 /// Outcome of an EIP-8141 mempool validation-prefix simulation
 /// ([`Evm::simulate_frame_validation_prefix`]). A local peer policy result, not
 /// a consensus value.
@@ -553,10 +577,11 @@ pub struct FrameValidationOutcome {
     /// the transaction's `max_fee`, not the `max_cost` APPROVE collects at one
     /// block's base fees.
     pub reservation_ceiling: ethrex_common::U256,
-    /// The paymaster accessed by the prefix and whether its code matched the
-    /// canonical paymaster hash. `None` when no distinct paymaster was
-    /// identified (e.g. self-funded self_verify).
-    pub accessed_paymaster: Option<(Address, bool)>,
+    /// The payer the prefix established, which may be the sender, and its kind
+    /// as the simulation can tell it: a default account or a custom paymaster
+    /// (the caller recognizes canonical paymaster instances). `None` when the
+    /// prefix set no payer.
+    pub accessed_paymaster: Option<(Address, PayerKind)>,
     /// Sender storage slots touched during the prefix, recorded for the
     /// admission-time revalidation affected-set (Phase 3).
     pub touched_sender_slots: Vec<ethrex_common::H256>,

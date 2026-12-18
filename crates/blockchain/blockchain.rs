@@ -123,7 +123,7 @@ use ethrex_vm::backends::VMType;
 use ethrex_vm::backends::levm::LEVM;
 use ethrex_vm::backends::levm::Wave1DoneSignal;
 use ethrex_vm::backends::levm::db::{DatabaseLogger, WitnessReadLog, WitnessReads};
-use ethrex_vm::{BlockExecutionResult, DynVmDatabase, Evm, EvmError, VmDatabase};
+use ethrex_vm::{BlockExecutionResult, DynVmDatabase, Evm, EvmError, PayerKind, VmDatabase};
 use flat_state_cache::{
     FlatStateCache, FlatStateCacheBudget, FlatStateView, InternalBlockStateChanges,
     InternalStateChanges,
@@ -3467,7 +3467,9 @@ struct ValidatedTxHeadContext {
 
 struct PendingFramePaymasterCheck {
     paymaster: Address,
-    code_is_canonical: bool,
+    /// The payer's kind as the simulation tells it: a default account or a
+    /// custom paymaster, which the admission may still recognize as canonical.
+    kind: PayerKind,
     max_cost: U256,
     is_fee_bump_replacement: bool,
     /// The addresses the validation prefix recovers with `ecrecover` (EIP-8151).
@@ -11918,7 +11920,7 @@ impl Blockchain {
             }
         };
 
-        for (hash, _sender, paymaster) in pending {
+        for (hash, _sender, paymaster, payer_kind) in pending {
             if let Some(expected_gen) = expected_generation
                 && self.current_fcu_generation() != expected_gen
             {
@@ -11976,17 +11978,29 @@ impl Blockchain {
                         // Because evicting a tx decrements
                         // `reserved_pending_cost` (single removal path), the
                         // pass converges to `reserved <= balance` per paymaster
-                        // and never under-evicts. (All paymasters are
-                        // non-canonical today (OQ1); the per-paymaster pending
-                        // COUNT limit cannot be exceeded by a block, so only
-                        // the balance/reserved aggregate needs re-checking.)
+                        // and never under-evicts. (No paymaster is canonical
+                        // today (OQ1). A block cannot add pending txs to a
+                        // custom paymaster's count, and a payer whose kind
+                        // changes is evicted below, so only the
+                        // balance/reserved aggregate needs re-checking.)
                         // The payer the prefix establishes now is not the one the
                         // pool reserved against: evict rather than keep a stale
                         // reservation.
+                        // So is a payer whose kind changed, a default account
+                        // that gained code for one: its reservation was counted
+                        // as the other kind. The simulation cannot recognize a
+                        // canonical paymaster, which it reports as custom.
                         Ok(outcome)
                             if outcome.passed
-                                && outcome.accessed_paymaster.map(|(payer, _)| payer)
-                                    != Some(paymaster) =>
+                                && outcome.accessed_paymaster.is_none_or(|(payer, kind)| {
+                                    payer != paymaster
+                                        || match payer_kind {
+                                            PayerKind::CanonicalPaymaster => {
+                                                kind != PayerKind::CustomPaymaster
+                                            }
+                                            _ => kind != payer_kind,
+                                        }
+                                }) =>
                         {
                             true
                         }
@@ -12097,8 +12111,10 @@ impl Blockchain {
             self.validate_transaction_with_sender(tx, sender, &ctx, maybe_sender_acc_info)?;
         let frame_reservation = match pending_paymaster {
             Some(pm) => {
-                let is_canonical = if FRAME_CANONICAL_PAYMASTER_CODE_HASH == H256::zero() {
-                    pm.code_is_canonical
+                let kind = if FRAME_CANONICAL_PAYMASTER_CODE_HASH == H256::zero()
+                    || pm.kind != PayerKind::CustomPaymaster
+                {
+                    pm.kind
                 } else {
                     let paymaster_code = self
                         .storage
@@ -12106,7 +12122,7 @@ impl Blockchain {
                         .await?
                         .map(|code| code.code_bytes())
                         .unwrap_or_default();
-                    pm.code_is_canonical || is_canonical_paymaster(&paymaster_code)
+                    canonical_or(pm.kind, &paymaster_code)
                 };
                 let paymaster_balance = self
                     .storage
@@ -12114,11 +12130,7 @@ impl Blockchain {
                     .await?
                     .map(|info| info.balance)
                     .unwrap_or_else(U256::zero);
-                Some(self.finalize_frame_paymaster_reservation(
-                    pm,
-                    is_canonical,
-                    paymaster_balance,
-                )?)
+                Some(self.finalize_frame_paymaster_reservation(pm, kind, paymaster_balance)?)
             }
             None => None,
         };
@@ -12142,26 +12154,24 @@ impl Blockchain {
             self.validate_transaction_with_sender(tx, sender, &ctx, maybe_sender_acc_info)?;
         let frame_reservation = match pending_paymaster {
             Some(pm) => {
-                let is_canonical = if FRAME_CANONICAL_PAYMASTER_CODE_HASH == H256::zero() {
-                    pm.code_is_canonical
+                let kind = if FRAME_CANONICAL_PAYMASTER_CODE_HASH == H256::zero()
+                    || pm.kind != PayerKind::CustomPaymaster
+                {
+                    pm.kind
                 } else {
                     let paymaster_code = self
                         .storage
                         .get_code_by_account_address_sync(ctx.header_no, pm.paymaster)?
                         .map(|code| code.code_bytes())
                         .unwrap_or_default();
-                    pm.code_is_canonical || is_canonical_paymaster(&paymaster_code)
+                    canonical_or(pm.kind, &paymaster_code)
                 };
                 let paymaster_balance = self
                     .storage
                     .get_account_info_sync(ctx.header_no, pm.paymaster)?
                     .map(|info| info.balance)
                     .unwrap_or_else(U256::zero);
-                Some(self.finalize_frame_paymaster_reservation(
-                    pm,
-                    is_canonical,
-                    paymaster_balance,
-                )?)
+                Some(self.finalize_frame_paymaster_reservation(pm, kind, paymaster_balance)?)
             }
             None => None,
         };
@@ -12617,7 +12627,7 @@ impl Blockchain {
                 ));
             }
 
-            if let Some((paymaster, code_is_canonical)) = outcome.accessed_paymaster {
+            if let Some((paymaster, kind)) = outcome.accessed_paymaster {
                 // Defer the increment to `add_transaction`, which re-checks
                 // availability + the non-canonical limit under the write lock
                 // (this unlocked check is a pre-filter). A tx failing any later
@@ -12626,7 +12636,7 @@ impl Blockchain {
 
                 pending_paymaster = Some(PendingFramePaymasterCheck {
                     paymaster,
-                    code_is_canonical,
+                    kind,
                     max_cost: outcome.reservation_ceiling,
                     is_fee_bump_replacement: tx_to_replace_hash.is_some(),
                     signer_dependencies,
@@ -12657,7 +12667,7 @@ impl Blockchain {
     fn finalize_frame_paymaster_reservation(
         &self,
         pm: PendingFramePaymasterCheck,
-        is_canonical: bool,
+        kind: PayerKind,
         paymaster_balance: U256,
     ) -> Result<FramePaymasterReservation, MempoolError> {
         let reserved = self.mempool.reserved_pending_cost(pm.paymaster)?;
@@ -12672,7 +12682,7 @@ impl Blockchain {
         // authoritative guard. The pre-filter only avoids running the EVM
         // simulation's downstream work for clearly-rejectable fresh txs.
         if !pm.is_fee_bump_replacement {
-            if is_canonical {
+            if kind == PayerKind::CanonicalPaymaster {
                 // Canonical paymaster: balance minus reservations minus the
                 // pending withdrawal amount (OQ3: ethrex has no paymaster
                 // withdrawal queue, so the withdrawal amount is treated as
@@ -12685,16 +12695,17 @@ impl Blockchain {
                     return Err(MempoolError::FrameTxPaymasterUnderfunded);
                 }
             } else {
-                // Non-canonical paymaster: balance minus reservations must
-                // cover the max cost, AND at most
-                // FRAME_TX_MAX_PENDING_NONCANONICAL_PAYMASTER pending txs
-                // may be sponsored by this paymaster.
+                // Any other payer: balance minus reservations must cover the
+                // max cost. A custom paymaster may also sponsor at most
+                // FRAME_TX_MAX_PENDING_NONCANONICAL_PAYMASTER pending txs; a
+                // default account is not a paymaster and has no such limit.
                 let available = paymaster_balance.saturating_sub(reserved);
                 if available < pm.max_cost {
                     return Err(MempoolError::FrameTxPaymasterUnderfunded);
                 }
-                if self.mempool.noncanonical_paymaster_pending(pm.paymaster)?
-                    >= ethrex_common::types::FRAME_TX_MAX_PENDING_NONCANONICAL_PAYMASTER
+                if kind.is_pending_limited()
+                    && self.mempool.noncanonical_paymaster_pending(pm.paymaster)?
+                        >= ethrex_common::types::FRAME_TX_MAX_PENDING_NONCANONICAL_PAYMASTER
                 {
                     return Err(MempoolError::FrameTxNonCanonicalPaymasterLimit);
                 }
@@ -12708,7 +12719,7 @@ impl Blockchain {
         Ok(FramePaymasterReservation {
             paymaster: pm.paymaster,
             reserved_cost: pm.max_cost,
-            is_canonical,
+            payer_kind: kind,
             paymaster_balance,
             signer_dependencies: pm.signer_dependencies,
         })
@@ -17935,6 +17946,16 @@ fn attach_stateless_validator(evm: &mut Evm) {
 /// The signer dependencies of a pending frame transaction (EIP-8151): the
 /// addresses its validation prefix recovered, other than its sender, each listed
 /// once, whichever frame recovered them and over whatever digest.
+/// `kind`, or `CanonicalPaymaster` when the custom paymaster's `code` is the
+/// canonical paymaster code.
+fn canonical_or(kind: PayerKind, code: &[u8]) -> PayerKind {
+    if kind == PayerKind::CustomPaymaster && is_canonical_paymaster(code) {
+        PayerKind::CanonicalPaymaster
+    } else {
+        kind
+    }
+}
+
 fn signer_dependencies(recovered: &[RecoveredSigner]) -> Vec<SignerDependency> {
     let mut dependencies: Vec<SignerDependency> = Vec::new();
     for recovered in recovered {

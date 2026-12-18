@@ -685,7 +685,7 @@ pub fn simulate_prefix(db: &mut GeneralizedDatabase, tx: &FrameTransaction) -> P
 #[cfg(feature = "mempool")]
 pub mod mempool {
     use super::{Address, H256, NativeCrypto, Transaction, U256, frame_tx, verify};
-    use ethrex_blockchain::mempool::{FramePaymasterReservation, SignerDependency};
+    use ethrex_blockchain::mempool::{FramePaymasterReservation, PayerKind, SignerDependency};
     pub use ethrex_blockchain::{error::MempoolError, mempool::Mempool};
     use ethrex_common::types::MempoolTransaction;
 
@@ -706,7 +706,7 @@ pub mod mempool {
         let reservation = FramePaymasterReservation {
             paymaster,
             reserved_cost: U256::one(),
-            is_canonical: true,
+            payer_kind: PayerKind::CanonicalPaymaster,
             paymaster_balance: U256::MAX,
             signer_dependencies: vec![SignerDependency { signer }],
         };

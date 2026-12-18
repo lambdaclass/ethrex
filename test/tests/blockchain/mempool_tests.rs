@@ -8,7 +8,8 @@ use ethrex_blockchain::constants::{
 };
 use ethrex_blockchain::error::MempoolError;
 use ethrex_blockchain::mempool::{
-    FramePaymasterReservation, Mempool, is_canonical_paymaster, transaction_intrinsic_gas,
+    FramePaymasterReservation, Mempool, PayerKind, is_canonical_paymaster,
+    transaction_intrinsic_gas,
 };
 use ethrex_blockchain::{
     Blockchain, BlockchainOptions, DEFAULT_BLOB_PRICE_BUMP_PERCENT, DEFAULT_PRICE_BUMP_PERCENT,
@@ -18,9 +19,9 @@ use ethrex_common::seeded_hash::SeededHashMap;
 use ethrex_crypto::NativeCrypto;
 
 use ethrex_common::types::{
-    APPROVE_EXECUTION_AND_PAYMENT, AuthorizationTuple, BYTES_PER_BLOB, BlobsBundle, Block,
-    BlockBody, BlockHeader, ChainConfig, EIP1559Transaction, EIP4844Transaction,
-    EIP7702Transaction, FRAME_TX_EXPIRY_DATA_LENGTH, FRAME_TX_MAX_VERIFY_GAS,
+    APPROVE_EXECUTION, APPROVE_EXECUTION_AND_PAYMENT, APPROVE_PAYMENT, AuthorizationTuple,
+    BYTES_PER_BLOB, BlobsBundle, Block, BlockBody, BlockHeader, ChainConfig, EIP1559Transaction,
+    EIP4844Transaction, EIP7702Transaction, FRAME_TX_EXPIRY_DATA_LENGTH, FRAME_TX_MAX_VERIFY_GAS,
     FRAME_TX_MAX_VERIFY_STATE_GAS, FRAME_TX_SECP256K1_VERIFIER, FeeTokenTransaction, Frame,
     FrameMode, FrameTransaction, Genesis, GenesisAccount, MAX_TX_SIZE, MempoolTransaction,
     PrivilegedL2Transaction, Transaction, TxKind, frame_tx_expiry_verifier,
@@ -842,7 +843,7 @@ fn frame_tx_reservation_maps_clear_after_add_and_remove() {
     let reservation = FramePaymasterReservation {
         paymaster,
         reserved_cost: U256::from(1_000u64),
-        is_canonical: false,
+        payer_kind: PayerKind::CustomPaymaster,
         paymaster_balance: U256::from(1_000_000u64),
         signer_dependencies: Vec::new(),
     };
@@ -2051,7 +2052,7 @@ async fn mempool_rejects_underfunded_paymaster() {
             Some(FramePaymasterReservation {
                 paymaster,
                 reserved_cost: max_cost,
-                is_canonical: false,
+                payer_kind: PayerKind::CustomPaymaster,
                 paymaster_balance: max_cost,
                 signer_dependencies: Vec::new(),
             }),
@@ -2065,6 +2066,145 @@ async fn mempool_rejects_underfunded_paymaster() {
         matches!(result, Err(MempoolError::FrameTxPaymasterUnderfunded)),
         "payer covering one max_cost but with prior reservations exhausting its \
          balance must yield FrameTxPaymasterUnderfunded; got {result:?}"
+    );
+}
+
+/// A frame transaction of `sender`, whose code approves execution, that the
+/// account of `sponsor_key`, which has no code, pays for through the default
+/// code: a secp256k1 proof of the sponsor's key, `only_verify` at the sender
+/// and `pay` at the sponsor. Its `max_fee` is 1 gwei for every unit of
+/// `max_gas`.
+fn sponsored_by_default_account(
+    sender: Address,
+    sponsor_key: &k256::ecdsa::SigningKey,
+) -> FrameTransaction {
+    let uncompressed = sponsor_key.verifying_key().to_encoded_point(false);
+    let sponsor = Address::from_slice(
+        &ethrex_crypto::keccak::keccak_hash(&uncompressed.as_bytes()[1..])[12..],
+    );
+    let verify_frame = |target: Address, scope: u8, state_gas_limit: u64| Frame {
+        mode: FrameMode::Verify as u8,
+        flags: scope,
+        target: Some(target),
+        gas_limit: 20_000,
+        state_gas_limit,
+        value: U256::zero(),
+        data: Bytes::new(),
+    };
+    let mut tx = FrameTransaction {
+        chain_id: 0,
+        nonce_keys: vec![],
+        nonce: 0,
+        sender,
+        frames: vec![
+            secp256k1_proof_frame(sponsor, [0u8; 65]),
+            verify_frame(sender, APPROVE_EXECUTION, 0),
+            verify_frame(sponsor, APPROVE_PAYMENT, FRAME_TX_MAX_VERIFY_STATE_GAS),
+        ],
+        max_priority_fee_per_gas: U256::from(1_000_000_000u64),
+        blob_versioned_hashes: vec![],
+        ..Default::default()
+    };
+    reserve_calldata_floor(&mut tx);
+    tx.max_fee = U256::from(1_000_000_000u64) * U256::from(tx.max_gas());
+    // The proof is elided from the signature hash, so it is signed last.
+    let (signature, recovery_id) = sponsor_key
+        .sign_prehash_recoverable(tx.compute_sig_hash().unwrap().as_bytes())
+        .unwrap();
+    let mut proof = [0u8; 65];
+    proof[0] = recovery_id.to_byte();
+    proof[1..].copy_from_slice(&signature.to_bytes());
+    tx.frames[0] = Frame {
+        gas_limit: tx.frames[0].gas_limit,
+        ..secp256k1_proof_frame(sponsor, proof)
+    };
+    tx
+}
+
+#[tokio::test]
+async fn mempool_admits_frame_txs_sharing_a_default_account_sponsor() {
+    // A sponsor without code approves payment through the default code. It is
+    // not a paymaster, so the one-pending-transaction limit of a non-canonical
+    // paymaster does not apply: two transactions of different senders that it
+    // sponsors are both admitted. Its balance still bounds them: a third, which
+    // the balance left after the first two reservations cannot cover, is not.
+    use k256::ecdsa::SigningKey;
+    let sponsor_key = SigningKey::from_bytes(&[0x5B; 32].into()).unwrap();
+    let senders = [0x5E01u64, 0x5E02, 0x5E03].map(Address::from_low_u64_be);
+    let txs = senders.map(|sender| sponsored_by_default_account(sender, &sponsor_key));
+    let max_fee = txs[0].max_fee;
+    assert!(txs.iter().all(|tx| tx.max_fee == max_fee));
+    let sponsor = {
+        let uncompressed = sponsor_key.verifying_key().to_encoded_point(false);
+        Address::from_slice(
+            &ethrex_crypto::keccak::keccak_hash(&uncompressed.as_bytes()[1..])[12..],
+        )
+    };
+
+    let mut alloc: BTreeMap<Address, GenesisAccount> = senders
+        .iter()
+        .map(|sender| {
+            (
+                *sender,
+                GenesisAccount {
+                    code: approve_code(APPROVE_EXECUTION),
+                    storage: BTreeMap::new(),
+                    balance: U256::zero(),
+                    nonce: 0,
+                },
+            )
+        })
+        .collect();
+    alloc.insert(
+        sponsor,
+        GenesisAccount {
+            code: Bytes::new(),
+            storage: BTreeMap::new(),
+            // Exactly two reservations.
+            balance: max_fee * 2,
+            nonce: 0,
+        },
+    );
+    let genesis = Genesis {
+        config: ChainConfig {
+            chain_id: 0,
+            shanghai_time: Some(0),
+            hegota_time: Some(0),
+            ..Default::default()
+        },
+        gas_limit: 100_000_000,
+        alloc: alloc.into_iter().collect(),
+        ..Default::default()
+    };
+    let mut store = Store::new("hegota-default-sponsor", EngineType::InMemory).unwrap();
+    store.add_initial_state(genesis).await.unwrap();
+    let blockchain = Blockchain::default_with_store(store);
+
+    let [first, second, third] = txs.map(Transaction::FrameTransaction);
+    blockchain
+        .add_transaction_to_pool(first)
+        .await
+        .expect("the first sponsored transaction is admitted");
+    blockchain
+        .add_transaction_to_pool(second)
+        .await
+        .expect("a default-account sponsor has no one-pending-transaction limit");
+    assert_eq!(
+        blockchain
+            .mempool
+            .noncanonical_paymaster_pending(sponsor)
+            .unwrap(),
+        0,
+        "a default account is not counted as a non-canonical paymaster"
+    );
+    assert_eq!(
+        blockchain.mempool.reserved_pending_cost(sponsor).unwrap(),
+        max_fee * 2
+    );
+    let third = blockchain.add_transaction_to_pool(third).await;
+    assert!(
+        matches!(third, Err(MempoolError::FrameTxPaymasterUnderfunded)),
+        "the sponsor's balance bounds what it sponsors; got {third:?}"
     );
 }
 
@@ -2130,7 +2270,7 @@ async fn mempool_enforces_noncanonical_paymaster_limit() {
             Some(FramePaymasterReservation {
                 paymaster, // names FRAME_TX_SELF_SENDER as paymaster
                 reserved_cost: U256::from(1u64),
-                is_canonical: false,
+                payer_kind: PayerKind::CustomPaymaster,
                 paymaster_balance: funded_balance,
                 signer_dependencies: Vec::new(),
             }),
@@ -2451,7 +2591,7 @@ async fn mempool_fee_bump_rejected_leaves_original_intact() {
             Some(FramePaymasterReservation {
                 paymaster,
                 reserved_cost: U256::from(1u64),
-                is_canonical: true,
+                payer_kind: PayerKind::CanonicalPaymaster,
                 paymaster_balance: balance,
                 signer_dependencies: Vec::new(),
             }),
@@ -4095,7 +4235,7 @@ mod signer_dependencies {
         let reservation = FramePaymasterReservation {
             paymaster: PAYMASTER,
             reserved_cost: U256::one(),
-            is_canonical: true,
+            payer_kind: PayerKind::CanonicalPaymaster,
             paymaster_balance: U256::MAX,
             signer_dependencies: vec![SignerDependency { signer }],
         };

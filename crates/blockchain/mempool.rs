@@ -22,6 +22,7 @@ use ethrex_common::{
 };
 use ethrex_crypto::NativeCrypto;
 use ethrex_storage::error::StoreError;
+pub use ethrex_vm::PayerKind;
 use ethrex_vm::{intrinsic_gas_dimensions, intrinsic_gas_floor};
 use tracing::{debug, info, warn};
 
@@ -164,10 +165,10 @@ pub struct FramePaymasterReservation {
     pub paymaster: Address,
     /// The max cost (TXPARAM 0x06) reserved against the paymaster's balance.
     pub reserved_cost: U256,
-    /// Whether the paymaster's code matched the canonical paymaster hash. Always
-    /// `false` today (OQ1); non-canonical paymasters are subject to the
-    /// one-pending-tx limit.
-    pub is_canonical: bool,
+    /// What the payer is. Every kind reserves against the payer's balance; only
+    /// a custom paymaster counts toward the one-pending-tx limit of a
+    /// non-canonical paymaster (never canonical today, OQ1).
+    pub payer_kind: PayerKind,
     /// The paymaster's head balance captured at admission time, so the locked
     /// re-check in [`Mempool::add_transaction`] can re-validate availability
     /// against the live reservation map without an async storage read while
@@ -188,9 +189,9 @@ pub struct SignerDependency {
 }
 
 /// A pending frame transaction's revalidation descriptor: `(hash, sender,
-/// paymaster)`. Returned by [`Mempool::pending_frame_txs`] for the post-block
-/// revalidation pass.
-pub type PendingFrameTx = (H256, Address, Address);
+/// paymaster, payer kind)`. Returned by [`Mempool::pending_frame_txs`] for the
+/// post-block revalidation pass.
+pub type PendingFrameTx = (H256, Address, Address, PayerKind);
 
 /// Precomputed inputs for the per-sender admission gates, re-checked atomically
 /// inside [`Mempool::add_transaction`] under the insertion write lock so the
@@ -338,8 +339,9 @@ struct MempoolInner {
     /// sponsored txs cannot collectively overdraw it. Incremented in the locked
     /// section of `add_transaction`; decremented in `remove_transaction_with_lock`.
     reserved_pending_cost: SeededHashMap<Address, U256>,
-    /// Count of pending frame txs sponsored by each NON-canonical paymaster
-    /// (EIP-8141). Bounded by `FRAME_TX_MAX_PENDING_NONCANONICAL_PAYMASTER`.
+    /// Count of pending frame txs sponsored by each custom (non-canonical)
+    /// paymaster (EIP-8141); a default account is not counted. Bounded by
+    /// `FRAME_TX_MAX_PENDING_NONCANONICAL_PAYMASTER`.
     /// Incremented in the locked section of `add_transaction`; decremented in
     /// `remove_transaction_with_lock`.
     noncanonical_paymaster_pending: SeededHashMap<Address, u8>,
@@ -492,7 +494,7 @@ impl MempoolInner {
                         *entry.get_mut() = remaining;
                     }
                 }
-                if !reservation.is_canonical
+                if reservation.payer_kind.is_pending_limited()
                     && let Entry::Occupied(mut entry) =
                         self.noncanonical_paymaster_pending.entry(paymaster)
                 {
@@ -1276,13 +1278,13 @@ impl Mempool {
                     .and_then(|old_hash| inner.frame_tx_paymaster.get(old_hash))
                     .filter(|old| old.paymaster == reservation.paymaster);
 
-                if !reservation.is_canonical {
+                if reservation.payer_kind.is_pending_limited() {
                     let mut pending = inner
                         .noncanonical_paymaster_pending
                         .get(&reservation.paymaster)
                         .copied()
                         .unwrap_or(0);
-                    if old_reservation.is_some_and(|old| !old.is_canonical) {
+                    if old_reservation.is_some_and(|old| old.payer_kind.is_pending_limited()) {
                         pending = pending.saturating_sub(1);
                     }
                     if pending >= FRAME_TX_MAX_PENDING_NONCANONICAL_PAYMASTER {
@@ -1400,7 +1402,7 @@ impl Mempool {
                     .reserved_pending_cost
                     .entry(paymaster)
                     .or_insert(U256::zero()) += reservation.reserved_cost;
-                if !reservation.is_canonical {
+                if reservation.payer_kind.is_pending_limited() {
                     let count = inner
                         .noncanonical_paymaster_pending
                         .entry(paymaster)
@@ -2911,8 +2913,8 @@ impl Mempool {
             .unwrap_or_else(U256::zero))
     }
 
-    /// Number of pending frame txs sponsored by `paymaster` as a NON-canonical
-    /// paymaster (EIP-8141). Returns zero when none are pending.
+    /// Number of pending frame txs sponsored by `paymaster` as a custom
+    /// (non-canonical) paymaster (EIP-8141). Returns zero when none are pending.
     pub fn noncanonical_paymaster_pending(&self, paymaster: Address) -> Result<u8, StoreError> {
         Ok(self
             .read()?
@@ -2931,10 +2933,14 @@ impl Mempool {
             .frame_tx_paymaster
             .iter()
             .filter_map(|(hash, reservation)| {
-                inner
-                    .transaction_pool
-                    .get(hash)
-                    .map(|tx| (*hash, tx.sender(), reservation.paymaster))
+                inner.transaction_pool.get(hash).map(|tx| {
+                    (
+                        *hash,
+                        tx.sender(),
+                        reservation.paymaster,
+                        reservation.payer_kind,
+                    )
+                })
             })
             .collect())
     }
