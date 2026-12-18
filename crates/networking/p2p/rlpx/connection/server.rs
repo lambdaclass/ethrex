@@ -1243,7 +1243,7 @@ impl PeerConnectionServer {
                 match msg.msg {
                     L2Cast::BatchBroadcast => {
                         let res = l2_connection::send_sealed_batch(established_state).await;
-                        res.and(l2_connection::process_batches_on_queue(established_state).await)
+                        res.and(l2_connection::process_queued_batches(established_state).await)
                     }
                     L2Cast::BlockBroadcast => {
                         l2_connection::send_new_block(established_state).await

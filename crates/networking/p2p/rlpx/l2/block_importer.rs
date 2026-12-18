@@ -4,6 +4,7 @@ use ethrex_blockchain::error::ChainError;
 use ethrex_blockchain::fork_choice::apply_fork_choice;
 use ethrex_common::types::Block;
 use ethrex_common::types::fee_config::FeeConfig;
+use ethrex_l2_common::sequencer_state::{SequencerState, SequencerStatus};
 use ethrex_storage::{DB_COMMIT_THRESHOLD, Store};
 use ethrex_storage_rollup::StoreRollup;
 use std::collections::BTreeMap;
@@ -26,22 +27,44 @@ struct QueuedBlock {
 ///   and overlapping imports deadlock on it;
 /// - a block delivered by several connections is queued and imported once;
 /// - connections never wait on an import.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct L2BlockImporter {
     queue: Arc<Mutex<BTreeMap<u64, QueuedBlock>>>,
     block_queued: Arc<Notify>,
+    sequencer_state: SequencerState,
 }
 
 impl L2BlockImporter {
+    pub fn new(sequencer_state: SequencerState) -> Self {
+        Self {
+            queue: Arc::default(),
+            block_queued: Arc::default(),
+            sequencer_state,
+        }
+    }
+
     /// Creates the importer and starts importing queued blocks in the background.
-    pub fn spawn(storage: Store, blockchain: Arc<Blockchain>, store_rollup: StoreRollup) -> Self {
-        let importer = Self::default();
+    pub fn spawn(
+        storage: Store,
+        blockchain: Arc<Blockchain>,
+        store_rollup: StoreRollup,
+        sequencer_state: SequencerState,
+    ) -> Self {
+        let importer = Self::new(sequencer_state);
         tokio::spawn(importer.clone().run(storage, blockchain, store_rollup));
         importer
     }
 
-    /// Queues a block for import. Returns `false` if a block with its number is already queued.
+    pub fn sequencer_state(&self) -> &SequencerState {
+        &self.sequencer_state
+    }
+
+    /// Queues a block for import. Returns `false` if a block with its number is already queued,
+    /// or the node is sequencing.
     pub fn submit(&self, block: Arc<Block>, fee_config: FeeConfig) -> bool {
+        if self.is_sequencing() {
+            return false;
+        }
         let number = block.header.number;
         let mut queue = self.queue();
         if queue.contains_key(&number) {
@@ -70,7 +93,8 @@ impl L2BlockImporter {
     }
 
     /// Imports, in order, the queued blocks that extend the local chain, and drops the ones at
-    /// or below its head. Each import runs on a blocking thread, off the async runtime.
+    /// or below its head. Each import runs on a blocking thread, off the async runtime. Drops
+    /// every queued block instead once the node is sequencing.
     #[allow(clippy::arithmetic_side_effects)]
     pub async fn import_ready_blocks(
         &self,
@@ -79,6 +103,9 @@ impl L2BlockImporter {
         store_rollup: &StoreRollup,
     ) -> Result<(), PeerConnectionError> {
         loop {
+            if self.drop_queue_if_sequencing() {
+                return Ok(());
+            }
             let next_block = storage.get_latest_block_number()? + 1;
             let Some(QueuedBlock { block, fee_config }) = self.take(next_block) else {
                 return Ok(());
@@ -117,6 +144,9 @@ impl L2BlockImporter {
                 );
             })?;
 
+            if self.drop_queue_if_sequencing() {
+                return Ok(());
+            }
             apply_fork_choice(storage, block_hash, block_hash, block_hash, None)
                 .await
                 .map_err(|e| {
@@ -134,6 +164,18 @@ impl L2BlockImporter {
                 block_number, block_hash
             );
         }
+    }
+
+    fn is_sequencing(&self) -> bool {
+        self.sequencer_state.status() == SequencerStatus::Sequencing
+    }
+
+    fn drop_queue_if_sequencing(&self) -> bool {
+        let sequencing = self.is_sequencing();
+        if sequencing {
+            self.queue().clear();
+        }
+        sequencing
     }
 
     /// Removes and returns block `number`, dropping every queued block below it.

@@ -173,3 +173,4 @@ The flow above runs the same version on both sequencers. When the second sequenc
 - Run a prover of the new release against the second sequencer's proof coordinator. It commits the blocks the first sequencer produced after its committer stopped.
 - Take the first sequencer's enode from its startup log (`Local node initialized enode=...`); the L2 RPC only serves `admin_nodeInfo` when `admin` is in its `--http.api`.
 - After the handover the first sequencer stays at block `N`, so move RPC traffic to the second one before stopping the first.
+- L2 P2P only accepts `NewBlock` and `BatchSealed` messages signed by the active committer (the leader sequencer in based mode), so both sequencers must use the same committer signer. A sequencer cannot sync over P2P from a release that signed these messages with the old placeholder key: to upgrade across that boundary, stop the node and restart it on the new release with its existing datadir instead of handing over.

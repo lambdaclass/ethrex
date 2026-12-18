@@ -8,3 +8,4 @@ pub const PERIODIC_BATCH_BROADCAST_INTERVAL: std::time::Duration =
 pub mod block_importer;
 pub mod l2_connection;
 pub mod messages;
+pub mod signer;

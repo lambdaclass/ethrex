@@ -1,17 +1,16 @@
 use crate::rlpx::{
-    error::PeerConnectionError,
     message::{Message, RLPxMessage},
     utils::{snappy_compress, snappy_decompress},
 };
-use bytes::BufMut;
+use bytes::{BufMut, Bytes};
 use ethrex_common::utils::keccak;
 use ethrex_common::{
     H256, Signature,
-    types::{Block, batch::Batch, fee_config::FeeConfig},
+    types::{Block, BlockHeader, batch::Batch, fee_config::FeeConfig},
 };
+use ethrex_rlp::encode::RLPEncode as _;
 use ethrex_rlp::error::{RLPDecodeError, RLPEncodeError};
 use ethrex_rlp::structs::{Decoder, Encoder};
-use secp256k1::{Message as SecpMessage, SecretKey};
 use std::{ops::Deref as _, sync::Arc};
 
 #[derive(Debug, Clone)]
@@ -66,28 +65,6 @@ pub struct BatchSealed {
 }
 
 impl BatchSealed {
-    pub fn from_batch_and_key(
-        batch: Batch,
-        secret_key: &SecretKey,
-    ) -> Result<Self, PeerConnectionError> {
-        let hash = batch_hash(&batch);
-        let (recovery_id, signature) = secp256k1::SECP256K1
-            .sign_ecdsa_recoverable(&SecpMessage::from_digest(hash.into()), secret_key)
-            .serialize_compact();
-        let recovery_id: u8 = Into::<i32>::into(recovery_id).try_into().map_err(|e| {
-            PeerConnectionError::InternalError(format!(
-                "Failed to convert recovery id to u8: {e}. This is a bug."
-            ))
-        })?;
-        let mut sig = [0u8; 65];
-        sig[..64].copy_from_slice(&signature);
-        sig[64] = recovery_id;
-        let signature = Signature::from_slice(&sig);
-        Ok(Self {
-            batch: Arc::new(batch),
-            signature,
-        })
-    }
     pub fn new(batch: Batch, signature: Signature) -> Self {
         Self {
             batch: Arc::new(batch),
@@ -96,13 +73,23 @@ impl BatchSealed {
     }
 }
 
-pub fn batch_hash(sealed_batch: &Batch) -> H256 {
+/// The data the sequencer signs for a `NewBlock`: its hash is the block hash.
+pub fn new_block_signing_preimage(header: &BlockHeader) -> Bytes {
+    Bytes::from(header.encode_to_vec())
+}
+
+/// The data the sequencer signs for a `BatchSealed`: its hash is [`batch_hash`].
+pub fn batch_signing_preimage(batch: &Batch) -> Bytes {
     let input = [
-        sealed_batch.first_block.to_be_bytes(),
-        sealed_batch.last_block.to_be_bytes(),
-        sealed_batch.number.to_be_bytes(),
+        batch.first_block.to_be_bytes(),
+        batch.last_block.to_be_bytes(),
+        batch.number.to_be_bytes(),
     ];
-    keccak(input.as_flattened())
+    Bytes::copy_from_slice(input.as_flattened())
+}
+
+pub fn batch_hash(sealed_batch: &Batch) -> H256 {
+    keccak(batch_signing_preimage(sealed_batch))
 }
 
 impl RLPxMessage for BatchSealed {
