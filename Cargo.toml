@@ -27,6 +27,7 @@ members = [
   "tooling/history_validator",
   "tooling/partial",
   "tooling/fork",
+  "tooling/gigagas-bench",
   "tooling/repl",
   "test",
 ]
