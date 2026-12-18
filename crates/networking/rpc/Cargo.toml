@@ -12,7 +12,8 @@ repository.workspace = true
 
 [dependencies]
 axum = { features = ["ws", "http2"], workspace = true }
-tower-http.workspace = true
+# Compressed responses for clients that ask for them (`Accept-Encoding`).
+tower-http = { workspace = true, features = ["compression-gzip", "compression-zstd"] }
 tower = { version = "0.5", features = ["util"] }
 hyper = { version = "1", features = ["server", "http1", "http2"] }
 hyper-util = { version = "0.1", features = [
@@ -78,6 +79,9 @@ ethrex-rpc = { path = ".", features = ["test-utils"] }
 ethrex-storage = { workspace = true, features = ["testing"] }
 ethrex-blockchain = { workspace = true, features = ["metrics"] }
 tokio = { workspace = true, features = ["test-util"] }
+# Decode compressed responses in the HTTP tests.
+flate2 = "1"
+zstd = "0.14"
 
 [lib]
 path = "./lib.rs"

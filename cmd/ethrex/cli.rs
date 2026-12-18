@@ -719,6 +719,15 @@ pub struct Options {
     )]
     pub http_api: Vec<ethrex_rpc::RpcNamespace>,
     #[arg(
+        long = "http.disable-compression",
+        action = ArgAction::SetTrue,
+        help = "Send HTTP JSON-RPC responses uncompressed.",
+        long_help = "Send HTTP JSON-RPC responses uncompressed, even to clients that ask for compression. By default a response of 1 KiB or more is compressed with zstd, or gzip, when the client's `Accept-Encoding` header accepts it; clients that send no `Accept-Encoding` always get it uncompressed.",
+        help_heading = "RPC options",
+        env = "ETHREX_HTTP_DISABLE_COMPRESSION"
+    )]
+    pub http_disable_compression: bool,
+    #[arg(
         long = "rpc.gascap",
         default_value_t = ethrex_rpc::DEFAULT_RPC_GAS_CAP,
         value_name = "GAS",
@@ -1045,6 +1054,7 @@ impl Default for Options {
             http_addr: Default::default(),
             http_port: Default::default(),
             http_api: ethrex_rpc::DEFAULT_HTTP_API.to_vec(),
+            http_disable_compression: false,
             rpc_gas_cap: ethrex_rpc::DEFAULT_RPC_GAS_CAP,
             ws_enabled: false,
             ws_addr: Default::default(),
@@ -3482,6 +3492,13 @@ mod tests {
             let result = CLI::try_parse_from(["ethrex", "--authrpc.max-inflight-body-size", arg]);
             assert!(result.is_err(), "{arg:?} must be rejected");
         }
+    }
+
+    #[test]
+    fn http_compression_is_on_unless_disabled() {
+        assert!(!CLI::parse_from(["ethrex"]).opts.http_disable_compression);
+        let cli = CLI::parse_from(["ethrex", "--http.disable-compression"]);
+        assert!(cli.opts.http_disable_compression);
     }
 
     #[test]
