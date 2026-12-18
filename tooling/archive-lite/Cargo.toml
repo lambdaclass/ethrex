@@ -1,0 +1,35 @@
+[package]
+name = "ethrex-archive-lite"
+workspace = "../.."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+documentation.workspace = true
+license.workspace = true
+description = "1-TB Full Mainnet Archive Reverse State-Diff Segment Store & Millisecond Historical LEVM Rewind Engine"
+
+[features]
+default = []
+ethrexdb = ["ethrex-storage/ethrexdb"]
+
+[dependencies]
+ethrex-common.workspace = true
+ethrex-crypto = { workspace = true, default-features = true }
+ethrex-storage = { workspace = true, features = ["rocksdb"] }
+ethrex-vm = { workspace = true, default-features = false, features = ["secp256k1"] }
+
+bytes.workspace = true
+crc32c = "0.6"
+flate2 = "1.1"
+hex.workspace = true
+lru.workspace = true
+serde.workspace = true
+snap.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true

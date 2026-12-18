@@ -3762,6 +3762,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "ethrex-archive-lite"
+version = "35.0.0"
+dependencies = [
+ "bytes",
+ "crc32c",
+ "ethrex-common",
+ "ethrex-crypto",
+ "ethrex-storage",
+ "ethrex-vm",
+ "flate2",
+ "hex",
+ "lru 0.16.4",
+ "serde",
+ "snap",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+]
+
+[[package]]
 name = "ethrex-benches"
 version = "35.0.0"
 dependencies = [
