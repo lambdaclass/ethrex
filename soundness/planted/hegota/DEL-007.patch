@@ -1,0 +1,17 @@
+Invariant: DEL-007
+Test: delegation::the_last_of_several_pending_delegations_is_written
+Profiles: tco portable
+Expect: DEL-007
+Mutation: The pass over the pending-delegation journal starts from the oldest entry, so an authority's first delegation is kept.
+
+diff --git a/crates/vm/levm/src/vm.rs b/crates/vm/levm/src/vm.rs
+--- a/crates/vm/levm/src/vm.rs
++++ b/crates/vm/levm/src/vm.rs
+@@ -820,7 +820,6 @@
+         let mut decided: FxHashSet<Address> = FxHashSet::default();
+         let mut pending: Vec<(Address, Address)> = journal
+             .iter()
+-            .rev()
+             .filter_map(|op| {
+                 if !decided.insert(op.authority()) {
+                     return None;

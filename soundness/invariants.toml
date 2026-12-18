@@ -320,6 +320,16 @@ mutation = "planted/hegota/DEL-006.patch"
 diagnostic = "DEL-006"
 
 [[invariant]]
+id = "DEL-007"
+spec = "EIP-7851"
+statement = "Of several delegations an account records in one transaction, the last is the one written, in execute as in execute_fresh."
+package = "ethrex-soundness-hegota"
+test = "delegation::the_last_of_several_pending_delegations_is_written"
+profiles = ["tco", "portable"]
+mutation = "planted/hegota/DEL-007.patch"
+diagnostic = "DEL-007"
+
+[[invariant]]
 id = "MPL-001"
 spec = "EIP-7851 §Mempool; EIP-8141 §Mempool"
 statement = "SETSELFDELEGATE is admitted in a validation prefix only in the deploy frame, by the sender, while the sender is under construction."

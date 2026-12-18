@@ -261,6 +261,51 @@ fn fresh_execution_commits_delegation_like_execute() {
 }
 
 #[test]
+fn the_last_of_several_pending_delegations_is_written() {
+    // A delegated account re-delegates itself twice in one transaction, through
+    // two calls that both run its current delegate: the last pending indicator
+    // is the one written at the end of the top-level frame, in `execute` as in
+    // `execute_fresh`.
+    const ACCOUNT: Address = Address::repeat_byte(0xAC);
+    const ROUTER: Address = Address::repeat_byte(0x70);
+    const THIRD_DELEGATE: Address = Address::repeat_byte(0xD3);
+    // The delegate: one byte of data delegates to OTHER_DELEGATE, any other
+    // length to THIRD_DELEGATE.
+    let mut delegate = vec![0x36, 0x60, 0x01, 0x14, 0x15, 0x60, 0x00, 0x57];
+    delegate.extend_from_slice(&setselfdelegate_code(OTHER_DELEGATE));
+    delegate.push(0x00);
+    delegate[6] = u8::try_from(delegate.len()).expect("short");
+    delegate.push(0x5B);
+    delegate.extend_from_slice(&setselfdelegate_code(THIRD_DELEGATE));
+    delegate.push(0x00);
+    // The router calls the account with one byte of data, then with two.
+    let mut router = Vec::new();
+    for size in [1u8, 2] {
+        // CALL(gas, ACCOUNT, 0, 0, size, 0, 0); POP
+        router.extend_from_slice(&[0x5F, 0x5F, 0x60, size, 0x5F, 0x5F, 0x73]);
+        router.extend_from_slice(ACCOUNT.as_bytes());
+        router.extend_from_slice(&[0x5A, 0xF1, 0x50]);
+    }
+    router.push(0x00);
+    for fresh in [false, true] {
+        let mut db = state(&[
+            (ORIGIN, Seed::funded()),
+            (ROUTER, Seed::with_code(router.clone())),
+            (ACCOUNT, Seed::with_code(ecdsa_disabled_indicator(DELEGATE))),
+            (DELEGATE, Seed::with_code(delegate.clone())),
+        ]);
+        let report = run_plain(&mut db, ORIGIN, TxKind::Call(ROUTER), Bytes::new(), fresh)
+            .expect("valid transaction");
+        assert!(report.is_success(), "fresh={fresh}: {:?}", report.result);
+        assert_eq!(
+            code(&db, ACCOUNT),
+            ecdsa_disabled_indicator(THIRD_DELEGATE),
+            "DEL-007 fresh={fresh}: an earlier pending indicator replaced the last"
+        );
+    }
+}
+
+#[test]
 fn deploy_exception_requires_sender_under_construction() {
     const WALLET: Address = Address::repeat_byte(0x3A);
     const SECOND_LIBRARY: Address = Address::repeat_byte(0x2C);

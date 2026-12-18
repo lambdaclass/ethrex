@@ -811,23 +811,28 @@ impl Substate {
 
     /// Take the EIP-7851 delegations still pending, `(authority, delegate)`, in the
     /// order of their last recording, and empty the journal.
+    ///
+    /// An authority's last journal entry decides: one pass from the newest entry
+    /// keeps a `Set` only when no later `Set` or `Consume` names its authority.
     #[inline]
     pub(crate) fn take_pending_delegations(&mut self) -> Vec<(Address, Address)> {
         let journal = std::mem::take(&mut self.pending_delegations);
-        journal
+        let mut decided: FxHashSet<Address> = FxHashSet::default();
+        let mut pending: Vec<(Address, Address)> = journal
             .iter()
-            .enumerate()
-            .filter_map(|(index, op)| match op {
-                PendingDelegationOp::Set(authority, delegate)
-                    if !journal
-                        .get(index.saturating_add(1)..)
-                        .is_some_and(|later| later.iter().any(|o| o.authority() == *authority)) =>
-                {
-                    Some((*authority, *delegate))
+            .rev()
+            .filter_map(|op| {
+                if !decided.insert(op.authority()) {
+                    return None;
                 }
-                _ => None,
+                match op {
+                    PendingDelegationOp::Set(authority, delegate) => Some((*authority, *delegate)),
+                    PendingDelegationOp::Consume(_) => None,
+                }
             })
-            .collect()
+            .collect();
+        pending.reverse();
+        pending
     }
 
     /// The EIP-7851 pending-delegation journal, oldest entry first.
@@ -7026,6 +7031,65 @@ impl<'a> VM<'a> {
 mod substate_pool_tests {
     use super::*;
     use ethrex_common::types::{EIP2930Transaction, TxKind};
+
+    fn hegota_substate() -> Result<Substate, VMError> {
+        let env = Environment {
+            config: crate::EVMConfig {
+                fork: Fork::Hegota,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        Substate::initialize(
+            &env,
+            &Transaction::EIP2930Transaction(EIP2930Transaction::default()),
+        )
+    }
+
+    #[test]
+    fn pending_delegations_keep_each_authority_last_entry_in_order() -> Result<(), VMError> {
+        let [a, b, c, d, e] = [1, 2, 3, 4, 5].map(Address::from_low_u64_be);
+        let [x, y, z] = [0x10, 0x20, 0x30].map(Address::from_low_u64_be);
+        let mut substate = hegota_substate()?;
+        substate.add_pending_delegation(a, x);
+        substate.add_pending_delegation(b, x);
+        substate.add_pending_delegation(c, y);
+        // A later delegation of `a` replaces its first and moves it after `b`.
+        substate.add_pending_delegation(a, y);
+        // A creation deposits `c`'s indicator: nothing is pending for it any more.
+        assert_eq!(substate.consume_pending_delegation(c), Some(y));
+        substate.add_pending_delegation(d, z);
+        substate.add_pending_delegation(e, x);
+        assert_eq!(substate.consume_pending_delegation(e), Some(x));
+        // A delegation recorded after a consumption is pending again.
+        substate.add_pending_delegation(e, y);
+        assert_eq!(
+            substate.take_pending_delegations(),
+            vec![(b, x), (a, y), (d, z), (e, y)]
+        );
+        assert!(substate.pending_delegation_journal().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn pending_delegations_of_many_authorities_are_taken_in_one_pass() -> Result<(), VMError> {
+        // Every authority but the first delegates once; the first delegates again
+        // last. Each entry is visited once, whatever the number of authorities.
+        const AUTHORITIES: u64 = 50_000;
+        let delegate = Address::from_low_u64_be(0xDE);
+        let mut substate = hegota_substate()?;
+        for index in 0..AUTHORITIES {
+            substate.add_pending_delegation(Address::from_low_u64_be(index + 1), delegate);
+        }
+        substate.add_pending_delegation(Address::from_low_u64_be(1), Address::zero());
+        let pending = substate.take_pending_delegations();
+        let expected: Vec<(Address, Address)> = (1..AUTHORITIES)
+            .map(|index| (Address::from_low_u64_be(index + 1), delegate))
+            .chain([(Address::from_low_u64_be(1), Address::zero())])
+            .collect();
+        assert_eq!(pending, expected);
+        Ok(())
+    }
 
     #[test]
     fn substate_reset_for_reuse_matches_fresh_initialize() -> Result<(), VMError> {
