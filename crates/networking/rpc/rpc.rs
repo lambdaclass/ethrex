@@ -127,6 +127,7 @@ use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tokio_util::task::task_tracker::TaskTrackerToken;
+use tower_http::compression::{CompressionLayer, CompressionLevel, predicate::SizeAbove};
 use tower_http::cors::CorsLayer;
 use tracing::{error, info, warn};
 use tracing_subscriber::{EnvFilter, Registry, reload};
@@ -1610,6 +1611,7 @@ pub async fn bind_api(
     rpc_gas_cap: u64,
     extra_data: String,
     allowed_namespaces: HashSet<RpcNamespace>,
+    http_compression: bool,
     log_query_limits: LogQueryLimits,
     authrpc_max_inflight_body_size: usize,
     ipc: Option<IpcListener>,
@@ -1631,6 +1633,7 @@ pub async fn bind_api(
         rpc_gas_cap,
         extra_data,
         allowed_namespaces,
+        http_compression,
         log_query_limits,
         authrpc_max_inflight_body_size,
         ipc,
@@ -1659,6 +1662,7 @@ pub async fn bind_api_with_listeners(
     rpc_gas_cap: u64,
     extra_data: String,
     allowed_namespaces: HashSet<RpcNamespace>,
+    http_compression: bool,
     log_query_limits: LogQueryLimits,
     authrpc_max_inflight_body_size: usize,
     prebound: PreboundRpcListeners,
@@ -1681,6 +1685,7 @@ pub async fn bind_api_with_listeners(
         rpc_gas_cap,
         extra_data,
         allowed_namespaces,
+        http_compression,
         log_query_limits,
         authrpc_max_inflight_body_size,
         ipc,
@@ -1707,6 +1712,7 @@ async fn bind_api_inner(
     rpc_gas_cap: u64,
     extra_data: String,
     allowed_namespaces: HashSet<RpcNamespace>,
+    http_compression: bool,
     log_query_limits: LogQueryLimits,
     authrpc_max_inflight_body_size: usize,
     ipc: Option<IpcListener>,
@@ -1801,12 +1807,18 @@ async fn bind_api_inner(
     // still fails the corresponding bind below with a typed error.
     let merged = ws.as_ref().is_some_and(|w| w.addr == http_addr);
 
-    // Root method-router: POST is JSON-RPC; when merged, a GET carrying the WebSocket
+    // Root method-router: POST is JSON-RPC, its responses compressed unless
+    // `--http.disable-compression` is set; when merged, a GET carrying the WebSocket
     // upgrade is routed to the WS handler on the same listener.
-    let root = if merged {
-        post(handle_http_request).get(ws_upgrade_handler)
+    let rpc = if http_compression {
+        post(handle_http_request).layer(rpc_compression_layer())
     } else {
         post(handle_http_request)
+    };
+    let root = if merged {
+        rpc.get(ws_upgrade_handler)
+    } else {
+        rpc
     };
     let shared_context = Arc::new(service_context.clone());
     let http_router = Router::new()
@@ -1877,6 +1889,26 @@ async fn bind_api_inner(
         cancel_token,
         blockchain: bound_blockchain,
     })
+}
+
+/// Smallest JSON-RPC response body, in bytes, that is sent compressed. Below it the
+/// encoding costs more than the bytes it saves.
+pub(crate) const RPC_COMPRESSION_MIN_SIZE: u16 = 1024;
+
+/// Compresses the public JSON-RPC responses for clients that ask for it in
+/// `Accept-Encoding`: zstd when the client accepts it, gzip otherwise. Clients that send
+/// no `Accept-Encoding` get the response as before. Large results such as
+/// `debug_executionWitness`, tens of MB of hex, shrink about 2.5x.
+///
+/// The fastest level is used: on mainnet execution witnesses zstd level 1 is both smaller
+/// and about 3x cheaper than its default level 3, and gzip at its default level 6
+/// compresses at about 40 MB/s, slower than the links it is meant to save time on.
+pub(crate) fn rpc_compression_layer() -> CompressionLayer<SizeAbove> {
+    CompressionLayer::new()
+        .no_br()
+        .no_deflate()
+        .quality(CompressionLevel::Fastest)
+        .compress_when(SizeAbove::new(RPC_COMPRESSION_MIN_SIZE))
 }
 
 /// Largest request body the Auth-RPC listener accepts, the same as geth
@@ -2920,6 +2952,7 @@ pub async fn start_api(
         rpc_gas_cap,
         extra_data,
         allowed_namespaces,
+        true,
         LogQueryLimits::default(),
         authrpc_max_inflight_body_size,
         None,
@@ -6512,6 +6545,102 @@ mod tests {
         server.await.unwrap().unwrap();
     }
 
+    /// A large result SHALL be sent zstd-compressed to a client that accepts zstd, gzip-compressed
+    /// to one that accepts only gzip, and as it is to one that sends no `Accept-Encoding`;
+    /// each decodes to the same JSON. A small response SHALL be sent as it is either way.
+    #[tokio::test]
+    async fn large_results_are_compressed_for_clients_that_accept_it() {
+        let storage = crate::test_utils::setup_store().await;
+        crate::test_utils::add_legacy_tx_blocks(&storage, 1, 60).await;
+        let context = default_context_with_storage(storage).await.into_detached();
+        let large =
+            r#"{"jsonrpc":"2.0","id":3,"method":"eth_getBlockByNumber","params":["latest",true]}"#;
+        let small = r#"{"jsonrpc":"2.0","id":4,"method":"eth_chainId","params":[]}"#;
+        let expected_large = serve_public_request(&serde_json::from_str(large).unwrap(), &context)
+            .await
+            .into_vec();
+        let expected_small = serve_public_request(&serde_json::from_str(small).unwrap(), &context)
+            .await
+            .into_vec();
+        assert!(expected_large.len() > usize::from(RPC_COMPRESSION_MIN_SIZE));
+        assert!(expected_small.len() < usize::from(RPC_COMPRESSION_MIN_SIZE));
+        let router = Router::new()
+            .route(
+                "/",
+                post(handle_http_request).layer(rpc_compression_layer()),
+            )
+            .layer(CorsLayer::permissive())
+            .with_state(Arc::new(context));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = CancellationToken::new();
+        let server = tokio::spawn(server::serve(
+            listener,
+            router,
+            HttpServerConfig::default(),
+            stop.clone().cancelled_owned(),
+        ));
+        // The client neither asks for nor decodes compression on its own.
+        let client = reqwest::Client::builder()
+            .no_gzip()
+            .no_zstd()
+            .no_brotli()
+            .no_deflate()
+            .build()
+            .unwrap();
+        for (accept, encoding) in [
+            (Some("gzip, zstd"), Some("zstd")),
+            (Some("zstd"), Some("zstd")),
+            (Some("gzip"), Some("gzip")),
+            (None, None),
+        ] {
+            for (body, expected) in [(large, &expected_large), (small, &expected_small)] {
+                let mut request = client
+                    .post(format!("http://{addr}"))
+                    .header("content-type", "application/json")
+                    .body(body);
+                if let Some(accept) = accept {
+                    request = request.header("accept-encoding", accept);
+                }
+                let response = request.send().await.unwrap();
+                let headers = response.headers().clone();
+                let bytes = response.bytes().await.unwrap();
+                assert_eq!(headers["content-type"], "application/json", "{accept:?}");
+                let encoding = encoding.filter(|_| body == large);
+                let content_encoding = headers
+                    .get("content-encoding")
+                    .map(|value| value.to_str().unwrap());
+                assert_eq!(content_encoding, encoding, "{accept:?} {body}");
+                let decoded = match encoding {
+                    Some("zstd") => zstd::decode_all(bytes.as_ref()).unwrap(),
+                    Some("gzip") => {
+                        let mut decoded = Vec::new();
+                        std::io::Read::read_to_end(
+                            &mut flate2::read::GzDecoder::new(bytes.as_ref()),
+                            &mut decoded,
+                        )
+                        .unwrap();
+                        decoded
+                    }
+                    _ => {
+                        assert_eq!(
+                            headers["content-length"],
+                            expected.len().to_string().as_str(),
+                            "{accept:?} {body}"
+                        );
+                        bytes.to_vec()
+                    }
+                };
+                if encoding.is_some() {
+                    assert!(bytes.len() < expected.len(), "{accept:?}");
+                }
+                assert_eq!(&decoded, expected, "{accept:?} {body}");
+            }
+        }
+        stop.cancel();
+        server.await.unwrap().unwrap();
+    }
+
     /// A batch holding large results SHALL reach HTTP/1.1 and cleartext HTTP/2 clients as
     /// the JSON array of the responses its requests get one by one, byte for byte, with its
     /// exact length declared and never chunked, its large results kept as they are.
@@ -6701,6 +6830,86 @@ mod tests {
         assert_eq!(response[2]["result"], "0x0");
     }
 
+    /// The node's HTTP server SHALL compress a large response for a client that accepts
+    /// zstd, and SHALL send it uncompressed when compression is disabled
+    /// (`--http.disable-compression`).
+    #[tokio::test]
+    async fn http_compression_follows_the_node_setting() {
+        let storage = crate::test_utils::setup_store().await;
+        crate::test_utils::add_legacy_tx_blocks(&storage, 1, 60).await;
+        let localhost: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let body =
+            r#"{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["latest",true]}"#;
+        let client = reqwest::Client::builder()
+            .no_gzip()
+            .no_zstd()
+            .no_brotli()
+            .no_deflate()
+            .build()
+            .unwrap();
+        let mut plain = None;
+        for http_compression in [true, false] {
+            let cancel = CancellationToken::new();
+            let bound = bind_api(
+                cancel.clone(),
+                localhost,
+                None,
+                localhost,
+                storage.clone(),
+                Arc::new(Blockchain::for_test_harness(storage.clone())),
+                Bytes::new(),
+                crate::test_utils::example_shared_local_node(),
+                crate::test_utils::dummy_sync_manager().await,
+                crate::test_utils::dummy_peer_handler(storage.clone()).await,
+                ClientVersion::new(
+                    "ethrex".to_string(),
+                    "0.1.0".to_string(),
+                    "test".to_string(),
+                    "abcd1234".to_string(),
+                    "x86_64-unknown-linux".to_string(),
+                    "1.70.0".to_string(),
+                ),
+                None,
+                30_000_000,
+                DEFAULT_RPC_GAS_CAP,
+                String::new(),
+                crate::test_utils::all_namespaces_for_tests(),
+                http_compression,
+                LogQueryLimits::default(),
+                DEFAULT_AUTHRPC_MAX_INFLIGHT_BODY_SIZE,
+                None,
+            )
+            .await
+            .unwrap();
+            let http_addr = bound.http.0.local_addr().unwrap();
+            let server = tokio::spawn(bound.serve());
+            let response = client
+                .post(format!("http://{http_addr}"))
+                .header("content-type", "application/json")
+                .header("accept-encoding", "zstd")
+                .body(body)
+                .send()
+                .await
+                .unwrap();
+            let encoding = response.headers().get("content-encoding").cloned();
+            let bytes = response.bytes().await.unwrap();
+            if http_compression {
+                assert_eq!(encoding.unwrap(), "zstd");
+                plain = Some(zstd::decode_all(bytes.as_ref()).unwrap());
+                assert!(bytes.len() < plain.as_ref().unwrap().len());
+            } else {
+                assert!(encoding.is_none(), "{encoding:?}");
+                assert_eq!(Some(bytes.to_vec()), plain);
+            }
+            cancel.cancel();
+            tokio::time::timeout(Duration::from_secs(10), server)
+                .await
+                .expect("servers did not shut down")
+                .unwrap()
+                .unwrap();
+        }
+    }
+
     /// The node's servers end to end: the public port over HTTP/1.1, cleartext HTTP/2 and
     /// WebSocket, the engine port over both HTTP versions, and the IPC socket with its
     /// subscriptions; and shutdown removes the socket file.
@@ -6744,6 +6953,7 @@ mod tests {
             DEFAULT_RPC_GAS_CAP,
             String::new(),
             crate::test_utils::all_namespaces_for_tests(),
+            true,
             LogQueryLimits::default(),
             DEFAULT_AUTHRPC_MAX_INFLIGHT_BODY_SIZE,
             Some(IpcListener::bind(&socket_path).unwrap()),
