@@ -3935,7 +3935,7 @@ dependencies = [
 
 [[package]]
 name = "ethrex-gigagas-bench"
-version = "33.0.0"
+version = "35.0.0"
 dependencies = [
  "anyhow",
  "bytes",

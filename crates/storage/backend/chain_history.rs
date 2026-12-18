@@ -3,11 +3,12 @@
 //! Clean zero-overhead [`crate::backend::chain_history::ChainHistoryStore`] trait boundary
 //! decoupling `EthrexDbHybridBackend`'s cold chain-history & metadata sidecar from RocksDB.
 //!
-//! Today `RocksDbChainHistory` (`RocksDBBackend`, enabled with `--features rocksdb`) is the
-//! default implementation via static dispatch
+//! Today `RocksDbChainHistory` (`RocksDBBackend`, enabled with `--features rocksdb`) remains the
+//! default production implementation via static dispatch
 //! (`EthrexDbHybridBackend<H: ChainHistoryStore = RocksDbChainHistory>`), adding zero vtable
-//! indirection, zero extra boxing on the hot `newPayload` path, zero disk-format changes, and
-//! zero new `unsafe`.
+//! indirection, zero extra boxing on the hot `newPayload` path, zero disk-format changes to the
+//! RocksDB sidecar, and zero new `unsafe`. The shared generic `EthrexDbHybridBackend<H>` constructor
+//! also records and validates `CodeSlab` durability-floor metadata when `CodeSlab` is enabled.
 //!
 //! Stage 2 of RocksDB removal replaces `H` with pure-Rust flat static files + compact
 //! metadata store without touching EthrexDB's live state, inline Merkle, `CodeSlab`,
@@ -76,13 +77,47 @@ pub const CODE_TABLES_WITH_LEGACY_FALLBACK: [&str; 2] = [ACCOUNT_CODES, ACCOUNT_
 /// on `is_inline_merkle_v2()` (EthrexDB v6 uses its own unsealed rollback ring).
 pub const LEGACY_JOURNAL_TABLES: [&str; 1] = [STATE_HISTORY];
 
+/// Opaque staging session capability wrapping a private [`crate::store::PrivateStagingDir`]
+/// passed into [`ChainHistoryStore::create_staged_checkpoint`] so implementations create empty,
+/// verified subdirectories and register them for rollback cleanup immediately at creation time.
+#[cfg(unix)]
+pub struct CheckpointStagingSession<'a> {
+    pub(crate) outer: &'a mut crate::store::PrivateStagingDir,
+}
+
+/// Opaque verified directory capability returned by [`ChainHistoryStore::create_staged_checkpoint`]
+/// when staging a checkpoint directly inside an outer staging session.
+///
+/// Holds an exclusive directory-inode `flock(LOCK_EX | LOCK_NB)` on `ckpt_fd` for its entire
+/// lifetime so no concurrent writer can open the staged checkpoint during metadata rebinding or
+/// before atomic publication.
+#[cfg(unix)]
+pub struct StagedHistoryCheckpoint {
+    pub(crate) ckpt_fd: rustix::fd::OwnedFd,
+    pub(crate) ckpt_id: (u64, u64),
+    pub(crate) nested_subdir: Option<(&'static str, rustix::fd::OwnedFd, (u64, u64))>,
+    pub(crate) nested_files: Vec<crate::store::VerifiedPublishedFile>,
+}
+
+#[cfg(unix)]
+impl Drop for StagedHistoryCheckpoint {
+    fn drop(&mut self) {
+        // Explicitly release the directory-inode `flock(LOCK_EX)` on `ckpt_fd` before closing so
+        // a concurrently `fork()`ed child still before `execve()` never retains the shared OFD
+        // lock after checkpoint publication completes.
+        let _ = rustix::fs::flock(&self.ckpt_fd, rustix::fs::FlockOperation::Unlock);
+    }
+}
+
 /// Persistence & lifecycle contract for the archival chain-history and metadata sidecar
 /// paired with EthrexDB's live state store inside `EthrexDbHybridBackend`.
 ///
 /// Inherits [`StorageBackend`] for standard table reads, snapshots, write batches, flushes,
-/// and checkpoints, and adds the 6 minimal sidecar-specific lifecycle hooks required for
-/// exclusive datadir ownership, Two-DB crash-recovery reconciliation, and self-contained
-/// checkpoint rebinding.
+/// `sync_wal`, and checkpoints, and adds 8 portable sidecar-specific lifecycle hooks (plus
+/// 3 Unix-only descriptor-pinning hooks: `pinned_datadir_fd`, `create_staged_checkpoint`, and
+/// `rebind_checkpoint_metadata_pinned`) required for exclusive datadir ownership, Two-DB
+/// crash-recovery reconciliation, missing-half detection, default `CodeSlab` activation, and
+/// descriptor-pinned self-contained checkpointing.
 pub trait ChainHistoryStore: StorageBackend + 'static {
     /// Opens this archival sidecar bound exclusively to `dir`.
     ///
@@ -107,9 +142,34 @@ pub trait ChainHistoryStore: StorageBackend + 'static {
         Ok(self.begin_read()?.get(ACCOUNT_TRIE_NODES, &[])?.is_some())
     }
 
+    /// Returns `true` iff this sidecar already contains populated chain-history or consensus
+    /// metadata (used when `ethrexdb.dat` is absent to refuse pairing existing history with a
+    /// freshly initialized genesis state database).
+    fn has_existing_chain_history(&self) -> Result<bool, StoreError> {
+        Ok(false)
+    }
+
+    /// Whether fresh datadirs backed by this [`ChainHistoryStore`] should enable `CodeSlab`
+    /// (`ethrexdb.code`) by default when `ETHREXDB_CODE_SLAB` is unset.
+    ///
+    /// `RocksDbChainHistory` preserves the existing `false` default so existing RocksDB hybrid
+    /// datadirs keep `CodeSlab` opt-in; pure-Rust [`crate::backend::pure_rust_history::EthrexDbChainHistory`]
+    /// overrides this to `true` so bytecodes live natively in `CodeSlab` on fresh datadirs.
+    fn default_code_slab_enabled() -> bool {
+        false
+    }
+
+    /// Whether `EthrexDbHybridBackend::create_checkpoint` must enforce a fresh/empty non-aliased
+    /// destination root and exclusive (`create_new`) state/CodeSlab file creation (used by
+    /// `EthrexDbChainHistory` so checkpoints can never overwrite existing database files or follow
+    /// symlinks).
+    fn requires_fresh_checkpoint_dir() -> bool {
+        false
+    }
+
     /// Reopens a newly created checkpoint directory and durably writes a single metadata entry
     /// `(table, key, value)` (e.g. binding `MISC_VALUES/ethrexdb_code_slab_path_v1` to
-    /// `@checkpoint/code.slab` so reopening a self-contained checkpoint ignores process-level
+    /// `@checkpoint/code.slab` so reopening a self-contained checkpoint skips process-level
     /// `ETHREXDB_CODE_SLAB_PATH`).
     fn rebind_checkpoint_metadata(
         checkpoint_dir: &Path,
@@ -118,9 +178,153 @@ pub trait ChainHistoryStore: StorageBackend + 'static {
         value: &[u8],
     ) -> Result<(), StoreError>;
 
+    /// On Unix, creates this sidecar's checkpoint directly as `inner_name` inside the caller's
+    /// private staging session and returns an opaque [`StagedHistoryCheckpoint`] capability
+    /// holding an exclusive directory `flock` until publication.
+    ///
+    /// Pure-Rust implementations override this to create empty verified `inner_name` and
+    /// `chain_history` subdirectories via `PrivateStagingDir` (registering them for rollback
+    /// cleanup immediately before populating) and return those descriptors directly.
+    #[cfg(unix)]
+    fn create_staged_checkpoint(
+        &self,
+        session: &mut CheckpointStagingSession<'_>,
+        inner_name: &str,
+    ) -> Result<StagedHistoryCheckpoint, StoreError> {
+        use rustix::fs::{FlockOperation, Mode, OFlags, flock, fstat, openat};
+        let staging_parent_fd = session.outer.dir_fd()?;
+        let staging_parent_path = session.outer.path().to_path_buf();
+        let target = {
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::fd::AsRawFd;
+                use std::os::unix::fs::MetadataExt;
+                let parent_st = fstat(staging_parent_fd).map_err(|e| {
+                    StoreError::Custom(format!(
+                        "failed fstat staging parent dir {}: {e}",
+                        staging_parent_path.display()
+                    ))
+                })?;
+                let proc_parent = std::path::PathBuf::from(format!(
+                    "/proc/self/fd/{}",
+                    staging_parent_fd.as_raw_fd()
+                ));
+                if let Ok(pmeta) = std::fs::metadata(&proc_parent)
+                    && (pmeta.dev(), pmeta.ino())
+                        == crate::store::unix_file_id_from_stat(&parent_st)
+                {
+                    proc_parent.join(inner_name)
+                } else {
+                    staging_parent_path.join(inner_name)
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                staging_parent_path.join(inner_name)
+            }
+        };
+        self.create_checkpoint(&target)?;
+        let ckpt_fd = openat(
+            staging_parent_fd,
+            inner_name,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| {
+            StoreError::Custom(format!(
+                "failed pinning staged checkpoint dir {}: {e}",
+                target.display()
+            ))
+        })?;
+        flock(&ckpt_fd, FlockOperation::NonBlockingLockExclusive).map_err(|e| {
+            StoreError::Custom(format!(
+                "failed locking staged checkpoint dir {}: {e}",
+                target.display()
+            ))
+        })?;
+        let st = fstat(&ckpt_fd).map_err(|e| {
+            StoreError::Custom(format!(
+                "failed fstat staged checkpoint dir {}: {e}",
+                target.display()
+            ))
+        })?;
+        session.outer.register_owned_subdir_fd(&ckpt_fd)?;
+        session.outer.register_owned_files_in_dir_fd(&ckpt_fd)?;
+        Ok(StagedHistoryCheckpoint {
+            ckpt_fd,
+            ckpt_id: crate::store::unix_file_id_from_stat(&st),
+            nested_subdir: None,
+            nested_files: Vec::new(),
+        })
+    }
+
+    /// On Unix, rebinds a metadata entry directly against the pinned checkpoint descriptors from
+    /// [`Self::create_staged_checkpoint`] without reopening an unverified staging pathname, calling
+    /// `register_owned_file` immediately for every newly created staging file descriptor so error
+    /// rollback never leaks intermediate rebind artifacts.
+    #[cfg(unix)]
+    fn rebind_checkpoint_metadata_pinned(
+        staged: &mut StagedHistoryCheckpoint,
+        checkpoint_dir: &Path,
+        table: &'static str,
+        key: &[u8],
+        value: &[u8],
+        register_owned_file: &mut dyn FnMut((u64, u64)),
+    ) -> Result<(), StoreError> {
+        let _ = register_owned_file;
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            use std::os::unix::fs::MetadataExt;
+            let proc_path =
+                std::path::PathBuf::from(format!("/proc/self/fd/{}", staged.ckpt_fd.as_raw_fd()));
+            if let Ok(meta) = std::fs::metadata(&proc_path)
+                && (meta.dev(), meta.ino()) == staged.ckpt_id
+            {
+                return Self::rebind_checkpoint_metadata(&proc_path, table, key, value);
+            }
+        }
+        use std::os::unix::fs::MetadataExt;
+        let pre = std::fs::symlink_metadata(checkpoint_dir).map_err(|e| {
+            StoreError::Custom(format!(
+                "failed stating staged checkpoint dir {} before metadata rebind: {e}",
+                checkpoint_dir.display()
+            ))
+        })?;
+        if !pre.file_type().is_dir() || (pre.dev(), pre.ino()) != staged.ckpt_id {
+            return Err(StoreError::Custom(format!(
+                "staged checkpoint dir {} changed identity before metadata rebind",
+                checkpoint_dir.display()
+            )));
+        }
+        Self::rebind_checkpoint_metadata(checkpoint_dir, table, key, value)?;
+        let post = std::fs::symlink_metadata(checkpoint_dir).map_err(|e| {
+            StoreError::Custom(format!(
+                "failed stating staged checkpoint dir {} after metadata rebind: {e}",
+                checkpoint_dir.display()
+            ))
+        })?;
+        if !post.file_type().is_dir() || (post.dev(), post.ino()) != staged.ckpt_id {
+            return Err(StoreError::Custom(format!(
+                "staged checkpoint dir {} changed identity during metadata rebind",
+                checkpoint_dir.display()
+            )));
+        }
+        Ok(())
+    }
+
+    /// On Unix, returns the kernel-pinned datadir descriptor owned by this sidecar's exclusive
+    /// writer lock guard (when available), allowing `EthrexDbHybridBackend` to bind state,
+    /// pivot recovery, cleanup, and managed `CodeSlab` initialization to the exact locked dir.
+    #[cfg(unix)]
+    fn pinned_datadir_fd(&self) -> Option<&rustix::fd::OwnedFd> {
+        None
+    }
+
     /// Best-effort read-only pre-open probe of a metadata key in `datadir` (used before open
-    /// to discover external `CodeSlab` paths during datadir inspection/cleanup). Operational
-    /// I/O errors fail closed; structural remnant/missing-manifest errors return `Ok(None)`.
+    /// to discover external `CodeSlab` paths during datadir inspection/cleanup). Returns
+    /// `Ok(None)` when no sidecar store is present in `datadir`; operational I/O errors and
+    /// pure-Rust format/manifest corruption fail closed.
     fn read_metadata_value_readonly(
         datadir: &Path,
         table: &'static str,
@@ -144,12 +348,31 @@ impl ChainHistoryStore for RocksDBBackend {
         RocksDBBackend::open_archival_sidecar(dir, block_cache_size)
     }
 
+    #[cfg(unix)]
+    fn pinned_datadir_fd(&self) -> Option<&rustix::fd::OwnedFd> {
+        RocksDBBackend::pinned_datadir_fd(self)
+    }
+
     fn drop_obsolete_cfs(&self, dir: &Path) {
         RocksDBBackend::drop_obsolete_cfs(self, dir);
     }
 
     fn set_exclusive_datadir_lock(&self, lock: std::sync::Arc<dyn std::any::Any + Send + Sync>) {
         RocksDBBackend::set_exclusive_datadir_lock(self, lock);
+    }
+
+    fn has_existing_chain_history(&self) -> Result<bool, StoreError> {
+        let view = self.begin_read()?;
+        for table in CHAIN_HISTORY_TABLES
+            .iter()
+            .chain(SIDECAR_METADATA_TABLES.iter())
+            .chain(CODE_TABLES_WITH_LEGACY_FALLBACK.iter())
+        {
+            if view.first_key(table)?.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn rebind_checkpoint_metadata(
