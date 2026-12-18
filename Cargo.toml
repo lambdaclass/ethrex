@@ -27,6 +27,7 @@ members = [
   "tooling/history_validator",
   "tooling/partial",
   "tooling/fork",
+  "tooling/archive-lite",
   "tooling/repl",
   "test",
 ]
