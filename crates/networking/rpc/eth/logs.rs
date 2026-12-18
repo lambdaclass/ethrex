@@ -263,6 +263,50 @@ fn parse_topics_filter(raw: &str) -> Result<Option<Vec<TopicFilter>>, RpcErr> {
     }
 }
 
+/// The longest raw JSON a range bound can take: the longest valid value,
+/// `"0xffffffffffffffff"`, with every character written as a `\uXXXX` escape.
+const MAX_RANGE_BOUND_JSON_LEN: usize = 2 + 6 * "0xffffffffffffffff".len();
+
+/// A bound of a log range, as `BlockNumberOrTagForRange` of execution-apis `filter.yaml`
+/// defines it: a tag other than `pending`, or a `uint` of `base-types.yaml`, `0x` and
+/// lowercase hex digits with no leading zero, of at most 64 bits. Anything else, `null`
+/// included (the bounds are optional, not nullable), is `-32602`. The string is matched
+/// once decoded, so an escape stands for its character (RFC 8259, section 7):
+/// `"s\u0061fe"` is `safe`. A param longer than any valid bound is refused undecoded.
+fn parse_range_bound(name: &str, raw: &RawValue) -> Result<BlockIdentifier, RpcErr> {
+    let invalid = || {
+        RpcErr::BadParams(format!(
+            "`{name}` must be a block number in hex without leading zeros, or a tag other than `pending`"
+        ))
+    };
+    if raw.get().len() > MAX_RANGE_BOUND_JSON_LEN {
+        return Err(invalid());
+    }
+    let text: String = serde_json::from_str(raw.get()).map_err(|_| invalid())?;
+    let tag = match text.as_str() {
+        "earliest" => BlockTag::Earliest,
+        "finalized" => BlockTag::Finalized,
+        "safe" => BlockTag::Safe,
+        "latest" => BlockTag::Latest,
+        "pending" => return Err(RpcErr::BadParams(format!("`{name}` cannot be `pending`"))),
+        _ => {
+            let digits = text.strip_prefix("0x").ok_or_else(invalid)?;
+            let canonical = digits == "0"
+                || (!digits.is_empty()
+                    && !digits.starts_with('0')
+                    && digits
+                        .bytes()
+                        .all(|digit| matches!(digit, b'0'..=b'9' | b'a'..=b'f')));
+            if !canonical {
+                return Err(invalid());
+            }
+            let number = u64::from_str_radix(digits, 16).map_err(|_| invalid())?;
+            return Ok(BlockIdentifier::Number(number));
+        }
+    };
+    Ok(BlockIdentifier::Tag(tag))
+}
+
 impl RpcHandler for LogsFilter {
     fn parse(params: &Option<Vec<Box<RawValue>>>) -> Result<LogsFilter, RpcErr> {
         match params.as_deref() {
@@ -271,16 +315,14 @@ impl RpcHandler for LogsFilter {
                 // straight into its own type below.
                 let param = serde_json::from_str::<HashMap<String, Box<RawValue>>>(param.get())
                     .map_err(|_| RpcErr::BadParams("Param is not a object".to_owned()))?;
-                let from_block = param
-                    .get("fromBlock")
-                    .map(|block_number| BlockIdentifier::parse_param(block_number, 0))
-                    .transpose()?
-                    .unwrap_or(BlockIdentifier::Tag(BlockTag::Latest));
-                let to_block = param
-                    .get("toBlock")
-                    .map(|block_number| BlockIdentifier::parse_param(block_number, 0))
-                    .transpose()?
-                    .unwrap_or(BlockIdentifier::Tag(BlockTag::Latest));
+                let range_bound = |name: &str| {
+                    param
+                        .get(name)
+                        .map(|raw| parse_range_bound(name, raw))
+                        .transpose()
+                };
+                let from_bound = range_bound("fromBlock")?;
+                let to_bound = range_bound("toBlock")?;
                 let address_filters = param
                     .get("address")
                     .map(|address| parse_address_filter(address.get()))
@@ -313,8 +355,8 @@ impl RpcHandler for LogsFilter {
                     ));
                 }
                 Ok(LogsFilter {
-                    from_block,
-                    to_block,
+                    from_block: from_bound.unwrap_or(BlockIdentifier::Tag(BlockTag::Latest)),
+                    to_block: to_bound.unwrap_or(BlockIdentifier::Tag(BlockTag::Latest)),
                     block_hash,
                     address_filters,
                     topics: topics_filters.unwrap_or_else(Vec::new),
@@ -696,6 +738,54 @@ pub(crate) async fn fetch_logs_with_filter(
     fetch_logs(filter, storage, limits, None).await
 }
 
+/// The block a bound of a range names, against the head and the `safe` and `finalized`
+/// blocks of one fork choice. A `safe` or `finalized` tag that names no block yet is
+/// `-32000`, the error `eth_getLogs` gives for an unknown block hash, as execution-apis
+/// `block.yaml` asks of a method for a tag it cannot resolve.
+async fn resolve_range_bound(
+    bound: &BlockIdentifier,
+    (latest, safe, finalized): (BlockNumber, Option<BlockNumber>, Option<BlockNumber>),
+    storage: &Store,
+) -> Result<BlockNumber, RpcErr> {
+    let number = match bound {
+        BlockIdentifier::Number(number) => Some(*number),
+        BlockIdentifier::Tag(BlockTag::Latest) => Some(latest),
+        BlockIdentifier::Tag(BlockTag::Safe) => safe,
+        BlockIdentifier::Tag(BlockTag::Finalized) => finalized,
+        // `earliest` moves with history expiry, not with the fork choice; the parser
+        // refuses `pending`.
+        other => other.resolve_block_number(storage).await?,
+    };
+    number.ok_or_else(|| RpcErr::ServerError(format!("Unknown {bound} block")))
+}
+
+/// The head and the bounds of a range, `(latest, from, to)`, resolved against one fork
+/// choice ([`Store::forkchoice_block_numbers`]), so a fork-choice update landing meanwhile
+/// cannot pair a new `safe` block with an old head and fail a valid range as out of order.
+/// A `latest` bound is the head read, so a block imported while the query runs moves no
+/// bound past the head it checks against. A bound given as a number above the head is
+/// `-32602` before any tag is resolved, so the answer does not depend on whether `safe` or
+/// `finalized` is set.
+async fn resolve_range(
+    from_block: &BlockIdentifier,
+    to_block: &BlockIdentifier,
+    storage: &Store,
+) -> Result<(BlockNumber, BlockNumber, BlockNumber), RpcErr> {
+    let forkchoice = storage.forkchoice_block_numbers().await?;
+    let (latest, _, _) = forkchoice;
+    if [from_block, to_block]
+        .into_iter()
+        .any(|bound| matches!(bound, BlockIdentifier::Number(number) if *number > latest))
+    {
+        return Err(RpcErr::InvalidParams(
+            "block range extends beyond current head block".to_string(),
+        ));
+    }
+    let from = resolve_range_bound(from_block, forkchoice, storage).await?;
+    let to = resolve_range_bound(to_block, forkchoice, storage).await?;
+    Ok((latest, from, to))
+}
+
 /// [`fetch_logs_with_filter`] with `result_cache`, when given: each of its blocking scan
 /// tasks started once a scan permit of it is free, and the blocks' log headers and logs
 /// read from it and kept there.
@@ -752,17 +842,8 @@ async fn fetch_logs(
             }
         }
         None => {
-            let from = filter
-                .from_block
-                .resolve_block_number(&storage)
-                .await?
-                .ok_or(RpcErr::WrongParam("fromBlock".to_string()))?;
-            let to = filter
-                .to_block
-                .resolve_block_number(&storage)
-                .await?
-                .ok_or(RpcErr::WrongParam("toBlock".to_string()))?;
-            let latest = storage.get_latest_block_number()?;
+            let (latest, from, to) =
+                resolve_range(&filter.from_block, &filter.to_block, &storage).await?;
             if from > to {
                 return Err(RpcErr::InvalidParams(
                     "invalid block range params".to_string(),
@@ -1942,6 +2023,379 @@ mod tests {
         ));
     }
 
+    /// `BlockNumberOrTagForRange` (execution-apis `filter.yaml`) takes every tag but
+    /// `pending` as a bound of a log range.
+    #[test]
+    fn test_get_logs_pending_bound_is_invalid_params() {
+        for filter in [
+            json!({"fromBlock": "pending"}),
+            json!({"toBlock": "pending"}),
+            json!({"fromBlock": "0x1", "toBlock": "pending"}),
+            json!({"fromBlock": "pending", "toBlock": "latest"}),
+        ] {
+            let err = LogsFilter::parse(&raw_params(&Some(vec![filter.clone()])))
+                .expect_err("a pending bound is refused");
+            assert_eq!(
+                crate::utils::RpcErrorMetadata::from(err).code,
+                -32602,
+                "{filter}"
+            );
+        }
+    }
+
+    /// `fromBlock`, `toBlock` and `blockHash` are optional in execution-apis `filter.yaml`
+    /// but not nullable, unlike `address` and `topics`: an explicit `null` is `-32602`.
+    #[test]
+    fn test_get_logs_null_bounds_and_block_hash_are_invalid_params() {
+        let hash = "0x0000000000000000000000000000000000000000000000000000000000000001";
+        for filter in [
+            json!({"fromBlock": null}),
+            json!({"toBlock": null}),
+            json!({"fromBlock": "0x1", "toBlock": null}),
+            json!({"blockHash": null}),
+            json!({"blockHash": null, "fromBlock": "0x1"}),
+            json!({"blockHash": hash, "fromBlock": null}),
+            json!({"blockHash": hash, "toBlock": null}),
+        ] {
+            let err = LogsFilter::parse(&raw_params(&Some(vec![filter.clone()])))
+                .expect_err("a null bound or block hash is refused");
+            assert_eq!(
+                crate::utils::RpcErrorMetadata::from(err).code,
+                -32602,
+                "{filter}"
+            );
+        }
+
+        // An omitted bound is `latest`, and a null address or topic list matches any.
+        let request = LogsFilter::parse(&raw_params(&Some(vec![
+            json!({"address": null, "topics": null}),
+        ])))
+        .unwrap();
+        assert!(
+            matches!(request.from_block, BlockIdentifier::Tag(BlockTag::Latest)),
+            "{request:?}"
+        );
+        assert!(
+            matches!(request.to_block, BlockIdentifier::Tag(BlockTag::Latest)),
+            "{request:?}"
+        );
+        assert!(request.address_filters.is_none(), "{request:?}");
+        assert!(request.topics.is_empty(), "{request:?}");
+    }
+
+    /// A numeric bound is a `uint` of execution-apis `base-types.yaml`,
+    /// `^0x(0|[1-9a-f][0-9a-f]*)$`, of at most 64 bits.
+    #[test]
+    fn test_get_logs_bounds_are_canonical_quantities_or_tags() {
+        for (bound, expected) in [
+            (json!("0x0"), BlockIdentifier::Number(0)),
+            (json!("0x1"), BlockIdentifier::Number(1)),
+            (json!("0xa"), BlockIdentifier::Number(10)),
+            (json!("0x10"), BlockIdentifier::Number(16)),
+            (
+                json!("0xffffffffffffffff"),
+                BlockIdentifier::Number(u64::MAX),
+            ),
+            (json!("earliest"), BlockIdentifier::Tag(BlockTag::Earliest)),
+            (
+                json!("finalized"),
+                BlockIdentifier::Tag(BlockTag::Finalized),
+            ),
+            (json!("safe"), BlockIdentifier::Tag(BlockTag::Safe)),
+            (json!("latest"), BlockIdentifier::Tag(BlockTag::Latest)),
+        ] {
+            for name in ["fromBlock", "toBlock"] {
+                let request =
+                    LogsFilter::parse(&raw_params(&Some(vec![json!({ name: bound.clone() })])))
+                        .unwrap_or_else(|err| panic!("{name}: {bound}: {err:?}"));
+                let parsed = if name == "fromBlock" {
+                    request.from_block
+                } else {
+                    request.to_block
+                };
+                assert_eq!(parsed.to_string(), expected.to_string(), "{name}: {bound}");
+            }
+        }
+
+        for bound in [
+            json!("0x01"),
+            json!("0x00"),
+            json!("0x0a"),
+            json!("0xA"),
+            json!("0Xa"),
+            json!("0x"),
+            json!("0x+1"),
+            json!("0x-1"),
+            json!("1"),
+            json!("a"),
+            json!(""),
+            json!("0x10000000000000000"),
+            json!("Latest"),
+            json!("pending"),
+            json!(1),
+            json!(true),
+            json!({}),
+            json!([]),
+        ] {
+            for name in ["fromBlock", "toBlock"] {
+                let err =
+                    LogsFilter::parse(&raw_params(&Some(vec![json!({ name: bound.clone() })])))
+                        .expect_err("a bound that is no canonical quantity or tag is refused");
+                assert_eq!(
+                    crate::utils::RpcErrorMetadata::from(err).code,
+                    -32602,
+                    "{name}: {bound}"
+                );
+            }
+        }
+    }
+
+    /// A store whose canonical chain is blocks 0 and 1, with no `safe` or `finalized`
+    /// block set.
+    async fn store_without_safe_or_finalized_block() -> Store {
+        use ethrex_common::types::{Block, BlockBody};
+        use ethrex_storage::EngineType;
+
+        let storage =
+            Store::new("temp.db", EngineType::InMemory).expect("Failed to create test DB");
+        let genesis = Block::new(BlockHeader::default(), BlockBody::default());
+        let genesis_hash = genesis.hash();
+        let block = Block::new(
+            BlockHeader {
+                number: 1,
+                parent_hash: genesis_hash,
+                ..Default::default()
+            },
+            BlockBody::default(),
+        );
+        let hash = block.hash();
+        storage.add_block(genesis).await.unwrap();
+        storage.add_block(block).await.unwrap();
+        storage
+            .forkchoice_update(vec![(0, genesis_hash), (1, hash)], 1, hash, None, None)
+            .await
+            .unwrap();
+        storage.update_earliest_block_number(0).await.unwrap();
+        assert_eq!(storage.get_safe_block_number().await.unwrap(), None);
+        assert_eq!(storage.get_finalized_block_number().await.unwrap(), None);
+        storage
+    }
+
+    fn range(from_block: BlockIdentifier, to_block: BlockIdentifier) -> LogsFilter {
+        LogsFilter {
+            from_block,
+            to_block,
+            block_hash: None,
+            address_filters: None,
+            topics: vec![],
+        }
+    }
+
+    /// A `safe` or `finalized` bound that names no block yet is `-32000`, as an unknown
+    /// `blockHash` is: execution-apis `block.yaml` asks a method for the error it gives
+    /// for an unknown block.
+    #[tokio::test]
+    async fn test_get_logs_unset_safe_or_finalized_bound_is_server_error() {
+        let storage = store_without_safe_or_finalized_block().await;
+        for (from_block, to_block) in [
+            (
+                BlockIdentifier::Tag(BlockTag::Finalized),
+                BlockIdentifier::Tag(BlockTag::Latest),
+            ),
+            (
+                BlockIdentifier::Tag(BlockTag::Safe),
+                BlockIdentifier::Number(1),
+            ),
+            (
+                BlockIdentifier::Number(0),
+                BlockIdentifier::Tag(BlockTag::Safe),
+            ),
+            (
+                BlockIdentifier::Tag(BlockTag::Earliest),
+                BlockIdentifier::Tag(BlockTag::Finalized),
+            ),
+        ] {
+            let filter = range(from_block, to_block);
+            let err = fetch_logs_with_filter(&filter, storage.clone(), &LogQueryLimits::default())
+                .await
+                .unwrap_err();
+            assert!(matches!(err, RpcErr::ServerError(_)), "{filter:?}: {err:?}");
+            assert_eq!(
+                crate::utils::RpcErrorMetadata::from(err).code,
+                -32000,
+                "{filter:?}"
+            );
+        }
+    }
+
+    /// A number above the head is `-32602` before any tag resolves, so the answer does
+    /// not hang on an unset `safe` or `finalized` block.
+    #[tokio::test]
+    async fn test_get_logs_number_above_head_is_refused_before_tags_resolve() {
+        let storage = store_without_safe_or_finalized_block().await;
+        for (from_block, to_block) in [
+            (
+                BlockIdentifier::Number(0xffff),
+                BlockIdentifier::Tag(BlockTag::Finalized),
+            ),
+            (
+                BlockIdentifier::Tag(BlockTag::Safe),
+                BlockIdentifier::Number(2),
+            ),
+            (BlockIdentifier::Number(2), BlockIdentifier::Number(0)),
+        ] {
+            let filter = range(from_block, to_block);
+            let err = fetch_logs_with_filter(&filter, storage.clone(), &LogQueryLimits::default())
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, RpcErr::InvalidParams(ref m) if m == "block range extends beyond current head block"),
+                "{filter:?}: {err:?}"
+            );
+        }
+
+        // Bounds within the chain but out of order stay an invalid range.
+        let err = fetch_logs_with_filter(
+            &range(
+                BlockIdentifier::Tag(BlockTag::Latest),
+                BlockIdentifier::Number(0),
+            ),
+            storage,
+            &LogQueryLimits::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, RpcErr::InvalidParams(ref m) if m == "invalid block range params"),
+            "{err:?}"
+        );
+    }
+
+    /// Bounds resolve against the store's head, with `latest` the head read.
+    #[tokio::test]
+    async fn test_get_logs_bounds_resolve_against_the_head_read() {
+        let storage = store_without_safe_or_finalized_block().await;
+        let latest = BlockIdentifier::Tag(BlockTag::Latest);
+        let earliest = BlockIdentifier::Tag(BlockTag::Earliest);
+        assert_eq!(
+            resolve_range(&latest, &latest, &storage).await.unwrap(),
+            (1, 1, 1)
+        );
+        assert_eq!(
+            resolve_range(&earliest, &BlockIdentifier::Number(1), &storage)
+                .await
+                .unwrap(),
+            (1, 0, 1)
+        );
+        for unset in [BlockTag::Safe, BlockTag::Finalized] {
+            assert!(matches!(
+                resolve_range(&BlockIdentifier::Tag(unset), &latest, &storage).await,
+                Err(RpcErr::ServerError(_))
+            ));
+        }
+    }
+
+    /// `safe` and `finalized` bounds resolve against the fork choice the head is read
+    /// from, before and after an update that moves all three.
+    #[tokio::test]
+    async fn test_get_logs_tag_bounds_resolve_against_one_fork_choice() {
+        use ethrex_common::types::{Block, BlockBody};
+        use ethrex_storage::EngineType;
+
+        let storage =
+            Store::new("temp.db", EngineType::InMemory).expect("Failed to create test DB");
+        let mut canonical = Vec::new();
+        let mut parent_hash = H256::zero();
+        for number in 0..=12 {
+            let header = BlockHeader {
+                number,
+                parent_hash,
+                ..Default::default()
+            };
+            let block = Block::new(header, BlockBody::default());
+            parent_hash = block.hash();
+            canonical.push((number, parent_hash));
+            storage.add_block(block).await.unwrap();
+        }
+        let safe = BlockIdentifier::Tag(BlockTag::Safe);
+        let finalized = BlockIdentifier::Tag(BlockTag::Finalized);
+        let latest = BlockIdentifier::Tag(BlockTag::Latest);
+
+        let (head, head_hash) = canonical[10];
+        storage
+            .forkchoice_update(canonical[..=10].to_vec(), head, head_hash, Some(8), Some(6))
+            .await
+            .unwrap();
+        assert_eq!(
+            resolve_range(&safe, &latest, &storage).await.unwrap(),
+            (10, 8, 10)
+        );
+        assert_eq!(
+            resolve_range(&finalized, &safe, &storage).await.unwrap(),
+            (10, 6, 8)
+        );
+
+        let (head, head_hash) = canonical[12];
+        storage
+            .forkchoice_update(canonical[11..].to_vec(), head, head_hash, Some(9), Some(7))
+            .await
+            .unwrap();
+        assert_eq!(
+            resolve_range(&safe, &latest, &storage).await.unwrap(),
+            (12, 9, 12)
+        );
+        assert_eq!(
+            resolve_range(&finalized, &safe, &storage).await.unwrap(),
+            (12, 7, 9)
+        );
+    }
+
+    /// A bound is matched once decoded (RFC 8259, section 7): `"s\u0061fe"` is `safe`,
+    /// `"\u0030x1"` is `0x1`, and the longest valid bound, written with every character
+    /// escaped, is still a bound. `"\u0070ending"` is `pending` and `"0x\u00301"` is
+    /// `0x01`, both `-32602`. The params are raw text, as a client sends them.
+    #[test]
+    fn test_get_logs_bounds_are_matched_decoded() {
+        let parse = |name: &str, bound: &str| {
+            let param = RawValue::from_string(format!(r#"{{"{name}": {bound}}}"#)).unwrap();
+            LogsFilter::parse(&Some(vec![param]))
+        };
+        let escaped_max: String = "0xffffffffffffffff"
+            .chars()
+            .map(|c| format!("\\u{:04x}", u32::from(c)))
+            .collect();
+        let escaped_max = format!("\"{escaped_max}\"");
+        assert_eq!(escaped_max.len(), MAX_RANGE_BOUND_JSON_LEN);
+        for name in ["fromBlock", "toBlock"] {
+            for (escaped, plain) in [
+                (r#""s\u0061fe""#, r#""safe""#),
+                (r#""\u0030x1""#, r#""0x1""#),
+                (r#""\u0066inalized""#, r#""finalized""#),
+                (escaped_max.as_str(), r#""0xffffffffffffffff""#),
+            ] {
+                let decoded =
+                    parse(name, escaped).unwrap_or_else(|err| panic!("{name}: {escaped}: {err:?}"));
+                let expected = parse(name, plain).unwrap();
+                assert_eq!(
+                    (decoded.from_block.to_string(), decoded.to_block.to_string()),
+                    (
+                        expected.from_block.to_string(),
+                        expected.to_block.to_string()
+                    ),
+                    "{name}: {escaped}"
+                );
+            }
+            for refused in [r#""\u0070ending""#, r#""0x\u00301""#] {
+                let err = parse(name, refused).expect_err("the decoded bound is refused");
+                assert_eq!(
+                    crate::utils::RpcErrorMetadata::from(err).code,
+                    -32602,
+                    "{name}: {refused}"
+                );
+            }
+        }
+    }
+
     /// A `blockHash` filter must return the logs of exactly that block, even
     /// when the block is no longer canonical. Resolving the hash through the
     /// canonical number index would instead return the logs of whatever block
@@ -1988,6 +2442,7 @@ mod tests {
             "{err:?}"
         );
 
+        // A number above the head is refused before the other bound is resolved.
         let err = fetch_logs_with_filter(
             &filter_for(
                 BlockIdentifier::Number(2),
@@ -1999,7 +2454,7 @@ mod tests {
         .await
         .unwrap_err();
         assert!(
-            matches!(err, RpcErr::InvalidParams(ref m) if m == "invalid block range params"),
+            matches!(err, RpcErr::InvalidParams(ref m) if m == "block range extends beyond current head block"),
             "{err:?}"
         );
 
