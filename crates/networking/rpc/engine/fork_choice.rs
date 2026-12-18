@@ -136,7 +136,7 @@ impl RpcHandler for ForkChoiceUpdatedV1 {
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
-        response_value(self.handle_typed(context).await?)
+        response_value(self.handle_typed(&context).await?)
     }
 }
 
@@ -145,7 +145,7 @@ impl TypedRpcHandler for ForkChoiceUpdatedV1 {
 
     async fn handle_typed(
         &self,
-        context: RpcApiContext,
+        context: &RpcApiContext,
     ) -> Result<ForkChoiceResponseSortedKeys, RpcErr> {
         let (new_head, mut response) = handle_forkchoice(
             &self.fork_choice_state,
@@ -173,7 +173,7 @@ impl TypedRpcHandler for ForkChoiceUpdatedV1 {
                 .min(wait_deadline);
             let payload_id = build_payload(
                 attributes,
-                context,
+                context.clone(),
                 &self.fork_choice_state,
                 1,
                 fcu_guard,
@@ -202,7 +202,7 @@ impl RpcHandler for ForkChoiceUpdatedV2 {
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
-        response_value(self.handle_typed(context).await?)
+        response_value(self.handle_typed(&context).await?)
     }
 }
 
@@ -211,7 +211,7 @@ impl TypedRpcHandler for ForkChoiceUpdatedV2 {
 
     async fn handle_typed(
         &self,
-        context: RpcApiContext,
+        context: &RpcApiContext,
     ) -> Result<ForkChoiceResponseSortedKeys, RpcErr> {
         let (new_head, mut response) = handle_forkchoice(
             &self.fork_choice_state,
@@ -238,7 +238,7 @@ impl TypedRpcHandler for ForkChoiceUpdatedV2 {
                 .min(wait_deadline);
             let payload_id = build_payload(
                 attributes,
-                context,
+                context.clone(),
                 &self.fork_choice_state,
                 2,
                 fcu_guard,
@@ -279,7 +279,7 @@ impl RpcHandler for ForkChoiceUpdatedV3 {
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
-        response_value(self.handle_typed(context).await?)
+        response_value(self.handle_typed(&context).await?)
     }
 }
 
@@ -288,7 +288,7 @@ impl TypedRpcHandler for ForkChoiceUpdatedV3 {
 
     async fn handle_typed(
         &self,
-        context: RpcApiContext,
+        context: &RpcApiContext,
     ) -> Result<ForkChoiceResponseSortedKeys, RpcErr> {
         let (new_head, mut response) = handle_forkchoice(
             &self.fork_choice_state,
@@ -300,13 +300,13 @@ impl TypedRpcHandler for ForkChoiceUpdatedV3 {
         if let (Some((head_block, fcu_guard, wait_deadline)), Some(attributes)) =
             (new_head, &self.payload_attributes)
         {
-            validate_attributes_v3(attributes, &head_block, &context)?;
+            validate_attributes_v3(attributes, &head_block, context)?;
             let baseline_deadline = (Instant::now()
                 + ethrex_blockchain::payload::INITIAL_BASELINE_BUILD_TIMEOUT)
                 .min(wait_deadline);
             let payload_id = build_payload(
                 attributes,
-                context,
+                context.clone(),
                 &self.fork_choice_state,
                 3,
                 fcu_guard,
@@ -358,7 +358,7 @@ impl RpcHandler for ForkChoiceUpdatedV4 {
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
-        response_value(self.handle_typed(context).await?)
+        response_value(self.handle_typed(&context).await?)
     }
 }
 
@@ -367,12 +367,12 @@ impl TypedRpcHandler for ForkChoiceUpdatedV4 {
 
     async fn handle_typed(
         &self,
-        context: RpcApiContext,
+        context: &RpcApiContext,
     ) -> Result<ForkChoiceResponseSortedKeys, RpcErr> {
         // The custody set update runs independently of the fork choice update
         // (execution-apis amsterdam.md, engine_forkchoiceUpdatedV4 §3.4), so it is
         // applied before any early return from the forkchoice flow.
-        apply_custody_update(&context, self.custody_columns);
+        apply_custody_update(context, self.custody_columns);
         let (new_head, mut response) = handle_forkchoice(
             &self.fork_choice_state,
             context.clone(),
@@ -383,13 +383,13 @@ impl TypedRpcHandler for ForkChoiceUpdatedV4 {
         if let (Some((head_block, fcu_guard, wait_deadline)), Some(attributes)) =
             (new_head, &self.payload_attributes)
         {
-            validate_attributes_v4(attributes, &head_block, &context)?;
+            validate_attributes_v4(attributes, &head_block, context)?;
             let baseline_deadline = (Instant::now()
                 + ethrex_blockchain::payload::INITIAL_BASELINE_BUILD_TIMEOUT)
                 .min(wait_deadline);
             let payload_id = build_payload_v4(
                 attributes,
-                context,
+                context.clone(),
                 &self.fork_choice_state,
                 fcu_guard,
                 baseline_deadline,

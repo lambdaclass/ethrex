@@ -27,7 +27,7 @@ impl RpcHandler for ChainId {
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
-        let chain_id = self.handle_typed(context).await?;
+        let chain_id = self.handle_typed(&context).await?;
         Ok(Value::String(format!("{:#x}", chain_id.0)))
     }
 }
@@ -35,9 +35,9 @@ impl RpcHandler for ChainId {
 impl TypedRpcHandler for ChainId {
     type Output = HexQuantity;
 
-    async fn handle_typed(&self, context: RpcApiContext) -> Result<HexQuantity, RpcErr> {
+    async fn handle_typed(&self, context: &RpcApiContext) -> Result<HexQuantity, RpcErr> {
         debug!("Requested chain id");
-        Ok(HexQuantity(context.storage.get_chain_config().chain_id))
+        Ok(HexQuantity(context.storage.chain_config_ref().chain_id))
     }
 }
 
@@ -121,14 +121,14 @@ impl RpcHandler for Syncing {
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
-        Ok(self.handle_typed(context).await?.to_rpc_value())
+        Ok(self.handle_typed(&context).await?.to_rpc_value())
     }
 }
 
 impl TypedRpcHandler for Syncing {
     type Output = SyncStatus;
 
-    async fn handle_typed(&self, context: RpcApiContext) -> Result<SyncStatus, RpcErr> {
+    async fn handle_typed(&self, context: &RpcApiContext) -> Result<SyncStatus, RpcErr> {
         let Some(syncer) = &context.syncer else {
             return Err(RpcErr::Internal(
                 "Syncing status requested but syncer is not initialized".to_string(),
@@ -146,7 +146,7 @@ impl RawRpcHandler for Syncing {
     /// [`Store::is_known_synced`]), it is answered with one atomic load before any await,
     /// with no lock taken and no reference count touched; any other is answered by
     /// [`eth_syncing_status`] in a boxed future, so the common answer allocates nothing.
-    async fn handle_raw(&self, context: RpcApiContext) -> Result<RpcOutput, RpcErr> {
+    async fn handle_raw(&self, context: &RpcApiContext) -> Result<RpcOutput, RpcErr> {
         let Some(syncer) = &context.syncer else {
             return Err(RpcErr::Internal(
                 "Syncing status requested but syncer is not initialized".to_string(),
@@ -436,7 +436,7 @@ mod tests {
     async fn syncing_answers_while_the_forkchoice_head_lock_is_held() {
         let (context, forkchoice_head) = context_with_syncer().await;
         let _held = forkchoice_head.lock().await;
-        let status = Syncing.handle_typed(context.clone()).await;
+        let status = Syncing.handle_typed(&context).await;
         assert!(status.is_ok(), "{status:?}");
     }
 
@@ -446,7 +446,7 @@ mod tests {
         let (context, _) = context_with_syncer().await;
         let polls = (0..64).map(|_| {
             let context = context.clone();
-            tokio::spawn(async move { Syncing.handle_typed(context).await })
+            tokio::spawn(async move { Syncing.handle_typed(&context).await })
         });
         for status in futures::future::join_all(polls).await {
             let status = status.unwrap();
@@ -480,7 +480,7 @@ mod tests {
         synced.syncer = Some(Arc::new(syncer));
         synced.blockchain.set_synced();
         for (context, is_synced) in [(&*syncing, false), (&*synced, true)] {
-            let RpcOutput::Raw(raw) = Syncing.handle_raw(context.clone()).await.unwrap() else {
+            let RpcOutput::Raw(raw) = Syncing.handle_raw(context).await.unwrap() else {
                 panic!("expected a serialized result");
             };
             let value = Syncing.handle(context.clone()).await.unwrap();
@@ -552,7 +552,7 @@ mod tests {
 
         assert!(!storage.latest_state_root_known_on_disk(head.state_root));
         for _ in 0..3 {
-            let RpcOutput::Raw(raw) = Syncing.handle_raw(context.clone()).await.unwrap() else {
+            let RpcOutput::Raw(raw) = Syncing.handle_raw(&context).await.unwrap() else {
                 panic!("expected a serialized result");
             };
             assert_eq!(raw.as_ref(), b"false");
@@ -587,7 +587,7 @@ mod tests {
 
     /// `eth_syncing`'s answer, as the HTTP handler writes it.
     async fn raw_status(context: &RpcApiContext) -> Value {
-        let RpcOutput::Raw(raw) = Syncing.handle_raw(context.clone()).await.unwrap() else {
+        let RpcOutput::Raw(raw) = Syncing.handle_raw(context).await.unwrap() else {
             panic!("expected a serialized result");
         };
         let value: Value = serde_json::from_slice(&raw).unwrap();

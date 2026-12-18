@@ -385,7 +385,7 @@ fn log_json_len_estimate(log: &RpcLog) -> usize {
 impl RawRpcHandler for LogsFilter {
     /// [`RpcHandler::handle`]'s logs serialized straight into the response, with no
     /// `Value` tree in between.
-    async fn handle_raw(&self, context: RpcApiContext) -> Result<RpcOutput, RpcErr> {
+    async fn handle_raw(&self, context: &RpcApiContext) -> Result<RpcOutput, RpcErr> {
         let logs = fetch_logs(
             self,
             context.storage.clone(),
@@ -394,7 +394,7 @@ impl RawRpcHandler for LogsFilter {
         )
         .await?;
         let inline = logs.len() < MIN_OFFLOADED_LOGS;
-        run_scan(&context, inline, move || {
+        run_scan(context, inline, move || {
             serialize_logs(&logs)
                 .map(|json| RpcOutput::Raw(json.into()))
                 .map_err(|error| {
@@ -3337,8 +3337,7 @@ mod tests {
         for to in [3, blocks as u64] {
             let filter = json!({"fromBlock": "0x1", "toBlock": hex(to), "address": address});
             let req = rpc_call("eth_getLogs", json!([filter]));
-            let Ok(RpcOutput::Raw(raw)) = dispatch_public_request(&req, context.clone()).await
-            else {
+            let Ok(RpcOutput::Raw(raw)) = dispatch_public_request(&req, &context).await else {
                 panic!("{filter}: expected a serialized result");
             };
             let parsed =
@@ -3362,9 +3361,7 @@ mod tests {
             "eth_getLogs",
             json!([{"fromBlock": "0x1", "toBlock": "0x9", "address": address}]),
         );
-        let direct = dispatch_public_request(&req, context.clone())
-            .await
-            .unwrap_err();
+        let direct = dispatch_public_request(&req, &context).await.unwrap_err();
         let tree = map_http_requests(&req, context.clone()).await.unwrap_err();
         assert_eq!(format!("{direct:?}"), format!("{tree:?}"));
         assert!(

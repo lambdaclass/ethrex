@@ -105,7 +105,7 @@ impl RpcHandler for ExecutionWitnessRequest {
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
-        output_into_value(self.handle_raw(context).await?)
+        output_into_value(self.handle_raw(&context).await?)
     }
 }
 
@@ -115,7 +115,7 @@ impl RawRpcHandler for ExecutionWitnessRequest {
     /// not is read on a blocking thread). One such block whose witness is not kept is read,
     /// waited for or built in a boxed future, without resolving the block again; anything
     /// else is resolved first.
-    async fn handle_raw(&self, context: RpcApiContext) -> Result<RpcOutput, RpcErr> {
+    async fn handle_raw(&self, context: &RpcApiContext) -> Result<RpcOutput, RpcErr> {
         if self.to.is_none()
             && let Some(number) = self.from.number_in_memory(&context.storage)
             && let Some(hash) = context.storage.get_canonical_block_hash(number).await?
@@ -123,7 +123,7 @@ impl RawRpcHandler for ExecutionWitnessRequest {
             if let Some(json) = context.storage.witness_cache().get(&hash) {
                 return Ok(RpcOutput::Raw(json));
             }
-            return Box::pin(block_witness_json(&context, Some(number), hash))
+            return Box::pin(block_witness_json(context, Some(number), hash))
                 .await
                 .map(RpcOutput::Raw);
         }
@@ -132,7 +132,7 @@ impl RawRpcHandler for ExecutionWitnessRequest {
 }
 
 impl ExecutionWitnessRequest {
-    async fn serve(&self, context: RpcApiContext) -> Result<RpcOutput, RpcErr> {
+    async fn serve(&self, context: &RpcApiContext) -> Result<RpcOutput, RpcErr> {
         let from_block_number = self
             .from
             .resolve_block_number(&context.storage)
@@ -178,7 +178,7 @@ impl ExecutionWitnessRequest {
                 .get_canonical_block_hash(from_block_number)
                 .await?
                 .ok_or(RpcErr::Internal("Could not get block header".to_string()))?;
-            return block_witness_json(&context, Some(from_block_number), hash)
+            return block_witness_json(context, Some(from_block_number), hash)
                 .await
                 .map(RpcOutput::Raw);
         }
@@ -599,7 +599,7 @@ mod tests {
                     from: BlockIdentifier::Number(1),
                     to: None,
                 }
-                .handle_raw(context)
+                .handle_raw(&context)
                 .await
             }
         });
@@ -632,11 +632,11 @@ mod tests {
                             from: BlockIdentifier::Number(2),
                             to: None,
                         }
-                        .handle_raw(context)
+                        .handle_raw(&context)
                         .await
                     } else {
                         ExecutionWitnessByBlockHashRequest { block_hash }
-                            .handle_raw(context)
+                            .handle_raw(&context)
                             .await
                     }
                 })
@@ -687,10 +687,7 @@ mod tests {
             from: BlockIdentifier::Number(0),
             to: Some(BlockIdentifier::Number(to)),
         };
-        match range(MAX_WITNESS_BLOCK_RANGE)
-            .handle_raw((*context).clone())
-            .await
-        {
+        match range(MAX_WITNESS_BLOCK_RANGE).handle_raw(&context).await {
             Err(RpcErr::InvalidParams(message)) => {
                 assert_eq!(message, "query exceeds max block range 32")
             }
@@ -698,7 +695,7 @@ mod tests {
             Ok(_) => panic!("expected the range limit"),
         }
         match range(MAX_WITNESS_BLOCK_RANGE - 1)
-            .handle_raw((*context).clone())
+            .handle_raw(&context)
             .await
         {
             Err(RpcErr::Internal(message)) => assert_eq!(message, "Could not get block header"),
@@ -727,7 +724,7 @@ mod tests {
             from: BlockIdentifier::Tag(crate::types::block_identifier::BlockTag::Pending),
             to: None,
         };
-        let mut response = Box::pin(request.handle_raw((*context).clone()));
+        let mut response = Box::pin(request.handle_raw(&context));
         // With no pending block stored, `pending` names the latest, block 2. The request
         // starts reading the pending block number, and once that read is done `pending`
         // names block 1.

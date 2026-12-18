@@ -4661,7 +4661,7 @@ impl Drop for BgFlushGuard {
 #[derive(Debug, Clone)]
 pub struct Store {
     /// Path to the database directory.
-    db_path: PathBuf,
+    db_path: Arc<PathBuf>,
     /// Anchored directory file descriptor opened once when the Store initializes `db_path`,
     /// allowing subsystems (e.g. keys-only warm-start) to operate on the exact datadir opened
     /// by this Store without re-resolving `db_path` by pathname.
@@ -4690,7 +4690,7 @@ pub struct Store {
     /// where holding a live read snapshot across a synchronous write clones the entire database.
     uses_cow_snapshots: bool,
     /// Chain configuration (fork schedule, chain ID, etc.).
-    chain_config: ChainConfig,
+    chain_config: Arc<ChainConfig>,
     /// Cache for trie nodes from recent blocks.
     trie_cache: Arc<RwLock<Arc<TrieLayerCache>>>,
     /// Commits of `trie_cache` layers to disk.
@@ -7182,7 +7182,7 @@ impl Store {
     /// Stores the chain configuration values, should only be called once after reading the genesis file
     /// Ignores previously stored values if present
     pub async fn set_chain_config(&mut self, chain_config: &ChainConfig) -> Result<(), StoreError> {
-        self.chain_config = *chain_config;
+        self.chain_config = Arc::new(*chain_config);
         let key = chain_data_key(ChainDataIndex::ChainConfig);
         let value = serde_json::to_string(chain_config)
             .map_err(|_| StoreError::Custom("Failed to serialize chain config".to_string()))?
@@ -7695,7 +7695,7 @@ impl Store {
 
     /// Returns the database directory path configured on this Store.
     pub fn db_path(&self) -> &Path {
-        &self.db_path
+        self.db_path.as_path()
     }
 
     /// The latest canonical block header, from memory.
@@ -10467,7 +10467,7 @@ impl Store {
             v2_validated_blocks: v2_validated_blocks.clone(),
         });
         let mut store = Self {
-            db_path,
+            db_path: Arc::new(db_path),
             #[cfg(unix)]
             datadir_fd,
             bg_flush_guard: Arc::new(BgFlushGuard::new()),
@@ -10476,7 +10476,7 @@ impl Store {
             canonical_wal_finalize_lock: Arc::new(Mutex::new(())),
             backend,
             uses_cow_snapshots: true,
-            chain_config: Default::default(),
+            chain_config: Arc::new(ChainConfig::default()),
             latest_block_header,
             recent_headers,
             recent_body_hashes,
@@ -12566,7 +12566,13 @@ impl Store {
     }
 
     pub fn get_chain_config(&self) -> ChainConfig {
-        self.chain_config
+        *self.chain_config
+    }
+
+    /// Returns a reference to the chain configuration without copying the struct.
+    #[inline]
+    pub fn chain_config_ref(&self) -> &ChainConfig {
+        &self.chain_config
     }
 
     pub async fn get_latest_canonical_block_hash(&self) -> Result<Option<BlockHash>, StoreError> {
@@ -16990,15 +16996,26 @@ impl Store {
         state_root: H256,
         or_unshared: bool,
     ) -> Result<Option<StateView>, StoreError> {
+        Ok(self
+            .open_pinned_state(state_root, or_unshared)?
+            .map(|pinned| StateView {
+                store: self.clone(),
+                pinned,
+            }))
+    }
+
+    /// Opens or reuses a pinned state for `state_root` without cloning [`Store`].
+    fn open_pinned_state(
+        &self,
+        state_root: H256,
+        or_unshared: bool,
+    ) -> Result<Option<Arc<PinnedState>>, StoreError> {
         self.trie_commits.check_determinate()?;
         let head = &self.latest_block_header;
         if let Some(pinned) = head.pinned_state(state_root)
             && self.pinned_storage_flat_reads_valid(&pinned)
         {
-            return Ok(Some(StateView {
-                store: self.clone(),
-                pinned,
-            }));
+            return Ok(Some(pinned));
         }
         // One caller at a time pins a recent head's state, and only where a runtime can
         // expire the pin; the others meanwhile read through a view of their own, as every
@@ -17012,10 +17029,7 @@ impl Store {
             && let Some(pinned) = head.pinned_state(state_root)
             && self.pinned_storage_flat_reads_valid(&pinned)
         {
-            return Ok(Some(StateView {
-                store: self.clone(),
-                pinned,
-            }));
+            return Ok(Some(pinned));
         }
         if refresh.is_none() && !or_unshared {
             return Ok(None);
@@ -17036,10 +17050,173 @@ impl Store {
             }
             _ => Arc::new(pinned),
         };
-        Ok(Some(StateView {
-            store: self.clone(),
-            pinned,
-        }))
+        Ok(Some(pinned))
+    }
+
+    /// Reads a single account from the pinned state for `state_root` without cloning [`Store`].
+    /// Returns `Ok(None)` when the node does not hold `state_root`, `Ok(Some(account))` otherwise.
+    pub fn pinned_account_state(
+        &self,
+        state_root: H256,
+        address: Address,
+    ) -> Result<Option<Option<AccountState>>, StoreError> {
+        let Some(pinned) = self.open_pinned_state(state_root, true)? else {
+            return Ok(None);
+        };
+        self.account_state_with_pinned(&pinned, address).map(Some)
+    }
+
+    /// Reads a single storage slot from the pinned state for `state_root` without cloning [`Store`].
+    /// Returns `Ok(None)` when the node does not hold `state_root`, `Ok(Some(slot_value))` otherwise.
+    pub fn pinned_storage_at(
+        &self,
+        state_root: H256,
+        address: Address,
+        storage_key: H256,
+    ) -> Result<Option<Option<U256>>, StoreError> {
+        let Some(pinned) = self.open_pinned_state(state_root, true)? else {
+            return Ok(None);
+        };
+        self.storage_at_with_pinned(&pinned, address, storage_key)
+            .map(Some)
+    }
+
+    fn account_state_with_pinned(
+        &self,
+        pinned: &PinnedState,
+        address: Address,
+    ) -> Result<Option<AccountState>, StoreError> {
+        self.injected_account_read_failure(address)?;
+        if pinned.state_root == EMPTY_TRIE_HASH {
+            return Ok(None);
+        }
+        let reads = pinned.reads.as_ref();
+        if let Some(account) = reads.and_then(|reads| reads.account(&address)) {
+            return Ok(account);
+        }
+        let account = if pinned.flat_bound
+            && pinned.fkv_complete
+            && !pinned.pinned_root.overlay_serves()
+        {
+            let hashed_address = hash_address_fixed(&address);
+            if self.is_inline_merkle_v2() {
+                let io_start = ethrex_common::utils::backend_read_metrics::is_active()
+                    .then(std::time::Instant::now);
+                let decoded = pinned
+                    .read_view
+                    .get_flat_account_typed(hashed_address.as_fixed_bytes())
+                    .transpose()?
+                    .flatten();
+                if let Some(start) = io_start {
+                    ethrex_common::utils::backend_read_metrics::record_duration(start.elapsed());
+                }
+                decoded
+            } else {
+                let key = account_leaf_key(&hashed_address);
+                if let Some(decoded) = pinned.pinned_root.get_with(&key, |bytes| {
+                    if bytes.is_empty() {
+                        Ok(None)
+                    } else {
+                        AccountState::decode(bytes)
+                            .map(Some)
+                            .map_err(StoreError::RLPDecode)
+                    }
+                }) {
+                    decoded?
+                } else {
+                    let io_start = ethrex_common::utils::backend_read_metrics::is_active()
+                        .then(std::time::Instant::now);
+                    let mut io_elapsed = None;
+                    let decoded = if let Some(res) = pinned
+                        .read_view
+                        .get_flat_account_typed(hashed_address.as_fixed_bytes())
+                    {
+                        if let Some(start) = io_start {
+                            io_elapsed = Some(start.elapsed());
+                        }
+                        res
+                    } else {
+                        let mut d: Result<Option<AccountState>, StoreError> = Ok(None);
+                        let _ = pinned.read_view.get_pinned_with(
+                            ACCOUNT_FLATKEYVALUE,
+                            &key,
+                            &mut |bytes| {
+                                if let Some(start) = io_start {
+                                    io_elapsed = Some(start.elapsed());
+                                }
+                                if !bytes.is_empty() {
+                                    d = AccountState::decode(bytes)
+                                        .map(Some)
+                                        .map_err(StoreError::RLPDecode);
+                                }
+                            },
+                        )?;
+                        d
+                    };
+                    if let Some(start) = io_start {
+                        ethrex_common::utils::backend_read_metrics::record_duration(
+                            io_elapsed.unwrap_or_else(|| start.elapsed()),
+                        );
+                    }
+                    decoded?
+                }
+            }
+        } else {
+            self.get_account_state_from_trie(&pinned.state_trie, address)?
+        };
+        if let Some(reads) = reads {
+            reads.remember_account(address, account);
+        }
+        Ok(account)
+    }
+
+    fn storage_at_with_pinned(
+        &self,
+        pinned: &PinnedState,
+        address: Address,
+        storage_key: H256,
+    ) -> Result<Option<U256>, StoreError> {
+        if pinned.state_root == EMPTY_TRIE_HASH {
+            return Ok(None);
+        }
+        let reads = pinned.reads.as_ref();
+        if let Some(value) = reads.and_then(|reads| reads.slot(&(address, storage_key))) {
+            return Ok(value);
+        }
+        let value = if pinned.flat_bound
+            && pinned.fkv_complete
+            && pinned.storage_flat_trusted
+            && !pinned.pinned_root.overlay_serves()
+            && self.is_inline_merkle_v2()
+        {
+            let hashed_address = hash_address_fixed(&address);
+            let hashed_key = hash_key_fixed(&storage_key);
+            let io_start = ethrex_common::utils::backend_read_metrics::is_active()
+                .then(std::time::Instant::now);
+            let decoded = pinned
+                .read_view
+                .get_flat_storage_typed(hashed_address.as_fixed_bytes(), &hashed_key)
+                .transpose()?
+                .flatten();
+            if let Some(start) = io_start {
+                ethrex_common::utils::backend_read_metrics::record_duration(start.elapsed());
+            }
+            decoded
+        } else {
+            self.storage_at_with(
+                pinned.state_root,
+                address,
+                storage_key,
+                pinned.read_view.clone(),
+                pinned.cache.clone(),
+                pinned.last_written.clone(),
+                pinned.storage_flat_trusted,
+            )?
+        };
+        if let Some(reads) = reads {
+            reads.remember_slot((address, storage_key), value);
+        }
+        Ok(value)
     }
 
     /// The database snapshot and trie layers that read `state_root`, or `None` when the
@@ -18254,7 +18431,7 @@ impl Store {
     }
 
     pub fn get_store_directory(&self) -> Result<PathBuf, StoreError> {
-        Ok(self.db_path.clone())
+        Ok((*self.db_path).clone())
     }
 
     /// Loads the latest block number stored in the database, bypassing the latest block number cache
@@ -21136,90 +21313,7 @@ impl StateView {
 
     /// The account at `address`, or `None` if it does not exist in this state.
     pub fn account_state(&self, address: Address) -> Result<Option<AccountState>, StoreError> {
-        self.store.injected_account_read_failure(address)?;
-        let pinned = &self.pinned;
-        if pinned.state_root == EMPTY_TRIE_HASH {
-            return Ok(None);
-        }
-        let reads = pinned.reads.as_ref();
-        if let Some(account) = reads.and_then(|reads| reads.account(&address)) {
-            return Ok(account);
-        }
-        let account = if pinned.flat_bound
-            && pinned.fkv_complete
-            && !pinned.pinned_root.overlay_serves()
-        {
-            let hashed_address = hash_address_fixed(&address);
-            if self.store.is_inline_merkle_v2() {
-                let io_start = ethrex_common::utils::backend_read_metrics::is_active()
-                    .then(std::time::Instant::now);
-                let decoded = pinned
-                    .read_view
-                    .get_flat_account_typed(hashed_address.as_fixed_bytes())
-                    .transpose()?
-                    .flatten();
-                if let Some(start) = io_start {
-                    ethrex_common::utils::backend_read_metrics::record_duration(start.elapsed());
-                }
-                decoded
-            } else {
-                let key = account_leaf_key(&hashed_address);
-                if let Some(decoded) = pinned.pinned_root.get_with(&key, |bytes| {
-                    if bytes.is_empty() {
-                        Ok(None)
-                    } else {
-                        AccountState::decode(bytes)
-                            .map(Some)
-                            .map_err(StoreError::RLPDecode)
-                    }
-                }) {
-                    decoded?
-                } else {
-                    let io_start = ethrex_common::utils::backend_read_metrics::is_active()
-                        .then(std::time::Instant::now);
-                    let mut io_elapsed = None;
-                    let decoded = if let Some(res) = pinned
-                        .read_view
-                        .get_flat_account_typed(hashed_address.as_fixed_bytes())
-                    {
-                        if let Some(start) = io_start {
-                            io_elapsed = Some(start.elapsed());
-                        }
-                        res
-                    } else {
-                        let mut d: Result<Option<AccountState>, StoreError> = Ok(None);
-                        let _ = pinned.read_view.get_pinned_with(
-                            ACCOUNT_FLATKEYVALUE,
-                            &key,
-                            &mut |bytes| {
-                                if let Some(start) = io_start {
-                                    io_elapsed = Some(start.elapsed());
-                                }
-                                if !bytes.is_empty() {
-                                    d = AccountState::decode(bytes)
-                                        .map(Some)
-                                        .map_err(StoreError::RLPDecode);
-                                }
-                            },
-                        )?;
-                        d
-                    };
-                    if let Some(start) = io_start {
-                        ethrex_common::utils::backend_read_metrics::record_duration(
-                            io_elapsed.unwrap_or_else(|| start.elapsed()),
-                        );
-                    }
-                    decoded?
-                }
-            }
-        } else {
-            self.store
-                .get_account_state_from_trie(&pinned.state_trie, address)?
-        };
-        if let Some(reads) = reads {
-            reads.remember_account(address, account);
-        }
-        Ok(account)
+        self.store.account_state_with_pinned(&self.pinned, address)
     }
 
     /// Batched account lookup served entirely from this pinned snapshot and trie cache,
@@ -22605,24 +22699,8 @@ impl StateView {
         address: Address,
         storage_key: H256,
     ) -> Result<Option<U256>, StoreError> {
-        let reads = self.pinned.reads.as_ref();
-        if let Some(value) = reads.and_then(|reads| reads.slot(&(address, storage_key))) {
-            return Ok(value);
-        }
-        let pinned = &self.pinned;
-        let value = self.store.storage_at_with(
-            pinned.state_root,
-            address,
-            storage_key,
-            pinned.read_view.clone(),
-            pinned.cache.clone(),
-            pinned.last_written.clone(),
-            pinned.storage_flat_trusted,
-        )?;
-        if let Some(reads) = reads {
-            reads.remember_slot((address, storage_key), value);
-        }
-        Ok(value)
+        self.store
+            .storage_at_with_pinned(&self.pinned, address, storage_key)
     }
 }
 

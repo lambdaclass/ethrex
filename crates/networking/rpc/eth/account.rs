@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 
+use bytes::Bytes;
 use serde_json::{Value, value::RawValue};
 use tracing::debug;
 
@@ -7,9 +8,10 @@ use crate::eth::block::run_build;
 use crate::response::{HexQuantity, RpcOutput};
 use crate::rpc::{RawRpcHandler, RpcApiContext, RpcHandler, TypedRpcHandler};
 use crate::types::account_proof::{AccountProof, StorageProof};
-use crate::types::block_identifier::{BlockIdentifierOrHash, BlockTag};
+use crate::types::block_identifier::{BlockIdentifier, BlockIdentifierOrHash, BlockTag};
 use crate::utils::RpcErr;
-use ethrex_common::types::{AccountState, BlockHeader};
+use ethrex_common::constants::EMPTY_KECCAK_HASH;
+use ethrex_common::types::{AccountState, BlockHeader, BlockNumber};
 use ethrex_common::{Address, BigEndianHash, H256, U256, serde_utils};
 use ethrex_storage::StateView;
 
@@ -119,6 +121,106 @@ async fn resolve_state(
     Ok((header, state))
 }
 
+/// Target resolved by [`resolve_state_root`]: keeps the `Arc<BlockHeader>` on `"latest"`
+/// (zero header clone, and preserves the exact header/hash if the state root is unavailable)
+/// or the resolved [`BlockHeader`] for any other selector.
+enum ResolvedStateTarget {
+    Latest(std::sync::Arc<BlockHeader>),
+    Header(Box<BlockHeader>),
+}
+
+impl ResolvedStateTarget {
+    fn number(&self) -> BlockNumber {
+        match self {
+            Self::Latest(h) => h.number,
+            Self::Header(h) => h.number,
+        }
+    }
+
+    fn state_root(&self) -> H256 {
+        match self {
+            Self::Latest(h) => h.state_root,
+            Self::Header(h) => h.state_root,
+        }
+    }
+
+    fn hash(&self) -> H256 {
+        match self {
+            Self::Latest(h) => h.hash(),
+            Self::Header(h) => h.hash(),
+        }
+    }
+}
+
+/// Resolves the target block for a single-key state read without cloning the full
+/// [`BlockHeader`] on the `"latest"` fast path, while preserving the exact resolved
+/// header so unavailable-state errors always name the same block.
+async fn resolve_state_root(
+    context: &RpcApiContext,
+    block: &BlockIdentifierOrHash,
+) -> Result<ResolvedStateTarget, RpcErr> {
+    let storage = &context.storage;
+    if matches!(
+        block,
+        BlockIdentifierOrHash::Identifier(BlockIdentifier::Tag(BlockTag::Latest))
+    ) {
+        return Ok(ResolvedStateTarget::Latest(
+            storage.try_get_latest_block_header()?,
+        ));
+    }
+    let header = match block {
+        BlockIdentifierOrHash::Hash(hash) => storage.get_block_header_by_hash(*hash)?,
+        BlockIdentifierOrHash::Identifier(id) => id.resolve_block_header(storage).await?,
+    };
+    let Some(header) = header else {
+        return Err(block.not_found());
+    };
+    Ok(ResolvedStateTarget::Header(Box::new(header)))
+}
+
+/// Formats the state-unavailable error matching [`resolve_state`] when a pinned state root
+/// is not held by the node, using the exact resolved target header (never re-querying).
+fn state_unavailable_err(context: &RpcApiContext, target: &ResolvedStateTarget) -> RpcErr {
+    match state_is_caught_up(context, target.number()) {
+        Ok(true) => RpcErr::PrunedHistoryUnavailable(format!(
+            "state for block {:#x} is unavailable",
+            target.hash()
+        )),
+        Ok(false) => RpcErr::Internal(format!(
+            "state for block {:#x} is not available yet: the node is syncing",
+            target.hash()
+        )),
+        Err(err) => err,
+    }
+}
+
+/// Encodes `code` directly into a JSON string `"0x..."` in a single allocation.
+fn encode_hex_json_bytes(bytes: &[u8]) -> Bytes {
+    if bytes.is_empty() {
+        return Bytes::from_static(b"\"0x\"");
+    }
+    let hex_len = bytes.len().saturating_mul(2);
+    let mut out = vec![0u8; hex_len + 4];
+    out[0] = b'"';
+    out[1] = b'0';
+    out[2] = b'x';
+    // Exact length guaranteed: `out[3..3 + hex_len]` has length `bytes.len() * 2`.
+    let _ = hex::encode_to_slice(bytes, &mut out[3..3 + hex_len]);
+    out[3 + hex_len] = b'"';
+    Bytes::from(out)
+}
+
+/// Encodes a 32-byte storage value directly into a JSON string `"0x<64 hex>"` on the stack.
+fn encode_h256_json_bytes(value: H256) -> Bytes {
+    let mut buf = [0u8; 68];
+    buf[0] = b'"';
+    buf[1] = b'0';
+    buf[2] = b'x';
+    let _ = hex::encode_to_slice(value.as_bytes(), &mut buf[3..67]);
+    buf[67] = b'"';
+    Bytes::copy_from_slice(&buf)
+}
+
 impl RpcHandler for GetBalanceRequest {
     fn parse(params: &Option<Vec<Box<RawValue>>>) -> Result<GetBalanceRequest, RpcErr> {
         let params = params
@@ -138,7 +240,7 @@ impl RpcHandler for GetBalanceRequest {
         })
     }
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
-        let balance = self.handle_typed(context).await?;
+        let balance = self.handle_typed(&context).await?;
         Ok(Value::String(format!("{:#x}", balance.0)))
     }
 }
@@ -146,17 +248,20 @@ impl RpcHandler for GetBalanceRequest {
 impl TypedRpcHandler for GetBalanceRequest {
     type Output = HexQuantity<U256>;
 
-    async fn handle_typed(&self, context: RpcApiContext) -> Result<HexQuantity<U256>, RpcErr> {
+    async fn handle_typed(&self, context: &RpcApiContext) -> Result<HexQuantity<U256>, RpcErr> {
         debug!(
             "Requested balance of account {} at block {}",
             self.address, self.block
         );
 
-        let (_, state) = resolve_state(&context, &self.block).await?;
-        let balance = state
-            .account_state(self.address)?
-            .map(|acc| acc.balance)
-            .unwrap_or_default();
+        let target = resolve_state_root(context, &self.block).await?;
+        let Some(account) = context
+            .storage
+            .pinned_account_state(target.state_root(), self.address)?
+        else {
+            return Err(state_unavailable_err(context, &target));
+        };
+        let balance = account.map(|acc| acc.balance).unwrap_or_default();
         Ok(HexQuantity(balance))
     }
 }
@@ -180,30 +285,63 @@ impl RpcHandler for GetCodeRequest {
         })
     }
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
-        self.handle_typed(context).await.map(Value::String)
+        self.handle_typed(&context).await.map(Value::String)
     }
 }
 
 impl TypedRpcHandler for GetCodeRequest {
     type Output = String;
 
-    async fn handle_typed(&self, context: RpcApiContext) -> Result<String, RpcErr> {
+    async fn handle_typed(&self, context: &RpcApiContext) -> Result<String, RpcErr> {
         debug!(
             "Requested code of account {} at block {}",
             self.address, self.block
         );
 
-        let (_, state) = resolve_state(&context, &self.block).await?;
-        let code = match state.account_state(self.address)? {
-            Some(account) => context
+        let target = resolve_state_root(context, &self.block).await?;
+        let Some(account) = context
+            .storage
+            .pinned_account_state(target.state_root(), self.address)?
+        else {
+            return Err(state_unavailable_err(context, &target));
+        };
+        let code = match account {
+            Some(account) if account.code_hash != *EMPTY_KECCAK_HASH => context
                 .storage
                 .get_account_code(account.code_hash)?
                 .map(|c| c.code_bytes())
                 .unwrap_or_default(),
-            None => Default::default(),
+            _ => Default::default(),
         };
 
-        Ok(format!("0x{code:x}"))
+        Ok(format!("0x{}", hex::encode(&code)))
+    }
+}
+
+impl RawRpcHandler for GetCodeRequest {
+    async fn handle_raw(&self, context: &RpcApiContext) -> Result<RpcOutput, RpcErr> {
+        debug!(
+            "Requested code of account {} at block {}",
+            self.address, self.block
+        );
+
+        let target = resolve_state_root(context, &self.block).await?;
+        let Some(account) = context
+            .storage
+            .pinned_account_state(target.state_root(), self.address)?
+        else {
+            return Err(state_unavailable_err(context, &target));
+        };
+        let encoded = match account {
+            Some(account) if account.code_hash != *EMPTY_KECCAK_HASH => {
+                match context.storage.get_account_code(account.code_hash)? {
+                    Some(code) => encode_hex_json_bytes(&code.code_bytes()),
+                    None => Bytes::from_static(b"\"0x\""),
+                }
+            }
+            _ => Bytes::from_static(b"\"0x\""),
+        };
+        Ok(RpcOutput::Raw(encoded))
     }
 }
 
@@ -228,25 +366,51 @@ impl RpcHandler for GetStorageAtRequest {
         })
     }
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
-        self.handle_typed(context).await.map(Value::String)
+        self.handle_typed(&context).await.map(Value::String)
     }
 }
 
 impl TypedRpcHandler for GetStorageAtRequest {
     type Output = String;
 
-    async fn handle_typed(&self, context: RpcApiContext) -> Result<String, RpcErr> {
+    async fn handle_typed(&self, context: &RpcApiContext) -> Result<String, RpcErr> {
         debug!(
             "Requested storage slot {} of account {} at block {}",
             self.storage_slot, self.address, self.block
         );
 
-        let (_, state) = resolve_state(&context, &self.block).await?;
-        let storage_value = state
-            .storage_at(self.address, self.storage_slot)?
-            .unwrap_or_default();
-        let storage_value = H256::from_uint(&storage_value);
+        let target = resolve_state_root(context, &self.block).await?;
+        let Some(slot) = context.storage.pinned_storage_at(
+            target.state_root(),
+            self.address,
+            self.storage_slot,
+        )?
+        else {
+            return Err(state_unavailable_err(context, &target));
+        };
+        let storage_value = H256::from_uint(&slot.unwrap_or_default());
         Ok(format!("{storage_value:#x}"))
+    }
+}
+
+impl RawRpcHandler for GetStorageAtRequest {
+    async fn handle_raw(&self, context: &RpcApiContext) -> Result<RpcOutput, RpcErr> {
+        debug!(
+            "Requested storage slot {} of account {} at block {}",
+            self.storage_slot, self.address, self.block
+        );
+
+        let target = resolve_state_root(context, &self.block).await?;
+        let Some(slot) = context.storage.pinned_storage_at(
+            target.state_root(),
+            self.address,
+            self.storage_slot,
+        )?
+        else {
+            return Err(state_unavailable_err(context, &target));
+        };
+        let storage_value = H256::from_uint(&slot.unwrap_or_default());
+        Ok(RpcOutput::Raw(encode_h256_json_bytes(storage_value)))
     }
 }
 
@@ -269,7 +433,7 @@ impl RpcHandler for GetTransactionCountRequest {
         })
     }
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
-        let nonce = self.handle_typed(context).await?;
+        let nonce = self.handle_typed(&context).await?;
         Ok(Value::String(format!("0x{:x}", nonce.0)))
     }
 }
@@ -277,7 +441,7 @@ impl RpcHandler for GetTransactionCountRequest {
 impl TypedRpcHandler for GetTransactionCountRequest {
     type Output = HexQuantity;
 
-    async fn handle_typed(&self, context: RpcApiContext) -> Result<HexQuantity, RpcErr> {
+    async fn handle_typed(&self, context: &RpcApiContext) -> Result<HexQuantity, RpcErr> {
         debug!(
             "Requested nonce of account {} at block {}",
             self.address, self.block
@@ -285,11 +449,14 @@ impl TypedRpcHandler for GetTransactionCountRequest {
 
         // Resolve the nonce for the requested block first. For the `Pending` tag
         // this resolves to the latest block.
-        let (_, state) = resolve_state(&context, &self.block).await?;
-        let account_nonce = state
-            .account_state(self.address)?
-            .map(|acc| acc.nonce)
-            .unwrap_or_default();
+        let target = resolve_state_root(context, &self.block).await?;
+        let Some(account) = context
+            .storage
+            .pinned_account_state(target.state_root(), self.address)?
+        else {
+            return Err(state_unavailable_err(context, &target));
+        };
+        let account_nonce = account.map(|acc| acc.nonce).unwrap_or_default();
 
         // For `Pending`, the mempool may advance the nonce past the on-chain
         // value, but it must never report a value below it. Stale txs left in
@@ -370,11 +537,8 @@ impl RpcHandler for GetProofRequest {
 }
 
 impl RawRpcHandler for GetProofRequest {
-    async fn handle_raw(&self, context: RpcApiContext) -> Result<RpcOutput, RpcErr> {
-        self.prove(&context, |account_proof| {
-            RpcOutput::serialize(account_proof)
-        })
-        .await
+    async fn handle_raw(&self, context: &RpcApiContext) -> Result<RpcOutput, RpcErr> {
+        self.prove(context, RpcOutput::serialize).await
     }
 }
 
@@ -501,7 +665,7 @@ impl RpcHandler for GetStorageValuesRequest {
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
-        let result = self.handle_typed(context).await?;
+        let result = self.handle_typed(&context).await?;
         serde_json::to_value(result).map_err(|error| RpcErr::Internal(error.to_string()))
     }
 }
@@ -512,7 +676,7 @@ impl TypedRpcHandler for GetStorageValuesRequest {
 
     async fn handle_typed(
         &self,
-        context: RpcApiContext,
+        context: &RpcApiContext,
     ) -> Result<BTreeMap<String, Vec<String>>, RpcErr> {
         debug!(
             "Requested storage values for {} accounts at block {}",
@@ -524,7 +688,7 @@ impl TypedRpcHandler for GetStorageValuesRequest {
         // if the chain reorged mid-request, read the canonical block instead of the
         // one a hash names, and answer zeros for a block above the head or whose
         // state is not held.
-        let (_, state) = resolve_state(&context, &self.block).await?;
+        let (_, state) = resolve_state(context, &self.block).await?;
         let mut result = BTreeMap::new();
         for (address, slots) in &self.requests {
             let mut values = Vec::with_capacity(slots.len());
@@ -1247,7 +1411,7 @@ mod tests {
                     crate::types::block_identifier::BlockIdentifier::Number(0),
                 ),
             );
-            let RpcOutput::Raw(raw) = request.handle_raw(context.clone()).await.unwrap() else {
+            let RpcOutput::Raw(raw) = request.handle_raw(&context).await.unwrap() else {
                 panic!("expected a serialized result");
             };
             let served: Value = serde_json::from_slice(&raw).unwrap();
@@ -1279,5 +1443,44 @@ mod tests {
                 assert_eq!(entry["value"], serde_json::json!(slot.value));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn raw_code_and_storage_match_typed_handlers() {
+        let storage = crate::test_utils::setup_store().await;
+        let context = crate::test_utils::context_without_p2p(storage);
+        let funded =
+            Address::from_slice(&hex::decode("3f1eae7d46d88f08fc2f8ed27fcb2ab183eb2d0e").unwrap());
+        for address in [funded, Address::repeat_byte(0x5a)] {
+            let code_req = GetCodeRequest {
+                address,
+                block: BlockIdentifierOrHash::default(),
+            };
+            let RpcOutput::Raw(raw_code) = code_req.handle_raw(&context).await.unwrap() else {
+                panic!("expected raw code output");
+            };
+            let parsed_code: Value = serde_json::from_slice(&raw_code).unwrap();
+            assert_eq!(parsed_code, code_req.handle(context.clone()).await.unwrap());
+
+            let stor_req = GetStorageAtRequest {
+                address,
+                storage_slot: H256::zero(),
+                block: BlockIdentifierOrHash::default(),
+            };
+            let RpcOutput::Raw(raw_stor) = stor_req.handle_raw(&context).await.unwrap() else {
+                panic!("expected raw storage output");
+            };
+            let parsed_stor: Value = serde_json::from_slice(&raw_stor).unwrap();
+            assert_eq!(parsed_stor, stor_req.handle(context.clone()).await.unwrap());
+        }
+        assert_eq!(encode_hex_json_bytes(&[]).as_ref(), b"\"0x\"");
+        assert_eq!(
+            encode_hex_json_bytes(&[0x60, 0x00, 0xde, 0xad]).as_ref(),
+            b"\"0x6000dead\""
+        );
+        assert_eq!(
+            encode_h256_json_bytes(H256::from_low_u64_be(0x2a)).as_ref(),
+            format!("\"{:#x}\"", H256::from_low_u64_be(0x2a)).as_bytes()
+        );
     }
 }

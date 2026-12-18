@@ -32,7 +32,7 @@ impl RpcHandler for ExecutionWitnessByBlockHashRequest {
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
-        output_into_value(self.handle_raw(context).await?)
+        output_into_value(self.handle_raw(&context).await?)
     }
 }
 
@@ -40,7 +40,7 @@ impl RawRpcHandler for ExecutionWitnessByBlockHashRequest {
     /// A witness kept in memory is answered before any await; any other is read, waited for
     /// or built in a boxed future, which reads the block's header only to find the witness in
     /// the database.
-    async fn handle_raw(&self, context: RpcApiContext) -> Result<RpcOutput, RpcErr> {
+    async fn handle_raw(&self, context: &RpcApiContext) -> Result<RpcOutput, RpcErr> {
         if let Some(json) = context.storage.witness_cache().get(&self.block_hash) {
             return Ok(RpcOutput::Raw(json));
         }
@@ -49,7 +49,7 @@ impl RawRpcHandler for ExecutionWitnessByBlockHashRequest {
                 "Requested execution witness for block hash: {:?}",
                 self.block_hash
             );
-            block_witness_json(&context, None, self.block_hash)
+            block_witness_json(context, None, self.block_hash)
                 .await
                 .map(RpcOutput::Raw)
         })
