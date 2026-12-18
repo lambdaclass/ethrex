@@ -1,0 +1,20 @@
+Invariant: KEY-002
+Test: default_account::key_rotation_requires_current_and_new_proofs
+Profiles: tco
+Expect: KEY-002
+Mutation: The set-key operation does not prove the current key.
+
+diff --git a/crates/vm/levm/src/opcode_handlers/frame_tx.rs b/crates/vm/levm/src/opcode_handlers/frame_tx.rs
+index 73ed26c..f976a70 100644
+--- a/crates/vm/levm/src/opcode_handlers/frame_tx.rs
++++ b/crates/vm/levm/src/opcode_handlers/frame_tx.rs
+@@ -661,9 +661,6 @@ fn execute_default_set_key(
+         return Err(InternalError::Slicing.into());
+     };
+     let verifier = Address::from_slice(verifier);
+-    if proves_account_key(vm, sender)? != Some(true) {
+-        return Ok(false);
+-    }
+     let ctx = frame_context(vm)?;
+     if !ctx.tx.proves_key(&ctx.sig_hash_40, verifier, key) {
+         return Ok(false);

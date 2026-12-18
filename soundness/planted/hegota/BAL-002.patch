@@ -1,0 +1,19 @@
+Invariant: BAL-002
+Test: registration::amsterdam_has_no_system_item_allowance
+Profiles: tco
+Expect: BAL-002
+Mutation: The system item allowance applies from Amsterdam.
+
+diff --git a/crates/common/validation.rs b/crates/common/validation.rs
+index 8b1ca95..5cc0e73 100644
+--- a/crates/common/validation.rs
++++ b/crates/common/validation.rs
+@@ -599,7 +599,7 @@ pub fn max_bal_items(header: &BlockHeader, chain_config: &ChainConfig) -> u64 {
+ 
+     let paid_items = header.gas_limit / BAL_ITEM_COST;
+     // The same fork gate as the EIP-8483 dequeue system calls.
+-    if chain_config.fork(header.timestamp) >= Fork::Hegota {
++    if chain_config.fork(header.timestamp) >= Fork::Amsterdam {
+         paid_items.saturating_add(BAL_SYSTEM_ITEMS)
+     } else {
+         paid_items

@@ -1,0 +1,19 @@
+Invariant: RBK-005
+Test: rollback::reverted_storage_is_cold_but_bal_read_remains
+Profiles: tco
+Expect: RBK-005
+Mutation: A reverted call restores the substate without the warmth kept in the database.
+
+diff --git a/crates/vm/levm/src/opcode_handlers/system.rs b/crates/vm/levm/src/opcode_handlers/system.rs
+index e814fd8..d396d44 100644
+--- a/crates/vm/levm/src/opcode_handlers/system.rs
++++ b/crates/vm/levm/src/opcode_handlers/system.rs
+@@ -2174,7 +2174,7 @@ impl<'a> VM<'a> {
+             }
+         } else {
+             if self.substate.backup_depth() > 0 {
+-                self.revert_substate_backup();
++                self.substate.revert_backup();
+             } else if let Some(saved_refund) = self.root_revert_refunded_gas {
+                 self.substate.refunded_gas = saved_refund;
+                 self.substate.clear_selfdestruct_set();

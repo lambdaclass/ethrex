@@ -1,0 +1,20 @@
+Invariant: DEL-002
+Test: delegation::constructor_pending_indicator_rejects_runtime_bytes
+Profiles: tco
+Expect: DEL-002
+Mutation: A creation with a pending indicator deposits it even though it returned code.
+
+diff --git a/crates/vm/levm/src/execution_handlers.rs b/crates/vm/levm/src/execution_handlers.rs
+index 78897ba..8b77416 100644
+--- a/crates/vm/levm/src/execution_handlers.rs
++++ b/crates/vm/levm/src/execution_handlers.rs
+@@ -58,9 +58,6 @@ impl<'a> VM<'a> {
+                 None
+             };
+             let validate_create = match pending_delegate {
+-                Some(_) if !self.current_call_frame.output.is_empty() => {
+-                    Err(ExceptionalHalt::SelfDelegatePendingWithReturnedCode.into())
+-                }
+                 Some(_) => self.charge_code_deposit(DELEGATION_INDICATOR_LENGTH),
+                 None => self.validate_contract_creation(),
+             };

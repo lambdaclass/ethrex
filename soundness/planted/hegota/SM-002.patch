@@ -1,0 +1,21 @@
+Invariant: SM-002
+Test: dispatch::a_report_is_never_produced_for_an_unpaid_transaction
+Profiles: tco
+Expect: SM-002
+Mutation: A frame transaction without a payer settles as paid by its sender.
+
+diff --git a/crates/vm/levm/src/vm.rs b/crates/vm/levm/src/vm.rs
+index 9338455..c845ff1 100644
+--- a/crates/vm/levm/src/vm.rs
++++ b/crates/vm/levm/src/vm.rs
+@@ -3652,9 +3652,7 @@ impl<'a> VM<'a> {
+                 "missing frame tx context".to_string(),
+             ))
+         })?;
+-        let Some(payer) = ctx.payer_address else {
+-            return Err(invalid());
+-        };
++        let payer = ctx.payer_address.unwrap_or(sender);
+ 
+         // EIP-8141 §Transaction settlement.
+         let mut unused_gas: u64 = 0;

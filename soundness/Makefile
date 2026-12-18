@@ -1,5 +1,5 @@
 SHELL := /usr/bin/env bash
-.PHONY: help fmt-check drift-guard tla bounded-proofs kani parallel-equiv backend-equiv vopr vopr-sweep vopr-sim vopr-soak planted hegota unsafe-inventory miri fuzz-diff clippy check-all
+.PHONY: help fmt-check drift-guard tla bounded-proofs kani parallel-equiv backend-equiv vopr vopr-sweep vopr-sim vopr-soak planted hegota hegota-planted unsafe-inventory miri fuzz-diff clippy check-all
 
 ROOT_DIR := $(abspath $(CURDIR)/..)
 MANIFEST := $(CURDIR)/Cargo.toml
@@ -46,11 +46,12 @@ help:
 	@echo "  vopr-soak         Run 200-seed release ethrex-vopr soak + planted-bug + determinism verification"
 	@echo "  planted           Run isolated planted-bug mutation checks proving tests kill 21 injected regressions (incl. 3 TLC mutants; set REQUIRE_TLC=1)"
 	@echo "  hegota            Run every Hegota invariant of invariants.toml under the tail-call and the portable dispatcher"
+	@echo "  hegota-planted    Run the Hegota kill matrix: every planted/hegota patch must be killed by its invariant test"
 	@echo "  clippy            Run clippy -D warnings across all soundness targets"
 	@echo "  unsafe-inventory  Verify .github/unsafe-inventory.txt matches crates/"
 	@echo "  miri              Run repo Miri suite (.github/scripts/miri.sh)"
 	@echo "  fuzz-diff         Opt-in wrapper for upstream fuzz-diff planted check (requires ALLOW_IN_PLACE_MUTATION=1; not part of check-all)"
-	@echo "  check-all         Run fmt-check, drift-guard, tla, parallel-equiv, backend-equiv, vopr, vopr-sim, planted, hegota, and clippy"
+	@echo "  check-all         Run fmt-check, drift-guard, tla, parallel-equiv, backend-equiv, vopr, vopr-sim, planted, hegota, hegota-planted, and clippy"
 
 fmt-check:
 	@$(TOOLCHAIN_ENV); cargo fmt --manifest-path "$(MANIFEST)" -p ethrex-soundness-drift-guard -p ethrex-soundness-tla -p ethrex-soundness-parallel-equiv -p ethrex-soundness-backend-equiv -p ethrex-soundness-vopr -p ethrex-soundness-kani -p ethrex-soundness-hegota --check
@@ -368,6 +369,9 @@ hegota:
 		echo "hegota ($$profile): $$(printf '%s\n' $$tests | wc -l | tr -d ' ') invariant tests passed"; \
 	done
 
+hegota-planted:
+	@bash "$(CURDIR)/planted/check_hegota.sh"
+
 clippy:
 	@$(TOOLCHAIN_ENV); cargo clippy --locked --manifest-path "$(MANIFEST)" --all-targets -- -D warnings
 
@@ -388,4 +392,4 @@ fuzz-diff:
 		echo "fuzz-diff planted check script not found"; exit 1; \
 	fi
 
-check-all: fmt-check drift-guard tla bounded-proofs parallel-equiv backend-equiv vopr vopr-sim planted hegota clippy
+check-all: fmt-check drift-guard tla bounded-proofs parallel-equiv backend-equiv vopr vopr-sim planted hegota hegota-planted clippy

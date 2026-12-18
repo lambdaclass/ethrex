@@ -1,0 +1,19 @@
+Invariant: KEY-003
+Test: default_account::key_layout_boundary_and_unused_third_word
+Profiles: tco
+Expect: KEY-003
+Mutation: A stored 43-byte key is read as three words.
+
+diff --git a/crates/vm/levm/src/opcode_handlers/frame_tx.rs b/crates/vm/levm/src/opcode_handlers/frame_tx.rs
+index 73ed26c..0fc4633 100644
+--- a/crates/vm/levm/src/opcode_handlers/frame_tx.rs
++++ b/crates/vm/levm/src/opcode_handlers/frame_tx.rs
+@@ -540,7 +540,7 @@ fn read_stored_key(vm: &mut VM<'_>) -> Result<Option<(Address, Vec<u8>)>, VMErro
+     if !(PROOF_CLAIM_FIELD_MIN_LENGTH..=PROOF_CLAIM_FIELD_MAX_LENGTH).contains(&key_length) {
+         return Ok(None);
+     }
+-    if key_length > KEY_TWO_WORD_MAX_LENGTH {
++    if key_length >= KEY_TWO_WORD_MAX_LENGTH {
+         data.extend_from_slice(&native_sload(vm, key_slot(2))?);
+     }
+     let key = data

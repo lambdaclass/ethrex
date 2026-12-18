@@ -1,0 +1,19 @@
+Invariant: CLM-005
+Test: claims::hasclaim_preserves_verifier_high_bits
+Profiles: tco
+Expect: CLM-005
+Mutation: HASCLAIM truncates the verifier word to its low 20 bytes.
+
+diff --git a/crates/vm/levm/src/opcode_handlers/frame_tx.rs b/crates/vm/levm/src/opcode_handlers/frame_tx.rs
+index 73ed26c..f8262f8 100644
+--- a/crates/vm/levm/src/opcode_handlers/frame_tx.rs
++++ b/crates/vm/levm/src/opcode_handlers/frame_tx.rs
+@@ -403,7 +403,7 @@ impl OpcodeHandler for OpHasClaimHandler {
+             query.claim.len() == length
+                 && ctx.tx.proves_claim(
+                     &ctx.sig_hash_40,
+-                    H256(verifier.to_big_endian()),
++                    H256::from(word_to_address(verifier)),
+                     &query.resolve(&ctx.sig_hash_40),
+                 )
+         });

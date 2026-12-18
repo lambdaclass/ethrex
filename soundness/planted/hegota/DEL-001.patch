@@ -1,0 +1,19 @@
+Invariant: DEL-001
+Test: delegation::constructor_delegatecall_and_callcode_keep_authority
+Profiles: tco
+Expect: DEL-001
+Mutation: CALL, not DELEGATECALL or CALLCODE, keeps the construction context.
+
+diff --git a/crates/vm/levm/src/opcode_handlers/system.rs b/crates/vm/levm/src/opcode_handlers/system.rs
+index e814fd8..5add6c4 100644
+--- a/crates/vm/levm/src/opcode_handlers/system.rs
++++ b/crates/vm/levm/src/opcode_handlers/system.rs
+@@ -1814,7 +1814,7 @@ impl<'a> VM<'a> {
+             // EIP-7851: `DELEGATECALL` and `CALLCODE` keep executing as the account
+             // being created, so they keep its construction context.
+             new_call_frame.is_creating_authority =
+-                keeps_construction && self.current_call_frame.is_creating_authority;
++                !keeps_construction && self.current_call_frame.is_creating_authority;
+ 
+             self.add_callframe(new_call_frame);
+ 

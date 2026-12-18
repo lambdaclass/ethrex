@@ -1,0 +1,19 @@
+Invariant: CLM-007
+Test: claims::leansphincs_exact_wire_and_gas_boundary
+Profiles: tco
+Expect: CLM-007 the claim held one gas short
+Mutation: The leanSPHINCS verifier costs 23,499 gas instead of 23,500.
+
+diff --git a/crates/common/types/transaction.rs b/crates/common/types/transaction.rs
+index 16d819b..936297a 100644
+--- a/crates/common/types/transaction.rs
++++ b/crates/common/types/transaction.rs
+@@ -3929,7 +3929,7 @@ pub const FRAME_TX_PROTOCOL_VERIFIERS: [Address; 2] =
+ /// Gas the `SECP256K1_VERIFIER` protocol verifier costs on every input.
+ pub const SECP256K1_VERIFIER_GAS: u64 = 3000;
+ /// Gas the `LEANSPHINCS_VERIFIER` protocol verifier costs on every input.
+-pub const LEANSPHINCS_VERIFIER_GAS: u64 = 23_500;
++pub const LEANSPHINCS_VERIFIER_GAS: u64 = 23_499;
+ /// EIP-8141 §Mempool `MAX_VERIFY_GAS`: the maximum gas a public-mempool node
+ /// should expend simulating the validation prefix, including its proof frames.
+ /// Their `limits.execution` count against this budget (rule 6), so a frame tx

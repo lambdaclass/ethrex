@@ -1,0 +1,21 @@
+Invariant: RBK-004
+Test: rollback::failed_batch_tail_is_skipped_without_a_checkpoint
+Profiles: tco
+Expect: RBK-004
+Mutation: Only the first frame of a failed batch's tail is skipped.
+
+diff --git a/crates/vm/levm/src/vm.rs b/crates/vm/levm/src/vm.rs
+index 9338455..db6e97a 100644
+--- a/crates/vm/levm/src/vm.rs
++++ b/crates/vm/levm/src/vm.rs
+@@ -3535,9 +3535,7 @@ impl<'a> VM<'a> {
+                     0,
+                     Vec::new(),
+                 ));
+-                if !has_batch_flag {
+-                    skip_batch = false;
+-                }
++                skip_batch = false;
+                 continue;
+             }
+ 

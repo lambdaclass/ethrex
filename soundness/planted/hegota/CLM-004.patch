@@ -1,0 +1,18 @@
+Invariant: CLM-004
+Test: claims::hasclaim_invalid_length_never_expands_memory
+Profiles: tco
+Expect: CLM-004
+Mutation: HASCLAIM converts its offset before rejecting an out-of-range length.
+
+diff --git a/crates/vm/levm/src/opcode_handlers/frame_tx.rs b/crates/vm/levm/src/opcode_handlers/frame_tx.rs
+index 73ed26c..d8c58dd 100644
+--- a/crates/vm/levm/src/opcode_handlers/frame_tx.rs
++++ b/crates/vm/levm/src/opcode_handlers/frame_tx.rs
+@@ -377,6 +377,7 @@ impl OpcodeHandler for OpHasClaimHandler {
+         let [verifier, offset, length] = *vm.current_call_frame.stack.pop()?;
+         frame_context(vm)?;
+ 
++        size_offset_to_usize(length, offset)?;
+         let claim_lengths = U256::from(PROOF_CLAIM_MIN_LENGTH)..=U256::from(PROOF_CLAIM_MAX_LENGTH);
+         if !claim_lengths.contains(&length) {
+             vm.current_call_frame

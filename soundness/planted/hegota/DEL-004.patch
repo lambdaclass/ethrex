@@ -1,0 +1,20 @@
+Invariant: DEL-004
+Test: delegation::nested_creation_consumes_only_own_pending_indicator
+Profiles: tco
+Expect: DEL-004
+Mutation: Consuming one pending indicator drops every other pending one.
+
+diff --git a/crates/vm/levm/src/vm.rs b/crates/vm/levm/src/vm.rs
+index 9338455..5a0b37c 100644
+--- a/crates/vm/levm/src/vm.rs
++++ b/crates/vm/levm/src/vm.rs
+@@ -804,8 +804,7 @@ impl Substate {
+     pub(crate) fn consume_pending_delegation(&mut self, authority: Address) -> Option<Address> {
+         let delegate = self.pending_delegate(authority)?;
+         self.clean_in_pool = false;
+-        self.pending_delegations
+-            .push(PendingDelegationOp::Consume(authority));
++        self.pending_delegations.clear();
+         Some(delegate)
+     }
+ 

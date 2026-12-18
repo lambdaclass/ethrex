@@ -1,0 +1,19 @@
+Invariant: KEY-005
+Test: default_account::native_sstore_obeys_stipend_and_read_order
+Profiles: tco
+Expect: KEY-005
+Mutation: SSTORE runs with only the 2,300-gas stipend left.
+
+diff --git a/crates/vm/levm/src/opcode_handlers/stack_memory_storage_flow.rs b/crates/vm/levm/src/opcode_handlers/stack_memory_storage_flow.rs
+index bc296d4..64af7ad 100644
+--- a/crates/vm/levm/src/opcode_handlers/stack_memory_storage_flow.rs
++++ b/crates/vm/levm/src/opcode_handlers/stack_memory_storage_flow.rs
+@@ -494,7 +494,7 @@ impl OpcodeHandler for OpSStoreHandler {
+             };
+             let sstore_stipend_floor = u64::try_from(SSTORE_STIPEND)
+                 .map_err(|_| InternalError::TypeConversion)?
+-                .checked_add(1)
++                .checked_add(0)
+                 .ok_or(InternalError::Overflow)?;
+             vm.current_call_frame
+                 .check_gas(access_cost.max(sstore_stipend_floor))?;

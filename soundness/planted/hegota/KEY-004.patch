@@ -1,0 +1,21 @@
+Invariant: KEY-004
+Test: default_account::enabled_indicator_has_no_code_growth_charge
+Profiles: tco
+Expect: KEY-004
+Mutation: Replacing an existing indicator is charged the 23 bytes of a new one.
+
+diff --git a/crates/vm/levm/src/opcode_handlers/frame_tx.rs b/crates/vm/levm/src/opcode_handlers/frame_tx.rs
+index 73ed26c..42fb532 100644
+--- a/crates/vm/levm/src/opcode_handlers/frame_tx.rs
++++ b/crates/vm/levm/src/opcode_handlers/frame_tx.rs
+@@ -593,9 +593,7 @@ fn write_sender_indicator(
+     }
+     vm.current_call_frame
+         .increase_consumed_gas(gas_cost::SETSELFDELEGATE_WRITE_GAS)?;
+-    if vm.db.get_account_code(sender)?.is_empty() {
+-        vm.increase_state_gas(vm.state_gas_auth_base)?;
+-    }
++    vm.increase_state_gas(vm.state_gas_auth_base)?;
+     vm.set_ecdsa_disabled_delegation(sender, delegate)
+ }
+ 

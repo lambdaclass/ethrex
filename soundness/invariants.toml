@@ -2,7 +2,8 @@
 #
 # Each invariant is one test of `package`, `test = "<target>::<function>"`, run in
 # each of `profiles`: `tco` is the tail-call dispatcher the node ships, `portable`
-# is `--no-default-features`.
+# is `--no-default-features`. `mutation`, when present, is the planted regression
+# `planted/check_hegota.sh` requires the test to kill, failing with `diagnostic`.
 
 [[invariant]]
 id = "CLM-001"
@@ -11,6 +12,8 @@ statement = "A claim opens with k and m, each 32 to 64, holds all 2 + k + m byte
 package = "ethrex-soundness-hegota"
 test = "claims::claim_header_bounds_and_nonzero_key"
 profiles = ["tco", "portable"]
+mutation = "planted/hegota/CLM-001.patch"
+diagnostic = "CLM-001"
 
 [[invariant]]
 id = "CLM-002"
@@ -19,6 +22,8 @@ statement = "The 40-byte signature hash is SHAKE256(0x06 || rlp(elided_tx), 40) 
 package = "ethrex-soundness-hegota"
 test = "claims::shake320_matches_elided_rlp_vectors"
 profiles = ["tco", "portable"]
+mutation = "planted/hegota/CLM-002.patch"
+diagnostic = "CLM-002"
 
 [[invariant]]
 id = "CLM-003"
@@ -27,6 +32,8 @@ statement = "HASCLAIM resolves a zero message of 32 or 40 bytes to the signature
 package = "ethrex-soundness-hegota"
 test = "claims::hasclaim_zero_message_resolves_both_lengths"
 profiles = ["tco", "portable"]
+mutation = "planted/hegota/CLM-003.patch"
+diagnostic = "CLM-003"
 
 [[invariant]]
 id = "CLM-004"
@@ -35,6 +42,8 @@ statement = "A length outside 66 to 130 costs 3 gas, pushes 0 and neither conver
 package = "ethrex-soundness-hegota"
 test = "claims::hasclaim_invalid_length_never_expands_memory"
 profiles = ["tco", "portable"]
+mutation = "planted/hegota/CLM-004.patch"
+diagnostic = "CLM-004"
 
 [[invariant]]
 id = "CLM-005"
@@ -43,6 +52,8 @@ statement = "HASCLAIM compares the whole 32-byte verifier word, so a word with b
 package = "ethrex-soundness-hegota"
 test = "claims::hasclaim_preserves_verifier_high_bits"
 profiles = ["tco", "portable"]
+mutation = "planted/hegota/CLM-005.patch"
+diagnostic = "CLM-005"
 
 [[invariant]]
 id = "CLM-006"
@@ -51,6 +62,8 @@ statement = "Replacing a proof keeps the signature hash and changes the identify
 package = "ethrex-soundness-hegota"
 test = "claims::proof_replacement_preserves_signing_changes_identity"
 profiles = ["tco", "portable"]
+mutation = "planted/hegota/CLM-006.patch"
+diagnostic = "CLM-006"
 
 [[invariant]]
 id = "CLM-007"
@@ -59,6 +72,8 @@ statement = "The leanSPHINCS verifier takes a [40, 40] header, exactly 6,854 byt
 package = "ethrex-soundness-hegota"
 test = "claims::leansphincs_exact_wire_and_gas_boundary"
 profiles = ["tco", "portable"]
+mutation = "planted/hegota/CLM-007.patch"
+diagnostic = "CLM-007"
 
 [[invariant]]
 id = "CLM-008"
@@ -67,6 +82,8 @@ statement = "TXPARAM 0x08 and 0x10 are not parameters and halt."
 package = "ethrex-soundness-hegota"
 test = "claims::txparam_removed_selectors_halt"
 profiles = ["tco", "portable"]
+mutation = "planted/hegota/CLM-008.patch"
+diagnostic = "CLM-008"
 
 [[invariant]]
 id = "CLM-009"
@@ -83,6 +100,8 @@ statement = "A payment approval increments the sender's nonce, creating a sender
 package = "ethrex-soundness-hegota"
 test = "rollback::created_sender_cannot_replay_sponsored_transaction"
 profiles = ["tco", "portable"]
+mutation = "planted/hegota/NON-001.patch"
+diagnostic = "NON-001"
 
 [[invariant]]
 id = "NON-002"
@@ -91,6 +110,8 @@ statement = "A sender created by its deploy frame and paying for itself ends at 
 package = "ethrex-soundness-hegota"
 test = "rollback::selfpaid_created_sender_retains_nonce_two"
 profiles = ["tco", "portable"]
+mutation = "planted/hegota/NON-002.patch"
+diagnostic = "NON-002"
 
 [[invariant]]
 id = "NON-003"
@@ -99,6 +120,8 @@ statement = "A payment approval at nonce 2^64 - 1 is refused before any of its e
 package = "ethrex-soundness-hegota"
 test = "rollback::payment_nonce_ceiling_never_wraps"
 profiles = ["tco", "portable"]
+mutation = "planted/hegota/NON-003.patch"
+diagnostic = "NON-003"
 
 [[invariant]]
 id = "RBK-001"
@@ -107,6 +130,8 @@ statement = "In a frame transaction SELFDESTRUCT reverts its call frame with emp
 package = "ethrex-soundness-hegota"
 test = "rollback::selfdestruct_reverts_before_static_stack_and_gas"
 profiles = ["tco", "portable"]
+mutation = "planted/hegota/RBK-001.patch"
+diagnostic = "RBK-001"
 
 [[invariant]]
 id = "RBK-002"
@@ -115,6 +140,8 @@ statement = "A call that halts exceptionally takes back the approvals made under
 package = "ethrex-soundness-hegota"
 test = "rollback::exceptional_halt_restores_nested_approval"
 profiles = ["tco", "portable"]
+mutation = "planted/hegota/RBK-002.patch"
+diagnostic = "RBK-002"
 
 [[invariant]]
 id = "RBK-003"
@@ -131,6 +158,8 @@ statement = "Every frame of the tail of a failed atomic batch is skipped: it doe
 package = "ethrex-soundness-hegota"
 test = "rollback::failed_batch_tail_is_skipped_without_a_checkpoint"
 profiles = ["tco", "portable"]
+mutation = "planted/hegota/RBK-004.patch"
+diagnostic = "RBK-004"
 
 [[invariant]]
 id = "RBK-005"
@@ -139,6 +168,8 @@ statement = "A reverted frame leaves its storage slots cold but its reads in the
 package = "ethrex-soundness-hegota"
 test = "rollback::reverted_storage_is_cold_but_bal_read_remains"
 profiles = ["tco", "portable"]
+mutation = "planted/hegota/RBK-005.patch"
+diagnostic = "RBK-005"
 
 [[invariant]]
 id = "RBK-006"
@@ -147,6 +178,8 @@ statement = "A transaction a late VERIFY frame invalidates leaves no state, nonc
 package = "ethrex-soundness-hegota"
 test = "rollback::invalid_late_verify_restores_entire_transaction"
 profiles = ["tco", "portable"]
+mutation = "planted/hegota/RBK-006.patch"
+diagnostic = "RBK-006"
 
 [[invariant]]
 id = "KEY-001"
@@ -155,6 +188,8 @@ statement = "A target delegated to DEFAULT_ACCOUNT runs the default code nativel
 package = "ethrex-soundness-hegota"
 test = "default_account::native_default_dispatch_never_accesses_delegate"
 profiles = ["tco", "portable"]
+mutation = "planted/hegota/KEY-001.patch"
+diagnostic = "KEY-001"
 
 [[invariant]]
 id = "KEY-002"
@@ -163,6 +198,8 @@ statement = "The set-key operation needs proofs of both the current key and the 
 package = "ethrex-soundness-hegota"
 test = "default_account::key_rotation_requires_current_and_new_proofs"
 profiles = ["tco", "portable"]
+mutation = "planted/hegota/KEY-002.patch"
+diagnostic = "KEY-002"
 
 [[invariant]]
 id = "KEY-003"
@@ -171,6 +208,8 @@ statement = "A key of up to 43 bytes takes two storage words and a longer one th
 package = "ethrex-soundness-hegota"
 test = "default_account::key_layout_boundary_and_unused_third_word"
 profiles = ["tco", "portable"]
+mutation = "planted/hegota/KEY-003.patch"
+diagnostic = "KEY-003"
 
 [[invariant]]
 id = "KEY-004"
@@ -179,6 +218,8 @@ statement = "Replacing an existing delegation indicator is not charged as code g
 package = "ethrex-soundness-hegota"
 test = "default_account::enabled_indicator_has_no_code_growth_charge"
 profiles = ["tco", "portable"]
+mutation = "planted/hegota/KEY-004.patch"
+diagnostic = "KEY-004"
 
 [[invariant]]
 id = "KEY-005"
@@ -187,6 +228,8 @@ statement = "The native key writes are SSTOREs: each needs more than the 2,300-g
 package = "ethrex-soundness-hegota"
 test = "default_account::native_sstore_obeys_stipend_and_read_order"
 profiles = ["tco", "portable"]
+mutation = "planted/hegota/KEY-005.patch"
+diagnostic = "KEY-005"
 
 [[invariant]]
 id = "KEY-006"
@@ -195,6 +238,8 @@ statement = "A set-key frame that halts on a key write is charged its whole budg
 package = "ethrex-soundness-hegota"
 test = "default_account::failed_key_word_restores_first_and_indicator"
 profiles = ["tco", "portable"]
+mutation = "planted/hegota/KEY-006.patch"
+diagnostic = "KEY-006"
 
 [[invariant]]
 id = "KEY-007"
@@ -203,6 +248,8 @@ statement = "The set-delegate operation rejects the zero address and DEFAULT_ACC
 package = "ethrex-soundness-hegota"
 test = "default_account::set_delegate_rejects_default_account"
 profiles = ["tco", "portable"]
+mutation = "planted/hegota/KEY-007.patch"
+diagnostic = "KEY-007"
 
 [[invariant]]
 id = "KEY-008"
@@ -219,6 +266,8 @@ statement = "DELEGATECALL and CALLCODE from a constructor keep the authority to 
 package = "ethrex-soundness-hegota"
 test = "delegation::constructor_delegatecall_and_callcode_keep_authority"
 profiles = ["tco", "portable"]
+mutation = "planted/hegota/DEL-001.patch"
+diagnostic = "DEL-001"
 
 [[invariant]]
 id = "DEL-002"
@@ -227,6 +276,8 @@ statement = "A creation that leaves a pending indicator and returns code halts e
 package = "ethrex-soundness-hegota"
 test = "delegation::constructor_pending_indicator_rejects_runtime_bytes"
 profiles = ["tco", "portable"]
+mutation = "planted/hegota/DEL-002.patch"
+diagnostic = "DEL-002"
 
 [[invariant]]
 id = "DEL-003"
@@ -235,6 +286,8 @@ statement = "The deposited indicator is charged as 23 bytes of code."
 package = "ethrex-soundness-hegota"
 test = "delegation::constructor_deposit_charges_exactly_twenty_three_bytes"
 profiles = ["tco", "portable"]
+mutation = "planted/hegota/DEL-003.patch"
+diagnostic = "DEL-003"
 
 [[invariant]]
 id = "DEL-004"
@@ -243,6 +296,8 @@ statement = "A nested creation consumes only its own pending indicator."
 package = "ethrex-soundness-hegota"
 test = "delegation::nested_creation_consumes_only_own_pending_indicator"
 profiles = ["tco", "portable"]
+mutation = "planted/hegota/DEL-004.patch"
+diagnostic = "DEL-004"
 
 [[invariant]]
 id = "DEL-005"
@@ -251,6 +306,8 @@ statement = "Pending delegations are written before the EIP-6780 deletions, so a
 package = "ethrex-soundness-hegota"
 test = "delegation::ordinary_delegation_commits_before_6780_deletion"
 profiles = ["tco", "portable"]
+mutation = "planted/hegota/DEL-005.patch"
+diagnostic = "DEL-005"
 
 [[invariant]]
 id = "DEL-006"
@@ -259,6 +316,8 @@ statement = "Fresh execution writes pending delegations as execute does."
 package = "ethrex-soundness-hegota"
 test = "delegation::fresh_execution_commits_delegation_like_execute"
 profiles = ["tco", "portable"]
+mutation = "planted/hegota/DEL-006.patch"
+diagnostic = "DEL-006"
 
 [[invariant]]
 id = "MPL-001"
@@ -267,6 +326,8 @@ statement = "SETSELFDELEGATE is admitted in a validation prefix only in the depl
 package = "ethrex-soundness-hegota"
 test = "delegation::deploy_exception_requires_sender_under_construction"
 profiles = ["tco", "portable"]
+mutation = "planted/hegota/MPL-001.patch"
+diagnostic = "MPL-001"
 
 [[invariant]]
 id = "MPL-002"
@@ -275,6 +336,8 @@ statement = "The key reads of a keyed payer's default code are admitted and reco
 package = "ethrex-soundness-hegota"
 test = "default_account::keyed_sponsor_key_reads_are_tracked_dependencies"
 profiles = ["tco", "portable"]
+mutation = "planted/hegota/MPL-002.patch"
+diagnostic = "MPL-002"
 
 [[invariant]]
 id = "MPL-003"
@@ -283,6 +346,8 @@ statement = "Pending transactions whose prefixes recover one address share one l
 package = "ethrex-soundness-hegota"
 test = "mempool::recovery_dependencies_share_one_address_limit"
 profiles = ["tco"]
+mutation = "planted/hegota/MPL-003.patch"
+diagnostic = "MPL-003"
 
 [[invariant]]
 id = "REC-001"
@@ -291,6 +356,8 @@ statement = "ecrecover costs 2,800 at Hegota: a failed recovery pays 2,800, a co
 package = "ethrex-soundness-hegota"
 test = "recovery::recovery_failure_warm_cold_and_auth_costs"
 profiles = ["tco", "portable"]
+mutation = "planted/hegota/REC-001.patch"
+diagnostic = "REC-001"
 
 [[invariant]]
 id = "REC-002"
@@ -299,6 +366,8 @@ statement = "An unpaid code check of the recovered address halts out of gas with
 package = "ethrex-soundness-hegota"
 test = "recovery::unpaid_recovery_check_leaves_no_bal_read"
 profiles = ["tco", "portable"]
+mutation = "planted/hegota/REC-002.patch"
+diagnostic = "REC-002"
 
 [[invariant]]
 id = "PQ-001"
@@ -307,6 +376,8 @@ statement = "The registration queues and the leanXMSS verifier sit at their CREA
 package = "ethrex-soundness-hegota"
 test = "registration::pq_runtime_hashes_and_create2_addresses_match"
 profiles = ["tco", "portable"]
+mutation = "planted/hegota/PQ-001.patch"
+diagnostic = "PQ-001"
 
 [[invariant]]
 id = "BAL-001"
@@ -315,6 +386,8 @@ statement = "From Hegota both block access list validators accept gas_limit / 2,
 package = "ethrex-soundness-hegota"
 test = "registration::hegota_bal_boundary_matches_both_validators"
 profiles = ["tco", "portable"]
+mutation = "planted/hegota/BAL-001.patch"
+diagnostic = "BAL-001"
 
 [[invariant]]
 id = "BAL-002"
@@ -323,6 +396,8 @@ statement = "Before Hegota the block access list holds at most gas_limit / 2,000
 package = "ethrex-soundness-hegota"
 test = "registration::amsterdam_has_no_system_item_allowance"
 profiles = ["tco", "portable"]
+mutation = "planted/hegota/BAL-002.patch"
+diagnostic = "BAL-002"
 
 [[invariant]]
 id = "EXT-001"
@@ -331,6 +406,8 @@ statement = "EXTENSION (0xae) halts exactly as INVALID does and hides no JUMPDES
 package = "ethrex-soundness-hegota"
 test = "dispatch::extension_matches_invalid_and_preserves_jumpdest"
 profiles = ["tco", "portable"]
+mutation = "planted/hegota/EXT-001.patch"
+diagnostic = "EXT-001"
 
 [[invariant]]
 id = "DSP-001"
@@ -339,6 +416,8 @@ statement = "The runtime dispatcher and the canonical loop agree on every Hegota
 package = "ethrex-soundness-hegota"
 test = "dispatch::hegota_tco_slow_ops_match_canonical"
 profiles = ["tco", "portable"]
+mutation = "planted/hegota/DSP-001.patch"
+diagnostic = "DSP-001"
 
 [[invariant]]
 id = "DSP-002"
@@ -347,6 +426,8 @@ statement = "A verifier's environment, block and storage reads halt under every 
 package = "ethrex-soundness-hegota"
 test = "dispatch::proof_context_never_executes_compiled_environment_reads"
 profiles = ["tco", "portable"]
+mutation = "planted/hegota/DSP-002.patch"
+diagnostic = "DSP-002"
 
 [[invariant]]
 id = "SM-001"
@@ -355,6 +436,8 @@ statement = "Every sequence of up to three body frames, batched or not, paid ear
 package = "ethrex-soundness-hegota"
 test = "dispatch::bounded_frame_sequences_keep_replay_payment_rollback_and_dispatch"
 profiles = ["tco", "portable"]
+mutation = "planted/hegota/SM-001.patch"
+diagnostic = "SM-001"
 
 [[invariant]]
 id = "SM-002"
@@ -363,3 +446,5 @@ statement = "A frame transaction without a payer is invalid."
 package = "ethrex-soundness-hegota"
 test = "dispatch::a_report_is_never_produced_for_an_unpaid_transaction"
 profiles = ["tco", "portable"]
+mutation = "planted/hegota/SM-002.patch"
+diagnostic = "SM-002"

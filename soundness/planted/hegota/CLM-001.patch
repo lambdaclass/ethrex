@@ -1,0 +1,19 @@
+Invariant: CLM-001
+Test: claims::claim_header_bounds_and_nonzero_key
+Profiles: tco
+Expect: CLM-001
+Mutation: The claim parser accepts a 31-byte key or message.
+
+diff --git a/crates/common/types/transaction.rs b/crates/common/types/transaction.rs
+index 16d819b..30ba391 100644
+--- a/crates/common/types/transaction.rs
++++ b/crates/common/types/transaction.rs
+@@ -3706,7 +3706,7 @@ impl<'a> ProofParts<'a> {
+         };
+         let key_length = usize::from(k);
+         let msg_length = usize::from(m);
+-        let field_lengths = PROOF_CLAIM_FIELD_MIN_LENGTH..=PROOF_CLAIM_FIELD_MAX_LENGTH;
++        let field_lengths = PROOF_CLAIM_FIELD_MIN_LENGTH - 1..=PROOF_CLAIM_FIELD_MAX_LENGTH;
+         if !field_lengths.contains(&key_length) {
+             return Err(ProofClaimError::KeyLength(k));
+         }

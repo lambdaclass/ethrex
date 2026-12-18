@@ -1,0 +1,19 @@
+Invariant: MPL-003
+Test: mempool::recovery_dependencies_share_one_address_limit
+Profiles: tco
+Expect: MPL-003
+Mutation: The pool admits one more pending transaction per recovered address than the limit.
+
+diff --git a/crates/blockchain/mempool.rs b/crates/blockchain/mempool.rs
+index 0f0fd6c..a4c6123 100644
+--- a/crates/blockchain/mempool.rs
++++ b/crates/blockchain/mempool.rs
+@@ -406,7 +406,7 @@ impl MempoolInner {
+                 .copied()
+                 .unwrap_or(0)
+                 .saturating_sub(usize::from(released.contains(dependency)));
+-            if pending >= FRAME_TX_MAX_PENDING_PER_SIGNER {
++            if pending > FRAME_TX_MAX_PENDING_PER_SIGNER {
+                 return Err(MempoolError::FrameTxSignerDependencyLimit);
+             }
+         }

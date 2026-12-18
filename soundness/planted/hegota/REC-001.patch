@@ -1,0 +1,19 @@
+Invariant: REC-001
+Test: recovery::recovery_failure_warm_cold_and_auth_costs
+Profiles: tco
+Expect: REC-001
+Mutation: ecrecover keeps its 3,000-gas base cost at Hegota.
+
+diff --git a/crates/vm/levm/src/gas_cost.rs b/crates/vm/levm/src/gas_cost.rs
+index a07d5d4..0cdf6f3 100644
+--- a/crates/vm/levm/src/gas_cost.rs
++++ b/crates/vm/levm/src/gas_cost.rs
+@@ -369,7 +369,7 @@ pub fn recipient_regular_gas(to: &TxKind, value: U256, sender: Address, fork: Fo
+ pub const ECRECOVER_COST: u64 = 3000;
+ /// EIP-8151: from Hegota the `ecrecover` base cost is `3000 - 2 * WARM_ACCESS`,
+ /// leaving room for the code check a successful recovery pays on top of it.
+-pub const ECRECOVER_COST_HEGOTA: u64 = 2800;
++pub const ECRECOVER_COST_HEGOTA: u64 = 3000;
+ 
+ /// The base cost of the `ecrecover` precompile at `fork`. EIP-7702's authority
+ /// recovery is not a call of the precompile and keeps its 3000-gas component of

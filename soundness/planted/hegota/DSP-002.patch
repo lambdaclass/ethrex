@@ -1,0 +1,25 @@
+Invariant: DSP-002
+Test: dispatch::proof_context_never_executes_compiled_environment_reads
+Profiles: tco
+Expect: DSP-002
+Mutation: The pure context of a verifier runs on the dispatchers that bypass the opcode table.
+
+diff --git a/crates/vm/levm/src/vm.rs b/crates/vm/levm/src/vm.rs
+index 9338455..029f830 100644
+--- a/crates/vm/levm/src/vm.rs
++++ b/crates/vm/levm/src/vm.rs
+@@ -4374,14 +4374,6 @@ impl<'a> VM<'a> {
+         // table halts every instruction the context does not admit. Only the table
+         // driven loop consults it, so the pure context never takes the fused or
+         // tail-call fast paths.
+-        if self.pure_context {
+-            return match (self.opcode_tracer.active, self.validation_observer.active) {
+-                (false, false) => self.run_dispatch::<false, false>(),
+-                (false, true) => self.run_dispatch::<false, true>(),
+-                (true, false) => self.run_dispatch::<true, false>(),
+-                (true, true) => self.run_dispatch::<true, true>(),
+-            };
+-        }
+         match (self.opcode_tracer.active, self.validation_observer.active) {
+             #[cfg(all(
+                 feature = "nightly-tco",

@@ -1,0 +1,20 @@
+Invariant: DEL-006
+Test: delegation::fresh_execution_commits_delegation_like_execute
+Profiles: tco
+Expect: DEL-006
+Mutation: execute_fresh() never writes pending delegations.
+
+diff --git a/crates/vm/levm/src/vm.rs b/crates/vm/levm/src/vm.rs
+index 9338455..537dbee 100644
+--- a/crates/vm/levm/src/vm.rs
++++ b/crates/vm/levm/src/vm.rs
+@@ -3072,9 +3072,6 @@ impl<'a> VM<'a> {
+             exec_guard.vm.root_revert_refunded_gas = None;
+             // EIP-7851: as in `execute`, the delegations `SETSELFDELEGATE` left pending
+             // are written only when the top-level frame ends without reverting or halting.
+-            if context_result.is_success() {
+-                exec_guard.vm.commit_pending_delegations()?;
+-            }
+ 
+             exec_guard.vm.finalize_execution(context_result)
+         })();

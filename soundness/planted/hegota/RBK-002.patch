@@ -1,0 +1,21 @@
+Invariant: RBK-002
+Test: rollback::exceptional_halt_restores_nested_approval
+Profiles: tco
+Expect: RBK-002
+Mutation: Only a REVERT, not an exceptional halt, rolls back the frame context of a call.
+
+diff --git a/crates/vm/levm/src/execution_handlers.rs b/crates/vm/levm/src/execution_handlers.rs
+index 78897ba..dbd974d 100644
+--- a/crates/vm/levm/src/execution_handlers.rs
++++ b/crates/vm/levm/src/execution_handlers.rs
+@@ -151,7 +151,9 @@ impl<'a> VM<'a> {
+         // records and receipt refills it journaled in the frame transaction context.
+         // Undoing a receipt refill raises `state_gas_used` back, so this runs before
+         // the state-gas refill below, which then measures only the call's own charges.
+-        if let Some(checkpoint) = self.current_call_frame.frame_context_checkpoint {
++        if matches!(error, VMError::RevertOpcode)
++            && let Some(checkpoint) = self.current_call_frame.frame_context_checkpoint
++        {
+             self.rollback_frame_context(checkpoint)?;
+         }
+ 

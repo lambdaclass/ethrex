@@ -1,0 +1,19 @@
+Invariant: PQ-001
+Test: registration::pq_runtime_hashes_and_create2_addresses_match
+Profiles: tco
+Expect: PQ-001
+Mutation: The validator registration predeploy address has one byte wrong.
+
+diff --git a/crates/vm/system_contracts.rs b/crates/vm/system_contracts.rs
+index 0c544fd..3f7fa41 100644
+--- a/crates/vm/system_contracts.rs
++++ b/crates/vm/system_contracts.rs
+@@ -77,7 +77,7 @@ pub const BUILDER_EXIT_CONTRACT_ADDRESS: SystemContract = SystemContract {
+ // the EIP sets (20016546 for validators, 11116990 for builders).
+ pub const VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS: SystemContract = SystemContract {
+     address: H160([
+-        0x88, 0x74, 0xC9, 0x3C, 0x00, 0x29, 0x41, 0x37, 0xFC, 0x7F, 0x76, 0x08, 0x90, 0x58, 0xD1,
++        0x89, 0x74, 0xC9, 0x3C, 0x00, 0x29, 0x41, 0x37, 0xFC, 0x7F, 0x76, 0x08, 0x90, 0x58, 0xD1,
+         0xCD, 0xF4, 0x0A, 0x84, 0x83,
+     ]),
+     name: "VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS",

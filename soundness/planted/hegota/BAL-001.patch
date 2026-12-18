@@ -1,0 +1,19 @@
+Invariant: BAL-001
+Test: registration::hegota_bal_boundary_matches_both_validators
+Profiles: tco
+Expect: BAL-001
+Mutation: The size validator omits the Hegota system item allowance.
+
+diff --git a/crates/common/validation.rs b/crates/common/validation.rs
+index 8b1ca95..6e15700 100644
+--- a/crates/common/validation.rs
++++ b/crates/common/validation.rs
+@@ -697,7 +697,7 @@ pub fn validate_block_access_list_size(
+     }
+ 
+     let bal_items = computed_bal.item_count();
+-    let max_items = max_bal_items(header, chain_config);
++    let max_items = header.gas_limit / crate::constants::BAL_ITEM_COST;
+ 
+     if bal_items > max_items {
+         return Err(InvalidBlockError::BlockAccessListSizeExceeded {

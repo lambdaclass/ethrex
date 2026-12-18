@@ -1,0 +1,19 @@
+Invariant: KEY-006
+Test: default_account::failed_key_word_restores_first_and_indicator
+Profiles: tco
+Expect: KEY-006
+Mutation: A halted default-code frame is charged the gas it used instead of its budget.
+
+diff --git a/crates/vm/levm/src/vm.rs b/crates/vm/levm/src/vm.rs
+index 9338455..6f56934 100644
+--- a/crates/vm/levm/src/vm.rs
++++ b/crates/vm/levm/src/vm.rs
+@@ -3918,7 +3918,7 @@ impl<'a> VM<'a> {
+                     return Ok((true, gas_used, Vec::new()));
+                 }
+                 Some(false) => fail_frame!(self, gas_used),
+-                None => fail_frame!(self, budget),
++                None => fail_frame!(self, gas_used),
+             }
+         }
+ 

@@ -1,0 +1,18 @@
+Invariant: EXT-001
+Test: dispatch::extension_matches_invalid_and_preserves_jumpdest
+Profiles: tco portable
+Expect: EXT-001
+Mutation: EXTENSION (0xae) stops instead of halting.
+
+diff --git a/crates/vm/levm/src/opcodes.rs b/crates/vm/levm/src/opcodes.rs
+index d663d0e..4448816 100644
+--- a/crates/vm/levm/src/opcodes.rs
++++ b/crates/vm/levm/src/opcodes.rs
+@@ -686,6 +686,7 @@ impl<'a> VM<'a> {
+         // EIP-7851
+         opcode_table[Opcode::SETSELFDELEGATE as usize] =
+             OpCodeFn::new::<OpSetSelfDelegateHandler>();
++        opcode_table[0xAE] = OpCodeFn::new::<OpStopHandler>();
+ 
+         opcode_table
+     }

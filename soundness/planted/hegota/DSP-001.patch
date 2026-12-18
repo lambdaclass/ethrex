@@ -1,0 +1,19 @@
+Invariant: DSP-001
+Test: dispatch::hegota_tco_slow_ops_match_canonical
+Profiles: tco
+Survives: portable
+Expect: DSP-001
+Mutation: The tail-call dispatcher runs SELFDESTRUCT as STOP.
+
+diff --git a/crates/vm/levm/src/tco_dispatch.rs b/crates/vm/levm/src/tco_dispatch.rs
+index d66a316..8463e1d 100644
+--- a/crates/vm/levm/src/tco_dispatch.rs
++++ b/crates/vm/levm/src/tco_dispatch.rs
+@@ -5082,6 +5082,7 @@ const fn build_table<const FORK_TIER: u8, const CANCEL_MODE: u8>() -> [TcoHandle
+ 
+     t[0xF3] = TcoHandler(op_exit_mem::<false>);
+     t[0xFD] = TcoHandler(op_exit_mem::<true>);
++    t[0xFF] = TcoHandler(op_stop);
+ 
+     t
+ }

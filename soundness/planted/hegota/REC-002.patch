@@ -1,0 +1,20 @@
+Invariant: REC-002
+Test: recovery::unpaid_recovery_check_leaves_no_bal_read
+Profiles: tco
+Expect: REC-002
+Mutation: The recovered address enters the block access list before its code check is paid.
+
+diff --git a/crates/vm/levm/src/vm.rs b/crates/vm/levm/src/vm.rs
+index 9338455..fc5fbb1 100644
+--- a/crates/vm/levm/src/vm.rs
++++ b/crates/vm/levm/src/vm.rs
+@@ -5803,6 +5803,9 @@ impl<'a> VM<'a> {
+             return Ok(ctx_result);
+         };
+ 
++        if let Some(recorder) = self.db.bal_recorder.as_mut() {
++            recorder.record_touched_address(signer);
++        }
+         let access_cost = if self.substate.is_address_accessed(&signer) {
+             crate::gas_cost::WARM_ADDRESS_ACCESS_COST
+         } else {

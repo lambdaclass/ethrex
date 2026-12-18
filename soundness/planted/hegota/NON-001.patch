@@ -1,0 +1,18 @@
+Invariant: NON-001
+Test: rollback::created_sender_cannot_replay_sponsored_transaction
+Profiles: tco
+Expect: NON-001
+Mutation: A payment approval leaves the sender's nonce unchanged.
+
+diff --git a/crates/vm/levm/src/opcode_handlers/frame_tx.rs b/crates/vm/levm/src/opcode_handlers/frame_tx.rs
+index 73ed26c..9f23b88 100644
+--- a/crates/vm/levm/src/opcode_handlers/frame_tx.rs
++++ b/crates/vm/levm/src/opcode_handlers/frame_tx.rs
+@@ -155,7 +155,6 @@ pub fn attempt_approval(vm: &mut VM<'_>, scope: u8) -> Result<bool, VMError> {
+     }
+     if approves_payment {
+         ctx.payer_address = Some(resolved_target);
+-        vm.increment_account_nonce(sender)?;
+         vm.decrease_account_balance(resolved_target, max_cost)
+             .map_err(VMError::from)?;
+     }

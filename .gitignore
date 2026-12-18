@@ -121,6 +121,8 @@ store-test-db-*/
 !crates/guest-program-v2/fuzz-diff/planted/*.patch
 # The planted-bug patches for the differential fuzzers are versioned (test/difffuzz/planted).
 !test/difffuzz/planted/*.patch
+# The planted regressions of the Hegotá invariants are versioned (soundness/planted/check_hegota.sh).
+!soundness/planted/hegota/*.patch
 
 # Editor/merge temporary files
 *.swp

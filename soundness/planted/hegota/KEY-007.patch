@@ -1,0 +1,19 @@
+Invariant: KEY-007
+Test: default_account::set_delegate_rejects_default_account
+Profiles: tco
+Expect: KEY-007
+Mutation: The set-delegate operation accepts DEFAULT_ACCOUNT as the delegate.
+
+diff --git a/crates/vm/levm/src/opcode_handlers/frame_tx.rs b/crates/vm/levm/src/opcode_handlers/frame_tx.rs
+index 73ed26c..21cf297 100644
+--- a/crates/vm/levm/src/opcode_handlers/frame_tx.rs
++++ b/crates/vm/levm/src/opcode_handlers/frame_tx.rs
+@@ -623,7 +623,7 @@ fn execute_default_set_delegate(
+         .get(SET_DELEGATE_SELECTOR.len()..)
+         .map(Address::from_slice)
+         .ok_or(InternalError::Slicing)?;
+-    if delegate.is_zero() || delegate == DEFAULT_ACCOUNT {
++    if delegate.is_zero() {
+         return Ok(false);
+     }
+     if proves_account_key(vm, sender)? != Some(true) {

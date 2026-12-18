@@ -1,0 +1,18 @@
+Invariant: CLM-008
+Test: claims::txparam_removed_selectors_halt
+Profiles: tco
+Expect: CLM-008
+Mutation: TXPARAM 0x08 returns the signature hash again.
+
+diff --git a/crates/vm/levm/src/opcode_handlers/frame_tx.rs b/crates/vm/levm/src/opcode_handlers/frame_tx.rs
+index 73ed26c..e994d8f 100644
+--- a/crates/vm/levm/src/opcode_handlers/frame_tx.rs
++++ b/crates/vm/levm/src/opcode_handlers/frame_tx.rs
+@@ -236,6 +236,7 @@ impl OpcodeHandler for OpTxParamHandler {
+             0x07 => U256::from(ctx.tx.blob_versioned_hashes.len()),
+             // 0x08 and 0x10 are not parameters: a claim refers to the signature
+             // hash by a zero `msg` instead.
++            0x08 => U256::from_big_endian(ctx.sig_hash_40.sig_hash().as_bytes()),
+             0x09 => U256::from(ctx.tx.frames.len()),
+             0x0A => U256::from(ctx.current_frame_index),
+             // The state gas remaining in the executing frame's pool, which lives

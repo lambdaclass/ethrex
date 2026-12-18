@@ -1,0 +1,23 @@
+Invariant: RBK-006
+Test: rollback::invalid_late_verify_restores_entire_transaction
+Profiles: tco
+Expect: RBK-006
+Mutation: An invalid frame transaction keeps its block access list entries.
+
+diff --git a/crates/vm/levm/src/vm.rs b/crates/vm/levm/src/vm.rs
+index 9338455..6c902ca 100644
+--- a/crates/vm/levm/src/vm.rs
++++ b/crates/vm/levm/src/vm.rs
+@@ -3190,11 +3190,7 @@ impl<'a> VM<'a> {
+                 } else {
+                     Ok(())
+                 };
+-                if let Some(bal_cp) = self.tx_bal_checkpoint.take()
+-                    && let Some(recorder) = self.vm.db.bal_recorder.as_mut()
+-                {
+-                    recorder.tx_restore(bal_cp);
+-                }
++                let _ = self.tx_bal_checkpoint.take();
+                 if let Some(outer_cp) = self.saved_outer_journal_checkpoint.take() {
+                     self.vm.current_call_frame.journal_checkpoint = outer_cp;
+                 }

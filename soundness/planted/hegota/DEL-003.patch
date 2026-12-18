@@ -1,0 +1,19 @@
+Invariant: DEL-003
+Test: delegation::constructor_deposit_charges_exactly_twenty_three_bytes
+Profiles: tco
+Expect: DEL-003
+Mutation: The deposited indicator is not charged as code.
+
+diff --git a/crates/vm/levm/src/execution_handlers.rs b/crates/vm/levm/src/execution_handlers.rs
+index 78897ba..ddbcbef 100644
+--- a/crates/vm/levm/src/execution_handlers.rs
++++ b/crates/vm/levm/src/execution_handlers.rs
+@@ -61,7 +61,7 @@ impl<'a> VM<'a> {
+                 Some(_) if !self.current_call_frame.output.is_empty() => {
+                     Err(ExceptionalHalt::SelfDelegatePendingWithReturnedCode.into())
+                 }
+-                Some(_) => self.charge_code_deposit(DELEGATION_INDICATOR_LENGTH),
++                Some(_) => Ok(()),
+                 None => self.validate_contract_creation(),
+             };
+ 

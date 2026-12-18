@@ -1,0 +1,19 @@
+Invariant: CLM-003
+Test: claims::hasclaim_zero_message_resolves_both_lengths
+Profiles: tco
+Expect: CLM-003
+Mutation: HASCLAIM compares the queried claim without resolving its zero message.
+
+diff --git a/crates/vm/levm/src/opcode_handlers/frame_tx.rs b/crates/vm/levm/src/opcode_handlers/frame_tx.rs
+index 73ed26c..ac69e6d 100644
+--- a/crates/vm/levm/src/opcode_handlers/frame_tx.rs
++++ b/crates/vm/levm/src/opcode_handlers/frame_tx.rs
+@@ -404,7 +404,7 @@ impl OpcodeHandler for OpHasClaimHandler {
+                 && ctx.tx.proves_claim(
+                     &ctx.sig_hash_40,
+                     H256(verifier.to_big_endian()),
+-                    &query.resolve(&ctx.sig_hash_40),
++                    query.claim,
+                 )
+         });
+         vm.current_call_frame

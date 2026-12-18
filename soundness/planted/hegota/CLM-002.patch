@@ -1,0 +1,25 @@
+Invariant: CLM-002
+Test: claims::shake320_matches_elided_rlp_vectors
+Profiles: tco
+Expect: CLM-002
+Mutation: The 40-byte signature hash pads with Keccak's 0x01 instead of SHAKE256's 0x1F.
+
+diff --git a/crates/common/crypto/shake.rs b/crates/common/crypto/shake.rs
+index da98459..5703e9f 100644
+--- a/crates/common/crypto/shake.rs
++++ b/crates/common/crypto/shake.rs
+@@ -5,12 +5,12 @@
+ //! first 32 output bytes never equal `keccak256` of the same input. EIP-8141
+ //! derives the 40-byte signature hash of a frame transaction with it.
+ 
+-use tiny_keccak::{Hasher, Shake};
++use tiny_keccak::{Hasher, Keccak};
+ 
+ /// The first `N` bytes of the SHAKE256 output of `data`.
+ pub fn shake256<const N: usize>(data: &[u8]) -> [u8; N] {
+     let mut out = [0u8; N];
+-    let mut sponge = Shake::v256();
++    let mut sponge = Keccak::v256();
+     sponge.update(data);
+     sponge.finalize(&mut out);
+     out

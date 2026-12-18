@@ -1,0 +1,21 @@
+Invariant: MPL-002
+Test: default_account::keyed_sponsor_key_reads_are_tracked_dependencies
+Profiles: tco
+Expect: MPL-002
+Mutation: The validation trace refuses the key reads of a keyed payer's default code.
+
+diff --git a/crates/vm/levm/src/validation_observer.rs b/crates/vm/levm/src/validation_observer.rs
+index 94e3297..a24bb63 100644
+--- a/crates/vm/levm/src/validation_observer.rs
++++ b/crates/vm/levm/src/validation_observer.rs
+@@ -211,10 +211,6 @@ impl ValidationObserver {
+         }
+         if address == self.sender {
+             self.touched_sender_slots.push(slot);
+-        } else if self.native_key_read {
+-            if !self.key_slots.contains(&(address, slot)) {
+-                self.key_slots.push((address, slot));
+-            }
+         } else {
+             self.record_violation(FrameSimViolation::StorageReadNonSender);
+         }

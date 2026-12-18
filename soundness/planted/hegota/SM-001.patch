@@ -1,0 +1,18 @@
+Invariant: SM-001
+Test: dispatch::bounded_frame_sequences_keep_replay_payment_rollback_and_dispatch
+Profiles: tco
+Expect: SM-001
+Mutation: Unrolling an atomic batch keeps the logs of its receipts.
+
+diff --git a/crates/vm/levm/src/vm.rs b/crates/vm/levm/src/vm.rs
+index 9338455..4551d0e 100644
+--- a/crates/vm/levm/src/vm.rs
++++ b/crates/vm/levm/src/vm.rs
+@@ -3634,7 +3634,6 @@ impl<'a> VM<'a> {
+                     .flatten()
+                 {
+                     result.2 = 0;
+-                    result.3 = Vec::new();
+                 }
+                 debug_assert_eq!(batch.first_frame_index, batch.frame_results_len);
+                 if !terminates_batch {
