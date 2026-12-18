@@ -880,23 +880,25 @@ fn secp256k1_proof_frame(signer: Address) -> Frame {
         gas_limit: SECP256K1_VERIFIER_GAS + 100,
         state_gas_limit: 0,
         value: U256::zero(),
-        data: [word(signer), vec![0; 32], vec![0; 65]].concat().into(),
+        data: [&[32u8, 32][..], &word(signer), &[0; 32], &[0; 65]]
+            .concat()
+            .into(),
     }
 }
 
 /// Fills in each proof frame's signature, made with the key of the account its
 /// claim names among `keys`, over the transaction's signature hash.
 fn sign_proofs(tx: &mut FrameTransaction, keys: &[SecretKey]) {
-    let digest = SecpMessage::from_digest(tx.compute_sig_hash().0);
+    let digest = SecpMessage::from_digest(tx.compute_sig_hash().unwrap().0);
     for frame in tx.frames.iter_mut().filter(|frame| frame.is_proof()) {
         let key = keys
             .iter()
-            .find(|key| H256::from(secret_to_address(key)).as_bytes() == &frame.data[..32])
+            .find(|key| H256::from(secret_to_address(key)).as_bytes() == &frame.data[2..34])
             .expect("a key for the claim");
         let (recovery_id, signature) = SECP256K1
             .sign_ecdsa_recoverable(&digest, key)
             .serialize_compact();
-        let mut data = frame.data[..64].to_vec();
+        let mut data = frame.data[..66].to_vec();
         data.push(u8::try_from(i32::from(recovery_id)).unwrap());
         data.extend_from_slice(&signature);
         frame.data = data.into();

@@ -19,6 +19,7 @@ mod p256_awslc;
 pub mod provider;
 #[cfg(feature = "std")]
 mod safegcd;
+pub mod shake;
 pub mod u256_div;
 #[cfg(feature = "std")]
 pub use native::native_crypto_arc;

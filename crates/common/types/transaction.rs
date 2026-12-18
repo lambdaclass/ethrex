@@ -2347,7 +2347,16 @@ impl Transaction {
                 return tx.get_privileged_hash().unwrap_or_default();
             }
             // EIP-8141: a frame transaction's hash is not that of its encoding.
-            Transaction::FrameTransaction(tx) => return tx.compute_tx_hash(),
+            Transaction::FrameTransaction(tx) => {
+                if let Ok(hash) = tx.compute_tx_hash() {
+                    return hash;
+                }
+                // A proof frame without a well-formed claim gives the transaction
+                // no EIP-8141 hash. Decoding rejects such a frame, so only a
+                // transaction built in memory reaches here; it takes the hash of
+                // its encoding, whose preimage is a 7-item list and so never
+                // equals the 2-item preimage of a valid identifying hash.
+            }
             _ => {}
         }
         H256(crypto.keccak256(&self.encode_canonical_to_vec()))
@@ -2361,8 +2370,14 @@ impl Transaction {
             Transaction::PrivilegedL2Transaction(tx) => {
                 return tx.get_privileged_hash().unwrap_or_default();
             }
-            // EIP-8141: a frame transaction's hash is not that of its encoding.
-            Transaction::FrameTransaction(tx) => return tx.compute_tx_hash(),
+            // EIP-8141: a frame transaction's hash is not that of its encoding,
+            // except for one built in memory with a malformed claim (see
+            // `compute_hash`).
+            Transaction::FrameTransaction(tx) => {
+                if let Ok(hash) = tx.compute_tx_hash() {
+                    return hash;
+                }
+            }
             _ => {}
         }
         let mut buf = Vec::with_capacity(self.encode_canonical_len());
@@ -3538,33 +3553,11 @@ impl Frame {
         self.mode == FrameMode::Proof as u8
     }
 
-    /// The claim a proof frame's data opens with, `key || msg`. Shorter than
-    /// `PROOF_CLAIM_LENGTH` only for a frame static validation rejects.
-    pub fn proof_claim(&self) -> &[u8] {
-        self.data.get(..PROOF_CLAIM_LENGTH).unwrap_or(&self.data)
-    }
-
-    /// The proof of a proof frame: its data after the claim.
-    pub fn proof_bytes(&self) -> &[u8] {
-        self.data.get(PROOF_CLAIM_LENGTH..).unwrap_or(&[])
-    }
-
-    /// The `key` of a proof frame's claim. Zero when the data cannot hold one,
-    /// which static validation rejects.
-    pub fn proof_key(&self) -> H256 {
-        self.data
-            .get(..32)
-            .map(H256::from_slice)
-            .unwrap_or_default()
-    }
-
-    /// The `msg` of a proof frame's claim as it is encoded: zero stands for the
-    /// canonical signature hash.
-    pub fn proof_msg(&self) -> H256 {
-        self.data
-            .get(32..PROOF_CLAIM_LENGTH)
-            .map(H256::from_slice)
-            .unwrap_or_default()
+    /// The claim and the proof a proof frame's data holds (EIP-8141 `claim_length`).
+    /// Fails for data that does not open with a well-formed claim, which decoding
+    /// and static validation reject.
+    pub fn proof_parts(&self) -> Result<ProofParts<'_>, ProofClaimError> {
+        ProofParts::parse(&self.data)
     }
 
     /// An expiry verifier frame is a VERIFY frame targeting EXPIRY_VERIFIER
@@ -3628,7 +3621,13 @@ impl RLPDecode for Frame {
         let ((gas_limit, state_gas_limit), decoder): ((u64, u64), _) =
             decoder.decode_field("limits")?;
         let (value, decoder): (U256, _) = decoder.decode_field("value")?;
-        let (data, decoder) = decoder.decode_field("data")?;
+        let (data, decoder): (Bytes, _) = decoder.decode_field("data")?;
+        // A proof frame's claim is validated before anything can hash the
+        // transaction, so no malformed claim ever gets an identifying hash.
+        if mode == FrameMode::Proof as u8 {
+            ProofParts::parse(&data)
+                .map_err(|err| RLPDecodeError::Custom(format!("Frame proof claim: {err}")))?;
+        }
         let frame = Frame {
             mode,
             flags,
@@ -3642,34 +3641,192 @@ impl RLPDecode for Frame {
     }
 }
 
+/// Why a proof frame's data does not open with a well-formed claim (EIP-8141
+/// `claim_length`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProofClaimError {
+    /// The data is shorter than the two length bytes.
+    MissingLengths,
+    /// The key length `k` is outside 32 to 64.
+    KeyLength(u8),
+    /// The message length `m` is outside 32 to 64.
+    MsgLength(u8),
+    /// The data ends before the `2 + k + m` bytes of the claim.
+    Truncated {
+        claim_length: usize,
+        data_length: usize,
+    },
+    /// Every byte of the key is zero.
+    ZeroKey,
+}
+
+impl Display for ProofClaimError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ProofClaimError::MissingLengths => write!(f, "data holds no claim length bytes"),
+            ProofClaimError::KeyLength(k) => {
+                write!(f, "key length {k} is outside 32 to 64")
+            }
+            ProofClaimError::MsgLength(m) => {
+                write!(f, "message length {m} is outside 32 to 64")
+            }
+            ProofClaimError::Truncated {
+                claim_length,
+                data_length,
+            } => write!(
+                f,
+                "data of {data_length} bytes cannot hold a {claim_length}-byte claim"
+            ),
+            ProofClaimError::ZeroKey => write!(f, "key must not be zero"),
+        }
+    }
+}
+
+/// A proof frame's data split at the end of its claim (EIP-8141 §Proof Frames):
+/// `claim = k || m || key || msg`, then the proof. Every slice borrows the data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProofParts<'a> {
+    /// The encoded claim, both length bytes included.
+    pub claim: &'a [u8],
+    /// The `k` key bytes.
+    pub key: &'a [u8],
+    /// The `m` message bytes, as encoded.
+    pub msg: &'a [u8],
+    /// The rest of the data, possibly empty.
+    pub proof: &'a [u8],
+}
+
+impl<'a> ProofParts<'a> {
+    /// EIP-8141 `claim_length`, keeping the parts it delimits: the two length
+    /// bytes must be present, `k` and `m` must each be 32 to 64, the data must
+    /// hold all `2 + k + m` claim bytes and the key must not be all zero.
+    pub fn parse(data: &'a [u8]) -> Result<Self, ProofClaimError> {
+        let [k, m, ..] = *data else {
+            return Err(ProofClaimError::MissingLengths);
+        };
+        let key_length = usize::from(k);
+        let msg_length = usize::from(m);
+        let field_lengths = PROOF_CLAIM_FIELD_MIN_LENGTH..=PROOF_CLAIM_FIELD_MAX_LENGTH;
+        if !field_lengths.contains(&key_length) {
+            return Err(ProofClaimError::KeyLength(k));
+        }
+        if !field_lengths.contains(&msg_length) {
+            return Err(ProofClaimError::MsgLength(m));
+        }
+        let truncated = ProofClaimError::Truncated {
+            claim_length: key_length.saturating_add(msg_length).saturating_add(2),
+            data_length: data.len(),
+        };
+        let key_end = key_length.checked_add(2).ok_or(truncated)?;
+        let claim_end = key_end.checked_add(msg_length).ok_or(truncated)?;
+        let (Some(claim), Some(proof)) = (data.get(..claim_end), data.get(claim_end..)) else {
+            return Err(truncated);
+        };
+        let (Some(key), Some(msg)) = (claim.get(2..key_end), claim.get(key_end..)) else {
+            return Err(truncated);
+        };
+        if key.iter().all(|byte| *byte == 0) {
+            return Err(ProofClaimError::ZeroKey);
+        }
+        Ok(ProofParts {
+            claim,
+            key,
+            msg,
+            proof,
+        })
+    }
+
+    /// EIP-8141 `resolve_claim`: the claim with the signature hash of `m` bytes
+    /// in place of a message of exactly 32 or 40 zero bytes. Every other message,
+    /// all-zero messages of other lengths included, is literal.
+    pub fn resolve(&self, sig_hash: &SigHash40) -> std::borrow::Cow<'a, [u8]> {
+        match sig_hash.of_length(self.msg.len()) {
+            Some(hash) if self.msg.iter().all(|byte| *byte == 0) => {
+                let header_and_key = self
+                    .claim
+                    .get(..self.claim.len().saturating_sub(self.msg.len()))
+                    .unwrap_or_default();
+                std::borrow::Cow::Owned([header_and_key, hash].concat())
+            }
+            _ => std::borrow::Cow::Borrowed(self.claim),
+        }
+    }
+}
+
+/// EIP-8141 `claim_length`: the length of the claim `data` opens with.
+pub fn claim_length(data: &[u8]) -> Result<usize, ProofClaimError> {
+    ProofParts::parse(data).map(|parts| parts.claim.len())
+}
+
+/// The 40-byte EIP-8141 signature hash, `shake256(0x06 || rlp(elided_tx), 40)`.
+/// The canonical 32-byte signature hash is its first 32 bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SigHash40(pub [u8; SIG_HASH_40_LENGTH]);
+
+impl SigHash40 {
+    /// All 40 bytes.
+    pub fn as_bytes(&self) -> &[u8; SIG_HASH_40_LENGTH] {
+        &self.0
+    }
+
+    /// The canonical 32-byte signature hash: the first 32 bytes, not a keccak.
+    pub fn sig_hash(&self) -> H256 {
+        let mut prefix = [0u8; 32];
+        for (dst, src) in prefix.iter_mut().zip(self.0.iter()) {
+            *dst = *src;
+        }
+        H256(prefix)
+    }
+
+    /// The signature hash a zero `msg` of `length` bytes stands for: the 32- or
+    /// 40-byte one. No other length has one.
+    pub fn of_length(&self, length: usize) -> Option<&[u8]> {
+        match length {
+            32 | SIG_HASH_40_LENGTH => self.0.get(..length),
+            _ => None,
+        }
+    }
+}
+
 /// A frame as the canonical signature hash sees it (EIP-8141 §Signature Hash).
 /// Every frame is encoded as it is, except a proof frame, whose `data` becomes the
-/// list `[claim, len(proof)]`. A proof over the signature hash cannot commit to its
-/// own bytes, but committing to their length fixes what the payer is charged for
-/// them.
-struct SigHashFrame<'a>(&'a Frame);
+/// list `[claim, len(proof)]`: the encoded claim with both length bytes, before
+/// any message substitution, and the proof's length as an RLP integer. A proof
+/// over the signature hash cannot commit to its own bytes, but committing to
+/// their length fixes what the payer is charged for them.
+enum SigHashFrame<'a> {
+    Plain(&'a Frame),
+    Proof {
+        frame: &'a Frame,
+        claim: &'a [u8],
+        proof_length: u64,
+    },
+}
 
 impl RLPEncode for SigHashFrame<'_> {
     fn encode(&self, buf: &mut dyn bytes::BufMut) {
-        let frame = self.0;
-        if !frame.is_proof() {
-            frame.encode(buf);
-            return;
-        }
+        let (frame, claim, proof_length) = match self {
+            SigHashFrame::Plain(frame) => {
+                frame.encode(buf);
+                return;
+            }
+            SigHashFrame::Proof {
+                frame,
+                claim,
+                proof_length,
+            } => (frame, claim, proof_length),
+        };
         let target_kind = match frame.target {
             Some(addr) => TxKind::Call(addr),
             None => TxKind::Create,
         };
-        let claim = Bytes::copy_from_slice(frame.proof_claim());
-        let proof = frame.proof_bytes();
-        let proof_len = proof.len() as u64;
         Encoder::new(buf)
             .encode_field(&(frame.mode as u64))
             .encode_field(&(frame.flags as u64))
             .encode_field(&target_kind)
             .encode_field(&(frame.gas_limit, frame.state_gas_limit))
             .encode_field(&frame.value)
-            .encode_field(&(claim, proof_len))
+            .encode_field(&(Bytes::copy_from_slice(claim), *proof_length))
             .finish();
     }
 }
@@ -3746,9 +3903,16 @@ pub const FRAME_TX_MAX_GAS_LIMIT: u64 = 1 << 24;
 /// EIP-8141 `ATOMIC_BATCH_FLAG` (bit 2 of `flags`): the frame is in a batch with
 /// the frame that follows it. Valid on DEFAULT and SENDER frames.
 pub const ATOMIC_BATCH_FLAG: u8 = 0x04;
-/// Length of the claim a proof frame's data opens with:
-/// `key (32 bytes) || msg (32 bytes)`.
-pub const PROOF_CLAIM_LENGTH: usize = 64;
+/// EIP-8141: the least number of bytes of a claim's `key` and of its `msg`.
+pub const PROOF_CLAIM_FIELD_MIN_LENGTH: usize = 32;
+/// EIP-8141: the most bytes of a claim's `key` and of its `msg`.
+pub const PROOF_CLAIM_FIELD_MAX_LENGTH: usize = 64;
+/// The shortest encoded claim, `2 + 32 + 32` bytes.
+pub const PROOF_CLAIM_MIN_LENGTH: usize = 2 + 2 * PROOF_CLAIM_FIELD_MIN_LENGTH;
+/// The longest encoded claim, `2 + 64 + 64` bytes.
+pub const PROOF_CLAIM_MAX_LENGTH: usize = 2 + 2 * PROOF_CLAIM_FIELD_MAX_LENGTH;
+/// Length of the wide EIP-8141 signature hash.
+pub const SIG_HASH_40_LENGTH: usize = 40;
 /// EIP-8141 `SECP256K1_VERIFIER`, a claim-only protocol verifier. The address is
 /// a provisional devnet assignment.
 pub const FRAME_TX_SECP256K1_VERIFIER: Address = ethereum_types::H160(hex_literal::hex!(
@@ -3765,7 +3929,7 @@ pub const FRAME_TX_PROTOCOL_VERIFIERS: [Address; 2] =
 /// Gas the `SECP256K1_VERIFIER` protocol verifier costs on every input.
 pub const SECP256K1_VERIFIER_GAS: u64 = 3000;
 /// Gas the `LEANSPHINCS_VERIFIER` protocol verifier costs on every input.
-pub const LEANSPHINCS_VERIFIER_GAS: u64 = 21_200;
+pub const LEANSPHINCS_VERIFIER_GAS: u64 = 23_500;
 /// EIP-8141 §Mempool `MAX_VERIFY_GAS`: the maximum gas a public-mempool node
 /// should expend simulating the validation prefix, including its proof frames.
 /// Their `limits.execution` count against this budget (rule 6), so a frame tx
@@ -3884,13 +4048,34 @@ impl FrameFeeBudget {
 }
 
 impl FrameTransaction {
-    /// Canonical signature hash (EIP-8141): the proof of every proof frame is
-    /// elided and replaced by its byte length (see [`SigHashFrame`]). The claim of
-    /// a proof frame and the data of every other frame are fully covered, and so
-    /// are the flags.
-    pub fn compute_sig_hash(&self) -> H256 {
+    /// EIP-8141 `compute_sig_hash_40`: SHAKE256 with a 40-byte output over
+    /// `0x06 || rlp(elided_tx)`, where the proof of every proof frame is elided
+    /// and replaced by its byte length (see [`SigHashFrame`]). The claim of a
+    /// proof frame and the data of every other frame are fully covered, and so
+    /// are the flags. Fails, rather than hashing anything else, when a proof
+    /// frame's data does not open with a well-formed claim.
+    pub fn compute_sig_hash_40(&self) -> Result<SigHash40, ProofClaimError> {
+        Ok(SigHash40(ethrex_crypto::shake::shake256::<
+            SIG_HASH_40_LENGTH,
+        >(&self.signing_preimage()?)))
+    }
+
+    /// The bytes the signature hash is taken over, `0x06 || rlp(elided_tx)`.
+    pub fn signing_preimage(&self) -> Result<Vec<u8>, ProofClaimError> {
+        let mut elided_frames = Vec::with_capacity(self.frames.len());
+        for frame in &self.frames {
+            if frame.is_proof() {
+                let parts = frame.proof_parts()?;
+                elided_frames.push(SigHashFrame::Proof {
+                    frame,
+                    claim: parts.claim,
+                    proof_length: parts.proof.len() as u64,
+                });
+            } else {
+                elided_frames.push(SigHashFrame::Plain(frame));
+            }
+        }
         let mut buf = vec![TxType::Frame as u8];
-        let elided_frames: Vec<SigHashFrame> = self.frames.iter().map(SigHashFrame).collect();
         Encoder::new(&mut buf)
             .encode_field(&self.chain_id)
             .encode_field(&self.nonce_keys)
@@ -3900,27 +4085,39 @@ impl FrameTransaction {
             .encode_field(&(self.max_fee, self.max_priority_fee_per_gas))
             .encode_field(&self.blob_versioned_hashes)
             .finish();
-        keccak(&buf)
+        Ok(buf)
+    }
+
+    /// EIP-8141 `compute_sig_hash`: the first 32 bytes of the 40-byte signature
+    /// hash.
+    pub fn compute_sig_hash(&self) -> Result<H256, ProofClaimError> {
+        Ok(self.compute_sig_hash_40()?.sig_hash())
+    }
+
+    /// EIP-8141 `witness_hash`: the keccak of the concatenated keccak digests of
+    /// every proof, in frame order and duplicates included. No proof frame gives
+    /// `keccak(b"")`; one empty proof gives `keccak(keccak(b""))`.
+    pub fn witness_hash(&self) -> Result<H256, ProofClaimError> {
+        let mut proof_digests = Vec::with_capacity(32 * self.proof_frame_count());
+        for frame in self.frames.iter().filter(|f| f.is_proof()) {
+            proof_digests.extend_from_slice(keccak(frame.proof_parts()?.proof).as_bytes());
+        }
+        Ok(keccak(&proof_digests))
     }
 
     /// EIP-8141 §Transaction Hash: the identifying hash binds the canonical
     /// signature hash to the proofs of the proof frames,
-    /// `keccak(0x06 || rlp([sig_hash, witness_hash]))`, where `witness_hash` is
-    /// the keccak of the concatenated keccak digests of every proof, in frame
-    /// order. Replacing a proof changes this hash even though the signature hash
-    /// does not commit to it.
-    pub fn compute_tx_hash(&self) -> H256 {
-        let mut proof_digests = Vec::with_capacity(32 * self.proof_frame_count());
-        for frame in self.frames.iter().filter(|f| f.is_proof()) {
-            proof_digests.extend_from_slice(keccak(frame.proof_bytes()).as_bytes());
-        }
-        let witness_hash = keccak(&proof_digests);
+    /// `keccak(0x06 || rlp([sig_hash, witness_hash]))`. Replacing a proof changes
+    /// this hash even though the signature hash does not commit to it.
+    pub fn compute_tx_hash(&self) -> Result<H256, ProofClaimError> {
+        let sig_hash = self.compute_sig_hash()?;
+        let witness_hash = self.witness_hash()?;
         let mut buf = vec![TxType::Frame as u8];
         Encoder::new(&mut buf)
-            .encode_field(&self.compute_sig_hash())
+            .encode_field(&sig_hash)
             .encode_field(&witness_hash)
             .finish();
-        keccak(&buf)
+        Ok(keccak(&buf))
     }
 
     /// Number of proof frames. Static validation makes them the first frames.
@@ -3943,34 +4140,61 @@ impl FrameTransaction {
         frame.target.unwrap_or(self.sender)
     }
 
-    /// The claim `(verifier, key, msg)` the proof frame `frame` proves, with the
-    /// canonical signature hash `sig_hash` in place of a zero `msg`. The verifier
-    /// is the frame's resolved target, left-padded to 32 bytes.
-    pub fn resolve_claim(&self, frame: &Frame, sig_hash: H256) -> (H256, H256, H256) {
-        let verifier = H256::from(self.resolved_target(frame));
-        let msg = frame.proof_msg();
-        let msg = if msg.is_zero() { sig_hash } else { msg };
-        (verifier, frame.proof_key(), msg)
+    /// EIP-8141 `HASCLAIM` after the query's own resolution: whether some proof
+    /// frame whose resolved target, left-padded to 32 bytes, equals `verifier`
+    /// proves `resolved_claim`, its own claim resolved against `sig_hash` byte for
+    /// byte. The verifier is compared as a whole word, so one with any of its
+    /// upper 12 bytes set matches nothing. The result depends only on the set of
+    /// claims, not on their order, count or proofs.
+    pub fn proves_claim(
+        &self,
+        sig_hash: &SigHash40,
+        verifier: H256,
+        resolved_claim: &[u8],
+    ) -> bool {
+        self.frames.iter().filter(|f| f.is_proof()).any(|frame| {
+            H256::from(self.resolved_target(frame)) == verifier
+                && frame
+                    .proof_parts()
+                    .is_ok_and(|parts| *parts.resolve(sig_hash) == *resolved_claim)
+        })
     }
 
-    /// EIP-8141 `HASCLAIM`: whether some proof frame proves the claim
-    /// `(verifier, key, msg)`, the three compared as whole words. The result
-    /// depends only on the set of claims, not on their order, count or proofs.
-    pub fn proves_claim(&self, sig_hash: H256, verifier: H256, key: H256, msg: H256) -> bool {
+    /// EIP-8141 `proves_key`: whether a proof frame whose resolved target is
+    /// `verifier` proves `key` over the signature hash, that is, the claim
+    /// `[len(key), m] || key || sig_hash_40[:m]` for `m` of 32 or 40. The verifier
+    /// decides which of the two lengths it accepts.
+    pub fn proves_key(&self, sig_hash: &SigHash40, verifier: Address, key: &[u8]) -> bool {
+        let Ok(key_length) = u8::try_from(key.len()) else {
+            return false;
+        };
+        let claims: Vec<Vec<u8>> = [32u8, SIG_HASH_40_LENGTH as u8]
+            .into_iter()
+            .filter_map(|m| {
+                let hash = sig_hash.of_length(usize::from(m))?;
+                Some([&[key_length, m][..], key, hash].concat())
+            })
+            .collect();
         self.frames
             .iter()
-            .filter(|f| f.is_proof())
-            .any(|f| self.resolve_claim(f, sig_hash) == (verifier, key, msg))
+            .filter(|f| f.is_proof() && self.resolved_target(f) == verifier)
+            .any(|frame| {
+                frame.proof_parts().is_ok_and(|parts| {
+                    let resolved = parts.resolve(sig_hash);
+                    claims.iter().any(|claim| *claim == *resolved)
+                })
+            })
     }
 
     /// Iterate the data priced by its content: each frame's `data`, except that a
     /// proof frame contributes only its claim. Its proof is priced by length alone
     /// (see [`Self::elided_proof_len`]). The RLP framing and the remaining scalar
-    /// fields are not included.
+    /// fields are not included. A proof frame without a well-formed claim, which
+    /// static validation rejects, is priced as plain data.
     fn data_fields(&self) -> impl Iterator<Item = &[u8]> {
         self.frames.iter().map(|f| {
             if f.is_proof() {
-                f.proof_claim()
+                f.proof_parts().map_or(f.data.as_ref(), |parts| parts.claim)
             } else {
                 f.data.as_ref()
             }
@@ -3986,7 +4210,8 @@ impl FrameTransaction {
             .iter()
             .filter(|f| f.is_proof())
             .fold(0u64, |acc, f| {
-                acc.saturating_add(f.proof_bytes().len() as u64)
+                let proof_length = f.proof_parts().map_or(0, |parts| parts.proof.len());
+                acc.saturating_add(proof_length as u64)
             })
     }
 
@@ -4260,14 +4485,9 @@ impl FrameTransaction {
                         frame.state_gas_limit
                     ));
                 }
-                if frame.data.len() < PROOF_CLAIM_LENGTH {
-                    return Err(format!(
-                        "Frame {i}: proof frame data must hold a {PROOF_CLAIM_LENGTH}-byte claim, got {} bytes",
-                        frame.data.len()
-                    ));
-                }
-                if frame.proof_key().is_zero() {
-                    return Err(format!("Frame {i}: proof frame key must not be zero"));
+                // EIP-8141 `claim_length`, checked before anything hashes the claim.
+                if let Err(err) = frame.proof_parts() {
+                    return Err(format!("Frame {i}: proof frame claim: {err}"));
                 }
             }
             // Approval of execution is only allowed when the frame's target is
@@ -7935,13 +8155,19 @@ mod tests {
         assert_eq!(tx.expiry_deadline(), Some(1_700_000_123));
     }
 
+    /// The data of a proof frame proving `key` over `msg` with `proof`:
+    /// `len(key) || len(msg) || key || msg || proof`.
+    fn proof_data(key: &[u8], msg: &[u8], proof: &[u8]) -> Bytes {
+        let mut data = vec![key.len() as u8, msg.len() as u8];
+        data.extend_from_slice(key);
+        data.extend_from_slice(msg);
+        data.extend_from_slice(proof);
+        Bytes::from(data)
+    }
+
     /// A proof frame claiming that the key `0xABCD` authorizes the canonical
     /// signature hash, with a 65-byte proof for the secp256k1 verifier.
     fn make_test_proof_frame() -> Frame {
-        let mut data = vec![0u8; 12];
-        data.extend_from_slice(Address::from_low_u64_be(0xABCD).as_bytes());
-        data.extend_from_slice(&[0u8; 32]);
-        data.extend_from_slice(&[0x01u8; 65]);
         Frame {
             mode: FrameMode::Proof as u8,
             flags: 0,
@@ -7949,7 +8175,11 @@ mod tests {
             gas_limit: 3_100,
             state_gas_limit: 0,
             value: U256::zero(),
-            data: Bytes::from(data),
+            data: proof_data(
+                H256::from(Address::from_low_u64_be(0xABCD)).as_bytes(),
+                &[0u8; 32],
+                &[0x01u8; 65],
+            ),
         }
     }
 
@@ -7960,18 +8190,18 @@ mod tests {
         tx
     }
 
-    /// Replace the `msg` of the proof frame at index 0.
-    fn set_proof_msg(tx: &mut FrameTransaction, msg: [u8; 32]) {
-        let mut data = tx.frames[0].data.to_vec();
-        data[32..64].copy_from_slice(&msg);
-        tx.frames[0].data = Bytes::from(data);
+    /// Replace the `msg` of the proof frame at index 0, keeping its key and proof.
+    fn set_proof_msg(tx: &mut FrameTransaction, msg: &[u8]) {
+        let parts = tx.frames[0].proof_parts().unwrap();
+        let data = proof_data(parts.key, msg, parts.proof);
+        tx.frames[0].data = data;
     }
 
     /// Replace the proof of the proof frame at index 0.
     fn set_proof(tx: &mut FrameTransaction, proof: &[u8]) {
-        let mut data = tx.frames[0].proof_claim().to_vec();
-        data.extend_from_slice(proof);
-        tx.frames[0].data = Bytes::from(data);
+        let parts = tx.frames[0].proof_parts().unwrap();
+        let data = proof_data(parts.key, parts.msg, proof);
+        tx.frames[0].data = data;
     }
 
     #[test]
@@ -8008,16 +8238,113 @@ mod tests {
     }
 
     #[test]
-    fn proof_frame_accessors_split_the_claim_from_the_proof() {
+    fn proof_parts_split_the_claim_from_the_proof() {
         let frame = make_test_proof_frame();
         assert!(frame.is_proof());
+        let parts = frame.proof_parts().unwrap();
         assert_eq!(
-            frame.proof_key(),
-            H256::from(Address::from_low_u64_be(0xABCD))
+            parts.key,
+            H256::from(Address::from_low_u64_be(0xABCD)).as_bytes()
         );
-        assert!(frame.proof_msg().is_zero());
-        assert_eq!(frame.proof_claim().len(), PROOF_CLAIM_LENGTH);
-        assert_eq!(frame.proof_bytes(), &[0x01u8; 65]);
+        assert_eq!(parts.msg, &[0u8; 32]);
+        assert_eq!(parts.claim.len(), PROOF_CLAIM_MIN_LENGTH);
+        assert_eq!(parts.claim[..2], [32, 32]);
+        assert_eq!(parts.proof, &[0x01u8; 65]);
+    }
+
+    #[test]
+    fn claim_length_bounds_every_field_and_rejects_a_zero_key() {
+        let key = [0x11u8; 64];
+        // Every pair of lengths from 32 to 64 delimits its claim exactly; an
+        // empty proof is well formed.
+        for k in 32..=64usize {
+            for m in 32..=64usize {
+                let data = proof_data(&key[..k], &key[..m], &[]);
+                assert_eq!(claim_length(&data), Ok(2 + k + m), "k={k} m={m}");
+                let data = proof_data(&key[..k], &key[..m], &[7u8; 3]);
+                let parts = ProofParts::parse(&data).unwrap();
+                assert_eq!((parts.key.len(), parts.msg.len()), (k, m));
+                assert_eq!(parts.proof, &[7u8; 3]);
+            }
+        }
+        // Lengths just outside the bounds, on either field.
+        for bad in [0u8, 31, 65, 255] {
+            let mut data = proof_data(&key[..32], &key[..32], &[0u8; 200]).to_vec();
+            data[0] = bad;
+            assert_eq!(claim_length(&data), Err(ProofClaimError::KeyLength(bad)));
+            data[0] = 32;
+            data[1] = bad;
+            assert_eq!(claim_length(&data), Err(ProofClaimError::MsgLength(bad)));
+        }
+        // Too short for the header, or for the claim the header announces.
+        assert_eq!(claim_length(&[]), Err(ProofClaimError::MissingLengths));
+        assert_eq!(claim_length(&[32]), Err(ProofClaimError::MissingLengths));
+        let data = proof_data(&key[..40], &key[..40], &[]);
+        assert!(matches!(
+            claim_length(&data[..data.len() - 1]),
+            Err(ProofClaimError::Truncated {
+                claim_length: 82,
+                data_length: 81
+            })
+        ));
+        // A key of zero bytes, whatever its length; a zero message is fine.
+        for k in [32usize, 40, 64] {
+            let data = proof_data(&vec![0u8; k], &key[..32], &[]);
+            assert_eq!(claim_length(&data), Err(ProofClaimError::ZeroKey));
+        }
+        let mut one_bit = vec![0u8; 64];
+        one_bit[63] = 1;
+        assert_eq!(
+            claim_length(&proof_data(&one_bit, &[0u8; 64], &[])),
+            Ok(130)
+        );
+    }
+
+    #[test]
+    fn only_a_zero_message_of_32_or_40_bytes_is_the_signature_hash() {
+        let sig_hash = SigHash40(core::array::from_fn(|i| i as u8 + 1));
+        let key = [0x11u8; 32];
+        for m in 32..=64usize {
+            let data = proof_data(&key, &vec![0u8; m], &[]);
+            let parts = ProofParts::parse(&data).unwrap();
+            let resolved = parts.resolve(&sig_hash);
+            if m == 32 || m == 40 {
+                assert_eq!(&resolved[..34], &data[..34], "m={m}");
+                assert_eq!(&resolved[34..], &sig_hash.0[..m], "m={m}");
+            } else {
+                assert_eq!(*resolved, *parts.claim, "m={m} stays literal");
+            }
+        }
+        // A non-zero message of either length is literal too.
+        let mut msg = [0u8; 40];
+        msg[39] = 1;
+        let data = proof_data(&key, &msg, &[]);
+        let parts = ProofParts::parse(&data).unwrap();
+        assert_eq!(*parts.resolve(&sig_hash), *parts.claim);
+    }
+
+    #[test]
+    fn decoding_rejects_a_proof_frame_without_a_well_formed_claim() {
+        let tx = make_test_frame_tx_with_proof();
+        let mut bad = tx.clone();
+        let mut data = bad.frames[0].data.to_vec();
+        data[0] = 31;
+        bad.frames[0].data = Bytes::from(data);
+        let mut buf = Vec::new();
+        bad.encode(&mut buf);
+        assert!(FrameTransaction::decode(&buf).is_err());
+        // The same bytes outside a proof frame are ordinary data.
+        bad.frames[0].mode = FrameMode::Default as u8;
+        let mut buf = Vec::new();
+        bad.encode(&mut buf);
+        assert!(FrameTransaction::decode(&buf).is_ok());
+        // Nothing fabricates an identity for the malformed claim.
+        let mut in_memory = tx.clone();
+        in_memory.frames[0].data = Bytes::from(vec![32u8, 32]);
+        assert!(in_memory.compute_sig_hash_40().is_err());
+        assert!(in_memory.compute_tx_hash().is_err());
+        let as_tx = Transaction::FrameTransaction(in_memory);
+        assert_ne!(as_tx.hash(&NativeCrypto), tx.compute_tx_hash().unwrap());
     }
 
     #[test]
@@ -8066,28 +8393,27 @@ mod tests {
     #[test]
     fn static_validation_rejects_a_proof_frame_without_a_whole_claim() {
         let mut tx = make_test_frame_tx_with_proof();
-        tx.frames[0].data = Bytes::from(vec![1u8; PROOF_CLAIM_LENGTH - 1]);
+        let claim = tx.frames[0].proof_parts().unwrap().claim.to_vec();
+        tx.frames[0].data = Bytes::from(claim[..claim.len() - 1].to_vec());
         assert!(
             tx.validate_static_constraints()
                 .unwrap_err()
-                .contains("must hold a 64-byte claim"),
+                .contains("cannot hold a 66-byte claim"),
         );
         // A claim with an empty proof is well formed: whether it holds is up to
         // its verifier.
-        tx.frames[0].data = Bytes::from(vec![1u8; PROOF_CLAIM_LENGTH]);
+        tx.frames[0].data = Bytes::from(claim);
         assert!(tx.validate_static_constraints().is_ok());
     }
 
     #[test]
     fn static_validation_rejects_a_zero_proof_key() {
         let mut tx = make_test_frame_tx_with_proof();
-        let mut data = tx.frames[0].data.to_vec();
-        data[..32].fill(0);
-        tx.frames[0].data = Bytes::from(data);
+        tx.frames[0].data = proof_data(&[0u8; 32], &[0u8; 32], &[0x01u8; 65]);
         assert!(
             tx.validate_static_constraints()
                 .unwrap_err()
-                .contains("proof frame key must not be zero"),
+                .contains("key must not be zero"),
         );
     }
 
@@ -8132,8 +8458,8 @@ mod tests {
         set_proof(&mut a, &[1u8; 65]);
         set_proof(&mut b, &[2u8; 65]);
         assert_eq!(a.compute_sig_hash(), b.compute_sig_hash());
-        set_proof_msg(&mut a, [9u8; 32]);
-        set_proof_msg(&mut b, [9u8; 32]);
+        set_proof_msg(&mut a, &[9u8; 32]);
+        set_proof_msg(&mut b, &[9u8; 32]);
         assert_eq!(a.compute_sig_hash(), b.compute_sig_hash());
     }
 
@@ -8150,12 +8476,12 @@ mod tests {
     fn sig_hash_covers_the_claim_and_the_flags() {
         let base = make_test_frame_tx_with_proof();
         let mut other_msg = base.clone();
-        set_proof_msg(&mut other_msg, [9u8; 32]);
+        set_proof_msg(&mut other_msg, &[9u8; 32]);
         assert_ne!(base.compute_sig_hash(), other_msg.compute_sig_hash());
 
         let mut other_key = base.clone();
         let mut data = other_key.frames[0].data.to_vec();
-        data[31] ^= 1;
+        data[33] ^= 1;
         other_key.frames[0].data = Bytes::from(data);
         assert_ne!(base.compute_sig_hash(), other_key.compute_sig_hash());
 
@@ -8177,7 +8503,7 @@ mod tests {
         assert_ne!(a.compute_tx_hash(), b.compute_tx_hash());
         // The identifying hash is not the hash of the encoding.
         let tx = Transaction::FrameTransaction(a.clone());
-        assert_eq!(tx.hash(&NativeCrypto), a.compute_tx_hash());
+        assert_eq!(tx.hash(&NativeCrypto), a.compute_tx_hash().unwrap());
         assert_ne!(tx.hash(&NativeCrypto), keccak(tx.encode_canonical_to_vec()));
     }
 
@@ -8202,17 +8528,18 @@ mod tests {
         assert_eq!(zeros.data_cost(), ones.data_cost());
         assert_eq!(zeros.max_gas(), ones.max_gas());
 
-        // The claim is priced like any other data: 4 per zero byte, 16 per non-zero.
+        // The claim is priced like any other data: 4 per zero byte, 16 per
+        // non-zero, its two length bytes included.
         let without_proof_frame = make_test_frame_tx().data_cost();
-        let claim_cost = (12 + 32 + 18) * 4 + 2 * 16;
+        let claim_cost = 2 * 16 + (12 + 32 + 18) * 4 + 2 * 16;
         assert_eq!(ones.data_cost(), without_proof_frame + claim_cost + 65 * 16);
 
         // The floor counts every byte of the encoded proof frame, its proof
         // included: a 2-byte list prefix over mode, flags, the 21-byte target, the
-        // 5-byte limits list, value and the 2-byte prefixed 129-byte data.
+        // 5-byte limits list, value and the 2-byte prefixed 131-byte data.
         assert_eq!(
             ones.content_bytes(),
-            make_test_frame_tx().content_bytes() + 2 + 1 + 1 + 21 + 5 + 1 + 2 + 129
+            make_test_frame_tx().content_bytes() + 2 + 1 + 1 + 21 + 5 + 1 + 2 + 131
         );
         assert_eq!(zeros.calldata_floor_total(), ones.calldata_floor_total());
     }
@@ -8276,110 +8603,117 @@ mod tests {
         );
     }
 
-    /// The transaction the golden values below were derived for, independently of
-    /// this crate, with the frame transaction module of the execution specs.
-    fn golden_frame_tx(msg: [u8; 32], proof: &[u8]) -> FrameTransaction {
-        let mut proof_data = vec![0u8; 12];
-        proof_data.extend_from_slice(Address::from_low_u64_be(0xABCD).as_bytes());
-        proof_data.extend_from_slice(&msg);
-        proof_data.extend_from_slice(proof);
-        FrameTransaction {
-            chain_id: 1,
-            nonce_keys: vec![],
-            nonce: 7,
-            sender: Address::from_low_u64_be(0xABCD),
-            frames: vec![
-                Frame {
-                    mode: FrameMode::Proof as u8,
-                    flags: 0,
-                    target: Some(FRAME_TX_SECP256K1_VERIFIER),
-                    gas_limit: 3_100,
-                    state_gas_limit: 0,
-                    value: U256::zero(),
-                    data: Bytes::from(proof_data),
-                },
-                Frame {
-                    mode: FrameMode::Verify as u8,
-                    flags: 3,
-                    target: None,
-                    gas_limit: 0x5208,
-                    state_gas_limit: 0x1e8480,
-                    value: U256::zero(),
-                    data: Bytes::from_static(&[0x00]),
-                },
-                Frame {
-                    mode: FrameMode::Sender as u8,
-                    flags: 0,
-                    target: Some(Address::from_low_u64_be(0x1234)),
-                    gas_limit: 0x9c40,
-                    state_gas_limit: 0,
-                    value: U256::zero(),
-                    data: Bytes::new(),
-                },
-            ],
-            max_fee: U256::from(0x6fc23ac00u64),
-            max_priority_fee_per_gas: U256::from(0x3b9aca00u64),
-            blob_versioned_hashes: vec![],
-            inner_hash: OnceCell::new(),
-            cached_canonical: OnceCell::new(),
+    /// The EIP-8141 transaction hash vectors (`assets/eip-8141/transaction-hash-vectors.json`
+    /// and `assets/eip-8141/mixed-signatures.json` of the EIP): the full typed
+    /// transaction, both signature hashes, the witness hash, the identifying hash,
+    /// the signing preimage where given and the resolved claims where given.
+    pub(crate) const TRANSACTION_HASH_VECTORS: &str =
+        include_str!("testdata/eip8141_transaction_hash_vectors.json");
+
+    fn vector_bytes(vector: &serde_json::Value, field: &str) -> Vec<u8> {
+        let text = vector[field].as_str().unwrap_or_else(|| panic!("{field}"));
+        hex::decode(text.trim_start_matches("0x")).unwrap()
+    }
+
+    #[test]
+    fn eip8141_transaction_hash_vectors() {
+        let vectors: Vec<serde_json::Value> =
+            serde_json::from_str(TRANSACTION_HASH_VECTORS).unwrap();
+        assert_eq!(vectors.len(), 12);
+        for vector in &vectors {
+            let name = vector["name"].as_str().unwrap();
+            let raw = vector_bytes(vector, "rawTransaction");
+            let Transaction::FrameTransaction(tx) = Transaction::decode_canonical(&raw).unwrap()
+            else {
+                panic!("{name}: not a frame transaction");
+            };
+            // The typed encoding round-trips byte for byte.
+            assert_eq!(
+                Transaction::FrameTransaction(tx.clone()).encode_canonical_to_vec(),
+                raw,
+                "{name}"
+            );
+            if vector.get("signingPreimage").is_some() {
+                assert_eq!(
+                    tx.signing_preimage().unwrap(),
+                    vector_bytes(vector, "signingPreimage"),
+                    "{name}: signing preimage"
+                );
+            }
+            let wide = tx.compute_sig_hash_40().unwrap();
+            assert_eq!(
+                wide.as_bytes().to_vec(),
+                vector_bytes(vector, "wideSigHash"),
+                "{name}: wide signature hash"
+            );
+            assert_eq!(
+                tx.compute_sig_hash().unwrap().as_bytes().to_vec(),
+                vector_bytes(vector, "sigHash"),
+                "{name}: signature hash"
+            );
+            assert_eq!(
+                tx.witness_hash().unwrap().as_bytes().to_vec(),
+                vector_bytes(vector, "witnessHash"),
+                "{name}: witness hash"
+            );
+            let tx_hash = tx.compute_tx_hash().unwrap();
+            assert_eq!(
+                tx_hash.as_bytes().to_vec(),
+                vector_bytes(vector, "txHash"),
+                "{name}: transaction hash"
+            );
+            assert_eq!(
+                Transaction::FrameTransaction(tx.clone()).hash(&NativeCrypto),
+                tx_hash,
+                "{name}: identifying hash"
+            );
+            if let Some(claims) = vector.get("resolvedClaims") {
+                let expected: Vec<Vec<u8>> = claims
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|c| hex::decode(c.as_str().unwrap().trim_start_matches("0x")).unwrap())
+                    .collect();
+                let resolved: Vec<Vec<u8>> = tx
+                    .frames
+                    .iter()
+                    .filter(|f| f.is_proof())
+                    .map(|f| f.proof_parts().unwrap().resolve(&wide).to_vec())
+                    .collect();
+                assert_eq!(resolved, expected, "{name}: resolved claims");
+            }
         }
     }
 
     #[test]
-    fn golden_frame_tx_rlp_and_hashes() {
-        // Regression lock for the EIP-8141 wire format: the reserved empty
-        // `nonce_keys` list before `nonce`, the `limits = [execution, state]` frame
-        // tuple, the nested `fees` list, and a proof frame (mode 3) carrying its
-        // claim and proof in its data. The bytes and the hashes were computed with
-        // the frame transaction module of the execution specs, and must only change
-        // with a deliberate, reviewed format change.
-        let tx = golden_frame_tx([0u8; 32], &[0x01u8; 65]);
+    fn the_signature_hash_is_a_shake256_prefix_not_a_keccak() {
+        let vectors: Vec<serde_json::Value> =
+            serde_json::from_str(TRANSACTION_HASH_VECTORS).unwrap();
+        let raw = vector_bytes(&vectors[0], "rawTransaction");
+        let Transaction::FrameTransaction(tx) = Transaction::decode_canonical(&raw).unwrap() else {
+            panic!("not a frame transaction");
+        };
+        let preimage = tx.signing_preimage().unwrap();
+        assert_ne!(tx.compute_sig_hash().unwrap(), keccak(&preimage));
+        assert_eq!(
+            tx.compute_sig_hash_40().unwrap().0,
+            ethrex_crypto::shake::shake256::<40>(&preimage)
+        );
+    }
 
-        let mut buf = Vec::new();
-        tx.encode(&mut buf);
+    #[test]
+    fn the_witness_hash_tells_no_proof_frame_from_one_empty_proof() {
+        let mut tx = make_test_frame_tx();
+        assert_eq!(tx.witness_hash().unwrap(), keccak([]));
+        tx.frames.insert(0, make_test_proof_frame());
+        set_proof(&mut tx, &[]);
+        assert_eq!(tx.witness_hash().unwrap(), keccak(keccak([])));
+        // Duplicates count, in frame order.
+        tx.frames.insert(0, tx.frames[0].clone());
+        let digest = keccak([]);
         assert_eq!(
-            hex::encode(&buf),
-            "f8f601c00794000000000000000000000000000000000000abcdf8cff8a003809400000000000000000000000000000000000081a1c4820c1c8080b881000000000000000000000000000000000000000000000000000000000000abcd00000000000000000000000000000000000000000000000000000000000000000101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101cd010380c7825208831e84808000de0280940000000000000000000000000000000000001234c4829c40808080cb8506fc23ac00843b9aca00c0"
-        );
-
-        // Round-trips losslessly.
-        let (decoded, rest) = FrameTransaction::decode_unfinished(&buf).unwrap();
-        assert!(rest.is_empty());
-        assert_eq!(decoded, tx);
-
-        // The signature hash replaces the proof frame's data by `[claim, len(proof)]`.
-        assert_eq!(
-            format!("{:#x}", tx.compute_sig_hash()),
-            "0xd00473def5f7cd63fc99032ef52c5b53a4b73c56301fd0e88ca4d3f2937f8a39",
-        );
-        // Other proof bytes of the same length: same signature hash...
-        let other_proof = golden_frame_tx([0u8; 32], &[0x02u8; 65]);
-        assert_eq!(other_proof.compute_sig_hash(), tx.compute_sig_hash());
-        // ...but it commits to their length, which fixes what the payer is charged.
-        assert_eq!(
-            format!(
-                "{:#x}",
-                golden_frame_tx([0u8; 32], &[0x01u8; 66]).compute_sig_hash()
-            ),
-            "0xedab2827a1c354cc332eb7e43c78d4a23adb8296b24bef0eb101d3f0f356bb55",
-        );
-        // An explicit `msg` is covered.
-        assert_eq!(
-            format!(
-                "{:#x}",
-                golden_frame_tx([0x09u8; 32], &[0x01u8; 65]).compute_sig_hash()
-            ),
-            "0x8e63bedc6880a6c81e33f4ab4c31a213287dc12814a744dad421d0c55146c05e",
-        );
-
-        // The identifying hash binds the signature hash to the proofs' digests.
-        assert_eq!(
-            format!("{:#x}", tx.compute_tx_hash()),
-            "0x6696e1fa648a4e38a28862fea1e41450bce0db35376a69f94009e22cedce21dc",
-        );
-        assert_eq!(
-            format!("{:#x}", other_proof.compute_tx_hash()),
-            "0xfcfa13f0b95d16f4eb86fc320e6eadb97beba68574a8e9c4dc023f4007d8c38c",
+            tx.witness_hash().unwrap(),
+            keccak([digest.as_bytes(), digest.as_bytes()].concat())
         );
     }
 

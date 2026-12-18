@@ -3,8 +3,9 @@
 //! The two claim-only verifiers a proof frame can target: `SECP256K1_VERIFIER` and
 //! `LEANSPHINCS_VERIFIER`. They are addresses, not precompiles:
 //! only a proof frame targeting one evaluates it, natively, and every message call
-//! to one halts. Each takes `key (32 bytes) || msg (32 bytes) || proof` and holds
-//! the claim when `proof` shows that the signer `key` names signed `msg`.
+//! to one halts. Each takes the resolved claim, `k || m || key || msg`, followed by
+//! the proof, and holds the claim when `proof` shows that the signer `key` names
+//! signed `msg`. Each accepts exactly one claim header and one input length.
 
 use ethrex_common::{
     Address,
@@ -26,17 +27,40 @@ const SECP256K1_N_HALF: [u8; 32] = [
     0x5d, 0x57, 0x6e, 0x73, 0x57, 0xa4, 0x50, 0x1d, 0xdf, 0xe9, 0x2f, 0x46, 0x68, 0x1b, 0x20, 0xa0,
 ];
 
+/// The claim header `SECP256K1_VERIFIER` accepts: a 32-byte key (the signer's
+/// address, left-padded) and a 32-byte message.
+const SECP256K1_CLAIM_HEADER: [u8; 2] = [32, 32];
 /// Length of a secp256k1 proof: `v (1 byte) || r (32 bytes) || s (32 bytes)`.
 const SECP256K1_PROOF_LENGTH: usize = 65;
-/// Length of a leanSPHINCS public key.
-const LEANSPHINCS_PUBLIC_KEY_LENGTH: usize = 36;
+/// Length of the whole `SECP256K1_VERIFIER` input: `2 + 32 + 32 + 65`.
+pub const SECP256K1_VERIFIER_INPUT_LENGTH: usize = 2 + 32 + 32 + SECP256K1_PROOF_LENGTH;
+/// Length of a leanSPHINCS public key, `PK.seed (20 bytes) || PK.root (20 bytes)`.
+const LEANSPHINCS_PUBLIC_KEY_LENGTH: usize = 40;
+/// Length of the message a leanSPHINCS signature signs.
+const LEANSPHINCS_MESSAGE_LENGTH: usize = 40;
 /// Length of a leanSPHINCS signature.
-const LEANSPHINCS_SIGNATURE_LENGTH: usize = 5646;
-/// Length of a leanSPHINCS proof: the public key, then the signature.
-const LEANSPHINCS_PROOF_LENGTH: usize =
-    LEANSPHINCS_PUBLIC_KEY_LENGTH + LEANSPHINCS_SIGNATURE_LENGTH;
-/// Length of the claim the input opens with: `key || msg`.
-const CLAIM_LENGTH: usize = 64;
+const LEANSPHINCS_SIGNATURE_LENGTH: usize = 6772;
+/// The claim header `LEANSPHINCS_VERIFIER` accepts: the 40-byte public key as
+/// `key` and a 40-byte message.
+const LEANSPHINCS_CLAIM_HEADER: [u8; 2] = [40, 40];
+/// Where the message starts in a `LEANSPHINCS_VERIFIER` input.
+const LEANSPHINCS_MESSAGE_START: usize = 2 + LEANSPHINCS_PUBLIC_KEY_LENGTH;
+/// Where the signature starts in a `LEANSPHINCS_VERIFIER` input.
+const LEANSPHINCS_SIGNATURE_START: usize = LEANSPHINCS_MESSAGE_START + LEANSPHINCS_MESSAGE_LENGTH;
+/// Length of the whole `LEANSPHINCS_VERIFIER` input: `2 + 40 + 40 + 6772`.
+pub const LEANSPHINCS_VERIFIER_INPUT_LENGTH: usize =
+    2 + LEANSPHINCS_PUBLIC_KEY_LENGTH + LEANSPHINCS_MESSAGE_LENGTH + LEANSPHINCS_SIGNATURE_LENGTH;
+
+// The wire sizes above are consensus constants, and must match the verifier
+// library linked in for them.
+#[cfg(feature = "leansphincs")]
+const _: () = {
+    assert!(
+        LEANSPHINCS_PUBLIC_KEY_LENGTH == ethrex_crypto::leansphincs::LEANSPHINCS_PUBLIC_KEY_SIZE
+    );
+    assert!(LEANSPHINCS_MESSAGE_LENGTH == ethrex_crypto::leansphincs::LEANSPHINCS_MESSAGE_SIZE);
+    assert!(LEANSPHINCS_SIGNATURE_LENGTH == ethrex_crypto::leansphincs::LEANSPHINCS_SIGNATURE_SIZE);
+};
 
 /// True when the big-endian 32-byte scalar is in `(0, upper)`.
 fn scalar_below(scalar: &[u8], upper: &[u8; 32]) -> bool {
@@ -68,37 +92,38 @@ pub fn protocol_verifier_gas(address: &Address) -> Option<u64> {
     }
 }
 
-/// Evaluate the protocol verifier at `address` on `input`, `key || msg || proof`.
-/// Returns whether the claim holds; an address that is not a protocol verifier
-/// holds no claim.
+/// Evaluate the protocol verifier at `address` on `input`, the resolved claim
+/// followed by the proof. Returns whether the claim holds; an address that is not
+/// a protocol verifier holds no claim.
 pub fn verify_protocol_claim(address: &Address, input: &[u8], crypto: &dyn Crypto) -> bool {
     if *address == FRAME_TX_SECP256K1_VERIFIER {
         secp256k1_verifier(input, crypto)
     } else if *address == FRAME_TX_LEANSPHINCS_VERIFIER {
-        leansphincs_verifier(input, crypto)
+        leansphincs_verifier(input)
     } else {
         false
     }
 }
 
-/// `SECP256K1_VERIFIER`: `key` is the signer's address left-padded to 32 bytes and
-/// `proof` is `v || r || s`, with `v` the bare recovery id (0 or 1), `0 < r < n`
-/// and `0 < s <= n / 2`, so each signature has one encoding.
-#[expect(
-    clippy::indexing_slicing,
-    reason = "the input length is checked before each fixed-offset slice"
-)]
+/// `SECP256K1_VERIFIER`: the input is `0x2020 || key || msg || v || r || s`, 131
+/// bytes. `key` is the signer's address left-padded to 32 bytes, `v` the bare
+/// recovery id (0 or 1), `0 < r < n` and `0 < s <= n / 2`, so each signature has
+/// one encoding.
 fn secp256k1_verifier(input: &[u8], crypto: &dyn Crypto) -> bool {
-    if input.len() != CLAIM_LENGTH + SECP256K1_PROOF_LENGTH {
+    if input.len() != SECP256K1_VERIFIER_INPUT_LENGTH
+        || input.get(..2) != Some(&SECP256K1_CLAIM_HEADER[..])
+    {
         return false;
     }
-    let (key, msg, v, r, s) = (
-        &input[0..32],
-        &input[32..64],
-        input[64],
-        &input[65..97],
-        &input[97..129],
-    );
+    let (Some(key), Some(msg), Some(&v), Some(r), Some(s)) = (
+        input.get(2..34),
+        input.get(34..66),
+        input.get(66),
+        input.get(67..99),
+        input.get(99..131),
+    ) else {
+        return false;
+    };
     if v > 1 || !scalar_below(r, &SECP256K1_N) || !scalar_at_most(s, &SECP256K1_N_HALF) {
         return false;
     }
@@ -106,48 +131,47 @@ fn secp256k1_verifier(input: &[u8], crypto: &dyn Crypto) -> bool {
         return false;
     };
     let mut signature = [0u8; 64];
-    signature[..32].copy_from_slice(r);
-    signature[32..].copy_from_slice(s);
+    let (r_half, s_half) = signature.split_at_mut(32);
+    r_half.copy_from_slice(r);
+    s_half.copy_from_slice(s);
     let Ok(public_key_hash) = crypto.secp256k1_ecrecover(&signature, v, &msg) else {
         return false;
     };
-    key_is_address(key, &public_key_hash[12..32])
+    public_key_hash
+        .get(12..32)
+        .is_some_and(|address| key_is_address(key, address))
 }
 
-/// `LEANSPHINCS_VERIFIER`: `key` is `keccak256(pk)` and `proof` is
-/// `pk (36 bytes) || signature (5646 bytes)`, where `pk` is the public key
-/// `PK.seed || PK.root`. The signature signs the 36-byte message `msg || 0x00000000`.
-/// Without the native verifier linked in, no claim holds.
-#[expect(
-    clippy::indexing_slicing,
-    reason = "the input length is checked before each fixed-offset slice"
-)]
-fn leansphincs_verifier(input: &[u8], crypto: &dyn Crypto) -> bool {
-    if input.len() != CLAIM_LENGTH + LEANSPHINCS_PROOF_LENGTH {
+/// `LEANSPHINCS_VERIFIER`: the input is `0x2828 || pk || msg || signature`, 6854
+/// bytes, where `pk` is the 40-byte public key `PK.seed || PK.root` and the
+/// signature signs the 40-byte `msg` unchanged. Without the native verifier linked
+/// in, no claim holds.
+fn leansphincs_verifier(input: &[u8]) -> bool {
+    if input.len() != LEANSPHINCS_VERIFIER_INPUT_LENGTH
+        || input.get(..2) != Some(&LEANSPHINCS_CLAIM_HEADER[..])
+    {
         return false;
     }
-    let pk_end = CLAIM_LENGTH + LEANSPHINCS_PUBLIC_KEY_LENGTH;
-    let (key, msg, pk, signature) = (
-        &input[0..32],
-        &input[32..CLAIM_LENGTH],
-        &input[CLAIM_LENGTH..pk_end],
-        &input[pk_end..],
-    );
-    if crypto.keccak256(pk) != key {
+    let (Some(pk), Some(msg), Some(signature)) = (
+        input.get(2..LEANSPHINCS_MESSAGE_START),
+        input.get(LEANSPHINCS_MESSAGE_START..LEANSPHINCS_SIGNATURE_START),
+        input.get(LEANSPHINCS_SIGNATURE_START..),
+    ) else {
         return false;
-    }
-    let mut signed_msg = [0u8; 36];
-    signed_msg[..32].copy_from_slice(msg);
+    };
     #[cfg(feature = "leansphincs")]
     {
-        let Ok(pk) = <&[u8; LEANSPHINCS_PUBLIC_KEY_LENGTH]>::try_from(pk) else {
+        let (Ok(pk), Ok(msg)) = (
+            <&[u8; LEANSPHINCS_PUBLIC_KEY_LENGTH]>::try_from(pk),
+            <&[u8; LEANSPHINCS_MESSAGE_LENGTH]>::try_from(msg),
+        ) else {
             return false;
         };
-        ethrex_crypto::leansphincs::leansphincs_verify(pk, &signed_msg, signature)
+        ethrex_crypto::leansphincs::leansphincs_verify(pk, msg, signature)
     }
     #[cfg(not(feature = "leansphincs"))]
     {
-        let _ = (signed_msg, signature);
+        let _ = (pk, msg, signature);
         false
     }
 }
@@ -155,8 +179,45 @@ fn leansphincs_verifier(input: &[u8], crypto: &dyn Crypto) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ethrex_common::types::{FRAME_TX_PROTOCOL_VERIFIERS, is_protocol_verifier};
+    use ethrex_common::types::{
+        FRAME_TX_PROTOCOL_VERIFIERS, Frame, FrameTransaction, Transaction, is_protocol_verifier,
+    };
     use ethrex_crypto::NativeCrypto;
+
+    /// The EIP-8141 transaction hash vectors, with the mixed signature vector last.
+    const VECTORS: &str =
+        include_str!("../../../common/types/testdata/eip8141_transaction_hash_vectors.json");
+
+    /// The hex string value of `field` in the vector named `name`.
+    fn vector_field(name: &str, field: &str) -> Vec<u8> {
+        let vector = VECTORS
+            .split(&format!("\"name\": \"{name}\""))
+            .nth(1)
+            .unwrap();
+        let value = vector.split(&format!("\"{field}\": \"0x")).nth(1).unwrap();
+        let hex = value.split('"').next().unwrap();
+        (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    /// The mixed signature vector: a secp256k1 proof frame over the 32-byte
+    /// signature hash and a leanSPHINCS proof frame over the 40-byte one.
+    fn mixed_signatures() -> FrameTransaction {
+        let raw = vector_field("mixed-signatures", "rawTransaction");
+        match Transaction::decode_canonical(&raw).unwrap() {
+            Transaction::FrameTransaction(tx) => tx,
+            _ => unreachable!("not a frame transaction"),
+        }
+    }
+
+    /// The input the verifier of `frame` receives: its resolved claim, then its proof.
+    fn verifier_input(tx: &FrameTransaction, frame: &Frame) -> Vec<u8> {
+        let sig_hash = tx.compute_sig_hash_40().unwrap();
+        let parts = frame.proof_parts().unwrap();
+        [&parts.resolve(&sig_hash)[..], parts.proof].concat()
+    }
 
     #[test]
     fn only_the_secp256k1_and_leansphincs_verifiers_are_protocol_verifiers() {
@@ -169,12 +230,14 @@ mod tests {
         );
         assert_eq!(
             protocol_verifier_gas(&FRAME_TX_SECP256K1_VERIFIER),
-            Some(SECP256K1_VERIFIER_GAS)
+            Some(3_000)
         );
         assert_eq!(
             protocol_verifier_gas(&FRAME_TX_LEANSPHINCS_VERIFIER),
-            Some(LEANSPHINCS_VERIFIER_GAS)
+            Some(23_500)
         );
+        assert_eq!(SECP256K1_VERIFIER_INPUT_LENGTH, 131);
+        assert_eq!(LEANSPHINCS_VERIFIER_INPUT_LENGTH, 6854);
     }
 
     #[test]
@@ -185,10 +248,10 @@ mod tests {
         // No input holds a claim there, whatever its length.
         for length in [
             0,
-            CLAIM_LENGTH,
-            CLAIM_LENGTH + SECP256K1_PROOF_LENGTH,
+            66,
+            SECP256K1_VERIFIER_INPUT_LENGTH,
             192,
-            CLAIM_LENGTH + LEANSPHINCS_PROOF_LENGTH,
+            LEANSPHINCS_VERIFIER_INPUT_LENGTH,
         ] {
             assert!(!verify_protocol_claim(
                 &address,
@@ -198,50 +261,115 @@ mod tests {
         }
     }
 
-    /// The leanSPHINCS verifier input `key || msg || pk || signature`, with
-    /// `key = keccak256(pk)` so that the claim reaches the signature check.
-    #[cfg(feature = "leansphincs")]
-    fn leansphincs_input(
-        pk: &[u8; LEANSPHINCS_PUBLIC_KEY_LENGTH],
-        signature: &[u8; LEANSPHINCS_SIGNATURE_LENGTH],
-    ) -> Vec<u8> {
-        let mut input = ethrex_crypto::keccak::keccak_hash(pk).to_vec();
-        input.extend_from_slice(&[0x33; 32]);
-        input.extend_from_slice(pk);
-        input.extend_from_slice(signature);
-        input
+    #[test]
+    fn secp256k1_verifier_accepts_the_mixed_vector_and_nothing_near_it() {
+        let tx = mixed_signatures();
+        let frame = &tx.frames[0];
+        assert_eq!(frame.target, Some(FRAME_TX_SECP256K1_VERIFIER));
+        let input = verifier_input(&tx, frame);
+        assert_eq!(input.len(), SECP256K1_VERIFIER_INPUT_LENGTH);
+        assert!(verify_protocol_claim(
+            &FRAME_TX_SECP256K1_VERIFIER,
+            &input,
+            &NativeCrypto
+        ));
+        // Any other header, length, recovery id or message fails.
+        for (at, value) in [(0, 33u8), (1, 40), (66, 27), (66, 2), (40, 0x55)] {
+            let mut mutated = input.clone();
+            mutated[at] = value;
+            assert!(
+                !verify_protocol_claim(&FRAME_TX_SECP256K1_VERIFIER, &mutated, &NativeCrypto),
+                "byte {at} = {value}"
+            );
+        }
+        assert!(!verify_protocol_claim(
+            &FRAME_TX_SECP256K1_VERIFIER,
+            &[&input[..], &[0]].concat(),
+            &NativeCrypto
+        ));
+        // High s is not canonical.
+        let mut high_s = input.clone();
+        high_s[99..131].copy_from_slice(&SECP256K1_N);
+        assert!(!verify_protocol_claim(
+            &FRAME_TX_SECP256K1_VERIFIER,
+            &high_s,
+            &NativeCrypto
+        ));
+        // The leanSPHINCS verifier does not take a secp256k1 claim.
+        assert!(!verify_protocol_claim(
+            &FRAME_TX_LEANSPHINCS_VERIFIER,
+            &input,
+            &NativeCrypto
+        ));
+    }
+
+    #[test]
+    fn leansphincs_verifier_takes_the_unpadded_40_byte_message() {
+        let tx = mixed_signatures();
+        let frame = &tx.frames[1];
+        assert_eq!(frame.target, Some(FRAME_TX_LEANSPHINCS_VERIFIER));
+        let input = verifier_input(&tx, frame);
+        assert_eq!(input.len(), LEANSPHINCS_VERIFIER_INPUT_LENGTH);
+        assert_eq!(input[..2], LEANSPHINCS_CLAIM_HEADER);
+        // The message is the 40-byte signature hash itself, not padded.
+        let sig_hash = tx.compute_sig_hash_40().unwrap();
+        assert_eq!(&input[42..82], &sig_hash.as_bytes()[..]);
+        let holds = verify_protocol_claim(&FRAME_TX_LEANSPHINCS_VERIFIER, &input, &NativeCrypto);
+        assert_eq!(holds, cfg!(feature = "leansphincs"));
+        // Every header but `0x2828` and every other length fails.
+        for header in [[40u8, 32], [32, 40], [36, 32], [40, 41]] {
+            let mut mutated = input.clone();
+            mutated[..2].copy_from_slice(&header);
+            assert!(!verify_protocol_claim(
+                &FRAME_TX_LEANSPHINCS_VERIFIER,
+                &mutated,
+                &NativeCrypto
+            ));
+        }
+        assert!(!verify_protocol_claim(
+            &FRAME_TX_LEANSPHINCS_VERIFIER,
+            &input[..input.len() - 1],
+            &NativeCrypto
+        ));
     }
 
     /// Every byte string of the right lengths decodes as a public key and a
     /// signature, so all-zero and all-0xff ones reach the signature check, which
-    /// must reject them rather than fail.
+    /// must reject them rather than fail. So must a one-bit change to the message
+    /// or the signature of a valid input.
     #[cfg(feature = "leansphincs")]
     #[test]
-    fn leansphincs_verifier_rejects_degenerate_proofs() {
-        let pk: [u8; LEANSPHINCS_PUBLIC_KEY_LENGTH] = core::array::from_fn(|i| i.to_le_bytes()[0]);
-        let signature: [u8; LEANSPHINCS_SIGNATURE_LENGTH] =
-            core::array::from_fn(|i| i.to_le_bytes()[0]);
-        let cases = [
-            ("zero signature", pk, [0x00; LEANSPHINCS_SIGNATURE_LENGTH]),
-            ("max signature", pk, [0xff; LEANSPHINCS_SIGNATURE_LENGTH]),
-            (
-                "zero public key",
-                [0x00; LEANSPHINCS_PUBLIC_KEY_LENGTH],
-                signature,
-            ),
-            (
-                "max public key",
-                [0xff; LEANSPHINCS_PUBLIC_KEY_LENGTH],
-                signature,
-            ),
-        ];
-        for (name, pk, signature) in cases {
-            let input = leansphincs_input(&pk, &signature);
-            assert_eq!(input.len(), CLAIM_LENGTH + LEANSPHINCS_PROOF_LENGTH);
+    fn leansphincs_verifier_rejects_degenerate_and_mutated_proofs() {
+        let tx = mixed_signatures();
+        let input = verifier_input(&tx, &tx.frames[1]);
+        assert!(verify_protocol_claim(
+            &FRAME_TX_LEANSPHINCS_VERIFIER,
+            &input,
+            &NativeCrypto
+        ));
+        for at in [2, 41, 42, 81, 82, input.len() / 2, input.len() - 1] {
+            let mut mutated = input.clone();
+            mutated[at] ^= 1;
             assert!(
-                !verify_protocol_claim(&FRAME_TX_LEANSPHINCS_VERIFIER, &input, &NativeCrypto),
-                "{name}"
+                !verify_protocol_claim(&FRAME_TX_LEANSPHINCS_VERIFIER, &mutated, &NativeCrypto),
+                "bit flip at {at}"
             );
+        }
+        for fill in [0x00u8, 0xff] {
+            let mut degenerate = input.clone();
+            degenerate[82..].fill(fill);
+            assert!(!verify_protocol_claim(
+                &FRAME_TX_LEANSPHINCS_VERIFIER,
+                &degenerate,
+                &NativeCrypto
+            ));
+            let mut degenerate = input.clone();
+            degenerate[2..42].fill(fill);
+            assert!(!verify_protocol_claim(
+                &FRAME_TX_LEANSPHINCS_VERIFIER,
+                &degenerate,
+                &NativeCrypto
+            ));
         }
     }
 }

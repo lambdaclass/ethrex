@@ -710,7 +710,8 @@ fn reserve_calldata_floor(tx: &mut FrameTransaction) {
 /// A proof frame for the secp256k1 verifier claiming that `signer` signed the
 /// canonical signature hash, with `proof` as its 65-byte proof.
 fn secp256k1_proof_frame(signer: Address, proof: [u8; 65]) -> Frame {
-    let mut data = H256::from(signer).as_bytes().to_vec();
+    let mut data = vec![32u8, 32];
+    data.extend_from_slice(H256::from(signer).as_bytes());
     data.extend_from_slice(&[0u8; 32]);
     data.extend_from_slice(&proof);
     Frame {
@@ -767,7 +768,7 @@ async fn mempool_accepts_frame_tx_with_a_claim_that_holds() {
     reserve_calldata_floor(&mut frame_tx);
     let proof_gas_limit = frame_tx.frames[0].gas_limit;
     // The proof is elided from the signature hash, so it is signed last.
-    let sig_hash = frame_tx.compute_sig_hash();
+    let sig_hash = frame_tx.compute_sig_hash().unwrap();
     let (signature, recovery_id) = signing_key
         .sign_prehash_recoverable(sig_hash.as_bytes())
         .unwrap();

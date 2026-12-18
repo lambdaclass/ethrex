@@ -120,9 +120,10 @@ fn sender_frame(target: Address, value: U256) -> Frame {
     }
 }
 
-/// A secp256k1 proof frame: the 64-byte claim followed by `proof_len` bytes.
+/// A secp256k1 proof frame: the 66-byte claim followed by `proof_len` bytes.
 fn proof_frame(proof_len: usize) -> Frame {
-    let mut data = H256::from(SENDER).as_bytes().to_vec();
+    let mut data = vec![32u8, 32];
+    data.extend_from_slice(H256::from(SENDER).as_bytes());
     data.extend_from_slice(&[0u8; 32]);
     data.extend(std::iter::repeat_n(0x5A, proof_len));
     Frame {
@@ -231,9 +232,9 @@ fn frame_length_is_its_encoded_length_at_every_rlp_edge() {
     // Proof frames carry their proof in full: a secp256k1 signature, a
     // leanSPHINCS-sized one, and data on both sides of the 255/256 prefix edge.
     frames.push(proof_frame(65));
-    frames.push(proof_frame(5_646));
-    frames.push(proof_frame(255 - 64));
-    frames.push(proof_frame(256 - 64));
+    frames.push(proof_frame(6_772));
+    frames.push(proof_frame(255 - 66));
+    frames.push(proof_frame(256 - 66));
 
     for frame in &frames {
         let encoded = frame.encode_to_vec();

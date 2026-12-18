@@ -2414,13 +2414,9 @@ mod validation_observer_tests {
     }
 
     /// Code of a sender whose VERIFY frame approves both scopes only if
-    /// `ecrecover` returns `signer` for `signature` over `digest`, or over the
-    /// transaction's signature hash when `digest` is `None`.
-    fn ecrecover_verify_code(digest: Option<H256>, signature: [u8; 65], signer: Address) -> Bytes {
-        let mut code = match digest {
-            None => vec![0x60, 0x08, 0xB0], // TXPARAM(0x08)
-            Some(digest) => [&[0x7F][..], digest.as_bytes()].concat(),
-        };
+    /// `ecrecover` returns `signer` for `signature` over `digest`.
+    fn ecrecover_verify_code(digest: H256, signature: [u8; 65], signer: Address) -> Bytes {
+        let mut code = [&[0x7F][..], digest.as_bytes()].concat();
         code.extend_from_slice(&[0x60, 0x00, 0x52]); // MSTORE(0, digest)
         let v = H256::from_low_u64_be(u64::from(signature[64]) + 27);
         let r = H256::from_slice(&signature[..32]);
@@ -2483,12 +2479,12 @@ mod validation_observer_tests {
             unreachable!()
         };
         let digest = if over_sig_hash {
-            frame_tx.compute_sig_hash()
+            frame_tx.compute_sig_hash().unwrap()
         } else {
             H256::repeat_byte(0x51)
         };
         let (signer, signature) = sign(digest);
-        let code = ecrecover_verify_code((!over_sig_hash).then_some(digest), signature, signer);
+        let code = ecrecover_verify_code(digest, signature, signer);
         let mut accounts = vec![(sender, account_with_code(0, code))];
         if let Some(signer_code) = signer_code {
             accounts.push((signer, account_with_code(0, signer_code)));
@@ -3195,16 +3191,50 @@ mod expiry_verifier_tests {
 
 // ==================== Protocol verifiers ====================
 
-/// The leanSPHINCS claim key and proof of the key with `secret` for `msg`: the key
-/// is `keccak256(pk)`, the proof `pk (36 bytes) || signature (5646 bytes)`, and the
-/// signature signs the 36-byte message `msg || 0x00000000`.
-fn leansphincs_proof(secret: &[u8; 32], msg: &[u8; 32]) -> (H256, Vec<u8>) {
+/// The leanSPHINCS public key of `secret`, the claim's 40-byte `key`, and the
+/// proof of it for the 40-byte `msg`: the 6772-byte signature alone.
+fn leansphincs_proof(secret: &[u8; 32], msg: &[u8; 40]) -> ([u8; 40], Vec<u8>) {
     let pk = lean_sphincs::key_gen(secret).to_bytes();
-    let mut signed = [0u8; 36];
-    signed[..32].copy_from_slice(msg);
-    let mut proof = pk.to_vec();
-    proof.extend_from_slice(&lean_sphincs::sign(secret, &signed).to_bytes());
-    (H256(ethrex_crypto::keccak::keccak_hash(pk)), proof)
+    (pk, lean_sphincs::sign(secret, msg).to_bytes().to_vec())
+}
+
+/// An encoded claim, `len(key) || len(msg) || key || msg`.
+fn claim(key: &[u8], msg: &[u8]) -> Vec<u8> {
+    let mut claim = vec![
+        u8::try_from(key.len()).unwrap(),
+        u8::try_from(msg.len()).unwrap(),
+    ];
+    claim.extend_from_slice(key);
+    claim.extend_from_slice(msg);
+    claim
+}
+
+/// Code writing `bytes` to memory from offset 0, one 32-byte word at a time.
+fn mstore_bytes_code(bytes: &[u8]) -> Vec<u8> {
+    let mut code = Vec::new();
+    for (index, chunk) in bytes.chunks(32).enumerate() {
+        let mut word = [0u8; 32];
+        word[..chunk.len()].copy_from_slice(chunk);
+        code.push(0x7F); // PUSH32 word
+        code.extend_from_slice(&word);
+        code.push(0x61); // PUSH2 offset
+        code.extend_from_slice(&u16::try_from(index * 32).unwrap().to_be_bytes());
+        code.push(0x52); // MSTORE
+    }
+    code
+}
+
+/// Code testing `HASCLAIM(verifier, 0, len(claim))` with `claim` in memory at
+/// offset 0. Leaves the result on the stack.
+fn hasclaim_query_code(verifier: H256, claim: &[u8]) -> Vec<u8> {
+    let mut code = mstore_bytes_code(claim);
+    code.push(0x61); // PUSH2 length
+    code.extend_from_slice(&u16::try_from(claim.len()).unwrap().to_be_bytes());
+    code.extend_from_slice(&[0x60, 0x00]); // PUSH1 offset 0
+    code.push(0x7F); // PUSH32 verifier
+    code.extend_from_slice(verifier.as_bytes());
+    code.push(0xB4); // HASCLAIM
+    code
 }
 
 /// The two claim-only protocol verifiers EIP-8141 defines, evaluated directly:
@@ -3232,7 +3262,7 @@ mod protocol_verifier_tests {
     }
 
     /// A secp256k1 key, the address it controls, and the verifier input
-    /// `key || msg || v || r || s` for its signature of `msg`.
+    /// `0x2020 || key || msg || v || r || s` for its signature of `msg`.
     fn secp256k1_claim(msg: [u8; 32]) -> (Address, Vec<u8>) {
         use k256::ecdsa::SigningKey;
         let signing_key = SigningKey::from_bytes(&[0x42; 32].into()).unwrap();
@@ -3241,18 +3271,16 @@ mod protocol_verifier_tests {
         let signer = Address::from_slice(&public_key_hash[12..]);
         let (signature, recovery_id) = signing_key.sign_prehash_recoverable(&msg).unwrap();
 
-        let mut input = address_key(signer).to_vec();
-        input.extend_from_slice(&msg);
+        let mut input = super::claim(&address_key(signer), &msg);
         input.push(recovery_id.to_byte());
         input.extend_from_slice(&signature.to_bytes());
         (signer, input)
     }
 
-    /// A leanSPHINCS key and the verifier input `key || msg || pk || signature`.
-    fn leansphincs_claim(msg: [u8; 32]) -> Vec<u8> {
-        let (key, proof) = super::leansphincs_proof(&[0x51u8; 32], &msg);
-        let mut input = key.as_bytes().to_vec();
-        input.extend_from_slice(&msg);
+    /// A leanSPHINCS key and the verifier input `0x2828 || pk || msg || signature`.
+    fn leansphincs_claim(msg: [u8; 40]) -> Vec<u8> {
+        let (pk, proof) = super::leansphincs_proof(&[0x51u8; 32], &msg);
+        let mut input = super::claim(&pk, &msg);
         input.extend_from_slice(&proof);
         input
     }
@@ -3276,7 +3304,7 @@ mod protocol_verifier_tests {
     #[test]
     fn secp256k1_verifier_accepts_the_signer_of_the_message() {
         let (_, input) = secp256k1_claim([0x11; 32]);
-        assert_eq!(input.len(), 129);
+        assert_eq!(input.len(), 131);
         assert!(holds(SECP256K1, &input));
     }
 
@@ -3286,36 +3314,43 @@ mod protocol_verifier_tests {
 
         // Another key, another message, a tampered signature.
         let mut other_key = input.clone();
-        other_key[31] ^= 1;
+        other_key[33] ^= 1;
         assert!(!holds(SECP256K1, &other_key));
         let mut other_msg = input.clone();
-        other_msg[63] ^= 1;
+        other_msg[65] ^= 1;
         assert!(!holds(SECP256K1, &other_msg));
         let mut tampered = input.clone();
-        tampered[128] ^= 1;
+        tampered[130] ^= 1;
         assert!(!holds(SECP256K1, &tampered));
 
         // A key that is not an address left-padded with zeros.
         let mut padded = input.clone();
-        padded[0] = 1;
+        padded[2] = 1;
         assert!(!holds(SECP256K1, &padded));
-        assert_eq!(&input[12..32], signer.as_bytes());
+        assert_eq!(&input[14..34], signer.as_bytes());
+
+        // Any claim header but `0x2020`.
+        for header in [[32u8, 40], [40, 32], [33, 32], [0, 0]] {
+            let mut other_header = input.clone();
+            other_header[..2].copy_from_slice(&header);
+            assert!(!holds(SECP256K1, &other_header), "header {header:?}");
+        }
 
         // `v` is the bare recovery id: 27 and 28 are not accepted.
         let mut legacy_v = input.clone();
-        legacy_v[64] += 27;
+        legacy_v[66] += 27;
         assert!(!holds(SECP256K1, &legacy_v));
 
         // A zero `r`, and a zero `s`.
         let mut zero_r = input.clone();
-        zero_r[65..97].fill(0);
+        zero_r[67..99].fill(0);
         assert!(!holds(SECP256K1, &zero_r));
         let mut zero_s = input.clone();
-        zero_s[97..129].fill(0);
+        zero_s[99..131].fill(0);
         assert!(!holds(SECP256K1, &zero_s));
 
         // Any other length.
-        assert!(!holds(SECP256K1, &input[..128]));
+        assert!(!holds(SECP256K1, &input[..130]));
         let mut longer = input;
         longer.push(0);
         assert!(!holds(SECP256K1, &longer));
@@ -3333,64 +3368,65 @@ mod protocol_verifier_tests {
         ];
         let (_, input) = secp256k1_claim([0x11; 32]);
         let n = ethrex_common::U256::from_big_endian(&SECP256K1_N);
-        let s = ethrex_common::U256::from_big_endian(&input[97..129]);
+        let s = ethrex_common::U256::from_big_endian(&input[99..131]);
         let mut high_s = input;
-        high_s[97..129].copy_from_slice(&(n - s).to_big_endian());
-        high_s[64] ^= 1;
+        high_s[99..131].copy_from_slice(&(n - s).to_big_endian());
+        high_s[66] ^= 1;
         assert!(!holds(SECP256K1, &high_s));
     }
 
     #[test]
     fn leansphincs_verifier_accepts_the_key_that_signed_the_message() {
-        let input = leansphincs_claim([0x33; 32]);
-        assert_eq!(input.len(), 5746);
+        let input = leansphincs_claim([0x33; 40]);
+        assert_eq!(input.len(), 6854);
         assert!(holds(LEANSPHINCS, &input));
     }
 
     #[test]
     fn leansphincs_verifier_rejects_what_does_not_prove_the_claim() {
-        let input = leansphincs_claim([0x33; 32]);
+        let input = leansphincs_claim([0x33; 40]);
 
+        // Another public key, another message, a tampered signature.
         let mut other_key = input.clone();
-        other_key[0] ^= 1;
+        other_key[2] ^= 1;
         assert!(!holds(LEANSPHINCS, &other_key));
+        let mut other_root = input.clone();
+        other_root[41] ^= 1;
+        assert!(!holds(LEANSPHINCS, &other_root));
         let mut other_msg = input.clone();
-        other_msg[63] ^= 1;
+        other_msg[81] ^= 1;
         assert!(!holds(LEANSPHINCS, &other_msg));
-        // A public key that does not hash to `key`.
-        let mut other_pk = input.clone();
-        other_pk[64 + 35] ^= 1;
-        assert!(!holds(LEANSPHINCS, &other_pk));
-        // The same public key change with a matching `key`: the signature fails.
-        let mut rekeyed = other_pk.clone();
-        let rekey = ethrex_crypto::keccak::keccak_hash(&rekeyed[64..100]);
-        rekeyed[..32].copy_from_slice(&rekey);
-        assert!(!holds(LEANSPHINCS, &rekeyed));
         let mut tampered = input.clone();
-        tampered[5745] ^= 1;
+        tampered[6853] ^= 1;
         assert!(!holds(LEANSPHINCS, &tampered));
 
-        // The input has exactly one length.
-        assert!(!holds(LEANSPHINCS, &input[..5745]));
+        // The input has exactly one header and one length.
+        for header in [[40u8, 32], [32, 40], [36, 32], [40, 64]] {
+            let mut other_header = input.clone();
+            other_header[..2].copy_from_slice(&header);
+            assert!(!holds(LEANSPHINCS, &other_header), "header {header:?}");
+        }
+        assert!(!holds(LEANSPHINCS, &input[..6853]));
         let mut longer = input;
         longer.push(0);
         assert!(!holds(LEANSPHINCS, &longer));
     }
 
     #[test]
-    fn leansphincs_verifier_checks_the_signature_over_the_message_with_four_zero_bytes() {
+    fn leansphincs_verifier_signs_the_40_byte_message_unpadded() {
+        // A signature of a 32-byte message padded to 40 bytes does not prove the
+        // 32-byte claim: no other header is accepted, and the padded message is a
+        // message of its own.
         let secret = [0x51u8; 32];
-        let msg = [0x33u8; 32];
-        let pk = lean_sphincs::key_gen(&secret).to_bytes();
-        // A signature of `msg || 0x00000001`, not of `msg || 0x00000000`.
-        let mut signed = [0u8; 36];
-        signed[..32].copy_from_slice(&msg);
-        signed[35] = 1;
-        let mut input = ethrex_crypto::keccak::keccak_hash(pk).to_vec();
-        input.extend_from_slice(&msg);
-        input.extend_from_slice(&pk);
-        input.extend_from_slice(&lean_sphincs::sign(&secret, &signed).to_bytes());
-        assert!(!holds(LEANSPHINCS, &input));
+        let mut padded = [0u8; 40];
+        padded[..32].copy_from_slice(&[0x33u8; 32]);
+        let (pk, signature) = super::leansphincs_proof(&secret, &padded);
+        let mut short = super::claim(&pk, &[0x33u8; 32]);
+        short.extend_from_slice(&signature);
+        assert!(!holds(LEANSPHINCS, &short));
+        let mut full = super::claim(&pk, &padded);
+        full.extend_from_slice(&signature);
+        assert!(holds(LEANSPHINCS, &full));
     }
 }
 
@@ -3432,10 +3468,16 @@ mod proof_frame_tests {
     }
 
     /// A proof frame for `verifier` claiming that `key` authorizes `msg`, a zero
-    /// `msg` standing for the canonical signature hash, with `proof` as given.
-    fn proof_frame(verifier: Address, key: H256, msg: H256, proof: &[u8], gas_limit: u64) -> Frame {
-        let mut data = key.as_bytes().to_vec();
-        data.extend_from_slice(msg.as_bytes());
+    /// `msg` of 32 or 40 bytes standing for the signature hash of that length, with
+    /// `proof` as given.
+    fn proof_frame(
+        verifier: Address,
+        key: &[u8],
+        msg: &[u8],
+        proof: &[u8],
+        gas_limit: u64,
+    ) -> Frame {
+        let mut data = claim(key, msg);
         data.extend_from_slice(proof);
         Frame {
             mode: u8::from(FrameMode::Proof),
@@ -3454,8 +3496,8 @@ mod proof_frame_tests {
     fn secp256k1_proof_frame(signer: Address, msg: H256) -> Frame {
         proof_frame(
             FRAME_TX_SECP256K1_VERIFIER,
-            H256::from(signer),
-            msg,
+            H256::from(signer).as_bytes(),
+            msg.as_bytes(),
             &[0u8; 65],
             SECP256K1_VERIFIER_GAS + WARM_ACCESS,
         )
@@ -3464,14 +3506,14 @@ mod proof_frame_tests {
     /// Replace the proof of the secp256k1 proof frame at `index` by `key`'s
     /// signature of the message the frame claims.
     fn sign_secp256k1_proof(tx: &mut FrameTransaction, index: usize, key: &SigningKey) {
-        let claimed = tx.frames[index].proof_msg();
-        let msg = if claimed.is_zero() {
-            tx.compute_sig_hash()
+        let parts = tx.frames[index].proof_parts().unwrap();
+        let msg = if parts.msg.iter().all(|byte| *byte == 0) {
+            tx.compute_sig_hash().unwrap()
         } else {
-            claimed
+            H256::from_slice(parts.msg)
         };
         let (signature, recovery_id) = key.sign_prehash_recoverable(msg.as_bytes()).unwrap();
-        let mut data = tx.frames[index].proof_claim().to_vec();
+        let mut data = parts.claim.to_vec();
         data.push(recovery_id.to_byte());
         data.extend_from_slice(&signature.to_bytes());
         tx.frames[index].data = Bytes::from(data);
@@ -3492,17 +3534,12 @@ mod proof_frame_tests {
         }
     }
 
-    /// `HASCLAIM(verifier, key, msg)` then `SSTORE(0, result)` after a marker in
-    /// slot 1. The operands are `[verifier, key, msg]` with `verifier` on top, so
-    /// `msg` is pushed first.
-    fn hasclaim_code(verifier: H256, key: H256, msg: H256) -> Bytes {
+    /// `HASCLAIM` of `claim(key, msg)` under `verifier`, then `SSTORE(0, result)`
+    /// after a marker in slot 1.
+    fn hasclaim_code(verifier: H256, key: &[u8], msg: &[u8]) -> Bytes {
         let mut code = vec![0x60, 0x01, 0x60, 0x01, 0x55]; // SSTORE(1, 1)
-        for word in [msg, key, verifier] {
-            code.push(0x7F); // PUSH32
-            code.extend_from_slice(word.as_bytes());
-        }
+        code.extend_from_slice(&hasclaim_query_code(verifier, &claim(key, msg)));
         code.extend_from_slice(&[
-            0xB4, // HASCLAIM
             0x60, 0x00, 0x55, // SSTORE(0, result)
             0x00, // STOP
         ]);
@@ -3536,13 +3573,7 @@ mod proof_frame_tests {
     /// A proof frame whose verifier is the contract at `VERIFIER`, with enough gas
     /// for the cold access and a little execution.
     fn contract_proof_frame() -> Frame {
-        proof_frame(
-            VERIFIER,
-            H256::repeat_byte(0x01),
-            H256::zero(),
-            &[0xAA; 8],
-            50_000,
-        )
+        proof_frame(VERIFIER, &[0x01; 32], &[0u8; 32], &[0xAA; 8], 50_000)
     }
 
     /// Run a transaction whose only proof frame targets a verifier with `code`.
@@ -3626,7 +3657,7 @@ mod proof_frame_tests {
         ]);
         sign_secp256k1_proof(&mut wrong_msg, 0, &key);
         let mut data = wrong_msg.frames[0].data.to_vec();
-        data[63] = 1;
+        data[65] = 1;
         wrong_msg.frames[0].data = Bytes::from(data);
         let (result, _db) = run_frame_tx(&accounts, wrong_msg);
         assert!(is_invalid_proof(&result), "got {result:?}");
@@ -3707,22 +3738,26 @@ mod proof_frame_tests {
             assert_eq!(storage_of(&db, READER, 1), U256::one(), "the reader ran");
             storage_of(&db, READER, 0)
         };
+        let (key_bytes, msg_bytes) = (signer_key.as_bytes(), msg.as_bytes());
         // The claim the proof frame proves.
-        assert_eq!(run(hasclaim_code(verifier, signer_key, msg)), U256::one());
+        assert_eq!(
+            run(hasclaim_code(verifier, key_bytes, msg_bytes)),
+            U256::one()
+        );
         // Another key, another message or another verifier is no claim of it.
         assert_eq!(
-            run(hasclaim_code(verifier, H256::repeat_byte(0x01), msg)),
+            run(hasclaim_code(verifier, &[0x01; 32], msg_bytes)),
             U256::zero()
         );
         assert_eq!(
-            run(hasclaim_code(verifier, signer_key, H256::repeat_byte(0x08))),
+            run(hasclaim_code(verifier, key_bytes, &[0x08; 32])),
             U256::zero()
         );
         assert_eq!(
             run(hasclaim_code(
                 H256::from(FRAME_TX_LEANSPHINCS_VERIFIER),
-                signer_key,
-                msg
+                key_bytes,
+                msg_bytes
             )),
             U256::zero()
         );
@@ -3730,15 +3765,23 @@ mod proof_frame_tests {
         let mut dirty_verifier = verifier;
         dirty_verifier.0[0] = 1;
         assert_eq!(
-            run(hasclaim_code(dirty_verifier, signer_key, msg)),
+            run(hasclaim_code(dirty_verifier, key_bytes, msg_bytes)),
+            U256::zero()
+        );
+        // The same key and message, padded to longer fields, is another claim.
+        let mut longer_msg = msg_bytes.to_vec();
+        longer_msg.push(0);
+        assert_eq!(
+            run(hasclaim_code(verifier, key_bytes, &longer_msg)),
             U256::zero()
         );
     }
 
     #[test]
-    fn hasclaim_resolves_a_zero_msg_to_the_signature_hash() {
-        // A claim over the canonical signature hash is matched by that hash, not
-        // by the zero `msg` it is encoded with.
+    fn hasclaim_resolves_a_zero_msg_on_both_sides() {
+        // A claim over the signature hash is matched by that hash written out, and
+        // by the zero `msg` of the same length that stands for it. A zero message
+        // of another length is literal, and no claim of it exists here.
         let (key, signer) = key_and_address(0x42);
         let verifier = H256::from(FRAME_TX_SECP256K1_VERIFIER);
         let mut frames = vec![secp256k1_proof_frame(signer, H256::zero())];
@@ -3746,8 +3789,15 @@ mod proof_frame_tests {
         frames.push(reader_frame());
         let mut tx = frame_tx_with_frames(frames);
         sign_secp256k1_proof(&mut tx, 0, &key);
-        let sig_hash = tx.compute_sig_hash();
-        for (msg, expected) in [(sig_hash, U256::one()), (H256::zero(), U256::zero())] {
+        let sig_hash = tx.compute_sig_hash_40().unwrap();
+        let cases: [(&[u8], U256); 5] = [
+            (&sig_hash.as_bytes()[..32], U256::one()),
+            (&[0u8; 32], U256::one()),
+            (&[0u8; 40], U256::zero()),
+            (&sig_hash.as_bytes()[..], U256::zero()),
+            (&[0u8; 33], U256::zero()),
+        ];
+        for (msg, expected) in cases {
             let (result, db) = run_frame_tx(
                 &[
                     (
@@ -3760,13 +3810,13 @@ mod proof_frame_tests {
                         READER,
                         U256::zero(),
                         0,
-                        hasclaim_code(verifier, H256::from(signer), msg),
+                        hasclaim_code(verifier, H256::from(signer).as_bytes(), msg),
                     ),
                 ],
                 tx.clone(),
             );
             result.expect("valid tx");
-            assert_eq!(storage_of(&db, READER, 0), expected, "msg {msg:#x}");
+            assert_eq!(storage_of(&db, READER, 0), expected, "msg {msg:02x?}");
         }
     }
 
@@ -3792,7 +3842,7 @@ mod proof_frame_tests {
         let verifier = [(VERIFIER, U256::zero(), 1, Bytes::from_static(&[0x00]))];
         let (result, db) = run_with_proofs(vec![contract_proof_frame()], code, &verifier);
         result.expect("valid tx");
-        assert_eq!(storage_of(&db, READER, 0), U256::from(64u64 + 8));
+        assert_eq!(storage_of(&db, READER, 0), U256::from(66u64 + 8));
     }
 
     /// `FRAMEDATALOAD(offset 64, frame 0)`, then `SSTORE(0, word)` after a marker
@@ -4016,22 +4066,19 @@ mod proof_frame_tests {
     }
 
     /// Account code of a post-quantum account controlled by the leanSPHINCS key
-    /// whose claim key is `key`: approve both scopes if the transaction proves that
-    /// key's claim, through the leanSPHINCS verifier, over the canonical signature
-    /// hash.
-    fn leansphincs_account_code(key: H256) -> Bytes {
-        let mut code = vec![
-            0x60, 0x08, 0xB0, // TXPARAM(0x08): the signature hash, as `msg`
-            0x7F, // PUSH32 key
-        ];
-        code.extend_from_slice(key.as_bytes());
+    /// `pk`: approve both scopes if the transaction proves that key's claim,
+    /// through the leanSPHINCS verifier, over the 40-byte signature hash, which the
+    /// zero 40-byte `msg` of the queried claim stands for.
+    fn leansphincs_account_code(pk: &[u8; 40]) -> Bytes {
+        let mut code = hasclaim_query_code(
+            H256::from(FRAME_TX_LEANSPHINCS_VERIFIER),
+            &claim(pk, &[0u8; 40]),
+        );
+        let approve = u16::try_from(code.len() + 9).unwrap();
+        code.push(0x61); // PUSH2 approve
+        code.extend_from_slice(&approve.to_be_bytes());
         code.extend_from_slice(&[
-            0x61, 0x81, 0xA3, // PUSH2 LEANSPHINCS_VERIFIER, as `verifier`
-            0xB4, // HASCLAIM
-        ]);
-        let approve = u8::try_from(code.len() + 8).unwrap();
-        code.extend_from_slice(&[
-            0x60, approve, 0x57, // PUSH1 approve; JUMPI
+            0x57, // JUMPI
             0x60, 0x00, 0x60, 0x00, 0xFD, // REVERT(0, 0)
             0x5B, // JUMPDEST (approve)
             0x60, 0x03, 0x60, 0x00, 0x60, 0x00, 0xAA, // APPROVE(0, 0, 3)
@@ -4043,15 +4090,15 @@ mod proof_frame_tests {
     #[test]
     fn a_leansphincs_account_approves_on_its_claim() {
         let secret = [0x51u8; 32];
-        let (key, _) = leansphincs_proof(&secret, &[0u8; 32]);
+        let (pk, _) = leansphincs_proof(&secret, &[0u8; 40]);
         let target = Address::from_low_u64_be(0x7A26);
-        let build_with_gas = |gas_limit: u64| {
+        let build_for = |pk: &[u8; 40], gas_limit: u64| {
             frame_tx_with_frames(vec![
                 proof_frame(
                     FRAME_TX_LEANSPHINCS_VERIFIER,
-                    key,
-                    H256::zero(),
-                    &[0u8; 36 + 5646],
+                    pk,
+                    &[0u8; 40],
+                    &[0u8; 6772],
                     gas_limit,
                 ),
                 Frame {
@@ -4069,12 +4116,12 @@ mod proof_frame_tests {
                 },
             ])
         };
-        // The proof frame pays the verifier and a warm access: 21,300 gas.
-        let build = || build_with_gas(LEANSPHINCS_VERIFIER_GAS + WARM_ACCESS);
+        // The proof frame pays the verifier and a warm access: 23,600 gas.
+        let build = || build_for(&pk, LEANSPHINCS_VERIFIER_GAS + WARM_ACCESS);
         let sign = |tx: &mut FrameTransaction, secret: &[u8; 32]| {
-            let sig_hash = tx.compute_sig_hash();
-            let mut data = tx.frames[0].proof_claim().to_vec();
-            data.extend_from_slice(&leansphincs_proof(secret, sig_hash.as_fixed_bytes()).1);
+            let sig_hash = tx.compute_sig_hash_40().unwrap();
+            let mut data = tx.frames[0].proof_parts().unwrap().claim.to_vec();
+            data.extend_from_slice(&leansphincs_proof(secret, sig_hash.as_bytes()).1);
             tx.frames[0].data = Bytes::from(data);
         };
         let accounts = [
@@ -4082,7 +4129,7 @@ mod proof_frame_tests {
                 FUNDED_SENDER,
                 AUTO_SEED_SENDER_BALANCE,
                 0,
-                leansphincs_account_code(key),
+                leansphincs_account_code(&pk),
             ),
             (
                 target,
@@ -4098,16 +4145,16 @@ mod proof_frame_tests {
         let report = result.expect("the account's own key signed the transaction");
         assert_eq!(report.payer_address, Some(FUNDED_SENDER));
         assert_eq!(storage_of(&db, target, 0), U256::one());
-        // The proof travels in the transaction: 5,682 bytes at the calldata floor
+        // The proof travels in the transaction: 6,772 bytes at the calldata floor
         // dominate what it is charged.
         let floor = tx.calldata_floor_total();
-        assert!(floor > 5_682 * 64);
+        assert!(floor > 6_772 * 64);
         assert!(report.gas_spent >= floor);
 
         // One gas short of the verifier's cost and its warm access, the proof frame
         // cannot settle the claim, and the transaction is invalid.
-        assert_eq!(LEANSPHINCS_VERIFIER_GAS + WARM_ACCESS, 21_300);
-        let mut short = build_with_gas(LEANSPHINCS_VERIFIER_GAS + WARM_ACCESS - 1);
+        assert_eq!(LEANSPHINCS_VERIFIER_GAS + WARM_ACCESS, 23_600);
+        let mut short = build_for(&pk, LEANSPHINCS_VERIFIER_GAS + WARM_ACCESS - 1);
         sign(&mut short, &secret);
         let (result, _db) = run_frame_tx(&accounts, short);
         assert!(is_invalid_proof(&result), "got {result:?}");
@@ -4121,11 +4168,8 @@ mod proof_frame_tests {
 
         // A valid claim for a key the account does not hold is not approved.
         let other_secret = [0x52u8; 32];
-        let mut other = build();
-        let (other_key, _) = leansphincs_proof(&other_secret, &[0u8; 32]);
-        let mut data = other_key.as_bytes().to_vec();
-        data.extend_from_slice(&other.frames[0].data[32..]);
-        other.frames[0].data = Bytes::from(data);
+        let (other_pk, _) = leansphincs_proof(&other_secret, &[0u8; 40]);
+        let mut other = build_for(&other_pk, LEANSPHINCS_VERIFIER_GAS + WARM_ACCESS);
         sign(&mut other, &other_secret);
         let (result, _db) = run_frame_tx(&accounts, other);
         assert!(
@@ -4156,8 +4200,7 @@ mod default_code_claim_tests {
     /// A proof frame claiming that `signer` signed the canonical signature hash,
     /// with a placeholder proof of the right length.
     fn secp256k1_proof_frame(signer: Address) -> Frame {
-        let mut data = H256::from(signer).as_bytes().to_vec();
-        data.extend_from_slice(&[0u8; 32]);
+        let mut data = claim(H256::from(signer).as_bytes(), &[0u8; 32]);
         data.extend_from_slice(&[0u8; 65]);
         Frame {
             mode: u8::from(FrameMode::Proof),
@@ -4173,14 +4216,14 @@ mod default_code_claim_tests {
     /// Fill in the proof of the frame at `index` with `key`'s signature of the
     /// message the frame claims.
     fn sign(tx: &mut FrameTransaction, index: usize, key: &SigningKey) {
-        let claimed = tx.frames[index].proof_msg();
-        let msg = if claimed.is_zero() {
-            tx.compute_sig_hash()
+        let parts = tx.frames[index].proof_parts().unwrap();
+        let msg = if parts.msg.iter().all(|byte| *byte == 0) {
+            tx.compute_sig_hash().unwrap()
         } else {
-            claimed
+            H256::from_slice(parts.msg)
         };
         let (signature, recovery_id) = key.sign_prehash_recoverable(msg.as_bytes()).unwrap();
-        let mut data = tx.frames[index].proof_claim().to_vec();
+        let mut data = parts.claim.to_vec();
         data.push(recovery_id.to_byte());
         data.extend_from_slice(&signature.to_bytes());
         tx.frames[index].data = Bytes::from(data);
@@ -4237,7 +4280,7 @@ mod default_code_claim_tests {
         // to the transaction.
         let result = run_self_verify(|tx| {
             let mut data = tx.frames[0].data.to_vec();
-            data[32..64].fill(0x09);
+            data[34..66].fill(0x09);
             tx.frames[0].data = Bytes::from(data);
         });
         assert!(result.is_err(), "explicit msg: got {result:?}");

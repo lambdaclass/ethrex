@@ -136,7 +136,8 @@ fn expiry_verifier_frame() -> Frame {
 /// A proof frame for the secp256k1 verifier claiming that `signer` signed the
 /// canonical signature hash, with `proof` as its proof.
 fn secp256k1_proof_frame(signer: Address, proof: &[u8]) -> Frame {
-    let mut data = ethrex_common::H256::from(signer).as_bytes().to_vec();
+    let mut data = vec![32u8, 32];
+    data.extend_from_slice(ethrex_common::H256::from(signer).as_bytes());
     data.extend_from_slice(&[0u8; 32]);
     data.extend_from_slice(proof);
     Frame {
@@ -653,14 +654,15 @@ fn data_cost_covers_frame_and_proof_data() {
     let mut tx = make_test_frame_tx();
     tx.frames[0].data = Bytes::from(vec![0u8; 3]); // 3 zero bytes -> 12
     tx.frames[1].data = Bytes::from(vec![0xAAu8; 2]); // 2 non-zero -> 32
-    // The claim: a key with one non-zero byte (31 * 4 + 16 = 140) and a zero msg
-    // (32 * 4 = 128). The signature hash commits only to the length of the proof,
-    // so its bytes are priced as if all non-zero: 16 + 16, not 16 + 4.
+    // The claim: its two non-zero length bytes (2 * 16 = 32), a key with one
+    // non-zero byte (31 * 4 + 16 = 140) and a zero msg (32 * 4 = 128). The
+    // signature hash commits only to the length of the proof, so its bytes are
+    // priced as if all non-zero: 16 + 16, not 16 + 4.
     tx.frames.insert(
         0,
         secp256k1_proof_frame(Address::from_low_u64_be(1), &[0xAA, 0x00]),
     );
-    assert_eq!(tx.data_cost(), 12 + 32 + 140 + 128 + 16 + 16);
+    assert_eq!(tx.data_cost(), 12 + 32 + 32 + 140 + 128 + 16 + 16);
 }
 
 #[test]
@@ -789,7 +791,7 @@ fn proof_over_the_signature_hash_binds_the_nonce() {
     ]);
     frame_tx.nonce = 1;
     let (signature, recovery_id) = signing_key
-        .sign_prehash_recoverable(frame_tx.compute_sig_hash().as_bytes())
+        .sign_prehash_recoverable(frame_tx.compute_sig_hash().unwrap().as_bytes())
         .unwrap();
     let mut proof = vec![recovery_id.to_byte()];
     proof.extend_from_slice(&signature.to_bytes());

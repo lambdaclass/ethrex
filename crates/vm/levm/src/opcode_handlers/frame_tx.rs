@@ -28,8 +28,8 @@ use ethrex_common::{
     Address, H256, U256,
     types::{
         APPROVE_EXECUTION, APPROVE_EXECUTION_AND_PAYMENT, APPROVE_PAYMENT,
-        FRAME_TX_SECP256K1_VERIFIER, Fork, Frame, FrameMode, SET_DELEGATE_DATA_LENGTH,
-        SET_DELEGATE_SELECTOR,
+        FRAME_TX_SECP256K1_VERIFIER, Fork, Frame, FrameMode, PROOF_CLAIM_MAX_LENGTH,
+        PROOF_CLAIM_MIN_LENGTH, ProofParts, SET_DELEGATE_DATA_LENGTH, SET_DELEGATE_SELECTOR,
     },
 };
 
@@ -220,7 +220,8 @@ impl OpcodeHandler for OpTxParamHandler {
             0x03 => ctx.tx.max_priority_fee_per_gas,
             0x04 => ctx.tx.max_fee,
             0x07 => U256::from(ctx.tx.blob_versioned_hashes.len()),
-            0x08 => U256::from_big_endian(ctx.sig_hash.as_bytes()),
+            // 0x08 and 0x10 are not parameters: a claim refers to the signature
+            // hash by a zero `msg` instead.
             0x09 => U256::from(ctx.tx.frames.len()),
             0x0A => U256::from(ctx.current_frame_index),
             // The state gas remaining in the executing frame's pool, which lives
@@ -345,25 +346,53 @@ impl OpcodeHandler for OpFrameParamHandler {
 }
 
 /// HASCLAIM (0xB4) -- Test whether the transaction proves a claim.
-/// Stack: `[verifier, key, msg]` with `verifier` on top. Pushes 1 if some proof
-/// frame proves `(verifier, key, msg)`, compared as whole words, and 0 otherwise.
-/// Gas cost: 3.
+/// Stack: `[verifier, offset, length]` with `verifier` on top. Pushes 1 if the
+/// memory slice `[offset, offset + length)` is a well-formed claim of exactly
+/// `length` bytes and some proof frame whose resolved target, left-padded,
+/// equals the whole `verifier` word proves it, both sides resolved against the
+/// 40-byte signature hash: a zero `msg` of 32 or 40 bytes stands for the
+/// signature hash of that length. Pushes 0 otherwise.
+///
+/// A `length` outside 66 to 130 costs 3 gas and reads no memory, so `offset` is
+/// never converted or expanded to. Otherwise the cost is `3 + 3 * ceil(length /
+/// 32)` plus the memory expansion, which a miss pays too.
 pub struct OpHasClaimHandler;
 impl OpcodeHandler for OpHasClaimHandler {
     #[inline(always)]
     fn eval(vm: &mut VM<'_>) -> Result<OpcodeResult, VMError> {
-        let [verifier, key, msg] = *vm.current_call_frame.stack.pop()?;
+        let [verifier, offset, length] = *vm.current_call_frame.stack.pop()?;
+        frame_context(vm)?;
 
+        let claim_lengths = U256::from(PROOF_CLAIM_MIN_LENGTH)..=U256::from(PROOF_CLAIM_MAX_LENGTH);
+        if !claim_lengths.contains(&length) {
+            vm.current_call_frame
+                .increase_consumed_gas(gas_cost::HASCLAIM_STATIC)?;
+            vm.current_call_frame.stack.push_zero()?;
+            return Ok(OpcodeResult::Continue);
+        }
+
+        let (length, offset) = size_offset_to_usize(length, offset)?;
         vm.current_call_frame
-            .increase_consumed_gas(gas_cost::HASCLAIM)?;
+            .increase_consumed_gas(gas_cost::hasclaim(
+                calculate_memory_size(offset, length)?,
+                vm.current_call_frame.memory.len(),
+                length,
+            )?)?;
+        let slice = vm
+            .current_call_frame
+            .memory
+            .load_range(offset, length)?
+            .to_vec();
 
         let ctx = frame_context(vm)?;
-        let proved = ctx.tx.proves_claim(
-            ctx.sig_hash,
-            H256(verifier.to_big_endian()),
-            H256(key.to_big_endian()),
-            H256(msg.to_big_endian()),
-        );
+        let proved = ProofParts::parse(&slice).is_ok_and(|query| {
+            query.claim.len() == length
+                && ctx.tx.proves_claim(
+                    &ctx.sig_hash_40,
+                    H256(verifier.to_big_endian()),
+                    &query.resolve(&ctx.sig_hash_40),
+                )
+        });
         vm.current_call_frame
             .stack
             .push(U256::from(u8::from(proved)))?;
@@ -419,21 +448,20 @@ pub fn execute_default_verify(
     if allowed_scope == 0 || !frame.data.is_empty() {
         return Ok(false);
     }
-    if !proves_secp256k1_signature(frame_context(vm)?, target) {
+    if !proves_ecdsa_key(frame_context(vm)?, target) {
         return Ok(false);
     }
     attempt_approval(vm, allowed_scope)
 }
 
-/// Whether the transaction proves `address`'s secp256k1 signature over the
-/// canonical signature hash: the claim `(SECP256K1_VERIFIER, address, sig_hash)`,
-/// as `HASCLAIM` tests it.
-fn proves_secp256k1_signature(ctx: &FrameTxContext, address: Address) -> bool {
-    ctx.tx.proves_claim(
-        ctx.sig_hash,
-        H256::from(FRAME_TX_SECP256K1_VERIFIER),
-        H256::from(address),
-        ctx.sig_hash,
+/// Whether the transaction proves the key of `address` when its account key is
+/// the secp256k1 one: a `SECP256K1_VERIFIER` claim of `address`, left-padded to 32
+/// bytes, over the signature hash (EIP-8141 `proves_key`).
+fn proves_ecdsa_key(ctx: &FrameTxContext, address: Address) -> bool {
+    ctx.tx.proves_key(
+        &ctx.sig_hash_40,
+        FRAME_TX_SECP256K1_VERIFIER,
+        H256::from(address).as_bytes(),
     )
 }
 
@@ -465,7 +493,7 @@ pub fn execute_default_set_delegate(
         .get(SET_DELEGATE_SELECTOR.len()..)
         .map(Address::from_slice)
         .ok_or(InternalError::Slicing)?;
-    if delegate.is_zero() || !proves_secp256k1_signature(frame_context(vm)?, sender) {
+    if delegate.is_zero() || !proves_ecdsa_key(frame_context(vm)?, sender) {
         return Ok(false);
     }
 

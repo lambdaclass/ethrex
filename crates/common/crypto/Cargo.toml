@@ -40,7 +40,7 @@ blst = { version = "0.3.16", optional = true }
 lean_sphincs = { workspace = true, optional = true }
 
 #[target.'cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
-tiny-keccak = { version = "2.0.2", features = ["keccak"] }
+tiny-keccak = { version = "2.0.2", features = ["keccak", "shake"] }
 
 [features]
 default = ["std", "kzg-rs", "secp256k1", "aws-lc-rs", "blst"]

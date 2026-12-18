@@ -3,19 +3,19 @@
 //!
 //! leanSPHINCS is SLH-DSA (FIPS 205) instantiated with Keccak-256 and with
 //! WOTS+C as its one-time signature. This module wraps the `lean_sphincs` crate
-//! of leanVM at `bindings-v0.23.0-beta.3`, whose parameter set has 36-byte public
-//! keys and messages and 5646-byte signatures.
+//! of leanVM at `bindings-v0.25.0`, whose parameter set has 40-byte public
+//! keys and messages and 6772-byte signatures.
 
 use lean_sphincs::{
     LeanSphincsPublicKey, LeanSphincsSignature, MESSAGE_LEN, PUB_KEY_SIZE, SIG_SIZE, verify,
 };
 
 /// Size in bytes of a leanSPHINCS public key: `PK.seed` followed by `PK.root`.
-pub const LEANSPHINCS_PUBLIC_KEY_SIZE: usize = 36;
+pub const LEANSPHINCS_PUBLIC_KEY_SIZE: usize = 40;
 /// Size in bytes of the message a leanSPHINCS signature signs.
-pub const LEANSPHINCS_MESSAGE_SIZE: usize = 36;
+pub const LEANSPHINCS_MESSAGE_SIZE: usize = 40;
 /// Size in bytes of a leanSPHINCS signature.
-pub const LEANSPHINCS_SIGNATURE_SIZE: usize = 5646;
+pub const LEANSPHINCS_SIGNATURE_SIZE: usize = 6772;
 
 // The sizes above are consensus constants. A bump of the verifier crate that
 // changes its parameter set must fail the build here, not change them silently.
@@ -48,7 +48,7 @@ mod tests {
     use super::*;
 
     /// Verification cases from leanVM at commit
-    /// c61a17c4349fc810cb3715cf6d7ae71a871da365: the scheme's known answer and its
+    /// 9e2be15fa108cebd2b374f20e7e5955af6cacdbf: the scheme's known answer and its
     /// 21 rejection cases, 15 single-bit mutations and 6 digit-sum cases, one per
     /// line:
     /// `name public_key message signature expected`, bytes in hex.
@@ -73,9 +73,9 @@ mod tests {
                 panic!("malformed vector line: {line}");
             };
             let pk: [u8; LEANSPHINCS_PUBLIC_KEY_SIZE] =
-                hex(pk).try_into().expect("public key is 36 bytes");
+                hex(pk).try_into().expect("public key is 40 bytes");
             let msg: [u8; LEANSPHINCS_MESSAGE_SIZE] =
-                hex(msg).try_into().expect("message is 36 bytes");
+                hex(msg).try_into().expect("message is 40 bytes");
             let expected = expected == "true";
             assert_eq!(
                 leansphincs_verify(&pk, &msg, &hex(signature)),

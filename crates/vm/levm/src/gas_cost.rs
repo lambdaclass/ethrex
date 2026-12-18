@@ -71,7 +71,10 @@ pub const FRAMEDATALOAD: u64 = 3;
 pub const FRAMEDATACOPY_STATIC: u64 = 3;
 pub const FRAMEDATACOPY_DYNAMIC_BASE: u64 = 3;
 pub const FRAMEPARAM: u64 = 2;
-pub const HASCLAIM: u64 = 3;
+/// `HASCLAIM` static cost: all a query outside the claim lengths 66 to 130 pays.
+pub const HASCLAIM_STATIC: u64 = 3;
+/// `HASCLAIM` cost per 32-byte word of the claim read from memory.
+pub const HASCLAIM_DYNAMIC_BASE: u64 = 3;
 // EIP-7851: `SETSELFDELEGATE` costs the access on every execution, plus the write
 // when its indicator differs from the account's pending one, or from its code if
 // none is pending. They equal EIP-8038's `WARM_ACCESS` and `ACCOUNT_WRITE`.
@@ -89,6 +92,21 @@ pub fn framedatacopy(
         size,
         FRAMEDATACOPY_DYNAMIC_BASE,
         FRAMEDATACOPY_STATIC,
+    )
+}
+/// `HASCLAIM` over a claim of `size` bytes in memory: `3 + 3 * ceil(size / 32)`
+/// plus the memory expansion, which a miss pays too.
+pub fn hasclaim(
+    new_memory_size: usize,
+    current_memory_size: usize,
+    size: usize,
+) -> Result<u64, VMError> {
+    copy_behavior(
+        new_memory_size,
+        current_memory_size,
+        size,
+        HASCLAIM_DYNAMIC_BASE,
+        HASCLAIM_STATIC,
     )
 }
 pub const POP: u64 = 2;

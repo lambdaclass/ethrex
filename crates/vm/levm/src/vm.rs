@@ -35,7 +35,7 @@ use ethrex_common::{
     tracing::CallType,
     types::{
         AccessListEntry, Code, Fork, Frame, FrameFeeBudget, FrameMode, InitcodeBuffer, Log,
-        Transaction, TxType, block_access_list::TxCheckpoint, fee_config::FeeConfig,
+        SigHash40, Transaction, TxType, block_access_list::TxCheckpoint, fee_config::FeeConfig,
     },
 };
 use ethrex_crypto::Crypto;
@@ -889,8 +889,9 @@ pub struct FrameTxContext {
     /// changes that produced them: reverting a call, a frame or an atomic batch
     /// restores all of them to the corresponding checkpoint.
     pub journal: Vec<FrameContextChange>,
-    /// The canonical signature hash of the frame transaction.
-    pub sig_hash: H256,
+    /// The 40-byte signature hash of the frame transaction; its first 32 bytes are
+    /// the canonical signature hash.
+    pub sig_hash_40: SigHash40,
     /// The full frame transaction (for TXPARAM access)
     pub tx: ethrex_common::types::FrameTransaction,
     /// Cached `FrameTransaction::max_gas()`, computed once at tx entry.
@@ -1664,29 +1665,31 @@ pub struct VM<'a> {
     pub(crate) tco_cache: TcoSlotCache,
 }
 
-/// The calldata a proof frame's verifier receives (EIP-8141 `resolve_claim`): the
-/// frame's data, `key || msg || proof`, with the canonical signature hash in
-/// place of a zero `msg`.
-pub fn proof_frame_input(frame: &Frame, sig_hash: H256) -> Bytes {
-    let mut input = frame.data.to_vec();
-    if frame.proof_msg().is_zero()
-        && let Some(msg) = input.get_mut(32..ethrex_common::types::PROOF_CLAIM_LENGTH)
-    {
-        msg.copy_from_slice(sig_hash.as_bytes());
-    }
-    Bytes::from(input)
+/// The calldata a proof frame's verifier receives: its claim resolved against the
+/// 40-byte signature hash (EIP-8141 `resolve_claim`), both length bytes included,
+/// followed by its proof. `None` for a frame whose data holds no well-formed
+/// claim, which static validation rejects.
+pub fn proof_frame_input(frame: &Frame, sig_hash: &SigHash40) -> Option<Bytes> {
+    let parts = frame.proof_parts().ok()?;
+    let claim = parts.resolve(sig_hash);
+    let mut input = Vec::with_capacity(claim.len().saturating_add(parts.proof.len()));
+    input.extend_from_slice(&claim);
+    input.extend_from_slice(parts.proof);
+    Some(Bytes::from(input))
 }
 
 /// EIP-8141 §Acceptance Algorithm, step 5: verify, in frame order, the claim of
 /// every proof frame whose verifier is a protocol verifier. Such a claim depends
 /// on no state, so the mempool checks it once, before reading any state. Returns
 /// false at the first claim that does not hold or whose verifier cost exceeds
-/// its frame's limit.
+/// its frame's limit, and for a transaction whose claims are not well formed.
 pub fn validate_protocol_verifier_claims(
     frame_tx: &ethrex_common::types::FrameTransaction,
     crypto: &dyn Crypto,
 ) -> bool {
-    let sig_hash = frame_tx.compute_sig_hash();
+    let Ok(sig_hash) = frame_tx.compute_sig_hash_40() else {
+        return false;
+    };
     frame_tx
         .frames
         .iter()
@@ -1700,11 +1703,9 @@ pub fn validate_protocol_verifier_claims(
             // A protocol verifier is warm in the frame's own access sets.
             let cost = crate::gas_cost::WARM_ADDRESS_ACCESS_COST.saturating_add(verifier_gas);
             frame.gas_limit >= cost
-                && crate::protocol_verifiers::verify_protocol_claim(
-                    &verifier,
-                    &proof_frame_input(frame, sig_hash),
-                    crypto,
-                )
+                && proof_frame_input(frame, &sig_hash).is_some_and(|input| {
+                    crate::protocol_verifiers::verify_protocol_claim(&verifier, &input, crypto)
+                })
         })
 }
 
@@ -3081,6 +3082,7 @@ impl<'a> VM<'a> {
                 },
             ));
         }
+        let sig_hash_40 = Self::frame_tx_sig_hash(&frame_tx)?;
 
         self.frame_tx_context = Some(FrameTxContext {
             sender_approved: false,
@@ -3089,7 +3091,7 @@ impl<'a> VM<'a> {
             current_frame_index: 0,
             outstanding_charge_owners: FxHashMap::default(),
             journal: Vec::new(),
-            sig_hash: frame_tx.compute_sig_hash(),
+            sig_hash_40,
             tx: frame_tx.clone(),
             max_gas: frame_tx.max_gas(),
             fee_budget,
@@ -3270,13 +3272,27 @@ impl<'a> VM<'a> {
             .validate_frame_structure()
             .map_err(TxValidationError::InvalidFrameTransactionFormat)?;
         if frame_tx.validate_gas_cap().is_err() {
+            // The frame structure is valid, so every claim is well formed.
+            let tx_hash = frame_tx
+                .compute_tx_hash()
+                .map_err(|err| TxValidationError::InvalidFrameTransactionFormat(err.to_string()))?;
             return Err(TxValidationError::TxMaxGasLimitExceeded {
-                tx_hash: frame_tx.compute_tx_hash(),
+                tx_hash,
                 tx_gas_limit: frame_tx.execution_reservation(),
             }
             .into());
         }
         Ok(())
+    }
+
+    /// The 40-byte signature hash of a statically valid frame transaction, whose
+    /// proof frames therefore hold well-formed claims.
+    fn frame_tx_sig_hash(
+        frame_tx: &ethrex_common::types::FrameTransaction,
+    ) -> Result<SigHash40, VMError> {
+        frame_tx.compute_sig_hash_40().map_err(|err| {
+            crate::errors::TxValidationError::InvalidFrameTransactionFormat(err.to_string()).into()
+        })
     }
 
     /// The frame transaction context, which every frame transaction installs
@@ -3299,7 +3315,9 @@ impl<'a> VM<'a> {
     fn verify_proof_frame_claim(&mut self, frame: &Frame) -> Result<bool, VMError> {
         let ctx = self.frame_ctx_mut()?;
         let verifier = frame.target.unwrap_or(ctx.tx.sender);
-        let input = proof_frame_input(frame, ctx.sig_hash);
+        let Some(input) = proof_frame_input(frame, &ctx.sig_hash_40) else {
+            return Ok(false);
+        };
         let protocol_gas = crate::protocol_verifiers::protocol_verifier_gas(&verifier);
         let is_precompile = self.address_is_precompile(&verifier);
 
@@ -3938,6 +3956,7 @@ impl<'a> VM<'a> {
                 },
             ));
         }
+        let sig_hash_40 = Self::frame_tx_sig_hash(&frame_tx)?;
 
         self.frame_tx_context = Some(FrameTxContext {
             sender_approved: false,
@@ -3946,7 +3965,7 @@ impl<'a> VM<'a> {
             current_frame_index: 0,
             outstanding_charge_owners: FxHashMap::default(),
             journal: Vec::new(),
-            sig_hash: frame_tx.compute_sig_hash(),
+            sig_hash_40,
             tx: frame_tx.clone(),
             max_gas: frame_tx.max_gas(),
             fee_budget,
@@ -5670,7 +5689,7 @@ impl<'a> VM<'a> {
                 .is_some_and(|digest| {
                     self.frame_tx_context
                         .as_ref()
-                        .is_some_and(|ctx| ctx.sig_hash == digest)
+                        .is_some_and(|ctx| ctx.sig_hash_40.sig_hash() == digest)
                 });
             self.validation_observer
                 .record_recovered_signer(signer, over_sig_hash);
@@ -7369,7 +7388,7 @@ mod set_delegate_tests {
                 current_frame_index: 0,
                 outstanding_charge_owners: FxHashMap::default(),
                 journal: Vec::new(),
-                sig_hash: tx.compute_sig_hash(),
+                sig_hash_40: tx.compute_sig_hash_40().unwrap(),
                 tx: tx.clone(),
                 max_gas: tx.max_gas(),
                 fee_budget,
