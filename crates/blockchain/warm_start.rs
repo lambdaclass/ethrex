@@ -4140,6 +4140,24 @@ fn periodic_checkpoint_slot_allowed(last_checkpoint_slot: Option<u64>, current_s
     last_checkpoint_slot != Some(current_slot)
 }
 
+/// Computes the cooperative wall-time deadline for a single startup hot-page rehydration slice.
+///
+/// Unlike `WarmStartSession` / `SstWarmState` (which hold RocksDB snapshots / `PinnedTrieRoot` and
+/// therefore cap each quantum to `MAX_SNAPSHOT_QUANTUM = 500 ms`), `warm_hot_pages_cancellable`
+/// holds NO RocksDB snapshot and yields cooperatively before every 128-page (`512 KiB`) batch on
+/// foreground `engine_newPayload` or shutdown. Allowing it to run across `safe_window.min(rem_wall)`
+/// (bounded by `startup_expires_at`) avoids re-opening, re-reading, re-CRCing a 33.5 MiB UTILITY
+/// `.hotpages` file and rescanning up to 2M cached hints up to 16× per single 12-second slot.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn compute_hot_pages_slice_deadline(
+    now: Instant,
+    safe_window: Duration,
+    rem_wall: Duration,
+    startup_expires_at: Instant,
+) -> Instant {
+    (now + safe_window.min(rem_wall)).min(startup_expires_at)
+}
+
 /// Completion classification for one bounded startup hot-page rehydration slice.
 #[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -5121,9 +5139,18 @@ fn run_warm_start_worker(
                             backoff_until = Some(Instant::now() + Duration::from_millis(100));
                             continue;
                         };
-                        // Anchor `slice_deadline` to the SAME `now` instant used for
-                        // `compute_slot_phase_window` (never extending into the guard zone).
+                        // Anchor `slice_deadline` and `hot_pages_deadline` to the SAME `now`
+                        // instant used for `compute_slot_phase_window` (never extending into the
+                        // guard zone). `warm_hot_pages_cancellable` holds no RocksDB snapshot and
+                        // yields on every 128-page batch, so it uses `safe_window.min(rem_wall)`
+                        // rather than re-reading/re-CRCing a 33.5 MiB `.hotpages` file every 500 ms.
                         let slice_deadline = (now + slice_dur).min(startup_expires_at);
+                        let hot_pages_deadline = compute_hot_pages_slice_deadline(
+                            now,
+                            safe_window,
+                            rem_wall,
+                            startup_expires_at,
+                        );
                         if Instant::now() >= slice_deadline {
                             drop(store);
                             drop(_db_guard);
@@ -5171,7 +5198,7 @@ fn run_warm_start_worker(
                                             &mut || {
                                                 !cancel.load(Ordering::Acquire)
                                                     && !fg_coord.is_active()
-                                                    && Instant::now() < slice_deadline
+                                                    && Instant::now() < hot_pages_deadline
                                             },
                                         )
                                     }));
@@ -7404,5 +7431,38 @@ mod tests {
                 .expect("save_hot_pages_cancellable"),
             ethrex_storage::SaveHotPagesOutcome::Unsupported
         );
+    }
+
+    #[test]
+    fn hot_pages_slice_deadline_avoids_snapshot_quantum_thrashing_and_preempts_on_foreground() {
+        let now = Instant::now();
+        let safe_window = Duration::from_millis(8_000);
+        let rem_wall = Duration::from_millis(6_000);
+        let ttl = now + Duration::from_secs(300);
+
+        // Must NOT artificially truncate hot-page rehydration to `MAX_SNAPSHOT_QUANTUM` (500 ms),
+        // while staying strictly bounded by `min(safe_window, rem_wall, startup_expires_at)`.
+        let d1 = compute_hot_pages_slice_deadline(now, safe_window, rem_wall, ttl);
+        assert_eq!(d1, now + rem_wall);
+        assert!(d1.saturating_duration_since(now) > MAX_SNAPSHOT_QUANTUM);
+
+        let d2 = compute_hot_pages_slice_deadline(now, Duration::from_millis(2_500), rem_wall, ttl);
+        assert_eq!(d2, now + Duration::from_millis(2_500));
+
+        let short_ttl = now + Duration::from_millis(1_200);
+        let d3 = compute_hot_pages_slice_deadline(now, safe_window, rem_wall, short_ttl);
+        assert_eq!(d3, short_ttl);
+
+        // Foreground activity (`enter()`) immediately latches the armed slice cancel token even
+        // when `hot_pages_deadline` is several seconds in the future.
+        let coord = ForegroundCoordinator::new();
+        let cancel = coord.try_arm_warm_slice(false).expect("slice armed");
+        assert!(!cancel.load(Ordering::Acquire));
+        let fg = coord.enter(None);
+        assert!(cancel.load(Ordering::Acquire));
+        assert!(coord.is_active());
+        drop(fg);
+        // Latched per-slice cancel token stays permanently `true` after foreground finishes.
+        assert!(cancel.load(Ordering::Acquire));
     }
 }

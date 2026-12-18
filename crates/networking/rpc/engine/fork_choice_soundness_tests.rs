@@ -148,7 +148,7 @@ async fn classify_forkchoice_error_maps_protocol_invalid_and_recoverable_variant
         .await
         .unwrap();
     let Ok(InvalidAncestorsCheck::Invalid(cached_resp)) =
-        check_invalid_ancestors(&store, invalid_pos_child).await
+        check_invalid_ancestors(&store, None, invalid_pos_child).await
     else {
         panic!("expected cached Invalid response for child of terminal PoW block");
     };
