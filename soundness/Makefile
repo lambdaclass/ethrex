@@ -370,6 +370,7 @@ hegota:
 	done
 
 hegota-planted:
+	@bash "$(CURDIR)/planted/check_hegota.sh" --self-test
 	@bash "$(CURDIR)/planted/check_hegota.sh"
 
 clippy:
