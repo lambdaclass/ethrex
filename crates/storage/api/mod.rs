@@ -1292,6 +1292,23 @@ pub trait StorageWriteBatch: Send {
 
     /// Commits all changes made in this transaction.
     fn commit(&mut self) -> Result<(), StoreError>;
+
+    /// Commits this transaction together with a caller-supplied `pre_commit` hook (used by
+    /// `EthrexDbHybridWriteBatch` to coordinate `CodeSlab` bytecode publication with history
+    /// batch commits).
+    ///
+    /// Backends that defer fallible batch validation to `commit()` (such as `PureRustWriteBatch`
+    /// and `EthrexDbHybridWriteBatch`) override this method to complete validation under their
+    /// writer lock before invoking `pre_commit` and publishing history mutations. The default
+    /// implementation runs `pre_commit()?` before `self.commit()` for backends whose batch
+    /// operations are already validated or cannot be split from `commit()`.
+    fn commit_with_pre_hook(
+        &mut self,
+        pre_commit: &mut dyn FnMut() -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
+        pre_commit()?;
+        self.commit()
+    }
 }
 
 /// Locked snapshot interface for batch read operations.
