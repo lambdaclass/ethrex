@@ -18,7 +18,9 @@ use tokio::time::Instant;
 use tracing::{debug, error, info, warn};
 
 use super::block_importer::L2BlockImporter;
-use super::messages::{batch_hash, batch_signing_preimage, new_block_signing_preimage};
+use super::messages::{
+    batch_hash, batch_signing_preimage, new_block_hash, new_block_signing_preimage,
+};
 use super::signer::L2P2pSigner;
 use super::{PERIODIC_BATCH_BROADCAST_INTERVAL, PERIODIC_BLOCK_BROADCAST_INTERVAL};
 
@@ -30,7 +32,7 @@ const MAX_BATCHES_PER_BROADCAST: usize = 16;
 pub struct L2ConnectedState {
     pub latest_block_sent: u64,
     pub latest_batch_sent: u64,
-    pub batches_on_queue: BTreeMap<u64, Arc<Batch>>,
+    pub batches_on_queue: BTreeMap<u64, BatchSealed>,
     pub store_rollup: StoreRollup,
     pub signer: Arc<dyn L2P2pSigner>,
     pub trusted_sequencer: TrustedSequencer,
@@ -229,12 +231,18 @@ pub async fn handle_new_block(
     l2_state: &L2ConnectedState,
     msg: &NewBlock,
 ) -> Result<bool, PeerConnectionError> {
-    Ok(
-        should_process_new_block(storage, is_synced, l2_state, msg).await?
-            && l2_state
-                .block_importer
-                .submit(msg.block.clone(), msg.fee_config),
-    )
+    if !should_process_new_block(storage, is_synced, l2_state, msg).await?
+        || !l2_state
+            .block_importer
+            .submit(msg.block.clone(), msg.fee_config)
+    {
+        return Ok(false);
+    }
+    l2_state
+        .store_rollup
+        .store_signature_by_block(msg.block.hash(), msg.signature)
+        .await?;
+    Ok(true)
 }
 
 /// Returns whether `msg` must be re-broadcast.
@@ -249,7 +257,7 @@ pub async fn handle_batch_sealed(
         l2_state
             .batches_on_queue
             .entry(msg.batch.number)
-            .or_insert_with(|| msg.batch.clone());
+            .or_insert_with(|| msg.clone());
     }
     process_batches_on_queue(storage, l2_state).await?;
     Ok(accepted)
@@ -329,10 +337,11 @@ pub(crate) async fn send_new_block(
         if !has_outbound_headroom(established) {
             break;
         }
-        debug!(
-            "Broadcasting new block, current: {block_number}, last broadcasted: {latest_block_sent}"
-        );
         let l2_state = established.l2_state.connection_state()?;
+        debug!(
+            "Broadcasting new block, current: {block_number}, last broadcasted: {}",
+            l2_state.latest_block_sent
+        );
         let Some(new_block_msg) =
             new_block_message(&established.storage, l2_state, block_number).await?
         else {
@@ -370,6 +379,16 @@ pub async fn new_block_message(
         header: new_block_header,
         body: new_block_body,
     };
+    let Some(fee_config) = l2_state
+        .store_rollup
+        .get_fee_config_by_block(block_number)
+        .await?
+    else {
+        return Err(PeerConnectionError::InternalError(
+            "Fee config not found in rollup store for block".to_owned(),
+        ));
+    };
+
     let block_hash = new_block.hash();
     let cached = l2_state
         .store_rollup
@@ -378,8 +397,8 @@ pub async fn new_block_message(
     let Some(signature) = trusted_signature(
         l2_state,
         cached,
-        block_hash,
-        new_block_signing_preimage(&new_block.header),
+        new_block_hash(&new_block.header, &fee_config),
+        new_block_signing_preimage(&new_block.header, &fee_config),
     )
     .await?
     else {
@@ -392,16 +411,6 @@ pub async fn new_block_message(
             .store_signature_by_block(block_hash, signature)
             .await?;
     }
-
-    let Some(fee_config) = l2_state
-        .store_rollup
-        .get_fee_config_by_block(block_number)
-        .await?
-    else {
-        return Err(PeerConnectionError::InternalError(
-            "Fee config not found in rollup store for block".to_owned(),
-        ));
-    };
 
     Ok(Some(NewBlock {
         block: new_block.into(),
@@ -471,8 +480,9 @@ async fn should_process_new_block(
     }
 
     let block_hash = msg.block.hash();
+    let digest = new_block_hash(&msg.block.header, &msg.fee_config);
     let msg_signature = msg.signature;
-    let recovered = tokio::task::spawn_blocking(move || recover_signer(&msg_signature, block_hash))
+    let recovered = tokio::task::spawn_blocking(move || recover_signer(&msg_signature, digest))
         .await
         .map_err(|_| {
             PeerConnectionError::InternalError("Recover Address task failed".to_string())
@@ -485,10 +495,6 @@ async fn should_process_new_block(
         warn!("Block {block_hash:#x} not signed by the trusted sequencer, ignoring it");
         return Ok(false);
     }
-    l2_state
-        .store_rollup
-        .store_signature_by_block(block_hash, msg.signature)
-        .await?;
     Ok(true)
 }
 
@@ -554,10 +560,6 @@ async fn should_process_batch_sealed(
             }
         }
     }
-    l2_state
-        .store_rollup
-        .store_signature_by_batch(batch.number, msg.signature)
-        .await?;
     Ok(true)
 }
 
@@ -712,10 +714,17 @@ pub async fn process_batches_on_queue(
         let Some(next_batch_to_seal) = latest_stored_batch.checked_add(1) else {
             return Ok(());
         };
-        let Some(batch) = l2_state.batches_on_queue.get(&next_batch_to_seal) else {
+        let Some(queued) = l2_state.batches_on_queue.get(&next_batch_to_seal) else {
             return Ok(());
         };
-        match check_next_batch(storage, &l2_state.store_rollup, batch, latest_stored_batch).await? {
+        match check_next_batch(
+            storage,
+            &l2_state.store_rollup,
+            &queued.batch,
+            latest_stored_batch,
+        )
+        .await?
+        {
             NextBatch::MissingBlocks => {
                 debug!("Missing blocks from the next batch to seal");
                 return Ok(());
@@ -727,12 +736,18 @@ pub async fn process_batches_on_queue(
             }
             NextBatch::Ready => {}
         }
-        let Some(batch) = l2_state.batches_on_queue.remove(&next_batch_to_seal) else {
+        let Some(BatchSealed { batch, signature }) =
+            l2_state.batches_on_queue.remove(&next_batch_to_seal)
+        else {
             return Ok(());
         };
         let batch = Arc::unwrap_or_clone(batch);
         let (batch_first_block, batch_last_block) = (batch.first_block, batch.last_block);
         l2_state.store_rollup.seal_batch(batch).await?;
+        l2_state
+            .store_rollup
+            .store_signature_by_batch(next_batch_to_seal, signature)
+            .await?;
         info!(
             "Sealed batch {next_batch_to_seal} with blocks from {batch_first_block} to {batch_last_block}"
         );

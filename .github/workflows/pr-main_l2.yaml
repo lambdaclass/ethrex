@@ -149,6 +149,7 @@ jobs:
           cargo test -p ethrex-p2p --features l2 --lib rlpx::l2
           cargo test -p ethrex-l2-rpc --lib
           cargo test -p ethrex-l2-common --lib
+          cargo test -p ethrex-l2 --lib sequencer::tests
 
       - name: Run cargo fmt
         run: |

@@ -358,10 +358,10 @@ impl Signable for FeeTokenTransaction {
 mod tests {
     use super::*;
     use ethrex_common::H256;
-    use ethrex_common::types::{BlockHeader, batch::Batch};
+    use ethrex_common::types::{BlockHeader, batch::Batch, fee_config::FeeConfig};
     use ethrex_crypto::{Crypto as _, NativeCrypto};
     use ethrex_p2p::rlpx::l2::messages::{
-        batch_hash, batch_signing_preimage, new_block_signing_preimage,
+        batch_hash, batch_signing_preimage, new_block_hash, new_block_signing_preimage,
     };
 
     fn local_signer(byte: u8) -> Signer {
@@ -394,17 +394,53 @@ mod tests {
         }
     }
 
+    fn fee_config() -> FeeConfig {
+        FeeConfig {
+            base_fee_vault: Some(Address::repeat_byte(4)),
+            ..Default::default()
+        }
+    }
+
     #[tokio::test]
-    async fn local_signer_signs_new_block_recoverable_from_block_hash() {
+    async fn local_signer_signs_new_block_recoverable_from_new_block_hash() {
         let signer = local_signer(1);
         let header = header();
-        let signature = L2P2pSigner::sign(&signer, new_block_signing_preimage(&header))
-            .await
-            .unwrap();
+        let signature =
+            L2P2pSigner::sign(&signer, new_block_signing_preimage(&header, &fee_config()))
+                .await
+                .unwrap();
 
         assert!(matches!(signature[64], 0 | 1));
-        assert_eq!(recover(&signature, header.hash()), signer.address());
+        assert_eq!(
+            recover(&signature, new_block_hash(&header, &fee_config())),
+            signer.address()
+        );
+        assert_ne!(
+            recover(&signature, new_block_hash(&header, &FeeConfig::default())),
+            signer.address()
+        );
         assert_eq!(L2P2pSigner::address(&signer), signer.address());
+    }
+
+    #[tokio::test]
+    async fn new_block_and_batch_signatures_are_domain_separated() {
+        let signer = local_signer(1);
+        let block_preimage = new_block_signing_preimage(&header(), &fee_config());
+        let batch_preimage = batch_signing_preimage(&batch());
+        assert_eq!(block_preimage.first(), Some(&0x19));
+        assert_eq!(batch_preimage.first(), Some(&0x19));
+        assert_ne!(block_preimage.get(..24), batch_preimage.get(..24));
+
+        let block_signature = L2P2pSigner::sign(&signer, block_preimage).await.unwrap();
+        assert_ne!(
+            recover(&block_signature, batch_hash(&batch())),
+            signer.address()
+        );
+        let batch_signature = L2P2pSigner::sign(&signer, batch_preimage).await.unwrap();
+        assert_ne!(
+            recover(&batch_signature, new_block_hash(&header(), &fee_config())),
+            signer.address()
+        );
     }
 
     #[tokio::test]
@@ -492,15 +528,19 @@ mod tests {
 
         let header = header();
         let raw = signer
-            .sign(new_block_signing_preimage(&header))
+            .sign(new_block_signing_preimage(&header, &fee_config()))
             .await
             .unwrap();
         assert!(matches!(raw[64], 27 | 28));
 
-        let block_signature = L2P2pSigner::sign(&signer, new_block_signing_preimage(&header))
-            .await
-            .unwrap();
-        assert_eq!(recover(&block_signature, header.hash()), signer.address());
+        let block_signature =
+            L2P2pSigner::sign(&signer, new_block_signing_preimage(&header, &fee_config()))
+                .await
+                .unwrap();
+        assert_eq!(
+            recover(&block_signature, new_block_hash(&header, &fee_config())),
+            signer.address()
+        );
 
         let batch = batch();
         let batch_signature = L2P2pSigner::sign(&signer, batch_signing_preimage(&batch))

@@ -7,6 +7,7 @@ use crate::sequencer::state_updater::StateUpdater;
 use crate::{BlockFetcher, SequencerConfig};
 use block_producer::BlockProducer;
 use ethrex_blockchain::Blockchain;
+use ethrex_common::Address;
 use ethrex_common::types::Genesis;
 use ethrex_l2_common::prover::ProverType;
 use ethrex_monitor::{EthrexMonitor, MonitorConfig as ExternalMonitorConfig};
@@ -46,20 +47,28 @@ pub mod setup;
 pub mod utils;
 
 pub fn initial_sequencer_status(cfg: &SequencerConfig) -> SequencerStatus {
-    if cfg.based.enabled {
+    sequencer_status_at_start(cfg.based.enabled, cfg.state_updater.start_at)
+}
+
+pub fn initial_trusted_sequencer(cfg: &SequencerConfig) -> TrustedSequencer {
+    trusted_sequencer_at_start(cfg.based.enabled, cfg.l1_committer.signer.address())
+}
+
+fn sequencer_status_at_start(based: bool, start_at: u64) -> SequencerStatus {
+    if based {
         SequencerStatus::default()
-    } else if cfg.state_updater.start_at > 0 {
+    } else if start_at > 0 {
         SequencerStatus::Syncing
     } else {
         SequencerStatus::Sequencing
     }
 }
 
-pub fn initial_trusted_sequencer(cfg: &SequencerConfig) -> TrustedSequencer {
-    if cfg.based.enabled {
+fn trusted_sequencer_at_start(based: bool, committer: Address) -> TrustedSequencer {
+    if based {
         TrustedSequencer::new(None)
     } else {
-        TrustedSequencer::new(Some(cfg.l1_committer.signer.address()))
+        TrustedSequencer::new(Some(committer))
     }
 }
 
@@ -311,5 +320,38 @@ fn handle_verifier_result(res: Result<Result<(), SequencerError>, tokio::task::J
         Ok(Ok(_)) => {}
         Ok(Err(err)) => error!("verifier error: {err}"),
         Err(err) => error!("verifier task join error: {err}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_non_based_sequencer_starting_at_genesis_starts_sequencing() {
+        assert_eq!(sequencer_status_at_start(true, 0), SequencerStatus::Syncing);
+        assert_eq!(sequencer_status_at_start(true, 5), SequencerStatus::Syncing);
+        assert_eq!(
+            sequencer_status_at_start(false, 0),
+            SequencerStatus::Sequencing
+        );
+        assert_eq!(
+            sequencer_status_at_start(false, 5),
+            SequencerStatus::Syncing
+        );
+    }
+
+    #[test]
+    fn only_a_non_based_node_trusts_its_committer_at_start() {
+        let committer = Address::repeat_byte(1);
+        assert_eq!(
+            trusted_sequencer_at_start(false, committer).address(),
+            Some(committer)
+        );
+        assert_eq!(trusted_sequencer_at_start(true, committer).address(), None);
+        assert_eq!(
+            trusted_sequencer_at_start(false, Address::zero()).address(),
+            None
+        );
     }
 }

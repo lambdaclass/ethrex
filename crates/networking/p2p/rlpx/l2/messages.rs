@@ -73,23 +73,44 @@ impl BatchSealed {
     }
 }
 
-/// The data the sequencer signs for a `NewBlock`: its hash is the block hash.
-pub fn new_block_signing_preimage(header: &BlockHeader) -> Bytes {
-    Bytes::from(header.encode_to_vec())
+/// The leading `0x19` keeps these preimages from ever being a valid Ethereum transaction, which
+/// the same committer key also signs.
+const NEW_BLOCK_DOMAIN: &[u8] = b"\x19ethrex-l2-new-block-v1";
+const BATCH_SEALED_DOMAIN: &[u8] = b"\x19ethrex-l2-batch-sealed-v1";
+
+pub fn new_block_signing_preimage(header: &BlockHeader, fee_config: &FeeConfig) -> Bytes {
+    let mut preimage = NEW_BLOCK_DOMAIN.to_vec();
+    preimage.extend_from_slice(header.hash().as_bytes());
+    preimage.extend_from_slice(&fee_config.to_vec());
+    preimage.into()
 }
 
-/// The data the sequencer signs for a `BatchSealed`: its hash is [`batch_hash`].
+pub fn new_block_hash(header: &BlockHeader, fee_config: &FeeConfig) -> H256 {
+    keccak(new_block_signing_preimage(header, fee_config))
+}
+
+/// Commits to large fields by hash, so a remote signer never receives blobs. Leaves out
+/// `commit_tx` and `verify_tx`, which are set after the batch is sealed.
 pub fn batch_signing_preimage(batch: &Batch) -> Bytes {
-    let input = [
-        batch.first_block.to_be_bytes(),
-        batch.last_block.to_be_bytes(),
-        batch.number.to_be_bytes(),
-    ];
-    Bytes::copy_from_slice(input.as_flattened())
+    let mut preimage = BATCH_SEALED_DOMAIN.to_vec();
+    preimage.extend_from_slice(&batch.number.to_be_bytes());
+    preimage.extend_from_slice(&batch.first_block.to_be_bytes());
+    preimage.extend_from_slice(&batch.last_block.to_be_bytes());
+    preimage.extend_from_slice(batch.state_root.as_bytes());
+    preimage.extend_from_slice(batch.l1_in_messages_rolling_hash.as_bytes());
+    preimage
+        .extend_from_slice(keccak(batch.l2_in_message_rolling_hashes.encode_to_vec()).as_bytes());
+    preimage.extend_from_slice(&batch.non_privileged_transactions.to_be_bytes());
+    preimage.extend_from_slice(keccak(batch.l1_out_message_hashes.encode_to_vec()).as_bytes());
+    preimage.extend_from_slice(keccak(batch.blobs_bundle.blobs.encode_to_vec()).as_bytes());
+    preimage.extend_from_slice(keccak(batch.blobs_bundle.commitments.encode_to_vec()).as_bytes());
+    preimage.extend_from_slice(keccak(batch.blobs_bundle.proofs.encode_to_vec()).as_bytes());
+    preimage.extend_from_slice(keccak(batch.balance_diffs.encode_to_vec()).as_bytes());
+    preimage.into()
 }
 
-pub fn batch_hash(sealed_batch: &Batch) -> H256 {
-    keccak(batch_signing_preimage(sealed_batch))
+pub fn batch_hash(batch: &Batch) -> H256 {
+    keccak(batch_signing_preimage(batch))
 }
 
 impl RLPxMessage for BatchSealed {

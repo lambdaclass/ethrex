@@ -3,7 +3,10 @@ use std::{path::Path, sync::Arc};
 use ethrex_blockchain::Blockchain;
 use ethrex_common::{
     Address, H256, Signature,
-    types::{Block, batch::Batch, blobs_bundle::BlobsBundle, fee_config::FeeConfig},
+    types::{
+        BYTES_PER_BLOB, Block, balance_diff::BalanceDiff, batch::Batch, blobs_bundle::BlobsBundle,
+        fee_config::FeeConfig,
+    },
 };
 use ethrex_crypto::{Crypto as _, NativeCrypto};
 use ethrex_l2_common::sequencer_state::{SequencerState, SequencerStatus, TrustedSequencer};
@@ -15,7 +18,8 @@ use ethrex_p2p::rlpx::l2::{
         new_block_message, next_batch_sealed_message, process_batches_on_queue,
     },
     messages::{
-        BatchSealed, NewBlock, batch_hash, batch_signing_preimage, new_block_signing_preimage,
+        BatchSealed, NewBlock, batch_hash, batch_signing_preimage, new_block_hash,
+        new_block_signing_preimage,
     },
     signer::{L2P2pSignFuture, L2P2pSigner},
 };
@@ -136,9 +140,16 @@ async fn new_block_msg(block: &Block, signer: &Signer) -> NewBlock {
 }
 
 async fn block_signature(block: &Block, signer: &Signer) -> Signature {
-    L2P2pSigner::sign(signer, new_block_signing_preimage(&block.header))
-        .await
-        .unwrap()
+    L2P2pSigner::sign(
+        signer,
+        new_block_signing_preimage(&block.header, &FeeConfig::default()),
+    )
+    .await
+    .unwrap()
+}
+
+fn block_digest(block: &Block) -> H256 {
+    new_block_hash(&block.header, &FeeConfig::default())
 }
 
 /// The batch gets a random state root if `chain` has no block `last`.
@@ -220,6 +231,7 @@ async fn queued_batches_are_dropped_once_sequencing() {
         .unwrap();
     assert!(!node.is_queued(1));
     assert!(!node.is_sealed(1).await);
+    assert_eq!(node.batch_signature(1).await, None);
 }
 
 #[tokio::test]
@@ -360,7 +372,7 @@ async fn a_stale_block_signature_is_replaced_by_the_trusted_sequencer() {
         .unwrap()
         .unwrap();
     assert_eq!(
-        recover(&msg.signature, chain[0].hash()),
+        recover(&msg.signature, block_digest(&chain[0])),
         sequencer().address()
     );
     assert_eq!(node.block_signature(&chain[0]).await, Some(msg.signature));
@@ -601,12 +613,15 @@ async fn a_batch_waits_for_its_blocks() {
     assert!(node.is_queued(1));
     assert!(!node.is_sealed(1).await);
 
+    assert_eq!(node.batch_signature(1).await, None);
+
     import_block(&node.blockchain, &node.store, chain[2].clone()).await;
     process_batches_on_queue(&node.store, &mut node.l2_state)
         .await
         .unwrap();
     assert!(!node.is_queued(1));
     assert!(node.is_sealed(1).await);
+    assert_eq!(node.batch_signature(1).await, Some(msg.signature));
 }
 
 #[tokio::test]
@@ -627,12 +642,12 @@ async fn an_invalid_queued_batch_does_not_block_the_queue() {
         .unwrap();
     assert!(!node.is_queued(1));
     assert!(!node.is_sealed(1).await);
+    assert_eq!(node.batch_signature(1).await, None);
 
-    assert!(
-        node.receive_batch(&batch_msg(batch_of(&chain, 1, 1, 2), &sequencer()).await)
-            .await
-    );
+    let valid = batch_msg(batch_of(&chain, 1, 1, 2), &sequencer()).await;
+    assert!(node.receive_batch(&valid).await);
     assert!(node.is_sealed(1).await);
+    assert_eq!(node.batch_signature(1).await, Some(valid.signature));
     assert_eq!(
         node.rollup.get_state_root_by_batch(1).await.unwrap(),
         Some(chain[1].header.state_root)
@@ -658,6 +673,7 @@ async fn a_queued_batch_not_extending_the_previous_one_is_dropped() {
     assert!(node.is_sealed(1).await);
     assert!(!node.is_queued(2));
     assert!(!node.is_sealed(2).await);
+    assert_eq!(node.batch_signature(2).await, None);
 
     assert!(
         node.receive_batch(&batch_msg(batch_of(&chain, 2, 2, 3), &sequencer()).await)
@@ -671,11 +687,16 @@ async fn the_queue_drops_sealed_and_invalid_batches() {
     let chain = build_chain(2).await;
     let mut node = Node::follower(&chain, SequencerStatus::Following).await;
     let genesis_root = node.store.get_block_header(0).unwrap().unwrap().state_root;
-    let queue = &mut node.l2_state.batches_on_queue;
-    queue.insert(0, Arc::new(batch_of(&chain, 0, 0, 0)));
-    // Starts right after batch 0 and closes on a matching root: only its range is invalid.
-    queue.insert(1, Arc::new(batch(1, 1, 0, genesis_root)));
-    queue.insert(2, Arc::new(batch_of(&chain, 2, 2, 2)));
+    let queued = [
+        batch_of(&chain, 0, 0, 0),
+        // Starts right after batch 0 and closes on a matching root: only its range is invalid.
+        batch(1, 1, 0, genesis_root),
+        batch_of(&chain, 2, 2, 2),
+    ];
+    for batch in queued {
+        let msg = batch_msg(batch, &sequencer()).await;
+        node.l2_state.batches_on_queue.insert(msg.batch.number, msg);
+    }
 
     process_batches_on_queue(&node.store, &mut node.l2_state)
         .await
@@ -683,17 +704,126 @@ async fn the_queue_drops_sealed_and_invalid_batches() {
     assert!(!node.is_queued(0));
     assert!(!node.is_queued(1));
     assert!(!node.is_sealed(1).await);
+    assert_eq!(node.batch_signature(1).await, None);
     assert!(node.is_queued(2));
 
     node.l2_state
         .batches_on_queue
-        .insert(1, Arc::new(batch_of(&chain, 1, 1, 1)));
+        .insert(1, batch_msg(batch_of(&chain, 1, 1, 1), &sequencer()).await);
     process_batches_on_queue(&node.store, &mut node.l2_state)
         .await
         .unwrap();
     assert!(node.is_sealed(1).await);
     assert!(node.is_sealed(2).await);
     assert!(node.l2_state.batches_on_queue.is_empty());
+}
+
+#[tokio::test]
+async fn a_new_block_with_a_tampered_fee_config_is_rejected() {
+    let chain = build_chain(1).await;
+    let node = Node::follower(&[], SequencerStatus::Following).await;
+    let msg = new_block_msg(&chain[0], &sequencer()).await;
+    let tampered = NewBlock {
+        fee_config: FeeConfig {
+            base_fee_vault: Some(Address::repeat_byte(9)),
+            ..msg.fee_config
+        },
+        ..msg.clone()
+    };
+
+    assert!(!node.receive_block(&tampered).await);
+    assert_eq!(node.block_signature(&chain[0]).await, None);
+    assert!(!node.l2_state.block_importer.is_queued(1));
+
+    assert!(node.receive_block(&msg).await);
+    assert_eq!(node.block_signature(&chain[0]).await, Some(msg.signature));
+}
+
+#[tokio::test]
+async fn batches_with_tampered_fields_are_rejected() {
+    let chain = build_chain(2).await;
+    // Block 2 is missing, so only the signature can catch a wrong state root.
+    let mut node = Node::follower(&chain[..1], SequencerStatus::Following).await;
+    let msg = batch_msg(batch_of(&chain, 1, 1, 2), &sequencer()).await;
+    let tamperings: [fn(&mut Batch); 9] = [
+        |batch| batch.state_root = H256::random(),
+        |batch| batch.l1_in_messages_rolling_hash = H256::repeat_byte(1),
+        |batch| batch.l2_in_message_rolling_hashes = vec![(1, H256::repeat_byte(1))],
+        |batch| batch.non_privileged_transactions = 1,
+        |batch| batch.l1_out_message_hashes = vec![H256::repeat_byte(1)],
+        |batch| batch.blobs_bundle.blobs = vec![[1; BYTES_PER_BLOB]],
+        |batch| batch.blobs_bundle.commitments = vec![[1; 48]],
+        |batch| batch.blobs_bundle.proofs = vec![[1; 48]],
+        |batch| {
+            batch.balance_diffs = vec![BalanceDiff {
+                value: 1.into(),
+                ..Default::default()
+            }]
+        },
+    ];
+    for (i, tamper) in tamperings.iter().enumerate() {
+        let mut batch = (*msg.batch).clone();
+        tamper(&mut batch);
+        let tampered = BatchSealed::new(batch, msg.signature);
+        assert!(
+            !node.receive_batch(&tampered).await,
+            "tampering {i} accepted"
+        );
+        assert!(!node.is_queued(1), "tampering {i} queued");
+    }
+
+    assert!(node.receive_batch(&msg).await);
+    assert!(node.is_queued(1));
+}
+
+#[tokio::test]
+async fn commit_and_verify_txs_are_not_signed() {
+    let chain = build_chain(1).await;
+    let mut node = Node::follower(&chain, SequencerStatus::Following).await;
+    let signed = batch_msg(batch_of(&chain, 1, 1, 1), &sequencer()).await;
+    let mut batch = (*signed.batch).clone();
+    batch.commit_tx = Some(H256::repeat_byte(1));
+    batch.verify_tx = Some(H256::repeat_byte(2));
+
+    assert!(
+        node.receive_batch(&BatchSealed::new(batch, signed.signature))
+            .await
+    );
+    assert!(node.is_sealed(1).await);
+    assert_eq!(node.batch_signature(1).await, Some(signed.signature));
+}
+
+#[tokio::test]
+async fn nothing_is_sealed_after_a_batch_without_blocks() {
+    let chain = build_chain(2).await;
+    let mut node = Node::follower(&chain, SequencerStatus::Following).await;
+    node.rollup
+        .seal_batch(batch(1, 2, 1, H256::random()))
+        .await
+        .unwrap();
+    assert_eq!(
+        node.rollup.get_block_numbers_by_batch(1).await.unwrap(),
+        Some(vec![])
+    );
+
+    let msg = batch_msg(batch_of(&chain, 2, 1, 2), &sequencer()).await;
+    assert!(
+        handle_batch_sealed(&node.store, SYNCED, &mut node.l2_state, &msg)
+            .await
+            .is_err()
+    );
+    assert!(!node.is_queued(2));
+    assert!(!node.is_sealed(2).await);
+    assert_eq!(node.batch_signature(2).await, None);
+
+    node.l2_state.batches_on_queue.insert(2, msg);
+    assert!(
+        process_batches_on_queue(&node.store, &mut node.l2_state)
+            .await
+            .is_err()
+    );
+    assert!(!node.is_sealed(2).await);
+    assert_eq!(node.batch_signature(2).await, None);
 }
 
 #[tokio::test]
