@@ -84,6 +84,56 @@ where
     Ok(())
 }
 
+/// Maximum grace window waited for already-aborted connection tasks to yield after
+/// `JoinSet::abort_all()` is issued when `drain_timeout` expires.
+const ABORT_REAP_GRACE: Duration = Duration::from_millis(250);
+
+/// Like [`serve`], but tracks every accepted connection in a [`tokio::task::JoinSet`] so that
+/// after `shutdown` completes, any connection still open past `drain_timeout` is explicitly
+/// aborted and reaped within a bounded grace window (guaranteeing bounded shutdown completion
+/// even if a connection is inside a synchronous blocking call).
+pub async fn serve_with_drain_timeout<F>(
+    listener: TcpListener,
+    router: Router,
+    config: HttpServerConfig,
+    shutdown: F,
+    drain_timeout: Duration,
+) -> io::Result<()>
+where
+    F: Future<Output = ()> + Send,
+{
+    let mut connections = tokio::task::JoinSet::new();
+    let closing = CancellationToken::new();
+    let mut shutdown = std::pin::pin!(shutdown);
+    loop {
+        while connections.try_join_next().is_some() {}
+        let stream = tokio::select! {
+            stream = accept(&listener) => stream,
+            () = &mut shutdown => break,
+        };
+        let router = router.clone();
+        let closing = closing.clone();
+        connections.spawn(serve_connection(stream, router, config, closing));
+    }
+    drop(listener);
+    closing.cancel();
+    let deadline = tokio::time::Instant::now() + drain_timeout;
+    let grace = ABORT_REAP_GRACE.min(drain_timeout / 4);
+    let graceful_deadline = deadline.checked_sub(grace).unwrap_or(deadline);
+    let drained = tokio::time::timeout_at(graceful_deadline, async {
+        while connections.join_next().await.is_some() {}
+    })
+    .await;
+    if drained.is_err() {
+        connections.abort_all();
+        let _ = tokio::time::timeout_at(deadline, async {
+            while connections.join_next().await.is_some() {}
+        })
+        .await;
+    }
+    Ok(())
+}
+
 /// Accepts the next connection with `TCP_NODELAY` set. Errors accepting one are logged
 /// and the next one is waited for: a peer that reset before being accepted is no reason
 /// to stop serving, and running out of file descriptors is waited out.

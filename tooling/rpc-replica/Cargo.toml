@@ -1,0 +1,48 @@
+[package]
+name = "ethrex-rpc-replica"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+documentation.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Read-only horizontal RPC replica server sharing an on-disk EthrexDB or RocksDB datadir"
+
+[[bin]]
+name = "ethrex-rpc-replica"
+path = "src/main.rs"
+
+[dependencies]
+ethrex-blockchain = { workspace = true, default-features = false }
+ethrex-common.workspace = true
+ethrex-crypto = { workspace = true, default-features = true }
+ethrex-rpc.workspace = true
+ethrex-storage = { workspace = true, features = ["rocksdb"] }
+
+arc-swap.workspace = true
+axum = { workspace = true, features = ["http2"] }
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["full"] }
+tokio-util.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[features]
+default = []
+ethrexdb = ["ethrex-storage/ethrexdb"]
+
+[dev-dependencies]
+bytes.workspace = true
+ethrex-storage = { workspace = true, features = ["rocksdb", "testing"] }
+hex.workspace = true
+reqwest = { workspace = true, features = ["json"] }
+secp256k1.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true
