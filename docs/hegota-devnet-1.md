@@ -123,6 +123,7 @@ Hegotá kill matrix: 42/42 KILLED
 ## Known Limitations
 
 - **Guest program:** `crates/guest-program-v2` keeps its own `gas_limit / 2,000` block access list bound and does not apply `BAL_SYSTEM_ITEMS`.
+- **leanSPHINCS in zkVM guests:** the guest programs build `ethrex-vm` without default features, so they do not link the leanSPHINCS verifier and fail with an internal error on a block with a leanSPHINCS proof frame instead of judging it.
 - **SHAKE256 implementation:** the signature hash uses the FIPS 202 SHAKE256 of `tiny-keccak`, already a dependency, rather than the `sha3` crate.
 - **EIP-8151 eviction order:** at the per-address limit the pool rejects the new transaction; it does not prefer one by fee.
 - **Provisional values:** the verifier addresses, `DEFAULT_ACCOUNT`, `KEY_SLOT`, the selectors, the protocol verifier gas and `BAL_SYSTEM_ITEMS` follow open EIP pull requests and may change before the devnet's test release.

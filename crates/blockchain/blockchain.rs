@@ -12253,8 +12253,11 @@ impl Blockchain {
             // pool for free (no balance is charged at admission). These claims
             // depend on no state, so this is the only time they are verified: the
             // prefix simulation and later revalidations skip them.
-            if !ethrex_vm::validate_protocol_verifier_claims(frame_tx, &NativeCrypto) {
-                return Err(MempoolError::InvalidFrameProof);
+            // A claim this build cannot verify is an error, never a rejection.
+            match ethrex_vm::validate_protocol_verifier_claims(frame_tx, &NativeCrypto) {
+                Ok(true) => {}
+                Ok(false) => return Err(MempoolError::InvalidFrameProof),
+                Err(err) => return Err(MempoolError::FrameTxValidationFailed(err.to_string())),
             }
 
             // EIP-8141 §Mempool: validate the prefix shape and structural rules.

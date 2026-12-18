@@ -799,6 +799,7 @@ fn proof_over_the_signature_hash_binds_the_nonce() {
 
     let validates = |tx: &FrameTransaction| {
         ethrex_levm::vm::validate_protocol_verifier_claims(tx, &ethrex_crypto::NativeCrypto)
+            .expect("a secp256k1 claim is always verifiable")
     };
     assert!(
         validates(&frame_tx),

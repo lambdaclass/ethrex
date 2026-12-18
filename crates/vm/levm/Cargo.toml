@@ -26,7 +26,7 @@ rayon = { workspace = true, optional = true }
 libssz = { workspace = true }
 
 [features]
-default = ["nightly-tco"]
+default = ["nightly-tco", "leansphincs"]
 c-kzg = ["ethrex-common/c-kzg", "ethrex-crypto/c-kzg"]
 ethereum_foundation_tests = []
 debug = []
@@ -39,8 +39,9 @@ risc0 = ["c-kzg"]
 zisk = []
 rayon = ["dep:rayon"]
 secp256k1 = []
-# Links the native leanSPHINCS verifier behind the EIP-8141 `LEANSPHINCS_VERIFIER`
-# precompile. Without it the precompile fails every call.
+# Links the leanSPHINCS verifier behind the EIP-8141 `LEANSPHINCS_VERIFIER`. On by
+# default; a build without it fails on a well-formed leanSPHINCS proof instead of
+# rejecting it.
 leansphincs = ["ethrex-crypto/leansphincs"]
 
 [lints.rust]

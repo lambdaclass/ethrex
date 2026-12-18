@@ -3253,6 +3253,7 @@ mod protocol_verifier_tests {
 
     fn holds(verifier: Address, input: &[u8]) -> bool {
         verify_protocol_claim(&verifier, input, &ethrex_crypto::NativeCrypto)
+            .expect("this build links both protocol verifiers")
     }
 
     /// `address` left-padded to the 32-byte `key` of a claim.

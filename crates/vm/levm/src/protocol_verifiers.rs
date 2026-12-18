@@ -16,6 +16,8 @@ use ethrex_common::{
 };
 use ethrex_crypto::Crypto;
 
+use crate::errors::VMError;
+
 /// secp256k1 group order `n`.
 const SECP256K1_N: [u8; 32] = [
     0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe,
@@ -95,13 +97,21 @@ pub fn protocol_verifier_gas(address: &Address) -> Option<u64> {
 /// Evaluate the protocol verifier at `address` on `input`, the resolved claim
 /// followed by the proof. Returns whether the claim holds; an address that is not
 /// a protocol verifier holds no claim.
-pub fn verify_protocol_claim(address: &Address, input: &[u8], crypto: &dyn Crypto) -> bool {
+///
+/// Fails instead of answering when `input` is a well-formed leanSPHINCS claim and
+/// proof and this build does not link the leanSPHINCS verifier: such a build
+/// cannot tell a valid proof from an invalid one, and must not reject a valid one.
+pub fn verify_protocol_claim(
+    address: &Address,
+    input: &[u8],
+    crypto: &dyn Crypto,
+) -> Result<bool, VMError> {
     if *address == FRAME_TX_SECP256K1_VERIFIER {
-        secp256k1_verifier(input, crypto)
+        Ok(secp256k1_verifier(input, crypto))
     } else if *address == FRAME_TX_LEANSPHINCS_VERIFIER {
         leansphincs_verifier(input)
     } else {
-        false
+        Ok(false)
     }
 }
 
@@ -144,20 +154,21 @@ fn secp256k1_verifier(input: &[u8], crypto: &dyn Crypto) -> bool {
 
 /// `LEANSPHINCS_VERIFIER`: the input is `0x2828 || pk || msg || signature`, 6854
 /// bytes, where `pk` is the 40-byte public key `PK.seed || PK.root` and the
-/// signature signs the 40-byte `msg` unchanged. Without the native verifier linked
-/// in, no claim holds.
-fn leansphincs_verifier(input: &[u8]) -> bool {
+/// signature signs the 40-byte `msg` unchanged. An input of another header or
+/// length holds no claim; a well-formed one fails a build without the native
+/// verifier linked in.
+fn leansphincs_verifier(input: &[u8]) -> Result<bool, VMError> {
     if input.len() != LEANSPHINCS_VERIFIER_INPUT_LENGTH
         || input.get(..2) != Some(&LEANSPHINCS_CLAIM_HEADER[..])
     {
-        return false;
+        return Ok(false);
     }
     let (Some(pk), Some(msg), Some(signature)) = (
         input.get(2..LEANSPHINCS_MESSAGE_START),
         input.get(LEANSPHINCS_MESSAGE_START..LEANSPHINCS_SIGNATURE_START),
         input.get(LEANSPHINCS_SIGNATURE_START..),
     ) else {
-        return false;
+        return Ok(false);
     };
     #[cfg(feature = "leansphincs")]
     {
@@ -165,14 +176,19 @@ fn leansphincs_verifier(input: &[u8]) -> bool {
             <&[u8; LEANSPHINCS_PUBLIC_KEY_LENGTH]>::try_from(pk),
             <&[u8; LEANSPHINCS_MESSAGE_LENGTH]>::try_from(msg),
         ) else {
-            return false;
+            return Ok(false);
         };
-        ethrex_crypto::leansphincs::leansphincs_verify(pk, msg, signature)
+        Ok(ethrex_crypto::leansphincs::leansphincs_verify(
+            pk, msg, signature,
+        ))
     }
     #[cfg(not(feature = "leansphincs"))]
     {
         let _ = (pk, msg, signature);
-        false
+        Err(VMError::from(crate::errors::InternalError::Custom(
+            "this build cannot verify leanSPHINCS proofs: the leansphincs feature is off"
+                .to_string(),
+        )))
     }
 }
 
@@ -253,11 +269,10 @@ mod tests {
             192,
             LEANSPHINCS_VERIFIER_INPUT_LENGTH,
         ] {
-            assert!(!verify_protocol_claim(
-                &address,
-                &vec![0x01; length],
-                &NativeCrypto
-            ));
+            assert_eq!(
+                verify_protocol_claim(&address, &vec![0x01; length], &NativeCrypto),
+                Ok(false)
+            );
         }
     }
 
@@ -268,39 +283,40 @@ mod tests {
         assert_eq!(frame.target, Some(FRAME_TX_SECP256K1_VERIFIER));
         let input = verifier_input(&tx, frame);
         assert_eq!(input.len(), SECP256K1_VERIFIER_INPUT_LENGTH);
-        assert!(verify_protocol_claim(
-            &FRAME_TX_SECP256K1_VERIFIER,
-            &input,
-            &NativeCrypto
-        ));
+        assert_eq!(
+            verify_protocol_claim(&FRAME_TX_SECP256K1_VERIFIER, &input, &NativeCrypto),
+            Ok(true)
+        );
         // Any other header, length, recovery id or message fails.
         for (at, value) in [(0, 33u8), (1, 40), (66, 27), (66, 2), (40, 0x55)] {
             let mut mutated = input.clone();
             mutated[at] = value;
-            assert!(
-                !verify_protocol_claim(&FRAME_TX_SECP256K1_VERIFIER, &mutated, &NativeCrypto),
+            assert_eq!(
+                verify_protocol_claim(&FRAME_TX_SECP256K1_VERIFIER, &mutated, &NativeCrypto),
+                Ok(false),
                 "byte {at} = {value}"
             );
         }
-        assert!(!verify_protocol_claim(
-            &FRAME_TX_SECP256K1_VERIFIER,
-            &[&input[..], &[0]].concat(),
-            &NativeCrypto
-        ));
+        assert_eq!(
+            verify_protocol_claim(
+                &FRAME_TX_SECP256K1_VERIFIER,
+                &[&input[..], &[0]].concat(),
+                &NativeCrypto
+            ),
+            Ok(false)
+        );
         // High s is not canonical.
         let mut high_s = input.clone();
         high_s[99..131].copy_from_slice(&SECP256K1_N);
-        assert!(!verify_protocol_claim(
-            &FRAME_TX_SECP256K1_VERIFIER,
-            &high_s,
-            &NativeCrypto
-        ));
+        assert_eq!(
+            verify_protocol_claim(&FRAME_TX_SECP256K1_VERIFIER, &high_s, &NativeCrypto),
+            Ok(false)
+        );
         // The leanSPHINCS verifier does not take a secp256k1 claim.
-        assert!(!verify_protocol_claim(
-            &FRAME_TX_LEANSPHINCS_VERIFIER,
-            &input,
-            &NativeCrypto
-        ));
+        assert_eq!(
+            verify_protocol_claim(&FRAME_TX_LEANSPHINCS_VERIFIER, &input, &NativeCrypto),
+            Ok(false)
+        );
     }
 
     #[test]
@@ -315,22 +331,32 @@ mod tests {
         let sig_hash = tx.compute_sig_hash_40().unwrap();
         assert_eq!(&input[42..82], &sig_hash.as_bytes()[..]);
         let holds = verify_protocol_claim(&FRAME_TX_LEANSPHINCS_VERIFIER, &input, &NativeCrypto);
-        assert_eq!(holds, cfg!(feature = "leansphincs"));
+        // The default build links the verifier, and the claim holds. A build
+        // without it fails rather than call the valid proof invalid.
+        #[cfg(feature = "leansphincs")]
+        assert_eq!(holds, Ok(true));
+        #[cfg(not(feature = "leansphincs"))]
+        assert!(
+            matches!(&holds, Err(VMError::Internal(_))),
+            "a build without the verifier answered {holds:?}"
+        );
         // Every header but `0x2828` and every other length fails.
         for header in [[40u8, 32], [32, 40], [36, 32], [40, 41]] {
             let mut mutated = input.clone();
             mutated[..2].copy_from_slice(&header);
-            assert!(!verify_protocol_claim(
-                &FRAME_TX_LEANSPHINCS_VERIFIER,
-                &mutated,
-                &NativeCrypto
-            ));
+            assert_eq!(
+                verify_protocol_claim(&FRAME_TX_LEANSPHINCS_VERIFIER, &mutated, &NativeCrypto),
+                Ok(false)
+            );
         }
-        assert!(!verify_protocol_claim(
-            &FRAME_TX_LEANSPHINCS_VERIFIER,
-            &input[..input.len() - 1],
-            &NativeCrypto
-        ));
+        assert_eq!(
+            verify_protocol_claim(
+                &FRAME_TX_LEANSPHINCS_VERIFIER,
+                &input[..input.len() - 1],
+                &NativeCrypto
+            ),
+            Ok(false)
+        );
     }
 
     /// Every byte string of the right lengths decodes as a public key and a
@@ -342,34 +368,32 @@ mod tests {
     fn leansphincs_verifier_rejects_degenerate_and_mutated_proofs() {
         let tx = mixed_signatures();
         let input = verifier_input(&tx, &tx.frames[1]);
-        assert!(verify_protocol_claim(
-            &FRAME_TX_LEANSPHINCS_VERIFIER,
-            &input,
-            &NativeCrypto
-        ));
+        assert_eq!(
+            verify_protocol_claim(&FRAME_TX_LEANSPHINCS_VERIFIER, &input, &NativeCrypto),
+            Ok(true)
+        );
         for at in [2, 41, 42, 81, 82, input.len() / 2, input.len() - 1] {
             let mut mutated = input.clone();
             mutated[at] ^= 1;
-            assert!(
-                !verify_protocol_claim(&FRAME_TX_LEANSPHINCS_VERIFIER, &mutated, &NativeCrypto),
+            assert_eq!(
+                verify_protocol_claim(&FRAME_TX_LEANSPHINCS_VERIFIER, &mutated, &NativeCrypto),
+                Ok(false),
                 "bit flip at {at}"
             );
         }
         for fill in [0x00u8, 0xff] {
             let mut degenerate = input.clone();
             degenerate[82..].fill(fill);
-            assert!(!verify_protocol_claim(
-                &FRAME_TX_LEANSPHINCS_VERIFIER,
-                &degenerate,
-                &NativeCrypto
-            ));
+            assert_eq!(
+                verify_protocol_claim(&FRAME_TX_LEANSPHINCS_VERIFIER, &degenerate, &NativeCrypto),
+                Ok(false)
+            );
             let mut degenerate = input.clone();
             degenerate[2..42].fill(fill);
-            assert!(!verify_protocol_claim(
-                &FRAME_TX_LEANSPHINCS_VERIFIER,
-                &degenerate,
-                &NativeCrypto
-            ));
+            assert_eq!(
+                verify_protocol_claim(&FRAME_TX_LEANSPHINCS_VERIFIER, &degenerate, &NativeCrypto),
+                Ok(false)
+            );
         }
     }
 }

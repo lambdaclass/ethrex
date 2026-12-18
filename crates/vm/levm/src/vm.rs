@@ -1747,30 +1747,33 @@ pub fn proof_frame_input(frame: &Frame, sig_hash: &SigHash40) -> Option<Bytes> {
 /// on no state, so the mempool checks it once, before reading any state. Returns
 /// false at the first claim that does not hold or whose verifier cost exceeds
 /// its frame's limit, and for a transaction whose claims are not well formed.
+/// Fails on a claim this build cannot verify (see
+/// [`crate::protocol_verifiers::verify_protocol_claim`]).
 pub fn validate_protocol_verifier_claims(
     frame_tx: &ethrex_common::types::FrameTransaction,
     crypto: &dyn Crypto,
-) -> bool {
+) -> Result<bool, VMError> {
     let Ok(sig_hash) = frame_tx.compute_sig_hash_40() else {
-        return false;
+        return Ok(false);
     };
-    frame_tx
-        .frames
-        .iter()
-        .filter(|frame| frame.is_proof())
-        .all(|frame| {
-            let verifier = frame.target.unwrap_or(frame_tx.sender);
-            let Some(verifier_gas) = crate::protocol_verifiers::protocol_verifier_gas(&verifier)
-            else {
-                return true;
-            };
-            // A protocol verifier is warm in the frame's own access sets.
-            let cost = crate::gas_cost::WARM_ADDRESS_ACCESS_COST.saturating_add(verifier_gas);
-            frame.gas_limit >= cost
-                && proof_frame_input(frame, &sig_hash).is_some_and(|input| {
-                    crate::protocol_verifiers::verify_protocol_claim(&verifier, &input, crypto)
-                })
-        })
+    for frame in frame_tx.frames.iter().filter(|frame| frame.is_proof()) {
+        let verifier = frame.target.unwrap_or(frame_tx.sender);
+        let Some(verifier_gas) = crate::protocol_verifiers::protocol_verifier_gas(&verifier) else {
+            continue;
+        };
+        // A protocol verifier is warm in the frame's own access sets.
+        let cost = crate::gas_cost::WARM_ADDRESS_ACCESS_COST.saturating_add(verifier_gas);
+        if frame.gas_limit < cost {
+            return Ok(false);
+        }
+        let Some(input) = proof_frame_input(frame, &sig_hash) else {
+            return Ok(false);
+        };
+        if !crate::protocol_verifiers::verify_protocol_claim(&verifier, &input, crypto)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Find the end of the atomic batch containing `failed_idx`, per EIP-8141:
@@ -3389,12 +3392,14 @@ impl<'a> VM<'a> {
 
         // A protocol verifier reads no state and is not recorded in the BAL.
         if let Some(verifier_gas) = protocol_gas {
-            return Ok(gas_left >= verifier_gas
-                && crate::protocol_verifiers::verify_protocol_claim(
-                    &verifier,
-                    &input,
-                    self.crypto,
-                ));
+            if gas_left < verifier_gas {
+                return Ok(false);
+            }
+            return crate::protocol_verifiers::verify_protocol_claim(
+                &verifier,
+                &input,
+                self.crypto,
+            );
         }
         // An active precompile is not a verifier: none takes `key || msg || proof`.
         if is_precompile {
