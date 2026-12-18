@@ -4140,21 +4140,25 @@ impl<H: ChainHistoryStore> fmt::Debug for EthrexDbHybridBackend<H> {
     }
 }
 
-/// Cgroup-aware default `ETHREXDB_CACHE_BYTES` budget for `EthrexDbHybridBackend`:
-/// - `<= 32 GiB` (e.g. 32 GiB SIGMA): capped at `4 GiB` (or `mem / 4` on smaller hosts, min `128 MiB`)
-/// - `32 GiB < mem < 48 GiB`: `6 GiB`
-/// - `48 GiB <= mem < 112 GiB` (e.g. 64 GiB UTILITY k3s pods & 96 GiB hosts): `16 GiB`
+/// Cgroup-aware default `ETHREXDB_CACHE_BYTES` budget for `EthrexDbHybridBackend`, reclaiming
+/// `ethrexdb#22`'s exact-4 KiB 128 KiB page-frame slab savings (`-24.6%` jemalloc overhead vs
+/// pre-slab `Arc<AlignedPage>` 5,120 B size class) on `> 32 GiB` hosts while keeping `<= 32 GiB`
+/// `SIGMA` strictly locked at `4 GiB` for OOM safety (`<= 8 GiB` total RSS):
+/// - `<= 32 GiB` (e.g. 32 GiB SIGMA): `(mem / 4).clamp(128 MiB, 4 GiB)` — locked at `4 GiB`
+/// - `32 GiB < mem < 48 GiB`: `7 GiB`
+/// - `48 GiB <= mem < 112 GiB` (e.g. 64 GiB UTILITY k3s pods & 96 GiB hosts): `20 GiB`
+///   (reclaiming the ~3.8 GiB freed by exact-4 KiB slabs on 64 GiB pods)
 /// - `>= 112 GiB` (nominal 128 GiB bare-metal hosts — accounts for Linux `MemTotal` ~117–126 GiB
-///   after BIOS/kernel reservations as well as explicit 128 GiB cgroup limits): `24 GiB`
+///   after BIOS/kernel reservations as well as explicit 128 GiB cgroup limits): `30 GiB`
 /// - Unknown (`None`, non-Linux): `4 GiB`
 pub fn default_ethrexdb_cache_bytes_for(memory_limit: Option<usize>) -> usize {
     const MIB: usize = 1024 * 1024;
     const GIB: usize = 1024 * MIB;
     match memory_limit {
         Some(mem) if mem <= 32 * GIB => (mem / 4).clamp(128 * MIB, 4 * GIB),
-        Some(mem) if mem < 48 * GIB => 6 * GIB,
-        Some(mem) if mem < 112 * GIB => 16 * GIB,
-        Some(_) => 24 * GIB,
+        Some(mem) if mem < 48 * GIB => 7 * GIB,
+        Some(mem) if mem < 112 * GIB => 20 * GIB,
+        Some(_) => 30 * GIB,
         None => 4 * GIB,
     }
 }
@@ -9611,27 +9615,27 @@ mod tests {
         assert_eq!(default_ethrexdb_cache_bytes_for(Some(32 * GIB)), 4 * GIB);
         assert_eq!(
             default_ethrexdb_cache_bytes_for(Some(32 * GIB + 1)),
-            6 * GIB
+            7 * GIB
         );
         assert_eq!(
             default_ethrexdb_cache_bytes_for(Some(48 * GIB - 1)),
-            6 * GIB
+            7 * GIB
         );
-        assert_eq!(default_ethrexdb_cache_bytes_for(Some(48 * GIB)), 16 * GIB);
-        assert_eq!(default_ethrexdb_cache_bytes_for(Some(64 * GIB)), 16 * GIB);
+        assert_eq!(default_ethrexdb_cache_bytes_for(Some(48 * GIB)), 20 * GIB);
+        assert_eq!(default_ethrexdb_cache_bytes_for(Some(64 * GIB)), 20 * GIB);
         assert_eq!(
             default_ethrexdb_cache_bytes_for(Some(64 * GIB + 1)),
-            16 * GIB
+            20 * GIB
         );
-        assert_eq!(default_ethrexdb_cache_bytes_for(Some(96 * GIB)), 16 * GIB);
+        assert_eq!(default_ethrexdb_cache_bytes_for(Some(96 * GIB)), 20 * GIB);
         assert_eq!(
             default_ethrexdb_cache_bytes_for(Some(112 * GIB - 1)),
-            16 * GIB
+            20 * GIB
         );
-        assert_eq!(default_ethrexdb_cache_bytes_for(Some(112 * GIB)), 24 * GIB);
-        assert_eq!(default_ethrexdb_cache_bytes_for(Some(123 * GIB)), 24 * GIB);
-        assert_eq!(default_ethrexdb_cache_bytes_for(Some(128 * GIB)), 24 * GIB);
-        assert_eq!(default_ethrexdb_cache_bytes_for(Some(256 * GIB)), 24 * GIB);
+        assert_eq!(default_ethrexdb_cache_bytes_for(Some(112 * GIB)), 30 * GIB);
+        assert_eq!(default_ethrexdb_cache_bytes_for(Some(123 * GIB)), 30 * GIB);
+        assert_eq!(default_ethrexdb_cache_bytes_for(Some(128 * GIB)), 30 * GIB);
+        assert_eq!(default_ethrexdb_cache_bytes_for(Some(256 * GIB)), 30 * GIB);
         assert_eq!(default_ethrexdb_cache_bytes_for(None), 4 * GIB);
 
         let small_16g = crate::store::ethrexdb_flat_state_cache_budget_for(Some(16 * GIB));
