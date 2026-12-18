@@ -700,26 +700,35 @@ pub fn validate_block_access_list_size(
 /// Perform validations over the block's blob gas usage.
 /// Must be called only if the block has cancun activated.
 pub fn verify_blob_gas_usage(block: &Block, config: &ChainConfig) -> Result<(), InvalidBlockError> {
-    let mut blob_gas_used = 0_u32;
-    let mut blobs_in_block = 0_u32;
-    let max_blob_number_per_block = config
-        .get_fork_blob_schedule(block.header.timestamp)
-        .map(|schedule| schedule.max)
-        .ok_or(InvalidBlockError::InvalidBlockFork)?;
-    let max_blob_gas_per_block = max_blob_number_per_block * GAS_PER_BLOB;
+    let mut blob_gas_used = 0_u64;
+    let mut blobs_in_block = 0_u64;
+    let max_blob_number_per_block = u64::from(
+        config
+            .get_fork_blob_schedule(block.header.timestamp)
+            .map(|schedule| schedule.max)
+            .ok_or(InvalidBlockError::InvalidBlockFork)?,
+    );
+    let max_blob_gas_per_block = max_blob_number_per_block
+        .checked_mul(u64::from(GAS_PER_BLOB))
+        .ok_or(InvalidBlockError::ExceededMaxBlobGasPerBlock)?;
 
     for transaction in block.body.transactions.iter() {
-        match transaction {
-            crate::types::Transaction::EIP4844Transaction(tx) => {
-                blob_gas_used += get_total_blob_gas(tx);
-                blobs_in_block += tx.blob_versioned_hashes.len() as u32;
-            }
-            crate::types::Transaction::FrameTransaction(tx) => {
-                blob_gas_used += GAS_PER_BLOB * tx.blob_versioned_hashes.len() as u32;
-                blobs_in_block += tx.blob_versioned_hashes.len() as u32;
-            }
-            _ => {}
-        }
+        let tx_blobs = match transaction {
+            crate::types::Transaction::EIP4844Transaction(tx) => tx.blob_versioned_hashes.len(),
+            crate::types::Transaction::FrameTransaction(tx) => tx.blob_versioned_hashes.len(),
+            _ => continue,
+        };
+        let tx_blobs_u64 = u64::try_from(tx_blobs)
+            .map_err(|_| InvalidBlockError::ExceededMaxBlobNumberPerBlock)?;
+        let tx_blob_gas = tx_blobs_u64
+            .checked_mul(u64::from(GAS_PER_BLOB))
+            .ok_or(InvalidBlockError::ExceededMaxBlobGasPerBlock)?;
+        blob_gas_used = blob_gas_used
+            .checked_add(tx_blob_gas)
+            .ok_or(InvalidBlockError::ExceededMaxBlobGasPerBlock)?;
+        blobs_in_block = blobs_in_block
+            .checked_add(tx_blobs_u64)
+            .ok_or(InvalidBlockError::ExceededMaxBlobNumberPerBlock)?;
     }
     if blob_gas_used > max_blob_gas_per_block {
         return Err(InvalidBlockError::ExceededMaxBlobGasPerBlock);
@@ -730,7 +739,7 @@ pub fn verify_blob_gas_usage(block: &Block, config: &ChainConfig) -> Result<(), 
     if block
         .header
         .blob_gas_used
-        .is_some_and(|header_blob_gas_used| header_blob_gas_used != blob_gas_used as u64)
+        .is_some_and(|header_blob_gas_used| header_blob_gas_used != blob_gas_used)
     {
         return Err(InvalidBlockError::BlobGasUsedMismatch);
     }
@@ -755,7 +764,9 @@ fn verify_transaction_max_gas_limit(block: &Block) -> Result<(), InvalidBlockErr
 
 /// Calculates the blob gas required by a transaction.
 pub fn get_total_blob_gas(tx: &EIP4844Transaction) -> u32 {
-    GAS_PER_BLOB * tx.blob_versioned_hashes.len() as u32
+    u32::try_from(tx.blob_versioned_hashes.len())
+        .unwrap_or(u32::MAX)
+        .saturating_mul(GAS_PER_BLOB)
 }
 
 #[cfg(test)]
@@ -1071,5 +1082,61 @@ mod tests {
             block_rlp_size_from_txs_payload_len(&block, exact_max_inner + 1),
             None
         );
+    }
+
+    #[test]
+    fn eip4844_blob_gas_32768_blobs_never_wraps_or_panics() {
+        let config = cancun_config();
+        // 1. Single EIP-4844 tx with 32_768 blobs (`32_768 * 131_072 == 2^32`, previously
+        //    panicked in debug and wrapped to 0 in release!)
+        let tx = EIP4844Transaction {
+            blob_versioned_hashes: vec![H256::zero(); 32_768],
+            ..Default::default()
+        };
+        assert_eq!(get_total_blob_gas(&tx), u32::MAX);
+        let block = make_block(vec![Transaction::EIP4844Transaction(tx)], 0);
+        assert!(matches!(
+            verify_blob_gas_usage(&block, &config),
+            Err(InvalidBlockError::ExceededMaxBlobGasPerBlock)
+        ));
+
+        // 2. Multi-tx aggregate u32 overflow across two EIP-4844 txs (16_384 + 16_384 == 32_768)
+        let half_tx = Transaction::EIP4844Transaction(EIP4844Transaction {
+            blob_versioned_hashes: vec![H256::zero(); 16_384],
+            ..Default::default()
+        });
+        let block_multi = make_block(vec![half_tx.clone(), half_tx], 0);
+        assert!(matches!(
+            verify_blob_gas_usage(&block_multi, &config),
+            Err(InvalidBlockError::ExceededMaxBlobGasPerBlock)
+        ));
+
+        // 3. FrameTransaction blob accounting + exact max (6) vs max + 1 (7) boundary
+        let frame_tx_3 = Transaction::FrameTransaction(crate::types::FrameTransaction {
+            blob_versioned_hashes: vec![H256::zero(); 3],
+            ..Default::default()
+        });
+        let eip4844_3 = Transaction::EIP4844Transaction(EIP4844Transaction {
+            blob_versioned_hashes: vec![H256::zero(); 3],
+            ..Default::default()
+        });
+        let block_exact_max = make_block(
+            vec![frame_tx_3.clone(), eip4844_3.clone()],
+            6 * u64::from(GAS_PER_BLOB),
+        );
+        assert!(verify_blob_gas_usage(&block_exact_max, &config).is_ok());
+
+        let extra_frame = Transaction::FrameTransaction(crate::types::FrameTransaction {
+            blob_versioned_hashes: vec![H256::zero(); 1],
+            ..Default::default()
+        });
+        let block_over_max = make_block(
+            vec![frame_tx_3, eip4844_3, extra_frame],
+            7 * u64::from(GAS_PER_BLOB),
+        );
+        assert!(matches!(
+            verify_blob_gas_usage(&block_over_max, &config),
+            Err(InvalidBlockError::ExceededMaxBlobGasPerBlock)
+        ));
     }
 }
