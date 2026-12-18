@@ -26,7 +26,7 @@ Dependency licenses are not checked. `pr_lint_license.yaml` already enforces eth
 
 The guest lockfiles have their own config because they decide the bytes of the guest ELFs: updating a crate in them changes the verification keys, so their advisories are fixed together with a deliberate VK change rather than in the PR that notices them.
 
-Not covered: `tooling/`, `tooling/zkevm_bench` and `crates/vm/levm/bench/revm_comparison` (development tools, nothing they build ships), the stateless-validator and guest-program-v2 host workspaces (libraries and tests; the shipped ELF resolves through its `bin/` lockfile), and the risc0 guest, whose lockfile does not resolve today (see `make check-cargo-lock`).
+Not covered: `tooling/`, `tooling/zkevm_bench` and `tooling/revm_comparison` (development tools, nothing they build ships), the stateless-validator and guest-program-v2 host workspaces (libraries and tests; the shipped ELF resolves through its `bin/` lockfile), and the risc0 guest, whose lockfile does not resolve today (see `make check-cargo-lock`).
 
 ## Running it locally
 

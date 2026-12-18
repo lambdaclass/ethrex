@@ -70,6 +70,7 @@ COPY --link cmd ./cmd
 COPY --link test ./test
 COPY --link tooling/repl ./tooling/repl
 COPY --link tooling/monitor ./tooling/monitor
+COPY --link tooling/runner ./tooling/runner
 COPY --link tooling/history_validator ./tooling/history_validator
 COPY --link tooling/partial ./tooling/partial
 COPY --link Cargo.toml Cargo.lock ./
@@ -209,6 +210,7 @@ COPY --link metrics ./metrics
 COPY --link test ./test
 COPY --link tooling/repl ./tooling/repl
 COPY --link tooling/monitor ./tooling/monitor
+COPY --link tooling/runner ./tooling/runner
 COPY --link tooling/history_validator ./tooling/history_validator
 COPY --link tooling/partial ./tooling/partial
 COPY --link Cargo.toml Cargo.lock ./
