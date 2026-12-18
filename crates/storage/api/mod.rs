@@ -755,6 +755,15 @@ pub trait StorageBackend: Debug + Send + Sync {
         Ok(())
     }
 
+    /// Returns a restricted, lock-retaining read-only handle to the underlying `ethrexdb` database
+    /// when opened read-only via `EthrexDbHybridBackend::open_read_only`, enabling private CoW
+    /// `ReadOnlyStateBranch` forks (`7.5 ns`) with real inline Merkle roots and `eth_getProof`
+    /// witnesses without exposing raw database persistence APIs.
+    #[cfg(feature = "ethrexdb")]
+    fn read_only_ethrexdb(&self) -> Option<crate::backend::read_only::ReadOnlyEthrexDb> {
+        None
+    }
+
     /// Cooperative cancellable variant of [`Self::flush`] used by background post-snap
     /// maintenance so graceful shutdown or `Store::drop` can interrupt multi-CF memtable flushes
     /// between column families without delaying shutdown. Defaults to checking `cancel` before

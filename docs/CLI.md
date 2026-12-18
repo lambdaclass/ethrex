@@ -3,8 +3,7 @@
 ## ethrex
 
 <!-- BEGIN_CLI_HELP -->
-
-```
+```text
 ethrex Execution client
 
 Usage: ethrex [OPTIONS] [COMMAND]
@@ -18,6 +17,7 @@ Commands:
   check-db            Check the database for consistency (run it on a stopped node)
   repl                Interactive REPL for Ethereum JSON-RPC
   doctor              Run read-only host, storage, and configuration health diagnostics
+  fork                Zero-copy, cryptographically verified Ethereum fork & local simulator (drop-in Anvil replacement)
   help                Print this message or the help of the given subcommand(s)
 
 Options:
@@ -180,7 +180,7 @@ P2P options:
 
       --snap-version <SNAP_VERSION>
           One of "auto" (default), "1" or "2". "auto" uses snap/2 once Amsterdam is active and a snap/2 peer connects, and snap/1 otherwise. "1" always uses snap/1 with trie healing, even after Amsterdam. "2" always uses snap/2 and fails the sync cycle, to be retried, instead of falling back to snap/1. Only applies with --syncmode snap.
-
+          
           [env: ETHREX_SNAP_VERSION=]
           [default: auto]
 
@@ -389,7 +389,6 @@ Block building options:
           
           [env: ETHREX_BUILDER_MAX_BLOBS=]
 ```
-
 <!-- END_CLI_HELP -->
 
 ## ethrex l2

@@ -4689,6 +4689,11 @@ pub struct Store {
     /// `true` when `backend` may use copy-on-write in-memory snapshots (`EngineType::InMemory`),
     /// where holding a live read snapshot across a synchronous write clones the entire database.
     uses_cow_snapshots: bool,
+    /// `true` when opened via [`Store::open_read_only`] / [`Store::open_read_only_with_config`].
+    /// Suppresses background writer threads (`flatkeyvalue_generator`, `persist_worker`),
+    /// opportunistic read-path write backfills, and shutdown flushes; paired with
+    /// [`crate::ReadOnlyBackend`] so all mutations fail closed.
+    read_only: bool,
     /// Chain configuration (fork schedule, chain ID, etc.).
     chain_config: Arc<ChainConfig>,
     /// Cache for trie nodes from recent blocks.
@@ -4915,6 +4920,284 @@ struct ThreadList {
     list: Vec<JoinHandle<()>>,
 }
 
+/// Filename of the OS-enforced datadir lifecycle lock shared with `cmd/ethrex/labs_self_heal.rs`.
+pub const DATADIR_LOCK_FILENAME: &str = ".ethrex_datadir.lock";
+
+#[cfg(unix)]
+type DatadirLockKey = (u64, u64);
+#[cfg(not(unix))]
+type DatadirLockKey = PathBuf;
+
+fn datadir_lock_key(file: &std::fs::File, lock_path: &Path) -> Result<DatadirLockKey, StoreError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let _ = lock_path;
+        let meta = file.metadata().map_err(|e| {
+            StoreError::Custom(format!("failed to stat datadir lock metadata: {e}"))
+        })?;
+        Ok((meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        Ok(std::fs::canonicalize(lock_path).unwrap_or_else(|_| lock_path.to_path_buf()))
+    }
+}
+
+/// Owned OS exclusive lock handle on `<datadir>/.ethrex_datadir.lock`.
+///
+/// Wrapped in `Arc` so CLI [`DatadirLock`] and persistent writable [`Store`] backends opened in
+/// the same process share lifetime ownership of the exact `LOCK_EX` file descriptor: dropping the
+/// CLI `DatadirLock` while a `Store` or any escaping writable handle (`Trie`, `BackendTrieDB`,
+/// background backfill task) is still alive keeps `LOCK_EX` held until the last reference drops.
+#[derive(Debug)]
+struct DatadirLockInner {
+    _file: std::fs::File,
+}
+
+/// Process-local registry of weak references to CLI [`DatadirLock`] handles currently holding
+/// `LOCK_EX` on `<datadir>/.ethrex_datadir.lock`.
+///
+/// Using `Weak::upgrade()` eliminates both premature release (the `Store` backend retains a strong
+/// `Arc<DatadirLockInner>`) and drop-before-unregister races (once the last `Arc` refcount hits 0,
+/// `upgrade()` atomically returns `None` before `DatadirLockInner::drop` closes the OS fd).
+static HELD_CLI_DATADIR_LOCKS: std::sync::LazyLock<
+    Mutex<HashMap<DatadirLockKey, std::sync::Weak<DatadirLockInner>>>,
+> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Lifetime-scoped exclusive OS lock on `<datadir>/.ethrex_datadir.lock`.
+///
+/// Must be acquired before any destructive datadir recovery operation and held for the entire
+/// lifetime of the node so an overlapping startup or read-only fork mount on the same datadir
+/// can never race with live writes or delete files underneath a running process.
+#[derive(Debug)]
+pub struct DatadirLock {
+    datadir: PathBuf,
+    key: DatadirLockKey,
+    inner: Option<Arc<DatadirLockInner>>,
+}
+
+impl DatadirLock {
+    pub fn try_acquire(datadir: &Path) -> Result<Self, StoreError> {
+        std::fs::create_dir_all(datadir).map_err(|e| {
+            StoreError::Custom(format!(
+                "failed to create datadir {} before acquiring lock: {e}",
+                datadir.display()
+            ))
+        })?;
+        let lock_path = datadir.join(DATADIR_LOCK_FILENAME);
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|e| {
+                StoreError::Custom(format!(
+                    "failed to open datadir lock {}: {e}",
+                    lock_path.display()
+                ))
+            })?;
+        match file.try_lock() {
+            Ok(()) => {
+                let key = datadir_lock_key(&file, &lock_path)?;
+                let inner = Arc::new(DatadirLockInner { _file: file });
+                #[cfg(unix)]
+                let entry_key = key;
+                #[cfg(not(unix))]
+                let entry_key = key.clone();
+                let mut held = HELD_CLI_DATADIR_LOCKS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                held.insert(entry_key, Arc::downgrade(&inner));
+                Ok(Self {
+                    datadir: datadir.to_path_buf(),
+                    key,
+                    inner: Some(inner),
+                })
+            }
+            Err(std::fs::TryLockError::WouldBlock) => Err(StoreError::Custom(format!(
+                "datadir {} is already exclusively locked by another running ethrex process",
+                datadir.display()
+            ))),
+            Err(std::fs::TryLockError::Error(e)) => Err(StoreError::Custom(format!(
+                "failed to lock datadir {}: {e}",
+                lock_path.display()
+            ))),
+        }
+    }
+
+    pub fn datadir(&self) -> &Path {
+        &self.datadir
+    }
+}
+
+impl Drop for DatadirLock {
+    fn drop(&mut self) {
+        let _ = self.inner.take();
+        let mut held = HELD_CLI_DATADIR_LOCKS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if held
+            .get(&self.key)
+            .is_some_and(|weak| weak.strong_count() == 0)
+        {
+            held.remove(&self.key);
+        }
+    }
+}
+
+/// Acquires an owned exclusive OS lock on `<datadir>/.ethrex_datadir.lock` for a persistent
+/// writable [`Store`] backend, or upgrades and shares the outer CLI [`DatadirLock`]'s `Arc` when
+/// this process already holds `LOCK_EX`.
+///
+/// Returns a strong `Arc` that is attached directly to the backend (`RocksDBBackend` /
+/// `EthrexDbHybridBackend`), guaranteeing `LOCK_EX` stays held until the backend and every
+/// escaping writable handle (`Trie`, `BackendTrieDB`, background tasks) have dropped.
+#[cfg(feature = "rocksdb")]
+fn acquire_or_share_exclusive_datadir_lock(
+    datadir: &Path,
+) -> Result<Arc<dyn std::any::Any + Send + Sync>, StoreError> {
+    std::fs::create_dir_all(datadir).map_err(|e| {
+        StoreError::Custom(format!(
+            "failed to create datadir {} before acquiring lock: {e}",
+            datadir.display()
+        ))
+    })?;
+    let lock_path = datadir.join(DATADIR_LOCK_FILENAME);
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|e| {
+            StoreError::Custom(format!(
+                "failed to open datadir lock {}: {e}",
+                lock_path.display()
+            ))
+        })?;
+    match file.try_lock() {
+        Ok(()) => Ok(Arc::new(DatadirLockInner { _file: file })),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            let key = datadir_lock_key(&file, &lock_path)?;
+            let shared_cli_lock = HELD_CLI_DATADIR_LOCKS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&key)
+                .and_then(std::sync::Weak::upgrade);
+            if let Some(shared) = shared_cli_lock {
+                Ok(shared)
+            } else {
+                Err(StoreError::Custom(format!(
+                    "datadir {} is locked by another ethrex process or read-only mount ({})",
+                    datadir.display(),
+                    DATADIR_LOCK_FILENAME
+                )))
+            }
+        }
+        Err(std::fs::TryLockError::Error(e)) => Err(StoreError::Custom(format!(
+            "failed to acquire exclusive datadir lock {}: {e}",
+            lock_path.display()
+        ))),
+    }
+}
+
+/// Lifetime-scoped shared OS lock (`flock(LOCK_SH | LOCK_NB)` on Unix, shared `LockFileEx` on
+/// Windows) on `<datadir>/.ethrex_datadir.lock`.
+///
+/// Retained inside [`crate::ReadOnlyBackend`] (and every read view it creates) for the full
+/// lifetime of a read-only mount so:
+/// 1. Mounting a datadir owned by a live writer (`DatadirLock` or direct `Store::new`, `LOCK_EX`)
+///    fails closed immediately across both EthrexDB and RocksDB datadirs.
+/// 2. Unlimited concurrent read-only mounts (`LOCK_SH`) succeed simultaneously.
+/// 3. Startup self-heal, migration, or a new live writer (`LOCK_EX`) fails closed and cannot wipe
+///    or mutate the datadir while any read-only mount or escaping read view remains active.
+#[cfg(feature = "rocksdb")]
+#[derive(Debug)]
+pub(crate) struct ReadOnlyDatadirLock {
+    _file: std::fs::File,
+}
+
+#[cfg(feature = "rocksdb")]
+impl ReadOnlyDatadirLock {
+    pub(crate) fn try_acquire_shared(datadir: &Path) -> Result<Self, StoreError> {
+        let lock_path = datadir.join(DATADIR_LOCK_FILENAME);
+        let lock_shared = |file: std::fs::File| -> Result<Self, StoreError> {
+            match file.try_lock_shared() {
+                Ok(()) => Ok(Self { _file: file }),
+                Err(std::fs::TryLockError::WouldBlock) => Err(StoreError::Custom(format!(
+                    "datadir {} is exclusively locked by another running ethrex process ({}); stop the writer or fork via --fork-url",
+                    datadir.display(),
+                    DATADIR_LOCK_FILENAME
+                ))),
+                Err(std::fs::TryLockError::Error(e)) => Err(StoreError::Custom(format!(
+                    "failed to acquire shared datadir lock {}: {e}",
+                    lock_path.display()
+                ))),
+            }
+        };
+
+        // Fast path: strictly read-only open when `.ethrex_datadir.lock` already exists
+        // (zero filesystem writes; works on read-only bind mounts and chmod-0555 directories).
+        match std::fs::OpenOptions::new().read(true).open(&lock_path) {
+            Ok(file) => return lock_shared(file),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(StoreError::Custom(format!(
+                    "failed to open datadir lock {} read-only: {err}",
+                    lock_path.display()
+                )));
+            }
+        }
+
+        // Fallback for writable legacy datadirs that predate `.ethrex_datadir.lock`: atomically
+        // create the 0-byte coordination file without touching any DB/state file, acquire LOCK_SH,
+        // and replace the creator fd with a strictly `O_RDONLY` fd holding LOCK_SH. If creation
+        // fails (including on non-writable / read-only directories lacking `.ethrex_datadir.lock`),
+        // fail closed rather than silently proceeding without mutual-exclusion protection.
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+        {
+            Ok(created) => {
+                let _creator_guard = lock_shared(created)?;
+                let ro_file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .open(&lock_path)
+                    .map_err(|e| {
+                        StoreError::Custom(format!(
+                            "failed to reopen datadir lock {} read-only: {e}",
+                            lock_path.display()
+                        ))
+                    })?;
+                lock_shared(ro_file)
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                let file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .open(&lock_path)
+                    .map_err(|e| {
+                        StoreError::Custom(format!(
+                            "failed to open datadir lock {} read-only after race: {e}",
+                            lock_path.display()
+                        ))
+                    })?;
+                lock_shared(file)
+            }
+            Err(err) => Err(StoreError::Custom(format!(
+                "datadir {} is missing {} and cannot initialize the shared lock file ({err}); mount a writable datadir or ensure {} exists before mounting read-only",
+                datadir.display(),
+                DATADIR_LOCK_FILENAME,
+                DATADIR_LOCK_FILENAME
+            ))),
+        }
+    }
+}
+
 impl Drop for ThreadList {
     fn drop(&mut self) {
         for handle in self.list.drain(..) {
@@ -5113,6 +5396,9 @@ impl Store {
     /// Concurrent-producer caveat: if another thread sends a `Block` after the
     /// `Ping` is enqueued, that block may not be flushed by the time this returns.
     pub async fn wait_for_persistence_idle(&self) -> Result<(), StoreError> {
+        if self.read_only {
+            return Ok(());
+        }
         let persist_tx = self.persist_tx.clone();
         tokio::task::spawn_blocking(move || {
             let (ack_tx, ack_rx) = sync_channel::<Result<(), StoreError>>(1);
@@ -5182,6 +5468,11 @@ impl Store {
     pub async fn shutdown(&self) -> Result<(), StoreError> {
         // A pinned state holds a database snapshot.
         self.latest_block_header.release_pinned_states(|_| true);
+        if self.read_only {
+            // Read-only mounts spawn no background writer threads and must never flush or write
+            // sidecars (e.g. `ethrexdb.hotpages` / RocksDB WAL) to the datadir on shutdown.
+            return Ok(());
+        }
         // Signal any background post-snap CF flush immediately so it exits at the next CF
         // boundary instead of contending with graceful shutdown.
         self.bg_flush_guard.cancel.store(true, Ordering::Release);
@@ -6502,7 +6793,8 @@ impl Store {
         // paid at most once. Fire-and-forget, and only when a Tokio runtime is
         // reachable AND the bytes cryptographically authenticate against `code_hash`
         // (so a delayed backfill can never overwrite a concurrent repair with corrupt bytes).
-        if was_legacy
+        if !self.read_only
+            && was_legacy
             && ethrex_common::utils::keccak(code.code()) == code_hash
             && let Ok(handle) = tokio::runtime::Handle::try_current()
         {
@@ -6935,7 +7227,8 @@ impl Store {
             // Only when a Tokio runtime is reachable AND `code` cryptographically authenticates
             // against `code_hash` (so a delayed backfill can never persist a corrupt length over
             // a concurrent repair).
-            if ethrex_common::utils::keccak(code.code()) == code_hash
+            if !self.read_only
+                && ethrex_common::utils::keccak(code.code()) == code_hash
                 && let Ok(handle) = tokio::runtime::Handle::try_current()
             {
                 let metadata_buf = metadata.length.to_be_bytes().to_vec();
@@ -7194,12 +7487,18 @@ impl Store {
     /// Stores the chain configuration values, should only be called once after reading the genesis file
     /// Ignores previously stored values if present
     pub async fn set_chain_config(&mut self, chain_config: &ChainConfig) -> Result<(), StoreError> {
-        self.chain_config = Arc::new(*chain_config);
+        if self.read_only {
+            return Err(StoreError::Custom(
+                "cannot set_chain_config: store opened read-only".to_string(),
+            ));
+        }
         let key = chain_data_key(ChainDataIndex::ChainConfig);
         let value = serde_json::to_string(chain_config)
             .map_err(|_| StoreError::Custom("Failed to serialize chain config".to_string()))?
             .into_bytes();
-        self.write_async(CHAIN_DATA, key, value).await
+        self.write_async(CHAIN_DATA, key, value).await?;
+        self.chain_config = Arc::new(*chain_config);
+        Ok(())
     }
 
     /// Update earliest block number
@@ -9857,6 +10156,11 @@ impl Store {
         commit_depth: Option<usize>,
         wait_for_flush: bool,
     ) -> Result<(), StoreError> {
+        if self.read_only {
+            return Err(StoreError::Custom(
+                "cannot persist block updates: store opened read-only".to_string(),
+            ));
+        }
         self.trie_commits.check_determinate()?;
         if !wait_for_flush {
             // Surface any deferred failure from the prior async flush before staging new data.
@@ -10041,6 +10345,310 @@ impl Store {
     ///
     /// Production callers that need to override storage tunables (e.g. the RocksDB
     /// block cache size from a CLI option) should use [`Store::new_with_config`].
+    /// Opens an existing persistent datadir strictly read-only with zero writes to disk.
+    ///
+    /// Automatically detects EthrexDB Hybrid (`ethrexdb.dat` present, mounted with `O_RDONLY` +
+    /// `flock(LOCK_SH | LOCK_NB)`) vs. legacy RocksDB (`RocksDBBackend::open_read_only`).
+    #[cfg(feature = "rocksdb")]
+    pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        Self::open_read_only_with_config(path, StoreConfig::default())
+    }
+
+    /// Opens an existing persistent datadir strictly read-only using the supplied [`StoreConfig`].
+    #[cfg(feature = "rocksdb")]
+    pub fn open_read_only_with_config(
+        path: impl AsRef<Path>,
+        config: StoreConfig,
+    ) -> Result<Self, StoreError> {
+        let db_path = path.as_ref().to_path_buf();
+        // Pre-check before acquiring the lock so passing a nonexistent or non-DB directory fails
+        // immediately without creating `.ethrex_datadir.lock` in an unrelated directory.
+        let pre_ethrexdb = db_path
+            .join(crate::ETHREXDB_STATE_FILENAME)
+            .try_exists()
+            .map_err(|e| {
+                StoreError::Custom(format!(
+                    "failed to stat {}/{}: {e}",
+                    db_path.display(),
+                    crate::ETHREXDB_STATE_FILENAME
+                ))
+            })?;
+        let pre_rocksdb = db_path.join("CURRENT").try_exists().map_err(|e| {
+            StoreError::Custom(format!("failed to stat {}/CURRENT: {e}", db_path.display()))
+        })?;
+        if !pre_ethrexdb && !pre_rocksdb {
+            return Err(StoreError::Custom(format!(
+                "datadir {} does not contain an EthrexDB ({}) or RocksDB (CURRENT) database",
+                db_path.display(),
+                crate::ETHREXDB_STATE_FILENAME
+            )));
+        }
+
+        // Acquire a shared OS lock on `.ethrex_datadir.lock` BEFORE authoritative layout
+        // detection and database opening so live writers (`DatadirLock` / `Store::new` `LOCK_EX`),
+        // legacy RocksDB datadirs, and startup self-heal/migration are strictly coordinated.
+        let read_only_datadir_lock: Arc<dyn std::any::Any + Send + Sync> =
+            Arc::new(ReadOnlyDatadirLock::try_acquire_shared(&db_path)?);
+
+        // Re-detect the backend authoritatively under the held shared lock using `try_exists` and
+        // reject incomplete/ambiguous EthrexDB layouts.
+        let has_ethrexdb = db_path
+            .join(crate::ETHREXDB_STATE_FILENAME)
+            .try_exists()
+            .map_err(|e| {
+                StoreError::Custom(format!(
+                    "failed to stat {}/{}: {e}",
+                    db_path.display(),
+                    crate::ETHREXDB_STATE_FILENAME
+                ))
+            })?;
+        let has_rocksdb = db_path.join("CURRENT").try_exists().map_err(|e| {
+            StoreError::Custom(format!("failed to stat {}/CURRENT: {e}", db_path.display()))
+        })?;
+        let mut has_any_ethrexdb_artifact = has_ethrexdb;
+        if !has_ethrexdb {
+            let entries = std::fs::read_dir(&db_path).map_err(|e| {
+                StoreError::Custom(format!("failed to read datadir {}: {e}", db_path.display()))
+            })?;
+            for entry in entries {
+                let entry = entry.map_err(|e| {
+                    StoreError::Custom(format!(
+                        "failed to inspect entry in datadir {}: {e}",
+                        db_path.display()
+                    ))
+                })?;
+                if entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(crate::is_ethrexdb_presence_filename)
+                {
+                    has_any_ethrexdb_artifact = true;
+                    break;
+                }
+            }
+        }
+        if !has_ethrexdb && has_any_ethrexdb_artifact {
+            return Err(StoreError::Custom(format!(
+                "datadir {} contains incomplete EthrexDB artifacts without {}; refusing to mount as RocksDB",
+                db_path.display(),
+                crate::ETHREXDB_STATE_FILENAME
+            )));
+        }
+        if !has_ethrexdb && !has_rocksdb {
+            return Err(StoreError::Custom(format!(
+                "datadir {} does not contain an EthrexDB ({}) or RocksDB (CURRENT) database",
+                db_path.display(),
+                crate::ETHREXDB_STATE_FILENAME
+            )));
+        }
+
+        #[cfg(feature = "ethrexdb")]
+        let raw_backend: Arc<dyn StorageBackend> = if has_ethrexdb {
+            Arc::new(EthrexDbHybridBackend::open_read_only(
+                &db_path,
+                &config.ethrexdb,
+            )?)
+        } else {
+            Arc::new(RocksDBBackend::open_read_only(&db_path)?)
+        };
+
+        #[cfg(not(feature = "ethrexdb"))]
+        let raw_backend: Arc<dyn StorageBackend> = {
+            if has_ethrexdb {
+                return Err(StoreError::Custom(format!(
+                    "datadir {} contains EthrexDB state (ethrexdb.dat); rebuild with `--features ethrexdb` to mount it read-only",
+                    db_path.display()
+                )));
+            }
+            Arc::new(RocksDBBackend::open_read_only(&db_path)?)
+        };
+
+        // Tie the shared datadir lock's lifetime to `ReadOnlyBackend` (and every read view it
+        // hands out) so escaping views/tries/tasks cannot release `LOCK_SH` before all handles drop.
+        let backend: Arc<dyn StorageBackend> =
+            Arc::new(crate::backend::read_only::ReadOnlyBackend::with_lock_guard(
+                raw_backend,
+                read_only_datadir_lock,
+            ));
+
+        let mut store = Self::from_backend_inner_with_options(
+            backend,
+            db_path,
+            DB_COMMIT_THRESHOLD,
+            config.persist_channel_capacity,
+            strict_fkv_wipe_clean_enabled(),
+            true,
+            true,
+        )?;
+        store.uses_cow_snapshots = false;
+        let code_cache_size = config.code_cache_size.unwrap_or(64 * 1024 * 1024);
+        store.account_code_cache = Arc::new(ShardedCodeCache::new(code_cache_size));
+
+        // Hydrate in-memory ChainConfig strictly read-only, failing closed on missing or malformed
+        // metadata instead of silently falling back to `ChainConfig::default()`.
+        let cfg_bytes = store
+            .backend
+            .begin_read()?
+            .get(CHAIN_DATA, &chain_data_key(ChainDataIndex::ChainConfig))?
+            .ok_or_else(|| {
+                StoreError::Custom(
+                    "read-only datadir is missing persisted ChainConfig metadata".to_string(),
+                )
+            })?;
+        let cfg = serde_json::from_slice::<ChainConfig>(&cfg_bytes).map_err(|e| {
+            StoreError::Custom(format!(
+                "failed to deserialize ChainConfig from read-only datadir: {e}"
+            ))
+        })?;
+        store.chain_config = Arc::new(cfg);
+
+        // Reject datadirs left mid-Snap-recovery (partially overwritten tries cannot be safely
+        // mounted read-only).
+        if store.snap_recovery_latched.load(Ordering::Acquire) {
+            return Err(StoreError::Custom(
+                "datadir has an interrupted Snap recovery marker; start and cleanly shut down the node to complete recovery before mounting read-only".to_string(),
+            ));
+        }
+
+        // Hydrate and validate durable canonical head + state availability strictly read-only.
+        let latest = store
+            .backend
+            .begin_read()?
+            .get(
+                CHAIN_DATA,
+                &chain_data_key(ChainDataIndex::LatestBlockNumber),
+            )?
+            .map(decode_block_number)
+            .transpose()?
+            .ok_or(StoreError::MissingLatestBlockNumber)?;
+        let marker = store.read_flushed_upto_opt()?;
+        let durable_limit = match marker {
+            Some(flushed) => flushed.min(latest),
+            None => latest,
+        };
+
+        if store.backend.is_inline_merkle_v2() {
+            let (db_head_num, db_head_hash, db_head_root) =
+                store.backend.inline_merkle_v2_head_block().ok_or_else(|| {
+                    StoreError::Custom(
+                        "EthrexDB read-only mount missing inline-Merkle v2 head block".to_string(),
+                    )
+                })?;
+            // Bound canonical lookup strictly by the durable history height (`durable_limit`) so
+            // stale canonical mappings above `LatestBlockNumber` or `flushed_upto` are rejected.
+            if db_head_num > durable_limit {
+                return Err(StoreError::Custom(format!(
+                    "EthrexDB durable head #{db_head_num} exceeds durable canonical history height #{durable_limit} (latest=#{latest})"
+                )));
+            }
+            // Authenticate the canonical block-number index directly from disk (bypassing the
+            // uninitialized `latest_block_header` cache) and cryptographically recompute the
+            // header hash rather than trusting any cached header hash.
+            let canonical_hash = store
+                .load_canonical_block_hash(db_head_num)?
+                .ok_or_else(|| {
+                    StoreError::Custom(format!(
+                        "EthrexDB durable head (#{db_head_num}, {db_head_hash:#x}) has no canonical block hash mapping in history"
+                    ))
+                })?;
+            if canonical_hash != db_head_hash {
+                return Err(StoreError::Custom(format!(
+                    "EthrexDB durable head (#{db_head_num}, {db_head_hash:#x}) disagrees with canonical history mapping ({canonical_hash:#x})"
+                )));
+            }
+            let header = store
+                .load_block_header_by_hash(canonical_hash)?
+                .ok_or_else(|| {
+                    StoreError::Custom(format!(
+                        "EthrexDB durable head (#{db_head_num}, {db_head_hash:#x}) has no matching canonical header in history"
+                    ))
+                })?;
+            let computed_hash = header.compute_block_hash(&ethrex_crypto::NativeCrypto);
+            if header.number != db_head_num
+                || computed_hash != canonical_hash
+                || header.state_root != db_head_root
+            {
+                return Err(StoreError::Custom(format!(
+                    "EthrexDB durable head (#{db_head_num}, {db_head_hash:#x}, root {db_head_root:#x}) disagrees with canonical history header (#{}, {computed_hash:#x}, root {:#x})",
+                    header.number, header.state_root
+                )));
+            }
+            if db_head_num > 0 {
+                let hash_key = computed_hash.encode_to_vec();
+                let has_body = store
+                    .backend
+                    .get_pinned_with(BODIES, &hash_key, &mut |_| {})?;
+                if !has_body {
+                    return Err(StoreError::Custom(format!(
+                        "EthrexDB durable head (#{db_head_num}, {computed_hash:#x}) is missing its canonical block body in history"
+                    )));
+                }
+            }
+            store.latest_block_header.update(header.clone());
+            store.latest_block_header.commit_canonical(header);
+        } else {
+            let mut head = durable_limit;
+            let mut resolved = None;
+            loop {
+                // Read canonical mapping directly from disk so genesis (`head == 0`) bypasses
+                // the uninitialized `latest_block_header` cache (`BlockHeader::default()`).
+                if let Some(canonical_hash) = store.load_canonical_block_hash(head)?
+                    && let Some(header) = store.load_block_header_by_hash(canonical_hash)?
+                {
+                    let computed_hash = header.compute_block_hash(&ethrex_crypto::NativeCrypto);
+                    let header_ok = header.number == head && computed_hash == canonical_hash;
+                    let body_ok = if head > 0 {
+                        let hash_key = computed_hash.encode_to_vec();
+                        store
+                            .backend
+                            .get_pinned_with(BODIES, &hash_key, &mut |_| {})?
+                    } else {
+                        true
+                    };
+                    let state_ok = header_ok && store.has_state_root(header.state_root)?;
+                    if header_ok && body_ok && state_ok {
+                        resolved = Some(header);
+                        break;
+                    }
+                }
+                if head == 0 {
+                    break;
+                }
+                head -= 1;
+            }
+            let header = resolved.ok_or_else(|| {
+                StoreError::Custom(format!(
+                    "no durable block with available state root found in read-only datadir (latest={latest})"
+                ))
+            })?;
+            store.latest_block_header.update(header.clone());
+            store.latest_block_header.commit_canonical(header);
+        }
+        Ok(store)
+    }
+
+    /// Returns `true` when this [`Store`] was opened strictly read-only via
+    /// [`Store::open_read_only`] / [`Store::open_read_only_with_config`].
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    /// Returns the number of background writer threads owned by this [`Store`] (`0` on read-only
+    /// mounts).
+    #[doc(hidden)]
+    pub fn background_thread_count(&self) -> usize {
+        self.background_threads.list.len()
+    }
+
+    /// Returns a restricted, lock-retaining [`crate::ReadOnlyEthrexDb`] handle when this store
+    /// was opened strictly read-only on an EthrexDB hybrid datadir.
+    #[cfg(feature = "ethrexdb")]
+    pub fn read_only_ethrexdb(&self) -> Option<crate::ReadOnlyEthrexDb> {
+        self.read_only
+            .then(|| self.backend.read_only_ethrexdb())
+            .flatten()
+    }
+
     pub fn new(path: impl AsRef<Path>, engine_type: EngineType) -> Result<Self, StoreError> {
         Self::new_with_config(path, engine_type, StoreConfig::default())
     }
@@ -10122,32 +10730,86 @@ impl Store {
     ) -> Result<Self, StoreError> {
         let db_path = path.as_ref().to_path_buf();
 
-        // Refuse opening an existing EthrexDB hybrid datadir through the legacy RocksDB backend
-        // (even in binaries compiled without `--features ethrexdb`) so operators can never
-        // silently run legacy RocksDB recovery against hybrid metadata.
+        // Pre-check before acquiring the exclusive lock so incompatible/legacy/mismatched
+        // datadirs fail fast without creating `.ethrex_datadir.lock` in untouched directories.
         #[cfg(feature = "rocksdb")]
-        if engine_type == EngineType::RocksDB
-            && std::fs::read_dir(&db_path)
-                .ok()
-                .into_iter()
-                .flatten()
-                .flatten()
-                .any(|entry| {
-                    entry
-                        .file_name()
-                        .to_str()
-                        .is_some_and(crate::is_ethrexdb_presence_filename)
-                })
-        {
-            return Err(StoreError::Custom(format!(
-                "datadir {} contains EthrexDB hybrid state (ethrexdb.dat); refusing to open with legacy RocksDB backend (build with --features ethrexdb and set ETHREX_STORAGE_BACKEND=ethrexdb)",
-                db_path.display()
-            )));
-        }
+        let reject_ethrexdb_on_rocksdb = |dir: &Path, strict_io: bool| -> Result<(), StoreError> {
+            if engine_type != EngineType::RocksDB {
+                return Ok(());
+            }
+            let entries = match std::fs::read_dir(dir) {
+                Ok(entries) => entries,
+                Err(_err) if !strict_io => return Ok(()),
+                Err(err) => {
+                    return Err(StoreError::Custom(format!(
+                        "failed to inspect datadir {} for EthrexDB artifacts: {err}",
+                        dir.display()
+                    )));
+                }
+            };
+            for entry in entries {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(_err) if !strict_io => continue,
+                    Err(err) => {
+                        return Err(StoreError::Custom(format!(
+                            "failed to read entry in datadir {}: {err}",
+                            dir.display()
+                        )));
+                    }
+                };
+                if entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(crate::is_ethrexdb_presence_filename)
+                {
+                    return Err(StoreError::Custom(format!(
+                        "datadir {} contains EthrexDB hybrid state (ethrexdb.dat); refusing to open with legacy RocksDB backend (build with --features ethrexdb and set ETHREX_STORAGE_BACKEND=ethrexdb)",
+                        dir.display()
+                    )));
+                }
+            }
+            Ok(())
+        };
+        #[cfg(feature = "rocksdb")]
+        reject_ethrexdb_on_rocksdb(&db_path, false)?;
+
+        #[cfg(feature = "rocksdb")]
+        let mut exclusive_datadir_lock: Option<Arc<dyn std::any::Any + Send + Sync>> = None;
 
         if engine_type != EngineType::InMemory {
-            let version = read_store_schema_version(&db_path)?;
+            let pre_version = read_store_schema_version(&db_path)?;
+            match pre_version {
+                None if db_path.exists() && dir_contains_legacy_db(&db_path)? => {
+                    return Err(StoreError::NotFoundDBVersion);
+                }
+                Some(v) if !(1..=STORE_SCHEMA_VERSION).contains(&v) => {
+                    return Err(StoreError::IncompatibleDBVersion {
+                        found: v,
+                        expected: STORE_SCHEMA_VERSION,
+                    });
+                }
+                #[cfg(all(feature = "rocksdb", feature = "ethrexdb"))]
+                Some(v)
+                    if v < STORE_SCHEMA_VERSION && engine_type == EngineType::EthrexDbHybrid =>
+                {
+                    return Err(StoreError::Custom(format!(
+                        "cannot migrate legacy RocksDB schema v{v} directly into EthrexDB hybrid backend; start with a fresh EthrexDB datadir"
+                    )));
+                }
+                _ => {}
+            }
 
+            // Acquire (or share via outer CLI `DatadirLock`) the exclusive OS lock BEFORE
+            // authoritative layout/schema inspection, metadata initialization, migrations, or
+            // backend opening so no two writers or a writer and a read-only mount can race.
+            #[cfg(feature = "rocksdb")]
+            let lock = acquire_or_share_exclusive_datadir_lock(&db_path)?;
+            #[cfg(feature = "rocksdb")]
+            reject_ethrexdb_on_rocksdb(&db_path, true)?;
+
+            // Authoritative re-check of schema version strictly under the exclusive lock.
+            let version = read_store_schema_version(&db_path)?;
             match version {
                 None if db_path.exists() && dir_contains_legacy_db(&db_path)? => {
                     // Pre-metadata DB — cannot migrate safely
@@ -10187,13 +10849,13 @@ impl Store {
                             "cannot migrate legacy RocksDB schema v{v} directly into EthrexDB hybrid backend; start with a fresh EthrexDB datadir"
                         )));
                     }
-                    // Open backend, run migrations, then drop obsolete CFs.
+                    // Open backend, attach the exclusive datadir lock directly to the backend,
+                    // run migrations, then drop obsolete CFs.
                     // Cleanup must happen AFTER migrations so legacy CFs (e.g.
                     // `receipts`) are still readable during the migration.
-                    let rocksdb = Arc::new(RocksDBBackend::open(
-                        &path,
-                        config.rocksdb_block_cache_size,
-                    )?);
+                    let rocksdb = RocksDBBackend::open(&path, config.rocksdb_block_cache_size)?;
+                    rocksdb.set_exclusive_datadir_lock(lock);
+                    let rocksdb = Arc::new(rocksdb);
                     crate::migrations::run_pending_migrations(rocksdb.as_ref(), &db_path, v)?;
                     rocksdb.drop_obsolete_cfs(&path);
                     let backend: Arc<dyn crate::api::StorageBackend> = rocksdb;
@@ -10213,12 +10875,19 @@ impl Store {
                     // engine type and the outer guard excludes it.
                 }
             }
+            #[cfg(feature = "rocksdb")]
+            {
+                exclusive_datadir_lock = Some(lock);
+            }
         }
 
         match engine_type {
             #[cfg(feature = "rocksdb")]
             EngineType::RocksDB => {
                 let rocksdb = RocksDBBackend::open(&path, config.rocksdb_block_cache_size)?;
+                if let Some(lock) = exclusive_datadir_lock {
+                    rocksdb.set_exclusive_datadir_lock(lock);
+                }
                 rocksdb.drop_obsolete_cfs(&path);
                 let backend: Arc<dyn StorageBackend> = Arc::new(rocksdb);
                 let mut store = Self::from_backend(
@@ -10232,11 +10901,14 @@ impl Store {
             }
             #[cfg(feature = "ethrexdb")]
             EngineType::EthrexDbHybrid => {
-                let hybrid = EthrexDbHybridBackend::open_with_config(
+                let mut hybrid = EthrexDbHybridBackend::open_with_config(
                     &path,
                     config.rocksdb_block_cache_size,
                     &config.ethrexdb,
                 )?;
+                if let Some(lock) = exclusive_datadir_lock {
+                    hybrid.set_exclusive_datadir_lock(lock);
+                }
                 let backend: Arc<dyn StorageBackend> = Arc::new(hybrid);
                 let mut store = Self::from_backend(
                     backend,
@@ -10276,6 +10948,7 @@ impl Store {
             DEFAULT_PERSIST_CHANNEL_CAPACITY,
             strict_fkv_wipe_clean_enabled(),
             false,
+            false,
         )
     }
 
@@ -10308,6 +10981,7 @@ impl Store {
             persist_channel_capacity,
             strict_fkv_wipe_clean,
             true,
+            false,
         )
     }
 
@@ -10318,11 +10992,17 @@ impl Store {
         persist_channel_capacity: usize,
         strict_fkv_wipe_clean: bool,
         allow_disk_root_cache: bool,
+        read_only: bool,
     ) -> Result<Self, StoreError> {
         debug!("Initializing Store with {commit_threshold} in-memory diff-layers");
         let (fkv_tx, fkv_rx) = std::sync::mpsc::sync_channel(0);
         let persist_cap = persist_channel_capacity.max(1); // clamp: 0 would be a rendezvous channel
-        let (persist_tx, persist_rx) = std::sync::mpsc::sync_channel(persist_cap);
+        let (persist_tx_raw, persist_rx) = if read_only {
+            (None, None)
+        } else {
+            let (tx, rx) = std::sync::mpsc::sync_channel(persist_cap);
+            (Some(tx), Some(rx))
+        };
 
         let (
             last_written,
@@ -10426,7 +11106,7 @@ impl Store {
             safe_commit_root.clone(),
         ))));
         let block_data_buffer = Arc::new(RwLock::new(initial_buffer));
-        let persist_tx = Arc::new(Mutex::new(Some(persist_tx)));
+        let persist_tx = Arc::new(Mutex::new(persist_tx_raw));
         let fcu_epoch = Arc::new(AtomicU64::new(0));
         let fcu_epoch_waiters = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let fcu_epoch_tx = Arc::new(tokio::sync::watch::Sender::new(0));
@@ -10488,6 +11168,7 @@ impl Store {
             canonical_wal_finalize_lock: Arc::new(Mutex::new(())),
             backend,
             uses_cow_snapshots: true,
+            read_only,
             chain_config: Arc::new(ChainConfig::default()),
             latest_block_header,
             recent_headers,
@@ -10572,6 +11253,13 @@ impl Store {
                 }
             }
         }
+        let Some(persist_rx) = persist_rx else {
+            drop(fkv_rx);
+            store.background_threads = Arc::new(ThreadList {
+                list: background_threads,
+            });
+            return Ok(store);
+        };
         let backend_clone = store.backend.clone();
         let last_computed_fkv = store.last_computed_flatkeyvalue.clone();
         let fkv_complete_clone = store.fkv_complete.clone();
@@ -12370,6 +13058,11 @@ impl Store {
     }
 
     pub async fn load_initial_state(&self) -> Result<(), StoreError> {
+        if self.read_only {
+            return Err(StoreError::Custom(
+                "cannot run load_initial_state: store opened read-only".to_string(),
+            ));
+        }
         info!("Loading initial state from DB");
         let Some(latest) = self.load_latest_block_number().await? else {
             return Err(StoreError::MissingLatestBlockNumber);
@@ -18349,6 +19042,11 @@ impl Store {
     /// cooperative cancellation checks `cancel` between column families; an in-flight RocksDB
     /// `flush_cf()` for the current column family finishes before the thread exits.
     pub fn spawn_background_flush_all_cfs(&self) -> Result<bool, StoreError> {
+        if self.read_only {
+            return Err(StoreError::Custom(
+                "cannot spawn background flush: store opened read-only".to_string(),
+            ));
+        }
         if self.uses_cow_snapshots || self.bg_flush_guard.cancel.load(Ordering::Acquire) {
             return Ok(false);
         }
