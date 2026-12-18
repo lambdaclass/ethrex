@@ -180,6 +180,16 @@ port = 9090
 # Enable per-read execution profiling metrics (requires `enabled = true`).
 profiling = false
 
+[stream]
+# Enable the out-of-process Ethrex Streams NDJSON Unix domain socket server (zero overhead when disabled).
+enabled = false
+# Unix domain socket path (omit to default to `<effective_datadir>/ethrex-stream.sock`).
+# socket = "/var/lib/ethrex/mainnet/ethrex-stream.sock"
+# Recent canonical blocks retained in the in-memory replay ring buffer (1..=4096).
+buffer_blocks = 256
+# Maximum concurrent connected stream subscribers (1..=1024).
+max_subscribers = 64
+
 [builder]
 # Block extra data string (omit for default client version).
 # extra_data = "ethrex"

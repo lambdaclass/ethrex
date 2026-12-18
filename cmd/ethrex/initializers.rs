@@ -1480,6 +1480,22 @@ pub(crate) fn validate_external_code_slab_collisions_with_config(
     ipc_path: Option<&Path>,
     ethrexdb_cfg: &ethrex_storage::EthrexDbConfig,
 ) -> eyre::Result<()> {
+    validate_external_code_slab_collisions_with_stream(
+        datadir,
+        jwt_secret_path,
+        ipc_path,
+        None,
+        ethrexdb_cfg,
+    )
+}
+
+pub(crate) fn validate_external_code_slab_collisions_with_stream(
+    datadir: &Path,
+    jwt_secret_path: &str,
+    ipc_path: Option<&Path>,
+    stream_socket_path: Option<&Path>,
+    ethrexdb_cfg: &ethrex_storage::EthrexDbConfig,
+) -> eyre::Result<()> {
     let external_slab_paths: Vec<PathBuf> =
         ethrex_storage::configured_external_code_slab_paths_with_config(datadir, ethrexdb_cfg)?
             .into_iter()
@@ -1491,6 +1507,10 @@ pub(crate) fn validate_external_code_slab_collisions_with_config(
     let norm_jwt = normalize_path_for_collision_check(Path::new(jwt_secret_path));
     let norm_key = normalize_path_for_collision_check(&datadir.join("node.key"));
     let norm_ipc = ipc_path.map(normalize_path_for_collision_check);
+    let norm_stream = stream_socket_path.map(normalize_path_for_collision_check);
+    let norm_stream_lock = stream_socket_path
+        .and_then(ethrex_rpc::streams::stream_socket_lock_path)
+        .map(|p| normalize_path_for_collision_check(&p));
     for slab_p in &external_slab_paths {
         if paths_overlap(slab_p, &norm_jwt) || same_existing_inode(slab_p, &norm_jwt) {
             eyre::bail!(
@@ -1510,6 +1530,22 @@ pub(crate) fn validate_external_code_slab_collisions_with_config(
         {
             eyre::bail!(
                 "ETHREXDB_CODE_SLAB_PATH artifact {} collides with --ipcpath",
+                slab_p.display()
+            );
+        }
+        if let Some(ref stream_p) = norm_stream
+            && (paths_overlap(slab_p, stream_p) || same_existing_inode(slab_p, stream_p))
+        {
+            eyre::bail!(
+                "ETHREXDB_CODE_SLAB_PATH artifact {} collides with --stream.socket",
+                slab_p.display()
+            );
+        }
+        if let Some(ref lock_p) = norm_stream_lock
+            && (paths_overlap(slab_p, lock_p) || same_existing_inode(slab_p, lock_p))
+        {
+            eyre::bail!(
+                "ETHREXDB_CODE_SLAB_PATH artifact {} collides with --stream.socket lockfile",
                 slab_p.display()
             );
         }
@@ -1907,9 +1943,24 @@ pub async fn init_l1(
         )?;
     }
 
-    // Reject `--ipcpath` colliding with any reserved storage/identity artifact OR nested inside a
-    // wipeable/L2 datadir subdirectory BEFORE binding IPC so binding can never manufacture a
-    // spurious backend mismatch or have its socket unlinked by recursive cleanup.
+    // Reject `--ipcpath` and `--stream.socket` colliding with any reserved storage/identity
+    // artifact OR nested inside a wipeable/L2 datadir subdirectory BEFORE binding so binding can
+    // never manufacture a spurious backend mismatch or have its socket unlinked by cleanup.
+    let effective_stream_socket = if opts.stream_enabled {
+        let sock = opts
+            .stream_socket
+            .clone()
+            .unwrap_or_else(|| datadir.join("ethrex-stream.sock"));
+        validate_stream_socket_paths_readonly(
+            &datadir,
+            &opts.authrpc_jwtsecret,
+            opts.ipc_path.as_deref(),
+            &sock,
+        )?;
+        Some(sock)
+    } else {
+        None
+    };
     if !is_memory_datadir(&datadir)
         && let Some(ipc_path) = opts.ipc_path.as_deref()
     {
@@ -1920,14 +1971,30 @@ pub async fn init_l1(
     // `--authrpc.jwtsecret`, `node.key`, and `--ipcpath` ONLY when EthrexDB is selected so
     // RocksDB startup is unaffected by unused `ETHREXDB_CODE_SLAB_PATH`.
     if requested_backend == "ethrexdb" && !is_memory_datadir(&datadir) {
-        validate_external_code_slab_collisions_with_config(
+        validate_external_code_slab_collisions_with_stream(
             &datadir,
             &opts.authrpc_jwtsecret,
             opts.ipc_path.as_deref(),
+            effective_stream_socket.as_deref(),
             &opts.ethrexdb_config,
         )?;
     }
 
+    // Reserve the Ethrex Streams Unix socket listener during preflight BEFORE destructive datadir
+    // preparation so invalid/occupied paths abort cleanly and RAII-drop removes the socket on any
+    // subsequent initialization error.
+    let prebound_stream = if let Some(ref stream_socket_path) = effective_stream_socket {
+        let listener = ethrex_rpc::streams::StreamListener::bind(stream_socket_path)
+            .await
+            .map_err(|err| eyre::eyre!("{err}"))?;
+        // Re-validate identity files AFTER binding the stream socket so a `--stream.socket`
+        // colliding with a previously nonexistent `--authrpc.jwtsecret` or `node.key` fails closed
+        // BEFORE any wipe.
+        validate_existing_identity_files(&datadir, &opts.authrpc_jwtsecret)?;
+        Some(listener)
+    } else {
+        None
+    };
     // Resolve local P2P endpoints ONCE before destructive preparation for EVERY startup mode
     // (including `--p2p.disabled` / `--dev` on network-isolated hosts where loopback fallback is
     // used when networking is disabled) and validate P2P TCP against every configured RPC endpoint
@@ -2408,6 +2475,21 @@ pub async fn init_l1(
     // yet active before `regenerate_head_state_with_recovery_status`.
     blockchain.warm_up_head_storage();
 
+    // Attach and seed Ethrex Streams AFTER startup recovery completes (and before RPC/P2P/dev
+    // services accept canonical mutations) so `latest_head` always reflects the reconciled head.
+    let stream_hub = opts.stream_enabled.then(|| {
+        Arc::new(ethrex_blockchain::streams::StreamHub::new(
+            ethrex_blockchain::streams::StreamHubConfig {
+                buffer_blocks: opts.stream_buffer_blocks,
+                max_subscribers: opts.stream_max_subscribers,
+                ..Default::default()
+            },
+        ))
+    });
+    if let Some(ref hub) = stream_hub {
+        let _ = blockchain.enable_stream_hub(Arc::clone(hub));
+    }
+
     if !is_memory_datadir(&datadir) {
         blockchain.configure_warm_start(datadir.clone());
     }
@@ -2481,6 +2563,21 @@ pub async fn init_l1(
         prebound_rpc,
     )
     .await?;
+
+    if let (Some(hub), Some(stream_listener)) = (stream_hub, prebound_stream) {
+        let bound_stream = ethrex_rpc::streams::BoundStreamServer::from_listener(
+            stream_listener,
+            store.get_chain_config().chain_id,
+            store.clone(),
+            hub,
+            cancel_token.clone(),
+        );
+        tracker.spawn(async move {
+            if let Err(err) = bound_stream.serve().await {
+                error!(error = %err, "Ethrex Streams server exited with error");
+            }
+        });
+    }
 
     if opts.metrics_enabled {
         init_metrics(&opts, &network, tracker.clone());
@@ -2567,6 +2664,63 @@ pub async fn init_l1(
 }
 
 /// Strictly read-only subset of `validate_existing_identity_files` + `--ipcpath` reserved-artifact
+/// Read-only validation that `--stream.socket` and its sibling `.<name>.lock` file do not collide
+/// with reserved datadir artifacts, `--authrpc.jwtsecret`, or `--ipcpath`. Shared between node
+/// startup preflight and `ethrex doctor`.
+pub(crate) fn validate_stream_socket_paths_readonly(
+    datadir: &Path,
+    jwt_secret_path: &str,
+    ipc_path: Option<&Path>,
+    stream_socket: &Path,
+) -> eyre::Result<()> {
+    let lock_path = ethrex_rpc::streams::stream_socket_lock_path(stream_socket);
+    let jwt_path = Path::new(jwt_secret_path);
+    let collides = |a: &Path, b: &Path| {
+        normalize_path_preserving_leaf(a) == normalize_path_preserving_leaf(b)
+            || normalize_path_for_collision_check(a) == normalize_path_for_collision_check(b)
+    };
+
+    if !is_memory_datadir(datadir) {
+        reject_datadir_artifact_collision("--stream.socket", stream_socket, datadir, false)?;
+        if let Some(ref lock_p) = lock_path {
+            reject_datadir_artifact_collision("--stream.socket lockfile", lock_p, datadir, false)?;
+        }
+    }
+    if collides(stream_socket, jwt_path) {
+        eyre::bail!(
+            "`--stream.socket` ({}) must not collide with `--authrpc.jwtsecret` ({jwt_secret_path})",
+            stream_socket.display()
+        );
+    }
+    if let Some(ref lock_p) = lock_path
+        && collides(lock_p, jwt_path)
+    {
+        eyre::bail!(
+            "`--stream.socket` lockfile ({}) must not collide with `--authrpc.jwtsecret` ({jwt_secret_path})",
+            lock_p.display()
+        );
+    }
+    if let Some(ipc_path) = ipc_path {
+        if collides(stream_socket, ipc_path) {
+            eyre::bail!(
+                "`--stream.socket` ({}) must not collide with `--ipcpath` ({})",
+                stream_socket.display(),
+                ipc_path.display()
+            );
+        }
+        if let Some(ref lock_p) = lock_path
+            && collides(lock_p, ipc_path)
+        {
+            eyre::bail!(
+                "`--stream.socket` lockfile ({}) must not collide with `--ipcpath` ({})",
+                lock_p.display(),
+                ipc_path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
 /// collision checks for `ethrex doctor` (never creates files or probes directory writability via
 /// temp files).
 pub(crate) fn validate_reserved_identity_and_ipc_paths_readonly(

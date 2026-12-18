@@ -19,6 +19,7 @@
   - [Node startup](./l1/running/startup.md)
   - [Configuration](./l1/running/configuration.md)
   - [Local fork mode (`ethrex fork`)](./l1/running/fork.md)
+  - [Execution Streams](./l1/running/streams.md)
   - [Monitoring and metrics](./l1/running/monitoring.md)
 - [Architecture](./l1/architecture/README.md)
   - [System Overview](./l1/architecture/overview.md)

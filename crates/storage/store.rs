@@ -3104,11 +3104,18 @@ pub(crate) struct TrieCommits {
     /// that root was found in. Held weakly, so the commits never keep the head, or the states
     /// pinned for it, alive.
     head: std::sync::Weak<LatestBlockHeader>,
+    /// Shared optional Ethrex Streams hook; fired with `None` if background trie persistence
+    /// transitions to indeterminate state so existing subscribers are invalidated immediately.
+    stream_external_commit_hook: Arc<StreamExternalCommitHook>,
 }
 
 impl Default for TrieCommits {
     fn default() -> Self {
-        Self::new(true, std::sync::Weak::new())
+        Self::new(
+            true,
+            std::sync::Weak::new(),
+            Arc::new(StreamExternalCommitHook::new()),
+        )
     }
 }
 
@@ -3139,7 +3146,11 @@ pub(crate) struct TrieCommitInProgress<'a> {
 }
 
 impl TrieCommits {
-    fn new(allow_disk_root_cache: bool, head: std::sync::Weak<LatestBlockHeader>) -> Self {
+    fn new(
+        allow_disk_root_cache: bool,
+        head: std::sync::Weak<LatestBlockHeader>,
+        stream_external_commit_hook: Arc<StreamExternalCommitHook>,
+    ) -> Self {
         Self {
             writer_lock: Mutex::new(()),
             inner: Mutex::new(TrieCommitMarker::default()),
@@ -3151,6 +3162,7 @@ impl TrieCommits {
             commit_indeterminate: std::sync::atomic::AtomicBool::new(false),
             commit_outcome_lock: RwLock::new(()),
             head,
+            stream_external_commit_hook,
         }
     }
 
@@ -3177,6 +3189,9 @@ impl TrieCommits {
 
     fn mark_indeterminate(&self) {
         self.commit_indeterminate.store(true, Ordering::SeqCst);
+        if let Some(hook) = self.stream_external_commit_hook.callback.get() {
+            hook(None);
+        }
     }
 
     fn is_indeterminate(&self) -> bool {
@@ -3958,6 +3973,55 @@ impl Drop for FcuEpochSubscription {
 /// Compact shared commit context captured as a single `Arc::clone` by committing FCU blocking
 /// tasks (avoiding cloning `Store`'s `PathBuf`, `ChainConfig`, and unrelated handles on every
 /// forkchoice update).
+pub type StreamExternalCommitCallback = Arc<dyn Fn(Option<(BlockNumber, BlockHash)>) + Send + Sync>;
+
+type PendingLockedFcuStream = (u64, Option<Box<dyn FnOnce() + Send + 'static>>, bool);
+
+struct StreamExternalCommitHook {
+    callback: std::sync::OnceLock<StreamExternalCommitCallback>,
+    pending_locked_fcu: Mutex<Option<PendingLockedFcuStream>>,
+    next_pending_gen: AtomicU64,
+}
+
+impl StreamExternalCommitHook {
+    fn new() -> Self {
+        Self {
+            callback: std::sync::OnceLock::new(),
+            pending_locked_fcu: Mutex::new(None),
+            next_pending_gen: AtomicU64::new(1),
+        }
+    }
+}
+
+impl std::fmt::Debug for StreamExternalCommitHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StreamExternalCommitHook")
+            .field("registered", &self.callback.get().is_some())
+            .finish()
+    }
+}
+
+/// RAII guard for a stream commit callback armed under an exclusively held `fcu_guard` right
+/// before calling [`Store::forkchoice_update_locked_with_marker_and_callback`]. Clears the armed
+/// callback on drop if the FCU call did not consume it.
+pub struct LockedFcuStreamArmGuard {
+    hook: Arc<StreamExternalCommitHook>,
+    generation: u64,
+}
+
+impl Drop for LockedFcuStreamArmGuard {
+    fn drop(&mut self) {
+        let mut slot = self
+            .hook
+            .pending_locked_fcu
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if slot.as_ref().is_some_and(|(g, _, _)| *g == self.generation) {
+            *slot = None;
+        }
+    }
+}
+
 #[derive(Debug)]
 struct FcuCommitContext {
     backend: Arc<dyn StorageBackend>,
@@ -3985,6 +4049,11 @@ struct FcuCommitContext {
     fkv_table_gen: Arc<AtomicU64>,
     v2_validated_blocks: Arc<RwLock<V2ValidatedBlocks>>,
     checkpoint_worker: Arc<CheckpointWorker>,
+    /// Optional non-blocking hook registered only when Ethrex Streams is enabled. Fired inside the
+    /// cancellation-safe commit task (while `fcu_guard` is still held) whenever a canonical commit
+    /// completes without a stream-aware transition callback (e.g. full/snap sync, raw
+    /// `apply_fork_choice`, or an indeterminate commit outcome) so Streams fails closed.
+    stream_external_commit_hook: Arc<StreamExternalCommitHook>,
 }
 
 impl FcuCommitContext {
@@ -11574,9 +11643,11 @@ impl Store {
             Arc::new(std::sync::atomic::AtomicBool::new(has_snap_recovery_marker));
         let fcu_state_indeterminate = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let fcu_commit_gen = Arc::new(AtomicU64::new(0));
+        let stream_external_commit_hook = Arc::new(StreamExternalCommitHook::new());
         let trie_commits = Arc::new(TrieCommits::new(
             allow_disk_root_cache,
             Arc::downgrade(&latest_block_header.current),
+            Arc::clone(&stream_external_commit_hook),
         ));
         let fkv_table_gen = Arc::new(AtomicU64::new(0));
         let v2_validated_blocks = Arc::new(RwLock::new(V2ValidatedBlocks::default()));
@@ -11628,6 +11699,7 @@ impl Store {
             fkv_table_gen: fkv_table_gen.clone(),
             v2_validated_blocks: v2_validated_blocks.clone(),
             checkpoint_worker: checkpoint_worker.clone(),
+            stream_external_commit_hook,
         });
         let mut store = Self {
             db_path: Arc::new(db_path),
@@ -13832,6 +13904,7 @@ impl Store {
             false,
             None,
             None,
+            false,
         )
         .await
     }
@@ -13910,6 +13983,7 @@ impl Store {
             false,
             Some(head_hash),
             on_commit_finished,
+            false,
         )
         .await
     }
@@ -13947,7 +14021,52 @@ impl Store {
     /// resolution and safe-commit quiescence stay cancellation-safe if the awaiting future is
     /// dropped mid-commit.
     #[allow(clippy::too_many_arguments)]
-    pub async fn forkchoice_update_locked_with_marker_and_callback(
+    /// Registers a non-blocking external canonical commit hook (used only when Ethrex Streams is
+    /// enabled). Called with `Some((head_number, head_hash))` for confirmed external canonical
+    /// commits (full/snap sync, raw `apply_fork_choice`) and `None` when a commit outcome is
+    /// indeterminate. No-op if already set. Zero overhead when unregistered.
+    pub fn set_stream_external_commit_hook(&self, hook: StreamExternalCommitCallback) {
+        if self
+            .fcu_commit_ctx
+            .stream_external_commit_hook
+            .callback
+            .set(hook)
+            .is_ok()
+            && (self.fcu_state_indeterminate.load(Ordering::Acquire)
+                || self.trie_commits.is_indeterminate())
+            && let Some(registered) = self
+                .fcu_commit_ctx
+                .stream_external_commit_hook
+                .callback
+                .get()
+        {
+            registered(None);
+        }
+    }
+
+    /// Arms a stream commit callback for the immediately following
+    /// [`Self::forkchoice_update_locked_with_marker_and_callback`] call executed under the same
+    /// exclusively held `fcu_guard`. Zero overhead when Streams is disabled.
+    pub fn arm_locked_fcu_stream_notification(
+        &self,
+        _guard: &tokio::sync::OwnedMutexGuard<()>,
+        on_stream_committed: Option<Box<dyn FnOnce() + Send + 'static>>,
+        stream_notified: bool,
+    ) -> LockedFcuStreamArmGuard {
+        let hook = Arc::clone(&self.fcu_commit_ctx.stream_external_commit_hook);
+        let generation = hook.next_pending_gen.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut slot = hook
+                .pending_locked_fcu
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *slot = Some((generation, on_stream_committed, stream_notified));
+        }
+        LockedFcuStreamArmGuard { hook, generation }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn forkchoice_update_locked_with_marker_callback_and_stream(
         &self,
         guard: tokio::sync::OwnedMutexGuard<()>,
         new_canonical_blocks: Vec<(BlockNumber, BlockHash)>,
@@ -13958,7 +14077,28 @@ impl Store {
         reorg_marker: Option<DeepReorgMarker>,
         on_commit_finished: Option<Box<dyn FnOnce(bool) + Send + 'static>>,
         mut quiesce_guard: Option<SafeCommitQuiesceGuard>,
+        mut on_stream_committed: Option<Box<dyn FnOnce() + Send + 'static>>,
+        mut stream_notified: bool,
     ) -> Result<(), StoreError> {
+        if on_stream_committed.is_none()
+            && !stream_notified
+            && self
+                .fcu_commit_ctx
+                .stream_external_commit_hook
+                .callback
+                .get()
+                .is_some()
+            && let Some((_, armed_cb, armed_notified)) = self
+                .fcu_commit_ctx
+                .stream_external_commit_hook
+                .pending_locked_fcu
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+        {
+            on_stream_committed = armed_cb;
+            stream_notified = armed_notified;
+        }
         let new_head = match self.get_block_header_by_hash(head_hash) {
             Ok(Some(header)) => header,
             Ok(None) => {
@@ -13974,14 +14114,23 @@ impl Store {
                 return Err(err);
             }
         };
+        let stream_notified = stream_notified || on_stream_committed.is_some();
         let combined_callback: Option<Box<dyn FnOnce(bool) + Send + 'static>> =
-            if on_commit_finished.is_some() || quiesce_guard.is_some() {
+            if on_commit_finished.is_some()
+                || quiesce_guard.is_some()
+                || on_stream_committed.is_some()
+            {
                 Some(Box::new(move |committed| {
                     if let Some(cb) = on_commit_finished {
                         cb(committed);
                     }
-                    if committed && let Some(ref mut q) = quiesce_guard {
-                        q.disarm();
+                    if committed {
+                        if let Some(ref mut q) = quiesce_guard {
+                            q.disarm();
+                        }
+                        if let Some(stream_cb) = on_stream_committed {
+                            stream_cb();
+                        }
                     }
                     // On `!committed`, `quiesce_guard` drops here AFTER `on_commit_finished(false)`
                     // (which aborts the deep-reorg overlay) while `guard` is STILL held.
@@ -14001,6 +14150,36 @@ impl Store {
             true,
             None,
             combined_callback,
+            stream_notified,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn forkchoice_update_locked_with_marker_and_callback(
+        &self,
+        guard: tokio::sync::OwnedMutexGuard<()>,
+        new_canonical_blocks: Vec<(BlockNumber, BlockHash)>,
+        head_number: BlockNumber,
+        head_hash: BlockHash,
+        safe: Option<BlockNumber>,
+        finalized: Option<BlockNumber>,
+        reorg_marker: Option<DeepReorgMarker>,
+        on_commit_finished: Option<Box<dyn FnOnce(bool) + Send + 'static>>,
+        quiesce_guard: Option<SafeCommitQuiesceGuard>,
+    ) -> Result<(), StoreError> {
+        self.forkchoice_update_locked_with_marker_callback_and_stream(
+            guard,
+            new_canonical_blocks,
+            head_number,
+            head_hash,
+            safe,
+            finalized,
+            reorg_marker,
+            on_commit_finished,
+            quiesce_guard,
+            None,
+            false,
         )
         .await
     }
@@ -14060,6 +14239,7 @@ impl Store {
             true,
             None,
             None,
+            false,
         )
         .await
     }
@@ -14081,15 +14261,55 @@ impl Store {
         reorg_marker: Option<DeepReorgMarker>,
         quiesce: Option<SafeCommitQuiesceGuard>,
     ) -> Result<(), StoreError> {
-        let on_commit_finished = quiesce.map(|mut q| -> Box<dyn FnOnce(bool) + Send + 'static> {
-            Box::new(move |committed| {
-                if committed {
-                    q.disarm();
-                }
-                // On `!committed`, `q` drops here while `_guard` (`Store::lock_fcu`) is STILL
-                // held, atomically restoring `prev_root` without racing any subsequent reorg.
-            })
-        });
+        self.forkchoice_update_locked_with_head_quiesce_and_stream(
+            guard,
+            new_canonical_blocks,
+            head_number,
+            head_hash,
+            new_head,
+            safe,
+            finalized,
+            reorg_marker,
+            quiesce,
+            None,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn forkchoice_update_locked_with_head_quiesce_and_stream(
+        &self,
+        guard: tokio::sync::OwnedMutexGuard<()>,
+        new_canonical_blocks: Vec<(BlockNumber, BlockHash)>,
+        head_number: BlockNumber,
+        head_hash: BlockHash,
+        new_head: BlockHeader,
+        safe: Option<BlockNumber>,
+        finalized: Option<BlockNumber>,
+        reorg_marker: Option<DeepReorgMarker>,
+        mut quiesce: Option<SafeCommitQuiesceGuard>,
+        on_stream_committed: Option<Box<dyn FnOnce() + Send + 'static>>,
+        stream_notified: bool,
+    ) -> Result<(), StoreError> {
+        let stream_notified = stream_notified || on_stream_committed.is_some();
+        let on_commit_finished: Option<Box<dyn FnOnce(bool) + Send + 'static>> =
+            if quiesce.is_some() || on_stream_committed.is_some() {
+                Some(Box::new(move |committed| {
+                    if committed {
+                        if let Some(ref mut q) = quiesce {
+                            q.disarm();
+                        }
+                        if let Some(stream_cb) = on_stream_committed {
+                            stream_cb();
+                        }
+                    }
+                    // On `!committed`, `quiesce` drops here while `_guard` (`Store::lock_fcu`) is
+                    // STILL held, atomically restoring `prev_root` without racing any reorg.
+                }))
+            } else {
+                None
+            };
         self.forkchoice_update_commit_owned(
             guard,
             new_canonical_blocks,
@@ -14102,6 +14322,7 @@ impl Store {
             true,
             None,
             on_commit_finished,
+            stream_notified,
         )
         .await
     }
@@ -14120,6 +14341,7 @@ impl Store {
         bump_engine_fcu_epoch: bool,
         retire_stashed_accepted: Option<BlockHash>,
         on_commit_finished: Option<Box<dyn FnOnce(bool) + Send + 'static>>,
+        stream_notified: bool,
     ) -> Result<(), StoreError> {
         self.forkchoice_update_commit_entries(
             guard,
@@ -14134,6 +14356,7 @@ impl Store {
             bump_engine_fcu_epoch,
             retire_stashed_accepted,
             on_commit_finished,
+            stream_notified,
         )
         .await
     }
@@ -14153,6 +14376,7 @@ impl Store {
         bump_engine_fcu_epoch: bool,
         retire_stashed_accepted: Option<BlockHash>,
         on_commit_finished: Option<Box<dyn FnOnce(bool) + Send + 'static>>,
+        stream_notified: bool,
     ) -> Result<(), StoreError> {
         self.forkchoice_update_commit_entries_with_staged_pivot(
             guard,
@@ -14168,6 +14392,7 @@ impl Store {
             retire_stashed_accepted,
             on_commit_finished,
             None,
+            stream_notified,
         )
         .await
     }
@@ -14188,6 +14413,7 @@ impl Store {
         retire_stashed_accepted: Option<BlockHash>,
         on_commit_finished: Option<Box<dyn FnOnce(bool) + Send + 'static>>,
         staged_pivot: Option<Box<dyn crate::api::StagedInlineMerkleV2Pivot>>,
+        stream_notified: bool,
     ) -> Result<(), StoreError> {
         if self.fcu_state_indeterminate.load(Ordering::Acquire) {
             return Err(StoreError::Custom(
@@ -14272,9 +14498,12 @@ impl Store {
                     let activation_indeterminate = err
                         .to_string()
                         .contains("ethrexdb pivot activation indeterminate");
-                    if activation_indeterminate {
+                    let external_hook = if activation_indeterminate {
                         ctx.fcu_state_indeterminate.store(true, Ordering::SeqCst);
-                    }
+                        ctx.stream_external_commit_hook.callback.get().cloned()
+                    } else {
+                        None
+                    };
                     drop(_gen_guard);
                     drop(checkpoint_pause);
                     drop(ctx);
@@ -14282,6 +14511,9 @@ impl Store {
                         && let Some(cb) = on_commit_finished
                     {
                         cb(false);
+                    }
+                    if let Some(hook) = external_hook {
+                        hook(None);
                     }
                     return Err(err);
                 }
@@ -14599,6 +14831,15 @@ impl Store {
                 }
             }
             drop(checkpoint_pause);
+            // Capture any registered external stream invalidation hook BEFORE dropping `ctx`,
+            // while still keeping `_guard` held until all commit callbacks finish.
+            let external_stream_hook = if commit_indeterminate
+                || (!stream_notified && commit_result.is_ok())
+            {
+                ctx.stream_external_commit_hook.callback.get().cloned()
+            } else {
+                None
+            };
             // Drop `ctx` (releasing worker channel senders) BEFORE invoking `on_commit_finished`
             // so a callback owning the last `Store` clone after cancellation cannot deadlock
             // `ThreadList::drop`, while still keeping `_guard` held until the callback finishes.
@@ -14607,6 +14848,13 @@ impl Store {
                 && let Some(cb) = on_commit_finished
             {
                 cb(commit_result.is_ok());
+            }
+            if let Some(hook) = external_stream_hook {
+                if commit_indeterminate {
+                    hook(None);
+                } else {
+                    hook(Some((head_number, head_hash)));
+                }
             }
             commit_result
         })
@@ -14854,6 +15102,7 @@ impl Store {
             false,
             None,
             None,
+            false,
         )
         .await
     }
@@ -14910,6 +15159,7 @@ impl Store {
             Some(chain.head_hash),
             on_commit_finished,
             staged_pivot,
+            false,
         )
         .await
     }
