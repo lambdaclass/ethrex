@@ -177,6 +177,10 @@ pub struct FramePaymasterReservation {
     /// The addresses the validation prefix recovers with `ecrecover`, each
     /// listed once (EIP-8151).
     pub signer_dependencies: Vec<SignerDependency>,
+    /// The storage slots the validation prefix read, each listed once, in
+    /// order: the sender's own, and the key slots of a keyed account the default
+    /// code authenticated (EIP-8141).
+    pub storage_dependencies: Vec<StorageDependency>,
 }
 
 /// An address a pending frame transaction's validation prefix recovers with
@@ -186,6 +190,16 @@ pub struct FramePaymasterReservation {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SignerDependency {
     pub signer: Address,
+}
+
+/// A storage slot a pending frame transaction's validation prefix read
+/// (EIP-8141): a slot of its sender, or a key slot of a keyed account whose key
+/// the default code read. A block that changes the slot can invalidate the
+/// transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct StorageDependency {
+    pub address: Address,
+    pub slot: H256,
 }
 
 /// A pending frame transaction's revalidation descriptor: `(hash, sender,
@@ -354,6 +368,10 @@ struct MempoolInner {
     /// prefix recovers with `ecrecover` (EIP-8151), at most
     /// `FRAME_TX_MAX_PENDING_PER_SIGNER` each. Updated with `frame_tx_paymaster`.
     signer_pending_txs: SeededHashMap<Address, usize>,
+    /// The pending frame txs that depend on each storage slot their validation
+    /// prefix read, the reverse of the reservations' `storage_dependencies`.
+    /// Updated with `frame_tx_paymaster`.
+    storage_dependents: SeededHashMap<StorageDependency, Vec<H256>>,
 }
 
 /// Charges `peer` one announced hash against `MAX_ANNOUNCED_HASHES_PER_PEER`.
@@ -425,6 +443,26 @@ impl MempoolInner {
         }
     }
 
+    fn add_storage_dependencies(&mut self, hash: H256, dependencies: &[StorageDependency]) {
+        for dependency in dependencies {
+            let dependents = self.storage_dependents.entry(*dependency).or_default();
+            if !dependents.contains(&hash) {
+                dependents.push(hash);
+            }
+        }
+    }
+
+    fn remove_storage_dependencies(&mut self, hash: &H256, dependencies: &[StorageDependency]) {
+        for dependency in dependencies {
+            if let Entry::Occupied(mut entry) = self.storage_dependents.entry(*dependency) {
+                entry.get_mut().retain(|dependent| dependent != hash);
+                if entry.get().is_empty() {
+                    entry.remove();
+                }
+            }
+        }
+    }
+
     fn remove_signer_dependencies(&mut self, dependencies: &[SignerDependency]) {
         for dependency in dependencies {
             if let Entry::Occupied(mut entry) = self.signer_pending_txs.entry(dependency.signer) {
@@ -485,6 +523,7 @@ impl MempoolInner {
             // reservation for this tx (if any).
             if let Some(reservation) = self.frame_tx_paymaster.remove(hash) {
                 self.remove_signer_dependencies(&reservation.signer_dependencies);
+                self.remove_storage_dependencies(hash, &reservation.storage_dependencies);
                 let paymaster = reservation.paymaster;
                 if let Entry::Occupied(mut entry) = self.reserved_pending_cost.entry(paymaster) {
                     let remaining = entry.get().saturating_sub(reservation.reserved_cost);
@@ -1410,6 +1449,7 @@ impl Mempool {
                     *count = count.saturating_add(1);
                 }
                 inner.add_signer_dependencies(&reservation.signer_dependencies);
+                inner.add_storage_dependencies(hash, &reservation.storage_dependencies);
                 inner.frame_tx_paymaster.insert(hash, reservation);
             }
         }
@@ -1513,36 +1553,41 @@ impl Mempool {
         Ok(())
     }
 
-    /// Moves a pending frame transaction's signer dependencies (EIP-8151) to
-    /// `dependencies` after post-block revalidation, under one write lock.
-    /// Returns `false` when the transaction must be evicted instead, because the
-    /// new dependencies would take an address past its share; its old
-    /// dependencies then stay counted until the removal releases them. A
-    /// transaction no longer pooled, or whose dependencies did not change, is
-    /// left as it is.
-    pub fn update_frame_tx_signer_dependencies(
+    /// Moves a pending frame transaction's signer dependencies (EIP-8151) and
+    /// storage dependencies (EIP-8141) to those its post-block revalidation
+    /// observed, under one write lock. Returns `false` when the transaction must
+    /// be evicted instead, because the new signer dependencies would take an
+    /// address past its share; its old dependencies then stay recorded until the
+    /// removal releases them. A transaction no longer pooled is left as it is.
+    pub fn update_frame_tx_dependencies(
         &self,
         hash: &H256,
-        dependencies: Vec<SignerDependency>,
+        signers: Vec<SignerDependency>,
+        storage: Vec<StorageDependency>,
     ) -> Result<bool, StoreError> {
         let mut inner = self.write()?;
         let Some(reservation) = inner.frame_tx_paymaster.get(hash) else {
             return Ok(true);
         };
-        if reservation.signer_dependencies == dependencies {
-            return Ok(true);
+        let old_signers = reservation.signer_dependencies.clone();
+        let old_storage = reservation.storage_dependencies.clone();
+        if old_signers != signers {
+            if inner
+                .check_signer_dependencies(&signers, &old_signers)
+                .is_err()
+            {
+                return Ok(false);
+            }
+            inner.remove_signer_dependencies(&old_signers);
+            inner.add_signer_dependencies(&signers);
         }
-        let old = reservation.signer_dependencies.clone();
-        if inner
-            .check_signer_dependencies(&dependencies, &old)
-            .is_err()
-        {
-            return Ok(false);
+        if old_storage != storage {
+            inner.remove_storage_dependencies(hash, &old_storage);
+            inner.add_storage_dependencies(*hash, &storage);
         }
-        inner.remove_signer_dependencies(&old);
-        inner.add_signer_dependencies(&dependencies);
         if let Some(reservation) = inner.frame_tx_paymaster.get_mut(hash) {
-            reservation.signer_dependencies = dependencies;
+            reservation.signer_dependencies = signers;
+            reservation.storage_dependencies = storage;
         }
         Ok(true)
     }
@@ -1558,6 +1603,33 @@ impl Mempool {
             .frame_tx_paymaster
             .get(hash)
             .map(|reservation| reservation.signer_dependencies.clone()))
+    }
+
+    /// The storage dependencies (EIP-8141) recorded for the pending frame
+    /// transaction `hash`, if it is pooled with a reservation.
+    pub fn frame_tx_storage_dependencies(
+        &self,
+        hash: &H256,
+    ) -> Result<Option<Vec<StorageDependency>>, StoreError> {
+        Ok(self
+            .read()?
+            .frame_tx_paymaster
+            .get(hash)
+            .map(|reservation| reservation.storage_dependencies.clone()))
+    }
+
+    /// The pending frame transactions whose validation prefix read
+    /// `dependency` (EIP-8141), in the order they were recorded.
+    pub fn frame_txs_reading(
+        &self,
+        dependency: StorageDependency,
+    ) -> Result<Vec<H256>, StoreError> {
+        Ok(self
+            .read()?
+            .storage_dependents
+            .get(&dependency)
+            .cloned()
+            .unwrap_or_default())
     }
 
     /// How many pending frame transactions depend on `signer`, an address their

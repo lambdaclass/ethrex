@@ -846,6 +846,7 @@ fn frame_tx_reservation_maps_clear_after_add_and_remove() {
         payer_kind: PayerKind::CustomPaymaster,
         paymaster_balance: U256::from(1_000_000u64),
         signer_dependencies: Vec::new(),
+        storage_dependencies: Vec::new(),
     };
     mempool
         .add_transaction(
@@ -2055,6 +2056,7 @@ async fn mempool_rejects_underfunded_paymaster() {
                 payer_kind: PayerKind::CustomPaymaster,
                 paymaster_balance: max_cost,
                 signer_dependencies: Vec::new(),
+                storage_dependencies: Vec::new(),
             }),
             None,
         )
@@ -2273,6 +2275,7 @@ async fn mempool_enforces_noncanonical_paymaster_limit() {
                 payer_kind: PayerKind::CustomPaymaster,
                 paymaster_balance: funded_balance,
                 signer_dependencies: Vec::new(),
+                storage_dependencies: Vec::new(),
             }),
             None,
         )
@@ -2594,6 +2597,7 @@ async fn mempool_fee_bump_rejected_leaves_original_intact() {
                 payer_kind: PayerKind::CanonicalPaymaster,
                 paymaster_balance: balance,
                 signer_dependencies: Vec::new(),
+                storage_dependencies: Vec::new(),
             }),
             None,
         )
@@ -4238,6 +4242,7 @@ mod signer_dependencies {
             payer_kind: PayerKind::CanonicalPaymaster,
             paymaster_balance: U256::MAX,
             signer_dependencies: vec![SignerDependency { signer }],
+            storage_dependencies: Vec::new(),
         };
         mempool
             .add_transaction(
@@ -4287,9 +4292,10 @@ mod signer_dependencies {
         // Moving it onto the full signer fails and changes nothing: the caller evicts.
         assert!(
             !mempool
-                .update_frame_tx_signer_dependencies(
+                .update_frame_tx_dependencies(
                     &hash,
-                    vec![SignerDependency { signer: SIGNER }]
+                    vec![SignerDependency { signer: SIGNER }],
+                    Vec::new()
                 )
                 .unwrap()
         );
@@ -4307,9 +4313,10 @@ mod signer_dependencies {
         let third = H160::repeat_byte(0x53);
         assert!(
             mempool
-                .update_frame_tx_signer_dependencies(
+                .update_frame_tx_dependencies(
                     &hash,
-                    vec![SignerDependency { signer: third }]
+                    vec![SignerDependency { signer: third }],
+                    Vec::new()
                 )
                 .unwrap()
         );
@@ -4319,7 +4326,7 @@ mod signer_dependencies {
         // A transaction no longer pooled is left alone.
         assert!(
             mempool
-                .update_frame_tx_signer_dependencies(&H256::random(), Vec::new())
+                .update_frame_tx_dependencies(&H256::random(), Vec::new(), Vec::new())
                 .unwrap()
         );
     }

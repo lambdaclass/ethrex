@@ -130,7 +130,7 @@ use flat_state_cache::{
 };
 use mempool::{
     BalanceCheck, FRAME_CANONICAL_PAYMASTER_CODE_HASH, FramePaymasterReservation, Mempool,
-    SenderAdmission, SignerDependency, is_canonical_paymaster,
+    SenderAdmission, SignerDependency, StorageDependency, is_canonical_paymaster,
 };
 use payload::PayloadOrTask;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -3474,6 +3474,8 @@ struct PendingFramePaymasterCheck {
     is_fee_bump_replacement: bool,
     /// The addresses the validation prefix recovers with `ecrecover` (EIP-8151).
     signer_dependencies: Vec<SignerDependency>,
+    /// The storage slots the validation prefix read (EIP-8141).
+    storage_dependencies: Vec<StorageDependency>,
 }
 
 pub(crate) enum FcuMaintenanceWork {
@@ -11815,13 +11817,11 @@ impl Blockchain {
     ///
     /// Included frame txs are already released by
     /// `remove_block_transactions_from_pool`, so this only revisits txs that are
-    /// still pending. To bound the work, it builds the set of accounts the block
-    /// could have mutated (every tx's sender and `Call` target, the block's
-    /// coinbase, and every withdrawal recipient) and re-simulates a pending frame
-    /// tx only when its sender, one of its touched sender storage slots' owning
-    /// account (the sender, since SLOAD/SSTORE are sender-restricted), or its
-    /// referenced paymaster falls in that set. When no frame tx is pending the
-    /// whole pass is a no-op.
+    /// still pending. It re-simulates every one of them, a superset of those whose
+    /// recorded dependencies the block touched (see below), and moves each tx's
+    /// recorded signer and storage dependencies to the ones the new simulation
+    /// observed, so `Mempool::frame_txs_reading` answers for the new head. When
+    /// no frame tx is pending the whole pass is a no-op.
     ///
     /// Evictions go through the normal removal path
     /// (`remove_transaction_with_lock`), which cleans every reservation map.
@@ -11879,9 +11879,10 @@ impl Blockchain {
 
         // Like `remove_if_current`: `None` when a newer FCU generation took over,
         // otherwise whether the transaction stays (see
-        // `Mempool::update_frame_tx_signer_dependencies`).
-        let update_signers_if_current = |hash: &H256,
-                                         dependencies: Vec<SignerDependency>|
+        // `Mempool::update_frame_tx_dependencies`).
+        let update_dependencies_if_current = |hash: &H256,
+                                              signers: Vec<SignerDependency>,
+                                              storage: Vec<StorageDependency>|
          -> Result<Option<bool>, StoreError> {
             if let Some(expected_gen) = expected_generation {
                 let _evict = self
@@ -11894,11 +11895,11 @@ impl Blockchain {
                 }
                 return self
                     .mempool
-                    .update_frame_tx_signer_dependencies(hash, dependencies)
+                    .update_frame_tx_dependencies(hash, signers, storage)
                     .map(Some);
             }
             self.mempool
-                .update_frame_tx_signer_dependencies(hash, dependencies)
+                .update_frame_tx_dependencies(hash, signers, storage)
                 .map(Some)
         };
 
@@ -11920,7 +11921,7 @@ impl Blockchain {
             }
         };
 
-        for (hash, _sender, paymaster, payer_kind) in pending {
+        for (hash, sender, paymaster, payer_kind) in pending {
             if let Some(expected_gen) = expected_generation
                 && self.current_fcu_generation() != expected_gen
             {
@@ -12005,12 +12006,18 @@ impl Blockchain {
                             true
                         }
                         Ok(outcome) if outcome.passed => {
-                            // EIP-8151: the block may have changed which addresses
-                            // the prefix recovers. Move the transaction's signer
-                            // dependencies to the new ones, or evict it when that
-                            // would take an address past its share.
-                            let dependencies = signer_dependencies(&outcome.recovered_signers);
-                            match update_signers_if_current(&hash, dependencies)? {
+                            // The block may have changed which addresses the prefix
+                            // recovers (EIP-8151) and which slots it reads. Move the
+                            // transaction's dependencies to the new ones, or evict
+                            // it when its signers would take an address past its
+                            // share.
+                            let signers = signer_dependencies(&outcome.recovered_signers);
+                            let storage = storage_dependencies(
+                                sender,
+                                &outcome.touched_sender_slots,
+                                &outcome.key_slots,
+                            );
+                            match update_dependencies_if_current(&hash, signers, storage)? {
                                 None => return Ok(()),
                                 Some(false) => {
                                     if !remove_if_current(&hash)? {
@@ -12633,6 +12640,8 @@ impl Blockchain {
                 // (this unlocked check is a pre-filter). A tx failing any later
                 // admission check must not leak a reservation.
                 let signer_dependencies = signer_dependencies(&outcome.recovered_signers);
+                let storage_dependencies =
+                    storage_dependencies(sender, &outcome.touched_sender_slots, &outcome.key_slots);
 
                 pending_paymaster = Some(PendingFramePaymasterCheck {
                     paymaster,
@@ -12640,6 +12649,7 @@ impl Blockchain {
                     max_cost: outcome.reservation_ceiling,
                     is_fee_bump_replacement: tx_to_replace_hash.is_some(),
                     signer_dependencies,
+                    storage_dependencies,
                 });
             }
         }
@@ -12722,6 +12732,7 @@ impl Blockchain {
             payer_kind: kind,
             paymaster_balance,
             signer_dependencies: pm.signer_dependencies,
+            storage_dependencies: pm.storage_dependencies,
         })
     }
 
@@ -17946,6 +17957,29 @@ fn attach_stateless_validator(evm: &mut Evm) {
 /// The signer dependencies of a pending frame transaction (EIP-8151): the
 /// addresses its validation prefix recovered, other than its sender, each listed
 /// once, whichever frame recovered them and over whatever digest.
+/// The storage slots a validation prefix read, each listed once, in order: the
+/// sender's own slots and the key slots of keyed accounts (EIP-8141).
+fn storage_dependencies(
+    sender: Address,
+    sender_slots: &[H256],
+    key_slots: &[(Address, H256)],
+) -> Vec<StorageDependency> {
+    let mut dependencies: Vec<StorageDependency> = sender_slots
+        .iter()
+        .map(|slot| StorageDependency {
+            address: sender,
+            slot: *slot,
+        })
+        .chain(key_slots.iter().map(|(address, slot)| StorageDependency {
+            address: *address,
+            slot: *slot,
+        }))
+        .collect();
+    dependencies.sort();
+    dependencies.dedup();
+    dependencies
+}
+
 /// The hash a transaction enters the pool under. A frame transaction built in
 /// memory with a malformed claim has no EIP-8141 hash: it is rejected here
 /// instead of being pooled under the hash of its encoding.

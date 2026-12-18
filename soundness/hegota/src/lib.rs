@@ -709,6 +709,7 @@ pub mod mempool {
             payer_kind: PayerKind::CanonicalPaymaster,
             paymaster_balance: U256::MAX,
             signer_dependencies: vec![SignerDependency { signer }],
+            storage_dependencies: Vec::new(),
         };
         mempool
             .add_transaction(
