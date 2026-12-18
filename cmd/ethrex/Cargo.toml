@@ -18,6 +18,7 @@ ethrex-dev = { path = "../../crates/blockchain/dev", optional = true }
 ethrex-l2 = { workspace = true, optional = true }
 ethrex-l2-common = { workspace = true, optional = true }
 ethrex-l2-rpc = { workspace = true, optional = true }
+ethrex-fork = { workspace = true, optional = true }
 ethrex-partial = { workspace = true, optional = true }
 ethrex-metrics = { path = "../../crates/blockchain/metrics" }
 ethrex-p2p.workspace = true
@@ -82,7 +83,7 @@ path = "./lib.rs"
 
 [features]
 debug = ["ethrex-vm/debug"]
-default = ["rocksdb", "c-kzg", "secp256k1", "metrics", "jemalloc", "dev", "rayon", "nightly-tco"]
+default = ["rocksdb", "c-kzg", "secp256k1", "metrics", "jemalloc", "dev", "rayon", "nightly-tco", "fork"]
 dev = ["dep:ethrex-dev"]
 secp256k1 = [
   "ethrex-vm/secp256k1",
@@ -107,7 +108,7 @@ c-kzg = [
 metrics = ["ethrex-blockchain/metrics", "ethrex-l2?/metrics", "ethrex-p2p/metrics"]
 rocksdb = ["ethrex-storage/rocksdb", "ethrex-p2p/rocksdb", "ethrex-l2?/rocksdb"]
 rocksdb-io-uring = ["rocksdb", "ethrex-storage/rocksdb-io-uring"]
-ethrexdb = ["rocksdb", "ethrex-storage/ethrexdb", "ethrex-p2p/ethrexdb", "ethrex-blockchain/ethrexdb"]
+ethrexdb = ["rocksdb", "ethrex-storage/ethrexdb", "ethrex-p2p/ethrexdb", "ethrex-blockchain/ethrexdb", "ethrex-fork?/ethrexdb"]
 jemalloc = ["dep:tikv-jemallocator"]
 jemalloc_profiling = [
   "jemalloc",
@@ -118,6 +119,7 @@ jemalloc_profiling = [
 sync-test = ["ethrex-p2p/sync-test"]
 # Optional partial stateful node mode (`ethrex partial-stateful-node`, alias `psn`): proven
 # partial state kept current with block access lists, with EIP-8440 execution chain proofs.
+fork = ["dep:ethrex-fork"]
 partial = ["dep:ethrex-partial"]
 
 l2 = [

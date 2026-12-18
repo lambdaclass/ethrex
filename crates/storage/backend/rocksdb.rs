@@ -3546,7 +3546,9 @@ impl RocksDBBackend {
     /// is there rather than what this binary's [`TABLES`] expects. The view is the
     /// database as of the open: writes a running node makes afterwards are not seen.
     pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self, StoreError> {
-        let opts = Options::default();
+        let mut opts = Options::default();
+        // Pin opened SST file descriptors so concurrent compactions cannot unlink files underneath us.
+        opts.set_max_open_files(-1);
         let existing_cfs = DBWithThreadMode::<MultiThreaded>::list_cf(&opts, path.as_ref())
             .map_err(|e| StoreError::Custom(format!("Failed to list RocksDB CFs: {e}")))?;
         let cf_descriptors = existing_cfs.iter().map(|cf_name| {

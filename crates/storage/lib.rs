@@ -85,6 +85,8 @@ pub mod utils;
 pub mod witness_cache;
 
 pub use api::{CfStats, RocksDbStats, SaveHotPagesOutcome, SpeculativeBatchResult, SstFilterProbe};
+#[cfg(feature = "ethrexdb")]
+pub use ethrexdb;
 pub use layering::apply_prefix;
 pub use store::{
     AccountUpdatesList, BATCH_COMMIT_THRESHOLD, BackfilledBlock, CONSTRAINED_CODE_CACHE_SIZE,

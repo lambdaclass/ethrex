@@ -4385,6 +4385,202 @@ fn next_ira_cold_recommended(
 }
 
 impl EthrexDbHybridBackend<RocksDbChainHistory> {
+    /// Opens an existing EthrexDB hybrid datadir strictly read-only (`O_RDONLY` +
+    /// `flock(LOCK_SH | LOCK_NB)` on `ethrexdb.dat` and `ethrexdb.code`, plus
+    /// `RocksDbChainHistory::open_read_only`).
+    ///
+    /// Multiple processes can mount the same datadir concurrently with zero copies while failing
+    /// closed immediately if a live writer holds `LOCK_EX`. Zero bytes are ever written to disk.
+    pub fn open_read_only(
+        path: impl AsRef<Path>,
+        ethrexdb_cfg: &crate::store::EthrexDbConfig,
+    ) -> Result<Self, StoreError> {
+        let dir = path.as_ref().to_path_buf();
+        let state_path = dir.join(ETHREXDB_STATE_FILENAME);
+        if !path_try_exists(&state_path, "stat ethrexdb state file")? {
+            return Err(StoreError::Custom(format!(
+                "ethrexdb state file missing at {}",
+                state_path.display()
+            )));
+        }
+
+        let history = Arc::new(RocksDbChainHistory::open_read_only(&dir)?);
+        let requested_io_mode = EthrexDbIoMode::from_env_and_config(ethrexdb_cfg)?;
+        let (queue_depth, workers) = resolve_uring_params(ethrexdb_cfg.workers);
+
+        let state_cache_bytes = ethrexdb_cfg.cache_bytes.unwrap_or(512 * 1024 * 1024);
+        let cfg = Config::default()
+            .cache_bytes(state_cache_bytes)
+            .pin_upper_branches(true)
+            .ring_capacity(DEFAULT_RING_CAPACITY)
+            .overlay_budget_bytes(1024 * 1024 * 1024)
+            .checkpoint_lag(DEFAULT_RING_CAPACITY.saturating_sub(1))
+            .max_pending_sealed(DEFAULT_MAX_PENDING_SEALED)
+            .async_checkpoint(false)
+            .auto_checkpoint(false)
+            .disable_storage_row_cache()
+            .preallocate_page_frames(false);
+
+        let (page_store, io_mode): (Arc<dyn PageStore>, EthrexDbIoMode) = {
+            #[cfg(target_os = "linux")]
+            {
+                if !matches!(requested_io_mode, EthrexDbIoMode::Posix) {
+                    let direct_io = matches!(requested_io_mode, EthrexDbIoMode::UringDirect);
+                    match retry_on_transient_flock(|| {
+                        IoUringDirectStore::open_read_only_shared_lock(
+                            &state_path,
+                            queue_depth,
+                            workers,
+                            direct_io,
+                        )
+                    }) {
+                        Ok(s) => (
+                            Arc::new(s) as Arc<dyn PageStore>,
+                            if direct_io {
+                                EthrexDbIoMode::UringDirect
+                            } else {
+                                EthrexDbIoMode::AutoUringBuffered
+                            },
+                        ),
+                        Err(IoError::FileLocked) => {
+                            return Err(StoreError::Custom(format!(
+                                "ethrexdb state file {} is exclusively locked by a live writer (LOCK_EX); stop the writer or fork via --fork-url",
+                                state_path.display()
+                            )));
+                        }
+                        Err(_) if requested_io_mode.allows_posix_fallback() => {
+                            let s = retry_on_transient_flock(|| {
+                                PosixFileStore::open_read_only_shared_lock(&state_path)
+                            })
+                            .map_err(|e| {
+                                StoreError::Custom(format!(
+                                    "open {} read-only with LOCK_SH: {e}",
+                                    state_path.display()
+                                ))
+                            })?;
+                            (Arc::new(s) as Arc<dyn PageStore>, EthrexDbIoMode::Posix)
+                        }
+                        Err(e) => {
+                            return Err(StoreError::Custom(format!(
+                                "open {} read-only io_uring with LOCK_SH: {e}",
+                                state_path.display()
+                            )));
+                        }
+                    }
+                } else {
+                    let s = retry_on_transient_flock(|| {
+                        PosixFileStore::open_read_only_shared_lock(&state_path)
+                    })
+                    .map_err(|e| {
+                        StoreError::Custom(format!(
+                            "open {} read-only with LOCK_SH: {e}",
+                            state_path.display()
+                        ))
+                    })?;
+                    (Arc::new(s) as Arc<dyn PageStore>, EthrexDbIoMode::Posix)
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let s = retry_on_transient_flock(|| {
+                    PosixFileStore::open_read_only_shared_lock(&state_path)
+                })
+                .map_err(|e| {
+                    StoreError::Custom(format!(
+                        "open {} read-only with LOCK_SH: {e}",
+                        state_path.display()
+                    ))
+                })?;
+                (Arc::new(s) as Arc<dyn PageStore>, EthrexDbIoMode::Posix)
+            }
+        };
+
+        let db = Arc::new(Database::open_read_only(page_store, cfg).map_err(map_db_err)?);
+        let state_store = Arc::new(EthrexStateStore::new(db));
+
+        let lidx_enabled = auto_lidx_enabled_with_config(ethrexdb_cfg.lidx);
+        if !lidx_enabled {
+            state_store.database().clear_leaf_directory();
+        }
+
+        let sflt_loaded = try_load_bound_storage_filter(
+            state_store.database(),
+            &state_path,
+            ethrexdb_cfg.sflt_path.as_deref(),
+        );
+
+        let managed_code_path = dir.join(ETHREXDB_CODE_FILENAME);
+        let mut code_slab_enabled = false;
+        let mut code_slab_path = None;
+        if path_try_exists(&managed_code_path, "stat managed code slab")? {
+            state_store
+                .attach_code_slab_read_only(&managed_code_path, DEFAULT_CODE_SLAB_CACHE_BYTES)
+                .map_err(map_db_err)?;
+            code_slab_enabled = true;
+            code_slab_path = Some(managed_code_path);
+        }
+
+        let head = state_store.database().head_block();
+        let page_cache_capacity_frames = state_store.database().cache_stats().capacity_frames;
+        let pub_fence = Arc::new(PublicationFence::new());
+        let auto_sflt = Arc::new(AutoSfltCoordinator::new(
+            Arc::clone(&pub_fence),
+            AutoSfltConfig {
+                enabled: false,
+                budget_bytes: 0,
+                trigger_blocks: u64::MAX,
+                max_workers: 0,
+            },
+            sflt_loaded,
+        ));
+
+        info!(
+            path = %state_path.display(),
+            format_major = state_store.database().format_major(),
+            io_backend = io_mode.as_str(),
+            code_slab_attached = code_slab_enabled,
+            head_block = head.number,
+            head_state_root = %head.state_root,
+            "Opened EthrexDbHybridBackend strictly read-only (LOCK_SH)"
+        );
+
+        Ok(Self {
+            dir,
+            instance_token: Arc::new(()),
+            history,
+            state_store: ArcSwap::new(state_store),
+            swap_lock: Mutex::new(()),
+            pub_fence,
+            base_cfg: cfg,
+            io_mode,
+            queue_depth,
+            workers,
+            code_slab_enabled,
+            code_slab_path,
+            commit_seq: Arc::new(AtomicU64::new(head.number)),
+            ckpt_lock: Mutex::new(()),
+            v2_branch_lock: Mutex::new(()),
+            in_flight_ckpt_floor: AtomicU64::new(0),
+            sealed_rollback_floor: AtomicU64::new(0),
+            in_flight_ckpt_target: Mutex::new(None),
+            pending_prev_store: Mutex::new(None),
+            ira_pins: Arc::new(IraPinMetrics::default()),
+            ira_cold_recommended: Arc::new(std::sync::atomic::AtomicBool::new(matches!(
+                io_mode,
+                EthrexDbIoMode::UringDirect
+            ))),
+            ira_prev_cache_misses: Arc::new(AtomicU64::new(0)),
+            ira_buffered_slow_point_reads: Arc::new(AtomicU64::new(0)),
+            ira_buffered_prep_us: Arc::new(AtomicU64::new(0)),
+            ira_enabled_override: std::sync::atomic::AtomicU8::new(0),
+            ira_recommended_override: std::sync::atomic::AtomicU8::new(0),
+            auto_sflt,
+            lidx_enabled,
+            page_cache_capacity_frames: AtomicUsize::new(page_cache_capacity_frames),
+            hot_pages_periodic: HotPagesPeriodicGate::new(),
+        })
+    }
+
     pub fn open(path: impl AsRef<Path>, block_cache_size: usize) -> Result<Self, StoreError> {
         Self::open_with_config(
             path,
@@ -7461,6 +7657,10 @@ impl StorageWriteBatch for EthrexDbHybridWriteBatch {
 }
 
 impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
+    fn ethrexdb_database(&self) -> Option<Arc<ethrexdb::Database>> {
+        Some(self.state_store().database_arc())
+    }
+
     fn clear_table(&self, table: &'static str) -> Result<(), StoreError> {
         if is_ethrexdb_state_table(table) {
             return Ok(());

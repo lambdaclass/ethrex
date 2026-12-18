@@ -755,6 +755,14 @@ pub trait StorageBackend: Debug + Send + Sync {
         Ok(())
     }
 
+    /// Returns the underlying read-only or live [`ethrexdb::Database`] handle when backed by
+    /// `EthrexDbHybridBackend`, enabling private CoW `StateBranch` forks (`7.5 ns`) with real
+    /// inline Merkle roots and `eth_getProof` witnesses.
+    #[cfg(feature = "ethrexdb")]
+    fn ethrexdb_database(&self) -> Option<Arc<ethrexdb::Database>> {
+        None
+    }
+
     /// Cooperative cancellable variant of [`Self::flush`] used by background post-snap
     /// maintenance so graceful shutdown or `Store::drop` can interrupt multi-CF memtable flushes
     /// between column families without delaying shutdown. Defaults to checking `cancel` before

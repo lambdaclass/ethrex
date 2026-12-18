@@ -10041,6 +10041,94 @@ impl Store {
     ///
     /// Production callers that need to override storage tunables (e.g. the RocksDB
     /// block cache size from a CLI option) should use [`Store::new_with_config`].
+    /// Opens an existing persistent datadir strictly read-only with zero writes to disk.
+    ///
+    /// Automatically detects EthrexDB Hybrid (`ethrexdb.dat` present, mounted with `O_RDONLY` +
+    /// `flock(LOCK_SH | LOCK_NB)`) vs. legacy RocksDB (`RocksDBBackend::open_read_only`).
+    #[cfg(feature = "rocksdb")]
+    pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        Self::open_read_only_with_config(path, StoreConfig::default())
+    }
+
+    /// Opens an existing persistent datadir strictly read-only using the supplied [`StoreConfig`].
+    #[cfg(feature = "rocksdb")]
+    pub fn open_read_only_with_config(
+        path: impl AsRef<Path>,
+        config: StoreConfig,
+    ) -> Result<Self, StoreError> {
+        let db_path = path.as_ref().to_path_buf();
+        let has_ethrexdb = db_path.join(crate::ETHREXDB_STATE_FILENAME).exists();
+
+        #[cfg(feature = "ethrexdb")]
+        let backend: Arc<dyn StorageBackend> = if has_ethrexdb {
+            Arc::new(EthrexDbHybridBackend::open_read_only(
+                &db_path,
+                &config.ethrexdb,
+            )?)
+        } else {
+            Arc::new(RocksDBBackend::open_read_only(&db_path)?)
+        };
+
+        #[cfg(not(feature = "ethrexdb"))]
+        let backend: Arc<dyn StorageBackend> = {
+            if has_ethrexdb {
+                return Err(StoreError::Custom(format!(
+                    "datadir {} contains EthrexDB state (ethrexdb.dat); rebuild with `--features ethrexdb` to mount it read-only",
+                    db_path.display()
+                )));
+            }
+            Arc::new(RocksDBBackend::open_read_only(&db_path)?)
+        };
+
+        let mut store = Self::from_backend(
+            backend,
+            db_path,
+            DB_COMMIT_THRESHOLD,
+            config.persist_channel_capacity,
+        )?;
+        store.uses_cow_snapshots = false;
+        let code_cache_size = config.code_cache_size.unwrap_or(64 * 1024 * 1024);
+        store.account_code_cache = Arc::new(ShardedCodeCache::new(code_cache_size));
+        // Hydrate in-memory ChainConfig and latest_block_header strictly read-only (zero writes).
+        if let Some(cfg_bytes) = store
+            .backend
+            .begin_read()?
+            .get(CHAIN_DATA, &chain_data_key(ChainDataIndex::ChainConfig))?
+            && let Ok(cfg) = serde_json::from_slice::<ChainConfig>(&cfg_bytes)
+        {
+            store.chain_config = Arc::new(cfg);
+        }
+        if let Some(latest_bytes) = store.backend.begin_read()?.get(
+            CHAIN_DATA,
+            &chain_data_key(ChainDataIndex::LatestBlockNumber),
+        )? {
+            let latest = decode_block_number(latest_bytes)?;
+            let marker = store.read_flushed_upto_opt()?;
+            let mut head = match marker {
+                Some(flushed) => flushed.min(latest),
+                None => latest,
+            };
+            loop {
+                if let Some(header) = store.load_block_header(head)? {
+                    store.latest_block_header.update(header.clone());
+                    store.latest_block_header.commit_canonical(header);
+                    break;
+                }
+                if head == 0 {
+                    break;
+                }
+                head -= 1;
+            }
+        }
+        Ok(store)
+    }
+
+    /// Returns the underlying [`ethrexdb::Database`] handle when backed by `EthrexDbHybridBackend`.
+    #[cfg(feature = "ethrexdb")]
+    pub fn ethrexdb_database(&self) -> Option<Arc<ethrexdb::Database>> {
+        self.backend.ethrexdb_database()
+    }
+
     pub fn new(path: impl AsRef<Path>, engine_type: EngineType) -> Result<Self, StoreError> {
         Self::new_with_config(path, engine_type, StoreConfig::default())
     }

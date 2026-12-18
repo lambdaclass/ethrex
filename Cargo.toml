@@ -26,6 +26,7 @@ members = [
   "crates/common/config",
   "tooling/history_validator",
   "tooling/partial",
+  "tooling/fork",
   "tooling/repl",
   "test",
 ]
@@ -106,6 +107,7 @@ ethrex = { path = "./cmd/ethrex" }
 ethrex-l2-rpc = { path = "./crates/l2/networking/rpc", version = "33.0.0" }
 ethrex-monitor = { path = "./tooling/monitor" }
 ethrex-partial = { path = "./tooling/partial" }
+ethrex-fork = { path = "./tooling/fork" }
 ethrex-repl = { path = "./tooling/repl" }
 
 tracing = { version = "0.1", features = ["log"] }
