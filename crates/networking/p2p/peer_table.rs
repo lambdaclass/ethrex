@@ -3174,7 +3174,8 @@ mod tests {
         let (node_id, record) = record_for(11, 1);
         let request_hash = H256::repeat_byte(0xef);
         // Same key and pairs, bumped seq, but the signature no longer covers them.
-        let forged = NodeRecord::new(record.signature, record.seq + 1, record.pairs().clone());
+        let forged =
+            NodeRecord::new(record.signature, record.seq + 1, record.pairs().clone()).unwrap();
 
         table
             .do_new_contacts(
