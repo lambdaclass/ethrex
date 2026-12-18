@@ -269,6 +269,15 @@ backend-equiv:
 		sync::snap_sync::block_sync_state_tests::proactive_pivot_refresh_times_out_cleanly_without_blocking_fresh_pivot \
 		sync::snap_sync::block_sync_state_tests::plan_and_apply_header_contiguity_preserves_verified_flag_across_rev_changes; do \
 		grep -Fxq "test $$t ... ok" "$$log" || { echo "ERROR: required Snap Phase 4 Inconclusive/pivot test did not pass: $$t" >&2; exit 1; }; \
+	done; \
+	$(ETHREXDB_PATH_SANITIZE) env -u ETHREX_STORAGE_BACKEND -u ETHREXDB_TIGHT_STREAM ETHREXDB_CODE_SLAB=1 ETHREXDB_LIDX=1 cargo test --locked --manifest-path "$(MANIFEST)" -p ethrex-soundness-backend-equiv --test precompile_and_dos_soundness --no-run; \
+	$(ETHREXDB_PATH_SANITIZE) env -u ETHREX_STORAGE_BACKEND -u ETHREXDB_TIGHT_STREAM ETHREXDB_CODE_SLAB=1 ETHREXDB_LIDX=1 timeout --kill-after=10s 180s cargo test --locked --manifest-path "$(MANIFEST)" -p ethrex-soundness-backend-equiv --test precompile_and_dos_soundness -- --test-threads=1 | tee "$$log"; \
+	grep -Fq "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;" "$$log" || { echo "ERROR: precompile_and_dos_soundness did not run all 3 expected tests!" >&2; exit 1; }; \
+	for t in \
+		p0c3_all_18_precompiles_differential_vs_revm_and_cache_parity \
+		p0c3_precompile_call_modes_and_eip7702_edge_cases_vs_revm \
+		p1s3_adversarial_36m_gas_bomb_dos_blocks_bounded_and_equiv; do \
+		grep -Fxq "test $$t ... ok" "$$log" || { echo "ERROR: required precompile_and_dos_soundness test did not pass: $$t" >&2; exit 1; }; \
 	done
 
 # NOTE: Every new soundness integration test (including VOPR and future Block-STM
