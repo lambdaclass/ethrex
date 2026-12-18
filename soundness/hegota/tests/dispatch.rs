@@ -683,7 +683,14 @@ fn top_level_frame_pays_for_a_delegate_before_reading_it() {
             SENDER,
             vec![
                 verify(None, 3),
-                frame(FrameMode::Default, 0, Some(DELEGATED), Bytes::new(), paid, 0),
+                frame(
+                    FrameMode::Default,
+                    0,
+                    Some(DELEGATED),
+                    Bytes::new(),
+                    paid,
+                    0,
+                ),
             ],
         );
         let mut db = state(&[
