@@ -129,8 +129,10 @@ jobs:
           cargo clippy --workspace --features l2,l2-sql -- -D warnings
           make lint
 
-      - name: Run native rollup unit tests
-        run: cargo test -p ethrex-l2 --lib native_rollup
+      - name: Run ethrex-l2 unit tests
+        run: |
+          cargo test -p ethrex-l2 --lib
+          cargo test -p ethrex-l2 --lib --features rocksdb
 
       - name: Run native rollup integration tests (merkle + ssz)
         run: |
