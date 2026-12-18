@@ -1,0 +1,39 @@
+[package]
+name = "ethrex-verified-rpc"
+workspace = "../.."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+documentation.workspace = true
+license.workspace = true
+description = "Zero-trust cryptographically-verified Ethereum RPC client, local LEVM eth_call verifier, and read-only proxy"
+
+[[bin]]
+name = "ethrex-verified-rpc"
+path = "src/main.rs"
+
+[dependencies]
+ethrex-common.workspace = true
+ethrex-crypto = { workspace = true, default-features = true }
+ethrex-rlp.workspace = true
+ethrex-trie.workspace = true
+ethrex-vm = { workspace = true, default-features = false, features = ["secp256k1"] }
+
+axum.workspace = true
+bytes.workspace = true
+clap.workspace = true
+hex.workspace = true
+reqwest = { workspace = true, features = ["blocking", "json"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["full"] }
+url.workspace = true
+
+[dev-dependencies]
+ethrex-fork = { workspace = true, features = ["ethrexdb"] }
+ethrex-storage = { workspace = true, features = ["ethrexdb"] }
+tempfile.workspace = true
+
+[lints]
+workspace = true
