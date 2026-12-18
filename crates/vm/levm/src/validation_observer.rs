@@ -111,6 +111,15 @@ pub struct ValidationObserver {
     /// Sender storage slots touched (read or written) during the prefix. Recorded
     /// for the admission-time revalidation affected-set (Phase 3).
     pub touched_sender_slots: Vec<H256>,
+    /// Set while the default code reads the key of a keyed account from its
+    /// storage (EIP-8141 `account_key`). Those reads are protocol-defined, so a
+    /// keyed payer's key slots are allowed and recorded in `key_slots` rather
+    /// than reported as a read of storage other than the sender's.
+    pub native_key_read: bool,
+    /// The key slots of keyed accounts other than the sender that the default
+    /// code read: the transaction depends on them as it depends on the sender's
+    /// slots.
+    pub key_slots: Vec<(Address, H256)>,
     /// The addresses `ecrecover` recovered and checked the code of (EIP-8151),
     /// other than the sender, each with the index of the frame that recovered it
     /// and whether the recovery was over the transaction's signature hash. The
@@ -134,6 +143,8 @@ impl ValidationObserver {
             canonical_paymaster_pay_frame: None,
             last_opcode: 0,
             touched_sender_slots: Vec::new(),
+            native_key_read: false,
+            key_slots: Vec::new(),
             recovered_signers: Vec::new(),
             violation: None,
         }
@@ -157,6 +168,8 @@ impl ValidationObserver {
             canonical_paymaster_pay_frame: None,
             last_opcode: 0,
             touched_sender_slots: Vec::new(),
+            native_key_read: false,
+            key_slots: Vec::new(),
             recovered_signers: Vec::new(),
             violation: None,
         }
@@ -202,6 +215,10 @@ impl ValidationObserver {
         }
         if address == self.sender {
             self.touched_sender_slots.push(slot);
+        } else if self.native_key_read {
+            if !self.key_slots.contains(&(address, slot)) {
+                self.key_slots.push((address, slot));
+            }
         } else {
             self.record_violation(FrameSimViolation::StorageReadNonSender);
         }

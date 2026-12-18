@@ -563,6 +563,10 @@ pub struct FrameValidationOutcome {
     /// The addresses `ecrecover` recovered during the prefix, other than the
     /// sender (EIP-8151).
     pub recovered_signers: Vec<ethrex_levm::validation_observer::RecoveredSigner>,
+    /// The key slots of keyed accounts other than the sender that the default code
+    /// read (EIP-8141 `account_key`): the prefix depends on them, so a block that
+    /// rotates such a key fails the revalidation of the transaction.
+    pub key_slots: Vec<(Address, ethrex_common::H256)>,
 }
 
 #[derive(Clone, Debug)]

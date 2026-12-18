@@ -3988,6 +3988,73 @@ pub const SET_DELEGATE_SELECTOR: [u8; 4] = [0xca, 0x5e, 0xb5, 0xe1];
 /// the selector followed by the delegate's 20-byte address, not ABI-encoded.
 pub const SET_DELEGATE_DATA_LENGTH: usize = 24;
 
+/// EIP-8141 `DEFAULT_ACCOUNT`: the reserved address that stands for the default
+/// code. It holds no code; an account whose code is a delegation indicator naming
+/// it is delegated to the default code. A provisional devnet assignment.
+pub const DEFAULT_ACCOUNT: Address = ethereum_types::H160(hex_literal::hex!(
+    "0000000000000000000000000000000000008141"
+));
+/// EIP-8141 `SET_KEY_SELECTOR`: the first four bytes of
+/// `keccak256("setKey(address,bytes)")`. A `SENDER` frame at a sender running the
+/// default code whose data starts with it runs the set-key operation.
+pub const SET_KEY_SELECTOR: [u8; 4] = [0x32, 0x7e, 0xf5, 0x92];
+/// The shortest set-key frame data: the selector, a 20-byte verifier and a
+/// 32-byte key.
+pub const SET_KEY_DATA_MIN_LENGTH: usize = 4 + 20 + PROOF_CLAIM_FIELD_MIN_LENGTH;
+/// The longest set-key frame data: the selector, a 20-byte verifier and a
+/// 64-byte key.
+pub const SET_KEY_DATA_MAX_LENGTH: usize = 4 + 20 + PROOF_CLAIM_FIELD_MAX_LENGTH;
+/// EIP-8141 `KEY_SLOT`: the first of the storage slots a keyed account holds its
+/// key in, the ERC-7201 location of the namespace `eip8141.key`.
+pub const KEY_SLOT: H256 = ethereum_types::H256(hex_literal::hex!(
+    "4cf110af0614b7abfdf5bfd60516d2af6541bc1d8bea938b4179b8d8c495c500"
+));
+/// The longest key a keyed account stores in two words: `verifier (20 bytes) ||
+/// k (1 byte) || key` fits 64 bytes up to a 43-byte key.
+pub const KEY_TWO_WORD_MAX_LENGTH: usize = 64 - 21;
+
+/// Whether `code` is a delegation indicator naming `DEFAULT_ACCOUNT`, either
+/// `0xef0100 || DEFAULT_ACCOUNT` or `0xef0101 || DEFAULT_ACCOUNT`: the account is
+/// delegated to the default code.
+pub fn is_default_account_delegation(code: &[u8]) -> bool {
+    (super::is_eip7702_delegation(code) || super::is_ecdsa_disabled_delegation(code))
+        && code.get(3..) == Some(DEFAULT_ACCOUNT.as_bytes())
+}
+
+/// Whether `code` is `0xef0101 || DEFAULT_ACCOUNT`: the account is a keyed
+/// account, whose ECDSA key is off and whose key the default code reads from its
+/// storage.
+pub fn is_keyed_account_code(code: &[u8]) -> bool {
+    super::is_ecdsa_disabled_delegation(code) && code.get(3..) == Some(DEFAULT_ACCOUNT.as_bytes())
+}
+
+/// The storage slot `KEY_SLOT + index`, the `index`-th word of a stored key.
+pub fn key_slot(index: u64) -> H256 {
+    let slot = U256::from_big_endian(KEY_SLOT.as_bytes()).saturating_add(U256::from(index));
+    H256(slot.to_big_endian())
+}
+
+/// The storage words a keyed account holds `verifier || len(key) || key` in, right
+/// padded with zeros: two for a key of up to 43 bytes, three otherwise. `None`
+/// for a key outside 32 to 64 bytes.
+pub fn key_storage_words(verifier: Address, key: &[u8]) -> Option<Vec<H256>> {
+    let field_lengths = PROOF_CLAIM_FIELD_MIN_LENGTH..=PROOF_CLAIM_FIELD_MAX_LENGTH;
+    if !field_lengths.contains(&key.len()) {
+        return None;
+    }
+    let key_length = u8::try_from(key.len()).ok()?;
+    let mut bytes = verifier.as_bytes().to_vec();
+    bytes.push(key_length);
+    bytes.extend_from_slice(key);
+    let words = if key.len() > KEY_TWO_WORD_MAX_LENGTH {
+        3
+    } else {
+        2
+    };
+    bytes.resize(words * 32, 0);
+    Some(bytes.chunks(32).map(H256::from_slice).collect())
+}
+
 /// Returns the EXPIRY_VERIFIER `Address` per EIP-8141.
 pub fn frame_tx_expiry_verifier() -> Address {
     FRAME_TX_EXPIRY_VERIFIER

@@ -8,18 +8,22 @@
 //!   - `FRAMEPARAM` (0xB3)
 //!   - `HASCLAIM` (0xB4)
 //!   - `STATICCALL` as the pure context of a proof frame's verifier restricts it
-//!   - The default code of a `VERIFY` frame whose target has no code: it approves
-//!     on a secp256k1 claim of the target over the canonical signature hash
-//!     (EIP-8141 §"Default code").
-//!   - The set-delegate operation of the default code: on the same claim of the
-//!     sender, it gives a sender without code an EIP-7851 ECDSA-disabled delegation
-//!     (EIP-8141 §"Set-delegate operation").
+//!   - The default code of a frame whose target has no code or is delegated to
+//!     `DEFAULT_ACCOUNT` (EIP-8141 §"Default code"): a `VERIFY` frame approves on
+//!     the target's key, read from its storage for a keyed account; the
+//!     set-delegate operation gives the sender an EIP-7851 ECDSA-disabled
+//!     delegation; the set-key operation stores a new key and makes the sender a
+//!     keyed account.
 
 use crate::{
     errors::{ExceptionalHalt, InternalError, OpcodeResult, VMError},
     gas_cost,
     memory::{ReturnData, calculate_memory_size},
-    opcode_handlers::{OpcodeHandler, system::OpStaticCallHandler},
+    opcode_handlers::{
+        OpcodeHandler,
+        stack_memory_storage_flow::{OpSLoadHandler, OpSStoreHandler},
+        system::OpStaticCallHandler,
+    },
     utils::{size_offset_to_usize, word_to_address},
     vm::{FrameTxContext, VM},
 };
@@ -27,9 +31,12 @@ use bytes::Bytes;
 use ethrex_common::{
     Address, H256, U256,
     types::{
-        APPROVE_EXECUTION, APPROVE_EXECUTION_AND_PAYMENT, APPROVE_PAYMENT,
-        FRAME_TX_SECP256K1_VERIFIER, Fork, Frame, FrameMode, PROOF_CLAIM_MAX_LENGTH,
+        APPROVE_EXECUTION, APPROVE_EXECUTION_AND_PAYMENT, APPROVE_PAYMENT, DEFAULT_ACCOUNT,
+        FRAME_TX_SECP256K1_VERIFIER, Fork, Frame, FrameMode, KEY_TWO_WORD_MAX_LENGTH,
+        PROOF_CLAIM_FIELD_MAX_LENGTH, PROOF_CLAIM_FIELD_MIN_LENGTH, PROOF_CLAIM_MAX_LENGTH,
         PROOF_CLAIM_MIN_LENGTH, ProofParts, SET_DELEGATE_DATA_LENGTH, SET_DELEGATE_SELECTOR,
+        SET_KEY_DATA_MAX_LENGTH, SET_KEY_DATA_MIN_LENGTH, SET_KEY_SELECTOR, is_keyed_account_code,
+        key_slot, key_storage_words,
     },
 };
 
@@ -438,14 +445,125 @@ pub fn address_to_u256(addr: Address) -> U256 {
     U256::from_big_endian(&bytes)
 }
 
-/// The default code of a `VERIFY` frame whose resolved target has no code
-/// (EIP-8141 §Default code). It fails unless the frame allows an approval scope,
-/// its data is empty and the transaction proves the claim
-/// `(SECP256K1_VERIFIER, target, sig_hash)`; then it approves the allowed scope.
+/// What the default code of a frame does (EIP-8141 §Default code).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DefaultCodeOp {
+    /// A `VERIFY` frame: approve the allowed scope on the target's key.
+    Verify,
+    /// The set-delegate operation of a `SENDER` frame at the sender.
+    SetDelegate,
+    /// The set-key operation of a `SENDER` frame at the sender.
+    SetKey,
+}
+
+/// Run `op`, the default code of a frame whose resolved target is `target`. The
+/// caller has installed a call frame executing as `target` with the frame's
+/// execution gas left after its entry charges: the storage reads and writes of
+/// the default code are that frame's `SLOAD`s and `SSTORE`s, charged against it.
 ///
-/// Returns whether the frame succeeded. An `Err` is an exceptional halt: the
-/// approval's sender-creation state gas exceeded the frame's pool.
-pub fn execute_default_verify(
+/// Returns `Ok(true)` when the frame succeeds and `Ok(false)` when it reverts. An
+/// `Err` that does not propagate is an exceptional halt: a charge that its pool
+/// cannot cover.
+pub fn execute_default_code(
+    vm: &mut VM<'_>,
+    frame: &Frame,
+    target: Address,
+    op: DefaultCodeOp,
+) -> Result<bool, VMError> {
+    match op {
+        DefaultCodeOp::Verify => execute_default_verify(vm, frame, target),
+        DefaultCodeOp::SetDelegate => execute_default_set_delegate(vm, frame, target),
+        DefaultCodeOp::SetKey => execute_default_set_key(vm, frame, target),
+    }
+}
+
+/// `SLOAD(slot)` as the executing account, through the opcode handler itself: the
+/// warm or cold access charged against the current call frame, the slot warmed
+/// and journaled, and the read recorded in the block access list.
+fn native_sload(vm: &mut VM<'_>, slot: H256) -> Result<[u8; 32], VMError> {
+    vm.current_call_frame
+        .stack
+        .push(U256::from_big_endian(slot.as_bytes()))?;
+    OpSLoadHandler::eval(vm)?;
+    let [value] = *vm.current_call_frame.stack.pop()?;
+    Ok(value.to_big_endian())
+}
+
+/// `SSTORE(slot, value)` as the executing account, through the opcode handler
+/// itself: the stipend check, the access, write and state gas, the refunds, the
+/// state-gas ownership record and the block access list entries of an `SSTORE`.
+fn native_sstore(vm: &mut VM<'_>, slot: H256, value: H256) -> Result<(), VMError> {
+    vm.current_call_frame
+        .stack
+        .push(U256::from_big_endian(value.as_bytes()))?;
+    vm.current_call_frame
+        .stack
+        .push(U256::from_big_endian(slot.as_bytes()))?;
+    OpSStoreHandler::eval(vm)?;
+    Ok(())
+}
+
+/// EIP-8141 `account_key`: the verifier and key the default code authenticates
+/// `account` with, `account` being the account the current call frame executes
+/// as. A keyed account, `0xef0101 || DEFAULT_ACCOUNT`, holds them in its storage
+/// from `KEY_SLOT`, read with `SLOAD`s: two words, then a third for a key longer
+/// than 43 bytes. Every other account is authenticated by its secp256k1 key.
+///
+/// Returns `None`, a revert, when the stored key length is outside 32 to 64: a
+/// keyed account never falls back to its ECDSA key.
+fn account_key(vm: &mut VM<'_>, account: Address) -> Result<Option<(Address, Vec<u8>)>, VMError> {
+    if !is_keyed_account_code(vm.db.get_account_code(account)?.code()) {
+        return Ok(Some((
+            FRAME_TX_SECP256K1_VERIFIER,
+            H256::from(account).as_bytes().to_vec(),
+        )));
+    }
+    // During mempool simulation the reads of a keyed payer's key are allowed and
+    // recorded as the transaction's dependencies on that key.
+    let observing = vm.validation_observer.active;
+    vm.validation_observer.native_key_read = observing;
+    let stored = read_stored_key(vm);
+    vm.validation_observer.native_key_read = false;
+    stored
+}
+
+/// The `verifier || k || key` a keyed account stores, read from the executing
+/// account's storage (see [`account_key`]).
+fn read_stored_key(vm: &mut VM<'_>) -> Result<Option<(Address, Vec<u8>)>, VMError> {
+    let mut data = native_sload(vm, key_slot(0))?.to_vec();
+    data.extend_from_slice(&native_sload(vm, key_slot(1))?);
+    let (Some(verifier), Some(&key_length)) = (data.get(..20), data.get(20)) else {
+        return Err(InternalError::Slicing.into());
+    };
+    let verifier = Address::from_slice(verifier);
+    let key_length = usize::from(key_length);
+    if !(PROOF_CLAIM_FIELD_MIN_LENGTH..=PROOF_CLAIM_FIELD_MAX_LENGTH).contains(&key_length) {
+        return Ok(None);
+    }
+    if key_length > KEY_TWO_WORD_MAX_LENGTH {
+        data.extend_from_slice(&native_sload(vm, key_slot(2))?);
+    }
+    let key = data
+        .get(21..21usize.saturating_add(key_length))
+        .ok_or(InternalError::Slicing)?
+        .to_vec();
+    Ok(Some((verifier, key)))
+}
+
+/// Whether the transaction proves the key of `account` (EIP-8141 `proves_key`
+/// over `account_key`). `None` is a revert: a stored key of a bad length.
+fn proves_account_key(vm: &mut VM<'_>, account: Address) -> Result<Option<bool>, VMError> {
+    let Some((verifier, key)) = account_key(vm, account)? else {
+        return Ok(None);
+    };
+    let ctx = frame_context(vm)?;
+    Ok(Some(ctx.tx.proves_key(&ctx.sig_hash_40, verifier, &key)))
+}
+
+/// The default code of a `VERIFY` frame (EIP-8141 §Default code). It fails unless
+/// the frame allows an approval scope, its data is empty and the transaction
+/// proves the key of `target`; then it approves the allowed scope.
+fn execute_default_verify(
     vm: &mut VM<'_>,
     frame: &Frame,
     target: Address,
@@ -455,41 +573,46 @@ pub fn execute_default_verify(
     if allowed_scope == 0 || !frame.data.is_empty() {
         return Ok(false);
     }
-    if !proves_ecdsa_key(frame_context(vm)?, target) {
+    if proves_account_key(vm, target)? != Some(true) {
         return Ok(false);
     }
     attempt_approval(vm, allowed_scope)
 }
 
-/// Whether the transaction proves the key of `address` when its account key is
-/// the secp256k1 one: a `SECP256K1_VERIFIER` claim of `address`, left-padded to 32
-/// bytes, over the signature hash (EIP-8141 `proves_key`).
-fn proves_ecdsa_key(ctx: &FrameTxContext, address: Address) -> bool {
-    ctx.tx.proves_key(
-        &ctx.sig_hash_40,
-        FRAME_TX_SECP256K1_VERIFIER,
-        H256::from(address).as_bytes(),
-    )
+/// Make `sender` a delegated account if its code is not `indicator_code` yet, as
+/// the set-delegate and set-key operations do: the creation of a sender that does
+/// not exist under EIP-8037, `SETSELFDELEGATE_WRITE_GAS`, and the 23 indicator
+/// bytes as state gas when the sender has no code, in that order.
+fn write_sender_indicator(
+    vm: &mut VM<'_>,
+    sender: Address,
+    delegate: Address,
+) -> Result<(), VMError> {
+    if vm.db.get_account(sender)?.is_empty() {
+        vm.increase_state_gas(vm.state_gas_new_account)?;
+    }
+    vm.current_call_frame
+        .increase_consumed_gas(gas_cost::SETSELFDELEGATE_WRITE_GAS)?;
+    if vm.db.get_account_code(sender)?.is_empty() {
+        vm.increase_state_gas(vm.state_gas_auth_base)?;
+    }
+    vm.set_ecdsa_disabled_delegation(sender, delegate)
 }
 
 /// The set-delegate operation of the default code (EIP-8141 §Set-delegate
-/// operation): give `sender`, which has no code, the EIP-7851 ECDSA-disabled
-/// delegation to the address in the frame's data. `gas_left` is the frame's
-/// execution gas after the charge for accessing its target.
+/// operation): give `sender` the EIP-7851 ECDSA-disabled delegation to the
+/// address in the frame's data.
 ///
 /// Returns `Ok(false)`, a revert, unless the data is the selector followed by a
-/// non-zero 20-byte address and the transaction proves the claim
-/// `(SECP256K1_VERIFIER, sender, sig_hash)`. Otherwise it charges, as state gas,
-/// the sender's creation if it does not exist under EIP-8037, then
-/// `SETSELFDELEGATE_WRITE_GAS` from `gas_left` and, as state gas, the 23-byte
-/// indicator, and writes `0xef0101 || delegate` as the sender's code. An `Err` is
-/// an exceptional halt: a charge that its pool cannot cover. The delegate is not
-/// accessed.
-pub fn execute_default_set_delegate(
+/// 20-byte address that is neither zero nor `DEFAULT_ACCOUNT` and the transaction
+/// proves the sender's key. Otherwise it charges the sender's creation if it does
+/// not exist, `SETSELFDELEGATE_WRITE_GAS` and, when the sender has no code, the
+/// 23 indicator bytes, and writes `0xef0101 || delegate` as its code. The delegate
+/// is not accessed, and the key storage of a keyed sender is left as it is.
+fn execute_default_set_delegate(
     vm: &mut VM<'_>,
     frame: &Frame,
     sender: Address,
-    gas_left: u64,
 ) -> Result<bool, VMError> {
     debug_assert_eq!(frame.execution_mode(), FrameMode::Sender);
     if frame.data.len() != SET_DELEGATE_DATA_LENGTH {
@@ -500,19 +623,57 @@ pub fn execute_default_set_delegate(
         .get(SET_DELEGATE_SELECTOR.len()..)
         .map(Address::from_slice)
         .ok_or(InternalError::Slicing)?;
-    if delegate.is_zero() || !proves_ecdsa_key(frame_context(vm)?, sender) {
+    if delegate.is_zero() || delegate == DEFAULT_ACCOUNT {
         return Ok(false);
     }
+    if proves_account_key(vm, sender)? != Some(true) {
+        return Ok(false);
+    }
+    write_sender_indicator(vm, sender, delegate)?;
+    Ok(true)
+}
 
-    // EIP-8037 existence rule: the write creates a sender that does not exist,
-    // which happens only when payment is approved in a later frame.
-    if vm.db.get_account(sender)?.is_empty() {
-        vm.increase_state_gas(vm.state_gas_new_account)?;
+/// The set-key operation of the default code (EIP-8141 §Set-key operation): set
+/// the key of `sender` to the verifier and key in the frame's data,
+/// `SET_KEY_SELECTOR || verifier (20 bytes) || key (32 to 64 bytes)`.
+///
+/// Returns `Ok(false)`, a revert, unless the data has that length and the
+/// transaction proves both the sender's current key and the new one. A sender
+/// that is not keyed yet then gets `0xef0101 || DEFAULT_ACCOUNT` as its code,
+/// charged as the set-delegate operation charges its write. The key is stored
+/// last, one word per `SSTORE` of the sender in increasing slot order, two words
+/// for a key of up to 43 bytes and three otherwise; a third word a two-word key
+/// does not use is neither read nor cleared. The verifier is not accessed.
+fn execute_default_set_key(
+    vm: &mut VM<'_>,
+    frame: &Frame,
+    sender: Address,
+) -> Result<bool, VMError> {
+    debug_assert_eq!(frame.execution_mode(), FrameMode::Sender);
+    if !(SET_KEY_DATA_MIN_LENGTH..=SET_KEY_DATA_MAX_LENGTH).contains(&frame.data.len()) {
+        return Ok(false);
     }
-    if gas_left < gas_cost::SETSELFDELEGATE_WRITE_GAS {
-        return Err(ExceptionalHalt::OutOfGas.into());
+    let verifier_end = SET_KEY_SELECTOR.len().saturating_add(20);
+    let (Some(verifier), Some(key)) = (
+        frame.data.get(SET_KEY_SELECTOR.len()..verifier_end),
+        frame.data.get(verifier_end..),
+    ) else {
+        return Err(InternalError::Slicing.into());
+    };
+    let verifier = Address::from_slice(verifier);
+    if proves_account_key(vm, sender)? != Some(true) {
+        return Ok(false);
     }
-    vm.increase_state_gas(vm.state_gas_auth_base)?;
-    vm.set_ecdsa_disabled_delegation(sender, delegate)?;
+    let ctx = frame_context(vm)?;
+    if !ctx.tx.proves_key(&ctx.sig_hash_40, verifier, key) {
+        return Ok(false);
+    }
+    if !is_keyed_account_code(vm.db.get_account_code(sender)?.code()) {
+        write_sender_indicator(vm, sender, DEFAULT_ACCOUNT)?;
+    }
+    let words = key_storage_words(verifier, key).ok_or(InternalError::Slicing)?;
+    for (index, word) in (0u64..).zip(words) {
+        native_sstore(vm, key_slot(index), word)?;
+    }
     Ok(true)
 }

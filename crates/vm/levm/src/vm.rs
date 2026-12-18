@@ -3745,6 +3745,57 @@ impl<'a> VM<'a> {
         })
     }
 
+    /// Run the default code `op` of a frame at `target` natively, as the top-level
+    /// call of the frame: a call frame executing as `target`, with no code and the
+    /// frame's `gas_left` after its entry charges. Returns `Some(true)` when the
+    /// frame succeeds, `Some(false)` when it reverts and `None` when it halts
+    /// exceptionally, with the execution gas left in the call frame, which the
+    /// default code's storage reads and writes drew from.
+    fn run_default_code(
+        &mut self,
+        frame: &Frame,
+        caller: Address,
+        target: Address,
+        gas_left: u64,
+        op: crate::opcode_handlers::frame_tx::DefaultCodeOp,
+    ) -> Result<(Option<bool>, u64), VMError> {
+        let mut frame_stack = self.stack_pool.pop().unwrap_or_default();
+        frame_stack.clear();
+        let mut call_frame = CallFrame::new(
+            caller,
+            target,
+            target,
+            Code::default(),
+            frame.value,
+            frame.data.clone().into(),
+            frame.execution_mode() == FrameMode::Verify,
+            gas_left,
+            0,
+            false,
+            false,
+            0,
+            0,
+            frame_stack,
+            Memory::default(),
+        );
+        call_frame.state_gas_used_at_entry = self.state_gas_used;
+        let saved_call_frame = mem::replace(&mut self.current_call_frame, call_frame);
+        let saved_call_frames = mem::take(&mut self.call_frames);
+        let result =
+            crate::opcode_handlers::frame_tx::execute_default_code(self, frame, target, op);
+        let mut finished_frame = mem::replace(&mut self.current_call_frame, saved_call_frame);
+        self.call_frames = saved_call_frames;
+        let gas_remaining = u64::try_from(finished_frame.gas_remaining.max(0))
+            .map_err(|_| InternalError::TypeConversion)?;
+        finished_frame.stack.clear();
+        self.stack_pool.push(finished_frame.stack);
+        match result {
+            Ok(succeeded) => Ok((Some(succeeded), gas_remaining)),
+            Err(e) if e.should_propagate() => Err(e),
+            Err(_) => Ok((None, gas_remaining)),
+        }
+    }
+
     /// EIP-8141 `execute_frame`: run one non-proof frame. Returns
     /// `(success, gas_used.execution, logs)`; the frame's state gas usage is its
     /// budget less the pool left in `state_gas_reservoir`.
@@ -3807,25 +3858,17 @@ impl<'a> VM<'a> {
         }
 
         let is_protocol_verifier = ethrex_common::types::is_protocol_verifier(&target);
-        let target_code_hash = self.db.get_account(target)?.info.code_hash;
-        if mode == FrameMode::Verify
-            && !is_protocol_verifier
+        // EIP-8141 dispatch: a protocol verifier, then an active precompile; then a
+        // target without code, or delegated to `DEFAULT_ACCOUNT`, runs the default
+        // code. That delegation is not followed: nothing is loaded from
+        // `DEFAULT_ACCOUNT`, which is neither charged, warmed nor recorded.
+        let runs_default_code = !is_protocol_verifier
             && !self.address_is_precompile(&target)
-            && target_code_hash == *ethrex_common::constants::EMPTY_KECCAK_HASH
-        {
-            match crate::opcode_handlers::frame_tx::execute_default_verify(self, frame, target) {
-                Ok(true) => {
-                    while self.substate.backup_depth() >= backup_depth {
-                        self.substate.commit_backup();
-                    }
-                    return Ok((true, access_cost, Vec::new()));
-                }
-                Ok(false) => fail_frame!(self, access_cost),
-                Err(e) if e.should_propagate() => return Err(e),
-                // The approval's sender creation exceeded the frame's state pool.
-                Err(_) => fail_frame!(self, budget),
-            }
-        }
+            && (self.db.get_account(target)?.info.code_hash
+                == *ethrex_common::constants::EMPTY_KECCAK_HASH
+                || ethrex_common::types::is_default_account_delegation(
+                    self.db.get_account_code(target)?.code(),
+                ));
 
         // As with an ordinary CALL, a frame whose caller cannot cover its value
         // fails, having paid only the access charge.
@@ -3836,35 +3879,49 @@ impl<'a> VM<'a> {
                 fail_frame!(self, access_cost);
             }
         }
-        // EIP-8141 set-delegate operation of the default code. Its value would go
-        // from the sender to itself, which changes no balance, and a sender that
-        // covers a non-zero value exists, so nothing is transferred or charged for it.
-        if mode == FrameMode::Sender
+
+        // The operations of the default code, run natively. A VERIFY frame has no
+        // value; the set-delegate and set-key operations run at the sender, so
+        // their value goes from the sender to itself, which changes no balance,
+        // and a sender that covers a non-zero value exists: nothing is transferred
+        // or charged for it.
+        let default_code_op = if !runs_default_code {
+            None
+        } else if mode == FrameMode::Verify {
+            Some(crate::opcode_handlers::frame_tx::DefaultCodeOp::Verify)
+        } else if mode == FrameMode::Sender
             && target == sender
-            && target_code_hash == *ethrex_common::constants::EMPTY_KECCAK_HASH
             && frame
                 .data
                 .starts_with(&ethrex_common::types::SET_DELEGATE_SELECTOR)
         {
-            match crate::opcode_handlers::frame_tx::execute_default_set_delegate(
-                self, frame, sender, gas_left,
-            ) {
-                Ok(true) => {
+            Some(crate::opcode_handlers::frame_tx::DefaultCodeOp::SetDelegate)
+        } else if mode == FrameMode::Sender
+            && target == sender
+            && frame
+                .data
+                .starts_with(&ethrex_common::types::SET_KEY_SELECTOR)
+        {
+            Some(crate::opcode_handlers::frame_tx::DefaultCodeOp::SetKey)
+        } else {
+            None
+        };
+        if let Some(op) = default_code_op {
+            let (outcome, gas_remaining) =
+                self.run_default_code(frame, caller, target, gas_left, op)?;
+            let gas_used = access_cost.saturating_add(gas_left.saturating_sub(gas_remaining));
+            match outcome {
+                Some(true) => {
                     while self.substate.backup_depth() >= backup_depth {
                         self.substate.commit_backup();
                     }
-                    return Ok((
-                        true,
-                        access_cost.saturating_add(crate::gas_cost::SETSELFDELEGATE_WRITE_GAS),
-                        Vec::new(),
-                    ));
+                    return Ok((true, gas_used, Vec::new()));
                 }
-                Ok(false) => fail_frame!(self, access_cost),
-                Err(e) if e.should_propagate() => return Err(e),
-                // A charge its pool could not cover.
-                Err(_) => fail_frame!(self, budget),
+                Some(false) => fail_frame!(self, gas_used),
+                None => fail_frame!(self, budget),
             }
         }
+
         // EIP-2780: a value-carrying frame to an account that does not exist pays
         // for its creation from the frame's state pool.
         if !frame.value.is_zero() && self.db.get_account(target)?.is_empty() {
@@ -3882,13 +3939,19 @@ impl<'a> VM<'a> {
             fail_frame!(self, budget);
         }
 
+        // Any other default code runs as empty code. Everything else resolves its
+        // code, following an EIP-7702 or EIP-7851 delegation.
         let (is_delegation_7702, delegation_access_cost, code_address, bytecode) =
-            crate::utils::eip7702_get_code(
-                self.db,
-                &mut self.substate,
-                target,
-                self.env.config.fork,
-            )?;
+            if runs_default_code {
+                (false, 0, target, Code::default())
+            } else {
+                crate::utils::eip7702_get_code(
+                    self.db,
+                    &mut self.substate,
+                    target,
+                    self.env.config.fork,
+                )?
+            };
         if is_delegation_7702 {
             let Some(left) = gas_left.checked_sub(delegation_access_cost) else {
                 fail_frame!(self, budget);
