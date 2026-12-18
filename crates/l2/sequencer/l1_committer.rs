@@ -559,15 +559,14 @@ impl L1Committer {
         ))
     }
 
-    fn remove_one_time_checkpoint(&self, path: &PathBuf) -> Result<(), CommitterError> {
+    fn remove_checkpoint_dir(&self, path: &Path) {
         if path.exists() {
             let _ = remove_dir_all(path).inspect_err(|e| {
                     error!(
-                        "Failed to remove one-time checkpoint directory at path {path:?}. Should be removed manually. Error: {}", e.to_string()
+                        "Failed to remove checkpoint directory at path {path:?}. Should be removed manually. Error: {}", e.to_string()
                     )
                 });
         }
-        Ok(())
     }
 
     /// Ensure the checkpoint for the given batch is available locally
@@ -624,32 +623,36 @@ impl L1Committer {
         let (one_time_checkpoint_path, one_time_checkpoint_store, one_time_checkpoint_blockchain) =
             self.generate_one_time_checkpoint(batch.number).await?;
 
-        self.execute_batch_to_generate_checkpoint(batch, one_time_checkpoint_blockchain)
-            .await
-            .inspect_err(|_| {
-                let _ = self.remove_one_time_checkpoint(&one_time_checkpoint_path);
-            })?;
+        let result = async {
+            self.execute_batch_to_generate_checkpoint(
+                batch,
+                &one_time_checkpoint_store,
+                one_time_checkpoint_blockchain,
+            )
+            .await?;
 
-        // Create the next checkpoint from the one-time checkpoint used
-        let new_checkpoint_path = self
-            .checkpoints_dir
-            .join(batch_checkpoint_name(batch.number));
-        let (new_checkpoint, _) = self
-            .create_checkpoint(
+            let new_checkpoint_path = self
+                .checkpoints_dir
+                .join(batch_checkpoint_name(batch.number));
+            self.create_checkpoint(
                 &one_time_checkpoint_store,
                 &new_checkpoint_path,
                 &self.rollup_store,
             )
-            .await?;
+            .await
+        }
+        .await;
 
-        // Clean up one-time checkpoint
-        self.remove_one_time_checkpoint(&one_time_checkpoint_path)?;
+        drop(one_time_checkpoint_store);
+        self.remove_checkpoint_dir(&one_time_checkpoint_path);
+        let (new_checkpoint, _) = result?;
         Ok(new_checkpoint)
     }
 
     async fn execute_batch_to_generate_checkpoint(
         &self,
         batch: &Batch,
+        one_time_checkpoint_store: &Store,
         one_time_checkpoint_blockchain: Arc<Blockchain>,
     ) -> Result<(), CommitterError> {
         info!("Generating missing checkpoint for batch {}", batch.number);
@@ -661,6 +664,31 @@ impl L1Committer {
             &self.rollup_store,
         )
         .await?;
+
+        let Some(last_block) = blocks.last() else {
+            return Err(CommitterError::FailedToCreateCheckpoint(format!(
+                "batch {} has no blocks (first_block {}, last_block {})",
+                batch.number, batch.first_block, batch.last_block
+            )));
+        };
+
+        if last_block.header.state_root != batch.state_root {
+            return Err(CommitterError::FailedToCreateCheckpoint(format!(
+                "batch {} state root {:#x} does not match block {} state root {:#x}",
+                batch.number,
+                batch.state_root,
+                last_block.header.number,
+                last_block.header.state_root
+            )));
+        }
+
+        let checkpoint_head = one_time_checkpoint_store.get_latest_block_number()?;
+        if batch.first_block > checkpoint_head.saturating_add(1) {
+            return Err(CommitterError::FailedToCreateCheckpoint(format!(
+                "batch {} starts at block {} but the checkpoint head is block {}",
+                batch.number, batch.first_block, checkpoint_head
+            )));
+        }
 
         // Re-execute the blocks in the batch to recreate the checkpoint
         for (i, block) in blocks.iter().enumerate() {
@@ -686,6 +714,20 @@ impl L1Committer {
 
             one_time_checkpoint_blockchain.add_block_pipeline(block.clone(), None)?;
         }
+
+        let canonical_blocks = blocks
+            .iter()
+            .map(|block| (block.header.number, block.hash()))
+            .collect();
+        one_time_checkpoint_store
+            .forkchoice_update(
+                canonical_blocks,
+                last_block.header.number,
+                last_block.hash(),
+                None,
+                None,
+            )
+            .await?;
 
         Ok(())
     }
@@ -728,9 +770,7 @@ impl L1Committer {
                 one_time_new_checkpoint_blockchain,
             )
             .await
-            .inspect_err(|_| {
-                let _ = self.remove_one_time_checkpoint(&one_time_checkpoint_path);
-            })?;
+            .inspect_err(|_| self.remove_checkpoint_dir(&one_time_checkpoint_path))?;
 
         let Some((
             blobs_bundle,
@@ -743,7 +783,7 @@ impl L1Committer {
             non_privileged_transactions,
         )) = result
         else {
-            self.remove_one_time_checkpoint(&one_time_checkpoint_path)?;
+            self.remove_checkpoint_dir(&one_time_checkpoint_path);
             return Ok(None);
         };
 
@@ -798,7 +838,7 @@ impl L1Committer {
         // on L1.
         self.current_checkpoint_store = new_checkpoint_store;
 
-        self.remove_one_time_checkpoint(&one_time_checkpoint_path)?;
+        self.remove_checkpoint_dir(&one_time_checkpoint_path);
 
         Ok(Some(batch))
     }
@@ -1223,7 +1263,7 @@ impl L1Committer {
             .await
             .map_err(CommitterError::FailedToGenerateBatchWitness);
 
-        self.remove_one_time_checkpoint(&one_time_checkpoint_path)?;
+        self.remove_checkpoint_dir(&one_time_checkpoint_path);
 
         let batch_witness = result?;
 
@@ -1296,14 +1336,23 @@ impl L1Committer {
         path: &Path,
         rollup_store: &StoreRollup,
     ) -> Result<(Store, Arc<Blockchain>), CommitterError> {
-        checkpointee.create_checkpoint(path)?;
-        Self::get_checkpoint_from_path(
-            self.genesis.clone(),
-            self.blockchain.options.clone(),
-            path,
-            rollup_store,
-        )
-        .await
+        checkpointee.wait_for_persistence_idle().await?;
+        let existed = path.exists();
+        let result: Result<_, CommitterError> = async {
+            checkpointee.create_checkpoint(path)?;
+            Self::get_checkpoint_from_path(
+                self.genesis.clone(),
+                self.blockchain.options.clone(),
+                path,
+                rollup_store,
+            )
+            .await
+        }
+        .await;
+        if result.is_err() && !existed {
+            self.remove_checkpoint_dir(path);
+        }
+        result
     }
 
     /// Returns a checkpoint store and blockchain from the given path.
@@ -1774,4 +1823,470 @@ pub async fn find_last_known_state_root(
     let last_state_number = current_last_header.number;
 
     Ok(last_state_number)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use ethrex_blockchain::payload::{BuildPayloadArgs, create_payload};
+    use ethrex_common::types::{
+        BlockHeader, DEFAULT_BUILDER_GAS_CEIL, EIP1559Transaction, ELASTICITY_MULTIPLIER,
+        GenesisAccount, Transaction, TxKind,
+    };
+    use ethrex_l2_rpc::signer::{LocalSigner, Signable};
+    use ethrex_storage_rollup::EngineTypeRollup;
+    use secp256k1::SecretKey;
+    use tempfile::TempDir;
+
+    const RECIPIENT: Address = ethrex_common::H160([0xbe; 20]);
+
+    struct Harness {
+        committer: L1Committer,
+        builder: Arc<Blockchain>,
+        signer: Signer,
+        head: BlockHeader,
+        _dir: TempDir,
+        #[cfg(feature = "rocksdb")]
+        _rocksdb_guard: tokio::sync::MutexGuard<'static, ()>,
+    }
+
+    #[cfg(feature = "rocksdb")]
+    static ROCKSDB_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    fn engine_type() -> EngineType {
+        #[cfg(feature = "rocksdb")]
+        {
+            EngineType::RocksDB
+        }
+        #[cfg(not(feature = "rocksdb"))]
+        {
+            EngineType::InMemory
+        }
+    }
+
+    fn l2_genesis(funded: Address) -> Genesis {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/genesis/l2.json");
+        let file = std::fs::File::open(path).expect("open l2 genesis");
+        let mut genesis: Genesis =
+            serde_json::from_reader(std::io::BufReader::new(file)).expect("parse l2 genesis");
+        genesis.alloc.insert(
+            funded,
+            GenesisAccount {
+                code: Bytes::new(),
+                storage: Default::default(),
+                balance: U256::from(10u64).pow(U256::from(24u64)),
+                nonce: 0,
+            },
+        );
+        genesis
+    }
+
+    async fn harness() -> Harness {
+        #[cfg(feature = "rocksdb")]
+        let rocksdb_guard = ROCKSDB_TEST_LOCK.lock().await;
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let signer: Signer =
+            LocalSigner::new(SecretKey::from_slice(&[0x11; 32]).expect("valid secret key")).into();
+        let genesis = l2_genesis(signer.address());
+
+        let mut store = Store::new(dir.path().join("store"), engine_type()).expect("open store");
+        store
+            .add_initial_state(genesis.clone())
+            .await
+            .expect("add genesis");
+        let rollup_store = StoreRollup::new(&dir.path().join("rollup"), EngineTypeRollup::InMemory)
+            .expect("open rollup store");
+        rollup_store.init().await.expect("init rollup store");
+
+        let builder = Arc::new(Blockchain::new(
+            store.clone(),
+            BlockchainOptions {
+                r#type: BlockchainType::L2(L2Config::default()),
+                ..Default::default()
+            },
+        ));
+
+        let checkpoints_dir = dir.path().join("checkpoints");
+        let (current_checkpoint_store, _) = L1Committer::get_checkpoint_from_path(
+            genesis.clone(),
+            builder.options.clone(),
+            &checkpoints_dir.join(batch_checkpoint_name(0)),
+            &rollup_store,
+        )
+        .await
+        .expect("open genesis checkpoint");
+
+        let head = store.get_block_header(0).unwrap().expect("genesis header");
+
+        let committer = L1Committer {
+            eth_client: EthClient::new(reqwest::Url::parse("http://127.0.0.1:1").unwrap()).unwrap(),
+            blockchain: builder.clone(),
+            on_chain_proposer_address: Address::zero(),
+            timelock_address: None,
+            store,
+            rollup_store,
+            commit_time_ms: 0,
+            batch_gas_limit: None,
+            arbitrary_base_blob_gas_price: 0,
+            validium: false,
+            signer: signer.clone(),
+            based: false,
+            sequencer_state: SequencerStatus::default().into(),
+            committer_wake_up_ms: 0,
+            last_committed_batch_timestamp: 0,
+            last_committed_batch: 0,
+            cancellation_token: None,
+            osaka_activation_time: None,
+            elasticity_multiplier: ELASTICITY_MULTIPLIER,
+            git_commit_hash: String::new(),
+            current_checkpoint_store,
+            genesis,
+            checkpoints_dir,
+            first_wake_up_ms: 0,
+        };
+
+        Harness {
+            committer,
+            builder,
+            signer,
+            head,
+            _dir: dir,
+            #[cfg(feature = "rocksdb")]
+            _rocksdb_guard: rocksdb_guard,
+        }
+    }
+
+    impl Harness {
+        fn store(&self) -> &Store {
+            &self.committer.store
+        }
+
+        async fn build_blocks(&mut self, count: u64) {
+            for _ in 0..count {
+                self.build_block().await;
+            }
+        }
+
+        async fn build_block(&mut self) {
+            let store = self.committer.store.clone();
+            let parent = self.head.clone();
+            let mut tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+                chain_id: store.get_chain_config().chain_id,
+                nonce: parent.number,
+                max_priority_fee_per_gas: 1_000_000_000,
+                max_fee_per_gas: 10_000_000_000,
+                gas_limit: 21_000,
+                to: TxKind::Call(RECIPIENT),
+                value: U256::one(),
+                ..Default::default()
+            });
+            tx.sign_inplace(&self.signer).await.unwrap();
+
+            let args = BuildPayloadArgs {
+                parent: parent.hash(),
+                timestamp: parent.timestamp + 1,
+                fee_recipient: Address::zero(),
+                random: H256::zero(),
+                withdrawals: Default::default(),
+                beacon_root: Some(H256::zero()),
+                slot_number: None,
+                version: 3,
+                elasticity_multiplier: ELASTICITY_MULTIPLIER,
+                gas_ceil: DEFAULT_BUILDER_GAS_CEIL,
+            };
+            self.builder.add_transaction_to_pool(tx).await.unwrap();
+            let payload = create_payload(&args, &store, Bytes::new()).unwrap();
+            let block = crate::sequencer::block_producer::build_payload(
+                self.builder.clone(),
+                payload,
+                &store,
+                &mut Default::default(),
+                DEFAULT_BUILDER_GAS_CEIL,
+                Vec::new(),
+            )
+            .await
+            .unwrap()
+            .payload;
+            assert_eq!(block.body.transactions.len(), 1);
+            assert_ne!(
+                block.header.state_root, parent.state_root,
+                "every block must modify state"
+            );
+
+            let number = block.header.number;
+            let hash = block.hash();
+            self.committer
+                .rollup_store
+                .store_fee_config_by_block(number, FeeConfig::default())
+                .await
+                .unwrap();
+            self.builder
+                .add_block_pipeline(block.clone(), None)
+                .unwrap();
+            store
+                .forkchoice_update(vec![(number, hash)], number, hash, None, None)
+                .await
+                .unwrap();
+            self.head = block.header;
+        }
+
+        fn batch(&self, number: u64, first_block: u64, last_block: u64) -> Batch {
+            let state_root = self
+                .store()
+                .get_block_header(last_block)
+                .unwrap()
+                .map(|header| header.state_root)
+                .unwrap_or_default();
+            Batch {
+                number,
+                first_block,
+                last_block,
+                state_root,
+                ..Default::default()
+            }
+        }
+
+        fn leftover_checkpoints(&self, batch_number: u64) -> Vec<String> {
+            let Ok(entries) = std::fs::read_dir(&self.committer.checkpoints_dir) else {
+                return Vec::new();
+            };
+            let temp_prefix = format!("temp_checkpoint_batch_{batch_number}_");
+            let final_name = batch_checkpoint_name(batch_number);
+            entries
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|name| name.starts_with(&temp_prefix) || *name == final_name)
+                .collect()
+        }
+    }
+
+    #[tokio::test]
+    async fn executing_batch_advances_checkpoint_head_to_batch_last_block() {
+        let mut h = harness().await;
+        h.build_blocks(3).await;
+        let batch = h.batch(1, 1, 3);
+
+        let (path, one_time_store, one_time_blockchain) =
+            h.committer.generate_one_time_checkpoint(1).await.unwrap();
+        h.committer
+            .execute_batch_to_generate_checkpoint(&batch, &one_time_store, one_time_blockchain)
+            .await
+            .unwrap();
+
+        assert_eq!(one_time_store.get_latest_block_number().unwrap(), 3);
+        for number in 1..=3 {
+            assert_eq!(
+                one_time_store
+                    .get_canonical_block_hash(number)
+                    .await
+                    .unwrap(),
+                h.store().get_canonical_block_hash(number).await.unwrap(),
+                "canonical hash of block {number}"
+            );
+        }
+        drop(one_time_store);
+        h.committer.remove_checkpoint_dir(&path);
+    }
+
+    async fn assert_batch_rejected(h: &mut Harness, batch: Batch, expected: &str) {
+        let result = h.committer.generate_checkpoint_for_batch(&batch).await;
+
+        let Err(CommitterError::FailedToCreateCheckpoint(message)) = result else {
+            unreachable!("batch {} must be rejected", batch.number);
+        };
+        assert!(message.contains(expected), "{message}");
+        assert_eq!(h.leftover_checkpoints(batch.number), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn batch_with_mismatched_state_root_fails_closed() {
+        let mut h = harness().await;
+        h.build_blocks(3).await;
+        let mut batch = h.batch(1, 1, 3);
+        batch.state_root = H256::repeat_byte(0x42);
+
+        assert_batch_rejected(&mut h, batch, "does not match block 3 state root").await;
+    }
+
+    #[tokio::test]
+    async fn batch_not_following_checkpoint_head_fails_closed() {
+        let mut h = harness().await;
+        h.build_blocks(5).await;
+        let batch = h.batch(1, 3, 5);
+
+        assert_batch_rejected(
+            &mut h,
+            batch,
+            "starts at block 3 but the checkpoint head is block 0",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn inverted_batch_range_fails_closed_without_leftover_checkpoints() {
+        let mut h = harness().await;
+        h.build_blocks(3).await;
+        let batch = h.batch(1, 3, 2);
+
+        let result = h.committer.generate_checkpoint_for_batch(&batch).await;
+
+        assert!(
+            result.is_err(),
+            "a batch without blocks must not produce a checkpoint"
+        );
+        assert_eq!(h.leftover_checkpoints(1), Vec::<String>::new());
+    }
+
+    #[cfg(feature = "rocksdb")]
+    async fn assert_checkpoint_matches_batch(h: &mut Harness, batch: Batch) -> Store {
+        let previous_last_block = batch.first_block - 1;
+        let checkpoint = h
+            .committer
+            .generate_checkpoint_for_batch(&batch)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            checkpoint.get_store_directory().unwrap(),
+            h.committer
+                .checkpoints_dir
+                .join(batch_checkpoint_name(batch.number))
+        );
+        let latest = checkpoint.get_latest_block_number().unwrap();
+        assert_ne!(latest, previous_last_block);
+        assert_eq!(latest, batch.last_block);
+        for number in batch.first_block..=batch.last_block {
+            assert_eq!(
+                checkpoint.get_canonical_block_hash(number).await.unwrap(),
+                h.store().get_canonical_block_hash(number).await.unwrap(),
+                "canonical hash of block {number}"
+            );
+        }
+        let last_header = h
+            .store()
+            .get_block_header(batch.last_block)
+            .unwrap()
+            .unwrap();
+        assert_eq!(last_header.state_root, batch.state_root);
+        assert!(checkpoint.has_state_root(batch.state_root).unwrap());
+        assert!(checkpoint.has_block_state(&last_header).unwrap());
+        assert_eq!(
+            h.leftover_checkpoints(batch.number),
+            vec![batch_checkpoint_name(batch.number)]
+        );
+        checkpoint
+    }
+
+    #[cfg(feature = "rocksdb")]
+    async fn harness_with_checkpointed_first_batch() -> Harness {
+        let mut h = harness().await;
+        h.build_blocks(2).await;
+        let (checkpoint, _) = h
+            .committer
+            .create_checkpoint(
+                &h.committer.store,
+                &h.committer.checkpoints_dir.join(batch_checkpoint_name(1)),
+                &h.committer.rollup_store,
+            )
+            .await
+            .unwrap();
+        assert_eq!(checkpoint.get_latest_block_number().unwrap(), 2);
+        h.committer.current_checkpoint_store = checkpoint;
+        h
+    }
+
+    #[cfg(feature = "rocksdb")]
+    #[tokio::test]
+    async fn failed_checkpoint_reopen_removes_written_directory() {
+        let mut h = harness().await;
+        h.build_blocks(2).await;
+        let path = h.committer.checkpoints_dir.join(batch_checkpoint_name(1));
+        let rollup_store_without_fee_configs =
+            StoreRollup::new(Path::new(""), EngineTypeRollup::InMemory).unwrap();
+
+        let result = h
+            .committer
+            .create_checkpoint(&h.committer.store, &path, &rollup_store_without_fee_configs)
+            .await;
+
+        let Err(CommitterError::FailedToCreateCheckpoint(message)) = result else {
+            unreachable!("regenerating without fee configs must fail");
+        };
+        assert!(message.contains("Fee config for block"), "{message}");
+        assert!(!path.exists(), "the broken checkpoint must be removed");
+    }
+
+    #[cfg(feature = "rocksdb")]
+    #[tokio::test]
+    async fn failed_batch_checkpoint_removes_one_time_checkpoint() {
+        let mut h = harness_with_checkpointed_first_batch().await;
+        h.build_blocks(3).await;
+        let batch = h.batch(2, 3, 5);
+        let existing = h.committer.checkpoints_dir.join(batch_checkpoint_name(2));
+        std::fs::create_dir_all(&existing).unwrap();
+
+        let result = h.committer.generate_checkpoint_for_batch(&batch).await;
+
+        assert!(
+            result.is_err(),
+            "checkpointing onto an existing directory must fail"
+        );
+        assert!(
+            existing.exists(),
+            "a directory it did not write must be kept"
+        );
+        assert_eq!(
+            h.leftover_checkpoints(2),
+            vec![batch_checkpoint_name(2)],
+            "no one-time checkpoint may be left behind"
+        );
+    }
+
+    #[cfg(feature = "rocksdb")]
+    #[tokio::test]
+    async fn checkpoint_for_small_batch_holds_batch_post_state() {
+        let mut h = harness_with_checkpointed_first_batch().await;
+        h.build_blocks(3).await;
+        let batch = h.batch(2, 3, 5);
+
+        let _ = assert_checkpoint_matches_batch(&mut h, batch).await;
+    }
+
+    #[cfg(feature = "rocksdb")]
+    #[tokio::test]
+    async fn checkpoint_ahead_of_batch_is_rewound_to_batch_end() {
+        let mut h = harness().await;
+        h.build_blocks(8).await;
+        let (checkpoint, _) = h
+            .committer
+            .create_checkpoint(
+                &h.committer.store,
+                &h.committer.checkpoints_dir.join(batch_checkpoint_name(1)),
+                &h.committer.rollup_store,
+            )
+            .await
+            .unwrap();
+        assert_eq!(checkpoint.get_latest_block_number().unwrap(), 8);
+        h.committer.current_checkpoint_store = checkpoint;
+        let batch = h.batch(2, 3, 5);
+
+        let _ = assert_checkpoint_matches_batch(&mut h, batch).await;
+    }
+
+    #[cfg(feature = "rocksdb")]
+    #[tokio::test]
+    async fn checkpoint_for_batch_beyond_commit_threshold_holds_batch_post_state() {
+        let mut h = harness_with_checkpointed_first_batch().await;
+        let batch_len = u64::try_from(ethrex_storage::DB_COMMIT_THRESHOLD).unwrap() + 2;
+        h.build_blocks(batch_len).await;
+        let batch = h.batch(2, 3, 2 + batch_len);
+        let previous_batch_root = h.batch(1, 1, 2).state_root;
+
+        let checkpoint = assert_checkpoint_matches_batch(&mut h, batch).await;
+
+        assert!(
+            !checkpoint.has_state_root(previous_batch_root).unwrap(),
+            "the batch must push the checkpoint's disk state past the previous batch"
+        );
+    }
 }
