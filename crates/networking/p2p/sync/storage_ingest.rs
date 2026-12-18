@@ -206,6 +206,24 @@ pub struct StorageIngestStats {
     /// Set to `true` when overlapped `anchored_history` failed/closed while Bulk Storage was
     /// running concurrently so the caller aborts immediately without activating state.
     pub history_failed: bool,
+    /// Set to `true` when overlapped `anchored_history` just finished while the current pivot
+    /// already exceeded the proactive pre-storage refresh age and bulk work remains, so the
+    /// caller can proactively refresh to a fresh `0s`-old pivot before streaming EthrexDB v6
+    /// shards.
+    pub history_ready_for_proactive_refresh: bool,
+}
+
+/// Outcome of polling an overlapped [`PendingHistoryBridge`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingHistoryPoll {
+    /// Overlapped `anchored_history` is still running.
+    Pending,
+    /// Overlapped `anchored_history` just finished on this poll and was installed.
+    JustCompleted,
+    /// Overlapped `anchored_history` was already installed before this poll.
+    AlreadyReady,
+    /// Overlapped `anchored_history` failed/closed before delivering headers.
+    Failed,
 }
 
 /// Non-blocking bridge allowing Bulk Storage to run concurrently with `anchored_history`
@@ -218,6 +236,7 @@ pub struct PendingHistoryBridge<'a> {
     >,
     block_sync_state: &'a mut crate::sync::snap_sync::SnapBlockSyncState,
     on_ready_gate: &'a mut Option<tokio::sync::oneshot::Sender<()>>,
+    break_on_ready_if_proactive: bool,
 }
 
 impl<'a> PendingHistoryBridge<'a> {
@@ -232,14 +251,27 @@ impl<'a> PendingHistoryBridge<'a> {
             rx,
             block_sync_state,
             on_ready_gate,
+            break_on_ready_if_proactive: false,
         }
     }
 
-    /// Poll `anchored_history` non-blockingly. Returns `true` if headers are still pending or
-    /// already arrived cleanly; returns `false` if the header task failed/closed.
-    pub fn poll_nonblocking(&mut self) -> bool {
+    /// When enabled, breaking out of a bulk storage round as soon as `anchored_history` completes
+    /// lets the caller proactively refresh an aging pivot (`>= 420s`) before opening or filling
+    /// an overlapped EthrexDB v6 bulk-load session.
+    pub fn with_break_on_ready_if_proactive(mut self, enabled: bool) -> Self {
+        self.break_on_ready_if_proactive = enabled;
+        self
+    }
+
+    pub fn break_on_ready_if_proactive(&self) -> bool {
+        self.break_on_ready_if_proactive
+    }
+
+    /// Poll `anchored_history` non-blockingly, distinguishing the one-shot completion transition
+    /// (`JustCompleted`) from already-installed (`AlreadyReady`) and failed (`Failed`) states.
+    pub fn poll_status(&mut self) -> PendingHistoryPoll {
         let Some(rx) = self.rx.as_mut() else {
-            return true;
+            return PendingHistoryPoll::AlreadyReady;
         };
         match rx.try_recv() {
             Ok(hist) => {
@@ -248,15 +280,21 @@ impl<'a> PendingHistoryBridge<'a> {
                 if let Some(gate) = self.on_ready_gate.take() {
                     let _ = gate.send(());
                 }
-                true
+                PendingHistoryPoll::JustCompleted
             }
-            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => true,
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => PendingHistoryPoll::Pending,
             Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
                 *self.rx = None;
                 *self.on_ready_gate = None;
-                false
+                PendingHistoryPoll::Failed
             }
         }
+    }
+
+    /// Poll `anchored_history` non-blockingly. Returns `true` if headers are still pending or
+    /// already arrived cleanly; returns `false` if the header task failed/closed.
+    pub fn poll_nonblocking(&mut self) -> bool {
+        !matches!(self.poll_status(), PendingHistoryPoll::Failed)
     }
 }
 
@@ -2616,11 +2654,34 @@ pub async fn stream_storage_ranges_flat_with_cursor_and_history(
 
     let loop_res: Result<(), SyncError> = async {
         loop {
-            if let Some(bridge) = pending_history.as_mut()
-                && !bridge.poll_nonblocking()
-            {
-                stats.history_failed = true;
-                break;
+            if let Some(bridge) = pending_history.as_mut() {
+                match bridge.poll_status() {
+                    PendingHistoryPoll::Pending | PendingHistoryPoll::AlreadyReady => {}
+                    PendingHistoryPoll::JustCompleted => {
+                        if bridge.break_on_ready_if_proactive()
+                            && crate::sync::snap_sync::pivot_needs_proactive_storage_refresh(
+                                pivot_header,
+                                current_unix_time(),
+                            )
+                            && (disk_cursor.as_deref().is_some_and(|c| !c.is_exhausted())
+                                || !account_storage_roots.accounts_with_storage_root.is_empty()
+                                || slab.active_account_count() > 0)
+                        {
+                            info!(
+                                pivot = pivot_header.number,
+                                pivot_age_s =
+                                    current_unix_time().saturating_sub(pivot_header.timestamp),
+                                "Overlapped historical headers completed while pivot exceeds proactive refresh age; breaking bulk storage round to refresh pivot before streaming EthrexDB v6 shards"
+                            );
+                            stats.history_ready_for_proactive_refresh = true;
+                            break;
+                        }
+                    }
+                    PendingHistoryPoll::Failed => {
+                        stats.history_failed = true;
+                        break;
+                    }
+                }
             }
             // Continuous sliding-window refill: keep `tasks_queue_not_started` well above
             // `SLIDING_WINDOW_LOW_WATER_TASKS` while strictly enforcing:
@@ -3757,8 +3818,17 @@ pub async fn stream_storage_ranges_flat_with_cursor_and_history(
     // returning to `save_flat_staging_progress` / `flat_healing` (preserving all pre-built shards
     // inside `v6_stream` while guaranteeing zero nested `snap_cycle_barrier` read acquisitions and
     // propagating any authoritative staging compaction/durability error fail-closed, P1-3).
+    let cancel_v6_inflight = stats.pivot_went_stale
+        || mass_stale_triggered
+        || stats.history_ready_for_proactive_refresh
+        || stats.history_failed
+        || loop_res.is_err()
+        || loop_err.is_some()
+        || finish_res.is_err();
     let v6_pause_res = if let Some(stream) = v6_stream {
-        stream.pause_bg_workers_async().await
+        stream
+            .pause_or_abort_bg_workers_async(cancel_v6_inflight)
+            .await
     } else {
         Ok(())
     };
@@ -3831,7 +3901,11 @@ pub async fn stream_storage_ranges_flat_with_cursor_and_history(
             for &account in entry.group.owners.accounts() {
                 slab.preexisting_healed.remove(&account);
                 let ivs = intervals_opt.take().unwrap_or_default();
-                let retries = if is_initial_bulk && loop_res.is_ok() && loop_err.is_none() {
+                let retries = if is_initial_bulk
+                    && loop_res.is_ok()
+                    && loop_err.is_none()
+                    && !stats.history_ready_for_proactive_refresh
+                {
                     account_storage_roots.increment_cross_pivot_retry(account)
                 } else {
                     0
@@ -6972,5 +7046,39 @@ mod tests {
             gate_rx2.try_recv(),
             Err(tokio::sync::oneshot::error::TryRecvError::Closed)
         ));
+    }
+
+    #[test]
+    fn pending_history_bridge_reports_one_shot_just_completed_and_proactive_flag() {
+        let store = ethrex_storage::Store::new(
+            "pending_history_bridge_status_test",
+            ethrex_storage::EngineType::InMemory,
+        )
+        .unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let (gate_tx, mut gate_rx) = tokio::sync::oneshot::channel();
+        let mut opt_rx = Some(rx);
+        let mut state = crate::sync::snap_sync::SnapBlockSyncState::new(store);
+        let mut opt_gate = Some(gate_tx);
+
+        let mut bridge = PendingHistoryBridge::new(&mut opt_rx, &mut state, &mut opt_gate)
+            .with_break_on_ready_if_proactive(true);
+        assert!(bridge.break_on_ready_if_proactive());
+        assert_eq!(bridge.poll_status(), PendingHistoryPoll::Pending);
+
+        let h0 = H256::from_low_u64_be(0);
+        let h1 = H256::from_low_u64_be(1);
+        tx.send(crate::sync::snap_sync::AnchoredHistoryResult {
+            block_hashes: vec![h1],
+            verified_base_parent: Some((0, h0)),
+            verified_tip: Some((1, h1)),
+            verified_canonical_anchor: Some((0, h0)),
+            verified_contiguous: true,
+        })
+        .unwrap();
+        assert_eq!(bridge.poll_status(), PendingHistoryPoll::JustCompleted);
+        assert_eq!(gate_rx.try_recv(), Ok(()));
+        // Subsequent polls report AlreadyReady so proactive break triggers at most once.
+        assert_eq!(bridge.poll_status(), PendingHistoryPoll::AlreadyReady);
     }
 }

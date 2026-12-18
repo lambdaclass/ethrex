@@ -5537,6 +5537,7 @@ impl SnapFlatStaging {
             shard_ranges: shard_ranges_256(),
             staging_err_sink: None,
             code_commitment_out: None,
+            hard_cancel: None,
         };
 
         let staged = match target_store.stage_inline_merkle_v2_sharded_pivot(
@@ -5894,10 +5895,19 @@ pub(crate) fn update_shard_code_commitment(hasher: &mut Sha256, acct_hash: H256,
 struct ErrorTrackingSlotOpener<'a> {
     inner: StagingSlotOpener<'a>,
     staging_err_sink: Option<Arc<Mutex<Option<SyncError>>>>,
+    hard_cancel: Option<&'a AtomicBool>,
 }
 
 impl<'a> ShardedFlatStateSlotOpener<'a> for ErrorTrackingSlotOpener<'a> {
     fn open_slots(&mut self, account_hash: H256) -> Result<BulkSlotIter<'a>, StoreError> {
+        if self
+            .hard_cancel
+            .is_some_and(|hc| hc.load(Ordering::Relaxed))
+        {
+            return Err(StoreError::Custom(
+                "background v6 shard build cancelled".into(),
+            ));
+        }
         let iter = match ShardedFlatStateSlotOpener::open_slots(&mut self.inner, account_hash) {
             Ok(it) => it,
             Err(err) => {
@@ -5913,19 +5923,33 @@ impl<'a> ShardedFlatStateSlotOpener<'a> for ErrorTrackingSlotOpener<'a> {
             }
         };
         let sink = self.staging_err_sink.clone();
-        Ok(Box::new(iter.map(move |res| match res {
-            Ok(pair) => Ok(pair),
-            Err(err) => {
-                if let Some(ref sink) = sink
-                    && let Ok(mut slot) = sink.lock()
-                    && slot.is_none()
-                {
-                    *slot = Some(SyncError::FileSystem(format!(
-                        "background staging slot read failed: {err}"
-                    )));
+        let hard_cancel = self.hard_cancel;
+        let mut seen_slots: u32 = 0;
+        Ok(Box::new(iter.map(move |res| {
+            // Inspect and latch genuine staging errors BEFORE cooperative hard-cancellation so a
+            // real durability/I/O error coinciding with a checkpoint is never masked (P1-1).
+            let pair = match res {
+                Ok(pair) => pair,
+                Err(err) => {
+                    if let Some(ref sink) = sink
+                        && let Ok(mut slot) = sink.lock()
+                        && slot.is_none()
+                    {
+                        *slot = Some(SyncError::FileSystem(format!(
+                            "background staging slot read failed: {err}"
+                        )));
+                    }
+                    return Err(err);
                 }
-                Err(err)
+            };
+            let check = (seen_slots & 0xfff) == 0;
+            seen_slots = seen_slots.wrapping_add(1);
+            if check && hard_cancel.is_some_and(|hc| hc.load(Ordering::Relaxed)) {
+                return Err(StoreError::Custom(
+                    "background v6 shard build cancelled".into(),
+                ));
             }
+            Ok(pair)
         })))
     }
 }
@@ -5943,6 +5967,10 @@ struct SnapStagingShardedSource<'a> {
     /// When `Some`, accumulates the ordered SHA-256 commitment over all `(acct_hash, code_hash)`
     /// pairs with non-empty code streamed during this shard build (P1-5).
     code_commitment_out: Option<Arc<Mutex<Sha256>>>,
+    /// Optional cooperative hard-cancel flag polled periodically during account/slot streaming so
+    /// stale-pivot abort or drop interrupts an in-flight mega-shard in milliseconds instead of
+    /// blocking for minutes (never latched into `staging_err_sink`).
+    hard_cancel: Option<&'a AtomicBool>,
 }
 
 impl ShardedFlatStateSource for SnapStagingShardedSource<'_> {
@@ -5973,11 +6001,16 @@ impl ShardedFlatStateSource for SnapStagingShardedSource<'_> {
         let verify_codes = self.verify_codes;
         let err_sink = self.staging_err_sink.clone();
         let commitment_out = self.code_commitment_out.clone();
+        let hard_cancel = self.hard_cancel;
         // Small thread-local L1 cache in front of the 16-bucket shared `VerifiedCodeSet`
         // avoids even uncontended `RwLock::read` for hot proxy/ERC-20 bytecodes.
         let mut local_verified: FxHashSet<H256> = FxHashSet::default();
+        let mut seen_accts: u32 = 0;
         let accounts: BulkAccountIter<'a> = Box::new(
             self.staging.iter_accounts_range(lo, hi).map(move |res| {
+                // Inspect and latch genuine staging errors BEFORE cooperative hard-cancellation
+                // so a real durability/I/O error (e.g. `PendingSyncFile::sync_data`) coinciding
+                // with a checkpoint is never masked by synthetic cancellation (P1-1).
                 let (acct_hash, account) = match res {
                     Ok(pair) => pair,
                     Err(sync_err) => {
@@ -5991,6 +6024,13 @@ impl ShardedFlatStateSource for SnapStagingShardedSource<'_> {
                         return Err(store_io_err(msg));
                     }
                 };
+                let check = (seen_accts & 0xfff) == 0;
+                seen_accts = seen_accts.wrapping_add(1);
+                if check && hard_cancel.is_some_and(|hc| hc.load(Ordering::Relaxed)) {
+                    return Err(StoreError::Custom(
+                        "background v6 shard build cancelled".into(),
+                    ));
+                }
                 if let Some(ref hasher_lock) = commitment_out
                     && account.code_hash != *EMPTY_KECCAK_HASH
                     && let Ok(mut hasher) = hasher_lock.lock()
@@ -6041,6 +6081,7 @@ impl ShardedFlatStateSource for SnapStagingShardedSource<'_> {
             Box::new(ErrorTrackingSlotOpener {
                 inner: StagingSlotOpener::new_read_only_for_range(self.staging, lo, hi),
                 staging_err_sink: self.staging_err_sink.clone(),
+                hard_cancel: self.hard_cancel,
             });
         Ok((accounts, opener))
     }
@@ -6096,6 +6137,9 @@ pub struct StreamingV6BulkCoordinator {
     bg_failed_attempts: Arc<AtomicUsize>,
     bg_abandoned_builds: Arc<AtomicUsize>,
     cancel: Arc<AtomicBool>,
+    /// Interrupts in-flight background `build_and_verify_shard` iterators within milliseconds on
+    /// stale-pivot abort / Drop (left `false` during polite pauses so in-flight shards complete).
+    hard_cancel: Arc<AtomicBool>,
     /// Speculative EthrexDB session error or background thread panic (safe to reset session).
     bg_session_err: Arc<AtomicBool>,
     /// Authoritative `SnapFlatStaging` compaction/durability/reader failure (MUST propagate fail-closed!).
@@ -6111,7 +6155,10 @@ pub struct StreamingV6BulkCoordinator {
 
 impl Drop for StreamingV6BulkCoordinator {
     fn drop(&mut self) {
+        // Publish `cancel` BEFORE `hard_cancel` so workers never observe hard-cancel with
+        // `cancel == false`.
         self.cancel.store(true, Ordering::Release);
+        self.hard_cancel.store(true, Ordering::Release);
         {
             let (lock, cvar) = &*self.work;
             if let Ok(mut q) = lock.lock() {
@@ -6158,6 +6205,7 @@ impl StreamingV6BulkCoordinator {
         bg_failed_attempts: &Arc<AtomicUsize>,
         bg_abandoned_builds: &Arc<AtomicUsize>,
         cancel: &Arc<AtomicBool>,
+        hard_cancel: &Arc<AtomicBool>,
         bg_session_err: &Arc<AtomicBool>,
         staging_err: &Arc<Mutex<Option<SyncError>>>,
         cycle_guard: &Arc<tokio::sync::OwnedRwLockReadGuard<()>>,
@@ -6210,6 +6258,7 @@ impl StreamingV6BulkCoordinator {
             let w_failed_attempts = Arc::clone(bg_failed_attempts);
             let w_abandoned_builds = Arc::clone(bg_abandoned_builds);
             let w_cancel = Arc::clone(cancel);
+            let w_hard_cancel = Arc::clone(hard_cancel);
             let w_session_err = Arc::clone(bg_session_err);
             let w_staging_err = Arc::clone(staging_err);
             // P0-1: Every worker thread owns a clone of the shared cycle-barrier read guard for
@@ -6318,6 +6367,7 @@ impl StreamingV6BulkCoordinator {
                                 shard_ranges: ranges,
                                 staging_err_sink: Some(Arc::clone(&w_staging_err)),
                                 code_commitment_out: Some(Arc::clone(&code_hasher)),
+                                hard_cancel: Some(w_hard_cancel.as_ref()),
                             };
                             let build_res =
                                 w_session.build_and_verify_shard(usize::from(byte_shard), &source);
@@ -6366,7 +6416,10 @@ impl StreamingV6BulkCoordinator {
                                         break;
                                     }
                                     w_failed_attempts.fetch_add(1, Ordering::Relaxed);
-                                    if !snapshot_stable || w_cancel.load(Ordering::Acquire) {
+                                    if !snapshot_stable
+                                        || w_cancel.load(Ordering::Acquire)
+                                        || w_hard_cancel.load(Ordering::Acquire)
+                                    {
                                         debug!(
                                             byte_shard,
                                             error = %err,
@@ -6427,6 +6480,7 @@ impl StreamingV6BulkCoordinator {
         let bg_failed_attempts = Arc::new(AtomicUsize::new(0));
         let bg_abandoned_builds = Arc::new(AtomicUsize::new(0));
         let cancel = Arc::new(AtomicBool::new(false));
+        let hard_cancel = Arc::new(AtomicBool::new(false));
         let bg_session_err = Arc::new(AtomicBool::new(false));
         let staging_err = Arc::new(Mutex::new(None));
         #[cfg(all(test, feature = "ethrexdb"))]
@@ -6442,6 +6496,7 @@ impl StreamingV6BulkCoordinator {
             &bg_failed_attempts,
             &bg_abandoned_builds,
             &cancel,
+            &hard_cancel,
             &bg_session_err,
             &staging_err,
             &cycle_guard,
@@ -6466,6 +6521,7 @@ impl StreamingV6BulkCoordinator {
             bg_failed_attempts,
             bg_abandoned_builds,
             cancel,
+            hard_cancel,
             bg_session_err,
             staging_err,
             bg_workers: actual_bg_workers,
@@ -6500,6 +6556,7 @@ impl StreamingV6BulkCoordinator {
             bg_failed_attempts: Arc::new(AtomicUsize::new(0)),
             bg_abandoned_builds: Arc::new(AtomicUsize::new(0)),
             cancel: Arc::new(AtomicBool::new(false)),
+            hard_cancel: Arc::new(AtomicBool::new(false)),
             bg_session_err: Arc::new(AtomicBool::new(false)),
             staging_err: Arc::new(Mutex::new(None)),
             bg_workers: 0,
@@ -6651,6 +6708,7 @@ impl StreamingV6BulkCoordinator {
             }
         }
         self.cancel.store(false, Ordering::Release);
+        self.hard_cancel.store(false, Ordering::Release);
         {
             let (lock, _) = &*self.work;
             if let Ok(mut q) = lock.lock() {
@@ -6669,6 +6727,7 @@ impl StreamingV6BulkCoordinator {
             &self.bg_failed_attempts,
             &self.bg_abandoned_builds,
             &self.cancel,
+            &self.hard_cancel,
             &self.bg_session_err,
             &self.staging_err,
             &cycle_guard,
@@ -6679,6 +6738,26 @@ impl StreamingV6BulkCoordinator {
         self.handles = handles;
         self._cycle_guard = Some(cycle_guard);
         Ok(())
+    }
+
+    /// Stop and join all background shard builder threads off the Tokio executor and release the
+    /// cycle-barrier read guard, keeping the underlying `V6ShardedBulkSession` and all pre-built
+    /// shard state intact for [`Self::finish`]. When `cancel_inflight` is `true` (stale-pivot
+    /// rotation, proactive pivot refresh, or fatal error), sets `hard_cancel` so any in-flight
+    /// mega-shard exits within milliseconds instead of blocking for minutes on a doomed pivot.
+    /// Propagates any authoritative `SnapFlatStaging` failure latched by a background worker
+    /// (P1-2 / P1-3).
+    pub async fn pause_or_abort_bg_workers_async(
+        &mut self,
+        cancel_inflight: bool,
+    ) -> Result<(), SyncError> {
+        if cancel_inflight {
+            // Publish `cancel` BEFORE `hard_cancel` so workers observing hard-cancel always see
+            // cancellation cleanly without tripping `bg_session_err`.
+            self.cancel.store(true, Ordering::Release);
+            self.hard_cancel.store(true, Ordering::Release);
+        }
+        self.pause_bg_workers_async().await
     }
 
     /// Stop and join all background shard builder threads off the Tokio executor and release the
@@ -6779,6 +6858,8 @@ impl StreamingV6BulkCoordinator {
     /// Synchronously stop background workers, release the staging session (immediately unlinking
     /// temporary `ethrexdb.dat.staging.*`), and release the cycle-barrier read guard.
     pub fn abort(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+        self.hard_cancel.store(true, Ordering::Release);
         self.stop_and_join_bg_workers();
         let _ = self.session.take();
         let _ = self._cycle_guard.take();
@@ -7189,6 +7270,7 @@ impl StreamingV6BulkCoordinator {
                             shard_ranges: ranges,
                             staging_err_sink: Some(Arc::clone(burst_staging_err_ref)),
                             code_commitment_out: None,
+                            hard_cancel: None,
                         };
                         loop {
                             if abort_flag.load(Ordering::Acquire) {
@@ -14986,5 +15068,53 @@ mod tests {
             .scan_slots_range(sibling_acct, H256::zero(), H256::repeat_byte(0xff))
             .expect("scan sibling");
         assert_eq!(got_sibling.len(), 128);
+    }
+
+    #[test]
+    fn sharded_source_hard_cancel_interrupts_without_latching_staging_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let st =
+            SnapFlatStaging::open_fresh(dir.path().join("staging")).expect("open fresh staging");
+        let mut acct_bytes = [0u8; 32];
+        acct_bytes[0] = 0x10;
+        let acct = H256::from(acct_bytes);
+        st.write_account_batch(1, vec![(acct, AccountState::default())])
+            .expect("write account");
+        st.write_storage_batch(1, vec![(acct, H256::from_low_u64_be(1), U256::from(42u64))])
+            .expect("write slot");
+        st.flush_all_overlays().expect("flush");
+
+        let store = ethrex_storage::Store::new(
+            "hard_cancel_sharded_source_test",
+            ethrex_storage::EngineType::InMemory,
+        )
+        .expect("store");
+        let err_sink: Arc<Mutex<Option<SyncError>>> = Arc::new(Mutex::new(None));
+        let hard_cancel = AtomicBool::new(true);
+        let source = SnapStagingShardedSource {
+            staging: &st,
+            target_store: &store,
+            verified_codes: Arc::new(VerifiedCodeSet::new()),
+            verify_codes: false,
+            shard_ranges: shard_ranges_256(),
+            staging_err_sink: Some(Arc::clone(&err_sink)),
+            code_commitment_out: None,
+            hard_cancel: Some(&hard_cancel),
+        };
+        let (mut accts, mut opener) = source.open_shard(0x10, 0x10, 0x10).expect("open shard");
+        let acct_err = accts
+            .next()
+            .expect("account item")
+            .expect_err("hard_cancel must interrupt account stream");
+        assert!(acct_err.to_string().contains("cancelled"));
+        let slot_err = opener
+            .open_slots(acct)
+            .err()
+            .expect("hard_cancel must interrupt open_slots");
+        assert!(slot_err.to_string().contains("cancelled"));
+        assert!(
+            err_sink.lock().expect("lock").is_none(),
+            "hard_cancel must never latch an authoritative staging_err_sink error"
+        );
     }
 }

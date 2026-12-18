@@ -3488,8 +3488,20 @@ fn prune_recovery_bookkeeping(
     escalated_on_current_pivot.retain(|acct| is_live(acct));
 }
 
-/// Bounded mid-bulk healing drain shared between post-reconciliation saturation checks (P1-3) and
-/// post-round saturation / 3-retry transfer checks (P1-4). Returns `(drained_any, went_stale)`.
+/// Maximum wall-clock seconds spent in a single saturation-triggered mid-bulk recovery flush so
+/// slow/broken trie-node peers can never monopolize a fresh pivot window and starve
+/// `GetStorageRanges` bulk work (P1-6).
+const MID_BULK_HEAL_MAX_SECONDS: u64 = 60;
+
+/// Cooperative wall-clock deadline passed to `heal_flat_storage` when draining post-rotation
+/// `deferred_delta_heal` contracts on a freshly rotated pivot (`< PROACTIVE_STORAGE_PIVOT_MAX_AGE_SECS`)
+/// before entering bulk storage, clearing `healed_accounts` so all 256 byte-shards unblock for
+/// overlapped EthrexDB v6 builds. Any final escalation clear/compaction finishes cleanly afterwards.
+const POST_ROTATION_DELTA_UNBLOCK_MAX_SECONDS: u64 = 90;
+
+/// Bounded mid-bulk healing drain shared between post-reconciliation saturation / post-rotation
+/// delta-unblock checks (P1-3) and post-round saturation / 3-retry transfer checks (P1-4).
+/// Returns `(drained_any, went_stale)`.
 #[allow(clippy::too_many_arguments)]
 async fn run_mid_bulk_healing_flush(
     pivot_header: &BlockHeader,
@@ -3503,6 +3515,8 @@ async fn run_mid_bulk_healing_flush(
     peers: &mut PeerHandler,
     global_storage_leafs_healed: &mut u64,
     heal_timings: &mut FlatHealingTimings,
+    max_seconds: u64,
+    reason: &'static str,
 ) -> Result<(bool, bool), SyncError> {
     if !storage_accounts.has_pending_healed_accounts() {
         return Ok((false, false));
@@ -3530,19 +3544,18 @@ async fn run_mid_bulk_healing_flush(
             no_escalate.insert(acct);
         }
     }
+    let flush_t0 = Instant::now();
     info!(
+        reason,
         healed_accounts = before_healed,
         has_overflow = storage_accounts.has_healed_overflow(),
         post_heal_deferred = storage_accounts.post_heal_deferred_count,
         pivot = pivot_header.number,
-        "Recovery set saturated during sliding-window bulk storage; running bounded mid-bulk healing drain"
+        max_seconds,
+        "Running bounded mid-bulk storage healing drain before bulk storage"
     );
-    /// Maximum wall-clock seconds spent in a single mid-bulk recovery flush so slow/broken
-    /// trie-node peers can never monopolize a fresh pivot window and starve `GetStorageRanges`
-    /// bulk work (P1-6).
-    const MID_BULK_HEAL_MAX_SECONDS: u64 = 60;
     let mid_bulk_deadline = calculate_staleness_timestamp(pivot_header.timestamp)
-        .min(current_unix_time().saturating_add(MID_BULK_HEAL_MAX_SECONDS));
+        .min(current_unix_time().saturating_add(max_seconds));
     let heal_res = heal_flat_storage(
         pivot_header.state_root,
         staging,
@@ -3663,7 +3676,17 @@ async fn run_mid_bulk_healing_flush(
         escalated_on_current_pivot,
     );
     // P2-4: Recheck pivot freshness after refill/spill disk work before returning.
-    Ok((drained, went_stale || block_is_stale(pivot_header)))
+    let stale_after = went_stale || block_is_stale(pivot_header);
+    info!(
+        reason,
+        before_healed,
+        after_healed = storage_accounts.healed_accounts.len(),
+        drained,
+        went_stale = stale_after,
+        elapsed_ms = u64::try_from(flush_t0.elapsed().as_millis()).unwrap_or(u64::MAX),
+        "Finished bounded mid-bulk storage healing drain"
+    );
+    Ok((drained, stale_after))
 }
 
 /// Direct EthrexDB Snap/1 sync pipeline:
@@ -4114,12 +4137,16 @@ async fn snap1_ethrexdb_direct_sync(
     let mut pivot_refreshed = !single_pivot;
     let mut roots_fresh_for_current_pivot = single_pivot;
     let mut last_round_pivot_went_stale = false;
+    let mut proactive_refresh_attempted = false;
+    let mut pivot_rotated_in_cycle = false;
+    let mut pending_post_rotation_delta_unblock = false;
     let mut v6_stream: Option<Box<StreamingV6BulkCoordinator>> = None;
     while !disk_cursor.is_exhausted() || !storage_accounts.accounts_with_storage_root.is_empty() {
         let is_stale = block_is_stale(pivot_header) || last_round_pivot_went_stale;
         let proactive_entry_refresh = !is_stale
             && history.is_none()
-            && storage_attempts == 0
+            && !proactive_refresh_attempted
+            && !pivot_rotated_in_cycle
             && pivot_needs_proactive_storage_refresh(pivot_header, current_unix_time());
         if is_stale {
             if let Err(err) = await_pending_history_ready(
@@ -4181,6 +4208,7 @@ async fn snap1_ethrexdb_direct_sync(
                     }
                     *pivot_header = new_pivot;
                     pivot_refreshed = true;
+                    pivot_rotated_in_cycle = true;
                     roots_fresh_for_current_pivot = false;
                     // P2-1: Clear the previous pivot's stale-round latch immediately after
                     // installing the new pivot so a subsequent bounded recovery flush does not
@@ -4193,6 +4221,25 @@ async fn snap1_ethrexdb_direct_sync(
                 }
             }
         } else if proactive_entry_refresh {
+            proactive_refresh_attempted = true;
+            // Commit the first durable manifest before attempting a fallible proactive pivot
+            // refresh so a refresh failure can never discard staged accounts and storage (P1-1).
+            if !manifest_saved {
+                if let Err(err) = save_flat_staging_progress(
+                    &staging,
+                    datadir,
+                    genesis_hash,
+                    pivot_header,
+                    &mut storage_accounts,
+                    true,
+                )
+                .await
+                {
+                    let _ = bg_codes.cancel_and_drain().await;
+                    return Err(err);
+                }
+                manifest_saved = true;
+            }
             match try_proactive_pre_storage_pivot_refresh(
                 pivot_header,
                 peers,
@@ -4209,6 +4256,7 @@ async fn snap1_ethrexdb_direct_sync(
                         (*old_stream).abort_async().await;
                     }
                     pivot_refreshed = true;
+                    pivot_rotated_in_cycle = true;
                     roots_fresh_for_current_pivot = false;
                 }
                 Ok(false) => {}
@@ -4534,13 +4582,25 @@ async fn snap1_ethrexdb_direct_sync(
                         "storage roots spill I/O error during reconcile: {err}"
                     )));
                 }
+                let post_rotation_delta_unblock = should_flush_post_rotation_delta_heal(
+                    skip_pre_bulk_recovery_once,
+                    disk_cursor.is_exhausted(),
+                    deferred_delta_heal,
+                    storage_accounts.has_pending_healed_accounts(),
+                    pivot_header,
+                    current_unix_time(),
+                );
                 if !skip_pre_bulk_recovery_once
-                    && (storage_accounts.healed_accounts.len()
-                        >= crate::sync::storage_ingest::MAX_BULK_HEALED_CAP
+                    && (post_rotation_delta_unblock
+                        || storage_accounts.healed_accounts.len()
+                            >= crate::sync::storage_ingest::MAX_BULK_HEALED_CAP
                         || storage_accounts.post_heal_deferred_count
                             >= crate::sync::storage_ingest::MAX_POST_HEAL_DEFERRED_ACCOUNTS)
                 {
                     pending_mid_bulk_healing_flush = true;
+                    if post_rotation_delta_unblock {
+                        pending_post_rotation_delta_unblock = true;
+                    }
                 }
                 info!(
                     pivot = pivot_header.number,
@@ -4608,11 +4668,20 @@ async fn snap1_ethrexdb_direct_sync(
             if !block_is_stale(pivot_header) {
                 skip_pre_bulk_recovery_once = false;
                 pending_mid_bulk_healing_flush = false;
+                pending_post_rotation_delta_unblock = false;
             }
         } else if pending_mid_bulk_healing_flush
             && storage_accounts.has_pending_healed_accounts()
             && !block_is_stale(pivot_header)
         {
+            let (flush_max_secs, flush_reason) = if pending_post_rotation_delta_unblock {
+                (
+                    POST_ROTATION_DELTA_UNBLOCK_MAX_SECONDS,
+                    "post_rotation_delta_unblock",
+                )
+            } else {
+                (MID_BULK_HEAL_MAX_SECONDS, "recovery_set_saturated")
+            };
             match run_mid_bulk_healing_flush(
                 pivot_header,
                 &staging,
@@ -4625,6 +4694,8 @@ async fn snap1_ethrexdb_direct_sync(
                 peers,
                 &mut global_storage_leafs_healed,
                 &mut heal_timings,
+                flush_max_secs,
+                flush_reason,
             )
             .await
             {
@@ -4636,10 +4707,11 @@ async fn snap1_ethrexdb_direct_sync(
                         skip_pre_bulk_recovery_once = true;
                     }
                     // P1-6: Always yield back to the bulk feeder after spending up to
-                    // `MID_BULK_HEAL_MAX_SECONDS` on a fresh pivot so broken trie-node peers can
+                    // `flush_max_secs` on a fresh pivot so broken trie-node peers can
                     // never monopolize successive pivot windows (re-arms automatically if bulk
                     // hits saturation again).
                     pending_mid_bulk_healing_flush = false;
+                    pending_post_rotation_delta_unblock = false;
                 }
                 Err(err) => {
                     let _ = bg_codes.cancel_and_drain().await;
@@ -4711,7 +4783,14 @@ async fn snap1_ethrexdb_direct_sync(
         } else {
             CleanEmptyScope::None
         };
-        if roots_fresh_for_current_pivot && !block_is_stale(pivot_header) {
+        let defer_v6_for_proactive_refresh = history.is_some()
+            && !proactive_refresh_attempted
+            && !pivot_rotated_in_cycle
+            && pivot_needs_proactive_storage_refresh(pivot_header, current_unix_time());
+        if roots_fresh_for_current_pivot
+            && !block_is_stale(pivot_header)
+            && !defer_v6_for_proactive_refresh
+        {
             if v6_stream
                 .as_ref()
                 .is_some_and(|s| s.pivot_state_root() != pivot_header.state_root)
@@ -4771,11 +4850,12 @@ async fn snap1_ethrexdb_direct_sync(
             deferral_mode,
             replace_existing,
             initial_clean_empty,
-            Some(PendingHistoryBridge::new(
-                &mut history,
-                block_sync_state,
-                &mut history_gate_tx,
-            )),
+            Some(
+                PendingHistoryBridge::new(&mut history, block_sync_state, &mut history_gate_tx)
+                    .with_break_on_ready_if_proactive(
+                        !proactive_refresh_attempted && !pivot_rotated_in_cycle,
+                    ),
+            ),
             v6_stream.as_deref_mut(),
         )
         .await
@@ -4837,6 +4917,8 @@ async fn snap1_ethrexdb_direct_sync(
                         peers,
                         &mut global_storage_leafs_healed,
                         &mut heal_timings,
+                        MID_BULK_HEAL_MAX_SECONDS,
+                        "recovery_set_saturated",
                     )
                     .await
                     {
@@ -4850,6 +4932,7 @@ async fn snap1_ethrexdb_direct_sync(
                             // recovery invocation so one saturation event never triggers two
                             // consecutive 60-second healing attempts back-to-back!
                             pending_mid_bulk_healing_flush = false;
+                            pending_post_rotation_delta_unblock = false;
                         }
                         Err(err) => {
                             let _ = bg_codes.cancel_and_drain().await;
@@ -4857,14 +4940,19 @@ async fn snap1_ethrexdb_direct_sync(
                         }
                     }
                 }
+                if round_stats.history_ready_for_proactive_refresh {
+                    storage_attempts = storage_attempts.saturating_sub(1);
+                }
                 let cursor_advanced = disk_cursor.position() != cursor_before;
                 // P1-2: Count durable work (slots, completed/reused accounts, disk cursor
-                // advancement, or recovery-flush drain) as progress — NEVER repeated deferrals!
+                // advancement, recovery-flush drain, or planned proactive history-ready break)
+                // as progress — NEVER repeated deferrals!
                 let made_progress = round_stats.slots_downloaded > 0
                     || round_stats.accounts_completed > 0
                     || round_stats.accounts_reused > 0
                     || cursor_advanced
-                    || flush_drained_healed;
+                    || flush_drained_healed
+                    || round_stats.history_ready_for_proactive_refresh;
                 if made_progress {
                     consecutive_no_progress_rounds = 0;
                 } else {
@@ -8837,16 +8925,47 @@ fn can_start_storage_download(single_pivot: bool, pivot: &BlockHeader) -> bool {
 /// retention window, avoiding immediate mass-stale cohort resets and extra pivot cycles.
 const PROACTIVE_STORAGE_PIVOT_MAX_AGE_SECS: u64 = 420;
 
-fn pivot_needs_proactive_storage_refresh(pivot_header: &BlockHeader, now: u64) -> bool {
+pub(crate) fn pivot_needs_proactive_storage_refresh(pivot_header: &BlockHeader, now: u64) -> bool {
     let half_window = staleness_window() / 2;
     let max_age = PROACTIVE_STORAGE_PIVOT_MAX_AGE_SECS.min(half_window);
     max_age > 0 && now.saturating_sub(pivot_header.timestamp) >= max_age
 }
 
+/// Minimum remaining seconds before pivot staleness required to run the optional bounded
+/// post-rotation `deferred_delta_heal` unblock flush (on Mainnet `staleness_window() = 1536s`,
+/// a freshly rotated pivot starts `~300s` old from `PIVOT_DISTANCE = 25` plus `~120s` state
+/// healing = `~420–450s` old, leaving `~1,100s` > `600s` remaining).
+const POST_ROTATION_DELTA_UNBLOCK_MIN_REMAINING_SECS: u64 = 600;
+
+/// Returns `true` when post-rotation flat state healing produced deferred delta-heal contracts on
+/// a freshly rotated pivot with ample remaining staleness headroom (`>= 600s` on Mainnet, or half
+/// the window on short test windows) while unscanned bulk storage shards remain on disk. Draining
+/// those contracts immediately (bounded by [`POST_ROTATION_DELTA_UNBLOCK_MAX_SECONDS`]) clears
+/// `healed_accounts` before opening `StreamingV6BulkCoordinator`, unblocking all 256 byte-shards
+/// for overlapped background builds instead of masking ~85% of shards until post-storage healing.
+fn should_flush_post_rotation_delta_heal(
+    skip_pre_bulk_recovery_once: bool,
+    disk_cursor_exhausted: bool,
+    deferred_delta_heal: usize,
+    has_pending_healed_accounts: bool,
+    pivot_header: &BlockHeader,
+    now: u64,
+) -> bool {
+    let window = staleness_window();
+    let min_remaining = POST_ROTATION_DELTA_UNBLOCK_MIN_REMAINING_SECS.min(window / 2);
+    let remaining = calculate_staleness_timestamp(pivot_header.timestamp).saturating_sub(now);
+    !skip_pre_bulk_recovery_once
+        && !disk_cursor_exhausted
+        && deferred_delta_heal > 0
+        && has_pending_healed_accounts
+        && !block_is_stale(pivot_header)
+        && remaining >= min_remaining
+}
+
 /// Short independent deadline for best-effort proactive pre-storage pivot discovery so a
 /// sluggish or unadvanced consensus head can never stall bulk storage download or expire the
-/// existing fresh pivot.
-const PROACTIVE_PIVOT_REFRESH_TIMEOUT: Duration = Duration::from_secs(20);
+/// existing fresh pivot, while allowing 2–3 normal 12s Mainnet slot-tick retries during commit.
+const PROACTIVE_PIVOT_REFRESH_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// Best-effort proactive pivot refresh before entering bulk storage download.
 /// Candidate discovery + header fetching runs under [`PROACTIVE_PIVOT_REFRESH_TIMEOUT`] with
@@ -8862,6 +8981,16 @@ async fn try_proactive_pre_storage_pivot_refresh(
     pending_storage_accounts: usize,
     reused_storage_accounts: u64,
 ) -> Result<bool, SyncError> {
+    // Bound best-effort discovery by remaining pivot freshness so a pivot near staleness never
+    // expires during proactive discovery and triggers a spurious sync-cycle retry instead of
+    // handing off cleanly to ordinary stale-pivot rotation.
+    let remaining_fresh_secs =
+        calculate_staleness_timestamp(pivot_header.timestamp).saturating_sub(current_unix_time());
+    if remaining_fresh_secs <= 5 {
+        return Ok(false);
+    }
+    let bounded_timeout = PROACTIVE_PIVOT_REFRESH_TIMEOUT
+        .min(Duration::from_secs(remaining_fresh_secs.saturating_sub(5)));
     try_proactive_pre_storage_pivot_refresh_with_timeout(
         pivot_header,
         peers,
@@ -8869,7 +8998,7 @@ async fn try_proactive_pre_storage_pivot_refresh(
         diagnostics,
         pending_storage_accounts,
         reused_storage_accounts,
-        PROACTIVE_PIVOT_REFRESH_TIMEOUT,
+        bounded_timeout,
     )
     .await
 }
@@ -10616,6 +10745,85 @@ mod block_sync_state_tests {
         assert!(!is_benign_proactive_refresh_error(
             &SyncError::PeerHandler(crate::peer_handler::PeerHandlerError::BlockHeaders),
             &stale_live
+        ));
+    }
+
+    #[test]
+    fn post_rotation_delta_unblock_policy_requires_fresh_pivot_and_remaining_cursor() {
+        let now = current_unix_time();
+        let window = staleness_window();
+        let fresh_pivot = BlockHeader {
+            timestamp: now.saturating_sub(30),
+            ..Default::default()
+        };
+        // A freshly rotated Mainnet pivot (`PIVOT_DISTANCE = 25` -> 300s + ~130s state heal =
+        // 430s old, leaving ~1106s >= 600s remaining) MUST still trigger the unblock flush.
+        let post_heal_rotated_pivot = BlockHeader {
+            timestamp: now.saturating_sub(450.min(window / 3)),
+            ..Default::default()
+        };
+        // A pivot with less than `min(600s, window / 2)` remaining must NOT trigger the flush.
+        let low_headroom_pivot = BlockHeader {
+            timestamp: now.saturating_sub(window.saturating_sub(
+                POST_ROTATION_DELTA_UNBLOCK_MIN_REMAINING_SECS.min(window / 2) / 2,
+            )),
+            ..Default::default()
+        };
+        assert!(should_flush_post_rotation_delta_heal(
+            false,
+            false,
+            1_200,
+            true,
+            &fresh_pivot,
+            now,
+        ));
+        assert!(should_flush_post_rotation_delta_heal(
+            false,
+            false,
+            2_394,
+            true,
+            &post_heal_rotated_pivot,
+            now,
+        ));
+        assert!(!should_flush_post_rotation_delta_heal(
+            true,
+            false,
+            1_200,
+            true,
+            &fresh_pivot,
+            now,
+        ));
+        assert!(!should_flush_post_rotation_delta_heal(
+            false,
+            true,
+            1_200,
+            true,
+            &fresh_pivot,
+            now,
+        ));
+        assert!(!should_flush_post_rotation_delta_heal(
+            false,
+            false,
+            0,
+            true,
+            &fresh_pivot,
+            now,
+        ));
+        assert!(!should_flush_post_rotation_delta_heal(
+            false,
+            false,
+            1_200,
+            false,
+            &fresh_pivot,
+            now,
+        ));
+        assert!(!should_flush_post_rotation_delta_heal(
+            false,
+            false,
+            1_200,
+            true,
+            &low_headroom_pivot,
+            now,
         ));
     }
 
