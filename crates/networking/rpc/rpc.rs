@@ -855,8 +855,9 @@ pub struct BlockWorkerChannel {
 }
 
 impl BlockWorkerChannel {
-    #[cfg(any(test, feature = "test-utils"))]
-    pub(crate) fn closed_for_test() -> Self {
+    /// Creates an inert closed channel for read-only RPC replicas that never execute or import
+    /// blocks and therefore spawn zero writer/executor/prewarm background threads.
+    pub fn closed_read_only() -> Self {
         let (sender, rx) = unbounded_channel::<(TaskTrackerToken, BlockWorkerMessage)>();
         drop(rx);
         Self {
@@ -868,6 +869,11 @@ impl BlockWorkerChannel {
             prewarm_gate: Arc::new(std::sync::Mutex::new(0)),
             prewarm_cancel: None,
         }
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    pub(crate) fn closed_for_test() -> Self {
+        Self::closed_read_only()
     }
 
     pub(crate) fn log_drain(&self) -> &ethrex_blockchain::DeferredLogDrainHandle {
@@ -1085,6 +1091,29 @@ pub struct NodeData {
     pub client_version: ClientVersion,
     /// Extra data included in mined blocks.
     pub extra_data: Bytes,
+}
+
+impl NodeData {
+    /// Creates inert node identity metadata for read-only RPC replicas running without P2P or
+    /// Auth-RPC.
+    pub fn read_only(client_version: ClientVersion) -> Self {
+        let node = ethrex_p2p::types::Node::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            0,
+            0,
+            ethrex_common::H512::zero(),
+        );
+        let shared_local_node = Arc::new(std::sync::RwLock::new(ethrex_p2p::types::LocalNode {
+            node,
+            record: ethrex_p2p::types::NodeRecord::default(),
+        }));
+        Self {
+            jwt_secret: Bytes::new(),
+            shared_local_node,
+            client_version,
+            extra_data: Bytes::new(),
+        }
+    }
 }
 
 /// Trait for implementing JSON-RPC method handlers.
@@ -3139,6 +3168,40 @@ pub(crate) fn batch_proof_keys_error(requests: &[RpcRequest]) -> Option<RpcErr> 
 /// its buffered bytes indefinitely.
 pub(crate) const PUBLIC_BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
+async fn parse_public_http_request(
+    request: Request,
+) -> Result<Result<RpcRequestWrapper, serde_json::Error>, Box<Response>> {
+    let body = match timeout(PUBLIC_BODY_READ_TIMEOUT, Bytes::from_request(request, &())).await {
+        Ok(Ok(body)) => body,
+        Ok(Err(rejection)) => return Err(Box::new(rejection.into_response())),
+        Err(_) => {
+            let error = RpcErr::InvalidRequest(format!(
+                "request body not received within {} seconds",
+                PUBLIC_BODY_READ_TIMEOUT.as_secs_f64()
+            ));
+            return Err(Box::new(json_http_response(
+                StatusCode::REQUEST_TIMEOUT,
+                null_id_error_bytes(error),
+            )));
+        }
+    };
+    let parsed = match std::str::from_utf8(&body) {
+        Ok(text) => serde_json::from_str::<RpcRequestWrapper>(text),
+        // The rejection a `String` body gets, as before.
+        Err(error) => {
+            return Err(Box::new(
+                (
+                    StatusCode::BAD_REQUEST,
+                    format!("Request body didn't contain valid UTF-8: {error}"),
+                )
+                    .into_response(),
+            ));
+        }
+    };
+    drop(body);
+    Ok(parsed)
+}
+
 /// Serves a public HTTP request. The body is taken as the bytes hyper read, checked to be
 /// UTF-8 in place, parsed, and dropped before any method runs: the parsed requests own
 /// what they need.
@@ -3146,33 +3209,228 @@ pub(crate) async fn handle_http_request(
     State(service_context): State<Arc<RpcApiContext>>,
     request: Request,
 ) -> Response {
-    let body = match timeout(PUBLIC_BODY_READ_TIMEOUT, Bytes::from_request(request, &())).await {
-        Ok(Ok(body)) => body,
-        Ok(Err(rejection)) => return rejection.into_response(),
-        Err(_) => {
-            let error = RpcErr::InvalidRequest(format!(
-                "request body not received within {} seconds",
-                PUBLIC_BODY_READ_TIMEOUT.as_secs_f64()
-            ));
-            return json_http_response(StatusCode::REQUEST_TIMEOUT, null_id_error_bytes(error));
-        }
+    let parsed = match parse_public_http_request(request).await {
+        Ok(parsed) => parsed,
+        Err(response) => return *response,
     };
-    let parsed = match std::str::from_utf8(&body) {
-        Ok(text) => serde_json::from_str::<RpcRequestWrapper>(text),
-        // The rejection a `String` body gets, as before.
-        Err(error) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                format!("Request body didn't contain valid UTF-8: {error}"),
-            )
-                .into_response();
-        }
-    };
-    drop(body);
     json_http_response_bytes(
         StatusCode::OK,
         serve_public_body(&service_context, parsed).await,
     )
+}
+
+/// Serves an HTTP JSON-RPC request on a strictly read-only replica reusing the zero-clone
+/// `dispatch_public_request` fast path while failing closed (`-32601`) before dispatch for any
+/// method rejected by `is_allowed_method`.
+pub async fn serve_read_only_http_request(
+    context: &RpcApiContext,
+    request: Request,
+    is_allowed_method: fn(&str) -> bool,
+) -> Response {
+    let (response, _) =
+        serve_read_only_http_request_with(request, || context, |ctx| *ctx, is_allowed_method).await;
+    response
+}
+
+/// Like [`serve_read_only_http_request`], but reads, parses, and validates the HTTP JSON-RPC
+/// envelope BEFORE calling `load_context` so slow or malformed clients cannot pin a retired
+/// storage generation, and returns the loaded handle so callers retain explicit ownership.
+pub async fn serve_read_only_http_request_with<H, F, G>(
+    request: Request,
+    load_context: F,
+    context_ref: G,
+    is_allowed_method: fn(&str) -> bool,
+) -> (Response, Option<H>)
+where
+    F: FnOnce() -> H,
+    G: Fn(&H) -> &RpcApiContext,
+{
+    let parsed = match parse_public_http_request(request).await {
+        Ok(parsed) => parsed,
+        Err(response) => return (*response, None),
+    };
+    let Ok(wrapper) = parsed else {
+        const PARSE_ERROR_JSON: &[u8] =
+            br#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error: invalid JSON request body"}}"#;
+        return (
+            json_http_response(StatusCode::OK, PARSE_ERROR_JSON.to_vec()),
+            None,
+        );
+    };
+    if let Some(err) = validate_batch(&wrapper) {
+        let bytes: ResponseBytes = serde_json::to_vec(&err).unwrap_or_default().into();
+        return (json_http_response_bytes(StatusCode::OK, bytes), None);
+    }
+    let handle = load_context();
+    let bytes = serve_read_only_wrapper(context_ref(&handle), wrapper, is_allowed_method).await;
+    (
+        json_http_response_bytes(StatusCode::OK, bytes),
+        Some(handle),
+    )
+}
+
+async fn serve_read_only_wrapper(
+    context: &RpcApiContext,
+    wrapper: RpcRequestWrapper,
+    is_allowed_method: fn(&str) -> bool,
+) -> ResponseBytes {
+    match wrapper {
+        RpcRequestWrapper::Single(request) => {
+            serve_read_only_request(&request, context, is_allowed_method).await
+        }
+        RpcRequestWrapper::Multiple(requests) => {
+            serve_batch(requests, |request| async move {
+                serve_read_only_request(&request, context, is_allowed_method).await
+            })
+            .await
+        }
+    }
+}
+
+async fn serve_read_only_request(
+    request: &RpcRequest,
+    context: &RpcApiContext,
+    is_allowed_method: fn(&str) -> bool,
+) -> ResponseBytes {
+    if !is_allowed_method(&request.method) {
+        return response_parts(
+            &request.id,
+            Err(RpcErr::MethodNotFound(format!(
+                "method {} is not allowed on a read-only RPC replica",
+                request.method
+            ))),
+        );
+    }
+    if let Err(err) = public_namespace(request, context) {
+        return response_parts(&request.id, Err(err));
+    }
+    match check_read_only_by_hash_canonical_guard(request, context) {
+        Ok(true) => {
+            return response_parts::<RpcErr>(
+                &request.id,
+                Ok(RpcOutput::Raw(Bytes::from_static(b"null"))),
+            );
+        }
+        Ok(false) => {}
+        Err(err) => return response_parts(&request.id, Err(err)),
+    }
+    if let Err(err) = enforce_read_only_require_canonical(request, context) {
+        return response_parts(&request.id, Err(err));
+    }
+    if request.method == "eth_syncing" && context.syncer.is_none() {
+        return response_parts::<RpcErr>(
+            &request.id,
+            Ok(RpcOutput::Raw(Bytes::from_static(b"false"))),
+        );
+    }
+    if request.method == "net_peerCount" && context.peer_handler.is_none() {
+        return response_parts::<RpcErr>(
+            &request.id,
+            Ok(RpcOutput::Raw(Bytes::from_static(b"\"0x0\""))),
+        );
+    }
+    serve_public_request(request, context).await
+}
+
+/// Enforces EIP-1898 `requireCanonical: true` on read-only replicas BEFORE dispatch so a
+/// canonical-only query specifying a noncanonical sibling or a block above the verified read-only
+/// head ceiling is rejected cleanly instead of resolving directly by hash.
+fn enforce_read_only_require_canonical(
+    request: &RpcRequest,
+    context: &RpcApiContext,
+) -> Result<(), RpcErr> {
+    let Some(params) = &request.params else {
+        return Ok(());
+    };
+    for raw in params {
+        let text = raw.get();
+        // Inspect every JSON object parameter so legally escaped keys (e.g. `\u0072equireCanonical`)
+        // are decoded and enforced identically to plain ASCII keys.
+        if !text.trim_start().starts_with('{') {
+            continue;
+        }
+        let Ok(Value::Object(map)) = serde_json::from_str::<Value>(text) else {
+            continue;
+        };
+        let Some(req_canon) = map.get("requireCanonical") else {
+            continue;
+        };
+        let Some(require_canonical) = req_canon.as_bool() else {
+            return Err(RpcErr::BadParams(
+                "EIP-1898 `requireCanonical` must be a boolean".to_string(),
+            ));
+        };
+        if !require_canonical {
+            continue;
+        }
+        if let Some(hash_str) = map.get("blockHash").and_then(Value::as_str)
+            && let Ok(block_hash) = hash_str.parse::<ethrex_common::H256>()
+        {
+            let is_canonical = match context.storage.get_block_number_sync(block_hash)? {
+                Some(number) => {
+                    context.storage.get_canonical_block_hash_sync(number)? == Some(block_hash)
+                }
+                None => false,
+            };
+            if !is_canonical {
+                return Err(RpcErr::ServerError(format!(
+                    "block {block_hash:#x} is not part of the canonical chain"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Guards all height-resolving transaction/count RPC methods (both `*ByHash*` and the
+/// `*ByNumber*` aliases that also accept `BlockIdentifierOrHash::Hash`) on read-only replicas so
+/// a stored noncanonical sibling hash (or a block above the verified read-only head ceiling)
+/// returns `null` rather than falling back to the canonical block at that height and attributing
+/// another block's transaction or count to the supplied hash.
+///
+/// Parses using the real handler's `RpcHandler::parse` so invalid parameter counts or formats
+/// continue returning the exact `-32602` error. Returns `Ok(true)` when the replica should answer
+/// `null` directly.
+fn check_read_only_by_hash_canonical_guard(
+    request: &RpcRequest,
+    context: &RpcApiContext,
+) -> Result<bool, RpcErr> {
+    let block_hash = match request.method.as_str() {
+        "eth_getTransactionByBlockHashAndIndex" => {
+            GetTransactionByBlockHashAndIndexRequest::parse(&request.params)?.block
+        }
+        "eth_getRawTransactionByBlockHashAndIndex"
+        | "eth_getRawTransactionByBlockNumberAndIndex" => {
+            match GetRawTransactionByBlockAndIndex::parse(&request.params)?.block {
+                crate::types::block_identifier::BlockIdentifierOrHash::Hash(hash) => hash,
+                crate::types::block_identifier::BlockIdentifierOrHash::Identifier(_) => {
+                    return Ok(false);
+                }
+            }
+        }
+        "eth_getBlockTransactionCountByHash" | "eth_getBlockTransactionCountByNumber" => {
+            match GetBlockTransactionCountRequest::parse(&request.params)?.block {
+                crate::types::block_identifier::BlockIdentifierOrHash::Hash(hash) => hash,
+                crate::types::block_identifier::BlockIdentifierOrHash::Identifier(_) => {
+                    return Ok(false);
+                }
+            }
+        }
+        "eth_getUncleCountByBlockHash" | "eth_getUncleCountByBlockNumber" => {
+            match GetUncleCountRequest::parse(&request.params)?.block {
+                crate::types::block_identifier::BlockIdentifierOrHash::Hash(hash) => hash,
+                crate::types::block_identifier::BlockIdentifierOrHash::Identifier(_) => {
+                    return Ok(false);
+                }
+            }
+        }
+        _ => return Ok(false),
+    };
+    let is_canonical = match context.storage.get_block_number_sync(block_hash)? {
+        Some(number) => context.storage.get_canonical_block_hash_sync(number)? == Some(block_hash),
+        None => false,
+    };
+    Ok(!is_canonical)
 }
 
 /// The response to a public request body (one request or a batch), parsed or not.

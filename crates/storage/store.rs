@@ -4694,6 +4694,10 @@ pub struct Store {
     /// opportunistic read-path write backfills, and shutdown flushes; paired with
     /// [`crate::ReadOnlyBackend`] so all mutations fail closed.
     read_only: bool,
+    /// Canonical block-number visibility ceiling for read-only mounts (`u64::MAX` on writable
+    /// stores and during startup hydration; set to the verified durable head height once
+    /// `open_read_only_inner` commits `latest_block_header`).
+    read_only_head_ceiling: Arc<AtomicU64>,
     /// Chain configuration (fork schedule, chain ID, etc.).
     chain_config: Arc<ChainConfig>,
     /// Cache for trie nodes from recent blocks.
@@ -5196,6 +5200,128 @@ impl ReadOnlyDatadirLock {
             ))),
         }
     }
+
+    /// Strict zero-mutation variant: opens an ALREADY-EXISTING regular `.ethrex_datadir.lock`
+    /// file strictly `O_RDONLY`, verifies the opened descriptor's file type and identity match
+    /// the regular directory entry (rejecting missing files, symlinks, and mid-open replacements),
+    /// acquires `LOCK_SH`, and re-verifies both the directory and lock-entry identities under the
+    /// held lock. Never creates or modifies any file in `datadir`.
+    pub(crate) fn try_acquire_shared_existing_only(datadir: &Path) -> Result<Self, StoreError> {
+        let dir_meta_before = std::fs::metadata(datadir).map_err(|err| {
+            StoreError::Custom(format!(
+                "failed to stat datadir {}: {err}",
+                datadir.display()
+            ))
+        })?;
+        let lock_path = datadir.join(DATADIR_LOCK_FILENAME);
+        let entry_meta = std::fs::symlink_metadata(&lock_path).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                StoreError::Custom(format!(
+                    "datadir {} is missing {} (strict read-only mode refuses to create it)",
+                    datadir.display(),
+                    DATADIR_LOCK_FILENAME
+                ))
+            } else {
+                StoreError::Custom(format!(
+                    "failed to stat datadir lock {}: {err}",
+                    lock_path.display()
+                ))
+            }
+        })?;
+        if !entry_meta.file_type().is_file() {
+            return Err(StoreError::Custom(format!(
+                "datadir lock {} must be a regular file (refusing non-regular or symlink lock)",
+                lock_path.display()
+            )));
+        }
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .open(&lock_path)
+            .map_err(|err| {
+                StoreError::Custom(format!(
+                    "failed to open datadir lock {} read-only: {err}",
+                    lock_path.display()
+                ))
+            })?;
+        let opened_meta = file.metadata().map_err(|err| {
+            StoreError::Custom(format!(
+                "failed to fstat datadir lock {}: {err}",
+                lock_path.display()
+            ))
+        })?;
+        if !opened_meta.file_type().is_file() {
+            return Err(StoreError::Custom(format!(
+                "opened datadir lock {} is not a regular file",
+                lock_path.display()
+            )));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if opened_meta.dev() != entry_meta.dev() || opened_meta.ino() != entry_meta.ino() {
+                return Err(StoreError::Custom(format!(
+                    "datadir lock {} changed identity during strict read-only open",
+                    lock_path.display()
+                )));
+            }
+        }
+        match file.try_lock_shared() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(StoreError::Custom(format!(
+                    "datadir {} is exclusively locked by another running ethrex process ({}); stop the writer or mount a snapshot",
+                    datadir.display(),
+                    DATADIR_LOCK_FILENAME
+                )));
+            }
+            Err(std::fs::TryLockError::Error(e)) => {
+                return Err(StoreError::Custom(format!(
+                    "failed to acquire shared datadir lock {}: {e}",
+                    lock_path.display()
+                )));
+            }
+        }
+        // Re-verify AFTER acquiring LOCK_SH that the directory and lock entry still refer to the
+        // exact locked inode (prevents holding a lock on an unlinked or replaced lock file).
+        let dir_meta_after = std::fs::metadata(datadir).map_err(|err| {
+            StoreError::Custom(format!(
+                "failed to re-stat datadir {} after acquiring lock: {err}",
+                datadir.display()
+            ))
+        })?;
+        let entry_meta_after = std::fs::symlink_metadata(&lock_path).map_err(|err| {
+            StoreError::Custom(format!(
+                "failed to re-stat datadir lock {} after acquiring lock: {err}",
+                lock_path.display()
+            ))
+        })?;
+        if !entry_meta_after.file_type().is_file() {
+            return Err(StoreError::Custom(format!(
+                "datadir lock {} became non-regular after acquiring lock",
+                lock_path.display()
+            )));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if dir_meta_after.dev() != dir_meta_before.dev()
+                || dir_meta_after.ino() != dir_meta_before.ino()
+                || entry_meta_after.dev() != opened_meta.dev()
+                || entry_meta_after.ino() != opened_meta.ino()
+            {
+                return Err(StoreError::Custom(format!(
+                    "datadir {} or lock {} changed identity during LOCK_SH acquisition",
+                    datadir.display(),
+                    lock_path.display()
+                )));
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (&dir_meta_before, &dir_meta_after);
+        }
+        Ok(Self { _file: file })
+    }
 }
 
 impl Drop for ThreadList {
@@ -5682,6 +5808,9 @@ impl Store {
         latest: &BlockHeader,
         block_number: BlockNumber,
     ) -> Result<Option<BlockHash>, StoreError> {
+        if self.exceeds_read_only_head_ceiling(block_number) {
+            return Ok(None);
+        }
         if block_number == latest.number {
             return Ok(Some(latest.hash()));
         }
@@ -5896,6 +6025,7 @@ impl Store {
         let backend = self.backend.clone();
         let fcu_state_indeterminate = self.fcu_state_indeterminate.clone();
         let fcu_commit_gen = self.fcu_commit_gen.clone();
+        let read_only_ceiling = self.read_only_head_ceiling_opt();
         tokio::task::spawn_blocking(move || {
             let (txn, hashes) =
                 read_canonical_under_fcu_gen(&fcu_state_indeterminate, &fcu_commit_gen, || {
@@ -5903,6 +6033,10 @@ impl Store {
                     let txn = backend.begin_read()?;
                     let mut hashes: Vec<Option<BlockHash>> = Vec::with_capacity(numbers.len());
                     for number in numbers {
+                        if read_only_ceiling.is_some_and(|ceiling| number > ceiling) {
+                            hashes.push(None);
+                            continue;
+                        }
                         let hash = txn
                             .get(CANONICAL_BLOCK_HASHES, number.to_le_bytes().as_slice())?
                             .map(|bytes| H256::decode(bytes.as_slice()))
@@ -6255,9 +6389,15 @@ impl Store {
         let db = self.backend.clone();
         let fcu_state_indeterminate = self.fcu_state_indeterminate.clone();
         let fcu_commit_gen = self.fcu_commit_gen.clone();
+        let read_only_ceiling = self.read_only_head_ceiling_opt();
         tokio::task::spawn_blocking(move || {
             read_canonical_under_fcu_gen(&fcu_state_indeterminate, &fcu_commit_gen, || {
-                canonical_transaction_location(db.as_ref(), transaction_hash, &buffered)
+                canonical_transaction_location(
+                    db.as_ref(),
+                    transaction_hash,
+                    &buffered,
+                    read_only_ceiling,
+                )
             })
         })
         .await
@@ -6276,8 +6416,14 @@ impl Store {
         if let Some(location) = self.location_on_buffered_head_chain(&buffered)? {
             return Ok(Some(location));
         }
+        let read_only_ceiling = self.read_only_head_ceiling_opt();
         read_canonical_under_fcu_gen(&self.fcu_state_indeterminate, &self.fcu_commit_gen, || {
-            canonical_transaction_location(self.backend.as_ref(), transaction_hash, &buffered)
+            canonical_transaction_location(
+                self.backend.as_ref(),
+                transaction_hash,
+                &buffered,
+                read_only_ceiling,
+            )
         })
     }
 
@@ -7449,6 +7595,9 @@ impl Store {
         block_number: BlockNumber,
     ) -> Result<Option<BlockHash>, StoreError> {
         self.check_fcu_state_determinate()?;
+        if self.exceeds_read_only_head_ceiling(block_number) {
+            return Ok(None);
+        }
         let last = self.latest_block_header.get();
         if last.number == block_number {
             return Ok(Some(last.hash()));
@@ -7597,6 +7746,10 @@ impl Store {
         })
         .await
         .map_err(|e| StoreError::Custom(format!("Task panicked: {}", e)))??;
+        let finalized = match self.read_only_head_ceiling_opt() {
+            Some(head_limit) => finalized.map(|n| n.min(head_limit)),
+            None => finalized,
+        };
         self.check_fcu_state_determinate()?;
         self.canonical.fill_finalized(finalized);
         Ok(finalized)
@@ -7622,6 +7775,10 @@ impl Store {
         })
         .await
         .map_err(|e| StoreError::Custom(format!("Task panicked: {}", e)))??;
+        let safe = match self.read_only_head_ceiling_opt() {
+            Some(head_limit) => safe.map(|n| n.min(head_limit)),
+            None => safe,
+        };
         self.check_fcu_state_determinate()?;
         self.canonical.fill_safe(safe);
         Ok(safe)
@@ -8538,6 +8695,9 @@ impl Store {
         block_number: BlockNumber,
     ) -> Result<Option<BlockHash>, StoreError> {
         self.check_fcu_state_determinate()?;
+        if self.exceeds_read_only_head_ceiling(block_number) {
+            return Ok(None);
+        }
         let last = self.latest_block_header.get();
         if last.number == block_number {
             return Ok(Some(last.hash()));
@@ -10360,7 +10520,35 @@ impl Store {
         path: impl AsRef<Path>,
         config: StoreConfig,
     ) -> Result<Self, StoreError> {
+        let (store, _) = Self::open_read_only_inner(path, config, true, None)?;
+        Ok(store)
+    }
+
+    /// Opens an existing persistent datadir strictly read-only with ZERO filesystem mutations:
+    /// requires `.ethrex_datadir.lock` to already exist as a regular file (never creating it),
+    /// reuses that single verified lock across hybrid backend opening, attaches an optional
+    /// `lifetime_guard` that drops strictly AFTER the underlying database finishes closing
+    /// (including all escaping read views), and returns `(store, authoritative_backend_label)`.
+    #[cfg(feature = "rocksdb")]
+    pub fn open_read_only_strict_with_config(
+        path: impl AsRef<Path>,
+        config: StoreConfig,
+        lifetime_guard: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<(Self, &'static str), StoreError> {
+        Self::open_read_only_inner(path, config, false, lifetime_guard)
+    }
+
+    #[cfg(feature = "rocksdb")]
+    fn open_read_only_inner(
+        path: impl AsRef<Path>,
+        config: StoreConfig,
+        allow_create_lock: bool,
+        lifetime_guard: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<(Self, &'static str), StoreError> {
         let db_path = path.as_ref().to_path_buf();
+        let dir_meta_before = std::fs::metadata(&db_path).map_err(|e| {
+            StoreError::Custom(format!("failed to stat datadir {}: {e}", db_path.display()))
+        })?;
         // Pre-check before acquiring the lock so passing a nonexistent or non-DB directory fails
         // immediately without creating `.ethrex_datadir.lock` in an unrelated directory.
         let pre_ethrexdb = db_path
@@ -10387,8 +10575,17 @@ impl Store {
         // Acquire a shared OS lock on `.ethrex_datadir.lock` BEFORE authoritative layout
         // detection and database opening so live writers (`DatadirLock` / `Store::new` `LOCK_EX`),
         // legacy RocksDB datadirs, and startup self-heal/migration are strictly coordinated.
-        let read_only_datadir_lock: Arc<dyn std::any::Any + Send + Sync> =
-            Arc::new(ReadOnlyDatadirLock::try_acquire_shared(&db_path)?);
+        let lock_only: Arc<dyn std::any::Any + Send + Sync> = if allow_create_lock {
+            Arc::new(ReadOnlyDatadirLock::try_acquire_shared(&db_path)?)
+        } else {
+            Arc::new(ReadOnlyDatadirLock::try_acquire_shared_existing_only(
+                &db_path,
+            )?)
+        };
+        let read_only_datadir_lock: Arc<dyn std::any::Any + Send + Sync> = match lifetime_guard {
+            Some(guard) => Arc::new((lock_only, guard)),
+            None => lock_only,
+        };
 
         // Re-detect the backend authoritatively under the held shared lock using `try_exists` and
         // reject incomplete/ambiguous EthrexDB layouts.
@@ -10442,11 +10639,14 @@ impl Store {
             )));
         }
 
+        let authoritative_backend_label = if has_ethrexdb { "ethrexdb" } else { "rocksdb" };
+
         #[cfg(feature = "ethrexdb")]
         let raw_backend: Arc<dyn StorageBackend> = if has_ethrexdb {
-            Arc::new(EthrexDbHybridBackend::open_read_only(
+            Arc::new(EthrexDbHybridBackend::open_read_only_with_lock(
                 &db_path,
                 &config.ethrexdb,
+                Arc::clone(&read_only_datadir_lock),
             )?)
         } else {
             Arc::new(RocksDBBackend::open_read_only(&db_path)?)
@@ -10465,6 +10665,32 @@ impl Store {
 
         // Tie the shared datadir lock's lifetime to `ReadOnlyBackend` (and every read view it
         // hands out) so escaping views/tries/tasks cannot release `LOCK_SH` before all handles drop.
+        if !allow_create_lock {
+            let dir_meta_after = std::fs::metadata(&db_path).map_err(|e| {
+                StoreError::Custom(format!(
+                    "failed to re-stat datadir {} after opening read-only backend: {e}",
+                    db_path.display()
+                ))
+            })?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if dir_meta_after.dev() != dir_meta_before.dev()
+                    || dir_meta_after.ino() != dir_meta_before.ino()
+                {
+                    return Err(StoreError::Custom(format!(
+                        "datadir {} changed directory identity during strict read-only open",
+                        db_path.display()
+                    )));
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = (&dir_meta_before, &dir_meta_after);
+            }
+        } else {
+            let _ = &dir_meta_before;
+        }
         let backend: Arc<dyn StorageBackend> =
             Arc::new(crate::backend::read_only::ReadOnlyBackend::with_lock_guard(
                 raw_backend,
@@ -10584,8 +10810,12 @@ impl Store {
                     )));
                 }
             }
+            let head_num = header.number;
             store.latest_block_header.update(header.clone());
             store.latest_block_header.commit_canonical(header);
+            store
+                .read_only_head_ceiling
+                .store(head_num, Ordering::Release);
         } else {
             let mut head = durable_limit;
             let mut resolved = None;
@@ -10621,10 +10851,26 @@ impl Store {
                     "no durable block with available state root found in read-only datadir (latest={latest})"
                 ))
             })?;
+            let head_num = header.number;
             store.latest_block_header.update(header.clone());
             store.latest_block_header.commit_canonical(header);
+            store
+                .read_only_head_ceiling
+                .store(head_num, Ordering::Release);
         }
-        Ok(store)
+        Ok((store, authoritative_backend_label))
+    }
+
+    #[inline]
+    fn read_only_head_ceiling_opt(&self) -> Option<BlockNumber> {
+        let ceiling = self.read_only_head_ceiling.load(Ordering::Acquire);
+        (ceiling != u64::MAX).then_some(ceiling)
+    }
+
+    #[inline]
+    fn exceeds_read_only_head_ceiling(&self, block_number: BlockNumber) -> bool {
+        self.read_only_head_ceiling_opt()
+            .is_some_and(|ceiling| block_number > ceiling)
     }
 
     /// Returns `true` when this [`Store`] was opened strictly read-only via
@@ -11169,6 +11415,7 @@ impl Store {
             backend,
             uses_cow_snapshots: true,
             read_only,
+            read_only_head_ceiling: Arc::new(AtomicU64::new(u64::MAX)),
             chain_config: Arc::new(ChainConfig::default()),
             latest_block_header,
             recent_headers,
@@ -17619,6 +17866,9 @@ impl Store {
         &self,
         block_number: BlockNumber,
     ) -> Result<Option<BlockHash>, StoreError> {
+        if self.exceeds_read_only_head_ceiling(block_number) {
+            return Ok(None);
+        }
         read_canonical_under_fcu_gen(&self.fcu_state_indeterminate, &self.fcu_commit_gen, || {
             let mut decoded: Option<Result<BlockHash, StoreError>> = None;
             self.backend.get_pinned_no_cache_with(
@@ -27281,11 +27531,13 @@ fn read_canonical_block_hash(
 }
 
 /// The first of `buffered_locations`, followed by the ones the transaction index holds for
-/// `transaction_hash`, whose block is the canonical one at its height.
+/// `transaction_hash`, whose block is the canonical one at its height (and within
+/// `max_block_number` when bounded on a read-only mount).
 fn canonical_transaction_location(
     backend: &dyn StorageBackend,
     transaction_hash: H256,
     buffered_locations: &[(BlockNumber, BlockHash, Index)],
+    max_block_number: Option<BlockNumber>,
 ) -> Result<Option<(BlockNumber, BlockHash, Index)>, StoreError> {
     let tx = backend.begin_read()?;
     let mut locations = buffered_locations.to_vec();
@@ -27293,6 +27545,9 @@ fn canonical_transaction_location(
         locations.extend(<Vec<(BlockNumber, BlockHash, Index)>>::decode(&bytes)?);
     }
     for (block_number, block_hash, index) in locations {
+        if max_block_number.is_some_and(|max| block_number > max) {
+            continue;
+        }
         let canonical_hash = tx
             .get(
                 CANONICAL_BLOCK_HASHES,

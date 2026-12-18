@@ -73,6 +73,7 @@ COPY --link tooling/monitor ./tooling/monitor
 COPY --link tooling/history_validator ./tooling/history_validator
 COPY --link tooling/partial ./tooling/partial
 COPY --link tooling/fork ./tooling/fork
+COPY --link tooling/rpc-replica ./tooling/rpc-replica
 COPY --link Cargo.toml Cargo.lock ./
 COPY --link .cargo ./.cargo
 
@@ -213,6 +214,7 @@ COPY --link tooling/monitor ./tooling/monitor
 COPY --link tooling/history_validator ./tooling/history_validator
 COPY --link tooling/partial ./tooling/partial
 COPY --link tooling/fork ./tooling/fork
+COPY --link tooling/rpc-replica ./tooling/rpc-replica
 COPY --link Cargo.toml Cargo.lock ./
 COPY --link .cargo ./.cargo
 # Only these fixture subdirs are needed at build time: genesis/ and keys/ are

@@ -4406,6 +4406,18 @@ impl EthrexDbHybridBackend<RocksDbChainHistory> {
         let dir = path.as_ref().to_path_buf();
         let datadir_lock: Arc<dyn std::any::Any + Send + Sync> =
             Arc::new(crate::store::ReadOnlyDatadirLock::try_acquire_shared(&dir)?);
+        Self::open_read_only_with_lock(dir, ethrexdb_cfg, datadir_lock)
+    }
+
+    /// Opens an existing EthrexDB hybrid datadir strictly read-only reusing an already-acquired
+    /// shared datadir lock guard (avoids re-opening `.ethrex_datadir.lock` and preserves strict
+    /// zero-mutation semantics when called from [`crate::Store::open_read_only_strict_with_config`]).
+    pub(crate) fn open_read_only_with_lock(
+        path: impl AsRef<Path>,
+        ethrexdb_cfg: &crate::store::EthrexDbConfig,
+        datadir_lock: Arc<dyn std::any::Any + Send + Sync>,
+    ) -> Result<Self, StoreError> {
+        let dir = path.as_ref().to_path_buf();
         let state_path = dir.join(ETHREXDB_STATE_FILENAME);
         if !path_try_exists(&state_path, "stat ethrexdb state file")? {
             return Err(StoreError::Custom(format!(
