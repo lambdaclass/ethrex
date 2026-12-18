@@ -104,8 +104,9 @@ pub fn parse_sync_mode(s: &str) -> eyre::Result<SyncMode> {
     match s {
         "full" => Ok(SyncMode::Full),
         "snap" => Ok(SyncMode::Snap),
+        "witness" => Ok(SyncMode::Witness),
         other => Err(eyre::eyre!(
-            "Invalid syncmode {other:?} expected either snap or full",
+            "Invalid syncmode {other:?} expected \"full\", \"snap\", or \"witness\"",
         )),
     }
 }

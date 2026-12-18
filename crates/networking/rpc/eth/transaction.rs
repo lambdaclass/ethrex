@@ -178,8 +178,14 @@ impl CallRequest {
         let default_block = BlockIdentifierOrHash::Identifier(BlockIdentifier::default());
         let block = block.unwrap_or(&default_block);
         debug!("Requested call on block: {}", block);
-        let Some(header) = block.resolve_block_header_arc(&context.storage).await? else {
-            return Err(block.not_found());
+        let witness_db = crate::eth::account::resolve_witness_head_db(context, block);
+        let header = if let Some(ref db) = witness_db {
+            Arc::clone(db.header())
+        } else {
+            let Some(header) = block.resolve_block_header_arc(&context.storage).await? else {
+                return Err(block.not_found());
+            };
+            header
         };
         let chain_config = context.storage.get_chain_config();
         // Built once and handed down. `None` means the call runs against the real header.
@@ -215,15 +221,27 @@ impl CallRequest {
             ));
             // Nothing an `eth_call` runs is ever submitted, so after Amsterdam it may spend its
             // whole gas limit on execution, as geth lets it (the EIP-8037 execution cap is lifted).
-            let result = simulate_tx_with_overrides(
-                &transaction,
-                &header,
-                effective_header.as_ref(),
-                storage,
-                blockchain,
-                state_overrides.as_ref(),
-                ExecutionGasCap::Lifted,
-            )?;
+            let result = if let Some(db) = witness_db {
+                simulate_tx_with_db(
+                    &transaction,
+                    &header,
+                    effective_header.as_ref(),
+                    db,
+                    &blockchain,
+                    state_overrides.as_ref(),
+                    ExecutionGasCap::Lifted,
+                )?
+            } else {
+                simulate_tx_with_overrides(
+                    &transaction,
+                    &header,
+                    effective_header.as_ref(),
+                    storage,
+                    blockchain,
+                    state_overrides.as_ref(),
+                    ExecutionGasCap::Lifted,
+                )?
+            };
             Ok(result.output())
         })
         .await
@@ -1400,11 +1418,11 @@ pub(crate) fn simulate_tx_with_overrides(
 
 /// [`simulate_tx_with_overrides`] over `inner`, a database of `real_header`'s state the
 /// caller already holds, so repeated simulations against one block share its reads.
-pub(crate) fn simulate_tx_with_db(
+pub(crate) fn simulate_tx_with_db<DB: ethrex_vm::VmDatabase + Clone + 'static>(
     transaction: &GenericTransaction,
     real_header: &BlockHeader,
     effective_header: Option<&BlockHeader>,
-    inner: StoreVmDatabase,
+    inner: DB,
     blockchain: &Blockchain,
     state_overrides: Option<&Arc<BTreeMap<Address, StateOverride>>>,
     execution_gas_cap: ExecutionGasCap,

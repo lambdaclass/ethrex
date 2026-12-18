@@ -106,7 +106,7 @@ max_queued_txs_per_account = 64
 # data_epoch = "v1"
 
 [sync]
-# Sync mode: "snap" (default) or "full".
+# Sync mode: "snap" (default), "full", or "witness" (Instant Sync Stage 1).
 mode = "snap"
 # Historical bodies/receipts backfill below snap pivot: "off", "postmerge", "all", or a block number.
 history_chain = "off"

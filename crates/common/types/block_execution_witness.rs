@@ -838,8 +838,11 @@ impl GuestProgramState {
                 {
                     self.codes_hashed.insert(info.code_hash, code.clone());
                 }
-                if update.removed_storage && update.added_storage.is_empty() {
-                    self.storage_tries.remove(&hashed_address);
+                if update.removed_storage {
+                    self.verified_storage_roots.remove(&hashed_address);
+                    if update.added_storage.is_empty() {
+                        self.storage_tries.remove(&hashed_address);
+                    }
                 }
                 if update.added_storage.is_empty() {
                     precomputed_storage_roots.push(None);
@@ -894,8 +897,11 @@ impl GuestProgramState {
 
         for (update, hashed_address) in ordered.into_iter().zip(hashed_addresses) {
             if update.removed {
-                // Remove account from trie
+                // Remove account from trie and invalidate any cached/verified storage trie so
+                // post-execution reads never observe stale pre-deletion storage.
                 self.state_trie.remove(hashed_address.as_bytes())?;
+                self.storage_tries.remove(&hashed_address);
+                self.verified_storage_roots.remove(&hashed_address);
             } else {
                 // Add or update AccountState in the trie
                 // Fetch current state or create a new state to be inserted
@@ -905,6 +911,7 @@ impl GuestProgramState {
                 };
                 if update.removed_storage {
                     account_state.storage_root = EMPTY_TRIE_HASH;
+                    self.verified_storage_roots.remove(&hashed_address);
                     if update.added_storage.is_empty() {
                         self.storage_tries.remove(&hashed_address);
                     }
@@ -1077,6 +1084,59 @@ impl GuestProgramState {
             Ok(Some(Some(val)))
         } else {
             Ok(Some(None))
+        }
+    }
+
+    /// Strictly read-only, cache-neutral storage slot lookup for post-execution snapshots.
+    ///
+    /// Always checks current account existence in `state_trie` first (so deleted or non-existent
+    /// accounts immediately return `Ok(None)` without consulting any cached storage trie), verifies
+    /// the storage trie root against `account.storage_root` without mutating internal caches, and
+    /// fails closed on missing or inconsistent trie branches.
+    pub fn get_storage_slot_readonly(
+        &self,
+        address: Address,
+        key: H256,
+        crypto: &dyn Crypto,
+    ) -> Result<Option<U256>, GuestProgramStateError> {
+        let Some(account_state) = self.get_account_state_readonly(address, crypto)? else {
+            return Ok(None);
+        };
+        if account_state.storage_root == EMPTY_TRIE_HASH {
+            return Ok(None);
+        }
+        let hashed_address = self
+            .account_hashes_by_address
+            .get(&address)
+            .copied()
+            .unwrap_or_else(|| hash_address(&address, crypto));
+        let Some(storage_trie) = self.storage_tries.get(&hashed_address) else {
+            return Err(GuestProgramStateError::Custom(format!(
+                "missing storage trie for account {address}"
+            )));
+        };
+        let root_verified = self
+            .verified_storage_roots
+            .get(&hashed_address)
+            .copied()
+            .unwrap_or(false)
+            || storage_trie.hash_no_commit(crypto) == account_state.storage_root;
+        if !root_verified {
+            return Err(GuestProgramStateError::Custom(format!(
+                "invalid storage trie for account {address}"
+            )));
+        }
+        let hashed_key = hash_key(&key, crypto);
+        if let Some(encoded_val) = storage_trie
+            .get(&hashed_key)
+            .map_err(|e| GuestProgramStateError::Database(e.to_string()))?
+        {
+            let val = U256::decode(&encoded_val).map_err(|_| {
+                GuestProgramStateError::Database("failed to read storage from trie".to_string())
+            })?;
+            Ok(Some(val))
+        } else {
+            Ok(None)
         }
     }
 
@@ -1401,8 +1461,8 @@ pub fn hash_key(key: &H256, crypto: &dyn Crypto) -> Vec<u8> {
 /// Initializes hash of header or validates the hash is correct in case it's already set
 /// Note that header doesn't need to be mutable because the hash is a OnceCell
 fn set_hash_or_validate(header: &BlockHeader, hash: H256) -> Result<(), GuestProgramStateError> {
-    // If it's already set the .set() method will return the current value
-    if let Err(prev_hash) = header.hash.set(hash)
+    if header.hash.set(hash).is_err()
+        && let Some(&prev_hash) = header.hash.get()
         && prev_hash != hash
     {
         return Err(GuestProgramStateError::Custom(format!(

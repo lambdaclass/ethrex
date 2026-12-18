@@ -2381,7 +2381,7 @@ async fn handle_new_payload_v1_v2(
 
     // Yield background P2P C-KZG verification while an active `engine_newPayload` runs so
     // blob bursts cannot contend with early sender recovery, execution, or merkleization.
-    let is_snap_initial = syncer.sync_mode() == SyncMode::Snap;
+    let is_snap_initial = matches!(syncer.sync_mode(), SyncMode::Snap | SyncMode::Witness);
     let _kzg_fence = (!is_snap_initial).then(ethrex_blockchain::enter_new_payload_kzg_fence);
 
     // JWT-authenticated and block-hash verified: kick off bounded, non-blocking, cancellable
@@ -2399,8 +2399,8 @@ async fn handle_new_payload_v1_v2(
     // We have validated ancestors, the parent is correct
     let latest_valid_hash = block.header.parent_hash;
 
-    if syncer.sync_mode() == SyncMode::Snap {
-        debug!("Snap sync in progress, skipping new payload validation");
+    if matches!(syncer.sync_mode(), SyncMode::Snap | SyncMode::Witness) {
+        debug!("Snap/witness background sync in progress, skipping local DB newPayload validation");
         return Ok(PayloadStatus::syncing());
     }
 

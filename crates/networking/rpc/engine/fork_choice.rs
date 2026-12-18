@@ -772,7 +772,9 @@ pub(crate) async fn handle_forkchoice_with_wait_timeout(
     // reading it from the store: a request writes the block before leaving them, so the
     // store read below sees it.
     // During snap sync `newPayload` executes nothing, so there is nothing to wait for.
-    if syncer.sync_mode() != SyncMode::Snap && !fork_choice_state.head_block_hash.is_zero() {
+    if !matches!(syncer.sync_mode(), SyncMode::Snap | SyncMode::Witness)
+        && !fork_choice_state.head_block_hash.is_zero()
+    {
         wait_for_in_flight_payload(
             context.block_worker_channel.in_flight(),
             &context.storage,
@@ -797,7 +799,7 @@ pub(crate) async fn handle_forkchoice_with_wait_timeout(
     // Processing the FCU while snap-syncing can result in reading inconsistent data
     // from the DB, and the later head update can overwrite changes made by the syncer
     // process, corrupting the forkchoice state (see #5547)
-    if syncer.sync_mode() == SyncMode::Snap {
+    if matches!(syncer.sync_mode(), SyncMode::Snap | SyncMode::Witness) {
         // Serialize sync-target registration behind any detached in-flight storage commit
         // from a previously cancelled FCU so `sync_to_fcu_head` observes its post-commit epoch,
         // bounded by `wait_deadline` so RPC callers never exceed the wait budget.

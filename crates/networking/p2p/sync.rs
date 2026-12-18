@@ -41,7 +41,7 @@ use crate::utils::delete_leaves_folder_cancellable;
 use ethrex_blockchain::{Blockchain, error::ChainError};
 use ethrex_common::{
     H256,
-    types::{BlockHeader, BlockNumber},
+    types::{BlockHash, BlockHeader, BlockNumber},
 };
 use ethrex_rlp::error::RLPDecodeError;
 use ethrex_storage::{Store, error::StoreError};
@@ -90,6 +90,55 @@ pub enum SyncMode {
     #[default]
     Full,
     Snap,
+    /// Instant Sync: validate live tip statelessly from verified execution witnesses while
+    /// background Snap Sync builds full local storage and hands off atomically.
+    Witness,
+}
+
+/// Centralized Snap/Witness -> Full completion transition.
+///
+/// Clears all in-memory Snap recovery/active flags and notifies any attached Instant Sync
+/// (`--syncmode witness`) coordinator so it hands off atomically (or arms deferred handoff retry
+/// until local canonical commits catch up to the witness head).
+pub(crate) fn complete_snap_to_full_transition(
+    snap_enabled: &AtomicBool,
+    snap_recovery_in_progress: Option<&AtomicBool>,
+    store: &Store,
+    blockchain: &Blockchain,
+) {
+    if let Some(recovery) = snap_recovery_in_progress {
+        recovery.store(false, Ordering::Release);
+    }
+    snap_enabled.store(false, Ordering::Release);
+    store.set_snap_sync_active(false);
+    blockchain.set_state_sync_active(false);
+    blockchain.set_state_sync_needs_trie_nodes(false);
+    blockchain.notify_witness_handoff_ready();
+}
+
+/// Serialized, cancellation-safe canonical WAL finalization helper shared by `SyncManager` and
+/// `SnapSync`. Runs [`Store::finalize_pending_canonical_wal`] on Tokio's blocking pool and
+/// notifies any attached Instant Sync (`--syncmode witness`) watcher strictly AFTER
+/// `pending_canonical_wal_sync` clears so handoff can never strand on the WAL gate (P1-R3-01).
+pub(crate) async fn finalize_pending_canonical_wal_and_notify(
+    store: Store,
+    manifest: Option<(BlockNumber, BlockHash, H256)>,
+    blockchain_post_wal: Option<Arc<Blockchain>>,
+    on_wal_synced: impl FnOnce() + Send + 'static,
+) -> Result<bool, ethrex_storage::error::StoreError> {
+    tokio::task::spawn_blocking(move || {
+        let finalized = store.finalize_pending_canonical_wal(manifest, on_wal_synced)?;
+        if finalized && let Some(bc) = blockchain_post_wal {
+            bc.notify_witness_handoff_ready();
+        }
+        Ok(finalized)
+    })
+    .await
+    .map_err(|e| {
+        ethrex_storage::error::StoreError::Custom(format!(
+            "pending canonical WAL finalization task failed: {e}"
+        ))
+    })?
 }
 
 /// Which snap protocol version a snap sync uses for state.
@@ -534,11 +583,12 @@ impl Syncer {
                         warn!("Failed to clear stale snap state: {e}");
                         return Err(e.into());
                     }
-                    self.snap_enabled.store(false, Ordering::Release);
-                    self.snap_recovery_in_progress
-                        .store(false, Ordering::Release);
-                    self.blockchain.set_state_sync_active(false);
-                    self.blockchain.set_state_sync_needs_trie_nodes(false);
+                    complete_snap_to_full_transition(
+                        &self.snap_enabled,
+                        Some(&self.snap_recovery_in_progress),
+                        &store,
+                        &self.blockchain,
+                    );
                     return full::sync_cycle_full_with_target(
                         &mut self.peers,
                         self.blockchain.clone(),

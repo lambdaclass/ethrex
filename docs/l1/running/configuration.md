@@ -52,6 +52,7 @@ Ethrex supports different sync modes for node operation:
 
 - **snap** (default): Fast sync using state snapshots (recommended for most users).
 - **full**: Downloads and verifies the entire chain.
+- **witness**: Instant Sync (Stage 1) — enables the stateless witness validation coordinator alongside background Snap Sync and verified handoff to local storage (requires an in-process witness producer in Stage 1; otherwise operates through background Snap Sync; see [Instant Sync](./instant_sync.md)).
 
 Set the sync mode with:
 
