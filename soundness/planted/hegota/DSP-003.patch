@@ -7,12 +7,12 @@ Mutation: A frame at an active precompile follows the delegation indicator store
 diff --git a/crates/vm/levm/src/vm.rs b/crates/vm/levm/src/vm.rs
 --- a/crates/vm/levm/src/vm.rs
 +++ b/crates/vm/levm/src/vm.rs
-@@ -3945,7 +3945,7 @@
-         // no delegate is charged, read or recorded. Everything else resolves its
-         // code, following an EIP-7702 or EIP-7851 delegation.
-         let (is_delegation_7702, delegation_access_cost, code_address, bytecode) =
--            if runs_default_code || is_active_precompile {
-+            if runs_default_code {
-                 (false, 0, target, Code::default())
-             } else {
-                 crate::utils::eip7702_get_code(
+@@ -3946,7 +3946,7 @@
+         // code, following an EIP-7702 or EIP-7851 delegation. The delegate's access
+         // is paid before the delegate is read: a frame that cannot pay it halts
+         // without warming, loading or recording the delegate, as a CALL does.
+-        let (code_address, bytecode) = if runs_default_code || is_active_precompile {
++        let (code_address, bytecode) = if runs_default_code {
+             (target, Code::default())
+         } else {
+             let fork = self.env.config.fork;

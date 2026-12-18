@@ -5,13 +5,12 @@ Expect: KEY-001
 Mutation: A target delegated to DEFAULT_ACCOUNT follows the delegation instead of running the default code.
 
 diff --git a/crates/vm/levm/src/vm.rs b/crates/vm/levm/src/vm.rs
-index 9338455..ce58a54 100644
 --- a/crates/vm/levm/src/vm.rs
 +++ b/crates/vm/levm/src/vm.rs
-@@ -3864,11 +3864,8 @@ impl<'a> VM<'a> {
+@@ -3865,11 +3865,8 @@
          // `DEFAULT_ACCOUNT`, which is neither charged, warmed nor recorded.
          let runs_default_code = !is_protocol_verifier
-             && !self.address_is_precompile(&target)
+             && !is_active_precompile
 -            && (self.db.get_account(target)?.info.code_hash
 -                == *ethrex_common::constants::EMPTY_KECCAK_HASH
 -                || ethrex_common::types::is_default_account_delegation(
