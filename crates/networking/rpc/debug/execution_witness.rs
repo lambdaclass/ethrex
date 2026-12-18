@@ -133,6 +133,15 @@ impl RawRpcHandler for ExecutionWitnessRequest {
 
 impl ExecutionWitnessRequest {
     async fn serve(&self, context: &RpcApiContext) -> Result<RpcOutput, RpcErr> {
+        self.serve_with_after_from_hook(context, std::future::ready(()))
+            .await
+    }
+
+    async fn serve_with_after_from_hook(
+        &self,
+        context: &RpcApiContext,
+        after_from_resolved: impl std::future::Future<Output = ()>,
+    ) -> Result<RpcOutput, RpcErr> {
         let from_block_number = self
             .from
             .resolve_block_number(&context.storage)
@@ -140,6 +149,7 @@ impl ExecutionWitnessRequest {
             .ok_or(RpcErr::Internal(
                 "Failed to resolve block number".to_string(),
             ))?;
+        after_from_resolved.await;
         // One block is the block `from` named when resolved: resolving a moving tag again
         // could name another block.
         let to_block_number = match &self.to {
@@ -710,38 +720,49 @@ mod tests {
     #[tokio::test]
     async fn a_one_block_request_resolves_its_tag_once() {
         let (context, blocks) = context_with_imported_blocks(2).await;
-        // Both blocks' witnesses are kept, so the request builds none.
-        let kept = Bytes::from_static(b"{\"state\":[],\"keys\":[],\"codes\":[],\"headers\":[]}");
-        for block in &blocks {
-            context
-                .storage
-                .witness_cache()
-                .begin(block.hash())
-                .expect("nothing kept or in flight")
-                .publish(kept.clone());
-        }
+        // Both blocks' witnesses are kept with distinct payloads, so the request builds none
+        // and we also verify which block's witness is returned.
+        let kept_1 =
+            Bytes::from_static(b"{\"state\":[\"0x01\"],\"keys\":[],\"codes\":[],\"headers\":[]}");
+        let kept_2 =
+            Bytes::from_static(b"{\"state\":[\"0x02\"],\"keys\":[],\"codes\":[],\"headers\":[]}");
+        context
+            .storage
+            .witness_cache()
+            .begin(blocks[0].hash())
+            .expect("nothing kept or in flight")
+            .publish(kept_1.clone());
+        context
+            .storage
+            .witness_cache()
+            .begin(blocks[1].hash())
+            .expect("nothing kept or in flight")
+            .publish(kept_2.clone());
         let request = ExecutionWitnessRequest {
             from: BlockIdentifier::Tag(crate::types::block_identifier::BlockTag::Pending),
             to: None,
         };
-        let mut response = Box::pin(request.handle_raw(&context));
-        // With no pending block stored, `pending` names the latest, block 2. The request
-        // starts reading the pending block number, and once that read is done `pending`
-        // names block 1.
-        tokio::select! {
-            biased;
-            _ = &mut response => panic!("the request should wait for the pending block's read"),
-            _ = std::future::ready(()) => {}
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        context
-            .storage
-            .update_pending_block_number(1)
+        // With no pending block stored, `pending` resolves to the latest block (block 2).
+        // Deterministically move `pending` down to block 1 right after `from` resolves so any
+        // regression that resolves `pending` a second time for `to` turns the request into
+        // `from = 2 > to = 1` instead of returning block 2's witness.
+        let storage = context.storage.clone();
+        match request
+            .serve_with_after_from_hook(&context, async move {
+                storage
+                    .update_pending_block_number(1)
+                    .await
+                    .expect("pending block number");
+            })
             .await
-            .expect("pending block number");
-        match response.await {
-            Ok(output) => assert_eq!(raw(output), kept),
-            Err(error) => panic!("expected one block's witness, got {error:?}"),
+        {
+            Ok(output) => assert_eq!(raw(output), kept_2),
+            Err(error) => panic!("expected block 2's witness, got {error:?}"),
+        }
+        // Subsequent end-to-end `handle_raw` now resolves `pending` to block 1.
+        match request.handle_raw(&context).await {
+            Ok(output) => assert_eq!(raw(output), kept_1),
+            Err(error) => panic!("expected block 1's witness, got {error:?}"),
         }
     }
 
