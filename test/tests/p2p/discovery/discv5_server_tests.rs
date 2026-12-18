@@ -367,10 +367,11 @@ async fn test_ip_voting_split_votes_no_update() {
     server.ip_predictor.record_ip_vote(ip2, voter2);
     assert_eq!(server.local_node.ip, original_ip);
 
-    server.ip_predictor.record_ip_vote(ip1, voter3);
+    // Split votes yield no winner and keep the fast first round open.
+    assert_eq!(server.ip_predictor.record_ip_vote(ip1, voter3), None);
     assert_eq!(server.local_node.ip, original_ip);
-    assert!(server.ip_predictor.ip_votes.is_empty());
-    assert!(server.ip_predictor.first_ip_vote_round_completed);
+    assert_eq!(server.ip_predictor.ip_votes.len(), 2);
+    assert!(!server.ip_predictor.first_ip_vote_round_completed);
 }
 
 #[tokio::test]
