@@ -20,6 +20,7 @@ use ethrex_fork::predeploys::{
 use ethrex_fork::security::{
     DEFAULT_CALL_TIMEOUT_SECS, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_OVERLAY_BYTES,
 };
+use ethrex_fork::state::{MAX_DIFF_ACCOUNTS, MAX_DIFF_SLOTS_PER_ACCOUNT, MAX_DIFF_TOTAL_SLOTS};
 use ethrex_fork::verify::{MAX_MPT_NODE_BYTES, MAX_MPT_PROOF_NODES};
 
 fn crate_dir() -> &'static Path {
@@ -83,7 +84,10 @@ fn drift_guard_hard_resource_caps_within_audited_ceilings() {
         assert!(DEFAULT_MAX_OVERLAY_BYTES <= 8 * 1024 * 1024 * 1024);
         assert!(MAX_MINE_BLOCKS <= 100_000);
         assert!(MAX_SNAPSHOTS <= 10_000);
-        assert!(MAX_BRANCHES <= 1_024);
+        assert!(MAX_BRANCHES <= 64);
+        assert!(MAX_DIFF_ACCOUNTS <= 4_096);
+        assert!(MAX_DIFF_SLOTS_PER_ACCOUNT <= 16_384);
+        assert!(MAX_DIFF_TOTAL_SLOTS <= 65_536);
         assert!(MAX_FILTERS <= 1_024);
         assert!(MAX_PENDING_TXS <= 10_000);
         assert!(MAX_IMPERSONATED_ACCOUNTS <= 10_000);

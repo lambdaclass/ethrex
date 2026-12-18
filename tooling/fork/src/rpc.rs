@@ -607,9 +607,6 @@ fn is_fast_inline_method(method: &str) -> bool {
             | "anvil_removePoolTransactions"
             | "anvil_nodeInfo"
             | "anvil_metadata"
-            | "ethrex_createBranch"
-            | "ethrex_switchBranch"
-            | "ethrex_listBranches"
     )
 }
 
@@ -676,11 +673,17 @@ async fn dispatch_single_request_with_timeout(
             "error": {"code": -32600, "message": "invalid JSON-RPC request: missing method"}
         });
     };
-    let params = req
-        .get("params")
-        .and_then(|p| p.as_array())
-        .cloned()
-        .unwrap_or_default();
+    let params = match req.get("params") {
+        None => Vec::new(),
+        Some(Value::Array(arr)) => arr.clone(),
+        Some(_) => {
+            return json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": {"code": -32602, "message": "invalid JSON-RPC params: expected array"}
+            });
+        }
+    };
 
     let res = if is_fast_inline_method(&method) {
         dispatch_method(&engine, &method, &params)
@@ -1568,16 +1571,56 @@ fn dispatch_method(
             )?;
             engine.deal_erc20(token, recipient, amount)
         }
-        "ethrex_createBranch" => {
+        "ethrex_branchCreate" | "ethrex_createBranch" => {
+            if params.len() > 2 {
+                return Err(ForkError::InvalidParams(
+                    "expected at most 2 params: [branchName, fromBranch?]".into(),
+                ));
+            }
             let name = param_str(params, 0, "branchName")?.to_string();
-            engine.create_branch(name)
+            let from_branch = opt_param_str(params, 1, "fromBranch")?;
+            engine.branch_create(name, from_branch)
         }
-        "ethrex_switchBranch" => {
+        "ethrex_branchCheckout" | "ethrex_switchBranch" => {
+            if params.len() > 1 {
+                return Err(ForkError::InvalidParams(
+                    "expected 1 param: [branchName]".into(),
+                ));
+            }
             let name = param_str(params, 0, "branchName")?;
-            engine.switch_branch(name)
+            engine.branch_checkout(name)
         }
-        "ethrex_listBranches" => engine.list_branches(),
+        "ethrex_branchList" | "ethrex_listBranches" => {
+            if !params.is_empty() {
+                return Err(ForkError::InvalidParams("expected no params".into()));
+            }
+            engine.branch_list()
+        }
+        "ethrex_branchDelete" => {
+            if params.len() > 1 {
+                return Err(ForkError::InvalidParams(
+                    "expected 1 param: [branchName]".into(),
+                ));
+            }
+            let name = param_str(params, 0, "branchName")?;
+            engine.branch_delete(name)
+        }
+        "ethrex_branchDiff" => {
+            if params.len() > 2 {
+                return Err(ForkError::InvalidParams(
+                    "expected at most 2 params: [branchA?, branchB?]".into(),
+                ));
+            }
+            let a = opt_param_str(params, 0, "branchA")?;
+            let b = opt_param_str(params, 1, "branchB")?;
+            engine.branch_diff(a, b)
+        }
         "ethrex_diffBranch" => {
+            if params.len() != 2 {
+                return Err(ForkError::InvalidParams(
+                    "expected 2 params: [branchA, branchB]".into(),
+                ));
+            }
             let a = param_str(params, 0, "branchA")?;
             let b = param_str(params, 1, "branchB")?;
             engine.diff_branches(a, b)
@@ -1633,6 +1676,20 @@ fn param_str<'a>(params: &'a [Value], idx: usize, name: &str) -> Result<&'a str,
     params.get(idx).and_then(|v| v.as_str()).ok_or_else(|| {
         ForkError::InvalidParams(format!("missing string param '{name}' at index {idx}"))
     })
+}
+
+fn opt_param_str<'a>(
+    params: &'a [Value],
+    idx: usize,
+    name: &str,
+) -> Result<Option<&'a str>, ForkError> {
+    match params.get(idx) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.as_str())),
+        Some(_) => Err(ForkError::InvalidParams(format!(
+            "param '{name}' at index {idx} must be a string"
+        ))),
+    }
 }
 
 fn opt_block_tag(val: Option<&Value>) -> Option<String> {
