@@ -74,6 +74,7 @@ pub mod ipc;
 pub mod ipc;
 mod mempool;
 mod net;
+pub mod pgo_train;
 mod response;
 pub mod rpc;
 mod server;
@@ -90,8 +91,9 @@ pub use clients::{EngineClient, EthClient};
 pub use ipc::{IpcBindError, IpcListener};
 pub use rpc::{
     AUTHRPC_MAX_BODY_SIZE, AUTHRPC_MAX_SHUTDOWN_TIMEOUT, BoundRpc,
-    DEFAULT_AUTHRPC_MAX_INFLIGHT_BODY_SIZE, DEFAULT_RPC_GAS_CAP, RpcRole, RpcStartupError,
-    bind_api, bind_listener, start_api, start_block_executor,
+    DEFAULT_AUTHRPC_MAX_INFLIGHT_BODY_SIZE, DEFAULT_RPC_GAS_CAP, PreboundRpcListeners, RpcRole,
+    RpcStartupError, bind_api, bind_api_with_listeners, bind_listener, start_api,
+    start_block_executor,
 };
 
 #[cfg(any(test, feature = "test-utils"))]
@@ -111,9 +113,9 @@ pub use eth::{
 };
 pub use rpc::{
     ClientVersion, ClientVersionParts, NodeData, RpcApiContext, RpcHandler, RpcRequestWrapper,
-    WebSocketConfig, handle_eth_subscribe, handle_eth_unsubscribe, handle_websocket,
-    map_debug_requests, map_eth_requests, map_http_requests, rpc_response, serve_websocket,
-    shutdown_signal, validate_batch,
+    WS_MAX_MESSAGE_SIZE, WebSocketConfig, handle_eth_subscribe, handle_eth_unsubscribe,
+    handle_websocket, limit_websocket_messages, map_debug_requests, map_eth_requests,
+    map_http_requests, rpc_response, serve_websocket, shutdown_signal, validate_batch,
 };
 pub use subscription_manager::{
     NotificationSinks, SubscriptionManager, SubscriptionManagerProtocol,

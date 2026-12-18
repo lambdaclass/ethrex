@@ -751,7 +751,7 @@ impl StoreVmDatabase {
             .has_state_root(block_header.state_root)
             .map_err(|e| EvmError::DB(e.to_string()))?
         {
-            return Err(EvmError::DB(format!(
+            return Err(EvmError::MissingState(format!(
                 "state root missing for block {} (state_root {:#x})",
                 block_header.number, block_header.state_root
             )));
@@ -782,7 +782,7 @@ impl StoreVmDatabase {
             .has_state_root(block_header.state_root)
             .map_err(|e| EvmError::DB(e.to_string()))?
         {
-            return Err(EvmError::DB(format!(
+            return Err(EvmError::MissingState(format!(
                 "state root missing for block {} (state_root {:#x})",
                 block_header.number, block_header.state_root
             )));
@@ -859,7 +859,7 @@ impl StoreVmDatabase {
         block_header: BlockHeader,
         state_view: Arc<StateView>,
     ) -> Self {
-        debug_assert_eq!(state_view.state_root(), block_header.state_root);
+        let state_root = state_view.state_root();
         let block_hash = block_header.hash();
         let mut block_hash_cache = BTreeMap::new();
         block_hash_cache.insert(block_header.number, block_hash);
@@ -871,7 +871,7 @@ impl StoreVmDatabase {
             block_hash,
             block_hash_cache: Arc::new(Mutex::new(block_hash_cache)),
             account_state_cache: Arc::new(RwLock::new(AccountStateCache::default())),
-            state_root: block_header.state_root,
+            state_root,
             state_view: Some(state_view),
         }
     }
@@ -944,7 +944,7 @@ impl StoreVmDatabase {
         if let Some(entry) = self
             .account_state_cache
             .read()
-            .map_err(|_| EvmError::Custom("LockError".to_string()))?
+            .map_err(|_| EvmError::Internal("LockError".to_string()))?
             .get(&address)
             .copied()
         {
@@ -964,7 +964,7 @@ impl StoreVmDatabase {
         });
         self.account_state_cache
             .write()
-            .map_err(|_| EvmError::Custom("LockError".to_string()))?
+            .map_err(|_| EvmError::Internal("LockError".to_string()))?
             .insert(address, cached);
         Ok(cached)
     }
@@ -997,7 +997,7 @@ impl StoreVmDatabase {
             let cache = self
                 .account_state_cache
                 .read()
-                .map_err(|_| EvmError::Custom("LockError".to_string()))?;
+                .map_err(|_| EvmError::Internal("LockError".to_string()))?;
             for (i, addr) in addresses.iter().enumerate() {
                 match cache.get(addr) {
                     Some(Some(entry)) => results[i] = Some(*entry),
@@ -1038,7 +1038,7 @@ impl StoreVmDatabase {
         let mut cache = self
             .account_state_cache
             .write()
-            .map_err(|_| EvmError::Custom("LockError".to_string()))?;
+            .map_err(|_| EvmError::Internal("LockError".to_string()))?;
         for ((slot, addr), state) in miss_idx.iter().zip(miss_addrs.iter()).zip(fetched) {
             let cached = state.map(|state| AccountStateCacheEntry {
                 state,
@@ -1085,7 +1085,7 @@ impl StoreVmDatabase {
             let cache = self
                 .account_state_cache
                 .read()
-                .map_err(|_| EvmError::Custom("LockError".to_string()))?;
+                .map_err(|_| EvmError::Internal("LockError".to_string()))?;
             for &(addr, _) in keys {
                 if let std::collections::hash_map::Entry::Vacant(slot) = entries.entry(addr) {
                     if let Some(&cached) = cache.get(&addr) {
@@ -1104,7 +1104,7 @@ impl StoreVmDatabase {
             let cache = self
                 .account_state_cache
                 .read()
-                .map_err(|_| EvmError::Custom("LockError".to_string()))?;
+                .map_err(|_| EvmError::Internal("LockError".to_string()))?;
             for addr in miss_addrs {
                 if let Some(&cached) = cache.get(&addr) {
                     entries.insert(addr, cached);
@@ -1402,6 +1402,101 @@ impl VmDatabase for StoreVmDatabase {
         self.get_storage_slots_batch_inner(keys, true)
     }
 
+    fn supports_ira_read_arena(&self) -> bool {
+        self.state_view
+            .as_ref()
+            .is_some_and(|v| v.supports_ira_read_arena())
+    }
+
+    fn ira_arena_recommended(&self) -> bool {
+        self.state_view
+            .as_ref()
+            .is_some_and(|v| v.ira_arena_recommended())
+    }
+
+    fn prepare_ira_primary(
+        &self,
+        accounts: &[Address],
+        slots: &[(Address, H256)],
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<ethrex_common::utils::backend_read_metrics::BatchReadCounts, EvmError> {
+        let Some(view) = &self.state_view else {
+            return Ok(ethrex_common::utils::backend_read_metrics::BatchReadCounts::ZERO);
+        };
+        view.prepare_ira_primary(accounts, slots, cancel)
+            .map_err(|e| EvmError::DB(e.to_string()))
+    }
+
+    fn prepare_ira_from_bal(
+        &self,
+        bal: &ethrex_common::types::block_access_list::BlockAccessList,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<bool, EvmError> {
+        let Some(view) = &self.state_view else {
+            return Ok(false);
+        };
+        view.prepare_ira_from_bal(bal, cancel)
+            .map_err(|e| EvmError::DB(e.to_string()))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn get_mixed_state_batch_counted_with_root_hints(
+        &self,
+        accounts: &[Address],
+        slots: &[(Address, H256)],
+        measure_io: bool,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<
+        Option<(
+            Vec<ethrex_vm::VmAccountStateWithRootHint>,
+            Vec<Option<U256>>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        )>,
+        EvmError,
+    > {
+        let Some(view) = &self.state_view else {
+            return Ok(None);
+        };
+        let Some((fetched_accts, fetched_slots, counts)) = view
+            .mixed_state_batch(accounts, slots, measure_io, cancel)
+            .map_err(|e| EvmError::DB(e.to_string()))?
+        else {
+            return Ok(None);
+        };
+        let mut out_accts = Vec::with_capacity(accounts.len());
+        if !accounts.is_empty() {
+            let mut cache = self
+                .account_state_cache
+                .write()
+                .map_err(|_| EvmError::Custom("LockError".to_string()))?;
+            for (&addr, state_opt) in accounts.iter().zip(fetched_accts) {
+                let cached = state_opt.map(|state| AccountStateCacheEntry {
+                    state,
+                    hashed_address: H256::from(keccak_hash(addr.to_fixed_bytes())),
+                });
+                cache.insert(addr, cached);
+                let hint = match cached {
+                    Some(e) => Some((e.state.storage_root, Some(e.hashed_address))),
+                    None => Some((*EMPTY_TRIE_HASH, None)),
+                };
+                out_accts.push((cached.map(|e| e.state), hint));
+            }
+        }
+        Ok(Some((out_accts, fetched_slots, counts)))
+    }
+
+    fn cancel_ira_arena(&self) {
+        if let Some(view) = &self.state_view {
+            view.cancel_ira_arena();
+        }
+    }
+
+    fn is_ira_arena_cancelled(&self) -> bool {
+        self.state_view
+            .as_ref()
+            .is_some_and(|v| v.is_ira_arena_cancelled())
+    }
+
     #[instrument(
         level = "trace",
         name = "Block hash read",
@@ -1412,7 +1507,7 @@ impl VmDatabase for StoreVmDatabase {
         let mut block_hash_cache = self
             .block_hash_cache
             .lock()
-            .map_err(|_| EvmError::Custom("LockError".to_string()))?;
+            .map_err(|_| EvmError::Internal("LockError".to_string()))?;
         // Check if we have it cached
         if let Some(block_hash) = block_hash_cache.get(&block_number) {
             return Ok(*block_hash);
@@ -2877,7 +2972,7 @@ mod state_view_tests {
         other.state_root = H256::repeat_byte(0x42);
         let missing =
             StoreVmDatabase::new_with_shared_state_and_block_hash_cache(store, other, known);
-        assert!(matches!(missing, Err(EvmError::DB(_))));
+        assert!(matches!(missing, Err(EvmError::MissingState(_))));
     }
 
     /// A state the node does not hold SHALL be reported as [`StoreVmDatabase::new`] reports
@@ -2889,12 +2984,12 @@ mod state_view_tests {
             state_root: H256::repeat_byte(0x42),
             ..genesis
         };
-        let Err(EvmError::DB(message)) =
+        let Err(EvmError::MissingState(message)) =
             StoreVmDatabase::new_with_state_view(store.clone(), missing.clone())
         else {
             panic!("a missing state opened");
         };
-        let Err(EvmError::DB(expected)) = StoreVmDatabase::new(store, missing) else {
+        let Err(EvmError::MissingState(expected)) = StoreVmDatabase::new(store, missing) else {
             panic!("a missing state opened");
         };
         assert_eq!(message, expected);

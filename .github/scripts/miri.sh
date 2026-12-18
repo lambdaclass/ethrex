@@ -101,4 +101,6 @@ if want levm; then
 # (tco_dispatch.rs, vm.rs, ...) is not run here yet.
 run "$TB" -p ethrex-levm --lib memory::
 run "$SB" -p ethrex-levm --lib memory::
+run "$TB" -p ethrex-levm --lib basic_block::tests::miri_cached_memory_fast_dispatch_and_compiled_blocks_interleaved
+run "$SB" -p ethrex-levm --lib basic_block::tests::miri_cached_memory_fast_dispatch_and_compiled_blocks_interleaved
 fi

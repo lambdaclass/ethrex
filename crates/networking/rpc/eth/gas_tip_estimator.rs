@@ -125,7 +125,7 @@ impl GasTipEstimator {
 
 impl SharedGasTip {
     async fn estimate(&self, storage: &Store, min_tip_wei: u64) -> Result<u64, RpcErr> {
-        let head = storage.get_latest_block_header();
+        let head = storage.try_get_latest_block_header()?;
         let head_hash = head.hash();
         if let Some(tip) = self.cached_tip(head_hash) {
             return Ok(tip.max(min_tip_wei));
@@ -134,7 +134,7 @@ impl SharedGasTip {
         // The head may have moved while this caller waited for the lock. Refreshing for the
         // head read before the wait could store an estimate for an older head over the one
         // another caller just stored for the newer head.
-        let head = storage.get_latest_block_header();
+        let head = storage.try_get_latest_block_header()?;
         let head_hash = head.hash();
         // Another caller may have refreshed it while this one waited.
         if let Some(tip) = self.cached_tip(head_hash) {

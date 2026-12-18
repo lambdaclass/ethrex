@@ -1,5 +1,5 @@
 use super::{
-    codec::RLPxCodec,
+    codec::{AwaitedResponses, RLPxCodec},
     server::{Initiator, Receiver},
 };
 #[cfg(feature = "l2")]
@@ -124,6 +124,7 @@ pub(crate) async fn perform(
     state: ConnectionState,
     eth_version: Arc<RwLock<EthCapVersion>>,
     snap_version: Arc<RwLock<Option<SnapCapVersion>>>,
+    awaited_responses: Arc<std::sync::Mutex<AwaitedResponses>>,
 ) -> Result<
     (
         Established,
@@ -155,7 +156,8 @@ pub(crate) async fn perform(
                 hashed_nonces,
                 eth_version,
                 snap_version,
-            )?;
+            )?
+            .with_awaited_responses(Arc::clone(&awaited_responses));
             trace!(peer=%node, "Completed handshake as initiator");
             let peer_socket = Arc::new(stream);
             let framed = Framed::new(ArcTcpStream(Arc::clone(&peer_socket)), codec);
@@ -183,7 +185,8 @@ pub(crate) async fn perform(
                 hashed_nonces,
                 eth_version,
                 snap_version,
-            )?;
+            )?
+            .with_awaited_responses(Arc::clone(&awaited_responses));
             let node = Node::new(
                 peer_addr.ip(),
                 peer_addr.port(),
@@ -208,6 +211,11 @@ pub(crate) async fn perform(
             ));
         }
     };
+    // Do not hold Hello, Status or a small snap request waiting for
+    // acknowledgement of a previous write.
+    if let Err(err) = peer_socket.set_nodelay(true) {
+        debug!(%err, "Could not enable TCP_NODELAY for RLPx");
+    }
     let (sink, stream) = framed.split();
     let connection_closed = context.shutdown.child_token();
     // Move the socket sink into a dedicated writer task; the actor keeps only a bounded
@@ -219,7 +227,12 @@ pub(crate) async fn perform(
             signer: context.signer,
             outbound_tx,
             outbound_writer_timed_out,
+            awaited_responses,
             snap_serving_limiter: context.snap_serving_limiter.clone(),
+            eth_serving_limiter: context.eth_serving_limiter.clone(),
+            cells_serving_limiter: context.cells_serving_limiter.clone(),
+            tx_admission_limiter: context.tx_admission_limiter.clone(),
+            node_shutdown: context.shutdown.clone(),
             connection_closed,
             node,
             is_inbound,
@@ -234,6 +247,8 @@ pub(crate) async fn perform(
             pending_tx_requests: Vec::new(),
             pending_tx_requests_72: Vec::new(),
             pending_cell_requests: Vec::new(),
+            pending_flush_timer: None,
+            pending_flush_generation: 0,
             requested_cells: HashMap::new(),
             last_custody_generation: 0,
             client_version: context.client_version.clone(),
@@ -251,7 +266,7 @@ pub(crate) async fn perform(
             announced_hashes: WindowCounter::new(),
             short_tx_answer_strikes: 0,
             connection_id: ConnectionId::next(),
-            registered_in_peer_table: false,
+            broadcaster_session_id: None,
             txs_sent_to_peer: 0,
             received_txs_from_peer: false,
             missed_pongs: 0,
@@ -355,6 +370,7 @@ pub(crate) async fn receive_ack<S: AsyncRead + std::marker::Unpin>(
     })
 }
 
+#[allow(clippy::as_conversions, clippy::indexing_slicing)]
 async fn receive_handshake_msg<S: AsyncRead + std::marker::Unpin>(
     mut stream: S,
 ) -> Result<Vec<u8>, PeerConnectionError> {
@@ -537,6 +553,7 @@ fn encrypt_message(
 
 /// [`encrypt_message`] with its random inputs (padding length, per-message key and IV) given,
 /// so the fuzz harness can build deterministic handshake messages.
+#[allow(clippy::arithmetic_side_effects)]
 pub(crate) fn encrypt_message_with(
     remote_static_pubkey: &PublicKey,
     mut encoded_msg: Vec<u8>,

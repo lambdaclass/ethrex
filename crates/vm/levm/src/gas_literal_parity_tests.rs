@@ -57,6 +57,21 @@ const TX_GAS_LIMIT: u64 = 1_000_000;
 /// The `gas_left` passed to the call-family `gas_cost` functions. With a zero gas argument it
 /// only feeds the 63/64 cap, which then has no effect.
 const CALL_GAS_LEFT: u64 = 900_000;
+/// A slot of the target that already holds a value before the transaction, so `SSTORE`
+/// can clear it and restore it (every other slot starts at zero).
+const SET_SLOT: u64 = 7;
+const SET_SLOT_VALUE: u64 = 5;
+/// The value `PREVRANDAO` must push. Its bytes are all distinct, so a path that pushes it
+/// with the wrong byte order, or pushes a zero or default, is caught.
+const PREV_RANDAO: [u8; 32] = {
+    let mut b = [0u8; 32];
+    let mut i = 0;
+    while i < 32 {
+        b[i] = 0xA0 ^ (i as u8 * 7);
+        i += 1;
+    }
+    b
+};
 
 const ALL_FORKS: [Fork; 28] = [
     Fork::Frontier,
@@ -114,7 +129,10 @@ impl Database for OneContractDb {
         Ok(AccountState::default())
     }
 
-    fn get_storage_value(&self, _: Address, _: H256) -> Result<U256, DatabaseError> {
+    fn get_storage_value(&self, addr: Address, key: H256) -> Result<U256, DatabaseError> {
+        if addr == Address::from_low_u64_be(TARGET) && key == H256::from_low_u64_be(SET_SLOT) {
+            return Ok(U256::from(SET_SLOT_VALUE));
+        }
         Ok(U256::zero())
     }
 
@@ -149,6 +167,9 @@ enum Path {
     Plain,
     /// `run_dispatch_fast`: inline arms, superinstructions and, Shanghai+, fused blocks.
     Fast,
+    /// `run_dispatch_fast` with `code.hash == H256::zero()` (no `BasicBlockTable`), exercising
+    /// `run_dispatch_fast`'s own inline superinstruction arms without BB-IR absorption.
+    FastUnfused,
     /// `run_dispatch_tco`: the tail-call interpreter.
     #[cfg_attr(
         not(all(
@@ -163,6 +184,7 @@ enum Path {
 }
 
 fn paths_for(fork: Fork) -> Vec<Path> {
+    #[allow(unused_mut)]
     let mut paths = vec![Path::Plain, Path::Fast];
     #[cfg(all(
         feature = "nightly-tco",
@@ -189,6 +211,16 @@ struct Run {
     /// Whether the frame carried a basic-block table, i.e. whether `run_dispatch_fast` was
     /// dispatching over the quickened (fused) bytecode.
     had_block_table: bool,
+    /// On the TCO path, the bit set of opcodes a TCO handler handed to the opcode table
+    /// instead of running them itself; empty on the other paths.
+    slow_ops: [u64; 4],
+}
+
+impl Run {
+    /// Whether the TCO path handed `op` to the opcode table.
+    fn went_slow(&self, op: u8) -> bool {
+        self.slow_ops[usize::from(op >> 6)] & (1 << (op & 63)) != 0
+    }
 }
 
 impl Run {
@@ -212,13 +244,14 @@ fn code_of(bytecode: &[u8]) -> Code {
 
 /// Runs `bytecode` as the target's code through `path`.
 fn run(fork: Fork, bytecode: &[u8], path: Path) -> Run {
-    run_on(
-        fork,
-        OneContractDb {
-            code: code_of(bytecode),
-        },
-        path,
-    )
+    let code = match path {
+        // A zero code hash builds no `BasicBlockTable` (see `Path::FastUnfused`).
+        Path::FastUnfused => {
+            Code::from_bytecode_unchecked(Bytes::copy_from_slice(bytecode), H256::zero())
+        }
+        _ => code_of(bytecode),
+    };
+    run_on(fork, OneContractDb { code }, path)
 }
 
 /// Runs a call from the sender to the target, whose code `db` provides, through `path`.
@@ -244,6 +277,9 @@ fn run_on(fork: Fork, db: impl Database + 'static, path: Path) -> Run {
         ..Default::default()
     };
     env.config.fork = fork;
+    // Without a `prev_randao` the TCO `PREVRANDAO` handler falls back to the opcode handler,
+    // and its own gas literal would go unchecked.
+    env.prev_randao = Some(H256(PREV_RANDAO));
     let mut db = GeneralizedDatabase::new(Arc::new(db));
     let mut vm = VM::new(
         env,
@@ -255,23 +291,34 @@ fn run_on(fork: Fork, db: impl Database + 'static, path: Path) -> Run {
         None,
     )
     .unwrap_or_else(|e| panic!("VM::new failed on {fork:?}: {e:?}"));
+    #[cfg(feature = "debug")]
+    {
+        vm.debug_mode.enabled = false;
+    }
     vm.prepare_execution()
         .unwrap_or_else(|e| panic!("prepare_execution failed on {fork:?}: {e:?}"));
     let gas_before = vm.current_call_frame.gas_remaining;
+    #[allow(unused_mut)]
+    let mut slow_ops = [0u64; 4];
     let result = match path {
         Path::Plain => {
             vm.opcode_tracer.active = true;
             vm.opcode_tracer.cfg.disable_storage = true;
             vm.run_execution()
         }
-        Path::Fast => vm.run_dispatch_fast(),
+        Path::Fast | Path::FastUnfused => vm.run_dispatch_fast(),
         #[cfg(all(
             feature = "nightly-tco",
             not(feature = "perf_opcode_timings"),
             not(target_os = "zkvm"),
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
-        Path::Tco => vm.run_dispatch_tco(),
+        Path::Tco => {
+            crate::tco_dispatch::test_probe::take();
+            let result = vm.run_dispatch_tco();
+            slow_ops = crate::tco_dispatch::test_probe::take().slow_ops;
+            result
+        }
         #[cfg(not(all(
             feature = "nightly-tco",
             not(feature = "perf_opcode_timings"),
@@ -290,6 +337,7 @@ fn run_on(fork: Fork, db: impl Database + 'static, path: Path) -> Run {
         refunded: vm.substate.refunded_gas,
         state_gas_used: vm.state_gas_used,
         had_block_table: vm.current_call_frame.basic_blocks.is_some(),
+        slow_ops,
     }
 }
 
@@ -353,6 +401,10 @@ struct Case {
     /// Places a `JUMPDEST` right after the opcode (and its immediate). It is executed by the
     /// jump opcodes, whose expected cost includes it.
     jumpdest_after: bool,
+    /// The refund counter the transaction must end with, setup included, on every path and
+    /// for every repetition (a repeated `SSTORE` finds `current == new` and refunds nothing
+    /// more). `None` leaves the refund to the cross-path check.
+    refund: Option<u64>,
 }
 
 fn vals(values: &[u64]) -> Vec<Arg> {
@@ -370,6 +422,7 @@ fn exact(label: &str, args: Vec<Arg>, cost: u64, second: Option<u64>) -> Case {
         first: Cost::Exact(cost),
         second,
         jumpdest_after: false,
+        refund: None,
     }
 }
 
@@ -377,6 +430,11 @@ impl Case {
     fn with_setup(mut self, setup: Vec<u8>, setup_cost: u64) -> Self {
         self.setup = setup;
         self.setup_cost = setup_cost;
+        self
+    }
+
+    fn with_refund(mut self, refund: u64) -> Self {
+        self.refund = Some(refund);
         self
     }
 }
@@ -397,6 +455,7 @@ fn unchecked(label: &str, args: &[u64]) -> Case {
         first: Cost::Unchecked,
         second: None,
         jumpdest_after: false,
+        refund: None,
     }
 }
 
@@ -449,6 +508,7 @@ fn cases(fork: Fork, op: u8) -> Vec<Case> {
             first: Cost::AllGas,
             second: None,
             jumpdest_after: false,
+            refund: None,
         }];
     }
     let cold = COLD;
@@ -621,33 +681,47 @@ fn cases(fork: Fork, op: u8) -> Vec<Case> {
         0x55 => {
             let zero = U256::zero();
             let one = U256::one();
-            let mut v = vec![exact(
-                "SSTORE no-op",
-                vals(&[1, 0]),
-                ok(g::sstore(zero, zero, zero, true, fork)),
-                Some(ok(g::sstore(zero, zero, zero, false, fork))),
+            // EIP-3529 refunds, which `refunded_gas` holds from London until Amsterdam moves
+            // them. Earlier forks and Amsterdam+ are left to the cross-path check.
+            let refunds = fork >= Fork::London && fork < Fork::Amsterdam;
+            let refund = |c: Case, r: u64| if refunds { c.with_refund(r) } else { c };
+            let mut v = vec![refund(
+                exact(
+                    "SSTORE no-op",
+                    vals(&[1, 0]),
+                    ok(g::sstore(zero, zero, zero, true, fork)),
+                    Some(ok(g::sstore(zero, zero, zero, false, fork))),
+                ),
+                0,
             )];
             // A real write. From Amsterdam a new slot also charges state gas, which this
             // test does not model, so only cross-path agreement is checked there.
             if fork < Fork::Amsterdam {
-                v.push(exact(
-                    "SSTORE create",
-                    vals(&[1, 1]),
-                    ok(g::sstore(zero, zero, one, true, fork)),
-                    Some(ok(g::sstore(zero, one, one, false, fork))),
+                v.push(refund(
+                    exact(
+                        "SSTORE create",
+                        vals(&[1, 1]),
+                        ok(g::sstore(zero, zero, one, true, fork)),
+                        Some(ok(g::sstore(zero, one, one, false, fork))),
+                    ),
+                    0,
                 ));
             } else {
                 v.push(unchecked("SSTORE create", &[1, 1]));
             }
             // Warm writes to a slot this transaction already dirtied (original 0, current 1):
-            // a further change, and a reset to the original value, which also refunds.
+            // a further change, and a reset to the original value, which refunds
+            // `SSTORE_SET - WARM_READ`.
             let dirty = vec![0x60, 0x01, 0x60, 0x01, 0x55];
-            for (label, new) in [("SSTORE warm dirty change", 2u64), ("SSTORE warm reset", 0)] {
+            for (label, new, refunded) in [
+                ("SSTORE warm dirty change", 2u64, 0u64),
+                ("SSTORE warm reset", 0, 19_900),
+            ] {
                 if fork < Fork::Amsterdam {
                     let dirty_cost = 2 * g::PUSHN + ok(g::sstore(zero, zero, one, true, fork));
                     let new_u = U256::from(new);
                     // The second execution finds `current == new`.
-                    v.push(
+                    v.push(refund(
                         exact(
                             label,
                             vals(&[1, new]),
@@ -655,12 +729,79 @@ fn cases(fork: Fork, op: u8) -> Vec<Case> {
                             Some(ok(g::sstore(zero, new_u, new_u, false, fork))),
                         )
                         .with_setup(dirty.clone(), dirty_cost),
-                    );
+                        refunded,
+                    ));
                 } else {
                     let mut c = unchecked(label, &[1, new]);
                     c.setup = dirty.clone();
                     v.push(c);
                 }
+            }
+            // Writes to `SET_SLOT`, which holds `SET_SLOT_VALUE` (original 5):
+            // - clear it (5 -> 0): refunds `SSTORE_CLEARS_SCHEDULE`;
+            // - restore it after a change (5 -> 6 -> 5): refunds `SSTORE_RESET - WARM_READ`;
+            // - un-clear it (5 -> 0 -> 6): the clear's refund is taken back, net 0.
+            let slot = SET_SLOT;
+            let orig = U256::from(SET_SLOT_VALUE);
+            let six = U256::from(6u64);
+            // PUSH1 value, PUSH1 SET_SLOT, SSTORE.
+            let write = |value: u8| vec![0x60, value, 0x60, SET_SLOT as u8, 0x55];
+            if fork < Fork::Amsterdam {
+                // Cold, and after an SLOAD, which leaves the slot resident in the VM's storage
+                // cache: only a resident slot is cleared by the TCO handler itself.
+                v.push(refund(
+                    exact(
+                        "SSTORE clear",
+                        vals(&[slot, 0]),
+                        ok(g::sstore(orig, orig, zero, true, fork)),
+                        Some(ok(g::sstore(orig, zero, zero, false, fork))),
+                    ),
+                    4_800,
+                ));
+                let sload_cost = g::PUSHN + ok(g::sload(true, fork)) + g::POP;
+                v.push(refund(
+                    exact(
+                        "SSTORE clear resident",
+                        vals(&[slot, 0]),
+                        ok(g::sstore(orig, orig, zero, false, fork)),
+                        Some(ok(g::sstore(orig, zero, zero, false, fork))),
+                    )
+                    .with_setup(vec![0x60, SET_SLOT as u8, 0x54, 0x50], sload_cost),
+                    4_800,
+                ));
+                let changed_cost = 2 * g::PUSHN + ok(g::sstore(orig, orig, six, true, fork));
+                v.push(refund(
+                    exact(
+                        "SSTORE restore",
+                        vals(&[slot, SET_SLOT_VALUE]),
+                        ok(g::sstore(orig, six, orig, false, fork)),
+                        Some(ok(g::sstore(orig, orig, orig, false, fork))),
+                    )
+                    .with_setup(write(6), changed_cost),
+                    2_800,
+                ));
+                let cleared_cost = 2 * g::PUSHN + ok(g::sstore(orig, orig, zero, true, fork));
+                v.push(refund(
+                    exact(
+                        "SSTORE un-clear",
+                        vals(&[slot, 6]),
+                        ok(g::sstore(orig, zero, six, false, fork)),
+                        Some(ok(g::sstore(orig, six, six, false, fork))),
+                    )
+                    .with_setup(write(0), cleared_cost),
+                    0,
+                ));
+            } else {
+                v.push(unchecked("SSTORE clear", &[slot, 0]));
+                let mut c = unchecked("SSTORE clear resident", &[slot, 0]);
+                c.setup = vec![0x60, SET_SLOT as u8, 0x54, 0x50];
+                v.push(c);
+                let mut c = unchecked("SSTORE restore", &[slot, SET_SLOT_VALUE]);
+                c.setup = write(6);
+                v.push(c);
+                let mut c = unchecked("SSTORE un-clear", &[slot, 6]);
+                c.setup = write(0);
+                v.push(c);
             }
             v
         }
@@ -674,6 +815,7 @@ fn cases(fork: Fork, op: u8) -> Vec<Case> {
             first: Cost::Exact(g::JUMP + g::JUMPDEST),
             second: Some(g::JUMP + g::JUMPDEST),
             jumpdest_after: true,
+            refund: None,
         }],
         0x57 => vec![
             Case {
@@ -686,6 +828,7 @@ fn cases(fork: Fork, op: u8) -> Vec<Case> {
                 first: Cost::Exact(g::JUMPI + g::JUMPDEST),
                 second: Some(g::JUMPI + g::JUMPDEST),
                 jumpdest_after: true,
+                refund: None,
             },
             Case {
                 label: "JUMPI not taken".to_owned(),
@@ -697,6 +840,7 @@ fn cases(fork: Fork, op: u8) -> Vec<Case> {
                 first: Cost::Exact(g::JUMPI + g::JUMPDEST),
                 second: Some(g::JUMPI + g::JUMPDEST),
                 jumpdest_after: true,
+                refund: None,
             },
         ],
         0x58 => vec![pure("PC", &[], g::PC)],
@@ -1078,6 +1222,7 @@ fn opcode_availability_matches_the_forks_that_introduced_them() {
 fn all_dispatch_paths_charge_gas_cost_for_every_opcode_and_fork() {
     let mut fused_ops = BTreeSet::new();
     let mut checked_exact = 0usize;
+    let mut refund_checks = 0usize;
     let mut failures = Vec::new();
 
     for fork in ALL_FORKS {
@@ -1138,6 +1283,33 @@ fn all_dispatch_paths_charge_gas_cost_for_every_opcode_and_fork() {
                                     r.effects(),
                                     base.effects()
                                 ));
+                            }
+                        }
+
+                        // Every path ends with the refund the EIPs give.
+                        if let Some(refund) = case.refund {
+                            refund_checks += 1;
+                            for (path, r) in &runs {
+                                if r.refunded != refund {
+                                    failures.push(format!(
+                                        "{ctx}: {path:?} refunded {}, expected {refund}",
+                                        r.refunded
+                                    ));
+                                }
+                            }
+                        }
+
+                        // Before Amsterdam a resident slot is cleared by the TCO handler
+                        // itself (from Amsterdam on it hands every SSTORE to the opcode table):
+                        // the opcode handler charges and refunds the same, so only this shows
+                        // the TCO refund arm ran.
+                        if case.label == "SSTORE clear resident" && fork < Fork::Amsterdam {
+                            for (path, r) in &runs {
+                                if *path == Path::Tco && r.went_slow(0x55) {
+                                    failures.push(format!(
+                                        "{ctx}: the TCO handler handed SSTORE to the opcode table"
+                                    ));
+                                }
                             }
                         }
 
@@ -1209,6 +1381,73 @@ fn all_dispatch_paths_charge_gas_cost_for_every_opcode_and_fork() {
         checked_exact > 10_000,
         "only {checked_exact} exact checks ran"
     );
+    // 8 SSTORE cases x 2 layouts x 2 repetitions on each of the London..Amsterdam forks.
+    let refund_forks = ALL_FORKS
+        .iter()
+        .filter(|f| **f >= Fork::London && **f < Fork::Amsterdam)
+        .count();
+    assert_eq!(
+        refund_checks,
+        8 * 2 * 2 * refund_forks,
+        "not every SSTORE refund case ran"
+    );
+}
+
+/// `PREVRANDAO` pushes the block's `prev_randao` on every path, fused and unfused. The gas
+/// test above only sees what the opcode costs, and `PREVRANDAO` takes no inputs and leaves
+/// its word on the stack, so a path pushing the wrong value would pass it.
+#[test]
+fn prevrandao_pushes_prev_randao_on_every_path() {
+    let mut checked = 0usize;
+    let mut tco_checked = 0usize;
+    for fork in ALL_FORKS.into_iter().filter(|f| *f >= Fork::Paris) {
+        for layout in [Layout::Fused, Layout::Unfused] {
+            let mut code = Vec::new();
+            match layout {
+                Layout::Fused => code.extend_from_slice(&PREAMBLE),
+                Layout::Unfused => code.push(0x5B),
+            }
+            let op_pc = code.len();
+            // PREVRANDAO; MSTORE(0); RETURN(0, 32).
+            code.extend_from_slice(&[0x44, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xF3]);
+            if fork >= Fork::Shanghai && layout == Layout::Unfused {
+                assert!(
+                    !fused_at(&code, op_pc),
+                    "{fork:?}: the unfused layout was fused"
+                );
+            }
+            for path in paths_for(fork) {
+                let r = run(fork, &code, path);
+                assert_eq!(
+                    outcome_of(&r.result),
+                    Outcome::Success,
+                    "{fork:?} {layout:?} {path:?}: {:?}",
+                    r.result.result
+                );
+                assert_eq!(
+                    r.result.output.as_ref(),
+                    &PREV_RANDAO[..],
+                    "{fork:?} {layout:?} {path:?}: PREVRANDAO pushed the wrong word"
+                );
+                // The TCO handler must run PREVRANDAO itself: the opcode handler it would hand
+                // it to pushes the same word for the same gas, so only this tells them apart.
+                if path == Path::Tco {
+                    assert!(
+                        !r.went_slow(0x44),
+                        "{fork:?} {layout:?}: the TCO handler handed PREVRANDAO to the opcode table"
+                    );
+                    tco_checked += 1;
+                }
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked > 0);
+    // With the TCO loop compiled in, every Shanghai+ fork ran it in both layouts.
+    if paths_for(Fork::Shanghai).contains(&Path::Tco) {
+        let tco_forks = ALL_FORKS.iter().filter(|f| **f >= Fork::Shanghai).count();
+        assert_eq!(tco_checked, 2 * tco_forks);
+    }
 }
 
 /// One item of a hand-assembled sequence.
@@ -1273,10 +1512,11 @@ enum Fusion {
 /// (`PUSHn + MLOAD/MSTORE/JUMP/JUMPI`, `EQ/ISZERO + PUSHn + JUMPI`, `DUP2 + SWAP1`,
 /// `SWAP1 + POP`), and a fused block entered at a `JUMPDEST`, each charge one literal for
 /// several opcodes. Each sequence must cost the sum of its opcodes' `gas_cost` constants on
-/// every path and every fork. A `CALLDATALOAD` (never fused) ahead of a pattern keeps the
-/// fuser off it so `run_dispatch_fast`'s own arm runs on Shanghai+ too; the fusion of every
-/// sequence is asserted, so a sequence cannot silently stop reaching its arm through the
-/// fuser.
+/// every path and every fork. Where applicable, `GASLIMIT` (never fused) breaks block fusion for
+/// `Fusion::None` sequences, and every sequence is also run via `Path::FastUnfused`
+/// (`code.hash == H256::zero()`, asserted to have `!had_block_table`) so `run_dispatch_fast`'s
+/// independent superinstruction arms (including `ISZERO + PUSHn + JUMPI` and `PUSHn + JUMP/JUMPI`)
+/// always execute on Shanghai+ without being absorbed by `BasicBlockTable`.
 #[test]
 fn superinstructions_charge_the_sum_of_their_opcodes_on_every_path() {
     use Asm::*;
@@ -1287,6 +1527,9 @@ fn superinstructions_charge_the_sum_of_their_opcodes_on_every_path() {
     // Grows memory to 96 bytes so the PUSH1 + MLOAD/MSTORE superinstructions stay in bounds.
     let grow = [Push1(0x2a), Push1(0x40), Op(0x52)];
     let grow_cost = 2 * g::PUSHN + ok(g::mstore(96, 0));
+    // Unfused memory-grow prelude (max 2 consecutive fusible ops so BasicBlockTable stays off it).
+    let grow_unfused = [Op(0x45), Push1(0x40), Op(0x52)];
+    let grow_unfused_cost = g::GASLIMIT + g::PUSHN + ok(g::mstore(96, 0));
     // Calldata is 40 bytes of 0x11: a load at 0 is nonzero, a load at 0x60 is zero.
     let nonzero_at = 0x00;
     let zero_at = 0x60;
@@ -1297,12 +1540,32 @@ fn superinstructions_charge_the_sum_of_their_opcodes_on_every_path() {
             "PUSH1+MLOAD in bounds".into(),
             [&grow[..], &[Push1(0x20), Op(0x51), Op(STOP)]].concat(),
             grow_cost + g::PUSHN + ok(g::mload(96, 96)),
+            Fusion::Any,
+        ),
+        (
+            "PUSH1+MLOAD in bounds unfused".into(),
+            [
+                &grow_unfused[..],
+                &[Op(0x45), Push1(0x20), Op(0x51), Op(STOP)],
+            ]
+            .concat(),
+            grow_unfused_cost + g::GASLIMIT + g::PUSHN + ok(g::mload(96, 96)),
             Fusion::None,
         ),
         (
             "PUSH1+MSTORE in bounds".into(),
             [&grow[..], &[Push1(7), Push1(0x20), Op(0x52), Op(STOP)]].concat(),
             grow_cost + 2 * g::PUSHN + ok(g::mstore(96, 96)),
+            Fusion::Any,
+        ),
+        (
+            "PUSH1+MSTORE in bounds unfused".into(),
+            [
+                &grow_unfused[..],
+                &[Op(0x45), Push1(0x20), Op(0x52), Op(STOP)],
+            ]
+            .concat(),
+            grow_unfused_cost + g::GASLIMIT + g::PUSHN + ok(g::mstore(96, 96)),
             Fusion::None,
         ),
         (
@@ -1333,26 +1596,24 @@ fn superinstructions_charge_the_sum_of_their_opcodes_on_every_path() {
             "DUP2+SWAP1 unfused".into(),
             vec![
                 Push1(1),
-                Push1(nonzero_at),
-                Op(CALLDATALOAD),
+                Op(0x45), // GASLIMIT (never fused by BasicBlockTable)
                 Op(0x81),
                 Op(0x90),
                 Op(STOP),
             ],
-            g::PUSHN + cdl + g::DUPN + g::SWAPN,
+            g::PUSHN + g::GASLIMIT + g::DUPN + g::SWAPN,
             Fusion::None,
         ),
         (
             "SWAP1+POP unfused".into(),
             vec![
                 Push1(1),
-                Push1(nonzero_at),
-                Op(CALLDATALOAD),
+                Op(0x45), // GASLIMIT (never fused by BasicBlockTable)
                 Op(0x90),
                 Op(0x50),
                 Op(STOP),
             ],
-            g::PUSHN + cdl + g::SWAPN + g::POP,
+            g::PUSHN + g::GASLIMIT + g::SWAPN + g::POP,
             Fusion::None,
         ),
         (
@@ -1389,6 +1650,19 @@ fn superinstructions_charge_the_sum_of_their_opcodes_on_every_path() {
                     Op(STOP),
                 ],
                 2 * g::PUSHN + g::JUMPI + land,
+                Fusion::Any,
+            ));
+            seqs.push((
+                format!("{push_name}+JUMPI taken={taken} unfused"),
+                vec![
+                    Op(if taken { 0x45 } else { 0x42 }), // GASLIMIT (nonzero) / TIMESTAMP (0)
+                    to("a"),
+                    Op(0x57),
+                    Op(fallthrough),
+                    Label("a"),
+                    Op(STOP),
+                ],
+                (if taken { g::GASLIMIT } else { g::TIMESTAMP }) + g::PUSHN + g::JUMPI + land,
                 Fusion::None,
             ));
             seqs.push((
@@ -1421,7 +1695,7 @@ fn superinstructions_charge_the_sum_of_their_opcodes_on_every_path() {
                     Op(STOP),
                 ],
                 2 * cdl + g::EQ + g::PUSHN + g::JUMPI + land,
-                Fusion::None,
+                Fusion::Any,
             ));
             seqs.push((
                 format!("ISZERO+{push_name}+JUMPI taken={taken}"),
@@ -1436,7 +1710,7 @@ fn superinstructions_charge_the_sum_of_their_opcodes_on_every_path() {
                     Op(STOP),
                 ],
                 cdl + g::ISZERO + g::PUSHN + g::JUMPI + land,
-                Fusion::None,
+                Fusion::Any,
             ));
         }
     }
@@ -1460,11 +1734,19 @@ fn superinstructions_charge_the_sum_of_their_opcodes_on_every_path() {
                     ),
                 }
             }
-            let runs: Vec<(Path, Run)> = paths_for(fork)
+            let mut paths = paths_for(fork);
+            paths.push(Path::FastUnfused);
+            let runs: Vec<(Path, Run)> = paths
                 .into_iter()
                 .map(|path| (path, run(fork, &code, path)))
                 .collect();
             for (path, r) in &runs {
+                if *path == Path::FastUnfused {
+                    assert!(
+                        !r.had_block_table,
+                        "{label} on {fork:?}: FastUnfused unexpectedly populated a block table"
+                    );
+                }
                 if r.consumed != *expected || !r.result.is_success() {
                     failures.push(format!(
                         "{label} on {fork:?} via {path:?}: consumed {} ({:?}), gas_cost says \

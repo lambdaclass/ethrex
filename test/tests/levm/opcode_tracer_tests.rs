@@ -599,3 +599,49 @@ fn opcode_tracer_capped_log_is_a_prefix_when_the_cap_drops_the_faulting_jumpdest
         );
     }
 }
+
+/// A transaction to an account without code traces no step: geth does not run
+/// its interpreter for empty code, so it has no implicit STOP to report.
+#[test]
+fn opcode_tracer_empty_code_traces_no_steps() {
+    let json = trace_to_json(vec![], OpcodeTracerConfig::default());
+    let steps = json["structLogs"].as_array().expect("structLogs");
+    assert!(
+        steps.is_empty(),
+        "empty code must trace no steps: {steps:?}"
+    );
+}
+
+/// `CALL` into an account without code: the callee frame traces no step, and
+/// skipping its implicit STOP leaves the CALL's own gas cost intact.
+///
+/// `PUSH1 0 ×5, PUSH2 0xdead, PUSH2 0xffff, CALL, STOP`
+#[test]
+fn opcode_tracer_call_into_empty_code_traces_no_callee_step() {
+    let bytecode = vec![
+        0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, // sizes, offsets, value
+        0x61, 0xde, 0xad, // address
+        0x61, 0xff, 0xff, // gas
+        0xf1, // CALL
+        0x00, // STOP
+    ];
+    let json = trace_to_json(bytecode, OpcodeTracerConfig::default());
+    let steps = json["structLogs"].as_array().expect("structLogs");
+
+    let ops: Vec<&str> = steps
+        .iter()
+        .map(|s| s["op"].as_str().expect("op"))
+        .collect();
+    assert_eq!(
+        ops,
+        [
+            "PUSH1", "PUSH1", "PUSH1", "PUSH1", "PUSH1", "PUSH2", "PUSH2", "CALL", "STOP"
+        ],
+    );
+    assert!(
+        steps.iter().all(|s| s["depth"].as_u64() == Some(1)),
+        "no step may come from the empty callee frame: {steps:?}"
+    );
+    // geth's CALL cost: the cold access charge plus the gas forwarded to the callee.
+    assert_eq!(steps[7]["gasCost"].as_u64(), Some(2600 + 0xffff));
+}

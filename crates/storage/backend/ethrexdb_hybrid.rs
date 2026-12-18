@@ -1,0 +1,12926 @@
+//! Hybrid storage for EthrexDB live state and a pluggable
+//! [`crate::backend::chain_history::ChainHistoryStore`] archival sidecar.
+//!
+//! Snap sync builds a scratch trie and streams verified state into a staged
+//! Format v6 database. Headers, bodies, receipts, and metadata live behind the
+//! zero-overhead [`crate::backend::chain_history::ChainHistoryStore`] trait boundary
+//! (defaulting to [`crate::backend::chain_history::RocksDbChainHistory`] with static dispatch;
+//! see `docs/developers/storage/rocksdb_removal_plan.md` for Stage 2 pure-Rust replacement).
+//! Linux uses buffered io_uring by default. Set `ETHREXDB_IO_BACKEND` to
+//! `uring-direct` or `posix` to override it.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::fmt;
+use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+
+use arc_swap::{ArcSwap, ArcSwapOption};
+use bytes::Bytes;
+use ethrex_rlp::decode::RLPDecode;
+use ethrex_rlp::encode::RLPEncode;
+use serde::{Deserialize, Serialize};
+use tracing::{info, warn};
+
+use crate::api::tables::{
+    ACCOUNT_CODE_METADATA, ACCOUNT_CODES, ACCOUNT_FLATKEYVALUE, ACCOUNT_TRIE_NODES,
+    CANONICAL_BLOCK_HASHES, CHAIN_DATA, HEADERS, MISC_VALUES, STORAGE_FLATKEYVALUE,
+    STORAGE_TRIE_NODES,
+};
+use crate::api::{
+    BulkAccountIter, FlatStateSlotOpener, InlineMerkleV2PrefetchHandle, InlineMerkleV2Session,
+    PinnedSliceResult, PrefixResult, RocksDbStats, ShardedBulkLoadSession, ShardedFlatStateSource,
+    SpeculativeBatchResult, SstFilterProbe, StagedInlineMerkleV2Pivot, StorageBackend,
+    StorageLockedView, StorageReadView, StorageWriteBatch, V2CommitOutput,
+};
+use crate::backend::chain_history::{ChainHistoryStore, RocksDbChainHistory};
+use crate::backend::ira_arena::{
+    IraArenaConfig, IraPinMetrics, IraReadArena, ira_arena_enabled, ira_telemetry_enabled,
+};
+#[cfg(test)]
+use crate::backend::rocksdb::RocksDBBackend;
+use crate::error::StoreError;
+use crate::store::{FLUSHED_UPTO_KEY, chain_data_key, decode_block_number};
+use crate::utils::ChainDataIndex;
+use rustc_hash::FxHashMap;
+
+use ethrexdb::codec::{FlatAccountRow, rlp_decode_u256, rlp_encode_u256_stack};
+use ethrexdb::{
+    AccountHash, AccountState, At, BlockId, BranchLimits, BulkConfig, BulkError, CodeSlab, Config,
+    Database, EMPTY_TRIE_HASH, EthrexSessionPrefetchHandle, EthrexStateStore, FlatBlockUpdate,
+    H256, IoError, KeyTag, LeafDirStats, NibblePath, NodeKey, PageStore, PathUpdate,
+    PosixFileStore, ReadSnapshot, SlotHash, StateDiff, StorageFilterStats, TranslatedEthrexKey,
+    U256 as DbU256, V2BlockCommitSession, V6ShardedBulkSession, default_lidx_path, hash_address,
+    hash_slot, keccak256, translate_ethrex_key,
+};
+
+#[cfg(target_os = "linux")]
+use ethrexdb::{
+    IoUringDirectStore, RECOMMENDED_ETHREX_BATCH_QUEUE_DEPTH, RECOMMENDED_ETHREX_WORKERS,
+};
+
+pub use crate::{
+    ETHREXDB_CODE_FILENAME, ETHREXDB_PIVOT_MANIFEST_FILENAME, ETHREXDB_PREV_STATE_FILENAME,
+    ETHREXDB_STATE_FILENAME,
+};
+
+/// Writer-priority `Send + Sync` publication fence separating concurrent block execution /
+/// commit / rollback / flush operations (shared side) from exclusive database hot-swaps and
+/// generation-consistent hybrid checkpoints (exclusive side), paired with a monotonic
+/// generation counter bumped on every bulk activation.
+struct PublicationFence {
+    state: Mutex<FenceState>,
+    cvar: Condvar,
+}
+
+struct FenceState {
+    active_shared: usize,
+    exclusive: bool,
+    exclusive_waiting: usize,
+    generation: u64,
+}
+
+struct FenceSharedGuard {
+    fence: Arc<PublicationFence>,
+    generation: u64,
+}
+
+struct FenceExclusiveGuard {
+    fence: Arc<PublicationFence>,
+}
+
+impl PublicationFence {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(FenceState {
+                active_shared: 0,
+                exclusive: false,
+                exclusive_waiting: 0,
+                generation: 1,
+            }),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn current_generation(&self) -> u64 {
+        self.state.lock().map(|g| g.generation).unwrap_or(0)
+    }
+
+    fn acquire_shared(self: &Arc<Self>) -> Result<FenceSharedGuard, StoreError> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| StoreError::Custom("ethrexdb publication fence poisoned".to_string()))?;
+        while guard.exclusive || guard.exclusive_waiting > 0 {
+            guard = self.cvar.wait(guard).map_err(|_| {
+                StoreError::Custom("ethrexdb publication fence poisoned".to_string())
+            })?;
+        }
+        guard.active_shared += 1;
+        let generation = guard.generation;
+        Ok(FenceSharedGuard {
+            fence: Arc::clone(self),
+            generation,
+        })
+    }
+
+    fn acquire_exclusive(self: &Arc<Self>) -> Result<FenceExclusiveGuard, StoreError> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| StoreError::Custom("ethrexdb publication fence poisoned".to_string()))?;
+        guard.exclusive_waiting += 1;
+        while guard.exclusive || guard.active_shared > 0 {
+            guard = self.cvar.wait(guard).map_err(|_| {
+                StoreError::Custom("ethrexdb publication fence poisoned".to_string())
+            })?;
+        }
+        guard.exclusive_waiting -= 1;
+        guard.exclusive = true;
+        Ok(FenceExclusiveGuard {
+            fence: Arc::clone(self),
+        })
+    }
+}
+
+impl FenceSharedGuard {
+    #[inline]
+    fn verify_current(&self) -> Result<(), StoreError> {
+        let cur = self.fence.current_generation();
+        if cur != self.generation {
+            return Err(StoreError::Custom(format!(
+                "ethrexdb generation retired during operation (started at {}, current {})",
+                self.generation, cur
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for FenceSharedGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.fence.state.lock() {
+            guard.active_shared = guard.active_shared.saturating_sub(1);
+            if guard.active_shared == 0 {
+                self.fence.cvar.notify_all();
+            }
+        }
+    }
+}
+
+impl FenceExclusiveGuard {
+    fn bump_generation(&mut self) -> Result<u64, StoreError> {
+        let mut guard =
+            self.fence.state.lock().map_err(|_| {
+                StoreError::Custom("ethrexdb publication fence poisoned".to_string())
+            })?;
+        guard.generation = guard.generation.saturating_add(1);
+        Ok(guard.generation)
+    }
+}
+
+impl Drop for FenceExclusiveGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.fence.state.lock() {
+            guard.exclusive = false;
+            self.fence.cvar.notify_all();
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PivotInstallManifest {
+    phase: String,
+    target_block_number: u64,
+    target_block_hash: [u8; 32],
+    target_state_root: [u8; 32],
+    prev_block_number: u64,
+    prev_block_hash: [u8; 32],
+    prev_state_root: [u8; 32],
+    #[serde(default = "default_true")]
+    has_prev: bool,
+    /// RocksDB durable canonical `(block_number, block_hash)` observed immediately before this
+    /// pivot installation was staged. Used to reject false "committed" classification when a
+    /// recovery pivot targets an already-canonical ancestor and fails before rewinding RocksDB.
+    #[serde(default)]
+    pre_install_rocks_head: Option<(u64, [u8; 32])>,
+}
+
+fn pivot_manifest_path(dir: &Path) -> PathBuf {
+    dir.join(ETHREXDB_PIVOT_MANIFEST_FILENAME)
+}
+
+fn prev_state_path(dir: &Path) -> PathBuf {
+    dir.join(ETHREXDB_PREV_STATE_FILENAME)
+}
+
+fn write_pivot_manifest_atomic(
+    dir: &Path,
+    manifest: &PivotInstallManifest,
+) -> Result<(), StoreError> {
+    let final_path = pivot_manifest_path(dir);
+    let tmp_path = dir.join(format!(
+        "{ETHREXDB_PIVOT_MANIFEST_FILENAME}.tmp.{}",
+        std::process::id()
+    ));
+    let bytes = serde_json::to_vec(manifest)
+        .map_err(|e| StoreError::Custom(format!("serialize pivot manifest: {e}")))?;
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp_path).map_err(|e| {
+            StoreError::Custom(format!(
+                "create pivot manifest tmp {}: {e}",
+                tmp_path.display()
+            ))
+        })?;
+        f.write_all(&bytes).map_err(|e| {
+            StoreError::Custom(format!(
+                "write pivot manifest tmp {}: {e}",
+                tmp_path.display()
+            ))
+        })?;
+        f.sync_all().map_err(|e| {
+            StoreError::Custom(format!(
+                "fsync pivot manifest tmp {}: {e}",
+                tmp_path.display()
+            ))
+        })?;
+    }
+    std::fs::rename(&tmp_path, &final_path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        StoreError::Custom(format!(
+            "rename pivot manifest {} -> {}: {e}",
+            tmp_path.display(),
+            final_path.display()
+        ))
+    })?;
+    fsync_dir(dir)?;
+    Ok(())
+}
+
+fn fsync_dir(dir: &Path) -> Result<(), StoreError> {
+    std::fs::File::open(dir)
+        .and_then(|d| d.sync_all())
+        .map_err(|e| StoreError::Custom(format!("fsync dir {}: {e}", dir.display())))
+}
+
+fn remove_file_if_exists(path: &Path) -> Result<(), StoreError> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(StoreError::Custom(format!(
+            "remove {}: {e}",
+            path.display()
+        ))),
+    }
+}
+
+fn read_history_durable_canonical_head<H: ChainHistoryStore>(
+    history: &H,
+) -> Result<Option<(u64, ethrex_common::H256)>, StoreError> {
+    let view = history.begin_read()?;
+    let Some(latest_bytes) = view.get(
+        CHAIN_DATA,
+        &chain_data_key(ChainDataIndex::LatestBlockNumber),
+    )?
+    else {
+        return Ok(None);
+    };
+    let latest = decode_block_number(latest_bytes)?;
+    let durable_num = match view.get(MISC_VALUES, FLUSHED_UPTO_KEY)? {
+        Some(bytes) => decode_block_number(bytes)?.min(latest),
+        None => latest,
+    };
+    let Some(hash_bytes) = view.get(CANONICAL_BLOCK_HASHES, &durable_num.to_le_bytes())? else {
+        return Ok(None);
+    };
+    let hash = ethrex_common::H256::decode(&hash_bytes)?;
+    Ok(Some((durable_num, hash)))
+}
+
+const ETHREXDB_LOCK_RETRY_STEP: std::time::Duration = std::time::Duration::from_millis(10);
+const ETHREXDB_LOCK_RETRY_MAX: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Retry typed `IoError::FileLocked` contention strictly within `500 ms` (`<= 10 ms` step) to
+/// absorb Linux `io_uring` `io_ring_exit_work` asynchronous `flock(LOCK_EX)` teardown after
+/// `SIGKILL` (observed up to ~63 ms after `waitpid()`), while failing closed within `500 ms` on
+/// live-process lock contention and never retrying non-lock I/O or corruption errors.
+fn retry_on_transient_flock<T, F>(mut op: F) -> Result<T, IoError>
+where
+    F: FnMut() -> Result<T, IoError>,
+{
+    let deadline = std::time::Instant::now() + ETHREXDB_LOCK_RETRY_MAX;
+    loop {
+        match op() {
+            Ok(val) => return Ok(val),
+            Err(IoError::FileLocked) => {
+                let now = std::time::Instant::now();
+                let Some(remaining) = deadline.checked_duration_since(now) else {
+                    return Err(IoError::FileLocked);
+                };
+                if remaining.is_zero() {
+                    return Err(IoError::FileLocked);
+                }
+                std::thread::sleep(remaining.min(ETHREXDB_LOCK_RETRY_STEP));
+                if std::time::Instant::now() >= deadline {
+                    return Err(IoError::FileLocked);
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// Returns `true` iff `err` is an operational I/O failure (including nested allocator/tree/leaf-dir
+/// `IoError`s), NOT structural on-disk corruption (`CorruptPage`, `UnexpectedEof`, `NoValidRoot`,
+/// `TruncatedFile`, `Page`, `UuidMismatch`, etc.).
+fn is_ethrexdb_operational_io_error(err: &ethrexdb::DbError) -> bool {
+    let io_err = match err {
+        ethrexdb::DbError::Io(io) => Some(io),
+        ethrexdb::DbError::Alloc(ethrexdb::AllocError::Io(io)) => Some(io),
+        ethrexdb::DbError::Tree(ethrexdb::TreeError::Io(io)) => Some(io),
+        ethrexdb::DbError::LeafDir(ethrexdb::LeafDirError::Io(io)) => Some(io),
+        _ => None,
+    };
+    match io_err {
+        Some(IoError::CorruptPage(_) | IoError::UnexpectedEof { .. }) => false,
+        Some(_) => true,
+        None => false,
+    }
+}
+
+enum EthrexDbHeadCheck {
+    Matches,
+    Mismatch,
+    Corrupt(StoreError),
+}
+
+fn validate_ethrexdb_file_head(
+    path: &Path,
+    expected: BlockId,
+) -> Result<EthrexDbHeadCheck, StoreError> {
+    let store = Arc::new(
+        retry_on_transient_flock(|| PosixFileStore::open(path)).map_err(|e| {
+            StoreError::Custom(format!("open {} for validation: {e}", path.display()))
+        })?,
+    );
+    let cfg = Config::default()
+        .cache_bytes(16 * 1024 * 1024)
+        .pin_upper_branches(false)
+        .preallocate_page_frames(false)
+        .disable_storage_row_cache()
+        .async_checkpoint(false)
+        .auto_checkpoint(false);
+    let db = match Database::open(store, cfg) {
+        Ok(db) => db,
+        Err(err) if is_ethrexdb_operational_io_error(&err) => return Err(map_db_err(err)),
+        Err(err) => return Ok(EthrexDbHeadCheck::Corrupt(map_db_err(err))),
+    };
+    let actual = db.head_block();
+    db.shutdown().map_err(map_db_err)?;
+    if actual == expected {
+        Ok(EthrexDbHeadCheck::Matches)
+    } else {
+        Ok(EthrexDbHeadCheck::Mismatch)
+    }
+}
+
+/// Returns `true` iff `(block_number, block_hash)` is currently canonical in the sidecar's
+/// durable metadata (`<= LatestBlockNumber` and matching `CANONICAL_BLOCK_HASHES`).
+fn is_block_canonical_in_history<H: ChainHistoryStore>(
+    history: &H,
+    block_number: u64,
+    block_hash: ethrex_common::H256,
+) -> Result<bool, StoreError> {
+    let Some((head_num, head_hash)) = read_history_durable_canonical_head(history)? else {
+        return Ok(false);
+    };
+    if block_number > head_num {
+        return Ok(false);
+    }
+    if block_number == head_num {
+        return Ok(head_hash == block_hash);
+    }
+    let view = history.begin_read()?;
+    let canon = view
+        .get(CANONICAL_BLOCK_HASHES, &block_number.to_le_bytes())?
+        .and_then(|bytes| ethrex_common::H256::decode(&bytes).ok());
+    Ok(canon == Some(block_hash))
+}
+
+/// Returns `true` iff the live in-memory `state_store` genuinely holds `manifest`'s target block
+/// or a canonical descendant of it — preventing an abandoned competing pivot from ever
+/// masquerading as a committed installation when the sidecar already holds the target block.
+fn live_state_matches_committed_manifest<H: ChainHistoryStore>(
+    state_store: &EthrexStateStore,
+    history: &H,
+    manifest: &PivotInstallManifest,
+) -> Result<bool, StoreError> {
+    let db = state_store.database();
+    let target = BlockId {
+        number: manifest.target_block_number,
+        hash: H256(manifest.target_block_hash),
+        state_root: H256(manifest.target_state_root),
+    };
+    let live_durable = db.durable_head().block;
+    if live_durable == target || db.head_block() == target {
+        return Ok(true);
+    }
+    if db
+        .begin_read(At::BlockHash(target.hash))
+        .is_ok_and(|snap| snap.block() == target)
+    {
+        return Ok(true);
+    }
+    if live_durable.number > target.number {
+        return is_block_canonical_in_history(
+            history,
+            live_durable.number,
+            ethrex_common::H256::from(live_durable.hash.0),
+        );
+    }
+    Ok(false)
+}
+
+/// Returns `true` iff the pivot installation described by `manifest` has already been durably
+/// committed to canonical sidecar metadata — either the sidecar's canonical head is still at the
+/// pivot block itself, or FullSync has already advanced canonical metadata beyond the pivot while
+/// keeping the pivot block as a committed, non-stashed canonical ancestor.
+fn is_pivot_manifest_committed<H: ChainHistoryStore>(
+    history: &H,
+    manifest: &PivotInstallManifest,
+) -> Result<bool, StoreError> {
+    let view = history.begin_read()?;
+    // Snap canonical publication atomically deletes `SNAP_RECOVERY_IN_PROGRESS_KEY` in the same
+    // sidecar write batch. While that marker is still present on disk, this pivot installation
+    // has NOT committed — even if `target_block_number` was already a canonical ancestor.
+    if view
+        .get(MISC_VALUES, crate::store::SNAP_RECOVERY_IN_PROGRESS_KEY)?
+        .is_some()
+    {
+        return Ok(false);
+    }
+    let history_head = read_history_durable_canonical_head(history)?;
+    if let Some((pre_num, pre_hash)) = manifest.pre_install_rocks_head
+        && pre_num > manifest.target_block_number
+        && history_head == Some((pre_num, ethrex_common::H256::from(pre_hash)))
+    {
+        // Sidecar is still at the exact higher canonical head from before this installation;
+        // a rewind to `target_block_number` never committed.
+        return Ok(false);
+    }
+    let target_hash = ethrex_common::H256::from(manifest.target_block_hash);
+    match history_head {
+        Some((head_num, head_hash)) if head_num == manifest.target_block_number => {
+            Ok(head_hash == target_hash)
+        }
+        Some((head_num, _)) if head_num > manifest.target_block_number => {
+            let canon_at_target = view
+                .get(
+                    CANONICAL_BLOCK_HASHES,
+                    &manifest.target_block_number.to_le_bytes(),
+                )?
+                .and_then(|bytes| ethrex_common::H256::decode(&bytes).ok());
+            let header_present = view.get(HEADERS, &target_hash.encode_to_vec())?.is_some();
+            let not_stashed = view
+                .get(
+                    MISC_VALUES,
+                    &crate::store::stashed_accepted_key(target_hash),
+                )?
+                .is_none();
+            Ok(canon_at_target == Some(target_hash) && header_present && not_stashed)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// Inspects any on-disk pivot installation manifest. Returns `Ok(true)` when no uncommitted pivot
+/// installation is active (cleaning up a stranded manifest + `.prev` backup if RocksDB already
+/// committed the pivot or a canonical descendant), or `Ok(false)` when an uncommitted pivot
+/// installation is genuinely still in progress.
+fn path_try_exists(path: &Path, context: &str) -> Result<bool, StoreError> {
+    path.try_exists()
+        .map_err(|e| StoreError::Custom(format!("{context} {}: {e}", path.display())))
+}
+
+fn try_reconcile_committed_pivot_manifest<H: ChainHistoryStore>(
+    dir: &Path,
+    history: &H,
+    live_state: Option<&EthrexStateStore>,
+) -> Result<bool, StoreError> {
+    let manifest_path = pivot_manifest_path(dir);
+    if !path_try_exists(&manifest_path, "stat pivot manifest")? {
+        return Ok(true);
+    }
+    let raw = match std::fs::read(&manifest_path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(e) => {
+            return Err(StoreError::Custom(format!(
+                "read pivot manifest {}: {e}",
+                manifest_path.display()
+            )));
+        }
+    };
+    let manifest: PivotInstallManifest = serde_json::from_slice(&raw)
+        .map_err(|e| StoreError::Custom(format!("parse pivot manifest: {e}")))?;
+    if !is_pivot_manifest_committed(history, &manifest)? {
+        return Ok(false);
+    }
+    if let Some(state_store) = live_state
+        && !live_state_matches_committed_manifest(state_store, history, &manifest)?
+    {
+        return Ok(false);
+    }
+    let prev_path = prev_state_path(dir);
+    // Fsync the sidecar WAL containing the canonical FCU and `flushed_upto` marker BEFORE removing
+    // either recovery file so power loss can never lose canonical commit metadata while leaving
+    // neither manifest nor `.prev` available.
+    history.sync_wal()?;
+    info!(
+        target_block = manifest.target_block_number,
+        target_hash = %ethrex_common::H256::from(manifest.target_block_hash),
+        "Reconciling stranded completed pivot installation manifest before checkpointing"
+    );
+    remove_file_if_exists(&prev_path)?;
+    remove_file_if_exists(&manifest_path)?;
+    fsync_dir(dir)?;
+    Ok(true)
+}
+
+fn recover_incomplete_pivot_installation<H: ChainHistoryStore>(
+    dir: &Path,
+    history: &H,
+) -> Result<(), StoreError> {
+    // Clean up any leftover temporary manifest or backup copy files from a crash mid-write using
+    // the exact shared numeric predicate so unrelated operator files are NEVER deleted.
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str()
+                && crate::is_ethrexdb_pivot_temp_filename(name)
+            {
+                let _ = remove_file_if_exists(&entry.path());
+            }
+        }
+    }
+
+    let manifest_path = pivot_manifest_path(dir);
+    let prev_path = prev_state_path(dir);
+    let live_path = dir.join(ETHREXDB_STATE_FILENAME);
+
+    let manifest_exists = manifest_path.try_exists().map_err(|e| {
+        StoreError::Custom(format!(
+            "stat pivot manifest {}: {e} (refusing to discard backup generation)",
+            manifest_path.display()
+        ))
+    })?;
+    if !manifest_exists {
+        // No pending installation; remove any leftover `.prev` backup from a crash right after
+        // manifest deletion.
+        let prev_exists = prev_path.try_exists().map_err(|e| {
+            StoreError::Custom(format!(
+                "stat previous state backup {}: {e}",
+                prev_path.display()
+            ))
+        })?;
+        if prev_exists {
+            remove_file_if_exists(&prev_path)?;
+            fsync_dir(dir)?;
+        }
+        return Ok(());
+    }
+
+    let raw = std::fs::read(&manifest_path).map_err(|e| {
+        StoreError::Custom(format!(
+            "read pivot manifest {}: {e}",
+            manifest_path.display()
+        ))
+    })?;
+    let manifest: PivotInstallManifest = serde_json::from_slice(&raw)
+        .map_err(|e| StoreError::Custom(format!("parse pivot manifest: {e}")))?;
+
+    let history_head = read_history_durable_canonical_head(history)?;
+    let target_hash = ethrex_common::H256::from(manifest.target_block_hash);
+    let history_reached_target = is_pivot_manifest_committed(history, &manifest)?;
+    let target_block = BlockId {
+        number: manifest.target_block_number,
+        hash: H256(manifest.target_block_hash),
+        state_root: H256(manifest.target_state_root),
+    };
+    // P0-1: Never accept a manifest as committed solely because the sidecar already names the
+    // target block (e.g., after an abandoned competing pivot A left a pending manifest and a retry
+    // staged already-canonical target B and crashed before rename). Positively verify that the live
+    // `ethrexdb.dat` file itself actually holds `target_block`.
+    let live_matches_target = if history_reached_target
+        && path_try_exists(
+            &live_path,
+            "stat live ethrexdb during completed pivot verification",
+        )? {
+        matches!(
+            validate_ethrexdb_file_head(&live_path, target_block)?,
+            EthrexDbHeadCheck::Matches
+        )
+    } else {
+        false
+    };
+
+    if history_reached_target && live_matches_target {
+        history.sync_wal()?;
+        info!(
+            target_block = manifest.target_block_number,
+            target_hash = %target_hash,
+            phase = %manifest.phase,
+            "Recovering completed pivot installation: RocksDB and live ethrexdb.dat reached target; keeping new ethrexdb.dat"
+        );
+        remove_file_if_exists(&prev_path)?;
+        remove_file_if_exists(&manifest_path)?;
+        fsync_dir(dir)?;
+        return Ok(());
+    }
+
+    warn!(
+        target_block = manifest.target_block_number,
+        target_hash = %target_hash,
+        rocks_head = ?history_head,
+        phase = %manifest.phase,
+        "Recovering incomplete pivot installation: RocksDB did not reach target; restoring previous ethrexdb generation"
+    );
+    let expected_prev = BlockId {
+        number: manifest.prev_block_number,
+        hash: H256(manifest.prev_block_hash),
+        state_root: H256(manifest.prev_state_root),
+    };
+    if path_try_exists(
+        &prev_path,
+        "stat previous state backup during pivot recovery",
+    )? {
+        match validate_ethrexdb_file_head(&prev_path, expected_prev)? {
+            EthrexDbHeadCheck::Matches => {
+                let stale_lidx = default_lidx_path(&live_path);
+                if let Err(e) = remove_file_if_exists(&stale_lidx) {
+                    warn!(
+                        path = %stale_lidx.display(),
+                        error = %e,
+                        "Failed to remove stale .lidx during pivot recovery; continuing"
+                    );
+                }
+                let stale_sflt = default_sflt_path(&live_path);
+                if let Err(e) = remove_file_if_exists(&stale_sflt) {
+                    warn!(
+                        path = %stale_sflt.display(),
+                        error = %e,
+                        "Failed to remove stale .sflt during pivot recovery; continuing"
+                    );
+                }
+                std::fs::rename(&prev_path, &live_path).map_err(|e| {
+                    StoreError::Custom(format!(
+                        "restore previous ethrexdb {} -> {}: {e}",
+                        prev_path.display(),
+                        live_path.display()
+                    ))
+                })?;
+                fsync_file_and_parent(&live_path, dir)?;
+            }
+            EthrexDbHeadCheck::Mismatch | EthrexDbHeadCheck::Corrupt(_) => {
+                // Never overwrite an intact live database with an invalid or truncated backup.
+                let live_status =
+                    if path_try_exists(&live_path, "stat live ethrexdb during pivot recovery")? {
+                        Some(validate_ethrexdb_file_head(&live_path, expected_prev)?)
+                    } else {
+                        None
+                    };
+                match live_status {
+                    Some(EthrexDbHeadCheck::Matches) => {
+                        warn!(
+                            prev_path = %prev_path.display(),
+                            "Discarding invalid/truncated backup; live ethrexdb.dat already matches previous generation"
+                        );
+                        remove_file_if_exists(&prev_path)?;
+                    }
+                    Some(EthrexDbHeadCheck::Corrupt(live_err)) => return Err(live_err),
+                    Some(EthrexDbHeadCheck::Mismatch) | None => {
+                        return Err(StoreError::Custom(format!(
+                            "incomplete pivot recovery failed: backup {} does not match recorded previous generation {:?}",
+                            prev_path.display(),
+                            expected_prev
+                        )));
+                    }
+                }
+            }
+        }
+    } else if manifest.has_prev {
+        let live_status =
+            if path_try_exists(&live_path, "stat live ethrexdb during pivot recovery")? {
+                Some(validate_ethrexdb_file_head(&live_path, expected_prev)?)
+            } else {
+                None
+            };
+        match live_status {
+            Some(EthrexDbHeadCheck::Matches) => {}
+            Some(EthrexDbHeadCheck::Corrupt(live_err)) => return Err(live_err),
+            Some(EthrexDbHeadCheck::Mismatch) | None => {
+                return Err(StoreError::Custom(format!(
+                    "incomplete pivot recovery failed: missing backup {} and live {} does not match recorded previous generation {:?}",
+                    prev_path.display(),
+                    live_path.display(),
+                    expected_prev
+                )));
+            }
+        }
+    }
+    remove_file_if_exists(&manifest_path)?;
+    fsync_dir(dir)?;
+    Ok(())
+}
+
+fn encode_raw_code_for_legacy_read(code_hash: [u8; 32], raw: &[u8]) -> Vec<u8> {
+    let h = ethrex_common::H256::from(code_hash);
+    let jd = ethrex_common::types::Code::compute_jumpdests(raw);
+    let code = ethrex_common::types::Code::from_parts_unchecked(h, raw, jd);
+    crate::store::encode_code(&code)
+}
+
+#[inline]
+pub fn is_ethrexdb_state_table(table: &'static str) -> bool {
+    matches!(
+        table,
+        ACCOUNT_FLATKEYVALUE | STORAGE_FLATKEYVALUE | ACCOUNT_TRIE_NODES | STORAGE_TRIE_NODES
+    )
+}
+
+fn map_db_err(err: ethrexdb::DbError) -> StoreError {
+    match err {
+        ethrexdb::DbError::Bulk(BulkError::StateRootMismatch { expected, actual }) => {
+            StoreError::StateRootMismatch(Box::new((
+                ethrex_common::H256::from(expected.0),
+                ethrex_common::H256::from(actual.0),
+            )))
+        }
+        other => StoreError::Custom(format!("ethrexdb: {other}")),
+    }
+}
+
+fn map_diff_err(err: ethrexdb::DiffError) -> StoreError {
+    StoreError::Custom(format!("ethrexdb key/diff error: {err}"))
+}
+
+fn map_codec_err(err: ethrexdb::CodecError) -> StoreError {
+    StoreError::Custom(format!("ethrexdb codec error: {err}"))
+}
+
+fn env_usize(name: &str) -> Option<usize> {
+    std::env::var(name).ok()?.trim().parse::<usize>().ok()
+}
+
+fn env_bool_default(name: &str, default: bool) -> bool {
+    match std::env::var(name) {
+        Ok(v) => match v.trim() {
+            "1" | "true" | "TRUE" | "on" | "ON" => true,
+            "0" | "false" | "FALSE" | "off" | "OFF" => false,
+            _ => default,
+        },
+        Err(_) => default,
+    }
+}
+
+fn default_sflt_path(db_path: &Path) -> PathBuf {
+    let mut os = db_path.as_os_str().to_os_string();
+    os.push(".sflt");
+    PathBuf::from(os)
+}
+
+fn auto_lidx_enabled_with_config(config_lidx: Option<bool>) -> bool {
+    // Respect the underlying `ethrexdb` disable switch (`ETHREXDB_LIDX`), then `ethrex.toml`.
+    if std::env::var_os("ETHREXDB_LIDX").is_some() {
+        return env_bool_default("ETHREXDB_LIDX", true);
+    }
+    config_lidx.unwrap_or(true)
+}
+
+#[cfg(test)]
+fn auto_lidx_enabled() -> bool {
+    auto_lidx_enabled_with_config(None)
+}
+
+fn resolve_sflt_load_path(state_path: &Path, config_sflt_path: Option<&Path>) -> (PathBuf, bool) {
+    if let Ok(v) = std::env::var("ETHREXDB_SFLT_PATH") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            return (PathBuf::from(trimmed), true);
+        }
+    }
+    if let Some(cfg_path) = config_sflt_path
+        && !cfg_path.as_os_str().is_empty()
+    {
+        return (cfg_path.to_path_buf(), true);
+    }
+    (default_sflt_path(state_path), false)
+}
+
+/// Automatically load or rebuild a 1-hop `.lidx` [`ethrexdb::LeafDirectory`] for a non-empty
+/// Format v2–v6 database. Rebuilding scans only `L1` branches (`~0.75 s` on Mainnet, zero `L0`
+/// leaf reads) and is strictly best-effort so startup/activation never fails if sidecar I/O fails.
+/// Always persists strictly to the canonical sidecar path `default_lidx_path(&state_path)`.
+fn attach_or_build_leaf_directory(
+    db: &Database,
+    default_lidx: &Path,
+    load_existing: bool,
+    save_after_build: bool,
+    lidx_enabled: bool,
+) {
+    if !lidx_enabled || !db.is_format_v2() || db.durable_head().block.state_root == EMPTY_TRIE_HASH
+    {
+        return;
+    }
+
+    // `Database::open` already auto-loads a valid `.lidx` sidecar; avoid loading a duplicate copy.
+    if db.leaf_directory_stats().is_some() {
+        return;
+    }
+
+    if load_existing && default_lidx.exists() {
+        let t0 = std::time::Instant::now();
+        match db.load_leaf_directory(default_lidx) {
+            Ok(Some(st)) => {
+                info!(
+                    path = %default_lidx.display(),
+                    load_ms = format_args!("{:.2}", t0.elapsed().as_secs_f64() * 1000.0),
+                    leaf_count = st.leaf_count,
+                    memory_bytes = st.memory_bytes,
+                    "Loaded bound ethrexdb .lidx leaf directory"
+                );
+                return;
+            }
+            Ok(None) => {
+                info!(
+                    path = %default_lidx.display(),
+                    "Existing ethrexdb .lidx sidecar is stale or invalid; rebuilding from L1 branches"
+                );
+            }
+            Err(e) => {
+                warn!(
+                    path = %default_lidx.display(),
+                    error = %e,
+                    "Failed to load ethrexdb .lidx sidecar; rebuilding from L1 branches"
+                );
+            }
+        }
+    }
+
+    let t_build = std::time::Instant::now();
+    match db.build_leaf_directory() {
+        Ok(st) => {
+            info!(
+                build_ms = format_args!("{:.2}", t_build.elapsed().as_secs_f64() * 1000.0),
+                leaf_count = st.leaf_count,
+                memory_bytes = st.memory_bytes,
+                "Built and attached ethrexdb .lidx 1-hop leaf directory"
+            );
+            if save_after_build {
+                save_leaf_directory_best_effort(db, default_lidx);
+            }
+        }
+        Err(e) => {
+            warn!(
+                error = %e,
+                "Failed to build ethrexdb .lidx leaf directory; continuing with tree traversal"
+            );
+        }
+    }
+}
+
+fn save_leaf_directory_best_effort(db: &Database, default_lidx: &Path) {
+    match db.save_leaf_directory(default_lidx) {
+        Ok(true) => {
+            info!(
+                path = %default_lidx.display(),
+                "Persisted ethrexdb .lidx leaf directory sidecar"
+            );
+        }
+        Ok(false) => {}
+        Err(e) => {
+            warn!(
+                path = %default_lidx.display(),
+                error = %e,
+                "Failed to persist ethrexdb .lidx sidecar; in-memory leaf directory remains active"
+            );
+        }
+    }
+}
+
+/// Best-effort load of an existing bound `.sflt` sidecar on startup (zero startup delay if
+/// missing; fail-closed on stale/corrupt/unkeyed sidecars, falling back cleanly to authoritative
+/// reads). If an explicit `ETHREXDB_SFLT_PATH` misses and differs from the default sidecar path,
+/// also checks the default sidecar before any opt-in rebuild so a previously auto-built sidecar
+/// is reused instead of rebuilt on every restart.
+fn try_load_bound_storage_filter(
+    db: &Database,
+    state_path: &Path,
+    config_sflt_path: Option<&Path>,
+) -> bool {
+    let (primary_path, explicit_env) = resolve_sflt_load_path(state_path, config_sflt_path);
+    if try_load_sflt_from_path(db, &primary_path, explicit_env) {
+        return true;
+    }
+    if explicit_env {
+        let fallback_default = default_sflt_path(state_path);
+        if fallback_default != primary_path && fallback_default.exists() {
+            return try_load_sflt_from_path(db, &fallback_default, false);
+        }
+    }
+    false
+}
+
+fn try_load_sflt_from_path(db: &Database, sflt_path: &Path, explicit_env: bool) -> bool {
+    if !sflt_path.exists() {
+        return false;
+    }
+    let t_sflt = std::time::Instant::now();
+    match db.load_storage_filter(sflt_path) {
+        Ok(Some(st)) => {
+            let load_ms = t_sflt.elapsed().as_secs_f64() * 1000.0;
+            if explicit_env {
+                eprintln!(
+                    "[M14_SFLT_LOAD] path={} load_ms={:.2} mem_bytes={} num_blocks={} covered_contracts={} covered_slots={} all_storage={} disk_gen={} is_ribbon={} fp_bits={}",
+                    sflt_path.display(),
+                    load_ms,
+                    st.memory_bytes,
+                    st.num_blocks,
+                    st.covered_contracts,
+                    st.covered_slots,
+                    st.all_storage_mode,
+                    st.disk_generation,
+                    st.is_ribbon,
+                    st.fingerprint_bits,
+                );
+            }
+            info!(
+                path = %sflt_path.display(),
+                load_ms = format_args!("{:.2}", load_ms),
+                memory_bytes = st.memory_bytes,
+                covered_contracts = st.covered_contracts,
+                covered_slots = st.covered_slots,
+                all_storage = st.all_storage_mode,
+                is_ribbon = st.is_ribbon,
+                fp_bits = st.fingerprint_bits,
+                "Loaded bound ethrexdb .sflt storage filter sidecar"
+            );
+            true
+        }
+        Ok(None) => {
+            info!(
+                path = %sflt_path.display(),
+                "Skipping stale, mismatched, or legacy unkeyed ethrexdb .sflt sidecar; using authoritative reads"
+            );
+            false
+        }
+        Err(e) => {
+            warn!(
+                path = %sflt_path.display(),
+                error = %e,
+                "Failed to load ethrexdb .sflt sidecar; continuing with authoritative reads"
+            );
+            false
+        }
+    }
+}
+
+const DEFAULT_AUTO_SFLT_BUDGET_MIB: usize = 64;
+const DEFAULT_AUTO_SFLT_FP_BITS: u8 = 7;
+const DEFAULT_AUTO_SFLT_TRIGGER_BLOCKS: u64 = 32;
+const MAX_AUTO_SFLT_ATTEMPTS: u32 = 2;
+const MAX_AUTO_SFLT_CANCELLATIONS: u32 = 2;
+const AUTO_SFLT_OVERFLOW_COOLDOWN_MULT: u64 = 4;
+const AUTO_SFLT_MIN_HEADROOM_BYTES: usize = 1024 * 1024 * 1024;
+
+const AUTO_SFLT_OUTCOME_RUNNING: u8 = 0;
+const AUTO_SFLT_OUTCOME_DONE: u8 = 1;
+const AUTO_SFLT_OUTCOME_CANCELLED: u8 = 2;
+const AUTO_SFLT_OUTCOME_ERR: u8 = 3;
+const AUTO_SFLT_OUTCOME_OVERFLOW: u8 = 4;
+
+#[inline]
+fn default_auto_sflt_workers_for(cpus: usize) -> usize {
+    if cpus <= 6 { 1 } else { 2 }
+}
+
+#[inline]
+fn parse_bool_str(raw: Option<&str>, default: bool) -> bool {
+    match raw.map(str::trim) {
+        Some("1" | "true" | "TRUE" | "yes" | "YES" | "on" | "ON") => true,
+        Some("0" | "false" | "FALSE" | "no" | "NO" | "off" | "OFF") => false,
+        _ => default,
+    }
+}
+
+#[inline]
+fn memory_headroom_sufficient(
+    mem_available: Option<usize>,
+    cgroup_headroom: Option<usize>,
+) -> bool {
+    if let Some(avail) = mem_available
+        && avail < AUTO_SFLT_MIN_HEADROOM_BYTES
+    {
+        return false;
+    }
+    if let Some(cg) = cgroup_headroom
+        && cg < AUTO_SFLT_MIN_HEADROOM_BYTES
+    {
+        return false;
+    }
+    true
+}
+
+#[inline]
+fn is_snapshot_delta_overflow_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("delta capacity exceeded") || lower.contains("overflow")
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn cgroup_headroom_up_to_root(
+    mount: &Path,
+    relative: &str,
+    limit_file: &str,
+    usage_file: &str,
+) -> Option<usize> {
+    let mut dir = mount.join(relative.trim_start_matches('/'));
+    let mut min_headroom: Option<usize> = None;
+    loop {
+        if let Some(limit) = std::fs::read_to_string(dir.join(limit_file))
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            && let Some(usage) = std::fs::read_to_string(dir.join(usage_file))
+                .ok()
+                .and_then(|s| s.trim().parse::<usize>().ok())
+        {
+            let rem = limit.saturating_sub(usage);
+            min_headroom = Some(min_headroom.map_or(rem, |cur| cur.min(rem)));
+        }
+        if dir == mount || !dir.pop() {
+            return min_headroom;
+        }
+    }
+}
+
+fn has_auto_sflt_memory_headroom() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let mem_available = std::fs::read_to_string("/proc/meminfo").ok().and_then(|s| {
+            s.lines().find_map(|line| {
+                let rest = line.strip_prefix("MemAvailable:")?;
+                let kib = rest.split_whitespace().next()?.parse::<usize>().ok()?;
+                kib.checked_mul(1024)
+            })
+        });
+        let cgroup_headroom =
+            std::fs::read_to_string("/proc/self/cgroup")
+                .ok()
+                .and_then(|cgroups| {
+                    let v2 = cgroups
+                        .lines()
+                        .find_map(|line| line.strip_prefix("0::"))
+                        .and_then(|relative| {
+                            cgroup_headroom_up_to_root(
+                                Path::new("/sys/fs/cgroup"),
+                                relative,
+                                "memory.max",
+                                "memory.current",
+                            )
+                        });
+                    v2.or_else(|| {
+                        let relative = cgroups.lines().find_map(|line| {
+                            let mut fields = line.splitn(3, ':');
+                            let controllers = fields.nth(1)?;
+                            let path = fields.next()?;
+                            controllers
+                                .split(',')
+                                .any(|controller| controller == "memory")
+                                .then_some(path)
+                        })?;
+                        cgroup_headroom_up_to_root(
+                            Path::new("/sys/fs/cgroup/memory"),
+                            relative,
+                            "memory.limit_in_bytes",
+                            "memory.usage_in_bytes",
+                        )
+                    })
+                });
+        memory_headroom_sufficient(mem_available, cgroup_headroom)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AutoSfltConfig {
+    enabled: bool,
+    budget_bytes: usize,
+    trigger_blocks: u64,
+    max_workers: usize,
+}
+
+impl AutoSfltConfig {
+    #[cfg(test)]
+    fn from_env_values(enabled_raw: Option<&str>, cpus: usize) -> Self {
+        let enabled = parse_bool_str(enabled_raw, true);
+        Self {
+            enabled,
+            budget_bytes: DEFAULT_AUTO_SFLT_BUDGET_MIB * 1024 * 1024,
+            trigger_blocks: DEFAULT_AUTO_SFLT_TRIGGER_BLOCKS,
+            max_workers: default_auto_sflt_workers_for(cpus),
+        }
+    }
+
+    fn from_env_and_config(config_enabled: Option<bool>) -> Self {
+        let cpus = ethrex_common::utils::effective_fast_cpus();
+        let env_raw = std::env::var("ETHREXDB_AUTO_SFLT").ok();
+        let default_enabled = config_enabled.unwrap_or(true);
+        let enabled = parse_bool_str(env_raw.as_deref(), default_enabled);
+        Self {
+            enabled,
+            budget_bytes: DEFAULT_AUTO_SFLT_BUDGET_MIB * 1024 * 1024,
+            trigger_blocks: DEFAULT_AUTO_SFLT_TRIGGER_BLOCKS,
+            max_workers: default_auto_sflt_workers_for(cpus),
+        }
+    }
+}
+
+#[cfg(test)]
+struct AutoSfltTestHook {
+    entered_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    release_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    /// When true, the test worker stays parked until `release_rx` fires even after `cancel` is set,
+    /// allowing deterministic tests to verify that `flush_for_shutdown()` finishes the canonical
+    /// durability flush BEFORE joining a stalled worker.
+    ignore_cancel_until_release: bool,
+}
+
+struct ActiveAutoSfltJob {
+    generation: u64,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    outcome: Arc<std::sync::atomic::AtomicU8>,
+    handle: std::thread::JoinHandle<()>,
+}
+
+struct AutoSfltInner {
+    config: AutoSfltConfig,
+    generation: u64,
+    live_commits: u64,
+    next_trigger_blocks: u64,
+    paused: usize,
+    shutting_down: bool,
+    triggered: bool,
+    completed: bool,
+    failures: u32,
+    cancellations: u32,
+    job: Option<ActiveAutoSfltJob>,
+    #[cfg(test)]
+    test_hook: Option<Arc<AutoSfltTestHook>>,
+    #[cfg(test)]
+    headroom_override: Option<bool>,
+}
+
+/// Coordinates automatic, non-blocking, snapshot-based background `l3hot64m` `.sflt` construction
+/// after live blocks have trained `Database`'s `EmptySloadTracker`.
+///
+/// Strict concurrency & persistence invariants:
+/// - Live automatic builds are **in-memory only**: `Database::save_storage_filter` is NEVER called
+///   from the background worker (so live FCU `checkpoint_through` never blocks on filter
+///   serialization/fsync, and no stale mid-run sidecar is written). EthrexDB's snapshot builder
+///   still briefly takes its internal `checkpoint_lock` only for snapshot registration and final
+///   publication, running all scanning, solving, and delta replay outside the lock.
+///   Automatic sidecar persistence runs ONLY at `flush_for_shutdown()` strictly AFTER the
+///   authoritative canonical durability flush completes, binding it to the exact final durable
+///   generation.
+/// - `signal_shutdown()` is **100% lock-free**: it sets `shutting_down` and signals the active
+///   cancellation token via `ArcSwapOption` without acquiring any mutex, so optional filter work
+///   can NEVER delay `flush_or_checkpoint_canonical()`.
+/// - `state` is a **pure leaf lock**: NEVER held across `pub_fence`, `handle.join()`, `/proc` or
+///   cgroup I/O, or `thread::spawn()`. Callers of `on_live_commit()` may hold `v2_branch_lock`;
+///   `on_live_commit()` uses non-blocking `try_lock()` on the admission path (taking the brief
+///   leaf `state.lock()` only to record an already-finished job outcome or newly spawned handle)
+///   and NEVER joins an unfinished worker.
+/// - `join_lock` serializes `pause_and_join()` / `join_after_shutdown()` (and non-blocking
+///   `try_lock()` during spawn registration) outside `state`, and is NEVER acquired blockingly
+///   while holding `ckpt_lock`, `v2_branch_lock`, or `pub_fence`.
+/// - The background worker thread NEVER acquires `state`, `join_lock`, `swap_lock`, `ckpt_lock`,
+///   `v2_branch_lock`, or `pub_fence`.
+struct AutoSfltCoordinator {
+    enabled: std::sync::atomic::AtomicBool,
+    shutting_down: std::sync::atomic::AtomicBool,
+    paused: std::sync::atomic::AtomicUsize,
+    /// Generation for which auto-sflt is already attached/terminal (read-only 1-ns fast path;
+    /// `u64::MAX` means not terminal for the active generation).
+    fast_done_gen: AtomicU64,
+    /// Lock-free pointer to the currently active worker's cancellation token so `signal_shutdown()`
+    /// never blocks on any mutex before the authoritative durability flush.
+    active_cancel: ArcSwapOption<std::sync::atomic::AtomicBool>,
+    pub_fence: Arc<PublicationFence>,
+    state: Mutex<AutoSfltInner>,
+    join_lock: Mutex<()>,
+}
+
+struct AutoSfltPauseGuard<'a> {
+    coord: &'a AutoSfltCoordinator,
+    reset_generation: Option<u64>,
+    cancelled_active_job: bool,
+}
+
+impl AutoSfltPauseGuard<'_> {
+    fn reset_for_new_generation(&mut self, new_gen: u64) {
+        self.reset_generation = Some(new_gen);
+    }
+}
+
+impl Drop for AutoSfltPauseGuard<'_> {
+    fn drop(&mut self) {
+        {
+            let mut st = self.coord.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(new_gen) = self.reset_generation {
+                st.generation = new_gen;
+                st.live_commits = 0;
+                st.next_trigger_blocks = st.config.trigger_blocks;
+                st.triggered = false;
+                st.completed = false;
+                st.failures = 0;
+                st.cancellations = 0;
+                self.coord.fast_done_gen.store(u64::MAX, Ordering::Release);
+            } else if self.cancelled_active_job
+                && !st.completed
+                && !st.shutting_down
+                && st.job.is_none()
+            {
+                if st.cancellations < MAX_AUTO_SFLT_CANCELLATIONS
+                    && st.failures < MAX_AUTO_SFLT_ATTEMPTS
+                {
+                    st.live_commits = 0;
+                    st.next_trigger_blocks = st.config.trigger_blocks;
+                    st.triggered = false;
+                } else {
+                    st.triggered = true;
+                    self.coord
+                        .fast_done_gen
+                        .store(st.generation, Ordering::Release);
+                }
+            }
+            st.paused = st.paused.saturating_sub(1);
+        }
+        self.coord.paused.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl AutoSfltCoordinator {
+    fn new(
+        pub_fence: Arc<PublicationFence>,
+        config: AutoSfltConfig,
+        already_attached: bool,
+    ) -> Self {
+        let initial_gen = pub_fence.current_generation();
+        let fast_done = if already_attached {
+            initial_gen
+        } else {
+            u64::MAX
+        };
+        Self {
+            enabled: std::sync::atomic::AtomicBool::new(config.enabled),
+            shutting_down: std::sync::atomic::AtomicBool::new(false),
+            paused: std::sync::atomic::AtomicUsize::new(0),
+            fast_done_gen: AtomicU64::new(fast_done),
+            active_cancel: ArcSwapOption::from(None),
+            pub_fence,
+            state: Mutex::new(AutoSfltInner {
+                next_trigger_blocks: config.trigger_blocks,
+                config,
+                generation: initial_gen,
+                live_commits: 0,
+                paused: 0,
+                shutting_down: false,
+                triggered: already_attached,
+                completed: already_attached,
+                failures: 0,
+                cancellations: 0,
+                job: None,
+                #[cfg(test)]
+                test_hook: None,
+                #[cfg(test)]
+                headroom_override: None,
+            }),
+            join_lock: Mutex::new(()),
+        }
+    }
+
+    #[inline]
+    fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed)
+    }
+
+    fn apply_job_outcome(
+        &self,
+        st: &mut AutoSfltInner,
+        job_gen: u64,
+        outcome: u8,
+        joined_ok: bool,
+    ) -> bool {
+        if !joined_ok {
+            warn!(
+                "Background ethrexdb L3-hot .sflt worker panicked; continuing with authoritative reads"
+            );
+        }
+        if st.generation != job_gen {
+            return false;
+        }
+        if !joined_ok {
+            st.failures = st.failures.saturating_add(1);
+            if st.failures < MAX_AUTO_SFLT_ATTEMPTS && !st.shutting_down && !st.completed {
+                st.live_commits = 0;
+                st.next_trigger_blocks = st.config.trigger_blocks;
+                st.triggered = false;
+            } else {
+                st.triggered = true;
+                self.fast_done_gen.store(st.generation, Ordering::Release);
+            }
+            return false;
+        }
+        match outcome {
+            AUTO_SFLT_OUTCOME_DONE => {
+                st.completed = true;
+                st.triggered = true;
+                self.fast_done_gen.store(st.generation, Ordering::Release);
+                false
+            }
+            AUTO_SFLT_OUTCOME_CANCELLED => {
+                st.cancellations = st.cancellations.saturating_add(1);
+                true
+            }
+            AUTO_SFLT_OUTCOME_OVERFLOW => {
+                st.failures = st.failures.saturating_add(1);
+                if st.failures < MAX_AUTO_SFLT_ATTEMPTS && !st.shutting_down {
+                    st.live_commits = 0;
+                    st.next_trigger_blocks = st
+                        .config
+                        .trigger_blocks
+                        .saturating_mul(AUTO_SFLT_OVERFLOW_COOLDOWN_MULT);
+                    st.triggered = false;
+                } else {
+                    st.triggered = true;
+                    self.fast_done_gen.store(st.generation, Ordering::Release);
+                }
+                false
+            }
+            _ => {
+                st.failures = st.failures.saturating_add(1);
+                if st.failures < MAX_AUTO_SFLT_ATTEMPTS && !st.shutting_down {
+                    st.live_commits = 0;
+                    st.next_trigger_blocks = st.config.trigger_blocks;
+                    st.triggered = false;
+                } else {
+                    st.triggered = true;
+                    self.fast_done_gen.store(st.generation, Ordering::Release);
+                }
+                false
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn configure_for_test(&self, cfg: AutoSfltConfig, already_attached: bool) {
+        let _join_guard = self.join_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_job = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.job.take()
+        };
+        if let Some(job) = prev_job {
+            job.cancel.store(true, Ordering::Release);
+            let _ = job.handle.join();
+            self.active_cancel.store(None);
+        }
+        let cur_gen = self.pub_fence.current_generation();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.config = cfg;
+        st.generation = cur_gen;
+        st.live_commits = 0;
+        st.next_trigger_blocks = cfg.trigger_blocks.max(1);
+        st.failures = 0;
+        st.cancellations = 0;
+        st.completed = already_attached;
+        st.triggered = already_attached;
+        st.test_hook = None;
+        // Decouple integration tests from host memory availability while keeping the real Linux
+        // headroom parser unit-tested separately.
+        st.headroom_override = Some(true);
+        self.enabled.store(cfg.enabled, Ordering::Release);
+        self.fast_done_gen.store(
+            if already_attached { cur_gen } else { u64::MAX },
+            Ordering::Release,
+        );
+    }
+
+    #[cfg(test)]
+    fn set_test_hook(&self, hook: Option<Arc<AutoSfltTestHook>>) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.test_hook = hook;
+    }
+
+    #[cfg(test)]
+    fn wait_for_idle_for_test(&self) {
+        let _join_guard = self.join_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let job = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.job.take()
+        };
+        if let Some(job) = job {
+            let job_gen = job.generation;
+            let outcome_ref = Arc::clone(&job.outcome);
+            job.handle
+                .join()
+                .expect("auto-sflt background worker panicked in test");
+            self.active_cancel.store(None);
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let _ =
+                self.apply_job_outcome(&mut st, job_gen, outcome_ref.load(Ordering::Acquire), true);
+        }
+    }
+
+    /// Pause new auto-sflt spawns and join any active worker outside `state` lock.
+    /// NEVER call while holding `ckpt_lock`, `v2_branch_lock`, or `pub_fence`.
+    fn pause_and_join(&self) -> AutoSfltPauseGuard<'_> {
+        self.paused.fetch_add(1, Ordering::AcqRel);
+        let _join_guard = self.join_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let job = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.paused = st.paused.saturating_add(1);
+            st.job.take()
+        };
+        let mut cancelled_active_job = false;
+        if let Some(job) = job {
+            let job_gen = job.generation;
+            let outcome_ref = Arc::clone(&job.outcome);
+            job.cancel.store(true, Ordering::Release);
+            let joined_ok = job.handle.join().is_ok();
+            self.active_cancel.store(None);
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            cancelled_active_job = self.apply_job_outcome(
+                &mut st,
+                job_gen,
+                outcome_ref.load(Ordering::Acquire),
+                joined_ok,
+            );
+        }
+        AutoSfltPauseGuard {
+            coord: self,
+            reset_generation: None,
+            cancelled_active_job,
+        }
+    }
+
+    /// 100% lock-free shutdown signal: permanently closes future auto-sflt spawns and requests
+    /// cooperative cancellation of any active worker without acquiring any mutex.
+    fn signal_shutdown(&self) {
+        self.shutting_down.store(true, Ordering::Release);
+        if let Some(cancel) = self.active_cancel.load_full() {
+            cancel.store(true, Ordering::Release);
+        }
+    }
+
+    /// Reap any active background worker after `signal_shutdown()`. Called strictly AFTER the
+    /// authoritative canonical durability flush in `flush_for_shutdown()` (and in `Drop`).
+    fn join_after_shutdown(&self) {
+        self.signal_shutdown();
+        let _join_guard = self.join_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let job = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.shutting_down = true;
+            st.job.take()
+        };
+        if let Some(job) = job {
+            let job_gen = job.generation;
+            let outcome_ref = Arc::clone(&job.outcome);
+            job.cancel.store(true, Ordering::Release);
+            let joined_ok = job.handle.join().is_ok();
+            self.active_cancel.store(None);
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = self.apply_job_outcome(
+                &mut st,
+                job_gen,
+                outcome_ref.load(Ordering::Acquire),
+                joined_ok,
+            );
+        }
+    }
+
+    /// Non-blocking live-commit admission hook invoked strictly AFTER dropping `pub_fence`.
+    /// Callers may hold `v2_branch_lock`; `state` is held ONLY for pure in-memory bookkeeping
+    /// (never across `pub_fence`, `handle.join()`, `/proc`/cgroup I/O, or `thread::spawn()`).
+    fn on_live_commit(&self, store: &Arc<EthrexStateStore>, commit_gen: u64) {
+        if !self.enabled.load(Ordering::Relaxed)
+            || self.shutting_down.load(Ordering::Acquire)
+            || self.paused.load(Ordering::Acquire) > 0
+            || self.fast_done_gen.load(Ordering::Acquire) == commit_gen
+        {
+            return;
+        }
+        // Check `pub_fence` generation strictly OUTSIDE `state`.
+        if self.pub_fence.current_generation() != commit_gen {
+            return;
+        }
+
+        // Step 1: Extract any already-finished job without blocking and join it OUTSIDE `state`.
+        let finished_job = {
+            let Ok(mut st) = self.state.try_lock() else {
+                return;
+            };
+            if st.job.as_ref().is_some_and(|j| j.handle.is_finished()) {
+                st.job.take()
+            } else {
+                None
+            }
+        };
+        if let Some(prev) = finished_job {
+            let job_gen = prev.generation;
+            let outcome_ref = Arc::clone(&prev.outcome);
+            let joined_ok = prev.handle.join().is_ok();
+            self.active_cancel.store(None);
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = self.apply_job_outcome(
+                &mut st,
+                job_gen,
+                outcome_ref.load(Ordering::Acquire),
+                joined_ok,
+            );
+        }
+
+        // Step 2: Advance generation-scoped counter and check if threshold is met (pure leaf lock).
+        let (cfg, headroom_override) = {
+            let Ok(mut st) = self.state.try_lock() else {
+                return;
+            };
+            if !st.config.enabled
+                || st.shutting_down
+                || self.shutting_down.load(Ordering::Acquire)
+                || st.paused > 0
+                || st.generation != commit_gen
+                || st.triggered
+                || st.completed
+                || st.job.is_some()
+            {
+                return;
+            }
+            st.live_commits = st.live_commits.saturating_add(1);
+            if st.live_commits < st.next_trigger_blocks {
+                return;
+            }
+            #[cfg(test)]
+            let hr = st.headroom_override;
+            #[cfg(not(test))]
+            let hr: Option<bool> = None;
+            (st.config, hr)
+        };
+
+        // Step 3: Check DB state and host/cgroup memory headroom strictly OUTSIDE `state`.
+        let db = store.database();
+        if db.storage_filter_stats().is_some() {
+            if let Ok(mut st) = self.state.try_lock()
+                && st.generation == commit_gen
+            {
+                st.completed = true;
+                st.triggered = true;
+                self.fast_done_gen.store(commit_gen, Ordering::Release);
+            }
+            return;
+        }
+        if !db.is_format_v2()
+            || db.durable_head().block.state_root == EMPTY_TRIE_HASH
+            || db.empty_sload_total_misses() == 0
+        {
+            return;
+        }
+        let has_headroom = headroom_override.unwrap_or_else(has_auto_sflt_memory_headroom);
+        if !has_headroom {
+            if let Ok(mut st) = self.state.try_lock()
+                && st.generation == commit_gen
+                && !st.triggered
+            {
+                st.live_commits = 0;
+            }
+            return;
+        }
+
+        // Step 4: Non-blocking `join_lock.try_lock()` serializes thread registration against
+        // `pause_and_join()` / `join_after_shutdown()` without ever blocking live commits.
+        let Ok(_spawn_guard) = self.join_lock.try_lock() else {
+            return;
+        };
+        if self.shutting_down.load(Ordering::Acquire)
+            || self.paused.load(Ordering::Acquire) > 0
+            || self.pub_fence.current_generation() != commit_gen
+        {
+            return;
+        }
+
+        // Reserve launch slot under pure leaf `state` lock, then drop `state` BEFORE spawning.
+        #[cfg(test)]
+        let test_hook: Option<Arc<AutoSfltTestHook>>;
+        {
+            let Ok(mut st) = self.state.try_lock() else {
+                return;
+            };
+            if !st.config.enabled
+                || st.shutting_down
+                || st.paused > 0
+                || st.generation != commit_gen
+                || st.triggered
+                || st.completed
+                || st.job.is_some()
+            {
+                return;
+            }
+            #[cfg(test)]
+            {
+                test_hook = st.test_hook.clone();
+            }
+            st.triggered = true;
+        }
+
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.active_cancel.store(Some(Arc::clone(&cancel)));
+        // Re-check `shutting_down` AFTER publishing `active_cancel` so a concurrent lock-free
+        // `signal_shutdown()` can never miss this token.
+        if self.shutting_down.load(Ordering::Acquire) {
+            cancel.store(true, Ordering::Release);
+            self.active_cancel.store(None);
+            return;
+        }
+
+        let worker_cancel = Arc::clone(&cancel);
+        let outcome = Arc::new(std::sync::atomic::AtomicU8::new(AUTO_SFLT_OUTCOME_RUNNING));
+        let worker_outcome = Arc::clone(&outcome);
+        let target_store = Arc::clone(store);
+
+        let spawn_res = std::thread::Builder::new()
+            .name("ethrexdb-auto-sflt".to_string())
+            .spawn(move || {
+                #[cfg(test)]
+                if let Some(hook) = test_hook {
+                    if let Some(tx) = hook
+                        .entered_tx
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                    {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = hook
+                        .release_rx
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                    {
+                        while hook.ignore_cancel_until_release
+                            || !worker_cancel.load(Ordering::Acquire)
+                        {
+                            match rx.recv_timeout(std::time::Duration::from_millis(5)) {
+                                Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                                    break;
+                                }
+                                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                            }
+                        }
+                    }
+                }
+                if worker_cancel.load(Ordering::Acquire) {
+                    worker_outcome.store(AUTO_SFLT_OUTCOME_CANCELLED, Ordering::Release);
+                    return;
+                }
+                // Cooperative `R1` yield: defer starting heavy multi-worker `.sflt` storage scans
+                // while a latency-critical `engine_newPayload` window is active (capped at 200 ms
+                // and polling cancellation at ~1 ms intervals so shutdown/pivot cancels stay prompt).
+                ethrex_common::utils::new_payload_priority_fence()
+                    .wait_until_idle_or_cancel(&worker_cancel);
+                if worker_cancel.load(Ordering::Acquire) {
+                    worker_outcome.store(AUTO_SFLT_OUTCOME_CANCELLED, Ordering::Release);
+                    return;
+                }
+                let t0 = std::time::Instant::now();
+                let misses = target_store.database().empty_sload_total_misses();
+                let hot_contracts = target_store
+                    .database()
+                    .empty_sload_hot_contracts(1024)
+                    .len();
+                match target_store
+                    .database()
+                    .build_storage_filter_l3_hot_from_snapshot(
+                        cfg.budget_bytes,
+                        DEFAULT_AUTO_SFLT_FP_BITS,
+                        cfg.max_workers,
+                        &worker_cancel,
+                    ) {
+                    Ok(st_stats) => {
+                        let build_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                        info!(
+                            build_ms = format_args!("{:.2}", build_ms),
+                            empty_sload_misses = misses,
+                            hot_contracts,
+                            max_workers = cfg.max_workers,
+                            memory_bytes = st_stats.memory_bytes,
+                            covered_contracts = st_stats.covered_contracts,
+                            covered_slots = st_stats.covered_slots,
+                            is_ribbon = st_stats.is_ribbon,
+                            fp_bits = st_stats.fingerprint_bits,
+                            "Built and attached background ethrexdb L3-hot .sflt Ribbon filter (in-memory; sidecar persists on graceful shutdown)"
+                        );
+                        worker_outcome.store(AUTO_SFLT_OUTCOME_DONE, Ordering::Release);
+                    }
+                    Err(ethrexdb::DbError::StorageFilterCancelled)
+                    | Err(ethrexdb::DbError::Shutdown) => {
+                        info!(
+                            elapsed_ms = format_args!("{:.2}", t0.elapsed().as_secs_f64() * 1000.0),
+                            "Cancelled background ethrexdb L3-hot .sflt build cleanly"
+                        );
+                        worker_outcome.store(AUTO_SFLT_OUTCOME_CANCELLED, Ordering::Release);
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        let is_overflow = is_snapshot_delta_overflow_error(&msg);
+                        warn!(
+                            error = %msg,
+                            is_overflow,
+                            "Background ethrexdb L3-hot .sflt build failed; continuing with authoritative reads"
+                        );
+                        worker_outcome.store(
+                            if is_overflow {
+                                AUTO_SFLT_OUTCOME_OVERFLOW
+                            } else {
+                                AUTO_SFLT_OUTCOME_ERR
+                            },
+                            Ordering::Release,
+                        );
+                    }
+                }
+            });
+
+        match spawn_res {
+            Ok(handle) => {
+                // `_spawn_guard` (`join_lock`) is held, so `join_after_shutdown` / `pause_and_join`
+                // cannot race past us; store the handle under leaf `state` lock.
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.job = Some(ActiveAutoSfltJob {
+                    generation: commit_gen,
+                    cancel,
+                    outcome,
+                    handle,
+                });
+            }
+            Err(e) => {
+                self.active_cancel.store(None);
+                warn!(
+                    error = %e,
+                    "Failed to spawn background ethrexdb .sflt builder thread; continuing with authoritative reads"
+                );
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if st.generation == commit_gen {
+                    st.failures = st.failures.saturating_add(1);
+                    if st.failures < MAX_AUTO_SFLT_ATTEMPTS && !st.shutting_down {
+                        st.live_commits = 0;
+                        st.next_trigger_blocks = st.config.trigger_blocks;
+                        st.triggered = false;
+                    } else {
+                        self.fast_done_gen.store(commit_gen, Ordering::Release);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn save_sflt_best_effort(db: &Database, default_sflt: &Path) {
+    match db.save_storage_filter(default_sflt) {
+        Ok(true) => {
+            info!(
+                path = %default_sflt.display(),
+                "Persisted ethrexdb .sflt storage filter sidecar"
+            );
+        }
+        Ok(false) => {}
+        Err(e) => {
+            warn!(
+                path = %default_sflt.display(),
+                error = %e,
+                "Failed to persist ethrexdb .sflt sidecar; in-memory filter remains active"
+            );
+        }
+    }
+}
+
+/// Collapse ordered Ethereum `AccountUpdate`s into canonical `ethrexdb` flat-update vectors,
+/// faithfully preserving producer-order `removed`, `removed_storage`, post-wipe storage writes,
+/// and zero-value slot deletions. Shared by both canonical commits (`commit_flat_v2_block`) and
+/// non-publishing isolated previews (`preview_flat_v2_state_root`).
+#[allow(clippy::type_complexity)]
+fn collapse_account_updates_to_flat(
+    updates: &[ethrex_common::types::AccountUpdate],
+) -> (
+    Vec<(AccountHash, Option<AccountState>)>,
+    Vec<(AccountHash, Vec<(SlotHash, Option<DbU256>)>)>,
+    Vec<AccountHash>,
+) {
+    #[derive(Default)]
+    struct WorkingDelta {
+        removed: bool,
+        was_removed_earlier: bool,
+        wiped: bool,
+        info: Option<AccountState>,
+        slots: FxHashMap<SlotHash, Option<DbU256>>,
+    }
+
+    let mut per_acct: FxHashMap<AccountHash, WorkingDelta> =
+        FxHashMap::with_capacity_and_hasher(updates.len(), Default::default());
+    let mut order: Vec<AccountHash> = Vec::with_capacity(updates.len());
+
+    for upd in updates {
+        let acct_hash = hash_address(&upd.address.0);
+        let delta = per_acct.entry(acct_hash).or_insert_with(|| {
+            order.push(acct_hash);
+            WorkingDelta::default()
+        });
+
+        if upd.removed {
+            delta.removed = true;
+            delta.was_removed_earlier = true;
+            delta.wiped = true;
+            delta.info = None;
+            delta.slots.clear();
+            continue;
+        }
+
+        if delta.removed {
+            // Recreated later in the same block after removal!
+            delta.removed = false;
+        }
+
+        if upd.removed_storage {
+            delta.wiped = true;
+            delta.slots.clear();
+        }
+
+        if let Some(ref info) = upd.info {
+            delta.info = Some(convert_info_to_db(info));
+        } else if delta.was_removed_earlier && delta.info.is_none() {
+            // After an earlier removal in the same batch, any subsequent non-removed update
+            // recreates the account starting from an empty AccountState (matching store.rs).
+            delta.info = Some(AccountState::default());
+        }
+
+        for (raw_slot, val) in &upd.added_storage {
+            let slot_hash = hash_slot(&raw_slot.0);
+            let opt = if val.is_zero() {
+                None
+            } else {
+                Some(convert_u256_to_db(*val))
+            };
+            delta.slots.insert(slot_hash, opt);
+        }
+    }
+
+    let mut accounts: Vec<(AccountHash, Option<AccountState>)> = Vec::with_capacity(order.len());
+    let mut storage = Vec::new();
+    let mut wiped_storages: Vec<AccountHash> = Vec::new();
+
+    for acct_hash in order {
+        let Some(delta) = per_acct.remove(&acct_hash) else {
+            continue;
+        };
+        if delta.removed {
+            accounts.push((acct_hash, None));
+            wiped_storages.push(acct_hash);
+            continue;
+        }
+        if delta.wiped {
+            wiped_storages.push(acct_hash);
+        }
+        if let Some(st) = delta.info {
+            accounts.push((acct_hash, Some(st)));
+        }
+        if !delta.slots.is_empty() {
+            storage.push((acct_hash, delta.slots.into_iter().collect()));
+        }
+    }
+
+    (accounts, storage, wiped_storages)
+}
+
+#[inline]
+fn convert_account_state(a: AccountState) -> ethrex_common::types::AccountState {
+    ethrex_common::types::AccountState {
+        nonce: a.nonce,
+        balance: ethrex_common::U256::from_big_endian(&a.balance.0),
+        storage_root: ethrex_common::H256::from(a.storage_root.0),
+        code_hash: ethrex_common::H256::from(a.code_hash.0),
+    }
+}
+
+#[inline]
+fn convert_u256_to_db(v: ethrex_common::U256) -> DbU256 {
+    DbU256(v.to_big_endian())
+}
+
+#[inline]
+fn convert_info_to_db(info: &ethrex_common::types::AccountInfo) -> AccountState {
+    AccountState {
+        nonce: info.nonce,
+        balance: convert_u256_to_db(info.balance),
+        storage_root: EMPTY_TRIE_HASH,
+        code_hash: H256(info.code_hash.0),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EthrexDbIoMode {
+    /// Default Linux mode: prefer buffered `io_uring`, automatically falling back to
+    /// `PosixFileStore` if `io_uring_setup` is rejected by the container/kernel (`EPERM`/`ENOSYS`,
+    /// e.g. default Docker seccomp profile).
+    AutoUringBuffered,
+    /// Explicitly configured `ETHREXDB_IO_BACKEND=uring-buffered` (fail-closed if unavailable).
+    UringBufferedExplicit,
+    /// Explicitly configured `ETHREXDB_IO_BACKEND=uring-direct` or `ETHREXDB_DIRECT_IO=1`.
+    UringDirect,
+    /// Explicitly configured `ETHREXDB_IO_BACKEND=posix` or active seccomp fallback.
+    Posix,
+}
+
+fn read_env_utf8_strict(var: &str) -> Result<Option<String>, StoreError> {
+    match std::env::var_os(var) {
+        None => Ok(None),
+        Some(os) => os
+            .into_string()
+            .map(Some)
+            .map_err(|_| StoreError::Custom(format!("non-UTF-8 value for {var}"))),
+    }
+}
+
+impl EthrexDbIoMode {
+    fn from_env_and_config_values(
+        io_backend: Option<&str>,
+        direct_io: Option<&str>,
+        config_io_backend: Option<crate::store::EthrexDbIoBackend>,
+        config_direct_io: Option<bool>,
+    ) -> Result<Self, StoreError> {
+        // Validate `ETHREXDB_DIRECT_IO` unconditionally so malformed values are never silently
+        // masked when `ETHREXDB_IO_BACKEND` is also set.
+        let parsed_direct_io = match direct_io.map(str::trim).filter(|s| !s.is_empty()) {
+            None => None,
+            Some(raw)
+                if raw == "1"
+                    || raw.eq_ignore_ascii_case("true")
+                    || raw.eq_ignore_ascii_case("on") =>
+            {
+                Some(true)
+            }
+            Some(raw)
+                if raw == "0"
+                    || raw.eq_ignore_ascii_case("false")
+                    || raw.eq_ignore_ascii_case("off") =>
+            {
+                Some(false)
+            }
+            Some(raw) => {
+                return Err(StoreError::Custom(format!(
+                    "invalid ETHREXDB_DIRECT_IO value '{raw}'; expected 0/1/true/false/on/off"
+                )));
+            }
+        };
+
+        let mode = if let Some(raw) = io_backend.map(str::trim).filter(|s| !s.is_empty()) {
+            if raw.eq_ignore_ascii_case("posix") {
+                Self::Posix
+            } else if raw.eq_ignore_ascii_case("uring-direct")
+                || raw.eq_ignore_ascii_case("direct")
+                || raw.eq_ignore_ascii_case("uring")
+            {
+                Self::UringDirect
+            } else if raw.eq_ignore_ascii_case("uring-buffered")
+                || raw.eq_ignore_ascii_case("buffered")
+            {
+                Self::UringBufferedExplicit
+            } else {
+                return Err(StoreError::Custom(format!(
+                    "invalid ETHREXDB_IO_BACKEND value '{raw}'; expected 'posix', 'uring-buffered', or 'uring-direct'"
+                )));
+            }
+        } else if parsed_direct_io == Some(true) {
+            Self::UringDirect
+        } else if parsed_direct_io == Some(false) {
+            match config_io_backend {
+                Some(crate::store::EthrexDbIoBackend::Posix) => Self::Posix,
+                Some(crate::store::EthrexDbIoBackend::UringBuffered) => Self::UringBufferedExplicit,
+                _ => Self::AutoUringBuffered,
+            }
+        } else if let Some(cfg_backend) = config_io_backend {
+            match cfg_backend {
+                crate::store::EthrexDbIoBackend::Posix => Self::Posix,
+                crate::store::EthrexDbIoBackend::UringBuffered => Self::UringBufferedExplicit,
+                crate::store::EthrexDbIoBackend::UringDirect => Self::UringDirect,
+            }
+        } else if config_direct_io == Some(true) {
+            Self::UringDirect
+        } else {
+            Self::AutoUringBuffered
+        };
+
+        #[cfg(not(target_os = "linux"))]
+        if matches!(mode, Self::UringBufferedExplicit | Self::UringDirect) {
+            return Err(StoreError::Custom(format!(
+                "ETHREXDB_IO_BACKEND={} is only supported on Linux",
+                mode.as_str()
+            )));
+        }
+
+        Ok(mode)
+    }
+
+    #[cfg(test)]
+    fn from_env_values(
+        io_backend: Option<&str>,
+        direct_io: Option<&str>,
+    ) -> Result<Self, StoreError> {
+        Self::from_env_and_config_values(io_backend, direct_io, None, None)
+    }
+
+    fn from_env_and_config(cfg: &crate::store::EthrexDbConfig) -> Result<Self, StoreError> {
+        let io_backend = read_env_utf8_strict("ETHREXDB_IO_BACKEND")?;
+        let direct_io = read_env_utf8_strict("ETHREXDB_DIRECT_IO")?;
+        Self::from_env_and_config_values(
+            io_backend.as_deref(),
+            direct_io.as_deref(),
+            cfg.io_backend,
+            cfg.direct_io,
+        )
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn allows_posix_fallback(self) -> bool {
+        matches!(self, Self::AutoUringBuffered)
+    }
+
+    fn staging_mode(self) -> Self {
+        match self {
+            Self::Posix => Self::Posix,
+            // Explicit `uring-direct` uses buffered staging for bulk-load speed while preserving
+            // fail-closed explicit io_uring semantics (NEVER silently falling back to Posix).
+            Self::UringBufferedExplicit | Self::UringDirect => Self::UringBufferedExplicit,
+            Self::AutoUringBuffered => Self::AutoUringBuffered,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::AutoUringBuffered | Self::UringBufferedExplicit => "uring-buffered",
+            Self::UringDirect => "uring-direct",
+            Self::Posix => "posix",
+        }
+    }
+}
+
+fn resolve_uring_params(config_workers: Option<usize>) -> (usize, usize) {
+    #[cfg(target_os = "linux")]
+    let queue_depth = RECOMMENDED_ETHREX_BATCH_QUEUE_DEPTH;
+    #[cfg(not(target_os = "linux"))]
+    let queue_depth = 256;
+    #[cfg(target_os = "linux")]
+    let default_workers = RECOMMENDED_ETHREX_WORKERS;
+    #[cfg(not(target_os = "linux"))]
+    let default_workers = 4;
+    let workers = env_usize("ETHREXDB_WORKERS")
+        .or(config_workers)
+        .unwrap_or(default_workers);
+    (queue_depth, workers)
+}
+
+pub(crate) fn validate_ethrexdb_io_config(
+    cfg: &crate::store::EthrexDbConfig,
+) -> Result<(), StoreError> {
+    let _ = EthrexDbIoMode::from_env_and_config(cfg)?;
+    Ok(())
+}
+
+fn crc32c_castagnoli(bytes: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0x82F6_3B78 & mask);
+        }
+    }
+    !crc
+}
+
+fn probe_dir_writable(dir: &Path, label: &str) -> Result<(), StoreError> {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let probe_path = dir.join(format!(
+        ".ethrexdb_slab_probe.{}.{nanos}",
+        std::process::id()
+    ));
+    struct SlabProbeCleanup(PathBuf);
+    impl Drop for SlabProbeCleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _slab_cleanup = SlabProbeCleanup(probe_path.clone());
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe_path)
+        .map_err(|pe| {
+            StoreError::Custom(format!(
+                "{label} parent directory {} is not writable: {pe}",
+                dir.display()
+            ))
+        })?;
+    Ok(())
+}
+
+/// Returns normalized external CodeSlab paths (from BOTH `ETHREXDB_CODE_SLAB_PATH` AND any
+/// previously persisted external binding in RocksDB `MISC_VALUES`) plus their `.cidx` and
+/// `.cidx.tmp` sibling index paths, so CLI preflight can reject collisions with
+fn is_directory_form_path_str(raw: &str) -> bool {
+    raw.is_empty()
+        || raw == "."
+        || raw == ".."
+        || raw.ends_with('/')
+        || raw.ends_with(std::path::MAIN_SEPARATOR)
+        || raw.ends_with("/.")
+        || raw.ends_with("/..")
+        || (std::path::MAIN_SEPARATOR != '/'
+            && (raw.ends_with(&format!("{}.", std::path::MAIN_SEPARATOR))
+                || raw.ends_with(&format!("{}..", std::path::MAIN_SEPARATOR))))
+        || Path::new(raw).file_name().is_none()
+}
+
+fn normalize_path_preserving_leaf_for_slab(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let mut tail = Vec::new();
+    let mut cur = abs.as_path();
+    while let Some(name) = cur.file_name() {
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+            let mut out = canon_parent;
+            for comp in tail.into_iter().rev() {
+                out.push(comp);
+            }
+            return out;
+        }
+        cur = parent;
+    }
+    abs
+}
+
+/// Validates that a configured or persisted external CodeSlab pathname:
+/// 1. Is a genuine file-form pathname (rejecting trailing `/`, `/.`, `/..`, `.`, `..`, or empty).
+/// 2. Does not traverse ANY intermediate directory/symlink component inside `datadir` (such as
+///    `<datadir>/snap1_trie_scratch/secrets/code.slab` where `secrets -> /external`), walking
+///    every lexical prefix and symlink hop up to 40 hops and propagating traversal errors.
+/// 3. If the final component lies inside `datadir`, only permits direct `<datadir>/ethrexdb.code`
+///    or `<datadir>/code.slab` (never arbitrary files or subdirectories inside `datadir`).
+fn ensure_code_slab_path_outside_datadir_conflicts(
+    datadir: &Path,
+    raw: &str,
+    normalized: &Path,
+) -> Result<(), StoreError> {
+    if is_directory_form_path_str(raw) {
+        return Err(StoreError::Custom(format!(
+            "ETHREXDB_CODE_SLAB_PATH '{raw}' must specify a file path, not a directory"
+        )));
+    }
+    let norm_datadir = std::fs::canonicalize(datadir).unwrap_or_else(|_| datadir.to_path_buf());
+    let mut prefix = PathBuf::new();
+    let mut remaining_comps: Vec<std::ffi::OsString> = normalized
+        .components()
+        .map(|c| c.as_os_str().to_os_string())
+        .collect();
+    let mut hops = 0usize;
+    let mut idx = 0usize;
+    while idx < remaining_comps.len() {
+        let comp = &remaining_comps[idx];
+        let is_final = idx + 1 == remaining_comps.len();
+        if comp == std::ffi::OsStr::new("..") {
+            if is_final {
+                return Err(StoreError::Custom(format!(
+                    "ETHREXDB_CODE_SLAB_PATH {} must specify a file path, not a directory",
+                    normalized.display()
+                )));
+            }
+            match std::fs::symlink_metadata(&prefix) {
+                Ok(meta) if meta.is_dir() => {
+                    prefix.pop();
+                    idx += 1;
+                    continue;
+                }
+                Ok(_) => {
+                    return Err(StoreError::Custom(format!(
+                        "ETHREXDB_CODE_SLAB_PATH {} traverses '..' through non-directory {}",
+                        normalized.display(),
+                        prefix.display()
+                    )));
+                }
+                Err(e) => {
+                    return Err(StoreError::Custom(format!(
+                        "ETHREXDB_CODE_SLAB_PATH {} contains unresolved parent traversal ('..') through missing/inaccessible directory {}: {e}",
+                        normalized.display(),
+                        prefix.display()
+                    )));
+                }
+            }
+        }
+        prefix.push(comp);
+        let check_prefix = normalize_path_preserving_leaf_for_slab(&prefix);
+        if let Ok(rel) = check_prefix.strip_prefix(&norm_datadir) {
+            if let Some(first) = rel.components().next().and_then(|c| c.as_os_str().to_str()) {
+                let is_direct_managed = is_final
+                    && rel.components().count() == 1
+                    && (first == ETHREXDB_CODE_FILENAME || first == "code.slab");
+                if !is_direct_managed {
+                    return Err(StoreError::Custom(format!(
+                        "ETHREXDB_CODE_SLAB_PATH {} inside or traversing datadir {} (component '{first}') collides with managed storage/identity paths; use a path outside datadir or unset ETHREXDB_CODE_SLAB_PATH",
+                        normalized.display(),
+                        datadir.display()
+                    )));
+                }
+            } else if is_final {
+                return Err(StoreError::Custom(format!(
+                    "ETHREXDB_CODE_SLAB_PATH {} cannot point directly to datadir {}",
+                    normalized.display(),
+                    datadir.display()
+                )));
+            }
+        }
+        match std::fs::symlink_metadata(&prefix) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                if is_final {
+                    return Err(StoreError::Custom(format!(
+                        "ETHREXDB_CODE_SLAB_PATH {} cannot be a symlink",
+                        normalized.display()
+                    )));
+                }
+                hops += 1;
+                if hops > 40 {
+                    return Err(StoreError::Custom(format!(
+                        "ETHREXDB_CODE_SLAB_PATH {} contains a symlink loop",
+                        normalized.display()
+                    )));
+                }
+                let link_target = std::fs::read_link(&prefix).map_err(|e| {
+                    StoreError::Custom(format!(
+                        "failed to read intermediate symlink {} for ETHREXDB_CODE_SLAB_PATH {}: {e}",
+                        prefix.display(),
+                        normalized.display()
+                    ))
+                })?;
+                let resolved_hop = if link_target.is_absolute() {
+                    link_target
+                } else {
+                    prefix
+                        .parent()
+                        .map(|p| p.join(&link_target))
+                        .unwrap_or(link_target)
+                };
+                let mut rebuilt: Vec<std::ffi::OsString> = resolved_hop
+                    .components()
+                    .map(|c| c.as_os_str().to_os_string())
+                    .collect();
+                rebuilt.extend_from_slice(&remaining_comps[idx + 1..]);
+                remaining_comps = rebuilt;
+                prefix = PathBuf::new();
+                idx = 0;
+                continue;
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(StoreError::Custom(format!(
+                    "failed to inspect path component {} for ETHREXDB_CODE_SLAB_PATH {}: {e}",
+                    prefix.display(),
+                    normalized.display()
+                )));
+            }
+        }
+        idx += 1;
+    }
+    Ok(())
+}
+
+const CODE_SLAB_PATH_META_KEY: &[u8] = b"ethrexdb_code_slab_path_v1";
+const MANAGED_CODE_SLAB_SENTINEL: &str = "@datadir/code.slab";
+const CHECKPOINT_MANAGED_CODE_SLAB_SENTINEL: &str = "@checkpoint/code.slab";
+
+/// `--authrpc.jwtsecret`, `node.key`, or `--ipcpath` before any destructive transition.
+pub(crate) fn configured_external_code_slab_paths_with_config(
+    datadir: &Path,
+    cfg: &crate::store::EthrexDbConfig,
+) -> Result<Vec<PathBuf>, StoreError> {
+    configured_external_code_slab_paths_for::<RocksDbChainHistory>(
+        datadir,
+        cfg.code_slab_path.as_deref(),
+    )
+}
+
+pub(crate) fn configured_external_code_slab_paths_for<H: ChainHistoryStore>(
+    datadir: &Path,
+    config_code_slab_path: Option<&Path>,
+) -> Result<Vec<PathBuf>, StoreError> {
+    let mut slab_bases: Vec<PathBuf> = Vec::new();
+    let normalize = |raw: &str| -> Result<PathBuf, StoreError> {
+        let slab_path = PathBuf::from(raw);
+        if slab_path.is_absolute() {
+            Ok(slab_path)
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(&slab_path))
+                .map_err(|err| {
+                    StoreError::Custom(format!(
+                        "failed to resolve relative CodeSlab path {}: {err}",
+                        slab_path.display()
+                    ))
+                })
+        }
+    };
+
+    let effective_slab_raw = match read_env_utf8_strict("ETHREXDB_CODE_SLAB_PATH")? {
+        Some(raw) if !raw.trim().is_empty() => Some(raw),
+        _ => match config_code_slab_path {
+            Some(path) if !path.as_os_str().is_empty() => {
+                let s = path.to_str().ok_or_else(|| {
+                    StoreError::Custom(format!(
+                        "non-UTF-8 storage.ethrexdb.code_slab_path {}",
+                        path.display()
+                    ))
+                })?;
+                if s.trim().is_empty() {
+                    None
+                } else {
+                    Some(s.to_string())
+                }
+            }
+            _ => None,
+        },
+    };
+    if let Some(slab_raw) = effective_slab_raw {
+        let normalized = normalize(&slab_raw)?;
+        ensure_code_slab_path_outside_datadir_conflicts(datadir, &slab_raw, &normalized)?;
+        slab_bases.push(normalized);
+    }
+
+    // Also inspect any persisted external CodeSlab path in sidecar metadata so restarts without
+    // `ETHREXDB_CODE_SLAB_PATH` set still cross-check persisted external slab/index collisions.
+    // Operational filesystem/I/O and UTF-8 decode errors fail closed; structural remnant errors
+    // return `Ok(None)` so separately authorized corruption/interrupted-wipe recovery stays reachable.
+    if let Some(raw) =
+        H::read_metadata_value_readonly(datadir, MISC_VALUES, CODE_SLAB_PATH_META_KEY)?
+    {
+        let s = String::from_utf8(raw).map_err(|err| {
+            StoreError::Custom(format!("invalid UTF-8 in persisted CodeSlab path: {err}"))
+        })?;
+        if s != MANAGED_CODE_SLAB_SENTINEL && s != CHECKPOINT_MANAGED_CODE_SLAB_SENTINEL {
+            if s.trim().is_empty() {
+                return Err(StoreError::Custom(
+                    "persisted CodeSlab path metadata is empty or whitespace-only".to_string(),
+                ));
+            }
+            let normalized = normalize(&s)?;
+            ensure_code_slab_path_outside_datadir_conflicts(datadir, &s, &normalized)?;
+            slab_bases.push(normalized);
+        }
+    }
+
+    let mut out = Vec::with_capacity(slab_bases.len() * 3);
+    for normalized in slab_bases {
+        let cidx_path = ethrexdb::CodeSlab::index_path_for(&normalized);
+        let mut cidx_tmp_os = cidx_path.as_os_str().to_os_string();
+        cidx_tmp_os.push(".tmp");
+        let cidx_tmp_path = PathBuf::from(cidx_tmp_os);
+        out.push(normalized);
+        out.push(cidx_path);
+        out.push(cidx_tmp_path);
+    }
+    Ok(out)
+}
+
+fn parse_code_slab_env(raw: Option<&str>) -> Result<Option<bool>, StoreError> {
+    match raw.map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(v)
+            if v.eq_ignore_ascii_case("0")
+                || v.eq_ignore_ascii_case("false")
+                || v.eq_ignore_ascii_case("off") =>
+        {
+            Ok(Some(false))
+        }
+        Some(v)
+            if v.eq_ignore_ascii_case("1")
+                || v.eq_ignore_ascii_case("true")
+                || v.eq_ignore_ascii_case("on") =>
+        {
+            Ok(Some(true))
+        }
+        Some(other) => Err(StoreError::Custom(format!(
+            "invalid ETHREXDB_CODE_SLAB value '{other}'; expected 0/1/false/true/off/on"
+        ))),
+    }
+}
+
+fn validate_code_slab_header_readonly(slab_path: &Path, len: u64) -> Result<(), StoreError> {
+    use std::io::Read as _;
+    if len == 0 {
+        return Ok(());
+    }
+    let mut slab_file = std::fs::File::open(slab_path).map_err(|e| {
+        StoreError::Custom(format!(
+            "CodeSlab {} cannot be opened for reading: {e}",
+            slab_path.display()
+        ))
+    })?;
+    let mut hdr = [0u8; 64];
+    slab_file.read_exact(&mut hdr).map_err(|e| {
+        StoreError::Custom(format!(
+            "CodeSlab {} is shorter than 64-byte CodeSlab header: {e}",
+            slab_path.display()
+        ))
+    })?;
+    if &hdr[0..8] != b"EDBCODE1" {
+        return Err(StoreError::Custom(format!(
+            "CodeSlab {} has invalid CodeSlab header magic",
+            slab_path.display()
+        )));
+    }
+    let ver = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+    if ver != 1 {
+        return Err(StoreError::Custom(format!(
+            "CodeSlab {} has unsupported CodeSlab version {ver}",
+            slab_path.display()
+        )));
+    }
+    let stored_crc = u32::from_le_bytes([hdr[60], hdr[61], hdr[62], hdr[63]]);
+    let computed_crc = crc32c_castagnoli(&hdr[0..60]);
+    if stored_crc != computed_crc {
+        return Err(StoreError::Custom(format!(
+            "CodeSlab {} has invalid CodeSlab header CRC32C ({stored_crc:#010x} != {computed_crc:#010x})",
+            slab_path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Strictly read-only (zero writes, zero locks) validation of EthrexDB CodeSlab env + TOML
+/// settings against `datadir` for `ethrex doctor`.
+pub(crate) fn validate_ethrexdb_code_slab_config_readonly(
+    datadir: &Path,
+    cfg: &crate::store::EthrexDbConfig,
+    ignore_persisted_metadata: bool,
+) -> Result<(), StoreError> {
+    // 1) Verify no EthrexDB target or pivot-recovery path inside `datadir` is blocked by a
+    //    directory or non-regular file.
+    if datadir.is_dir() {
+        for filename in [
+            ETHREXDB_STATE_FILENAME,
+            "ethrexdb.dat.lidx",
+            "ethrexdb.dat.sflt",
+            "ethrexdb.dat.hotpages",
+            ETHREXDB_CODE_FILENAME,
+            "ethrexdb.code.cidx",
+            "ethrexdb.code.cidx.tmp",
+            ETHREXDB_PIVOT_MANIFEST_FILENAME,
+            ETHREXDB_PREV_STATE_FILENAME,
+        ] {
+            let target = datadir.join(filename);
+            match std::fs::symlink_metadata(&target) {
+                Ok(meta) if !meta.file_type().is_file() => {
+                    return Err(StoreError::Custom(format!(
+                        "EthrexDB target path {} exists and is not a regular file",
+                        target.display()
+                    )));
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(StoreError::Custom(format!(
+                        "failed to stat EthrexDB target path {}: {e}",
+                        target.display()
+                    )));
+                }
+            }
+        }
+    }
+
+    let code_slab_env = read_env_utf8_strict("ETHREXDB_CODE_SLAB")?;
+    let parsed_code_slab = parse_code_slab_env(code_slab_env.as_deref())?.or(cfg.code_slab);
+    let explicit_disable_code_slab = parsed_code_slab == Some(false);
+
+    let normalize = |raw: &str| -> Result<PathBuf, StoreError> {
+        let slab_path = PathBuf::from(raw);
+        let normalized = if slab_path.is_absolute() {
+            slab_path
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(&slab_path))
+                .map_err(|err| {
+                    StoreError::Custom(format!(
+                        "failed to resolve relative ETHREXDB_CODE_SLAB_PATH {}: {err}",
+                        slab_path.display()
+                    ))
+                })?
+        };
+        if normalized.to_str().is_none() {
+            return Err(StoreError::Custom(format!(
+                "non-UTF-8 ETHREXDB_CODE_SLAB_PATH {}",
+                normalized.display()
+            )));
+        }
+        Ok(normalized)
+    };
+
+    let effective_slab_raw = match read_env_utf8_strict("ETHREXDB_CODE_SLAB_PATH")? {
+        Some(raw) if !raw.trim().is_empty() => Some(raw),
+        _ => match cfg.code_slab_path.as_deref() {
+            Some(path) if !path.as_os_str().is_empty() => {
+                let s = path.to_str().ok_or_else(|| {
+                    StoreError::Custom(format!(
+                        "non-UTF-8 storage.ethrexdb.code_slab_path {}",
+                        path.display()
+                    ))
+                })?;
+                if s.trim().is_empty() {
+                    None
+                } else {
+                    Some(s.to_string())
+                }
+            }
+            _ => None,
+        },
+    };
+
+    let requested_external_slab = match effective_slab_raw {
+        Some(raw) => {
+            let normalized = normalize(&raw)?;
+            ensure_code_slab_path_outside_datadir_conflicts(datadir, &raw, &normalized)?;
+            Some(normalized)
+        }
+        None => None,
+    };
+
+    // 2) Inspect persisted CodeSlab binding in sidecar RocksDB metadata (strictly read-only)
+    //    unless an authorized pending datadir reset will wipe existing metadata before open.
+    let managed_code_path = datadir.join(ETHREXDB_CODE_FILENAME);
+    let mut external_bases: Vec<PathBuf> = Vec::new();
+    let mut check_managed_slab = requested_external_slab.is_none();
+    let mut persisted_bound_managed = false;
+    if let Some(ref req) = requested_external_slab {
+        external_bases.push(req.clone());
+    }
+    if !ignore_persisted_metadata
+        && datadir.is_dir()
+        && let Some(raw) = RocksDbChainHistory::read_metadata_value_readonly(
+            datadir,
+            MISC_VALUES,
+            CODE_SLAB_PATH_META_KEY,
+        )?
+    {
+        let s = String::from_utf8(raw).map_err(|err| {
+            StoreError::Custom(format!("invalid UTF-8 in persisted CodeSlab path: {err}"))
+        })?;
+        let (persisted_path, is_checkpoint_managed, is_external) =
+            if s == CHECKPOINT_MANAGED_CODE_SLAB_SENTINEL {
+                (managed_code_path.clone(), true, false)
+            } else if s == MANAGED_CODE_SLAB_SENTINEL {
+                (managed_code_path.clone(), false, false)
+            } else if s.trim().is_empty() {
+                return Err(StoreError::Custom(
+                    "persisted CodeSlab path metadata is empty or whitespace-only".to_string(),
+                ));
+            } else {
+                let normalized = normalize(&s)?;
+                ensure_code_slab_path_outside_datadir_conflicts(datadir, &s, &normalized)?;
+                (normalized, false, true)
+            };
+
+        if explicit_disable_code_slab {
+            return Err(StoreError::Custom(format!(
+                "refusing to disable EthrexDB CodeSlab while datadir metadata binds persisted slab {} (would hide persisted bytecodes); unset ETHREXDB_CODE_SLAB or set ETHREXDB_CODE_SLAB=1",
+                persisted_path.display()
+            )));
+        }
+        if !is_checkpoint_managed
+            && let Some(ref requested) = requested_external_slab
+            && requested != &persisted_path
+        {
+            return Err(StoreError::Custom(format!(
+                "refusing to switch ETHREXDB_CODE_SLAB_PATH from persisted {} to {} (would hide persisted bytecodes)",
+                persisted_path.display(),
+                requested.display()
+            )));
+        }
+        if !persisted_path.exists() {
+            return Err(StoreError::Custom(format!(
+                "persisted EthrexDB CodeSlab {} is missing on disk; refusing to start with hidden bytecodes",
+                persisted_path.display()
+            )));
+        }
+        if is_external {
+            if !external_bases.contains(&persisted_path) {
+                external_bases.push(persisted_path);
+            }
+            // Persisted external binding takes precedence over any unrelated managed slab on disk.
+            check_managed_slab = false;
+        } else {
+            check_managed_slab = true;
+            persisted_bound_managed = true;
+        }
+    }
+
+    // 3) Validate every external CodeSlab path (and its `.cidx` / `.cidx.tmp` siblings) strictly
+    //    read-only without acquiring locks or creating/modifying any files.
+    for slab_path in &external_bases {
+        let cidx_path = ethrexdb::CodeSlab::index_path_for(slab_path);
+        let mut cidx_tmp_os = cidx_path.as_os_str().to_os_string();
+        cidx_tmp_os.push(".tmp");
+        let cidx_tmp_path = PathBuf::from(cidx_tmp_os);
+        for (idx_target, check_writable) in [(&cidx_path, false), (&cidx_tmp_path, true)] {
+            match std::fs::symlink_metadata(idx_target) {
+                Ok(meta) if !meta.file_type().is_file() => {
+                    return Err(StoreError::Custom(format!(
+                        "CodeSlab index path {} exists and is not a regular file",
+                        idx_target.display()
+                    )));
+                }
+                Ok(_) => {
+                    #[cfg(unix)]
+                    if check_writable
+                        && !explicit_disable_code_slab
+                        && rustix::fs::access(idx_target, rustix::fs::Access::WRITE_OK).is_err()
+                    {
+                        return Err(StoreError::Custom(format!(
+                            "CodeSlab temporary index path {} is not writable",
+                            idx_target.display()
+                        )));
+                    }
+                    #[cfg(not(unix))]
+                    let _ = check_writable;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(StoreError::Custom(format!(
+                        "failed to stat CodeSlab index path {}: {e}",
+                        idx_target.display()
+                    )));
+                }
+            }
+        }
+
+        match std::fs::metadata(slab_path) {
+            Ok(meta) if !meta.is_file() => {
+                return Err(StoreError::Custom(format!(
+                    "ETHREXDB_CODE_SLAB_PATH {} exists and is not a regular file",
+                    slab_path.display()
+                )));
+            }
+            Ok(meta) => {
+                if explicit_disable_code_slab && meta.len() > 0 {
+                    return Err(StoreError::Custom(format!(
+                        "refusing to disable EthrexDB CodeSlab while non-empty {} exists on disk (would hide persisted bytecodes); unset ETHREXDB_CODE_SLAB or set ETHREXDB_CODE_SLAB=1",
+                        slab_path.display()
+                    )));
+                }
+                if !explicit_disable_code_slab {
+                    #[cfg(unix)]
+                    if rustix::fs::access(
+                        slab_path,
+                        rustix::fs::Access::READ_OK | rustix::fs::Access::WRITE_OK,
+                    )
+                    .is_err()
+                    {
+                        return Err(StoreError::Custom(format!(
+                            "ETHREXDB_CODE_SLAB_PATH {} is not readable/writable by the current user",
+                            slab_path.display()
+                        )));
+                    }
+                    validate_code_slab_header_readonly(slab_path, meta.len())?;
+                    if let Some(parent) = slab_path.parent()
+                        && !parent.as_os_str().is_empty()
+                    {
+                        let info = crate::probe_directory_readonly(parent)?;
+                        if !info.writable {
+                            return Err(StoreError::Custom(format!(
+                                "ETHREXDB_CODE_SLAB_PATH {} parent directory {} is not writable",
+                                slab_path.display(),
+                                parent.display()
+                            )));
+                        }
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Startup's `probe_ethrexdb_io_capabilities_with_config` validates a missing
+                // external slab's parent directory unconditionally (even if `code_slab = false`).
+                if let Some(parent) = slab_path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    let parent_meta = std::fs::metadata(parent).map_err(|pe| {
+                        StoreError::Custom(format!(
+                            "ETHREXDB_CODE_SLAB_PATH {} parent directory {} is inaccessible: {pe}",
+                            slab_path.display(),
+                            parent.display()
+                        ))
+                    })?;
+                    if !parent_meta.is_dir() {
+                        return Err(StoreError::Custom(format!(
+                            "ETHREXDB_CODE_SLAB_PATH {} parent {} is not a directory",
+                            slab_path.display(),
+                            parent.display()
+                        )));
+                    }
+                    let info = crate::probe_directory_readonly(parent)?;
+                    if !info.writable {
+                        return Err(StoreError::Custom(format!(
+                            "ETHREXDB_CODE_SLAB_PATH {} parent directory {} is not writable",
+                            slab_path.display(),
+                            parent.display()
+                        )));
+                    }
+                }
+            }
+            Err(e) => {
+                return Err(StoreError::Custom(format!(
+                    "failed to stat ETHREXDB_CODE_SLAB_PATH {}: {e}",
+                    slab_path.display()
+                )));
+            }
+        }
+    }
+
+    // 4) Validate managed `<datadir>/ethrexdb.code`:
+    //    - Startup's pre-wipe `probe_ethrexdb_io_capabilities_with_config` unconditionally refuses
+    //      disabling CodeSlab when no external slab is configured and a non-empty managed slab
+    //      exists on disk (even before an authorized backend/epoch wipe).
+    //    - On normal open (not a pre-open wipe), also verify the 64-byte CodeSlab header when
+    //      the managed slab is the active slab.
+    if requested_external_slab.is_none()
+        && explicit_disable_code_slab
+        && let Ok(meta) = std::fs::metadata(&managed_code_path)
+        && meta.is_file()
+        && meta.len() > 0
+    {
+        return Err(StoreError::Custom(format!(
+            "refusing to disable EthrexDB CodeSlab while non-empty {} exists on disk (would hide persisted bytecodes); unset ETHREXDB_CODE_SLAB or set ETHREXDB_CODE_SLAB=1",
+            managed_code_path.display()
+        )));
+    }
+    let managed_slab_active = parsed_code_slab == Some(true) || persisted_bound_managed;
+    if check_managed_slab
+        && !ignore_persisted_metadata
+        && !explicit_disable_code_slab
+        && let Ok(meta) = std::fs::metadata(&managed_code_path)
+        && meta.is_file()
+        && (meta.len() > 0 || managed_slab_active)
+    {
+        #[cfg(unix)]
+        if rustix::fs::access(
+            &managed_code_path,
+            rustix::fs::Access::READ_OK | rustix::fs::Access::WRITE_OK,
+        )
+        .is_err()
+        {
+            return Err(StoreError::Custom(format!(
+                "managed CodeSlab {} is not readable/writable by the current user",
+                managed_code_path.display()
+            )));
+        }
+        if meta.len() > 0 {
+            validate_code_slab_header_readonly(&managed_code_path, meta.len())?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Probes effective EthrexDB target paths, CodeSlab configuration, and page-store I/O capabilities
+/// (including BOTH explicit `uring-*` modes AND automatic `AutoUringBuffered` mode with
+/// `EPERM`/`ENOSYS` fallback) on `datadir` using the EXACT production `queue_depth`, `workers`,
+/// and shared `open_page_store_with_params` opener BEFORE any destructive datadir transition or
+/// wipe occurs.
+///
+/// Rejects non-regular-file target paths (e.g. a directory named `ethrexdb.dat`), malformed
+/// `ETHREXDB_CODE_SLAB` / `ETHREXDB_CODE_SLAB_PATH` settings, locked/unwritable/malformed external
+/// CodeSlabs, blocked `.cidx`/`.cidx.tmp` paths, and non-fallback I/O errors (`ENOMEM`, `EACCES`,
+/// `EROFS`, `ENOSPC`, or unavailable explicit `uring-*`) BEFORE any wipe.
+pub(crate) fn probe_ethrexdb_io_capabilities_with_config(
+    datadir: &Path,
+    cfg: &crate::store::EthrexDbConfig,
+) -> Result<(), StoreError> {
+    use std::io::Read as _;
+    let mode = EthrexDbIoMode::from_env_and_config(cfg)?;
+
+    // 1) Verify no EthrexDB target or pivot-recovery path is blocked by a directory or non-regular
+    //    file (which would survive file-only wipes and break opening or pivot recovery after wipe).
+    for filename in [
+        ETHREXDB_STATE_FILENAME,
+        "ethrexdb.dat.lidx",
+        "ethrexdb.dat.sflt",
+        "ethrexdb.dat.hotpages",
+        ETHREXDB_CODE_FILENAME,
+        "ethrexdb.code.cidx",
+        "ethrexdb.code.cidx.tmp",
+        ETHREXDB_PIVOT_MANIFEST_FILENAME,
+        ETHREXDB_PREV_STATE_FILENAME,
+    ] {
+        let target = datadir.join(filename);
+        match std::fs::symlink_metadata(&target) {
+            Ok(meta) if !meta.file_type().is_file() => {
+                return Err(StoreError::Custom(format!(
+                    "EthrexDB target path {} exists and is not a regular file",
+                    target.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(StoreError::Custom(format!(
+                    "failed to stat EthrexDB target path {}: {e}",
+                    target.display()
+                )));
+            }
+        }
+    }
+
+    // 2) Validate CodeSlab env configuration (shared strict boolean parser, UTF-8, regular-file
+    //    check, disabled-nonempty-slab refusal, RW/flock/header/index-path checks for external
+    //    slabs, and writable parent probe for missing external slabs).
+    let code_slab_env = read_env_utf8_strict("ETHREXDB_CODE_SLAB")?;
+    let parsed_code_slab = parse_code_slab_env(code_slab_env.as_deref())?.or(cfg.code_slab);
+    let explicit_disable_code_slab = parsed_code_slab == Some(false);
+    let mut external_slab_path = None;
+    let effective_slab_raw = match read_env_utf8_strict("ETHREXDB_CODE_SLAB_PATH")? {
+        Some(raw) if !raw.trim().is_empty() => Some(raw),
+        _ => match cfg.code_slab_path.as_deref() {
+            Some(path) if !path.as_os_str().is_empty() => {
+                let s = path.to_str().ok_or_else(|| {
+                    StoreError::Custom(format!(
+                        "non-UTF-8 storage.ethrexdb.code_slab_path {}",
+                        path.display()
+                    ))
+                })?;
+                if s.trim().is_empty() {
+                    None
+                } else {
+                    Some(s.to_string())
+                }
+            }
+            _ => None,
+        },
+    };
+    if let Some(slab_raw) = effective_slab_raw {
+        let slab_path = PathBuf::from(&slab_raw);
+        let normalized = if slab_path.is_absolute() {
+            slab_path
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(&slab_path))
+                .map_err(|err| {
+                    StoreError::Custom(format!(
+                        "failed to resolve relative ETHREXDB_CODE_SLAB_PATH {}: {err}",
+                        slab_path.display()
+                    ))
+                })?
+        };
+        if normalized.to_str().is_none() {
+            return Err(StoreError::Custom(format!(
+                "non-UTF-8 ETHREXDB_CODE_SLAB_PATH {}",
+                normalized.display()
+            )));
+        }
+        // Validate file-form pathname (rejecting trailing `/`, `/.`, `/..`, `.`, `..`), reject
+        // final-component symlinks, AND walk every intermediate component and symlink hop so
+        // paths traversing inside `datadir` (including `<datadir>/snap1_trie_scratch/secrets/...`
+        // where `secrets -> /external`) fail closed before any wipe.
+        ensure_code_slab_path_outside_datadir_conflicts(datadir, &slab_raw, &normalized)?;
+        // Check `.cidx` and `.cidx.tmp` sibling index paths are not blocked by directories or
+        // non-regular files, and verify an existing `.cidx.tmp` is writable without truncating.
+        let cidx_path = ethrexdb::CodeSlab::index_path_for(&normalized);
+        let mut cidx_tmp_os = cidx_path.as_os_str().to_os_string();
+        cidx_tmp_os.push(".tmp");
+        let cidx_tmp_path = PathBuf::from(cidx_tmp_os);
+        for (idx_target, require_writable) in [(&cidx_path, false), (&cidx_tmp_path, true)] {
+            match std::fs::symlink_metadata(idx_target) {
+                Ok(meta) if !meta.file_type().is_file() => {
+                    return Err(StoreError::Custom(format!(
+                        "CodeSlab index path {} exists and is not a regular file",
+                        idx_target.display()
+                    )));
+                }
+                Ok(_) => {
+                    if require_writable && !explicit_disable_code_slab {
+                        std::fs::OpenOptions::new()
+                            .write(true)
+                            .open(idx_target)
+                            .map_err(|e| {
+                                StoreError::Custom(format!(
+                                    "CodeSlab temporary index path {} is not writable: {e}",
+                                    idx_target.display()
+                                ))
+                            })?;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(StoreError::Custom(format!(
+                        "failed to stat CodeSlab index path {}: {e}",
+                        idx_target.display()
+                    )));
+                }
+            }
+        }
+        match std::fs::metadata(&normalized) {
+            Ok(meta) if !meta.is_file() => {
+                return Err(StoreError::Custom(format!(
+                    "ETHREXDB_CODE_SLAB_PATH {} exists and is not a regular file",
+                    normalized.display()
+                )));
+            }
+            Ok(meta) => {
+                if explicit_disable_code_slab && meta.len() > 0 {
+                    return Err(StoreError::Custom(format!(
+                        "refusing to disable EthrexDB CodeSlab while non-empty {} exists on disk (would hide persisted bytecodes); unset ETHREXDB_CODE_SLAB or set ETHREXDB_CODE_SLAB=1",
+                        normalized.display()
+                    )));
+                }
+                if !explicit_disable_code_slab {
+                    // Non-destructively verify RW permissions, exclusive flock availability,
+                    // 64-byte header magic/version/CRC32C, and parent directory writability for
+                    // `.cidx.tmp` -> `.cidx` creation (matching `CodeSlab::open_or_create`).
+                    let mut slab_file = std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(&normalized)
+                        .map_err(|e| {
+                            StoreError::Custom(format!(
+                                "ETHREXDB_CODE_SLAB_PATH {} cannot be opened read-write: {e}",
+                                normalized.display()
+                            ))
+                        })?;
+                    #[cfg(unix)]
+                    {
+                        rustix::fs::flock(
+                            &slab_file,
+                            rustix::fs::FlockOperation::NonBlockingLockExclusive,
+                        )
+                        .map_err(|e| {
+                            StoreError::Custom(format!(
+                                "ETHREXDB_CODE_SLAB_PATH {} is already exclusively locked by another process: {e}",
+                                normalized.display()
+                            ))
+                        })?;
+                        let _ = rustix::fs::flock(&slab_file, rustix::fs::FlockOperation::Unlock);
+                    }
+                    if meta.len() > 0 {
+                        let mut hdr = [0u8; 64];
+                        slab_file.read_exact(&mut hdr).map_err(|e| {
+                            StoreError::Custom(format!(
+                                "ETHREXDB_CODE_SLAB_PATH {} is shorter than 64-byte CodeSlab header: {e}",
+                                normalized.display()
+                            ))
+                        })?;
+                        if &hdr[0..8] != b"EDBCODE1" {
+                            return Err(StoreError::Custom(format!(
+                                "ETHREXDB_CODE_SLAB_PATH {} has invalid CodeSlab header magic",
+                                normalized.display()
+                            )));
+                        }
+                        let ver = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+                        if ver != 1 {
+                            return Err(StoreError::Custom(format!(
+                                "ETHREXDB_CODE_SLAB_PATH {} has unsupported CodeSlab version {ver}",
+                                normalized.display()
+                            )));
+                        }
+                        let stored_crc = u32::from_le_bytes([hdr[60], hdr[61], hdr[62], hdr[63]]);
+                        let computed_crc = crc32c_castagnoli(&hdr[0..60]);
+                        if stored_crc != computed_crc {
+                            return Err(StoreError::Custom(format!(
+                                "ETHREXDB_CODE_SLAB_PATH {} has invalid CodeSlab header CRC32C ({stored_crc:#010x} != {computed_crc:#010x})",
+                                normalized.display()
+                            )));
+                        }
+                    }
+                    if let Some(parent) = normalized.parent()
+                        && !parent.as_os_str().is_empty()
+                    {
+                        probe_dir_writable(
+                            parent,
+                            &format!("ETHREXDB_CODE_SLAB_PATH {}", normalized.display()),
+                        )?;
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(parent) = normalized.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    let parent_meta = std::fs::metadata(parent).map_err(|pe| {
+                        StoreError::Custom(format!(
+                            "ETHREXDB_CODE_SLAB_PATH {} parent directory {} is inaccessible: {pe}",
+                            normalized.display(),
+                            parent.display()
+                        ))
+                    })?;
+                    if !parent_meta.is_dir() {
+                        return Err(StoreError::Custom(format!(
+                            "ETHREXDB_CODE_SLAB_PATH {} parent {} is not a directory",
+                            normalized.display(),
+                            parent.display()
+                        )));
+                    }
+                    probe_dir_writable(
+                        parent,
+                        &format!("ETHREXDB_CODE_SLAB_PATH {}", normalized.display()),
+                    )?;
+                }
+            }
+            Err(e) => {
+                return Err(StoreError::Custom(format!(
+                    "failed to stat ETHREXDB_CODE_SLAB_PATH {}: {e}",
+                    normalized.display()
+                )));
+            }
+        }
+        external_slab_path = Some(normalized);
+    }
+    if external_slab_path.is_none() && explicit_disable_code_slab {
+        let managed_code = datadir.join(ETHREXDB_CODE_FILENAME);
+        if let Ok(meta) = std::fs::metadata(&managed_code)
+            && meta.is_file()
+            && meta.len() > 0
+        {
+            return Err(StoreError::Custom(format!(
+                "refusing to disable EthrexDB CodeSlab while non-empty {} exists on disk (would hide persisted bytecodes); unset ETHREXDB_CODE_SLAB or set ETHREXDB_CODE_SLAB=1",
+                managed_code.display()
+            )));
+        }
+    }
+
+    // 3) Probe actual page-store creation with production queue_depth & workers.
+    let (queue_depth, workers) = resolve_uring_params(cfg.workers);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let probe_path = datadir.join(format!(".ethrexdb_io_probe.{}.{nanos}", std::process::id()));
+    struct ProbeCleanup(PathBuf);
+    impl Drop for ProbeCleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _cleanup = ProbeCleanup(probe_path.clone());
+    let (store, _effective_mode) = open_page_store_with_params(
+        &probe_path,
+        PageStoreOpenMode::CreateExclusive,
+        mode,
+        queue_depth,
+        workers,
+    )
+    .map_err(|err| {
+        StoreError::Custom(format!(
+            "EthrexDB I/O preflight probe failed for mode={} (queue_depth={queue_depth}, workers={workers}) on datadir {}: {err}",
+            mode.as_str(),
+            datadir.display()
+        ))
+    })?;
+    drop(store);
+    Ok(())
+}
+
+/// Strictly read-only (ZERO writes, ZERO fsyncs) inspection of an existing `ethrexdb.dat` file's
+/// winning root superblock (`genesis_hash`, `block_number`, `block_hash`, `state_root`).
+///
+/// Decodes root slots 0 and 1 directly in memory via `ethrexdb::page::RootPage::decode_with_major`:
+/// - Propagates `PageError::UnsupportedVersion` and `PageError::UnsupportedFeatures` immediately
+///   as `Err(...)` so state written by a newer EthrexDB version can NEVER be automatically erased.
+/// - Propagates all OS/filesystem I/O errors immediately as `Err(...)`.
+/// - Returns `Ok(None)` ONLY when `ethrexdb.dat` is absent or structurally truncated/corrupt (both
+///   root slots unreadable or UUID mismatch), preserving separately authorized corruption recovery.
+pub(crate) fn inspect_ethrexdb_head_read_only(
+    datadir: &Path,
+) -> Result<
+    Option<(
+        ethrex_common::H256,
+        u64,
+        ethrex_common::H256,
+        ethrex_common::H256,
+    )>,
+    StoreError,
+> {
+    use ethrexdb::page::{AlignedPage, PAGE_SIZE, PageError, RootPage};
+    use std::io::Read as _;
+
+    let state_path = datadir.join(ETHREXDB_STATE_FILENAME);
+    let meta = match std::fs::symlink_metadata(&state_path) {
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Err(StoreError::Custom(format!(
+                "EthrexDB state path {} exists and is not a regular file",
+                state_path.display()
+            )));
+        }
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(StoreError::Custom(format!(
+                "failed to stat {}: {e}",
+                state_path.display()
+            )));
+        }
+    };
+    let file_len = meta.len();
+    if file_len < PAGE_SIZE as u64 {
+        return Ok(None);
+    }
+    let mut file = std::fs::File::open(&state_path).map_err(|e| {
+        StoreError::Custom(format!(
+            "failed to open {} read-only for root inspection: {e}",
+            state_path.display()
+        ))
+    })?;
+    // Decode every complete root slot available on disk BEFORE classifying a `< 2 * PAGE_SIZE`
+    // file as recoverable truncation, so a truncated file containing a complete, CRC-valid
+    // future-format slot 0 still propagates `UnsupportedVersion` / `UnsupportedFeatures`.
+    let available_slots = if file_len >= (2 * PAGE_SIZE) as u64 {
+        2
+    } else {
+        1
+    };
+    let mut decoded_slots: [Option<RootPage>; 2] = [None, None];
+    for (slot, dst) in decoded_slots.iter_mut().take(available_slots).enumerate() {
+        let mut page = AlignedPage::zeroed();
+        file.read_exact(page.as_mut_slice()).map_err(|e| {
+            StoreError::Custom(format!(
+                "failed to read root slot {slot} from {}: {e}",
+                state_path.display()
+            ))
+        })?;
+        match RootPage::decode_with_major(&page, slot as u64) {
+            Ok((root, _major)) => {
+                // Retain readable identity evidence from EVERY CRC-valid root slot even when the
+                // file is shorter than `root.next_id * PAGE_SIZE` or `< 2 * PAGE_SIZE`, so a
+                // truncated foreign database can NEVER conceal contradictory genesis identity.
+                *dst = Some(root);
+            }
+            Err(e @ (PageError::UnsupportedFeatures(_) | PageError::UnsupportedVersion { .. })) => {
+                return Err(StoreError::Custom(format!(
+                    "unsupported EthrexDB format in {}: {e}",
+                    state_path.display()
+                )));
+            }
+            Err(_) => {
+                // Structurally corrupt/torn/zeroed slot -> try the other root slot.
+            }
+        }
+    }
+    let winner = match decoded_slots {
+        [None, None] => return Ok(None),
+        [Some(r0), None] => r0,
+        [None, Some(r1)] => r1,
+        [Some(r0), Some(r1)] => {
+            if r0.db_uuid != r1.db_uuid {
+                return Err(StoreError::Custom(format!(
+                    "ethrexdb root slots in {} have conflicting database UUIDs ({:?} != {:?}); refusing unverified identity inspection",
+                    state_path.display(),
+                    r0.db_uuid,
+                    r1.db_uuid
+                )));
+            }
+            if r1.generation > r0.generation {
+                r1
+            } else {
+                r0
+            }
+        }
+    };
+    Ok(Some((
+        ethrex_common::H256::from(winner.genesis_hash.0),
+        winner.block_number,
+        ethrex_common::H256::from(winner.block_hash.0),
+        ethrex_common::H256::from(winner.state_root.0),
+    )))
+}
+
+fn is_pivot_manifest_committed_readonly(
+    datadir: &Path,
+    manifest: &PivotInstallManifest,
+) -> Result<bool, StoreError> {
+    let has_current = datadir.join("CURRENT").try_exists().map_err(|e| {
+        StoreError::Custom(format!(
+            "failed to stat {}/CURRENT during pivot manifest check: {e}",
+            datadir.display()
+        ))
+    })?;
+    if !has_current {
+        return Ok(false);
+    }
+    let rocks = RocksDbChainHistory::open_read_only(datadir)?;
+    is_pivot_manifest_committed(&rocks, manifest)
+}
+
+/// Strictly read-only file-integrity validation of a single EthrexDB state file (`ethrexdb.dat`
+/// or `ethrexdb.dat.prev`), mirroring `ethrexdb::Database::open` lines 5303-5403 without taking
+/// locks or rewriting/syncing the superblock:
+/// - Absent file -> `Ok { head: None }`.
+/// - Regular file + RW permissions + non-empty + `>= 2 * PAGE_SIZE` + page-aligned.
+/// - Root slots 0 & 1 decoded (`UnsupportedVersion`/`UnsupportedFeatures` -> `HardError`),
+///   EOF-filtered (`file_len >= next_id * PAGE_SIZE`) BEFORE UUID check & highest-generation
+///   selection (matching pinned EthrexDB `src/db.rs:5314-5366`).
+/// - Validates `winner.physical_root` (`FanOutPageView` v3+ / `KvPageView` v1-v2),
+///   `winner.merkle_root` (`FanOutPageView` v4+), and the full free-list chain (`FreeListPage`,
+///   cycle, bounds, extent ordering) strictly read-only.
+fn validate_ethrexdb_file_readonly(state_path: &Path) -> crate::EthrexDbStateIntegrity {
+    use crate::EthrexDbStateIntegrity;
+    use ethrexdb::page::{
+        AlignedPage, FORMAT_MAJOR_V3, FORMAT_MAJOR_V4, FanOutPageView, FreeListPage, KvPageView,
+        PAGE_SIZE, PageError, RootPage,
+    };
+    use std::io::{Read as _, Seek as _, SeekFrom};
+
+    let meta = match std::fs::symlink_metadata(state_path) {
+        Ok(meta) if !meta.file_type().is_file() => {
+            return EthrexDbStateIntegrity::HardError {
+                reason: format!(
+                    "EthrexDB state path {} exists and is not a regular file",
+                    state_path.display()
+                ),
+            };
+        }
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return EthrexDbStateIntegrity::Ok { head: None };
+        }
+        Err(e) => {
+            return EthrexDbStateIntegrity::HardError {
+                reason: format!("failed to stat {}: {e}", state_path.display()),
+            };
+        }
+    };
+
+    #[cfg(unix)]
+    if rustix::fs::access(
+        state_path,
+        rustix::fs::Access::READ_OK | rustix::fs::Access::WRITE_OK,
+    )
+    .is_err()
+    {
+        return EthrexDbStateIntegrity::HardError {
+            reason: format!(
+                "EthrexDB state file {} is not readable/writable by the current user",
+                state_path.display()
+            ),
+        };
+    }
+
+    let file_len = meta.len();
+    let min_len = (2 * PAGE_SIZE) as u64;
+    if file_len == 0 {
+        return EthrexDbStateIntegrity::CorruptResettable {
+            reason: format!(
+                "ethrexdb: no valid root page found ({} is empty, 0 bytes)",
+                state_path.display()
+            ),
+        };
+    }
+
+    let mut file = match std::fs::File::open(state_path) {
+        Ok(f) => f,
+        Err(e) => {
+            return EthrexDbStateIntegrity::HardError {
+                reason: format!(
+                    "failed to open {} read-only for state validation: {e}",
+                    state_path.display()
+                ),
+            };
+        }
+    };
+
+    let read_page_at = |file: &mut std::fs::File, page_id: u64| -> Result<AlignedPage, String> {
+        let offset = page_id
+            .checked_mul(PAGE_SIZE as u64)
+            .ok_or_else(|| format!("page id {page_id} overflows byte offset"))?;
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|e| format!("seek to page {page_id} in {}: {e}", state_path.display()))?;
+        let mut page = AlignedPage::zeroed();
+        file.read_exact(page.as_mut_slice())
+            .map_err(|e| format!("read page {page_id} from {}: {e}", state_path.display()))?;
+        Ok(page)
+    };
+
+    // Decode every complete root slot available on disk first so `UnsupportedVersion` /
+    // `UnsupportedFeatures` always surface as non-resettable `HardError`, and filter roots by
+    // `file_len >= next_id * PAGE_SIZE` BEFORE UUID comparison / winner selection (matching pinned
+    // EthrexDB `Database::open:5314-5366`).
+    let available_slots = if file_len >= min_len {
+        2
+    } else if file_len >= PAGE_SIZE as u64 {
+        1
+    } else {
+        0
+    };
+    let mut surviving_slots: [Option<(RootPage, u16)>; 2] = [None, None];
+    let mut all_decoded_uuids: [Option<[u8; 16]>; 2] = [None, None];
+    for slot in 0..available_slots {
+        let page = match read_page_at(&mut file, slot as u64) {
+            Ok(p) => p,
+            Err(reason) => return EthrexDbStateIntegrity::HardError { reason },
+        };
+        match RootPage::decode_with_major(&page, slot as u64) {
+            Ok((root, major)) => {
+                all_decoded_uuids[slot] = Some(root.db_uuid);
+                let req_bytes = root.next_id.saturating_mul(PAGE_SIZE as u64);
+                if file_len >= req_bytes {
+                    surviving_slots[slot] = Some((root, major));
+                }
+            }
+            Err(e @ (PageError::UnsupportedFeatures(_) | PageError::UnsupportedVersion { .. })) => {
+                return EthrexDbStateIntegrity::HardError {
+                    reason: format!(
+                        "unsupported EthrexDB format in {}: {e}",
+                        state_path.display()
+                    ),
+                };
+            }
+            Err(_) => {}
+        }
+    }
+
+    if file_len < min_len {
+        return EthrexDbStateIntegrity::CorruptResettable {
+            reason: format!(
+                "ethrexdb: no valid root page found ({} is truncated: {file_len} bytes < {min_len} bytes minimum)",
+                state_path.display()
+            ),
+        };
+    }
+    if !file_len.is_multiple_of(PAGE_SIZE as u64) {
+        if let [Some(u0), Some(u1)] = all_decoded_uuids
+            && u0 != u1
+        {
+            return EthrexDbStateIntegrity::HardError {
+                reason: format!(
+                    "ethrexdb root slots in {} have conflicting database UUIDs ({u0:?} != {u1:?})",
+                    state_path.display()
+                ),
+            };
+        }
+        return EthrexDbStateIntegrity::CorruptResettable {
+            reason: format!(
+                "ethrexdb: file length {file_len} of {} is not a multiple of {PAGE_SIZE}",
+                state_path.display()
+            ),
+        };
+    }
+
+    let (winner, format_major) = match surviving_slots {
+        [None, None] => {
+            return EthrexDbStateIntegrity::CorruptResettable {
+                reason: format!(
+                    "ethrexdb: no valid root page within file length ({file_len} bytes) in {}",
+                    state_path.display()
+                ),
+            };
+        }
+        [Some(s0), None] => s0,
+        [None, Some(s1)] => s1,
+        [Some((r0, m0)), Some((r1, m1))] => {
+            if r0.db_uuid != r1.db_uuid {
+                return EthrexDbStateIntegrity::HardError {
+                    reason: format!(
+                        "ethrexdb root slots in {} have conflicting database UUIDs ({:?} != {:?})",
+                        state_path.display(),
+                        r0.db_uuid,
+                        r1.db_uuid
+                    ),
+                };
+            }
+            if r1.generation > r0.generation {
+                (r1, m1)
+            } else {
+                (r0, m0)
+            }
+        }
+    };
+
+    // Verify physical root page (matching `Database::open:5369-5386`).
+    if winner.physical_root.id < 2 || winner.physical_root.id >= winner.next_id {
+        return EthrexDbStateIntegrity::CorruptResettable {
+            reason: format!(
+                "ethrexdb: physical root page id {} out of range (next_id={}) in {}",
+                winner.physical_root.id,
+                winner.next_id,
+                state_path.display()
+            ),
+        };
+    }
+    let root_tree_page = match read_page_at(&mut file, winner.physical_root.id) {
+        Ok(p) => p,
+        Err(reason) => return EthrexDbStateIntegrity::HardError { reason },
+    };
+    let root_decode_err = if format_major >= FORMAT_MAJOR_V3 {
+        FanOutPageView::decode(
+            &root_tree_page,
+            Some(winner.physical_root),
+            Some(winner.next_id),
+        )
+        .err()
+    } else {
+        KvPageView::decode(
+            &root_tree_page,
+            Some(winner.physical_root),
+            None,
+            Some(winner.next_id),
+        )
+        .err()
+    };
+    if let Some(err) = root_decode_err {
+        return EthrexDbStateIntegrity::CorruptResettable {
+            reason: format!(
+                "ethrexdb: corrupt physical root page {} in {}: {err}",
+                winner.physical_root.id,
+                state_path.display()
+            ),
+        };
+    }
+
+    // Verify Format v4+ dedicated `merkle_root` page (matching `Database::open:5387-5396`).
+    if format_major >= FORMAT_MAJOR_V4 {
+        if winner.merkle_root.id < 2 || winner.merkle_root.id >= winner.next_id {
+            return EthrexDbStateIntegrity::CorruptResettable {
+                reason: format!(
+                    "ethrexdb: merkle root page id {} out of range (next_id={}) in {}",
+                    winner.merkle_root.id,
+                    winner.next_id,
+                    state_path.display()
+                ),
+            };
+        }
+        let merkle_page = match read_page_at(&mut file, winner.merkle_root.id) {
+            Ok(p) => p,
+            Err(reason) => return EthrexDbStateIntegrity::HardError { reason },
+        };
+        if let Err(err) =
+            FanOutPageView::decode(&merkle_page, Some(winner.merkle_root), Some(winner.next_id))
+        {
+            return EthrexDbStateIntegrity::CorruptResettable {
+                reason: format!(
+                    "ethrexdb: corrupt merkle root page {} in {}: {err}",
+                    winner.merkle_root.id,
+                    state_path.display()
+                ),
+            };
+        }
+    }
+
+    // Walk and verify durable free-list chain strictly read-only (matching `EpochAllocator::load`).
+    let mut visited = std::collections::HashSet::new();
+    let mut cur = winner.free_list_head;
+    let mut prev_end = 0u64;
+    let mut saw_extent = false;
+    while !cur.is_null() {
+        if !visited.insert(cur.id) {
+            return EthrexDbStateIntegrity::CorruptResettable {
+                reason: format!(
+                    "ethrexdb: free-list cycle at page {} in {}",
+                    cur.id,
+                    state_path.display()
+                ),
+            };
+        }
+        if cur.id < 2 || cur.id >= winner.next_id {
+            return EthrexDbStateIntegrity::CorruptResettable {
+                reason: format!(
+                    "ethrexdb: free-list page {} out of range (next_id={}) in {}",
+                    cur.id,
+                    winner.next_id,
+                    state_path.display()
+                ),
+            };
+        }
+        let fl_page = match read_page_at(&mut file, cur.id) {
+            Ok(p) => p,
+            Err(reason) => return EthrexDbStateIntegrity::HardError { reason },
+        };
+        let decoded = match FreeListPage::decode(&fl_page, Some(cur), winner.next_id) {
+            Ok(d) => d,
+            Err(err) => {
+                return EthrexDbStateIntegrity::CorruptResettable {
+                    reason: format!(
+                        "ethrexdb: corrupt free-list page {} in {}: {err}",
+                        cur.id,
+                        state_path.display()
+                    ),
+                };
+            }
+        };
+        for ext in decoded.extents {
+            if saw_extent && ext.first_id < prev_end {
+                return EthrexDbStateIntegrity::CorruptResettable {
+                    reason: format!(
+                        "ethrexdb: free-list extents out of order at {} in {}",
+                        ext.first_id,
+                        state_path.display()
+                    ),
+                };
+            }
+            let Some(end_id) = ext.end_id() else {
+                return EthrexDbStateIntegrity::CorruptResettable {
+                    reason: format!(
+                        "ethrexdb: free-list extent overflow at {} in {}",
+                        ext.first_id,
+                        state_path.display()
+                    ),
+                };
+            };
+            prev_end = end_id;
+            saw_extent = true;
+        }
+        cur = decoded.next_page;
+    }
+
+    EthrexDbStateIntegrity::Ok {
+        head: Some((
+            ethrex_common::H256::from(winner.genesis_hash.0),
+            winner.block_number,
+            ethrex_common::H256::from(winner.block_hash.0),
+            ethrex_common::H256::from(winner.state_root.0),
+        )),
+    }
+}
+
+/// Strictly read-only validation of `<datadir>/ethrexdb.pivot_manifest` (mirroring
+/// `recover_incomplete_pivot_installation`) and the retained EthrexDB state file (`ethrexdb.dat`
+/// or restored `ethrexdb.dat.prev`) for `ethrex doctor` (zero locks, zero writes).
+pub(crate) fn validate_ethrexdb_state_file_readonly(
+    datadir: &Path,
+) -> crate::EthrexDbStateIntegrity {
+    use crate::EthrexDbStateIntegrity;
+
+    let live_path = datadir.join(ETHREXDB_STATE_FILENAME);
+    let prev_path = datadir.join(ETHREXDB_PREV_STATE_FILENAME);
+    let manifest_path = datadir.join(ETHREXDB_PIVOT_MANIFEST_FILENAME);
+
+    let head_matches = |head: Option<(
+        ethrex_common::H256,
+        u64,
+        ethrex_common::H256,
+        ethrex_common::H256,
+    )>,
+                        expected_num: u64,
+                        expected_hash: [u8; 32],
+                        expected_root: [u8; 32]|
+     -> bool {
+        head.is_some_and(|(_, num, hash, root)| {
+            num == expected_num
+                && hash == ethrex_common::H256::from(expected_hash)
+                && root == ethrex_common::H256::from(expected_root)
+        })
+    };
+
+    // 1) Evaluate any pending `ethrexdb.pivot_manifest` strictly read-only, returning the
+    //    integrity & surviving head of whichever generation startup will actually retain.
+    match std::fs::symlink_metadata(&manifest_path) {
+        Ok(meta) if !meta.file_type().is_file() => {
+            return EthrexDbStateIntegrity::HardError {
+                reason: format!(
+                    "EthrexDB pivot manifest path {} exists and is not a regular file",
+                    manifest_path.display()
+                ),
+            };
+        }
+        Ok(_) => {
+            let raw = match std::fs::read(&manifest_path) {
+                Ok(b) => b,
+                Err(e) => {
+                    return EthrexDbStateIntegrity::HardError {
+                        reason: format!(
+                            "failed to read pivot manifest {}: {e}",
+                            manifest_path.display()
+                        ),
+                    };
+                }
+            };
+            let manifest: PivotInstallManifest = match serde_json::from_slice(&raw) {
+                Ok(m) => m,
+                Err(e) => {
+                    return EthrexDbStateIntegrity::HardError {
+                        reason: format!(
+                            "malformed pivot manifest {}: {e}",
+                            manifest_path.display()
+                        ),
+                    };
+                }
+            };
+            let history_reached_target =
+                match is_pivot_manifest_committed_readonly(datadir, &manifest) {
+                    Ok(reached) => reached,
+                    Err(e) => {
+                        return EthrexDbStateIntegrity::HardError {
+                            reason: format!(
+                                "failed to evaluate pivot manifest commit state in {}: {e}",
+                                datadir.display()
+                            ),
+                        };
+                    }
+                };
+
+            let mut live_verdict_cache: Option<EthrexDbStateIntegrity> = None;
+            let mut get_live_verdict = || -> EthrexDbStateIntegrity {
+                live_verdict_cache
+                    .get_or_insert_with(|| validate_ethrexdb_file_readonly(&live_path))
+                    .clone()
+            };
+
+            if history_reached_target {
+                let live_exists = match live_path.try_exists() {
+                    Ok(e) => e,
+                    Err(e) => {
+                        return EthrexDbStateIntegrity::HardError {
+                            reason: format!(
+                                "failed to stat live ethrexdb {} during completed pivot verification: {e}",
+                                live_path.display()
+                            ),
+                        };
+                    }
+                };
+                if live_exists {
+                    let live_verdict = get_live_verdict();
+                    match &live_verdict {
+                        EthrexDbStateIntegrity::HardError { .. } => return live_verdict,
+                        EthrexDbStateIntegrity::Ok { head }
+                            if head_matches(
+                                *head,
+                                manifest.target_block_number,
+                                manifest.target_block_hash,
+                                manifest.target_state_root,
+                            ) =>
+                        {
+                            // Completed pivot installation: startup keeps `ethrexdb.dat`.
+                            return live_verdict;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            // Incomplete pivot recovery: mirrors `recover_incomplete_pivot_installation:660-737`.
+            // Operational/hard errors propagate immediately; live-file corruption preserves its
+            // resettable classification (matching lines 707 & 727).
+            let prev_exists = match prev_path.try_exists() {
+                Ok(e) => e,
+                Err(e) => {
+                    return EthrexDbStateIntegrity::HardError {
+                        reason: format!(
+                            "failed to stat previous state backup {}: {e}",
+                            prev_path.display()
+                        ),
+                    };
+                }
+            };
+            if prev_exists {
+                let prev_verdict = validate_ethrexdb_file_readonly(&prev_path);
+                match &prev_verdict {
+                    EthrexDbStateIntegrity::HardError { .. } => return prev_verdict,
+                    EthrexDbStateIntegrity::Ok { head }
+                        if head_matches(
+                            *head,
+                            manifest.prev_block_number,
+                            manifest.prev_block_hash,
+                            manifest.prev_state_root,
+                        ) =>
+                    {
+                        return prev_verdict;
+                    }
+                    _ => {}
+                }
+                let live_verdict = get_live_verdict();
+                match &live_verdict {
+                    EthrexDbStateIntegrity::HardError { .. }
+                    | EthrexDbStateIntegrity::CorruptResettable { .. } => return live_verdict,
+                    EthrexDbStateIntegrity::Ok { head }
+                        if head_matches(
+                            *head,
+                            manifest.prev_block_number,
+                            manifest.prev_block_hash,
+                            manifest.prev_state_root,
+                        ) =>
+                    {
+                        return live_verdict;
+                    }
+                    _ => {
+                        return EthrexDbStateIntegrity::HardError {
+                            reason: format!(
+                                "incomplete pivot recovery failed in {}: backup {} does not match recorded previous generation block={}",
+                                datadir.display(),
+                                prev_path.display(),
+                                manifest.prev_block_number
+                            ),
+                        };
+                    }
+                }
+            } else if manifest.has_prev {
+                let live_verdict = get_live_verdict();
+                match &live_verdict {
+                    EthrexDbStateIntegrity::HardError { .. }
+                    | EthrexDbStateIntegrity::CorruptResettable { .. } => return live_verdict,
+                    EthrexDbStateIntegrity::Ok { head }
+                        if head_matches(
+                            *head,
+                            manifest.prev_block_number,
+                            manifest.prev_block_hash,
+                            manifest.prev_state_root,
+                        ) =>
+                    {
+                        return live_verdict;
+                    }
+                    _ => {
+                        return EthrexDbStateIntegrity::HardError {
+                            reason: format!(
+                                "incomplete pivot recovery failed in {}: missing backup {} and live {} does not match recorded previous generation block={}",
+                                datadir.display(),
+                                prev_path.display(),
+                                live_path.display(),
+                                manifest.prev_block_number
+                            ),
+                        };
+                    }
+                }
+            }
+            return get_live_verdict();
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return EthrexDbStateIntegrity::HardError {
+                reason: format!(
+                    "failed to stat pivot manifest {}: {e}",
+                    manifest_path.display()
+                ),
+            };
+        }
+    }
+
+    // 2) No pending pivot manifest: validate live `<datadir>/ethrexdb.dat`.
+    validate_ethrexdb_file_readonly(&live_path)
+}
+
+/// Process-wide latch set once when `io_uring_setup` is blocked by the container/kernel
+/// (`EPERM` / `ENOSYS`), so subsequent reopens and Snap Sync bulk builds go directly to
+/// `PosixFileStore` without repeating the failed probe or spamming warnings.
+#[cfg(target_os = "linux")]
+static IO_URING_FALLBACK_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Returns `true` ONLY when `err` indicates that `io_uring_setup` is unavailable in this
+/// container/kernel (`EPERM` / `ENOSYS`, e.g. default Docker seccomp or
+/// `kernel.io_uring_disabled=2`).
+///
+/// Real I/O errors (`ENOSPC`, `EACCES`, `ENOMEM`), lock contention (`FileLocked`), file-length
+/// truncation/alignment corruption, and page corruption return `false` so they fail closed.
+#[cfg(any(target_os = "linux", test))]
+fn is_io_uring_unavailable_for_fallback(err: &IoError) -> bool {
+    let IoError::DirectIoUnsupported(msg) = err else {
+        return false;
+    };
+    let lower = msg.to_ascii_lowercase();
+    if !lower.starts_with("io_uring setup failed:") {
+        return false;
+    }
+    lower.contains("operation not permitted")
+        || lower.contains("os error 1)")
+        || lower.contains("eperm")
+        || lower.contains("function not implemented")
+        || lower.contains("os error 38)")
+        || lower.contains("enosys")
+}
+
+#[cfg(target_os = "linux")]
+fn note_io_uring_fallback_once(err: &IoError) {
+    if !IO_URING_FALLBACK_ACTIVE.swap(true, Ordering::AcqRel) {
+        warn!(
+            error = %err,
+            "io_uring unavailable in this container/kernel (EPERM/ENOSYS); falling back to PosixFileStore"
+        );
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PageStoreOpenMode {
+    OpenExisting,
+    CreateExclusive,
+}
+
+/// Removes an empty 0-byte file left behind by a failed `IoUringDirectStore::create_new*` or
+/// `PosixFileStore::create_new` call (which creates the file before locking/ring-setup/fsync can
+/// fail), strictly only when the file is 0 bytes so an existing populated database can never be
+/// unlinked. Propagates removal errors other than `NotFound` so callers fail closed on filesystem
+/// errors.
+fn cleanup_zero_byte_aborted_create(path: &Path) -> Result<(), StoreError> {
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.len() == 0 => match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(StoreError::Custom(format!(
+                "failed to clean up 0-byte aborted io_uring create {}: {e}",
+                path.display()
+            ))),
+        },
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(StoreError::Custom(format!(
+            "failed to stat aborted io_uring create {}: {e}",
+            path.display()
+        ))),
+    }
+}
+
+fn open_page_store_with_params(
+    path: &Path,
+    open_mode: PageStoreOpenMode,
+    mode: EthrexDbIoMode,
+    queue_depth: usize,
+    workers: usize,
+) -> Result<(Arc<dyn PageStore>, EthrexDbIoMode), StoreError> {
+    if open_mode == PageStoreOpenMode::OpenExisting
+        && !path_try_exists(path, "stat ethrexdb state file")?
+    {
+        return Err(StoreError::Custom(format!(
+            "ethrexdb state file missing at {}",
+            path.display()
+        )));
+    }
+    let existed_before = if open_mode == PageStoreOpenMode::CreateExclusive {
+        path_try_exists(path, "stat ethrexdb state file before create")?
+    } else {
+        true
+    };
+
+    #[cfg(target_os = "linux")]
+    {
+        let skip_uring =
+            mode.allows_posix_fallback() && IO_URING_FALLBACK_ACTIVE.load(Ordering::Acquire);
+        if !matches!(mode, EthrexDbIoMode::Posix) && !skip_uring {
+            let attempt = retry_on_transient_flock(|| match (open_mode, mode) {
+                (
+                    PageStoreOpenMode::OpenExisting,
+                    EthrexDbIoMode::AutoUringBuffered | EthrexDbIoMode::UringBufferedExplicit,
+                ) => IoUringDirectStore::open_buffered(path, queue_depth, workers),
+                (
+                    PageStoreOpenMode::CreateExclusive,
+                    EthrexDbIoMode::AutoUringBuffered | EthrexDbIoMode::UringBufferedExplicit,
+                ) => IoUringDirectStore::create_new_buffered(path, queue_depth, workers),
+                (PageStoreOpenMode::OpenExisting, EthrexDbIoMode::UringDirect) => {
+                    IoUringDirectStore::open(path, queue_depth, workers)
+                }
+                (PageStoreOpenMode::CreateExclusive, EthrexDbIoMode::UringDirect) => {
+                    IoUringDirectStore::create_new(path, queue_depth, workers)
+                }
+                (_, EthrexDbIoMode::Posix) => unreachable!(),
+            });
+            match attempt {
+                Ok(store) => return Ok((Arc::new(store), mode)),
+                Err(err)
+                    if mode.allows_posix_fallback()
+                        && is_io_uring_unavailable_for_fallback(&err) =>
+                {
+                    note_io_uring_fallback_once(&err);
+                    if open_mode == PageStoreOpenMode::CreateExclusive && !existed_before {
+                        cleanup_zero_byte_aborted_create(path)?;
+                    }
+                }
+                Err(err) => {
+                    if open_mode == PageStoreOpenMode::CreateExclusive && !existed_before {
+                        let _ = cleanup_zero_byte_aborted_create(path);
+                    }
+                    return Err(StoreError::Custom(format!(
+                        "IoUringDirectStore error: {err}"
+                    )));
+                }
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    if matches!(
+        mode,
+        EthrexDbIoMode::UringBufferedExplicit | EthrexDbIoMode::UringDirect
+    ) {
+        return Err(StoreError::Custom(format!(
+            "ETHREXDB_IO_BACKEND={} is only supported on Linux",
+            mode.as_str()
+        )));
+    }
+
+    let _ = (queue_depth, workers, mode);
+    let store = match retry_on_transient_flock(|| match open_mode {
+        PageStoreOpenMode::OpenExisting => PosixFileStore::open(path),
+        PageStoreOpenMode::CreateExclusive => PosixFileStore::create_new(path),
+    }) {
+        Ok(store) => store,
+        Err(e) => {
+            if open_mode == PageStoreOpenMode::CreateExclusive && !existed_before {
+                let _ = cleanup_zero_byte_aborted_create(path);
+            }
+            return Err(StoreError::Custom(format!("PosixFileStore error: {e}")));
+        }
+    };
+    Ok((Arc::new(store), EthrexDbIoMode::Posix))
+}
+
+fn open_page_store(
+    path: &Path,
+    open_mode: PageStoreOpenMode,
+    mode: EthrexDbIoMode,
+    config_workers: Option<usize>,
+) -> Result<(Arc<dyn PageStore>, EthrexDbIoMode), StoreError> {
+    let (queue_depth, workers) = resolve_uring_params(config_workers);
+    open_page_store_with_params(path, open_mode, mode, queue_depth, workers)
+}
+
+static STAGING_NONCE: AtomicU64 = AtomicU64::new(1);
+
+struct StagingFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl StagingFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StagingFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn cleanup_stale_staging_files(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if let Some(s) = name.to_str()
+            && (crate::is_ethrexdb_staging_or_sidecar_filename(s)
+                || crate::is_ethrexdb_hotpages_temp_filename(s)
+                || s == "ethrexdb.dat.sflt.tmp")
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn fsync_file_and_parent(file_path: &Path, parent_dir: &Path) -> Result<(), StoreError> {
+    std::fs::File::open(file_path)
+        .and_then(|f| f.sync_all())
+        .map_err(|e| StoreError::Custom(format!("fsync {}: {e}", file_path.display())))?;
+    std::fs::File::open(parent_dir)
+        .and_then(|d| d.sync_all())
+        .map_err(|e| StoreError::Custom(format!("fsync dir {}: {e}", parent_dir.display())))?;
+    Ok(())
+}
+
+/// Safely compute the `io_uring` worker pool size for bulk load & post-verify (`4..=16`) without
+/// ever panicking when `ETHREXDB_WORKERS` is configured outside `4..=16` (e.g., `0`, `1`, or `32`).
+#[inline]
+fn compute_bulk_io_workers(configured_workers: usize) -> usize {
+    let min_workers = configured_workers.clamp(4, 16);
+    std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(min_workers)
+        .clamp(min_workers, 16)
+}
+
+fn open_existing_database_with_effective_mode(
+    state_path: &Path,
+    cfg: Config,
+    io_mode: EthrexDbIoMode,
+    queue_depth: usize,
+    workers: usize,
+) -> Result<(Arc<Database>, EthrexDbIoMode), StoreError> {
+    let (page_store, effective_mode) = open_page_store_with_params(
+        state_path,
+        PageStoreOpenMode::OpenExisting,
+        io_mode,
+        queue_depth,
+        workers,
+    )?;
+    Ok((
+        Arc::new(Database::open(page_store, cfg).map_err(map_db_err)?),
+        effective_mode,
+    ))
+}
+
+fn open_existing_database_with_mode(
+    state_path: &Path,
+    cfg: Config,
+    io_mode: EthrexDbIoMode,
+    queue_depth: usize,
+    workers: usize,
+) -> Result<Arc<Database>, StoreError> {
+    open_existing_database_with_effective_mode(state_path, cfg, io_mode, queue_depth, workers)
+        .map(|(db, _)| db)
+}
+
+/// Retained pre-pivot live database handle and its conservative `sealed_rollback_floor` while
+/// a staged pivot installation is pending RocksDB canonical publication.
+///
+/// Only populated when `.prev` was created by hard-linking `ethrexdb.dat` (so `store`'s open
+/// file descriptor references the exact restored inode on rollback, never an unlinked file).
+struct PendingPrevStore {
+    store: Arc<EthrexStateStore>,
+    sealed_rollback_floor: u64,
+}
+
+pub struct EthrexDbHybridBackend<H: ChainHistoryStore = RocksDbChainHistory> {
+    dir: PathBuf,
+    /// Opaque per-instance ownership token verified before finalizing a [`EthrexDbShardedBulkSession`]
+    /// or activating a [`StagedEthrexDbPivot`] so cross-backend handoffs fail closed.
+    instance_token: Arc<()>,
+    history: Arc<H>,
+    state_store: ArcSwap<EthrexStateStore>,
+    /// Strict global lock hierarchy (never acquire out of order):
+    /// `fcu_lock` (async) -> `fcu_commit_lock` (async) -> `swap_lock` -> `ckpt_lock` ->
+    /// `v2_branch_lock` -> `pub_fence` -> `in_flight_ckpt_target` (leaf).
+    swap_lock: Mutex<()>,
+    pub_fence: Arc<PublicationFence>,
+    base_cfg: Config,
+    io_mode: EthrexDbIoMode,
+    queue_depth: usize,
+    workers: usize,
+    code_slab_enabled: bool,
+    code_slab_path: Option<PathBuf>,
+    commit_seq: Arc<AtomicU64>,
+    /// Serializes explicit synchronous `checkpoint_through` calls so `in_flight_ckpt_floor`
+    /// and `in_flight_ckpt_target` always reflect the single active checkpoint target and reset
+    /// cleanly on error.
+    ckpt_lock: Mutex<()>,
+    /// Shared Format v2 branch-mutation and canonical-publication lock. Serializes execution,
+    /// reconciliation, rollback, FCU canonical RocksDB commits, and checkpoint target selection.
+    v2_branch_lock: Mutex<()>,
+    /// Target block number of the currently in-flight `checkpoint_through` (0 when idle).
+    /// Combined with `durable_head().block.number` and `sealed_rollback_floor`, this keeps
+    /// `inline_merkle_v2_can_extend_block` and `inline_merkle_v2_rollback_floor` exact during
+    /// and after failed checkpoints.
+    in_flight_ckpt_floor: AtomicU64,
+    /// Conservative monotonic floor latched whenever `checkpoint_through(target)` returns an
+    /// error after EthrexDB's internal `seal_through` may have already sealed the ring prefix.
+    /// Reset only when a new database is swapped in via bulk load.
+    sealed_rollback_floor: AtomicU64,
+    /// Exact `(block_number, block_hash)` target of the currently in-flight `checkpoint_through`.
+    /// Leaf lock: never acquire any other lock while holding `in_flight_ckpt_target`.
+    in_flight_ckpt_target: Mutex<Option<(u64, ethrex_common::H256)>>,
+    /// Retained pre-pivot `Arc<EthrexStateStore>` + `sealed_rollback_floor` while a hard-linked
+    /// staged pivot installation is pending RocksDB canonical publication.
+    /// Leaf lock: never acquire any other lock while holding `pending_prev_store`.
+    pending_prev_store: Mutex<Option<PendingPrevStore>>,
+    ira_pins: Arc<IraPinMetrics>,
+    ira_cold_recommended: Arc<std::sync::atomic::AtomicBool>,
+    ira_prev_cache_misses: Arc<AtomicU64>,
+    ira_buffered_slow_point_reads: Arc<AtomicU64>,
+    ira_buffered_prep_us: Arc<AtomicU64>,
+    /// Test-only runtime overrides (0 = default, 1 = force off, 2 = force on).
+    ira_enabled_override: std::sync::atomic::AtomicU8,
+    ira_recommended_override: std::sync::atomic::AtomicU8,
+    auto_sflt: Arc<AutoSfltCoordinator>,
+    lidx_enabled: bool,
+}
+
+impl<H: ChainHistoryStore> Drop for EthrexDbHybridBackend<H> {
+    fn drop(&mut self) {
+        self.auto_sflt.join_after_shutdown();
+    }
+}
+
+impl<H: ChainHistoryStore> fmt::Debug for EthrexDbHybridBackend<H> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let store = self.state_store();
+        f.debug_struct("EthrexDbHybridBackend")
+            .field("format_major", &store.database().format_major())
+            .field("head", &store.database().head_block())
+            .field("durable", &store.database().durable_head())
+            .finish()
+    }
+}
+
+/// Cgroup-aware default `ETHREXDB_CACHE_BYTES` budget for `EthrexDbHybridBackend`:
+/// - `<= 32 GiB` (e.g. 32 GiB SIGMA): capped at `4 GiB` (or `mem / 4` on smaller hosts, min `128 MiB`)
+/// - `32 GiB < mem < 48 GiB`: `6 GiB`
+/// - `48 GiB <= mem < 112 GiB` (e.g. 64 GiB UTILITY k3s pods & 96 GiB hosts): `16 GiB`
+/// - `>= 112 GiB` (nominal 128 GiB bare-metal hosts — accounts for Linux `MemTotal` ~117–126 GiB
+///   after BIOS/kernel reservations as well as explicit 128 GiB cgroup limits): `24 GiB`
+/// - Unknown (`None`, non-Linux): `4 GiB`
+pub fn default_ethrexdb_cache_bytes_for(memory_limit: Option<usize>) -> usize {
+    const MIB: usize = 1024 * 1024;
+    const GIB: usize = 1024 * MIB;
+    match memory_limit {
+        Some(mem) if mem <= 32 * GIB => (mem / 4).clamp(128 * MIB, 4 * GIB),
+        Some(mem) if mem < 48 * GIB => 6 * GIB,
+        Some(mem) if mem < 112 * GIB => 16 * GIB,
+        Some(_) => 24 * GIB,
+        None => 4 * GIB,
+    }
+}
+
+/// Default EthrexDB unsealed ring capacity (rollback window is `DEFAULT_RING_CAPACITY - 1` blocks).
+const DEFAULT_RING_CAPACITY: usize = 256;
+/// Default maximum pending sealed overlays queued for compaction/persistence.
+const DEFAULT_MAX_PENDING_SEALED: usize = 64;
+/// Default CodeSlab in-memory bytecode cache budget (64 MiB).
+const DEFAULT_CODE_SLAB_CACHE_BYTES: usize = 64 * 1024 * 1024;
+/// Default speculative per-contract storage-root submissions per block in v2 sessions.
+const DEFAULT_V2_MAX_SPEC_SUBMITS: u32 = 4;
+/// Default speculative per-account state-trie submissions per block in v2 sessions.
+const DEFAULT_V2_MAX_ACCT_SUBMITS: u32 = 8;
+/// Maximum fast-CPU count for which buffered `io_uring` (`AutoUringBuffered` /
+/// `UringBufferedExplicit`) enables adaptive `ira_cold_recommended` admission. On constrained
+/// hosts (e.g. 6-core SIGMA), Wave-1 has too few Rayon workers to saturate NVMe queue depth
+/// without `ira-feeder`; on wider hosts (`> 8` CPUs, e.g. 16-core UTILITY), Wave-1 already
+/// saturates buffered `io_uring` and `ira-feeder` adds lock/wave overhead. `Posix` has no
+/// `io_uring` batching so it stays disabled.
+const BUFFERED_URING_IRA_MAX_FAST_CPUS: usize = 8;
+/// Minimum per-block EthrexDB `S3FifoPageCache` misses required for IRA cold admission.
+const IRA_COLD_MIN_CACHE_MISSES: u64 = 128;
+/// Thread-local 1-in-8 point-read sampling mask for constrained-CPU buffered `io_uring` views
+/// (zero cross-core atomics on warm OS-page-cached blocks).
+const BUFFERED_POINT_SAMPLE_MASK: u32 = 7;
+const BUFFERED_POINT_SAMPLE_WEIGHT: u64 = (BUFFERED_POINT_SAMPLE_MASK as u64) + 1;
+/// Single-key backing-store latency threshold (60 us) distinguishing physical NVMe reads
+/// (60-250 us for 1-hop `.lidx` 4 KiB pages) from warm Linux OS page-cache hits (1-20 us).
+const BUFFERED_NVME_POINT_READ_NANOS: u128 = 60_000;
+/// Weighted slow point reads (`>= 60 us`) required to ENTER `ira_cold_recommended` under
+/// buffered `io_uring` (8 sampled slow reads = ~64 cold NVMe point reads in one block).
+const IRA_BUFFERED_ENTER_SLOW_POINT_READS: u64 = 64;
+/// Hysteresis thresholds to STAY in `ira_cold_recommended` once active under buffered `io_uring`:
+/// either `>= 32` weighted slow point reads OR `>= 8 ms` of cumulative IRA batch prep I/O time
+/// (warm OS-cached blocks stay `< 4.5 ms`; cold NVMe blocks average `~19.6 ms`).
+const IRA_BUFFERED_STAY_SLOW_POINT_READS: u64 = 32;
+const IRA_BUFFERED_STAY_PREP_US: u64 = 8_000;
+
+thread_local! {
+    static BUFFERED_POINT_SAMPLE_CTR: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+#[inline]
+fn ira_cold_admission_eligible_for(io_mode: EthrexDbIoMode, fast_cpus: usize) -> bool {
+    match io_mode {
+        EthrexDbIoMode::UringDirect => true,
+        EthrexDbIoMode::AutoUringBuffered | EthrexDbIoMode::UringBufferedExplicit => {
+            fast_cpus <= BUFFERED_URING_IRA_MAX_FAST_CPUS
+        }
+        EthrexDbIoMode::Posix => false,
+    }
+}
+
+#[inline]
+fn next_ira_cold_recommended(
+    io_mode: EthrexDbIoMode,
+    fast_cpus: usize,
+    currently_recommended: bool,
+    delta_misses: u64,
+    buffered_slow_point_reads: u64,
+    buffered_prep_us: u64,
+) -> bool {
+    if !ira_cold_admission_eligible_for(io_mode, fast_cpus)
+        || delta_misses < IRA_COLD_MIN_CACHE_MISSES
+    {
+        return false;
+    }
+    if matches!(io_mode, EthrexDbIoMode::UringDirect) {
+        return true;
+    }
+    if currently_recommended {
+        buffered_slow_point_reads >= IRA_BUFFERED_STAY_SLOW_POINT_READS
+            || buffered_prep_us >= IRA_BUFFERED_STAY_PREP_US
+    } else {
+        buffered_slow_point_reads >= IRA_BUFFERED_ENTER_SLOW_POINT_READS
+    }
+}
+
+impl EthrexDbHybridBackend<RocksDbChainHistory> {
+    pub fn open(path: impl AsRef<Path>, block_cache_size: usize) -> Result<Self, StoreError> {
+        Self::open_with_config(
+            path,
+            block_cache_size,
+            &crate::store::EthrexDbConfig::default(),
+        )
+    }
+
+    pub fn open_with_config(
+        path: impl AsRef<Path>,
+        block_cache_size: usize,
+        ethrexdb_cfg: &crate::store::EthrexDbConfig,
+    ) -> Result<Self, StoreError> {
+        Self::open_with_history_and_config(path, block_cache_size, ethrexdb_cfg)
+    }
+
+    #[cfg(test)]
+    fn open_with_code_slab_env(
+        path: &Path,
+        block_cache_size: usize,
+        code_slab_env: Option<String>,
+        env_code_slab_path_raw: Option<String>,
+    ) -> Result<Self, StoreError> {
+        Self::open_with_history_and_code_slab_env(
+            path,
+            block_cache_size,
+            code_slab_env,
+            env_code_slab_path_raw,
+            &crate::store::EthrexDbConfig::default(),
+        )
+    }
+}
+
+impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
+    #[inline]
+    fn state_store(&self) -> Arc<EthrexStateStore> {
+        self.state_store.load_full()
+    }
+
+    /// Accesses the plugged-in [`ChainHistoryStore`] archival sidecar (test-only to preserve
+    /// hybrid routing encapsulation).
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn history_store(&self) -> &H {
+        &self.history
+    }
+
+    /// Snapshot of the currently attached 1-hop `.lidx` leaf directory (`None` if inactive).
+    pub fn leaf_directory_stats(&self) -> Option<LeafDirStats> {
+        self.state_store().database().leaf_directory_stats()
+    }
+
+    /// Snapshot of the currently attached `.sflt` storage slot filter (`None` if inactive).
+    pub fn storage_filter_stats(&self) -> Option<StorageFilterStats> {
+        self.state_store().database().storage_filter_stats()
+    }
+
+    /// Opens an `EthrexDbHybridBackend` paired with a [`ChainHistoryStore`] implementation
+    /// opened exclusively against `path` via [`ChainHistoryStore::open_archival_sidecar`].
+    ///
+    /// Exclusive datadir ownership is enforced before any pivot crash recovery or staging
+    /// cleanup runs on `path`.
+    pub fn open_with_history(
+        path: impl AsRef<Path>,
+        block_cache_size: usize,
+    ) -> Result<Self, StoreError> {
+        Self::open_with_history_and_config(
+            path,
+            block_cache_size,
+            &crate::store::EthrexDbConfig::default(),
+        )
+    }
+
+    pub fn open_with_history_and_config(
+        path: impl AsRef<Path>,
+        block_cache_size: usize,
+        ethrexdb_cfg: &crate::store::EthrexDbConfig,
+    ) -> Result<Self, StoreError> {
+        let code_slab_env = std::env::var("ETHREXDB_CODE_SLAB")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                ethrexdb_cfg
+                    .code_slab
+                    .map(|b| if b { "1" } else { "0" }.to_string())
+            });
+        let env_code_slab_path_raw = std::env::var("ETHREXDB_CODE_SLAB_PATH")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                ethrexdb_cfg
+                    .code_slab_path
+                    .as_deref()
+                    .and_then(|p| p.to_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string)
+            });
+        Self::open_with_history_and_code_slab_env(
+            path.as_ref(),
+            block_cache_size,
+            code_slab_env,
+            env_code_slab_path_raw,
+            ethrexdb_cfg,
+        )
+    }
+
+    fn open_with_history_and_code_slab_env(
+        path: &Path,
+        block_cache_size: usize,
+        code_slab_env: Option<String>,
+        env_code_slab_path_raw: Option<String>,
+        ethrexdb_cfg: &crate::store::EthrexDbConfig,
+    ) -> Result<Self, StoreError> {
+        let history_cold_cache = (block_cache_size / 8).clamp(8 * 1024 * 1024, 64 * 1024 * 1024);
+        let history = Arc::new(H::open_archival_sidecar(path, history_cold_cache)?);
+        Self::open_with_owned_history_and_code_slab_env(
+            path,
+            history,
+            history_cold_cache,
+            code_slab_env,
+            env_code_slab_path_raw,
+            ethrexdb_cfg,
+        )
+    }
+
+    /// Internal constructor used once `history` already holds exclusive ownership of `path`
+    /// (and by unit tests injecting an isolated temporary-dir test `ChainHistoryStore`).
+    fn open_with_owned_history_and_code_slab_env(
+        path: &Path,
+        history: Arc<H>,
+        history_cold_cache: usize,
+        code_slab_env: Option<String>,
+        env_code_slab_path_raw: Option<String>,
+        ethrexdb_cfg: &crate::store::EthrexDbConfig,
+    ) -> Result<Self, StoreError> {
+        let dir = path.to_path_buf();
+        history.drop_obsolete_cfs(&dir);
+        // Safe to recover any incomplete pivot installation and remove leftover staging files
+        // once the archival sidecar holds any exclusive datadir lock.
+        recover_incomplete_pivot_installation(&dir, &*history)?;
+        cleanup_stale_staging_files(&dir);
+
+        // Cap default EthrexDB page cache from cgroup/host RAM so 32 GiB SIGMA nodes stay around
+        // ~8-10 GiB total RSS instead of inheriting RocksDB's 8.5-12 GiB default block cache.
+        let detected_mem = crate::store::detected_memory_limit_bytes();
+        let default_cache_bytes = default_ethrexdb_cache_bytes_for(detected_mem);
+        let state_cache_bytes = env_usize("ETHREXDB_CACHE_BYTES")
+            .or(ethrexdb_cfg.cache_bytes)
+            .unwrap_or(default_cache_bytes);
+        let ring_capacity = DEFAULT_RING_CAPACITY;
+        let max_pending_sealed = DEFAULT_MAX_PENDING_SEALED;
+        // Always run explicit checkpoints synchronously on the hybrid backend (`checkpoint_through`
+        // is already offloaded to `spawn_blocking` by FCU) so `durable_head` and the internal
+        // rollback floor never drift apart with hidden pending-sealed overlays.
+        let async_ckpt = false;
+        // Always disable automatic speculative checkpointing in the hybrid backend so EthrexDB's
+        // durable base can NEVER advance ahead of RocksDB's durable canonical metadata/code or
+        // bypass explicit CodeSlab + RocksDB WAL fsync barriers.
+        let auto_ckpt = false;
+        // Keep the unsealed rollback window at the full ring capacity (`ring_capacity - 1`) so
+        // speculative execution never seals overlays early and FCU's checkpoint lag always stays
+        // strictly below the speculative rollback window.
+        let checkpoint_lag = ring_capacity.saturating_sub(1);
+        // Keep `preallocate_page_frames` disabled so RSS grows lazily on demand and never triggers
+        // startup OOM-kills on 32 GiB cgroup-constrained containers.
+        let prealloc_frames = false;
+
+        // Milestone 17: Ethrex `FlatStateCache` sits above `ethrexdb`, so `row_stor` had 0.00-0.08%
+        // hit rate while consuming ~11% RAM. Disable `row_stor` (`Some(0)`) to eliminate 0%-hit
+        // probes and return +11% RAM directly to `S3FifoPageCache`.
+        let cfg = Config::default()
+            .cache_bytes(state_cache_bytes)
+            .pin_upper_branches(true)
+            .ring_capacity(ring_capacity)
+            .overlay_budget_bytes(1024 * 1024 * 1024)
+            .checkpoint_lag(checkpoint_lag)
+            .max_pending_sealed(max_pending_sealed)
+            .async_checkpoint(async_ckpt)
+            .auto_checkpoint(auto_ckpt)
+            .disable_storage_row_cache()
+            .preallocate_page_frames(prealloc_frames);
+
+        let storage_row_cache_bytes = cfg.storage_row_cache_bytes;
+        let (eff_page_bytes, eff_row_bytes, eff_og_bytes) = cfg.effective_cache_budgets();
+
+        let (queue_depth, workers) = resolve_uring_params(ethrexdb_cfg.workers);
+
+        let state_path = dir.join(ETHREXDB_STATE_FILENAME);
+        let existed = state_path.exists();
+        if !existed {
+            let has_legacy_state = history.has_legacy_state_trie()?;
+            if has_legacy_state {
+                return Err(StoreError::Custom(format!(
+                    "refusing to open existing RocksDB state datadir {} with EthrexDB hybrid backend ({} is absent); start with a fresh datadir",
+                    dir.display(),
+                    state_path.display()
+                )));
+            }
+        }
+        let requested_io_mode = EthrexDbIoMode::from_env_and_config(ethrexdb_cfg)?;
+        let (state_store, io_mode) = if existed {
+            let (db, effective_mode) = open_existing_database_with_effective_mode(
+                &state_path,
+                cfg,
+                requested_io_mode,
+                queue_depth,
+                workers,
+            )?;
+            (Arc::new(EthrexStateStore::new(db)), effective_mode)
+        } else {
+            let (page_store, effective_mode) = open_page_store(
+                &state_path,
+                PageStoreOpenMode::CreateExclusive,
+                requested_io_mode,
+                ethrexdb_cfg.workers,
+            )?;
+            let genesis = BlockId {
+                number: 0,
+                hash: H256::ZERO,
+                state_root: EMPTY_TRIE_HASH,
+            };
+            (
+                Arc::new(EthrexStateStore::new(Arc::new(
+                    Database::create_v6(page_store, cfg, genesis).map_err(map_db_err)?,
+                ))),
+                effective_mode,
+            )
+        };
+
+        let lidx_enabled = auto_lidx_enabled_with_config(ethrexdb_cfg.lidx);
+
+        // Automatically load or build the 1-hop `.lidx` leaf directory for non-empty Format v2–v6
+        // databases (~0.75 s from L1 branches, zero L0 leaf reads) so full M58 speed is active out
+        // of the box without any manual CLI step. When explicitly disabled (`ETHREXDB_LIDX=0` or
+        // `storage.ethrexdb.lidx = false`), detach any sidecar that `Database::open` auto-loaded.
+        if !lidx_enabled {
+            state_store.database().clear_leaf_directory();
+        } else if existed {
+            let lidx_path = default_lidx_path(&state_path);
+            attach_or_build_leaf_directory(state_store.database(), &lidx_path, true, true, true);
+        }
+
+        // Automatically load any bound `.sflt` sidecar if present (zero startup delay if missing;
+        // fail-closed on stale/corrupt/legacy-unkeyed sidecars). When absent, `AutoSfltCoordinator`
+        // builds a non-blocking snapshot-based L3-hot 64 MiB Ribbon filter in the background after
+        // live blocks train `EmptySloadTracker` (disable with `ETHREXDB_AUTO_SFLT=0`).
+        let sflt_loaded = try_load_bound_storage_filter(
+            state_store.database(),
+            &state_path,
+            ethrexdb_cfg.sflt_path.as_deref(),
+        );
+
+        let pin_base_snapshot = match std::env::var("ETHREXDB_PIN_BASE_SNAPSHOT").ok() {
+            Some(v) => matches!(v.trim(), "1" | "true" | "TRUE" | "on" | "ON"),
+            None => ethrexdb_cfg.pin_base_snapshot.unwrap_or(false),
+        };
+        if pin_base_snapshot {
+            let snap = state_store
+                .database()
+                .begin_read(At::Head)
+                .map_err(map_db_err)?;
+            std::mem::forget(snap);
+        }
+
+        let managed_code_path = dir.join(ETHREXDB_CODE_FILENAME);
+        let normalize_slab_path = |p: PathBuf| -> Result<PathBuf, StoreError> {
+            if p.is_absolute() {
+                Ok(p)
+            } else {
+                std::env::current_dir()
+                    .map(|cwd| cwd.join(&p))
+                    .map_err(|err| {
+                        StoreError::Custom(format!(
+                            "failed to resolve relative CodeSlab path {}: {err}",
+                            p.display()
+                        ))
+                    })
+            }
+        };
+        let persisted_code_slab: Option<(PathBuf, bool)> = history
+            .begin_read()?
+            .get(MISC_VALUES, CODE_SLAB_PATH_META_KEY)?
+            .map(|raw| -> Result<(PathBuf, bool), StoreError> {
+                let s = String::from_utf8(raw).map_err(|err| {
+                    StoreError::Custom(format!("invalid UTF-8 in persisted CodeSlab path: {err}"))
+                })?;
+                if s == CHECKPOINT_MANAGED_CODE_SLAB_SENTINEL {
+                    Ok((managed_code_path.clone(), true))
+                } else if s == MANAGED_CODE_SLAB_SENTINEL {
+                    Ok((managed_code_path.clone(), false))
+                } else if s.trim().is_empty() {
+                    Err(StoreError::Custom(
+                        "persisted CodeSlab path metadata is empty or whitespace-only".to_string(),
+                    ))
+                } else {
+                    Ok((PathBuf::from(s), false))
+                }
+            })
+            .transpose()?;
+        let env_code_slab_path = env_code_slab_path_raw
+            .filter(|v| !v.trim().is_empty())
+            .map(|v| normalize_slab_path(PathBuf::from(v)))
+            .transpose()?;
+        let parsed_code_slab = parse_code_slab_env(code_slab_env.as_deref())?;
+        let explicit_disable_code_slab = parsed_code_slab == Some(false);
+        let explicit_enable_code_slab = parsed_code_slab == Some(true);
+
+        let code_path = if let Some((ref persisted, is_checkpoint_managed)) = persisted_code_slab {
+            if explicit_disable_code_slab {
+                return Err(StoreError::Custom(format!(
+                    "refusing to disable EthrexDB CodeSlab while datadir metadata binds persisted slab {} (would hide persisted bytecodes); unset ETHREXDB_CODE_SLAB or set ETHREXDB_CODE_SLAB=1",
+                    persisted.display()
+                )));
+            }
+            // Self-contained checkpoints bind `@checkpoint/code.slab` to their own copied
+            // `code.slab` so reopening a checkpoint in the same live process succeeds even when
+            // `ETHREXDB_CODE_SLAB_PATH` points at the live node's external slab. Live datadirs
+            // retain strict mismatch protection.
+            if !is_checkpoint_managed
+                && let Some(ref requested) = env_code_slab_path
+                && requested != persisted
+            {
+                return Err(StoreError::Custom(format!(
+                    "refusing to switch ETHREXDB_CODE_SLAB_PATH from persisted {} to {} (would hide persisted bytecodes)",
+                    persisted.display(),
+                    requested.display()
+                )));
+            }
+            if !persisted.exists() {
+                return Err(StoreError::Custom(format!(
+                    "persisted EthrexDB CodeSlab {} is missing on disk; refusing to start with hidden bytecodes",
+                    persisted.display()
+                )));
+            }
+            persisted.clone()
+        } else {
+            env_code_slab_path.unwrap_or_else(|| managed_code_path.clone())
+        };
+        let persisted_code_slab_path = persisted_code_slab.map(|(p, _)| p);
+        let existing_code_slab_non_empty = match std::fs::metadata(&code_path) {
+            Ok(meta) => meta.len() > 0,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => {
+                return Err(StoreError::Custom(format!(
+                    "failed to stat code slab {}: {err}",
+                    code_path.display()
+                )));
+            }
+        };
+        if explicit_disable_code_slab && existing_code_slab_non_empty {
+            return Err(StoreError::Custom(format!(
+                "refusing to disable EthrexDB CodeSlab while non-empty {} exists on disk (would hide persisted bytecodes); unset ETHREXDB_CODE_SLAB or set ETHREXDB_CODE_SLAB=1",
+                code_path.display()
+            )));
+        }
+        let enable_code_slab = persisted_code_slab_path.is_some()
+            || explicit_enable_code_slab
+            || existing_code_slab_non_empty;
+        let mut code_slab_stats_opt = None;
+        let mut code_slab_path = None;
+        if enable_code_slab {
+            let st = state_store
+                .attach_code_slab(&code_path, DEFAULT_CODE_SLAB_CACHE_BYTES)
+                .map_err(map_db_err)?;
+            if persisted_code_slab_path.is_none() {
+                let meta_value: String = if code_path == managed_code_path {
+                    MANAGED_CODE_SLAB_SENTINEL.to_string()
+                } else {
+                    normalize_slab_path(code_path.clone())?
+                        .to_str()
+                        .ok_or_else(|| {
+                            StoreError::Custom(format!(
+                                "non-UTF-8 CodeSlab path {} cannot be recorded in datadir metadata",
+                                code_path.display()
+                            ))
+                        })?
+                        .to_string()
+                };
+                let mut tx = history.begin_write()?;
+                tx.put(MISC_VALUES, CODE_SLAB_PATH_META_KEY, meta_value.as_bytes())?;
+                tx.commit()?;
+            }
+            code_slab_stats_opt = Some(st);
+            code_slab_path = Some(code_path);
+        }
+
+        let head = state_store.database().head_block();
+        info!(
+            path = %state_path.display(),
+            format_major = state_store.database().format_major(),
+            inline_merkle_v2 = state_store.database().is_format_v2(),
+            io_backend = io_mode.as_str(),
+            queue_depth,
+            workers,
+            preallocate_page_frames = prealloc_frames,
+            cache_bytes = state_cache_bytes,
+            eff_page_bytes,
+            eff_row_bytes,
+            eff_og_bytes,
+            storage_row_cache_bytes = ?storage_row_cache_bytes,
+            rocks_cold_cache_bytes = history_cold_cache,
+            async_ckpt,
+            checkpoint_lag,
+            pin_base_snapshot,
+            code_slab_attached = code_slab_stats_opt.is_some(),
+            code_slab_codes = code_slab_stats_opt.map_or(0, |st| st.num_codes),
+            code_slab_bytes = code_slab_stats_opt.map_or(0, |st| st.data_bytes),
+            v2_max_exec_spec_workers = state_store.database().v2_max_exec_spec_workers(),
+            v2_relief_exec_spec_workers = state_store.database().v2_relief_exec_spec_workers(),
+            head_block = head.number,
+            head_state_root = %head.state_root,
+            "Opened EthrexDbHybridBackend"
+        );
+
+        let pub_fence = Arc::new(PublicationFence::new());
+        let auto_sflt = Arc::new(AutoSfltCoordinator::new(
+            Arc::clone(&pub_fence),
+            AutoSfltConfig::from_env_and_config(ethrexdb_cfg.auto_sflt),
+            sflt_loaded,
+        ));
+
+        Ok(Self {
+            dir,
+            instance_token: Arc::new(()),
+            history,
+            state_store: ArcSwap::new(state_store),
+            swap_lock: Mutex::new(()),
+            pub_fence,
+            base_cfg: cfg,
+            io_mode,
+            queue_depth,
+            workers,
+            code_slab_enabled: code_slab_stats_opt.is_some(),
+            code_slab_path,
+            commit_seq: Arc::new(AtomicU64::new(head.number)),
+            ckpt_lock: Mutex::new(()),
+            v2_branch_lock: Mutex::new(()),
+            in_flight_ckpt_floor: AtomicU64::new(0),
+            sealed_rollback_floor: AtomicU64::new(0),
+            in_flight_ckpt_target: Mutex::new(None),
+            pending_prev_store: Mutex::new(None),
+            ira_pins: Arc::new(IraPinMetrics::default()),
+            ira_cold_recommended: Arc::new(std::sync::atomic::AtomicBool::new(matches!(
+                io_mode,
+                EthrexDbIoMode::UringDirect
+            ))),
+            ira_prev_cache_misses: Arc::new(AtomicU64::new(0)),
+            ira_buffered_slow_point_reads: Arc::new(AtomicU64::new(0)),
+            ira_buffered_prep_us: Arc::new(AtomicU64::new(0)),
+            ira_enabled_override: std::sync::atomic::AtomicU8::new(0),
+            ira_recommended_override: std::sync::atomic::AtomicU8::new(0),
+            auto_sflt,
+            lidx_enabled,
+        })
+    }
+
+    /// Ensure the active `ethrexdb` head matches `(parent_block_number, parent_block_hash,
+    /// parent_state_root)`. If the requested parent is an earlier ancestor inside the unsealed
+    /// reorg window (e.g. a 1-block or multi-block reorg), atomically rolls `ethrexdb` back to
+    /// that common ancestor before extending. Fails closed if the parent is unknown or sealed.
+    fn ensure_parent_head(
+        &self,
+        store: &EthrexStateStore,
+        parent_block_number: u64,
+        parent_block_hash: ethrex_common::H256,
+        parent_state_root: ethrex_common::H256,
+    ) -> Result<BlockId, StoreError> {
+        let expected_parent = BlockId {
+            number: parent_block_number,
+            hash: H256(parent_block_hash.0),
+            state_root: H256(parent_state_root.0),
+        };
+        let current_head = store.database().head_block();
+        if current_head == expected_parent {
+            return Ok(current_head);
+        }
+        // Freshly initialized empty block-0 DBs before genesis hash binding use `H256::ZERO`.
+        if current_head.number == 0
+            && parent_block_number == 0
+            && current_head.hash == H256::ZERO
+            && current_head.state_root == expected_parent.state_root
+        {
+            return Ok(current_head);
+        }
+        let rolled = store.rollback_to_block(expected_parent).map_err(|e| {
+            StoreError::Custom(format!(
+                "ethrexdb v2 parent mismatch (db head={} blk={} hash={}; requested={} blk={} hash={}): {e}",
+                current_head.state_root,
+                current_head.number,
+                current_head.hash,
+                expected_parent.state_root,
+                expected_parent.number,
+                expected_parent.hash,
+            ))
+        })?;
+        info!(
+            old_head_number = current_head.number,
+            old_head_hash = %current_head.hash,
+            new_head_number = rolled.number,
+            new_head_hash = %rolled.hash,
+            new_head_state_root = %rolled.state_root,
+            "Rolled back ethrexdb v2 head to common ancestor for reorg"
+        );
+        Ok(rolled)
+    }
+
+    /// Reads the durable canonical target from RocksDB while the caller holds `v2_branch_lock`
+    /// (preventing concurrent FCU canonical metadata writes), verifying that the target block's
+    /// `HEADERS` row exists, is not an unexecuted ACCEPTED stash, and is materialized in EthrexDB
+    /// above `durable_head`.
+    fn select_canonical_checkpoint_target_under_branch_lock(
+        &self,
+        store: &EthrexStateStore,
+        explicit_target: Option<ethrex_common::H256>,
+    ) -> Result<Option<(u64, ethrex_common::H256)>, StoreError> {
+        let Some((head_num, head_hash)) = read_history_durable_canonical_head(&*self.history)?
+        else {
+            return Ok(None);
+        };
+        let view = self.history.begin_read()?;
+        let candidate = if let Some(thash) = explicit_target {
+            let header_key = thash.encode_to_vec();
+            let Some(header_bytes) = view.get(HEADERS, &header_key)? else {
+                return Ok(None);
+            };
+            let hdr = ethrex_common::types::BlockHeader::decode(&header_bytes)?;
+            if hdr.number > head_num {
+                return Ok(None);
+            }
+            let canon_hash = view
+                .get(CANONICAL_BLOCK_HASHES, &hdr.number.to_le_bytes())?
+                .and_then(|bytes| ethrex_common::H256::decode(&bytes).ok());
+            if canon_hash != Some(thash) {
+                return Ok(None);
+            }
+            let not_stashed = view
+                .get(MISC_VALUES, &crate::store::stashed_accepted_key(thash))?
+                .is_none();
+            not_stashed.then_some((hdr.number, thash))
+        } else {
+            let header_key = head_hash.encode_to_vec();
+            let block_committed = view.get(HEADERS, &header_key)?.is_some()
+                && view
+                    .get(MISC_VALUES, &crate::store::stashed_accepted_key(head_hash))?
+                    .is_none();
+            block_committed.then_some((head_num, head_hash))
+        };
+        let Some((tnum, thash)) = candidate else {
+            return Ok(None);
+        };
+        let target = H256(thash.0);
+        if store.database().durable_head().block.hash == target {
+            return Ok(None);
+        }
+        let Ok(snap) = store.database().begin_read(At::BlockHash(target)) else {
+            return Ok(None);
+        };
+        let ok = snap.block().number == tnum && snap.block().hash == target;
+        drop(snap);
+        Ok(ok.then_some((tnum, thash)))
+    }
+
+    /// Unified canonical checkpoint advancement adhering strictly to
+    /// `ckpt_lock -> v2_branch_lock -> pub_fence -> in_flight_ckpt_target`.
+    ///
+    /// Atomically selects and locks the canonical target under `v2_branch_lock` by publishing
+    /// `in_flight_ckpt_floor` + `in_flight_ckpt_target` BEFORE releasing `v2_branch_lock`, so no
+    /// concurrent FCU can rewind canonical metadata below or off the target's subtree while
+    /// sealing runs.
+    fn flush_or_checkpoint_canonical(
+        &self,
+        explicit_target: Option<ethrex_common::H256>,
+        flush_rocks: bool,
+    ) -> Result<(), StoreError> {
+        struct InFlightCheckpointGuard<'a> {
+            floor: &'a AtomicU64,
+            target: &'a Mutex<Option<(u64, ethrex_common::H256)>>,
+        }
+        impl Drop for InFlightCheckpointGuard<'_> {
+            fn drop(&mut self) {
+                self.floor.store(0, Ordering::Release);
+                if let Ok(mut guard) = self.target.lock() {
+                    *guard = None;
+                }
+            }
+        }
+
+        let _ckpt_guard = self
+            .ckpt_lock
+            .lock()
+            .map_err(|_| StoreError::Custom("ethrexdb ckpt_lock poisoned".to_string()))?;
+
+        let (selected, store) = {
+            let _branch_guard = self
+                .v2_branch_lock
+                .lock()
+                .map_err(|_| StoreError::LockError)?;
+            let store = self.state_store();
+            let manifest_clear =
+                try_reconcile_committed_pivot_manifest(&self.dir, &*self.history, Some(&store))?;
+            if manifest_clear && let Ok(mut prev_slot) = self.pending_prev_store.lock() {
+                *prev_slot = None;
+            }
+            let selected = if manifest_clear && store.database().is_format_v2() {
+                self.select_canonical_checkpoint_target_under_branch_lock(&store, explicit_target)?
+            } else {
+                None
+            };
+            if let Some((tnum, thash)) = selected {
+                self.in_flight_ckpt_floor.store(tnum, Ordering::Release);
+                let mut target_guard = self
+                    .in_flight_ckpt_target
+                    .lock()
+                    .map_err(|_| StoreError::LockError)?;
+                *target_guard = Some((tnum, thash));
+            }
+            (selected, store)
+        };
+
+        let _in_flight_guard = selected.map(|_| InFlightCheckpointGuard {
+            floor: &self.in_flight_ckpt_floor,
+            target: &self.in_flight_ckpt_target,
+        });
+
+        let _fence = self.pub_fence.acquire_shared()?;
+        if flush_rocks {
+            store.flush_code_slab().map_err(map_db_err)?;
+            self.history.flush()?;
+        } else if selected.is_some() {
+            // Ensure CodeSlab and sidecar WAL (canonical metadata + ACCOUNT_CODES) are fsynced
+            // BEFORE advancing EthrexDB's durable base so a power loss can never leave EthrexDB
+            // ahead of canonical metadata or referencing missing bytecode.
+            store.flush_code_slab().map_err(map_db_err)?;
+            self.history.sync_wal()?;
+        }
+
+        if let Some((tnum, thash)) = selected {
+            let target = H256(thash.0);
+            if store.database().durable_head().block.hash != target
+                && let Err(err) = store.database().checkpoint_through(target)
+            {
+                // EthrexDB's `checkpoint_through` advances its internal ring seal (`seal_through`)
+                // before page write/fsync I/O. Latch `sealed_rollback_floor` monotonically on
+                // failure so `inline_merkle_v2_rollback_floor()` and
+                // `inline_merkle_v2_can_extend_block()` never report blocks below the sealed
+                // boundary as rollbackable.
+                self.sealed_rollback_floor.fetch_max(tnum, Ordering::AcqRel);
+                return Err(map_db_err(err));
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stage_inline_merkle_v2_inner(
+        &self,
+        block_number: u64,
+        block_hash: ethrex_common::H256,
+        expected_state_root: Option<ethrex_common::H256>,
+        verify_merkle_after_load: bool,
+        accounts: BulkAccountIter<'_>,
+        slot_opener: &dyn FlatStateSlotOpener,
+    ) -> Result<StagedEthrexDbPivot, StoreError> {
+        self.stage_inline_merkle_v2_with_builder(
+            block_number,
+            block_hash,
+            expected_state_root,
+            verify_merkle_after_load,
+            |staging_store, staging_cfg, expected_db_root| {
+                let source_err: RefCell<Option<StoreError>> = RefCell::new(None);
+                let accounts_iter = accounts.map(|res| match res {
+                    Ok((acct_hash, st)) => Ok::<_, BulkError>((
+                        AccountHash(H256(acct_hash.0)),
+                        AccountState {
+                            nonce: st.nonce,
+                            balance: convert_u256_to_db(st.balance),
+                            code_hash: H256(st.code_hash.0),
+                            storage_root: H256(st.storage_root.0),
+                        },
+                    )),
+                    Err(e) => {
+                        let msg = e.to_string();
+                        let mut guard = source_err.borrow_mut();
+                        if guard.is_none() {
+                            *guard = Some(e);
+                        }
+                        Err(BulkError::Io(IoError::Injected(msg)))
+                    }
+                });
+
+                let open_slots = |acct: AccountHash| {
+                    let h = ethrex_common::H256::from(acct.0.0);
+                    match slot_opener.open_slots(h) {
+                        Ok(iter) => Ok::<_, BulkError>(iter.map(|res| match res {
+                            Ok((slot_hash, val)) => Ok::<_, BulkError>((
+                                SlotHash(H256(slot_hash.0)),
+                                convert_u256_to_db(val),
+                            )),
+                            Err(e) => {
+                                let msg = e.to_string();
+                                let mut guard = source_err.borrow_mut();
+                                if guard.is_none() {
+                                    *guard = Some(e);
+                                }
+                                Err(BulkError::Io(IoError::Injected(msg)))
+                            }
+                        })),
+                        Err(e) => {
+                            let msg = e.to_string();
+                            let mut guard = source_err.borrow_mut();
+                            if guard.is_none() {
+                                *guard = Some(e);
+                            }
+                            Err(BulkError::Io(IoError::Injected(msg)))
+                        }
+                    }
+                };
+
+                let build_res = Database::bulk_load_v6_streaming_bounded(
+                    staging_store,
+                    staging_cfg,
+                    block_number,
+                    H256(block_hash.0),
+                    expected_db_root,
+                    BulkConfig::default(),
+                    accounts_iter,
+                    open_slots,
+                );
+                if let Some(err) = source_err.into_inner() {
+                    return Err(err);
+                }
+                build_res.map_err(map_db_err)
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bulk_load_inline_merkle_v2_inner(
+        &self,
+        block_number: u64,
+        block_hash: ethrex_common::H256,
+        expected_state_root: Option<ethrex_common::H256>,
+        verify_merkle_after_load: bool,
+        accounts: BulkAccountIter<'_>,
+        slot_opener: &dyn FlatStateSlotOpener,
+        keep_manifest: bool,
+    ) -> Result<ethrex_common::H256, StoreError> {
+        let staged = self.stage_inline_merkle_v2_inner(
+            block_number,
+            block_hash,
+            expected_state_root,
+            verify_merkle_after_load,
+            accounts,
+            slot_opener,
+        )?;
+        self.activate_staged_ethrexdb_pivot(staged, keep_manifest)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stage_inline_merkle_v2_sharded_inner(
+        &self,
+        block_number: u64,
+        block_hash: ethrex_common::H256,
+        expected_state_root: Option<ethrex_common::H256>,
+        verify_merkle_after_load: bool,
+        source: &dyn ShardedFlatStateSource,
+    ) -> Result<StagedEthrexDbPivot, StoreError> {
+        self.stage_inline_merkle_v2_with_builder(
+            block_number,
+            block_hash,
+            expected_state_root,
+            verify_merkle_after_load,
+            |staging_store, staging_cfg, expected_db_root| {
+                let source_err: Mutex<Option<StoreError>> = Mutex::new(None);
+                let source_err_ref = &source_err;
+                fn record_source_err(slot: &Mutex<Option<StoreError>>, e: StoreError) -> BulkError {
+                    let msg = e.to_string();
+                    let mut guard = slot.lock().unwrap_or_else(|p| p.into_inner());
+                    if guard.is_none() {
+                        *guard = Some(e);
+                    }
+                    BulkError::Io(IoError::Injected(msg))
+                }
+
+                // Legacy `bulk_load_v6_sharded_parallel` uses EthrexDB's default per-category
+                // scratch budgets (capped at 256 MiB each = 512 MiB aggregate across 16 workers),
+                // so preserve the pre-Phase-6 16-worker cap here. The Phase 6
+                // `V6ShardedBulkSession` path uses explicit 4+4 MiB/worker budgets up to 32
+                // workers (<= 256 MiB total).
+                let bulk_workers = compute_max_bulk_workers().min(16);
+                let bulk_cfg = BulkConfig::default().with_workers(bulk_workers);
+                let shard_ranges = source.shard_ranges();
+
+                let build_res = Database::bulk_load_v6_sharded_parallel(
+                    staging_store,
+                    staging_cfg,
+                    block_number,
+                    H256(block_hash.0),
+                    expected_db_root,
+                    bulk_cfg,
+                    shard_ranges,
+                    |shard_idx, b_lo, b_hi| {
+                        let (accounts, mut opener) = source
+                            .open_shard(shard_idx, b_lo, b_hi)
+                            .map_err(|e| record_source_err(source_err_ref, e))?;
+                        let accounts_iter = accounts.map(move |res| match res {
+                            Ok((acct_hash, st)) => Ok::<_, BulkError>((
+                                AccountHash(H256(acct_hash.0)),
+                                AccountState {
+                                    nonce: st.nonce,
+                                    balance: convert_u256_to_db(st.balance),
+                                    code_hash: H256(st.code_hash.0),
+                                    storage_root: H256(st.storage_root.0),
+                                },
+                            )),
+                            Err(e) => Err(record_source_err(source_err_ref, e)),
+                        });
+                        let open_slots = move |acct: AccountHash| {
+                            let h = ethrex_common::H256::from(acct.0.0);
+                            match opener.open_slots(h) {
+                                Ok(iter) => Ok::<_, BulkError>(iter.map(move |res| match res {
+                                    Ok((slot_hash, val)) => Ok::<_, BulkError>((
+                                        SlotHash(H256(slot_hash.0)),
+                                        convert_u256_to_db(val),
+                                    )),
+                                    Err(e) => Err(record_source_err(source_err_ref, e)),
+                                })),
+                                Err(e) => Err(record_source_err(source_err_ref, e)),
+                            }
+                        };
+                        Ok::<_, BulkError>((accounts_iter, open_slots))
+                    },
+                );
+                if let Some(err) = source_err.into_inner().unwrap_or_else(|p| p.into_inner()) {
+                    return Err(err);
+                }
+                build_res.map_err(map_db_err)
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bulk_load_inline_merkle_v2_sharded_inner(
+        &self,
+        block_number: u64,
+        block_hash: ethrex_common::H256,
+        expected_state_root: Option<ethrex_common::H256>,
+        verify_merkle_after_load: bool,
+        source: &dyn ShardedFlatStateSource,
+        keep_manifest: bool,
+    ) -> Result<ethrex_common::H256, StoreError> {
+        let staged = self.stage_inline_merkle_v2_sharded_inner(
+            block_number,
+            block_hash,
+            expected_state_root,
+            verify_merkle_after_load,
+            source,
+        )?;
+        self.activate_staged_ethrexdb_pivot(staged, keep_manifest)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stage_inline_merkle_v2_with_builder<B>(
+        &self,
+        block_number: u64,
+        block_hash: ethrex_common::H256,
+        expected_state_root: Option<ethrex_common::H256>,
+        verify_merkle_after_load: bool,
+        build_db: B,
+    ) -> Result<StagedEthrexDbPivot, StoreError>
+    where
+        B: FnOnce(
+            Arc<dyn PageStore>,
+            Config,
+            Option<H256>,
+        ) -> Result<(Database, ethrexdb::BulkLoadStats, H256), StoreError>,
+    {
+        // Pause any background `.sflt` scan while staging a bulk-load pivot so it cannot overlap
+        // peak snap-sync RSS/I/O on memory-constrained nodes.
+        let _sflt_pause = self.auto_sflt.pause_and_join();
+        let nonce = STAGING_NONCE.fetch_add(1, Ordering::Relaxed);
+        let staging_path = self.dir.join(format!(
+            "{ETHREXDB_STATE_FILENAME}.staging.{}.{nonce}",
+            std::process::id()
+        ));
+        let bulk_io_workers = compute_bulk_io_workers(self.workers);
+        let staging_io_mode = self.io_mode.staging_mode();
+        let (staging_store, _) = open_page_store_with_params(
+            &staging_path,
+            PageStoreOpenMode::CreateExclusive,
+            staging_io_mode,
+            self.queue_depth,
+            bulk_io_workers,
+        )
+        .map_err(|e| StoreError::Custom(format!("staging create: {e}")))?;
+        let staging_guard = StagingFileGuard::new(staging_path.clone());
+
+        // Keep staging cache small so bulk ingestion does not double runtime page-cache RSS.
+        let staging_cfg = Config::default()
+            .cache_bytes(32 * 1024 * 1024)
+            .pin_upper_branches(false)
+            .preallocate_page_frames(false)
+            .disable_storage_row_cache()
+            .async_checkpoint(false)
+            .auto_checkpoint(false);
+
+        // Stitch all 256 per-shard hot-verified Merkle summaries into the top-level fanout,
+        // verify the stitched fanout pages and exact expected state root fail-closed, and fsync
+        // before runtime open (post-verification silent bitrot of previously verified leaf pages
+        // before activation is outside the bulk-load verification boundary and is detected on
+        // runtime page CRC32C reads).
+        let expected_db_root = expected_state_root.map(|r| H256(r.0));
+        let build_t0 = std::time::Instant::now();
+        let (staging_db, stats, computed_root) =
+            build_db(staging_store, staging_cfg, expected_db_root)?;
+        let computed_h256 = ethrex_common::H256::from(computed_root.0);
+        if let Some(expected) = expected_state_root
+            && computed_h256 != expected
+        {
+            let _ = staging_db.shutdown();
+            drop(staging_db);
+            return Err(StoreError::StateRootMismatch(Box::new((
+                expected,
+                computed_h256,
+            ))));
+        }
+        staging_db.shutdown().map_err(map_db_err)?;
+        drop(staging_db);
+        let build_ms = build_t0.elapsed().as_secs_f64() * 1000.0;
+
+        let expected_head = BlockId {
+            number: block_number,
+            hash: H256(block_hash.0),
+            state_root: computed_root,
+        };
+
+        // Stage the `.lidx` guard BEFORE verification so we can overlap `.lidx` build + save
+        // concurrently with `verify_inline_merkle_v2()` on the same 16-worker buffered `verify_db`
+        // (and auto-clean both staging files on any verification or open error).
+        let staging_lidx_path = default_lidx_path(&staging_path);
+        let staging_lidx_guard = StagingFileGuard::new(staging_lidx_path.clone());
+
+        let verify_t0 = std::time::Instant::now();
+        let mut lidx_ms = 0.0f64;
+        let mut parallel_verify_lidx = false;
+        if verify_merkle_after_load {
+            let (verify_store, _) = open_page_store_with_params(
+                &staging_path,
+                PageStoreOpenMode::OpenExisting,
+                staging_io_mode,
+                self.queue_depth,
+                bulk_io_workers,
+            )
+            .map_err(|e| StoreError::Custom(format!("reopen staging for verify: {e}")))?;
+            let verify_db = Database::open(verify_store, staging_cfg).map_err(map_db_err)?;
+            if verify_db.head_block() != expected_head {
+                let actual = verify_db.head_block();
+                let _ = verify_db.shutdown();
+                return Err(StoreError::Custom(format!(
+                    "staging head metadata mismatch: expected {expected_head:?}, got {actual:?}"
+                )));
+            }
+            // Overlap read-only `verify_inline_merkle_v2()` and `.lidx` build+save on the same
+            // pre-activation `verify_db` (16 io_uring workers, buffered hot OS page cache) when
+            // `.lidx` is enabled: both take `&self` over the immutable on-disk snapshot with zero
+            // lock contention.
+            let (verify_res, built_lidx_ms, parallel_ok) = if self.lidx_enabled {
+                let lidx_enabled = self.lidx_enabled;
+                std::thread::scope(|s| {
+                    let lidx_spawn = std::thread::Builder::new()
+                        .name("ethrexdb-lidx-stage".to_string())
+                        .spawn_scoped(s, || {
+                            let lidx_t0 = std::time::Instant::now();
+                            attach_or_build_leaf_directory(
+                                &verify_db,
+                                &staging_lidx_path,
+                                false,
+                                true,
+                                lidx_enabled,
+                            );
+                            lidx_t0.elapsed().as_secs_f64() * 1000.0
+                        });
+                    match lidx_spawn {
+                        Ok(lidx_handle) => {
+                            let v_res = verify_db.verify_inline_merkle_v2().map_err(map_db_err);
+                            match lidx_handle.join() {
+                                Ok(l_ms) => (v_res, l_ms, true),
+                                Err(_) => {
+                                    warn!(
+                                        lidx_path = %staging_lidx_path.display(),
+                                        "parallel staged .lidx builder panicked; falling back to sequential build on runtime open"
+                                    );
+                                    let _ = std::fs::remove_file(&staging_lidx_path);
+                                    (v_res, 0.0, false)
+                                }
+                            }
+                        }
+                        Err(spawn_err) => {
+                            warn!(
+                                err = %spawn_err,
+                                "failed to spawn parallel staged .lidx builder thread; falling back to sequential build on runtime open"
+                            );
+                            let v_res = verify_db.verify_inline_merkle_v2().map_err(map_db_err);
+                            (v_res, 0.0, false)
+                        }
+                    }
+                })
+            } else {
+                (
+                    verify_db.verify_inline_merkle_v2().map_err(map_db_err),
+                    0.0,
+                    false,
+                )
+            };
+            parallel_verify_lidx = parallel_ok;
+            lidx_ms = built_lidx_ms;
+            let shutdown_res = verify_db.shutdown().map_err(map_db_err);
+            drop(verify_db);
+            let verified_root = verify_res?;
+            shutdown_res?;
+            if verified_root != computed_root {
+                return Err(StoreError::Custom(format!(
+                    "ethrexdb verify_inline_merkle_v2 mismatch: expected {computed_root}, got {verified_root}"
+                )));
+            }
+        }
+        let verify_ms = verify_t0.elapsed().as_secs_f64() * 1000.0;
+
+        // Flush staging file data before opening in runtime mode.
+        let fsync_t0 = std::time::Instant::now();
+        std::fs::File::open(&staging_path)
+            .and_then(|f| f.sync_all())
+            .map_err(|e| StoreError::Custom(format!("fsync staging file: {e}")))?;
+        let fsync_ms = fsync_t0.elapsed().as_secs_f64() * 1000.0;
+
+        // Open and validate the staged database in its intended runtime configuration BEFORE
+        // touching the live destination file so runtime open failures can NEVER split disk
+        // state from live in-memory state (POSIX preserves open inodes across atomic rename).
+        let open_t0 = std::time::Instant::now();
+        let existing_store = self.state_store();
+        existing_store.flush_code_slab().map_err(map_db_err)?;
+        let existing_code_slab = existing_store.code_slab();
+        let new_db = open_existing_database_with_mode(
+            &staging_path,
+            self.base_cfg,
+            self.io_mode,
+            self.queue_depth,
+            self.workers,
+        )?;
+        if new_db.head_block() != expected_head {
+            let actual = new_db.head_block();
+            let _ = new_db.shutdown();
+            return Err(StoreError::Custom(format!(
+                "runtime-opened staging head mismatch: expected {expected_head:?}, got {actual:?}"
+            )));
+        }
+        // Load the already-built `.lidx` sidecar (with full identity verification) when built
+        // concurrently during verification, or build & stage it now if verification was skipped
+        // or the sidecar was not created.
+        let lidx_attach_t0 = std::time::Instant::now();
+        attach_or_build_leaf_directory(&new_db, &staging_lidx_path, true, true, self.lidx_enabled);
+        let lidx_attach_ms = lidx_attach_t0.elapsed().as_secs_f64() * 1000.0;
+        if !parallel_verify_lidx {
+            lidx_ms = lidx_attach_ms;
+        }
+        let staged_lidx_ready = staging_lidx_path.exists();
+        let open_ms = open_t0.elapsed().as_secs_f64() * 1000.0;
+        info!(
+            block_number,
+            build_ms = format_args!("{build_ms:.1}"),
+            verify_ms = format_args!("{verify_ms:.1}"),
+            lidx_ms = format_args!("{lidx_ms:.1}"),
+            lidx_attach_ms = format_args!("{lidx_attach_ms:.1}"),
+            fsync_ms = format_args!("{fsync_ms:.1}"),
+            open_ms = format_args!("{open_ms:.1}"),
+            parallel_verify_lidx,
+            staged_lidx_ready,
+            "EthrexDB v6 bulk-load staging sub-phase timings"
+        );
+        let new_state_store = Arc::new(EthrexStateStore::with_shared_code_slab(
+            new_db,
+            existing_code_slab,
+        ));
+
+        Ok(StagedEthrexDbPivot {
+            new_state_store,
+            owner_token: Arc::clone(&self.instance_token),
+            staging_path,
+            staging_lidx_path,
+            staging_guard,
+            staging_lidx_guard,
+            staged_lidx_ready,
+            block_number,
+            block_hash,
+            computed_h256,
+            stats,
+            verify_ms,
+            fsync_ms,
+            verify_merkle_after_load,
+        })
+    }
+
+    fn open_inline_merkle_v2_sharded_bulk_session_inner(
+        &self,
+        shard_ranges: &[(u8, u8)],
+    ) -> Result<EthrexDbShardedBulkSession, StoreError> {
+        let nonce = STAGING_NONCE.fetch_add(1, Ordering::Relaxed);
+        let staging_path = self.dir.join(format!(
+            "{ETHREXDB_STATE_FILENAME}.staging.{}.{nonce}",
+            std::process::id()
+        ));
+        let bulk_io_workers = compute_bulk_io_workers(self.workers);
+        let staging_io_mode = self.io_mode.staging_mode();
+        let (staging_store, _) = open_page_store_with_params(
+            &staging_path,
+            PageStoreOpenMode::CreateExclusive,
+            staging_io_mode,
+            self.queue_depth,
+            bulk_io_workers,
+        )
+        .map_err(|e| StoreError::Custom(format!("sharded bulk session staging create: {e}")))?;
+        let staging_guard = StagingFileGuard::new(staging_path.clone());
+
+        let staging_cfg = Config::default()
+            .cache_bytes(32 * 1024 * 1024)
+            .pin_upper_branches(false)
+            .preallocate_page_frames(false)
+            .disable_storage_row_cache()
+            .async_checkpoint(false)
+            .auto_checkpoint(false);
+
+        let max_bulk_workers = compute_max_bulk_workers();
+        let bulk_cfg = BulkConfig::default().with_workers(max_bulk_workers);
+        let is_confirmed_utility = crate::store::detected_memory_limit_bytes()
+            .is_some_and(|limit| limit > 40 * 1024 * 1024 * 1024);
+        // Bound EthrexDB anchor + bucket-account scratch explicitly per worker regardless of host
+        // core count so even a 32-worker final burst stays comfortably below the 5.0–5.2 GiB Snap
+        // Sync VmHWM ceiling alongside staging readers & rewind caches:
+        // - Confirmed > 40 GiB UTILITY with > 16 workers: 4 MiB + 4 MiB = 8 MiB/worker
+        //   (<= 32 MiB for 4 bg workers, <= 256 MiB for 32 burst workers).
+        // - Confirmed > 40 GiB UTILITY with <= 16 workers: 8 MiB + 8 MiB = 16 MiB/worker
+        //   (<= 256 MiB for 16 burst workers).
+        // - <= 40 GiB SIGMA or unknown memory limit: 16 MiB + 16 MiB = 32 MiB/worker
+        //   (<= 64 MiB for 2 bg workers, <= 256 MiB for 8 burst workers).
+        let per_worker_budget = if !is_confirmed_utility {
+            16 * 1024 * 1024
+        } else if max_bulk_workers > 16 {
+            4 * 1024 * 1024
+        } else {
+            8 * 1024 * 1024
+        };
+        let session = V6ShardedBulkSession::create_with_budgets(
+            staging_store,
+            staging_cfg,
+            bulk_cfg,
+            shard_ranges,
+            per_worker_budget,
+            per_worker_budget,
+        )
+        .map_err(map_db_err)?;
+
+        Ok(EthrexDbShardedBulkSession {
+            session,
+            owner_token: Arc::clone(&self.instance_token),
+            owner_dir: self.dir.clone(),
+            staging_path,
+            staging_guard,
+            max_bulk_workers,
+            shard_ranges: shard_ranges.to_vec(),
+        })
+    }
+
+    fn finish_inline_merkle_v2_sharded_bulk_session_inner(
+        &self,
+        session_handle: EthrexDbShardedBulkSession,
+        block_number: u64,
+        block_hash: ethrex_common::H256,
+        expected_state_root: Option<ethrex_common::H256>,
+    ) -> Result<StagedEthrexDbPivot, StoreError> {
+        // Validate instance ownership BEFORE destructuring `session_handle` so an early-return
+        // drop still destroys `session` before `staging_guard` (preserving PageStore close order).
+        if !Arc::ptr_eq(&session_handle.owner_token, &self.instance_token) {
+            let owner_dir = session_handle.owner_dir.display().to_string();
+            drop(session_handle);
+            return Err(StoreError::Custom(format!(
+                "sharded bulk session belongs to backend instance at {owner_dir} but finish was called on {}",
+                self.dir.display()
+            )));
+        }
+        let EthrexDbShardedBulkSession {
+            session,
+            staging_path,
+            staging_guard,
+            ..
+        } = session_handle;
+
+        // Pause any background `.sflt` scan across finalization & runtime open so it cannot
+        // contend with peak snap-sync RSS/I/O.
+        let _sflt_pause = self.auto_sflt.pause_and_join();
+
+        // Stitch all 256 per-shard hot-verified Merkle summaries into the top-level fanout,
+        // verify the stitched fanout pages and exact expected state root fail-closed, and fsync
+        // before runtime open (post-verification silent bitrot of previously verified leaf pages
+        // before activation is outside the bulk-load verification boundary and is detected on
+        // runtime page CRC32C reads).
+        let expected_db_root = expected_state_root.map(|r| H256(r.0));
+        let finish_t0 = std::time::Instant::now();
+        let completed_shards = session.completed_shards();
+        let (staging_db, stats, computed_root) = session
+            .finish(block_number, H256(block_hash.0), expected_db_root)
+            .map_err(|e| match e {
+                ethrexdb::DbError::Bulk(BulkError::StateRootMismatch { expected, actual }) => {
+                    StoreError::StateRootMismatch(Box::new((
+                        ethrex_common::H256::from(expected.0),
+                        ethrex_common::H256::from(actual.0),
+                    )))
+                }
+                other => map_db_err(other),
+            })?;
+        let computed_h256 = ethrex_common::H256::from(computed_root.0);
+        if let Some(expected) = expected_state_root
+            && computed_h256 != expected
+        {
+            let _ = staging_db.shutdown();
+            drop(staging_db);
+            return Err(StoreError::StateRootMismatch(Box::new((
+                expected,
+                computed_h256,
+            ))));
+        }
+        staging_db.shutdown().map_err(map_db_err)?;
+        drop(staging_db);
+        let finish_ms = finish_t0.elapsed().as_secs_f64() * 1000.0;
+
+        let expected_head = BlockId {
+            number: block_number,
+            hash: H256(block_hash.0),
+            state_root: computed_root,
+        };
+        let staging_lidx_path = default_lidx_path(&staging_path);
+        let staging_lidx_guard = StagingFileGuard::new(staging_lidx_path.clone());
+
+        // Flush staging file data durably before opening in runtime mode.
+        let fsync_t0 = std::time::Instant::now();
+        std::fs::File::open(&staging_path)
+            .and_then(|f| f.sync_all())
+            .map_err(|e| StoreError::Custom(format!("fsync sharded staging file: {e}")))?;
+        let fsync_ms = fsync_t0.elapsed().as_secs_f64() * 1000.0;
+
+        // Open and validate the staged database in its intended runtime configuration BEFORE
+        // touching the live destination file.
+        let open_t0 = std::time::Instant::now();
+        let existing_store = self.state_store();
+        existing_store.flush_code_slab().map_err(map_db_err)?;
+        let existing_code_slab = existing_store.code_slab();
+        let new_db = open_existing_database_with_mode(
+            &staging_path,
+            self.base_cfg,
+            self.io_mode,
+            self.queue_depth,
+            self.workers,
+        )?;
+        if new_db.head_block() != expected_head {
+            let actual = new_db.head_block();
+            let _ = new_db.shutdown();
+            return Err(StoreError::Custom(format!(
+                "runtime-opened sharded staging head mismatch: expected {expected_head:?}, got {actual:?}"
+            )));
+        }
+        let lidx_t0 = std::time::Instant::now();
+        attach_or_build_leaf_directory(&new_db, &staging_lidx_path, false, true, self.lidx_enabled);
+        let lidx_ms = lidx_t0.elapsed().as_secs_f64() * 1000.0;
+        let staged_lidx_ready = staging_lidx_path.exists();
+        let open_ms = open_t0.elapsed().as_secs_f64() * 1000.0;
+        let physical_mb = (stats.total_pages.saturating_mul(4096)) / (1024 * 1024);
+        info!(
+            block_number,
+            completed_shards,
+            entries = stats.entries,
+            total_pages = stats.total_pages,
+            physical_mb,
+            finish_ms = format_args!("{finish_ms:.1}"),
+            fsync_ms = format_args!("{fsync_ms:.1}"),
+            lidx_ms = format_args!("{lidx_ms:.1}"),
+            open_ms = format_args!("{open_ms:.1}"),
+            staged_lidx_ready,
+            "EthrexDB v6 streaming sharded bulk-load finish timings"
+        );
+        let new_state_store = Arc::new(EthrexStateStore::with_shared_code_slab(
+            new_db,
+            existing_code_slab,
+        ));
+
+        Ok(StagedEthrexDbPivot {
+            new_state_store,
+            owner_token: Arc::clone(&self.instance_token),
+            staging_path,
+            staging_lidx_path,
+            staging_guard,
+            staging_lidx_guard,
+            staged_lidx_ready,
+            block_number,
+            block_hash,
+            computed_h256,
+            stats,
+            verify_ms: finish_ms,
+            fsync_ms,
+            verify_merkle_after_load: true,
+        })
+    }
+
+    fn activate_staged_ethrexdb_pivot(
+        &self,
+        mut staged: StagedEthrexDbPivot,
+        keep_manifest: bool,
+    ) -> Result<ethrex_common::H256, StoreError> {
+        if !Arc::ptr_eq(&staged.owner_token, &self.instance_token) {
+            return Err(StoreError::Custom(format!(
+                "staged ethrexdb pivot does not belong to backend instance at {}",
+                self.dir.display()
+            )));
+        }
+        let _swap_guard = self
+            .swap_lock
+            .lock()
+            .map_err(|_| StoreError::Custom("ethrexdb swap_lock poisoned".to_string()))?;
+        // Cancel and join any background `.sflt` build BEFORE taking `ckpt_lock` / `pub_fence` so
+        // the old generation cannot race its sidecar save against the pivot swap or deadlock.
+        let mut sflt_pause = self.auto_sflt.pause_and_join();
+
+        let block_number = staged.block_number;
+        let block_hash = staged.block_hash;
+        let computed_h256 = staged.computed_h256;
+        let live_path = self.dir.join(ETHREXDB_STATE_FILENAME);
+        let lidx_path = default_lidx_path(&live_path);
+        let prev_path = prev_state_path(&self.dir);
+        let manifest_path = pivot_manifest_path(&self.dir);
+
+        // Flush CodeSlab before taking the exclusive publication boundary.
+        self.state_store().flush_code_slab().map_err(map_db_err)?;
+
+        // Exclusive publication boundary (strict lock order: swap_lock -> ckpt_lock ->
+        // v2_branch_lock -> pub_fence): wait for all in-flight checkpoints, FCU commits, block
+        // sessions, and rollbacks to finish before replacing the live database and bumping the
+        // generation.
+        let _ckpt_guard = self
+            .ckpt_lock
+            .lock()
+            .map_err(|_| StoreError::Custom("ethrexdb ckpt_lock poisoned".to_string()))?;
+        let _branch_guard = self
+            .v2_branch_lock
+            .lock()
+            .map_err(|_| StoreError::LockError)?;
+        let mut excl_fence = self.pub_fence.acquire_exclusive()?;
+
+        // If an earlier pivot installation failed after the live swap but before RocksDB
+        // canonical finalization, preserve the original `.prev` backup and recorded `prev_*`
+        // metadata so a retry can never overwrite the recoverable generation with an uncommitted
+        // pivot. Require BOTH RocksDB AND the live EthrexDB state to match the prior manifest's
+        // target before considering it committed (P0-1).
+        let mut pending_manifest: Option<PivotInstallManifest> = None;
+        if path_try_exists(
+            &manifest_path,
+            "stat pending pivot manifest before installation",
+        )? {
+            let raw = std::fs::read(&manifest_path).map_err(|e| {
+                StoreError::Custom(format!(
+                    "read pending pivot manifest {}: {e}",
+                    manifest_path.display()
+                ))
+            })?;
+            let existing: PivotInstallManifest = serde_json::from_slice(&raw)
+                .map_err(|e| StoreError::Custom(format!("parse pending pivot manifest: {e}")))?;
+            let live_store = self.state_store();
+            let existing_committed = is_pivot_manifest_committed(&*self.history, &existing)?
+                && live_state_matches_committed_manifest(&live_store, &*self.history, &existing)?;
+            if existing_committed {
+                self.history.sync_wal()?;
+                remove_file_if_exists(&manifest_path)?;
+                // Clear any retained handle immediately once the prior manifest is removed so a
+                // subsequent `.prev` unlink or `fsync_dir` failure can never strand a stale handle.
+                if let Ok(mut prev_slot) = self.pending_prev_store.lock() {
+                    *prev_slot = None;
+                }
+                remove_file_if_exists(&prev_path)?;
+                fsync_dir(&self.dir)?;
+            } else {
+                if existing.has_prev
+                    && !path_try_exists(
+                        &prev_path,
+                        "stat previous state backup for pending pivot manifest",
+                    )?
+                {
+                    return Err(StoreError::Custom(format!(
+                        "pending pivot manifest exists but backup {} is missing; refusing to overwrite",
+                        prev_path.display()
+                    )));
+                }
+                pending_manifest = Some(existing);
+            }
+        }
+        let had_pending_manifest = pending_manifest.is_some();
+        if !had_pending_manifest && let Ok(mut prev_slot) = self.pending_prev_store.lock() {
+            // Clear any stale retained handle BEFORE creating `.prev` or writing the new staged
+            // manifest so a failed fresh copy-fallback manifest write can never leave a stale
+            // handle for a subsequent retry to reuse.
+            *prev_slot = None;
+        }
+
+        let mut prev_is_hard_link = false;
+        let mut manifest = if let Some(existing) = pending_manifest {
+            PivotInstallManifest {
+                phase: "staged".to_string(),
+                target_block_number: block_number,
+                target_block_hash: block_hash.0,
+                target_state_root: computed_h256.0,
+                prev_block_number: existing.prev_block_number,
+                prev_block_hash: existing.prev_block_hash,
+                prev_state_root: existing.prev_state_root,
+                has_prev: existing.has_prev,
+                pre_install_rocks_head: existing.pre_install_rocks_head,
+            }
+        } else {
+            // Record the on-disk durable head (NOT in-memory speculative `head_block()`) because
+            // `.prev` is a copy/hard-link of the on-disk `ethrexdb.dat` file, which always reopens
+            // at `durable_head().block`.
+            let prev_head = self.state_store().database().durable_head().block;
+            let pre_install_rocks_head =
+                read_history_durable_canonical_head(&*self.history)?.map(|(n, h)| (n, h.0));
+            let has_prev =
+                path_try_exists(&live_path, "stat live ethrexdb file before pivot backup")?;
+            if has_prev {
+                // Prepare `.prev` durably BEFORE publishing the manifest so a crash or ENOSPC
+                // during copy fallback can never leave a truncated `.prev` alongside an active
+                // manifest.
+                remove_file_if_exists(&prev_path)?;
+                if std::fs::hard_link(&live_path, &prev_path).is_ok() {
+                    prev_is_hard_link = true;
+                    fsync_dir(&self.dir)?;
+                } else {
+                    let prev_tmp = self.dir.join(format!(
+                        "{ETHREXDB_PREV_STATE_FILENAME}.tmp.{}",
+                        std::process::id()
+                    ));
+                    let _ = remove_file_if_exists(&prev_tmp);
+                    if let Err(e) = std::fs::copy(&live_path, &prev_tmp) {
+                        let _ = remove_file_if_exists(&prev_tmp);
+                        return Err(StoreError::Custom(format!(
+                            "backup previous ethrexdb {} -> {}: {e}",
+                            live_path.display(),
+                            prev_tmp.display()
+                        )));
+                    }
+                    if let Err(e) = fsync_file_and_parent(&prev_tmp, &self.dir) {
+                        let _ = remove_file_if_exists(&prev_tmp);
+                        return Err(e);
+                    }
+                    if let Err(e) = std::fs::rename(&prev_tmp, &prev_path) {
+                        let _ = remove_file_if_exists(&prev_tmp);
+                        return Err(StoreError::Custom(format!(
+                            "commit previous ethrexdb backup {} -> {}: {e}",
+                            prev_tmp.display(),
+                            prev_path.display()
+                        )));
+                    }
+                    fsync_dir(&self.dir)?;
+                }
+            }
+            PivotInstallManifest {
+                phase: "staged".to_string(),
+                target_block_number: block_number,
+                target_block_hash: block_hash.0,
+                target_state_root: computed_h256.0,
+                prev_block_number: prev_head.number,
+                prev_block_hash: prev_head.hash.0,
+                prev_state_root: prev_head.state_root.0,
+                has_prev,
+                pre_install_rocks_head,
+            }
+        };
+        write_pivot_manifest_atomic(&self.dir, &manifest)?;
+
+        let stale_lidx = default_lidx_path(&live_path);
+        if let Err(e) = remove_file_if_exists(&stale_lidx) {
+            warn!(
+                path = %stale_lidx.display(),
+                error = %e,
+                "Failed to remove stale .lidx before pivot swap; continuing"
+            );
+        }
+        let stale_sflt = default_sflt_path(&live_path);
+        if let Err(e) = remove_file_if_exists(&stale_sflt) {
+            warn!(
+                path = %stale_sflt.display(),
+                error = %e,
+                "Failed to remove stale .sflt before pivot swap; continuing"
+            );
+        }
+
+        if let Err(e) = std::fs::rename(&staged.staging_path, &live_path) {
+            if !had_pending_manifest {
+                let _ = remove_file_if_exists(&prev_path);
+                let _ = remove_file_if_exists(&manifest_path);
+                let _ = fsync_dir(&self.dir);
+            }
+            return Err(StoreError::Custom(format!(
+                "atomic rename {} -> {}: {e}",
+                staged.staging_path.display(),
+                live_path.display()
+            )));
+        }
+        staged.staging_guard.disarm();
+
+        // If durability sync or manifest update fails after rename, attempt inode-accurate
+        // restoration (`prev_is_hard_link` reuses live `self.state_store`'s inode; copy-fallback
+        // opens the copied `.prev` inode and swaps `self.state_store` upon rename). If any
+        // step fails (before or after rename) or we retried over an already-pending manifest,
+        // return an indeterminate activation error so the FCU path fences further publication
+        // fail-closed until restart recovery reconciles the live file (or `.prev` if still present).
+        let post_rename = (|| -> Result<(), StoreError> {
+            fsync_file_and_parent(&live_path, &self.dir)?;
+            manifest.phase = "activated".to_string();
+            write_pivot_manifest_atomic(&self.dir, &manifest)?;
+            Ok(())
+        })();
+        if let Err(err) = post_rename {
+            let reconciled = if !had_pending_manifest
+                && path_try_exists(
+                    &prev_path,
+                    "stat previous state backup after post-rename durability error",
+                )
+                .unwrap_or(false)
+            {
+                if prev_is_hard_link {
+                    (|| -> Result<(), StoreError> {
+                        std::fs::rename(&prev_path, &live_path).map_err(|e| {
+                            StoreError::Custom(format!(
+                                "restore hard-linked prev {} -> {}: {e}",
+                                prev_path.display(),
+                                live_path.display()
+                            ))
+                        })?;
+                        fsync_file_and_parent(&live_path, &self.dir)?;
+                        remove_file_if_exists(&manifest_path)?;
+                        fsync_dir(&self.dir)?;
+                        Ok(())
+                    })()
+                    .is_ok()
+                } else {
+                    // Copy-fallback backup has a distinct inode: open the copied `.prev` and swap
+                    // `self.state_store` immediately upon rename so live memory never writes to an
+                    // unlinked inode.
+                    (|| -> Result<(), StoreError> {
+                        let existing_code_slab = self.state_store().code_slab();
+                        let restored_db = open_existing_database_with_mode(
+                            &prev_path,
+                            self.base_cfg,
+                            self.io_mode,
+                            self.queue_depth,
+                            self.workers,
+                        )?;
+                        std::fs::rename(&prev_path, &live_path).map_err(|e| {
+                            StoreError::Custom(format!(
+                                "restore copied prev {} -> {}: {e}",
+                                prev_path.display(),
+                                live_path.display()
+                            ))
+                        })?;
+                        let restored_store = Arc::new(EthrexStateStore::with_shared_code_slab(
+                            restored_db,
+                            existing_code_slab,
+                        ));
+                        let old = self.state_store.swap(restored_store);
+                        let restored_gen = excl_fence.bump_generation()?;
+                        sflt_pause.reset_for_new_generation(restored_gen);
+                        drop(old);
+                        fsync_file_and_parent(&live_path, &self.dir)?;
+                        remove_file_if_exists(&manifest_path)?;
+                        fsync_dir(&self.dir)?;
+                        Ok(())
+                    })()
+                    .is_ok()
+                }
+            } else {
+                false
+            };
+            if reconciled {
+                return Err(err);
+            }
+            warn!(
+                error = %err,
+                had_pending_manifest,
+                prev_is_hard_link,
+                "Post-rename durability error could not cleanly reconcile disk and live EthrexDB state; fencing fail-closed until restart recovery"
+            );
+            return Err(StoreError::Custom(format!(
+                "ethrexdb pivot activation indeterminate after post-rename error: {err}"
+            )));
+        }
+
+        let prev_sealed_floor = self.sealed_rollback_floor.load(Ordering::Acquire);
+        let old_store = self.state_store.swap(staged.new_state_store.clone());
+        let new_gen = excl_fence.bump_generation()?;
+        sflt_pause.reset_for_new_generation(new_gen);
+        self.commit_seq.store(block_number, Ordering::SeqCst);
+        self.in_flight_ckpt_floor.store(0, Ordering::Release);
+        self.sealed_rollback_floor.store(0, Ordering::Release);
+        if let Ok(mut target_guard) = self.in_flight_ckpt_target.lock() {
+            *target_guard = None;
+        }
+        if keep_manifest {
+            if !had_pending_manifest && let Ok(mut prev_slot) = self.pending_prev_store.lock() {
+                // Explicitly assign `pending_prev_store` on every fresh installation (clearing any
+                // stale handle from an earlier failed cleanup when this installation uses copy
+                // fallback); only retries of the same pending installation preserve the existing
+                // slot.
+                *prev_slot = if prev_is_hard_link {
+                    Some(PendingPrevStore {
+                        store: old_store,
+                        sealed_rollback_floor: prev_sealed_floor,
+                    })
+                } else {
+                    None
+                };
+            }
+        } else {
+            if let Ok(mut prev_slot) = self.pending_prev_store.lock() {
+                *prev_slot = None;
+            }
+            drop(old_store);
+            self.history.sync_wal()?;
+            remove_file_if_exists(&pivot_manifest_path(&self.dir))?;
+            remove_file_if_exists(&prev_path)?;
+            fsync_dir(&self.dir)?;
+        }
+        // Release the exclusive publication fence before moving pre-staged sidecars into place
+        // (pure rename under `_swap_guard`: zero `checkpoint_lock` contention with live FCU!).
+        drop(excl_fence);
+        if staged.staged_lidx_ready {
+            match std::fs::rename(&staged.staging_lidx_path, &lidx_path) {
+                Ok(()) => {
+                    staged.staging_lidx_guard.disarm();
+                    let _ = fsync_dir(&self.dir);
+                }
+                Err(e) => {
+                    warn!(
+                        src = %staged.staging_lidx_path.display(),
+                        dst = %lidx_path.display(),
+                        error = %e,
+                        "Failed to install staged .lidx sidecar; in-memory leaf directory remains active"
+                    );
+                }
+            }
+        }
+
+        info!(
+            block_number,
+            block_hash = %block_hash,
+            state_root = %computed_h256,
+            generation = new_gen,
+            keep_manifest,
+            entries = staged.stats.entries,
+            total_pages = staged.stats.total_pages,
+            physical_mb = staged.stats.physical_bytes / (1024 * 1024),
+            elapsed_ms = staged.stats.elapsed_ms,
+            verify_ms = staged.verify_ms,
+            fsync_ms = staged.fsync_ms,
+            verified = staged.verify_merkle_after_load,
+            "Atomically activated bulk-loaded ethrexdb Format v6 state"
+        );
+        Ok(computed_h256)
+    }
+}
+
+/// Compute bounded Format v6 bulk-load worker concurrency: up to `32` when available memory is
+/// positively confirmed `> 40 GiB` (UTILITY hosts), and conservatively capped at `8` on `<= 40 GiB`
+/// SIGMA hosts or when memory detection is unavailable.
+fn compute_max_bulk_workers() -> usize {
+    let cap = match crate::store::detected_memory_limit_bytes() {
+        Some(limit) if limit > 40 * 1024 * 1024 * 1024 => 32,
+        _ => 8,
+    };
+    std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(4)
+        .clamp(1, cap)
+}
+
+struct EthrexDbShardedBulkSession {
+    // Field drop order is load-bearing: `session` MUST drop BEFORE `staging_guard` so the
+    // underlying `PageStore` and `StoreLease` are released before unlinking `staging_path`.
+    session: V6ShardedBulkSession,
+    owner_token: Arc<()>,
+    owner_dir: PathBuf,
+    staging_path: PathBuf,
+    staging_guard: StagingFileGuard,
+    max_bulk_workers: usize,
+    shard_ranges: Vec<(u8, u8)>,
+}
+
+impl ShardedBulkLoadSession for EthrexDbShardedBulkSession {
+    fn max_workers(&self) -> usize {
+        self.max_bulk_workers
+    }
+
+    fn completed_shards(&self) -> usize {
+        self.session.completed_shards()
+    }
+
+    fn is_shard_completed(&self, shard_idx: usize) -> bool {
+        self.session.is_shard_completed(shard_idx)
+    }
+
+    fn staging_file_bytes(&self) -> Option<u64> {
+        std::fs::metadata(&self.staging_path).ok().map(|m| m.len())
+    }
+
+    fn build_and_verify_shard(
+        &self,
+        shard_idx: usize,
+        source: &dyn ShardedFlatStateSource,
+    ) -> Result<(), StoreError> {
+        let &(b_lo, b_hi) = self.shard_ranges.get(shard_idx).ok_or_else(|| {
+            StoreError::Custom(format!(
+                "shard_idx {shard_idx} out of bounds for {} shards",
+                self.shard_ranges.len()
+            ))
+        })?;
+        let source_err: Mutex<Option<StoreError>> = Mutex::new(None);
+        let source_err_ref = &source_err;
+        fn record_err(slot: &Mutex<Option<StoreError>>, e: StoreError) -> BulkError {
+            let msg = e.to_string();
+            let mut guard = slot.lock().unwrap_or_else(|p| p.into_inner());
+            if guard.is_none() {
+                *guard = Some(e);
+            }
+            BulkError::Io(IoError::Injected(msg))
+        }
+
+        let (accounts, mut opener) = source.open_shard(shard_idx, b_lo, b_hi)?;
+        let accounts_iter = accounts.map(move |res| match res {
+            Ok((acct_hash, st)) => Ok::<_, BulkError>((
+                AccountHash(H256(acct_hash.0)),
+                AccountState {
+                    nonce: st.nonce,
+                    balance: convert_u256_to_db(st.balance),
+                    code_hash: H256(st.code_hash.0),
+                    storage_root: H256(st.storage_root.0),
+                },
+            )),
+            Err(e) => Err(record_err(source_err_ref, e)),
+        });
+        let open_slots = move |acct: AccountHash| {
+            let h = ethrex_common::H256::from(acct.0.0);
+            match opener.open_slots(h) {
+                Ok(iter) => Ok::<_, BulkError>(iter.map(move |res| match res {
+                    Ok((slot_hash, val)) => {
+                        Ok::<_, BulkError>((SlotHash(H256(slot_hash.0)), convert_u256_to_db(val)))
+                    }
+                    Err(e) => Err(record_err(source_err_ref, e)),
+                })),
+                Err(e) => Err(record_err(source_err_ref, e)),
+            }
+        };
+        let build_res = self
+            .session
+            .build_and_verify_shard(shard_idx, accounts_iter, open_slots);
+        if let Some(err) = source_err.into_inner().unwrap_or_else(|p| p.into_inner()) {
+            return Err(err);
+        }
+        build_res.map_err(map_db_err)
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn std::any::Any + Send + Sync> {
+        self
+    }
+}
+
+/// Private staged Format v6 database handle.
+///
+/// Field declaration order is significant: `new_state_store` MUST be declared before
+/// `staging_*_guard` so dropping an unactivated handle shuts down/unlocks the staged file before
+/// the guards unlink it.
+struct StagedEthrexDbPivot {
+    new_state_store: Arc<EthrexStateStore>,
+    owner_token: Arc<()>,
+    staging_path: PathBuf,
+    staging_lidx_path: PathBuf,
+    staging_guard: StagingFileGuard,
+    staging_lidx_guard: StagingFileGuard,
+    staged_lidx_ready: bool,
+    block_number: u64,
+    block_hash: ethrex_common::H256,
+    computed_h256: ethrex_common::H256,
+    stats: ethrexdb::BulkLoadStats,
+    verify_ms: f64,
+    fsync_ms: f64,
+    verify_merkle_after_load: bool,
+}
+
+impl StagedInlineMerkleV2Pivot for StagedEthrexDbPivot {
+    fn computed_root(&self) -> ethrex_common::H256 {
+        self.computed_h256
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn std::any::Any + Send> {
+        self
+    }
+}
+
+struct EthrexDbHybridReadView {
+    history_view: Arc<dyn StorageReadView>,
+    state_snap: ReadSnapshot,
+    code_slab: Option<Arc<CodeSlab>>,
+    is_inline_merkle_v2: bool,
+    ira_enabled: bool,
+    ira_recommended: bool,
+    track_buffered_cold_reads: bool,
+    ira_buffered_slow_point_reads: Arc<AtomicU64>,
+    ira_buffered_prep_us: Arc<AtomicU64>,
+    ira_pins: Arc<IraPinMetrics>,
+    arena_active: std::sync::atomic::AtomicBool,
+    view_cancelled: std::sync::atomic::AtomicBool,
+    view_lifecycle: Mutex<bool>,
+    ira_arena: std::sync::OnceLock<Arc<IraReadArena>>,
+}
+
+impl EthrexDbHybridReadView {
+    #[inline]
+    fn begin_buffered_point_probe(&self) -> Option<std::time::Instant> {
+        if !self.track_buffered_cold_reads {
+            return None;
+        }
+        let sample = BUFFERED_POINT_SAMPLE_CTR.with(|c| {
+            let n = c.get();
+            c.set(n.wrapping_add(1));
+            (n & BUFFERED_POINT_SAMPLE_MASK) == 0
+        });
+        sample.then(std::time::Instant::now)
+    }
+
+    #[inline]
+    fn finish_buffered_point_probe(&self, probe: Option<std::time::Instant>) {
+        if let Some(t0) = probe
+            && t0.elapsed().as_nanos() >= BUFFERED_NVME_POINT_READ_NANOS
+        {
+            self.ira_buffered_slow_point_reads
+                .fetch_add(BUFFERED_POINT_SAMPLE_WEIGHT, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    fn begin_buffered_prep_probe(&self) -> Option<std::time::Instant> {
+        self.track_buffered_cold_reads.then(std::time::Instant::now)
+    }
+
+    #[inline]
+    fn finish_buffered_prep_probe(&self, probe: Option<std::time::Instant>) {
+        if let Some(t0) = probe {
+            let us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+            if us > 0 {
+                self.ira_buffered_prep_us.fetch_add(us, Ordering::Relaxed);
+            }
+        }
+    }
+    #[inline]
+    fn active_arena(&self) -> Option<&Arc<IraReadArena>> {
+        if self.arena_active.load(Ordering::Acquire) {
+            self.ira_arena.get()
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn get_or_init_arena(&self) -> Option<&Arc<IraReadArena>> {
+        if !self.ira_enabled || self.view_cancelled.load(Ordering::Acquire) {
+            return None;
+        }
+        if let Some(arena) = self.ira_arena.get() {
+            return if self.view_cancelled.load(Ordering::Acquire) {
+                None
+            } else {
+                Some(arena)
+            };
+        }
+        let guard = self
+            .view_lifecycle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *guard || self.view_cancelled.load(Ordering::Acquire) {
+            return None;
+        }
+        let arena = self.ira_arena.get_or_init(|| {
+            let mut config = IraArenaConfig::default();
+            // Never enable single-flight waiting on warm/non-recommended views (e.g., if a caller
+            // explicitly initializes an arena on a warm DRAM store).
+            if !self.ira_recommended {
+                config.inflight_wait_timeout = std::time::Duration::ZERO;
+            }
+            Arc::new(IraReadArena::new(
+                self.state_snap.clone(),
+                self.code_slab.clone(),
+                config,
+                Arc::clone(&self.ira_pins),
+            ))
+        });
+        self.arena_active.store(true, Ordering::Release);
+        drop(guard);
+        Some(arena)
+    }
+}
+
+impl Drop for EthrexDbHybridReadView {
+    fn drop(&mut self) {
+        if ira_telemetry_enabled()
+            && let Some(arena) = self.ira_arena.get()
+        {
+            let st = arena.stats().snapshot();
+            if st.waves_prepared > 0 {
+                let _ = std::io::Write::write_fmt(
+                    &mut std::io::stderr(),
+                    format_args!(
+                        "[IRA_TELEM] waves={} accts={} slots={} codes={} dedup={} capped={} cancel={} phits={} dhits={} sfhits={} sfto={} prep_us={}\n",
+                        st.waves_prepared,
+                        st.accounts_prepared,
+                        st.slots_prepared,
+                        st.codes_prepared,
+                        st.keys_deduped,
+                        st.budget_capped_keys,
+                        st.cancelled_waves,
+                        st.primary_hits,
+                        st.dynamic_hits,
+                        st.singleflight_hits,
+                        st.singleflight_timeouts,
+                        st.prep_us,
+                    ),
+                );
+            }
+        }
+    }
+}
+
+fn code_slab_metadata_bytes(slab: &CodeSlab, key: &[u8]) -> Option<[u8; 8]> {
+    let Ok(h) = <[u8; 32]>::try_from(key) else {
+        return None;
+    };
+    slab.get_len(H256(h))
+        .map(|len| u64::from(len).to_be_bytes())
+}
+
+impl StorageReadView for EthrexDbHybridReadView {
+    fn get(&self, table: &'static str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        if is_ethrexdb_state_table(table) {
+            return self
+                .state_snap
+                .trie_db_get_with(key, |opt| opt.map(|slice| slice.to_vec()))
+                .map_err(map_db_err);
+        }
+        if table == ACCOUNT_CODES
+            && let Some(ref slab) = self.code_slab
+            && let Ok(h) = <[u8; 32]>::try_from(key)
+            && let Some(raw) = slab.get(H256(h)).map_err(map_db_err)?
+        {
+            return Ok(Some(encode_raw_code_for_legacy_read(h, &raw)));
+        }
+        if table == ACCOUNT_CODE_METADATA
+            && let Some(ref slab) = self.code_slab
+            && let Some(meta) = code_slab_metadata_bytes(slab, key)
+        {
+            return Ok(Some(meta.to_vec()));
+        }
+        self.history_view.get(table, key)
+    }
+
+    fn get_pinned_with(
+        &self,
+        table: &'static str,
+        key: &[u8],
+        f: &mut dyn FnMut(&[u8]),
+    ) -> Result<bool, StoreError> {
+        if is_ethrexdb_state_table(table) {
+            return self
+                .state_snap
+                .trie_db_get_with(key, |opt| match opt {
+                    Some(bytes) => {
+                        f(bytes);
+                        true
+                    }
+                    None => false,
+                })
+                .map_err(map_db_err);
+        }
+        if table == ACCOUNT_CODES
+            && let Some(ref slab) = self.code_slab
+            && let Ok(h) = <[u8; 32]>::try_from(key)
+            && let Some(raw) = slab.get(H256(h)).map_err(map_db_err)?
+        {
+            let encoded = encode_raw_code_for_legacy_read(h, &raw);
+            f(&encoded);
+            return Ok(true);
+        }
+        if table == ACCOUNT_CODE_METADATA
+            && let Some(ref slab) = self.code_slab
+            && let Some(meta) = code_slab_metadata_bytes(slab, key)
+        {
+            f(&meta);
+            return Ok(true);
+        }
+        self.history_view.get_pinned_with(table, key, f)
+    }
+
+    fn get_pinned_no_cache_with(
+        &self,
+        table: &'static str,
+        key: &[u8],
+        f: &mut dyn FnMut(&[u8]),
+    ) -> Result<bool, StoreError> {
+        if is_ethrexdb_state_table(table) {
+            return self.get_pinned_with(table, key, f);
+        }
+        if table == ACCOUNT_CODES && self.code_slab.is_some() {
+            return self.get_pinned_with(table, key, f);
+        }
+        if table == ACCOUNT_CODE_METADATA
+            && let Some(ref slab) = self.code_slab
+            && let Ok(h) = <[u8; 32]>::try_from(key)
+            && slab.contains(H256(h))
+        {
+            // CodeSlab is authoritative for this hash (every cached read synthesizes length
+            // from CodeSlab, shadowing any legacy RocksDB metadata row). Return `Ok(false)`
+            // without calling `slab.get` so no-cache probes neither pollute CodeSlab's LRU
+            // nor observe dead shadowed legacy sidecar rows after bytecode repair.
+            return Ok(false);
+        }
+        self.history_view.get_pinned_no_cache_with(table, key, f)
+    }
+
+    #[inline]
+    fn supports_typed_flat_reads(&self) -> bool {
+        true
+    }
+
+    #[inline]
+    fn is_inline_merkle_v2(&self) -> bool {
+        self.is_inline_merkle_v2
+    }
+
+    #[inline]
+    fn get_flat_account_typed(
+        &self,
+        hashed_address: &[u8; 32],
+    ) -> Option<Result<Option<ethrex_common::types::AccountState>, StoreError>> {
+        if let Some(arena) = self.active_arena() {
+            return Some(arena.get_account(hashed_address));
+        }
+        let probe = self.begin_buffered_point_probe();
+        let res = self
+            .state_snap
+            .get_account_direct(AccountHash(H256(*hashed_address)))
+            .map(|opt| opt.map(convert_account_state))
+            .map_err(map_db_err);
+        self.finish_buffered_point_probe(probe);
+        Some(res)
+    }
+
+    #[inline]
+    fn get_flat_storage_typed(
+        &self,
+        hashed_address: &[u8; 32],
+        hashed_slot: &[u8; 32],
+    ) -> Option<Result<Option<ethrex_common::U256>, StoreError>> {
+        if let Some(arena) = self.active_arena() {
+            return Some(arena.get_storage(hashed_address, hashed_slot));
+        }
+        let probe = self.begin_buffered_point_probe();
+        let res = self
+            .state_snap
+            .get_storage_direct(
+                AccountHash(H256(*hashed_address)),
+                SlotHash(H256(*hashed_slot)),
+            )
+            .map(|opt| opt.map(|be| ethrex_common::U256::from_big_endian(&be)))
+            .map_err(map_db_err);
+        self.finish_buffered_point_probe(probe);
+        Some(res)
+    }
+
+    fn multi_get_flat_accounts_typed(
+        &self,
+        hashed_addresses: &[[u8; 32]],
+    ) -> Option<Vec<Result<Option<ethrex_common::types::AccountState>, StoreError>>> {
+        if hashed_addresses.is_empty() {
+            return Some(Vec::new());
+        }
+        if let Some(arena) = self.active_arena()
+            && arena.stats().waves_prepared.load(Ordering::Relaxed) > 0
+        {
+            return Some(
+                match arena.prepare_mixed_batch(hashed_addresses, &[], None) {
+                    Ok(Some((accts, _))) => accts.into_iter().map(Ok).collect(),
+                    Ok(None) => hashed_addresses
+                        .iter()
+                        .map(|h| arena.get_account(h))
+                        .collect(),
+                    Err(e) => {
+                        let msg = e.to_string();
+                        (0..hashed_addresses.len())
+                            .map(|_| Err(StoreError::Custom(msg.clone())))
+                            .collect()
+                    }
+                },
+            );
+        }
+        if hashed_addresses.len() == 1 {
+            return Some(vec![
+                self.state_snap
+                    .get_account_direct(AccountHash(H256(hashed_addresses[0])))
+                    .map(|opt| opt.map(convert_account_state))
+                    .map_err(map_db_err),
+            ]);
+        }
+        let accts: Vec<AccountHash> = hashed_addresses
+            .iter()
+            .map(|h| AccountHash(H256(*h)))
+            .collect();
+        Some(
+            self.state_snap
+                .multi_get_accounts(&accts)
+                .into_iter()
+                .map(|res| {
+                    res.map(|opt| opt.map(convert_account_state))
+                        .map_err(map_db_err)
+                })
+                .collect(),
+        )
+    }
+
+    fn multi_get_flat_storage_typed(
+        &self,
+        pairs: &[([u8; 32], [u8; 32])],
+    ) -> Option<Vec<Result<Option<ethrex_common::U256>, StoreError>>> {
+        if pairs.is_empty() {
+            return Some(Vec::new());
+        }
+        if let Some(arena) = self.active_arena()
+            && arena.stats().waves_prepared.load(Ordering::Relaxed) > 0
+        {
+            return Some(match arena.prepare_mixed_batch(&[], pairs, None) {
+                Ok(Some((_, slots))) => slots.into_iter().map(Ok).collect(),
+                Ok(None) => pairs.iter().map(|(a, k)| arena.get_storage(a, k)).collect(),
+                Err(e) => {
+                    let msg = e.to_string();
+                    (0..pairs.len())
+                        .map(|_| Err(StoreError::Custom(msg.clone())))
+                        .collect()
+                }
+            });
+        }
+        if pairs.len() == 1 {
+            return Some(vec![
+                self.state_snap
+                    .get_storage_direct(AccountHash(H256(pairs[0].0)), SlotHash(H256(pairs[0].1)))
+                    .map(|opt| opt.map(|be| ethrex_common::U256::from_big_endian(&be)))
+                    .map_err(map_db_err),
+            ]);
+        }
+        let slots: Vec<(AccountHash, SlotHash)> = pairs
+            .iter()
+            .map(|(a, s)| (AccountHash(H256(*a)), SlotHash(H256(*s))))
+            .collect();
+        Some(
+            self.state_snap
+                .multi_get_storage_direct(&slots)
+                .into_iter()
+                .map(|res| {
+                    res.map(|opt| opt.map(|be| ethrex_common::U256::from_big_endian(&be)))
+                        .map_err(map_db_err)
+                })
+                .collect(),
+        )
+    }
+
+    #[inline]
+    fn supports_raw_code_typed(&self) -> bool {
+        self.code_slab.is_some()
+    }
+
+    #[inline]
+    fn get_raw_code_typed(
+        &self,
+        code_hash: &[u8; 32],
+    ) -> Option<Result<Option<Bytes>, StoreError>> {
+        let slab_res = if let Some(arena) = self.active_arena() {
+            arena.get_code(code_hash)?
+        } else {
+            let slab = self.code_slab.as_ref()?;
+            slab.get(H256(*code_hash)).map_err(map_db_err)
+        };
+        match slab_res {
+            Ok(Some(raw)) => Some(Ok(Some(raw))),
+            Ok(None) => match self.history_view.get(ACCOUNT_CODES, code_hash) {
+                Ok(Some(encoded)) => match ethrex_rlp::decode::decode_bytes(&encoded) {
+                    Ok((raw, _)) => Some(Ok(Some(Bytes::copy_from_slice(raw)))),
+                    Err(e) => Some(Err(StoreError::RLPDecode(e))),
+                },
+                Ok(None) => Some(Ok(None)),
+                Err(e) => Some(Err(e)),
+            },
+            Err(e) => Some(Err(e)),
+        }
+    }
+
+    fn get_raw_codes_batch_typed(
+        &self,
+        code_hashes: &[[u8; 32]],
+    ) -> Option<Vec<Result<Option<Bytes>, StoreError>>> {
+        let mut results: Vec<Result<Option<Bytes>, StoreError>> =
+            if let Some(arena) = self.active_arena() {
+                arena.get_codes_batch(code_hashes)?
+            } else {
+                let slab = self.code_slab.as_ref()?;
+                let hs: Vec<H256> = code_hashes.iter().map(|h| H256(*h)).collect();
+                slab.get_batch(&hs)
+                    .into_iter()
+                    .map(|res| res.map_err(map_db_err))
+                    .collect()
+            };
+        let missing_indices: Vec<usize> = results
+            .iter()
+            .enumerate()
+            .filter_map(|(i, res)| matches!(res, Ok(None)).then_some(i))
+            .collect();
+        if !missing_indices.is_empty() {
+            let missing_keys: Vec<&[u8]> = missing_indices
+                .iter()
+                .map(|&i| code_hashes[i].as_slice())
+                .collect();
+            let fallback_res = self.history_view.multi_get(ACCOUNT_CODES, &missing_keys);
+            for (idx, res) in missing_indices.into_iter().zip(fallback_res) {
+                results[idx] = match res {
+                    Ok(Some(encoded)) => ethrex_rlp::decode::decode_bytes(&encoded)
+                        .map(|(raw, _)| Some(Bytes::copy_from_slice(raw)))
+                        .map_err(StoreError::RLPDecode),
+                    Ok(None) => Ok(None),
+                    Err(e) => Err(e),
+                };
+            }
+        }
+        Some(results)
+    }
+
+    #[inline]
+    fn supports_ira_read_arena(&self) -> bool {
+        self.ira_enabled
+    }
+
+    #[inline]
+    fn ira_arena_recommended(&self) -> bool {
+        self.ira_enabled && self.ira_recommended
+    }
+
+    fn prepare_ira_primary(
+        &self,
+        hashed_accounts: &[[u8; 32]],
+        hashed_slots: &[([u8; 32], [u8; 32])],
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<bool, StoreError> {
+        let Some(arena) = self.get_or_init_arena() else {
+            return Ok(false);
+        };
+        let probe = self.begin_buffered_prep_probe();
+        let res = arena.prepare_primary(hashed_accounts, hashed_slots, &[], cancel);
+        if matches!(res, Ok(true)) {
+            self.finish_buffered_prep_probe(probe);
+        }
+        res
+    }
+
+    fn prepare_ira_from_bal(
+        &self,
+        bal: &ethrex_common::types::block_access_list::BlockAccessList,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<bool, StoreError> {
+        let Some(arena) = self.get_or_init_arena() else {
+            return Ok(false);
+        };
+        let probe = self.begin_buffered_prep_probe();
+        let res = arena.prepare_from_bal(bal, cancel);
+        if matches!(res, Ok(true)) {
+            self.finish_buffered_prep_probe(probe);
+        }
+        res
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn multi_get_flat_mixed_typed(
+        &self,
+        hashed_addresses: &[[u8; 32]],
+        storage_pairs: &[([u8; 32], [u8; 32])],
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Option<
+        Result<
+            (
+                Vec<Option<ethrex_common::types::AccountState>>,
+                Vec<Option<ethrex_common::U256>>,
+            ),
+            StoreError,
+        >,
+    > {
+        let arena = self.get_or_init_arena()?;
+        let probe = self.begin_buffered_prep_probe();
+        match arena.prepare_mixed_batch(hashed_addresses, storage_pairs, cancel) {
+            Ok(Some(res)) => {
+                self.finish_buffered_prep_probe(probe);
+                Some(Ok(res))
+            }
+            Ok(None) => None,
+            Err(e) => Some(Err(e)),
+        }
+    }
+
+    fn cancel_ira_arena(&self) {
+        self.view_cancelled.store(true, Ordering::Release);
+        let mut guard = self
+            .view_lifecycle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = true;
+        self.arena_active.store(false, Ordering::Release);
+        if let Some(arena) = self.ira_arena.get() {
+            arena.cancel_and_release();
+        }
+    }
+
+    #[inline]
+    fn is_ira_arena_cancelled(&self) -> bool {
+        self.view_cancelled.load(Ordering::Acquire)
+            || self
+                .ira_arena
+                .get()
+                .is_some_and(|arena| arena.is_cancelled_flag())
+    }
+
+    fn multi_get(
+        &self,
+        table: &'static str,
+        keys: &[&[u8]],
+    ) -> Vec<Result<Option<Vec<u8>>, StoreError>> {
+        if is_ethrexdb_state_table(table) {
+            if keys.is_empty() {
+                return Vec::new();
+            }
+            if keys.len() == 1 {
+                return vec![self.get(table, keys[0])];
+            }
+            return self
+                .state_snap
+                .multi_get_trie_db_keys(keys)
+                .into_iter()
+                .map(|res| res.map(|opt| opt.map(|b| b.to_vec())).map_err(map_db_err))
+                .collect();
+        }
+        if table == ACCOUNT_CODES
+            && let Some(ref slab) = self.code_slab
+        {
+            let mut results: Vec<Result<Option<Vec<u8>>, StoreError>> =
+                Vec::with_capacity(keys.len());
+            let mut missing_indices: Vec<usize> = Vec::new();
+            for (idx, &k) in keys.iter().enumerate() {
+                if let Ok(h) = <[u8; 32]>::try_from(k) {
+                    match slab.get(H256(h)) {
+                        Ok(Some(raw)) => {
+                            results.push(Ok(Some(encode_raw_code_for_legacy_read(h, &raw))));
+                        }
+                        Ok(None) => {
+                            results.push(Ok(None));
+                            missing_indices.push(idx);
+                        }
+                        Err(e) => results.push(Err(map_db_err(e))),
+                    }
+                } else {
+                    results.push(Ok(None));
+                    missing_indices.push(idx);
+                }
+            }
+            if !missing_indices.is_empty() {
+                let missing_keys: Vec<&[u8]> = missing_indices.iter().map(|&i| keys[i]).collect();
+                for (idx, res) in missing_indices
+                    .into_iter()
+                    .zip(self.history_view.multi_get(table, &missing_keys))
+                {
+                    results[idx] = res;
+                }
+            }
+            return results;
+        }
+        if table == ACCOUNT_CODE_METADATA
+            && let Some(ref slab) = self.code_slab
+        {
+            let mut results: Vec<Result<Option<Vec<u8>>, StoreError>> =
+                Vec::with_capacity(keys.len());
+            let mut missing_indices: Vec<usize> = Vec::new();
+            for (idx, &k) in keys.iter().enumerate() {
+                match code_slab_metadata_bytes(slab, k) {
+                    Some(meta) => results.push(Ok(Some(meta.to_vec()))),
+                    None => {
+                        results.push(Ok(None));
+                        missing_indices.push(idx);
+                    }
+                }
+            }
+            if !missing_indices.is_empty() {
+                let missing_keys: Vec<&[u8]> = missing_indices.iter().map(|&i| keys[i]).collect();
+                for (idx, res) in missing_indices
+                    .into_iter()
+                    .zip(self.history_view.multi_get(table, &missing_keys))
+                {
+                    results[idx] = res;
+                }
+            }
+            return results;
+        }
+        self.history_view.multi_get(table, keys)
+    }
+
+    fn multi_get_pinned_with(
+        &self,
+        table: &'static str,
+        keys: &[&[u8]],
+        f: &mut dyn FnMut(usize, PinnedSliceResult<'_>),
+    ) {
+        if is_ethrexdb_state_table(table) {
+            if keys.is_empty() {
+                return;
+            }
+            if keys.len() == 1 {
+                if let Err(e) = self.state_snap.trie_db_get_with(keys[0], |opt| {
+                    f(0, Ok(opt));
+                }) {
+                    f(0, Err(map_db_err(e)));
+                }
+                return;
+            }
+            match table {
+                ACCOUNT_FLATKEYVALUE => {
+                    let mut accts = Vec::with_capacity(keys.len());
+                    let mut all_translated = true;
+                    for &k in keys {
+                        match translate_ethrex_key(k) {
+                            Ok(TranslatedEthrexKey::FlatAccount(acct)) => accts.push(acct),
+                            _ => {
+                                all_translated = false;
+                                break;
+                            }
+                        }
+                    }
+                    if all_translated {
+                        let mut buf = [0u8; 112];
+                        for (idx, res) in self
+                            .state_snap
+                            .multi_get_accounts(&accts)
+                            .into_iter()
+                            .enumerate()
+                        {
+                            match res {
+                                Ok(Some(acct)) => f(idx, Ok(Some(acct.encode_rlp_stack(&mut buf)))),
+                                Ok(None) => f(idx, Ok(None)),
+                                Err(e) => f(idx, Err(map_db_err(e))),
+                            }
+                        }
+                        return;
+                    }
+                }
+                STORAGE_FLATKEYVALUE => {
+                    let mut slots: Vec<(AccountHash, SlotHash)> = Vec::with_capacity(keys.len());
+                    let mut all_translated = true;
+                    for &k in keys {
+                        match translate_ethrex_key(k) {
+                            Ok(TranslatedEthrexKey::FlatStorage { account, slot }) => {
+                                slots.push((account, slot));
+                            }
+                            _ => {
+                                all_translated = false;
+                                break;
+                            }
+                        }
+                    }
+                    if all_translated {
+                        let mut buf = [0u8; 33];
+                        for (idx, res) in self
+                            .state_snap
+                            .multi_get_storage(&slots)
+                            .into_iter()
+                            .enumerate()
+                        {
+                            match res {
+                                Ok(Some(val)) => {
+                                    f(idx, Ok(Some(rlp_encode_u256_stack(&val, &mut buf))));
+                                }
+                                Ok(None) => f(idx, Ok(None)),
+                                Err(e) => f(idx, Err(map_db_err(e))),
+                            }
+                        }
+                        return;
+                    }
+                }
+                _ => {}
+            }
+            for (idx, res) in self
+                .state_snap
+                .multi_get_trie_db_keys(keys)
+                .into_iter()
+                .enumerate()
+            {
+                match res {
+                    Ok(Some(bytes)) => f(idx, Ok(Some(&bytes))),
+                    Ok(None) => f(idx, Ok(None)),
+                    Err(e) => f(idx, Err(map_db_err(e))),
+                }
+            }
+            return;
+        }
+        if table == ACCOUNT_CODES
+            && let Some(ref slab) = self.code_slab
+        {
+            let mut missing_indices: Vec<usize> = Vec::new();
+            for (idx, &k) in keys.iter().enumerate() {
+                if let Ok(h) = <[u8; 32]>::try_from(k) {
+                    match slab.get(H256(h)) {
+                        Ok(Some(raw)) => {
+                            let encoded = encode_raw_code_for_legacy_read(h, &raw);
+                            f(idx, Ok(Some(&encoded)));
+                        }
+                        Ok(None) => missing_indices.push(idx),
+                        Err(e) => f(idx, Err(map_db_err(e))),
+                    }
+                } else {
+                    missing_indices.push(idx);
+                }
+            }
+            if !missing_indices.is_empty() {
+                let missing_keys: Vec<&[u8]> = missing_indices.iter().map(|&i| keys[i]).collect();
+                self.history_view.multi_get_pinned_with(
+                    table,
+                    &missing_keys,
+                    &mut |sub_idx, res| {
+                        f(missing_indices[sub_idx], res);
+                    },
+                );
+            }
+            return;
+        }
+        if table == ACCOUNT_CODE_METADATA
+            && let Some(ref slab) = self.code_slab
+        {
+            let mut missing_indices: Vec<usize> = Vec::new();
+            for (idx, &k) in keys.iter().enumerate() {
+                match code_slab_metadata_bytes(slab, k) {
+                    Some(meta) => f(idx, Ok(Some(&meta))),
+                    None => missing_indices.push(idx),
+                }
+            }
+            if !missing_indices.is_empty() {
+                let missing_keys: Vec<&[u8]> = missing_indices.iter().map(|&i| keys[i]).collect();
+                self.history_view.multi_get_pinned_with(
+                    table,
+                    &missing_keys,
+                    &mut |sub_idx, res| {
+                        f(missing_indices[sub_idx], res);
+                    },
+                );
+            }
+            return;
+        }
+        self.history_view.multi_get_pinned_with(table, keys, f)
+    }
+
+    fn warm_multi_get_until(
+        &self,
+        table: &'static str,
+        keys: &[&[u8]],
+        should_stop: &(dyn Fn() -> bool + Sync),
+        attempted_counter: Option<&std::sync::atomic::AtomicUsize>,
+    ) -> (usize, usize, bool) {
+        if is_ethrexdb_state_table(table) {
+            let mut hits = 0usize;
+            let mut attempted = 0usize;
+            let mut all_ok = true;
+            let mut accts: Vec<AccountHash> = Vec::new();
+            let mut slots: Vec<(AccountHash, SlotHash)> = Vec::new();
+            let mut nodes: Vec<NodeKey> = Vec::new();
+            for chunk in keys.chunks(256) {
+                if should_stop() {
+                    return (hits, attempted, false);
+                }
+                accts.clear();
+                slots.clear();
+                nodes.clear();
+                for &k in chunk {
+                    match translate_ethrex_key(k) {
+                        Ok(TranslatedEthrexKey::FlatAccount(a)) => accts.push(a),
+                        Ok(TranslatedEthrexKey::FlatStorage { account, slot }) => {
+                            slots.push((account, slot));
+                        }
+                        Ok(TranslatedEthrexKey::StateNode(p)) => nodes.push(NodeKey::State(p)),
+                        Ok(TranslatedEthrexKey::StorageNode { account, path }) => {
+                            nodes.push(NodeKey::Storage { account, path });
+                        }
+                        Err(_) => {
+                            all_ok = false;
+                        }
+                    }
+                }
+                let stats = self.state_snap.prefetch_mixed(&accts, &slots, &nodes);
+                let n = chunk.len();
+                attempted += n;
+                hits += (stats.cache_hits + stats.pages_fetched) as usize;
+                if let Some(c) = attempted_counter {
+                    c.fetch_add(n, Ordering::Release);
+                }
+            }
+            return (hits.min(attempted), attempted, all_ok && !should_stop());
+        }
+        self.history_view
+            .warm_multi_get_until(table, keys, should_stop, attempted_counter)
+    }
+
+    fn speculative_multi_get_until(
+        &self,
+        table: &'static str,
+        keys: &[&[u8]],
+        fill_cache: bool,
+        max_value_bytes: Option<usize>,
+        should_stop: &(dyn Fn() -> bool + Sync),
+    ) -> SpeculativeBatchResult {
+        if is_ethrexdb_state_table(table) {
+            if should_stop() {
+                return SpeculativeBatchResult::Cancelled;
+            }
+            let mut out = Vec::with_capacity(keys.len());
+            for chunk in keys.chunks(256) {
+                if should_stop() {
+                    return SpeculativeBatchResult::Cancelled;
+                }
+                for res in self.state_snap.multi_get_trie_db_keys(chunk) {
+                    match res {
+                        Ok(Some(bytes)) => {
+                            if max_value_bytes.is_some_and(|max| bytes.len() > max) {
+                                out.push(Err(StoreError::Custom(format!(
+                                    "speculative read value exceeds max size ({} bytes)",
+                                    bytes.len()
+                                ))));
+                            } else {
+                                out.push(Ok(Some(bytes.to_vec())));
+                            }
+                        }
+                        Ok(None) => out.push(Ok(None)),
+                        Err(e) => out.push(Err(map_db_err(e))),
+                    }
+                }
+            }
+            return SpeculativeBatchResult::Completed(out);
+        }
+        self.history_view.speculative_multi_get_until(
+            table,
+            keys,
+            fill_cache,
+            max_value_bytes,
+            should_stop,
+        )
+    }
+
+    fn prefix_iterator(
+        &self,
+        table: &'static str,
+        prefix: &[u8],
+    ) -> Result<Box<dyn Iterator<Item = PrefixResult> + '_>, StoreError> {
+        if is_ethrexdb_state_table(table) {
+            return Err(StoreError::Custom(format!(
+                "prefix_iterator not supported on ethrexdb state table {table}"
+            )));
+        }
+        self.history_view.prefix_iterator(table, prefix)
+    }
+
+    fn first_key(&self, table: &'static str) -> Result<Option<Vec<u8>>, StoreError> {
+        if is_ethrexdb_state_table(table) {
+            return Ok(None);
+        }
+        self.history_view.first_key(table)
+    }
+
+    fn last_key(&self, table: &'static str) -> Result<Option<Vec<u8>>, StoreError> {
+        if is_ethrexdb_state_table(table) {
+            return Ok(None);
+        }
+        self.history_view.last_key(table)
+    }
+}
+
+struct EthrexDbLockedView {
+    state_snap: ReadSnapshot,
+}
+
+impl StorageLockedView for EthrexDbLockedView {
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        self.state_snap
+            .trie_db_get_with(key, |opt| opt.map(|slice| slice.to_vec()))
+            .map_err(map_db_err)
+    }
+}
+
+struct EthrexDbHybridWriteBatch {
+    history_tx: Box<dyn StorageWriteBatch + 'static>,
+    history_tx_dirty: bool,
+    state_store: Arc<EthrexStateStore>,
+    code_slab: Option<Arc<CodeSlab>>,
+    staged_codes: Vec<(H256, Vec<u8>)>,
+    /// Deferred `ACCOUNT_CODE_METADATA` writes while `CodeSlab` is active. Flushed to
+    /// `self.history_tx` on `commit()` only for hashes absent from `CodeSlab` (preserving
+    /// legacy RocksDB metadata backfill for pre-`CodeSlab` upgraded datadirs while eliding
+    /// redundant sidecar writes for `CodeSlab`-owned bytecodes regardless of put ordering).
+    staged_code_metadata: Vec<(H256, Vec<u8>)>,
+    commit_seq: Arc<AtomicU64>,
+    has_state_writes: bool,
+    new_state_root: Option<H256>,
+    state_updates: Vec<PathUpdate>,
+    storage_updates: HashMap<AccountHash, Vec<PathUpdate>>,
+    storage_order: Vec<AccountHash>,
+    wiped_storages: Vec<AccountHash>,
+}
+
+impl EthrexDbHybridWriteBatch {
+    fn stage_state_kv(&mut self, key: &[u8], val: Option<&[u8]>) -> Result<(), StoreError> {
+        if self.state_store.database().is_format_v2() {
+            // Format v2 commits state atomically via `commit_flat_v2_block`; ignore stray trie writes.
+            return Ok(());
+        }
+        self.has_state_writes = true;
+        match translate_ethrex_key(key).map_err(map_diff_err)? {
+            TranslatedEthrexKey::FlatAccount(account) => {
+                let decoded = match val {
+                    None | Some([]) => None,
+                    Some(b) => Some(AccountState::decode_rlp(b).map_err(map_codec_err)?),
+                };
+                self.state_updates.push(PathUpdate::FlatAccount {
+                    account,
+                    state: decoded,
+                });
+            }
+            TranslatedEthrexKey::FlatStorage { account, slot } => {
+                let decoded = match val {
+                    None | Some([]) => None,
+                    Some(b) => {
+                        let v = rlp_decode_u256(b).map_err(map_codec_err)?;
+                        if v.is_zero() { None } else { Some(v) }
+                    }
+                };
+                let entry = self.storage_updates.entry(account).or_insert_with(|| {
+                    self.storage_order.push(account);
+                    Vec::new()
+                });
+                entry.push(PathUpdate::FlatStorage {
+                    slot,
+                    value: decoded,
+                });
+            }
+            TranslatedEthrexKey::StateNode(path) => {
+                let bytes_opt = val.filter(|b| !b.is_empty()).map(Bytes::copy_from_slice);
+                if path.is_empty() {
+                    self.new_state_root = Some(match &bytes_opt {
+                        Some(b) if b.as_ref() == [0x80] => EMPTY_TRIE_HASH,
+                        Some(b) => keccak256(b),
+                        None => EMPTY_TRIE_HASH,
+                    });
+                }
+                self.state_updates.push(PathUpdate::Node {
+                    path,
+                    value: bytes_opt,
+                });
+            }
+            TranslatedEthrexKey::StorageNode { account, path } => {
+                let bytes_opt = val.filter(|b| !b.is_empty()).map(Bytes::copy_from_slice);
+                let entry = self.storage_updates.entry(account).or_insert_with(|| {
+                    self.storage_order.push(account);
+                    Vec::new()
+                });
+                entry.push(PathUpdate::Node {
+                    path,
+                    value: bytes_opt,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn stage_state_kv_owned(&mut self, key: &[u8], val: Option<Vec<u8>>) -> Result<(), StoreError> {
+        if self.state_store.database().is_format_v2() {
+            return Ok(());
+        }
+        self.has_state_writes = true;
+        match translate_ethrex_key(key).map_err(map_diff_err)? {
+            TranslatedEthrexKey::FlatAccount(account) => {
+                let decoded = match val.as_deref() {
+                    None | Some([]) => None,
+                    Some(b) => Some(AccountState::decode_rlp(b).map_err(map_codec_err)?),
+                };
+                self.state_updates.push(PathUpdate::FlatAccount {
+                    account,
+                    state: decoded,
+                });
+            }
+            TranslatedEthrexKey::FlatStorage { account, slot } => {
+                let decoded = match val.as_deref() {
+                    None | Some([]) => None,
+                    Some(b) => {
+                        let v = rlp_decode_u256(b).map_err(map_codec_err)?;
+                        if v.is_zero() { None } else { Some(v) }
+                    }
+                };
+                let entry = self.storage_updates.entry(account).or_insert_with(|| {
+                    self.storage_order.push(account);
+                    Vec::new()
+                });
+                entry.push(PathUpdate::FlatStorage {
+                    slot,
+                    value: decoded,
+                });
+            }
+            TranslatedEthrexKey::StateNode(path) => {
+                let bytes_opt = val.filter(|b| !b.is_empty()).map(Bytes::from);
+                if path.is_empty() {
+                    self.new_state_root = Some(match &bytes_opt {
+                        Some(b) if b.as_ref() == [0x80] => EMPTY_TRIE_HASH,
+                        Some(b) => keccak256(b),
+                        None => EMPTY_TRIE_HASH,
+                    });
+                }
+                self.state_updates.push(PathUpdate::Node {
+                    path,
+                    value: bytes_opt,
+                });
+            }
+            TranslatedEthrexKey::StorageNode { account, path } => {
+                let bytes_opt = val.filter(|b| !b.is_empty()).map(Bytes::from);
+                let entry = self.storage_updates.entry(account).or_insert_with(|| {
+                    self.storage_order.push(account);
+                    Vec::new()
+                });
+                entry.push(PathUpdate::Node {
+                    path,
+                    value: bytes_opt,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+impl StorageWriteBatch for EthrexDbHybridWriteBatch {
+    fn put(&mut self, table: &'static str, key: &[u8], value: &[u8]) -> Result<(), StoreError> {
+        if is_ethrexdb_state_table(table) {
+            return self.stage_state_kv(key, Some(value));
+        }
+        if table == ACCOUNT_CODES
+            && self.code_slab.is_some()
+            && let Ok(h) = <[u8; 32]>::try_from(key)
+        {
+            let (raw_code, _) = ethrex_rlp::decode::decode_bytes(value)?;
+            self.staged_codes.push((H256(h), raw_code.to_vec()));
+            return Ok(());
+        }
+        if table == ACCOUNT_CODE_METADATA
+            && let Some(ref slab) = self.code_slab
+            && let Ok(h) = <[u8; 32]>::try_from(key)
+        {
+            let hash = H256(h);
+            if !slab.contains(hash) {
+                self.staged_code_metadata.push((hash, value.to_vec()));
+            }
+            return Ok(());
+        }
+        self.history_tx_dirty = true;
+        self.history_tx.put(table, key, value)
+    }
+
+    fn put_batch(
+        &mut self,
+        table: &'static str,
+        batch: Vec<(Vec<u8>, Vec<u8>)>,
+    ) -> Result<(), StoreError> {
+        if is_ethrexdb_state_table(table) {
+            for (k, v) in batch {
+                self.stage_state_kv_owned(&k, Some(v))?;
+            }
+            return Ok(());
+        }
+        if table == ACCOUNT_CODES && self.code_slab.is_some() {
+            for (k, v) in batch {
+                if let Ok(h) = <[u8; 32]>::try_from(k.as_slice()) {
+                    let (raw_code, _) = ethrex_rlp::decode::decode_bytes(&v)?;
+                    self.staged_codes.push((H256(h), raw_code.to_vec()));
+                }
+            }
+            return Ok(());
+        }
+        if table == ACCOUNT_CODE_METADATA
+            && let Some(ref slab) = self.code_slab
+        {
+            let mut passthrough = Vec::new();
+            for (k, v) in batch {
+                if let Ok(h) = <[u8; 32]>::try_from(k.as_slice()) {
+                    let hash = H256(h);
+                    if !slab.contains(hash) {
+                        self.staged_code_metadata.push((hash, v));
+                    }
+                } else {
+                    passthrough.push((k, v));
+                }
+            }
+            if !passthrough.is_empty() {
+                self.history_tx_dirty = true;
+                self.history_tx.put_batch(table, passthrough)?;
+            }
+            return Ok(());
+        }
+        self.history_tx_dirty = true;
+        self.history_tx.put_batch(table, batch)
+    }
+
+    fn delete(&mut self, table: &'static str, key: &[u8]) -> Result<(), StoreError> {
+        if is_ethrexdb_state_table(table) {
+            return self.stage_state_kv(key, None);
+        }
+        if table == ACCOUNT_CODE_METADATA
+            && self.code_slab.is_some()
+            && let Ok(h) = <[u8; 32]>::try_from(key)
+        {
+            let hash = H256(h);
+            self.staged_code_metadata
+                .retain(|(staged_h, _)| *staged_h != hash);
+        }
+        self.history_tx_dirty = true;
+        self.history_tx.delete(table, key)
+    }
+
+    fn delete_range(
+        &mut self,
+        table: &'static str,
+        start: &[u8],
+        end: &[u8],
+    ) -> Result<(), StoreError> {
+        if is_ethrexdb_state_table(table) {
+            if !self.state_store.database().is_format_v2()
+                && table == STORAGE_FLATKEYVALUE
+                && start.len() == 66
+                && start[64] == 16
+                && start[65] == 17
+                && let Ok(acct_path) = NibblePath::from_nibbles(&start[..64])
+                && let Some(acct_h256) = acct_path.prefix_h256()
+            {
+                let owner = AccountHash(acct_h256);
+                self.has_state_writes = true;
+                self.wiped_storages.push(owner);
+                if let Some(ups) = self.storage_updates.get_mut(&owner) {
+                    ups.clear();
+                }
+            }
+            return Ok(());
+        }
+        if table == ACCOUNT_CODE_METADATA && self.code_slab.is_some() {
+            self.staged_code_metadata.retain(|(staged_h, _)| {
+                let k = staged_h.as_bytes().as_slice();
+                !(k >= start && k < end)
+            });
+        }
+        self.history_tx_dirty = true;
+        self.history_tx.delete_range(table, start, end)
+    }
+
+    fn merge(&mut self, table: &'static str, key: &[u8], operand: &[u8]) -> Result<(), StoreError> {
+        self.history_tx_dirty = true;
+        self.history_tx.merge(table, key, operand)
+    }
+
+    fn commit(&mut self) -> Result<(), StoreError> {
+        if let Some(ref slab) = self.code_slab {
+            if !self.staged_codes.is_empty() {
+                let items: Vec<(H256, &[u8])> = self
+                    .staged_codes
+                    .iter()
+                    .map(|(h, b)| (*h, b.as_slice()))
+                    .collect();
+                slab.put_batch(&items).map_err(map_db_err)?;
+                self.staged_codes.clear();
+            }
+            if !self.staged_code_metadata.is_empty() {
+                for (h, val) in self.staged_code_metadata.drain(..) {
+                    if !slab.contains(h) {
+                        self.history_tx_dirty = true;
+                        self.history_tx
+                            .put(ACCOUNT_CODE_METADATA, h.as_bytes(), &val)?;
+                    }
+                }
+            }
+        }
+        if self.history_tx_dirty {
+            self.history_tx.commit()?;
+            self.history_tx_dirty = false;
+        }
+        if !self.has_state_writes || self.state_store.database().is_format_v2() {
+            return Ok(());
+        }
+
+        let parent = self.state_store.database().head_block();
+        let next_num = self.commit_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let state_root = self.new_state_root.unwrap_or(parent.state_root);
+        let mut pre = [0u8; 40];
+        pre[..8].copy_from_slice(&next_num.to_le_bytes());
+        pre[8..40].copy_from_slice(state_root.as_bytes());
+        let block = BlockId {
+            number: next_num,
+            hash: keccak256(&pre),
+            state_root,
+        };
+
+        let mut storage_updates = Vec::with_capacity(self.storage_order.len());
+        for owner in self.storage_order.drain(..) {
+            if let Some(ups) = self.storage_updates.remove(&owner)
+                && !ups.is_empty()
+            {
+                storage_updates.push((owner, ups));
+            }
+        }
+
+        let diff = StateDiff {
+            parent,
+            block,
+            state_updates: std::mem::take(&mut self.state_updates),
+            storage_updates,
+            wiped_storages: std::mem::take(&mut self.wiped_storages),
+        };
+        self.state_store
+            .database()
+            .commit_block_prevalidated(diff)
+            .map_err(map_db_err)?;
+        self.has_state_writes = false;
+        self.new_state_root = None;
+        Ok(())
+    }
+}
+
+impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
+    fn clear_table(&self, table: &'static str) -> Result<(), StoreError> {
+        if is_ethrexdb_state_table(table) {
+            return Ok(());
+        }
+        self.history.clear_table(table)
+    }
+
+    fn begin_read(&self) -> Result<Arc<dyn StorageReadView>, StoreError> {
+        let store = self.state_store();
+        let history_view = self.history.begin_read()?;
+        let is_inline_merkle_v2 = store.database().is_format_v2();
+        let state_snap = store.database().begin_read(At::Head).map_err(map_db_err)?;
+        Ok(Arc::new(EthrexDbHybridReadView {
+            history_view,
+            state_snap,
+            code_slab: store.code_slab(),
+            is_inline_merkle_v2,
+            ira_enabled: false,
+            ira_recommended: false,
+            track_buffered_cold_reads: false,
+            ira_buffered_slow_point_reads: Arc::clone(&self.ira_buffered_slow_point_reads),
+            ira_buffered_prep_us: Arc::clone(&self.ira_buffered_prep_us),
+            ira_pins: Arc::clone(&self.ira_pins),
+            arena_active: std::sync::atomic::AtomicBool::new(false),
+            view_cancelled: std::sync::atomic::AtomicBool::new(false),
+            view_lifecycle: Mutex::new(false),
+            ira_arena: std::sync::OnceLock::new(),
+        }))
+    }
+
+    fn has_read_cache(&self) -> bool {
+        true
+    }
+
+    fn get_pinned_with(
+        &self,
+        table: &'static str,
+        key: &[u8],
+        f: &mut dyn FnMut(&[u8]),
+    ) -> Result<bool, StoreError> {
+        if is_ethrexdb_state_table(table) {
+            let store = self.state_store();
+            let snap = store.database().begin_read(At::Head).map_err(map_db_err)?;
+            return snap
+                .trie_db_get_with(key, |opt| match opt {
+                    Some(bytes) => {
+                        f(bytes);
+                        true
+                    }
+                    None => false,
+                })
+                .map_err(map_db_err);
+        }
+        if table == ACCOUNT_CODES
+            && let Some(slab) = self.state_store().code_slab()
+            && let Ok(h) = <[u8; 32]>::try_from(key)
+            && let Some(raw) = slab.get(H256(h)).map_err(map_db_err)?
+        {
+            let encoded = encode_raw_code_for_legacy_read(h, &raw);
+            f(&encoded);
+            return Ok(true);
+        }
+        if table == ACCOUNT_CODE_METADATA
+            && let Some(slab) = self.state_store().code_slab()
+            && let Some(meta) = code_slab_metadata_bytes(&slab, key)
+        {
+            f(&meta);
+            return Ok(true);
+        }
+        self.history.get_pinned_with(table, key, f)
+    }
+
+    fn get_pinned_no_cache_with(
+        &self,
+        table: &'static str,
+        key: &[u8],
+        f: &mut dyn FnMut(&[u8]),
+    ) -> Result<bool, StoreError> {
+        if is_ethrexdb_state_table(table) {
+            return self.get_pinned_with(table, key, f);
+        }
+        if table == ACCOUNT_CODES && self.state_store().code_slab().is_some() {
+            return self.get_pinned_with(table, key, f);
+        }
+        if table == ACCOUNT_CODE_METADATA
+            && let Some(slab) = self.state_store().code_slab()
+            && let Ok(h) = <[u8; 32]>::try_from(key)
+            && slab.contains(H256(h))
+        {
+            // CodeSlab is authoritative for this hash (every normal read synthesizes length
+            // from CodeSlab, shadowing any legacy RocksDB metadata row). Return `Ok(false)`
+            // without populating CodeSlab's cache so `verify_account_code_integrity` neither
+            // pollutes CodeSlab's LRU nor fails on a shadowed corrupt legacy sidecar row
+            // after authenticated bytecode repair.
+            return Ok(false);
+        }
+        self.history.get_pinned_no_cache_with(table, key, f)
+    }
+
+    #[inline]
+    fn get_flat_account_typed(
+        &self,
+        hashed_address: &[u8; 32],
+    ) -> Option<Result<Option<ethrex_common::types::AccountState>, StoreError>> {
+        let store = self.state_store();
+        let snap = match store.database().begin_read(At::Head) {
+            Ok(s) => s,
+            Err(e) => return Some(Err(map_db_err(e))),
+        };
+        Some(
+            snap.get_account_direct(AccountHash(H256(*hashed_address)))
+                .map(|opt| opt.map(convert_account_state))
+                .map_err(map_db_err),
+        )
+    }
+
+    #[inline]
+    fn get_raw_code_typed(
+        &self,
+        code_hash: &[u8; 32],
+    ) -> Option<Result<Option<Bytes>, StoreError>> {
+        if !self.code_slab_enabled {
+            return None;
+        }
+        match self.state_store().get_code(H256(*code_hash)) {
+            Ok(Some(raw)) => Some(Ok(Some(raw))),
+            Ok(None) => {
+                // Fall back to sidecar `ACCOUNT_CODES` so enabling CodeSlab on an existing
+                // hybrid database never hides previously persisted bytecodes.
+                let view = match self.history.begin_read() {
+                    Ok(v) => v,
+                    Err(e) => return Some(Err(e)),
+                };
+                match view.get(ACCOUNT_CODES, code_hash) {
+                    Ok(Some(encoded)) => match ethrex_rlp::decode::decode_bytes(&encoded) {
+                        Ok((raw, _)) => Some(Ok(Some(Bytes::copy_from_slice(raw)))),
+                        Err(e) => Some(Err(StoreError::RLPDecode(e))),
+                    },
+                    Ok(None) => Some(Ok(None)),
+                    Err(e) => Some(Err(e)),
+                }
+            }
+            Err(e) => Some(Err(map_db_err(e))),
+        }
+    }
+
+    #[inline]
+    fn contains_raw_code_typed(&self, code_hash: &[u8; 32]) -> Option<bool> {
+        if self.code_slab_enabled && self.state_store().contains_code(H256(*code_hash)) {
+            return Some(true);
+        }
+        // Zero-copy sidecar existence check (no Vec<u8> allocation, no jumpdest scan, no
+        // bytecode LRU thrash). Return `None` on sidecar read errors so the fallible general
+        // lookup path propagates them.
+        self.history
+            .get_pinned_with(ACCOUNT_CODES, code_hash, &mut |_| ())
+            .ok()
+    }
+
+    #[inline]
+    fn is_inline_merkle_v2(&self) -> bool {
+        self.state_store().database().is_format_v2()
+    }
+
+    #[inline]
+    fn inline_merkle_v2_has_root(&self, state_root: ethrex_common::H256) -> bool {
+        let store = self.state_store();
+        store.database().is_format_v2() && store.has_state_root(H256(state_root.0))
+    }
+
+    #[inline]
+    fn inline_merkle_v2_can_extend_root(&self, state_root: ethrex_common::H256) -> bool {
+        let store = self.state_store();
+        store.database().is_format_v2() && store.can_extend_state_root(H256(state_root.0))
+    }
+
+    #[inline]
+    fn inline_merkle_v2_has_block(
+        &self,
+        block_number: u64,
+        block_hash: ethrex_common::H256,
+        state_root: ethrex_common::H256,
+    ) -> bool {
+        let store = self.state_store();
+        let db = store.database();
+        if !db.is_format_v2() {
+            return false;
+        }
+        let expected = BlockId {
+            number: block_number,
+            hash: H256(block_hash.0),
+            state_root: H256(state_root.0),
+        };
+        let head = db.head_block();
+        if head == expected {
+            return true;
+        }
+        if block_number == 0
+            && head.number == 0
+            && head.hash == H256::ZERO
+            && head.state_root == expected.state_root
+        {
+            return true;
+        }
+        db.begin_read(At::BlockHash(expected.hash))
+            .is_ok_and(|snap| snap.block() == expected)
+    }
+
+    #[inline]
+    fn inline_merkle_v2_can_extend_block(
+        &self,
+        block_number: u64,
+        block_hash: ethrex_common::H256,
+        state_root: ethrex_common::H256,
+    ) -> bool {
+        let store = self.state_store();
+        let db = store.database();
+        if !db.is_format_v2() {
+            return false;
+        }
+        let expected = BlockId {
+            number: block_number,
+            hash: H256(block_hash.0),
+            state_root: H256(state_root.0),
+        };
+        let head = db.head_block();
+        if head == expected {
+            return true;
+        }
+        if block_number == 0
+            && head.number == 0
+            && head.hash == H256::ZERO
+            && head.state_root == expected.state_root
+        {
+            return true;
+        }
+        // Acquire-Release coherent floor read:
+        // Writer publishes `in_flight` (Release) before calling `checkpoint_through`, publishes
+        // `sealed` (Release on error) or `durable` (on ok) BEFORE clearing `in_flight = 0`
+        // (Release). Reading `in_flight` FIRST (Acquire), then `sealed` (Acquire), then `durable`
+        // guarantees a reader can never observe `in_flight == 0` alongside stale `sealed`/`durable`.
+        let in_flight = self.in_flight_ckpt_floor.load(Ordering::Acquire);
+        let sealed = self.sealed_rollback_floor.load(Ordering::Acquire);
+        let durable = db.durable_head().block;
+        let floor = in_flight.max(sealed).max(durable.number);
+        let lag = self.base_cfg.checkpoint_lag.unwrap_or(1) as u64;
+        if block_number < floor || head.number.saturating_sub(block_number) > lag {
+            return false;
+        }
+        db.begin_read(At::BlockHash(expected.hash))
+            .is_ok_and(|snap| snap.block() == expected)
+    }
+
+    #[inline]
+    fn inline_merkle_v2_rollback_window(&self) -> usize {
+        self.base_cfg.checkpoint_lag.unwrap_or(1)
+    }
+
+    #[inline]
+    fn inline_merkle_v2_rollback_floor(&self) -> Option<u64> {
+        let store = self.state_store();
+        let db = store.database();
+        if !db.is_format_v2() {
+            return None;
+        }
+        // Acquire-Release coherent read order (`in_flight` -> `sealed` -> `durable`).
+        let in_flight = self.in_flight_ckpt_floor.load(Ordering::Acquire);
+        let sealed = self.sealed_rollback_floor.load(Ordering::Acquire);
+        let durable = db.durable_head().block.number;
+        Some(in_flight.max(sealed).max(durable))
+    }
+
+    #[inline]
+    fn inline_merkle_v2_unsealed_depth(&self) -> usize {
+        let store = self.state_store();
+        let db = store.database();
+        if !db.is_format_v2() {
+            return 0;
+        }
+        let head = db.head_block().number;
+        let durable = db.durable_head().block.number;
+        usize::try_from(head.saturating_sub(durable)).unwrap_or(usize::MAX)
+    }
+
+    #[inline]
+    fn inline_merkle_v2_in_flight_checkpoint_target(&self) -> Option<(u64, ethrex_common::H256)> {
+        self.in_flight_ckpt_target
+            .lock()
+            .ok()
+            .and_then(|guard| *guard)
+    }
+
+    #[inline]
+    fn lock_v2_branch_mutation(&self) -> Result<Option<std::sync::MutexGuard<'_, ()>>, StoreError> {
+        self.v2_branch_lock
+            .lock()
+            .map(Some)
+            .map_err(|_| StoreError::LockError)
+    }
+
+    #[inline]
+    fn inline_merkle_v2_head_root(&self) -> Option<ethrex_common::H256> {
+        let store = self.state_store();
+        store
+            .database()
+            .is_format_v2()
+            .then(|| ethrex_common::H256::from(store.database().head_block().state_root.0))
+    }
+
+    #[inline]
+    fn inline_merkle_v2_head_block(
+        &self,
+    ) -> Option<(u64, ethrex_common::H256, ethrex_common::H256)> {
+        let store = self.state_store();
+        store.database().is_format_v2().then(|| {
+            let h = store.database().head_block();
+            (
+                h.number,
+                ethrex_common::H256::from(h.hash.0),
+                ethrex_common::H256::from(h.state_root.0),
+            )
+        })
+    }
+
+    #[inline]
+    fn inline_merkle_v2_durable_head_block(
+        &self,
+    ) -> Option<(u64, ethrex_common::H256, ethrex_common::H256)> {
+        let store = self.state_store();
+        store.database().is_format_v2().then(|| {
+            let h = store.database().durable_head().block;
+            (
+                h.number,
+                ethrex_common::H256::from(h.hash.0),
+                ethrex_common::H256::from(h.state_root.0),
+            )
+        })
+    }
+
+    fn get_inline_merkle_v2_hashed_proof(
+        &self,
+        state_root: ethrex_common::H256,
+        account_hash: ethrex_common::H256,
+        slot_hashes: &[ethrex_common::H256],
+    ) -> Result<Option<crate::api::InlineMerkleV2Proof>, StoreError> {
+        let _fence = self.pub_fence.acquire_shared()?;
+        let store = self.state_store();
+        let db = store.database();
+        if !db.is_format_v2() {
+            return Ok(None);
+        }
+        if state_root == *ethrex_common::constants::EMPTY_TRIE_HASH {
+            return Ok(Some(crate::api::InlineMerkleV2Proof {
+                account: None,
+                account_proof: Vec::new(),
+                storage_proofs: slot_hashes
+                    .iter()
+                    .map(|&s| (s, ethrex_common::U256::zero(), Vec::new()))
+                    .collect(),
+            }));
+        }
+        let snap = match db.begin_read(At::StateRoot(H256(state_root.0))) {
+            Ok(snap) => snap,
+            Err(ethrexdb::DbError::StateUnavailable) => return Ok(None),
+            Err(err) => return Err(map_db_err(err)),
+        };
+        let acct_hash = AccountHash(H256(account_hash.0));
+        let db_slots: Vec<SlotHash> = slot_hashes.iter().map(|s| SlotHash(H256(s.0))).collect();
+        let proof = snap
+            .get_proof_v6(acct_hash, &db_slots)
+            .map_err(map_db_err)?;
+        Ok(Some(crate::api::InlineMerkleV2Proof {
+            account: proof.state.map(convert_account_state),
+            account_proof: proof.account_proof,
+            storage_proofs: proof
+                .storage_proofs
+                .into_iter()
+                .map(|sp| {
+                    (
+                        ethrex_common::H256::from(sp.slot.0.0),
+                        ethrex_common::U256::from_big_endian(&sp.value.0),
+                        sp.proof,
+                    )
+                })
+                .collect(),
+        }))
+    }
+
+    #[inline]
+    fn inline_merkle_v2_generation(&self) -> u64 {
+        self.pub_fence.current_generation()
+    }
+
+    fn rollback_inline_merkle_v2_if_head(
+        &self,
+        block_number: u64,
+        block_hash: ethrex_common::H256,
+        state_root: ethrex_common::H256,
+    ) -> Result<bool, StoreError> {
+        let _fence = self.pub_fence.acquire_shared()?;
+        let store = self.state_store();
+        if !store.database().is_format_v2() {
+            return Ok(false);
+        }
+        store
+            .rollback_if_head(BlockId {
+                number: block_number,
+                hash: H256(block_hash.0),
+                state_root: H256(state_root.0),
+            })
+            .map_err(map_db_err)
+    }
+
+    fn rollback_inline_merkle_v2_to_block(
+        &self,
+        block_number: u64,
+        block_hash: ethrex_common::H256,
+        state_root: ethrex_common::H256,
+    ) -> Result<(), StoreError> {
+        let _fence = self.pub_fence.acquire_shared()?;
+        let store = self.state_store();
+        if !store.database().is_format_v2() {
+            return Ok(());
+        }
+        self.ensure_parent_head(&store, block_number, block_hash, state_root)?;
+        Ok(())
+    }
+
+    fn checkpoint_inline_merkle_v2_through(
+        &self,
+        block_hash: ethrex_common::H256,
+    ) -> Result<(), StoreError> {
+        self.flush_or_checkpoint_canonical(Some(block_hash), false)
+    }
+
+    fn flush_code_slab(&self) -> Result<(), StoreError> {
+        let _fence = self.pub_fence.acquire_shared()?;
+        self.state_store().flush_code_slab().map_err(map_db_err)
+    }
+
+    fn bulk_load_inline_merkle_v2(
+        &self,
+        block_number: u64,
+        block_hash: ethrex_common::H256,
+        expected_state_root: Option<ethrex_common::H256>,
+        verify_merkle_after_load: bool,
+        accounts: BulkAccountIter<'_>,
+        slot_opener: &dyn FlatStateSlotOpener,
+    ) -> Result<ethrex_common::H256, StoreError> {
+        self.bulk_load_inline_merkle_v2_inner(
+            block_number,
+            block_hash,
+            expected_state_root,
+            verify_merkle_after_load,
+            accounts,
+            slot_opener,
+            false,
+        )
+    }
+
+    fn bulk_load_inline_merkle_v2_staged_pivot(
+        &self,
+        block_number: u64,
+        block_hash: ethrex_common::H256,
+        expected_state_root: Option<ethrex_common::H256>,
+        verify_merkle_after_load: bool,
+        accounts: BulkAccountIter<'_>,
+        slot_opener: &dyn FlatStateSlotOpener,
+    ) -> Result<ethrex_common::H256, StoreError> {
+        self.bulk_load_inline_merkle_v2_inner(
+            block_number,
+            block_hash,
+            expected_state_root,
+            verify_merkle_after_load,
+            accounts,
+            slot_opener,
+            true,
+        )
+    }
+
+    fn bulk_load_inline_merkle_v2_sharded_staged_pivot(
+        &self,
+        block_number: u64,
+        block_hash: ethrex_common::H256,
+        expected_state_root: Option<ethrex_common::H256>,
+        verify_merkle_after_load: bool,
+        source: &dyn ShardedFlatStateSource,
+    ) -> Result<ethrex_common::H256, StoreError> {
+        self.bulk_load_inline_merkle_v2_sharded_inner(
+            block_number,
+            block_hash,
+            expected_state_root,
+            verify_merkle_after_load,
+            source,
+            true,
+        )
+    }
+
+    fn stage_inline_merkle_v2_pivot(
+        &self,
+        block_number: u64,
+        block_hash: ethrex_common::H256,
+        expected_state_root: Option<ethrex_common::H256>,
+        verify_merkle_after_load: bool,
+        accounts: BulkAccountIter<'_>,
+        slot_opener: &dyn FlatStateSlotOpener,
+    ) -> Result<Box<dyn StagedInlineMerkleV2Pivot>, StoreError> {
+        let staged = self.stage_inline_merkle_v2_inner(
+            block_number,
+            block_hash,
+            expected_state_root,
+            verify_merkle_after_load,
+            accounts,
+            slot_opener,
+        )?;
+        Ok(Box::new(staged))
+    }
+
+    fn stage_inline_merkle_v2_sharded_pivot(
+        &self,
+        block_number: u64,
+        block_hash: ethrex_common::H256,
+        expected_state_root: Option<ethrex_common::H256>,
+        verify_merkle_after_load: bool,
+        source: &dyn ShardedFlatStateSource,
+    ) -> Result<Box<dyn StagedInlineMerkleV2Pivot>, StoreError> {
+        let staged = self.stage_inline_merkle_v2_sharded_inner(
+            block_number,
+            block_hash,
+            expected_state_root,
+            verify_merkle_after_load,
+            source,
+        )?;
+        Ok(Box::new(staged))
+    }
+
+    fn open_inline_merkle_v2_sharded_bulk_session(
+        &self,
+        shard_ranges: &[(u8, u8)],
+    ) -> Result<Box<dyn ShardedBulkLoadSession>, StoreError> {
+        let session = self.open_inline_merkle_v2_sharded_bulk_session_inner(shard_ranges)?;
+        Ok(Box::new(session))
+    }
+
+    fn finish_inline_merkle_v2_sharded_bulk_session(
+        &self,
+        session: Box<dyn ShardedBulkLoadSession>,
+        block_number: u64,
+        block_hash: ethrex_common::H256,
+        expected_state_root: Option<ethrex_common::H256>,
+    ) -> Result<Box<dyn StagedInlineMerkleV2Pivot>, StoreError> {
+        let session = session
+            .into_any()
+            .downcast::<EthrexDbShardedBulkSession>()
+            .map_err(|_| {
+                StoreError::Custom(
+                    "invalid EthrexDB sharded bulk-load session handle type".to_string(),
+                )
+            })?;
+        let staged = self.finish_inline_merkle_v2_sharded_bulk_session_inner(
+            *session,
+            block_number,
+            block_hash,
+            expected_state_root,
+        )?;
+        Ok(Box::new(staged))
+    }
+
+    fn activate_staged_inline_merkle_v2_pivot(
+        &self,
+        staged: Box<dyn StagedInlineMerkleV2Pivot>,
+        keep_manifest: bool,
+    ) -> Result<ethrex_common::H256, StoreError> {
+        let staged = staged
+            .into_any()
+            .downcast::<StagedEthrexDbPivot>()
+            .map_err(|_| {
+                StoreError::Custom("invalid staged EthrexDB pivot handle type".to_string())
+            })?;
+        self.activate_staged_ethrexdb_pivot(*staged, keep_manifest)
+    }
+
+    fn backend_instance_token(&self) -> Option<Arc<()>> {
+        Some(Arc::clone(&self.instance_token))
+    }
+
+    fn scrub_code_slab_on_disk(&self) -> Result<(), StoreError> {
+        let existing_store = self.state_store();
+        existing_store.flush_code_slab().map_err(map_db_err)?;
+        if let Some(slab) = existing_store.code_slab() {
+            slab.scrub_all().map_err(map_db_err)?;
+        }
+        Ok(())
+    }
+
+    fn rollback_pending_pivot_installation(&self) -> Result<(), StoreError> {
+        let _swap_guard = self
+            .swap_lock
+            .lock()
+            .map_err(|_| StoreError::Custom("ethrexdb swap_lock poisoned".to_string()))?;
+        let mut sflt_pause = self.auto_sflt.pause_and_join();
+        let _ckpt_guard = self
+            .ckpt_lock
+            .lock()
+            .map_err(|_| StoreError::Custom("ethrexdb ckpt_lock poisoned".to_string()))?;
+        let _branch_guard = self
+            .v2_branch_lock
+            .lock()
+            .map_err(|_| StoreError::LockError)?;
+        let mut excl_fence = self.pub_fence.acquire_exclusive()?;
+
+        let manifest_path = pivot_manifest_path(&self.dir);
+        let prev_path = prev_state_path(&self.dir);
+        let live_path = self.dir.join(ETHREXDB_STATE_FILENAME);
+        if !path_try_exists(&manifest_path, "stat pivot manifest for rollback")? {
+            return Ok(());
+        }
+        let raw = std::fs::read(&manifest_path).map_err(|e| {
+            StoreError::Custom(format!(
+                "read pivot manifest {} for rollback: {e}",
+                manifest_path.display()
+            ))
+        })?;
+        let manifest: PivotInstallManifest = serde_json::from_slice(&raw)
+            .map_err(|e| StoreError::Custom(format!("parse pivot manifest for rollback: {e}")))?;
+        if !manifest.has_prev
+            || !path_try_exists(&prev_path, "stat previous backup for pivot rollback")?
+        {
+            if let Ok(mut prev_slot) = self.pending_prev_store.lock() {
+                *prev_slot = None;
+            }
+            return Ok(());
+        }
+        let expected_prev = BlockId {
+            number: manifest.prev_block_number,
+            hash: H256(manifest.prev_block_hash),
+            state_root: H256(manifest.prev_state_root),
+        };
+        // Peek (do NOT take!) the retained hard-linked store before fallible `rename` so a
+        // rename failure never loses the retained handle, and swap live memory IMMEDIATELY after
+        // `rename` succeeds (before `fsync`) so disk and memory can never split on an fsync error.
+        let retained_prev = self.pending_prev_store.lock().ok().and_then(|slot| {
+            slot.as_ref()
+                .map(|p| (Arc::clone(&p.store), p.sealed_rollback_floor))
+        });
+        let (restored_store, restored_sealed_floor) = if let Some((prev_store, prev_floor)) =
+            retained_prev
+        {
+            // Fast, lock-free rollback path: reuse the already-open `Arc<EthrexStateStore>`
+            // referencing the exact hard-linked `.prev` inode so pinned `ReadSnapshot`s (up to
+            // 30s) can never block rollback with `FileLocked`.
+            let _ = remove_file_if_exists(&default_lidx_path(&live_path));
+            let _ = remove_file_if_exists(&default_sflt_path(&live_path));
+            std::fs::rename(&prev_path, &live_path).map_err(|e| {
+                StoreError::Custom(format!(
+                    "rollback rename {} -> {}: {e}",
+                    prev_path.display(),
+                    live_path.display()
+                ))
+            })?;
+            (prev_store, prev_floor)
+        } else {
+            if !matches!(
+                validate_ethrexdb_file_head(&prev_path, expected_prev)?,
+                EthrexDbHeadCheck::Matches
+            ) {
+                return Err(StoreError::Custom(format!(
+                    "pivot rollback failed: backup {} does not match recorded previous generation {:?}",
+                    prev_path.display(),
+                    expected_prev
+                )));
+            }
+            let current_store = self.state_store();
+            let existing_code_slab = current_store.code_slab();
+            let restored_db = open_existing_database_with_mode(
+                &prev_path,
+                self.base_cfg,
+                self.io_mode,
+                self.queue_depth,
+                self.workers,
+            )?;
+            let _ = remove_file_if_exists(&default_lidx_path(&live_path));
+            let _ = remove_file_if_exists(&default_sflt_path(&live_path));
+            std::fs::rename(&prev_path, &live_path).map_err(|e| {
+                StoreError::Custom(format!(
+                    "rollback rename {} -> {}: {e}",
+                    prev_path.display(),
+                    live_path.display()
+                ))
+            })?;
+            (
+                Arc::new(EthrexStateStore::with_shared_code_slab(
+                    restored_db,
+                    existing_code_slab,
+                )),
+                0,
+            )
+        };
+        // Commit the in-memory swap immediately once `prev_path -> live_path` rename succeeded so
+        // an `fsync` error below can never leave disk restored while memory holds the abandoned pivot.
+        let old_store = self.state_store.swap(restored_store);
+        let restored_gen = excl_fence.bump_generation()?;
+        sflt_pause.reset_for_new_generation(restored_gen);
+        self.commit_seq
+            .store(manifest.prev_block_number, Ordering::SeqCst);
+        self.in_flight_ckpt_floor.store(0, Ordering::Release);
+        self.sealed_rollback_floor
+            .store(restored_sealed_floor, Ordering::Release);
+        if let Ok(mut target_guard) = self.in_flight_ckpt_target.lock() {
+            *target_guard = None;
+        }
+        if let Ok(mut prev_slot) = self.pending_prev_store.lock() {
+            *prev_slot = None;
+        }
+        drop(old_store);
+        fsync_file_and_parent(&live_path, &self.dir)?;
+        remove_file_if_exists(&manifest_path)?;
+        fsync_dir(&self.dir)?;
+        Ok(())
+    }
+
+    fn complete_pivot_installation(
+        &self,
+        block_number: u64,
+        block_hash: ethrex_common::H256,
+        state_root: ethrex_common::H256,
+    ) -> Result<(), StoreError> {
+        let _swap_guard = self
+            .swap_lock
+            .lock()
+            .map_err(|_| StoreError::Custom("ethrexdb swap_lock poisoned".to_string()))?;
+        let _ckpt_guard = self
+            .ckpt_lock
+            .lock()
+            .map_err(|_| StoreError::Custom("ethrexdb ckpt_lock poisoned".to_string()))?;
+        let _branch_guard = self
+            .v2_branch_lock
+            .lock()
+            .map_err(|_| StoreError::LockError)?;
+        let _fence = self.pub_fence.acquire_shared()?;
+        let manifest_path = pivot_manifest_path(&self.dir);
+        if !path_try_exists(&manifest_path, "stat pivot manifest for completion")? {
+            if let Ok(mut prev_slot) = self.pending_prev_store.lock() {
+                *prev_slot = None;
+            }
+            return Ok(());
+        }
+        let state_store = self.state_store();
+        let head = state_store.database().head_block();
+        let expected = BlockId {
+            number: block_number,
+            hash: H256(block_hash.0),
+            state_root: H256(state_root.0),
+        };
+        let manifest_ok = if head == expected {
+            true
+        } else {
+            let raw = std::fs::read(&manifest_path).map_err(|e| {
+                StoreError::Custom(format!(
+                    "read pivot manifest {} for completion: {e}",
+                    manifest_path.display()
+                ))
+            })?;
+            let manifest: PivotInstallManifest = serde_json::from_slice(&raw).map_err(|e| {
+                StoreError::Custom(format!("parse pivot manifest for completion: {e}"))
+            })?;
+            manifest.target_block_number == block_number
+                && manifest.target_block_hash == block_hash.0
+                && manifest.target_state_root == state_root.0
+                && is_pivot_manifest_committed(&*self.history, &manifest)?
+                && live_state_matches_committed_manifest(&state_store, &*self.history, &manifest)?
+        };
+        if !manifest_ok {
+            return Err(StoreError::Custom(format!(
+                "complete_pivot_installation head mismatch: expected {expected:?}, got {head:?}"
+            )));
+        }
+        // Fsync the sidecar WAL containing the canonical FCU and `flushed_upto` marker BEFORE
+        // unlinking either recovery file so power loss during this window can never lose the
+        // canonical sidecar commit while removing the manifest and `.prev` backup.
+        self.history.sync_wal()?;
+        remove_file_if_exists(&manifest_path)?;
+        // Clear `pending_prev_store` immediately once the manifest is removed so a subsequent
+        // `.prev` unlink or `fsync_dir` error can never strand a stale retained handle.
+        if let Ok(mut prev_slot) = self.pending_prev_store.lock() {
+            *prev_slot = None;
+        }
+        remove_file_if_exists(&prev_state_path(&self.dir))?;
+        fsync_dir(&self.dir)?;
+        Ok(())
+    }
+
+    fn visit_inline_merkle_v2_accounts(
+        &self,
+        visitor: &mut dyn FnMut(
+            ethrex_common::H256,
+            ethrex_common::types::AccountState,
+        ) -> Result<(), StoreError>,
+    ) -> Result<bool, StoreError> {
+        // Hold `Arc<EthrexStateStore>` directly without holding `pub_fence` across the user
+        // callback (preventing reentrant deadlocks) and NEVER checkpoint speculative overlays.
+        let store = self.state_store();
+        if !store.database().is_format_v2() {
+            return Ok(false);
+        }
+        let is_v6 = store.database().is_format_v6();
+        let mut visitor_err: Option<StoreError> = None;
+        let res = store.database().visit_durable_entries_streaming(|k, v| {
+            if k.tag == KeyTag::FlatAccount
+                && let Some(acct_h256) = k.path.prefix_h256()
+            {
+                let (row, _) = FlatAccountRow::decode_for_format(v, is_v6)
+                    .map_err(ethrexdb::DbError::Codec)?;
+                if let Err(e) = visitor(
+                    ethrex_common::H256::from(acct_h256.0),
+                    convert_account_state(row.account),
+                ) {
+                    let msg = e.to_string();
+                    visitor_err = Some(e);
+                    return Err(ethrexdb::DbError::Io(IoError::Injected(msg)));
+                }
+            }
+            Ok(())
+        });
+        if let Some(err) = visitor_err {
+            return Err(err);
+        }
+        res.map_err(map_db_err)?;
+        Ok(true)
+    }
+
+    fn commit_flat_v2_block(
+        &self,
+        parent_block_number: u64,
+        parent_block_hash: ethrex_common::H256,
+        parent_state_root: ethrex_common::H256,
+        block_number: u64,
+        block_hash: ethrex_common::H256,
+        expected_generation: Option<u64>,
+        updates: &[ethrex_common::types::AccountUpdate],
+    ) -> Result<V2CommitOutput, StoreError> {
+        let fence = self.pub_fence.acquire_shared()?;
+        if let Some(exp) = expected_generation
+            && fence.generation != exp
+        {
+            return Err(StoreError::Custom(format!(
+                "ethrexdb generation changed before commit (expected {}, current {})",
+                exp, fence.generation
+            )));
+        }
+        let store = self.state_store();
+        let durable_num = store.database().durable_head().block.number;
+        let max_lag = self.base_cfg.checkpoint_lag.unwrap_or(1) as u64;
+        if block_number.saturating_sub(durable_num) > max_lag {
+            return Err(StoreError::Custom(format!(
+                "ethrexdb unsealed rollback window full (block={block_number}, durable={durable_num}, lag={max_lag}); waiting for FCU checkpoint"
+            )));
+        }
+        let parent = self.ensure_parent_head(
+            &store,
+            parent_block_number,
+            parent_block_hash,
+            parent_state_root,
+        )?;
+        fence.verify_current()?;
+
+        let (accounts, storage, wiped_storages) = collapse_account_updates_to_flat(updates);
+
+        let receipt = store
+            .database()
+            .commit_flat_v2(FlatBlockUpdate {
+                parent,
+                block_number,
+                block_hash: H256(block_hash.0),
+                accounts,
+                storage,
+                wiped_storages,
+            })
+            .map_err(map_db_err)?;
+
+        let commit_gen = fence.generation;
+        let state_root = ethrex_common::H256::from(receipt.state_root.0);
+        let updated_storage_roots = receipt
+            .updated_storage_roots
+            .into_iter()
+            .map(|(a, r)| {
+                (
+                    ethrex_common::H256::from(a.0.0),
+                    ethrex_common::H256::from(r.0),
+                )
+            })
+            .collect();
+        drop(fence);
+        self.auto_sflt.on_live_commit(&store, commit_gen);
+        Ok((
+            state_root,
+            updated_storage_roots,
+            receipt.dirty_state_buckets,
+        ))
+    }
+
+    fn preview_flat_v2_state_root(
+        &self,
+        parent_block_number: u64,
+        parent_block_hash: ethrex_common::H256,
+        parent_state_root: ethrex_common::H256,
+        updates: &[ethrex_common::types::AccountUpdate],
+    ) -> Result<Option<ethrex_common::H256>, StoreError> {
+        let _fence = self.pub_fence.acquire_shared()?;
+        let store = self.state_store();
+        let db = store.database();
+        if !db.is_format_v2() {
+            return Ok(None);
+        }
+        let expected_parent = BlockId {
+            number: parent_block_number,
+            hash: H256(parent_block_hash.0),
+            state_root: H256(parent_state_root.0),
+        };
+        let limits = BranchLimits {
+            max_depth: 1,
+            max_overlay_bytes: self.base_cfg.overlay_budget_bytes.max(512 * 1024 * 1024),
+        };
+        let branch = match db.begin_branch(At::BlockHash(expected_parent.hash), limits) {
+            Ok(b) if b.block() == expected_parent => b,
+            Ok(_) | Err(ethrexdb::DbError::StateUnavailable) => {
+                // Freshly initialized empty block-0 DBs before genesis hash binding use
+                // `H256::ZERO` as their initial block hash.
+                let head = db.head_block();
+                if parent_block_number == 0
+                    && head.number == 0
+                    && head.hash == H256::ZERO
+                    && head.state_root == expected_parent.state_root
+                {
+                    match db.begin_branch(At::Head, limits) {
+                        Ok(b) if b.block() == head => b,
+                        Ok(_) | Err(ethrexdb::DbError::StateUnavailable) => return Ok(None),
+                        Err(e) => return Err(map_db_err(e)),
+                    }
+                } else {
+                    return Ok(None);
+                }
+            }
+            Err(e) => return Err(map_db_err(e)),
+        };
+
+        let parent = branch.block();
+        if updates.is_empty() {
+            return Ok(Some(ethrex_common::H256::from(parent.state_root.0)));
+        }
+        let Some(next_number) = parent.number.checked_add(1) else {
+            return Err(StoreError::Custom(
+                "ethrexdb preview block number overflow".to_string(),
+            ));
+        };
+        let (accounts, storage, wiped_storages) = collapse_account_updates_to_flat(updates);
+        let child = branch
+            .apply(&FlatBlockUpdate {
+                parent,
+                block_number: next_number,
+                block_hash: H256::ZERO,
+                accounts,
+                storage,
+                wiped_storages,
+            })
+            .map_err(|e| StoreError::Custom(format!("ethrexdb preview branch error: {e}")))?;
+        Ok(Some(ethrex_common::H256::from(child.state_root().0)))
+    }
+
+    fn begin_inline_merkle_v2_session(
+        &self,
+        parent_block_number: u64,
+        parent_block_hash: ethrex_common::H256,
+        parent_state_root: ethrex_common::H256,
+        block_number: u64,
+        block_hash: ethrex_common::H256,
+        expected_generation: Option<u64>,
+    ) -> Result<Box<dyn InlineMerkleV2Session + '_>, StoreError> {
+        let fence_guard = self.pub_fence.acquire_shared()?;
+        if let Some(exp) = expected_generation
+            && fence_guard.generation != exp
+        {
+            return Err(StoreError::Custom(format!(
+                "ethrexdb generation changed before session start (expected {}, current {})",
+                exp, fence_guard.generation
+            )));
+        }
+        let store = self.state_store();
+        let durable_num = store.database().durable_head().block.number;
+        let max_lag = self.base_cfg.checkpoint_lag.unwrap_or(1) as u64;
+        if block_number.saturating_sub(durable_num) > max_lag {
+            return Err(StoreError::Custom(format!(
+                "ethrexdb unsealed rollback window full (block={block_number}, durable={durable_num}, lag={max_lag}); waiting for FCU checkpoint"
+            )));
+        }
+        let parent = self.ensure_parent_head(
+            &store,
+            parent_block_number,
+            parent_block_hash,
+            parent_state_root,
+        )?;
+        let session = store
+            .database_arc()
+            .begin_v2_block_session_owned(parent, block_number, H256(block_hash.0))
+            .map_err(map_db_err)?;
+        Ok(Box::new(EthrexDbV2Session {
+            fence_guard,
+            state_store: store,
+            session,
+            parent,
+            block_number,
+            block_hash: H256(block_hash.0),
+            per_acct: FxHashMap::with_capacity_and_hasher(512, Default::default()),
+            addr_hash_cache: ethrex_common::seeded_hash::SeededHashMap::with_capacity_and_hasher(
+                512,
+                Default::default(),
+            ),
+            slot_hash_cache: ethrex_common::seeded_hash::SeededHashMap::with_capacity_and_hasher(
+                1024,
+                Default::default(),
+            ),
+            order: Vec::with_capacity(512),
+            wave_dirty: Vec::with_capacity(64),
+            batch_accts: Vec::with_capacity(64),
+            batch_wave_slots: Vec::with_capacity(128),
+            batch_acct_deltas: Vec::with_capacity(64),
+            batch_spec_jobs: Vec::with_capacity(16),
+            prepared_update: None,
+            io_mode: self.io_mode,
+            ira_cold_recommended: Arc::clone(&self.ira_cold_recommended),
+            ira_prev_cache_misses: Arc::clone(&self.ira_prev_cache_misses),
+            ira_buffered_slow_point_reads: Arc::clone(&self.ira_buffered_slow_point_reads),
+            ira_buffered_prep_us: Arc::clone(&self.ira_buffered_prep_us),
+            auto_sflt: Arc::clone(&self.auto_sflt),
+        }))
+    }
+
+    fn ira_pin_counts(&self) -> (usize, usize) {
+        self.ira_pins.counts()
+    }
+
+    fn ira_activity_counts(&self) -> (u64, u64) {
+        self.ira_pins.activity_counts()
+    }
+
+    fn ira_detailed_activity_counts(&self) -> (u64, u64, u64, u64) {
+        self.ira_pins.detailed_activity_counts()
+    }
+
+    fn set_ira_arena_override(&self, enabled: Option<bool>, recommended: Option<bool>) {
+        let enc = |v: Option<bool>| match v {
+            None => 0u8,
+            Some(false) => 1u8,
+            Some(true) => 2u8,
+        };
+        self.ira_enabled_override
+            .store(enc(enabled), Ordering::Relaxed);
+        self.ira_recommended_override
+            .store(enc(recommended), Ordering::Relaxed);
+    }
+
+    fn prewarm_merkle_working_set(
+        &self,
+        accounts: &[[u8; 32]],
+        slots: &[([u8; 32], [u8; 32])],
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> (u64, bool) {
+        let store = self.state_store();
+        if !store.database().is_format_v2() {
+            return (0, true);
+        }
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return (0, false);
+        }
+        let accts: Vec<AccountHash> = accounts.iter().map(|a| AccountHash(H256(*a))).collect();
+        let slts: Vec<(AccountHash, SlotHash)> = slots
+            .iter()
+            .map(|(a, s)| (AccountHash(H256(*a)), SlotHash(H256(*s))))
+            .collect();
+        let stats = store.prewarm_merkle_working_set(&accts, &slts, cancel);
+        let warmed = stats
+            .io_pages
+            .saturating_add(stats.auth_buckets_warmed as u64)
+            .max((stats.accounts_warmed + stats.slots_warmed) as u64);
+        (warmed, !stats.cancelled)
+    }
+
+    fn verify_inline_merkle_v2(&self) -> Result<Option<ethrex_common::H256>, StoreError> {
+        // Purely read-only verification of the durable base: never checkpoint speculative overlays.
+        let store = self.state_store();
+        if !store.database().is_format_v2() {
+            return Ok(None);
+        }
+        let root = store
+            .database()
+            .verify_inline_merkle_v2()
+            .map_err(map_db_err)?;
+        Ok(Some(ethrex_common::H256::from(root.0)))
+    }
+
+    fn begin_snapshot_read(&self) -> Result<Arc<dyn StorageReadView>, StoreError> {
+        let store = self.state_store();
+        let history_view = self.history.begin_snapshot_read()?;
+        let is_inline_merkle_v2 = store.database().is_format_v2();
+        let state_snap = store.database().begin_read(At::Head).map_err(map_db_err)?;
+        Ok(Arc::new(EthrexDbHybridReadView {
+            history_view,
+            state_snap,
+            code_slab: store.code_slab(),
+            is_inline_merkle_v2,
+            ira_enabled: false,
+            ira_recommended: false,
+            track_buffered_cold_reads: false,
+            ira_buffered_slow_point_reads: Arc::clone(&self.ira_buffered_slow_point_reads),
+            ira_buffered_prep_us: Arc::clone(&self.ira_buffered_prep_us),
+            ira_pins: Arc::clone(&self.ira_pins),
+            arena_active: std::sync::atomic::AtomicBool::new(false),
+            view_cancelled: std::sync::atomic::AtomicBool::new(false),
+            view_lifecycle: Mutex::new(false),
+            ira_arena: std::sync::OnceLock::new(),
+        }))
+    }
+
+    fn begin_snapshot_read_at_state_root(
+        &self,
+        state_root: ethrex_common::H256,
+    ) -> Result<Arc<dyn StorageReadView>, StoreError> {
+        let store = self.state_store();
+        let history_view = self.history.begin_snapshot_read()?;
+        let state_snap = store
+            .database()
+            .begin_read(At::StateRoot(H256(state_root.0)))
+            .map_err(map_db_err)?;
+        let code_slab = store.code_slab();
+        let is_inline_merkle_v2 = store.database().is_format_v2();
+        let ira_enabled = is_inline_merkle_v2
+            && match self.ira_enabled_override.load(Ordering::Relaxed) {
+                1 => false,
+                2 => true,
+                _ => ira_arena_enabled(),
+            };
+        let ira_recommended = ira_enabled
+            && match self.ira_recommended_override.load(Ordering::Relaxed) {
+                1 => false,
+                2 => true,
+                _ => self.ira_cold_recommended.load(Ordering::Relaxed),
+            };
+        let track_buffered_cold_reads = ira_enabled
+            && !matches!(self.io_mode, EthrexDbIoMode::UringDirect)
+            && ira_cold_admission_eligible_for(
+                self.io_mode,
+                ethrex_common::utils::effective_fast_cpus(),
+            );
+        Ok(Arc::new(EthrexDbHybridReadView {
+            history_view,
+            state_snap,
+            code_slab,
+            is_inline_merkle_v2,
+            ira_enabled,
+            ira_recommended,
+            track_buffered_cold_reads,
+            ira_buffered_slow_point_reads: Arc::clone(&self.ira_buffered_slow_point_reads),
+            ira_buffered_prep_us: Arc::clone(&self.ira_buffered_prep_us),
+            ira_pins: Arc::clone(&self.ira_pins),
+            arena_active: std::sync::atomic::AtomicBool::new(false),
+            view_cancelled: std::sync::atomic::AtomicBool::new(false),
+            view_lifecycle: Mutex::new(false),
+            ira_arena: std::sync::OnceLock::new(),
+        }))
+    }
+
+    fn begin_write(&self) -> Result<Box<dyn StorageWriteBatch + 'static>, StoreError> {
+        let store = self.state_store();
+        let history_tx = self.history.begin_write()?;
+        Ok(Box::new(EthrexDbHybridWriteBatch {
+            history_tx,
+            history_tx_dirty: false,
+            code_slab: store.code_slab(),
+            state_store: store,
+            staged_codes: Vec::new(),
+            staged_code_metadata: Vec::new(),
+            commit_seq: Arc::clone(&self.commit_seq),
+            has_state_writes: false,
+            new_state_root: None,
+            state_updates: Vec::new(),
+            storage_updates: HashMap::new(),
+            storage_order: Vec::new(),
+            wiped_storages: Vec::new(),
+        }))
+    }
+
+    fn begin_locked(
+        &self,
+        table_name: &'static str,
+    ) -> Result<Box<dyn StorageLockedView + 'static>, StoreError> {
+        if is_ethrexdb_state_table(table_name) {
+            let store = self.state_store();
+            let state_snap = store.database().begin_read(At::Head).map_err(map_db_err)?;
+            return Ok(Box::new(EthrexDbLockedView { state_snap }));
+        }
+        self.history.begin_locked(table_name)
+    }
+
+    fn create_checkpoint(&self, path: &Path) -> Result<(), StoreError> {
+        // Pause and join any background `.sflt` build BEFORE taking `ckpt_lock` / `pub_fence` so
+        // its sidecar save cannot deadlock against `pub_fence(exclusive)`.
+        let _sflt_pause = self.auto_sflt.pause_and_join();
+        // Strict lock order: ckpt_lock -> v2_branch_lock -> pub_fence(exclusive).
+        // Holding `v2_branch_lock` + `pub_fence(exclusive)` across the durable flush, RocksDB
+        // checkpoint, and `ethrexdb.dat` copy guarantees that canonical RocksDB metadata and
+        // EthrexDB's durable head are captured at the exact same atomic block boundary (no FCU
+        // can interleave between sealing and RocksDB checkpointing).
+        let _ckpt_guard = self
+            .ckpt_lock
+            .lock()
+            .map_err(|_| StoreError::Custom("ethrexdb ckpt_lock poisoned".to_string()))?;
+        let _branch_guard = self
+            .v2_branch_lock
+            .lock()
+            .map_err(|_| StoreError::LockError)?;
+        let _fence = self.pub_fence.acquire_exclusive()?;
+        let store = self.state_store();
+        if !try_reconcile_committed_pivot_manifest(&self.dir, &*self.history, Some(&store))? {
+            return Err(StoreError::Custom(
+                "cannot create checkpoint while a snap-sync pivot installation is in progress"
+                    .to_string(),
+            ));
+        }
+        if let Ok(mut prev_slot) = self.pending_prev_store.lock() {
+            *prev_slot = None;
+        }
+        let selected = if store.database().is_format_v2() {
+            self.select_canonical_checkpoint_target_under_branch_lock(&store, None)?
+        } else {
+            None
+        };
+        store.flush_code_slab().map_err(map_db_err)?;
+        self.history.flush()?;
+        if let Some((tnum, thash)) = selected {
+            let target = H256(thash.0);
+            if store.database().durable_head().block.hash != target
+                && let Err(err) = store.database().checkpoint_through(target)
+            {
+                // EthrexDB's `checkpoint_through` advances its internal ring seal (`seal_through`)
+                // before page write/fsync I/O. Latch `sealed_rollback_floor` monotonically on
+                // failure so `inline_merkle_v2_rollback_floor()` and
+                // `inline_merkle_v2_can_extend_block()` never report blocks below the sealed
+                // boundary as rollbackable.
+                self.sealed_rollback_floor.fetch_max(tnum, Ordering::AcqRel);
+                return Err(map_db_err(err));
+            }
+        }
+        self.history.create_checkpoint(path)?;
+
+        // Copy EthrexDB state file and optional CodeSlab under the exclusive publication fence so
+        // the checkpoint directory contains a generation-consistent snapshot of every store.
+        let src_state = self.dir.join(ETHREXDB_STATE_FILENAME);
+        let dst_state = path.join(ETHREXDB_STATE_FILENAME);
+        std::fs::copy(&src_state, &dst_state).map_err(|e| {
+            StoreError::Custom(format!(
+                "copy {} -> {}: {e}",
+                src_state.display(),
+                dst_state.display()
+            ))
+        })?;
+        fsync_file_and_parent(&dst_state, path)?;
+
+        if self.code_slab_enabled
+            && let Some(ref src_code) = self.code_slab_path
+            && src_code.exists()
+        {
+            let dst_code = path.join(ETHREXDB_CODE_FILENAME);
+            std::fs::copy(src_code, &dst_code).map_err(|e| {
+                StoreError::Custom(format!(
+                    "copy {} -> {}: {e}",
+                    src_code.display(),
+                    dst_code.display()
+                ))
+            })?;
+            fsync_file_and_parent(&dst_code, path)?;
+            // Always bind the checkpoint's copied sidecar metadata to `@checkpoint/code.slab` so
+            // reopening the self-contained checkpoint inside the same process honors the bundled
+            // slab even when the live process has `ETHREXDB_CODE_SLAB_PATH` pointing elsewhere.
+            H::rebind_checkpoint_metadata(
+                path,
+                MISC_VALUES,
+                CODE_SLAB_PATH_META_KEY,
+                CHECKPOINT_MANAGED_CODE_SLAB_SENTINEL.as_bytes(),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn flush(&self) -> Result<(), StoreError> {
+        self.flush_or_checkpoint_canonical(None, true)
+    }
+
+    fn sync_wal(&self) -> Result<(), StoreError> {
+        self.history.sync_wal()
+    }
+
+    fn flush_cancellable(&self, cancel: &std::sync::atomic::AtomicBool) -> Result<(), StoreError> {
+        // Post-snap background maintenance only needs to flush sidecar CF memtables to SSTs:
+        // `complete_pivot_installation` already fsynced EthrexDB + sidecar WAL at the pivot, so
+        // avoiding `ckpt_lock` / `pub_fence` / `checkpoint_through` keeps live catchup blocks and
+        // live checkpointing completely uncontended.
+        self.history.flush_cancellable(cancel)
+    }
+
+    fn flush_for_shutdown(&self) -> Result<(), StoreError> {
+        // 1. Non-blocking shutdown signal FIRST: permanently close future auto-sflt spawns and
+        //    request cooperative cancellation of any active build WITHOUT delaying the
+        //    authoritative canonical durability flush below.
+        self.auto_sflt.signal_shutdown();
+        // 2. Authoritative canonical durability flush runs FIRST so a container SIGKILL deadline
+        //    can never lose canonical state while waiting on an optional `.sflt` accelerator.
+        //    On graceful SIGTERM/SIGINT shutdown, seal through the exact canonical tip so restarts
+        //    resume with a 0-block gap (< 3s).
+        let started = std::time::Instant::now();
+        let res = self.flush_or_checkpoint_canonical(None, true);
+        let store = self.state_store();
+        let db = store.database();
+        // 3. Reap any cancelled background builder AFTER canonical state is already durable.
+        self.auto_sflt.join_after_shutdown();
+        // 4. If an L3-hot `.sflt` filter is already attached in memory and the canonical flush
+        //    succeeded, persist the sidecar bound to the exact final durable head so the next
+        //    restart reloads it in ~15 ms with zero rebuild.
+        if res.is_ok() && self.auto_sflt.is_enabled() && db.storage_filter_stats().is_some() {
+            let live_sflt_path = default_sflt_path(&self.dir.join(ETHREXDB_STATE_FILENAME));
+            save_sflt_best_effort(db, &live_sflt_path);
+        }
+        // 5. Best-effort persistence of hot `S3FifoPageCache` page hints so restarts rehydrate
+        //    the hot working set at NVMe speed in seconds instead of a 1–2 hour cold ramp.
+        if res.is_ok() {
+            let cap_frames = db.cache_stats().capacity_frames;
+            let max_save_pages = (cap_frames / 2).min(2_097_152);
+            if max_save_pages > 0 {
+                let hints_path =
+                    ethrexdb::default_hot_pages_path(&self.dir.join(ETHREXDB_STATE_FILENAME));
+                match db.save_hot_page_hints(&hints_path, max_save_pages) {
+                    Ok(saved) if saved > 0 => {
+                        info!(
+                            saved_pages = saved,
+                            path = %hints_path.display(),
+                            "Saved EthrexDB hot-page cache hints on graceful shutdown"
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        warn!(
+                            error = %err,
+                            path = %hints_path.display(),
+                            "Failed to save EthrexDB hot-page cache hints on shutdown (non-fatal)"
+                        );
+                    }
+                }
+            }
+        }
+        let head = db.head_block();
+        let durable = db.durable_head().block;
+        info!(
+            head_block = head.number,
+            durable_block = durable.number,
+            durable_hash = %durable.hash,
+            lag_blocks = head.number.saturating_sub(durable.number),
+            duration_ms = started.elapsed().as_millis() as u64,
+            ok = res.is_ok(),
+            "EthrexDB graceful shutdown checkpoint flush completed"
+        );
+        res
+    }
+
+    fn compact_all_cfs(&self) -> Result<(), StoreError> {
+        self.flush()?;
+        self.history.compact_all_cfs()
+    }
+
+    fn db_stats(&self) -> Option<RocksDbStats> {
+        self.history.db_stats()
+    }
+
+    fn block_cache_usage_and_capacity(&self) -> Option<(u64, u64)> {
+        self.history.block_cache_usage_and_capacity()
+    }
+
+    fn hot_sst_filter_probe_keys(
+        &self,
+        tables: &[&'static str],
+        max_keys: usize,
+        should_stop: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Vec<SstFilterProbe>, StoreError> {
+        let cold_tables: Vec<&'static str> = tables
+            .iter()
+            .copied()
+            .filter(|t| !is_ethrexdb_state_table(t))
+            .collect();
+        if cold_tables.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.history
+            .hot_sst_filter_probe_keys(&cold_tables, max_keys, should_stop)
+    }
+
+    fn warm_hot_pages_cancellable(
+        &self,
+        max_bytes: usize,
+        cancel: &std::sync::atomic::AtomicBool,
+        on_batch_yield: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<(usize, usize, bool)>, StoreError> {
+        let store = self.state_store();
+        let db = store.database();
+        // Never allow background warming to fill more than half of the live page cache,
+        // preserving >= 50% headroom for incoming foreground blocks across every RAM tier.
+        let cache_stats = db.cache_stats();
+        let target_frames = cache_stats.capacity_frames / 2;
+        let remaining_frames = target_frames.saturating_sub(cache_stats.resident_frames);
+        let effective_max_bytes = max_bytes.min(remaining_frames.saturating_mul(4096));
+        if effective_max_bytes < 4096 {
+            return Ok(Some((0, 0, false)));
+        }
+        let hints_path = ethrexdb::default_hot_pages_path(&self.dir.join(ETHREXDB_STATE_FILENAME));
+        let stats = db
+            .warm_cache_from_hints_with_yield(
+                &hints_path,
+                effective_max_bytes,
+                cancel,
+                on_batch_yield,
+            )
+            .map_err(|e| StoreError::Custom(format!("ethrexdb warm_cache_from_hints: {e}")))?;
+        Ok(Some((
+            stats.pages_admitted,
+            stats.pages_already_cached,
+            stats.stopped_early,
+        )))
+    }
+}
+
+#[derive(Default)]
+struct V2SessionDelta {
+    removed: bool,
+    was_removed_earlier: bool,
+    wiped: bool,
+    info: Option<AccountState>,
+    slots: FxHashMap<SlotHash, Option<DbU256>>,
+    pending_wiped: bool,
+    pending_slots: Vec<(SlotHash, Option<DbU256>)>,
+    in_wave: bool,
+    prefetched_acct: bool,
+    spec_submits: u32,
+    acct_spec_submits: u32,
+}
+
+type V2ContractSpecJob = (
+    AccountHash,
+    Option<AccountState>,
+    bool,
+    Vec<(SlotHash, Option<DbU256>)>,
+);
+
+struct EthrexDbV2Session<'a> {
+    fence_guard: FenceSharedGuard,
+    state_store: Arc<EthrexStateStore>,
+    session: V2BlockCommitSession<'a>,
+    parent: BlockId,
+    block_number: u64,
+    block_hash: H256,
+    per_acct: FxHashMap<AccountHash, V2SessionDelta>,
+    /// Per-session Keccak caches avoiding redundant `hash_address` / `hash_slot` recomputation
+    /// across hot contracts (Coinbase/USDT/USDC/WETH/pools) and common storage slots across
+    /// ~100+ streamed batches per block.
+    addr_hash_cache: ethrex_common::seeded_hash::SeededHashMap<ethrex_common::Address, AccountHash>,
+    slot_hash_cache: ethrex_common::seeded_hash::SeededHashMap<ethrex_common::H256, SlotHash>,
+    order: Vec<AccountHash>,
+    wave_dirty: Vec<AccountHash>,
+    batch_accts: Vec<AccountHash>,
+    batch_wave_slots: Vec<(AccountHash, SlotHash)>,
+    batch_acct_deltas: Vec<(AccountHash, Option<AccountState>)>,
+    batch_spec_jobs: Vec<V2ContractSpecJob>,
+    /// Pre-materialized [`FlatBlockUpdate`] built in pure memory by [`Self::prepare_finish`]
+    /// while overlapping with Core-0 post-execution validation before `v2_commit_gate`.
+    prepared_update: Option<FlatBlockUpdate>,
+    io_mode: EthrexDbIoMode,
+    ira_cold_recommended: Arc<std::sync::atomic::AtomicBool>,
+    ira_prev_cache_misses: Arc<AtomicU64>,
+    ira_buffered_slow_point_reads: Arc<AtomicU64>,
+    ira_buffered_prep_us: Arc<AtomicU64>,
+    auto_sflt: Arc<AutoSfltCoordinator>,
+}
+
+impl EthrexDbV2Session<'_> {
+    fn ingest_compact_batch(&mut self, batch: &ethrex_common::types::CompactAccountUpdateBatch) {
+        assert!(
+            self.prepared_update.is_none(),
+            "ingest_compact_batch called after prepare_finish"
+        );
+        if batch.is_empty() {
+            return;
+        }
+
+        for upd in &batch.accounts {
+            let acct_hash = *self
+                .addr_hash_cache
+                .entry(upd.address)
+                .or_insert_with(|| hash_address(&upd.address.0));
+            let delta = self.per_acct.entry(acct_hash).or_insert_with(|| {
+                self.order.push(acct_hash);
+                V2SessionDelta::default()
+            });
+            if !delta.in_wave {
+                delta.in_wave = true;
+                self.wave_dirty.push(acct_hash);
+            }
+
+            if upd.removed {
+                delta.removed = true;
+                delta.was_removed_earlier = true;
+                delta.wiped = true;
+                delta.info = None;
+                delta.slots.clear();
+                delta.pending_wiped = false;
+                delta.pending_slots.clear();
+                continue;
+            }
+
+            if delta.removed {
+                delta.removed = false;
+            }
+
+            if upd.removed_storage {
+                delta.wiped = true;
+                delta.slots.clear();
+                delta.pending_wiped = true;
+                delta.pending_slots.clear();
+            }
+
+            if let Some(ref info) = upd.info {
+                delta.info = Some(convert_info_to_db(info));
+            } else if delta.was_removed_earlier && delta.info.is_none() {
+                // Match `collapse_account_updates_to_flat` and `store.rs`: any non-removed update
+                // following an earlier removal in the same block starts from default AccountState.
+                delta.info = Some(AccountState::default());
+            }
+
+            for &(raw_slot, val) in batch.storage_slice(upd) {
+                let slot_hash = *self
+                    .slot_hash_cache
+                    .entry(raw_slot)
+                    .or_insert_with(|| hash_slot(&raw_slot.0));
+                let opt = if val.is_zero() {
+                    None
+                } else {
+                    Some(convert_u256_to_db(val))
+                };
+                delta.slots.insert(slot_hash, opt);
+                delta.pending_slots.push((slot_hash, opt));
+            }
+        }
+    }
+
+    fn build_flat_block_update(&mut self) -> FlatBlockUpdate {
+        let order = std::mem::take(&mut self.order);
+        let mut accounts: Vec<(AccountHash, Option<AccountState>)> =
+            Vec::with_capacity(order.len());
+        let mut storage = Vec::new();
+        let mut wiped_storages: Vec<AccountHash> = Vec::new();
+
+        for acct_hash in order {
+            let Some(delta) = self.per_acct.remove(&acct_hash) else {
+                continue;
+            };
+            if delta.removed {
+                accounts.push((acct_hash, None));
+                wiped_storages.push(acct_hash);
+                continue;
+            }
+            if delta.wiped {
+                wiped_storages.push(acct_hash);
+            }
+            if let Some(st) = delta.info {
+                accounts.push((acct_hash, Some(st)));
+            }
+            if !delta.slots.is_empty() {
+                storage.push((acct_hash, delta.slots.into_iter().collect()));
+            }
+        }
+
+        // Free ingestion-only scratch allocations before `session.finish()` so they do not hold
+        // heap memory during post-gate merkleization.
+        let _ = std::mem::take(&mut self.wave_dirty);
+        let _ = std::mem::take(&mut self.addr_hash_cache);
+        let _ = std::mem::take(&mut self.slot_hash_cache);
+
+        FlatBlockUpdate {
+            parent: self.parent,
+            block_number: self.block_number,
+            block_hash: self.block_hash,
+            accounts,
+            storage,
+            wiped_storages,
+        }
+    }
+    fn flush_wave(&mut self) {
+        if self.wave_dirty.is_empty() {
+            return;
+        }
+        self.batch_accts.clear();
+        self.batch_wave_slots.clear();
+        self.batch_acct_deltas.clear();
+        self.batch_spec_jobs.clear();
+
+        for i in 0..self.wave_dirty.len() {
+            let acct_hash = self.wave_dirty[i];
+            let Some(delta) = self.per_acct.get_mut(&acct_hash) else {
+                continue;
+            };
+            delta.in_wave = false;
+            if !delta.prefetched_acct {
+                delta.prefetched_acct = true;
+                self.batch_accts.push(acct_hash);
+            }
+
+            if delta.removed {
+                delta.pending_slots.clear();
+                delta.pending_wiped = false;
+                if delta.acct_spec_submits < DEFAULT_V2_MAX_ACCT_SUBMITS {
+                    self.batch_acct_deltas.push((acct_hash, None));
+                    delta.acct_spec_submits += 1;
+                }
+                continue;
+            }
+
+            let storage_touched_wave = delta.pending_wiped || !delta.pending_slots.is_empty();
+            if !delta.was_removed_earlier && !delta.pending_wiped {
+                for &(slot_hash, _) in &delta.pending_slots {
+                    self.batch_wave_slots.push((acct_hash, slot_hash));
+                }
+            }
+
+            if storage_touched_wave {
+                let can_spec =
+                    !delta.was_removed_earlier && delta.spec_submits < DEFAULT_V2_MAX_SPEC_SUBMITS;
+                let pending_wiped = std::mem::take(&mut delta.pending_wiped);
+                let pending_slots = std::mem::take(&mut delta.pending_slots);
+
+                if can_spec {
+                    // Milestone 29: NEVER call synchronous `self.state_snap.account(acct_hash)` on Core 0!
+                    // When `delta.info` is None, dispatch via `submit_contract_storage_overlap_owned`
+                    // so `V2WorkerPool` resolves parent off Core 0.
+                    self.batch_spec_jobs.push((
+                        acct_hash,
+                        delta.info,
+                        pending_wiped,
+                        pending_slots,
+                    ));
+                    delta.spec_submits += 1;
+                }
+            } else if delta.wiped || !delta.slots.is_empty() {
+                // Account had storage mutated earlier in this block; re-submit via
+                // `submit_contract_update_owned` (empty incremental slots) so its cumulative
+                // `staged_slots` and updated account header stay synchronized.
+                if !delta.was_removed_earlier
+                    && delta.spec_submits < DEFAULT_V2_MAX_SPEC_SUBMITS
+                    && let Some(st) = delta.info
+                {
+                    self.batch_spec_jobs
+                        .push((acct_hash, Some(st), false, Vec::new()));
+                    delta.spec_submits += 1;
+                }
+            } else if delta.acct_spec_submits < DEFAULT_V2_MAX_ACCT_SUBMITS
+                && let Some(st) = delta.info
+            {
+                self.batch_acct_deltas.push((acct_hash, Some(st)));
+                delta.acct_spec_submits += 1;
+            }
+        }
+        self.wave_dirty.clear();
+
+        // 1. M20 slot-guided unified `merkle_root` + `physical_root` warming on `V2PrefetchActor`
+        //    (covers newly touched accounts AND all mutated `(acct, slot)` pairs in ONE wave!).
+        if !self.batch_accts.is_empty() || !self.batch_wave_slots.is_empty() {
+            let accts = std::mem::take(&mut self.batch_accts);
+            let slots = std::mem::take(&mut self.batch_wave_slots);
+            self.session.prefetch_touched_with_slots_owned(accts, slots);
+        }
+        // 2. Dispatch speculative D=4/D=3 state sub-bucket hashing across the 4 disjoint
+        //    M17 `V2SessionActor` shards (coalesced wave hits M17's `>= 4` batch `io_uring` path!).
+        if !self.batch_acct_deltas.is_empty() {
+            let deltas = std::mem::take(&mut self.batch_acct_deltas);
+            self.session.submit_account_deltas_owned(deltas);
+        }
+        // 3. Dispatch speculative per-contract storage_root (parallel D=1 nibble fanout + O(1)
+        //    untouched nibble reuse!) + D=4/D=3 state sub-bucket continuation!
+        for (acct_hash, acct_state_opt, wiped, slots) in self.batch_spec_jobs.drain(..) {
+            if let Some(acct_state) = acct_state_opt {
+                self.session.submit_contract_update_owned(
+                    acct_hash,
+                    Some(acct_state),
+                    slots,
+                    wiped,
+                );
+            } else {
+                self.session
+                    .submit_contract_storage_overlap_owned(acct_hash, slots, wiped);
+            }
+        }
+    }
+}
+
+struct EthrexDbV2PrefetchHandle(EthrexSessionPrefetchHandle);
+
+impl InlineMerkleV2PrefetchHandle for EthrexDbV2PrefetchHandle {
+    #[inline]
+    fn submit_wave1_hashed_hints(&self, accounts: Vec<[u8; 32]>, slots: Vec<([u8; 32], [u8; 32])>) {
+        if self.0.is_cancelled() || (accounts.is_empty() && slots.is_empty()) {
+            return;
+        }
+        let accts: Vec<AccountHash> = accounts.into_iter().map(|a| AccountHash(H256(a))).collect();
+        let slts: Vec<(AccountHash, SlotHash)> = slots
+            .into_iter()
+            .map(|(a, s)| (AccountHash(H256(a)), SlotHash(H256(s))))
+            .collect();
+        self.0.submit_wave1_hashed_hints(accts, slts);
+    }
+
+    #[inline]
+    fn is_cancelled(&self) -> bool {
+        self.0.is_cancelled()
+    }
+}
+
+impl InlineMerkleV2Session for EthrexDbV2Session<'_> {
+    fn prefetch_handle(&self) -> Option<Arc<dyn InlineMerkleV2PrefetchHandle>> {
+        Some(Arc::new(EthrexDbV2PrefetchHandle(
+            EthrexSessionPrefetchHandle::new(self.session.prefetch_handle()),
+        )))
+    }
+
+    fn push_updates(&mut self, updates: &[ethrex_common::types::AccountUpdate]) {
+        assert!(
+            self.prepared_update.is_none(),
+            "push_updates called after prepare_finish"
+        );
+        if updates.is_empty() {
+            return;
+        }
+
+        for upd in updates {
+            let acct_hash = *self
+                .addr_hash_cache
+                .entry(upd.address)
+                .or_insert_with(|| hash_address(&upd.address.0));
+            let delta = self.per_acct.entry(acct_hash).or_insert_with(|| {
+                self.order.push(acct_hash);
+                V2SessionDelta::default()
+            });
+            if !delta.in_wave {
+                delta.in_wave = true;
+                self.wave_dirty.push(acct_hash);
+            }
+
+            if upd.removed {
+                delta.removed = true;
+                delta.was_removed_earlier = true;
+                delta.wiped = true;
+                delta.info = None;
+                delta.slots.clear();
+                delta.pending_wiped = false;
+                delta.pending_slots.clear();
+                continue;
+            }
+
+            if delta.removed {
+                delta.removed = false;
+            }
+
+            if upd.removed_storage {
+                delta.wiped = true;
+                delta.slots.clear();
+                delta.pending_wiped = true;
+                delta.pending_slots.clear();
+            }
+
+            if let Some(ref info) = upd.info {
+                delta.info = Some(convert_info_to_db(info));
+            } else if delta.was_removed_earlier && delta.info.is_none() {
+                // Match `collapse_account_updates_to_flat` and `store.rs`: any non-removed update
+                // following an earlier removal in the same block starts from default AccountState.
+                delta.info = Some(AccountState::default());
+            }
+
+            for (&raw_slot, &val) in &upd.added_storage {
+                let slot_hash = *self
+                    .slot_hash_cache
+                    .entry(raw_slot)
+                    .or_insert_with(|| hash_slot(&raw_slot.0));
+                let opt = if val.is_zero() {
+                    None
+                } else {
+                    Some(convert_u256_to_db(val))
+                };
+                delta.slots.insert(slot_hash, opt);
+                delta.pending_slots.push((slot_hash, opt));
+            }
+        }
+
+        self.flush_wave();
+    }
+
+    fn push_compact_batch(&mut self, batch: &ethrex_common::types::CompactAccountUpdateBatch) {
+        assert!(
+            self.prepared_update.is_none(),
+            "push_compact_batch called after prepare_finish"
+        );
+        if batch.is_empty() {
+            return;
+        }
+        self.ingest_compact_batch(batch);
+        self.flush_wave();
+    }
+
+    fn push_compact_batch_buffered(
+        &mut self,
+        batch: &ethrex_common::types::CompactAccountUpdateBatch,
+    ) {
+        self.ingest_compact_batch(batch);
+    }
+
+    fn flush_buffered_wave(&mut self) {
+        assert!(
+            self.prepared_update.is_none(),
+            "flush_buffered_wave called after prepare_finish"
+        );
+        self.flush_wave();
+    }
+
+    fn prepare_finish(&mut self) {
+        if self.prepared_update.is_none() {
+            self.prepared_update = Some(self.build_flat_block_update());
+        }
+    }
+
+    fn finish(mut self: Box<Self>) -> Result<V2CommitOutput, StoreError> {
+        self.fence_guard.verify_current()?;
+        let update = self
+            .prepared_update
+            .take()
+            .unwrap_or_else(|| self.build_flat_block_update());
+
+        let receipt = self.session.finish(update).map_err(map_db_err)?;
+
+        let fast_cpus = ethrex_common::utils::effective_fast_cpus();
+        let slow_points = self
+            .ira_buffered_slow_point_reads
+            .swap(0, Ordering::Relaxed);
+        let prep_us = self.ira_buffered_prep_us.swap(0, Ordering::Relaxed);
+        if ira_cold_admission_eligible_for(self.io_mode, fast_cpus) {
+            let cur_misses = self.state_store.database().cache_stats().misses;
+            let prev = self
+                .ira_prev_cache_misses
+                .swap(cur_misses, Ordering::Relaxed);
+            let delta = cur_misses.saturating_sub(prev);
+            let prev_rec = self.ira_cold_recommended.load(Ordering::Relaxed);
+            let next_rec = next_ira_cold_recommended(
+                self.io_mode,
+                fast_cpus,
+                prev_rec,
+                delta,
+                slow_points,
+                prep_us,
+            );
+            self.ira_cold_recommended.store(next_rec, Ordering::Relaxed);
+        }
+
+        if std::env::var_os("ETHREXDB_M28_TELEMETRY").is_some() {
+            let t = &receipt.session_telemetry;
+            eprintln!(
+                "[M28_TELEM] blk={} b={}/{} bp={} stor={}/{} sn={} stor_d2_hits={} stor_d3_splits={} prom={} drop={} sup={} cvar_us={} parent_us={} v4w_us={} v4p_us={} v4w_k={} coloc_us={} coloc_k={} stor_m_us={} stor_p_us={} state_m_us={} pub_us={}",
+                self.block_number,
+                t.b_ready,
+                t.b_total,
+                t.b_partial_hits,
+                t.stor_ready,
+                t.stor_total,
+                t.stor_nibble_hits,
+                t.stor_d2_hits,
+                t.stor_d3_splits,
+                t.spec_promoted,
+                t.spec_dropped,
+                t.spec_superseded,
+                t.cvar_us,
+                t.parent_us,
+                t.v4_wave_us,
+                t.v4_prep_us,
+                t.v4_wave_keys,
+                t.coloc_us,
+                t.coloc_keys,
+                t.stor_merkle_us,
+                t.stor_pref_us,
+                t.state_merkle_us,
+                t.publish_us,
+            );
+        }
+
+        let commit_gen = self.fence_guard.generation;
+        let state_root = ethrex_common::H256::from(receipt.state_root.0);
+        let updated_storage_roots = receipt
+            .updated_storage_roots
+            .into_iter()
+            .map(|(a, r)| {
+                (
+                    ethrex_common::H256::from(a.0.0),
+                    ethrex_common::H256::from(r.0),
+                )
+            })
+            .collect();
+        drop(self.fence_guard);
+        self.auto_sflt.on_live_commit(&self.state_store, commit_gen);
+        Ok((
+            state_root,
+            updated_storage_roots,
+            receipt.dirty_state_buckets,
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::BulkSlotIter;
+    use ethrex_common::types::{AccountInfo, AccountUpdate};
+    use ethrex_common::{Address, U256 as CommonU256};
+
+    struct MapSlotOpener {
+        slots: HashMap<ethrex_common::H256, Vec<(ethrex_common::H256, CommonU256)>>,
+    }
+
+    impl FlatStateSlotOpener for MapSlotOpener {
+        fn open_slots<'a>(
+            &'a self,
+            account_hash: ethrex_common::H256,
+        ) -> Result<BulkSlotIter<'a>, StoreError> {
+            let list = self.slots.get(&account_hash).cloned().unwrap_or_default();
+            Ok(Box::new(list.into_iter().map(Ok)))
+        }
+    }
+
+    fn make_update(
+        address: Address,
+        info: Option<AccountInfo>,
+        slots: &[(ethrex_common::H256, CommonU256)],
+        removed_storage: bool,
+    ) -> AccountUpdate {
+        let mut upd = AccountUpdate::new(address);
+        upd.info = info;
+        upd.removed_storage = removed_storage;
+        for &(k, v) in slots {
+            upd.added_storage.insert(k, v);
+        }
+        upd
+    }
+
+    type SampleBulkEntry = (
+        Address,
+        ethrex_common::H256,
+        ethrex_common::H256,
+        CommonU256,
+    );
+    type SampleBulkAccounts = (
+        Vec<(ethrex_common::H256, ethrex_common::types::AccountState)>,
+        MapSlotOpener,
+        Vec<SampleBulkEntry>,
+    );
+
+    fn sample_bulk_accounts() -> SampleBulkAccounts {
+        let mut raw_accts = Vec::new();
+        let mut slot_map: HashMap<ethrex_common::H256, Vec<(ethrex_common::H256, CommonU256)>> =
+            HashMap::new();
+        let mut samples = Vec::new();
+        for i in 1u8..=8 {
+            let addr = Address::from_slice(&[i; 20]);
+            let acct_hash = ethrex_common::H256::from(hash_address(&addr.0).0.0);
+            let mut acct_slots = Vec::new();
+            for s in 1u8..=4 {
+                let raw_slot = ethrex_common::H256::from([i.wrapping_mul(17) ^ s; 32]);
+                let slot_hash = ethrex_common::H256::from(hash_slot(&raw_slot.0).0.0);
+                let val = CommonU256::from((u64::from(i) << 8) + u64::from(s));
+                acct_slots.push((slot_hash, val));
+                samples.push((addr, acct_hash, raw_slot, val));
+            }
+            acct_slots.sort_by_key(|(k, _)| *k);
+            slot_map.insert(acct_hash, acct_slots);
+            raw_accts.push((
+                acct_hash,
+                ethrex_common::types::AccountState {
+                    nonce: u64::from(i),
+                    balance: CommonU256::from(u64::from(i) * 1_000_000),
+                    storage_root: ethrex_common::H256::from(EMPTY_TRIE_HASH.0),
+                    code_hash: ethrex_common::H256::from(ethrexdb::EMPTY_KECCAK_HASH.0),
+                },
+            ));
+        }
+        raw_accts.sort_by_key(|(k, _)| *k);
+        (raw_accts, MapSlotOpener { slots: slot_map }, samples)
+    }
+
+    #[test]
+    fn bulk_activation_and_reopen_auto_attach_lidx_and_bound_sflt() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend =
+            EthrexDbHybridBackend::open(dir.path(), 32 * 1024 * 1024).expect("open fresh hybrid");
+        assert!(backend.is_inline_merkle_v2());
+        assert!(
+            backend.leaf_directory_stats().is_none(),
+            "empty genesis DB should not build a 0-leaf .lidx"
+        );
+
+        let (accts, slot_opener, samples) = sample_bulk_accounts();
+        let pivot_hash = ethrex_common::H256::from([0xAA; 32]);
+        let pivot_root = backend
+            .bulk_load_inline_merkle_v2(
+                100,
+                pivot_hash,
+                None,
+                true,
+                Box::new(accts.iter().cloned().map(Ok)),
+                &slot_opener,
+            )
+            .expect("bulk load format v6");
+
+        // 1. Immediately after Snap Sync pivot activation, `.lidx` is attached AND saved to disk!
+        let lidx_stats = backend
+            .leaf_directory_stats()
+            .expect(".lidx must be automatically attached immediately after bulk activation");
+        assert!(lidx_stats.leaf_count > 0);
+        let state_path = dir.path().join(ETHREXDB_STATE_FILENAME);
+        let lidx_path = default_lidx_path(&state_path);
+        assert!(
+            lidx_path.exists(),
+            ".lidx sidecar should be persisted alongside ethrexdb.dat"
+        );
+
+        // 2. Verify reads, cryptographic MPT proofs, and Merkle verification with `.lidx` attached.
+        assert_eq!(
+            backend
+                .verify_inline_merkle_v2()
+                .expect("verify_inline_merkle_v2"),
+            Some(pivot_root)
+        );
+        let snap = backend
+            .state_store()
+            .database()
+            .begin_read(At::Head)
+            .expect("begin_read");
+        for &(addr, acct_hash, raw_slot, expected_val) in &samples {
+            let db_acct = AccountHash(H256(acct_hash.0));
+            let db_slot = hash_slot(&raw_slot.0);
+            let got = snap
+                .get_storage_direct(db_acct, db_slot)
+                .expect("get_storage_direct");
+            assert_eq!(got, Some(convert_u256_to_db(expected_val).0));
+            let proof = snap
+                .get_proof_v6(db_acct, &[db_slot])
+                .expect("get_proof_v6 with .lidx active");
+            assert!(proof.state.is_some(), "account {addr:?} must be proven");
+            let verified = ethrexdb::verify_mpt_proof(
+                H256(pivot_root.0),
+                &NibblePath::from_h256(&db_acct.0),
+                &proof.account_proof,
+            )
+            .expect("verify_mpt_proof");
+            assert!(verified.is_some(), "MPT proof for {addr:?} must verify");
+        }
+        drop(snap);
+
+        // 3. Build and save a bound `.sflt` sidecar at the default path so reopen auto-loads it.
+        let sflt_path = default_sflt_path(&state_path);
+        backend
+            .state_store()
+            .database()
+            .build_storage_filter_ribbon(256 * 1024, 7)
+            .expect("build ribbon sflt");
+        assert!(
+            backend
+                .state_store()
+                .database()
+                .save_storage_filter(&sflt_path)
+                .expect("save sflt")
+        );
+        drop(backend);
+
+        // 4. Reopen with existing `.lidx` and `.sflt` -> BOTH load automatically!
+        let backend2 =
+            EthrexDbHybridBackend::open(dir.path(), 32 * 1024 * 1024).expect("reopen hybrid");
+        assert!(
+            backend2.leaf_directory_stats().is_some(),
+            "reopen must load existing bound .lidx"
+        );
+        let sflt_stats = backend2
+            .storage_filter_stats()
+            .expect("reopen must auto-load existing bound .sflt");
+        assert!(sflt_stats.is_ribbon);
+        assert_eq!(sflt_stats.covered_slots, samples.len() as u64);
+
+        // Commit a block on top with both `.lidx` and `.sflt` active!
+        let addr_new = Address::from_slice(&[0x99; 20]);
+        let upd = make_update(
+            addr_new,
+            Some(AccountInfo {
+                nonce: 1,
+                balance: CommonU256::from(42_000u64),
+                code_hash: ethrex_common::H256::from(ethrexdb::EMPTY_KECCAK_HASH.0),
+            }),
+            &[(
+                ethrex_common::H256::from([0x55; 32]),
+                CommonU256::from(777u64),
+            )],
+            false,
+        );
+        let b101_hash = ethrex_common::H256::from([0xBB; 32]);
+        let (b101_root, _, _) = backend2
+            .commit_flat_v2_block(100, pivot_hash, pivot_root, 101, b101_hash, None, &[upd])
+            .expect("commit block 101 with lidx + sflt active");
+        assert_ne!(b101_root, pivot_root);
+        drop(backend2);
+
+        // 5. Delete `.lidx` and corrupt `.sflt`, then reopen -> `.lidx` auto-rebuilds & attaches,
+        //    corrupted `.sflt` fails closed cleanly with zero startup error!
+        remove_file_if_exists(&lidx_path).expect("remove lidx");
+        std::fs::write(&sflt_path, b"corrupt-sflt-bytes").expect("corrupt sflt");
+        let backend3 =
+            EthrexDbHybridBackend::open(dir.path(), 32 * 1024 * 1024).expect("reopen without lidx");
+        if auto_lidx_enabled() {
+            assert!(
+                backend3.leaf_directory_stats().is_some(),
+                "reopen must auto-rebuild .lidx when missing on non-empty Format v6 DB"
+            );
+            assert!(lidx_path.exists(), "rebuilt .lidx must be persisted");
+        }
+        assert!(
+            backend3.storage_filter_stats().is_none(),
+            "corrupted .sflt must fail closed cleanly on open"
+        );
+    }
+
+    #[test]
+    fn preview_flat_v2_state_root_is_non_publishing_and_bit_identical_to_canonical_commit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend =
+            EthrexDbHybridBackend::open(dir.path(), 32 * 1024 * 1024).expect("open hybrid");
+        let (accts, slot_opener, _) = sample_bulk_accounts();
+        let parent_hash = ethrex_common::H256::from([0x10; 32]);
+        let parent_root = backend
+            .bulk_load_inline_merkle_v2(
+                50,
+                parent_hash,
+                None,
+                true,
+                Box::new(accts.iter().cloned().map(Ok)),
+                &slot_opener,
+            )
+            .expect("bulk load parent P");
+
+        let addr_a = Address::from_slice(&[0x01; 20]);
+        let addr_b = Address::from_slice(&[0x02; 20]);
+        let addr_c = Address::from_slice(&[0xCC; 20]);
+
+        // Candidate #1 on parent P: modify existing account A + add storage slot + create C.
+        let cand1_updates = vec![
+            make_update(
+                addr_a,
+                Some(AccountInfo {
+                    nonce: 10,
+                    balance: CommonU256::from(9_999_999u64),
+                    code_hash: ethrex_common::H256::from(ethrexdb::EMPTY_KECCAK_HASH.0),
+                }),
+                &[(
+                    ethrex_common::H256::from([0xA1; 32]),
+                    CommonU256::from(1111u64),
+                )],
+                false,
+            ),
+            make_update(
+                addr_c,
+                Some(AccountInfo {
+                    nonce: 1,
+                    balance: CommonU256::from(500u64),
+                    code_hash: ethrex_common::H256::from(ethrexdb::EMPTY_KECCAK_HASH.0),
+                }),
+                &[],
+                false,
+            ),
+        ];
+
+        // Competing candidate #2 on the exact same parent P: wipe B's storage & write a different slot.
+        let cand2_updates = vec![make_update(
+            addr_b,
+            Some(AccountInfo {
+                nonce: 25,
+                balance: CommonU256::from(7_777_777u64),
+                code_hash: ethrex_common::H256::from(ethrexdb::EMPTY_KECCAK_HASH.0),
+            }),
+            &[(
+                ethrex_common::H256::from([0xB2; 32]),
+                CommonU256::from(2222u64),
+            )],
+            true,
+        )];
+
+        // (1) Preview candidate #1 on P (non-publishing)
+        let preview_root_1 = backend
+            .preview_flat_v2_state_root(50, parent_hash, parent_root, &cand1_updates)
+            .expect("preview candidate 1")
+            .expect("parent P must exist");
+        assert_ne!(preview_root_1, parent_root);
+
+        // (2) Preview competing candidate #2 on the SAME parent P (non-publishing)
+        let preview_root_2 = backend
+            .preview_flat_v2_state_root(50, parent_hash, parent_root, &cand2_updates)
+            .expect("preview candidate 2")
+            .expect("parent P must exist");
+        assert_ne!(preview_root_2, parent_root);
+        assert_ne!(preview_root_2, preview_root_1);
+
+        // (3) Canonical DB MUST be 100% untouched at parent P!
+        assert_eq!(
+            backend.inline_merkle_v2_head_block(),
+            Some((50, parent_hash, parent_root))
+        );
+        let acct_c_hash = hash_address(&addr_c.0);
+        assert!(
+            backend
+                .get_flat_account_typed(&acct_c_hash.0.0)
+                .expect("typed read supported")
+                .expect("read ok")
+                .is_none(),
+            "rejected candidate account C must NEVER appear in canonical DB"
+        );
+        // Empty preview returns exact parent root without mutation.
+        assert_eq!(
+            backend
+                .preview_flat_v2_state_root(50, parent_hash, parent_root, &[])
+                .expect("empty preview"),
+            Some(parent_root)
+        );
+        // Unknown parent returns Ok(None) cleanly.
+        assert_eq!(
+            backend
+                .preview_flat_v2_state_root(
+                    50,
+                    ethrex_common::H256::from([0xFE; 32]),
+                    parent_root,
+                    &cand1_updates,
+                )
+                .expect("unknown parent preview"),
+            None
+        );
+
+        // (4) Commit canonical block B (= candidate #2) on P -> bit-identical state_root!
+        let block_b_hash = ethrex_common::H256::from([0x51; 32]);
+        let (committed_root_b, _, _) = backend
+            .commit_flat_v2_block(
+                50,
+                parent_hash,
+                parent_root,
+                51,
+                block_b_hash,
+                None,
+                &cand2_updates,
+            )
+            .expect("commit canonical block B");
+        assert_eq!(
+            committed_root_b, preview_root_2,
+            "canonical commit state_root MUST be 100% bit-identical to preview state_root"
+        );
+
+        // Even after B is head, previewing candidate #1 against ancestor P in the ring still
+        // returns bit-identical preview_root_1 without moving canonical head away from B!
+        assert_eq!(
+            backend
+                .preview_flat_v2_state_root(50, parent_hash, parent_root, &cand1_updates)
+                .expect("preview on ancestor P"),
+            Some(preview_root_1)
+        );
+        assert_eq!(
+            backend.inline_merkle_v2_head_block(),
+            Some((51, block_b_hash, committed_root_b))
+        );
+
+        // (5) Preview & commit follow-up block B+1 on B -> clean & bit-identical!
+        let preview_root_b_plus_1 = backend
+            .preview_flat_v2_state_root(51, block_b_hash, committed_root_b, &cand1_updates)
+            .expect("preview B+1")
+            .expect("parent B must exist");
+        let block_b1_hash = ethrex_common::H256::from([0x52; 32]);
+        let (committed_root_b1, _, _) = backend
+            .commit_flat_v2_block(
+                51,
+                block_b_hash,
+                committed_root_b,
+                52,
+                block_b1_hash,
+                None,
+                &cand1_updates,
+            )
+            .expect("commit B+1");
+        assert_eq!(committed_root_b1, preview_root_b_plus_1);
+        assert_eq!(
+            backend.inline_merkle_v2_head_block(),
+            Some((52, block_b1_hash, committed_root_b1))
+        );
+    }
+
+    #[test]
+    fn sigma_32g_ram_defaults_cap_ethrexdb_and_flat_caches() {
+        const MIB: usize = 1024 * 1024;
+        const GIB: usize = 1024 * MIB;
+
+        assert_eq!(default_ethrexdb_cache_bytes_for(Some(8 * GIB)), 2 * GIB);
+        assert_eq!(default_ethrexdb_cache_bytes_for(Some(16 * GIB)), 4 * GIB);
+        assert_eq!(default_ethrexdb_cache_bytes_for(Some(32 * GIB)), 4 * GIB);
+        assert_eq!(
+            default_ethrexdb_cache_bytes_for(Some(32 * GIB + 1)),
+            6 * GIB
+        );
+        assert_eq!(
+            default_ethrexdb_cache_bytes_for(Some(48 * GIB - 1)),
+            6 * GIB
+        );
+        assert_eq!(default_ethrexdb_cache_bytes_for(Some(48 * GIB)), 16 * GIB);
+        assert_eq!(default_ethrexdb_cache_bytes_for(Some(64 * GIB)), 16 * GIB);
+        assert_eq!(
+            default_ethrexdb_cache_bytes_for(Some(64 * GIB + 1)),
+            16 * GIB
+        );
+        assert_eq!(default_ethrexdb_cache_bytes_for(Some(96 * GIB)), 16 * GIB);
+        assert_eq!(
+            default_ethrexdb_cache_bytes_for(Some(112 * GIB - 1)),
+            16 * GIB
+        );
+        assert_eq!(default_ethrexdb_cache_bytes_for(Some(112 * GIB)), 24 * GIB);
+        assert_eq!(default_ethrexdb_cache_bytes_for(Some(123 * GIB)), 24 * GIB);
+        assert_eq!(default_ethrexdb_cache_bytes_for(Some(128 * GIB)), 24 * GIB);
+        assert_eq!(default_ethrexdb_cache_bytes_for(Some(256 * GIB)), 24 * GIB);
+        assert_eq!(default_ethrexdb_cache_bytes_for(None), 4 * GIB);
+
+        let small_16g = crate::store::ethrexdb_flat_state_cache_budget_for(Some(16 * GIB));
+        assert_eq!(small_16g.slot_bytes, 384 * MIB);
+        assert_eq!(small_16g.account_bytes, 128 * MIB);
+        let below_28g = crate::store::ethrexdb_flat_state_cache_budget_for(Some(28 * GIB - 1));
+        assert_eq!(below_28g.slot_bytes, 384 * MIB);
+        assert_eq!(below_28g.account_bytes, 128 * MIB);
+        let sigma_28g = crate::store::ethrexdb_flat_state_cache_budget_for(Some(28 * GIB));
+        assert_eq!(sigma_28g.slot_bytes, 768 * MIB);
+        assert_eq!(sigma_28g.account_bytes, 256 * MIB);
+        let sigma_32g = crate::store::ethrexdb_flat_state_cache_budget_for(Some(32 * GIB));
+        assert_eq!(sigma_32g.slot_bytes, 768 * MIB);
+        assert_eq!(sigma_32g.account_bytes, 256 * MIB);
+        let above_32g = crate::store::ethrexdb_flat_state_cache_budget_for(Some(32 * GIB + 1));
+        assert_eq!(above_32g.slot_bytes, 1536 * MIB);
+        assert_eq!(above_32g.account_bytes, 512 * MIB);
+        let below_48g = crate::store::ethrexdb_flat_state_cache_budget_for(Some(48 * GIB - 1));
+        assert_eq!(below_48g.slot_bytes, 1536 * MIB);
+        assert_eq!(below_48g.account_bytes, 512 * MIB);
+        let util_48g = crate::store::ethrexdb_flat_state_cache_budget_for(Some(48 * GIB));
+        assert_eq!(util_48g.slot_bytes, 6 * GIB);
+        assert_eq!(util_48g.account_bytes, 2 * GIB);
+        let util_64g = crate::store::ethrexdb_flat_state_cache_budget_for(Some(64 * GIB));
+        assert_eq!(util_64g.slot_bytes, 6 * GIB);
+        assert_eq!(util_64g.account_bytes, 2 * GIB);
+        let above_64g = crate::store::ethrexdb_flat_state_cache_budget_for(Some(64 * GIB + 1));
+        assert_eq!(above_64g.slot_bytes, 6 * GIB);
+        assert_eq!(above_64g.account_bytes, 2 * GIB);
+        let mid_96g = crate::store::ethrexdb_flat_state_cache_budget_for(Some(96 * GIB));
+        assert_eq!(mid_96g.slot_bytes, 6 * GIB);
+        assert_eq!(mid_96g.account_bytes, 2 * GIB);
+        let below_112g = crate::store::ethrexdb_flat_state_cache_budget_for(Some(112 * GIB - 1));
+        assert_eq!(below_112g.slot_bytes, 6 * GIB);
+        assert_eq!(below_112g.account_bytes, 2 * GIB);
+        let util_112g = crate::store::ethrexdb_flat_state_cache_budget_for(Some(112 * GIB));
+        assert_eq!(util_112g.slot_bytes, 6 * GIB);
+        assert_eq!(util_112g.account_bytes, 2 * GIB);
+        let util_128g = crate::store::ethrexdb_flat_state_cache_budget_for(Some(128 * GIB));
+        assert_eq!(util_128g.slot_bytes, 6 * GIB);
+        assert_eq!(util_128g.account_bytes, 2 * GIB);
+        let unknown_flat = crate::store::ethrexdb_flat_state_cache_budget_for(None);
+        assert_eq!(unknown_flat.slot_bytes, 384 * MIB);
+        assert_eq!(unknown_flat.account_bytes, 128 * MIB);
+
+        // Monotonicity across every memory tier.
+        let ordered_mems = [
+            8 * GIB,
+            16 * GIB,
+            28 * GIB - 1,
+            28 * GIB,
+            32 * GIB,
+            32 * GIB + 1,
+            48 * GIB - 1,
+            48 * GIB,
+            64 * GIB,
+            64 * GIB + 1,
+            96 * GIB,
+            112 * GIB - 1,
+            112 * GIB,
+            128 * GIB,
+            256 * GIB,
+        ];
+        for pair in ordered_mems.windows(2) {
+            assert!(
+                default_ethrexdb_cache_bytes_for(Some(pair[0]))
+                    <= default_ethrexdb_cache_bytes_for(Some(pair[1])),
+                "page cache must be monotonic: {} -> {}",
+                pair[0],
+                pair[1]
+            );
+            let a = crate::store::ethrexdb_flat_state_cache_budget_for(Some(pair[0]));
+            let b = crate::store::ethrexdb_flat_state_cache_budget_for(Some(pair[1]));
+            assert!(a.slot_bytes <= b.slot_bytes);
+            assert!(a.account_bytes <= b.account_bytes);
+        }
+    }
+
+    #[test]
+    fn rocksdb_backend_refuses_existing_ethrexdb_hybrid_datadir() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        {
+            let store =
+                crate::Store::new(dir.path(), crate::EngineType::EthrexDbHybrid).expect("open v2");
+            assert!(store.is_inline_merkle_v2());
+        }
+        assert!(dir.path().join(ETHREXDB_STATE_FILENAME).exists());
+        let err = crate::Store::new(dir.path(), crate::EngineType::RocksDB)
+            .expect_err("RocksDB must refuse opening an existing ethrexdb.dat datadir");
+        assert!(
+            err.to_string().contains("ethrexdb.dat"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn code_slab_serves_account_code_metadata_with_rocksdb_fallback() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend = EthrexDbHybridBackend::open_with_code_slab_env(
+            dir.path(),
+            16 * 1024 * 1024,
+            Some("1".to_string()),
+            None,
+        )
+        .expect("open hybrid backend with code slab");
+
+        // 1. Code written ONLY to CodeSlab (no ACCOUNT_CODE_METADATA row in RocksDB) must be
+        //    served via `StorageBackend` pinned metadata lookups (the `Store::get_code_metadata` path).
+        let slab_code =
+            ethrex_common::Bytes::from_static(b"\x60\x2a\x60\x00\x52\x60\x20\x60\x00\xf3");
+        let slab_hash = ethrex_common::utils::keccak(&slab_code);
+        let mut tx = backend.begin_write().expect("begin_write");
+        tx.put(
+            ACCOUNT_CODES,
+            slab_hash.as_bytes(),
+            &slab_code.encode_to_vec(),
+        )
+        .expect("put slab code");
+        tx.commit().expect("commit slab code");
+
+        let expected_slab_len = (slab_code.len() as u64).to_be_bytes();
+        let mut seen_backend = None;
+        assert!(
+            backend
+                .get_pinned_with(ACCOUNT_CODE_METADATA, slab_hash.as_bytes(), &mut |b| {
+                    seen_backend = Some(b.to_vec());
+                })
+                .expect("backend get_pinned_with")
+        );
+        assert_eq!(seen_backend.as_deref(), Some(expected_slab_len.as_slice()));
+
+        // `get_pinned_no_cache_with` must not populate CodeSlab's cache on metadata lookups;
+        // a slab-only code without a RocksDB metadata row returns `false` on the no-cache path.
+        assert!(
+            !backend
+                .get_pinned_no_cache_with(ACCOUNT_CODE_METADATA, slab_hash.as_bytes(), &mut |_| {})
+                .expect("backend get_pinned_no_cache_with")
+        );
+
+        // 1b. Empty code (len == 0) and EIP-7702 delegation indicator (0xef0100 || 20B addr, len == 23)
+        //     must report exact raw lengths via `ACCOUNT_CODE_METADATA`.
+        let empty_hash = *ethrex_common::constants::EMPTY_KECCAK_HASH;
+        let mut seen_empty = None;
+        assert!(
+            backend
+                .get_pinned_with(ACCOUNT_CODE_METADATA, empty_hash.as_bytes(), &mut |b| {
+                    seen_empty = Some(b.to_vec());
+                })
+                .expect("backend empty code metadata")
+        );
+        assert_eq!(seen_empty.as_deref(), Some(0u64.to_be_bytes().as_slice()));
+
+        let mut eip7702_bytes = Vec::with_capacity(23);
+        eip7702_bytes.extend_from_slice(&[0xef, 0x01, 0x00]);
+        eip7702_bytes.extend_from_slice(&[0x42u8; 20]);
+        let eip7702_code = ethrex_common::Bytes::from(eip7702_bytes);
+        let eip7702_hash = ethrex_common::utils::keccak(&eip7702_code);
+        let mut tx_7702 = backend.begin_write().expect("begin_write 7702");
+        tx_7702
+            .put(
+                ACCOUNT_CODES,
+                eip7702_hash.as_bytes(),
+                &eip7702_code.encode_to_vec(),
+            )
+            .expect("put 7702 code");
+        tx_7702.commit().expect("commit 7702 code");
+        let mut seen_7702 = None;
+        assert!(
+            backend
+                .get_pinned_with(ACCOUNT_CODE_METADATA, eip7702_hash.as_bytes(), &mut |b| {
+                    seen_7702 = Some(b.to_vec());
+                })
+                .expect("backend 7702 metadata")
+        );
+        assert_eq!(seen_7702.as_deref(), Some(23u64.to_be_bytes().as_slice()));
+
+        // 2. Legacy metadata present ONLY in RocksDB (absent from CodeSlab) must still fall back.
+        let legacy_hash = ethrex_common::H256::repeat_byte(0xab);
+        let legacy_len = 1337u64.to_be_bytes();
+        let mut tx2 = backend.begin_write().expect("begin_write legacy");
+        tx2.put(ACCOUNT_CODE_METADATA, legacy_hash.as_bytes(), &legacy_len)
+            .expect("put legacy metadata");
+        tx2.commit().expect("commit legacy metadata");
+
+        let mut seen_legacy = None;
+        assert!(
+            backend
+                .get_pinned_with(ACCOUNT_CODE_METADATA, legacy_hash.as_bytes(), &mut |b| {
+                    seen_legacy = Some(b.to_vec());
+                })
+                .expect("backend legacy fallback")
+        );
+        assert_eq!(seen_legacy.as_deref(), Some(legacy_len.as_slice()));
+
+        let mut seen_legacy_nc = None;
+        assert!(
+            backend
+                .get_pinned_no_cache_with(ACCOUNT_CODE_METADATA, legacy_hash.as_bytes(), &mut |b| {
+                    seen_legacy_nc = Some(b.to_vec());
+                })
+                .expect("backend legacy no-cache fallback")
+        );
+        assert_eq!(seen_legacy_nc.as_deref(), Some(legacy_len.as_slice()));
+
+        // 3. Read views & snapshots serve CodeSlab-owned metadata symmetrically (matching
+        //    `ACCOUNT_CODES` content-addressed semantics) with zero redundant RocksDB writes,
+        //    while legacy-only RocksDB metadata preserves RocksDB MVCC snapshot isolation.
+        let view = backend.begin_read().expect("begin_read");
+        assert_eq!(
+            view.get(ACCOUNT_CODE_METADATA, slab_hash.as_bytes())
+                .expect("view get slab metadata"),
+            Some(expected_slab_len.to_vec())
+        );
+        let mut seen_view = None;
+        assert!(
+            view.get_pinned_with(ACCOUNT_CODE_METADATA, slab_hash.as_bytes(), &mut |b| {
+                seen_view = Some(b.to_vec());
+            })
+            .expect("view get_pinned_with slab metadata")
+        );
+        assert_eq!(seen_view.as_deref(), Some(expected_slab_len.as_slice()));
+        let multi = view.multi_get(
+            ACCOUNT_CODE_METADATA,
+            &[slab_hash.as_bytes(), legacy_hash.as_bytes()],
+        );
+        assert_eq!(
+            multi[0].as_ref().expect("multi[0]"),
+            &Some(expected_slab_len.to_vec())
+        );
+        assert_eq!(
+            multi[1].as_ref().expect("multi[1]"),
+            &Some(legacy_len.to_vec())
+        );
+
+        let snap = backend.begin_snapshot_read().expect("begin_snapshot_read");
+        assert_eq!(
+            snap.get(ACCOUNT_CODE_METADATA, legacy_hash.as_bytes())
+                .expect("snapshot pre-existing legacy metadata"),
+            Some(legacy_len.to_vec())
+        );
+        let post_snap_legacy_hash = ethrex_common::H256::repeat_byte(0xcd);
+        let post_snap_legacy_len = 4242u64.to_be_bytes();
+        let post_snap_code = ethrex_common::Bytes::from_static(b"\x60\x01\x60\x00\xf3");
+        let post_snap_hash = ethrex_common::utils::keccak(&post_snap_code);
+        let mut tx3 = backend.begin_write().expect("begin_write post snap");
+        tx3.put(
+            ACCOUNT_CODES,
+            post_snap_hash.as_bytes(),
+            &post_snap_code.encode_to_vec(),
+        )
+        .expect("put post snap code");
+        tx3.put(
+            ACCOUNT_CODE_METADATA,
+            post_snap_hash.as_bytes(),
+            &(post_snap_code.len() as u64).to_be_bytes(),
+        )
+        .expect("put post snap code metadata");
+        tx3.put(
+            ACCOUNT_CODE_METADATA,
+            post_snap_legacy_hash.as_bytes(),
+            &post_snap_legacy_len,
+        )
+        .expect("put post snap legacy metadata");
+        tx3.commit().expect("commit post snap code");
+        // CodeSlab-owned code must NOT have written a redundant metadata row to RocksDB.
+        assert!(
+            !backend
+                .get_pinned_no_cache_with(
+                    ACCOUNT_CODE_METADATA,
+                    post_snap_hash.as_bytes(),
+                    &mut |_| {}
+                )
+                .expect("no-cache check post_snap_hash")
+        );
+        // Content-addressed CodeSlab metadata is visible via read view (symmetric with ACCOUNT_CODES).
+        assert_eq!(
+            snap.get(ACCOUNT_CODE_METADATA, post_snap_hash.as_bytes())
+                .expect("snapshot CodeSlab metadata lookup"),
+            Some((post_snap_code.len() as u64).to_be_bytes().to_vec())
+        );
+        // Legacy-only RocksDB metadata written after `snap` remains MVCC-isolated.
+        assert_eq!(
+            snap.get(ACCOUNT_CODE_METADATA, post_snap_legacy_hash.as_bytes())
+                .expect("snapshot post-snap legacy metadata lookup"),
+            None
+        );
+    }
+
+    #[test]
+    fn custom_code_slab_checkpoint_reopens_under_live_env() {
+        let dir = tempfile::tempdir().expect("live tempdir");
+        let ext_dir = tempfile::tempdir().expect("ext slab tempdir");
+        let ckpt_dir = tempfile::tempdir().expect("ckpt tempdir");
+        let ext_slab = ext_dir.path().join("live_external.code");
+        let ext_slab_str = ext_slab.to_string_lossy().into_owned();
+
+        let code = ethrex_common::Bytes::from_static(b"\x60\x00\x60\x00\xf3");
+        let code_hash = ethrex_common::utils::keccak(&code);
+
+        let ckpt_path = ckpt_dir.path().join("ckpt_1");
+        let live = EthrexDbHybridBackend::open_with_code_slab_env(
+            dir.path(),
+            16 * 1024 * 1024,
+            Some("1".to_string()),
+            Some(ext_slab_str.clone()),
+        )
+        .expect("open live with external code slab");
+        let mut tx = live.begin_write().expect("begin_write");
+        tx.put(ACCOUNT_CODES, code_hash.as_bytes(), &code.encode_to_vec())
+            .expect("put code");
+        tx.commit().expect("commit code");
+        live.create_checkpoint(&ckpt_path)
+            .expect("create checkpoint");
+
+        // Reopen checkpoint while the live process's ETHREXDB_CODE_SLAB_PATH STILL points to
+        // `ext_slab`! Self-contained `@checkpoint/code.slab` must honor the bundled slab cleanly.
+        let ckpt = EthrexDbHybridBackend::open_with_code_slab_env(
+            &ckpt_path,
+            16 * 1024 * 1024,
+            Some("1".to_string()),
+            Some(ext_slab_str),
+        )
+        .expect("reopen checkpoint under live external ETHREXDB_CODE_SLAB_PATH");
+        let got = ckpt
+            .get_raw_code_typed(code_hash.as_fixed_bytes())
+            .expect("typed read supported")
+            .expect("read ok")
+            .expect("code present in checkpoint slab");
+        assert_eq!(got, code);
+        assert!(ckpt_path.join(ETHREXDB_CODE_FILENAME).exists());
+    }
+
+    #[test]
+    fn committed_descendant_reconciles_stranded_pivot_manifest() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rocks = RocksDBBackend::open(dir.path(), 8 * 1024 * 1024).expect("open rocks");
+        let pivot_hdr = ethrex_common::types::BlockHeader {
+            number: 10,
+            ..Default::default()
+        };
+        let pivot_hash = pivot_hdr.hash();
+        let child_hdr = ethrex_common::types::BlockHeader {
+            number: 11,
+            parent_hash: pivot_hash,
+            ..Default::default()
+        };
+        let child_hash = child_hdr.hash();
+
+        let mut tx = rocks.begin_write().expect("begin_write");
+        tx.put(
+            HEADERS,
+            &pivot_hash.encode_to_vec(),
+            &pivot_hdr.encode_to_vec(),
+        )
+        .unwrap();
+        tx.put(
+            HEADERS,
+            &child_hash.encode_to_vec(),
+            &child_hdr.encode_to_vec(),
+        )
+        .unwrap();
+        tx.put(
+            CANONICAL_BLOCK_HASHES,
+            &10u64.to_le_bytes(),
+            &pivot_hash.encode_to_vec(),
+        )
+        .unwrap();
+        tx.put(
+            CANONICAL_BLOCK_HASHES,
+            &11u64.to_le_bytes(),
+            &child_hash.encode_to_vec(),
+        )
+        .unwrap();
+        tx.put(
+            CHAIN_DATA,
+            &crate::store::chain_data_key(crate::utils::ChainDataIndex::LatestBlockNumber),
+            &11u64.to_le_bytes(),
+        )
+        .unwrap();
+        tx.commit().unwrap();
+
+        let manifest = PivotInstallManifest {
+            phase: "swapped".to_string(),
+            target_block_number: 10,
+            target_block_hash: pivot_hash.0,
+            target_state_root: pivot_hdr.state_root.0,
+            prev_block_number: 0,
+            prev_block_hash: [0u8; 32],
+            prev_state_root: [0u8; 32],
+            has_prev: true,
+            pre_install_rocks_head: None,
+        };
+        std::fs::write(
+            pivot_manifest_path(dir.path()),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(prev_state_path(dir.path()), b"old-prev").unwrap();
+
+        assert!(is_pivot_manifest_committed(&rocks, &manifest).unwrap());
+        assert!(try_reconcile_committed_pivot_manifest(dir.path(), &rocks, None).unwrap());
+        assert!(!pivot_manifest_path(dir.path()).exists());
+        assert!(!prev_state_path(dir.path()).exists());
+    }
+
+    #[test]
+    fn sealed_rollback_floor_blocks_extension_below_failed_checkpoint_target() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let backend = EthrexDbHybridBackend::open(dir.path(), 16 * 1024 * 1024).unwrap();
+        // Commit 3 unsealed blocks (durable stays at 0).
+        let mut parent_root = backend.inline_merkle_v2_head_root().unwrap();
+        let mut parent_hash = ethrex_common::H256::zero();
+        let mut block_ids = Vec::new();
+        for n in 1u64..=3 {
+            let hash = ethrex_common::H256::from_low_u64_be(n + 100);
+            let update = ethrex_common::types::AccountUpdate {
+                address: ethrex_common::Address::from_low_u64_be(n + 1),
+                removed: false,
+                info: Some(ethrex_common::types::AccountInfo {
+                    nonce: n,
+                    balance: ethrex_common::U256::from(1000 * n),
+                    code_hash: *ethrex_common::constants::EMPTY_KECCAK_HASH,
+                }),
+                code: None,
+                added_storage: Default::default(),
+                removed_storage: false,
+            };
+            let (new_root, _, _) = backend
+                .commit_flat_v2_block(n - 1, parent_hash, parent_root, n, hash, None, &[update])
+                .unwrap();
+            block_ids.push((n, hash, new_root));
+            parent_hash = hash;
+            parent_root = new_root;
+        }
+        assert_eq!(backend.inline_merkle_v2_rollback_floor(), Some(0));
+        assert!(backend.inline_merkle_v2_can_extend_block(
+            block_ids[0].0,
+            block_ids[0].1,
+            block_ids[0].2
+        ));
+
+        // Simulate a failed checkpoint whose `seal_through` already sealed through block 2 while
+        // `durable_head` remained at 0.
+        backend.sealed_rollback_floor.fetch_max(2, Ordering::AcqRel);
+        assert_eq!(backend.inline_merkle_v2_rollback_floor(), Some(2));
+        assert!(
+            !backend.inline_merkle_v2_can_extend_block(
+                block_ids[0].0,
+                block_ids[0].1,
+                block_ids[0].2
+            ),
+            "block 1 below sealed_rollback_floor=2 must not be reported as extendable"
+        );
+        assert!(
+            backend.inline_merkle_v2_can_extend_block(
+                block_ids[1].0,
+                block_ids[1].1,
+                block_ids[1].2
+            ),
+            "block 2 at sealed_rollback_floor=2 remains extendable"
+        );
+    }
+
+    #[test]
+    fn compute_bulk_io_workers_handles_all_worker_counts_without_panic() {
+        for configured in [0usize, 1, 2, 4, 8, 16, 17, 32, 128] {
+            let w = compute_bulk_io_workers(configured);
+            assert!(
+                (4..=16).contains(&w),
+                "bulk_io_workers({configured}) = {w} must lie in 4..=16"
+            );
+        }
+        assert_eq!(compute_bulk_io_workers(16), 16);
+        assert_eq!(compute_bulk_io_workers(32), 16);
+    }
+
+    #[test]
+    fn push_compact_batch_matches_push_updates_across_clears_and_recreates() {
+        use ethrex_common::types::{
+            AccountInfo, AccountUpdate, CompactAccountUpdate, CompactAccountUpdateBatch,
+        };
+        use ethrex_common::{Address, H256, U256};
+
+        let dir_a = tempfile::TempDir::new().unwrap();
+        let dir_b = tempfile::TempDir::new().unwrap();
+        let backend_a = EthrexDbHybridBackend::open(dir_a.path(), 16 * 1024 * 1024).unwrap();
+        let backend_b = EthrexDbHybridBackend::open(dir_b.path(), 16 * 1024 * 1024).unwrap();
+
+        let acct_normal = Address::from_low_u64_be(0x10);
+        let acct_clear = Address::from_low_u64_be(0x20);
+        let acct_remove = Address::from_low_u64_be(0x30);
+        let acct_recreate = Address::from_low_u64_be(0x40);
+        let slot1 = H256::from_low_u64_be(1);
+        let slot2 = H256::from_low_u64_be(2);
+
+        // Seed block 1 identically on both backends.
+        let mut seed_updates = Vec::new();
+        for (addr, bal) in [
+            (acct_normal, 100u64),
+            (acct_clear, 200u64),
+            (acct_remove, 300u64),
+            (acct_recreate, 400u64),
+        ] {
+            let mut added_storage = ethrex_common::seeded_hash::SeededHashMap::default();
+            added_storage.insert(slot1, U256::from(bal));
+            added_storage.insert(slot2, U256::from(bal + 1));
+            seed_updates.push(AccountUpdate {
+                address: addr,
+                removed: false,
+                info: Some(AccountInfo {
+                    nonce: 1,
+                    balance: U256::from(bal),
+                    code_hash: *ethrex_common::constants::EMPTY_KECCAK_HASH,
+                }),
+                code: None,
+                added_storage,
+                removed_storage: false,
+            });
+        }
+        let p_root_a = backend_a.inline_merkle_v2_head_root().unwrap();
+        let p_root_b = backend_b.inline_merkle_v2_head_root().unwrap();
+        let b1_hash = H256::from_low_u64_be(101);
+        let (r1_a, _, _) = backend_a
+            .commit_flat_v2_block(0, H256::zero(), p_root_a, 1, b1_hash, None, &seed_updates)
+            .unwrap();
+        let (r1_b, _, _) = backend_b
+            .commit_flat_v2_block(0, H256::zero(), p_root_b, 1, b1_hash, None, &seed_updates)
+            .unwrap();
+        assert_eq!(r1_a, r1_b);
+
+        // Build multi-batch updates covering normal writes, zeroing, storage clear + rewrite,
+        // removal, destroy-then-recreate with info=None, and an empty batch.
+        let batch0 = CompactAccountUpdateBatch::default();
+        let batch1 = CompactAccountUpdateBatch {
+            accounts: vec![
+                CompactAccountUpdate {
+                    address: acct_normal,
+                    removed: false,
+                    removed_storage: false,
+                    info: Some(AccountInfo {
+                        nonce: 2,
+                        balance: U256::from(999u64),
+                        code_hash: *ethrex_common::constants::EMPTY_KECCAK_HASH,
+                    }),
+                    code: None,
+                    storage_start: 0,
+                    storage_len: 2,
+                },
+                CompactAccountUpdate {
+                    address: acct_clear,
+                    removed: false,
+                    removed_storage: true,
+                    info: None,
+                    code: None,
+                    storage_start: 2,
+                    storage_len: 1,
+                },
+                CompactAccountUpdate {
+                    address: acct_remove,
+                    removed: true,
+                    removed_storage: false,
+                    info: None,
+                    code: None,
+                    storage_start: 3,
+                    storage_len: 0,
+                },
+                CompactAccountUpdate {
+                    address: acct_recreate,
+                    removed: true,
+                    removed_storage: false,
+                    info: None,
+                    code: None,
+                    storage_start: 3,
+                    storage_len: 0,
+                },
+            ],
+            storage_slots: vec![
+                (slot1, U256::zero()),
+                (slot2, U256::from(777u64)),
+                (slot2, U256::from(555u64)),
+            ],
+        };
+        let batch2 = CompactAccountUpdateBatch {
+            accounts: vec![CompactAccountUpdate {
+                address: acct_recreate,
+                removed: false,
+                removed_storage: false,
+                info: None,
+                code: None,
+                storage_start: 0,
+                storage_len: 1,
+            }],
+            storage_slots: vec![(slot1, U256::from(888u64))],
+        };
+
+        let b2_hash = H256::from_low_u64_be(102);
+        let mut sess_a = backend_a
+            .begin_inline_merkle_v2_session(1, b1_hash, r1_a, 2, b2_hash, None)
+            .unwrap();
+        let mut sess_b = backend_b
+            .begin_inline_merkle_v2_session(1, b1_hash, r1_b, 2, b2_hash, None)
+            .unwrap();
+
+        for batch in [&batch0, &batch1, &batch2] {
+            let legacy = batch.to_account_updates();
+            sess_a.push_updates(&legacy);
+            sess_b.push_compact_batch(batch);
+        }
+
+        let (root_a, mut sroots_a, _) = sess_a.finish().unwrap();
+        let (root_b, mut sroots_b, _) = sess_b.finish().unwrap();
+        sroots_a.sort_by_key(|(h, _)| *h);
+        sroots_b.sort_by_key(|(h, _)| *h);
+        assert_eq!(root_a, root_b);
+        assert_eq!(sroots_a, sroots_b);
+
+        // Also verify buffered ingestion + prepare_finish() (including idempotent repeat call)
+        // produces the exact same root/storage roots AND dropping a prepared session without
+        // finish() leaves canonical head untouched!
+        let dir_c = tempfile::TempDir::new().unwrap();
+        let backend_c = EthrexDbHybridBackend::open(dir_c.path(), 16 * 1024 * 1024).unwrap();
+        let p_root_c = backend_c.inline_merkle_v2_head_root().unwrap();
+        let (r1_c, _, _) = backend_c
+            .commit_flat_v2_block(0, H256::zero(), p_root_c, 1, b1_hash, None, &seed_updates)
+            .unwrap();
+        assert_eq!(r1_c, r1_a);
+
+        // 1) Prepared but aborted session (after flushing a non-empty speculative wave +
+        // buffering a trailing wave without flushing) must NOT advance canonical head.
+        {
+            let mut sess_abort = backend_c
+                .begin_inline_merkle_v2_session(1, b1_hash, r1_c, 2, b2_hash, None)
+                .unwrap();
+            sess_abort.push_compact_batch_buffered(&batch0);
+            sess_abort.push_compact_batch_buffered(&batch1);
+            sess_abort.flush_buffered_wave();
+            sess_abort.push_compact_batch_buffered(&batch2);
+            sess_abort.prepare_finish();
+            sess_abort.prepare_finish(); // idempotent
+            drop(sess_abort);
+        }
+        assert_eq!(backend_c.inline_merkle_v2_head_root(), Some(r1_c));
+        assert_eq!(
+            backend_c.inline_merkle_v2_head_block(),
+            Some((1, b1_hash, r1_c))
+        );
+
+        // 2) Prepared and committed session (with a real flushed speculative wave + skipped final
+        // wave right before prepare_finish) matches push_updates / push_compact_batch bit-for-bit.
+        let mut sess_c = backend_c
+            .begin_inline_merkle_v2_session(1, b1_hash, r1_c, 2, b2_hash, None)
+            .unwrap();
+        sess_c.push_compact_batch_buffered(&batch0);
+        sess_c.push_compact_batch_buffered(&batch1);
+        sess_c.flush_buffered_wave();
+        sess_c.push_compact_batch_buffered(&batch2);
+        // Skip final flush_buffered_wave() right before prepare_finish() just like run_merkleization_v2.
+        sess_c.prepare_finish();
+        let (root_c, mut sroots_c, _) = sess_c.finish().unwrap();
+        sroots_c.sort_by_key(|(h, _)| *h);
+        assert_eq!(root_c, root_a);
+        assert_eq!(sroots_c, sroots_a);
+    }
+
+    #[test]
+    fn io_uring_fallback_classifier_matches_eperm_and_enosys_and_rejects_real_io_errors() {
+        // Default Docker seccomp (`EPERM`) and disabled/old kernels (`ENOSYS`) MUST trigger fallback.
+        for msg in [
+            "io_uring setup failed: Operation not permitted (os error 1)",
+            "io_uring setup failed: Function not implemented (os error 38)",
+            "io_uring setup failed: EPERM",
+            "io_uring setup failed: ENOSYS",
+        ] {
+            let err = IoError::DirectIoUnsupported(msg.to_string());
+            assert!(
+                is_io_uring_unavailable_for_fallback(&err),
+                "expected fallback for: {msg}"
+            );
+        }
+
+        // Real I/O errors, OOM, permissions, lock contention, and truncation/corruption MUST NOT
+        // silently fall back.
+        let non_fallback_errors = [
+            IoError::NoSpace,
+            IoError::FileLocked,
+            IoError::UnexpectedEof {
+                page_id: 0,
+                got: 128,
+            },
+            IoError::Os(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+            IoError::Os(std::io::Error::from_raw_os_error(1)),
+            IoError::Os(std::io::Error::from_raw_os_error(28)),
+            IoError::DirectIoUnsupported("file length 128 is not a multiple of 4096".to_string()),
+            IoError::DirectIoUnsupported(
+                "io_uring setup failed: Cannot allocate memory (os error 12)".to_string(),
+            ),
+            IoError::DirectIoUnsupported(
+                "io_uring setup failed: Permission denied (os error 13)".to_string(),
+            ),
+        ];
+        for err in non_fallback_errors {
+            assert!(
+                !is_io_uring_unavailable_for_fallback(&err),
+                "must NOT silently fall back on: {err}"
+            );
+        }
+
+        // Only default/auto `AutoUringBuffered` permits automatic Posix fallback; explicit
+        // `ETHREXDB_IO_BACKEND=uring-direct` / `uring-buffered` fail closed — including in Snap
+        // staging (`UringDirect.staging_mode() == UringBufferedExplicit`).
+        assert!(EthrexDbIoMode::AutoUringBuffered.allows_posix_fallback());
+        assert!(!EthrexDbIoMode::UringBufferedExplicit.allows_posix_fallback());
+        assert!(!EthrexDbIoMode::UringDirect.allows_posix_fallback());
+        assert!(!EthrexDbIoMode::Posix.allows_posix_fallback());
+        assert_eq!(
+            EthrexDbIoMode::UringDirect.staging_mode(),
+            EthrexDbIoMode::UringBufferedExplicit
+        );
+        assert!(
+            !EthrexDbIoMode::UringDirect
+                .staging_mode()
+                .allows_posix_fallback()
+        );
+        assert_eq!(
+            EthrexDbIoMode::AutoUringBuffered.staging_mode(),
+            EthrexDbIoMode::AutoUringBuffered
+        );
+
+        // Malformed ETHREXDB_IO_BACKEND / ETHREXDB_DIRECT_IO values fail closed (including when a
+        // valid ETHREXDB_IO_BACKEND is paired with a malformed ETHREXDB_DIRECT_IO).
+        assert!(EthrexDbIoMode::from_env_values(Some("uring-dirct"), None).is_err());
+        assert!(EthrexDbIoMode::from_env_values(None, Some("maybe")).is_err());
+        assert!(EthrexDbIoMode::from_env_values(Some("posix"), Some("maybe")).is_err());
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            EthrexDbIoMode::from_env_values(Some("uring-direct"), None).unwrap(),
+            EthrexDbIoMode::UringDirect
+        );
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert!(EthrexDbIoMode::from_env_values(Some("uring-direct"), None).is_err());
+            assert!(EthrexDbIoMode::from_env_values(Some("uring-buffered"), None).is_err());
+        }
+        assert_eq!(
+            EthrexDbIoMode::from_env_values(None, None).unwrap(),
+            EthrexDbIoMode::AutoUringBuffered
+        );
+
+        // `cleanup_zero_byte_aborted_create` removes a 0-byte aborted create file so
+        // `PosixFileStore::create_new` succeeds, while NEVER deleting a non-empty file.
+        let dir = tempfile::tempdir().unwrap();
+        let empty_path = dir.path().join("empty.dat");
+        std::fs::write(&empty_path, b"").unwrap();
+        cleanup_zero_byte_aborted_create(&empty_path).unwrap();
+        assert!(!empty_path.exists());
+        let _store = PosixFileStore::create_new(&empty_path).unwrap();
+
+        let populated_path = dir.path().join("populated.dat");
+        std::fs::write(&populated_path, b"non-empty-db").unwrap();
+        cleanup_zero_byte_aborted_create(&populated_path).unwrap();
+        assert_eq!(std::fs::read(&populated_path).unwrap(), b"non-empty-db");
+
+        // P1-5: External CodeSlab path preflight rejects directory-form paths (including trailing
+        // `/` and `/.`) AND intermediate directory symlinks traversing wipeable datadir dirs.
+        for bad_raw in ["/tmp/missing-slab/", "/tmp/missing-slab/.", ".", ".."] {
+            let err = ensure_code_slab_path_outside_datadir_conflicts(
+                dir.path(),
+                bad_raw,
+                Path::new(bad_raw),
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("must specify a file path, not a directory"),
+                "expected directory-form rejection for '{bad_raw}', got: {err}"
+            );
+        }
+        #[cfg(unix)]
+        {
+            let ext = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(dir.path().join("snap1_trie_scratch")).unwrap();
+            std::os::unix::fs::symlink(ext.path(), dir.path().join("snap1_trie_scratch/secrets"))
+                .unwrap();
+            let bad_slab = dir.path().join("snap1_trie_scratch/secrets/code.slab");
+            let err = ensure_code_slab_path_outside_datadir_conflicts(
+                dir.path(),
+                bad_slab.to_str().unwrap(),
+                &bad_slab,
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("collides with managed storage/identity paths"),
+                "expected datadir-traversal rejection, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn auto_sflt_config_parsing_worker_sizing_and_headroom_gate() {
+        assert_eq!(default_auto_sflt_workers_for(1), 1);
+        assert_eq!(default_auto_sflt_workers_for(4), 1);
+        assert_eq!(default_auto_sflt_workers_for(6), 1);
+        assert_eq!(default_auto_sflt_workers_for(7), 2);
+        assert_eq!(default_auto_sflt_workers_for(8), 2);
+        assert_eq!(default_auto_sflt_workers_for(16), 2);
+        assert_eq!(default_auto_sflt_workers_for(32), 2);
+
+        // Default ON, 64 MiB cap, 32-block warmup, 1 worker on 6c SIGMA, 2 workers on 16c UTILITY.
+        let sigma = AutoSfltConfig::from_env_values(None, 6);
+        assert!(sigma.enabled);
+        assert_eq!(sigma.budget_bytes, 64 * 1024 * 1024);
+        assert_eq!(sigma.trigger_blocks, 32);
+        assert_eq!(sigma.max_workers, 1);
+
+        let utility = AutoSfltConfig::from_env_values(None, 16);
+        assert!(utility.enabled);
+        assert_eq!(utility.budget_bytes, 64 * 1024 * 1024);
+        assert_eq!(utility.trigger_blocks, 32);
+        assert_eq!(utility.max_workers, 2);
+
+        // Kill switch disables cleanly.
+        let off = AutoSfltConfig::from_env_values(Some("0"), 16);
+        assert!(!off.enabled);
+        let off_false = AutoSfltConfig::from_env_values(Some("false"), 16);
+        assert!(!off_false.enabled);
+
+        // Memory headroom gate rejects < 1 GiB available host or cgroup headroom, including
+        // nested parent-slice limits traversed up to the cgroup mount root.
+        assert!(memory_headroom_sufficient(None, None));
+        assert!(memory_headroom_sufficient(
+            Some(2 * AUTO_SFLT_MIN_HEADROOM_BYTES),
+            Some(AUTO_SFLT_MIN_HEADROOM_BYTES),
+        ));
+        assert!(!memory_headroom_sufficient(
+            Some(AUTO_SFLT_MIN_HEADROOM_BYTES - 1),
+            Some(4 * AUTO_SFLT_MIN_HEADROOM_BYTES),
+        ));
+        assert!(!memory_headroom_sufficient(
+            Some(4 * AUTO_SFLT_MIN_HEADROOM_BYTES),
+            Some(AUTO_SFLT_MIN_HEADROOM_BYTES - 1),
+        ));
+
+        let cg_root = tempfile::tempdir().expect("cg tempdir");
+        let parent_slice = cg_root.path().join("system.slice");
+        let leaf_service = parent_slice.join("ethrex.service");
+        std::fs::create_dir_all(&leaf_service).expect("mkdir nested cgroup");
+        // Leaf is unlimited (`max`), parent slice has only 512 MiB remaining -> must catch parent!
+        std::fs::write(leaf_service.join("memory.max"), "max\n").expect("write leaf max");
+        std::fs::write(leaf_service.join("memory.current"), "1048576\n").expect("write leaf cur");
+        std::fs::write(
+            parent_slice.join("memory.max"),
+            format!("{}\n", 4usize * 1024 * 1024 * 1024),
+        )
+        .expect("write parent max");
+        std::fs::write(
+            parent_slice.join("memory.current"),
+            format!("{}\n", 4usize * 1024 * 1024 * 1024 - 512 * 1024 * 1024),
+        )
+        .expect("write parent cur");
+        let rem = cgroup_headroom_up_to_root(
+            cg_root.path(),
+            "/system.slice/ethrex.service",
+            "memory.max",
+            "memory.current",
+        );
+        assert_eq!(rem, Some(512 * 1024 * 1024));
+        assert!(!memory_headroom_sufficient(
+            Some(8 * AUTO_SFLT_MIN_HEADROOM_BYTES),
+            rem,
+        ));
+
+        // Exact pinned ethrexdb 8d96299 overflow error string must classify as overflow and apply
+        // 4x cooldown (128 blocks for default 32).
+        assert!(is_snapshot_delta_overflow_error(
+            "storage filter: snapshot delta capacity exceeded"
+        ));
+        assert!(is_snapshot_delta_overflow_error(
+            "snapshot delta capacity exceeded"
+        ));
+        assert!(!is_snapshot_delta_overflow_error(
+            "storage filter build already running"
+        ));
+        let fence = Arc::new(PublicationFence::new());
+        let coord = AutoSfltCoordinator::new(
+            fence,
+            AutoSfltConfig {
+                enabled: true,
+                budget_bytes: 64 * 1024 * 1024,
+                trigger_blocks: 32,
+                max_workers: 1,
+            },
+            false,
+        );
+        {
+            let mut st = coord.state.lock().unwrap_or_else(|e| e.into_inner());
+            let cur_gen = st.generation;
+            st.triggered = true;
+            st.live_commits = 32;
+            let _ = coord.apply_job_outcome(&mut st, cur_gen, AUTO_SFLT_OUTCOME_OVERFLOW, true);
+            assert_eq!(st.failures, 1);
+            assert!(!st.triggered);
+            assert_eq!(st.live_commits, 0);
+            assert_eq!(st.next_trigger_blocks, 128);
+            // Second failure exhausts `MAX_AUTO_SFLT_ATTEMPTS = 2` and latches terminal.
+            st.triggered = true;
+            let _ = coord.apply_job_outcome(&mut st, cur_gen, AUTO_SFLT_OUTCOME_OVERFLOW, true);
+            assert_eq!(st.failures, MAX_AUTO_SFLT_ATTEMPTS);
+            assert!(st.triggered);
+        }
+    }
+
+    #[test]
+    fn auto_sflt_triggers_across_live_checkpoints_persists_on_shutdown_and_reloads_exact_values() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend =
+            EthrexDbHybridBackend::open(dir.path(), 32 * 1024 * 1024).expect("open hybrid");
+        let (accts, slot_opener, _) = sample_bulk_accounts();
+        let mut parent_hash = ethrex_common::H256::from([0x11; 32]);
+        let mut parent_root = backend
+            .bulk_load_inline_merkle_v2(
+                100,
+                parent_hash,
+                None,
+                true,
+                Box::new(accts.iter().cloned().map(Ok)),
+                &slot_opener,
+            )
+            .expect("bulk load");
+
+        backend.auto_sflt.configure_for_test(
+            AutoSfltConfig {
+                enabled: true,
+                budget_bytes: 1024 * 1024,
+                trigger_blocks: 3,
+                max_workers: 1,
+            },
+            false,
+        );
+
+        let addr_a = Address::from_slice(&[0x01; 20]);
+        let acct_hash_a = ethrexdb::keccak256(addr_a.as_bytes()).0;
+        let view = backend.begin_read().expect("begin_read");
+        for i in 0u8..8 {
+            let slot_hash = ethrexdb::keccak256(&[0xD0 + i; 32]).0;
+            let val = view
+                .get_flat_storage_typed(&acct_hash_a, &slot_hash)
+                .expect("flat storage supported")
+                .expect("read missing slot");
+            assert!(val.is_none());
+        }
+        drop(view);
+        assert!(
+            backend.state_store().database().empty_sload_total_misses() > 0,
+            "expected empty SLOAD misses to be tracked"
+        );
+
+        let sflt_path = default_sflt_path(&dir.path().join(ETHREXDB_STATE_FILENAME));
+
+        // Blocks 101 and 102 (below threshold=3): must NOT trigger auto-sflt yet.
+        for step in 1u64..=2 {
+            let blk_num = 100 + step;
+            let blk_hash = ethrex_common::H256::from([0x20 + step as u8; 32]);
+            let upd = make_update(
+                addr_a,
+                Some(AccountInfo {
+                    nonce: 10 + step,
+                    balance: CommonU256::from(1000 + step),
+                    code_hash: ethrex_common::H256::from(ethrexdb::EMPTY_KECCAK_HASH.0),
+                }),
+                &[(
+                    ethrex_common::H256::from([0x30 + step as u8; 32]),
+                    CommonU256::from(step * 11),
+                )],
+                false,
+            );
+            let (root, _, _) = backend
+                .commit_flat_v2_block(
+                    blk_num - 1,
+                    parent_hash,
+                    parent_root,
+                    blk_num,
+                    blk_hash,
+                    None,
+                    &[upd],
+                )
+                .expect("commit below threshold");
+            parent_hash = blk_hash;
+            parent_root = root;
+        }
+        backend.auto_sflt.wait_for_idle_for_test();
+        assert!(backend.storage_filter_stats().is_none());
+
+        // Block 103 via streaming `EthrexDbV2Session::finish()` reaches threshold=3: must attach
+        // filter in-memory WITHOUT writing `.sflt` to disk during live execution.
+        let b103_hash = ethrex_common::H256::from([0x23; 32]);
+        let upd103 = make_update(
+            addr_a,
+            Some(AccountInfo {
+                nonce: 13,
+                balance: CommonU256::from(1003),
+                code_hash: ethrex_common::H256::from(ethrexdb::EMPTY_KECCAK_HASH.0),
+            }),
+            &[(
+                ethrex_common::H256::from([0x33; 32]),
+                CommonU256::from(333u64),
+            )],
+            false,
+        );
+        let mut session = backend
+            .begin_inline_merkle_v2_session(102, parent_hash, parent_root, 103, b103_hash, None)
+            .expect("begin v2 session");
+        session.push_updates(&[upd103]);
+        let (b103_root, _, _) = session.finish().expect("finish v2 session");
+        backend.auto_sflt.wait_for_idle_for_test();
+
+        let st = backend
+            .storage_filter_stats()
+            .expect("auto-sflt must attach in-memory L3-hot Ribbon filter after trigger_blocks");
+        assert!(st.is_ribbon);
+        assert_eq!(st.fingerprint_bits, DEFAULT_AUTO_SFLT_FP_BITS);
+        assert!(
+            !sflt_path.exists(),
+            "live background build must stay in-memory and never block FCU with live disk save"
+        );
+
+        // Commit block 104 and record canonical tip in RocksDB WITHOUT manually calling
+        // `checkpoint_through` so `flush_for_shutdown()` ITSELF advances durability 100 -> 104
+        // and binds `.sflt` to the new durable head!
+        let b104_hash = ethrex_common::H256::from([0x24; 32]);
+        let live_slot_key = ethrex_common::H256::from([0x34; 32]);
+        let upd104 = make_update(
+            addr_a,
+            Some(AccountInfo {
+                nonce: 14,
+                balance: CommonU256::from(1004),
+                code_hash: ethrex_common::H256::from(ethrexdb::EMPTY_KECCAK_HASH.0),
+            }),
+            &[(live_slot_key, CommonU256::from(4444u64))],
+            false,
+        );
+        let _ = backend
+            .commit_flat_v2_block(103, b103_hash, b103_root, 104, b104_hash, None, &[upd104])
+            .expect("commit 104");
+        {
+            let mut rtx = backend.history.begin_write().expect("history tx");
+            rtx.put(
+                CHAIN_DATA,
+                &chain_data_key(ChainDataIndex::LatestBlockNumber),
+                &104u64.to_le_bytes(),
+            )
+            .expect("put latest");
+            rtx.put(
+                CANONICAL_BLOCK_HASHES,
+                &104u64.to_le_bytes(),
+                &b104_hash.encode_to_vec(),
+            )
+            .expect("put canon hash");
+            rtx.put(HEADERS, &b104_hash.encode_to_vec(), &[1u8])
+                .expect("put header marker");
+            rtx.commit().expect("commit rocks canon 104");
+        }
+        assert_eq!(
+            backend.state_store().database().durable_head().block.number,
+            100,
+            "durable head must still be at pivot 100 before flush_for_shutdown"
+        );
+
+        // Graceful shutdown advances durability to 104 and binds `.sflt` to durable block 104.
+        backend.flush_for_shutdown().expect("flush_for_shutdown");
+        assert_eq!(
+            backend.state_store().database().durable_head().block.number,
+            104,
+            "flush_for_shutdown itself must advance durable head to canonical tip 104"
+        );
+        assert!(
+            sflt_path.exists(),
+            "flush_for_shutdown must persist bound .sflt for final durable head"
+        );
+        drop(backend);
+
+        // Cold reopen against the advanced durable head must reload `.sflt` immediately AND serve
+        // exact present + absent storage values through the attached filter.
+        let backend2 =
+            EthrexDbHybridBackend::open(dir.path(), 32 * 1024 * 1024).expect("reopen with sflt");
+        let st2 = backend2
+            .storage_filter_stats()
+            .expect("bound .sflt must reload immediately after durable head advancement");
+        assert!(st2.is_ribbon);
+        assert_eq!(st2.fingerprint_bits, DEFAULT_AUTO_SFLT_FP_BITS);
+        let view2 = backend2.begin_read().expect("begin_read after reopen");
+        let live_slot_hash = ethrexdb::keccak256(live_slot_key.as_bytes()).0;
+        let present = view2
+            .get_flat_storage_typed(&acct_hash_a, &live_slot_hash)
+            .expect("flat storage supported")
+            .expect("read present slot");
+        assert_eq!(present, Some(CommonU256::from(4444u64)));
+        let absent_hash = ethrexdb::keccak256(&[0xEE; 32]).0;
+        let absent = view2
+            .get_flat_storage_typed(&acct_hash_a, &absent_hash)
+            .expect("flat storage supported")
+            .expect("read absent slot");
+        assert!(absent.is_none());
+    }
+
+    #[test]
+    fn auto_sflt_kill_switch_disables_background_build() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend =
+            EthrexDbHybridBackend::open(dir.path(), 32 * 1024 * 1024).expect("open hybrid");
+        let (accts, slot_opener, _) = sample_bulk_accounts();
+        let mut parent_hash = ethrex_common::H256::from([0x12; 32]);
+        let mut parent_root = backend
+            .bulk_load_inline_merkle_v2(
+                100,
+                parent_hash,
+                None,
+                true,
+                Box::new(accts.iter().cloned().map(Ok)),
+                &slot_opener,
+            )
+            .expect("bulk load");
+
+        let mut cfg = AutoSfltConfig::from_env_values(Some("0"), 6);
+        cfg.trigger_blocks = 1;
+        assert!(!cfg.enabled);
+        backend.auto_sflt.configure_for_test(cfg, false);
+
+        let addr_a = Address::from_slice(&[0x01; 20]);
+        let acct_hash_a = ethrexdb::keccak256(addr_a.as_bytes()).0;
+        let view = backend.begin_read().expect("begin_read");
+        let slot_hash = ethrexdb::keccak256(&[0xE1; 32]).0;
+        assert!(
+            view.get_flat_storage_typed(&acct_hash_a, &slot_hash)
+                .expect("flat storage supported")
+                .expect("read missing slot")
+                .is_none()
+        );
+        drop(view);
+        assert!(backend.state_store().database().empty_sload_total_misses() > 0);
+
+        for step in 1u64..=3 {
+            let blk_num = 100 + step;
+            let blk_hash = ethrex_common::H256::from([0x40 + step as u8; 32]);
+            let upd = make_update(
+                addr_a,
+                Some(AccountInfo {
+                    nonce: 20 + step,
+                    balance: CommonU256::from(2000 + step),
+                    code_hash: ethrex_common::H256::from(ethrexdb::EMPTY_KECCAK_HASH.0),
+                }),
+                &[],
+                false,
+            );
+            let (root, _, _) = backend
+                .commit_flat_v2_block(
+                    blk_num - 1,
+                    parent_hash,
+                    parent_root,
+                    blk_num,
+                    blk_hash,
+                    None,
+                    &[upd],
+                )
+                .expect("commit");
+            parent_hash = blk_hash;
+            parent_root = root;
+        }
+        backend.auto_sflt.wait_for_idle_for_test();
+        backend.flush_for_shutdown().expect("shutdown");
+        assert!(backend.storage_filter_stats().is_none());
+        let sflt_path = default_sflt_path(&dir.path().join(ETHREXDB_STATE_FILENAME));
+        assert!(!sflt_path.exists());
+    }
+
+    #[test]
+    fn auto_sflt_deterministic_in_flight_shutdown_and_concurrent_commits_progress() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend = Arc::new(
+            EthrexDbHybridBackend::open(dir.path(), 32 * 1024 * 1024).expect("open hybrid"),
+        );
+        let (accts, slot_opener, _) = sample_bulk_accounts();
+        let mut parent_hash = ethrex_common::H256::from([0x13; 32]);
+        let mut parent_root = backend
+            .bulk_load_inline_merkle_v2(
+                100,
+                parent_hash,
+                None,
+                true,
+                Box::new(accts.iter().cloned().map(Ok)),
+                &slot_opener,
+            )
+            .expect("bulk load");
+
+        backend.auto_sflt.configure_for_test(
+            AutoSfltConfig {
+                enabled: true,
+                budget_bytes: 1024 * 1024,
+                trigger_blocks: 1,
+                max_workers: 1,
+            },
+            false,
+        );
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        backend
+            .auto_sflt
+            .set_test_hook(Some(Arc::new(AutoSfltTestHook {
+                entered_tx: Mutex::new(Some(entered_tx)),
+                release_rx: Mutex::new(Some(release_rx)),
+                ignore_cancel_until_release: true,
+            })));
+
+        let addr_a = Address::from_slice(&[0x01; 20]);
+        let acct_hash_a = ethrexdb::keccak256(addr_a.as_bytes()).0;
+        let view = backend.begin_read().expect("begin_read");
+        let slot_hash = ethrexdb::keccak256(&[0xE2; 32]).0;
+        let _ = view
+            .get_flat_storage_typed(&acct_hash_a, &slot_hash)
+            .expect("flat storage supported")
+            .expect("read missing slot");
+        drop(view);
+
+        // Block 101 triggers background worker; wait deterministically until worker is IN-FLIGHT.
+        let b101_hash = ethrex_common::H256::from([0x51; 32]);
+        let upd = make_update(
+            addr_a,
+            Some(AccountInfo {
+                nonce: 31,
+                balance: CommonU256::from(3001),
+                code_hash: ethrex_common::H256::from(ethrexdb::EMPTY_KECCAK_HASH.0),
+            }),
+            &[],
+            false,
+        );
+        let (b101_root, _, _) = backend
+            .commit_flat_v2_block(100, parent_hash, parent_root, 101, b101_hash, None, &[upd])
+            .expect("commit 101");
+        parent_hash = b101_hash;
+        parent_root = b101_root;
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("background auto-sflt worker must deterministically enter");
+
+        // While worker is parked in-flight, concurrent commits + hybrid `flush()` MUST progress
+        // under a bounded watchdog without blocking!
+        let (prog_tx, prog_rx) = std::sync::mpsc::channel();
+        let b_clone = Arc::clone(&backend);
+        let prog_handle = std::thread::spawn(move || {
+            let b102_hash = ethrex_common::H256::from([0x52; 32]);
+            let upd2 = make_update(
+                addr_a,
+                Some(AccountInfo {
+                    nonce: 32,
+                    balance: CommonU256::from(3002),
+                    code_hash: ethrex_common::H256::from(ethrexdb::EMPTY_KECCAK_HASH.0),
+                }),
+                &[(
+                    ethrex_common::H256::from([0x72; 32]),
+                    CommonU256::from(202u64),
+                )],
+                false,
+            );
+            let (b102_root, _, _) = b_clone
+                .commit_flat_v2_block(101, parent_hash, parent_root, 102, b102_hash, None, &[upd2])
+                .expect("concurrent commit 102");
+            b_clone.flush().expect("concurrent hybrid flush");
+            prog_tx.send((b102_hash, b102_root)).expect("send progress");
+        });
+        let (b102_hash, b102_root) = prog_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("concurrent commit + hybrid flush blocked by in-flight auto-sflt");
+        prog_handle.join().expect("progress thread joined");
+
+        // Record canonical tip 102 in RocksDB while durable head is still 100.
+        {
+            let mut rtx = backend.history.begin_write().expect("history tx");
+            rtx.put(
+                CHAIN_DATA,
+                &chain_data_key(ChainDataIndex::LatestBlockNumber),
+                &102u64.to_le_bytes(),
+            )
+            .expect("put latest");
+            rtx.put(
+                CANONICAL_BLOCK_HASHES,
+                &102u64.to_le_bytes(),
+                &b102_hash.encode_to_vec(),
+            )
+            .expect("put canon hash");
+            rtx.put(HEADERS, &b102_hash.encode_to_vec(), &[1u8])
+                .expect("put header marker");
+            rtx.commit().expect("commit rocks canon 102");
+        }
+        assert_eq!(
+            backend.state_store().database().durable_head().block.number,
+            100
+        );
+
+        // Now invoke `flush_for_shutdown()` on a separate thread while the worker is parked on a
+        // CANCELLATION-RESISTANT barrier (`ignore_cancel_until_release = true`). This proves
+        // deterministically that:
+        //   (a) lock-free `signal_shutdown()` sets `cancel` immediately, AND
+        //   (b) `flush_or_checkpoint_canonical()` advances durable head to 102 BEFORE
+        //       `join_after_shutdown()` waits for the stalled worker!
+        let (shut_tx, shut_rx) = std::sync::mpsc::channel();
+        let b_shut = Arc::clone(&backend);
+        let shut_handle = std::thread::spawn(move || {
+            b_shut.flush_for_shutdown().expect("flush_for_shutdown");
+            shut_tx.send(()).expect("send shutdown done");
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while backend.state_store().database().durable_head().block.number < 102 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "flush_for_shutdown failed to advance durable head to 102 while worker was parked"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // Durable head reached 102 WHILE worker is still stalled (shutdown has not returned yet)!
+        assert!(
+            backend.auto_sflt.shutting_down.load(Ordering::Acquire),
+            "signal_shutdown must have set shutting_down"
+        );
+        assert!(
+            matches!(
+                shut_rx.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Empty)
+            ),
+            "worker barrier should still be parked before release_tx"
+        );
+        // Release the parked worker and confirm clean teardown under external watchdog.
+        release_tx.send(()).expect("release parked worker");
+        shut_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("flush_for_shutdown stalled after releasing parked worker");
+        shut_handle.join().expect("shutdown thread joined");
+
+        // Subsequent commits after shutdown must never spawn a new job.
+        let b103_hash = ethrex_common::H256::from([0x53; 32]);
+        let upd3 = make_update(
+            addr_a,
+            Some(AccountInfo {
+                nonce: 33,
+                balance: CommonU256::from(3003),
+                code_hash: ethrex_common::H256::from(ethrexdb::EMPTY_KECCAK_HASH.0),
+            }),
+            &[],
+            false,
+        );
+        let _ = backend
+            .commit_flat_v2_block(102, b102_hash, b102_root, 103, b103_hash, None, &[upd3])
+            .expect("commit 103");
+        assert!(
+            backend
+                .auto_sflt
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .job
+                .is_none(),
+            "no auto-sflt job may spawn after flush_for_shutdown"
+        );
+    }
+
+    #[test]
+    fn auto_sflt_retired_generation_isolation_and_cancellation_retry_cap() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend =
+            EthrexDbHybridBackend::open(dir.path(), 32 * 1024 * 1024).expect("open hybrid");
+        let (accts, slot_opener, _) = sample_bulk_accounts();
+        let mut parent_hash = ethrex_common::H256::from([0x15; 32]);
+        let mut parent_root = backend
+            .bulk_load_inline_merkle_v2(
+                100,
+                parent_hash,
+                None,
+                true,
+                Box::new(accts.iter().cloned().map(Ok)),
+                &slot_opener,
+            )
+            .expect("bulk load");
+
+        backend.auto_sflt.configure_for_test(
+            AutoSfltConfig {
+                enabled: true,
+                budget_bytes: 1024 * 1024,
+                trigger_blocks: 1,
+                max_workers: 1,
+            },
+            false,
+        );
+
+        let addr_a = Address::from_slice(&[0x01; 20]);
+        let acct_hash_a = ethrexdb::keccak256(addr_a.as_bytes()).0;
+        let view = backend.begin_read().expect("begin_read");
+        let slot_hash = ethrexdb::keccak256(&[0xE9; 32]).0;
+        let _ = view
+            .get_flat_storage_typed(&acct_hash_a, &slot_hash)
+            .expect("flat storage supported")
+            .expect("read missing slot");
+        drop(view);
+
+        // 1. Cancellation retry cap: cancel an in-flight job `MAX_AUTO_SFLT_CANCELLATIONS` times
+        //    via `pause_and_join()`, and verify further commits no longer launch unbounded scans.
+        for cancel_round in 0..MAX_AUTO_SFLT_CANCELLATIONS {
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (_release_tx, release_rx) = std::sync::mpsc::channel();
+            backend
+                .auto_sflt
+                .set_test_hook(Some(Arc::new(AutoSfltTestHook {
+                    entered_tx: Mutex::new(Some(entered_tx)),
+                    release_rx: Mutex::new(Some(release_rx)),
+                    ignore_cancel_until_release: false,
+                })));
+            let blk_num = 101 + cancel_round as u64;
+            let blk_hash = ethrex_common::H256::from([0x80 + cancel_round as u8; 32]);
+            let upd = make_update(
+                addr_a,
+                Some(AccountInfo {
+                    nonce: 50 + cancel_round as u64,
+                    balance: CommonU256::from(5000 + cancel_round as u64),
+                    code_hash: ethrex_common::H256::from(ethrexdb::EMPTY_KECCAK_HASH.0),
+                }),
+                &[],
+                false,
+            );
+            let (root, _, _) = backend
+                .commit_flat_v2_block(
+                    blk_num - 1,
+                    parent_hash,
+                    parent_root,
+                    blk_num,
+                    blk_hash,
+                    None,
+                    &[upd],
+                )
+                .expect("commit triggering cancellable build");
+            parent_hash = blk_hash;
+            parent_root = root;
+            entered_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("worker must enter before pause_and_join");
+            let pause = backend.auto_sflt.pause_and_join();
+            drop(pause);
+        }
+        // After reaching `MAX_AUTO_SFLT_CANCELLATIONS`, subsequent commits must NOT spawn again.
+        backend.auto_sflt.set_test_hook(None);
+        let blk_num = 101 + MAX_AUTO_SFLT_CANCELLATIONS as u64;
+        let blk_hash = ethrex_common::H256::from([0x8F; 32]);
+        let upd = make_update(
+            addr_a,
+            Some(AccountInfo {
+                nonce: 99,
+                balance: CommonU256::from(9999),
+                code_hash: ethrex_common::H256::from(ethrexdb::EMPTY_KECCAK_HASH.0),
+            }),
+            &[],
+            false,
+        );
+        let _ = backend
+            .commit_flat_v2_block(
+                blk_num - 1,
+                parent_hash,
+                parent_root,
+                blk_num,
+                blk_hash,
+                None,
+                &[upd],
+            )
+            .expect("post-cap commit");
+        assert!(
+            backend
+                .auto_sflt
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .job
+                .is_none(),
+            "cancellation retry cap must prevent unbounded rescan loops"
+        );
+
+        // 2. Retired-generation isolation: bump generation cleanly via a pivot swap, then invoke
+        //    `on_live_commit` with the OLD store & OLD generation -> must NOT touch the new
+        //    generation's counters or flags!
+        let old_store = backend.state_store();
+        let old_gen = backend.pub_fence.current_generation();
+        let _ = old_store
+            .database()
+            .build_storage_filter_l3_hot_from_snapshot(
+                1024 * 1024,
+                DEFAULT_AUTO_SFLT_FP_BITS,
+                1,
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            .expect("attach filter on old_store");
+        assert!(old_store.database().storage_filter_stats().is_some());
+
+        let new_pivot_hash = ethrex_common::H256::from([0x99; 32]);
+        let _ = backend
+            .bulk_load_inline_merkle_v2(
+                200,
+                new_pivot_hash,
+                None,
+                true,
+                Box::new(accts.iter().cloned().map(Ok)),
+                &slot_opener,
+            )
+            .expect("pivot to new generation");
+        let new_gen = backend.pub_fence.current_generation();
+        assert_ne!(old_gen, new_gen);
+
+        // Late retired-generation callback with a filter-attached `old_store` must be ignored.
+        backend.auto_sflt.on_live_commit(&old_store, old_gen);
+        let st = backend
+            .auto_sflt
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        assert_eq!(st.generation, new_gen);
+        assert_eq!(st.live_commits, 0);
+        assert!(!st.completed);
+        assert!(!st.triggered);
+        assert_eq!(st.cancellations, 0);
+    }
+
+    #[test]
+    fn ira_cold_admission_policy_matches_io_mode_and_cpu_tier() {
+        // Direct io_uring always tracks cold cache misses regardless of CPU count.
+        assert!(ira_cold_admission_eligible_for(
+            EthrexDbIoMode::UringDirect,
+            6
+        ));
+        assert!(ira_cold_admission_eligible_for(
+            EthrexDbIoMode::UringDirect,
+            16
+        ));
+        // Buffered io_uring enables adaptive cold admission on constrained-CPU nodes (<= 8 fast
+        // CPUs, e.g. 6c SIGMA) and keeps it off on wide nodes (> 8 fast CPUs, e.g. 16c UTILITY).
+        assert!(ira_cold_admission_eligible_for(
+            EthrexDbIoMode::AutoUringBuffered,
+            6
+        ));
+        assert!(ira_cold_admission_eligible_for(
+            EthrexDbIoMode::UringBufferedExplicit,
+            8
+        ));
+        assert!(!ira_cold_admission_eligible_for(
+            EthrexDbIoMode::AutoUringBuffered,
+            16
+        ));
+        assert!(!ira_cold_admission_eligible_for(
+            EthrexDbIoMode::UringBufferedExplicit,
+            12
+        ));
+        // POSIX lacks io_uring batching and never activates IRA cold admission.
+        assert!(!ira_cold_admission_eligible_for(EthrexDbIoMode::Posix, 6));
+        assert!(!ira_cold_admission_eligible_for(EthrexDbIoMode::Posix, 16));
+
+        // Direct io_uring relies solely on S3-FIFO misses >= 128.
+        assert!(!next_ira_cold_recommended(
+            EthrexDbIoMode::UringDirect,
+            16,
+            false,
+            127,
+            0,
+            0
+        ));
+        assert!(next_ira_cold_recommended(
+            EthrexDbIoMode::UringDirect,
+            16,
+            false,
+            128,
+            0,
+            0
+        ));
+
+        // Constrained-CPU buffered io_uring (SIGMA 6c): warm OS page cache never enters;
+        // cold NVMe enters on >= 64 weighted slow point reads and stays on via hysteresis
+        // (>= 32 slow point reads or >= 8 ms IRA prep I/O), turning back off when warm.
+        assert!(!next_ira_cold_recommended(
+            EthrexDbIoMode::AutoUringBuffered,
+            6,
+            false,
+            2000,
+            0,
+            0
+        ));
+        assert!(!next_ira_cold_recommended(
+            EthrexDbIoMode::AutoUringBuffered,
+            6,
+            false,
+            2000,
+            56,
+            0
+        ));
+        assert!(next_ira_cold_recommended(
+            EthrexDbIoMode::AutoUringBuffered,
+            6,
+            false,
+            200,
+            64,
+            0
+        ));
+        assert!(next_ira_cold_recommended(
+            EthrexDbIoMode::AutoUringBuffered,
+            6,
+            true,
+            200,
+            0,
+            10_000
+        ));
+        assert!(!next_ira_cold_recommended(
+            EthrexDbIoMode::AutoUringBuffered,
+            6,
+            true,
+            200,
+            16,
+            4_400
+        ));
+    }
+
+    /// Minimal pure-Rust non-RocksDB `ChainHistoryStore` wrapper around `InMemoryBackend`
+    /// that records lifecycle hook invocations (`sync_wal`, `drop_obsolete_cfs`, `flush`)
+    /// and supports injecting a `sync_wal` failure to verify barrier ordering.
+    #[derive(Debug)]
+    struct SidecarTableCounters {
+        account_code_metadata_reads: AtomicU64,
+        account_code_metadata_writes: AtomicU64,
+        state_history_ops: AtomicU64,
+        write_batch_commits: AtomicU64,
+    }
+
+    impl SidecarTableCounters {
+        fn new() -> Self {
+            Self {
+                account_code_metadata_reads: AtomicU64::new(0),
+                account_code_metadata_writes: AtomicU64::new(0),
+                state_history_ops: AtomicU64::new(0),
+                write_batch_commits: AtomicU64::new(0),
+            }
+        }
+
+        fn record_read(&self, table: &'static str) {
+            if table == ACCOUNT_CODE_METADATA {
+                self.account_code_metadata_reads
+                    .fetch_add(1, Ordering::SeqCst);
+            } else if table == crate::api::tables::STATE_HISTORY {
+                self.state_history_ops.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        fn record_write(&self, table: &'static str) {
+            if table == ACCOUNT_CODE_METADATA {
+                self.account_code_metadata_writes
+                    .fetch_add(1, Ordering::SeqCst);
+            } else if table == crate::api::tables::STATE_HISTORY {
+                self.state_history_ops.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    struct CountingReadView {
+        inner: Arc<dyn StorageReadView>,
+        counters: Arc<SidecarTableCounters>,
+    }
+
+    impl StorageReadView for CountingReadView {
+        fn get(&self, table: &'static str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+            self.counters.record_read(table);
+            self.inner.get(table, key)
+        }
+
+        fn get_pinned_with(
+            &self,
+            table: &'static str,
+            key: &[u8],
+            f: &mut dyn FnMut(&[u8]),
+        ) -> Result<bool, StoreError> {
+            self.counters.record_read(table);
+            self.inner.get_pinned_with(table, key, f)
+        }
+
+        fn get_pinned_no_cache_with(
+            &self,
+            table: &'static str,
+            key: &[u8],
+            f: &mut dyn FnMut(&[u8]),
+        ) -> Result<bool, StoreError> {
+            self.counters.record_read(table);
+            self.inner.get_pinned_no_cache_with(table, key, f)
+        }
+
+        fn multi_get(
+            &self,
+            table: &'static str,
+            keys: &[&[u8]],
+        ) -> Vec<Result<Option<Vec<u8>>, StoreError>> {
+            self.counters.record_read(table);
+            self.inner.multi_get(table, keys)
+        }
+
+        fn multi_get_pinned_with(
+            &self,
+            table: &'static str,
+            keys: &[&[u8]],
+            f: &mut dyn FnMut(usize, crate::api::PinnedSliceResult<'_>),
+        ) {
+            self.counters.record_read(table);
+            self.inner.multi_get_pinned_with(table, keys, f);
+        }
+
+        fn prefix_iterator(
+            &self,
+            table: &'static str,
+            prefix: &[u8],
+        ) -> Result<Box<dyn Iterator<Item = crate::api::PrefixResult> + '_>, StoreError> {
+            self.counters.record_read(table);
+            self.inner.prefix_iterator(table, prefix)
+        }
+
+        fn first_key(&self, table: &'static str) -> Result<Option<Vec<u8>>, StoreError> {
+            self.counters.record_read(table);
+            self.inner.first_key(table)
+        }
+
+        fn last_key(&self, table: &'static str) -> Result<Option<Vec<u8>>, StoreError> {
+            self.counters.record_read(table);
+            self.inner.last_key(table)
+        }
+    }
+
+    struct CountingWriteBatch {
+        inner: Box<dyn StorageWriteBatch + 'static>,
+        counters: Arc<SidecarTableCounters>,
+    }
+
+    impl StorageWriteBatch for CountingWriteBatch {
+        fn put(&mut self, table: &'static str, key: &[u8], value: &[u8]) -> Result<(), StoreError> {
+            self.counters.record_write(table);
+            self.inner.put(table, key, value)
+        }
+
+        fn put_batch(
+            &mut self,
+            table: &'static str,
+            batch: Vec<(Vec<u8>, Vec<u8>)>,
+        ) -> Result<(), StoreError> {
+            self.counters.record_write(table);
+            self.inner.put_batch(table, batch)
+        }
+
+        fn delete(&mut self, table: &'static str, key: &[u8]) -> Result<(), StoreError> {
+            self.counters.record_write(table);
+            self.inner.delete(table, key)
+        }
+
+        fn delete_range(
+            &mut self,
+            table: &'static str,
+            start: &[u8],
+            end: &[u8],
+        ) -> Result<(), StoreError> {
+            self.counters.record_write(table);
+            self.inner.delete_range(table, start, end)
+        }
+
+        fn merge(
+            &mut self,
+            table: &'static str,
+            key: &[u8],
+            operand: &[u8],
+        ) -> Result<(), StoreError> {
+            self.counters.record_write(table);
+            self.inner.merge(table, key, operand)
+        }
+
+        fn commit(&mut self) -> Result<(), StoreError> {
+            self.counters
+                .write_batch_commits
+                .fetch_add(1, Ordering::SeqCst);
+            self.inner.commit()
+        }
+    }
+
+    #[derive(Debug)]
+    struct RecordingInMemoryChainHistory {
+        inner: crate::backend::in_memory::InMemoryBackend,
+        sync_wal_calls: AtomicU64,
+        fail_next_sync_wal: AtomicBool,
+        drop_obsolete_cfs_calls: AtomicU64,
+        flush_calls: AtomicU64,
+        table_counters: Arc<SidecarTableCounters>,
+    }
+
+    impl RecordingInMemoryChainHistory {
+        fn new() -> Self {
+            Self {
+                inner: crate::backend::in_memory::InMemoryBackend::open()
+                    .expect("open in-memory backend"),
+                sync_wal_calls: AtomicU64::new(0),
+                fail_next_sync_wal: AtomicBool::new(false),
+                drop_obsolete_cfs_calls: AtomicU64::new(0),
+                flush_calls: AtomicU64::new(0),
+                table_counters: Arc::new(SidecarTableCounters::new()),
+            }
+        }
+    }
+
+    impl StorageBackend for RecordingInMemoryChainHistory {
+        fn clear_table(&self, table: &'static str) -> Result<(), StoreError> {
+            self.table_counters.record_write(table);
+            self.inner.clear_table(table)
+        }
+
+        fn begin_read(&self) -> Result<Arc<dyn StorageReadView>, StoreError> {
+            Ok(Arc::new(CountingReadView {
+                inner: self.inner.begin_read()?,
+                counters: Arc::clone(&self.table_counters),
+            }))
+        }
+
+        fn begin_snapshot_read(&self) -> Result<Arc<dyn StorageReadView>, StoreError> {
+            Ok(Arc::new(CountingReadView {
+                inner: self.inner.begin_snapshot_read()?,
+                counters: Arc::clone(&self.table_counters),
+            }))
+        }
+
+        fn get_pinned_with(
+            &self,
+            table: &'static str,
+            key: &[u8],
+            f: &mut dyn FnMut(&[u8]),
+        ) -> Result<bool, StoreError> {
+            self.table_counters.record_read(table);
+            self.inner.get_pinned_with(table, key, f)
+        }
+
+        fn get_pinned_no_cache_with(
+            &self,
+            table: &'static str,
+            key: &[u8],
+            f: &mut dyn FnMut(&[u8]),
+        ) -> Result<bool, StoreError> {
+            self.table_counters.record_read(table);
+            self.inner.get_pinned_no_cache_with(table, key, f)
+        }
+
+        fn begin_write(&self) -> Result<Box<dyn StorageWriteBatch + 'static>, StoreError> {
+            Ok(Box::new(CountingWriteBatch {
+                inner: self.inner.begin_write()?,
+                counters: Arc::clone(&self.table_counters),
+            }))
+        }
+
+        fn begin_locked(
+            &self,
+            table_name: &'static str,
+        ) -> Result<Box<dyn crate::api::StorageLockedView + 'static>, StoreError> {
+            self.inner.begin_locked(table_name)
+        }
+
+        fn create_checkpoint(&self, path: &Path) -> Result<(), StoreError> {
+            self.inner.create_checkpoint(path)
+        }
+
+        fn flush(&self) -> Result<(), StoreError> {
+            self.flush_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.flush()
+        }
+
+        fn sync_wal(&self) -> Result<(), StoreError> {
+            self.sync_wal_calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail_next_sync_wal.swap(false, Ordering::SeqCst) {
+                return Err(StoreError::Custom("injected sync_wal failure".to_string()));
+            }
+            Ok(())
+        }
+    }
+
+    impl ChainHistoryStore for RecordingInMemoryChainHistory {
+        fn open_archival_sidecar(
+            _dir: &Path,
+            _block_cache_size: usize,
+        ) -> Result<Self, StoreError> {
+            Ok(Self::new())
+        }
+
+        fn drop_obsolete_cfs(&self, _dir: &Path) {
+            self.drop_obsolete_cfs_calls.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn rebind_checkpoint_metadata(
+            _checkpoint_dir: &Path,
+            _table: &'static str,
+            _key: &[u8],
+            _value: &[u8],
+        ) -> Result<(), StoreError> {
+            Ok(())
+        }
+
+        fn read_metadata_value_readonly(
+            _datadir: &Path,
+            _table: &'static str,
+            _key: &[u8],
+        ) -> Result<Option<Vec<u8>>, StoreError> {
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn ethrexdb_hybrid_runs_end_to_end_with_pure_rust_non_rocksdb_chain_history_store() {
+        use ethrex_common::types::{AccountInfo, AccountUpdate, BlockHeader};
+        use ethrex_common::{Address, Bytes, H256 as CommonH256, U256 as CommonU256};
+
+        // 1. Guard: if a sidecar contains legacy `ACCOUNT_TRIE_NODES` root data while
+        //    `ethrexdb.dat` is absent, `has_legacy_state_trie` must refuse hybrid open.
+        let legacy_dir = tempfile::tempdir().expect("legacy tempdir");
+        let legacy_history = Arc::new(RecordingInMemoryChainHistory::new());
+        {
+            let mut tx = legacy_history.begin_write().expect("legacy begin_write");
+            tx.put(ACCOUNT_TRIE_NODES, &[], b"legacy-root-node")
+                .expect("seed legacy trie root");
+            tx.commit().expect("commit legacy trie root");
+        }
+        let err = EthrexDbHybridBackend::open_with_owned_history_and_code_slab_env(
+            legacy_dir.path(),
+            Arc::clone(&legacy_history),
+            0,
+            Some("1".to_string()),
+            None,
+            &crate::store::EthrexDbConfig::default(),
+        )
+        .expect_err("unmigrated legacy state trie must fail closed on open");
+        assert!(
+            err.to_string()
+                .contains("refusing to open existing RocksDB state datadir"),
+            "unexpected error: {err}"
+        );
+
+        // 2. Fresh pure-Rust non-RocksDB hybrid startup (zero RocksDB files in datadir!).
+        let dir = tempfile::tempdir().expect("pure-rust hybrid tempdir");
+        let history = Arc::new(RecordingInMemoryChainHistory::new());
+        let backend = EthrexDbHybridBackend::open_with_owned_history_and_code_slab_env(
+            dir.path(),
+            Arc::clone(&history),
+            0,
+            Some("1".to_string()),
+            None,
+            &crate::store::EthrexDbConfig::default(),
+        )
+        .expect("open pure-Rust hybrid backend");
+
+        assert!(
+            !dir.path().join("CURRENT").exists(),
+            "pure-Rust ChainHistoryStore must not create RocksDB files"
+        );
+        assert_eq!(
+            backend
+                .history_store()
+                .drop_obsolete_cfs_calls
+                .load(Ordering::SeqCst),
+            1,
+            "open_with_history must invoke drop_obsolete_cfs once"
+        );
+
+        // 3. Commit two live EthrexDB v6 blocks + sidecar canonical headers & CodeSlab bytecode.
+        let genesis_root = backend
+            .inline_merkle_v2_head_root()
+            .expect("genesis head root");
+        let addr_a = Address::from_low_u64_be(0xA1);
+        let slot_1 = CommonH256::from_low_u64_be(1);
+        let code = Bytes::from_static(b"\x60\x42\x60\x00\x52\x60\x20\x60\x00\xf3");
+        let code_hash = ethrex_common::utils::keccak(&code);
+
+        let mut storage_b1 = ethrex_common::seeded_hash::SeededHashMap::default();
+        storage_b1.insert(slot_1, CommonU256::from(77));
+        let upd_b1 = AccountUpdate {
+            address: addr_a,
+            removed: false,
+            info: Some(AccountInfo {
+                nonce: 1,
+                balance: CommonU256::from(1_000),
+                code_hash,
+            }),
+            code: None,
+            added_storage: storage_b1,
+            removed_storage: false,
+        };
+        let b1_hash = CommonH256::from([0x11; 32]);
+        let (b1_root, _, _) = backend
+            .commit_flat_v2_block(
+                0,
+                CommonH256::zero(),
+                genesis_root,
+                1,
+                b1_hash,
+                None,
+                &[upd_b1],
+            )
+            .expect("commit block 1");
+
+        // Persist canonical header + latest pointer in ChainHistoryStore AND bytecode in CodeSlab.
+        let hdr_b1 = BlockHeader {
+            number: 1,
+            state_root: b1_root,
+            ..Default::default()
+        };
+        {
+            let mut tx = backend.begin_write().expect("begin_write b1");
+            tx.put(HEADERS, &b1_hash.encode_to_vec(), &hdr_b1.encode_to_vec())
+                .expect("put header b1");
+            tx.put(
+                CANONICAL_BLOCK_HASHES,
+                &1u64.to_le_bytes(),
+                &b1_hash.encode_to_vec(),
+            )
+            .expect("put canonical b1");
+            tx.put(
+                CHAIN_DATA,
+                &crate::store::chain_data_key(crate::utils::ChainDataIndex::LatestBlockNumber),
+                &1u64.to_le_bytes(),
+            )
+            .expect("put latest b1");
+            tx.put(ACCOUNT_CODES, code_hash.as_bytes(), &code.encode_to_vec())
+                .expect("put bytecode into CodeSlab");
+            tx.commit().expect("commit b1 sidecar + code");
+        }
+
+        // Verify CodeSlab bytecode read AND sidecar header read round-trip cleanly.
+        let got_code = backend
+            .get_raw_code_typed(code_hash.as_fixed_bytes())
+            .expect("typed code read supported")
+            .expect("code read ok")
+            .expect("code present in CodeSlab");
+        assert_eq!(got_code, code);
+        let got_hdr = backend
+            .begin_read()
+            .expect("begin_read")
+            .get(HEADERS, &b1_hash.encode_to_vec())
+            .expect("get header")
+            .expect("header present in ChainHistoryStore");
+        assert_eq!(got_hdr, hdr_b1.encode_to_vec());
+
+        // 4. Commit block 2, then test reorg rollback back to block 1.
+        let mut storage_b2 = ethrex_common::seeded_hash::SeededHashMap::default();
+        storage_b2.insert(slot_1, CommonU256::from(99));
+        let upd_b2 = AccountUpdate {
+            address: addr_a,
+            removed: false,
+            info: Some(AccountInfo {
+                nonce: 2,
+                balance: CommonU256::from(2_000),
+                code_hash,
+            }),
+            code: None,
+            added_storage: storage_b2,
+            removed_storage: false,
+        };
+        let b2_hash = CommonH256::from([0x22; 32]);
+        let (b2_root, _, _) = backend
+            .commit_flat_v2_block(1, b1_hash, b1_root, 2, b2_hash, None, &[upd_b2])
+            .expect("commit block 2");
+        assert_ne!(b2_root, b1_root);
+        assert_eq!(
+            backend
+                .inline_merkle_v2_head_root()
+                .expect("head root at b2"),
+            b2_root
+        );
+
+        backend
+            .rollback_inline_merkle_v2_to_block(1, b1_hash, b1_root)
+            .expect("rollback to block 1");
+        assert_eq!(
+            backend
+                .inline_merkle_v2_head_root()
+                .expect("head root after rollback"),
+            b1_root
+        );
+
+        // 5a. Explicit inline-Merkle checkpoint must invoke `sync_wal` STRICTLY BEFORE
+        //     advancing EthrexDB's durable base: injecting a `sync_wal` failure must leave
+        //     `durable_head` unchanged at genesis (block 0).
+        let durable_before = backend.inline_merkle_v2_durable_head_block();
+        assert_eq!(durable_before.map(|(n, _, _)| n), Some(0));
+        history.fail_next_sync_wal.store(true, Ordering::SeqCst);
+        let err = backend
+            .checkpoint_inline_merkle_v2_through(b1_hash)
+            .expect_err("sync_wal failure must abort checkpoint before advancing durable base");
+        assert!(err.to_string().contains("injected sync_wal failure"));
+        assert_eq!(
+            backend.inline_merkle_v2_durable_head_block(),
+            durable_before,
+            "durable head must NOT advance when ChainHistoryStore::sync_wal fails"
+        );
+
+        // Retry with healthy `sync_wal`: must invoke `sync_wal` (not full `flush`) and
+        // advance `durable_head` to block 1.
+        let sync_before = history.sync_wal_calls.load(Ordering::SeqCst);
+        let flush_before_ckpt = history.flush_calls.load(Ordering::SeqCst);
+        backend
+            .checkpoint_inline_merkle_v2_through(b1_hash)
+            .expect("checkpoint_inline_merkle_v2_through b1");
+        assert!(
+            history.sync_wal_calls.load(Ordering::SeqCst) > sync_before,
+            "checkpoint_inline_merkle_v2_through must invoke ChainHistoryStore::sync_wal before advancing durable base"
+        );
+        assert_eq!(
+            history.flush_calls.load(Ordering::SeqCst),
+            flush_before_ckpt,
+            "checkpoint_inline_merkle_v2_through should use sync_wal barrier rather than full flush"
+        );
+        assert_eq!(
+            backend.inline_merkle_v2_durable_head_block(),
+            Some((1, b1_hash, b1_root)),
+            "explicit checkpoint must advance EthrexDB durable head to block 1"
+        );
+
+        // 5b. Graceful shutdown flush must invoke full `flush` on `ChainHistoryStore`.
+        let flush_before_shutdown = history.flush_calls.load(Ordering::SeqCst);
+        backend.flush_for_shutdown().expect("flush_for_shutdown");
+        assert!(
+            history.flush_calls.load(Ordering::SeqCst) > flush_before_shutdown,
+            "flush_for_shutdown must flush ChainHistoryStore"
+        );
+
+        // 6. Clean cold reopen reusing the same pure-Rust `ChainHistoryStore` instance.
+        drop(backend);
+        let reopened = EthrexDbHybridBackend::open_with_owned_history_and_code_slab_env(
+            dir.path(),
+            Arc::clone(&history),
+            0,
+            Some("1".to_string()),
+            None,
+            &crate::store::EthrexDbConfig::default(),
+        )
+        .expect("reopen pure-Rust hybrid backend");
+        assert_eq!(
+            reopened
+                .inline_merkle_v2_head_root()
+                .expect("reopened head root"),
+            b1_root
+        );
+        let reopened_code = reopened
+            .get_raw_code_typed(code_hash.as_fixed_bytes())
+            .expect("typed code read supported")
+            .expect("code read ok")
+            .expect("code persists in CodeSlab across reopen");
+        assert_eq!(reopened_code, code);
+    }
+
+    #[test]
+    fn io_mode_precedence_env_overrides_toml_config() {
+        use crate::store::EthrexDbIoBackend;
+
+        // TOML config applies when env is absent:
+        assert_eq!(
+            EthrexDbIoMode::from_env_and_config_values(
+                None,
+                None,
+                Some(EthrexDbIoBackend::Posix),
+                None,
+            )
+            .unwrap(),
+            EthrexDbIoMode::Posix
+        );
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(
+                EthrexDbIoMode::from_env_and_config_values(
+                    None,
+                    None,
+                    Some(EthrexDbIoBackend::UringBuffered),
+                    None,
+                )
+                .unwrap(),
+                EthrexDbIoMode::UringBufferedExplicit
+            );
+            assert_eq!(
+                EthrexDbIoMode::from_env_and_config_values(None, None, None, Some(true)).unwrap(),
+                EthrexDbIoMode::UringDirect
+            );
+            // Env `ETHREXDB_IO_BACKEND` overrides TOML:
+            assert_eq!(
+                EthrexDbIoMode::from_env_and_config_values(
+                    Some("posix"),
+                    None,
+                    Some(EthrexDbIoBackend::UringDirect),
+                    Some(true),
+                )
+                .unwrap(),
+                EthrexDbIoMode::Posix
+            );
+            // Env `ETHREXDB_DIRECT_IO=0` overrides TOML `direct_io = true`:
+            assert_eq!(
+                EthrexDbIoMode::from_env_and_config_values(None, Some("0"), None, Some(true))
+                    .unwrap(),
+                EthrexDbIoMode::AutoUringBuffered
+            );
+            // Env `ETHREXDB_DIRECT_IO=1` overrides TOML `io_backend = "posix"`:
+            assert_eq!(
+                EthrexDbIoMode::from_env_and_config_values(
+                    None,
+                    Some("1"),
+                    Some(EthrexDbIoBackend::Posix),
+                    None,
+                )
+                .unwrap(),
+                EthrexDbIoMode::UringDirect
+            );
+        }
+        // Malformed env still fails closed even when TOML is valid:
+        assert!(
+            EthrexDbIoMode::from_env_and_config_values(
+                None,
+                Some("bogus"),
+                Some(EthrexDbIoBackend::Posix),
+                None,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn code_slab_metadata_symmetry_elides_sidecar_traffic_and_preserves_legacy_fallback() {
+        use ethrex_common::{Bytes, H256 as CommonH256};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let history = Arc::new(RecordingInMemoryChainHistory::new());
+        let backend = EthrexDbHybridBackend::open_with_owned_history_and_code_slab_env(
+            dir.path(),
+            Arc::clone(&history),
+            0,
+            Some("1".to_string()),
+            None,
+            &crate::store::EthrexDbConfig::default(),
+        )
+        .expect("open hybrid backend with CodeSlab");
+        // Ignore the one-time startup `CODE_SLAB_PATH_META_KEY` persistence commit.
+        history
+            .table_counters
+            .write_batch_commits
+            .store(0, Ordering::SeqCst);
+
+        let code_a = Bytes::from_static(b"\x60\x01\x60\x00\x52\x60\x20\x60\x00\xf3");
+        let hash_a = ethrex_common::utils::keccak(&code_a);
+        let meta_a = (code_a.len() as u64).to_be_bytes();
+
+        let code_b = Bytes::from_static(b"\x60\x02\x60\x00\xf3");
+        let hash_b = ethrex_common::utils::keccak(&code_b);
+        let meta_b = (code_b.len() as u64).to_be_bytes();
+
+        let code_c = Bytes::from_static(b"\x60\x03\x60\x00\x55\x00");
+        let hash_c = ethrex_common::utils::keccak(&code_c);
+        let meta_c = (code_c.len() as u64).to_be_bytes();
+
+        // 1a. Same WriteBatch: ACCOUNT_CODES before ACCOUNT_CODE_METADATA.
+        let mut tx = backend.begin_write().expect("begin_write a");
+        tx.put(ACCOUNT_CODES, hash_a.as_bytes(), &code_a.encode_to_vec())
+            .expect("put code_a");
+        tx.put(ACCOUNT_CODE_METADATA, hash_a.as_bytes(), &meta_a)
+            .expect("put meta_a");
+        tx.commit().expect("commit a");
+
+        // 1b. Same WriteBatch reversed: ACCOUNT_CODE_METADATA before ACCOUNT_CODES.
+        let mut tx = backend.begin_write().expect("begin_write b");
+        tx.put(ACCOUNT_CODE_METADATA, hash_b.as_bytes(), &meta_b)
+            .expect("put meta_b");
+        tx.put(ACCOUNT_CODES, hash_b.as_bytes(), &code_b.encode_to_vec())
+            .expect("put code_b");
+        tx.commit().expect("commit b");
+
+        // 1c. Separate WriteBatches (matching `bal_healing::apply::store_code_sync`).
+        let mut tx = backend.begin_write().expect("begin_write c1");
+        tx.put(ACCOUNT_CODES, hash_c.as_bytes(), &code_c.encode_to_vec())
+            .expect("put code_c");
+        tx.commit().expect("commit c1");
+        let mut tx = backend.begin_write().expect("begin_write c2");
+        tx.put(ACCOUNT_CODE_METADATA, hash_c.as_bytes(), &meta_c)
+            .expect("put meta_c");
+        tx.commit().expect("commit c2");
+
+        // 1d. `put_batch` with already-CodeSlab-owned hashes must also skip sidecar writes.
+        let mut tx = backend.begin_write().expect("begin_write batch");
+        tx.put_batch(
+            ACCOUNT_CODE_METADATA,
+            vec![
+                (hash_a.as_bytes().to_vec(), meta_a.to_vec()),
+                (hash_b.as_bytes().to_vec(), meta_b.to_vec()),
+                (hash_c.as_bytes().to_vec(), meta_c.to_vec()),
+            ],
+        )
+        .expect("put_batch slab metadata");
+        tx.commit().expect("commit batch");
+
+        assert_eq!(
+            history
+                .table_counters
+                .account_code_metadata_writes
+                .load(Ordering::SeqCst),
+            0,
+            "CodeSlab-owned ACCOUNT_CODE_METADATA writes must never touch sidecar"
+        );
+        assert_eq!(
+            history
+                .table_counters
+                .write_batch_commits
+                .load(Ordering::SeqCst),
+            0,
+            "CodeSlab-only / elided-metadata batches must skip empty sidecar commits"
+        );
+
+        // 2. All read paths (backend + read view single/pinned/multi) must serve CodeSlab-owned
+        //    metadata with ZERO sidecar reads.
+        let view = backend.begin_read().expect("begin_read");
+        for (hash, expected) in [(hash_a, meta_a), (hash_b, meta_b), (hash_c, meta_c)] {
+            let mut pinned = None;
+            assert!(
+                backend
+                    .get_pinned_with(ACCOUNT_CODE_METADATA, hash.as_bytes(), &mut |b| {
+                        pinned = Some(b.to_vec());
+                    })
+                    .expect("backend get_pinned_with")
+            );
+            assert_eq!(pinned.as_deref(), Some(expected.as_slice()));
+
+            assert_eq!(
+                view.get(ACCOUNT_CODE_METADATA, hash.as_bytes())
+                    .expect("view get"),
+                Some(expected.to_vec())
+            );
+
+            let mut view_pinned = None;
+            assert!(
+                view.get_pinned_with(ACCOUNT_CODE_METADATA, hash.as_bytes(), &mut |b| {
+                    view_pinned = Some(b.to_vec());
+                })
+                .expect("view get_pinned_with")
+            );
+            assert_eq!(view_pinned.as_deref(), Some(expected.as_slice()));
+        }
+
+        let all_keys = [hash_a.as_bytes(), hash_b.as_bytes(), hash_c.as_bytes()];
+        let multi = view.multi_get(ACCOUNT_CODE_METADATA, &all_keys);
+        assert_eq!(
+            multi[0].as_ref().unwrap().as_deref(),
+            Some(meta_a.as_slice())
+        );
+        assert_eq!(
+            multi[1].as_ref().unwrap().as_deref(),
+            Some(meta_b.as_slice())
+        );
+        assert_eq!(
+            multi[2].as_ref().unwrap().as_deref(),
+            Some(meta_c.as_slice())
+        );
+
+        let mut pinned_multi = vec![None; 3];
+        view.multi_get_pinned_with(ACCOUNT_CODE_METADATA, &all_keys, &mut |idx, res| {
+            pinned_multi[idx] = res.expect("pinned multi ok").map(|s| s.to_vec());
+        });
+        assert_eq!(pinned_multi[0].as_deref(), Some(meta_a.as_slice()));
+        assert_eq!(pinned_multi[1].as_deref(), Some(meta_b.as_slice()));
+        assert_eq!(pinned_multi[2].as_deref(), Some(meta_c.as_slice()));
+
+        assert_eq!(
+            history
+                .table_counters
+                .account_code_metadata_reads
+                .load(Ordering::SeqCst),
+            0,
+            "CodeSlab-owned ACCOUNT_CODE_METADATA reads must never touch sidecar"
+        );
+
+        // 3. Legacy-only metadata (absent from CodeSlab) still persists to sidecar, respects
+        //    same-batch `put -> delete` and `put -> delete_range` ordering, and falls back on read.
+        let legacy_kept = CommonH256::repeat_byte(0x11);
+        let legacy_deleted = CommonH256::repeat_byte(0x22);
+        let legacy_ranged = CommonH256::repeat_byte(0x33);
+        let legacy_len = 777u64.to_be_bytes();
+
+        let mut tx = backend.begin_write().expect("begin_write legacy");
+        tx.put(ACCOUNT_CODE_METADATA, legacy_kept.as_bytes(), &legacy_len)
+            .expect("put legacy_kept");
+        tx.put(
+            ACCOUNT_CODE_METADATA,
+            legacy_deleted.as_bytes(),
+            &legacy_len,
+        )
+        .expect("put legacy_deleted");
+        tx.delete(ACCOUNT_CODE_METADATA, legacy_deleted.as_bytes())
+            .expect("delete legacy_deleted");
+        tx.put(ACCOUNT_CODE_METADATA, legacy_ranged.as_bytes(), &legacy_len)
+            .expect("put legacy_ranged");
+        tx.delete_range(
+            ACCOUNT_CODE_METADATA,
+            CommonH256::repeat_byte(0x30).as_bytes(),
+            CommonH256::repeat_byte(0x40).as_bytes(),
+        )
+        .expect("delete_range legacy_ranged");
+        tx.commit().expect("commit legacy");
+
+        let view2 = backend.begin_read().expect("begin_read legacy");
+        assert_eq!(
+            view2
+                .get(ACCOUNT_CODE_METADATA, legacy_kept.as_bytes())
+                .expect("read legacy_kept"),
+            Some(legacy_len.to_vec())
+        );
+        assert_eq!(
+            view2
+                .get(ACCOUNT_CODE_METADATA, legacy_deleted.as_bytes())
+                .expect("read legacy_deleted"),
+            None
+        );
+        assert_eq!(
+            view2
+                .get(ACCOUNT_CODE_METADATA, legacy_ranged.as_bytes())
+                .expect("read legacy_ranged"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn inline_merkle_v2_skips_all_state_history_sidecar_traffic() {
+        use crate::Store;
+        use crate::integrity::IntegrityOptions;
+        use ethrex_common::types::{Block, BlockBody, BlockHeader, Genesis};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let history = Arc::new(RecordingInMemoryChainHistory::new());
+        let backend = Arc::new(
+            EthrexDbHybridBackend::open_with_owned_history_and_code_slab_env(
+                dir.path(),
+                Arc::clone(&history),
+                0,
+                Some("1".to_string()),
+                None,
+                &crate::store::EthrexDbConfig::default(),
+            )
+            .expect("open v2 hybrid backend"),
+        );
+        assert!(backend.is_inline_merkle_v2());
+
+        let mut store =
+            Store::from_backend_for_test(backend.clone(), dir.path()).expect("Store from backend");
+        let genesis = Genesis::default();
+        store
+            .add_initial_state(genesis.clone())
+            .await
+            .expect("add_initial_state");
+
+        // Commit a real empty block 1 on EthrexDB v6 + store header/body so FCU finality can advance.
+        let genesis_header = genesis.get_block().header;
+        let genesis_hash = genesis_header.hash();
+        let genesis_root = backend
+            .inline_merkle_v2_head_root()
+            .expect("genesis v2 head root");
+        let b1_header = BlockHeader {
+            parent_hash: genesis_hash,
+            number: 1,
+            state_root: genesis_root,
+            gas_limit: genesis_header.gas_limit,
+            timestamp: genesis_header.timestamp + 12,
+            ..Default::default()
+        };
+        let b1_hash = b1_header.hash();
+        backend
+            .commit_flat_v2_block(0, genesis_hash, genesis_root, 1, b1_hash, None, &[])
+            .expect("commit block 1 v2");
+        store
+            .add_block(Block::new(b1_header, BlockBody::default()))
+            .await
+            .expect("add block 1");
+
+        // Reset counter after initial setup and exercise every STATE_HISTORY touchpoint.
+        history
+            .table_counters
+            .state_history_ops
+            .store(0, Ordering::SeqCst);
+
+        assert_eq!(
+            store
+                .highest_state_history_block_number()
+                .expect("highest_state_history_block_number"),
+            None
+        );
+        assert_eq!(
+            store
+                .lowest_state_history_block_number()
+                .expect("lowest_state_history_block_number"),
+            None
+        );
+        assert_eq!(
+            store
+                .get_state_history_block_hash(1)
+                .expect("get_state_history_block_hash"),
+            None
+        );
+
+        // Finality advancement (`finalized = 1 > prev_finalized = 0`) must skip STATE_HISTORY pruning.
+        store
+            .forkchoice_update(vec![], 1, b1_hash, Some(1), Some(1))
+            .await
+            .expect("forkchoice_update advancing finality");
+
+        // Integrity check via BOTH `Store::check_integrity` and direct `check_view` on a v2
+        // snapshot must skip STATE_HISTORY journal scans.
+        let opts = IntegrityOptions {
+            trie: false,
+            flat: false,
+            chain: false,
+            ..Default::default()
+        };
+        let _report = store.check_integrity(&opts).expect("check_integrity");
+        let snap_view = backend.begin_snapshot_read().expect("begin_snapshot_read");
+        let _view_report =
+            crate::integrity::check_view(snap_view.as_ref(), &opts).expect("check_view");
+
+        // An unexpected legacy `DeepReorgMarker` on v2 must fail closed without touching
+        // `STATE_HISTORY`.
+        let mut marker_tx = backend.begin_write().expect("begin_write marker");
+        let marker = crate::reorg_marker::DeepReorgMarker {
+            old_tip_number: 1,
+            old_tip_hash: b1_hash,
+            pivot_number: 0,
+            pivot_hash: genesis_hash,
+        };
+        marker_tx
+            .put(
+                MISC_VALUES,
+                crate::reorg_marker::DEEP_REORG_MARKER_KEY,
+                &marker.encode(),
+            )
+            .expect("put marker");
+        marker_tx.commit().expect("commit marker");
+        let marker_report = store
+            .check_integrity(&opts)
+            .expect("check_integrity with unexpected v2 marker");
+        assert!(
+            marker_report.problems.iter().any(|p| {
+                p.kind == crate::integrity::ProblemKind::HeadStateUnavailable
+                    && p.detail.contains("unexpected legacy deep-reorg marker")
+            }),
+            "expected fail-closed HeadStateUnavailable for unexpected legacy marker on v2, got: {:?}",
+            marker_report.problems
+        );
+
+        // Snap recovery invalidation must skip STATE_HISTORY range/point deletes on v2.
+        let fcu_guard = store.lock_fcu().await;
+        store
+            .invalidate_flatkeyvalue_for_snap_recovery_locked_with_callback(fcu_guard, None)
+            .await
+            .expect("invalidate_flatkeyvalue_for_snap_recovery");
+
+        assert_eq!(
+            history
+                .table_counters
+                .state_history_ops
+                .load(Ordering::SeqCst),
+            0,
+            "is_inline_merkle_v2() must generate zero STATE_HISTORY sidecar traffic"
+        );
+    }
+
+    #[tokio::test]
+    async fn corrupt_legacy_code_metadata_repairs_via_code_slab_and_survives_reopen() {
+        use crate::Store;
+        use ethrex_common::Bytes;
+        use ethrex_common::types::Code;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let raw_code = Bytes::from_static(b"\x60\x42\x60\x00\x52\x60\x20\x60\x00\xf3");
+        let code = Code::from_bytecode(raw_code.clone(), &ethrex_crypto::NativeCrypto);
+        let code_hash = code.hash;
+        let expected_len = raw_code.len() as u64;
+
+        // 1. Seed a legacy RocksDB-only bytecode + CORRUPT `ACCOUNT_CODE_METADATA` row BEFORE
+        //    enabling CodeSlab (simulating an upgraded datadir with corrupt metadata).
+        {
+            let legacy_backend = Arc::new(
+                EthrexDbHybridBackend::open_with_code_slab_env(
+                    dir.path(),
+                    16 * 1024 * 1024,
+                    Some("0".to_string()),
+                    None,
+                )
+                .expect("open hybrid backend without CodeSlab"),
+            );
+            let mut tx = legacy_backend.begin_write().expect("begin_write legacy");
+            let mut encoded_code = Vec::new();
+            raw_code.encode(&mut encoded_code);
+            code.jumpdests().encode(&mut encoded_code);
+            tx.put(ACCOUNT_CODES, code_hash.as_bytes(), &encoded_code)
+                .expect("put legacy code");
+            tx.put(
+                ACCOUNT_CODE_METADATA,
+                code_hash.as_bytes(),
+                &999_999u64.to_be_bytes(),
+            )
+            .expect("put corrupt legacy metadata");
+            tx.commit().expect("commit legacy corrupt metadata");
+            legacy_backend
+                .flush_for_shutdown()
+                .expect("flush legacy backend");
+        }
+
+        // 2. Reopen with CodeSlab enabled: corrupt legacy metadata MUST be detected by
+        //    `verify_account_code_integrity`, repaired via `write_account_code_batch` (which
+        //    persists authenticated code into CodeSlab), and pass verification immediately.
+        {
+            let backend = Arc::new(
+                EthrexDbHybridBackend::open_with_code_slab_env(
+                    dir.path(),
+                    16 * 1024 * 1024,
+                    Some("1".to_string()),
+                    None,
+                )
+                .expect("reopen with CodeSlab"),
+            );
+            let store = Store::from_backend_for_test(backend.clone(), dir.path())
+                .expect("Store from backend");
+            assert!(
+                !store
+                    .verify_account_code_integrity(code_hash)
+                    .expect("verify before repair"),
+                "corrupt legacy RocksDB metadata must fail integrity verification before repair"
+            );
+
+            store
+                .write_account_code_batch(vec![(code_hash, code.clone())])
+                .await
+                .expect("repair code via write_account_code_batch");
+
+            assert!(
+                store
+                    .verify_account_code_integrity(code_hash)
+                    .expect("verify after repair"),
+                "verify_account_code_integrity must succeed after CodeSlab repair"
+            );
+            assert_eq!(
+                store
+                    .get_code_metadata(code_hash)
+                    .expect("get_code_metadata after repair")
+                    .map(|m| m.length),
+                Some(expected_len)
+            );
+            backend.flush_for_shutdown().expect("flush repaired");
+        }
+
+        // 3. Cold reopen must preserve the repaired CodeSlab authority and integrity verdict.
+        {
+            let reopened = Arc::new(
+                EthrexDbHybridBackend::open_with_code_slab_env(
+                    dir.path(),
+                    16 * 1024 * 1024,
+                    Some("1".to_string()),
+                    None,
+                )
+                .expect("cold reopen after repair"),
+            );
+            let store = Store::from_backend_for_test(reopened, dir.path())
+                .expect("Store from reopened backend");
+            assert!(
+                store
+                    .verify_account_code_integrity(code_hash)
+                    .expect("verify after cold reopen"),
+                "repaired CodeSlab integrity must survive cold reopen"
+            );
+            assert_eq!(
+                store
+                    .get_code_metadata(code_hash)
+                    .expect("get_code_metadata after cold reopen")
+                    .map(|m| m.length),
+                Some(expected_len)
+            );
+        }
+    }
+
+    #[test]
+    fn shutdown_saves_hot_pages_and_reopen_rehydrates_and_cleans_stale_tmp() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_path = dir.path().join(ETHREXDB_STATE_FILENAME);
+        let hints_path = ethrexdb::default_hot_pages_path(&state_path);
+        let stale_tmp = dir
+            .path()
+            .join(".ethrexdb.dat.hotpages.tmp.01234567-89ab-cdef-0123-456789abcdef");
+
+        assert!(crate::is_ethrexdb_hotpages_temp_filename(
+            ".ethrexdb.dat.hotpages.tmp.01234567-89ab-cdef-0123-456789abcdef"
+        ));
+        assert!(crate::is_ethrexdb_artifact_filename(
+            "ethrexdb.dat.hotpages"
+        ));
+        assert!(crate::is_ethrexdb_artifact_filename(
+            ".ethrexdb.dat.hotpages.tmp.01234567-89ab-cdef-0123-456789abcdef"
+        ));
+        assert!(!crate::is_ethrexdb_hotpages_temp_filename(
+            "ethrexdb.dat.hotpages"
+        ));
+
+        {
+            let backend =
+                EthrexDbHybridBackend::open(dir.path(), 32 * 1024 * 1024).expect("open hybrid");
+            let (accts, slot_opener, samples) = sample_bulk_accounts();
+            backend
+                .bulk_load_inline_merkle_v2(
+                    100,
+                    ethrex_common::H256::from([0xBB; 32]),
+                    None,
+                    true,
+                    Box::new(accts.iter().cloned().map(Ok)),
+                    &slot_opener,
+                )
+                .expect("bulk load format v6");
+
+            // Read accounts & storage twice so S3-FIFO promotes hot pages into its main queue.
+            let snap = backend
+                .state_store()
+                .database()
+                .begin_read(At::Head)
+                .expect("begin_read");
+            for _ in 0..2 {
+                for &(_addr, acct_hash, raw_slot, expected_val) in &samples {
+                    let db_acct = AccountHash(H256(acct_hash.0));
+                    let db_slot = hash_slot(&raw_slot.0);
+                    let got = snap
+                        .get_storage_direct(db_acct, db_slot)
+                        .expect("get_storage_direct");
+                    assert_eq!(got, Some(convert_u256_to_db(expected_val).0));
+                }
+            }
+            drop(snap);
+
+            backend
+                .flush_for_shutdown()
+                .expect("flush_for_shutdown persists hot-page hints");
+            assert!(
+                hints_path.exists(),
+                "graceful shutdown must persist ethrexdb.dat.hotpages"
+            );
+        }
+
+        // Plant a crash-orphaned hotpages temp file; reopen must clean it up while keeping the
+        // committed `ethrexdb.dat.hotpages` file intact.
+        std::fs::write(&stale_tmp, b"orphaned").expect("write stale tmp");
+        assert!(stale_tmp.exists());
+
+        {
+            let reopened =
+                EthrexDbHybridBackend::open(dir.path(), 32 * 1024 * 1024).expect("reopen hybrid");
+            assert!(
+                !stale_tmp.exists(),
+                "startup cleanup must remove orphaned .ethrexdb.dat.hotpages.tmp.<uuid> files"
+            );
+            assert!(
+                hints_path.exists(),
+                "committed ethrexdb.dat.hotpages must survive reopen"
+            );
+
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let (admitted, _already, stopped_early) = reopened
+                .warm_hot_pages_cancellable(16 * 1024 * 1024, &cancel, &mut || true)
+                .expect("warm_hot_pages_cancellable")
+                .expect("EthrexDB backend returns Some");
+            assert!(!stopped_early);
+            assert!(
+                admitted > 0,
+                "reopen must rehydrate > 0 hot pages from ethrexdb.dat.hotpages"
+            );
+
+            // Second call immediately sees all hints already cached (0 new admissions).
+            let (admitted2, already2, stopped_early2) = reopened
+                .warm_hot_pages_cancellable(16 * 1024 * 1024, &cancel, &mut || true)
+                .expect("second warm_hot_pages_cancellable")
+                .expect("EthrexDB backend returns Some");
+            assert!(!stopped_early2);
+            assert_eq!(admitted2, 0);
+            assert!(already2 >= admitted);
+        }
+    }
+
+    #[test]
+    fn sharded_bulk_session_builds_rebuilds_dirty_shard_and_activates_exact_state() {
+        use std::collections::BTreeMap;
+
+        struct MemShardedSource {
+            ranges: Vec<(u8, u8)>,
+            accounts: BTreeMap<ethrex_common::H256, ethrex_common::types::AccountState>,
+            slots: BTreeMap<ethrex_common::H256, Vec<(ethrex_common::H256, ethrex_common::U256)>>,
+        }
+
+        struct MemSlotOpener<'a> {
+            slots:
+                &'a BTreeMap<ethrex_common::H256, Vec<(ethrex_common::H256, ethrex_common::U256)>>,
+        }
+
+        impl<'a> crate::api::ShardedFlatStateSlotOpener<'a> for MemSlotOpener<'a> {
+            fn open_slots(
+                &mut self,
+                account_hash: ethrex_common::H256,
+            ) -> Result<crate::api::BulkSlotIter<'a>, StoreError> {
+                let iter = self
+                    .slots
+                    .get(&account_hash)
+                    .map(|v| v.iter().copied())
+                    .into_iter()
+                    .flatten()
+                    .map(Ok);
+                Ok(Box::new(iter))
+            }
+        }
+
+        impl crate::api::ShardedFlatStateSource for MemShardedSource {
+            fn shard_ranges(&self) -> &[(u8, u8)] {
+                &self.ranges
+            }
+
+            fn open_shard<'a>(
+                &'a self,
+                _shard_idx: usize,
+                bucket_lo: u8,
+                bucket_hi: u8,
+            ) -> Result<
+                (
+                    crate::api::BulkAccountIter<'a>,
+                    Box<dyn crate::api::ShardedFlatStateSlotOpener<'a> + 'a>,
+                ),
+                StoreError,
+            > {
+                let mut lo = [0u8; 32];
+                lo[0] = bucket_lo;
+                let mut hi = [0xffu8; 32];
+                hi[0] = bucket_hi;
+                let accounts = Box::new(
+                    self.accounts
+                        .range(ethrex_common::H256(lo)..=ethrex_common::H256(hi))
+                        .map(|(&k, &v)| Ok((k, v))),
+                );
+                let opener = Box::new(MemSlotOpener { slots: &self.slots });
+                Ok((accounts, opener))
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend = Arc::new(
+            EthrexDbHybridBackend::open_with_code_slab_env(
+                dir.path(),
+                16 * 1024 * 1024,
+                Some("1".to_string()),
+                None,
+            )
+            .expect("open hybrid backend"),
+        );
+        let store = crate::Store::from_backend_for_test(backend.clone(), dir.path())
+            .expect("Store from backend");
+
+        let ranges: Vec<(u8, u8)> = (0u8..=255).map(|b| (b, b)).collect();
+        let mut initial_accounts = BTreeMap::new();
+        let mut initial_slots = BTreeMap::new();
+        let mut dirty_acct = ethrex_common::H256::zero();
+        for b in [0x00u8, 0x12, 0x7f, 0xff] {
+            let mut key = [0u8; 32];
+            key[0] = b;
+            key[31] = 1;
+            let acct_hash = ethrex_common::H256(key);
+            if b == 0x12 {
+                dirty_acct = acct_hash;
+            }
+            let slot_key = ethrex_common::H256([b.wrapping_add(1); 32]);
+            let slot_val = ethrex_common::U256::from(u64::from(b) + 100);
+            let mut st_trie = ethrex_trie::Trie::new_temp();
+            st_trie
+                .insert(
+                    slot_key.as_bytes().to_vec(),
+                    ethrex_rlp::encode::RLPEncode::encode_to_vec(&slot_val),
+                )
+                .expect("insert slot");
+            let storage_root = st_trie.hash_no_commit(&ethrex_crypto::NativeCrypto);
+            initial_accounts.insert(
+                acct_hash,
+                ethrex_common::types::AccountState {
+                    nonce: u64::from(b) + 1,
+                    balance: ethrex_common::U256::from(1000u64 + u64::from(b)),
+                    storage_root,
+                    code_hash: *ethrex_common::constants::EMPTY_KECCAK_HASH,
+                },
+            );
+            initial_slots.insert(acct_hash, vec![(slot_key, slot_val)]);
+        }
+
+        let initial_source = MemShardedSource {
+            ranges: ranges.clone(),
+            accounts: initial_accounts.clone(),
+            slots: initial_slots.clone(),
+        };
+
+        let session = store
+            .open_inline_merkle_v2_sharded_bulk_session(&ranges)
+            .expect("open sharded bulk session");
+        for shard_idx in 0..256 {
+            session
+                .build_and_verify_shard(shard_idx, &initial_source)
+                .expect("build initial shard");
+            assert!(session.is_shard_completed(shard_idx));
+        }
+
+        // Mutate shard 0x12 and rebuild ONLY shard 0x12 in-place!
+        let mut updated_accounts = initial_accounts;
+        let mut updated_slots = initial_slots;
+        let new_slot_key = ethrex_common::H256([0x42; 32]);
+        let new_slot_val = ethrex_common::U256::from(999_999u64);
+        let mut st_trie = ethrex_trie::Trie::new_temp();
+        st_trie
+            .insert(
+                new_slot_key.as_bytes().to_vec(),
+                ethrex_rlp::encode::RLPEncode::encode_to_vec(&new_slot_val),
+            )
+            .expect("insert updated slot");
+        let new_storage_root = st_trie.hash_no_commit(&ethrex_crypto::NativeCrypto);
+        updated_accounts.insert(
+            dirty_acct,
+            ethrex_common::types::AccountState {
+                nonce: 77,
+                balance: ethrex_common::U256::from(777_777u64),
+                storage_root: new_storage_root,
+                code_hash: *ethrex_common::constants::EMPTY_KECCAK_HASH,
+            },
+        );
+        updated_slots.insert(dirty_acct, vec![(new_slot_key, new_slot_val)]);
+
+        let mut acct_trie = ethrex_trie::Trie::new_temp();
+        for (&k, acct) in &updated_accounts {
+            acct_trie
+                .insert(
+                    k.as_bytes().to_vec(),
+                    ethrex_rlp::encode::RLPEncode::encode_to_vec(acct),
+                )
+                .expect("insert account");
+        }
+        let expected_root = acct_trie.hash_no_commit(&ethrex_crypto::NativeCrypto);
+
+        let updated_source = MemShardedSource {
+            ranges: ranges.clone(),
+            accounts: updated_accounts.clone(),
+            slots: updated_slots.clone(),
+        };
+        session
+            .build_and_verify_shard(0x12, &updated_source)
+            .expect("rebuild dirty shard 0x12");
+
+        let block_hash = ethrex_common::H256([0xab; 32]);
+        let staged = store
+            .finish_inline_merkle_v2_sharded_bulk_session(
+                session,
+                42,
+                block_hash,
+                Some(expected_root),
+            )
+            .expect("finish sharded session");
+        assert_eq!(staged.computed_root(), expected_root);
+        let activated_root = store
+            .activate_staged_inline_merkle_v2_pivot(staged)
+            .expect("activate staged pivot");
+        assert_eq!(activated_root, expected_root);
+
+        let view = backend.begin_read().expect("begin_read");
+        for (&acct_hash, expected_acct) in &updated_accounts {
+            let got = view
+                .get_flat_account_typed(&acct_hash.0)
+                .expect("typed reads supported")
+                .expect("read account");
+            assert_eq!(got, Some(*expected_acct));
+        }
+        let got_slot = view
+            .get_flat_storage_typed(&dirty_acct.0, &new_slot_key.0)
+            .expect("typed reads supported")
+            .expect("read updated slot");
+        assert_eq!(got_slot, Some(new_slot_val));
+    }
+
+    #[test]
+    fn sharded_bulk_session_drop_unlinks_staging_and_mismatch_fails_closed() {
+        struct EmptySource(Vec<(u8, u8)>);
+        struct EmptySlots;
+        impl<'a> crate::api::ShardedFlatStateSlotOpener<'a> for EmptySlots {
+            fn open_slots(
+                &mut self,
+                _account_hash: ethrex_common::H256,
+            ) -> Result<crate::api::BulkSlotIter<'a>, StoreError> {
+                Ok(Box::new(std::iter::empty()))
+            }
+        }
+        impl crate::api::ShardedFlatStateSource for EmptySource {
+            fn shard_ranges(&self) -> &[(u8, u8)] {
+                &self.0
+            }
+            fn open_shard<'a>(
+                &'a self,
+                _shard_idx: usize,
+                _bucket_lo: u8,
+                _bucket_hi: u8,
+            ) -> Result<
+                (
+                    crate::api::BulkAccountIter<'a>,
+                    Box<dyn crate::api::ShardedFlatStateSlotOpener<'a> + 'a>,
+                ),
+                StoreError,
+            > {
+                Ok((Box::new(std::iter::empty()), Box::new(EmptySlots)))
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend = Arc::new(
+            EthrexDbHybridBackend::open_with_code_slab_env(
+                dir.path(),
+                16 * 1024 * 1024,
+                Some("1".to_string()),
+                None,
+            )
+            .expect("open hybrid backend"),
+        );
+        let store =
+            crate::Store::from_backend_for_test(backend, dir.path()).expect("Store from backend");
+        let ranges: Vec<(u8, u8)> = (0u8..=255).map(|b| (b, b)).collect();
+        let count_staging_files = || -> usize {
+            std::fs::read_dir(dir.path())
+                .expect("read_dir")
+                .filter_map(Result::ok)
+                .filter(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .starts_with("ethrexdb.dat.staging.")
+                })
+                .count()
+        };
+
+        // 1. Dropping an unfinished session MUST unlink its staging file immediately.
+        {
+            let session = store
+                .open_inline_merkle_v2_sharded_bulk_session(&ranges)
+                .expect("open session");
+            assert!(count_staging_files() >= 1);
+            drop(session);
+        }
+        assert_eq!(count_staging_files(), 0);
+
+        // 2. Finishing with a wrong expected_state_root MUST fail closed with StateRootMismatch
+        //    and unlink its staging file.
+        let source = EmptySource(ranges.clone());
+        let session = store
+            .open_inline_merkle_v2_sharded_bulk_session(&ranges)
+            .expect("open session 2");
+        for shard_idx in 0..256 {
+            session
+                .build_and_verify_shard(shard_idx, &source)
+                .expect("build empty shard");
+        }
+        let wrong_root = ethrex_common::H256([0xde; 32]);
+        let res = store.finish_inline_merkle_v2_sharded_bulk_session(
+            session,
+            7,
+            ethrex_common::H256([0x11; 32]),
+            Some(wrong_root),
+        );
+        assert!(
+            matches!(res, Err(StoreError::StateRootMismatch(_))),
+            "expected StateRootMismatch, got {:?}",
+            res.err()
+        );
+        assert_eq!(count_staging_files(), 0);
+    }
+
+    #[test]
+    fn sharded_bulk_session_and_staged_pivot_reject_wrong_owner_backend() {
+        struct EmptySource(Vec<(u8, u8)>);
+        struct EmptySlots;
+        impl<'a> crate::api::ShardedFlatStateSlotOpener<'a> for EmptySlots {
+            fn open_slots(
+                &mut self,
+                _account_hash: ethrex_common::H256,
+            ) -> Result<crate::api::BulkSlotIter<'a>, StoreError> {
+                Ok(Box::new(std::iter::empty()))
+            }
+        }
+        impl crate::api::ShardedFlatStateSource for EmptySource {
+            fn shard_ranges(&self) -> &[(u8, u8)] {
+                &self.0
+            }
+            fn open_shard<'a>(
+                &'a self,
+                _shard_idx: usize,
+                _bucket_lo: u8,
+                _bucket_hi: u8,
+            ) -> Result<
+                (
+                    crate::api::BulkAccountIter<'a>,
+                    Box<dyn crate::api::ShardedFlatStateSlotOpener<'a> + 'a>,
+                ),
+                StoreError,
+            > {
+                Ok((Box::new(std::iter::empty()), Box::new(EmptySlots)))
+            }
+        }
+
+        let dir_a = tempfile::tempdir().expect("tempdir a");
+        let dir_b = tempfile::tempdir().expect("tempdir b");
+        let backend_a = Arc::new(
+            EthrexDbHybridBackend::open_with_code_slab_env(
+                dir_a.path(),
+                16 * 1024 * 1024,
+                Some("1".to_string()),
+                None,
+            )
+            .expect("open backend a"),
+        );
+        let backend_b = Arc::new(
+            EthrexDbHybridBackend::open_with_code_slab_env(
+                dir_b.path(),
+                16 * 1024 * 1024,
+                Some("1".to_string()),
+                None,
+            )
+            .expect("open backend b"),
+        );
+        let head_a_before = backend_a.state_store().database().head_block();
+        let head_b_before = backend_b.state_store().database().head_block();
+        let store_a =
+            crate::Store::from_backend_for_test(backend_a.clone(), dir_a.path()).expect("store a");
+        let store_b =
+            crate::Store::from_backend_for_test(backend_b.clone(), dir_b.path()).expect("store b");
+
+        let ranges: Vec<(u8, u8)> = (0u8..=255).map(|b| (b, b)).collect();
+        let source = EmptySource(ranges.clone());
+
+        // 1. Fully built session opened on store_a MUST be rejected by store_b::finish with the
+        //    explicit ownership error (NOT incomplete-shards!), unlink cleanly, and preserve heads.
+        let session_a = store_a
+            .open_inline_merkle_v2_sharded_bulk_session(&ranges)
+            .expect("open session a");
+        for shard_idx in 0..256 {
+            session_a
+                .build_and_verify_shard(shard_idx, &source)
+                .expect("build empty shard for wrong-owner finish");
+        }
+        let finish_wrong = store_b.finish_inline_merkle_v2_sharded_bulk_session(
+            session_a,
+            1,
+            ethrex_common::H256([0x11; 32]),
+            Some(*ethrex_common::constants::EMPTY_TRIE_HASH),
+        );
+        let finish_err = match finish_wrong {
+            Ok(_) => panic!("wrong-owner finish must fail"),
+            Err(err) => err.to_string(),
+        };
+        assert!(
+            finish_err.contains("belongs to backend instance"),
+            "expected explicit ownership error, got: {finish_err}"
+        );
+        assert_eq!(
+            backend_a.state_store().database().head_block(),
+            head_a_before
+        );
+        assert_eq!(
+            backend_b.state_store().database().head_block(),
+            head_b_before
+        );
+        let left_a = std::fs::read_dir(dir_a.path())
+            .expect("read_dir a")
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("ethrexdb.dat.staging.")
+            })
+            .count();
+        assert_eq!(
+            left_a, 0,
+            "wrong-owner finish must unlink session staging file"
+        );
+
+        // 2. Staged pivot finished on store_a MUST be rejected by store_b::activate AND unlink cleanly.
+        let session_a2 = store_a
+            .open_inline_merkle_v2_sharded_bulk_session(&ranges)
+            .expect("open session a2");
+        for shard_idx in 0..256 {
+            session_a2
+                .build_and_verify_shard(shard_idx, &source)
+                .expect("build empty shard");
+        }
+        let staged_a = store_a
+            .finish_inline_merkle_v2_sharded_bulk_session(
+                session_a2,
+                1,
+                ethrex_common::H256([0x22; 32]),
+                Some(*ethrex_common::constants::EMPTY_TRIE_HASH),
+            )
+            .expect("finish on store_a");
+        let activate_wrong = store_b.activate_staged_inline_merkle_v2_pivot(staged_a);
+        let activate_err = activate_wrong
+            .expect_err("wrong-owner activate must fail")
+            .to_string();
+        assert!(
+            activate_err.contains("does not belong to backend instance"),
+            "expected explicit activation ownership error, got: {activate_err}"
+        );
+        assert_eq!(
+            backend_a.state_store().database().head_block(),
+            head_a_before
+        );
+        assert_eq!(
+            backend_b.state_store().database().head_block(),
+            head_b_before
+        );
+        let left_a2 = std::fs::read_dir(dir_a.path())
+            .expect("read_dir a2")
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("ethrexdb.dat.staging.")
+            })
+            .count();
+        assert_eq!(
+            left_a2, 0,
+            "wrong-owner activation must unlink staged pivot file"
+        );
+    }
+
+    #[tokio::test]
+    async fn scrub_code_slab_on_disk_detects_corrupt_backing_record_despite_valid_ram_cache() {
+        use std::io::{Seek, SeekFrom, Write};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend = Arc::new(
+            EthrexDbHybridBackend::open_with_code_slab_env(
+                dir.path(),
+                16 * 1024 * 1024,
+                Some("1".to_string()),
+                None,
+            )
+            .expect("open hybrid backend with CodeSlab"),
+        );
+        let store =
+            crate::Store::from_backend_for_test(backend.clone(), dir.path()).expect("store");
+        let raw_code = ethrex_common::Bytes::from_static(&[0x60, 0x2a, 0x60, 0x00, 0x52, 0x00]);
+        let code =
+            ethrex_common::types::Code::from_bytecode(raw_code, &ethrex_crypto::NativeCrypto);
+        let code_hash = code.hash;
+        store
+            .write_account_code_batch(vec![(code_hash, code)])
+            .await
+            .expect("write code");
+        store.scrub_code_slab_on_disk().expect("clean scrub passes");
+
+        // Corrupt the final byte of the persisted bytecode record in `ethrexdb.code` WHILE the
+        // valid bytecode remains cached in CodeSlab's SIEVE RAM cache!
+        let code_path = dir.path().join("ethrexdb.code");
+        let mut f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&code_path)
+            .expect("open ethrexdb.code");
+        let len = f.metadata().expect("meta").len();
+        assert!(len > 64);
+        f.seek(SeekFrom::Start(len - 1)).expect("seek last byte");
+        f.write_all(&[0xff]).expect("corrupt last byte");
+        f.sync_all().expect("sync corrupt file");
+        drop(f);
+
+        // Cached read still succeeds, proving the corruption is hidden behind SIEVE cache!
+        assert!(
+            store
+                .verify_account_code_integrity(code_hash)
+                .expect("cached verify"),
+            "SIEVE RAM cache masks on-disk corruption"
+        );
+        // Uncached on-disk scrub MUST detect the corrupted backing record fail-closed!
+        let scrub_err = store
+            .scrub_code_slab_on_disk()
+            .expect_err("scrub_code_slab_on_disk MUST catch corrupt backing record");
+        assert!(
+            scrub_err.to_string().contains("CRC32C")
+                || scrub_err.to_string().contains("keccak256")
+                || scrub_err.to_string().contains("mismatch"),
+            "unexpected scrub error: {scrub_err}"
+        );
+    }
+}

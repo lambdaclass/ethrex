@@ -1,12 +1,10 @@
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
-
 use bytes::Bytes;
 use ethrex_rlp::decode::RLPDecode;
 use ethrex_rlp::encode::RLPEncode;
-use ethrex_storage::Store;
-use tokio::sync::{Notify, Semaphore};
+use ethrex_storage::{Store, error::StoreError};
 use tokio_util::sync::CancellationToken;
+
+use crate::rlpx::serving_limiter::{BlockingRunError, BlockingServingLimiter};
 
 use crate::rlpx::snap::{
     AccountRange, AccountRangeUnit, ByteCodes, GetAccountRange, GetByteCodes, GetStorageRanges,
@@ -37,98 +35,11 @@ pub const MAX_SERVE_LOOKUPS: usize = 1024;
 
 /// Shared FIFO concurrency limiter and graceful-shutdown drainer for snap serving
 /// across all inbound and outbound peer connections.
-#[derive(Clone, Debug)]
-pub struct SnapServingLimiter {
-    permits: Arc<Semaphore>,
-    state: Arc<Mutex<SnapLimiterState>>,
-    drained: Arc<Notify>,
-}
-
-#[derive(Debug, Default)]
-struct SnapLimiterState {
-    closed: bool,
-    active: usize,
-}
-
-struct ActiveSnapJobGuard {
-    state: Arc<Mutex<SnapLimiterState>>,
-    drained: Arc<Notify>,
-}
-
-impl Drop for ActiveSnapJobGuard {
-    fn drop(&mut self) {
-        let became_zero = {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.active = state.active.saturating_sub(1);
-            state.active == 0
-        };
-        if became_zero {
-            self.drained.notify_waiters();
-        }
-    }
-}
-
-impl SnapServingLimiter {
-    pub fn new(max_concurrent: usize) -> Self {
-        Self {
-            permits: Arc::new(Semaphore::new(max_concurrent)),
-            state: Arc::new(Mutex::new(SnapLimiterState::default())),
-            drained: Arc::new(Notify::new()),
-        }
-    }
-
-    /// Atomically closes admission (serialized against job registration) and closes the
-    /// underlying permit semaphore so queued waiters wake immediately and no new blocking
-    /// snap job can be registered after `close()` returns.
-    pub fn close(&self) {
-        {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.closed = true;
-        }
-        self.permits.close();
-    }
-
-    pub fn available_permits(&self) -> usize {
-        self.permits.available_permits()
-    }
-
-    pub fn active_jobs(&self) -> usize {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).active
-    }
-
-    #[cfg(test)]
-    pub(crate) fn permits(&self) -> &Arc<Semaphore> {
-        &self.permits
-    }
-
-    /// Waits for all admitted blocking snap serving jobs to finish (including unwind on
-    /// panic), bounded by `timeout`. Returns `true` if all jobs drained before `timeout`.
-    pub async fn drain(&self, timeout: Duration) -> bool {
-        let wait_zero = async {
-            loop {
-                let mut notified = std::pin::pin!(self.drained.notified());
-                notified.as_mut().enable();
-                if self.state.lock().unwrap_or_else(|e| e.into_inner()).active == 0 {
-                    return;
-                }
-                notified.await;
-            }
-        };
-        tokio::time::timeout(timeout, wait_zero).await.is_ok()
-    }
-}
+pub type SnapServingLimiter = BlockingServingLimiter;
 
 /// Acquires a permit from the shared snap-serving limiter (FIFO) unless `cancel` fires
 /// first or the limiter is closed, then runs `work` on Tokio's blocking pool with a
 /// cooperative cancellation token.
-///
-/// Admission is serialized with [`SnapServingLimiter::close`] under the limiter mutex so
-/// `close()` + `drain()` can never observe zero before an admitted job is counted.
-/// Ownership of both the `OwnedSemaphorePermit` and the active-job shutdown guard is moved
-/// into the blocking closure so they stay charged until `work` finishes (or unwinds on
-/// panic) and drops any DB iterators/views — even if `cancel` fires and the calling actor
-/// returns immediately — and are released before control returns to the caller for
-/// outbound network writes.
 pub async fn run_snap_blocking<T, F>(
     limiter: &SnapServingLimiter,
     cancel: &CancellationToken,
@@ -138,45 +49,19 @@ where
     T: Send + 'static,
     F: FnOnce(&CancellationToken) -> Result<T, SnapError> + Send + 'static,
 {
-    let permit = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => return Err(SnapError::Cancelled),
-        acquired = Arc::clone(&limiter.permits).acquire_owned() => {
-            acquired.map_err(|_| SnapError::Cancelled)?
-        }
-    };
-    {
-        let mut state = limiter.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.closed || cancel.is_cancelled() {
-            return Err(SnapError::Cancelled);
-        }
-        state.active += 1;
-    }
-    let active_guard = ActiveSnapJobGuard {
-        state: Arc::clone(&limiter.state),
-        drained: Arc::clone(&limiter.drained),
-    };
-    let cancel_for_blocking = cancel.clone();
-    let handle = tokio::task::spawn_blocking(move || {
-        let _active_guard = active_guard;
-        let _permit = permit;
-        if cancel_for_blocking.is_cancelled() {
-            return Err(SnapError::Cancelled);
-        }
-        work(&cancel_for_blocking)
-    });
-    // Return promptly if `cancel` fires so connection teardown does not stall behind an
-    // active blocking job; `_permit` and `_active_guard` remain owned inside the blocking
-    // closure until it cooperatively exits and drops its DB iterators/views.
-    let result = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => return Err(SnapError::Cancelled),
-        res = handle => res.map_err(|e| SnapError::TaskPanic(e.to_string()))??,
-    };
-    if cancel.is_cancelled() {
-        return Err(SnapError::Cancelled);
-    }
-    Ok(result)
+    limiter
+        .run_blocking(cancel, move |cancel| {
+            work(cancel).map_err(|err| match err {
+                SnapError::Cancelled => BlockingRunError::Cancelled,
+                other => BlockingRunError::Work(other),
+            })
+        })
+        .await
+        .map_err(|err| match err {
+            BlockingRunError::Cancelled => SnapError::Cancelled,
+            BlockingRunError::TaskPanic(msg) => SnapError::TaskPanic(msg),
+            BlockingRunError::Work(snap_err) => snap_err,
+        })
 }
 
 // Request Processing
@@ -190,6 +75,7 @@ pub async fn process_account_range_request(
     process_account_range_request_bounded(request, store, &limiter, &cancel).await
 }
 
+#[allow(clippy::arithmetic_side_effects, clippy::as_conversions)]
 pub async fn process_account_range_request_bounded(
     request: GetAccountRange,
     store: Store,
@@ -197,13 +83,34 @@ pub async fn process_account_range_request_bounded(
     cancel: &CancellationToken,
 ) -> Result<AccountRange, SnapError> {
     run_snap_blocking(limiter, cancel, move |cancel| {
+        if store.is_inline_merkle_v2() {
+            return Ok(AccountRange {
+                id: request.id,
+                accounts: vec![],
+                proof: vec![],
+            });
+        }
         // `responseBytes` is a soft limit chosen by the requester; clamp it to our server
         // maximum so a peer cannot request an unbounded walk of the whole state trie
         // (a single such request buffers every account into memory before replying — OOM).
         let byte_budget = request.response_bytes.min(MAX_RESPONSE_BYTES);
         let mut accounts = vec![];
         let mut bytes_used = 0;
-        for (hash, account) in store.iter_accounts_from(request.root_hash, request.starting_hash)? {
+        let trie_ctx = match store.open_snap_range_read_context(request.root_hash) {
+            Ok(ctx) => ctx,
+            // Per the Snap/1 specification, when the requested state root is unavailable
+            // locally, reply with an empty account range and empty proof carrying the
+            // original request ID rather than leaving the peer's request unanswered.
+            Err(StoreError::StateUnavailable(_)) => {
+                return Ok(AccountRange {
+                    id: request.id,
+                    accounts: vec![],
+                    proof: vec![],
+                });
+            }
+            Err(err) => return Err(err.into()),
+        };
+        for (hash, account) in trie_ctx.iter_accounts_from(request.starting_hash)? {
             if cancel.is_cancelled() {
                 return Err(SnapError::Cancelled);
             }
@@ -217,11 +124,11 @@ pub async fn process_account_range_request_bounded(
         if cancel.is_cancelled() {
             return Err(SnapError::Cancelled);
         }
-        let proof = proof_to_encodable(store.get_account_range_proof(
-            request.root_hash,
-            request.starting_hash,
-            accounts.last().map(|acc| acc.hash),
-        )?);
+        let proof =
+            proof_to_encodable(trie_ctx.get_account_range_proof(
+                request.starting_hash,
+                accounts.last().map(|acc| acc.hash),
+            )?);
         Ok(AccountRange {
             id: request.id,
             accounts,
@@ -240,6 +147,7 @@ pub async fn process_storage_ranges_request(
     process_storage_ranges_request_bounded(request, store, &limiter, &cancel).await
 }
 
+#[allow(clippy::arithmetic_side_effects, clippy::as_conversions)]
 pub async fn process_storage_ranges_request_bounded(
     request: GetStorageRanges,
     store: Store,
@@ -247,17 +155,56 @@ pub async fn process_storage_ranges_request_bounded(
     cancel: &CancellationToken,
 ) -> Result<StorageRanges, SnapError> {
     run_snap_blocking(limiter, cancel, move |cancel| {
+        if store.is_inline_merkle_v2() {
+            return Ok(StorageRanges {
+                id: request.id,
+                slots: vec![],
+                proof: vec![],
+            });
+        }
         // Same soft-limit clamp as the account-range handler: bound the attacker-supplied
         // budget so a peer cannot walk a contract's entire storage trie into memory.
         let byte_budget = request.response_bytes.min(MAX_RESPONSE_BYTES);
         let mut slots = vec![];
         let mut proof = vec![];
         let mut bytes_used = 0;
+        if request.account_hashes.is_empty() {
+            return Ok(StorageRanges {
+                id: request.id,
+                slots,
+                proof,
+            });
+        }
+        let trie_ctx = match store.open_snap_range_read_context(request.root_hash) {
+            Ok(ctx) => ctx,
+            // Per the Snap/1 specification, reply with an empty storage range and empty
+            // proof when the requested state root is unavailable locally.
+            Err(StoreError::StateUnavailable(_)) => {
+                return Ok(StorageRanges {
+                    id: request.id,
+                    slots: vec![],
+                    proof: vec![],
+                });
+            }
+            Err(err) => return Err(err.into()),
+        };
+
+        // Per snap/1, non-default `starting_hash` or `limit_hash` bounds apply to a single
+        // partial-account request: when either bound is set, serve at most one account so a
+        // peer cannot repeat an account hash with a non-zero `starting_hash` past all slots
+        // and force `MAX_SERVE_LOOKUPS` proofs.
+        let is_partial_range =
+            !request.starting_hash.is_zero() || request.limit_hash != H256([0xff; 32]);
+        let max_accounts = if is_partial_range {
+            1
+        } else {
+            MAX_SERVE_LOOKUPS
+        };
 
         // Cap the number of accounts probed per request (`MAX_SERVE_LOOKUPS`): each opens a
         // storage trie, and an all-miss `account_hashes` list returns nothing, so the byte
         // budget alone wouldn't bound the walk. Partial responses are protocol-legal.
-        for hashed_address in request.account_hashes.into_iter().take(MAX_SERVE_LOOKUPS) {
+        for hashed_address in request.account_hashes.into_iter().take(max_accounts) {
             if cancel.is_cancelled() {
                 return Err(SnapError::Cancelled);
             }
@@ -265,7 +212,7 @@ pub async fn process_storage_ranges_request_bounded(
             let mut res_capped = false;
 
             if let Some(storage_iter) =
-                store.iter_storage_from(request.root_hash, hashed_address, request.starting_hash)?
+                trie_ctx.iter_storage_from(hashed_address, request.starting_hash)?
             {
                 for (hash, data) in storage_iter {
                     if cancel.is_cancelled() {
@@ -288,18 +235,21 @@ pub async fn process_storage_ranges_request_bounded(
             }
 
             // Generate proofs only if the response doesn't contain the full storage range for the account
-            // Aka if the starting hash is not zero or if the response was capped due to byte limit
-            if !request.starting_hash.is_zero() || res_capped && !account_slots.is_empty() {
-                proof.extend(proof_to_encodable(
-                    store
+            // (non-default starting/limit hash or capped due to byte limit) and charge proof bytes
+            // against `bytes_used`.
+            if is_partial_range || (res_capped && !account_slots.is_empty()) {
+                let account_proof = proof_to_encodable(
+                    trie_ctx
                         .get_storage_range_proof(
-                            request.root_hash,
                             hashed_address,
                             request.starting_hash,
                             account_slots.last().map(|acc| acc.hash),
                         )?
                         .unwrap_or_default(),
-                ));
+                );
+                let proof_bytes: u64 = account_proof.iter().map(|node| node.length() as u64).sum();
+                bytes_used = bytes_used.saturating_add(proof_bytes);
+                proof.extend(account_proof);
             }
 
             // Absent accounts / empty ranges return no slots and aren't included; the
@@ -308,7 +258,7 @@ pub async fn process_storage_ranges_request_bounded(
                 slots.push(account_slots);
             }
 
-            if bytes_used >= byte_budget {
+            if is_partial_range || bytes_used >= byte_budget {
                 break;
             }
         }
@@ -330,6 +280,7 @@ pub async fn process_byte_codes_request(
     process_byte_codes_request_bounded(request, store, &limiter, &cancel).await
 }
 
+#[allow(clippy::arithmetic_side_effects, clippy::as_conversions)]
 pub async fn process_byte_codes_request_bounded(
     request: GetByteCodes,
     store: Store,
@@ -351,7 +302,7 @@ pub async fn process_byte_codes_request_bounded(
             if cancel.is_cancelled() {
                 return Err(SnapError::Cancelled);
             }
-            if let Some(code) = store.get_account_code(code_hash)? {
+            if let Some(code) = store.get_account_code_no_cache(code_hash)? {
                 let code = code.code_bytes();
                 bytes_used += code.len() as u64;
                 codes.push(code);
@@ -377,6 +328,11 @@ pub async fn process_trie_nodes_request(
     process_trie_nodes_request_bounded(request, store, &limiter, &cancel).await
 }
 
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::indexing_slicing
+)]
 pub async fn process_trie_nodes_request_bounded(
     request: GetTrieNodes,
     store: Store,
@@ -399,7 +355,7 @@ pub async fn process_trie_nodes_request_bounded(
         // Tracked across pathsets and applied *before* the lookup so an oversized pathset can't
         // blow past it in a single call.
         let mut remaining_lookups = MAX_SERVE_LOOKUPS;
-        if request.paths.is_empty() {
+        if request.paths.is_empty() || store.is_inline_merkle_v2() {
             return Ok(TrieNodes {
                 id: request.id,
                 nodes,
@@ -409,7 +365,7 @@ pub async fn process_trie_nodes_request_bounded(
         // every storage pathset read from the exact same pinned snapshot and layer cache
         // (immune to concurrent commits between opens) while checking `cancel` on every
         // storage path and charging exactly one account lookup per pathset.
-        let trie_ctx = store.open_trie_read_context(request.root_hash)?;
+        let trie_ctx = store.open_trie_read_context_no_cache(request.root_hash)?;
         let state_trie = trie_ctx.open_state_trie()?;
         for paths in request.paths {
             if cancel.is_cancelled() {
@@ -477,10 +433,10 @@ mod tests {
     use ethrex_common::{Address, H256, U256};
     use ethrex_crypto::NativeCrypto;
     use ethrex_crypto::keccak::keccak_hash;
-    use ethrex_storage::EngineType;
+    use ethrex_storage::{EngineType, StoreConfig};
     use std::collections::BTreeMap;
     use std::sync::{
-        Barrier,
+        Arc, Barrier,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     };
     use std::time::Duration;
@@ -538,7 +494,7 @@ mod tests {
     #[tokio::test]
     async fn cancelling_queued_waiter_returns_cancelled_without_running_or_leaking_permit() {
         let limiter = SnapServingLimiter::new(1);
-        let held = Arc::clone(&limiter.permits)
+        let held = Arc::clone(limiter.permits())
             .acquire_owned()
             .await
             .expect("acquire");
@@ -700,7 +656,7 @@ mod tests {
     #[tokio::test]
     async fn trie_nodes_rejects_empty_pathset_before_acquiring_permit() {
         let limiter = SnapServingLimiter::new(1);
-        let _held = Arc::clone(&limiter.permits)
+        let _held = Arc::clone(limiter.permits())
             .acquire_owned()
             .await
             .expect("acquire");
@@ -724,9 +680,34 @@ mod tests {
 
     #[tokio::test]
     async fn all_five_snap_handlers_preserve_ids_data_proofs_and_bal_ordering() {
-        let mut store = Store::new("store.db", EngineType::InMemory).expect("store");
+        assert_snap_responses(EngineType::InMemory).await;
+    }
+
+    #[cfg(feature = "rocksdb")]
+    #[tokio::test]
+    async fn snap_handlers_serve_from_sst_files_without_filling_the_block_cache() {
+        assert_snap_responses(EngineType::RocksDB).await;
+    }
+
+    async fn assert_snap_responses(engine: EngineType) {
+        // Only an on-disk engine needs a directory; the in-memory store never touches its path.
+        let dir = (engine != EngineType::InMemory).then(|| tempfile::tempdir().expect("tempdir"));
+        let path = dir
+            .as_ref()
+            .map_or(std::path::Path::new("store.db"), |dir| dir.path());
+        let open_store = || {
+            Store::new_with_config(
+                path,
+                engine,
+                StoreConfig::with_rocksdb_block_cache_size(16 * 1024 * 1024),
+            )
+            .expect("store")
+        };
+        let mut store = open_store();
         let addr = Address::from_low_u64_be(0x1234);
-        let code_bytes = Bytes::from_static(&[0x60, 0x00, 0x60, 0x00, 0xf3]);
+        let mut code = vec![0x60, 0x00, 0x60, 0x00, 0xf3];
+        code.resize(128, 0);
+        let code_bytes = Bytes::from(code);
         let code = Code::from_bytecode(code_bytes.clone(), &NativeCrypto);
         let code_hash = code.hash;
         let slot_key = U256::from(1);
@@ -804,6 +785,48 @@ mod tests {
             .store_block_access_list(bal_hash_present, &BlockAccessList::default())
             .expect("store bal");
 
+        if engine != EngineType::InMemory {
+            // The depth-based commit starts at the parent of the submitted block.
+            store
+                .store_block_updates(ethrex_storage::UpdateBatch {
+                    account_updates: vec![],
+                    storage_updates: vec![],
+                    wiped_storages: vec![],
+                    receipts: vec![],
+                    blocks: vec![ethrex_common::types::Block {
+                        header: ethrex_common::types::BlockHeader {
+                            parent_hash: b1_hash,
+                            number: 2,
+                            state_root: root1,
+                            ..Default::default()
+                        },
+                        body: Default::default(),
+                    }],
+                    code_updates: vec![],
+                    commit_depth: Some(0),
+                    wait_for_flush: true,
+                })
+                .expect("commit block 1 state");
+            store.shutdown().await.expect("flush store");
+            drop(store);
+            store = open_store();
+            // Releasing the first snapshot after the reopen lets RocksDB rewrite the flushed
+            // bottommost files. Opening the new files and closing the old ones moves block
+            // cache charges, so run that before any baseline: release one snapshot, then wait
+            // until no compaction runs and the files stop changing.
+            drop(
+                store
+                    .open_trie_read_context_no_cache(root1)
+                    .expect("trie context"),
+            );
+            wait_for_quiet_database(&store).await;
+        }
+        let cached_bytes = || {
+            store
+                .rocksdb_stats()
+                .map(|stats| stats.block_cache_usage_bytes)
+        };
+        let before = cached_bytes();
         let limiter = SnapServingLimiter::new(2);
         let cancel = CancellationToken::new();
 
@@ -826,6 +849,7 @@ mod tests {
         assert_eq!(acc_res.accounts.len(), 1);
         assert_eq!(acc_res.accounts[0].hash, hashed_addr);
         assert_eq!(acc_res.accounts[0].account.nonce, 4);
+        assert!(!acc_res.proof.is_empty());
 
         // 2. GetStorageRanges
         let stor_res = process_storage_ranges_request_bounded(
@@ -835,7 +859,7 @@ mod tests {
                 account_hashes: vec![hashed_addr],
                 starting_hash: H256::zero(),
                 limit_hash: H256::repeat_byte(0xff),
-                response_bytes: 1024 * 1024,
+                response_bytes: 64,
             },
             store.clone(),
             &limiter,
@@ -846,7 +870,10 @@ mod tests {
         assert_eq!(stor_res.id, 22);
         assert_eq!(stor_res.slots.len(), 1);
         assert_eq!(stor_res.slots[0].len(), 1);
+        let hashed_slot = H256(keccak_hash(slot_key.to_big_endian()));
+        assert_eq!(stor_res.slots[0][0].hash, hashed_slot);
         assert_eq!(stor_res.slots[0][0].data, slot_val);
+        assert!(!stor_res.proof.is_empty());
 
         // 3. GetByteCodes (hit + genuine miss)
         let code_res = process_byte_codes_request_bounded(
@@ -864,12 +891,15 @@ mod tests {
         assert_eq!(code_res.id, 33);
         assert_eq!(code_res.codes, vec![code_bytes]);
 
-        // 4. GetTrieNodes (root node)
+        // 4. GetTrieNodes (state and storage roots)
         let trie_res = process_trie_nodes_request_bounded(
             GetTrieNodes {
                 id: 44,
                 root_hash: root1,
-                paths: vec![vec![Bytes::new()]],
+                paths: vec![
+                    vec![Bytes::new()],
+                    vec![Bytes::copy_from_slice(hashed_addr.as_bytes()), Bytes::new()],
+                ],
                 bytes: 1024 * 1024,
             },
             store.clone(),
@@ -879,9 +909,42 @@ mod tests {
         .await
         .expect("trie nodes");
         assert_eq!(trie_res.id, 44);
-        assert!(!trie_res.nodes.is_empty());
+        assert_eq!(trie_res.nodes.len(), 2);
+        assert_eq!(cached_bytes(), before);
+
+        assert_eq!(
+            acc_res.proof,
+            proof_to_encodable(
+                store
+                    .get_account_range_proof(root1, H256::zero(), Some(hashed_addr))
+                    .expect("account proof")
+            )
+        );
+        assert_eq!(
+            stor_res.proof,
+            proof_to_encodable(
+                store
+                    .get_storage_range_proof(root1, hashed_addr, H256::zero(), Some(hashed_slot))
+                    .expect("storage proof")
+                    .expect("storage account")
+            )
+        );
+        let mut expected_nodes = store
+            .get_trie_nodes(root1, vec![vec![]], 1024 * 1024)
+            .expect("state root node");
+        expected_nodes.extend(
+            store
+                .get_trie_nodes(
+                    root1,
+                    vec![hashed_addr.as_bytes().to_vec(), vec![]],
+                    1024 * 1024,
+                )
+                .expect("storage root node"),
+        );
+        assert_eq!(trie_res.nodes, proof_to_encodable(expected_nodes));
 
         // 5. Snap2GetBlockAccessLists through run_snap_blocking (preserves order & None)
+        let before = cached_bytes();
         let bal_store = store.clone();
         let bal_res = run_snap_blocking(&limiter, &cancel, move |cancel| {
             build_snap2_bal_response_cancellable(
@@ -900,8 +963,60 @@ mod tests {
         assert_eq!(bal_res.bals.len(), 2);
         assert!(bal_res.bals[0].is_none());
         assert!(bal_res.bals[1].is_some());
+        assert_eq!(cached_bytes(), before);
+        assert_eq!(
+            bal_res.bals[1],
+            store
+                .get_block_access_list(bal_hash_present)
+                .expect("canonical bal")
+        );
         assert_eq!(limiter.available_permits(), 2);
         assert_eq!(limiter.active_jobs(), 0);
+    }
+
+    /// Waits until RocksDB runs no compaction and neither its SST files nor its block cache
+    /// charges change across several consecutive samples.
+    async fn wait_for_quiet_database(store: &Store) {
+        let sample = || {
+            store.rocksdb_stats().map(|stats| {
+                let files: Vec<_> = stats
+                    .cfs
+                    .iter()
+                    .map(|cf| {
+                        (
+                            cf.num_files,
+                            cf.total_sst_bytes,
+                            cf.pending_compaction_bytes,
+                        )
+                    })
+                    .collect();
+                (
+                    stats.running_compactions,
+                    files,
+                    stats.block_cache_usage_bytes,
+                    stats.block_cache_pinned_bytes,
+                )
+            })
+        };
+        let mut last = sample();
+        let mut stable_samples = 0;
+        for _ in 0..500 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let current = sample();
+            let idle = current
+                .as_ref()
+                .is_some_and(|(running_compactions, ..)| *running_compactions == 0);
+            stable_samples = if idle && current == last {
+                stable_samples + 1
+            } else {
+                0
+            };
+            if stable_samples == 5 {
+                return;
+            }
+            last = current;
+        }
+        panic!("database did not settle: {last:?}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -942,5 +1057,190 @@ mod tests {
         assert!(saw_cancel.load(Ordering::SeqCst));
         assert_eq!(limiter.available_permits(), 1);
         assert_eq!(limiter.active_jobs(), 0);
+    }
+
+    #[tokio::test]
+    async fn unavailable_root_returns_empty_snap_range_responses() {
+        let mut store = Store::new("", ethrex_storage::EngineType::InMemory).unwrap();
+        store
+            .add_initial_state(ethrex_common::types::Genesis::default())
+            .await
+            .unwrap();
+        let missing_root = H256::repeat_byte(0xde);
+
+        let acct_resp = process_account_range_request(
+            GetAccountRange {
+                id: 77,
+                root_hash: missing_root,
+                starting_hash: H256::zero(),
+                limit_hash: H256::repeat_byte(0xff),
+                response_bytes: 1024,
+            },
+            store.clone(),
+        )
+        .await
+        .expect("unavailable root must return empty AccountRange per Snap/1 spec");
+        assert_eq!(acct_resp.id, 77);
+        assert!(acct_resp.accounts.is_empty());
+        assert!(acct_resp.proof.is_empty());
+
+        let stor_resp = process_storage_ranges_request(
+            GetStorageRanges {
+                id: 88,
+                root_hash: missing_root,
+                account_hashes: vec![H256::repeat_byte(0x11)],
+                starting_hash: H256::zero(),
+                limit_hash: H256::repeat_byte(0xff),
+                response_bytes: 1024,
+            },
+            store,
+        )
+        .await
+        .expect("unavailable root must return empty StorageRanges per Snap/1 spec");
+        assert_eq!(stor_resp.id, 88);
+        assert!(stor_resp.slots.is_empty());
+        assert!(stor_resp.proof.is_empty());
+    }
+
+    #[tokio::test]
+    async fn storage_ranges_partial_bounds_serve_at_most_one_account_and_charge_proof_bytes() {
+        let mut store = Store::new("store.db", EngineType::InMemory).expect("store");
+        let addr = Address::from_low_u64_be(0x5555);
+        let mut storage = BTreeMap::new();
+        for i in 1..=16u64 {
+            storage.insert(U256::from(i), U256::from(i * 100));
+        }
+        let mut alloc = BTreeMap::new();
+        alloc.insert(
+            addr,
+            GenesisAccount {
+                code: Bytes::new(),
+                storage,
+                balance: U256::from(1u64),
+                nonce: 1,
+            },
+        );
+        store
+            .add_initial_state(Genesis {
+                alloc,
+                ..Default::default()
+            })
+            .await
+            .expect("genesis");
+        let root = store
+            .get_block_header(0)
+            .expect("hdr")
+            .expect("genesis")
+            .state_root;
+        let hashed_addr = H256(keccak_hash(addr.as_bytes()));
+        let limiter = SnapServingLimiter::new(1);
+        let cancel = CancellationToken::new();
+
+        // 1,024 duplicate account hashes with non-zero starting_hash past all slots must
+        // process at most 1 account (single proof, not 1,024x proof amplification).
+        let past_all_slots = H256([0xff; 32]);
+        let expected_single_proof = proof_to_encodable(
+            store
+                .get_storage_range_proof(root, hashed_addr, past_all_slots, None)
+                .expect("proof")
+                .expect("account"),
+        );
+        assert!(!expected_single_proof.is_empty());
+
+        let res = process_storage_ranges_request_bounded(
+            GetStorageRanges {
+                id: 1,
+                root_hash: root,
+                account_hashes: vec![hashed_addr; 1024],
+                starting_hash: past_all_slots,
+                limit_hash: H256([0xff; 32]),
+                response_bytes: 1024 * 1024,
+            },
+            store.clone(),
+            &limiter,
+            &cancel,
+        )
+        .await
+        .expect("storage ranges");
+        assert!(res.slots.is_empty());
+        assert_eq!(res.proof, expected_single_proof);
+
+        // Non-zero starting_hash before slots also stops after the first account.
+        let res = process_storage_ranges_request_bounded(
+            GetStorageRanges {
+                id: 2,
+                root_hash: root,
+                account_hashes: vec![hashed_addr; 1024],
+                starting_hash: H256::from_low_u64_be(1),
+                limit_hash: H256([0xff; 32]),
+                response_bytes: 1024 * 1024,
+            },
+            store.clone(),
+            &limiter,
+            &cancel,
+        )
+        .await
+        .expect("storage ranges");
+        assert_eq!(res.slots.len(), 1);
+        let expected_proof = proof_to_encodable(
+            store
+                .get_storage_range_proof(
+                    root,
+                    hashed_addr,
+                    H256::from_low_u64_be(1),
+                    res.slots[0].last().map(|s| s.hash),
+                )
+                .expect("proof")
+                .expect("account"),
+        );
+        assert_eq!(res.proof, expected_proof);
+
+        // Non-max limit_hash (specifically targeting the smallest hashed slot) also stops
+        // after the first account and returns a non-empty slot range + proof.
+        let min_slot_hash = (1..=16u64)
+            .map(|i| H256(keccak_hash(U256::from(i).to_big_endian())))
+            .min()
+            .expect("min slot hash");
+        let res = process_storage_ranges_request_bounded(
+            GetStorageRanges {
+                id: 3,
+                root_hash: root,
+                account_hashes: vec![hashed_addr; 1024],
+                starting_hash: H256::zero(),
+                limit_hash: min_slot_hash,
+                response_bytes: 1024 * 1024,
+            },
+            store.clone(),
+            &limiter,
+            &cancel,
+        )
+        .await
+        .expect("storage ranges");
+        assert_eq!(res.slots.len(), 1);
+        assert_eq!(res.slots[0].len(), 1);
+        assert_eq!(res.slots[0][0].hash, min_slot_hash);
+        assert!(!res.proof.is_empty());
+
+        // Proof-byte charging: with two accounts and a response budget that leaves room for
+        // slots but is exhausted once the capped first account's proof bytes are charged,
+        // the second account must not be served.
+        let res = process_storage_ranges_request_bounded(
+            GetStorageRanges {
+                id: 4,
+                root_hash: root,
+                account_hashes: vec![hashed_addr, hashed_addr],
+                starting_hash: H256::zero(),
+                limit_hash: H256([0xff; 32]),
+                response_bytes: 64,
+            },
+            store,
+            &limiter,
+            &cancel,
+        )
+        .await
+        .expect("storage ranges");
+        assert_eq!(res.slots.len(), 1);
+        assert_eq!(res.slots[0].len(), 1);
+        assert!(!res.proof.is_empty());
     }
 }

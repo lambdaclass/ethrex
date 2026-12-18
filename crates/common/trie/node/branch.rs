@@ -57,6 +57,7 @@ impl BranchNode {
 
     /// Zero-allocation slice-cursor variant of [`get`](Self::get).
     #[inline]
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub(crate) fn get_slice(
         &self,
         db: &dyn TrieDB,
@@ -76,8 +77,8 @@ impl BranchNode {
                     Node::decode(hash.as_ref())?.get_slice(db, full_path, next_pos)
                 }
                 NodeRef::Hash(_) => {
-                    let cur = Nibbles::from_hex(full_path[..next_pos].to_vec());
-                    let Some(rlp) = db.get(cur.clone())?.filter(|r| !r.is_empty()) else {
+                    let Some(child) = db.get_decoded(&full_path[..next_pos])? else {
+                        let cur = Nibbles::from_slice(&full_path[..next_pos]);
                         return Err(TrieError::InconsistentTree(Box::new(
                             InconsistentTreeError::NodeNotFoundOnBranchNode(
                                 child_ref
@@ -88,7 +89,7 @@ impl BranchNode {
                             ),
                         )));
                     };
-                    Node::decode(&rlp)?.get_slice(db, full_path, next_pos)
+                    child.get_slice(db, full_path, next_pos)
                 }
             }
         } else {
@@ -97,6 +98,7 @@ impl BranchNode {
     }
 
     /// Zero-allocation slice-cursor variant of [`insert`](Self::insert).
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub(crate) fn insert_slice(
         &mut self,
         db: &dyn TrieDB,
@@ -110,13 +112,12 @@ impl BranchNode {
             match (&mut self.choices[choice], value) {
                 (choice_ref, ValueOrHash::Value(value)) if !choice_ref.is_valid() => {
                     let new_leaf =
-                        LeafNode::new(Nibbles::from_hex(full_path[next_pos..].to_vec()), value);
+                        LeafNode::new(Nibbles::from_slice(&full_path[next_pos..]), value);
                     *choice_ref = Node::from(new_leaf).into()
                 }
                 (choice_ref, ValueOrHash::Value(value)) => {
-                    let Some(choice_node) = choice_ref.get_node_mut_lazy(db, || {
-                        Nibbles::from_hex(full_path[..next_pos].to_vec())
-                    })?
+                    let Some(choice_node) =
+                        choice_ref.get_node_mut_slice(db, &full_path[..next_pos])?
                     else {
                         return Err(TrieError::InconsistentTree(Box::new(
                             InconsistentTreeError::NodeNotFoundOnBranchNode(
@@ -124,7 +125,7 @@ impl BranchNode {
                                     .compute_hash(&NativeCrypto)
                                     .finalize(&NativeCrypto),
                                 self.compute_hash(&NativeCrypto).finalize(&NativeCrypto),
-                                Nibbles::from_hex(full_path[..next_pos].to_vec()),
+                                Nibbles::from_slice(&full_path[..next_pos]),
                             ),
                         )));
                     };
@@ -139,9 +140,8 @@ impl BranchNode {
                             "attempt to override proof node with external hash".to_string(),
                         ));
                     } else {
-                        let Some(choice_node) = choice_ref.get_node_mut_lazy(db, || {
-                            Nibbles::from_hex(full_path[..next_pos].to_vec())
-                        })?
+                        let Some(choice_node) =
+                            choice_ref.get_node_mut_slice(db, &full_path[..next_pos])?
                         else {
                             return Err(TrieError::InconsistentTree(Box::new(
                                 InconsistentTreeError::NodeNotFoundOnBranchNode(
@@ -149,7 +149,7 @@ impl BranchNode {
                                         .compute_hash(&NativeCrypto)
                                         .finalize(&NativeCrypto),
                                     self.compute_hash(&NativeCrypto).finalize(&NativeCrypto),
-                                    Nibbles::from_hex(full_path[..next_pos].to_vec()),
+                                    Nibbles::from_slice(&full_path[..next_pos]),
                                 ),
                             )));
                         };
@@ -167,6 +167,7 @@ impl BranchNode {
     }
 
     /// Retrieves a value from the subtrie originating from this node given its path
+    #[allow(clippy::indexing_slicing)]
     pub fn get(&self, db: &dyn TrieDB, mut path: Nibbles) -> Result<Option<ValueRLP>, TrieError> {
         // If path is at the end, return to its own value if present.
         // Otherwise, check the corresponding choice and delegate accordingly if present.
@@ -196,6 +197,7 @@ impl BranchNode {
     }
 
     /// Inserts a value into the subtrie originating from this node
+    #[allow(clippy::indexing_slicing)]
     pub fn insert(
         &mut self,
         db: &dyn TrieDB,
@@ -267,6 +269,11 @@ impl BranchNode {
     /// Removes a value from the subtrie originating from this node given its path
     /// Returns the new root of the subtrie (or a `Mutated` variant if the new root is `self`)
     /// and the removed value if it existed in the subtrie.
+    #[allow(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::indexing_slicing
+    )]
     pub fn remove(
         &mut self,
         db: &dyn TrieDB,
@@ -419,6 +426,7 @@ impl BranchNode {
     /// Traverses own subtrie until reaching the node containing `path`
     /// Appends all encoded nodes traversed to `node_path` (including self)
     /// Only nodes with encoded len over or equal to 32 bytes are included
+    #[allow(clippy::indexing_slicing)]
     pub fn get_path(
         &self,
         db: &dyn TrieDB,

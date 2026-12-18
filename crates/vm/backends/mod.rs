@@ -8,8 +8,8 @@ use crate::execution_result::ExecutionResult;
 use ethrex_common::types::block_access_list::BlockAccessList;
 use ethrex_common::types::requests::Requests;
 use ethrex_common::types::{
-    AccessList, AccountUpdate, Block, BlockHeader, Fork, GenericTransaction, Receipt, Transaction,
-    Withdrawal,
+    AccessList, AccountUpdate, Block, BlockHeader, CompactAccountUpdateBatch, Fork,
+    GenericTransaction, Receipt, Transaction, Withdrawal,
 };
 use ethrex_common::{Address, U256, types::fee_config::FeeConfig};
 use ethrex_crypto::Crypto;
@@ -105,6 +105,18 @@ impl Evm {
         }
     }
 
+    /// Like [`Self::new_for_l1`], reusing pre-cleared, capacity-capped [`GeneralizedDatabase`]
+    /// backing tables from the bounded recycler when available.
+    pub fn new_for_l1_pooled(db: impl VmDatabase + 'static, crypto: Arc<dyn Crypto>) -> Self {
+        let wrapped_db: DynVmDatabase = Box::new(db);
+        Evm {
+            db: GeneralizedDatabase::new_pooled(Arc::new(wrapped_db)),
+            vm_type: VMType::L1,
+            crypto,
+            stateless_validator: None,
+        }
+    }
+
     pub fn new_for_l2(
         db: impl VmDatabase + 'static,
         fee_config: FeeConfig,
@@ -183,6 +195,35 @@ impl Evm {
         warmed: Option<&levm::WarmedTxs>,
     ) -> Result<(BlockExecutionResult, Option<BlockAccessList>), EvmError> {
         LEVM::execute_block_pipeline(
+            block,
+            &mut self.db,
+            self.vm_type,
+            merkleizer,
+            queue_length,
+            self.crypto.as_ref(),
+            bal,
+            bal_parallel_exec_enabled,
+            self.stateless_validator.as_deref(),
+            warmed,
+        )
+    }
+
+    #[instrument(
+        level = "trace",
+        name = "Block execution",
+        skip_all,
+        fields(namespace = "block_execution")
+    )]
+    pub fn execute_block_pipeline_compact(
+        &mut self,
+        block: &Block,
+        merkleizer: Option<Sender<CompactAccountUpdateBatch>>,
+        queue_length: &AtomicUsize,
+        bal: Option<Arc<BlockAccessList>>,
+        bal_parallel_exec_enabled: bool,
+        warmed: Option<&levm::WarmedTxs>,
+    ) -> Result<(BlockExecutionResult, Option<BlockAccessList>), EvmError> {
+        LEVM::execute_block_pipeline_compact(
             block,
             &mut self.db,
             self.vm_type,

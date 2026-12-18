@@ -380,12 +380,7 @@ pub struct OpPureStaticCallHandler;
 impl OpcodeHandler for OpPureStaticCallHandler {
     #[inline(always)]
     fn eval(vm: &mut VM<'_>) -> Result<OpcodeResult, VMError> {
-        let stack = &vm.current_call_frame.stack;
-        let callee = stack
-            .values
-            .get(stack.offset.wrapping_add(1))
-            .copied()
-            .ok_or(ExceptionalHalt::StackUnderflow)?;
+        let [_, callee] = *vm.current_call_frame.stack.peek::<2>()?;
         let callee = word_to_address(callee);
         if !vm.address_is_precompile(&callee) || reads_state(vm, callee) {
             return Err(ExceptionalHalt::InvalidOpcode.into());

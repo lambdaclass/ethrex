@@ -687,16 +687,49 @@ pub fn push_hex_prefixed(out: &mut Vec<u8>, bytes: &[u8]) {
     );
 }
 
+/// Writes `bytes` as `0x`-prefixed lowercase hex into `out`, which takes exactly
+/// `2 + 2 * bytes.len()` bytes, using SIMD.
+///
+/// # Panics
+///
+/// If `out` is shorter than that.
+pub fn write_hex_prefixed(out: &mut [u8], bytes: &[u8]) {
+    let (prefix, hex) = out.split_at_mut(2);
+    prefix.copy_from_slice(b"0x");
+    let _ = hex_simd::encode(
+        bytes,
+        hex_simd::Out::from_slice(hex),
+        hex_simd::AsciiCase::Lower,
+    );
+}
+
 /// Decodes a hex string (stripping any leading `"0x"` prefixes, matching
 /// [`vec_u8::deserialize`]) into `out` using SIMD, reusing `out`'s allocation.
 pub fn decode_hex_into(hex_str: &str, out: &mut Vec<u8>) -> Result<(), hex_simd::Error> {
-    let stripped = hex_str.trim_start_matches("0x").as_bytes();
     out.clear();
+    decode_hex_append(hex_str, out).map(|_| ())
+}
+
+/// Appends the SIMD-decoded bytes of `hex_str` (stripping any leading `"0x"` prefixes)
+/// onto `out`, returning the appended byte range `start..end`. Leaves `out` truncated back
+/// to its original length on error.
+pub fn decode_hex_append(
+    hex_str: &str,
+    out: &mut Vec<u8>,
+) -> Result<core::ops::Range<usize>, hex_simd::Error> {
+    let stripped = hex_str.trim_start_matches("0x").as_bytes();
+    let start = out.len();
     if stripped.len() & 1 != 0 {
-        return hex_simd::decode_to_vec(stripped).map(|_| ());
+        return hex_simd::decode_to_vec(stripped).map(|_| start..start);
     }
-    out.resize(stripped.len() / 2, 0);
-    hex_simd::decode(stripped, hex_simd::Out::from_slice(out.as_mut_slice())).map(|_| ())
+    let decoded_len = stripped.len() / 2;
+    let end = start + decoded_len;
+    out.resize(end, 0);
+    if let Err(err) = hex_simd::decode(stripped, hex_simd::Out::from_slice(&mut out[start..end])) {
+        out.truncate(start);
+        return Err(err);
+    }
+    Ok(start..end)
 }
 
 /// Encodes `bytes` into a `"0x"`-prefixed lowercase hex `String` in a single allocation using SIMD.
@@ -861,9 +894,13 @@ pub mod duration {
 /// The acceptable format is a concatentation of positive numeric values (with decimals allowed) followed by a time unit of measurement.
 /// The units accepted are: Hours(h), Minutes(m), Senconds(s), Milliseconds(ms), Microseconds (us|µs) and Nanoseconds(ns)
 /// For example, a duration such as "1h30m" or "1.6m" will be accepted but "-1s" or "30mh" will not
-/// Some imprecision can be expected when using milliseconds/microseconds/nanoseconds with significant decimal components
-/// If the format is incorrect this function will return None
+/// Each value is converted exactly and rounded to whole nanoseconds
+/// If the format is incorrect, or the duration does not fit a `Duration`, this function
+/// returns None
 pub fn parse_duration(input: String) -> Option<Duration> {
+    const NANOS_PER_MICRO: u128 = 1_000;
+    const NANOS_PER_MILLI: u128 = 1_000_000;
+    const NANOS_PER_SEC: u128 = 1_000_000_000;
     let mut res = Duration::ZERO;
     let mut integer_buffer = String::new();
     let mut chars = input.chars().peekable();
@@ -873,50 +910,80 @@ pub fn parse_duration(input: String) -> Option<Duration> {
             char @ '0'..='9' | char @ '.' => integer_buffer.push(char),
             // Unit of Measurement
             char => {
-                // Parse the numeric value we collected
-                let integer: f64 = integer_buffer.parse().ok()?;
-                // Obtain the duration component based off of the unit of measurement
-                let duration_component = match char {
+                // The numeric value we collected must be a number (one `.` at most).
+                let _: f64 = integer_buffer.parse().ok()?;
+                // The length of the unit of measurement, in nanoseconds
+                let unit = match char {
                     // Hour
-                    'h' => Duration::from_secs_f64(60_f64 * 60_f64 * integer),
+                    'h' => 3600 * NANOS_PER_SEC,
                     'm' => {
                         if chars.peek().is_some_and(|c| *c == 's') {
                             chars.next();
                             // Millisecond
-                            Duration::from_micros((integer * 1000_f64).round() as u64)
+                            NANOS_PER_MILLI
                         } else {
                             // Minute
-                            Duration::from_secs_f64(60_f64 * integer)
+                            60 * NANOS_PER_SEC
                         }
                     }
                     // Second
-                    's' => Duration::from_secs_f64(integer),
+                    's' => NANOS_PER_SEC,
                     // Microsecond
                     'u' | 'µ' => {
                         if chars.next().is_some_and(|c| c == 's') {
-                            Duration::from_nanos((integer * 1000_f64).round() as u64)
+                            NANOS_PER_MICRO
                         } else {
                             return None;
                         }
                     }
                     // Nanosecond
-                    'n' => {
-                        if chars.next().is_some_and(|c| c == 's') {
-                            Duration::from_nanos(integer.round() as u64)
-                        } else {
-                            return None;
-                        }
-                    }
+                    'n' if chars.next().is_some_and(|c| c == 's') => 1,
                     _ => return None,
                 };
-                // Add duration component to result
-                res += duration_component;
+                // Add duration component to result. A client sends this string: a
+                // duration too large for `Duration` is rejected rather than panicking.
+                res = res.checked_add(duration_component(&integer_buffer, unit)?)?;
                 // Clear state so we can parse the next value
                 integer_buffer.clear();
             }
         }
     }
     Some(res)
+}
+
+/// `value` (decimal digits with at most one `.`) times `unit` nanoseconds, rounded half up
+/// to whole nanoseconds, or `None` when that does not fit a `Duration`. The digits are
+/// converted exactly, without going through `f64`, so a value near the limit is neither
+/// rounded across it nor saturated.
+fn duration_component(value: &str, unit: u128) -> Option<Duration> {
+    const NANOS_PER_SEC: u128 = 1_000_000_000;
+    let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
+    let whole: u128 = if whole.is_empty() {
+        0
+    } else {
+        whole.parse().ok()?
+    };
+    let mut nanos = whole.checked_mul(unit)?;
+    if !fraction.is_empty() {
+        // `0.fraction * unit`, exactly and in constant space: multiply the fraction's
+        // digits by `unit` from the least significant one, carrying. The last digit this
+        // produces is the product's first fractional digit, which decides the rounding,
+        // and the final carry is its whole part (below `unit`, as the fraction is below
+        // one).
+        let mut carry: u128 = 0;
+        let mut first_fractional_digit: u128 = 0;
+        for digit in fraction.bytes().rev() {
+            let value = u128::from(digit.wrapping_sub(b'0')) * unit + carry;
+            first_fractional_digit = value % 10;
+            carry = value / 10;
+        }
+        nanos = nanos
+            .checked_add(carry)?
+            .checked_add(u128::from(first_fractional_digit >= 5))?;
+    }
+    let secs = u64::try_from(nanos / NANOS_PER_SEC).ok()?;
+    let subsec = u32::try_from(nanos % NANOS_PER_SEC).ok()?;
+    Some(Duration::new(secs, subsec))
 }
 
 pub mod block_access_list {

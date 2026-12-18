@@ -7,7 +7,6 @@ use std::{
 use bytes::Bytes;
 use ethrex_blockchain::{
     Blockchain, BlockchainType,
-    error::ChainError,
     fork_choice::apply_fork_choice,
     payload::{BuildPayloadArgs, create_payload},
     validate_block_pre_execution,
@@ -134,6 +133,12 @@ impl BlockProducer {
     }
 
     pub async fn produce_block(&mut self) -> Result<(), BlockProducerError> {
+        if self.store.is_inline_merkle_v2() {
+            return Err(BlockProducerError::Custom(
+                "L2 BlockProducer requires MPT state trie storage; EthrexDB hybrid backend is currently supported for L1 nodes only"
+                    .to_string(),
+            ));
+        }
         let version = 3;
         let head_header = {
             let current_block_number = self.store.get_latest_block_number()?;
@@ -204,19 +209,64 @@ impl BlockProducer {
             precomputed_receipts_root_and_bloom: None,
         };
 
-        let account_updates_list = self
-            .store
-            .apply_account_updates_batch(block.header.parent_hash, &account_updates)?
-            .ok_or(ChainError::ParentStateNotFound)?;
-
-        let transactions_count = block.body.transactions.len();
         let block_number = block.header.number;
         let block_hash = block.hash();
+        let transactions_count = block.body.transactions.len();
         // Save the header for newHeads notifications before block is moved into store_block.
         let block_header = block.header.clone();
-        self.store_fee_config_by_block(block.header.number).await?;
+        let block_state_root = block_header.state_root;
+        // Persist fee config BEFORE publishing the EthrexDB/trie commit so an async failure or
+        // cancellation during this await never leaves a speculative commit active.
+        self.store_fee_config_by_block(block_number).await?;
+        let v2_gen_before = self.store.inline_merkle_v2_generation();
         self.blockchain
-            .store_block(block, account_updates_list, execution_result)?;
+            .apply_and_store_block(block, &account_updates, execution_result)?;
+
+        // Ownership guard spanning the post-commit async awaits (`store_account_updates` +
+        // `apply_fork_choice`): if either errors or the future is cancelled before canonical FCU
+        // commits `block_hash`, roll back EthrexDB's speculative head so subsequent production
+        // retries on the unchanged canonical head can never stall.
+        struct V2SpeculativePublishGuard<'a> {
+            store: &'a Store,
+            v2_gen_before: u64,
+            block_number: u64,
+            block_hash: H256,
+            block_state_root: H256,
+            disarmed: bool,
+        }
+        impl Drop for V2SpeculativePublishGuard<'_> {
+            fn drop(&mut self) {
+                if self.disarmed || !self.store.is_inline_merkle_v2() {
+                    return;
+                }
+                if self
+                    .store
+                    .get_canonical_block_hash_sync(self.block_number)
+                    .ok()
+                    .flatten()
+                    == Some(self.block_hash)
+                {
+                    return;
+                }
+                if let Ok(_v2_guard) = self.store.lock_v2_branch_mutation()
+                    && self.store.inline_merkle_v2_generation() == self.v2_gen_before
+                {
+                    let _ = self.store.rollback_inline_merkle_v2_if_head(
+                        self.block_number,
+                        self.block_hash,
+                        self.block_state_root,
+                    );
+                }
+            }
+        }
+        let mut v2_publish_guard = V2SpeculativePublishGuard {
+            store: &self.store,
+            v2_gen_before,
+            block_number,
+            block_hash,
+            block_state_root,
+            disarmed: false,
+        };
         // The next block is scheduled `block_time_ms` after this one is stored, so
         // the real block period is the build and store time plus the block time.
         // Throughput is measured against that interval, not the configured one.
@@ -246,6 +296,7 @@ impl BlockProducer {
 
         // Make the new head be part of the canonical chain
         apply_fork_choice(&self.store, block_hash, block_hash, block_hash, None).await?;
+        v2_publish_guard.disarmed = true;
 
         // Notify all eth_subscribe("newHeads") subscribers.
         if let Some(ref manager) = self.subscription_manager {

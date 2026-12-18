@@ -251,7 +251,7 @@ impl VmDatabase for Store {
     }
 
     fn get_chain_config(&self) -> Result<ChainConfig, EvmError> {
-        Ok(ChainConfig::clone(&self.config))
+        Ok(*self.config)
     }
 
     fn get_account_code(&self, code_hash: H256) -> Result<Code, EvmError> {
@@ -470,6 +470,8 @@ fn rejection(path: &str, error: EvmError) -> Option<String> {
         EvmError::Transaction(_) => None,
         EvmError::Header(_)
         | EvmError::DB(_)
+        | EvmError::Internal(_)
+        | EvmError::MissingState(_)
         | EvmError::Precompile(_)
         | EvmError::InvalidEVM(_)
         | EvmError::Custom(_)

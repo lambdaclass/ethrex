@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock};
 use tracing::{info, warn};
 
-use crate::store::tx_locations_merge;
+use crate::store::{detected_memory_limit_bytes, is_constrained, tx_locations_merge};
 
 /// Number of LSM levels to poll for per-level file counts. RocksDB's default
 /// `num_levels` is 7 and we don't override it; a larger configured value would
@@ -166,10 +166,12 @@ pub(crate) enum ReadLane {
 ///
 /// With `io_uring` enabled, RocksDB serves the file reads of a batched read through an
 /// `io_uring` instance it creates for the calling thread, on that thread's first batched read
-/// that misses the block cache. When the thread exits, the bundled RocksDB frees the instance's
-/// memory but never tears the ring down, so the ring's file descriptor and its locked kernel
-/// memory stay allocated until the process exits: every short-lived thread that issues a
-/// batched read leaks one ring. Point reads and iterators read with `pread` and create none.
+/// that misses the block cache. Unpatched upstream RocksDB frees the instance's memory on thread
+/// exit without calling `io_uring_queue_exit`, leaking the ring's file descriptor and locked
+/// kernel memory until process exit. Our pinned `librocksdb-sys` fork tears down per-thread rings
+/// cleanly on thread exit, while routing batched reads onto a bounded pool of persistent threads
+/// still bounds concurrent live rings and avoids per-thread `io_uring_setup` / teardown churn.
+/// Point reads and iterators read with `pread` and create none.
 ///
 /// So `batched` runs on the calling thread only when that thread is a batched-read thread or
 /// one of the bounded set of registered threads that live as long as the process (see
@@ -181,11 +183,12 @@ pub(crate) enum ReadLane {
 #[cfg(feature = "rocksdb-io-uring")]
 fn run_batched_read<R: Send>(
     keys: usize,
+    use_async_io: bool,
     lane: ReadLane,
     batched: impl FnOnce() -> R + Send + Copy,
     point_reads: impl FnOnce() -> R,
 ) -> R {
-    match batched_read_route(keys) {
+    match batched_read_route_for(keys, use_async_io) {
         BatchedReadRoute::Inline => {
             #[cfg(test)]
             batched_reads::record_read_route(batched_reads::ObservedRoute::Inline(lane));
@@ -223,6 +226,19 @@ enum BatchedReadRoute {
 }
 
 #[cfg(feature = "rocksdb-io-uring")]
+fn batched_read_route_for(keys: usize, use_async_io: bool) -> BatchedReadRoute {
+    // Archival sidecar under EthrexDB (`use_async_io == false`) MUST NOT call RocksDB's
+    // `batched_multi_get_cf_opt`: `librocksdb-sys`'s `PosixRandomAccessFile::MultiRead`
+    // lazily allocates a per-thread `io_uring` ring even when `ReadOptions::async_io` is
+    // false. Route through snapshot-consistent `PointReads` (`get_pinned_cf_opt`) instead so
+    // archival metadata reads open zero RocksDB `io_uring` rings and never spawn `rocksdb-read`.
+    if !use_async_io {
+        return BatchedReadRoute::PointReads;
+    }
+    batched_read_route(keys)
+}
+
+#[cfg(feature = "rocksdb-io-uring")]
 fn batched_read_route(keys: usize) -> BatchedReadRoute {
     #[cfg(test)]
     if batched_reads::point_reads_forced() {
@@ -252,12 +268,13 @@ fn batched_read_route(keys: usize) -> BatchedReadRoute {
 #[cfg(feature = "rocksdb-io-uring")]
 fn deliver_batched_read(
     keys: usize,
+    use_async_io: bool,
     f: &mut dyn FnMut(usize, PinnedSliceResult<'_>),
     pinned: impl FnOnce(&mut dyn FnMut(usize, PinnedSliceResult<'_>)),
     owned: impl FnOnce() -> Vec<Result<Option<Vec<u8>>, StoreError>> + Send + Copy,
     point_reads: impl FnOnce(&mut dyn FnMut(usize, PinnedSliceResult<'_>)),
 ) {
-    match batched_read_route(keys) {
+    match batched_read_route_for(keys, use_async_io) {
         BatchedReadRoute::Inline => {
             #[cfg(test)]
             batched_reads::record_read_route(batched_reads::ObservedRoute::Inline(
@@ -298,6 +315,7 @@ fn deliver_batched_read(
 #[cfg(not(feature = "rocksdb-io-uring"))]
 fn deliver_batched_read(
     _keys: usize,
+    _use_async_io: bool,
     f: &mut dyn FnMut(usize, PinnedSliceResult<'_>),
     pinned: impl FnOnce(&mut dyn FnMut(usize, PinnedSliceResult<'_>)),
     _owned: impl FnOnce() -> Vec<Result<Option<Vec<u8>>, StoreError>>,
@@ -321,6 +339,7 @@ fn deliver_batched_read(
 #[cfg(not(feature = "rocksdb-io-uring"))]
 fn run_batched_read<R>(
     _keys: usize,
+    _use_async_io: bool,
     lane: ReadLane,
     batched: impl FnOnce() -> R,
     point_reads: impl FnOnce() -> R,
@@ -348,6 +367,7 @@ enum SpeculativeReadOutcome<R> {
 #[cfg(feature = "rocksdb-io-uring")]
 fn run_speculative_batched_read<R: Send>(
     keys: usize,
+    use_async_io: bool,
     should_stop: &(dyn Fn() -> bool + Sync),
     batched: impl FnOnce() -> R + Send + Copy,
     point_reads: impl FnOnce() -> Option<R>,
@@ -355,7 +375,7 @@ fn run_speculative_batched_read<R: Send>(
     if should_stop() {
         return SpeculativeReadOutcome::Cancelled;
     }
-    match batched_read_route(keys) {
+    match batched_read_route_for(keys, use_async_io) {
         BatchedReadRoute::Inline => {
             #[cfg(test)]
             batched_reads::record_read_route(batched_reads::ObservedRoute::Inline(
@@ -400,6 +420,7 @@ fn run_speculative_batched_read<R: Send>(
 #[cfg(not(feature = "rocksdb-io-uring"))]
 fn run_speculative_batched_read<R>(
     _keys: usize,
+    _use_async_io: bool,
     should_stop: &(dyn Fn() -> bool + Sync),
     batched: impl FnOnce() -> R,
     point_reads: impl FnOnce() -> Option<R>,
@@ -421,6 +442,16 @@ fn run_speculative_batched_read<R>(
     batched_reads::record_read_route(batched_reads::ObservedRoute::Inline(ReadLane::Speculative));
     let _ = point_reads;
     SpeculativeReadOutcome::Completed(batched())
+}
+
+/// Set once any primary `RocksDBBackend` opens (`batched_async_io = true`), so persistent
+/// `shard-read-*` workers skip opening unused RocksDB `io_uring` rings on EthrexDB nodes
+/// (which only open RocksDB as an archival `PointReads` sidecar or read-only metadata probe).
+static ROCKSDB_BATCHED_READS_NEEDED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn is_rocksdb_batched_reads_needed() -> bool {
+    ROCKSDB_BATCHED_READS_NEEDED.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// Lets the calling thread run RocksDB batched reads itself instead of handing them to the
@@ -456,11 +487,22 @@ pub(crate) mod batched_reads {
     /// sizing base for `MAX_READS` and `MAX_RINGS`).
     pub(crate) const READ_THREADS: usize = 32;
 
-    /// Host-sized thread count for the fallback batched-read pool: `12` on 6-CPU hosts while
-    /// keeping `32` on 16+ fast-CPU hosts and keeping queue admission (`MAX_READS`, `MAX_KEYS`)
-    /// fixed.
+    /// Fast-CPU threshold at or below which hosts (e.g. 6-core SIGMA nodes) cap the fallback
+    /// batched-read pool at `CONSTRAINED_READ_THREADS_MAX` (`8`) to avoid oversubscription.
+    const CONSTRAINED_CPU_THRESHOLD: usize = 6;
+    const CONSTRAINED_READ_THREADS_MAX: usize = 8;
+
+    /// Host-sized thread count for the fallback batched-read pool: capped at `8` on `<= 6`-CPU
+    /// hosts (down from `12` on 6 CPUs) while keeping `16..=32` on `8+`-CPU hosts (`32` on 16+
+    /// fast-CPU hosts) and keeping queue admission (`MAX_READS`, `MAX_KEYS`) fixed.
     pub(crate) fn batched_read_threads(fast_cpus: usize) -> usize {
-        fast_cpus.saturating_mul(2).clamp(4, READ_THREADS)
+        if fast_cpus <= CONSTRAINED_CPU_THRESHOLD {
+            fast_cpus
+                .saturating_mul(2)
+                .clamp(4, CONSTRAINED_READ_THREADS_MAX)
+        } else {
+            fast_cpus.saturating_mul(2).clamp(4, READ_THREADS)
+        }
     }
 
     /// Threads that live as long as the process and register to run batched reads themselves:
@@ -595,6 +637,8 @@ pub(crate) mod batched_reads {
     }
 
     pub(crate) fn claim(slots: &AtomicUsize, max: usize) -> bool {
+        // `AtomicUsize::try_update` is not yet stabilized on older toolchains.
+        #[allow(deprecated)]
         slots
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |taken| {
                 (taken < max).then_some(taken + 1)
@@ -989,15 +1033,17 @@ pub(crate) mod batched_reads {
             *last_start = Some(Instant::now());
             let target = limit.min(self.configured_threads());
             let mut spawned_count = 0usize;
-            for i in 0..target {
-                let spawned = std::thread::Builder::new()
-                    .name(format!("{}-{i}", self.name))
-                    .spawn(move || self.serve());
-                if spawned.is_err() {
-                    break;
+            let _ = ethrex_common::utils::try_with_unpinned_thread_affinity(|| {
+                for i in 0..target {
+                    let spawned = std::thread::Builder::new()
+                        .name(format!("{}-{i}", self.name))
+                        .spawn(move || self.serve());
+                    if spawned.is_err() {
+                        break;
+                    }
+                    spawned_count += 1;
                 }
-                spawned_count += 1;
-            }
+            });
             self.started.store(spawned_count, Ordering::Release);
             spawned_count > 0
         }
@@ -1220,31 +1266,80 @@ pub(crate) mod batched_reads {
     }
 }
 
-/// Process-wide default `ReadOptions` reused across all non-snapshot point and batched reads,
-/// avoiding a C++ `rocksdb_readoptions_t` heap allocation + free on every RocksDB read.
+/// Process-wide default `ReadOptions` reused across all non-snapshot point reads
+/// (`async_io = false`), avoiding a C++ `rocksdb_readoptions_t` heap allocation + free per read.
 static DEFAULT_READ_OPTS: LazyLock<ReadOptions> = LazyLock::new(ReadOptions::default);
 
-/// Process-wide non-caching `ReadOptions` (`fill_cache = false`) for speculative point reads
-/// that populate application-level caches without polluting the shared RocksDB block cache.
+/// Process-wide non-caching `ReadOptions` (`fill_cache = false`, `async_io = false`) for
+/// speculative point reads that populate application-level caches without polluting the shared
+/// RocksDB block cache.
 static DEFAULT_READ_OPTS_NO_CACHE: LazyLock<ReadOptions> = LazyLock::new(|| {
     let mut read_opts = ReadOptions::default();
     read_opts.fill_cache(false);
     read_opts
 });
 
-/// Process-wide `ReadOptions` for `warm_multi_get`, enabling `async_io` under `rocksdb-io-uring`.
-static WARM_READ_OPTS: LazyLock<ReadOptions> = LazyLock::new(|| {
-    #[cfg_attr(not(feature = "rocksdb-io-uring"), expect(unused_mut))]
+/// Process-wide `ReadOptions` for batched `MultiGet` reads (`async_io = true` under
+/// `rocksdb-io-uring` so RocksDB's C++20 coroutine `MultiGetAsync` submits cross-SST reads
+/// concurrently over `io_uring`).
+#[cfg(feature = "rocksdb-io-uring")]
+static BATCHED_READ_OPTS: LazyLock<ReadOptions> = LazyLock::new(|| {
     let mut read_opts = ReadOptions::default();
-    // The warm path is the only batched read that asks for async I/O.
-    #[cfg(feature = "rocksdb-io-uring")]
     read_opts.set_async_io(true);
     read_opts
 });
 
+/// Process-wide non-caching `ReadOptions` (`fill_cache = false`, `async_io = true` under
+/// `rocksdb-io-uring`) for speculative batched `MultiGet` reads.
+#[cfg(feature = "rocksdb-io-uring")]
+static BATCHED_READ_OPTS_NO_CACHE: LazyLock<ReadOptions> = LazyLock::new(|| {
+    let mut read_opts = ReadOptions::default();
+    read_opts.fill_cache(false);
+    read_opts.set_async_io(true);
+    read_opts
+});
+
+#[inline]
+fn batched_read_opts() -> &'static ReadOptions {
+    #[cfg(feature = "rocksdb-io-uring")]
+    {
+        &BATCHED_READ_OPTS
+    }
+    #[cfg(not(feature = "rocksdb-io-uring"))]
+    {
+        &DEFAULT_READ_OPTS
+    }
+}
+
+#[inline]
+fn batched_read_opts_no_cache() -> &'static ReadOptions {
+    #[cfg(feature = "rocksdb-io-uring")]
+    {
+        &BATCHED_READ_OPTS_NO_CACHE
+    }
+    #[cfg(not(feature = "rocksdb-io-uring"))]
+    {
+        &DEFAULT_READ_OPTS_NO_CACHE
+    }
+}
+
 /// Process-wide default `WriteOptions` reused across commits, avoiding per-commit C++
 /// `rocksdb_writeoptions_t` allocation + free.
 static DEFAULT_WRITE_OPTS: LazyLock<WriteOptions> = LazyLock::new(WriteOptions::default);
+
+/// Eagerly initializes process-wide RocksDB `ReadOptions`/`WriteOptions` statics so the first
+/// `engine_newPayload` incurs zero lazy option allocation stalls without eagerly spawning the
+/// fallback `rocksdb-read` pool (registered persistent pools run batched reads inline).
+pub(crate) fn warm_up_runtime() {
+    std::hint::black_box(&*DEFAULT_READ_OPTS);
+    std::hint::black_box(&*DEFAULT_READ_OPTS_NO_CACHE);
+    std::hint::black_box(&*DEFAULT_WRITE_OPTS);
+    #[cfg(feature = "rocksdb-io-uring")]
+    {
+        std::hint::black_box(&*BATCHED_READ_OPTS);
+        std::hint::black_box(&*BATCHED_READ_OPTS_NO_CACHE);
+    }
+}
 
 /// Column families pre-resolved at DB open time, ordered with the hottest state/trie tables first.
 const CACHED_TABLES: [&str; 22] = [
@@ -1515,6 +1610,14 @@ mod db_handle {
         #[inline]
         pub(super) fn flush_cf(&self, cf: &impl AsColumnFamilyRef) -> Result<(), rocksdb::Error> {
             self.db().flush_cf(cf)
+        }
+
+        #[inline]
+        pub(super) fn compact_range_cf(&self, cf: &impl AsColumnFamilyRef) {
+            let mut compact = rocksdb::CompactOptions::default();
+            compact.set_bottommost_level_compaction(rocksdb::BottommostLevelCompaction::Force);
+            self.db()
+                .compact_range_cf_opt(cf, None::<&[u8]>, None::<&[u8]>, &compact);
         }
 
         #[inline]
@@ -1940,14 +2043,15 @@ fn warm_multi_get_impl(
     cf: &Arc<BoundColumnFamily<'_>>,
     keys: &[&[u8]],
     batched_read_opts: &ReadOptions,
-    point_read_opts: &ReadOptions,
-    snapshot_for_point_reads: bool,
+    use_async_io: bool,
+    point_reads: (&ReadOptions, bool),
     should_stop: &(dyn Fn() -> bool + Sync),
     attempted_counter: Option<&std::sync::atomic::AtomicUsize>,
 ) -> (usize, usize, bool) {
     if should_stop() {
         return (0, 0, false);
     }
+    let (point_read_opts, snapshot_for_point_reads) = point_reads;
     let record_attempt = |n: usize| {
         if let Some(c) = attempted_counter {
             c.fetch_add(n, Ordering::Release);
@@ -1964,6 +2068,7 @@ fn warm_multi_get_impl(
         }
         KeyOrder::SortedUnique => run_batched_read(
             keys.len(),
+            use_async_io,
             ReadLane::Speculative,
             || {
                 if should_stop() {
@@ -2010,6 +2115,7 @@ fn warm_multi_get_impl(
         ),
         KeyOrder::NeedsSortOrDedup => run_batched_read(
             keys.len(),
+            use_async_io,
             ReadLane::Speculative,
             || {
                 if should_stop() {
@@ -2073,6 +2179,8 @@ fn warm_sst_probe_batch_impl(
     db: &RocksDBHandle,
     cf: &Arc<BoundColumnFamily<'_>>,
     keys: &[&[u8]],
+    batched_read_opts: &ReadOptions,
+    use_async_io: bool,
     should_stop: &(dyn Fn() -> bool + Sync),
 ) -> (usize, usize, bool) {
     if should_stop() {
@@ -2089,6 +2197,7 @@ fn warm_sst_probe_batch_impl(
         },
         KeyOrder::SortedUnique => match run_speculative_batched_read(
             keys.len(),
+            use_async_io,
             should_stop,
             || {
                 if should_stop() {
@@ -2097,7 +2206,7 @@ fn warm_sst_probe_batch_impl(
                 let mut hits = 0usize;
                 let mut all_ok = true;
                 for res in
-                    db.batched_multi_get_cf_opt(cf, keys.iter().copied(), true, &WARM_READ_OPTS)
+                    db.batched_multi_get_cf_opt(cf, keys.iter().copied(), true, batched_read_opts)
                 {
                     match res {
                         Ok(Some(_)) => hits += 1,
@@ -2136,6 +2245,7 @@ fn warm_sst_probe_batch_impl(
         },
         KeyOrder::NeedsSortOrDedup => match run_speculative_batched_read(
             keys.len(),
+            use_async_io,
             should_stop,
             || {
                 if should_stop() {
@@ -2145,7 +2255,12 @@ fn warm_sst_probe_batch_impl(
                 let mut hits = 0usize;
                 let mut all_ok = true;
                 for (u_idx, res) in db
-                    .batched_multi_get_cf_opt(cf, sorted.unique_keys_iter(), true, &WARM_READ_OPTS)
+                    .batched_multi_get_cf_opt(
+                        cf,
+                        sorted.unique_keys_iter(),
+                        true,
+                        batched_read_opts,
+                    )
                     .into_iter()
                     .enumerate()
                 {
@@ -2224,7 +2339,9 @@ fn speculative_multi_get_impl(
     cf: &Arc<BoundColumnFamily<'_>>,
     table: &'static str,
     keys: &[&[u8]],
-    read_opts: &ReadOptions,
+    batched_read_opts: &ReadOptions,
+    use_async_io: bool,
+    point_read_opts: &ReadOptions,
     fill_cache: bool,
     max_value_bytes: Option<usize>,
     snapshot_for_point_reads: bool,
@@ -2240,7 +2357,7 @@ fn speculative_multi_get_impl(
         KeyOrder::SingleDistinct => {
             let single = copy_pinned_bounded(
                 table,
-                db.get_pinned_cf_opt(cf, keys[0], read_opts),
+                db.get_pinned_cf_opt(cf, keys[0], point_read_opts),
                 max_value_bytes,
             );
             if should_stop() {
@@ -2269,13 +2386,14 @@ fn speculative_multi_get_impl(
         }
         KeyOrder::SortedUnique => match run_speculative_batched_read(
             keys.len(),
+            use_async_io,
             should_stop,
             || {
                 if should_stop() {
                     return None;
                 }
                 let out: Vec<Result<Option<Vec<u8>>, StoreError>> = db
-                    .batched_multi_get_cf_opt(cf, keys.iter().copied(), true, read_opts)
+                    .batched_multi_get_cf_opt(cf, keys.iter().copied(), true, batched_read_opts)
                     .into_iter()
                     .map(|res| copy_pinned_bounded(table, res, max_value_bytes))
                     .collect();
@@ -2287,7 +2405,7 @@ fn speculative_multi_get_impl(
                     db,
                     cf,
                     keys.iter().copied(),
-                    read_opts,
+                    point_read_opts,
                     fill_cache,
                     snapshot_for_point_reads,
                     should_stop,
@@ -2310,6 +2428,7 @@ fn speculative_multi_get_impl(
         },
         KeyOrder::NeedsSortOrDedup => match run_speculative_batched_read(
             keys.len(),
+            use_async_io,
             should_stop,
             || {
                 if should_stop() {
@@ -2317,9 +2436,14 @@ fn speculative_multi_get_impl(
                 }
                 let sorted = SortedBatchKeys::from_keys(keys);
                 let out = sorted.scatter_owned_iter(
-                    db.batched_multi_get_cf_opt(cf, sorted.unique_keys_iter(), true, read_opts)
-                        .into_iter()
-                        .map(|res| copy_pinned_bounded(table, res, max_value_bytes)),
+                    db.batched_multi_get_cf_opt(
+                        cf,
+                        sorted.unique_keys_iter(),
+                        true,
+                        batched_read_opts,
+                    )
+                    .into_iter()
+                    .map(|res| copy_pinned_bounded(table, res, max_value_bytes)),
                 );
                 Some(out)
             },
@@ -2330,7 +2454,7 @@ fn speculative_multi_get_impl(
                     db,
                     cf,
                     sorted.unique_keys_iter(),
-                    read_opts,
+                    point_read_opts,
                     fill_cache,
                     snapshot_for_point_reads,
                     should_stop,
@@ -2361,20 +2485,24 @@ fn speculative_multi_get_impl(
 }
 
 /// Runs a foreground copying `multi_get` over `keys` (assumed strictly sorted and unique).
+#[allow(clippy::too_many_arguments)]
 fn multi_get_sorted_unique(
     db: &RocksDBHandle,
     cf: &Arc<BoundColumnFamily<'_>>,
     table: &'static str,
     keys: &[&[u8]],
-    read_opts: &ReadOptions,
+    batched_read_opts: &ReadOptions,
+    use_async_io: bool,
+    point_read_opts: &ReadOptions,
     snapshot_for_point_reads: bool,
 ) -> Vec<Result<Option<Vec<u8>>, StoreError>> {
     let error = |e: rocksdb::Error| StoreError::Custom(format!("multi_get {table}: {e}"));
     run_batched_read(
         keys.len(),
+        use_async_io,
         ReadLane::Foreground,
         || {
-            db.batched_multi_get_cf_opt(cf, keys.iter().copied(), true, read_opts)
+            db.batched_multi_get_cf_opt(cf, keys.iter().copied(), true, batched_read_opts)
                 .into_iter()
                 .map(|res| {
                     res.map(|opt| opt.map(|slice| slice.to_vec()))
@@ -2388,7 +2516,7 @@ fn multi_get_sorted_unique(
                 db,
                 cf,
                 keys.iter().copied(),
-                read_opts,
+                point_read_opts,
                 snapshot_for_point_reads,
                 |_, res| {
                     out.push(
@@ -2405,22 +2533,26 @@ fn multi_get_sorted_unique(
 /// Runs a foreground copying `multi_get` over unsorted or duplicate-containing `keys`.
 /// Sorting and deduplication run inside the admitted read worker so callers waiting on the
 /// read pool hold no scratch buffers.
+#[allow(clippy::too_many_arguments)]
 fn multi_get_unsorted_or_dup(
     db: &RocksDBHandle,
     cf: &Arc<BoundColumnFamily<'_>>,
     table: &'static str,
     keys: &[&[u8]],
-    read_opts: &ReadOptions,
+    batched_read_opts: &ReadOptions,
+    use_async_io: bool,
+    point_read_opts: &ReadOptions,
     snapshot_for_point_reads: bool,
 ) -> Vec<Result<Option<Vec<u8>>, StoreError>> {
     let error = |e: rocksdb::Error| StoreError::Custom(format!("multi_get {table}: {e}"));
     run_batched_read(
         keys.len(),
+        use_async_io,
         ReadLane::Foreground,
         || {
             let sorted = SortedBatchKeys::from_keys(keys);
             let iter = db
-                .batched_multi_get_cf_opt(cf, sorted.unique_keys_iter(), true, read_opts)
+                .batched_multi_get_cf_opt(cf, sorted.unique_keys_iter(), true, batched_read_opts)
                 .into_iter()
                 .map(|res| {
                     res.map(|opt| opt.map(|slice| slice.to_vec()))
@@ -2435,7 +2567,7 @@ fn multi_get_unsorted_or_dup(
                 db,
                 cf,
                 sorted.unique_keys_iter(),
-                read_opts,
+                point_read_opts,
                 snapshot_for_point_reads,
                 |u_idx, res| {
                     sorted.scatter_one(
@@ -2452,22 +2584,26 @@ fn multi_get_unsorted_or_dup(
 }
 
 /// Runs a foreground pinned `multi_get` over `keys` (assumed strictly sorted and unique).
+#[allow(clippy::too_many_arguments)]
 fn multi_get_pinned_sorted_unique(
     db: &RocksDBHandle,
     cf: &Arc<BoundColumnFamily<'_>>,
     table: &'static str,
     keys: &[&[u8]],
-    read_opts: &ReadOptions,
+    batched_read_opts: &ReadOptions,
+    use_async_io: bool,
+    point_read_opts: &ReadOptions,
     snapshot_for_point_reads: bool,
     f: &mut dyn FnMut(usize, PinnedSliceResult<'_>),
 ) {
     let error = |e: rocksdb::Error| StoreError::Custom(format!("multi_get {table}: {e}"));
     deliver_batched_read(
         keys.len(),
+        use_async_io,
         f,
         |f| {
             for (idx, res) in db
-                .batched_multi_get_cf_opt(cf, keys.iter().copied(), true, read_opts)
+                .batched_multi_get_cf_opt(cf, keys.iter().copied(), true, batched_read_opts)
                 .into_iter()
                 .enumerate()
             {
@@ -2478,7 +2614,7 @@ fn multi_get_pinned_sorted_unique(
             }
         },
         || {
-            db.batched_multi_get_cf_opt(cf, keys.iter().copied(), true, read_opts)
+            db.batched_multi_get_cf_opt(cf, keys.iter().copied(), true, batched_read_opts)
                 .into_iter()
                 .map(|res| {
                     res.map(|opt| opt.map(|slice| slice.to_vec()))
@@ -2491,7 +2627,7 @@ fn multi_get_pinned_sorted_unique(
                 db,
                 cf,
                 keys.iter().copied(),
-                read_opts,
+                point_read_opts,
                 snapshot_for_point_reads,
                 |idx, res| match res {
                     Ok(value) => f(idx, Ok(value.as_deref())),
@@ -2505,23 +2641,27 @@ fn multi_get_pinned_sorted_unique(
 /// Runs a foreground pinned `multi_get` over unsorted or duplicate-containing `keys`.
 /// Sorting and deduplication run inside the admitted read worker so callers waiting on the
 /// read pool hold no scratch buffers.
+#[allow(clippy::too_many_arguments)]
 fn multi_get_pinned_unsorted_or_dup(
     db: &RocksDBHandle,
     cf: &Arc<BoundColumnFamily<'_>>,
     table: &'static str,
     keys: &[&[u8]],
-    read_opts: &ReadOptions,
+    batched_read_opts: &ReadOptions,
+    use_async_io: bool,
+    point_read_opts: &ReadOptions,
     snapshot_for_point_reads: bool,
     f: &mut dyn FnMut(usize, PinnedSliceResult<'_>),
 ) {
     let error = |e: rocksdb::Error| StoreError::Custom(format!("multi_get {table}: {e}"));
     deliver_batched_read(
         keys.len(),
+        use_async_io,
         f,
         |f| {
             let sorted = SortedBatchKeys::from_keys(keys);
             for (u_idx, res) in db
-                .batched_multi_get_cf_opt(cf, sorted.unique_keys_iter(), true, read_opts)
+                .batched_multi_get_cf_opt(cf, sorted.unique_keys_iter(), true, batched_read_opts)
                 .into_iter()
                 .enumerate()
             {
@@ -2542,7 +2682,7 @@ fn multi_get_pinned_unsorted_or_dup(
         || {
             let sorted = SortedBatchKeys::from_keys(keys);
             let iter = db
-                .batched_multi_get_cf_opt(cf, sorted.unique_keys_iter(), true, read_opts)
+                .batched_multi_get_cf_opt(cf, sorted.unique_keys_iter(), true, batched_read_opts)
                 .into_iter()
                 .map(|res| {
                     res.map(|opt| opt.map(|slice| slice.to_vec()))
@@ -2556,7 +2696,7 @@ fn multi_get_pinned_unsorted_or_dup(
                 db,
                 cf,
                 sorted.unique_keys_iter(),
-                read_opts,
+                point_read_opts,
                 snapshot_for_point_reads,
                 |u_idx, res| match res {
                     Ok(value) => {
@@ -2584,13 +2724,95 @@ pub struct RocksDBBackend {
     /// Retained DB `Options` when RocksDB statistics are enabled, so block-cache
     /// hit/miss tickers can be read for observability. `None` when disabled.
     db_opts: Option<std::sync::Mutex<Options>>,
-    /// Retained shared HyperClock block cache handle and its configured byte capacity so
-    /// warm-start headroom checks read `Cache::get_usage()` directly without acquiring
-    /// RocksDB's global DB mutex. `None` on read-only opens.
-    block_cache: Option<(Cache, usize)>,
+    /// Retained hot and cold HyperClock block cache handles and their combined byte budget,
+    /// so warm-start headroom checks and stats read `Cache::get_usage()` directly without
+    /// acquiring RocksDB's global DB mutex. `None` on read-only opens.
+    block_caches: Option<RocksDBBlockCaches>,
     /// Range deletes committed per table since that table was last flushed by
     /// [`MAX_RANGE_DELETES_BEFORE_FLUSH`].
     range_deletes: Arc<RangeDeleteCounts>,
+    /// Whether batched `MultiGet` reads use RocksDB `async_io` (`io_uring`). Disabled on
+    /// `EthrexDbHybridBackend`'s archival metadata sidecar so RocksDB never allocates per-thread
+    /// `io_uring` rings or spawns the `rocksdb-read` ring pool alongside EthrexDB.
+    batched_async_io: bool,
+}
+
+struct RocksDBBlockCaches {
+    hot: Cache,
+    cold: Cache,
+    /// RocksDB cannot build an empty HyperClockCache, so a budget too small to give the
+    /// cold column families any bytes leaves them on the hot cache, and `cold` is `hot`.
+    cold_is_hot: bool,
+    capacity: usize,
+}
+
+impl RocksDBBlockCaches {
+    fn usage(&self) -> usize {
+        let cold = if self.cold_is_hot {
+            0
+        } else {
+            self.cold.get_usage()
+        };
+        self.hot.get_usage() + cold
+    }
+
+    fn pinned_usage(&self) -> usize {
+        let cold = if self.cold_is_hot {
+            0
+        } else {
+            self.cold.get_pinned_usage()
+        };
+        self.hot.get_pinned_usage() + cold
+    }
+}
+
+const MIB: usize = 1024 * 1024;
+
+/// Default RocksDB DB-wide write-buffer budget across all column families (`1 GiB`).
+const DEFAULT_DB_WRITE_BUFFER_SIZE_BYTES: usize = 1024 * MIB;
+
+/// Lower RocksDB DB-wide write-buffer budget on memory-constrained hosts (`8..=32 GiB`):
+/// `512 MiB`, reclaiming 0.5 GiB of RSS for the Linux OS page cache and shrinking flush bursts.
+const CONSTRAINED_DB_WRITE_BUFFER_SIZE_BYTES: usize = 512 * MIB;
+
+/// DB-wide RocksDB write-buffer budget sized from the detected host memory limit.
+pub(crate) fn db_write_buffer_size_for(memory_limit: Option<usize>) -> usize {
+    if memory_limit.is_some_and(is_constrained) {
+        CONSTRAINED_DB_WRITE_BUFFER_SIZE_BYTES
+    } else {
+        DEFAULT_DB_WRITE_BUFFER_SIZE_BYTES
+    }
+}
+
+/// Bytes of the block cache budget given to the cold column families. They come out of
+/// the budget rather than on top of it, so the total block cache memory stays the same.
+/// Never more than an eighth of the budget, so the share grows with the budget and the
+/// hot column families always keep at least seven eighths of it.
+fn cold_block_cache_bytes(block_cache_size: usize, memory_limit: Option<usize>) -> usize {
+    let target = if memory_limit.is_some_and(is_constrained) {
+        64 * MIB
+    } else {
+        128 * MIB
+    };
+    target.min(block_cache_size / 8)
+}
+
+/// Whether a column family uses the hot block cache. Execution state and the header
+/// lookups that block import and `BLOCKHASH` run on every block stay here, so scans of
+/// historical data in the cold cache can never evict their blocks, indexes or filters.
+fn uses_hot_block_cache(cf_name: &str) -> bool {
+    matches!(
+        cf_name,
+        ACCOUNT_TRIE_NODES
+            | STORAGE_TRIE_NODES
+            | ACCOUNT_FLATKEYVALUE
+            | STORAGE_FLATKEYVALUE
+            | ACCOUNT_CODES
+            | ACCOUNT_CODE_METADATA
+            | HEADERS
+            | BLOCK_NUMBERS
+            | CANONICAL_BLOCK_HASHES
+    )
 }
 
 /// Committed range deletes per table, keyed by table name.
@@ -2654,16 +2876,21 @@ fn parse_ribbon_filter(raw: Option<&str>) -> bool {
     }
 }
 
-/// Default `estimated_entry_charge` passed to RocksDB's `HyperClockCache` (10 KiB).
+/// Default `estimated_entry_charge` passed to RocksDB's `HyperClockCache` (8 KiB).
 ///
 /// Passing a non-zero estimate selects RocksDB's `FixedHyperClockTable` (flat open-addressed
 /// probing without `AutoHyperClockTable`'s chained buckets, `SplitForGrow` resize locks, or
-/// ~1.92 GiB virtual mmap reservation). At 10 KiB, RocksDB's `CalcHashBits` allocates 32,768
-/// slots per shard (2,097,152 total slots, 128 MiB metadata = 1.0–1.25% of capacity) across
-/// both the 10 GiB constrained-host and 12 GiB default mainnet caches, providing 2.2–2.7×
-/// headroom for 16 KiB trie/flat-KV blocks and >= 68% capacity fill at 10 GiB (>= 57% at
-/// 12 GiB) even on pure 4 KiB blocks.
-const DEFAULT_HYPER_CLOCK_ESTIMATED_ENTRY_CHARGE: usize = 10 * 1024;
+/// ~1.92 GiB virtual mmap reservation). Matching the 8 KiB data block size of the 4 state/trie
+/// CFs keeps `SIGMA` 8.5 GiB constrained-host hot caches (`8,640 MiB`, 64 shards) at
+/// `hash_bits = 15` (32,768 slots/shard, 128 MiB metadata = 1.48% of hot capacity, ~52%
+/// pure-8 KiB load, zero metadata tax on uncompacted 16 KiB DBs; operators with unusually
+/// code-heavy 4 KiB workloads can override via `ETHREX_ROCKSDB_BLOCK_CACHE_ENTRY_CHARGE=6144`)
+/// while stepping `UTILITY` 12 GiB default mainnet hot caches (`12,160 MiB`) to `hash_bits = 16`
+/// (65,536 slots/shard, 256 MiB metadata = 2.11% of hot capacity, ~37% pure-8 KiB load) and
+/// stepping 512 MiB / 6.4 GiB / 24 GiB (CLI override) caches up by one hash bit so 8 KiB blocks
+/// stay strictly below RocksDB's `kStrictLoadFactor = 0.84` slot eviction ceiling across all
+/// production cache sizes.
+const DEFAULT_HYPER_CLOCK_ESTIMATED_ENTRY_CHARGE: usize = 8 * 1024;
 
 /// Minimum non-zero `ETHREX_ROCKSDB_BLOCK_CACHE_ENTRY_CHARGE` accepted for `FixedHyperClockTable`
 /// (4 KiB, matching the smallest block size configured across ethrex column families).
@@ -2704,7 +2931,7 @@ const MIN_HYPER_CLOCK_ENTRIES_PER_SHARD: usize = 64;
 const HYPER_CLOCK_MIN_SHARD_SIZE: usize = 32 * 1024 * 1024;
 const HYPER_CLOCK_MAX_DEFAULT_SHARD_BITS: u32 = 6;
 
-/// Parses `ETHREX_ROCKSDB_BLOCK_CACHE_ENTRY_CHARGE` (default 10 KiB; `0` selects
+/// Parses `ETHREX_ROCKSDB_BLOCK_CACHE_ENTRY_CHARGE` (default 8 KiB; `0` selects
 /// `AutoHyperClockTable`; non-zero overrides must be within `4 KiB..=64 KiB`) and enforces
 /// per-shard safety bounds for `block_cache_size`.
 fn parse_hyper_clock_entry_charge(raw: Option<&str>, block_cache_size: usize) -> usize {
@@ -2772,7 +2999,24 @@ fn parse_hyper_clock_entry_charge(raw: Option<&str>, block_cache_size: usize) ->
 
 impl RocksDBBackend {
     pub fn open(path: impl AsRef<Path>, block_cache_size: usize) -> Result<Self, StoreError> {
-        Self::open_inner(path, block_cache_size, false)
+        Self::open_inner(path, block_cache_size, false, false)
+    }
+
+    /// Opens RocksDB as the archival metadata sidecar for `EthrexDbHybridBackend` (headers,
+    /// bodies, receipts, block numbers — no live state/trie), capping background compaction
+    /// threads and write bandwidth so `rocksdb:low` compactions never steal foreground CPU
+    /// or L3 cache from live block execution.
+    pub(crate) fn open_archival_sidecar(
+        path: impl AsRef<Path>,
+        block_cache_size: usize,
+    ) -> Result<Self, StoreError> {
+        Self::open_inner(path, block_cache_size, false, true)
+    }
+
+    pub(crate) fn sync_wal(&self) -> Result<(), StoreError> {
+        self.db
+            .flush_wal(true)
+            .map_err(|e| StoreError::Custom(format!("RocksDB flush_wal failed: {e}")))
     }
 
     #[cfg(test)]
@@ -2780,14 +3024,10 @@ impl RocksDBBackend {
         path: impl AsRef<Path>,
         block_cache_size: usize,
     ) -> Result<Self, StoreError> {
-        Self::open_inner(path, block_cache_size, true)
+        Self::open_inner(path, block_cache_size, true, false)
     }
 
-    fn open_inner(
-        path: impl AsRef<Path>,
-        block_cache_size: usize,
-        force_statistics: bool,
-    ) -> Result<Self, StoreError> {
+    pub(crate) fn validate_block_cache_size(block_cache_size: usize) -> Result<(), StoreError> {
         if block_cache_size == 0 {
             return Err(StoreError::Custom(
                 "RocksDB block_cache_size must be greater than 0".to_string(),
@@ -2798,6 +3038,18 @@ impl RocksDBBackend {
                 "RocksDB block_cache_size ({block_cache_size}) exceeds maximum supported size ({MAX_VALID_ROCKSDB_BLOCK_CACHE_SIZE})"
             )));
         }
+        Ok(())
+    }
+
+    fn open_inner(
+        path: impl AsRef<Path>,
+        block_cache_size: usize,
+        force_statistics: bool,
+        archival_sidecar: bool,
+    ) -> Result<Self, StoreError> {
+        Self::validate_block_cache_size(block_cache_size)?;
+        let memory_limit = detected_memory_limit_bytes();
+        let cold_cache_bytes = cold_block_cache_bytes(block_cache_size, memory_limit);
         // Rocksdb optimizations options
         let mut opts = Options::default();
         opts.create_if_missing(true);
@@ -2807,18 +3059,30 @@ impl RocksDBBackend {
         opts.set_max_open_files(-1);
         opts.set_max_file_opening_threads(cpus.clamp(4, 16) as i32);
 
-        // Scale background compaction/flush threads with available fast CPUs so low-core and
-        // hybrid P/E-core hosts (e.g. Intel i7 NUCs) do not stall block execution behind 8 jobs.
-        opts.set_max_background_jobs((cpus / 2).clamp(2, 8) as i32);
+        if archival_sidecar {
+            // Archival metadata sidecar under EthrexDB: cap background jobs to 2 (1 flush +
+            // 1 compaction max) and pace background flush/compaction writes to 32 MiB/s (~80x
+            // live mainnet header/body/receipt archival rate) so LZ4 compactions do not steal
+            // 6c/16c execution cores during block import.
+            opts.set_max_background_jobs(2);
+            opts.set_ratelimiter(32 * 1024 * 1024, 100_000, 10);
+        } else {
+            // Scale background compaction/flush threads with available fast CPUs so low-core and
+            // hybrid P/E-core hosts (e.g. Intel i7 NUCs) do not stall block execution behind 8 jobs.
+            opts.set_max_background_jobs((cpus / 2).clamp(2, 8) as i32);
+        }
 
-        // Lower IO (`IOPRIO_CLASS_IDLE`) and CPU (`nice +19`) priority on RocksDB's `LOW`
-        // background compaction thread pool once the DB opens successfully, so multi-second
-        // compactions yield to foreground `newPayload` bursts while still using idle cycles
-        // between bursts. The `HIGH` memtable-flush pool keeps normal priority so flushes stay
-        // responsive. Because automatic L0→L1 compaction also runs on `LOW`, operators on
-        // continuously saturated write-heavy hosts can opt out at process startup via
+        // Lower CPU (`nice +19`) priority on RocksDB's `LOW` background compaction thread pool
+        // once the DB opens successfully, so multi-second compactions yield CPU quanta to
+        // foreground `newPayload` bursts while still using idle cycles between bursts.
+        // We intentionally do NOT set `IOPRIO_CLASS_IDLE` (`lower_thread_pool_io_priority`):
+        // automatic L0→base compaction also runs on `LOW`, and on hosts where `MempoolPrewarmer`
+        // issues continuous normal-priority I/O across the 12s slot (`stop_before = 0`), Linux's
+        // I/O scheduler starves `IOPRIO_CLASS_IDLE`, allowing overlapping L0 SSTs to pile up over
+        // multi-hour uptime. The `HIGH` memtable-flush pool keeps normal priority so flushes stay
+        // responsive. Operators can opt out at process startup via
         // `ETHREX_ROCKSDB_LOW_COMPACTION_PRIORITY=0`. `Env::new()` wraps RocksDB's process-wide
-        // default `Env` singleton (`Env::Default()`); deferring the priority setters until after
+        // default `Env` singleton (`Env::Default()`); deferring the priority setter until after
         // `open_cf_descriptors` succeeds ensures a failed open never lowers the shared `LOW`
         // pool's priority settings.
         let low_compaction_priority = parse_low_compaction_priority(
@@ -2840,18 +3104,11 @@ impl RocksDBBackend {
         // reader/writer threads onto RocksDB's background thread pool to prevent P95/P99 stalls.
         opts.set_avoid_unnecessary_blocking_io(true);
 
-        opts.set_level_zero_file_num_compaction_trigger(2);
-        opts.set_level_zero_slowdown_writes_trigger(10);
-        opts.set_level_zero_stop_writes_trigger(16);
-        opts.set_target_file_size_base(512 * 1024 * 1024); // 512MB
-        opts.set_max_bytes_for_level_base(2 * 1024 * 1024 * 1024); // 2GB L1
-        opts.set_max_bytes_for_level_multiplier(10.0);
-        opts.set_level_compaction_dynamic_level_bytes(true);
-
-        opts.set_db_write_buffer_size(1024 * 1024 * 1024); // 1GB
-        opts.set_write_buffer_size(128 * 1024 * 1024); // 128MB
-        opts.set_max_write_buffer_number(4);
-        opts.set_min_write_buffer_number_to_merge(2);
+        // DB-wide write-buffer budget across all column families (512 MiB on constrained 8..=32 GiB
+        // hosts, 1 GiB otherwise). Per-CF memtable, L0 trigger, and dynamic base-level
+        // sizing are configured on each CF's own `Options` below because `open_cf_descriptors`
+        // reads only `DBOptions` from `&opts`.
+        opts.set_db_write_buffer_size(db_write_buffer_size_for(memory_limit));
 
         opts.set_wal_recovery_mode(rocksdb::DBRecoveryMode::PointInTime);
         opts.set_max_total_wal_size(2 * 1024 * 1024 * 1024); // 2GB
@@ -2942,45 +3199,43 @@ impl RocksDBBackend {
         all_cfs_to_open.extend(existing_cfs.iter().cloned());
         all_cfs_to_open.extend(TABLES.iter().map(|table| table.to_string()));
 
-        // Shared block cache for all column families. With
-        // `cache_index_and_filter_blocks(true)` below, this cache holds both data blocks
-        // and the index/filter blocks needed to look them up, bounding RocksDB's cached
-        // table memory (non-strict capacity: table metadata is charged to the cache, while
-        // pinned blocks, memtables, and other process memory can sit outside the limit).
-        // The caller chooses the size (see the `--rocksdb.block-cache-size` CLI flag); a
-        // value that is too small relative to the filter + working-set size will degrade
-        // block-import throughput (filter blocks displace data blocks, EVM reads spill to
-        // disk).
+        // Two block caches split one budget: the hot one serves the execution state and the
+        // header lookups block import runs on every block, and the cold one serves historical
+        // data, so scans of history cannot evict execution data. With
+        // `cache_index_and_filter_blocks(true)` below, each cache holds both data blocks and
+        // the index/filter blocks needed to look them up, bounding RocksDB's cached table
+        // memory (non-strict capacity: table metadata is charged to the cache, while pinned
+        // blocks, memtables, and other process memory can sit outside the limit). The caller
+        // chooses the total size (see the `--rocksdb.block-cache-size` CLI flag); a value that
+        // is too small relative to the filter + working-set size will degrade block-import
+        // throughput (filter blocks displace data blocks, EVM reads spill to disk).
         //
-        // A HyperClockCache rather than an LRU cache: a hit takes no shard mutex, so block
+        // HyperClockCaches rather than LRU caches: a hit takes no shard mutex, so block
         // execution and the threads warming its reads ahead of it, which look up the same
         // hot blocks at the same time, do not queue behind each other on a shard lock.
-        // Passing a non-zero `estimated_entry_charge` (default 10 KiB for caches >= 1 MiB)
+        // Passing a non-zero `estimated_entry_charge` (default 8 KiB for caches >= 1 MiB)
         // selects RocksDB's `FixedHyperClockTable` (flat open-addressed probing without
         // `AutoHyperClockTable`'s chained buckets, `SplitForGrow` resize locks, or ~1.92 GiB
         // virtual mmap reservation). Opt out back to `AutoHyperClockTable` via
-        // `ETHREX_ROCKSDB_BLOCK_CACHE_ENTRY_CHARGE=0`.
-        let block_cache_entry_charge = parse_hyper_clock_entry_charge(
-            std::env::var("ETHREX_ROCKSDB_BLOCK_CACHE_ENTRY_CHARGE")
-                .ok()
-                .as_deref(),
-            block_cache_size,
-        );
-        let block_cache = Cache::new_hyper_clock_cache(block_cache_size, block_cache_entry_charge);
-
-        // Configures a CF's block-based table to keep its index and bloom-filter blocks
-        // inside the shared (bounded) block cache rather than pinning them per open file.
-        //
-        // With `max_open_files(-1)` every SST stays open, and RocksDB's default
-        // (`cache_index_and_filter_blocks = false`) pins each file's index + filter blocks
-        // in heap for the lifetime of the reader. On a large state DB this grows without
-        // bound with the number of SST files (on a 490 GB mainnet DB the pinned filters
-        // alone reached ~6 GB). Caching them instead bounds total table memory to the block
-        // cache size; pinning L0 keeps the hottest level resident to avoid a read-latency cliff.
-        let configure_block_cache = |block_opts: &mut BlockBasedOptions| {
-            block_opts.set_block_cache(&block_cache);
-            block_opts.set_cache_index_and_filter_blocks(true);
-            block_opts.set_pin_l0_filter_and_index_blocks_in_cache(true);
+        // `ETHREX_ROCKSDB_BLOCK_CACHE_ENTRY_CHARGE=0`. The charge is checked against each
+        // cache's own capacity.
+        let entry_charge_override = std::env::var("ETHREX_ROCKSDB_BLOCK_CACHE_ENTRY_CHARGE").ok();
+        let new_block_cache = |capacity: usize| {
+            let entry_charge =
+                parse_hyper_clock_entry_charge(entry_charge_override.as_deref(), capacity);
+            Cache::new_hyper_clock_cache(capacity, entry_charge)
+        };
+        let hot = new_block_cache(block_cache_size - cold_cache_bytes);
+        let cold_is_hot = cold_cache_bytes == 0;
+        let block_caches = RocksDBBlockCaches {
+            cold: if cold_is_hot {
+                hot.clone()
+            } else {
+                new_block_cache(cold_cache_bytes)
+            },
+            hot,
+            cold_is_hot,
+            capacity: block_cache_size,
         };
 
         // Hybrid Ribbon filter policy for the 4 large account/storage trie and flat-KV CFs:
@@ -2989,8 +3244,8 @@ impl RocksDBBackend {
         // upper levels) and Standard128 Ribbon on the bottommost level L6
         // (`(ROCKSDB_NUM_LEVELS - 1) as i32`, which holds ~90–94% of mainnet state/trie bytes
         // under `level_compaction_dynamic_level_bytes = true`). Whenever L6 is the current
-        // dynamic base level (e.g. a fresh or shrunken CF with L6 <= 256 MiB and no upper levels),
-        // L0 drain compacts directly to L6 and builds Ribbon; once L6 exceeds 256 MiB and upper
+        // dynamic base level (e.g. a fresh or shrunken CF with L6 <= 2 GiB and no upper levels),
+        // L0 drain compacts directly to L6 and builds Ribbon; once L6 exceeds 2 GiB and upper
         // levels open, L0 drain runs exclusively on Bloom. Ribbon trims L6 filter memory by ~28%
         // for the same 10-bit Bloom FP rate, freeing space in the bounded HyperClockCache without
         // slowing steady-state L0 drain. Only newly compacted L6 SSTs use Ribbon; mixed
@@ -3015,6 +3270,17 @@ impl RocksDBBackend {
         let mut cf_descriptors = Vec::new();
         for cf_name in &all_cfs_to_open {
             let mut cf_opts = Options::default();
+            let cache = if uses_hot_block_cache(cf_name) {
+                &block_caches.hot
+            } else {
+                &block_caches.cold
+            };
+
+            let mut block_opts = BlockBasedOptions::default();
+            block_opts.set_block_cache(cache);
+            // Bound SST metadata in the cache while keeping the newest level's metadata pinned.
+            block_opts.set_cache_index_and_filter_blocks(true);
+            block_opts.set_pin_l0_filter_and_index_blocks_in_cache(true);
 
             cf_opts.set_level_zero_file_num_compaction_trigger(4);
             cf_opts.set_level_zero_slowdown_writes_trigger(20);
@@ -3032,39 +3298,30 @@ impl RocksDBBackend {
                     cf_opts.set_max_write_buffer_number(4);
                     cf_opts.set_target_file_size_base(256 * 1024 * 1024); // 256MB
 
-                    let mut block_opts = BlockBasedOptions::default();
                     block_opts.set_block_size(32 * 1024); // 32KB blocks
                     // `engine_newPayload` looks a payload's block up by hash before the
                     // block is stored, so for every new block the lookup misses. Without
                     // a filter a miss reads an index and a data block in each level that
                     // could hold the hash; the filter rules those levels out from memory.
-                    // About 10 bits per header (some 30 MB on mainnet), kept in the shared
+                    // About 10 bits per header (some 30 MB on mainnet), kept in the hot
                     // block cache. Only SST files written after this setting carry a
                     // filter, so an existing database gains it as compaction rewrites them.
                     block_opts.set_bloom_filter(10.0, false); // 10 bits per key
-                    configure_block_cache(&mut block_opts);
-                    cf_opts.set_block_based_table_factory(&block_opts);
                 }
                 BODIES => {
                     cf_opts.set_write_buffer_size(128 * 1024 * 1024); // 128MB
                     cf_opts.set_max_write_buffer_number(4);
                     cf_opts.set_target_file_size_base(256 * 1024 * 1024); // 256MB
 
-                    let mut block_opts = BlockBasedOptions::default();
                     block_opts.set_block_size(32 * 1024); // 32KB blocks
-                    configure_block_cache(&mut block_opts);
-                    cf_opts.set_block_based_table_factory(&block_opts);
                 }
                 CANONICAL_BLOCK_HASHES | BLOCK_NUMBERS => {
                     cf_opts.set_write_buffer_size(64 * 1024 * 1024); // 64MB
                     cf_opts.set_max_write_buffer_number(3);
                     cf_opts.set_target_file_size_base(128 * 1024 * 1024); // 128MB
 
-                    let mut block_opts = BlockBasedOptions::default();
                     block_opts.set_block_size(16 * 1024); // 16KB
                     block_opts.set_bloom_filter(10.0, false);
-                    configure_block_cache(&mut block_opts);
-                    cf_opts.set_block_based_table_factory(&block_opts);
                 }
                 TRANSACTION_LOCATIONS => {
                     cf_opts.set_write_buffer_size(64 * 1024 * 1024); // 64MB
@@ -3089,17 +3346,24 @@ impl RocksDBBackend {
                     // (Benchmarked: bloom didn't help the RMW variant either,
                     // since deep-level coverage lags and the memtable traversal
                     // floor is unaffected — see PR #6737.)
-                    let mut block_opts = BlockBasedOptions::default();
                     block_opts.set_block_size(16 * 1024); // 16KB
-                    // Bound this CF's index blocks in the shared cache too (no bloom
-                    // here, but index still grows with SST count if pinned in heap).
-                    configure_block_cache(&mut block_opts);
-                    cf_opts.set_block_based_table_factory(&block_opts);
                 }
                 ACCOUNT_TRIE_NODES | STORAGE_TRIE_NODES => {
-                    cf_opts.set_write_buffer_size(512 * 1024 * 1024); // 512MB
+                    // Keep active SkipList memtables compact (128 MiB, flush immediately at 1
+                    // immutable memtable) and compact L0 eagerly at 2 overlapping files into a
+                    // 2 GiB dynamic base level, while preserving generous slowdown/stop headroom
+                    // (20/36 L0 files, 6 write buffers) for bulk import and upgrades from older
+                    // datadirs. Previously 512 MiB × merge=2 + L0 trigger=4 + default 256 MiB
+                    // base level let 4 overlapping full-keyspace L0 SSTs pile up over 4–6 hours
+                    // of live mainnet uptime and immediately overflow the 256 MiB base level on
+                    // every L0→base compaction, triggering cascading L3→L4→L5 storms.
+                    cf_opts.set_write_buffer_size(128 * 1024 * 1024); // 128MB
                     cf_opts.set_max_write_buffer_number(6);
-                    cf_opts.set_min_write_buffer_number_to_merge(2);
+                    cf_opts.set_min_write_buffer_number_to_merge(1);
+                    cf_opts.set_level_zero_file_num_compaction_trigger(2);
+                    cf_opts.set_max_bytes_for_level_base(2 * 1024 * 1024 * 1024); // 2GB
+                    cf_opts.set_max_bytes_for_level_multiplier(10.0);
+                    cf_opts.set_level_compaction_dynamic_level_bytes(true);
                     cf_opts.set_target_file_size_base(256 * 1024 * 1024); // 256MB
                     // Memtable bloom over whole keys (2% of the write buffer): a point lookup
                     // for a key the memtable does not hold skips its skip-list search. Without
@@ -3107,16 +3371,33 @@ impl RocksDBBackend {
                     cf_opts.set_memtable_prefix_bloom_ratio(0.02);
                     cf_opts.set_memtable_whole_key_filtering(true);
 
-                    let mut block_opts = BlockBasedOptions::default();
-                    block_opts.set_block_size(16 * 1024); // 16KB
+                    // 8 KiB data blocks halve cold-miss read amplification and roughly double
+                    // distinct cached blocks in bounded caches; `index_block_restart_interval = 8`
+                    // delta-encodes index keys so SST index size shrinks below the legacy 16 KiB
+                    // `r=1` baseline while keeping binary search fast. Forward/backward compatible:
+                    // RocksDB reads restart metadata from each SST footer, so mixed 16 KiB L6 and
+                    // 8 KiB `r=8` L0..L5 SSTs and binary downgrade work seamlessly.
+                    block_opts.set_block_size(8 * 1024); // 8KB
+                    block_opts.set_index_block_restart_interval(8);
                     configure_state_filter(&mut block_opts);
-                    configure_block_cache(&mut block_opts);
-                    cf_opts.set_block_based_table_factory(&block_opts);
+                    // Live validation, prewarming, and `eth_getProof` trie walks follow
+                    // parent-authenticated `NodeRef::Hash` pointers, so lookups against
+                    // `ACCOUNT_TRIE_NODES` and `STORAGE_TRIE_NODES` are positive hits. Dropping
+                    // the bottommost level's filter reclaims ~90% of trie filter RAM inside
+                    // `HyperClockCache` (~0.85-1.70 GiB on mainnet) without hurting hit rate,
+                    // matching `ACCOUNT_CODES`.
+                    cf_opts.set_optimize_filters_for_hits(true);
                 }
                 ACCOUNT_FLATKEYVALUE | STORAGE_FLATKEYVALUE => {
-                    cf_opts.set_write_buffer_size(512 * 1024 * 1024); // 512MB
+                    // Match the compact memtable, eager L0 trigger=2, and 2 GiB dynamic base level
+                    // used for state trie CFs above so multi-hour live uptime stays flat.
+                    cf_opts.set_write_buffer_size(128 * 1024 * 1024); // 128MB
                     cf_opts.set_max_write_buffer_number(6);
-                    cf_opts.set_min_write_buffer_number_to_merge(2);
+                    cf_opts.set_min_write_buffer_number_to_merge(1);
+                    cf_opts.set_level_zero_file_num_compaction_trigger(2);
+                    cf_opts.set_max_bytes_for_level_base(2 * 1024 * 1024 * 1024); // 2GB
+                    cf_opts.set_max_bytes_for_level_multiplier(10.0);
+                    cf_opts.set_level_compaction_dynamic_level_bytes(true);
                     cf_opts.set_target_file_size_base(256 * 1024 * 1024); // 256MB
                     // Memtable bloom over whole keys (2% of the write buffer): a point lookup
                     // for a key the memtable does not hold skips its skip-list search. Without
@@ -3124,11 +3405,10 @@ impl RocksDBBackend {
                     cf_opts.set_memtable_prefix_bloom_ratio(0.02);
                     cf_opts.set_memtable_whole_key_filtering(true);
 
-                    let mut block_opts = BlockBasedOptions::default();
-                    block_opts.set_block_size(16 * 1024); // 16KB
+                    // Match the 8 KiB `r=8` SST layout used for state trie CFs above.
+                    block_opts.set_block_size(8 * 1024); // 8KB
+                    block_opts.set_index_block_restart_interval(8);
                     configure_state_filter(&mut block_opts);
-                    configure_block_cache(&mut block_opts);
-                    cf_opts.set_block_based_table_factory(&block_opts);
                 }
                 ACCOUNT_CODES | ACCOUNT_CODE_METADATA => {
                     cf_opts.set_write_buffer_size(128 * 1024 * 1024); // 128MB
@@ -3142,7 +3422,6 @@ impl RocksDBBackend {
                         cf_opts.set_blob_compression_type(rocksdb::DBCompressionType::Lz4);
                     }
 
-                    let mut block_opts = BlockBasedOptions::default();
                     // Both CFs answer exact-key point lookups on the execution read path:
                     // EXT*/CALL* resolve a code hash to its bytecode or its length. The
                     // filter is what pays here, pruning the levels that cannot hold the
@@ -3164,18 +3443,13 @@ impl RocksDBBackend {
                         // used before it had an arm of its own.
                         block_opts.set_block_size(16 * 1024); // 16KB
                     }
-                    configure_block_cache(&mut block_opts);
-                    cf_opts.set_block_based_table_factory(&block_opts);
                 }
                 RECEIPTS_V2 => {
                     cf_opts.set_write_buffer_size(128 * 1024 * 1024); // 128MB
                     cf_opts.set_max_write_buffer_number(3);
                     cf_opts.set_target_file_size_base(256 * 1024 * 1024); // 256MB
 
-                    let mut block_opts = BlockBasedOptions::default();
                     block_opts.set_block_size(32 * 1024); // 32KB
-                    configure_block_cache(&mut block_opts);
-                    cf_opts.set_block_based_table_factory(&block_opts);
                 }
                 _ => {
                     // Default for other CFs
@@ -3183,13 +3457,11 @@ impl RocksDBBackend {
                     cf_opts.set_max_write_buffer_number(3);
                     cf_opts.set_target_file_size_base(128 * 1024 * 1024); // 128MB
 
-                    let mut block_opts = BlockBasedOptions::default();
                     block_opts.set_block_size(16 * 1024);
-                    configure_block_cache(&mut block_opts);
-                    cf_opts.set_block_based_table_factory(&block_opts);
                 }
             }
 
+            cf_opts.set_block_based_table_factory(&block_opts);
             cf_descriptors.push(ColumnFamilyDescriptor::new(cf_name, cf_opts));
         }
 
@@ -3203,14 +3475,50 @@ impl RocksDBBackend {
         #[cfg(all(target_os = "linux", feature = "rocksdb-io-uring"))]
         probe_io_uring_runtime();
 
+        // When `use_direct_io_for_flush_and_compaction = true`, memtable flushes bypass the OS
+        // page cache and leave newly flushed hot L0 SSTs completely cold. Enable
+        // `prepopulate_block_cache = kFlushOnly` on the 4 hot execution-state CFs in direct-I/O
+        // mode so freshly flushed hot trie nodes and flat state stay warm in `HyperClockCache`
+        // without polluting the OS page cache during multi-GB background compactions. On buffered
+        // filesystems (`direct_compaction == false`), flushed L0 blocks already land in the OS
+        // page cache, so we avoid redundant hot-cache churn.
+        if direct_compaction {
+            for cf_name in [
+                ACCOUNT_TRIE_NODES,
+                STORAGE_TRIE_NODES,
+                ACCOUNT_FLATKEYVALUE,
+                STORAGE_FLATKEYVALUE,
+            ] {
+                if let Some(cf) = db.cf_handle(cf_name)
+                    && let Err(e) = db.set_options_cf(
+                        &cf,
+                        &[(
+                            "block_based_table_factory",
+                            "{prepopulate_block_cache=kFlushOnly;}",
+                        )],
+                    )
+                {
+                    warn!(
+                        cf = cf_name,
+                        error = %e,
+                        "Failed to enable prepopulate_block_cache=kFlushOnly on state CF"
+                    );
+                }
+            }
+        }
+
         if let Some(mut env) = low_priority_env {
-            env.lower_thread_pool_io_priority();
             env.lower_thread_pool_cpu_priority();
         }
 
+        let batched_async_io = !archival_sidecar;
+        if batched_async_io {
+            ROCKSDB_BATCHED_READS_NEEDED.store(true, std::sync::atomic::Ordering::Release);
+        }
         let db = Arc::new(RocksDBHandle::new(db));
         let read_view: Arc<dyn StorageReadView> = Arc::new(RocksDBReadTx {
             db: Arc::clone(&db),
+            batched_async_io,
         });
 
         // Opening replays the WAL into fresh SST files, so every memtable starts empty
@@ -3224,8 +3532,9 @@ impl RocksDBBackend {
             db,
             read_view,
             db_opts: stats_enabled.then(|| std::sync::Mutex::new(opts)),
-            block_cache: Some((block_cache, block_cache_size)),
+            block_caches: Some(block_caches),
             range_deletes: Arc::new(range_deletes),
+            batched_async_io,
         })
     }
 
@@ -3262,13 +3571,15 @@ impl RocksDBBackend {
         let db = Arc::new(RocksDBHandle::new(db));
         let read_view: Arc<dyn StorageReadView> = Arc::new(RocksDBReadTx {
             db: Arc::clone(&db),
+            batched_async_io: true,
         });
         Ok(Self {
             db,
             read_view,
             db_opts: None,
-            block_cache: None,
+            block_caches: None,
             range_deletes: Arc::new(Default::default()),
+            batched_async_io: true,
         })
     }
 
@@ -3450,6 +3761,12 @@ impl StorageBackend for RocksDBBackend {
         true
     }
 
+    #[inline]
+    fn contains_raw_code_typed(&self, code_hash: &[u8; 32]) -> Option<bool> {
+        self.get_pinned_with(ACCOUNT_CODES, code_hash, &mut |_| ())
+            .ok()
+    }
+
     fn db_stats(&self) -> Option<crate::api::RocksDbStats> {
         use crate::api::{CfStats, RocksDbStats, tables::TABLES};
 
@@ -3468,17 +3785,21 @@ impl StorageBackend for RocksDBBackend {
                     .flatten()
                     .unwrap_or(0)
             };
-            let num_files = ROCKSDB_NUM_FILES_AT_LEVEL_PROPS
-                .iter()
-                .map(|prop| {
-                    self.db
-                        .property_value_cf(cf.as_cf(), prop)
-                        .ok()
-                        .flatten()
-                        .and_then(|val| val.parse::<u64>().ok())
-                        .unwrap_or(0)
-                })
-                .sum();
+            let mut l0_files = 0u64;
+            let mut num_files = 0u64;
+            for (lvl, prop) in ROCKSDB_NUM_FILES_AT_LEVEL_PROPS.iter().enumerate() {
+                let count = self
+                    .db
+                    .property_value_cf(cf.as_cf(), prop)
+                    .ok()
+                    .flatten()
+                    .and_then(|val| val.parse::<u64>().ok())
+                    .unwrap_or(0);
+                if lvl == 0 {
+                    l0_files = count;
+                }
+                num_files = num_files.saturating_add(count);
+            }
             cfs.push(CfStats {
                 name: name.to_string(),
                 live_sst_bytes: cf_int("rocksdb.live-sst-files-size"),
@@ -3486,6 +3807,7 @@ impl StorageBackend for RocksDBBackend {
                 live_data_bytes: cf_int("rocksdb.estimate-live-data-size"),
                 num_keys: cf_int("rocksdb.estimate-num-keys"),
                 num_files,
+                l0_files,
                 blob_bytes: cf_int("rocksdb.live-blob-file-size"),
                 pending_compaction_bytes: cf_int("rocksdb.estimate-pending-compaction-bytes"),
                 memtable_bytes: cf_int("rocksdb.size-all-mem-tables"),
@@ -3506,11 +3828,25 @@ impl StorageBackend for RocksDBBackend {
             })
             .unwrap_or((0, 0));
 
+        let (block_cache_usage_bytes, block_cache_capacity_bytes, block_cache_pinned_bytes) =
+            match &self.block_caches {
+                Some(caches) => (
+                    caches.usage() as u64,
+                    caches.capacity as u64,
+                    caches.pinned_usage() as u64,
+                ),
+                None => (
+                    db_int("rocksdb.block-cache-usage"),
+                    db_int("rocksdb.block-cache-capacity"),
+                    db_int("rocksdb.block-cache-pinned-usage"),
+                ),
+            };
+
         Some(RocksDbStats {
             cfs,
-            block_cache_usage_bytes: db_int("rocksdb.block-cache-usage"),
-            block_cache_capacity_bytes: db_int("rocksdb.block-cache-capacity"),
-            block_cache_pinned_bytes: db_int("rocksdb.block-cache-pinned-usage"),
+            block_cache_usage_bytes,
+            block_cache_capacity_bytes,
+            block_cache_pinned_bytes,
             running_compactions: db_int("rocksdb.num-running-compactions"),
             block_cache_hits,
             block_cache_misses,
@@ -3518,11 +3854,11 @@ impl StorageBackend for RocksDBBackend {
     }
 
     fn block_cache_usage_and_capacity(&self) -> Option<(u64, u64)> {
-        let (cache, capacity) = self.block_cache.as_ref()?;
-        if *capacity == 0 {
+        let caches = self.block_caches.as_ref()?;
+        if caches.capacity == 0 {
             return None;
         }
-        Some((cache.get_usage() as u64, *capacity as u64))
+        Some((caches.usage() as u64, caches.capacity as u64))
     }
 
     fn hot_sst_filter_probe_keys(
@@ -3607,10 +3943,17 @@ impl StorageBackend for RocksDBBackend {
         let Some(cf) = self.db.cf_handle_fast(table) else {
             return Ok((0, 0, false));
         };
+        let batched_opts = if self.batched_async_io {
+            batched_read_opts()
+        } else {
+            &DEFAULT_READ_OPTS
+        };
         Ok(warm_sst_probe_batch_impl(
             &self.db,
             cf.as_cf(),
             keys,
+            batched_opts,
+            self.batched_async_io,
             should_stop,
         ))
     }
@@ -3629,19 +3972,38 @@ impl StorageBackend for RocksDBBackend {
     fn begin_snapshot_read(&self) -> Result<Arc<dyn StorageReadView>, StoreError> {
         let db = Box::into_raw(Box::new(self.db.clone()));
         // SAFETY: `db` stays alive at this stable heap address until `RocksDBSnapshotReadTx::drop`
-        // drops `read_opts_no_cache`, `read_opts`, and `snapshot` first and then reclaims `db`
-        // via `Box::from_raw`.
+        // drops all `ReadOptions` fields and `snapshot` first and then reclaims `db` via
+        // `Box::from_raw`.
         let snapshot = ManuallyDrop::new(unsafe { &*db }.snapshot());
         let mut read_opts = ReadOptions::default();
         read_opts.set_snapshot(&snapshot);
         let mut read_opts_no_cache = ReadOptions::default();
         read_opts_no_cache.set_snapshot(&snapshot);
         read_opts_no_cache.fill_cache(false);
+        #[cfg(feature = "rocksdb-io-uring")]
+        let read_opts_batched = self.batched_async_io.then(|| {
+            let mut opts = ReadOptions::default();
+            opts.set_snapshot(&snapshot);
+            opts.set_async_io(true);
+            opts
+        });
+        #[cfg(feature = "rocksdb-io-uring")]
+        let read_opts_batched_no_cache = self.batched_async_io.then(|| {
+            let mut opts = ReadOptions::default();
+            opts.set_snapshot(&snapshot);
+            opts.fill_cache(false);
+            opts.set_async_io(true);
+            opts
+        });
         Ok(Arc::new(RocksDBSnapshotReadTx {
             db,
             snapshot,
             read_opts: ManuallyDrop::new(read_opts),
             read_opts_no_cache: Some(read_opts_no_cache),
+            #[cfg(feature = "rocksdb-io-uring")]
+            read_opts_batched,
+            #[cfg(feature = "rocksdb-io-uring")]
+            read_opts_batched_no_cache,
         }))
     }
 
@@ -3758,11 +4120,65 @@ impl StorageBackend for RocksDBBackend {
             .flush_wal(true)
             .map_err(|e| StoreError::Custom(format!("RocksDB flush_wal failed: {e}")))
     }
+
+    fn sync_wal(&self) -> Result<(), StoreError> {
+        Self::sync_wal(self)
+    }
+
+    fn flush_cancellable(&self, cancel: &std::sync::atomic::AtomicBool) -> Result<(), StoreError> {
+        for table in TABLES {
+            if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                return Ok(());
+            }
+            if let Some(cf) = self.db.cf_handle_fast(table) {
+                self.db.flush_cf(cf.as_cf()).map_err(|e| {
+                    StoreError::Custom(format!("RocksDB flush_cf({table}) failed: {e}"))
+                })?;
+            }
+        }
+        if cancel.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(());
+        }
+        self.db
+            .flush_wal(true)
+            .map_err(|e| StoreError::Custom(format!("RocksDB flush_wal failed: {e}")))
+    }
+
+    fn compact_all_cfs(&self) -> Result<(), StoreError> {
+        self.flush()?;
+        for table in TABLES {
+            if let Some(cf) = self.db.cf_handle_fast(table) {
+                self.db.compact_range_cf(cf.as_cf());
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Read-only view for RocksDB
 pub struct RocksDBReadTx {
     db: Arc<RocksDBHandle>,
+    batched_async_io: bool,
+}
+
+impl RocksDBReadTx {
+    #[inline]
+    fn batched_read_opts(&self) -> &'static ReadOptions {
+        if self.batched_async_io {
+            batched_read_opts()
+        } else {
+            &DEFAULT_READ_OPTS
+        }
+    }
+
+    #[inline]
+    fn batched_read_opts_no_cache(&self) -> &'static ReadOptions {
+        if self.batched_async_io {
+            batched_read_opts_no_cache()
+        } else {
+            &DEFAULT_READ_OPTS_NO_CACHE
+        }
+    }
 }
 
 impl StorageReadView for RocksDBReadTx {
@@ -3840,9 +4256,9 @@ impl StorageReadView for RocksDBReadTx {
             &self.db,
             cf.as_cf(),
             keys,
-            &WARM_READ_OPTS,
-            &DEFAULT_READ_OPTS,
-            true,
+            self.batched_read_opts(),
+            self.batched_async_io,
+            (&DEFAULT_READ_OPTS, true),
             should_stop,
             attempted_counter,
         )
@@ -3879,17 +4295,22 @@ impl StorageReadView for RocksDBReadTx {
                     .collect(),
             );
         };
-        let opts = if fill_cache {
-            &DEFAULT_READ_OPTS
+        let (batched_opts, point_opts) = if fill_cache {
+            (self.batched_read_opts(), &*DEFAULT_READ_OPTS)
         } else {
-            &DEFAULT_READ_OPTS_NO_CACHE
+            (
+                self.batched_read_opts_no_cache(),
+                &*DEFAULT_READ_OPTS_NO_CACHE,
+            )
         };
         speculative_multi_get_impl(
             &self.db,
             cf.as_cf(),
             table,
             keys,
-            opts,
+            batched_opts,
+            self.batched_async_io,
+            point_opts,
             fill_cache,
             max_value_bytes,
             true,
@@ -3921,12 +4342,26 @@ impl StorageReadView for RocksDBReadTx {
                 keys.len(),
                 &DEFAULT_READ_OPTS,
             ),
-            KeyOrder::SortedUnique => {
-                multi_get_sorted_unique(&self.db, cf, table, keys, &DEFAULT_READ_OPTS, true)
-            }
-            KeyOrder::NeedsSortOrDedup => {
-                multi_get_unsorted_or_dup(&self.db, cf, table, keys, &DEFAULT_READ_OPTS, true)
-            }
+            KeyOrder::SortedUnique => multi_get_sorted_unique(
+                &self.db,
+                cf,
+                table,
+                keys,
+                self.batched_read_opts(),
+                self.batched_async_io,
+                &DEFAULT_READ_OPTS,
+                true,
+            ),
+            KeyOrder::NeedsSortOrDedup => multi_get_unsorted_or_dup(
+                &self.db,
+                cf,
+                table,
+                keys,
+                self.batched_read_opts(),
+                self.batched_async_io,
+                &DEFAULT_READ_OPTS,
+                true,
+            ),
         }
     }
 
@@ -3969,6 +4404,8 @@ impl StorageReadView for RocksDBReadTx {
                     cf,
                     table,
                     keys,
+                    self.batched_read_opts(),
+                    self.batched_async_io,
                     &DEFAULT_READ_OPTS,
                     true,
                     f,
@@ -3980,6 +4417,8 @@ impl StorageReadView for RocksDBReadTx {
                     cf,
                     table,
                     keys,
+                    self.batched_read_opts(),
+                    self.batched_async_io,
                     &DEFAULT_READ_OPTS,
                     true,
                     f,
@@ -4167,13 +4606,22 @@ pub struct RocksDBSnapshotReadTx {
     /// Released in `Drop` before `db` is reclaimed.
     snapshot: ManuallyDrop<SnapshotWithThreadMode<'static, DBWithThreadMode<MultiThreaded>>>,
     /// Pre-configured `ReadOptions` bound to `snapshot`, avoiding per-read C++ heap allocations.
-    /// Reused across point, batched, and warming reads (per-file `io_uring` `MultiRead` already
-    /// runs via `RocksDbIOUringEnable()`, while cross-SST `async_io` coroutines are not enabled
-    /// in the bundled C++17 `librocksdb-sys` build). Dropped before `snapshot` in `Drop`.
+    /// Reused across point reads (`async_io = false`). Dropped before `snapshot` in `Drop`.
     read_opts: ManuallyDrop<ReadOptions>,
-    /// Pre-configured `ReadOptions` bound to `snapshot` with `fill_cache = false` for
-    /// speculative warm-start point reads. Taken and dropped safely before `snapshot` in `Drop`.
+    /// Pre-configured `ReadOptions` bound to `snapshot` with `fill_cache = false` (`async_io =
+    /// false`) for speculative warm-start point reads. Taken and dropped safely before `snapshot`
+    /// in `Drop`.
     read_opts_no_cache: Option<ReadOptions>,
+    /// Pre-configured `ReadOptions` bound to `snapshot` with `async_io = true` for batched
+    /// `MultiGet` reads (foreground and warming). Taken and dropped safely before `snapshot` in
+    /// `Drop`.
+    #[cfg(feature = "rocksdb-io-uring")]
+    read_opts_batched: Option<ReadOptions>,
+    /// Pre-configured `ReadOptions` bound to `snapshot` with `fill_cache = false` and
+    /// `async_io = true` for speculative batched `MultiGet` reads. Taken and dropped safely
+    /// before `snapshot` in `Drop`.
+    #[cfg(feature = "rocksdb-io-uring")]
+    read_opts_batched_no_cache: Option<ReadOptions>,
 }
 
 // SAFETY: `db` uniquely owns a heap-allocated `Arc<RocksDBHandle>` (which is `Send + Sync`)
@@ -4186,6 +4634,36 @@ impl RocksDBSnapshotReadTx {
     fn db_ref(&self) -> &Arc<RocksDBHandle> {
         // SAFETY: `self.db` remains valid until `Drop`.
         unsafe { &*self.db }
+    }
+
+    #[inline]
+    fn uses_batched_async_io(&self) -> bool {
+        #[cfg(feature = "rocksdb-io-uring")]
+        {
+            self.read_opts_batched.is_some()
+        }
+        #[cfg(not(feature = "rocksdb-io-uring"))]
+        {
+            false
+        }
+    }
+
+    #[inline]
+    fn batched_read_opts(&self) -> &ReadOptions {
+        #[cfg(feature = "rocksdb-io-uring")]
+        if let Some(opts) = self.read_opts_batched.as_ref() {
+            return opts;
+        }
+        &self.read_opts
+    }
+
+    #[inline]
+    fn batched_read_opts_no_cache(&self) -> Option<&ReadOptions> {
+        #[cfg(feature = "rocksdb-io-uring")]
+        if let Some(opts) = self.read_opts_batched_no_cache.as_ref() {
+            return Some(opts);
+        }
+        self.read_opts_no_cache.as_ref()
     }
 
     #[inline]
@@ -4278,9 +4756,9 @@ impl StorageReadView for RocksDBSnapshotReadTx {
             self.db_ref(),
             cf.as_cf(),
             keys,
-            &self.read_opts,
-            &self.read_opts,
-            false,
+            self.batched_read_opts(),
+            self.uses_batched_async_io(),
+            (&self.read_opts, false),
             should_stop,
             attempted_counter,
         )
@@ -4320,10 +4798,13 @@ impl StorageReadView for RocksDBSnapshotReadTx {
                 );
             }
         };
-        let opts = if fill_cache {
-            &self.read_opts
-        } else if let Some(no_cache) = self.read_opts_no_cache.as_ref() {
-            no_cache
+        let (batched_opts, point_opts) = if fill_cache {
+            (self.batched_read_opts(), &*self.read_opts)
+        } else if let (Some(batched_no_cache), Some(point_no_cache)) = (
+            self.batched_read_opts_no_cache(),
+            self.read_opts_no_cache.as_ref(),
+        ) {
+            (batched_no_cache, point_no_cache)
         } else {
             return SpeculativeBatchResult::Completed(
                 (0..keys.len())
@@ -4340,7 +4821,9 @@ impl StorageReadView for RocksDBSnapshotReadTx {
             cf.as_cf(),
             table,
             keys,
-            opts,
+            batched_opts,
+            self.uses_batched_async_io(),
+            point_opts,
             fill_cache,
             max_value_bytes,
             false,
@@ -4375,12 +4858,26 @@ impl StorageReadView for RocksDBSnapshotReadTx {
                 keys.len(),
                 &self.read_opts,
             ),
-            KeyOrder::SortedUnique => {
-                multi_get_sorted_unique(self.db_ref(), cf, table, keys, &self.read_opts, false)
-            }
-            KeyOrder::NeedsSortOrDedup => {
-                multi_get_unsorted_or_dup(self.db_ref(), cf, table, keys, &self.read_opts, false)
-            }
+            KeyOrder::SortedUnique => multi_get_sorted_unique(
+                self.db_ref(),
+                cf,
+                table,
+                keys,
+                self.batched_read_opts(),
+                self.uses_batched_async_io(),
+                &self.read_opts,
+                false,
+            ),
+            KeyOrder::NeedsSortOrDedup => multi_get_unsorted_or_dup(
+                self.db_ref(),
+                cf,
+                table,
+                keys,
+                self.batched_read_opts(),
+                self.uses_batched_async_io(),
+                &self.read_opts,
+                false,
+            ),
         }
     }
 
@@ -4426,6 +4923,8 @@ impl StorageReadView for RocksDBSnapshotReadTx {
                     cf,
                     table,
                     keys,
+                    self.batched_read_opts(),
+                    self.uses_batched_async_io(),
                     &self.read_opts,
                     false,
                     f,
@@ -4437,6 +4936,8 @@ impl StorageReadView for RocksDBSnapshotReadTx {
                     cf,
                     table,
                     keys,
+                    self.batched_read_opts(),
+                    self.uses_batched_async_io(),
                     &self.read_opts,
                     false,
                     f,
@@ -4475,7 +4976,12 @@ impl StorageReadView for RocksDBSnapshotReadTx {
 
 impl Drop for RocksDBSnapshotReadTx {
     fn drop(&mut self) {
-        // Release `read_opts_no_cache` safely before dropping `snapshot` and `db`.
+        // Release optional snapshot `ReadOptions` safely before dropping `snapshot` and `db`.
+        #[cfg(feature = "rocksdb-io-uring")]
+        {
+            drop(self.read_opts_batched_no_cache.take());
+            drop(self.read_opts_batched.take());
+        }
         drop(self.read_opts_no_cache.take());
         // SAFETY: `read_opts` references `snapshot`, and `snapshot` borrows `db`, so they are
         // released in reverse order before `db` (from `Box::into_raw`) is reclaimed.
@@ -4537,8 +5043,230 @@ pub(crate) mod tests {
     use ethrex_rlp::decode::RLPDecode;
 
     /// Modest block-cache size for unit tests where production 12 GiB sizing is incidental,
-    /// avoiding 128 MiB of eager `FixedHyperClockTable` metadata per parallel test DB.
+    /// avoiding 128–256 MiB of eager `FixedHyperClockTable` metadata per parallel test DB.
     const TEST_ROCKSDB_BLOCK_CACHE_SIZE: usize = 8 * 1024 * 1024;
+
+    #[test]
+    fn cold_cache_is_carved_out_of_the_unchanged_block_cache_budget() {
+        use crate::store::rocksdb_block_cache_size_beside_flat_state_for;
+
+        const GIB: usize = 1024 * MIB;
+        for (limit, total, cold) in [
+            (31 * GIB, 8 * GIB + GIB / 2, 64 * MIB),
+            (32 * GIB, 8 * GIB + GIB / 2, 64 * MIB),
+            (32 * GIB + 1, 12 * GIB, 128 * MIB),
+            (64 * GIB, 12 * GIB, 128 * MIB),
+        ] {
+            let size = rocksdb_block_cache_size_beside_flat_state_for(Some(limit));
+            assert_eq!(size, total);
+            assert_eq!(cold_block_cache_bytes(size, Some(limit)), cold);
+        }
+        // Unknown memory limit: the 12 GiB ceiling, sized as an unconstrained host.
+        let size = rocksdb_block_cache_size_beside_flat_state_for(None);
+        assert_eq!(size, 12 * GIB);
+        assert_eq!(cold_block_cache_bytes(size, None), 128 * MIB);
+    }
+
+    #[test]
+    fn small_block_cache_budgets_give_an_eighth_to_the_cold_cache() {
+        const GIB: usize = 1024 * MIB;
+        for (total, constrained, unconstrained) in [
+            (0, 0, 0),
+            (7, 0, 0),
+            (MIB / 2, MIB / 16, MIB / 16),
+            (2 * MIB, MIB / 4, MIB / 4),
+            (8 * MIB, MIB, MIB),
+            (16 * MIB, 2 * MIB, 2 * MIB),
+            (256 * MIB, 32 * MIB, 32 * MIB),
+            (256 * MIB + 8, 32 * MIB + 1, 32 * MIB + 1),
+            (512 * MIB, 64 * MIB, 64 * MIB),
+            (GIB, 64 * MIB, 128 * MIB),
+            (2 * GIB, 64 * MIB, 128 * MIB),
+        ] {
+            assert_eq!(cold_block_cache_bytes(total, Some(31 * GIB)), constrained);
+            assert_eq!(cold_block_cache_bytes(total, None), unconstrained);
+        }
+    }
+
+    #[test]
+    fn cold_cache_share_never_shrinks_as_the_budget_grows() {
+        const GIB: usize = 1024 * MIB;
+        for limit in [Some(31 * GIB), Some(64 * GIB), None] {
+            let mut previous = 0;
+            // Steps of 1 MiB - 1 byte cross every MiB boundary off its alignment,
+            // including 256 MiB, 512 MiB and 1 GiB.
+            for total in (0..=2 * GIB).step_by(MIB - 1) {
+                let cold = cold_block_cache_bytes(total, limit);
+                assert!(cold >= previous, "{total} bytes: {cold} < {previous}");
+                assert!(cold <= total / 8, "{total} bytes: {cold} > an eighth");
+                previous = cold;
+            }
+        }
+    }
+
+    #[test]
+    fn header_lookups_and_execution_state_use_the_hot_block_cache() {
+        let hot = [
+            ACCOUNT_TRIE_NODES,
+            STORAGE_TRIE_NODES,
+            ACCOUNT_FLATKEYVALUE,
+            STORAGE_FLATKEYVALUE,
+            ACCOUNT_CODES,
+            ACCOUNT_CODE_METADATA,
+            HEADERS,
+            BLOCK_NUMBERS,
+            CANONICAL_BLOCK_HASHES,
+        ];
+        for table in TABLES {
+            assert_eq!(uses_hot_block_cache(table), hot.contains(&table), "{table}");
+        }
+    }
+
+    #[test]
+    fn disk_reads_fill_only_the_cache_their_column_family_uses() {
+        let dir = tempfile::tempdir().unwrap();
+        let value = vec![7; 16 * 1024];
+        let capacity = 16 * MIB;
+        let hot = [HEADERS, BLOCK_NUMBERS, CANONICAL_BLOCK_HASHES];
+        let cold = [
+            BODIES,
+            RECEIPTS_V2,
+            STATE_HISTORY,
+            TRANSACTION_LOCATIONS,
+            BLOCK_ACCESS_LISTS,
+        ];
+        {
+            let backend = RocksDBBackend::open(dir.path(), capacity).unwrap();
+            let mut tx = backend.begin_write().unwrap();
+            for &table in hot.iter().chain(&cold) {
+                tx.put(table, b"key", &value).unwrap();
+            }
+            tx.commit().unwrap();
+            backend.flush().unwrap();
+        }
+        // Reopen so every read below is served from an SST file, not the memtable.
+        let backend = RocksDBBackend::open(dir.path(), capacity).unwrap();
+        let caches = backend.block_caches.as_ref().unwrap();
+        let live = backend.begin_read().unwrap();
+        for &table in hot.iter().chain(&cold) {
+            let hot_before = caches.hot.get_usage();
+            let cold_before = caches.cold.get_usage();
+            assert_eq!(
+                live.get(table, b"key").unwrap().as_deref(),
+                Some(value.as_slice())
+            );
+            if hot.contains(&table) {
+                assert!(caches.hot.get_usage() > hot_before, "{table}");
+                assert_eq!(caches.cold.get_usage(), cold_before, "{table}");
+            } else {
+                assert!(caches.cold.get_usage() > cold_before, "{table}");
+                assert_eq!(caches.hot.get_usage(), hot_before, "{table}");
+            }
+        }
+    }
+
+    #[test]
+    fn block_access_list_no_cache_reads_leave_the_cold_cache_untouched() {
+        use crate::store::Store;
+        use ethrex_common::Address;
+        use ethrex_common::types::block_access_list::{AccountChanges, BlockAccessList};
+        use ethrex_rlp::encode::RLPEncode;
+
+        let dir = tempfile::tempdir().unwrap();
+        let capacity = 16 * MIB;
+        let hash = H256::repeat_byte(0xba);
+        let bal = BlockAccessList::from_accounts(
+            (1..=64)
+                .map(|n| AccountChanges::new(Address::from_low_u64_be(n)))
+                .collect(),
+        );
+        {
+            let backend = RocksDBBackend::open(dir.path(), capacity).unwrap();
+            let mut tx = backend.begin_write().unwrap();
+            tx.put(BLOCK_ACCESS_LISTS, hash.as_bytes(), &bal.encode_to_vec())
+                .unwrap();
+            tx.commit().unwrap();
+            backend.flush().unwrap();
+        }
+        // Reopen so the list is read from an SST file, not the memtable.
+        let backend = Arc::new(RocksDBBackend::open(dir.path(), capacity).unwrap());
+        let store = Store::from_backend_for_test(backend.clone(), dir.path()).unwrap();
+        let caches = backend.block_caches.as_ref().unwrap();
+
+        let cold_before = caches.cold.get_usage();
+        let uncached = store.get_block_access_list_no_cache(hash).unwrap();
+        assert_eq!(uncached.as_ref(), Some(&bal));
+        assert_eq!(caches.cold.get_usage(), cold_before);
+        assert_eq!(
+            store.get_block_access_list_no_cache(H256::zero()).unwrap(),
+            None
+        );
+
+        // The canonical read of the same row does fill the cold cache, so the read above
+        // went to disk and returned what the canonical read returns.
+        assert_eq!(store.get_block_access_list(hash).unwrap(), uncached);
+        assert!(caches.cold.get_usage() > cold_before);
+    }
+
+    #[test]
+    fn cold_reads_and_non_filling_snapshot_reads_leave_the_hot_cache_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let old_value = vec![1; 16 * 1024];
+        let new_value = vec![2; 16 * 1024];
+        let capacity = 16 * MIB;
+        {
+            let backend = RocksDBBackend::open(dir.path(), capacity).unwrap();
+            let mut tx = backend.begin_write().unwrap();
+            tx.put(ACCOUNT_TRIE_NODES, b"key", &old_value).unwrap();
+            tx.put(BODIES, b"key", &old_value).unwrap();
+            tx.commit().unwrap();
+            backend.flush().unwrap();
+        }
+        let backend = RocksDBBackend::open(dir.path(), capacity).unwrap();
+        let snapshot = backend.begin_snapshot_read().unwrap();
+        let mut tx = backend.begin_write().unwrap();
+        tx.put(ACCOUNT_TRIE_NODES, b"key", &new_value).unwrap();
+        tx.commit().unwrap();
+        let caches = backend.block_caches.as_ref().unwrap();
+        let hot_before = caches.hot.get_usage();
+        let cold_before = caches.cold.get_usage();
+        let live = backend.begin_read().unwrap();
+        assert_eq!(
+            live.get(BODIES, b"key").unwrap().as_deref(),
+            Some(old_value.as_slice())
+        );
+        assert!(caches.cold.get_usage() > cold_before);
+        assert_eq!(caches.hot.get_usage(), hot_before);
+
+        assert_eq!(
+            live.get(ACCOUNT_TRIE_NODES, b"key").unwrap(),
+            Some(new_value)
+        );
+        assert!(
+            snapshot
+                .get_pinned_no_cache_with(ACCOUNT_TRIE_NODES, b"key", &mut |value| {
+                    assert_eq!(value, old_value);
+                })
+                .unwrap()
+        );
+        assert_eq!(caches.hot.get_usage(), hot_before);
+        assert_eq!(
+            snapshot.get(ACCOUNT_TRIE_NODES, b"key").unwrap(),
+            Some(old_value)
+        );
+        assert!(caches.hot.get_usage() > hot_before);
+
+        let stats = backend.db_stats().unwrap();
+        assert_eq!(stats.block_cache_capacity_bytes, capacity as u64);
+        assert_eq!(
+            stats.block_cache_usage_bytes,
+            (caches.hot.get_usage() + caches.cold.get_usage()) as u64
+        );
+        assert_eq!(
+            stats.block_cache_pinned_bytes,
+            (caches.hot.get_pinned_usage() + caches.cold.get_pinned_usage()) as u64
+        );
+    }
 
     /// A column family that receives only range deletes SHALL be flushed once its
     /// memtable holds `MAX_RANGE_DELETES_BEFORE_FLUSH` of them. Without the limit
@@ -5301,10 +6029,110 @@ pub(crate) mod tests {
                 // A batched-read thread reads the batch itself.
                 assert_eq!(
                     batched_reads::POOL.run(count, ReadLane::Foreground, || pinned(view, keys)),
-                    Some(expected.clone())
+                    Some(expected)
                 );
             }
         }
+    }
+
+    #[cfg(feature = "ethrexdb")]
+    #[test]
+    fn archival_sidecar_batched_reads_open_zero_io_uring_rings() {
+        let _ring_guard = RING_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+
+        // Write 8 distinct 24 KiB incompressible values into non-blob `HEADERS` (> 16 KiB SST
+        // block size) and reopen cold so every key requires a real SST block read if MultiRead
+        // were invoked.
+        let keys: Vec<[u8; 8]> = (0u64..8).map(|i| i.to_be_bytes()).collect();
+        let expected_vals: Vec<Vec<u8>> = (0u64..8)
+            .map(|i| {
+                let mut state = (i + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0xa076_1d64_78bd_642f;
+                let mut buf = Vec::with_capacity(24 * 1024);
+                while buf.len() < 24 * 1024 {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    buf.extend_from_slice(&state.to_le_bytes());
+                }
+                buf
+            })
+            .collect();
+        {
+            let backend =
+                RocksDBBackend::open_archival_sidecar(dir.path(), 8 * 1024 * 1024).unwrap();
+            let mut tx = backend.begin_write().unwrap();
+            for (key, val) in keys.iter().zip(&expected_vals) {
+                tx.put_batch(HEADERS, vec![(key.to_vec(), val.clone())])
+                    .unwrap();
+            }
+            tx.commit().unwrap();
+            backend.flush().unwrap();
+        }
+
+        let backend = RocksDBBackend::open_archival_sidecar(dir.path(), 8 * 1024 * 1024).unwrap();
+        let key_refs: Vec<&[u8]> = keys.iter().map(|k| k.as_slice()).collect();
+        let views = [
+            backend.begin_read().unwrap(),
+            backend.begin_snapshot_read().unwrap(),
+        ];
+
+        #[cfg(feature = "rocksdb-io-uring")]
+        let expected_route = batched_reads::ObservedRoute::PointReads(ReadLane::Foreground);
+        #[cfg(not(feature = "rocksdb-io-uring"))]
+        let expected_route = batched_reads::ObservedRoute::Inline(ReadLane::Foreground);
+
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let _observe = batched_reads::ObserveRouteGuard::enter();
+                    #[cfg(all(target_os = "linux", feature = "rocksdb-io-uring"))]
+                    let rings_before = io_uring_rings();
+
+                    for view in &views {
+                        let _ = batched_reads::take_observed_route();
+                        let values: Vec<Option<Vec<u8>>> = view
+                            .multi_get(HEADERS, &key_refs)
+                            .into_iter()
+                            .map(Result::unwrap)
+                            .collect();
+                        assert_eq!(values.len(), keys.len());
+                        for (i, val) in values.iter().enumerate() {
+                            assert_eq!(val.as_deref(), Some(expected_vals[i].as_slice()));
+                        }
+                        assert_eq!(
+                            batched_reads::take_observed_route(),
+                            Some(expected_route),
+                            "archival sidecar multi_get must use PointReads under rocksdb-io-uring"
+                        );
+
+                        let _ = batched_reads::take_observed_route();
+                        let mut seen = vec![false; keys.len()];
+                        view.multi_get_pinned_with(HEADERS, &key_refs, &mut |idx, res| {
+                            let val = res.unwrap().unwrap();
+                            assert_eq!(val, expected_vals[idx].as_slice());
+                            seen[idx] = true;
+                        });
+                        assert!(seen.into_iter().all(|v| v));
+                        assert_eq!(
+                            batched_reads::take_observed_route(),
+                            Some(expected_route),
+                            "archival sidecar multi_get_pinned_with must use PointReads under rocksdb-io-uring"
+                        );
+                    }
+
+                    // Measure ring count WHILE this worker thread is still alive (before thread
+                    // exit runs `DeletePosixIOUring`), proving zero per-thread rings were opened.
+                    #[cfg(all(target_os = "linux", feature = "rocksdb-io-uring"))]
+                    assert_eq!(
+                        io_uring_rings(),
+                        rings_before,
+                        "archival sidecar cold batched reads must open zero RocksDB io_uring rings"
+                    );
+                })
+                .join()
+                .unwrap();
+        });
     }
 
     /// Serializes the tests that count `io_uring` rings, which are process-wide, with the tests
@@ -5483,19 +6311,6 @@ pub(crate) mod tests {
                 KEYS
             );
         };
-        let read_on_new_thread = |read: Read, range: usize| {
-            let keys = range_keys(range);
-            let found = std::thread::scope(|scope| {
-                scope
-                    .spawn(|| {
-                        let keys: Vec<&[u8]> = keys.iter().map(|key| key.as_slice()).collect();
-                        read(&backend, &keys)
-                    })
-                    .join()
-                    .unwrap()
-            });
-            assert_eq!(found, KEYS);
-        };
 
         // Give every batched-read thread its ring: one cold read on each at the same time. The
         // rendezvous counts the threads that started, which may be fewer than asked for.
@@ -5530,24 +6345,108 @@ pub(crate) mod tests {
             "{pool_rings} rings for {pool_threads} threads"
         );
 
-        // Positive control: batched reads run straight on short-lived threads leave rings.
-        let before = io_uring_rings();
-        for range in take_ranges(POSITIVE_CONTROL) {
-            std::thread::scope(|scope| {
-                scope.spawn(|| raw_read(range));
-            });
+        struct CancelOnDrop<'a>(&'a Rendezvous, &'a Rendezvous);
+        impl Drop for CancelOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.cancel();
+                self.1.cancel();
+            }
         }
-        let leaked = io_uring_rings() - before;
+
+        // Positive control: batched reads run straight on threads open per-thread io_uring rings
+        // while those threads are alive, and patched RocksDB tears them down cleanly on exit.
+        let before = io_uring_rings();
+        let opened_rv = Rendezvous::new(POSITIVE_CONTROL + 1);
+        let release_rv = Rendezvous::new(POSITIVE_CONTROL + 1);
+        let opened_while_alive = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(POSITIVE_CONTROL);
+            for range in take_ranges(POSITIVE_CONTROL) {
+                let (opened_rv, release_rv, raw_read) = (&opened_rv, &release_rv, &raw_read);
+                match std::thread::Builder::new().spawn_scoped(scope, move || {
+                    let guard = CancelOnDrop(opened_rv, release_rv);
+                    raw_read(range);
+                    opened_rv.wait();
+                    release_rv.wait();
+                    std::mem::forget(guard);
+                }) {
+                    Ok(handle) => handles.push(handle),
+                    Err(_) => {
+                        opened_rv.cancel();
+                        release_rv.cancel();
+                    }
+                }
+            }
+            opened_rv.wait();
+            let active = io_uring_rings().saturating_sub(before);
+            release_rv.wait();
+            // Explicitly join every ScopedJoinHandle so pthread_join waits for RocksDB's
+            // pthread_key TLS destructors (DeletePosixIOUring -> io_uring_queue_exit) to finish
+            // closing the ring fds before checking io_uring_rings() below.
+            for handle in handles {
+                handle.join().unwrap();
+            }
+            active
+        });
         assert!(
-            leaked >= POSITIVE_CONTROL / 2,
-            "{leaked} rings left by {POSITIVE_CONTROL} short-lived readers: io_uring is \
+            !opened_rv.cancelled() && !release_rv.cancelled(),
+            "positive-control readers did not all reach the live-ring rendezvous"
+        );
+        assert!(
+            opened_while_alive >= POSITIVE_CONTROL / 2,
+            "{opened_while_alive} rings opened by {POSITIVE_CONTROL} live readers: io_uring is \
              unavailable on this kernel, so this test cannot tell a leak from no leak"
+        );
+        assert_eq!(
+            io_uring_rings(),
+            before,
+            "short-lived raw readers leaked io_uring rings after thread exit"
         );
 
         let rings = io_uring_rings();
         for (name, read) in entry_points {
-            for range in take_ranges(READERS_PER_ENTRY_POINT) {
-                read_on_new_thread(read, range);
+            let all_ranges: Vec<usize> = take_ranges(READERS_PER_ENTRY_POINT).collect();
+            for wave in all_ranges.chunks(POSITIVE_CONTROL) {
+                let wave_opened = Rendezvous::new(wave.len() + 1);
+                let wave_release = Rendezvous::new(wave.len() + 1);
+                let live_rings = std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(wave.len());
+                    for &range in wave {
+                        let (wave_opened, wave_release, backend) =
+                            (&wave_opened, &wave_release, &backend);
+                        let keys = range_keys(range);
+                        match std::thread::Builder::new().spawn_scoped(scope, move || {
+                            let guard = CancelOnDrop(wave_opened, wave_release);
+                            let key_slices: Vec<&[u8]> =
+                                keys.iter().map(|key| key.as_slice()).collect();
+                            let found = read(backend, &key_slices);
+                            assert_eq!(found, KEYS);
+                            wave_opened.wait();
+                            wave_release.wait();
+                            std::mem::forget(guard);
+                        }) {
+                            Ok(handle) => handles.push(handle),
+                            Err(_) => {
+                                wave_opened.cancel();
+                                wave_release.cancel();
+                            }
+                        }
+                    }
+                    wave_opened.wait();
+                    let during = io_uring_rings();
+                    wave_release.wait();
+                    for handle in handles {
+                        handle.join().unwrap();
+                    }
+                    during
+                });
+                assert!(
+                    !wave_opened.cancelled() && !wave_release.cancelled(),
+                    "{name}: short-lived readers did not reach the live-ring rendezvous"
+                );
+                assert_eq!(
+                    live_rings, rings,
+                    "{name}: live short-lived readers opened rings on caller threads"
+                );
             }
             assert_eq!(
                 io_uring_rings(),
@@ -5561,8 +6460,18 @@ pub(crate) mod tests {
             std::thread::scope(|scope| {
                 for (reader, range) in readers.enumerate() {
                     let read = entry_points[reader % entry_points.len()].1;
-                    let read_on_new_thread = &read_on_new_thread;
-                    scope.spawn(move || read_on_new_thread(read, range));
+                    let (backend, range_keys) = (&backend, &range_keys);
+                    scope.spawn(move || {
+                        let keys = range_keys(range);
+                        let key_slices: Vec<&[u8]> =
+                            keys.iter().map(|key| key.as_slice()).collect();
+                        assert_eq!(read(backend, &key_slices), KEYS);
+                        assert_eq!(
+                            io_uring_rings(),
+                            rings,
+                            "concurrent live short-lived reader opened rings"
+                        );
+                    });
                 }
             });
         }
@@ -5580,7 +6489,13 @@ pub(crate) mod tests {
                         .spawn(|| {
                             batched_reads::force_point_reads(true);
                             let keys: Vec<&[u8]> = keys.iter().map(|key| key.as_slice()).collect();
-                            read(&backend, &keys)
+                            let count = read(&backend, &keys);
+                            assert_eq!(
+                                io_uring_rings(),
+                                rings,
+                                "{name}: live point-read fallback thread opened rings"
+                            );
+                            count
                         })
                         .join()
                         .unwrap()
@@ -5603,7 +6518,13 @@ pub(crate) mod tests {
                     scope
                         .spawn(|| {
                             let keys: Vec<&[u8]> = keys.iter().map(|key| key.as_slice()).collect();
-                            read(&backend, &keys)
+                            let count = read(&backend, &keys);
+                            assert_eq!(
+                                io_uring_rings(),
+                                rings,
+                                "{name}: live small-read thread opened rings"
+                            );
+                            count
                         })
                         .join()
                         .unwrap()
@@ -5630,12 +6551,18 @@ pub(crate) mod tests {
                     .spawn(|| {
                         batched_reads::force_point_reads(forced);
                         let keys: Vec<&[u8]> = keys.iter().map(|key| key.as_slice()).collect();
-                        found(
+                        let hits = found(
                             backend
                                 .begin_read()
                                 .unwrap()
                                 .multi_get(ACCOUNT_CODES, &keys),
-                        )
+                        );
+                        assert_eq!(
+                            io_uring_rings(),
+                            rings,
+                            "live blob-file reader thread opened rings"
+                        );
+                        hits
                     })
                     .join()
                     .unwrap()
@@ -5660,6 +6587,11 @@ pub(crate) mod tests {
                     let keys = range_keys(first + worker.index());
                     let keys: Vec<&[u8]> = keys.iter().map(|key| key.as_slice()).collect();
                     assert_eq!(entry_points[0].1(&backend, &keys), KEYS);
+                    assert_eq!(
+                        io_uring_rings(),
+                        rings,
+                        "live short-lived rayon worker opened rings"
+                    );
                 });
             }
         };
@@ -5820,7 +6752,7 @@ pub(crate) mod tests {
         // 1. Live view as the sole final DB owner (after snapshot and locked views are dropped).
         let v1_updated_clone = v1_updated.clone();
         let v2_orig_clone = v2_orig.clone();
-        let v1_orig_clone = v1_orig.clone();
+        let v1_orig_clone = v1_orig;
         std::thread::spawn(move || {
             assert_eq!(
                 live.get(STORAGE_FLATKEYVALUE, &k1).unwrap(),
@@ -7416,12 +8348,25 @@ pub(crate) mod tests {
         assert_eq!(batched_reads::batched_read_threads(0), 4);
         assert_eq!(batched_reads::batched_read_threads(1), 4);
         assert_eq!(batched_reads::batched_read_threads(2), 4);
+        assert_eq!(batched_reads::batched_read_threads(3), 6);
         assert_eq!(batched_reads::batched_read_threads(4), 8);
-        assert_eq!(batched_reads::batched_read_threads(6), 12);
+        assert_eq!(batched_reads::batched_read_threads(5), 8);
+        assert_eq!(batched_reads::batched_read_threads(6), 8);
+        assert_eq!(batched_reads::batched_read_threads(7), 14);
         assert_eq!(batched_reads::batched_read_threads(8), 16);
         assert_eq!(batched_reads::batched_read_threads(12), 24);
         assert_eq!(batched_reads::batched_read_threads(16), 32);
         assert_eq!(batched_reads::batched_read_threads(32), 32);
+        assert_eq!(batched_reads::batched_read_threads(usize::MAX), 32);
+
+        const GIB: usize = 1024 * MIB;
+        assert_eq!(db_write_buffer_size_for(None), 1024 * MIB);
+        assert_eq!(db_write_buffer_size_for(Some(4 * GIB)), 1024 * MIB);
+        assert_eq!(db_write_buffer_size_for(Some(8 * GIB)), 512 * MIB);
+        assert_eq!(db_write_buffer_size_for(Some(31 * GIB)), 512 * MIB);
+        assert_eq!(db_write_buffer_size_for(Some(32 * GIB)), 512 * MIB);
+        assert_eq!(db_write_buffer_size_for(Some(32 * GIB + 1)), 1024 * MIB);
+        assert_eq!(db_write_buffer_size_for(Some(64 * GIB)), 1024 * MIB);
 
         let slots = AtomicUsize::new(0);
         for _ in 0..REGISTERED_THREADS {
@@ -7886,7 +8831,6 @@ pub(crate) mod tests {
         let new_count = 512u32;
 
         // 1. Seed a legacy Bloom-only DB with an L6 SST in STORAGE_FLATKEYVALUE (keys 0x10..).
-        let legacy_bloom_size: usize;
         {
             let (raw, _opts) = open_bloom_only_db(dir.path(), false);
             let cf = raw.cf_handle(STORAGE_FLATKEYVALUE).unwrap();
@@ -7900,8 +8844,7 @@ pub(crate) mod tests {
         let legacy_ssts = sst_files(dir.path());
         assert_eq!(legacy_ssts.len(), 1);
         let legacy_bytes = std::fs::read(legacy_ssts.iter().next().unwrap()).unwrap();
-        let (bloom_size, legacy_marker) = read_sst_filter_marker(&legacy_bytes);
-        legacy_bloom_size = bloom_size;
+        let (legacy_bloom_size, legacy_marker) = read_sst_filter_marker(&legacy_bytes);
         assert_eq!(
             legacy_marker, BLOOM_TRAILER_MARKER,
             "legacy Bloom SST must carry FastLocalBloom trailer (0xff)"
@@ -7958,6 +8901,15 @@ pub(crate) mod tests {
                 l0_marker, BLOOM_TRAILER_MARKER,
                 "L0 flush must keep FastLocalBloom (bloom_before_level=6)"
             );
+
+            // Disable automatic L0 compaction while this fixture creates a second L0 flush and
+            // then manually compacts only the 0x80.. range to L6 (avoiding a race against
+            // `level0_file_num_compaction_trigger = 2`).
+            backend
+                .db
+                .raw_db()
+                .set_options_cf(&cf, &[("disable_auto_compactions", "true")])
+                .unwrap();
 
             let mut tx2 = backend.begin_write().unwrap();
             for i in (1..new_count).step_by(2) {
@@ -8263,12 +9215,12 @@ pub(crate) mod tests {
         const MIB: usize = 1024 * KIB;
         const GIB: usize = 1024 * MIB;
 
-        // Default 10 KiB across test (8/16 MiB) and production (512 MiB, 10 GiB, 12 GiB) caches.
+        // Default 8 KiB across test (8/16 MiB) and production (512 MiB, 10 GiB, 12 GiB) caches.
         for cap in [8 * MIB, 16 * MIB, 512 * MIB, 10 * GIB, 12 * GIB] {
             assert_eq!(
                 parse_hyper_clock_entry_charge(None, cap),
                 DEFAULT_HYPER_CLOCK_ESTIMATED_ENTRY_CHARGE,
-                "expected 10 KiB fixed table for capacity {cap}"
+                "expected 8 KiB fixed table for capacity {cap}"
             );
             assert_eq!(
                 parse_hyper_clock_entry_charge(Some("0"), cap),
@@ -8314,7 +9266,7 @@ pub(crate) mod tests {
             64 * KIB
         );
 
-        // Unparseable or out-of-range (< 4 KiB or > 64 KiB) overrides fall back to default (10 KiB).
+        // Unparseable or out-of-range (< 4 KiB or > 64 KiB) overrides fall back to default (8 KiB).
         for bad in [
             "abc",
             "-1",
@@ -8380,7 +9332,8 @@ pub(crate) mod tests {
     #[test]
     fn open_handles_tiny_test_and_production_block_cache_sizes() {
         // Exercise tiny positive capacities (Auto fallback), test sizes (8/16 MiB Fixed),
-        // and the 512 MiB production floor (Fixed with 8 MiB upfront metadata across 16 shards).
+        // and the 512 MiB production floor (Fixed with 9 MiB upfront metadata across the hot
+        // and cold caches).
         for cap in [
             1,
             16 * 1024 - 1,
@@ -8395,15 +9348,16 @@ pub(crate) mod tests {
 
             let initial_stats = backend.db_stats().expect("initial db_stats");
             if cap == crate::store::MIN_ROCKSDB_BLOCK_CACHE_SIZE_BYTES {
-                // 512 MiB = 16 shards × 8,192 slots × 64 B = exactly 8 MiB upfront Fixed metadata.
+                // 512 MiB = 448 MiB hot (8 shards × 16,384 slots × 64 B = 8 MiB) + 64 MiB cold
+                // (2 shards × 8,192 slots × 64 B = 1 MiB) = exactly 9 MiB upfront Fixed metadata.
                 assert_eq!(
                     initial_stats.block_cache_usage_bytes,
-                    8 * 1024 * 1024,
-                    "expected 8 MiB FixedHyperClockTable upfront metadata at 512 MiB"
+                    9 * 1024 * 1024,
+                    "expected 9 MiB FixedHyperClockTable upfront metadata at 512 MiB"
                 );
             }
 
-            // Write and flush across both 4 KiB (`ACCOUNT_CODES`) and 16 KiB (`ACCOUNT_TRIE_NODES`)
+            // Write and flush across both 4 KiB (`ACCOUNT_CODES`) and 8 KiB (`ACCOUNT_TRIE_NODES`)
             // CFs, then read back twice to exercise block cache admission and lookup.
             let mut wb = backend.begin_write().expect("begin_write");
             wb.put_batch(ACCOUNT_CODES, vec![(vec![0x11; 32], vec![0xaa; 512])])
@@ -8506,21 +9460,25 @@ pub(crate) mod tests {
 
         match mode.as_str() {
             "fixed" => {
-                // At 16 MiB (1 shard) and 10 KiB estimated entry charge, FixedHyperClockTable
-                // allocates 4,096 slots * 64 B = 256 KiB upfront metadata on an empty DB.
+                // At 16 MiB and 8 KiB estimated entry charge, FixedHyperClockTable allocates
+                // 4,096 slots * 64 B = 256 KiB for the 14 MiB hot cache plus 512 slots * 64 B =
+                // 32 KiB for the 2 MiB cold cache (1 shard each) = 288 KiB upfront metadata on
+                // an empty DB.
                 assert_eq!(
                     stats.block_cache_usage_bytes,
-                    256 * 1024,
-                    "expected FixedHyperClockTable 256 KiB upfront metadata at 16 MiB, got {}",
+                    288 * 1024,
+                    "expected FixedHyperClockTable 288 KiB upfront metadata at 16 MiB, got {}",
                     stats.block_cache_usage_bytes
                 );
             }
             "auto" => {
-                // AutoHyperClockTable starts with a single memory page (4 KiB on x86_64, up to
-                // 64 KiB on 64 KiB page systems), well below FixedHyperClockTable's 256 KiB.
+                // AutoHyperClockTable starts with a single memory page per cache (4 KiB on
+                // x86_64, up to 64 KiB on 64 KiB page systems), so the hot and cold caches hold
+                // at most 128 KiB, below FixedHyperClockTable's 288 KiB.
                 assert!(
-                    stats.block_cache_usage_bytes > 0 && stats.block_cache_usage_bytes <= 64 * 1024,
-                    "expected AutoHyperClockTable single-page initial metadata (<= 64 KiB), got {}",
+                    stats.block_cache_usage_bytes > 0
+                        && stats.block_cache_usage_bytes <= 2 * 64 * 1024,
+                    "expected AutoHyperClockTable single-page initial metadata per cache (<= 128 KiB), got {}",
                     stats.block_cache_usage_bytes
                 );
             }
@@ -8551,5 +9509,760 @@ pub(crate) mod tests {
         );
 
         println!("ROCKSDB_HCC_CHILD_OK:{mode}");
+    }
+
+    #[test]
+    fn state_and_trie_8kb_r8_mixed_sst_and_rollback_compatibility() {
+        const STATE_TRIE_CFS: [&str; 4] = [
+            ACCOUNT_TRIE_NODES,
+            STORAGE_TRIE_NODES,
+            ACCOUNT_FLATKEYVALUE,
+            STORAGE_FLATKEYVALUE,
+        ];
+        // Write enough multi-block data per CF (> 90 KiB) so both the legacy 16 KiB r=1 L6
+        // SSTs (> 5 data blocks) and the new 8 KiB r=8 L0 SSTs (> 14 data blocks, spanning
+        // multiple restart groups of 8) exercise multi-block index binary search and restart
+        // intervals.
+        const INITIAL_KEYS: usize = 320;
+        const OVERWRITE_KEYS: usize = 120;
+        const NEW_KEYS: usize = 320;
+        const ACCOUNTS: usize = 8;
+
+        fn open_legacy_16kb_r1_db(path: &Path) -> DBWithThreadMode<MultiThreaded> {
+            let mut db_opts = Options::default();
+            db_opts.create_if_missing(true);
+            db_opts.create_missing_column_families(true);
+            db_opts.set_num_levels(ROCKSDB_NUM_LEVELS as i32);
+            db_opts.set_level_compaction_dynamic_level_bytes(true);
+            let existing = DBWithThreadMode::<MultiThreaded>::list_cf(&db_opts, path)
+                .unwrap_or_else(|_| vec!["default".to_string()]);
+            let mut cf_names: HashSet<String> = existing.into_iter().collect();
+            cf_names.extend(TABLES.iter().map(|t| (*t).to_string()));
+            let descriptors: Vec<ColumnFamilyDescriptor> = cf_names
+                .into_iter()
+                .map(|name| {
+                    let mut cf_opts = Options::default();
+                    cf_opts.set_compression_type(rocksdb::DBCompressionType::None);
+                    let mut block_opts = BlockBasedOptions::default();
+                    match name.as_str() {
+                        ACCOUNT_TRIE_NODES | STORAGE_TRIE_NODES | ACCOUNT_FLATKEYVALUE
+                        | STORAGE_FLATKEYVALUE => {
+                            block_opts.set_block_size(16 * 1024);
+                            block_opts.set_index_block_restart_interval(1);
+                            block_opts
+                                .set_hybrid_ribbon_filter(10.0, (ROCKSDB_NUM_LEVELS - 1) as i32);
+                            block_opts.set_optimize_filters_for_memory(true);
+                        }
+                        TRANSACTION_LOCATIONS => {
+                            cf_opts.set_merge_operator_associative(
+                                "tx_locations_merge",
+                                tx_locations_merge_op,
+                            );
+                            block_opts.set_block_size(16 * 1024);
+                        }
+                        ACCOUNT_CODES => {
+                            cf_opts.set_enable_blob_files(true);
+                            cf_opts.set_min_blob_size(32);
+                            block_opts.set_block_size(4 * 1024);
+                        }
+                        _ => {
+                            block_opts.set_block_size(16 * 1024);
+                        }
+                    }
+                    cf_opts.set_block_based_table_factory(&block_opts);
+                    ColumnFamilyDescriptor::new(name, cf_opts)
+                })
+                .collect();
+            DBWithThreadMode::<MultiThreaded>::open_cf_descriptors(&db_opts, path, descriptors)
+                .expect("open legacy 16 KiB r=1 RocksDB")
+        }
+
+        fn make_key(table: &str, idx: usize) -> Vec<u8> {
+            if table == STORAGE_FLATKEYVALUE {
+                // Realistic 64-byte (account_hash || slot_hash) layout so prefix_iterator
+                // over the 32-byte account prefix exercises multi-block seeks.
+                let mut key = vec![0u8; 64];
+                let acc = (idx % ACCOUNTS) as u64;
+                let slot = (idx / ACCOUNTS) as u64;
+                key[0..8].copy_from_slice(&acc.to_be_bytes());
+                key[32..40].copy_from_slice(&slot.to_be_bytes());
+                key
+            } else {
+                let mut key = vec![0u8; 32];
+                key[0..8].copy_from_slice(&(idx as u64).to_be_bytes());
+                key[8] = table.as_bytes()[0];
+                key
+            }
+        }
+
+        fn make_val(tag: u8, idx: usize) -> Vec<u8> {
+            let mut val = vec![tag ^ (idx as u8); 280];
+            val[0..8].copy_from_slice(&(idx as u64).to_be_bytes());
+            val[8] = tag;
+            val
+        }
+
+        fn parse_table_prop(props: &str, key: &str) -> u64 {
+            props
+                .split(';')
+                .find_map(|field| field.trim().strip_prefix(key))
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(0)
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // 1. Seed legacy L6 SSTs with 16 KiB block_size and index_block_restart_interval = 1.
+        {
+            let raw = open_legacy_16kb_r1_db(dir.path());
+            for table in STATE_TRIE_CFS {
+                let cf = raw.cf_handle(table).expect("cf");
+                for idx in 0..INITIAL_KEYS {
+                    raw.put_cf(&cf, make_key(table, idx), make_val(0x10, idx))
+                        .expect("put legacy");
+                }
+                raw.flush_cf(&cf).expect("flush legacy");
+                raw.compact_range_cf(&cf, None::<&[u8]>, None::<&[u8]>);
+                let l6_files: u64 = raw
+                    .property_value_cf(&cf, "rocksdb.num-files-at-level6")
+                    .expect("prop l6")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                assert!(
+                    l6_files >= 1,
+                    "expected compacted legacy 16 KiB r=1 SST at L6 for {table}, got {l6_files}"
+                );
+            }
+        }
+
+        // 2. Reopen with RocksDBBackend (8 KiB + index_block_restart_interval = 8), verify
+        //    legacy L6 reads, then write overwrites + new keys into L0 8 KiB r=8 SSTs.
+        {
+            let backend = RocksDBBackend::open(dir.path(), TEST_ROCKSDB_BLOCK_CACHE_SIZE)
+                .expect("open RocksDBBackend over legacy 16 KiB r=1 DB");
+
+            let view = backend.begin_read().expect("begin_read");
+            for table in STATE_TRIE_CFS {
+                let sample_keys: Vec<Vec<u8>> = (0..INITIAL_KEYS)
+                    .step_by(17)
+                    .map(|i| make_key(table, i))
+                    .collect();
+                let key_refs: Vec<&[u8]> = sample_keys.iter().map(Vec::as_slice).collect();
+                let results = view.multi_get(table, &key_refs);
+                for (i, res) in (0..INITIAL_KEYS).step_by(17).zip(results) {
+                    assert_eq!(
+                        res.expect("multi_get legacy L6"),
+                        Some(make_val(0x10, i)),
+                        "legacy L6 mismatch in {table} idx={i}"
+                    );
+                }
+            }
+            drop(view);
+
+            let mut wb = backend.begin_write().expect("begin_write");
+            for table in STATE_TRIE_CFS {
+                let mut batch = Vec::with_capacity(OVERWRITE_KEYS + NEW_KEYS);
+                for idx in 0..OVERWRITE_KEYS {
+                    batch.push((make_key(table, idx), make_val(0x20, idx)));
+                }
+                for idx in INITIAL_KEYS..(INITIAL_KEYS + NEW_KEYS) {
+                    batch.push((make_key(table, idx), make_val(0x30, idx)));
+                }
+                wb.put_batch(table, batch).expect("put_batch 8KB r=8");
+            }
+            wb.commit().expect("commit 8KB r=8");
+
+            for table in STATE_TRIE_CFS {
+                let cf = backend.db.cf_handle_fast(table).expect("cf");
+                backend.db.flush_cf(cf.as_cf()).expect("flush L0 8KB r=8");
+                let l0_files: u64 = backend
+                    .db
+                    .property_value_cf(cf.as_cf(), "rocksdb.num-files-at-level0")
+                    .expect("prop l0")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                let l6_files: u64 = backend
+                    .db
+                    .property_value_cf(cf.as_cf(), "rocksdb.num-files-at-level6")
+                    .expect("prop l6")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                assert!(
+                    l0_files >= 1 && l6_files >= 1,
+                    "expected mixed L0 (8 KiB r=8) + L6 (16 KiB r=1) files in {table}, got L0={l0_files} L6={l6_files}"
+                );
+            }
+
+            // Verify bit-exact reads across overwritten L0, untouched L6, new L0, and absent keys
+            // on the normal read-write backend (point get, multi_get, and prefix_iterator).
+            let view = backend.begin_read().expect("begin_read mixed");
+            for table in STATE_TRIE_CFS {
+                let mut all_keys = Vec::with_capacity(INITIAL_KEYS + NEW_KEYS + 1);
+                for idx in 0..(INITIAL_KEYS + NEW_KEYS) {
+                    all_keys.push(make_key(table, idx));
+                }
+                all_keys.push(make_key(table, INITIAL_KEYS + NEW_KEYS + 99));
+                let key_refs: Vec<&[u8]> = all_keys.iter().map(Vec::as_slice).collect();
+                let mg = view.multi_get(table, &key_refs);
+                for idx in 0..(INITIAL_KEYS + NEW_KEYS) {
+                    let expected = if idx < OVERWRITE_KEYS {
+                        make_val(0x20, idx)
+                    } else if idx < INITIAL_KEYS {
+                        make_val(0x10, idx)
+                    } else {
+                        make_val(0x30, idx)
+                    };
+                    assert_eq!(
+                        view.get(table, &all_keys[idx]).expect("get mixed"),
+                        Some(expected.clone()),
+                        "mixed point-get mismatch in {table} idx={idx}"
+                    );
+                    assert_eq!(
+                        mg[idx].as_ref().expect("multi_get mixed"),
+                        &Some(expected),
+                        "mixed multi_get mismatch in {table} idx={idx}"
+                    );
+                }
+                assert_eq!(
+                    mg[INITIAL_KEYS + NEW_KEYS]
+                        .as_ref()
+                        .expect("multi_get absent"),
+                    &None,
+                    "expected None for absent key in {table}"
+                );
+            }
+
+            // Exercise prefix_iterator over STORAGE_FLATKEYVALUE across mixed L0 (8KB r=8) + L6 (16KB r=1).
+            for acc in 0..ACCOUNTS {
+                let mut prefix = vec![0u8; 32];
+                prefix[0..8].copy_from_slice(&(acc as u64).to_be_bytes());
+                let seen: Vec<(Vec<u8>, Vec<u8>)> = view
+                    .prefix_iterator(STORAGE_FLATKEYVALUE, &prefix)
+                    .expect("prefix_iterator mixed")
+                    .map(|r| {
+                        let (k, v) = r.expect("iter item");
+                        (k.to_vec(), v.to_vec())
+                    })
+                    .take_while(|(k, _)| k.starts_with(&prefix))
+                    .collect();
+                let expected_count = (0..(INITIAL_KEYS + NEW_KEYS))
+                    .filter(|i| i % ACCOUNTS == acc)
+                    .count();
+                assert_eq!(
+                    seen.len(),
+                    expected_count,
+                    "prefix_iterator count mismatch for account {acc}"
+                );
+                for (k, v) in seen {
+                    let slot = u64::from_be_bytes(k[32..40].try_into().unwrap()) as usize;
+                    let idx = slot * ACCOUNTS + acc;
+                    let expected = if idx < OVERWRITE_KEYS {
+                        make_val(0x20, idx)
+                    } else if idx < INITIAL_KEYS {
+                        make_val(0x10, idx)
+                    } else {
+                        make_val(0x30, idx)
+                    };
+                    assert_eq!(v, expected, "prefix_iterator value mismatch idx={idx}");
+                }
+            }
+        }
+
+        // 3. Reopen read-only (`open_read_only`) and verify mixed L0 (8KB r=8) + L6 (16KB r=1)
+        //    reads remain 100% bit-exact.
+        {
+            let ro = RocksDBBackend::open_read_only(dir.path()).expect("open_read_only mixed");
+            let ro_view = ro.begin_read().expect("ro begin_read");
+            for table in STATE_TRIE_CFS {
+                for idx in [
+                    0,
+                    OVERWRITE_KEYS - 1,
+                    OVERWRITE_KEYS,
+                    INITIAL_KEYS - 1,
+                    INITIAL_KEYS,
+                    INITIAL_KEYS + NEW_KEYS - 1,
+                ] {
+                    let expected = if idx < OVERWRITE_KEYS {
+                        make_val(0x20, idx)
+                    } else if idx < INITIAL_KEYS {
+                        make_val(0x10, idx)
+                    } else {
+                        make_val(0x30, idx)
+                    };
+                    assert_eq!(
+                        ro_view.get(table, &make_key(table, idx)).expect("ro get"),
+                        Some(expected),
+                        "open_read_only mismatch in {table} idx={idx}"
+                    );
+                }
+            }
+            let mut prefix = vec![0u8; 32];
+            prefix[0..8].copy_from_slice(&3u64.to_be_bytes());
+            let ro_count = ro_view
+                .prefix_iterator(STORAGE_FLATKEYVALUE, &prefix)
+                .expect("ro prefix_iterator")
+                .map(|r| r.expect("ro iter item"))
+                .take_while(|(k, _)| k.starts_with(&prefix))
+                .count();
+            assert_eq!(
+                ro_count,
+                (0..(INITIAL_KEYS + NEW_KEYS))
+                    .filter(|i| i % ACCOUNTS == 3)
+                    .count()
+            );
+        }
+
+        // 4. Simulate binary downgrade/rollback: reopen mixed DB with legacy 16 KiB r=1 config,
+        //    verify reads before AND after full compaction rewriting 8 KiB r=8 L0 into 16 KiB r=1.
+        {
+            let legacy = open_legacy_16kb_r1_db(dir.path());
+            for pass in ["pre-compaction", "post-compaction"] {
+                if pass == "post-compaction" {
+                    for table in STATE_TRIE_CFS {
+                        let cf = legacy.cf_handle(table).expect("cf");
+                        legacy.compact_range_cf(&cf, None::<&[u8]>, None::<&[u8]>);
+                    }
+                }
+                for table in STATE_TRIE_CFS {
+                    let cf = legacy.cf_handle(table).expect("cf");
+                    for idx in 0..(INITIAL_KEYS + NEW_KEYS) {
+                        let expected = if idx < OVERWRITE_KEYS {
+                            make_val(0x20, idx)
+                        } else if idx < INITIAL_KEYS {
+                            make_val(0x10, idx)
+                        } else {
+                            make_val(0x30, idx)
+                        };
+                        assert_eq!(
+                            legacy
+                                .get_cf(&cf, make_key(table, idx))
+                                .expect("rollback get"),
+                            Some(expected),
+                            "rollback ({pass}) mismatch in {table} idx={idx}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 5. Verify on fresh DBs that newly flushed state/trie CFs write ~8 KiB data blocks with
+        //    smaller delta-encoded index blocks (`index_block_restart_interval = 8`) than legacy
+        //    16 KiB `r=1`, while untouched CFs (e.g. CANONICAL_BLOCK_HASHES) remain ~16 KiB.
+        let fresh_dir = tempfile::tempdir().expect("fresh tempdir");
+        let fresh_legacy_dir = tempfile::tempdir().expect("fresh legacy tempdir");
+        let fresh = RocksDBBackend::open(fresh_dir.path(), TEST_ROCKSDB_BLOCK_CACHE_SIZE)
+            .expect("open fresh RocksDBBackend");
+        let fresh_legacy = open_legacy_16kb_r1_db(fresh_legacy_dir.path());
+        let mut wb = fresh.begin_write().expect("begin_write fresh");
+        for table in [
+            ACCOUNT_TRIE_NODES,
+            STORAGE_TRIE_NODES,
+            ACCOUNT_FLATKEYVALUE,
+            STORAGE_FLATKEYVALUE,
+            CANONICAL_BLOCK_HASHES,
+        ] {
+            let batch: Vec<(Vec<u8>, Vec<u8>)> = (0..512)
+                .map(|i| (make_key(table, i), make_val(0x44, i)))
+                .collect();
+            if STATE_TRIE_CFS.contains(&table) {
+                let legacy_cf = fresh_legacy.cf_handle(table).expect("legacy cf");
+                for (k, v) in &batch {
+                    fresh_legacy
+                        .put_cf(&legacy_cf, k, v)
+                        .expect("put fresh legacy");
+                }
+                fresh_legacy
+                    .flush_cf(&legacy_cf)
+                    .expect("flush fresh legacy");
+            }
+            wb.put_batch(table, batch).expect("put_batch fresh");
+        }
+        wb.commit().expect("commit fresh");
+
+        fn parse_index_block_size(props: &str) -> u64 {
+            props
+                .split(';')
+                .find_map(|field| {
+                    let trimmed = field.trim();
+                    if trimmed.starts_with("index block size") {
+                        trimmed
+                            .split_once('=')
+                            .and_then(|(_, v)| v.trim().parse().ok())
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0)
+        }
+
+        for table in STATE_TRIE_CFS {
+            let cf = fresh.db.cf_handle_fast(table).expect("cf");
+            fresh.db.flush_cf(cf.as_cf()).expect("flush fresh state cf");
+            let props = fresh
+                .db
+                .property_value_cf(cf.as_cf(), "rocksdb.aggregated-table-properties")
+                .expect("props")
+                .expect("props string");
+            let data_size = parse_table_prop(&props, "data block size=");
+            let num_blocks = parse_table_prop(&props, "# data blocks=");
+            let new_idx_size = parse_index_block_size(&props);
+            assert!(
+                num_blocks >= 16,
+                "expected >= 16 data blocks for 8 KiB {table}, got {num_blocks} ({props})"
+            );
+            let avg_block = data_size / num_blocks;
+            assert!(
+                (6 * 1024..=10 * 1024).contains(&avg_block),
+                "expected ~8 KiB avg data block size for {table}, got {avg_block} B"
+            );
+
+            let legacy_cf = fresh_legacy.cf_handle(table).expect("legacy cf");
+            let legacy_props = fresh_legacy
+                .property_value_cf(&legacy_cf, "rocksdb.aggregated-table-properties")
+                .expect("legacy props")
+                .expect("legacy props string");
+            let legacy_idx_size = parse_index_block_size(&legacy_props);
+            assert!(
+                new_idx_size > 0 && new_idx_size < legacy_idx_size,
+                "expected 8 KiB r=8 index block ({new_idx_size} B) to shrink below legacy 16 KiB r=1 ({legacy_idx_size} B) for {table}"
+            );
+        }
+        let canon_cf = fresh.db.cf_handle_fast(CANONICAL_BLOCK_HASHES).expect("cf");
+        fresh
+            .db
+            .flush_cf(canon_cf.as_cf())
+            .expect("flush fresh canonical");
+        let canon_props = fresh
+            .db
+            .property_value_cf(canon_cf.as_cf(), "rocksdb.aggregated-table-properties")
+            .expect("canon props")
+            .expect("canon props string");
+        let canon_avg = parse_table_prop(&canon_props, "data block size=")
+            / parse_table_prop(&canon_props, "# data blocks=");
+        assert!(
+            (12 * 1024..=20 * 1024).contains(&canon_avg),
+            "expected untouched CANONICAL_BLOCK_HASHES to remain ~16 KiB blocks, got {canon_avg} B"
+        );
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn hyper_clock_cache_sizing_invariants_across_production_tiers() {
+        use crate::store::{
+            MIN_ROCKSDB_BLOCK_CACHE_SIZE_BYTES, rocksdb_block_cache_size_beside_flat_state_for,
+        };
+
+        const KIB: usize = 1024;
+        const GIB: usize = 1024 * MIB;
+        const HANDLE_SIZE_BYTES: usize = 64;
+
+        // Mirror RocksDB's GetDefaultCacheShardBits(capacity, 32 MiB) capped at 64 shards.
+        fn default_num_shards(capacity: usize) -> usize {
+            let mut shard_bits = 0u32;
+            let mut q = capacity / HYPER_CLOCK_MIN_SHARD_SIZE;
+            while q > 1 && shard_bits < HYPER_CLOCK_MAX_DEFAULT_SHARD_BITS {
+                q >>= 1;
+                shard_bits += 1;
+            }
+            1usize << shard_bits
+        }
+
+        // Verify exact FixedHyperClockTable hash_bits, metadata footprint, and slot-load headroom
+        // directly against RocksDB's C++ allocator across all production cache tiers:
+        // - 512 MiB floor
+        // - 16 GiB host (~6.4 GiB)
+        // - SIGMA 32 GiB constrained host (8.5 GiB: 8,640 MiB hot + 64 MiB cold)
+        // - UTILITY 64 GiB unconstrained host (12 GiB: 12,160 MiB hot + 128 MiB cold)
+        let tiers: [(&str, usize, usize, u32, usize, u32, usize); 4] = [
+            (
+                "512 MiB floor",
+                MIN_ROCKSDB_BLOCK_CACHE_SIZE_BYTES,
+                cold_block_cache_bytes(MIN_ROCKSDB_BLOCK_CACHE_SIZE_BYTES, Some(8 * GIB)),
+                14,
+                8 * MIB,
+                13,
+                MIB,
+            ),
+            (
+                "16 GiB host (6.4 GiB)",
+                rocksdb_block_cache_size_beside_flat_state_for(Some(16 * GIB)),
+                cold_block_cache_bytes(
+                    rocksdb_block_cache_size_beside_flat_state_for(Some(16 * GIB)),
+                    Some(16 * GIB),
+                ),
+                15,
+                128 * MIB,
+                13,
+                MIB,
+            ),
+            (
+                "SIGMA 32 GiB (8.5 GiB)",
+                rocksdb_block_cache_size_beside_flat_state_for(Some(32 * GIB)),
+                cold_block_cache_bytes(
+                    rocksdb_block_cache_size_beside_flat_state_for(Some(32 * GIB)),
+                    Some(32 * GIB),
+                ),
+                15,
+                128 * MIB,
+                13,
+                MIB,
+            ),
+            (
+                "UTILITY 64 GiB (12 GiB)",
+                rocksdb_block_cache_size_beside_flat_state_for(Some(64 * GIB)),
+                cold_block_cache_bytes(
+                    rocksdb_block_cache_size_beside_flat_state_for(Some(64 * GIB)),
+                    Some(64 * GIB),
+                ),
+                16,
+                256 * MIB,
+                13,
+                2 * MIB,
+            ),
+        ];
+
+        for (
+            label,
+            total_cap,
+            cold_cap,
+            expected_hot_hb,
+            expected_hot_meta,
+            expected_cold_hb,
+            expected_cold_meta,
+        ) in tiers
+        {
+            let hot_cap = total_cap - cold_cap;
+            for (kind, cap, expected_hb, expected_meta) in [
+                ("hot", hot_cap, expected_hot_hb, expected_hot_meta),
+                ("cold", cold_cap, expected_cold_hb, expected_cold_meta),
+            ] {
+                let entry_charge = parse_hyper_clock_entry_charge(None, cap);
+                assert_eq!(
+                    entry_charge,
+                    8 * KIB,
+                    "{label} {kind} cache must select 8 KiB default entry charge"
+                );
+                let cache = Cache::new_hyper_clock_cache(cap, entry_charge);
+                let usage = cache.get_usage();
+                // Drop immediately so peak RSS stays bounded to a single cache's slot table.
+                drop(cache);
+
+                assert_eq!(
+                    usage, expected_meta,
+                    "{label} {kind} FixedHyperClockTable upfront metadata mismatch"
+                );
+                let shards = default_num_shards(cap);
+                let total_slots = usage / HANDLE_SIZE_BYTES;
+                let slots_per_shard = total_slots / shards;
+                assert!(slots_per_shard.is_power_of_two());
+                assert_eq!(
+                    slots_per_shard.trailing_zeros(),
+                    expected_hb,
+                    "{label} {kind} expected hash_bits={expected_hb}"
+                );
+
+                // Even if the entire net cache capacity is filled with pure 8 KiB blocks or a
+                // 7 KiB mixed state+code workload, slot occupancy must stay strictly below
+                // RocksDB's FixedHyperClockTable::kStrictLoadFactor (0.84) eviction ceiling.
+                let net_data_cap = cap - usage;
+                let strict_slot_limit = (total_slots * 84) / 100;
+                for avg_block in [8 * KIB, 7 * KIB] {
+                    let max_entries = net_data_cap / avg_block;
+                    assert!(
+                        max_entries < strict_slot_limit,
+                        "{label} {kind} overflows 84% strict load factor at avg_block={avg_block} B: \
+                         max_entries={max_entries} >= strict_slot_limit={strict_slot_limit}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Guards the 4 hot execution-state CFs against multi-hour L0 pileup and cold O_DIRECT flush
+    /// cliffs:
+    /// 1. `prepopulate_block_cache=kFlushOnly` warms `HyperClockCache` inline during `flush_cf`
+    ///    while preserving 8 KiB blocks, `index_block_restart_interval=8`, and the filter policy.
+    /// 2. `db_stats()` reports `l0_files` matching `rocksdb.num-files-at-level0`.
+    /// 3. `level_zero_file_num_compaction_trigger = 2` drains 2 overlapping L0 SSTs automatically
+    ///    into the `2 GiB` dynamic base level (`max_bytes_for_level_base = 2147483648`).
+    #[test]
+    fn state_cfs_apply_eager_l0_trigger_2gb_base_and_flush_prepopulate() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend = RocksDBBackend::open_with_stats_for_test(dir.path(), 64 * 1024 * 1024)
+            .expect("open with statistics");
+
+        // Verify persisted OPTIONS file records our per-CF overrides (not dead DB-level defaults).
+        let options_file = std::fs::read_dir(dir.path())
+            .expect("read_dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("OPTIONS-"))
+            })
+            .max()
+            .expect("RocksDB OPTIONS file present");
+        let options_text = std::fs::read_to_string(&options_file).expect("read OPTIONS");
+        let direct_io = ethrex_common::utils::supports_direct_io(dir.path());
+        for cf_name in [
+            ACCOUNT_TRIE_NODES,
+            STORAGE_TRIE_NODES,
+            ACCOUNT_FLATKEYVALUE,
+            STORAGE_FLATKEYVALUE,
+        ] {
+            let header = format!("[CFOptions \"{cf_name}\"]");
+            let section_start = options_text
+                .find(&header)
+                .unwrap_or_else(|| panic!("missing {header} in {}", options_file.display()));
+            let section = &options_text[section_start..];
+            let section_end = section[header.len()..]
+                .find("\n[CFOptions ")
+                .map_or(section.len(), |idx| header.len() + idx);
+            let cf_block = &section[..section_end];
+            assert!(
+                cf_block.contains("write_buffer_size=134217728"),
+                "{cf_name}: expected 128 MiB write_buffer_size\n{cf_block}"
+            );
+            assert!(
+                cf_block.contains("min_write_buffer_number_to_merge=1"),
+                "{cf_name}: expected min_write_buffer_number_to_merge=1\n{cf_block}"
+            );
+            assert!(
+                cf_block.contains("level0_file_num_compaction_trigger=2"),
+                "{cf_name}: expected level0_file_num_compaction_trigger=2\n{cf_block}"
+            );
+            assert!(
+                cf_block.contains("max_bytes_for_level_base=2147483648"),
+                "{cf_name}: expected 2 GiB max_bytes_for_level_base\n{cf_block}"
+            );
+            if direct_io {
+                assert!(
+                    cf_block.contains("prepopulate_block_cache=kFlushOnly"),
+                    "{cf_name}: expected prepopulate_block_cache=kFlushOnly\n{cf_block}"
+                );
+            }
+            assert!(
+                cf_block.contains("block_size=8192"),
+                "{cf_name}: expected 8 KiB block_size preserved after set_options_cf\n{cf_block}"
+            );
+            assert!(
+                cf_block.contains("index_block_restart_interval=8"),
+                "{cf_name}: expected index_block_restart_interval=8 preserved\n{cf_block}"
+            );
+        }
+
+        // 1. Flush a first batch into STORAGE_FLATKEYVALUE: block cache usage must grow during
+        //    flush (prepopulate_block_cache=kFlushOnly), subsequent reads must hit cache with zero
+        //    block-cache misses, and db_stats().l0_files must equal 1.
+        let usage_before = backend
+            .db_stats()
+            .expect("stats before")
+            .block_cache_usage_bytes;
+        let make_key = |i: u32| {
+            let mut k = [0u8; 64];
+            k[..4].copy_from_slice(&i.to_be_bytes());
+            k
+        };
+        {
+            let mut wb = backend.begin_write().expect("begin_write 1");
+            let batch: Vec<(Vec<u8>, Vec<u8>)> = (0u32..512)
+                .map(|i| (make_key(i).to_vec(), vec![0xAA; 128]))
+                .collect();
+            wb.put_batch(STORAGE_FLATKEYVALUE, batch)
+                .expect("put_batch 1");
+            wb.commit().expect("commit 1");
+        }
+        let cf = backend
+            .db
+            .cf_handle_fast(STORAGE_FLATKEYVALUE)
+            .expect("cf handle");
+        backend.db.flush_cf(cf.as_cf()).expect("flush 1");
+
+        let stats_after_flush1 = backend.db_stats().expect("stats after flush 1");
+        if direct_io {
+            assert!(
+                stats_after_flush1.block_cache_usage_bytes > usage_before,
+                "kFlushOnly must prepopulate HyperClockCache during flush (before={usage_before}, after={})",
+                stats_after_flush1.block_cache_usage_bytes
+            );
+        }
+        let sfkv_stats = stats_after_flush1
+            .cfs
+            .iter()
+            .find(|c| c.name == STORAGE_FLATKEYVALUE)
+            .expect("sfkv stats");
+        assert_eq!(
+            sfkv_stats.l0_files, 1,
+            "expected 1 L0 file after first flush"
+        );
+
+        let misses_before_reads = stats_after_flush1.block_cache_misses;
+        let hits_before_reads = stats_after_flush1.block_cache_hits;
+        let view = backend.begin_read().expect("begin_read");
+        for i in (0u32..512).step_by(8) {
+            assert_eq!(
+                view.get(STORAGE_FLATKEYVALUE, &make_key(i)).expect("get"),
+                Some(vec![0xAA; 128])
+            );
+        }
+        let stats_after_reads = backend.db_stats().expect("stats after reads");
+        if direct_io {
+            assert!(
+                stats_after_reads.block_cache_hits > hits_before_reads,
+                "reads after kFlushOnly flush must hit prepopulated HyperClockCache"
+            );
+            assert_eq!(
+                stats_after_reads.block_cache_misses, misses_before_reads,
+                "reads after kFlushOnly flush must incur zero block-cache misses"
+            );
+        }
+
+        // 2. Flush a second overlapping batch: L0 reaches trigger=2 and auto-compacts back to 0.
+        {
+            let mut wb = backend.begin_write().expect("begin_write 2");
+            let batch: Vec<(Vec<u8>, Vec<u8>)> = (0u32..512)
+                .map(|i| (make_key(i).to_vec(), vec![0xBB; 128]))
+                .collect();
+            wb.put_batch(STORAGE_FLATKEYVALUE, batch)
+                .expect("put_batch 2");
+            wb.commit().expect("commit 2");
+        }
+        backend.db.flush_cf(cf.as_cf()).expect("flush 2");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let l0 = backend
+                .db_stats()
+                .expect("stats poll")
+                .cfs
+                .into_iter()
+                .find(|c| c.name == STORAGE_FLATKEYVALUE)
+                .expect("sfkv")
+                .l0_files;
+            if l0 == 0 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "L0 did not auto-compact at level0_file_num_compaction_trigger=2 (still l0_files={l0})"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+
+        // Verify post-compaction reads return the latest overwritten values.
+        let view2 = backend.begin_read().expect("begin_read 2");
+        assert_eq!(
+            view2
+                .get(STORAGE_FLATKEYVALUE, &make_key(0))
+                .expect("get 0"),
+            Some(vec![0xBB; 128])
+        );
+        assert_eq!(
+            view2
+                .get(STORAGE_FLATKEYVALUE, &make_key(511))
+                .expect("get 511"),
+            Some(vec![0xBB; 128])
+        );
     }
 }

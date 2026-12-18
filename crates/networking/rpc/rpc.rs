@@ -75,7 +75,7 @@ use crate::tracing::{
 use crate::types::transaction::SendRawTransactionRequest;
 use crate::utils::{
     BorrowedRpcRequest, CappedSeqVisitor, RpcErr, RpcErrorMetadata, RpcErrorResponse, RpcNamespace,
-    RpcRequest, RpcRequestId, RpcSuccessResponse,
+    RpcRequest, RpcRequestId, RpcSuccessResponse, deserialize_borrowed_params,
 };
 use crate::{admin, net};
 use crate::{eth, mempool};
@@ -89,9 +89,9 @@ use axum::{Json, Router, http::StatusCode, routing::post};
 use bytes::Bytes;
 use ethrex_blockchain::Blockchain;
 use ethrex_blockchain::error::ChainError;
+use ethrex_common::types::BlockHeader;
 use ethrex_common::types::block_access_list::BlockAccessList;
 use ethrex_common::types::block_execution_witness::ExecutionWitness;
-use ethrex_common::types::{Block, BlockHeader};
 use ethrex_metrics::rpc::{RpcOutcome, record_async_duration, record_rpc_outcome};
 use ethrex_p2p::peer_handler::PeerHandler;
 use ethrex_p2p::sync_manager::SyncManager;
@@ -100,7 +100,9 @@ use ethrex_storage::Store;
 use futures::StreamExt;
 use serde::{
     Deserialize, Deserializer, Serialize,
-    de::{MapAccess, SeqAccess, Visitor, value::MapAccessDeserializer},
+    de::{
+        DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor, value::MapAccessDeserializer,
+    },
 };
 use serde_json::{Value, value::RawValue};
 use spawned_concurrency::tasks::ActorRef;
@@ -246,26 +248,306 @@ impl<'de> Deserialize<'de> for RpcRequestWrapper {
 
 /// Borrowing counterpart of [`RpcRequestWrapper`] for Auth-RPC so single requests can
 /// avoid copying large parameter payloads (such as `engine_newPayloadV3/V4`) into
-/// intermediate `Box<RawValue>` buffers.
-enum BorrowedRpcRequestWrapper<'a> {
+/// intermediate `Box<RawValue>` buffers, and can stream-deserialize `engine_newPayloadV3`
+/// and `engine_newPayloadV4` parameters in a single JSON pass when `"method"` precedes
+/// `"params"`.
+pub(crate) enum BorrowedRpcRequestWrapper<'a> {
     Single(BorrowedRpcRequest<'a>),
+    PreparsedNewPayload {
+        id: RpcRequestId,
+        method: &'static str,
+        payload: Box<crate::engine::payload::PreparsedNewPayload<'a>>,
+    },
     Multiple(Vec<RpcRequest>),
 }
 
-impl<'de> Deserialize<'de> for BorrowedRpcRequestWrapper<'de> {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct BorrowedWrapperVisitor;
+/// Deserializes a JSON string as `Cow::Borrowed` when unescaped, falling back to
+/// `Cow::Owned` only when the string contains JSON escape sequences.
+struct BorrowedCowStr<'a>(std::borrow::Cow<'a, str>);
 
-        impl<'de> Visitor<'de> for BorrowedWrapperVisitor {
+impl<'de> Deserialize<'de> for BorrowedCowStr<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct CowStrVisitor;
+
+        impl<'de> Visitor<'de> for CowStrVisitor {
+            type Value = BorrowedCowStr<'de>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("a string")
+            }
+
+            fn visit_borrowed_str<E: serde::de::Error>(
+                self,
+                v: &'de str,
+            ) -> Result<Self::Value, E> {
+                Ok(BorrowedCowStr(std::borrow::Cow::Borrowed(v)))
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(BorrowedCowStr(std::borrow::Cow::Owned(v.to_owned())))
+            }
+
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(BorrowedCowStr(std::borrow::Cow::Owned(v)))
+            }
+        }
+
+        deserializer.deserialize_str(CowStrVisitor)
+    }
+}
+
+struct RawBorrowedParams<'a>(Option<Vec<&'a RawValue>>);
+
+impl<'de> Deserialize<'de> for RawBorrowedParams<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_borrowed_params(deserializer).map(Self)
+    }
+}
+
+/// `T` read from a JSON object only. A derived `Deserialize` for a struct also reads a
+/// positional array, which the engine API's payload parameter must not be (cancun.md,
+/// `engine_newPayloadV3` specification 1: `-32602` for parameters that do not match the
+/// expected structure). The object is read in the same single pass, its strings still
+/// borrowed from the body.
+struct ObjectOnly<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for ObjectOnly<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ObjectVisitor<T>(std::marker::PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for ObjectVisitor<T> {
+            type Value = ObjectOnly<T>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("an object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                T::deserialize(MapAccessDeserializer::new(map)).map(ObjectOnly)
+            }
+        }
+
+        deserializer.deserialize_map(ObjectVisitor(std::marker::PhantomData))
+    }
+}
+
+struct PreparsedNewPayloadParamsSeed<'a> {
+    is_v4: bool,
+    params_parse_failed: &'a mut bool,
+}
+
+impl<'de> DeserializeSeed<'de> for PreparsedNewPayloadParamsSeed<'_> {
+    type Value = Option<Box<crate::engine::payload::PreparsedNewPayload<'de>>>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        struct OptVisitor {
+            is_v4: bool,
+        }
+
+        impl<'de> Visitor<'de> for OptVisitor {
+            type Value = Option<Box<crate::engine::payload::PreparsedNewPayload<'de>>>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("null or an engine_newPayloadV3/V4 params array")
+            }
+
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_some<D: Deserializer<'de>>(
+                self,
+                deserializer: D,
+            ) -> Result<Self::Value, D::Error> {
+                struct SeqPayloadVisitor {
+                    is_v4: bool,
+                }
+
+                impl<'de> Visitor<'de> for SeqPayloadVisitor {
+                    type Value = Box<crate::engine::payload::PreparsedNewPayload<'de>>;
+
+                    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                        if self.is_v4 {
+                            formatter.write_str("a 4-element engine_newPayloadV4 params array")
+                        } else {
+                            formatter.write_str("a 3-element engine_newPayloadV3 params array")
+                        }
+                    }
+
+                    fn visit_seq<A: SeqAccess<'de>>(
+                        self,
+                        mut seq: A,
+                    ) -> Result<Self::Value, A::Error> {
+                        let expected = if self.is_v4 { 4 } else { 3 };
+                        let ObjectOnly(payload): ObjectOnly<
+                            crate::types::payload::BorrowedExecutionPayload<'de>,
+                        > = seq
+                            .next_element()?
+                            .ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
+                        let expected_blob_versioned_hashes: Vec<ethrex_common::H256> = seq
+                            .next_element()?
+                            .ok_or_else(|| serde::de::Error::invalid_length(1, &self))?;
+                        let parent_beacon_block_root: ethrex_common::H256 = seq
+                            .next_element()?
+                            .ok_or_else(|| serde::de::Error::invalid_length(2, &self))?;
+                        let execution_requests = if self.is_v4 {
+                            let reqs: Vec<ethrex_common::types::requests::EncodedRequests> = seq
+                                .next_element()?
+                                .ok_or_else(|| serde::de::Error::invalid_length(3, &self))?;
+                            Some(reqs)
+                        } else {
+                            None
+                        };
+                        if seq.next_element::<IgnoredAny>()?.is_some() {
+                            return Err(serde::de::Error::invalid_length(expected + 1, &self));
+                        }
+                        Ok(Box::new(crate::engine::payload::PreparsedNewPayload {
+                            is_v4: self.is_v4,
+                            payload,
+                            expected_blob_versioned_hashes,
+                            parent_beacon_block_root,
+                            execution_requests,
+                        }))
+                    }
+                }
+
+                deserializer
+                    .deserialize_seq(SeqPayloadVisitor { is_v4: self.is_v4 })
+                    .map(Some)
+            }
+        }
+
+        deserializer
+            .deserialize_option(OptVisitor { is_v4: self.is_v4 })
+            .inspect_err(|_| {
+                *self.params_parse_failed = true;
+            })
+    }
+}
+
+/// Maximum Auth-RPC request body size eligible for single-pass streaming
+/// `engine_newPayloadV3/V4` parameter parsing before the JSON-RPC envelope and
+/// parameter arity have been validated.
+///
+/// Covers all normal L1 execution payloads (150 KB–2 MB) while routing oversized
+/// bodies through the capped raw `&RawValue` path so a malformed envelope or wrong-arity
+/// oversized request cannot allocate large typed vectors before rejection.
+pub(crate) const MAX_STREAMING_NEW_PAYLOAD_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+pub(crate) struct AuthRpcRequestWrapperSeed<'a> {
+    pub(crate) stream_new_payload: bool,
+    pub(crate) params_parse_failed: &'a mut bool,
+}
+
+impl<'de> DeserializeSeed<'de> for AuthRpcRequestWrapperSeed<'_> {
+    type Value = BorrowedRpcRequestWrapper<'de>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        struct BorrowedWrapperVisitor<'a> {
+            stream_new_payload: bool,
+            params_parse_failed: &'a mut bool,
+        }
+
+        impl<'de> Visitor<'de> for BorrowedWrapperVisitor<'_> {
             type Value = BorrowedRpcRequestWrapper<'de>;
 
             fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
                 formatter.write_str("a JSON-RPC request object or an array of them")
             }
 
-            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
-                BorrowedRpcRequest::deserialize(MapAccessDeserializer::new(map))
-                    .map(BorrowedRpcRequestWrapper::Single)
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut id: Option<RpcRequestId> = None;
+                let mut jsonrpc: Option<std::borrow::Cow<'de, str>> = None;
+                let mut method: Option<std::borrow::Cow<'de, str>> = None;
+                let mut raw_params: Option<Option<Vec<&'de RawValue>>> = None;
+                let mut preparsed_params: Option<
+                    Option<Box<crate::engine::payload::PreparsedNewPayload<'de>>>,
+                > = None;
+
+                while let Some(BorrowedCowStr(key)) = map.next_key::<BorrowedCowStr<'de>>()? {
+                    match key.as_ref() {
+                        "id" => {
+                            if id.is_some() {
+                                return Err(serde::de::Error::duplicate_field("id"));
+                            }
+                            id = Some(map.next_value()?);
+                        }
+                        "jsonrpc" => {
+                            if jsonrpc.is_some() {
+                                return Err(serde::de::Error::duplicate_field("jsonrpc"));
+                            }
+                            jsonrpc = Some(map.next_value::<BorrowedCowStr<'de>>()?.0);
+                        }
+                        "method" => {
+                            if method.is_some() {
+                                return Err(serde::de::Error::duplicate_field("method"));
+                            }
+                            method = Some(map.next_value::<BorrowedCowStr<'de>>()?.0);
+                        }
+                        "params" => {
+                            if raw_params.is_some() || preparsed_params.is_some() {
+                                return Err(serde::de::Error::duplicate_field("params"));
+                            }
+                            if self.stream_new_payload {
+                                match method.as_deref() {
+                                    Some("engine_newPayloadV3") => {
+                                        preparsed_params = Some(map.next_value_seed(
+                                            PreparsedNewPayloadParamsSeed {
+                                                is_v4: false,
+                                                params_parse_failed: self.params_parse_failed,
+                                            },
+                                        )?);
+                                    }
+                                    Some("engine_newPayloadV4") => {
+                                        preparsed_params = Some(map.next_value_seed(
+                                            PreparsedNewPayloadParamsSeed {
+                                                is_v4: true,
+                                                params_parse_failed: self.params_parse_failed,
+                                            },
+                                        )?);
+                                    }
+                                    _ => {
+                                        raw_params =
+                                            Some(map.next_value::<RawBorrowedParams<'de>>()?.0);
+                                    }
+                                }
+                            } else {
+                                raw_params = Some(map.next_value::<RawBorrowedParams<'de>>()?.0);
+                            }
+                        }
+                        _ => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+
+                let id = id.ok_or_else(|| serde::de::Error::missing_field("id"))?;
+                let jsonrpc = jsonrpc.ok_or_else(|| serde::de::Error::missing_field("jsonrpc"))?;
+                let method = method.ok_or_else(|| serde::de::Error::missing_field("method"))?;
+
+                if let Some(Some(payload)) = preparsed_params {
+                    let method_static = if payload.is_v4 {
+                        "engine_newPayloadV4"
+                    } else {
+                        "engine_newPayloadV3"
+                    };
+                    return Ok(BorrowedRpcRequestWrapper::PreparsedNewPayload {
+                        id,
+                        method: method_static,
+                        payload,
+                    });
+                }
+
+                Ok(BorrowedRpcRequestWrapper::Single(BorrowedRpcRequest {
+                    id,
+                    jsonrpc,
+                    method,
+                    params: raw_params.flatten(),
+                }))
             }
 
             fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
@@ -278,8 +560,58 @@ impl<'de> Deserialize<'de> for BorrowedRpcRequestWrapper<'de> {
             }
         }
 
-        deserializer.deserialize_any(BorrowedWrapperVisitor)
+        deserializer.deserialize_any(BorrowedWrapperVisitor {
+            stream_new_payload: self.stream_new_payload,
+            params_parse_failed: self.params_parse_failed,
+        })
     }
+}
+
+pub(crate) fn parse_authrpc_request_wrapper<'a>(
+    body: &'a str,
+    stream_new_payload: bool,
+    params_parse_failed: &mut bool,
+) -> Result<BorrowedRpcRequestWrapper<'a>, serde_json::Error> {
+    let mut de = serde_json::Deserializer::from_str(body);
+    let wrapper = DeserializeSeed::deserialize(
+        AuthRpcRequestWrapperSeed {
+            stream_new_payload,
+            params_parse_failed,
+        },
+        &mut de,
+    )?;
+    de.end()?;
+    Ok(wrapper)
+}
+
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct StreamingParseCounters {
+    pub(crate) single_pass_hits: std::sync::atomic::AtomicU64,
+    pub(crate) fallback_retries: std::sync::atomic::AtomicU64,
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static STREAMING_PARSE_COUNTERS: Arc<StreamingParseCounters>;
+}
+
+#[cfg(test)]
+fn record_single_pass_hit() {
+    let _ = STREAMING_PARSE_COUNTERS.try_with(|counters| {
+        counters
+            .single_pass_hits
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    });
+}
+
+#[cfg(test)]
+fn record_streaming_fallback_retry() {
+    let _ = STREAMING_PARSE_COUNTERS.try_with(|counters| {
+        counters
+            .fallback_retries
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    });
 }
 
 fn slice_range_in_body(body: &str, slice: &str) -> Option<std::ops::Range<usize>> {
@@ -293,11 +625,13 @@ fn slice_range_in_body(body: &str, slice: &str) -> Option<std::ops::Range<usize>
 /// Channel message type for the block executor worker thread.
 type BlockWorkerMessage = (
     oneshot::Sender<Result<Option<ExecutionWitness>, ChainError>>,
-    Block,
+    ethrex_common::SizedBlock,
     Option<BlockAccessList>,
     bool,
     // The block's parent header when the caller already has it.
     Option<BlockHeader>,
+    // RAII cancellation guard for early parallel ECDSA sender recovery on `payload_pool`.
+    Option<crate::engine::payload::EarlySenderRecoveryGuard>,
     // When the block was handed to the channel, to measure executor queue wait (only set
     // when telemetry is active).
     Option<std::time::Instant>,
@@ -436,6 +770,13 @@ pub struct BlockWorkerChannel {
     /// payload build it starts, so updates are applied one at a time, in the order they
     /// arrive.
     fcu_lock: Arc<TokioMutex<()>>,
+    /// Coordinates admitted payload enqueue with `block_executor`'s idle prewarm trigger so
+    /// ingress cancellation and trigger admission share one synchronization boundary (eliminating
+    /// enqueue-vs-trigger races without delaying `block_executor`).
+    prewarm_gate: Arc<std::sync::Mutex<usize>>,
+    /// Lightweight cancellation handle for the background inter-slot mempool prewarmer,
+    /// fired under `prewarm_gate` on admitted payload enqueue.
+    prewarm_cancel: Option<ethrex_blockchain::prewarm::PrewarmCancelHandle>,
 }
 
 impl BlockWorkerChannel {
@@ -449,6 +790,8 @@ impl BlockWorkerChannel {
             classifier_gate: AuthRpcClassifierGate::new(),
             log_drain: ethrex_blockchain::DeferredLogDrainHandle::noop(),
             fcu_lock: Arc::default(),
+            prewarm_gate: Arc::new(std::sync::Mutex::new(0)),
+            prewarm_cancel: None,
         }
     }
 
@@ -458,7 +801,21 @@ impl BlockWorkerChannel {
 
     /// Fails only once the block executor has stopped. The unsent message is dropped.
     pub(crate) fn send(&self, message: BlockWorkerMessage) -> Result<(), SendError<()>> {
-        self.sender.send(message).map_err(|_| SendError(()))
+        // Coordinate enqueue, pending count, and ingress prewarm cancellation under `prewarm_gate`
+        // so `block_executor` can never observe an empty queue and trigger a new prewarm pass
+        // between cancellation and enqueue, nor can this cancel a pass triggered after `message`
+        // finishes executing.
+        let mut pending = self.prewarm_gate.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cancel) = &self.prewarm_cancel {
+            cancel.cancel_current();
+        }
+        match self.sender.send(message) {
+            Ok(()) => {
+                *pending = pending.saturating_add(1);
+                Ok(())
+            }
+            Err(_) => Err(SendError(())),
+        }
     }
 
     pub(crate) fn in_flight(&self) -> &Arc<InFlightPayloads> {
@@ -913,6 +1270,9 @@ fn start_block_executor_inner(
     }
     let (block_worker_channel, mut block_receiver) = unbounded_channel::<BlockWorkerMessage>();
     let prewarmer = ethrex_blockchain::prewarm::MempoolPrewarmer::spawn(blockchain.clone());
+    let prewarm_cancel = prewarmer.as_ref().map(|h| h.cancel_handle());
+    let prewarm_gate = Arc::new(std::sync::Mutex::new(0usize));
+    let prewarm_gate_exec = Arc::clone(&prewarm_gate);
     // Spawn the bounded off-executor log worker *before* spawning `block_executor` so
     // thread-spawn failure surfaces at startup and both performance/correlation logs and
     // the one-time Amsterdam activation banner always route off-executor.
@@ -940,10 +1300,11 @@ fn start_block_executor_inner(
                 }
                 let Some((
                     notify,
-                    block,
+                    sized_block,
                     bal,
                     make_witness,
                     parent_header,
+                    cancel_recovery,
                     enqueued_at,
                     ingress_at,
                     pre_enqueue_trie_wait,
@@ -988,18 +1349,27 @@ fn start_block_executor_inner(
                 if let Some(handle) = &prewarmer {
                     handle.cancel_current();
                 }
-                let imported_header = prewarmer.as_ref().map(|_| block.header.clone());
+                let imported_header = prewarmer.as_ref().map(|_| sized_block.header.clone());
                 // Every block on this channel was assembled from an engine payload
                 // (`engine::payload::enqueue_block` is the only sender), which is what
-                // `add_block_pipeline_from_payload` requires.
-                let (result, deferred_logs) = blockchain
-                    .add_block_pipeline_from_payload_with_telemetry(
-                        block,
+                // `add_block_pipeline_from_payload_with_deferred_cleanup` requires.
+                // Hold the KZG priority fence for the duration of synchronous block execution
+                // even if the leader HTTP request disconnects mid-flight, releasing it as soon
+                // as execution returns (before deferred post-VALID cleanup).
+                let kzg_fence = ethrex_blockchain::enter_new_payload_kzg_fence();
+                let (result, deferred_logs, post_valid_cleanup) = blockchain
+                    .add_block_pipeline_from_payload_with_deferred_cleanup(
+                        sized_block,
                         bal.map(Arc::new),
                         parent_header,
                         make_witness,
                         telemetry,
                     );
+                drop(kzg_fence);
+                // Cancel any remaining early ECDSA recovery immediately once block execution
+                // finishes (never blocking on it) so stale recovery never burns CPU on later
+                // blocks.
+                drop(cancel_recovery);
                 // Hand deferred performance/correlation logs and any one-time Amsterdam
                 // banner off to the non-blocking logger *before* `notify.send(result)` so
                 // every completed payload's accepted logs are guaranteed visible to
@@ -1008,19 +1378,33 @@ fn start_block_executor_inner(
                 if let Some(logs) = deferred_logs {
                     log_worker.try_enqueue(logs);
                 }
-                // Deliver `VALID`/`INVALID` to the Auth-RPC handler BEFORE waking the
-                // background mempool prewarmer so warming never delays the response.
+                // Deliver `VALID`/`INVALID` to the Auth-RPC handler BEFORE running non-consensus
+                // post-VALID cleanup (`warm_handle.join`, `teardown_pipeline_caches`,
+                // `flat_state.enqueue_internal`) and BEFORE waking the background mempool
+                // prewarmer.
                 let is_ok = result.is_ok();
                 let _ = notify
                     .send(result)
                     .inspect_err(|_| tracing::error!("failed to notify caller"));
+                // Run deferred post-VALID cleanup strictly AFTER `notify.send` and strictly
+                // BEFORE `prewarmer.trigger` and BEFORE dequeuing block `N+1`.
+                if let Some(cleanup) = post_valid_cleanup {
+                    cleanup.finish();
+                }
                 // One pass per cleanly imported block, only when synced and
                 // idle (no queued blocks): warm the child of the new head.
-                if let (Some(handle), Some(header), true) = (&prewarmer, imported_header, is_ok)
-                    && blockchain.is_synced()
-                    && block_receiver.is_empty()
+                // Coordinated under `prewarm_gate_exec` with `BlockWorkerChannel::send` so
+                // an incoming payload can never race past the idle check.
                 {
-                    handle.trigger(header);
+                    let mut pending = prewarm_gate_exec.lock().unwrap_or_else(|e| e.into_inner());
+                    *pending = pending.saturating_sub(1);
+                    if let (Some(handle), Some(header), true) = (&prewarmer, imported_header, is_ok)
+                        && *pending == 0
+                        && blockchain.is_synced()
+                        && block_receiver.is_empty()
+                    {
+                        handle.trigger(header);
+                    }
                 }
                 #[cfg(any(test, feature = "test-utils"))]
                 if let Some(gate) = &dequeue_gate {
@@ -1039,6 +1423,8 @@ fn start_block_executor_inner(
         classifier_gate: AuthRpcClassifierGate::new(),
         log_drain,
         fcu_lock: Arc::default(),
+        prewarm_gate,
+        prewarm_cancel,
     };
     (block_worker_channel, executor)
 }
@@ -1091,6 +1477,19 @@ fn start_block_executor_inner(
 /// * `ipc` - An IPC socket, already bound, to serve the public API on as well. It serves
 ///   `eth_subscribe` too, so the subscription feeds run even without a WebSocket server.
 ///
+/// Pre-bound RPC TCP/IPC listeners and their already-resolved socket addresses reserved up front
+/// before destructive datadir transitions so occupied ports, DNS/hostname re-resolution drift, or
+/// invalid IPC paths always abort startup before any database state is modified.
+pub struct PreboundRpcListeners {
+    pub http_addr: SocketAddr,
+    pub authrpc_addr: SocketAddr,
+    pub ws_addr: Option<SocketAddr>,
+    pub http: TcpListener,
+    pub authrpc: TcpListener,
+    pub ws: Option<TcpListener>,
+    pub ipc: Option<IpcListener>,
+}
+
 /// # Errors
 ///
 /// Returns [`RpcStartupError`] — naming the endpoint role, address, and the CLI flag to
@@ -1118,6 +1517,104 @@ pub async fn bind_api(
     log_query_limits: LogQueryLimits,
     authrpc_max_inflight_body_size: usize,
     ipc: Option<IpcListener>,
+) -> Result<BoundRpc, RpcStartupError> {
+    bind_api_inner(
+        cancel_token,
+        http_addr,
+        ws,
+        authrpc_addr,
+        storage,
+        blockchain,
+        jwt_secret,
+        shared_local_node,
+        syncer,
+        peer_handler,
+        client_version,
+        log_filter_handler,
+        gas_ceil,
+        rpc_gas_cap,
+        extra_data,
+        allowed_namespaces,
+        log_query_limits,
+        authrpc_max_inflight_body_size,
+        ipc,
+        None,
+    )
+    .await
+}
+
+/// Variant of [`bind_api`] that consumes already-bound [`PreboundRpcListeners`] reserved during
+/// startup preflight.
+#[allow(clippy::too_many_arguments)]
+pub async fn bind_api_with_listeners(
+    cancel_token: CancellationToken,
+    http_addr: SocketAddr,
+    ws: Option<WebSocketConfig>,
+    authrpc_addr: SocketAddr,
+    storage: Store,
+    blockchain: Arc<Blockchain>,
+    jwt_secret: Bytes,
+    shared_local_node: SharedLocalNode,
+    syncer: SyncManager,
+    peer_handler: PeerHandler,
+    client_version: ClientVersion,
+    log_filter_handler: Option<reload::Handle<EnvFilter, Registry>>,
+    gas_ceil: u64,
+    rpc_gas_cap: u64,
+    extra_data: String,
+    allowed_namespaces: HashSet<RpcNamespace>,
+    log_query_limits: LogQueryLimits,
+    authrpc_max_inflight_body_size: usize,
+    prebound: PreboundRpcListeners,
+) -> Result<BoundRpc, RpcStartupError> {
+    let ipc = prebound.ipc;
+    bind_api_inner(
+        cancel_token,
+        http_addr,
+        ws,
+        authrpc_addr,
+        storage,
+        blockchain,
+        jwt_secret,
+        shared_local_node,
+        syncer,
+        peer_handler,
+        client_version,
+        log_filter_handler,
+        gas_ceil,
+        rpc_gas_cap,
+        extra_data,
+        allowed_namespaces,
+        log_query_limits,
+        authrpc_max_inflight_body_size,
+        ipc,
+        Some((prebound.http, prebound.authrpc, prebound.ws)),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn bind_api_inner(
+    cancel_token: CancellationToken,
+    http_addr: SocketAddr,
+    ws: Option<WebSocketConfig>,
+    authrpc_addr: SocketAddr,
+    storage: Store,
+    blockchain: Arc<Blockchain>,
+    jwt_secret: Bytes,
+    shared_local_node: SharedLocalNode,
+    syncer: SyncManager,
+    peer_handler: PeerHandler,
+    client_version: ClientVersion,
+    log_filter_handler: Option<reload::Handle<EnvFilter, Registry>>,
+    gas_ceil: u64,
+    rpc_gas_cap: u64,
+    extra_data: String,
+    allowed_namespaces: HashSet<RpcNamespace>,
+    log_query_limits: LogQueryLimits,
+    authrpc_max_inflight_body_size: usize,
+    ipc: Option<IpcListener>,
+    prebound_tcp: Option<(TcpListener, TcpListener, Option<TcpListener>)>,
 ) -> Result<BoundRpc, RpcStartupError> {
     // Subscriptions are served on WebSocket and IPC connections alike. Without a
     // WebSocket server, IPC alone gets a manager of its own; the address it is filed
@@ -1236,16 +1733,22 @@ pub async fn bind_api(
         AUTHRPC_BODY_READ_TIMEOUT,
     );
 
-    // Bind everything up front. The first failure aborts with an actionable error naming
-    // the role, address, and flag; no listener is announced unless it actually bound.
-    let http_listener = bind_listener(RpcRole::Http, http_addr).await?;
+    // Bind everything up front (or reuse pre-bound listeners reserved before datadir transitions).
+    // The first failure aborts with an actionable error naming the role, address, and flag; no
+    // listener is announced unless it actually bound.
+    let (http_listener, authrpc_listener, prebound_ws) = match prebound_tcp {
+        Some((http_l, auth_l, ws_l)) => (http_l, auth_l, ws_l),
+        None => {
+            let http_l = bind_listener(RpcRole::Http, http_addr).await?;
+            let auth_l = bind_listener(RpcRole::AuthRpc, authrpc_addr).await?;
+            (http_l, auth_l, None)
+        }
+    };
     if merged {
         info!("HTTP-RPC + WebSocket server listening on {http_addr}");
     } else {
         info!("HTTP-RPC server listening on {http_addr}");
     }
-
-    let authrpc_listener = bind_listener(RpcRole::AuthRpc, authrpc_addr).await?;
     info!("Auth-RPC server listening on {authrpc_addr}");
 
     let ws_bound = match &ws {
@@ -1254,7 +1757,10 @@ pub async fn bind_api(
                 .route("/", axum::routing::any(ws_upgrade_handler))
                 .layer(cors)
                 .with_state(service_context.clone());
-            let ws_listener = bind_listener(RpcRole::Ws, ws_config.addr).await?;
+            let ws_listener = match prebound_ws {
+                Some(listener) => listener,
+                None => bind_listener(RpcRole::Ws, ws_config.addr).await?,
+            };
             info!("WebSocket server listening on {}", ws_config.addr);
             Some((ws_listener, ws_router))
         }
@@ -1443,6 +1949,20 @@ impl BodyBudgetPermit {
     #[cfg(test)]
     pub(crate) fn holding(permit: tokio::sync::OwnedSemaphorePermit) -> Self {
         Self(Arc::new(Mutex::new(Some(permit))))
+    }
+
+    /// Two handles to one slot holding `permit`: one to hand to the request, and one to
+    /// see afterwards, with [`Self::is_taken`], whether the request took the permit.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub(crate) fn holding_shared(permit: tokio::sync::OwnedSemaphorePermit) -> (Self, Self) {
+        let slot = Arc::new(Mutex::new(Some(permit)));
+        (Self(slot.clone()), Self(slot))
+    }
+
+    /// Whether the permit was taken out of the slot.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub(crate) fn is_taken(&self) -> bool {
+        self.0.lock().is_ok_and(|slot| slot.is_none())
     }
 }
 
@@ -1818,9 +2338,9 @@ enum AuthRpcStartup {
 
 /// Aborts a spawned helper task when dropped so early returns or future cancellation never
 /// leave detached tasks behind.
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
+struct AbortOnDrop<T = ()>(tokio::task::JoinHandle<T>);
 
-impl Drop for AbortOnDrop {
+impl<T> Drop for AbortOnDrop<T> {
     fn drop(&mut self) {
         self.0.abort();
     }
@@ -2345,6 +2865,18 @@ pub async fn bind_listener(
         })
 }
 
+/// Largest message, and frame, a WebSocket client may send: the HTTP request body limit and
+/// the IPC message limit, so no transport takes a larger request than the others. Responses
+/// and notifications the node sends are not bounded by it.
+pub const WS_MAX_MESSAGE_SIZE: usize = 2 * 1024 * 1024;
+
+/// `ws` with the size limits every RPC WebSocket upgrade applies to what clients send (see
+/// [`WS_MAX_MESSAGE_SIZE`]).
+pub fn limit_websocket_messages(ws: WebSocketUpgrade) -> WebSocketUpgrade {
+    ws.max_message_size(WS_MAX_MESSAGE_SIZE)
+        .max_frame_size(WS_MAX_MESSAGE_SIZE)
+}
+
 /// WebSocket upgrade handler. Shared by the merged HTTP listener (as the `GET` route) and
 /// the standalone WebSocket listener. A `GET` without a valid upgrade is rejected by
 /// [`WebSocketUpgrade`] with a 4xx status (`400` for missing/invalid upgrade headers).
@@ -2352,7 +2884,7 @@ async fn ws_upgrade_handler(
     ws: WebSocketUpgrade,
     State(ctx): State<RpcApiContext>,
 ) -> axum::response::Response {
-    ws.on_upgrade(|socket| async move {
+    limit_websocket_messages(ws).on_upgrade(|socket| async move {
         let route_context = ctx.clone();
         serve_websocket(socket, ctx, move |req| {
             let context = route_context.clone();
@@ -2658,6 +3190,13 @@ pub(crate) async fn handle_authrpc_request(
     }
 
     enum AuthDispatch {
+        PreparsedNewPayload {
+            id: RpcRequestId,
+            method: &'static str,
+            decoded: Result<crate::engine::payload::DecodedNewPayloadV3V4, RpcErr>,
+            detached_permit: tokio::sync::OwnedSemaphorePermit,
+            started_at: std::time::Instant,
+        },
         NewPayload {
             id: RpcRequestId,
             method: &'static str,
@@ -2670,18 +3209,81 @@ pub(crate) async fn handle_authrpc_request(
     }
 
     let dispatch = {
-        let wrapper: BorrowedRpcRequestWrapper<'_> = match serde_json::from_str(&body) {
-            Ok(w) => w,
-            Err(_) => {
-                return Ok(json_http_response(
-                    StatusCode::OK,
-                    null_id_error_bytes(RpcErr::InvalidRequest(
-                        "could not parse JSON-RPC request body".to_string(),
-                    )),
-                ));
-            }
-        };
+        let allow_stream =
+            body_permit.is_some() && body.len() <= MAX_STREAMING_NEW_PAYLOAD_BODY_BYTES;
+        let mut params_parse_failed = false;
+        let wrapper =
+            match parse_authrpc_request_wrapper(&body, allow_stream, &mut params_parse_failed) {
+                Ok(w) => w,
+                // Only retry with the generic capped-raw parser when the specialized
+                // `PreparsedNewPayload` params visitor itself failed (e.g. wrong arity or
+                // malformed engine_newPayloadV3/V4 param), so the handler produces the exact
+                // -32602 error with `req.id`. Envelope syntax/duplicate-key/missing-field
+                // errors fail immediately without re-scanning the body.
+                Err(_) if params_parse_failed => {
+                    #[cfg(test)]
+                    record_streaming_fallback_retry();
+                    let mut unused = false;
+                    match parse_authrpc_request_wrapper(&body, false, &mut unused) {
+                        Ok(w) => w,
+                        Err(_) => {
+                            return Ok(json_http_response(
+                                StatusCode::OK,
+                                null_id_error_bytes(RpcErr::InvalidRequest(
+                                    "could not parse JSON-RPC request body".to_string(),
+                                )),
+                            ));
+                        }
+                    }
+                }
+                Err(_) => {
+                    return Ok(json_http_response(
+                        StatusCode::OK,
+                        null_id_error_bytes(RpcErr::InvalidRequest(
+                            "could not parse JSON-RPC request body".to_string(),
+                        )),
+                    ));
+                }
+            };
         match wrapper {
+            BorrowedRpcRequestWrapper::PreparsedNewPayload {
+                id,
+                method,
+                payload,
+            } => {
+                if let Some(detached_permit) = body_permit.as_ref().and_then(BodyBudgetPermit::take)
+                {
+                    #[cfg(test)]
+                    record_single_pass_hit();
+                    let started_at = std::time::Instant::now();
+                    let decoded = crate::engine::payload::decode_preparsed_new_payload_v3_v4(
+                        *payload,
+                        &service_context,
+                    );
+                    AuthDispatch::PreparsedNewPayload {
+                        id,
+                        method,
+                        decoded,
+                        detached_permit,
+                        started_at,
+                    }
+                } else {
+                    let mut unused = false;
+                    match parse_authrpc_request_wrapper(&body, false, &mut unused) {
+                        Ok(BorrowedRpcRequestWrapper::Single(req)) => {
+                            AuthDispatch::Single(req.into_owned())
+                        }
+                        _ => {
+                            return Ok(json_http_response(
+                                StatusCode::OK,
+                                null_id_error_bytes(RpcErr::InvalidRequest(
+                                    "could not parse JSON-RPC request body".to_string(),
+                                )),
+                            ));
+                        }
+                    }
+                }
+            }
             BorrowedRpcRequestWrapper::Single(req) => {
                 if let Some((method, version)) = match req.method.as_ref() {
                     "engine_newPayloadV3" => Some(("engine_newPayloadV3", RawNewPayload::V3)),
@@ -2727,6 +3329,57 @@ pub(crate) async fn handle_authrpc_request(
         None
     };
 
+    if let AuthDispatch::PreparsedNewPayload {
+        id,
+        method,
+        decoded,
+        detached_permit,
+        started_at,
+    } = dispatch
+    {
+        let raw_res = Box::pin(
+            crate::engine::payload::handle_preparsed_new_payload_v3_v4_raw_json(
+                &id,
+                body,
+                detached_permit,
+                decoded,
+                service_context,
+                ingress_at,
+            ),
+        )
+        .await;
+        ethrex_metrics::rpc::METRICS_RPC_DURATION
+            .with_label_values(&["engine", method])
+            .observe(started_at.elapsed().as_secs_f64());
+        let outcome = match &raw_res {
+            Ok(_) => RpcOutcome::Success,
+            Err(err) => RpcOutcome::Error(get_error_kind(err)),
+        };
+        record_rpc_outcome("engine", method, outcome);
+        let response = match raw_res {
+            Ok(json_bytes) => (
+                StatusCode::OK,
+                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                json_bytes,
+            )
+                .into_response(),
+            Err(err) => json_http_response(
+                StatusCode::OK,
+                response_bytes(&id, Err::<RpcOutput, _>(err)),
+            ),
+        };
+        if ethrex_blockchain::BLOCK_METRICS_ENABLED
+            && let (Some(at), Some(window)) = (ingress_at, ingress_window)
+        {
+            ethrex_metrics::blocks::METRICS_BLOCKS
+                .observe_newpayload_ingress_to_response_ms_in_window(
+                    window,
+                    at.elapsed().as_secs_f64() * 1000.0,
+                );
+        }
+        return Ok(response);
+    }
+
     if let AuthDispatch::NewPayload {
         id,
         method,
@@ -2747,6 +3400,7 @@ pub(crate) async fn handle_authrpc_request(
                         body,
                         param_ranges,
                         detached_permit,
+                        crate::engine::payload::retained_id_bytes(&id),
                         service_context,
                         ingress_at,
                     )),
@@ -2774,7 +3428,7 @@ pub(crate) async fn handle_authrpc_request(
             "engine",
             method,
             Box::pin(crate::engine::payload::handle_new_payload_v3_v4_raw_json(
-                id.clone(),
+                &id,
                 is_v4,
                 body,
                 param_ranges,
@@ -2819,7 +3473,9 @@ pub(crate) async fn handle_authrpc_request(
     let wrapper = match dispatch {
         AuthDispatch::Single(req) => RpcRequestWrapper::Single(req),
         AuthDispatch::Multiple(requests) => RpcRequestWrapper::Multiple(requests),
-        AuthDispatch::NewPayload { .. } => unreachable!(),
+        AuthDispatch::PreparsedNewPayload { .. } | AuthDispatch::NewPayload { .. } => {
+            unreachable!()
+        }
     };
 
     // Reject empty / oversize batches before any dispatch work.
@@ -3036,7 +3692,10 @@ where
 }
 
 /// [`serve_routed`] on a task of its own. Should that task panic, every request it was
-/// serving gets an internal error rather than no answer.
+/// serving gets an internal error rather than no answer. Dropping the returned future, as
+/// closing the connection does, aborts the task (see [`AbortOnDrop`]): a request whose
+/// connection closed stops at its next await, running its handlers' cancellation, instead
+/// of running on with no one to answer.
 pub(crate) fn spawn_routed<F, Fut, O, E>(
     wrapper: RpcRequestWrapper,
     route: F,
@@ -3054,9 +3713,11 @@ where
         }
     };
     let batch = matches!(wrapper, RpcRequestWrapper::Multiple(_));
-    let task = tokio::spawn(async move { serve_routed(wrapper, &route).await });
+    let mut task = AbortOnDrop(tokio::spawn(
+        async move { serve_routed(wrapper, &route).await },
+    ));
     async move {
-        match task.await {
+        match (&mut task.0).await {
             Ok(response) => response,
             Err(err) => {
                 tracing::error!("An RPC request task failed: {err}");
@@ -3486,6 +4147,10 @@ pub(crate) async fn dispatch_public_request(
         "debug_traceBlockByHash" => TraceBlockByHashRequest::call_raw(req, context).await,
         "debug_traceTransaction" => TraceTransactionRequest::call_raw(req, context).await,
         "debug_traceCall" => TraceCallRequest::call_raw(req, context).await,
+        "debug_executionWitness" => ExecutionWitnessRequest::call_raw_unboxed(req, context).await,
+        "debug_executionWitnessByBlockHash" => {
+            ExecutionWitnessByBlockHashRequest::call_raw_unboxed(req, context).await
+        }
         "eth_getCode" => GetCodeRequest::call_direct(req, context).await,
         "eth_getStorageAt" => GetStorageAtRequest::call_direct(req, context).await,
         "eth_getStorageValues" => GetStorageValuesRequest::call_direct(req, context).await,
@@ -4022,6 +4687,7 @@ where
 mod tests {
     use super::*;
     use crate::test_utils::default_context_with_storage;
+    use ethrex_common::types::Block;
     use ethrex_common::{
         H160, H256,
         types::{BlockHeader, ChainConfig, Genesis},
@@ -6083,6 +6749,105 @@ mod tests {
             !socket_path.exists(),
             "the IPC socket is removed on shutdown"
         );
+    }
+
+    /// The limits every RPC WebSocket applies SHALL refuse a client message over
+    /// [`WS_MAX_MESSAGE_SIZE`], and SHALL NOT bound the messages the node sends.
+    #[tokio::test]
+    async fn websocket_limits_bound_client_messages_but_not_what_the_node_sends() {
+        use futures::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message as ClientMessage;
+
+        let app = axum::Router::new().route(
+            "/",
+            axum::routing::get(|upgrade: WebSocketUpgrade| async move {
+                limit_websocket_messages(upgrade).on_upgrade(|mut socket| async move {
+                    // Answers each message with one larger than any client may send.
+                    while let Some(Ok(message)) = socket.recv().await {
+                        if let Message::Text(text) = message {
+                            let reply =
+                                format!("{}:{}", text.len(), "a".repeat(WS_MAX_MESSAGE_SIZE + 1));
+                            if socket.send(Message::Text(reply.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                })
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
+            .await
+            .unwrap();
+
+        ws.send(ClientMessage::Text("small".into())).await.unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(10), ws.next())
+            .await
+            .expect("timed out waiting for the reply")
+            .unwrap()
+            .unwrap();
+        let ClientMessage::Text(reply) = reply else {
+            panic!("expected a text reply, got {reply:?}");
+        };
+        assert!(reply.starts_with("5:"));
+        assert_eq!(reply.len(), 2 + WS_MAX_MESSAGE_SIZE + 1);
+
+        let oversized = "a".repeat(WS_MAX_MESSAGE_SIZE + 1);
+        let _ = ws.send(ClientMessage::Text(oversized.into())).await;
+        let after = tokio::time::timeout(Duration::from_secs(10), ws.next())
+            .await
+            .expect("the node closes the connection");
+        assert!(
+            !matches!(after, Some(Ok(ClientMessage::Text(_)))),
+            "an oversized message was served"
+        );
+    }
+
+    /// Dropping the future of a request served on a task of its own, as closing its
+    /// connection does, SHALL abort that task, dropping its handler.
+    #[tokio::test]
+    async fn dropping_a_routed_request_aborts_its_task() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct SetOnDrop(Arc<AtomicBool>);
+        impl Drop for SetOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let started_tx = Arc::new(std::sync::Mutex::new(Some(started_tx)));
+        let route = {
+            let dropped = dropped.clone();
+            move |_request: RpcRequest| {
+                let handler = SetOnDrop(dropped.clone());
+                let started = started_tx.lock().unwrap().take();
+                async move {
+                    let _handler = handler;
+                    if let Some(started) = started {
+                        let _ = started.send(());
+                    }
+                    std::future::pending::<Result<Value, RpcErr>>().await
+                }
+            }
+        };
+        let response = spawn_routed(
+            RpcRequestWrapper::Single(request("eth_chainId", "[]", 1)),
+            route,
+        );
+        started_rx.await.unwrap();
+        drop(response);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !dropped.load(Ordering::SeqCst) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the request's task kept running"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 
     /// Notification entries fed to a WebSocket SHALL reach the client once flushed, one

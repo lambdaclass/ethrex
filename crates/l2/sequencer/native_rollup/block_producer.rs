@@ -202,13 +202,7 @@ impl NativeBlockProducer {
         let block = context.payload;
         let account_updates = context.account_updates;
 
-        let account_updates_list = self
-            .store
-            .apply_account_updates_batch(block.header.parent_hash, &account_updates)?
-            .ok_or(NativeBlockProducerError::Chain(
-                ethrex_blockchain::error::ChainError::ParentStateNotFound,
-            ))?;
-
+        let block_hash = block.hash();
         let execution_result = BlockExecutionResult {
             receipts: context.receipts,
             requests: Vec::new(),
@@ -219,13 +213,65 @@ impl NativeBlockProducer {
         };
 
         let transactions_count = block.body.transactions.len();
-        let block_hash = block.hash();
+        if self.store.is_inline_merkle_v2() {
+            return Err(NativeBlockProducerError::Store(
+                ethrex_storage::error::StoreError::Custom(
+                    "NativeBlockProducer requires MPT state trie storage; EthrexDB hybrid backend is currently supported for L1 nodes only"
+                        .to_string(),
+                ),
+            ));
+        }
 
+        let block_state_root = block.header.state_root;
+        let v2_gen_before = self.store.inline_merkle_v2_generation();
         self.blockchain
-            .store_block(block, account_updates_list, execution_result)?;
+            .apply_and_store_block(block, &account_updates, execution_result)?;
+
+        struct V2SpeculativePublishGuard<'a> {
+            store: &'a Store,
+            v2_gen_before: u64,
+            block_number: u64,
+            block_hash: H256,
+            block_state_root: H256,
+            disarmed: bool,
+        }
+        impl Drop for V2SpeculativePublishGuard<'_> {
+            fn drop(&mut self) {
+                if self.disarmed || !self.store.is_inline_merkle_v2() {
+                    return;
+                }
+                if self
+                    .store
+                    .get_canonical_block_hash_sync(self.block_number)
+                    .ok()
+                    .flatten()
+                    == Some(self.block_hash)
+                {
+                    return;
+                }
+                if let Ok(_v2_guard) = self.store.lock_v2_branch_mutation()
+                    && self.store.inline_merkle_v2_generation() == self.v2_gen_before
+                {
+                    let _ = self.store.rollback_inline_merkle_v2_if_head(
+                        self.block_number,
+                        self.block_hash,
+                        self.block_state_root,
+                    );
+                }
+            }
+        }
+        let mut v2_publish_guard = V2SpeculativePublishGuard {
+            store: &self.store,
+            v2_gen_before,
+            block_number,
+            block_hash,
+            block_state_root,
+            disarmed: false,
+        };
 
         // 9. Apply fork choice
         apply_fork_choice(&self.store, block_hash, block_hash, block_hash, None).await?;
+        v2_publish_guard.disarmed = true;
 
         // 10. The block is stored and canonical, so the L1 messages it consumed are
         //     now settled — remove exactly those (the front `n` we selected in step 1)

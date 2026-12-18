@@ -34,7 +34,7 @@ path = "./lib.rs"
 [features]
 default = ["secp256k1", "rayon", "nightly-tco"]
 
-rayon = ["dep:rayon", "ethrex-levm/rayon"]
+rayon = ["dep:rayon", "ethrex-levm/rayon", "ethrex-common/rayon"]
 secp256k1 = ["ethrex-levm/secp256k1", "ethrex-common/secp256k1"]
 # Native leanSPHINCS verification behind the EIP-8141 `LEANSPHINCS_VERIFIER`
 # precompile. Native-only: zkVM guest builds omit it.
@@ -47,6 +47,7 @@ zisk = ["ethrex-levm/zisk", "ethrex-common/zisk"]
 openvm = ["ethrex-levm/openvm", "ethrex-common/openvm"]
 perf_opcode_timings = ["ethrex-levm/perf_opcode_timings"]
 nightly-tco = ["ethrex-levm/nightly-tco"]
+ethrexdb = []
 
 debug = ["ethrex-levm/debug"]
 

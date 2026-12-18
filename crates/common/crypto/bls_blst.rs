@@ -14,17 +14,21 @@
 //! handling.
 
 use blst::{
-    blst_bendian_from_fp, blst_final_exp, blst_fp, blst_fp_add, blst_fp_eucl_inverse,
+    BLST_ERROR, blst_bendian_from_fp, blst_final_exp, blst_fp, blst_fp_add, blst_fp_eucl_inverse,
     blst_fp_from_bendian, blst_fp_mul, blst_fp_mul_by_3, blst_fp_sqr, blst_fp_sub, blst_fp2,
-    blst_fp2_add, blst_fp2_eucl_inverse, blst_fp2_mul, blst_fp2_mul_by_3, blst_fp2_sqr,
-    blst_fp2_sub, blst_fp12, blst_fp12_is_one, blst_map_to_g1, blst_map_to_g2, blst_miller_loop_n,
-    blst_p1, blst_p1_affine, blst_p1_affine_in_g1, blst_p1_affine_is_inf, blst_p1_affine_on_curve,
-    blst_p1_from_affine, blst_p1_mult, blst_p1_to_affine, blst_p1s_mult_pippenger,
-    blst_p1s_mult_pippenger_scratch_sizeof, blst_p2, blst_p2_affine, blst_p2_affine_in_g2,
-    blst_p2_affine_is_inf, blst_p2_affine_on_curve, blst_p2_from_affine, blst_p2_mult,
-    blst_p2_to_affine, blst_p2s_mult_pippenger, blst_p2s_mult_pippenger_scratch_sizeof,
-    blst_scalar, blst_scalar_from_be_bytes,
+    blst_fp2_add, blst_fp2_cneg, blst_fp2_eucl_inverse, blst_fp2_mul, blst_fp2_mul_by_3,
+    blst_fp2_sqr, blst_fp2_sub, blst_fp12, blst_fp12_is_one, blst_map_to_g1, blst_map_to_g2,
+    blst_miller_loop_n, blst_p1, blst_p1_add_or_double_affine, blst_p1_affine,
+    blst_p1_affine_in_g1, blst_p1_affine_is_inf, blst_p1_affine_on_curve, blst_p1_cneg,
+    blst_p1_from_affine, blst_p1_generator, blst_p1_mult, blst_p1_to_affine, blst_p1_uncompress,
+    blst_p1s_mult_pippenger, blst_p1s_mult_pippenger_scratch_sizeof, blst_p2,
+    blst_p2_add_or_double_affine, blst_p2_affine, blst_p2_affine_generator, blst_p2_affine_in_g2,
+    blst_p2_affine_is_inf, blst_p2_affine_on_curve, blst_p2_cneg, blst_p2_from_affine,
+    blst_p2_generator, blst_p2_mult, blst_p2_to_affine, blst_p2_uncompress,
+    blst_p2s_mult_pippenger, blst_p2s_mult_pippenger_scratch_sizeof, blst_scalar,
+    blst_scalar_fr_check, blst_scalar_from_be_bytes, blst_scalar_from_bendian,
 };
+use std::sync::OnceLock;
 
 use crate::provider::CryptoError;
 
@@ -397,9 +401,6 @@ fn read_g2_subgroup(
     Ok(point)
 }
 
-#[cfg(test)]
-use blst::blst_scalar_from_bendian;
-
 /// Test-only: loads a 32-byte big-endian scalar without reducing modulo the
 /// subgroup order. The production MSM path uses [`read_scalar_mod_r`].
 #[cfg(test)]
@@ -655,13 +656,179 @@ pub fn fp2_to_g2(fp2: ([u8; 48], [u8; 48])) -> Result<[u8; 192], CryptoError> {
     Ok(encode_g2(&p2_to_affine(&p)))
 }
 
+// ── EIP-4844 KZG point evaluation (blst) ───────────────────────────────────
+
+/// BLS12-381 scalar field modulus `r` (big-endian), per EIP-4844 `BLS_MODULUS`.
+const BLS_SCALAR_MODULUS_BE: [u8; 32] =
+    hex_literal::hex!("73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000001");
+
+/// Canonical Ethereum Mainnet EIP-4844 trusted setup `[τ]₂` (`g2_monomial[1]`), compressed.
+const KZG_G2_TAU_COMPRESSED: [u8; 96] = hex_literal::hex!(
+    "b5bfd7dd8cdeb128843bc287230af38926187075cbfbefa81009a2ce615ac53d"
+    "2914e5870cb452d2afaaab24f3499f72185cbfee53492714734429b7b38608e2"
+    "3926c911cceceac9a36851477ba4c60b087041de621000edc98edada20c1def2"
+);
+
+struct KzgG2Setup {
+    tau_affine: blst_p2_affine,
+    neg_g2_gen: blst_p2_affine,
+}
+
+fn kzg_g2_setup() -> &'static KzgG2Setup {
+    static SETUP: OnceLock<KzgG2Setup> = OnceLock::new();
+    SETUP.get_or_init(|| {
+        let mut tau_affine = blst_p2_affine::default();
+        // SAFETY: `KZG_G2_TAU_COMPRESSED` is a valid 96-byte compressed G2 point from the
+        // canonical Ethereum EIP-4844 ceremony; `blst_p2_affine_generator()` returns a static
+        // valid generator pointer.
+        let neg_g2_gen = unsafe {
+            let err = blst_p2_uncompress(&mut tau_affine, KZG_G2_TAU_COMPRESSED.as_ptr());
+            assert_eq!(err, BLST_ERROR::BLST_SUCCESS);
+            assert!(blst_p2_affine_in_g2(&tau_affine));
+            let mut neg = *blst_p2_affine_generator();
+            blst_fp2_cneg(&mut neg.y, &neg.y, true);
+            neg
+        };
+        KzgG2Setup {
+            tau_affine,
+            neg_g2_gen,
+        }
+    })
+}
+
+/// Eagerly initializes the single-point EIP-4844 KZG `[τ]₂` G2 setup (`< 0.1 ms`), avoiding any
+/// lazy first-call cost during `POINT_EVALUATION` precompile execution.
+pub fn warm_up_kzg_g2_setup() {
+    std::hint::black_box(kzg_g2_setup());
+}
+
+/// Verifies an EIP-4844 KZG point evaluation proof directly via `blst`:
+/// `e(C - [y]G1, -G2) * e(proof, [τ]₂ - [z]G2) == 1`.
+///
+/// Enforces canonical scalar bounds (`z < r`, `y < r`), Zcash compressed G1 decoding, and
+/// prime-order G1 subgroup checks on both `commitment` and `proof`, matching `c-kzg` and
+/// the EIP-4844 specification bit-for-bit.
+pub fn verify_kzg_proof(
+    z: &[u8; 32],
+    y: &[u8; 32],
+    commitment: &[u8; 48],
+    proof: &[u8; 48],
+) -> Result<(), CryptoError> {
+    if *z >= BLS_SCALAR_MODULUS_BE || *y >= BLS_SCALAR_MODULUS_BE {
+        return Err(CryptoError::InvalidInput("KZG scalar >= BLS modulus"));
+    }
+
+    let setup = kzg_g2_setup();
+
+    // SAFETY: all input slices have exact fixed lengths (32 / 48 bytes) and all blst structs
+    // are properly initialized before being passed by pointer.
+    unsafe {
+        let mut z_scalar = blst_scalar::default();
+        let mut y_scalar = blst_scalar::default();
+        blst_scalar_from_bendian(&mut z_scalar, z.as_ptr());
+        blst_scalar_from_bendian(&mut y_scalar, y.as_ptr());
+        if !blst_scalar_fr_check(&z_scalar) || !blst_scalar_fr_check(&y_scalar) {
+            return Err(CryptoError::InvalidInput("KZG scalar >= BLS modulus"));
+        }
+
+        let mut c_aff = blst_p1_affine::default();
+        if blst_p1_uncompress(&mut c_aff, commitment.as_ptr()) != BLST_ERROR::BLST_SUCCESS {
+            return Err(CryptoError::InvalidPoint("invalid KZG commitment encoding"));
+        }
+        if !blst_p1_affine_in_g1(&c_aff) {
+            return Err(CryptoError::InvalidPoint(
+                "KZG commitment not in G1 subgroup",
+            ));
+        }
+
+        let mut pi_aff = blst_p1_affine::default();
+        if blst_p1_uncompress(&mut pi_aff, proof.as_ptr()) != BLST_ERROR::BLST_SUCCESS {
+            return Err(CryptoError::InvalidPoint("invalid KZG proof encoding"));
+        }
+        if !blst_p1_affine_in_g1(&pi_aff) {
+            return Err(CryptoError::InvalidPoint("KZG proof not in G1 subgroup"));
+        }
+
+        // P = C - [y]G1
+        let p_aff = if is_zero(y) {
+            c_aff
+        } else {
+            let mut y_g1 = blst_p1::default();
+            blst_p1_mult(
+                &mut y_g1,
+                blst_p1_generator(),
+                y_scalar.b.as_ptr(),
+                SCALAR_BITS,
+            );
+            blst_p1_cneg(&mut y_g1, true);
+            let mut p_proj = blst_p1::default();
+            blst_p1_add_or_double_affine(&mut p_proj, &y_g1, &c_aff);
+            let mut out = blst_p1_affine::default();
+            blst_p1_to_affine(&mut out, &p_proj);
+            out
+        };
+
+        // Q = [τ]₂ - [z]G2
+        let q_aff = if is_zero(z) {
+            setup.tau_affine
+        } else {
+            let mut z_g2 = blst_p2::default();
+            blst_p2_mult(
+                &mut z_g2,
+                blst_p2_generator(),
+                z_scalar.b.as_ptr(),
+                SCALAR_BITS,
+            );
+            blst_p2_cneg(&mut z_g2, true);
+            let mut q_proj = blst_p2::default();
+            blst_p2_add_or_double_affine(&mut q_proj, &z_g2, &setup.tau_affine);
+            let mut out = blst_p2_affine::default();
+            blst_p2_to_affine(&mut out, &q_proj);
+            out
+        };
+
+        // Pairing check: e(P, -G2) * e(pi, Q) == 1.
+        // Because G1 and G2 have prime order r and the pairing is non-degenerate, e(A, B) == 1
+        // iff A == O or B == O. Handle infinity explicitly so `blst_miller_loop_n` only sees
+        // non-infinity subgroup points.
+        let p_inf = blst_p1_affine_is_inf(&p_aff);
+        let pi_inf = blst_p1_affine_is_inf(&pi_aff);
+        let q_inf = blst_p2_affine_is_inf(&q_aff);
+        if p_inf {
+            return if pi_inf || q_inf {
+                Ok(())
+            } else {
+                Err(CryptoError::VerificationFailed)
+            };
+        }
+        if pi_inf || q_inf {
+            return Err(CryptoError::VerificationFailed);
+        }
+
+        let g2_ptrs = [
+            &setup.neg_g2_gen as *const blst_p2_affine,
+            &q_aff as *const blst_p2_affine,
+        ];
+        let g1_ptrs = [
+            &p_aff as *const blst_p1_affine,
+            &pi_aff as *const blst_p1_affine,
+        ];
+        let mut acc = blst_fp12::default();
+        blst_miller_loop_n(&mut acc, g2_ptrs.as_ptr(), g1_ptrs.as_ptr(), 2);
+        let mut res = blst_fp12::default();
+        blst_final_exp(&mut res, &acc);
+        if blst_fp12_is_one(&res) {
+            Ok(())
+        } else {
+            Err(CryptoError::VerificationFailed)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use blst::{
-        blst_fp_cneg, blst_fp_sqrt, blst_fp2_cneg, blst_fp2_sqrt, blst_p1_add_or_double_affine,
-        blst_p1_generator, blst_p2_add_or_double_affine, blst_p2_generator,
-    };
+    use blst::{blst_fp_cneg, blst_fp_sqrt, blst_fp2_sqrt};
 
     fn scalar_bytes(seed: u64) -> [u8; 32] {
         let mut s = [0u8; 32];
@@ -1000,5 +1167,178 @@ mod tests {
         // feed identity back as the next point
         let inf = ([0u8; 48], [0u8; 48]);
         assert_eq!(g1_msm(&[(inf, R)]).unwrap(), [0u8; 96]);
+    }
+
+    fn parse_hex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("valid hex"))
+            .collect()
+    }
+
+    /// Cross-checks `bls_blst::verify_kzg_proof` against all 114 official EIP-4844 test vectors
+    /// AND against `kzg-rs` / `c-kzg` (whichever are compiled in) across valid proofs, invalid
+    /// proofs, point-at-infinity, `>= BLS_MODULUS` scalars, bad encodings, and non-subgroup G1.
+    #[test]
+    fn kzg_verify_blst_matches_official_vectors_and_reference_backends() {
+        type KzgVector = (String, [u8; 48], [u8; 32], [u8; 32], [u8; 48], bool);
+        let mut vectors: Vec<KzgVector> = Vec::new();
+
+        // Load the full 114-vector EIP-4844 suite from the workspace.
+        let tsv_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../guest-program-v2/crates/crypto/tests/data/kzg.tsv");
+        let content = std::fs::read_to_string(&tsv_path).expect("read EIP-4844 kzg.tsv");
+        for line in content.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let parts: Vec<&str> = line.split('\t').collect();
+            assert_eq!(parts.len(), 3, "unexpected kzg.tsv format: {line}");
+            let raw = parse_hex(parts[1]);
+            assert_eq!(raw.len(), 160);
+            let commitment: [u8; 48] = raw[0..48].try_into().unwrap();
+            let z: [u8; 32] = raw[48..80].try_into().unwrap();
+            let y: [u8; 32] = raw[80..112].try_into().unwrap();
+            let proof: [u8; 48] = raw[112..160].try_into().unwrap();
+            let expected = match parts[2] {
+                "01" => true,
+                "00" => false,
+                other => panic!("unexpected expected flag: {other}"),
+            };
+            vectors.push((parts[0].to_string(), commitment, z, y, proof, expected));
+        }
+        assert!(
+            vectors.len() >= 100,
+            "expected >= 100 official EIP-4844 vectors, got {}",
+            vectors.len()
+        );
+
+        // Add synthetic edge cases: point-at-infinity, modulus boundaries, non-subgroup G1.
+        let mut inf_g1 = [0u8; 48];
+        inf_g1[0] = 0xc0;
+        let mut inf_g1_bad_sign = [0u8; 48];
+        inf_g1_bad_sign[0] = 0xe0;
+        let zero32 = [0u8; 32];
+        let mut one32 = [0u8; 32];
+        one32[31] = 1;
+        let mut r_plus_1 = BLS_SCALAR_MODULUS_BE;
+        r_plus_1[31] = r_plus_1[31].wrapping_add(1);
+
+        // Compress a genuine on-curve non-subgroup G1 point to verify subgroup rejection.
+        let ns_pt = find_g1_non_subgroup_point(1);
+        let mut ns_compressed = [0u8; 48];
+        // SAFETY: `ns_pt` is an initialized on-curve affine G1 point; `ns_compressed` is 48 bytes.
+        unsafe { blst::blst_p1_affine_compress(ns_compressed.as_mut_ptr(), &ns_pt) };
+
+        vectors.push(("inf_zero_poly".into(), inf_g1, zero32, zero32, inf_g1, true));
+        vectors.push((
+            "inf_bad_sign_bit".into(),
+            inf_g1_bad_sign,
+            zero32,
+            zero32,
+            inf_g1,
+            false,
+        ));
+        vectors.push((
+            "z_eq_modulus".into(),
+            inf_g1,
+            BLS_SCALAR_MODULUS_BE,
+            zero32,
+            inf_g1,
+            false,
+        ));
+        vectors.push((
+            "y_eq_modulus".into(),
+            inf_g1,
+            zero32,
+            BLS_SCALAR_MODULUS_BE,
+            inf_g1,
+            false,
+        ));
+        vectors.push((
+            "z_gt_modulus".into(),
+            inf_g1,
+            r_plus_1,
+            zero32,
+            inf_g1,
+            false,
+        ));
+        vectors.push((
+            "y_max_u256".into(),
+            inf_g1,
+            zero32,
+            [0xff; 32],
+            inf_g1,
+            false,
+        ));
+        vectors.push((
+            "non_subgroup_commitment".into(),
+            ns_compressed,
+            one32,
+            zero32,
+            inf_g1,
+            false,
+        ));
+        vectors.push((
+            "non_subgroup_proof".into(),
+            inf_g1,
+            one32,
+            zero32,
+            ns_compressed,
+            false,
+        ));
+        vectors.push((
+            "p_inf_but_proof_non_inf".into(),
+            inf_g1,
+            one32,
+            zero32,
+            vectors[1].1, // valid non-infinity G1 point as proof when P == O
+            false,
+        ));
+
+        for (name, commitment, z, y, proof, expected) in &vectors {
+            let blst_ok = verify_kzg_proof(z, y, commitment, proof).is_ok();
+            assert_eq!(
+                blst_ok, *expected,
+                "blst KZG mismatch on {name}: got {blst_ok}, expected {expected}"
+            );
+
+            #[cfg(feature = "kzg-rs")]
+            {
+                let kzg_rs_ok = matches!(
+                    kzg_rs::KzgProof::verify_kzg_proof(
+                        &kzg_rs::Bytes48(*commitment),
+                        &kzg_rs::Bytes32(*z),
+                        &kzg_rs::Bytes32(*y),
+                        &kzg_rs::Bytes48(*proof),
+                        &kzg_rs::get_kzg_settings(),
+                    ),
+                    Ok(true)
+                );
+                assert_eq!(
+                    blst_ok, kzg_rs_ok,
+                    "blst vs kzg-rs mismatch on {name}: blst={blst_ok}, kzg-rs={kzg_rs_ok}"
+                );
+            }
+
+            #[cfg(feature = "c-kzg")]
+            {
+                let settings = c_kzg::ethereum_kzg_settings(crate::kzg::KZG_PRECOMPUTE);
+                let c_kzg_ok = matches!(
+                    settings.verify_kzg_proof(
+                        &(*commitment).into(),
+                        &(*z).into(),
+                        &(*y).into(),
+                        &(*proof).into(),
+                    ),
+                    Ok(true)
+                );
+                assert_eq!(
+                    blst_ok, c_kzg_ok,
+                    "blst vs c-kzg mismatch on {name}: blst={blst_ok}, c-kzg={c_kzg_ok}"
+                );
+            }
+        }
     }
 }

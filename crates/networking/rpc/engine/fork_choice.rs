@@ -1,6 +1,6 @@
 use ethrex_blockchain::{
     error::{ChainError, InvalidForkChoice},
-    fork_choice::apply_fork_choice_with_deep_reorg_given_head,
+    fork_choice::apply_fork_choice_with_deep_reorg_given_head_arc_with_deadline,
     payload::{BuildPayloadArgs, create_payload},
 };
 use ethrex_common::{
@@ -15,7 +15,7 @@ use tokio::{
     sync::OwnedMutexGuard,
     time::{Instant, timeout_at},
 };
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::{
     engine::in_flight::{self, InFlightPayloads, InFlightState},
@@ -634,12 +634,10 @@ async fn check_invalid_ancestors(
     };
 
     if let Some(latest_valid_hash) = head_invalid {
-        return Ok(InvalidAncestorsCheck::Invalid(ForkChoiceResponse::from(
-            PayloadStatus::invalid_with(
-                latest_valid_hash,
-                InvalidForkChoice::InvalidAncestor(latest_valid_hash).to_string(),
-            ),
-        )));
+        return Ok(InvalidAncestorsCheck::Invalid(invalid_ancestor_response(
+            storage,
+            latest_valid_hash,
+        )?));
     }
 
     // Check parent block hash in invalid_ancestors (if head block exists)
@@ -650,12 +648,10 @@ async fn check_invalid_ancestors(
         storage
             .set_latest_valid_ancestor(head_block.hash(), latest_valid_hash)
             .await?;
-        return Ok(InvalidAncestorsCheck::Invalid(ForkChoiceResponse::from(
-            PayloadStatus::invalid_with(
-                latest_valid_hash,
-                InvalidForkChoice::InvalidAncestor(latest_valid_hash).to_string(),
-            ),
-        )));
+        return Ok(InvalidAncestorsCheck::Invalid(invalid_ancestor_response(
+            storage,
+            latest_valid_hash,
+        )?));
     }
 
     Ok(InvalidAncestorsCheck::Clear(head_block))
@@ -766,7 +762,21 @@ pub(crate) async fn handle_forkchoice_with_wait_timeout(
     // from the DB, and the later head update can overwrite changes made by the syncer
     // process, corrupting the forkchoice state (see #5547)
     if syncer.sync_mode() == SyncMode::Snap {
-        syncer.sync_to_head(fork_choice_state.head_block_hash);
+        // Serialize sync-target registration behind any detached in-flight storage commit
+        // from a previously cancelled FCU so `sync_to_fcu_head` observes its post-commit epoch,
+        // bounded by `wait_deadline` so RPC callers never exceed the wait budget.
+        match timeout_at(wait_deadline, context.storage.lock_fcu()).await {
+            Ok(_commit_barrier) => {
+                syncer.sync_to_fcu_head(fork_choice_state.head_block_hash);
+            }
+            Err(_) => {
+                debug!(
+                    head = %format!("{:#x}", fork_choice_state.head_block_hash),
+                    ?wait_timeout,
+                    "Timed out waiting for in-flight storage FCU commit during snap sync; returning SYNCING"
+                );
+            }
+        }
         return Ok((None, PayloadStatus::syncing().into()));
     }
 
@@ -774,19 +784,31 @@ pub(crate) async fn handle_forkchoice_with_wait_timeout(
     // only moves the safe or finalized block, or repeats the last one) does not notify it
     // again. A reorg always changes the head's hash, even at the same height.
     let previous_head_hash = context.storage.get_latest_block_header().hash();
-    match apply_fork_choice_with_deep_reorg_given_head(
-        &context.blockchain,
-        fork_choice_state.head_block_hash,
-        head_block,
-        fork_choice_state.safe_block_hash,
-        fork_choice_state.finalized_block_hash,
-    )
-    .await
-    {
+    let (fcu_result, fcu_guard) =
+        match apply_fork_choice_with_deep_reorg_given_head_arc_with_deadline(
+            context.blockchain.clone(),
+            fcu_guard,
+            fork_choice_state.head_block_hash,
+            head_block,
+            fork_choice_state.safe_block_hash,
+            fork_choice_state.finalized_block_hash,
+            Some(wait_deadline),
+        )
+        .await
+        {
+            Ok(pair) => pair,
+            Err(join_err) => {
+                return Err(RpcErr::Internal(format!(
+                    "Forkchoice update failed internally: {join_err}"
+                )));
+            }
+        };
+    match fcu_result {
         Ok(head) => {
             // Fork Choice was succesful, the node is up to date with the current chain.
             // Marked before newHeads goes out, so a subscriber that asks eth_syncing as soon
             // as it hears of the first head already finds the node synced.
+            syncer.clear_superseded_sync_target();
             context.blockchain.set_synced();
             // Always publish a monotonically versioned canonical-head snapshot to warm-start
             // (including on repeated FCU for the already-canonical head) so any out-of-order
@@ -863,83 +885,197 @@ pub(crate) async fn handle_forkchoice_with_wait_timeout(
             ))
         }
         Err(forkchoice_error) => {
-            let forkchoice_response = match forkchoice_error {
-                InvalidForkChoice::NewHeadAlreadyCanonical => {
+            match classify_forkchoice_error(&context.storage, forkchoice_error)? {
+                ForkChoiceErrorAction::ValidAlreadyCanonical => {
                     // execution-apis PR 786: when head references a VALID ancestor of
                     // the latest known finalized block, return VALID + null payloadId
                     // and MUST NOT begin a payload build process. We return `None` for
                     // the head header so the V3/V4 dispatch short-circuits the
-                    // build_payload call.
+                    // build_payload call. (`fcu_epoch` was already bumped under `fcu_lock`
+                    // inside `apply_fork_choice_with_hook`.)
+                    syncer.clear_superseded_sync_target();
                     context.blockchain.set_synced();
                     let (head_ver, head_hdr) = context.storage.canonical_head_snapshot();
                     context
                         .blockchain
                         .notify_canonical_head_advanced(head_ver, head_hdr);
-                    return Ok((
+                    Ok((
                         None,
                         ForkChoiceResponse::from(PayloadStatus::valid_with_hash(
                             fork_choice_state.head_block_hash,
                         )),
-                    ));
-                }
-                InvalidForkChoice::Syncing => {
-                    // Start sync
-                    syncer.sync_to_head(fork_choice_state.head_block_hash);
-                    ForkChoiceResponse::from(PayloadStatus::syncing())
-                }
-                // TODO(#5564): handle arbitrary reorgs
-                InvalidForkChoice::StateNotReachable => {
-                    // We can't reach the head's state from our DB (the nearest
-                    // link block has pruned or not-yet-executed state). Kick off
-                    // a sync toward the head instead of reporting SYNCING while
-                    // sitting idle, which wedges the node: the CL keeps resending
-                    // FCUs we keep ignoring and we never make progress.
-                    // sync_to_head is idempotent (only starts a cycle if the
-                    // syncer is inactive) and mode-agnostic, so this is safe for
-                    // both full and snap clients.
-                    syncer.sync_to_head(fork_choice_state.head_block_hash);
-                    ForkChoiceResponse::from(PayloadStatus::syncing())
-                }
-                // A missing safe/finalized element only reaches this arm when the block it
-                // is compared against (the head, or the safe block) IS present — the checks
-                // run before the head-absent syncing path. So the node is not behind on that
-                // block; an unknown safe/finalized hash against a known head is exactly the
-                // `-38002` case the engine spec mandates (execution-apis, "Unknown
-                // SafeBlockHash"/"Unknown FinalizedBlockHash"). The genuine fell-behind wedge
-                // surfaces as the head-absent `Syncing` path or `StateNotReachable`, not here.
-                InvalidForkChoice::Disconnected(_, _) | InvalidForkChoice::ElementNotFound(_) => {
-                    warn!("Invalid fork choice state. Reason: {:?}", forkchoice_error);
-                    return Err(RpcErr::InvalidForkChoiceState(forkchoice_error.to_string()));
-                }
-                InvalidForkChoice::TooDeepReorg { .. } => {
-                    warn!("Rejecting fork choice update. Reason: {forkchoice_error}");
-                    return Err(RpcErr::TooDeepReorg(forkchoice_error.to_string()));
-                }
-                InvalidForkChoice::InvalidAncestor(last_valid_hash) => {
-                    ForkChoiceResponse::from(PayloadStatus::invalid_with(
-                        last_valid_hash,
-                        InvalidForkChoice::InvalidAncestor(last_valid_hash).to_string(),
                     ))
                 }
-                reason => {
-                    warn!(
-                        "Invalid fork choice payload. Reason: {}",
-                        reason.to_string()
-                    );
-                    let latest_valid_hash = context
-                        .storage
-                        .get_latest_canonical_block_hash()
-                        .await?
-                        .ok_or(RpcErr::Internal(
-                            "Missing latest canonical block".to_owned(),
-                        ))?;
-                    ForkChoiceResponse::from(PayloadStatus::invalid_with(
-                        latest_valid_hash,
-                        reason.to_string(),
-                    ))
+                ForkChoiceErrorAction::StartSync => {
+                    // Serialize sync-target registration behind any detached in-flight storage
+                    // commit from a previously cancelled FCU so `sync_to_fcu_head` captures the
+                    // post-commit `fcu_epoch` instead of being spuriously invalidated when that
+                    // detached commit finishes, bounded by `wait_deadline` so RPC callers stay
+                    // within the wait budget.
+                    match timeout_at(wait_deadline, context.storage.lock_fcu()).await {
+                        Ok(_commit_barrier) => {
+                            // Start sync (idempotent and mode-agnostic) with explicit FCU precedence.
+                            syncer.sync_to_fcu_head(fork_choice_state.head_block_hash);
+                        }
+                        Err(_) => {
+                            debug!(
+                                head = %format!("{:#x}", fork_choice_state.head_block_hash),
+                                ?wait_timeout,
+                                "Timed out waiting for in-flight storage FCU commit before starting sync; returning SYNCING"
+                            );
+                        }
+                    }
+                    Ok((None, ForkChoiceResponse::from(PayloadStatus::syncing())))
                 }
-            };
-            Ok((None, forkchoice_response))
+                ForkChoiceErrorAction::FetchBodies(hashes) => {
+                    syncer.fetch_block_bodies(hashes, fork_choice_state.head_block_hash);
+                    Ok((None, ForkChoiceResponse::from(PayloadStatus::syncing())))
+                }
+                ForkChoiceErrorAction::Respond(forkchoice_response) => {
+                    Ok((None, forkchoice_response))
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+enum ForkChoiceErrorAction {
+    ValidAlreadyCanonical,
+    StartSync,
+    FetchBodies(Vec<H256>),
+    Respond(ForkChoiceResponse),
+}
+
+/// Returns `true` when `header` is a mined pre-merge PoW block (`number > 0` with non-zero
+/// difficulty), normalizing invalid descendants of mined PoW blocks to `0x00..00` per Engine API
+/// `paris.md`.
+///
+/// Note on genesis (height 0): Geth's `eth/catalyst/api.go::invalid` checks `Difficulty != 0`
+/// without a height guard (while Geth's separate forkchoice head-processing logic special-cases
+/// genesis). Ethrex's own Engine API test suite (`crates/networking/rpc/engine/payload.rs` with
+/// `fixtures/genesis/execution-api.json`, which sets `difficulty: 0x20000` on genesis block 0)
+/// requires returning `Some(genesis.hash())` for invalid children of genesis. Keeping
+/// `header.number > 0` preserves that local ethrex genesis contract while normalizing all mined
+/// pre-merge PoW blocks (`number >= 1`) to `0x00..00`.
+fn is_pow_block(header: &BlockHeader) -> bool {
+    header.number > 0 && !header.difficulty.is_zero()
+}
+
+/// Normalizes a candidate `latestValidHash` per Engine API payload-validation rules:
+/// - `0x00..00` stays `Some(H256::zero())`;
+/// - a known mined PoW block header (`number > 0 && difficulty > 0`) maps to `Some(H256::zero())`;
+/// - genesis or a known PoS block header maps to `Some(hash)`;
+/// - an unknown header (not in store) maps to `None` (`latestValidHash: null`).
+pub(crate) fn normalize_latest_valid_hash(
+    storage: &Store,
+    last_valid_hash: H256,
+) -> Result<Option<H256>, RpcErr> {
+    if last_valid_hash.is_zero() {
+        return Ok(Some(H256::zero()));
+    }
+    let Some(header) = storage.get_block_header_by_hash(last_valid_hash)? else {
+        return Ok(None);
+    };
+    if is_pow_block(&header) {
+        Ok(Some(H256::zero()))
+    } else {
+        Ok(Some(last_valid_hash))
+    }
+}
+
+pub(crate) fn invalid_payload_status_with_normalized_ancestor(
+    storage: &Store,
+    last_valid_hash: H256,
+    validation_error: String,
+) -> Result<PayloadStatus, RpcErr> {
+    match normalize_latest_valid_hash(storage, last_valid_hash)? {
+        Some(normalized) => Ok(PayloadStatus::invalid_with(normalized, validation_error)),
+        None => Ok(PayloadStatus::invalid_with_err(&validation_error)),
+    }
+}
+
+fn invalid_ancestor_response(
+    storage: &Store,
+    last_valid_hash: H256,
+) -> Result<ForkChoiceResponse, RpcErr> {
+    let validation_error = InvalidForkChoice::InvalidAncestor(last_valid_hash).to_string();
+    let status = invalid_payload_status_with_normalized_ancestor(
+        storage,
+        last_valid_hash,
+        validation_error,
+    )?;
+    Ok(ForkChoiceResponse::from(status))
+}
+
+/// Exhaustively maps [`InvalidForkChoice`] into an Engine API action or JSON-RPC error.
+///
+/// No wildcard arm is permitted: every variant must explicitly choose between:
+/// - `Err(RpcErr::Internal)` for local storage/I/O failures (NEVER `PayloadStatus::INVALID`),
+/// - `StartSync` (`SYNCING`) for recoverable missing-block/state/ancestor conditions,
+/// - `Err(RpcErr::InvalidForkChoiceState)` / `Err(RpcErr::TooDeepReorg)` for protocol RPC errors,
+/// - `PayloadStatus::INVALID` ONLY for genuine protocol-invalid heads/branches, with exact
+///   `latestValidHash` semantics (normalizing PoW ancestors to `0x00..00` and unknown
+///   ancestors to `null`, never fabricating the unrelated canonical head hash).
+fn classify_forkchoice_error(
+    storage: &Store,
+    forkchoice_error: InvalidForkChoice,
+) -> Result<ForkChoiceErrorAction, RpcErr> {
+    match forkchoice_error {
+        InvalidForkChoice::NewHeadAlreadyCanonical => {
+            Ok(ForkChoiceErrorAction::ValidAlreadyCanonical)
+        }
+        // Recoverable missing-head or unreachable-state conditions: kick off sync toward head
+        // and report SYNCING so the CL retries instead of wedging or rejecting a valid branch.
+        InvalidForkChoice::Syncing | InvalidForkChoice::StateNotReachable => {
+            Ok(ForkChoiceErrorAction::StartSync)
+        }
+        // Branch headers are stored and link to the canonical chain, but bodies needed to replay
+        // it are missing: report SYNCING and fetch those bodies without starting a full sync.
+        InvalidForkChoice::MissingBodies(hashes) => Ok(ForkChoiceErrorAction::FetchBodies(hashes)),
+        // Missing ancestor header (`UnlinkedHead`), transient witness-hold deferral
+        // (`ReorgDeferred`), or unexecuted stored head (`UnexecutedHead`): report SYNCING without
+        // starting a sync cycle (see #7792).
+        InvalidForkChoice::UnlinkedHead
+        | InvalidForkChoice::ReorgDeferred
+        | InvalidForkChoice::UnexecutedHead => Ok(ForkChoiceErrorAction::Respond(
+            ForkChoiceResponse::from(PayloadStatus::syncing()),
+        )),
+        // A missing/unordered/disconnected safe or finalized element against a known head is
+        // the `-38002 Invalid forkchoice state` error mandated by execution-apis.
+        InvalidForkChoice::Disconnected(_, _)
+        | InvalidForkChoice::ElementNotFound(_)
+        | InvalidForkChoice::Unordered => {
+            warn!("Invalid fork choice state. Reason: {:?}", forkchoice_error);
+            Err(RpcErr::InvalidForkChoiceState(forkchoice_error.to_string()))
+        }
+        InvalidForkChoice::TooDeepReorg { .. } => {
+            warn!("Rejecting fork choice update. Reason: {forkchoice_error}");
+            Err(RpcErr::TooDeepReorg(forkchoice_error.to_string()))
+        }
+        // Local storage/DB errors are node-internal failures, NEVER consensus invalidity.
+        InvalidForkChoice::StoreError(store_err) => {
+            error!("Fork choice update failed due to local storage error: {store_err}");
+            Err(RpcErr::Internal(store_err.to_string()))
+        }
+        InvalidForkChoice::InvalidAncestor(last_valid_hash) => Ok(ForkChoiceErrorAction::Respond(
+            invalid_ancestor_response(storage, last_valid_hash)?,
+        )),
+        // Engine API (paris.md): validation failure on a PoW / pre-merge block MUST set
+        // `latestValidHash` to `0x00..00`.
+        InvalidForkChoice::PreMergeBlock => {
+            warn!("Invalid fork choice payload. Reason: {forkchoice_error}");
+            Ok(ForkChoiceErrorAction::Respond(ForkChoiceResponse::from(
+                PayloadStatus::invalid_with(H256::zero(), forkchoice_error.to_string()),
+            )))
+        }
+        // Invalid head without a known valid ancestor on the submitted branch: report INVALID
+        // with `latestValidHash: null` rather than fabricating the unrelated canonical head.
+        InvalidForkChoice::InvalidHeadHash | InvalidForkChoice::InvalidHead => {
+            warn!("Invalid fork choice payload. Reason: {forkchoice_error}");
+            Ok(ForkChoiceErrorAction::Respond(ForkChoiceResponse::from(
+                PayloadStatus::invalid_with_err(&forkchoice_error.to_string()),
+            )))
         }
     }
 }
@@ -2034,6 +2170,13 @@ mod tests {
         );
         let head = block.hash();
         store.add_block(block).await.unwrap();
+        // The block is made up and never executed, so a forkchoice update would not make
+        // it canonical: make it the canonical head directly, as an executed block would be,
+        // and let the update under test confirm it.
+        store
+            .forkchoice_update(vec![(1, head)], 1, head, None, None)
+            .await
+            .unwrap();
         let context = default_context_with_storage(store).await;
         let sender = Address::repeat_byte(0x5e);
         context
@@ -2113,3 +2256,7 @@ mod tests {
         assert!(!context.blockchain.mempool.contains_tx(tx_hash).unwrap());
     }
 }
+
+#[cfg(test)]
+#[path = "fork_choice_soundness_tests.rs"]
+mod fork_choice_soundness_tests;

@@ -758,7 +758,7 @@ impl TypedRpcHandler for CreateAccessListRequest {
                 header
             }
             // The latest block, the default, is the head, whose header is in memory.
-            _ => (*context.storage.get_latest_block_header()).clone(),
+            _ => (*context.storage.try_get_latest_block_header()?).clone(),
         };
         let chain_config = context.storage.get_chain_config();
         let permit = crate::eth::acquire_rpc_evm_permit(

@@ -219,7 +219,22 @@ pub async fn init_l2(
 ) -> eyre::Result<()> {
     raise_fd_limit()?;
     let datadir = opts.node_opts.datadir.clone();
+    if opts.node_opts.storage_backend == Some(crate::cli::StorageBackendArg::Ethrexdb)
+        || std::env::var("ETHREX_STORAGE_BACKEND")
+            .ok()
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("ethrexdb"))
+        || datadir.join("ethrexdb.dat").exists()
+    {
+        return Err(eyre::eyre!(
+            "EthrexDB hybrid backend (`--storage-backend ethrexdb`) is currently supported for L1 nodes only; L2 requires MPT state trie storage for prover witness generation"
+        ));
+    }
     init_datadir(&opts.node_opts.datadir);
+    let _datadir_lock = if cfg!(feature = "l2-sql") || !crate::utils::is_memory_datadir(&datadir) {
+        Some(crate::labs_self_heal::DatadirLock::try_acquire(&datadir)?)
+    } else {
+        None
+    };
 
     let rollup_store_dir = datadir.join("rollup_store");
 
@@ -237,6 +252,11 @@ pub async fn init_l2(
         .map(StoreConfig::with_rocksdb_block_cache_size)
         .unwrap_or_default();
     let store = init_store_with_config(&datadir, genesis.clone(), store_config).await?;
+    if store.is_inline_merkle_v2() {
+        return Err(eyre::eyre!(
+            "EthrexDB hybrid backend is currently supported for L1 nodes only; L2 requires MPT state trie storage for prover witness generation"
+        ));
+    }
     let rollup_store = init_rollup_store(&rollup_store_dir).await;
 
     let operator_fee_config = get_operator_fee_config(&opts.sequencer_opts)?;
@@ -348,19 +368,12 @@ pub async fn init_l2(
         let initiator = RLPxInitiator::spawn(p2p_context.clone());
         let peer_handler = PeerHandler::new(peer_table, initiator);
 
-        // Create SyncManager
-        let syncer = SyncManager::new(
+        let syncer = init_syncer(
+            &opts.node_opts,
             peer_handler.clone(),
-            &opts.node_opts.syncmode,
             cancel_token.clone(),
             blockchain.clone(),
             store.clone(),
-            opts.node_opts.datadir.clone(),
-            // L2 nodes do not backfill L1 historical chain data.
-            BackfillConfig {
-                mode: HistoryChain::Off,
-                tx_index_horizon: 0,
-            },
             tracker.clone(),
         )
         .await;
@@ -533,11 +546,31 @@ pub async fn init_native_rollup_l2(
 
     raise_fd_limit()?;
     let datadir = opts.node_opts.datadir.clone();
+    if opts.node_opts.storage_backend == Some(crate::cli::StorageBackendArg::Ethrexdb)
+        || std::env::var("ETHREX_STORAGE_BACKEND")
+            .ok()
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("ethrexdb"))
+        || datadir.join("ethrexdb.dat").exists()
+    {
+        return Err(eyre::eyre!(
+            "EthrexDB hybrid backend (`--storage-backend ethrexdb`) is currently supported for L1 nodes only; native rollup requires MPT state trie storage for prover witness generation"
+        ));
+    }
     init_datadir(&opts.node_opts.datadir);
+    let _datadir_lock = if cfg!(feature = "l2-sql") || !crate::utils::is_memory_datadir(&datadir) {
+        Some(crate::labs_self_heal::DatadirLock::try_acquire(&datadir)?)
+    } else {
+        None
+    };
 
     let network = get_network(&opts.node_opts);
     let genesis = network.get_genesis()?;
     let store = init_store(&datadir, genesis).await?;
+    if store.is_inline_merkle_v2() {
+        return Err(eyre::eyre!(
+            "EthrexDB hybrid backend is currently supported for L1 nodes only; native rollup requires MPT state trie storage for prover witness generation"
+        ));
+    }
 
     // Native rollup L2 uses BlockchainType::L1 because the whole point of native
     // rollups is that L2 blocks run through an unmodified L1 execution environment
@@ -659,6 +692,34 @@ pub async fn init_native_rollup_l2(
     Ok(())
 }
 
+/// The L2 node's sync manager, set up from the node options like the L1 one,
+/// `--snap-version` included.
+async fn init_syncer(
+    node_opts: &L1Options,
+    peer_handler: PeerHandler,
+    cancel_token: CancellationToken,
+    blockchain: Arc<Blockchain>,
+    store: Store,
+    tracker: TaskTracker,
+) -> SyncManager {
+    SyncManager::new_with_snap_version(
+        peer_handler,
+        &node_opts.syncmode,
+        node_opts.snap_version,
+        cancel_token,
+        blockchain,
+        store,
+        node_opts.datadir.clone(),
+        // L2 nodes do not backfill L1 historical chain data.
+        BackfillConfig {
+            mode: HistoryChain::Off,
+            tx_index_horizon: 0,
+        },
+        tracker,
+    )
+    .await
+}
+
 pub fn get_l1_fee_config(sequencer_opts: &SequencerOptions) -> Option<L1FeeConfig> {
     if sequencer_opts.based {
         // If based is enabled, skip L1 fee configuration
@@ -698,4 +759,64 @@ pub fn get_operator_fee_config(
             None
         };
     Ok(operator_fee_config)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ethrex_p2p::{peer_table::TARGET_PEERS, sync::SnapVersion, types::NetworkConfig};
+    use ethrex_storage::EngineType;
+
+    /// A peer handler whose peer table never gains a peer.
+    fn peerless_handler(store: &Store, blockchain: Arc<Blockchain>) -> PeerHandler {
+        let signer = SecretKey::new(&mut rand::rngs::OsRng);
+        let node = ethrex_p2p::types::Node::new(
+            std::net::Ipv4Addr::LOCALHOST.into(),
+            30303,
+            30303,
+            ethrex_p2p::utils::public_key_from_signing_key(&signer),
+        );
+        let peer_table = PeerTableServer::spawn(node.node_id(), TARGET_PEERS, store.clone());
+        let context = P2PContext::new(
+            node.clone(),
+            NetworkConfig::from_node(&node),
+            TaskTracker::new(),
+            signer,
+            peer_table.clone(),
+            store.clone(),
+            blockchain,
+            "ethrex/l2-syncer-test".into(),
+            None,
+            1000,
+            100.0,
+        )
+        .expect("p2p context");
+        PeerHandler::new(peer_table, RLPxInitiator::spawn(context))
+    }
+
+    /// The L2 sync manager SHALL use the `--snap-version` the node was started
+    /// with, not the default.
+    #[tokio::test]
+    async fn the_l2_syncer_keeps_the_configured_snap_version() {
+        for snap_version in [SnapVersion::Auto, SnapVersion::V1, SnapVersion::V2] {
+            let store = Store::new("", EngineType::InMemory).expect("in-memory store");
+            let blockchain = Arc::new(Blockchain::default_with_store(store.clone()));
+            let node_opts = L1Options {
+                snap_version,
+                ..L1Options::default()
+            };
+
+            let syncer = init_syncer(
+                &node_opts,
+                peerless_handler(&store, blockchain.clone()),
+                CancellationToken::new(),
+                blockchain,
+                store,
+                TaskTracker::new(),
+            )
+            .await;
+
+            assert_eq!(syncer.snap_version(), snap_version);
+        }
+    }
 }

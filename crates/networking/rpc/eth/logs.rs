@@ -4,7 +4,7 @@
 // - Ethereum's reference: https://ethereum.org/en/developers/docs/apis/json-rpc/#eth_newfilter
 use crate::{
     cache::{RpcResultCache, join_json_array, map_each_in_order},
-    eth::block::{ensure_history_retained, ensure_receipts_retained, run_build},
+    eth::block::{ensure_history_retained, ensure_receipts_retained, run_scan},
     response::RpcOutput,
     rpc::{RawRpcHandler, RpcApiContext, RpcHandler},
     types::{
@@ -20,11 +20,17 @@ use ethrex_common::{
 };
 use ethrex_crypto::NativeCrypto;
 use ethrex_storage::{Store, error::StoreError};
-use serde::Deserialize;
+use serde::{
+    Deserialize, Deserializer,
+    de::{DeserializeSeed, IgnoredAny, SeqAccess, Visitor, value::StrDeserializer},
+};
 use serde_json::{Value, value::RawValue};
 use std::{
     collections::{HashMap, HashSet},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
@@ -70,6 +76,193 @@ pub struct LogsFilter {
     /// an absent `topics` field means.
     pub topics: Vec<TopicFilter>,
 }
+/// Maximum number of topic positions in a log filter (EVM `LOG0`..`LOG4` limit).
+pub const MAX_LOG_FILTER_TOPICS: usize = 4;
+
+/// Maximum number of addresses in a single log filter's `address` array.
+pub const MAX_LOG_FILTER_ADDRESSES: usize = 1024;
+
+/// Maximum number of alternatives in a single topic position of a log filter.
+pub const MAX_LOG_FILTER_TOPICS_PER_POSITION: usize = 1024;
+
+const EXCEED_MAX_ADDRESSES_ERR: &str = "ethrex:exceed_max_addresses";
+const EXCEED_MAX_TOPICS_ERR: &str = "ethrex:exceed_max_topic_positions";
+const EXCEED_MAX_TOPICS_PER_POSITION_ERR: &str = "ethrex:exceed_max_topic_alternatives";
+
+fn parse_address_filter(raw: &str) -> Result<Option<AddressFilter>, RpcErr> {
+    struct BoundedAddressVisitor;
+
+    impl<'de> Visitor<'de> for BoundedAddressVisitor {
+        type Value = Option<AddressFilter>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("null, an address string, or an array of address strings")
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            let addr = H160::deserialize(StrDeserializer::<E>::new(v))?;
+            Ok(Some(AddressFilter::Single(addr)))
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut addresses = Vec::new();
+            loop {
+                if addresses.len() == MAX_LOG_FILTER_ADDRESSES {
+                    if seq.next_element::<IgnoredAny>()?.is_some() {
+                        return Err(serde::de::Error::custom(EXCEED_MAX_ADDRESSES_ERR));
+                    }
+                    break;
+                }
+                match seq.next_element::<H160>()? {
+                    Some(addr) => addresses.push(addr),
+                    None => break,
+                }
+            }
+            Ok(Some(AddressFilter::Many(addresses)))
+        }
+    }
+
+    let mut deserializer = serde_json::Deserializer::from_str(raw);
+    let parsed = deserializer
+        .deserialize_any(BoundedAddressVisitor)
+        .and_then(|value| deserializer.end().map(|()| value));
+    match parsed {
+        Ok(filter) => Ok(filter),
+        Err(err) if err.to_string().starts_with(EXCEED_MAX_ADDRESSES_ERR) => Err(
+            RpcErr::BadParams(format!("exceed max addresses ({MAX_LOG_FILTER_ADDRESSES})")),
+        ),
+        Err(_) => Err(RpcErr::WrongParam("address".to_string())),
+    }
+}
+
+fn parse_topics_filter(raw: &str) -> Result<Option<Vec<TopicFilter>>, RpcErr> {
+    struct BoundedTopicPosition;
+
+    impl<'de> DeserializeSeed<'de> for BoundedTopicPosition {
+        type Value = TopicFilter;
+
+        fn deserialize<D: Deserializer<'de>>(
+            self,
+            deserializer: D,
+        ) -> Result<Self::Value, D::Error> {
+            deserializer.deserialize_any(BoundedTopicPositionVisitor)
+        }
+    }
+
+    struct BoundedTopicPositionVisitor;
+
+    impl<'de> Visitor<'de> for BoundedTopicPositionVisitor {
+        type Value = TopicFilter;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("null, a topic hash, or an array of topic hashes/nulls")
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(TopicFilter::Topic(None))
+        }
+
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            let topic = H256::deserialize(StrDeserializer::<E>::new(v))?;
+            Ok(TopicFilter::Topic(Some(topic)))
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut alternatives = Vec::new();
+            let mut count = 0usize;
+            let mut has_wildcard = false;
+            loop {
+                if count == MAX_LOG_FILTER_TOPICS_PER_POSITION {
+                    if seq.next_element::<IgnoredAny>()?.is_some() {
+                        return Err(serde::de::Error::custom(EXCEED_MAX_TOPICS_PER_POSITION_ERR));
+                    }
+                    break;
+                }
+                match seq.next_element::<Option<H256>>()? {
+                    Some(Some(hash)) => {
+                        count += 1;
+                        if !has_wildcard {
+                            alternatives.push(Some(hash));
+                        }
+                    }
+                    Some(None) => {
+                        count += 1;
+                        if !has_wildcard {
+                            // Canonicalize any OR-set containing `null` to a single wildcard
+                            // immediately on parse to prevent RAM amplification.
+                            has_wildcard = true;
+                            alternatives.clear();
+                            alternatives.shrink_to_fit();
+                        }
+                    }
+                    None => break,
+                }
+            }
+            if has_wildcard {
+                Ok(TopicFilter::Topic(None))
+            } else {
+                Ok(TopicFilter::Topics(alternatives))
+            }
+        }
+    }
+
+    struct BoundedTopicsVisitor;
+
+    impl<'de> Visitor<'de> for BoundedTopicsVisitor {
+        type Value = Option<Vec<TopicFilter>>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("null or an array of topic filters")
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut topics = Vec::with_capacity(MAX_LOG_FILTER_TOPICS);
+            loop {
+                if topics.len() == MAX_LOG_FILTER_TOPICS {
+                    if seq.next_element::<IgnoredAny>()?.is_some() {
+                        return Err(serde::de::Error::custom(EXCEED_MAX_TOPICS_ERR));
+                    }
+                    break;
+                }
+                match seq.next_element_seed(BoundedTopicPosition)? {
+                    Some(topic) => topics.push(topic),
+                    None => break,
+                }
+            }
+            Ok(Some(topics))
+        }
+    }
+
+    let mut deserializer = serde_json::Deserializer::from_str(raw);
+    let parsed = deserializer
+        .deserialize_any(BoundedTopicsVisitor)
+        .and_then(|value| deserializer.end().map(|()| value));
+    match parsed {
+        Ok(topics) => Ok(topics),
+        Err(err) if err.to_string().starts_with(EXCEED_MAX_TOPICS_ERR) => {
+            Err(RpcErr::BadParams("exceed max topics".to_string()))
+        }
+        Err(err)
+            if err
+                .to_string()
+                .starts_with(EXCEED_MAX_TOPICS_PER_POSITION_ERR) =>
+        {
+            Err(RpcErr::BadParams(format!(
+                "exceed max topics per search position ({MAX_LOG_FILTER_TOPICS_PER_POSITION})"
+            )))
+        }
+        Err(_) => Err(RpcErr::WrongParam("topics".to_string())),
+    }
+}
+
 impl RpcHandler for LogsFilter {
     fn parse(params: &Option<Vec<Box<RawValue>>>) -> Result<LogsFilter, RpcErr> {
         match params.as_deref() {
@@ -90,12 +283,7 @@ impl RpcHandler for LogsFilter {
                     .unwrap_or(BlockIdentifier::Tag(BlockTag::Latest));
                 let address_filters = param
                     .get("address")
-                    .map(|address| {
-                        match serde_json::from_str::<Option<AddressFilter>>(address.get()) {
-                            Ok(filters) => Ok(filters),
-                            _ => Err(RpcErr::WrongParam("address".to_string())),
-                        }
-                    })
+                    .map(|address| parse_address_filter(address.get()))
                     .transpose()?
                     .flatten();
                 let block_hash = param
@@ -111,12 +299,7 @@ impl RpcHandler for LogsFilter {
                 // absent `topics` means "match any topic" rather than an error.
                 let topics_filters = param
                     .get("topics")
-                    .map(|topics| {
-                        match serde_json::from_str::<Option<Vec<TopicFilter>>>(topics.get()) {
-                            Ok(filters) => Ok(filters),
-                            _ => Err(RpcErr::WrongParam("topics".to_string())),
-                        }
-                    })
+                    .map(|topics| parse_topics_filter(topics.get()))
                     .transpose()?
                     .flatten();
                 // The spec models the filter as one of two shapes: a block range,
@@ -211,7 +394,7 @@ impl RawRpcHandler for LogsFilter {
         )
         .await?;
         let inline = logs.len() < MIN_OFFLOADED_LOGS;
-        run_build(&context, inline, move || {
+        run_scan(&context, inline, move || {
             serialize_logs(&logs)
                 .map(|json| RpcOutput::Raw(json.into()))
                 .map_err(|error| {
@@ -332,6 +515,12 @@ impl LogQueryLimits {
         }
     }
 
+    /// Work budget free now.
+    #[cfg(test)]
+    fn available_work_budget(&self) -> usize {
+        self.work_budget.available_permits()
+    }
+
     /// Takes the query's work from the budget for as long as the returned permit lives.
     /// Light queries take nothing. Fails at once when the budget has no room, instead of
     /// queueing.
@@ -447,6 +636,47 @@ impl LogQueryWork {
     }
 }
 
+/// What a log query holds while its scans run: its share of the work budget, when it takes
+/// one, and whether the query was dropped. Every blocking scan task the query starts holds
+/// it too, so the share goes back to the budget only once the query and its last scan task
+/// have ended.
+struct LogQueryReservation {
+    _work: Option<OwnedSemaphorePermit>,
+    cancelled: AtomicBool,
+}
+
+impl LogQueryReservation {
+    /// Whether the query was dropped, so its scans can stop.
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
+    }
+}
+
+/// A log query's hold on its [`LogQueryReservation`]. Dropping it, as dropping the query
+/// does, tells the query's scans still running to stop before their next block run or
+/// group of blocks read in parallel.
+struct LogQueryHold(Arc<LogQueryReservation>);
+
+impl LogQueryHold {
+    fn new(work: Option<OwnedSemaphorePermit>) -> Self {
+        Self(Arc::new(LogQueryReservation {
+            _work: work,
+            cancelled: AtomicBool::new(false),
+        }))
+    }
+
+    /// A share of the reservation, for a scan task to hold until it ends.
+    fn reservation(&self) -> Arc<LogQueryReservation> {
+        Arc::clone(&self.0)
+    }
+}
+
+impl Drop for LogQueryHold {
+    fn drop(&mut self) {
+        self.0.cancelled.store(true, Ordering::Relaxed);
+    }
+}
+
 impl LogsFilter {
     /// The filter's addresses, without repeats; empty when it has none.
     fn address_set(&self) -> HashSet<&H160> {
@@ -467,7 +697,7 @@ pub(crate) async fn fetch_logs_with_filter(
 }
 
 /// [`fetch_logs_with_filter`] with `result_cache`, when given: each of its blocking scan
-/// tasks started once a build permit of it is free, and the blocks' log headers and logs
+/// tasks started once a scan permit of it is free, and the blocks' log headers and logs
 /// read from it and kept there.
 async fn fetch_logs(
     filter: &LogsFilter,
@@ -476,10 +706,6 @@ async fn fetch_logs(
     result_cache: Option<&Arc<RpcResultCache>>,
 ) -> Result<Vec<RpcLog>, RpcErr> {
     let address_filter = filter.address_set();
-    // Derive the filter's address/topic blooms once, up front, so the per-block
-    // header-bloom check below is a cheap bit-subset test instead of re-hashing
-    // every address and topic for each block in the range.
-    let scan_filter = Arc::new(LogScanFilter::new(&address_filter, &filter.topics));
 
     let mut logs: Vec<RpcLog> = Vec::new();
     match filter.block_hash {
@@ -491,15 +717,20 @@ async fn fetch_logs(
                 })?;
             let work = LogQueryWork::new(1, &address_filter, &filter.topics);
             limits.check_work(&work)?;
-            let _reservation = limits.reserve(&work)?;
+            let hold = LogQueryHold::new(limits.reserve(&work)?);
             // Before the bloom check, as geth and reth do.
             ensure_history_retained(&storage, block_header.number).await?;
+            // Derived once the query is accepted: the address and topic blooms make the
+            // header-bloom check a cheap bit-subset test.
+            let scan_filter = Arc::new(LogScanFilter::new(&address_filter, &filter.topics));
             if scan_filter.bloom.matches(&block_header.logs_bloom) {
                 let block_num = block_header.number;
                 let block = LogBlock::of(&block_header);
                 let (reader, scan_filter) = (storage.clone(), scan_filter.clone());
                 let cache = result_cache.cloned();
+                let reservation = hold.reservation();
                 let scanned = run_scan_task(result_cache, move || {
+                    let _reservation = reservation;
                     scan_block_logs(&reader, &block, &scan_filter, cache.as_deref())
                 })
                 .await?;
@@ -545,14 +776,25 @@ async fn fetch_logs(
             limits.check_block_range(from, to)?;
             let work = LogQueryWork::new(to - from + 1, &address_filter, &filter.topics);
             limits.check_work(&work)?;
-            let _reservation = limits.reserve(&work)?;
+            let hold = LogQueryHold::new(limits.reserve(&work)?);
             // Before the scan, so the answer does not depend on the blooms, as in reth.
             ensure_history_retained(&storage, from).await?;
+            // Derived once the query is accepted: the address and topic blooms make each
+            // block's header-bloom check a cheap bit-subset test.
+            let scan_filter = Arc::new(LogScanFilter::new(&address_filter, &filter.topics));
             // A single block cannot be split any further, so it is exempt from the cap on
             // results, as in reth.
             let max_logs = limits.max_logs_per_response.filter(|_| from != to);
-            let (range_logs, last_complete) =
-                scan_block_range(&storage, &scan_filter, from, to, max_logs, result_cache).await?;
+            let (range_logs, last_complete) = scan_block_range(
+                &storage,
+                &scan_filter,
+                from,
+                to,
+                max_logs,
+                result_cache,
+                &hold,
+            )
+            .await?;
             if let Some(max) = max_logs
                 && last_complete < to
             {
@@ -585,14 +827,14 @@ pub(crate) async fn fetch_logs_for_poll(
         return Ok((Vec::new(), to));
     }
     let address_filter = filter.address_set();
-    let scan_filter = Arc::new(LogScanFilter::new(&address_filter, &filter.topics));
     let blocks = limits.max_blocks_within_limits(&address_filter, &filter.topics);
     let to = to.min(from.saturating_add(blocks - 1));
     let work = LogQueryWork::new(to - from + 1, &address_filter, &filter.topics);
     // `eth_newFilter` accepts only filters that can scan one block within the work limit,
     // so this holds for any filter it registered.
     limits.check_work(&work)?;
-    let _reservation = limits.reserve(&work)?;
+    let hold = LogQueryHold::new(limits.reserve(&work)?);
+    let scan_filter = Arc::new(LogScanFilter::new(&address_filter, &filter.topics));
     scan_block_range(
         &storage,
         &scan_filter,
@@ -600,6 +842,7 @@ pub(crate) async fn fetch_logs_for_poll(
         to,
         limits.max_logs_per_response,
         None,
+        &hold,
     )
     .await
 }
@@ -624,7 +867,7 @@ const PARALLEL_SCAN_MIN_BLOCKS: usize = 2;
 /// be split.
 ///
 /// The range is read in chunks of [`HEADER_CHUNK_SIZE`] blocks, each on a blocking thread
-/// that, with `result_cache`, first waits for a build permit, held until the chunk is done,
+/// that, with `result_cache`, first waits for a scan permit, held until the chunk is done,
 /// and reads the log headers and logs kept there before the store, keeping what it reads
 /// (see [`ChunkScan::matching_blocks`] and [`scan_block_logs`]). A
 /// chunk's headers are read and checked against the filter's bloom, in parallel on the RPC
@@ -640,6 +883,7 @@ async fn scan_block_range(
     to: BlockNumber,
     max_logs: Option<usize>,
     result_cache: Option<&Arc<RpcResultCache>>,
+    hold: &LogQueryHold,
 ) -> Result<(Vec<RpcLog>, BlockNumber), RpcErr> {
     let mut logs = Vec::new();
     let mut chunk_start = from;
@@ -653,6 +897,7 @@ async fn scan_block_range(
             start: chunk_start,
             end: chunk_end,
             max_logs,
+            reservation: hold.reservation(),
         };
         let (scanned, end) = run_scan_task(result_cache, move || chunk.run(logs)).await?;
         logs = scanned;
@@ -669,18 +914,22 @@ async fn scan_block_range(
     Ok((logs, to))
 }
 
-/// Runs `scan` on a blocking thread, once a build permit of `builds` is free when given.
+/// Runs `scan` on a blocking thread, once a scan permit of `scans` is free when given. The
+/// thread holds the permit until `scan` ends, even once the returned future is dropped.
 async fn run_scan_task<T: Send + 'static>(
-    builds: Option<&Arc<RpcResultCache>>,
+    scans: Option<&Arc<RpcResultCache>>,
     scan: impl FnOnce() -> Result<T, RpcErr> + Send + 'static,
 ) -> Result<T, RpcErr> {
-    let _permit = match builds {
-        Some(builds) => Some(builds.build_permit().await?),
+    let permit = match scans {
+        Some(scans) => Some(scans.scan_permit().await?),
         None => None,
     };
-    tokio::task::spawn_blocking(scan)
-        .await
-        .map_err(|error| RpcErr::Internal(format!("Log scan task failed: {error}")))?
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        scan()
+    })
+    .await
+    .map_err(|error| RpcErr::Internal(format!("Log scan task failed: {error}")))?
 }
 
 /// What a log scan matches blocks and logs against, shared with the blocking threads that
@@ -791,6 +1040,10 @@ struct ChunkScan {
     start: BlockNumber,
     end: BlockNumber,
     max_logs: Option<usize>,
+    /// The query's reservation, held until the chunk is done, and whether the query was
+    /// dropped, in which case the chunk stops before its next block run or group of blocks
+    /// read in parallel.
+    reservation: Arc<LogQueryReservation>,
 }
 
 /// Where a chunk's scan ended.
@@ -801,6 +1054,11 @@ enum ChunkEnd {
     Cut(BlockNumber),
     /// A block's body or receipts are not stored.
     Missing(MissingBlockData),
+}
+
+/// The error of a scan whose query was dropped, which no one reads.
+fn log_query_cancelled() -> RpcErr {
+    RpcErr::Internal("Log query cancelled".to_string())
 }
 
 /// What a block whose logs a scan needs is missing.
@@ -847,8 +1105,15 @@ impl ChunkScan {
                 )
             })
             .collect();
-        let checked =
-            map_each_in_order(&runs, 2, |&(first, last)| self.matching_blocks(first, last));
+        let checked = map_each_in_order(&runs, 2, |&(first, last)| {
+            if self.reservation.is_cancelled() {
+                return Ok((Vec::new(), None));
+            }
+            self.matching_blocks(first, last)
+        });
+        if self.reservation.is_cancelled() {
+            return Err(log_query_cancelled());
+        }
         // Each run stops at its first missing header, so the first one reported, in block
         // order, is the first missing in the chunk.
         let mut matching = Vec::new();
@@ -862,6 +1127,9 @@ impl ChunkScan {
             }
         }
         for wave in matching.chunks(LOG_SCAN_WAVE_BLOCKS) {
+            if self.reservation.is_cancelled() {
+                return Err(log_query_cancelled());
+            }
             let scanned = map_each_in_order(wave, PARALLEL_SCAN_MIN_BLOCKS, |block| {
                 scan_block_logs(&self.storage, block, &self.filter, self.cache.as_deref())
             });
@@ -2306,6 +2574,84 @@ mod tests {
         store_with_blocks(&chain).await
     }
 
+    /// A log query dropped while its scan task runs SHALL keep its scan permit and its share
+    /// of the work budget until that task ends, and the task SHALL see that the query was
+    /// dropped.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dropped_log_query_holds_its_permit_and_budget_until_its_scan_ends() {
+        use std::time::{Duration, Instant};
+        let cache = Arc::new(RpcResultCache::default());
+        let limits = LogQueryLimits::new(0, 0, 0, 1_000_000);
+        // A query with no filter over this many blocks takes the whole budget.
+        let work = LogQueryWork::new(100_000, &HashSet::new(), &[]);
+        let hold = LogQueryHold::new(limits.reserve(&work).unwrap());
+        let reservation = hold.reservation();
+        let scans = cache.available_scan_permits();
+        assert_eq!(limits.available_work_budget(), 0);
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+        let query = tokio::spawn({
+            let cache = cache.clone();
+            async move {
+                let _hold = hold;
+                run_scan_task(Some(&cache), move || {
+                    entered_tx.send(()).unwrap();
+                    let _ = release_rx.recv();
+                    seen_tx.send(reservation.is_cancelled()).unwrap();
+                    drop(reservation);
+                    Ok(())
+                })
+                .await
+            }
+        });
+        tokio::task::spawn_blocking(move || entered_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        query.abort();
+        assert!(query.await.unwrap_err().is_cancelled());
+        assert_eq!(cache.available_scan_permits(), scans - 1, "permit kept");
+        assert_eq!(limits.available_work_budget(), 0, "budget kept");
+
+        release_tx.send(()).unwrap();
+        assert!(
+            seen_rx.recv().unwrap(),
+            "the scan sees the query was dropped"
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while cache.available_scan_permits() != scans || limits.available_work_budget() == 0 {
+            assert!(Instant::now() < deadline, "the permit and budget come back");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(limits.available_work_budget(), 1_000_000);
+    }
+
+    /// A chunk whose query was dropped SHALL stop before reading anything.
+    #[tokio::test]
+    async fn a_chunk_of_a_dropped_query_stops_before_reading() {
+        let storage = store_with_one_log_per_block(4).await;
+        let hold = LogQueryHold::new(None);
+        let reservation = hold.reservation();
+        drop(hold);
+        let chunk = ChunkScan {
+            storage,
+            filter: Arc::new(LogScanFilter::new(&HashSet::new(), &[])),
+            cache: None,
+            range_start: 0,
+            start: 0,
+            end: 4,
+            max_logs: None,
+            reservation,
+        };
+        match chunk.run(Vec::new()) {
+            Err(RpcErr::Internal(message)) => assert_eq!(message, "Log query cancelled"),
+            Err(other) => panic!("expected the scan to stop, got {other:?}"),
+            Ok(_) => panic!("expected the scan to stop"),
+        }
+    }
+
     #[tokio::test]
     async fn get_logs_rejects_ranges_over_the_block_limit() {
         let storage = store_with_one_log_per_block(15).await;
@@ -2551,7 +2897,8 @@ mod tests {
         );
     }
 
-    /// A query dropped mid-scan (the client went away) gives its work back.
+    /// A query dropped mid-scan (the client went away) gives its work back, once the chunk
+    /// scan it left running stops, which the dropped query tells it to do.
     #[tokio::test]
     async fn get_logs_work_budget_is_released_when_a_query_is_dropped() {
         let storage = store_with_one_log_per_block(1_500).await;
@@ -2571,7 +2918,14 @@ mod tests {
         assert!(limits.work_budget.available_permits() < budget as usize);
 
         drop(scan);
-        assert_eq!(limits.work_budget.available_permits(), budget as usize);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while limits.work_budget.available_permits() != budget as usize {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the work comes back once the scan stops"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
     }
 
     fn rpc_call(method: &str, params: Value) -> crate::utils::RpcRequest {
@@ -2743,9 +3097,19 @@ mod tests {
         let storage = store_with_one_log_per_block(5).await;
         let mut context = default_context_with_storage(storage).await;
         context.log_query_limits = work_limits(DEFAULT_MAX_LOG_QUERY_WORK, 20_000);
-        // 3,000 addresses over 5 blocks is 15,000 units of work, too heavy to skip the
-        // budget.
-        watch_from_genesis(&context, json!({"address": address_list(1, 3_000)}));
+        // 1,000 addresses x 3 topics over 5 blocks is 15,000 units of work, too heavy to skip the
+        // budget while staying within `MAX_LOG_FILTER_ADDRESSES`.
+        watch_from_genesis(
+            &context,
+            json!({
+                "address": address_list(1, 1_000),
+                "topics": [[
+                    format!("{:#x}", topic(1)),
+                    format!("{:#x}", topic(2)),
+                    format!("{:#x}", topic(3)),
+                ]],
+            }),
+        );
 
         let held = context
             .log_query_limits
@@ -3187,7 +3551,7 @@ mod tests {
     type ScanOutcome = Result<(Vec<RpcLog>, BlockNumber), String>;
 
     /// Scans `from..=to` for `filter` (a JSON filter object) under `max_logs` one block at
-    /// a time and in parallel, the parallel scan with build permits when `with_permits`,
+    /// a time and in parallel, the parallel scan with scan permits when `with_permits`,
     /// asserts that both answer alike, logs, last block covered and errors included, and
     /// returns the answer.
     async fn assert_scans_match(
@@ -3201,7 +3565,7 @@ mod tests {
         assert_scans_match_with(storage, filter, range, max_logs, cache.as_ref()).await
     }
 
-    /// [`assert_scans_match`], the parallel scan with `cache`'s build permits and its log
+    /// [`assert_scans_match`], the parallel scan with `cache`'s scan permits and its log
     /// headers and logs when given.
     async fn assert_scans_match_with(
         storage: &Store,
@@ -3226,7 +3590,8 @@ mod tests {
         .await
         .map_err(|error| format!("{error:?}"));
         let scan_filter = Arc::new(LogScanFilter::new(&addresses, &parsed.topics));
-        let parallel = scan_block_range(storage, &scan_filter, from, to, max_logs, cache)
+        let hold = LogQueryHold::new(None);
+        let parallel = scan_block_range(storage, &scan_filter, from, to, max_logs, cache, &hold)
             .await
             .map_err(|error| format!("{error:?}"));
         let shape = |outcome: &ScanOutcome| {
@@ -3284,7 +3649,7 @@ mod tests {
         assert_eq!(last, 299);
         let blocks: HashSet<u64> = logs.iter().map(|log| log.block_number).collect();
         assert!(blocks.len() > 2 * LOG_SCAN_WAVE_BLOCKS, "{}", blocks.len());
-        // A cut in a later wave, with build permits.
+        // A cut in a later wave, with scan permits.
         let (logs, last) = assert_scans_match(&storage, &json!({}), (0, 299), Some(400), true)
             .await
             .unwrap();
@@ -3705,5 +4070,62 @@ mod tests {
                 assert!(accepted > 0, "{filter} accepts no log");
             }
         }
+    }
+
+    #[test]
+    fn logs_filter_parse_canonicalizes_wildcard_topics_and_enforces_caps() {
+        // Wildcard topic arrays containing `null` must canonicalize immediately to Topic(None).
+        let wildcard_only = json!({
+            "topics": [vec![Value::Null; 256], [format!("{:#x}", topic(1)), Value::Null]]
+        });
+        let parsed =
+            LogsFilter::parse(&crate::test_utils::raw_params(&Some(vec![wildcard_only]))).unwrap();
+        assert_eq!(
+            parsed.topics,
+            vec![TopicFilter::Topic(None), TopicFilter::Topic(None)]
+        );
+
+        // Exactly 4 topic positions is allowed; 5 topic positions is rejected.
+        let four_topics = json!({"topics": [null, null, null, null]});
+        assert_eq!(
+            LogsFilter::parse(&crate::test_utils::raw_params(&Some(vec![four_topics])))
+                .unwrap()
+                .topics
+                .len(),
+            MAX_LOG_FILTER_TOPICS
+        );
+        let five_topics = json!({"topics": [null, null, null, null, null]});
+        assert!(matches!(
+            LogsFilter::parse(&crate::test_utils::raw_params(&Some(vec![five_topics]))),
+            Err(RpcErr::BadParams(msg)) if msg == "exceed max topics"
+        ));
+
+        // Oversized address array (> MAX_LOG_FILTER_ADDRESSES) is rejected.
+        let max_addrs = json!({"address": address_list(1, MAX_LOG_FILTER_ADDRESSES as u64)});
+        assert!(LogsFilter::parse(&crate::test_utils::raw_params(&Some(vec![max_addrs]))).is_ok());
+        let too_many_addrs =
+            json!({"address": address_list(1, MAX_LOG_FILTER_ADDRESSES as u64 + 1)});
+        assert!(matches!(
+            LogsFilter::parse(&crate::test_utils::raw_params(&Some(vec![too_many_addrs]))),
+            Err(RpcErr::BadParams(msg)) if msg.contains("exceed max addresses")
+        ));
+
+        // Oversized per-position topic array (> MAX_LOG_FILTER_TOPICS_PER_POSITION) is rejected,
+        // including all-null arrays, with the per-position error message.
+        let too_many_nulls =
+            json!({"topics": [vec![Value::Null; MAX_LOG_FILTER_TOPICS_PER_POSITION + 1]]});
+        assert!(matches!(
+            LogsFilter::parse(&crate::test_utils::raw_params(&Some(vec![too_many_nulls]))),
+            Err(RpcErr::BadParams(msg)) if msg.contains("exceed max topics per search position")
+        ));
+        let too_many_hashes = json!({
+            "topics": [(0..=MAX_LOG_FILTER_TOPICS_PER_POSITION)
+                .map(|i| format!("{:#x}", topic(i as u64)))
+                .collect::<Vec<_>>()]
+        });
+        assert!(matches!(
+            LogsFilter::parse(&crate::test_utils::raw_params(&Some(vec![too_many_hashes]))),
+            Err(RpcErr::BadParams(msg)) if msg.contains("exceed max topics per search position")
+        ));
     }
 }

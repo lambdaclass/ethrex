@@ -815,8 +815,10 @@ fn build_post_output(
         modified = true;
     }
 
+    let dirty_index = build_dirty_baseline_index(post_account);
     for (key, post_val) in &post_account.storage {
-        let pre_val = pre_storage_value(addr, key, pre_snapshot, db).unwrap_or_default();
+        let pre_val = pre_storage_value(addr, key, pre_snapshot, db, dirty_index.as_ref())
+            .unwrap_or_default();
         if pre_val == *post_val {
             continue;
         }
@@ -830,18 +832,50 @@ fn build_post_output(
     Ok(modified.then_some(state))
 }
 
+/// Builds an O(1) lookup map for accounts with >16 dirty slots so prestate tracing never
+/// degrades to O(N^2) scanning `AccountStorage::dirty_slots()` (seeded against contract-chosen keys).
+fn build_dirty_baseline_index(
+    account: &LevmAccount,
+) -> Option<ethrex_common::seeded_hash::SeededHashMap<H256, U256>> {
+    let dirty = account.storage.dirty_slots();
+    if dirty.len() <= 16 {
+        return None;
+    }
+    let mut map = ethrex_common::seeded_hash::SeededHashMap::with_capacity_and_hasher(
+        dirty.len(),
+        Default::default(),
+    );
+    for &(k, v) in dirty {
+        map.insert(k, v);
+    }
+    Some(map)
+}
+
 /// Resolves the pre-tx value of `slot` for `addr`. Slots accessed in earlier txs are in
-/// `pre_snapshot`; slots first loaded in this tx live only in `initial_accounts_state`.
+/// `pre_snapshot`; slots first loaded in this tx have their pre-flush baseline in
+/// `current_accounts_state` (via `dirty_index` or `AccountStorage::pre_flush_value`), with a
+/// fallback to `initial_accounts_state` for pre-seeded/destroyed accounts.
 fn pre_storage_value(
     addr: Address,
     slot: &H256,
     pre_snapshot: &CacheDB,
     db: &GeneralizedDatabase,
+    dirty_index: Option<&ethrex_common::seeded_hash::SeededHashMap<H256, U256>>,
 ) -> Option<U256> {
     if let Some(account) = pre_snapshot.get(&addr)
         && let Some(value) = account.storage.get(slot)
     {
         return Some(*value);
+    }
+    if let Some(idx) = dirty_index
+        && let Some(&baseline) = idx.get(slot)
+    {
+        return Some(baseline);
+    }
+    if let Some(account) = db.current_accounts_state.get(&addr)
+        && let Some(value) = account.storage.pre_flush_value(slot)
+    {
+        return Some(value);
     }
     db.initial_accounts_state
         .get(&addr)
@@ -865,22 +899,19 @@ fn build_pre_state_map(
     for (addr, pre_account, post_account) in find_touched_accounts(pre_snapshot, post_cache, db) {
         let mut state = build_account_output(pre_account, db)?;
 
-        // For already-cached accounts, the pre-tx values of slots first loaded in this
-        // tx live in `initial_accounts_state` rather than in `pre_snapshot`. Newly-accessed
-        // accounts already have those values via `pre_account` (which comes from
-        // `initial_accounts_state` in `find_touched_accounts`).
-        if pre_snapshot.contains_key(&addr)
-            && let Some(initial) = db.initial_accounts_state.get(&addr)
-        {
-            for (k, v) in &initial.storage {
-                state
-                    .storage
-                    .entry(*k)
-                    .or_insert_with(|| H256::from_uint(v));
+        // For slots first loaded in this tx (not present in `pre_snapshot`, or accounts
+        // first accessed in this tx whose `initial_accounts_state.storage` is empty),
+        // resolve each slot's pre-tx value from `post_account.storage.pre_flush_value`
+        // (falling back to `initial_accounts_state`).
+        let pre_cached_storage = pre_snapshot.get(&addr).map(|a| &a.storage);
+        let dirty_index = build_dirty_baseline_index(post_account);
+        for (k, _) in &post_account.storage {
+            if !state.storage.contains_key(k)
+                && let Some(v) = pre_storage_value(addr, k, pre_snapshot, db, dirty_index.as_ref())
+            {
+                state.storage.insert(*k, H256::from_uint(&v));
             }
         }
-
-        let pre_cached_storage = pre_snapshot.get(&addr).map(|a| &a.storage);
         state.storage.retain(|k, _| {
             if !post_account.storage.contains_key(k) {
                 return false;

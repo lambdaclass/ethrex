@@ -1,9 +1,12 @@
-//! Sizing of the RocksDB shared block cache default.
+//! Sizing of the RocksDB shared block cache default and companion cache budgets.
 
 use ethrex_storage::{
-    MAX_ROCKSDB_BLOCK_CACHE_SIZE_BYTES, MIN_ROCKSDB_BLOCK_CACHE_SIZE_BYTES,
-    ROCKSDB_BLOCK_CACHE_MEMORY_PERCENT, default_rocksdb_block_cache_size,
-    rocksdb_block_cache_size_for,
+    CONSTRAINED_CODE_CACHE_SIZE, CONSTRAINED_MEMORY_MAX_BYTES,
+    CONSTRAINED_ROCKSDB_BLOCK_CACHE_MAX_BYTES, FLAT_STATE_CACHE_MID_MEMORY_MIN_BYTES,
+    FLAT_STATE_CACHE_MIN_MEMORY_BYTES, FlatStateCacheBudget, MAX_ROCKSDB_BLOCK_CACHE_SIZE_BYTES,
+    MIN_ROCKSDB_BLOCK_CACHE_SIZE_BYTES, ROCKSDB_BLOCK_CACHE_MEMORY_PERCENT, code_cache_size_for,
+    default_rocksdb_block_cache_size, flat_state_cache_budget_for,
+    rocksdb_block_cache_size_beside_flat_state_for, rocksdb_block_cache_size_for,
 };
 
 const GIB: usize = 1024 * 1024 * 1024;
@@ -72,4 +75,116 @@ fn resolved_default_is_within_the_clamp() {
         (MIN_ROCKSDB_BLOCK_CACHE_SIZE_BYTES..=MAX_ROCKSDB_BLOCK_CACHE_SIZE_BYTES).contains(&cache),
         "resolved default {cache} outside the clamp"
     );
+}
+
+/// Flat state cache budgets SHALL step across the 8 GiB, 28 GiB, and >32 GiB tier boundaries
+/// while keeping constrained block cache (8.5 GiB cap) and bytecode cache (1.25 GiB) ceilings
+/// across the full 8..=32 GiB constrained band.
+#[test]
+fn flat_state_cache_and_companion_budgets_follow_tier_boundaries() {
+    assert_eq!(FLAT_STATE_CACHE_MIN_MEMORY_BYTES, 8 * GIB);
+    assert_eq!(FLAT_STATE_CACHE_MID_MEMORY_MIN_BYTES, 28 * GIB);
+    assert_eq!(CONSTRAINED_MEMORY_MAX_BYTES, 32 * GIB);
+
+    let off = FlatStateCacheBudget::default();
+    let small = FlatStateCacheBudget {
+        slot_bytes: 3 * GIB / 2,
+        account_bytes: GIB / 2,
+    };
+    let mid = FlatStateCacheBudget {
+        slot_bytes: 9 * GIB / 4,
+        account_bytes: 3 * GIB / 4,
+    };
+    let full = FlatStateCacheBudget {
+        slot_bytes: 3 * GIB,
+        account_bytes: GIB,
+    };
+    let full_code_cache = 2 * GIB as u64;
+
+    let cases = [
+        (
+            None,
+            off,
+            MAX_ROCKSDB_BLOCK_CACHE_SIZE_BYTES,
+            full_code_cache,
+        ),
+        (
+            Some(8 * GIB - 1),
+            off,
+            (8 * GIB - 1) * ROCKSDB_BLOCK_CACHE_MEMORY_PERCENT / 100,
+            full_code_cache,
+        ),
+        (
+            Some(8 * GIB),
+            small,
+            8 * GIB * ROCKSDB_BLOCK_CACHE_MEMORY_PERCENT / 100,
+            CONSTRAINED_CODE_CACHE_SIZE,
+        ),
+        (
+            Some(16 * GIB),
+            small,
+            16 * GIB * ROCKSDB_BLOCK_CACHE_MEMORY_PERCENT / 100,
+            CONSTRAINED_CODE_CACHE_SIZE,
+        ),
+        (
+            Some(21 * GIB + GIB / 4),
+            small,
+            CONSTRAINED_ROCKSDB_BLOCK_CACHE_MAX_BYTES,
+            CONSTRAINED_CODE_CACHE_SIZE,
+        ),
+        (
+            Some(24 * GIB),
+            small,
+            CONSTRAINED_ROCKSDB_BLOCK_CACHE_MAX_BYTES,
+            CONSTRAINED_CODE_CACHE_SIZE,
+        ),
+        (
+            Some(28 * GIB - 1),
+            small,
+            CONSTRAINED_ROCKSDB_BLOCK_CACHE_MAX_BYTES,
+            CONSTRAINED_CODE_CACHE_SIZE,
+        ),
+        (
+            Some(28 * GIB),
+            mid,
+            CONSTRAINED_ROCKSDB_BLOCK_CACHE_MAX_BYTES,
+            CONSTRAINED_CODE_CACHE_SIZE,
+        ),
+        (
+            Some(32 * GIB),
+            mid,
+            CONSTRAINED_ROCKSDB_BLOCK_CACHE_MAX_BYTES,
+            CONSTRAINED_CODE_CACHE_SIZE,
+        ),
+        (
+            Some(32 * GIB + 1),
+            full,
+            MAX_ROCKSDB_BLOCK_CACHE_SIZE_BYTES,
+            full_code_cache,
+        ),
+        (
+            Some(64 * GIB),
+            full,
+            MAX_ROCKSDB_BLOCK_CACHE_SIZE_BYTES,
+            full_code_cache,
+        ),
+    ];
+
+    for (limit, expected_flat, expected_block_cache, expected_code_cache) in cases {
+        assert_eq!(
+            flat_state_cache_budget_for(limit),
+            expected_flat,
+            "flat state cache budget mismatch for limit={limit:?}"
+        );
+        assert_eq!(
+            rocksdb_block_cache_size_beside_flat_state_for(limit),
+            expected_block_cache,
+            "block cache budget mismatch for limit={limit:?}"
+        );
+        assert_eq!(
+            code_cache_size_for(limit),
+            expected_code_cache,
+            "code cache budget mismatch for limit={limit:?}"
+        );
+    }
 }

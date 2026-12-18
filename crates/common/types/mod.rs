@@ -26,7 +26,10 @@ pub use account::*;
 pub use account_update::*;
 pub use blobs_bundle::*;
 pub use block::*;
-pub use block_access_list::{BalSynthesisItem, synthesize_bal_updates};
+pub use block_access_list::{
+    BalSynthesisBatch, BalSynthesisItem, CompactBalSynthesisItem, synthesize_bal_updates,
+    synthesize_bal_updates_flat, synthesize_bal_updates_flat_without_code,
+};
 pub use constants::*;
 pub use fork_id::*;
 pub use genesis::*;

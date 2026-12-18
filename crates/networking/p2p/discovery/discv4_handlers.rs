@@ -5,7 +5,7 @@ use crate::{
             ENRRequestMessage, ENRResponseMessage, FindNodeMessage, Message, NeighborsMessage,
             PingMessage, PongMessage,
         },
-        server::{Discv4Message, EXPIRATION_SECONDS},
+        server::{DISCV4_PING_TTL, Discv4Message, EXPIRATION_SECONDS},
     },
     metrics::METRICS,
     peer_table::{Contact, ContactValidation, DiscoveryProtocol, PeerTableServerProtocol as _},
@@ -25,6 +25,12 @@ use super::server::{DiscoveryServer, DiscoveryServerError};
 
 /// Discv4 revalidation interval.
 const REVALIDATION_INTERVAL: Duration = Duration::from_secs(12 * 60 * 60); // 12 hours
+/// Parallel cold-ramp bonding batch size per 1s revalidation tick while below 75% target peers.
+const COLD_RAMP_V4_REVALIDATE_BATCH: usize = 16;
+/// Parallel cold-ramp ENR lookup batch size per tick while below 75% target peers.
+const COLD_RAMP_V4_ENR_BATCH: usize = 8;
+/// Maximum concurrent random-target iterative lookups during cold ramp (`1` at steady state).
+const COLD_RAMP_V4_MAX_ACTIVE_LOOKUPS: usize = 3;
 
 impl DiscoveryServer {
     pub(crate) async fn discv4_process_message(
@@ -67,8 +73,12 @@ impl DiscoveryServer {
             }
             Message::Pong(pong_message) => {
                 trace!(protocol = "discv4", received = "Pong", msg = ?pong_message, from = %format!("{:#x}", sender_public_key));
+                if is_msg_expired(pong_message.expiration) {
+                    trace!(protocol = "discv4", "Pong expired, skipped");
+                    return Ok(());
+                }
                 let node_id = node_id(&sender_public_key);
-                self.discv4_handle_pong(pong_message, node_id).await?;
+                self.discv4_handle_pong(pong_message, node_id, from).await?;
             }
             Message::FindNode(find_node_message) => {
                 trace!(protocol = "discv4", received = "FindNode", msg = ?find_node_message, from = %format!("{:#x}", sender_public_key));
@@ -113,16 +123,26 @@ impl DiscoveryServer {
     }
 
     pub(crate) async fn discv4_revalidate(&mut self) -> Result<(), DiscoveryServerError> {
-        if let Some(contact) = self
+        let batch_size = if self.is_cold_ramp_active().await {
+            COLD_RAMP_V4_REVALIDATE_BATCH
+        } else {
+            1
+        };
+        let contacts = self
             .peer_table
-            .get_contact_to_revalidate(REVALIDATION_INTERVAL, DiscoveryProtocol::Discv4)
-            .await?
-        {
-            self.discv4_send_ping(&contact.node).await?;
+            .get_contacts_to_revalidate_batch(
+                REVALIDATION_INTERVAL,
+                DiscoveryProtocol::Discv4,
+                batch_size,
+            )
+            .await?;
+        for contact in contacts {
+            let _ = self.discv4_send_ping(&contact.node).await;
         }
         Ok(())
     }
 
+    #[allow(clippy::expect_used)]
     pub(crate) async fn discv4_lookup(&mut self) -> Result<(), DiscoveryServerError> {
         if self.discv4.is_none() {
             return Ok(());
@@ -135,58 +155,63 @@ impl DiscoveryServer {
             .active_lookups
             .retain(|(l, _)| !l.is_finished());
 
-        // If a lookup is already active, advance it instead of starting a new
-        // one. Lookups are timer-driven: each tick sends the next alpha queries.
-        // Responses feed results into the lookup but don't trigger new queries,
-        // which naturally throttles traffic.
-        if !self
+        let max_active = if self.is_cold_ramp_active().await {
+            COLD_RAMP_V4_MAX_ACTIVE_LOOKUPS
+        } else {
+            1
+        };
+
+        let active_len = self
             .discv4
             .as_ref()
             .expect("discv4 state must exist")
             .active_lookups
-            .is_empty()
-        {
-            return self.advance_v4_lookup().await;
+            .len();
+
+        // Spawn a new random-target lookup while under `max_active` (up to 3 concurrent walks
+        // during cold ramp, 1 at steady state), seeding strictly from genuinely discv4-bonded
+        // peers (`Discv4State::closest_bonded` — verified via matching discv4 Pong hash and exact
+        // Pong TTL) so remote nodes reply with `Neighbors` instead of silently dropping unbonded
+        // `FindNode` packets. Cold-boot bonding of retained contacts is driven by
+        // `discv4_revalidate`, which honors `sent_ping_ttl`.
+        if active_len < max_active {
+            let random_priv_key = SecretKey::new(&mut OsRng);
+            let random_pub_key = public_key_from_signing_key(&random_priv_key);
+            let target_id = node_id(&random_pub_key);
+
+            let bonded_seeds = self
+                .discv4
+                .as_ref()
+                .expect("discv4 state must exist")
+                .closest_bonded(target_id, LOOKUP_BUCKET_SIZE, REVALIDATION_INTERVAL);
+            if !bonded_seeds.is_empty() {
+                trace!(
+                    protocol = "discv4",
+                    seeds = bonded_seeds.len(),
+                    "Starting new bonded iterative lookup"
+                );
+                let lookup = IterativeLookup::new(target_id, bonded_seeds);
+                let expiration = get_msg_expiration_from_seconds(EXPIRATION_SECONDS);
+                let msg = Message::FindNode(FindNodeMessage::new(random_pub_key, expiration));
+                let mut buf = BytesMut::new();
+                msg.encode_with_header(&mut buf, &self.signer);
+                self.discv4
+                    .as_mut()
+                    .expect("discv4 state must exist")
+                    .active_lookups
+                    .push((lookup, buf));
+            } else {
+                trace!(
+                    protocol = "discv4",
+                    "No discv4-bonded seeds yet for lookup; awaiting revalidation Pongs"
+                );
+            }
         }
 
-        // Generate random target
-        let random_priv_key = SecretKey::new(&mut OsRng);
-        let random_pub_key = public_key_from_signing_key(&random_priv_key);
-        let target_id = node_id(&random_pub_key);
-
-        // Seed with closest known nodes from the connection pool
-        let seed = self
-            .peer_table
-            .get_closest_from_pool(target_id, LOOKUP_BUCKET_SIZE)
-            .await?;
-        if seed.is_empty() {
-            trace!(
-                protocol = "discv4",
-                "No seeds for lookup, connection pool empty"
-            );
-            return Ok(());
-        }
-
-        trace!(
-            protocol = "discv4",
-            seeds = seed.len(),
-            "Starting new iterative lookup"
-        );
-        let lookup = IterativeLookup::new(target_id, seed);
-
-        // Sign one FindNode message for this target
-        let expiration = get_msg_expiration_from_seconds(EXPIRATION_SECONDS);
-        let msg = Message::FindNode(FindNodeMessage::new(random_pub_key, expiration));
-        let mut buf = BytesMut::new();
-        msg.encode_with_header(&mut buf, &self.signer);
-
-        let discv4 = self.discv4.as_mut().expect("discv4 state must exist");
-        discv4.active_lookups.push((lookup, buf));
-
-        // Fire the initial queries for the new lookup
         self.advance_v4_lookup().await
     }
 
+    #[allow(clippy::expect_used)]
     async fn advance_v4_lookup(&mut self) -> Result<(), DiscoveryServerError> {
         let discv4 = match &mut self.discv4 {
             Some(s) => s,
@@ -197,23 +222,55 @@ impl DiscoveryServer {
             return Ok(());
         }
 
-        // Collect queries from all active lookups
-        let mut queries: Vec<(usize, H256, Node, BytesMut)> = Vec::new();
+        // Split-borrow `active_lookups` and `bonded_peers`:
+        // - Already-bonded candidates are dispatched immediately with `FindNode`.
+        // - Unbonded candidates get at most one throttled bonding `Ping` (30s cooldown) WITHOUT
+        //   marking them `queried`, so once their Pong arrives the same lookup sends `FindNode`.
+        let mut find_node_queries: Vec<(usize, H256, Node, BytesMut)> = Vec::new();
+        let mut bond_pings: Vec<(H256, Node)> = Vec::new();
+        let bonded_peers = &discv4.bonded_peers;
+        let pending_pings = &discv4.pending_pings;
         for (idx, (lookup, message)) in discv4.active_lookups.iter_mut().enumerate() {
-            for (node_id, node) in lookup.next_to_query(LOOKUP_ALPHA) {
-                queries.push((idx, node_id, node, message.clone()));
+            let (bonded, unbonded) = lookup.next_to_query_with_bond(LOOKUP_ALPHA, |id, node| {
+                bonded_peers.get(id).is_some_and(|(bonded_node, ts)| {
+                    bonded_node.ip.to_canonical() == node.ip.to_canonical()
+                        && bonded_node.udp_port == node.udp_port
+                        && ts.elapsed() < REVALIDATION_INTERVAL
+                })
+            });
+            for (node_id, node) in bonded {
+                find_node_queries.push((idx, node_id, node, message.clone()));
+            }
+            for (node_id, node) in unbonded {
+                let recently_pinged = pending_pings
+                    .get(&node_id)
+                    .is_some_and(|(_, _, sent_at)| sent_at.elapsed() < DISCV4_PING_TTL);
+                if !recently_pinged {
+                    bond_pings.push((node_id, node));
+                }
             }
         }
 
-        if !queries.is_empty() {
+        if !find_node_queries.is_empty() {
             trace!(
                 protocol = "discv4",
-                count = queries.len(),
-                "Advancing lookups, querying nodes"
+                count = find_node_queries.len(),
+                "Advancing lookups, querying bonded nodes"
             );
         }
 
-        for (idx, node_id, node, message) in queries {
+        for (node_id, node) in bond_pings {
+            if self
+                .discv4
+                .as_ref()
+                .is_some_and(|d| d.has_recent_ping(&node_id, DISCV4_PING_TTL))
+            {
+                continue;
+            }
+            let _ = self.discv4_send_ping(&node).await;
+        }
+
+        for (idx, node_id, node, message) in find_node_queries {
             if let Err(e) = self.udp_socket.send_to(&message, &node.udp_addr()).await {
                 debug!(protocol = "discv4", sending = "FindNode", addr = ?node.udp_addr(), err=?e, "Error sending message");
                 self.peer_table.set_disposable(node_id)?;
@@ -221,7 +278,7 @@ impl DiscoveryServer {
                 if let Some(discv4) = &mut self.discv4
                     && let Some((lookup, _)) = discv4.active_lookups.get_mut(idx)
                 {
-                    lookup.record_timeout();
+                    lookup.record_timeout_for(&node_id);
                 }
             } else {
                 #[cfg(feature = "metrics")]
@@ -240,8 +297,17 @@ impl DiscoveryServer {
     }
 
     pub(crate) async fn discv4_enr_lookup(&mut self) -> Result<(), DiscoveryServerError> {
-        if let Some(contact) = self.peer_table.get_contact_for_enr_lookup().await? {
-            self.discv4_send_enr_request(&contact.node).await?;
+        let batch_size = if self.is_cold_ramp_active().await {
+            COLD_RAMP_V4_ENR_BATCH
+        } else {
+            1
+        };
+        let contacts = self
+            .peer_table
+            .get_contacts_for_enr_lookup_batch(batch_size)
+            .await?;
+        for contact in contacts {
+            let _ = self.discv4_send_enr_request(&contact.node).await;
         }
         Ok(())
     }
@@ -264,10 +330,18 @@ impl DiscoveryServer {
         let enr_seq = self.local_node_record.seq;
         let ping = Message::Ping(PingMessage::new(from, to, expiration).with_enr_seq(enr_seq));
         let ping_hash = self.discv4_send_else_dispose(ping, node).await?;
+        if let Some(discv4) = &mut self.discv4 {
+            discv4.record_ping_sent(node.clone(), ping_hash, std::time::Instant::now());
+        }
         trace!(protocol = "discv4", sent = "Ping", to = %format!("{:#x}", node.public_key));
         METRICS.record_ping_sent().await;
         let ping_id = Bytes::copy_from_slice(ping_hash.as_bytes());
-        self.peer_table.record_ping_sent(node.node_id(), ping_id)?;
+        self.peer_table.record_ping_sent(
+            node.node_id(),
+            ping_id,
+            DiscoveryProtocol::Discv4,
+            node.udp_addr(),
+        )?;
         Ok(())
     }
 
@@ -361,13 +435,37 @@ impl DiscoveryServer {
         &mut self,
         message: PongMessage,
         node_id: H256,
+        from: std::net::SocketAddr,
     ) -> Result<(), DiscoveryServerError> {
+        let now = std::time::Instant::now();
+        // Verify Pong hash, full source endpoint (IP + UDP port), and Ping TTL BEFORE touching
+        // PeerTable or triggering ENR requests / IP votes so unsolicited or mismatched Pongs can
+        // never mutate trusted state.
+        let confirmed = self
+            .discv4
+            .as_mut()
+            .is_some_and(|d| d.confirm_pong(node_id, message.ping_hash, from, now));
+        if !confirmed {
+            trace!(
+                protocol = "discv4",
+                from = %from,
+                "Ignoring unsolicited or mismatched Pong"
+            );
+            return Ok(());
+        }
+
         let Some(contact) = self.peer_table.get_contact(node_id).await? else {
             return Ok(());
         };
+        if contact.node.ip.to_canonical() != from.ip().to_canonical()
+            || contact.node.udp_port != from.port()
+        {
+            return Ok(());
+        }
 
         let ping_id = Bytes::copy_from_slice(message.ping_hash.as_bytes());
-        self.peer_table.record_pong_received(node_id, ping_id)?;
+        self.peer_table
+            .record_pong_received(node_id, ping_id, DiscoveryProtocol::Discv4, from)?;
 
         let stored_enr_seq = contact.record.map(|r| r.seq);
         let received_enr_seq = message.enr_seq;
@@ -444,9 +542,7 @@ impl DiscoveryServer {
                 nodes.iter().map(|n| (n.node_id(), n.clone())).collect();
             for (lookup, _) in &mut discv4.active_lookups {
                 lookup.feed_results(entries.clone());
-            }
-            if let Some((lookup, _)) = discv4.active_lookups.first_mut() {
-                lookup.record_response();
+                lookup.record_response_from(&sender_id);
             }
         }
 
@@ -509,7 +605,11 @@ impl DiscoveryServer {
         from: std::net::SocketAddr,
         message_type: &str,
     ) -> Result<Contact, DiscoveryServerError> {
-        match self.peer_table.validate_contact(node_id, from.ip()).await? {
+        match self
+            .peer_table
+            .validate_contact(node_id, from.ip(), DiscoveryProtocol::Discv4)
+            .await?
+        {
             ContactValidation::UnknownContact => {
                 debug!(protocol = "discv4", received = message_type, to = %format!("{sender_public_key:#x}"), "Unknown contact, skipping");
                 Err(DiscoveryServerError::InvalidContact)
@@ -559,6 +659,7 @@ impl DiscoveryServer {
         )?)
     }
 
+    #[allow(clippy::expect_used, clippy::indexing_slicing)]
     async fn discv4_send_else_dispose(
         &mut self,
         message: Message,

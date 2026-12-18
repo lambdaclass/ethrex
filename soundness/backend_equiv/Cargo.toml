@@ -1,0 +1,32 @@
+[package]
+name = "ethrex-soundness-backend-equiv"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+bytes.workspace = true
+ethrex-blockchain.workspace = true
+ethrex-common.workspace = true
+ethrex-crypto.workspace = true
+ethrex-guest-program.workspace = true
+ethrex-levm.workspace = true
+ethrex-rlp.workspace = true
+ethrex-soundness-parallel-equiv = { path = "../parallel_equiv" }
+ethrex-storage = { path = "../../crates/storage", features = ["rocksdb", "ethrexdb", "testing"] }
+ethrex-trie.workspace = true
+ethrex-vm.workspace = true
+rayon.workspace = true
+secp256k1.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+ethrex-p2p = { path = "../../crates/networking/p2p", features = ["rocksdb", "sync-test"] }
+revm = { version = "43.0.3", default-features = false, features = ["std", "secp256k1", "portable", "blst"] }
+tempfile.workspace = true
+tokio-util = { version = "0.7.15", features = ["rt"] }
+
+[lints]
+workspace = true

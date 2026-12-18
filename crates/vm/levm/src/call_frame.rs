@@ -14,12 +14,49 @@ use std::{
     fmt,
     hash::{Hash, Hasher},
     hint::assert_unchecked,
+    mem::MaybeUninit,
 };
 
-/// [`u64`]s that make up a [`U256`]
-const U64_PER_U256: usize = U256::MAX.0.len();
+/// 32-byte-aligned backing storage for the 1024-word (`32 KiB`) EVM stack.
+///
+/// Guarantees every 32-byte [`U256`] slot starts on a 32-byte boundary (never straddling a
+/// 64-byte cache line) under any global allocator, and exposes 32-byte alignment to LLVM.
+///
+/// Slots below [`Stack::offset`] are left uninitialized so [`Stack::default`] skips a 32 KiB
+/// `memset` on every cold nested `CALL` depth; only slots in `offset..STACK_LIMIT` are ever read.
+#[repr(C, align(32))]
+pub(crate) struct AlignedStackValues(pub(crate) [MaybeUninit<U256>; STACK_LIMIT]);
 
-#[derive(Clone, PartialEq, Eq)]
+impl std::ops::Deref for AlignedStackValues {
+    type Target = [MaybeUninit<U256>; STACK_LIMIT];
+
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for AlignedStackValues {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl AsRef<[MaybeUninit<U256>]> for AlignedStackValues {
+    #[inline(always)]
+    fn as_ref(&self) -> &[MaybeUninit<U256>] {
+        &self.0
+    }
+}
+
+impl AsMut<[MaybeUninit<U256>]> for AlignedStackValues {
+    #[inline(always)]
+    fn as_mut(&mut self) -> &mut [MaybeUninit<U256>] {
+        &mut self.0
+    }
+}
+
 /// The EVM uses a stack-based architecture and does not use registers like some other VMs.
 ///
 /// The specification says the stack is limited to 1024 items, aka. 32KiB, which is reasonable
@@ -30,8 +67,12 @@ const U64_PER_U256: usize = U256::MAX.0.len();
 /// A few opcodes require pushing and/or popping multiple elements. The [`push`](Self::push) and
 /// [`pop`](Self::pop) methods support working with multiple elements instead of a single one,
 /// reducing the number of checks performed on the stack.
+///
+/// # Initialization Invariant
+/// `self.offset <= STACK_LIMIT`, and every slot in `self.values.0[self.offset..STACK_LIMIT]` is
+/// initialized. Slots in `0..self.offset` may be uninitialized and are never read.
 pub struct Stack {
-    pub values: Box<[U256; STACK_LIMIT]>,
+    pub(crate) values: Box<AlignedStackValues>,
     pub(crate) offset: usize,
 }
 
@@ -42,14 +83,25 @@ impl Stack {
         self.offset
     }
 
+    /// Returns the initialized active stack elements in top-first order (`values[offset..STACK_LIMIT]`).
+    #[inline(always)]
+    pub fn as_slice(&self) -> &[U256] {
+        // SAFETY: `self.offset <= STACK_LIMIT` and all slots in `self.offset..STACK_LIMIT`
+        // were initialized before `self.offset` was lowered to include them.
+        #[expect(unsafe_code, reason = "offset..STACK_LIMIT slots are initialized")]
+        unsafe {
+            let slice = self.values.0.get_unchecked(self.offset..);
+            core::slice::from_raw_parts(slice.as_ptr().cast::<U256>(), slice.len())
+        }
+    }
+
     #[inline]
     pub fn peek<const N: usize>(&self) -> Result<&[U256; N], ExceptionalHalt> {
         const {
             assert!(N <= STACK_LIMIT);
         }
-        self.values
-            .get(self.offset..)
-            .and_then(|s| s.first_chunk::<N>())
+        self.as_slice()
+            .first_chunk::<N>()
             .ok_or(ExceptionalHalt::StackUnderflow)
     }
 
@@ -67,14 +119,17 @@ impl Stack {
         // The index cannot fail because `self.offset` is known to be valid. The `first_chunk()`
         // method will ensure that `next_offset` is within `STACK_LIMIT`, so there's no need to
         // check it again.
-        #[expect(unsafe_code)]
+        #[expect(
+            unsafe_code,
+            reason = "self.offset <= STACK_LIMIT and slots offset..STACK_LIMIT are initialized"
+        )]
         let values = unsafe {
-            self.values
-                .get_unchecked(self.offset..)
+            let slice = self.values.0.get_unchecked(self.offset..);
+            core::slice::from_raw_parts(slice.as_ptr().cast::<U256>(), slice.len())
                 .first_chunk::<N>()
                 .ok_or(ExceptionalHalt::StackUnderflow)?
         };
-        // Due to previous error check in first_chunk, next_offset is guaranteed to be < STACK_LIMIT
+        // Due to previous error check in first_chunk, next_offset is guaranteed to be <= STACK_LIMIT
         self.offset = next_offset;
 
         Ok(values)
@@ -82,12 +137,18 @@ impl Stack {
 
     #[inline]
     pub fn pop1(&mut self) -> Result<U256, ExceptionalHalt> {
-        let value = *self
+        let slot = self
             .values
+            .0
             .get(self.offset)
             .ok_or(ExceptionalHalt::StackUnderflow)?;
-        // The following operation can never overflow as both `self.offset` and N are within
-        // STACK_LIMIT (1024).
+        // SAFETY: `self.offset < STACK_LIMIT` was verified by `get`, so this slot is initialized.
+        #[expect(
+            unsafe_code,
+            reason = "slot at self.offset < STACK_LIMIT is initialized"
+        )]
+        let value = unsafe { slot.assume_init() };
+        // The following operation can never overflow as `self.offset < STACK_LIMIT` (1024).
         self.offset = self.offset.wrapping_add(1);
 
         Ok(value)
@@ -99,9 +160,17 @@ impl Stack {
     /// shared `offset`, which is the per-opcode serial dependency that pins dispatch IPC.
     #[inline]
     pub fn top_mut(&mut self) -> Result<&mut U256, ExceptionalHalt> {
-        self.values
+        let slot = self
+            .values
+            .0
             .get_mut(self.offset)
-            .ok_or(ExceptionalHalt::StackUnderflow)
+            .ok_or(ExceptionalHalt::StackUnderflow)?;
+        // SAFETY: `self.offset < STACK_LIMIT` was verified by `get_mut`, so this slot is initialized.
+        #[expect(
+            unsafe_code,
+            reason = "slot at self.offset < STACK_LIMIT is initialized"
+        )]
+        Ok(unsafe { slot.assume_init_mut() })
     }
 
     /// Overwrites the top value without a bounds check.
@@ -114,7 +183,7 @@ impl Stack {
     #[inline]
     pub unsafe fn set_top_unchecked(&mut self, value: U256) {
         unsafe {
-            *self.values.get_unchecked_mut(self.offset) = value;
+            self.values.0.get_unchecked_mut(self.offset).write(value);
         }
     }
 
@@ -129,13 +198,16 @@ impl Stack {
     #[inline]
     pub fn pop1_and_top_mut(&mut self) -> Result<(&U256, &mut U256), ExceptionalHalt> {
         let new_top = self.offset.wrapping_add(1);
-        if new_top >= self.values.len() {
+        if new_top >= STACK_LIMIT {
             return Err(ExceptionalHalt::StackUnderflow);
         }
         self.offset = new_top;
-        let (popped, rest) = self.values.split_at_mut(new_top);
+        let (popped, rest) = self.values.0.split_at_mut(new_top);
         match (popped.last(), rest.first_mut()) {
-            (Some(a), Some(b)) => Ok((a, b)),
+            // SAFETY: `popped.last()` is at the previous `self.offset` and `rest.first_mut()` is
+            // at `new_top = old_offset + 1 < STACK_LIMIT`; both slots were initialized.
+            #[expect(unsafe_code, reason = "old_offset and old_offset + 1 are initialized")]
+            (Some(a), Some(b)) => Ok(unsafe { (a.assume_init_ref(), b.assume_init_mut()) }),
             // Unreachable: `new_top` is at least 1 and below the length, so neither half is empty.
             _ => Err(ExceptionalHalt::StackUnderflow),
         }
@@ -153,17 +225,19 @@ impl Stack {
 
         // The following index cannot fail because `next_offset` has already been checked and
         // `self.offset` is known to be within `STACK_LIMIT`.
-        // Store each limb individually so LLVM treats them as 4 independent i64 scalars.
+        // Store each limb individually via raw pointer so LLVM treats them as 4 independent i64
+        // scalars without creating `&mut U256` to uninitialized memory.
         // This prevents LLVM from grouping limbs[1..3] into a [24 x i8] alloca that would
         // then need a memset + memcpy round-trip for values with known-zero upper limbs
         // (e.g. PUSH1-PUSH31), allowing it to emit direct zero stores instead.
-        #[expect(unsafe_code, reason = "next_offset == self.offset - 1 >= 0")]
+        #[expect(unsafe_code, reason = "next_offset == self.offset - 1 < STACK_LIMIT")]
         unsafe {
-            let slot = self.values.get_unchecked_mut(next_offset);
-            slot.0[0] = value.0[0];
-            slot.0[1] = value.0[1];
-            slot.0[2] = value.0[2];
-            slot.0[3] = value.0[3];
+            let slot_ptr: *mut U256 = self.values.0.get_unchecked_mut(next_offset).as_mut_ptr();
+            let limbs = core::ptr::addr_of_mut!((*slot_ptr).0).cast::<u64>();
+            limbs.write(value.0[0]);
+            limbs.add(1).write(value.0[1]);
+            limbs.add(2).write(value.0[2]);
+            limbs.add(3).write(value.0[3]);
         }
         self.offset = next_offset;
 
@@ -177,10 +251,10 @@ impl Stack {
             .checked_sub(1)
             .ok_or(ExceptionalHalt::StackOverflow)?;
 
-        #[expect(unsafe_code, reason = "next_offset == self.offset - 1 >= 0")]
+        #[expect(unsafe_code, reason = "next_offset == self.offset - 1 < STACK_LIMIT")]
         unsafe {
-            crate::opcode_handlers::bitwise_comparison::store_u64(
-                self.values.get_unchecked_mut(next_offset),
+            crate::opcode_handlers::bitwise_comparison::store_u64_uninit(
+                self.values.0.get_unchecked_mut(next_offset),
                 value,
             );
         }
@@ -194,7 +268,7 @@ impl Stack {
         let index = self
             .offset
             .checked_add(depth)
-            .filter(|&i| i < self.values.len())
+            .filter(|&i| i < STACK_LIMIT)
             .ok_or(ExceptionalHalt::StackUnderflow)?;
         let next_offset = self
             .offset
@@ -206,7 +280,7 @@ impl Stack {
             reason = "index < STACK_LIMIT, next_offset < STACK_LIMIT, index != next_offset"
         )]
         unsafe {
-            let base = self.values.as_mut_ptr();
+            let base = self.values.0.as_mut_ptr();
             std::ptr::copy_nonoverlapping(base.add(index), base.add(next_offset), 1);
         }
         self.offset = next_offset;
@@ -218,13 +292,30 @@ impl Stack {
         let index = self
             .offset
             .checked_add(depth)
-            .filter(|&i| i < self.values.len())
+            .filter(|&i| i < STACK_LIMIT)
             .ok_or(ExceptionalHalt::StackUnderflow)?;
         #[expect(unsafe_code, reason = "self.offset < index < STACK_LIMIT")]
         unsafe {
             assert_unchecked(self.offset < STACK_LIMIT);
         }
-        self.values.swap(self.offset, index);
+        self.values.0.swap(self.offset, index);
+        Ok(())
+    }
+
+    /// Swaps the elements at `depth_a` and `depth_b` (0-indexed from the top of the stack).
+    #[inline(always)]
+    pub fn exchange(&mut self, depth_a: usize, depth_b: usize) -> Result<(), ExceptionalHalt> {
+        let q = self
+            .offset
+            .checked_add(depth_a)
+            .filter(|&i| i < STACK_LIMIT)
+            .ok_or(ExceptionalHalt::StackUnderflow)?;
+        let r = self
+            .offset
+            .checked_add(depth_b)
+            .filter(|&i| i < STACK_LIMIT)
+            .ok_or(ExceptionalHalt::StackUnderflow)?;
+        self.values.0.swap(q, r);
         Ok(())
     }
 
@@ -239,14 +330,12 @@ impl Stack {
 
         // The following index cannot fail because `next_offset` has already been checked and
         // `self.offset` is known to be within `STACK_LIMIT`.
-        #[expect(unsafe_code, reason = "next_offset == self.offset - 1 >= 0")]
+        #[expect(unsafe_code, reason = "next_offset == self.offset - 1 < STACK_LIMIT")]
         unsafe {
-            *self
-                .values
-                .get_unchecked_mut(next_offset)
-                .0
-                .as_mut_ptr()
-                .cast() = [0u64; U64_PER_U256];
+            crate::opcode_handlers::bitwise_comparison::store_u64_uninit(
+                self.values.0.get_unchecked_mut(next_offset),
+                0,
+            );
         }
         self.offset = next_offset;
 
@@ -255,15 +344,15 @@ impl Stack {
 
     pub fn len(&self) -> usize {
         // The following operation cannot underflow because `self.offset` is known to be less than
-        // or equal to `self.values.len()` (aka. `STACK_LIMIT`).
+        // or equal to `STACK_LIMIT`.
         #[expect(clippy::arithmetic_side_effects)]
         {
-            self.values.len() - self.offset
+            STACK_LIMIT - self.offset
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.offset == self.values.len()
+        self.offset == STACK_LIMIT
     }
 
     #[inline(always)]
@@ -276,7 +365,7 @@ impl Stack {
         #[expect(clippy::arithmetic_side_effects)]
         let index = self.offset + N;
 
-        if index >= self.values.len() {
+        if index >= STACK_LIMIT {
             return Err(ExceptionalHalt::StackUnderflow);
         }
 
@@ -285,7 +374,7 @@ impl Stack {
             assert_unchecked(self.offset < STACK_LIMIT)
         };
 
-        self.values.swap(self.offset, index);
+        self.values.0.swap(self.offset, index);
         Ok(())
     }
 
@@ -303,7 +392,7 @@ impl Stack {
         }
         #[expect(clippy::arithmetic_side_effects)]
         let index = self.offset + N;
-        if index >= self.values.len() {
+        if index >= STACK_LIMIT {
             return Err(ExceptionalHalt::StackUnderflow);
         }
 
@@ -317,7 +406,7 @@ impl Stack {
             reason = "index < STACK_LIMIT, self.offset < STACK_LIMIT, index != self.offset"
         )]
         unsafe {
-            let base = self.values.as_mut_ptr();
+            let base = self.values.0.as_mut_ptr();
             std::ptr::copy_nonoverlapping(base.add(index), base.add(self.offset), 1);
         }
         Ok(())
@@ -325,13 +414,39 @@ impl Stack {
 }
 
 impl Default for Stack {
+    #[inline]
     fn default() -> Self {
+        // SAFETY: `AlignedStackValues` wraps `[MaybeUninit<U256>; STACK_LIMIT]`, which has no
+        // initialization validity requirement. Leaving slots `0..STACK_LIMIT` uninitialized avoids
+        // a 32 KiB `memset` on every cold nested `CALL` depth; `offset` starts at `STACK_LIMIT`
+        // so no slot is read before it is initialized by a push.
+        #[expect(unsafe_code, reason = "MaybeUninit array requires no initialization")]
+        let values = unsafe { Box::<AlignedStackValues>::new_uninit().assume_init() };
         Self {
-            values: Box::new([U256::zero(); STACK_LIMIT]),
+            values,
             offset: STACK_LIMIT,
         }
     }
 }
+
+impl Clone for Stack {
+    fn clone(&self) -> Self {
+        let mut cloned = Self::default();
+        let offset = self.offset.min(STACK_LIMIT);
+        #[expect(clippy::indexing_slicing, reason = "offset is clamped to STACK_LIMIT")]
+        cloned.values.0[offset..].copy_from_slice(&self.values.0[offset..]);
+        cloned.offset = offset;
+        cloned
+    }
+}
+
+impl PartialEq for Stack {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for Stack {}
 
 impl fmt::Debug for Stack {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -343,20 +458,15 @@ impl fmt::Debug for Stack {
             }
         }
 
-        #[expect(clippy::indexing_slicing)]
         f.debug_tuple("Stack")
-            .field(&StackValues(&self.values[self.offset..]))
+            .field(&StackValues(self.as_slice()))
             .finish()
     }
 }
 
 impl Hash for Stack {
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "offset is always within bounds of values"
-    )]
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.values[self.offset..].hash(state);
+        self.as_slice().hash(state);
     }
 }
 
@@ -462,13 +572,24 @@ impl AccountBackupSnapshot {
 
 /// O(1) Copy checkpoint into [`StateJournal`], replacing per-frame `CallFrameBackup` HashMaps
 /// and `PrepareRegionBackupMarker` sets.
-#[derive(Debug, Clone, Default, Eq, PartialEq)]
+///
+/// Keeps BAL checkpoints out-of-line in [`StateJournal::bal_checkpoints`] so every `CallFrame`
+/// stays compact (32 B on 64-bit instead of 80 B) and `Copy`.
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
 pub struct StateJournalCheckpoint {
     pub accounts_len: usize,
     pub slots_len: usize,
-    pub codes_len: usize,
-    pub bal_checkpoint: Option<BlockAccessListCheckpoint>,
+    pub displaced_storage_len: u32,
+    pub codes_len: u32,
+    /// `StateJournal::bal_checkpoints.len()` at checkpoint creation (used to truncate nested
+    /// descendant BAL checkpoints on rollback).
+    pub bal_checkpoints_len: u32,
+    /// `0` when no BAL checkpoint was captured; `idx + 1` indexes into `StateJournal::bal_checkpoints`.
+    pub bal_checkpoint_idx: u32,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<StateJournalCheckpoint>() == 32);
 
 /// Flat chronological undo journal owned by [`VM`].
 ///
@@ -482,16 +603,24 @@ pub struct StateJournalCheckpoint {
 pub struct StateJournal {
     pub accounts: Vec<(Address, AccountBackupSnapshot)>,
     pub slots: Vec<(Address, H256, U256)>,
+    /// Whole-account storage tables displaced by `SELFDESTRUCT` wipe/clear so
+    /// `rollback` / `undo_last_transaction` restores committed prior-tx slots and
+    /// pre-flush dirty baselines verbatim. Empty on >99.99% of transactions.
+    pub displaced_storage: Vec<(Address, crate::account::AccountStorage)>,
     pub inserted_code_hashes: Vec<H256>,
+    /// Side stack of EIP-7928 BAL checkpoints pushed only when `bal_recorder.is_some()`.
+    bal_checkpoints: Vec<BlockAccessListCheckpoint>,
     /// Minimum index past which duplicate writes to the same key may be elided
     /// without crossing any live checkpoint.
     dedup_floor_accounts: usize,
     dedup_floor_slots: usize,
-    /// Monotonic epoch bumped on every checkpoint/rollback so `slot_dedup` bounds per-frame
-    /// slot journal entries to 1 per distinct slot without clearing on every frame.
-    dedup_epoch: u32,
+    /// Monotonic epoch bumped on every checkpoint/rollback so `SlotEntry::journal_epoch` and
+    /// `slot_dedup` bound per-frame slot journal entries to 1 per distinct slot without clearing
+    /// on every frame. Starts at `1` on tx start and saturates to `0` (disabling elision) on
+    /// `u32::MAX` overflow so a wrapped epoch can never alias an earlier frame in the same tx.
+    pub(crate) dedup_epoch: u32,
     /// Lazily initialized only when a single frame writes more than `LINEAR_DEDUP_LIMIT`
-    /// distinct slots between checkpoints (zero `RandomState` cost for typical frames).
+    /// distinct slots via the non-entry fallback path.
     slot_dedup: Option<SeededHashMap<(Address, H256), u32>>,
 }
 
@@ -503,26 +632,49 @@ impl StateJournal {
     const MAX_POOLED_CAP: usize = 4_096;
     const LINEAR_DEDUP_LIMIT: usize = 8;
 
+    /// Resets epoch counter for a brand-new transaction (whose `tx_epoch` is fresh, so every
+    /// `SlotEntry::journal_epoch` resets to 0 on `sync_epoch`).
     #[inline]
-    pub fn take_pooled() -> Self {
-        STATE_JOURNAL_POOL
-            .try_with(|cell| cell.try_borrow_mut().ok().and_then(|mut slot| slot.take()))
-            .ok()
-            .flatten()
-            .unwrap_or_default()
+    pub fn prepare_for_new_tx(&mut self) {
+        self.dedup_epoch = 1;
     }
 
+    /// Clears all entries and enforces bounded buffer capacities before parking this journal
+    /// in a per-tx or per-block pool.
     #[inline]
-    pub fn return_to_pool(mut self) {
+    pub fn clear_and_cap_for_pool(&mut self) {
         self.clear();
+        if self.accounts.capacity() > Self::MAX_POOLED_CAP
+            || self.slots.capacity() > Self::MAX_POOLED_CAP
+            || self.displaced_storage.capacity() > 16
+            || self.inserted_code_hashes.capacity() > Self::MAX_POOLED_CAP
+            || self.bal_checkpoints.capacity() > 64
+            || self
+                .slot_dedup
+                .as_ref()
+                .is_some_and(|m| m.capacity() > Self::MAX_POOLED_CAP)
+        {
+            self.shrink_oversized_buffers();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn shrink_oversized_buffers(&mut self) {
         if self.accounts.capacity() > Self::MAX_POOLED_CAP {
             self.accounts.shrink_to(256);
         }
         if self.slots.capacity() > Self::MAX_POOLED_CAP {
             self.slots.shrink_to(256);
         }
+        if self.displaced_storage.capacity() > 16 {
+            self.displaced_storage = Vec::new();
+        }
         if self.inserted_code_hashes.capacity() > Self::MAX_POOLED_CAP {
             self.inserted_code_hashes.shrink_to(64);
+        }
+        if self.bal_checkpoints.capacity() > 64 {
+            self.bal_checkpoints.shrink_to(16);
         }
         if let Some(map) = self.slot_dedup.as_mut()
             && map.capacity() > Self::MAX_POOLED_CAP
@@ -530,6 +682,24 @@ impl StateJournal {
             map.clear();
             map.shrink_to(256);
         }
+    }
+
+    #[inline]
+    pub fn take_pooled() -> Self {
+        let mut sj = STATE_JOURNAL_POOL
+            .try_with(|cell| cell.try_borrow_mut().ok().and_then(|mut slot| slot.take()))
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        // Fresh tx has a new `tx_epoch`, so all `SlotEntry::journal_epoch` values will be
+        // reset to 0 on `sync_epoch(tx_epoch)` and restarting `dedup_epoch` at 1 is exact.
+        sj.prepare_for_new_tx();
+        sj
+    }
+
+    #[inline]
+    pub fn return_to_pool(mut self) {
+        self.clear_and_cap_for_pool();
         let _ = STATE_JOURNAL_POOL.try_with(|cell| {
             if let Ok(mut slot) = cell.try_borrow_mut() {
                 *slot = Some(self);
@@ -539,13 +709,11 @@ impl StateJournal {
 
     #[inline(always)]
     fn bump_epoch(&mut self) {
-        self.dedup_epoch = self.dedup_epoch.wrapping_add(1);
         if self.dedup_epoch == 0 {
-            self.dedup_epoch = 1;
-            if let Some(map) = self.slot_dedup.as_mut() {
-                map.clear();
-            }
+            // Saturated after u32::MAX checkpoints in one tx; keep 0 (no elision) until `clear()`.
+            return;
         }
+        self.dedup_epoch = self.dedup_epoch.checked_add(1).unwrap_or(0);
     }
 
     #[inline(always)]
@@ -556,12 +724,51 @@ impl StateJournal {
         self.dedup_floor_accounts = self.accounts.len();
         self.dedup_floor_slots = self.slots.len();
         self.bump_epoch();
+        let bal_checkpoints_len = u32::try_from(self.bal_checkpoints.len()).unwrap_or(u32::MAX);
+        let bal_checkpoint_idx = if let Some(bal_cp) = bal_checkpoint {
+            self.bal_checkpoints.push(bal_cp);
+            u32::try_from(self.bal_checkpoints.len()).unwrap_or(0)
+        } else {
+            0
+        };
         StateJournalCheckpoint {
             accounts_len: self.accounts.len(),
             slots_len: self.slots.len(),
-            codes_len: self.inserted_code_hashes.len(),
-            bal_checkpoint,
+            displaced_storage_len: u32::try_from(self.displaced_storage.len()).unwrap_or(u32::MAX),
+            codes_len: u32::try_from(self.inserted_code_hashes.len()).unwrap_or(u32::MAX),
+            bal_checkpoints_len,
+            bal_checkpoint_idx,
         }
+    }
+
+    /// Returns the BAL checkpoint associated with `cp`, if any.
+    #[inline]
+    pub fn bal_checkpoint(
+        &self,
+        cp: &StateJournalCheckpoint,
+    ) -> Option<&BlockAccessListCheckpoint> {
+        let idx = cp.bal_checkpoint_idx.checked_sub(1)?;
+        self.bal_checkpoints.get(usize::try_from(idx).ok()?)
+    }
+
+    /// Releases any BAL checkpoints captured at or after `checkpoint` once the associated frame
+    /// or elided transfer succeeds. Because child frames commit in strict LIFO order, all live
+    /// ancestor checkpoints (including any root checkpoint preserved for `BackupHook`) sit at
+    /// indices `< checkpoint.bal_checkpoints_len`.
+    #[inline(always)]
+    pub fn commit_bal_checkpoint(&mut self, checkpoint: StateJournalCheckpoint) {
+        if !self.bal_checkpoints.is_empty() {
+            let truncate_len = usize::try_from(checkpoint.bal_checkpoints_len)
+                .unwrap_or(self.bal_checkpoints.len());
+            if self.bal_checkpoints.len() > truncate_len {
+                self.bal_checkpoints.truncate(truncate_len);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bal_checkpoints_len(&self) -> usize {
+        self.bal_checkpoints.len()
     }
 
     #[inline(always)]
@@ -600,6 +807,29 @@ impl StateJournal {
         ));
     }
 
+    /// O(1) slot-backup recording using the unified [`crate::account::SlotEntry::journal_epoch`]
+    /// field: avoids linear scans and secondary `slot_dedup` hash probes entirely.
+    ///
+    /// Caller MUST have already synced the entry's `tx_epoch` (`SlotEntry::sync_epoch`) so
+    /// stale `journal_epoch` values from prior transactions were reset to `0`.
+    #[inline(always)]
+    pub fn record_slot_with_entry(
+        &mut self,
+        address: Address,
+        key: H256,
+        current_value: U256,
+        entry_journal_epoch: &mut u32,
+    ) {
+        let epoch = self.dedup_epoch;
+        if epoch != 0 {
+            if *entry_journal_epoch == epoch {
+                return;
+            }
+            *entry_journal_epoch = epoch;
+        }
+        self.slots.push((address, key, current_value));
+    }
+
     #[inline(always)]
     pub fn record_slot(&mut self, address: Address, key: H256, current_value: U256) {
         let floor = self.dedup_floor_slots;
@@ -611,10 +841,7 @@ impl StateJournal {
             {
                 return;
             }
-            if frame_slots.len() == Self::LINEAR_DEDUP_LIMIT {
-                if self.dedup_epoch == 0 {
-                    self.dedup_epoch = 1;
-                }
+            if frame_slots.len() == Self::LINEAR_DEDUP_LIMIT && self.dedup_epoch != 0 {
                 let epoch = self.dedup_epoch;
                 let map = self.slot_dedup.get_or_insert_with(Default::default);
                 for &(a, k, _) in frame_slots {
@@ -625,13 +852,12 @@ impl StateJournal {
             self.slots.push((address, key, current_value));
             return;
         }
-        if self.dedup_epoch == 0 {
-            self.dedup_epoch = 1;
-        }
         let epoch = self.dedup_epoch;
-        let map = self.slot_dedup.get_or_insert_with(Default::default);
-        if map.insert((address, key), epoch) == Some(epoch) {
-            return;
+        if epoch != 0 {
+            let map = self.slot_dedup.get_or_insert_with(Default::default);
+            if map.insert((address, key), epoch) == Some(epoch) {
+                return;
+            }
         }
         self.slots.push((address, key, current_value));
     }
@@ -642,21 +868,96 @@ impl StateJournal {
     }
 
     #[inline]
+    pub fn record_displaced_storage(
+        &mut self,
+        address: Address,
+        storage: crate::account::AccountStorage,
+    ) {
+        if !storage.is_empty() || !storage.dirty_slots.is_empty() {
+            self.displaced_storage.push((address, storage));
+        }
+    }
+
+    #[inline]
     pub fn clear(&mut self) {
         self.accounts.clear();
         self.slots.clear();
+        self.displaced_storage.clear();
         self.inserted_code_hashes.clear();
+        self.bal_checkpoints.clear();
         self.dedup_floor_accounts = 0;
         self.dedup_floor_slots = 0;
+        // Advance `dedup_epoch` rather than resetting to `1` so a logical `clear()` inside an
+        // existing VM/tx can never alias a `SlotEntry::journal_epoch` stamped earlier in the tx.
         self.bump_epoch();
+        if let Some(map) = self.slot_dedup.as_mut() {
+            map.clear();
+        }
     }
 
     /// Reverts all mutations recorded since `checkpoint` in reverse chronological order.
+    #[inline(always)]
     pub fn rollback(
         &mut self,
         checkpoint: StateJournalCheckpoint,
         db: &mut GeneralizedDatabase,
     ) -> Result<(), VMError> {
+        self.rollback_with_mode(checkpoint, db, true)
+    }
+
+    /// Reverts all mutations recorded since `checkpoint` while preserving `checkpoint`'s own
+    /// BAL snapshot in `self.bal_checkpoints` (for non-consuming rollback when `BackupHook`
+    /// still reads the root BAL checkpoint during `finalize_execution`).
+    #[inline(always)]
+    pub fn rollback_preserving_bal_checkpoint(
+        &mut self,
+        checkpoint: StateJournalCheckpoint,
+        db: &mut GeneralizedDatabase,
+    ) -> Result<(), VMError> {
+        self.rollback_with_mode(checkpoint, db, false)
+    }
+
+    #[inline(always)]
+    fn rollback_with_mode(
+        &mut self,
+        checkpoint: StateJournalCheckpoint,
+        db: &mut GeneralizedDatabase,
+        consume_bal_checkpoint: bool,
+    ) -> Result<(), VMError> {
+        // Fast path: empty rollback (read-only / static / early-reverting sub-call with no
+        // state writes and no active BAL checkpoints).
+        if self.accounts.len() == checkpoint.accounts_len
+            && self.slots.len() == checkpoint.slots_len
+            && self.displaced_storage.len()
+                == usize::try_from(checkpoint.displaced_storage_len).unwrap_or(usize::MAX)
+            && self.inserted_code_hashes.len()
+                == usize::try_from(checkpoint.codes_len).unwrap_or(usize::MAX)
+            && self.bal_checkpoints.len()
+                == usize::try_from(checkpoint.bal_checkpoints_len).unwrap_or(usize::MAX)
+            && checkpoint.bal_checkpoint_idx == 0
+        {
+            self.dedup_floor_accounts = self.dedup_floor_accounts.min(checkpoint.accounts_len);
+            self.dedup_floor_slots = self.dedup_floor_slots.min(checkpoint.slots_len);
+            self.bump_epoch();
+            return Ok(());
+        }
+        self.rollback_slow(checkpoint, db, consume_bal_checkpoint)
+    }
+
+    #[inline(never)]
+    fn rollback_slow(
+        &mut self,
+        checkpoint: StateJournalCheckpoint,
+        db: &mut GeneralizedDatabase,
+        consume_bal_checkpoint: bool,
+    ) -> Result<(), VMError> {
+        let displaced_len = usize::try_from(checkpoint.displaced_storage_len)
+            .unwrap_or(self.displaced_storage.len());
+        let codes_len =
+            usize::try_from(checkpoint.codes_len).unwrap_or(self.inserted_code_hashes.len());
+        let bal_checkpoints_len =
+            usize::try_from(checkpoint.bal_checkpoints_len).unwrap_or(self.bal_checkpoints.len());
+
         for (address, account) in self.accounts.drain(checkpoint.accounts_len..).rev() {
             if let Some(current_account) = db.current_accounts_state.get_mut(&address) {
                 let needs_dirty = current_account.is_unmodified()
@@ -670,28 +971,53 @@ impl StateJournal {
                 }
             }
         }
+        for (address, mut storage) in self.displaced_storage.drain(displaced_len..).rev() {
+            storage.scrub_tx_flags_preserving_dirty();
+            if let Some(current_account) = db.current_accounts_state.get_mut(&address) {
+                let old_dirty = current_account.storage.dirty_slots.len();
+                let new_dirty = storage.dirty_slots.len();
+                current_account.storage = storage;
+                db.pending_dirty_slots = db
+                    .pending_dirty_slots
+                    .saturating_sub(old_dirty)
+                    .saturating_add(new_dirty);
+            }
+        }
         for (address, key, value) in self.slots.drain(checkpoint.slots_len..).rev() {
             let account = db
                 .current_accounts_state
                 .get_mut(&address)
                 .ok_or(InternalError::AccountNotFound)?;
-            account.storage.insert(key, value);
-            db.mark_storage_dirty(address, key);
+            let prev_len = account.storage.dirty_slots.len();
+            account.storage.write_slot(key, value, value);
+            if account.storage.dirty_slots.len() > prev_len {
+                db.pending_dirty_slots = db.pending_dirty_slots.saturating_add(1);
+            }
         }
-        for code_hash in self
-            .inserted_code_hashes
-            .drain(checkpoint.codes_len..)
-            .rev()
-        {
+        for code_hash in self.inserted_code_hashes.drain(codes_len..).rev() {
             db.evict_reverted_code(&code_hash);
         }
         self.dedup_floor_accounts = self.dedup_floor_accounts.min(checkpoint.accounts_len);
         self.dedup_floor_slots = self.dedup_floor_slots.min(checkpoint.slots_len);
         self.bump_epoch();
-        if let Some(bal_cp) = checkpoint.bal_checkpoint
-            && let Some(recorder) = db.bal_recorder.as_mut()
+        if let Some(bal_idx) = checkpoint
+            .bal_checkpoint_idx
+            .checked_sub(1)
+            .and_then(|i| usize::try_from(i).ok())
         {
-            recorder.restore(bal_cp);
+            if let Some(bal_cp) = self.bal_checkpoints.get(bal_idx).cloned() {
+                if let Some(recorder) = db.bal_recorder.as_mut() {
+                    recorder.restore(bal_cp);
+                }
+                let truncate_len = if consume_bal_checkpoint {
+                    bal_checkpoints_len
+                } else {
+                    bal_idx.saturating_add(1)
+                };
+                self.bal_checkpoints.truncate(truncate_len);
+            }
+        } else {
+            self.bal_checkpoints.truncate(bal_checkpoints_len);
         }
         Ok(())
     }
@@ -724,6 +1050,17 @@ impl StateJournal {
                 .entry((address, key))
                 .or_insert(value);
         }
+        for (address, storage) in &self.displaced_storage {
+            if !backup
+                .displaced_account_storage
+                .iter()
+                .any(|(a, _)| a == address)
+            {
+                backup
+                    .displaced_account_storage
+                    .push((*address, storage.clone()));
+            }
+        }
         backup
             .inserted_code_hashes
             .extend_from_slice(&self.inserted_code_hashes);
@@ -737,6 +1074,9 @@ pub struct CallFrameBackup {
     /// accounts and slots a frame touches are chosen by contract code.
     pub original_accounts_info: SeededHashMap<Address, LevmAccount>,
     pub original_account_storage_slots: SeededHashMap<(Address, H256), U256>,
+    /// Whole-account storage tables displaced by `SELFDESTRUCT` wipe/clear during the
+    /// transaction, restored before `original_account_storage_slots` in `restore_cache_state`.
+    pub displaced_account_storage: Vec<(Address, crate::account::AccountStorage)>,
     /// BAL checkpoint for EIP-7928 - used to restore state changes on revert
     /// while preserving touched_addresses.
     pub bal_checkpoint: Option<BlockAccessListCheckpoint>,
@@ -770,6 +1110,7 @@ impl CallFrameBackup {
     pub fn clear(&mut self) {
         self.original_accounts_info.clear();
         self.original_account_storage_slots.clear();
+        self.displaced_account_storage.clear();
         self.bal_checkpoint = None;
         self.inserted_code_hashes.clear();
     }
@@ -783,6 +1124,17 @@ impl CallFrameBackup {
             .extend(other.original_account_storage_slots);
         self.original_accounts_info
             .extend(other.original_accounts_info);
+        for (address, storage) in other.displaced_account_storage {
+            if let Some(slot) = self
+                .displaced_account_storage
+                .iter_mut()
+                .find(|(a, _)| *a == address)
+            {
+                slot.1 = storage;
+            } else {
+                self.displaced_account_storage.push((address, storage));
+            }
+        }
         self.inserted_code_hashes.extend(other.inserted_code_hashes);
         // Don't extend bal_checkpoint - it's specific to each call frame
     }
@@ -805,6 +1157,16 @@ impl CallFrameBackup {
             self.original_account_storage_slots
                 .entry(slot_key)
                 .or_insert(value);
+        }
+        for (address, storage) in &other.displaced_account_storage {
+            if !self
+                .displaced_account_storage
+                .iter()
+                .any(|(a, _)| a == address)
+            {
+                self.displaced_account_storage
+                    .push((*address, storage.clone()));
+            }
         }
     }
 }
@@ -919,24 +1281,55 @@ impl CallFrame {
     }
 }
 
+thread_local! {
+    /// Emptied `VM::call_frames` buffer left by the last VM returned through
+    /// `VM::reclaim_into_with_substate` on this thread, so the next VM reuses its capacity
+    /// instead of allocating on its first sub-call and freeing at the end of every transaction.
+    static CALL_FRAMES_POOL: RefCell<Option<Vec<CallFrame>>> = const { RefCell::new(None) };
+}
+
+/// Largest `call_frames` capacity kept for the next transaction (p99 call depth is ~10), so one
+/// deep transaction cannot pin a large buffer for the rest of the thread's life.
+pub(crate) const MAX_POOLED_CALL_FRAMES: usize = 16;
+
+/// Takes the pooled, empty `call_frames` buffer, or a new empty one when the pool is empty.
+#[inline]
+pub(crate) fn take_pooled_call_frames() -> Vec<CallFrame> {
+    CALL_FRAMES_POOL
+        .try_with(|cell| cell.try_borrow_mut().ok().and_then(|mut slot| slot.take()))
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
+/// Empties `frames` and keeps it, shrunk to at most [`MAX_POOLED_CALL_FRAMES`], for the next
+/// VM on this thread.
+#[inline]
+pub(crate) fn return_call_frames_to_pool(mut frames: Vec<CallFrame>) {
+    frames.clear();
+    if frames.capacity() > MAX_POOLED_CALL_FRAMES {
+        frames.shrink_to(MAX_POOLED_CALL_FRAMES);
+    }
+    let _ = CALL_FRAMES_POOL.try_with(|cell| {
+        if let Ok(mut slot) = cell.try_borrow_mut() {
+            *slot = Some(frames);
+        }
+    });
+}
+
 impl<'a> VM<'a> {
     /// Adds current calframe to call_frames, sets current call frame to the passed callframe.
     #[inline(always)]
     pub fn add_callframe(&mut self, new_call_frame: CallFrame) {
         // Reserve once on the first sub-call (p99 depth ~10, max 27): keeps the ~43% of txs that
-        // never make a call alloc-free (`call_frames` starts as `Vec::new()`), while avoiding the
-        // repeated reallocs a call-heavy tx would otherwise incur as depth grows.
+        // never make a call alloc-free (`call_frames` starts empty, with the capacity an earlier
+        // tx left in the pool or none), while avoiding the repeated reallocs a call-heavy tx
+        // would otherwise incur as depth grows. A no-op when the pooled buffer already holds 8.
         if self.call_frames.is_empty() {
             self.call_frames.reserve(8);
         }
-        self.call_frames.push(new_call_frame);
-        #[allow(unsafe_code, reason = "just pushed, so the vec is not empty")]
-        unsafe {
-            std::mem::swap(
-                &mut self.current_call_frame,
-                self.call_frames.last_mut().unwrap_unchecked(),
-            );
-        }
+        let parent = std::mem::replace(&mut self.current_call_frame, new_call_frame);
+        self.call_frames.push(parent);
         // Populate quickened basic-block table only on forks where fused dispatch is active
         // and when tracing / EIP-8141 validation aren't active.
         // Under `nightly-tco` (without `perf_opcode_timings`), Shanghai+ non-debug frames run
@@ -985,25 +1378,26 @@ impl<'a> VM<'a> {
 
     #[inline(always)]
     pub fn pop_call_frame(&mut self) -> Result<CallFrame, InternalError> {
-        let mut new = self.call_frames.pop().ok_or(InternalError::CallFrame)?;
-
-        std::mem::swap(&mut new, &mut self.current_call_frame);
-
-        Ok(new)
+        let parent = self.call_frames.pop().ok_or(InternalError::CallFrame)?;
+        Ok(std::mem::replace(&mut self.current_call_frame, parent))
     }
 
     pub fn is_initial_call_frame(&self) -> bool {
         self.call_frames.is_empty()
     }
 
-    /// Restores the cache state to the state before changes made during the current callframe.
+    /// Restores the cache state to the state before changes made during the current callframe,
+    /// preserving the checkpoint's BAL snapshot for `BackupHook::finalize_execution`.
+    #[inline]
     pub fn restore_cache_state(&mut self) -> Result<(), VMError> {
-        let checkpoint = self.current_call_frame.journal_checkpoint.clone();
-        self.state_journal.rollback(checkpoint, self.db)
+        let checkpoint = self.current_call_frame.journal_checkpoint;
+        self.state_journal
+            .rollback_preserving_bal_checkpoint(checkpoint, self.db)
     }
 
     /// Consuming alias for [`Self::restore_cache_state`]; with the flat [`StateJournal`],
     /// rollback always drains the frame's journal tail in place with zero cloning.
+    #[inline]
     pub fn restore_cache_state_consuming(&mut self) -> Result<(), VMError> {
         let checkpoint = std::mem::take(&mut self.current_call_frame.journal_checkpoint);
         self.state_journal.rollback(checkpoint, self.db)
@@ -1080,5 +1474,102 @@ mod tests {
 
         let nonce = acc.original_accounts_info.get(&addr).map(|a| a.info.nonce);
         assert_eq!(nonce, Some(1));
+    }
+
+    #[test]
+    fn stack_backing_is_32_byte_aligned() {
+        assert_eq!(std::mem::align_of::<AlignedStackValues>(), 32);
+        assert_eq!(
+            std::mem::size_of::<AlignedStackValues>(),
+            STACK_LIMIT.saturating_mul(std::mem::size_of::<U256>())
+        );
+
+        let mut stack = Stack::default();
+        assert_eq!(stack.values.as_ptr().addr() & 31, 0);
+
+        let push_res = stack.push(U256::from(0xdead_beef_u64));
+        assert!(push_res.is_ok());
+
+        let cloned = stack.clone();
+        assert_eq!(cloned.values.as_ptr().addr() & 31, 0);
+        assert_eq!(
+            cloned.peek::<1>().ok().map(|s| s[0]),
+            Some(U256::from(0xdead_beef_u64))
+        );
+    }
+
+    #[test]
+    fn stack_uninit_backing_all_ops_and_traits_are_sound() {
+        use std::collections::hash_map::DefaultHasher;
+
+        let mut stack = Stack::default();
+        assert!(stack.is_empty());
+        assert_eq!(stack.len(), 0);
+        assert_eq!(stack.as_slice(), &[]);
+        assert_eq!(stack.pop1(), Err(ExceptionalHalt::StackUnderflow));
+        assert_eq!(stack.peek::<1>(), Err(ExceptionalHalt::StackUnderflow));
+        assert_eq!(stack.top_mut(), Err(ExceptionalHalt::StackUnderflow));
+        assert_eq!(
+            stack.pop1_and_top_mut(),
+            Err(ExceptionalHalt::StackUnderflow)
+        );
+        assert_eq!(format!("{stack:?}"), "Stack([])");
+
+        // Exercise push, push_u64, push_zero, dup, dup_dyn, swap, swap_dyn, exchange, top_mut,
+        // pop1_and_top_mut, pop, pop1, Clone, PartialEq, Debug, Hash, clear.
+        assert!(stack.push(U256::from(10u64)).is_ok());
+        assert!(stack.push_u64(20).is_ok());
+        assert!(stack.push_zero().is_ok());
+        assert!(stack.dup::<2>().is_ok()); // copies 10 to top -> [10, 0, 20, 10]
+        assert!(stack.dup_dyn(2).is_ok()); // copies 20 to top -> [20, 10, 0, 20, 10]
+        assert!(stack.swap::<1>().is_ok()); // [10, 20, 0, 20, 10]
+        assert!(stack.swap_dyn(2).is_ok()); // [0, 20, 10, 20, 10]
+        assert!(stack.exchange(1, 4).is_ok()); // [0, 10, 10, 20, 20]
+        if let Ok(top) = stack.top_mut() {
+            *top = U256::from(99u64);
+        }
+        assert_eq!(
+            stack.as_slice(),
+            &[
+                U256::from(99u64),
+                U256::from(10u64),
+                U256::from(10u64),
+                U256::from(20u64),
+                U256::from(20u64),
+            ]
+        );
+
+        let cloned = stack.clone();
+        assert_eq!(stack, cloned);
+        assert_eq!(format!("{stack:?}"), format!("{cloned:?}"));
+        let mut h1 = DefaultHasher::new();
+        let mut h2 = DefaultHasher::new();
+        stack.hash(&mut h1);
+        cloned.hash(&mut h2);
+        assert_eq!(h1.finish(), h2.finish());
+
+        // Different popped history in uninit prefix must NOT affect PartialEq or Hash.
+        let mut stack_b = Stack::default();
+        assert!(stack_b.push_u64(777).is_ok());
+        let _ = stack_b.pop1();
+        for &v in stack.as_slice().iter().rev() {
+            assert!(stack_b.push(v).is_ok());
+        }
+        assert_eq!(stack, stack_b);
+
+        if let Ok((&a, b)) = stack.pop1_and_top_mut() {
+            assert_eq!(a, U256::from(99u64));
+            *b = U256::from(111u64);
+        }
+        assert_eq!(
+            stack.pop::<2>().copied(),
+            Ok([U256::from(111u64), U256::from(10u64)])
+        );
+        assert_eq!(stack.pop1(), Ok(U256::from(20u64)));
+        assert_eq!(stack.pop1(), Ok(U256::from(20u64)));
+        assert!(stack.is_empty());
+
+        stack.clear();
+        assert!(stack.is_empty());
     }
 }

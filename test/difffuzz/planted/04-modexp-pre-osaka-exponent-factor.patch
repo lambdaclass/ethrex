@@ -1,0 +1,17 @@
+Planted bug 04 (modexp-pre-osaka-exponent-factor): MODEXP keeps the pre-Osaka factor 8 for exponents over 32 bytes.
+Caught-by: levm::difffuzz_precompiles::difffuzz_precompiles_quick
+Expect: ^MODEXP \(NativeCrypto, [a-z ]+\) MISMATCH fork=(Osaka|BPO[1-5]|Amsterdam|Hegota|LStar) .* levm=(ok\(out=[0-9a-f]* gas=[0-9]+\)|halt\(gas=[0-9]+\)) expected=(ok\(out=[0-9a-f]* gas=[0-9]+\)|halt\(gas=[0-9]+\))$
+
+diff --git a/crates/vm/levm/src/gas_cost.rs b/crates/vm/levm/src/gas_cost.rs
+index 7f06a12..1054d75 100644
+--- a/crates/vm/levm/src/gas_cost.rs
++++ b/crates/vm/levm/src/gas_cost.rs
+@@ -382,7 +382,7 @@ pub const MODEXP_EXPONENT_FACTOR: u64 = 8;
+ 
+ pub const MODEXP_STATIC_COST_OSAKA: u64 = 500;
+ pub const MODEXP_DYNAMIC_QUOTIENT_OSAKA: u64 = 1;
+-pub const MODEXP_EXPONENT_FACTOR_OSAKA: u64 = 16;
++pub const MODEXP_EXPONENT_FACTOR_OSAKA: u64 = 8;
+ 
+ pub const ECADD_COST: u64 = 150;
+ pub const ECMUL_COST: u64 = 6000;

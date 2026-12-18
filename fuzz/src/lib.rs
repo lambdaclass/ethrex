@@ -1,7 +1,10 @@
-//! Shared tables for the RLP fuzz targets: which types a selector byte decodes as.
-//!
-//! Every type here is one ethrex decodes from bytes a peer controls, either directly in an
-//! eth/snap message or nested inside one.
+//! Shared code for the fuzz targets. This file holds the RLP and RLPx targets' tables (which
+//! types a selector byte decodes as: every one ethrex decodes from bytes a peer controls,
+//! directly in an eth/snap message or nested inside one); [`discovery`] and [`rpc`] hold the
+//! discovery, JSON-RPC and raw-transaction targets.
+
+pub mod discovery;
+pub mod rpc;
 
 use std::{fmt::Debug, net::IpAddr};
 

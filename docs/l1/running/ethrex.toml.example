@@ -1,0 +1,187 @@
+# Example ethrex L1 node configuration (`ethrex.toml`)
+#
+# Load with:
+#   ethrex --config /path/to/ethrex.toml
+#
+# Precedence (highest to lowest):
+#   1. Explicit CLI flags (e.g. `--http.port 8545`)
+#   2. Explicit `ETHREX_*` / runtime environment variables (e.g. `ETHREX_HTTP_PORT`, `RAYON_NUM_THREADS`)
+#   3. Values in this file
+#   4. Built-in typed defaults
+#
+# Unknown sections or keys are rejected at startup (`deny_unknown_fields`).
+# Any omitted key keeps its built-in default.
+
+[node]
+# Network name ("mainnet", "sepolia", "hoodi", "plataberget") or path to a genesis JSON file.
+network = "mainnet"
+# Base data directory (a network subdirectory such as `mainnet/` is appended automatically).
+# Use "memory" for an ephemeral in-memory database.
+# datadir = "/var/lib/ethrex"
+# Run a local development network (requires the `dev` Cargo feature).
+dev = false
+# Log verbosity: "error", "warn", "info", "debug", or "trace".
+log_level = "info"
+# ANSI log colors: "auto", "always", or "never".
+log_color = "auto"
+# Optional directory to write rotating log files.
+# log_dir = "/var/log/ethrex"
+# Skip automatic migration of legacy unsuffixed datadirs.
+no_migrate = false
+# Trust an existing datadir's genesis state without recomputing the genesis state root.
+skip_genesis_validation = false
+# Precompute execution witnesses on `engine_newPayload` once synced.
+precompute_witnesses = false
+# Optional operator cap on maximum reorg depth (0 disables deep reorgs; omit for finality-bounded).
+# max_reorg_depth = 64
+
+[mempool]
+# Maximum number of transactions kept in the mempool.
+max_size = 10000
+# Minimum priority fee cap (wei) required for mempool admission (0 disables the floor).
+min_tip = 1
+# Keep RPC-submitted transactions private (do not gossip them to peers).
+private = false
+# Minimum fee bump (%) to replace a non-blob transaction at the same (sender, nonce).
+price_bump = 10
+# Minimum fee bump (%) to replace an EIP-4844 blob transaction.
+blob_price_bump = 100
+# Mempool occupancy percentage (0..=100) at or above which nonce-gapped txs are rejected (100 disables).
+gap_admit_occupancy_threshold = 90
+# Maximum queued (nonce-gapped) transactions allowed per sender account.
+max_queued_txs_per_account = 64
+
+[storage]
+# Storage backend engine: "ethrexdb" or "rocksdb".
+# Omit to use the platform/build default (`ethrexdb` on Linux L1 snap-sync builds with `--features ethrexdb`).
+# backend = "ethrexdb"
+# RocksDB shared block cache size in bytes (only applies when using RocksDB; omit for auto-sizing).
+# rocksdb_block_cache_size = 4294967296
+# In-memory bytecode cache budget in bytes (omit for host-RAM auto-sizing).
+# code_cache_size = 2147483648
+
+[storage.ethrexdb]
+# All `[storage.ethrexdb]` values are optional and overridden by explicit `ETHREXDB_*` / `ETHREX_IRA_ARENA` env vars.
+# EthrexDB page cache size in bytes (omit for cgroup/RAM auto-sizing; 4 GiB default on 32 GiB SIGMA hosts).
+# cache_bytes = 4294967296
+# `io_uring` worker thread count (1..=128; omit for recommended default).
+# workers = 4
+# Explicit I/O backend: "posix", "uring-buffered", or "uring-direct" (omit for Linux auto buffered io_uring with POSIX fallback).
+# io_backend = "uring-buffered"
+# Request `O_DIRECT` `io_uring` on Linux (cannot conflict with `io_backend`).
+# direct_io = false
+# Enable/disable the EthrexDB bytecode slab (disabled on fresh datadirs unless enabled here, via ETHREXDB_CODE_SLAB=1, or an existing ethrexdb.code slab is present).
+# code_slab = true
+# Optional external bytecode slab file path (must lie outside the datadir).
+# code_slab_path = "/var/lib/ethrex-code/code.slab"
+# Enable/disable the 1-hop `.lidx` leaf directory sidecar (enabled by default).
+# lidx = true
+# Enable/disable background `.sflt` Ribbon filter auto-build (enabled by default).
+# auto_sflt = true
+# Optional custom `.sflt` storage slot filter sidecar path.
+# sflt_path = "/var/lib/ethrex-sflt/ethrexdb.dat.sflt"
+# Pin the base snapshot in memory (default: false).
+# pin_base_snapshot = false
+# Override EthrexDB flat state cache total budget in MiB (0 disables; omit for host-RAM auto-sizing).
+# flat_cache_mib = 1024
+# Enable tight streaming flush threshold in LEVM (omit for backend default).
+# tight_stream = true
+# Enable/disable the Ira shared read arena (default: true).
+# ira_arena = true
+
+[storage.self_heal]
+# All `[storage.self_heal]` values are optional and overridden by explicit `ETHREX_AUTO_RESET_*` / `ETHREX_MAX_BOOT_FAILURES` / `ETHREX_DATA_EPOCH` env vars.
+# Automatically wipe & resync when the datadir backend or epoch mismatches (omit for policy default).
+# auto_reset_on_mismatch = false
+# Automatically wipe & resync on fatal store corruption at boot (omit for policy default).
+# auto_reset_on_corrupt = false
+# Consecutive boot failures before the crash-loop circuit breaker trips (>= 1; default: 3).
+# max_boot_failures = 3
+# Operator storage data epoch tag (omit for compiled default).
+# data_epoch = "v1"
+
+[sync]
+# Sync mode: "snap" (default) or "full".
+mode = "snap"
+# Historical bodies/receipts backfill below snap pivot: "off", "postmerge", "all", or a block number.
+history_chain = "off"
+# Number of backfilled blocks to keep the transaction index for (0 = entire backfilled range).
+history_transactions = 0
+
+[p2p]
+# Disable P2P networking.
+disabled = false
+# Bind address for UDP discovery and TCP RLPx (omit to auto-detect local IP).
+# addr = "0.0.0.0"
+# External IP address advertised to peers when behind NAT.
+# nat_extip = "203.0.113.10"
+# TCP port for RLPx P2P traffic.
+port = 30303
+# UDP port for peer discovery.
+discovery_port = 30303
+# Enable discv4 and discv5 discovery protocols.
+discv4 = true
+discv5 = true
+# Custom bootstrap enode URLs (omit to use network preset bootnodes).
+# bootnodes = ["enode://...@1.2.3.4:30303"]
+# Target maximum connected peers.
+target_peers = 100
+# Interval (ms) between batched transaction broadcasts (>= 1).
+tx_broadcasting_interval_ms = 1000
+# Initial interval (ms) between RLPx connection lookup attempts (> 0.0).
+lookup_interval_ms = 100.0
+# Enable EIP-8070 PeerDAS blob sampling.
+blob_sampling = false
+# Always act as provider (p=1.0) for EIP-8070 blob transactions.
+blob_eager_provider = false
+
+[rpc]
+# HTTP JSON-RPC listen address (defaults to loopback for safety).
+http_addr = "127.0.0.1"
+# HTTP JSON-RPC listen port.
+http_port = 8545
+# Enabled public JSON-RPC namespaces ("engine" is served only on Auth-RPC).
+http_api = ["eth", "net", "web3"]
+# Gas cap for simulation RPC calls (0 disables the cap).
+gas_cap = 50000000
+# Enable WebSocket JSON-RPC server.
+ws_enabled = false
+# WebSocket address/port (only valid when `ws_enabled = true`; omit to share HTTP listener).
+# ws_addr = "127.0.0.1"
+# ws_port = 8546
+# Optional Unix domain socket path for IPC JSON-RPC.
+# ipc_path = "/var/run/ethrex/ethrex.ipc"
+# Log query DoS limits (0 disables per-query caps; `log_query_work_budget` must be >= 1).
+max_blocks_per_filter = 100000
+max_logs_per_response = 20000
+max_log_query_work = 10000000
+log_query_work_budget = 40000000
+# Authenticated Engine API (CL <-> EL) listener and JWT secret path.
+authrpc_addr = "127.0.0.1"
+authrpc_port = 8551
+authrpc_jwtsecret = "jwt.hex"
+# Maximum concurrent Auth-RPC request body bytes across all connections (>= 134217728 / 128 MiB).
+authrpc_max_inflight_body_size = 536870912
+
+[metrics]
+# Enable Prometheus metrics collection and HTTP exposition.
+enabled = false
+# Metrics HTTP listen address and port.
+addr = "0.0.0.0"
+port = 9090
+# Enable per-read execution profiling metrics (requires `enabled = true`).
+profiling = false
+
+[builder]
+# Block extra data string (omit for default client version).
+# extra_data = "ethrex"
+# Target block gas limit.
+gas_limit = 60000000
+# EIP-7872 maximum blobs per locally built block (>= 1; omit for protocol max).
+# max_blobs = 6
+
+[runtime]
+# Optional thread pool overrides (omit for automatic CPU-topology sizing).
+# Overridden by `RAYON_NUM_THREADS` / `RAYON_RS_NUM_CPUS` and `TOKIO_WORKER_THREADS`.
+# rayon_threads = 8
+# tokio_threads = 4

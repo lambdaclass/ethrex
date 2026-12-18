@@ -3,8 +3,11 @@ use ethrex_common::{
     types::{BlockHash, BlockHeader, BlockNumber},
 };
 use ethrex_metrics::metrics;
-use ethrex_storage::{Store, error::StoreError, reorg_marker::DeepReorgMarker};
-use std::collections::HashMap;
+use ethrex_storage::{
+    Store, error::StoreError, reorg_marker::DeepReorgMarker, store::InstallOverlayError,
+};
+use ethrex_vm::EvmError;
+use std::{collections::HashMap, sync::Arc};
 use tracing::{error, info, warn};
 
 use crate::{
@@ -49,6 +52,17 @@ async fn compute_reorg_ceiling(
     latest: u64,
     max_reorg_depth: Option<u64>,
 ) -> Result<u64, InvalidForkChoice> {
+    if store.is_inline_merkle_v2() {
+        // Hybrid EthrexDB Format v6 does not write the legacy reverse-diff journal; physical
+        // reorg capability is strictly bounded by EthrexDB's actual rollback floor
+        // (`max(durable_head, in_flight_ckpt_floor)`).
+        let floor = store.inline_merkle_v2_rollback_floor().unwrap_or(latest);
+        let physical = latest.saturating_sub(floor);
+        return Ok(match max_reorg_depth {
+            Some(d) => physical.min(d),
+            None => physical,
+        });
+    }
     // Layer-cache reach: every retained in-memory diff-layer can be unwound directly.
     let retention = store.reorg_retention()?;
 
@@ -99,8 +113,21 @@ pub async fn apply_fork_choice(
         max_reorg_depth,
         None,
         false,
+        None,
     )
     .await
+}
+
+async fn acquire_store_fcu_guard(
+    store: &Store,
+    deadline: Option<tokio::time::Instant>,
+) -> Result<tokio::sync::OwnedMutexGuard<()>, InvalidForkChoice> {
+    match deadline {
+        Some(dl) => tokio::time::timeout_at(dl, store.lock_fcu())
+            .await
+            .map_err(|_| InvalidForkChoice::Syncing),
+        None => Ok(store.lock_fcu().await),
+    }
 }
 
 /// `known_head`, when given, is the header of `head_hash`, read by the caller.
@@ -114,6 +141,7 @@ async fn apply_fork_choice_with_hook(
     max_reorg_depth: Option<u64>,
     before_commit: Option<&Blockchain>,
     require_extendable_link: bool,
+    store_lock_deadline: Option<tokio::time::Instant>,
 ) -> Result<BlockHeader, InvalidForkChoice> {
     if head_hash.is_zero() {
         return Err(InvalidForkChoice::InvalidHeadHash);
@@ -151,7 +179,19 @@ async fn apply_fork_choice_with_hook(
     // Serialize the full canonical-chain read, ancestry/finalized/safe validation,
     // mempool-maintenance invalidation, and DB commit under `Store::lock_fcu` so a
     // concurrent FCU cannot reorg canonical state between validation and commit.
-    let fcu_guard = store.lock_fcu().await;
+    let fcu_guard = acquire_store_fcu_guard(store, store_lock_deadline).await?;
+    if store.is_fcu_state_indeterminate() {
+        return Err(InvalidForkChoice::StoreError(StoreError::Custom(
+            "canonical forkchoice state is indeterminate after prior ambiguous commit; restart required"
+                .to_string(),
+        )));
+    }
+    // Revalidate Snap mode under `fcu_lock` so a concurrent Full->Snap escalation
+    // (which enables Snap under `fcu_lock`) atomically blocks racing Engine FCUs
+    // from committing and returning `VALID` while Snap recovery proceeds.
+    if store.is_snap_sync_active() {
+        return Err(InvalidForkChoice::Syncing);
+    }
 
     let latest = store.get_latest_block_number()?;
     // Check the committed `CANONICAL_BLOCK_HASHES` mapping rather than `get_block_header(latest)`
@@ -190,8 +230,42 @@ async fn apply_fork_choice_with_hook(
             && head.number < latest
             && head.number <= stored_finalized
             && head_is_canonical
-            && store.has_state_root_memoized(head.state_root)?
+            && if store.is_inline_merkle_v2() {
+                store.has_block_state(&head)?
+            } else {
+                store.has_state_root_memoized(head.state_root)?
+            }
         {
+            // Validate supplied finalized and safe pointers against the canonical ancestor
+            // chain (0..=head.number) BEFORE taking the finalized-ancestor shortcut or
+            // advancing `fcu_epoch`, so a disconnected safe/finalized block still returns
+            // `-38002 InvalidForkChoice::Disconnected`.
+            if !finalized_hash.is_zero() && safe_hash.is_zero() && finalized_res.is_none() {
+                return Err(InvalidForkChoice::ElementNotFound(
+                    ForkChoiceElement::Finalized,
+                ));
+            }
+            if let Some(ref finalized) = finalized_res
+                && !(is_canonical(store, finalized.number, finalized_hash)?
+                    && finalized.number <= head.number)
+            {
+                return Err(InvalidForkChoice::Disconnected(
+                    ForkChoiceElement::Head,
+                    ForkChoiceElement::Finalized,
+                ));
+            }
+            if let Some(ref safe) = safe_res
+                && !(is_canonical(store, safe.number, safe_hash)? && safe.number <= head.number)
+            {
+                return Err(InvalidForkChoice::Disconnected(
+                    ForkChoiceElement::Head,
+                    ForkChoiceElement::Safe,
+                ));
+            }
+            // Authoritative reaffirmation of a finalized canonical ancestor: advance
+            // `fcu_epoch` INSIDE `fcu_guard` before returning so no racing full-sync
+            // publication can adopt this epoch or commit.
+            store.bump_fcu_epoch();
             return Err(InvalidForkChoice::NewHeadAlreadyCanonical);
         }
 
@@ -204,9 +278,9 @@ async fn apply_fork_choice_with_hook(
         (head_is_canonical, new_canonical_blocks)
     };
 
-    let (link_block_number, link_block_hash) = match new_canonical_blocks.last() {
-        Some((number, hash)) => (*number, *hash),
-        None => (head.number, head_hash),
+    let link_block_hash = match new_canonical_blocks.last() {
+        Some((_, hash)) => *hash,
+        None => head_hash,
     };
 
     // execution-apis PR 786 point 6: -38006 TooDeepReorg is returned when the reorg
@@ -244,10 +318,23 @@ async fn apply_fork_choice_with_hook(
         }
     }
 
+    // Without a safe block, an unknown finalized hash is not dropped: it is answered like a
+    // known finalized block off the head's chain, at the same point (`-38002`, paris.md,
+    // engine_forkchoiceUpdatedV1). A head whose ancestry is missing or cannot link has
+    // already been answered above. (With a safe block, `check_order` answered it.)
+    if !finalized_hash.is_zero() && safe_hash.is_zero() && finalized_res.is_none() {
+        return Err(InvalidForkChoice::ElementNotFound(
+            ForkChoiceElement::Finalized,
+        ));
+    }
+
     // Check that finalized and safe blocks are part of the new canonical chain.
+    // A block on the old canonical chain stays canonical in the new chain only at or below
+    // `canonical_link_height` (the shared ancestor), NOT `link_block_number` (which is the
+    // first divergent side-chain block's height when `head` is non-canonical).
     if let Some(ref finalized) = finalized_res
         && !((is_canonical(store, finalized.number, finalized_hash)?
-            && finalized.number <= link_block_number)
+            && finalized.number <= canonical_link_height)
             || (finalized.number == head.number && finalized_hash == head_hash)
             || new_canonical_blocks.contains(&(finalized.number, finalized_hash)))
     {
@@ -258,7 +345,7 @@ async fn apply_fork_choice_with_hook(
     }
 
     if let Some(ref safe) = safe_res
-        && !((is_canonical(store, safe.number, safe_hash)? && safe.number <= link_block_number)
+        && !((is_canonical(store, safe.number, safe_hash)? && safe.number <= canonical_link_height)
             || (safe.number == head.number && safe_hash == head_hash)
             || new_canonical_blocks.contains(&(safe.number, safe_hash)))
     {
@@ -283,28 +370,208 @@ async fn apply_fork_choice_with_hook(
         &read_link_header
     };
 
-    // Never canonicalize a block that was merely stashed via the ACCEPTED path without execution
-    // (even if its declared state root matches an existing root or `EMPTY_TRIE_HASH`). On the
-    // Engine API path (`require_extendable_link == true`), additionally require that the link
-    // block's state root is extendable on the current disk root or active deep-reorg overlay.
-    let any_stashed = store.is_block_stashed_accepted(head_hash)
-        || store.is_block_stashed_accepted(link_block_hash)
-        || new_canonical_blocks
-            .iter()
-            .any(|&(_, h)| store.is_block_stashed_accepted(h));
-    let state_and_blocks_ready = if any_stashed {
-        false
-    } else if require_extendable_link {
-        store.can_extend_state_root(link_header.state_root)?
+    // When rewriting or rewinding canonical head (NOT steady-state forward extension and NOT
+    // reaffirming the current tip), quiesce any queued/in-flight canonical `SafeCommit` BEFORE
+    // testing `can_extend_state_root` so a concurrent backfill/prior-head commit cannot advance
+    // disk state past the rewound head between reachability validation and publication.
+    let head_is_current_canonical_tip = head.number == latest
+        && store
+            .get_canonical_block_hash_sync(latest)?
+            .is_some_and(|h| h == head_hash);
+    let safe_commit_quiesce = if !direct_child_of_latest && !head_is_current_canonical_tip {
+        Some(store.quiesce_safe_commits_for_reorg(&fcu_guard).await?)
     } else {
-        store.has_state_root_memoized(link_header.state_root)?
+        None
     };
-    if !state_and_blocks_ready {
+
+    // Check for stashed ACCEPTED blocks upfront via fallible lookup.
+    let mut any_stashed_early = store.try_is_block_stashed_accepted(head_hash)?
+        || store.try_is_block_stashed_accepted(link_block_hash)?;
+    if !any_stashed_early {
+        for &(_, h) in &new_canonical_blocks {
+            if store.try_is_block_stashed_accepted(h)? {
+                any_stashed_early = true;
+                break;
+            }
+        }
+    }
+    // On the Engine API path a head that is not yet canonical must also have been executed here.
+    let unexecuted_head = !any_stashed_early
+        && require_extendable_link
+        && !head_is_canonical
+        && if store.is_inline_merkle_v2() {
+            !store.is_block_validated(head.number, head_hash, head.state_root)?
+        } else {
+            !store.is_block_state_in_layer_cache(head.state_root, head_hash)?
+        };
+
+    // 1. Verify post-state reachability for BOTH `link_header` AND `head` (and on Format v2
+    //    inline-Merkle, serialize reconciliation and exact-block reachability checks under
+    //    `v2_branch_lock`, recording any displacement so a failed persistence restores prior v2).
+    let (state_ready, v2_reconcile_undo) = {
+        let _v2_branch_guard = store.lock_v2_branch_mutation()?;
+        let mut reconcile_undo: Option<(u64, (u64, H256, H256))> = None;
+        if !any_stashed_early
+            && !unexecuted_head
+            && store.is_inline_merkle_v2()
+            && let Some(blockchain) = before_commit
+            && !store.inline_merkle_v2_can_extend_block(head.number, head_hash, head.state_root)
+            && store.is_block_validated(head.number, head_hash, head.state_root)?
+        {
+            let latest_num = store.get_latest_block_number()?;
+            let canon_hdr = match store.get_canonical_block_hash_sync(latest_num)? {
+                Some(h) => store.get_block_header_by_hash(h)?,
+                None => None,
+            };
+            let can_safely_displace = match &canon_hdr {
+                Some(canon) if canon.hash() != head_hash => {
+                    store.can_restore_canonical_after_displacement(canon, &head)?
+                }
+                _ => true,
+            };
+            if can_safely_displace {
+                let v2_gen_before = store.inline_merkle_v2_generation();
+                let prev_v2_head = store.inline_merkle_v2_head_block();
+                match blockchain.reconcile_v2_state_to_block(&head) {
+                    Ok(()) => {
+                        if let Some(prev) = prev_v2_head
+                            && prev != (head.number, head_hash, head.state_root)
+                        {
+                            reconcile_undo = Some((v2_gen_before, prev));
+                        }
+                    }
+                    Err(err) => {
+                        warn!(
+                            head_block = %head_hash,
+                            head_number = head.number,
+                            error = %err,
+                            "Failed to reconcile EthrexDB v2 branch to forkchoice target head"
+                        );
+                        if let Some(canon) = canon_hdr.as_ref()
+                            && !store.inline_merkle_v2_can_extend_block(
+                                canon.number,
+                                canon.hash(),
+                                canon.state_root,
+                            )
+                            && let Err(restore_err) = blockchain.reconcile_v2_state_to_block(canon)
+                        {
+                            warn!(
+                                canon_num = canon.number,
+                                canon_hash = %canon.hash(),
+                                error = %restore_err,
+                                "Failed to restore canonical EthrexDB v2 head after failed forkchoice reconciliation"
+                            );
+                        }
+                    }
+                }
+            } else {
+                warn!(
+                    head_block = %head_hash,
+                    head_number = head.number,
+                    "Refusing EthrexDB v2 FCU displacement because existing canonical head is not provably restorable on persistence failure"
+                );
+            }
+        }
+        let ready = if store.is_inline_merkle_v2() {
+            if any_stashed_early || unexecuted_head {
+                false
+            } else if require_extendable_link {
+                store.inline_merkle_v2_can_extend_block(head.number, head_hash, head.state_root)
+            } else {
+                store.inline_merkle_v2_has_block(head.number, head_hash, head.state_root)
+            }
+        } else if require_extendable_link {
+            store.can_extend_state_root(link_header.state_root)?
+                && (head.state_root == link_header.state_root
+                    || store.can_extend_state_root(head.state_root)?)
+        } else {
+            store.has_state_root_memoized(link_header.state_root)?
+                && (head.state_root == link_header.state_root
+                    || store.has_state_root_memoized(head.state_root)?)
+        };
+        (ready, reconcile_undo)
+    };
+    if any_stashed_early {
+        warn!(
+            link_block=%link_block_hash,
+            link_number=%link_header.number,
+            head_number=%head.number,
+            "FCU branch includes an unexecuted stashed ACCEPTED block; routing to replay/sync"
+        );
+        return Err(InvalidForkChoice::StateNotReachable);
+    }
+    // A head that only lacks the record of its execution, on a link whose state is reachable,
+    // routes through direct replay (`UnexecutedHead`, see #7792) without starting a sync on both
+    // RocksDB and EthrexDB v2.
+    if unexecuted_head
+        && store.can_extend_state_root(link_header.state_root)?
+        && (head.state_root == link_header.state_root
+            || store.can_extend_state_root(head.state_root)?)
+    {
+        info!(
+            %head_hash,
+            head_number = head.number,
+            "FCU head not executed here; executing its branch"
+        );
+        return Err(InvalidForkChoice::UnexecutedHead);
+    }
+    if !state_ready {
         warn!(
             link_block=%link_block_hash,
             link_number=%link_header.number,
             head_number=%head.number,
             "FCU head state not reachable from DB state. Starting sync toward head. This is expected if the consensus client is currently syncing."
+        );
+        return Err(InvalidForkChoice::StateNotReachable);
+    }
+
+    // 3. On the Engine API path (`require_extendable_link && !head_is_canonical`), check body
+    //    availability BEFORE the final `is_block_stashed_accepted` check: `stash_accepted_block`
+    //    holds `stashed_accepted_blocks.write()` across BOTH committing `BODIES` + durable marker
+    //    and inserting into the in-memory set, so checking `has_block_body_sync` first and then
+    //    acquiring `stashed_accepted_blocks.read()` in `is_block_stashed_accepted` guarantees
+    //    that any concurrently stashed payload whose body we just observed is also observed as
+    //    stashed and can never be canonicalized as `VALID`.
+    if require_extendable_link && !head_is_canonical {
+        if !store.has_block_body_sync(head_hash)? {
+            warn!(
+                head = %head_hash,
+                head_number = head.number,
+                "FCU head has no stored block body (header-only download); returning Syncing"
+            );
+            return Err(InvalidForkChoice::Syncing);
+        }
+        for &(_, h) in &new_canonical_blocks {
+            if h != head_hash && !store.has_block_body_sync(h)? {
+                warn!(
+                    block = %h,
+                    head = %head_hash,
+                    "FCU non-canonical ancestor has no stored block body; returning Syncing"
+                );
+                return Err(InvalidForkChoice::Syncing);
+            }
+        }
+    }
+
+    // 4. Final synchronized stash check: never canonicalize a block that was merely stashed via
+    //    the ACCEPTED path without execution (even if its declared state root matches an existing
+    //    root or `EMPTY_TRIE_HASH`).
+    let mut any_stashed = store.try_is_block_stashed_accepted(head_hash)?
+        || store.try_is_block_stashed_accepted(link_block_hash)?;
+    if !any_stashed {
+        for &(_, h) in &new_canonical_blocks {
+            if store.try_is_block_stashed_accepted(h)? {
+                any_stashed = true;
+                break;
+            }
+        }
+    }
+    if any_stashed {
+        warn!(
+            link_block=%link_block_hash,
+            link_number=%link_header.number,
+            head_number=%head.number,
+            "FCU branch includes an unexecuted stashed ACCEPTED block; routing to replay/sync"
         );
         return Err(InvalidForkChoice::StateNotReachable);
     }
@@ -315,12 +582,12 @@ async fn apply_fork_choice_with_hook(
     let saved_maintenance =
         before_commit.map(Blockchain::invalidate_fcu_pool_maintenance_returning_pending);
 
-    // The header in hand is the head's: the store need not read it again. An update that
-    // changes nothing on disk (the committed head confirmed again with the same safe and
-    // finalized blocks) skips the write there.
+    // Pass `safe_commit_quiesce` into the blocking commit task so failure restoration runs
+    // inside `Store::lock_fcu` (both serialized against subsequent reorgs and cancellation-safe
+    // if this future is dropped mid-commit).
     if let Err(err) = store
-        .forkchoice_update_locked_with_head(
-            &fcu_guard,
+        .forkchoice_update_locked_with_head_and_quiesce(
+            fcu_guard,
             new_canonical_blocks,
             head.number,
             head_hash,
@@ -328,6 +595,7 @@ async fn apply_fork_choice_with_hook(
             safe_res.map(|h| h.number),
             finalized_res.map(|h| h.number),
             None,
+            safe_commit_quiesce,
         )
         .await
     {
@@ -335,6 +603,119 @@ async fn apply_fork_choice_with_hook(
             (before_commit, saved_maintenance)
         {
             blockchain.restore_fcu_pool_maintenance_if_unchanged(generation, prev_work);
+        }
+        if let (Some(blockchain), Some((v2_gen_before, (prev_num, prev_hash, _prev_root)))) =
+            (before_commit, v2_reconcile_undo)
+            && prev_hash != H256::zero()
+        {
+            // Only undo EthrexDB reconciliation when RocksDB positively proves it did NOT commit
+            // `head_hash` as durable canonical head (post-commit errors or unreadable durable-head
+            // status must NOT revert EthrexDB behind a potentially committed canonical head).
+            let safe_to_undo = match store.durable_canonical_head_hash().await {
+                Ok(committed) => committed != Some(head_hash),
+                Err(read_err) => {
+                    error!(
+                        head_block = %head_hash,
+                        prev_num,
+                        prev_hash = %prev_hash,
+                        error = %read_err,
+                        "Storage error reading durable canonical head after failed FCU; skipping EthrexDB v2 undo to avoid reverting a committed head"
+                    );
+                    false
+                }
+            };
+            if safe_to_undo
+                && let Ok(_v2_branch_guard) = store.lock_v2_branch_mutation()
+                && store.inline_merkle_v2_generation() == v2_gen_before
+                && store.inline_merkle_v2_head_block()
+                    == Some((head.number, head_hash, head.state_root))
+            {
+                // Try restoring `prev_v2_head` first; if that speculative descendant was evicted
+                // from the bounded validation registry, fall back to the canonical head whose
+                // restorability was proven by `can_restore_canonical_after_displacement`.
+                let prev_restored = match store.get_block_header_by_hash(prev_hash) {
+                    Ok(Some(prev_header)) => blockchain
+                        .reconcile_v2_state_to_block(&prev_header)
+                        .inspect_err(|err| {
+                            warn!(
+                                prev_num,
+                                prev_hash = %prev_hash,
+                                error = %err,
+                                "Failed to restore previous EthrexDB v2 head after failed forkchoice persistence"
+                            );
+                        })
+                        .is_ok(),
+                    Ok(None) => false,
+                    Err(lookup_err) => {
+                        error!(
+                            prev_num,
+                            prev_hash = %prev_hash,
+                            error = %lookup_err,
+                            "Storage error reading previous EthrexDB v2 header during FCU rollback"
+                        );
+                        false
+                    }
+                };
+                if !prev_restored {
+                    let canon_fallback = match store.get_latest_block_number() {
+                        Ok(n) => match store.get_canonical_block_hash_sync(n) {
+                            Ok(Some(h)) => match store.get_block_header_by_hash(h) {
+                                Ok(hdr) => hdr,
+                                Err(lookup_err) => {
+                                    error!(
+                                        canon_num = n,
+                                        canon_hash = %h,
+                                        error = %lookup_err,
+                                        "Storage error reading canonical header during FCU rollback"
+                                    );
+                                    None
+                                }
+                            },
+                            Ok(None) => None,
+                            Err(lookup_err) => {
+                                error!(
+                                    canon_num = n,
+                                    error = %lookup_err,
+                                    "Storage error reading canonical hash during FCU rollback"
+                                );
+                                None
+                            }
+                        },
+                        Err(lookup_err) => {
+                            error!(
+                                error = %lookup_err,
+                                "Storage error reading latest canonical height during FCU rollback"
+                            );
+                            None
+                        }
+                    };
+                    if let Some(canon_hdr) = canon_fallback {
+                        if let Err(restore_err) = blockchain.reconcile_v2_state_to_block(&canon_hdr)
+                        {
+                            warn!(
+                                prev_num,
+                                prev_hash = %prev_hash,
+                                canon_num = canon_hdr.number,
+                                canon_hash = %canon_hdr.hash(),
+                                error = %restore_err,
+                                "Failed to restore previous or canonical EthrexDB v2 head after failed forkchoice persistence"
+                            );
+                        }
+                    } else {
+                        warn!(
+                            prev_num,
+                            prev_hash = %prev_hash,
+                            "Failed to restore previous EthrexDB v2 head after failed forkchoice persistence (no canonical fallback header)"
+                        );
+                    }
+                }
+            }
+        }
+        if matches!(
+            &err,
+            StoreError::Custom(msg) if msg.starts_with("ethrexdb v2 FCU state unreachable:")
+        ) {
+            return Err(InvalidForkChoice::StateNotReachable);
         }
         return Err(err.into());
     }
@@ -358,6 +739,12 @@ async fn apply_fork_choice_with_hook(
 #[cfg(feature = "metrics")]
 fn refresh_journal_length_metric(store: &Store) {
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    if store.is_inline_merkle_v2() {
+        use ethrex_metrics::reorg::METRICS_REORG;
+        METRICS_REORG.journal_length.set(0);
+        return;
+    }
 
     static REFRESHING: AtomicBool = AtomicBool::new(false);
 
@@ -422,7 +809,14 @@ fn check_order(
 //
 // Return values:
 // - Err(StoreError): a db-related error happened.
-// - Ok(None): The block is not connected to the canonical chain.
+// - Err(InvalidAncestor(parent)) / Err(InvalidHead): the stored ancestry cannot link: a
+//   parent stored at a height other than one below its child. That is not missing data, so
+//   not a reason to sync. The parent's hash is carried when this node validated it (it is
+//   the latest valid ancestor); otherwise none is known.
+// - Ok(None): an ancestor of the block is not stored, or the walk reached the earliest
+//   block with a body, above genesis, without meeting the canonical chain (on a
+//   snap-synced node the shared ancestor can sit below that frontier): missing data. A walk
+//   that ends at a different genesis is InvalidHead.
 // - Ok(Some([])): the block is already canonical.
 // - Ok(Some(branch)): the "branch" is a sequence of blocks that connects the ancestor and the
 //   descendant.
@@ -430,7 +824,7 @@ async fn find_link_with_canonical_chain(
     store: &Store,
     block_header: &BlockHeader,
     block_is_canonical: bool,
-) -> Result<Option<Vec<(BlockNumber, BlockHash)>>, StoreError> {
+) -> Result<Option<Vec<(BlockNumber, BlockHash)>>, InvalidForkChoice> {
     let mut block_number = block_header.number;
     let mut branch = Vec::new();
 
@@ -446,11 +840,31 @@ async fn find_link_with_canonical_chain(
         let parent_hash = header.parent_hash;
 
         // Check that the parent exists.
-        let parent_header = match store.get_block_header_by_hash(parent_hash) {
-            Ok(Some(header)) => header,
-            Ok(None) => return Ok(None),
-            Err(error) => return Err(error),
+        let parent_header = match store.get_block_header_by_hash(parent_hash)? {
+            Some(header) => header,
+            None => return Ok(None),
         };
+        if parent_header.number != block_number {
+            // The child is invalid. Its parent is the latest valid ancestor if this node
+            // validated it; otherwise none is known.
+            if store
+                .is_block_validated_async(
+                    parent_header.number,
+                    parent_hash,
+                    parent_header.state_root,
+                )
+                .await?
+            {
+                // A proof-of-work latest valid ancestor is answered as the zero hash.
+                let latest_valid = if parent_header.difficulty.is_zero() {
+                    parent_hash
+                } else {
+                    H256::zero()
+                };
+                return Err(InvalidForkChoice::InvalidAncestor(latest_valid));
+            }
+            return Err(InvalidForkChoice::InvalidHead);
+        }
 
         if is_canonical(store, block_number, parent_hash)? {
             return Ok(Some(branch));
@@ -461,6 +875,13 @@ async fn find_link_with_canonical_chain(
         header = parent_header;
     }
 
+    // The walk reached the earliest stored block without meeting the canonical chain. If
+    // that is genesis, every header down to height zero is stored and the branch ends at
+    // a different genesis: it cannot link, which is not missing data. Above genesis (a
+    // snap-synced node's body frontier) the shared ancestor can lie below: missing data.
+    if genesis_number == 0 {
+        return Err(InvalidForkChoice::InvalidHead);
+    }
     Ok(None)
 }
 
@@ -549,6 +970,7 @@ pub async fn apply_fork_choice_with_deep_reorg_given_head(
         max_reorg_depth,
         Some(blockchain),
         true,
+        None,
     )
     .await
     {
@@ -561,10 +983,173 @@ pub async fn apply_fork_choice_with_deep_reorg_given_head(
                 safe_hash,
                 finalized_hash,
                 max_reorg_depth,
+                false,
+                None,
             )
             .await
         }
+        // A head main would have accepted on its reachable root: execute its branch, and
+        // if no state to execute it on can be recovered, answer that, not a reason to sync.
+        // Only the direct replay is tried: the journal overlay path would drop the current
+        // chain's in-memory layers if the branch turns out invalid, which main, never
+        // executing it, did not do. Any outcome that would start a sync is answered as
+        // `UnexecutedHead` instead.
+        Err(InvalidForkChoice::UnexecutedHead) => match reorg_apply_deep(
+            blockchain,
+            head_hash,
+            safe_hash,
+            finalized_hash,
+            max_reorg_depth,
+            true,
+            None,
+        )
+        .await
+        {
+            Err(InvalidForkChoice::StateNotReachable | InvalidForkChoice::Syncing) => {
+                Err(InvalidForkChoice::UnexecutedHead)
+            }
+            other => other,
+        },
         Err(e) => Err(e),
+    }
+}
+
+/// Cancellation-safe `Arc<Blockchain>` variant of [`apply_fork_choice_with_deep_reorg_given_head`]
+/// for Auth-RPC callers: runs the fast shallow FCU path directly with zero spawn overhead, and
+/// only when a deep reorg is required acquires `store.lock_fcu()` BEFORE spawning and transfers
+/// BOTH `rpc_fcu_guard` and `store_fcu_guard` into the owned `tokio::spawn` task. Dropping or
+/// cancelling the awaiting RPC future even before the child task's first poll therefore keeps
+/// both RPC serialization and store FCU serialization held until `reorg_apply_deep` finishes
+/// (including `ReorgGuard` release and failure cleanup), preventing any newer FCU from
+/// reordering ahead of the detached deep reorg.
+/// Returns `Ok((fcu_result, rpc_fcu_guard))` for BOTH shallow and deep outcomes (success or
+/// error) so the caller keeps `rpc_fcu_guard` held through error classification and
+/// `sync_to_fcu_head` target registration. Only returns outer `Err` if the spawned deep-reorg
+/// task itself panicked.
+pub async fn apply_fork_choice_with_deep_reorg_given_head_arc(
+    blockchain: Arc<Blockchain>,
+    rpc_fcu_guard: tokio::sync::OwnedMutexGuard<()>,
+    head_hash: H256,
+    head: Option<BlockHeader>,
+    safe_hash: H256,
+    finalized_hash: H256,
+) -> Result<
+    (
+        Result<BlockHeader, InvalidForkChoice>,
+        tokio::sync::OwnedMutexGuard<()>,
+    ),
+    InvalidForkChoice,
+> {
+    apply_fork_choice_with_deep_reorg_given_head_arc_with_deadline(
+        blockchain,
+        rpc_fcu_guard,
+        head_hash,
+        head,
+        safe_hash,
+        finalized_hash,
+        None,
+    )
+    .await
+}
+
+/// Like [`apply_fork_choice_with_deep_reorg_given_head_arc`], bounding every `Store::lock_fcu()`
+/// acquisition by `store_lock_deadline` so Auth-RPC callers stay within their wait budget even
+/// when a previously cancelled shallow FCU's detached commit still holds the store FCU lock.
+pub async fn apply_fork_choice_with_deep_reorg_given_head_arc_with_deadline(
+    blockchain: Arc<Blockchain>,
+    rpc_fcu_guard: tokio::sync::OwnedMutexGuard<()>,
+    head_hash: H256,
+    head: Option<BlockHeader>,
+    safe_hash: H256,
+    finalized_hash: H256,
+    store_lock_deadline: Option<tokio::time::Instant>,
+) -> Result<
+    (
+        Result<BlockHeader, InvalidForkChoice>,
+        tokio::sync::OwnedMutexGuard<()>,
+    ),
+    InvalidForkChoice,
+> {
+    if blockchain.is_reorg_in_progress() {
+        return Ok((Err(InvalidForkChoice::Syncing), rpc_fcu_guard));
+    }
+
+    let store = blockchain.store();
+    let max_reorg_depth = blockchain.options.max_reorg_depth;
+    match apply_fork_choice_with_hook(
+        store,
+        head_hash,
+        head.filter(|head| head.hash() == head_hash),
+        safe_hash,
+        finalized_hash,
+        max_reorg_depth,
+        Some(blockchain.as_ref()),
+        true,
+        store_lock_deadline,
+    )
+    .await
+    {
+        Ok(header) => Ok((Ok(header), rpc_fcu_guard)),
+        Err(err @ (InvalidForkChoice::StateNotReachable | InvalidForkChoice::UnexecutedHead)) => {
+            let direct_only = matches!(err, InvalidForkChoice::UnexecutedHead);
+            if !direct_only {
+                info!(%head_hash, "head state not reachable from disk; attempting deep-reorg apply");
+            }
+            // Acquire `store.lock_fcu()` BEFORE spawning and transfer BOTH owned guards into the
+            // child task so cancellation between `tokio::spawn` and the child's first poll can
+            // neither release RPC FCU ordering nor allow a newer FCU to commit ahead of us.
+            let store_fcu_guard = match acquire_store_fcu_guard(store, store_lock_deadline).await {
+                Ok(guard) => guard,
+                Err(e) => return Ok((Err(e), rpc_fcu_guard)),
+            };
+            if store.is_fcu_state_indeterminate() {
+                return Ok((
+                    Err(InvalidForkChoice::StoreError(StoreError::Custom(
+                        "canonical forkchoice state is indeterminate after prior ambiguous commit; restart required"
+                            .to_string(),
+                    ))),
+                    rpc_fcu_guard,
+                ));
+            }
+            if blockchain.is_reorg_in_progress() {
+                let busy = if direct_only {
+                    InvalidForkChoice::UnexecutedHead
+                } else {
+                    InvalidForkChoice::Syncing
+                };
+                return Ok((Err(busy), rpc_fcu_guard));
+            }
+            tokio::spawn(async move {
+                let res = reorg_apply_deep(
+                    blockchain.as_ref(),
+                    head_hash,
+                    safe_hash,
+                    finalized_hash,
+                    max_reorg_depth,
+                    direct_only,
+                    Some(store_fcu_guard),
+                )
+                .await;
+                let res = if direct_only {
+                    match res {
+                        Err(InvalidForkChoice::StateNotReachable | InvalidForkChoice::Syncing) => {
+                            Err(InvalidForkChoice::UnexecutedHead)
+                        }
+                        other => other,
+                    }
+                } else {
+                    res
+                };
+                (res, rpc_fcu_guard)
+            })
+            .await
+            .map_err(|err| {
+                InvalidForkChoice::StoreError(StoreError::Custom(format!(
+                    "deep-reorg task join error: {err}"
+                )))
+            })
+        }
+        Err(e) => Ok((Err(e), rpc_fcu_guard)),
     }
 }
 
@@ -589,6 +1174,8 @@ async fn reorg_apply_deep(
     safe_hash: H256,
     finalized_hash: H256,
     max_reorg_depth: Option<u64>,
+    direct_only: bool,
+    preacquired_fcu_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
 ) -> Result<BlockHeader, InvalidForkChoice> {
     // Atomically claim the reorg slot. If another FCU is already mid-apply, the
     // test-and-set fails and we short-circuit to SYNCING rather than racing on
@@ -613,7 +1200,21 @@ async fn reorg_apply_deep(
 
     // Hold `Store::lock_fcu` across canonical-chain inspection, overlay install,
     // replay, and commit so no concurrent FCU can mutate canonical hashes underneath.
-    let fcu_guard = store.lock_fcu().await;
+    let fcu_guard = match preacquired_fcu_guard {
+        Some(guard) => guard,
+        None => store.lock_fcu().await,
+    };
+    if store.is_fcu_state_indeterminate() {
+        return Err(InvalidForkChoice::StoreError(StoreError::Custom(
+            "canonical forkchoice state is indeterminate after prior ambiguous commit; restart required"
+                .to_string(),
+        )));
+    }
+    // Revalidate Snap mode under `fcu_lock` before entering deep-reorg replay so a
+    // racing Full->Snap escalation cannot collide with deep-reorg overlay mutation.
+    if store.is_snap_sync_active() {
+        return Err(InvalidForkChoice::Syncing);
+    }
 
     // `find_link_with_canonical_chain` returns an empty branch in two distinct
     // cases that must NOT be conflated for replay purposes:
@@ -686,24 +1287,67 @@ async fn reorg_apply_deep(
             .collect()
     };
 
+    // Every side-chain body must be held before the branch is replayed, and before a
+    // journal overlay goes in: once it is, a failure aborts the reorg by resetting the
+    // layer cache, dropping the current chain's in-memory state with it. A body this
+    // node lacks is missing data, not a reason to tear that state down: report the
+    // missing bodies (the Engine API answers SYNCING and fetches them) and keep the
+    // cache.
+    let missing = missing_bodies(store, &replay_iter).await?;
+    if !missing.is_empty() {
+        warn!(
+            %head_hash,
+            missing = missing.len(),
+            "deep-reorg: side-chain block bodies missing"
+        );
+        return Err(InvalidForkChoice::MissingBodies(missing));
+    }
+
+    // Keep execution-witness requests (work outside the Engine API that writes block
+    // state) out from here on if none is running, without waiting for one that is. Then
+    // drain any queued persistence commits BEFORE sampling the journal edge `D` so `edge`,
+    // `canonical_hashes`, the constructed overlay, and `reorg_marker` all refer to the same
+    // post-drain disk edge (and with witness requests out, no new one can move the disk
+    // under the replay before its head is published).
+    let no_state_writers_now = blockchain.try_exclude_deep_reorg_holds();
+    store.wait_for_persistence_idle().await?;
+
     // Overlay range is `[pivot+1, edge]` where `edge` is the highest committed
     // block (= highest journal entry).
     let edge_opt = store.highest_state_history_block_number()?;
     let to_block = pivot_number.saturating_add(1);
     if edge_opt.is_none_or(|edge| edge < to_block) {
         // No committed block sits above the pivot, so no journal overlay is needed.
-        // If this branch was rejected only because it contains stashed `ACCEPTED` block(s)
-        // whose canonical pivot state IS now extendable (and all side-chain bodies are present),
-        // execute the stashed branch directly and advance forkchoice instead of getting stuck
-        // in `SYNCING`.
-        let pivot_extendable = if !head_is_canonical
-            && replay_iter
-                .iter()
-                .any(|&(_, h)| store.is_block_stashed_accepted(h))
-        {
+        // The branch was rejected because some of its blocks were not executed here:
+        // stashed `ACCEPTED` blocks, blocks whose bodies were stored without execution
+        // (synced from peers, fetched), or blocks whose record of execution a restart
+        // dropped. If the canonical pivot's state IS extendable (and every body is
+        // present, checked above), execute the branch directly and advance forkchoice
+        // instead of getting stuck in `SYNCING`. Every stored body was checked against its
+        // header when it was stored (a payload's block hash, or a peer's body validated
+        // against the header it was requested for).
+        let pivot_extendable = if !head_is_canonical {
             match store.get_canonical_block_hash_sync(pivot_number)? {
                 Some(pivot_hash) => match store.get_block_header_by_hash(pivot_hash)? {
-                    Some(pivot_header) => store.can_extend_state_root(pivot_header.state_root)?,
+                    Some(pivot_header) => {
+                        let extendable = store.can_extend_block_state(&pivot_header)?;
+                        if extendable && store.is_inline_merkle_v2() {
+                            let latest_num = store.get_latest_block_number()?;
+                            let canon_hdr = match store.get_canonical_block_hash_sync(latest_num)? {
+                                Some(h) => store.get_block_header_by_hash(h)?,
+                                None => None,
+                            };
+                            match canon_hdr {
+                                Some(canon_hdr) => store.can_restore_canonical_after_displacement(
+                                    &canon_hdr,
+                                    &pivot_header,
+                                )?,
+                                None => true,
+                            }
+                        } else {
+                            extendable
+                        }
+                    }
                     None => false,
                 },
                 None => false,
@@ -711,45 +1355,213 @@ async fn reorg_apply_deep(
         } else {
             false
         };
-        let mut all_bodies_present = pivot_extendable;
-        if all_bodies_present {
-            for &(_, h) in &replay_iter {
-                if store.get_block_by_hash(h).await?.is_none() {
-                    all_bodies_present = false;
-                    break;
-                }
-            }
-        }
-        if all_bodies_present {
+        if pivot_extendable {
+            // A witness request is executing a block: rather than wait for it (the
+            // overlay path below does, as it must), put the replay off. Nothing changed;
+            // SYNCING without a sync, and the consensus client retries.
+            let Some(_no_state_writers) = no_state_writers_now else {
+                info!(%head_hash, "deferring a direct branch replay: an execution-witness request is executing a block");
+                return Err(InvalidForkChoice::ReorgDeferred);
+            };
             info!(
                 %head_hash,
                 pivot_number,
                 side_chain_len = replay_iter.len(),
-                "replaying stashed ACCEPTED branch directly from extendable pivot"
+                "replaying an unexecuted branch directly from an extendable pivot"
             );
+            let persist_err_epoch = store.persistence_error_epoch();
+            let v2_stashed_undo = if store.is_inline_merkle_v2() {
+                let _v2_guard = store.lock_v2_branch_mutation()?;
+                let v2_gen_before = store.inline_merkle_v2_generation();
+                store
+                    .inline_merkle_v2_head_block()
+                    .map(|prev| (v2_gen_before, prev))
+            } else {
+                None
+            };
+            let stashed_branch_hashes: Vec<H256> = store
+                .get_canonical_block_hash_sync(pivot_number)?
+                .into_iter()
+                .chain(replay_iter.iter().map(|&(_, h)| h))
+                .collect();
+            let restore_v2_stashed_branch = |undo: Option<(u64, (u64, H256, H256))>| {
+                if let Some((v2_gen_before, (prev_num, prev_hash, prev_root))) = undo
+                    && prev_hash != H256::zero()
+                    && let Ok(_v2_guard) = store.lock_v2_branch_mutation()
+                    && store.inline_merkle_v2_generation() == v2_gen_before
+                    && let Some(cur_head) = store.inline_merkle_v2_head_block()
+                    && cur_head != (prev_num, prev_hash, prev_root)
+                    && stashed_branch_hashes.contains(&cur_head.1)
+                {
+                    let prev_restored = match store.get_block_header_by_hash(prev_hash) {
+                        Ok(Some(prev_header)) => blockchain
+                            .reconcile_v2_state_to_block(&prev_header)
+                            .inspect_err(|err| {
+                                warn!(
+                                    prev_num,
+                                    prev_hash = %prev_hash,
+                                    error = %err,
+                                    "Failed to restore previous EthrexDB v2 head after failed stashed-branch replay"
+                                );
+                            })
+                            .is_ok(),
+                        Ok(None) => false,
+                        Err(lookup_err) => {
+                            error!(
+                                prev_num,
+                                prev_hash = %prev_hash,
+                                error = %lookup_err,
+                                "Storage error reading previous EthrexDB v2 header during stashed-branch rollback"
+                            );
+                            false
+                        }
+                    };
+                    if !prev_restored {
+                        let canon_fallback = match store.get_latest_block_number() {
+                            Ok(n) => match store.get_canonical_block_hash_sync(n) {
+                                Ok(Some(h)) => match store.get_block_header_by_hash(h) {
+                                    Ok(hdr) => hdr,
+                                    Err(lookup_err) => {
+                                        error!(
+                                            canon_num = n,
+                                            canon_hash = %h,
+                                            error = %lookup_err,
+                                            "Storage error reading canonical header during stashed-branch rollback"
+                                        );
+                                        None
+                                    }
+                                },
+                                Ok(None) => None,
+                                Err(lookup_err) => {
+                                    error!(
+                                        canon_num = n,
+                                        error = %lookup_err,
+                                        "Storage error reading canonical hash during stashed-branch rollback"
+                                    );
+                                    None
+                                }
+                            },
+                            Err(lookup_err) => {
+                                error!(
+                                    error = %lookup_err,
+                                    "Storage error reading latest canonical height during stashed-branch rollback"
+                                );
+                                None
+                            }
+                        };
+                        if let Some(canon_hdr) = canon_fallback {
+                            if let Err(restore_err) =
+                                blockchain.reconcile_v2_state_to_block(&canon_hdr)
+                            {
+                                warn!(
+                                    prev_num,
+                                    prev_hash = %prev_hash,
+                                    canon_num = canon_hdr.number,
+                                    canon_hash = %canon_hdr.hash(),
+                                    error = %restore_err,
+                                    "Failed to restore previous or canonical EthrexDB v2 head after failed stashed-branch replay"
+                                );
+                            }
+                        } else {
+                            warn!(
+                                prev_num,
+                                prev_hash = %prev_hash,
+                                "Failed to restore previous EthrexDB v2 head after failed stashed-branch replay (no canonical fallback header)"
+                            );
+                        }
+                    }
+                }
+            };
             let handle = tokio::runtime::Handle::current();
-            std::thread::scope(|scope| {
+            if let Err(err) = std::thread::scope(|scope| {
                 std::thread::Builder::new()
-                    .name("stashed-branch-replay".to_string())
+                    .name("side-branch-replay".to_string())
                     .stack_size(DEEP_REORG_REPLAY_STACK_SIZE)
                     .spawn_scoped(scope, move || {
-                        run_reorg_replay(&handle, blockchain, store, replay_iter, true)
+                        run_reorg_replay(&handle, blockchain, store, replay_iter)
                     })
                     .map_err(|e| {
-                        error!(error = %e, "stashed-branch: failed to spawn replay thread");
-                        InvalidForkChoice::Syncing
+                        error!(error = %e, "side-branch: failed to spawn replay thread");
+                        InvalidForkChoice::StoreError(StoreError::Custom(format!(
+                            "side-branch: failed to spawn replay thread: {e}"
+                        )))
                     })?
                     .join()
                     .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
-            })?;
+            }) {
+                restore_v2_stashed_branch(v2_stashed_undo);
+                return Err(err);
+            }
+            // Drain replay-submitted asynchronous persistence (and verify no deferred error
+            // occurred since `persist_err_epoch`) BEFORE committing canonical mappings.
+            if let Err(err) = store
+                .wait_for_persistence_idle_since(persist_err_epoch)
+                .await
+            {
+                restore_v2_stashed_branch(v2_stashed_undo);
+                return Err(err.into());
+            }
+
+            if store.is_inline_merkle_v2() {
+                // Single-block competing sibling replay validates via non-publishing `begin_branch`
+                // preview without displacing the active EthrexDB head; materialize exact `head`
+                // before publishing canonical metadata.
+                let reconcile_res = {
+                    let _v2_guard = store.lock_v2_branch_mutation()?;
+                    if !store.inline_merkle_v2_can_extend_block(
+                        head.number,
+                        head_hash,
+                        head.state_root,
+                    ) {
+                        blockchain.reconcile_v2_state_to_block(&head)
+                    } else {
+                        Ok(())
+                    }
+                };
+                if let Err(err) = reconcile_res {
+                    warn!(
+                        head_block = %head_hash,
+                        head_number = head.number,
+                        error = %err,
+                        "Failed to materialize EthrexDB v2 head after stashed-branch replay"
+                    );
+                    restore_v2_stashed_branch(v2_stashed_undo);
+                    return Err(InvalidForkChoice::StateNotReachable);
+                }
+            }
+
+            // A payload already in flight when this pass claimed the reorg slot can still
+            // commit while the replay runs and move the disk past the pivot. Publish the
+            // head only if its state is still reachable. Otherwise nothing is published to
+            // forkchoice (the replayed blocks and their state stay staged), and the update
+            // is put off (SYNCING, no sync): the replay itself succeeded, which on
+            // main published the head without a sync, and the retry takes the path that
+            // now applies.
+            if !store.can_extend_block_state(&head)? {
+                warn!(%head_hash, "side-branch: head state unreachable after direct replay");
+                restore_v2_stashed_branch(v2_stashed_undo);
+                return Err(InvalidForkChoice::ReorgDeferred);
+            }
 
             let safe_res = if !safe_hash.is_zero() {
-                store.get_block_header_by_hash(safe_hash)?
+                match store.get_block_header_by_hash(safe_hash) {
+                    Ok(h) => h,
+                    Err(err) => {
+                        restore_v2_stashed_branch(v2_stashed_undo);
+                        return Err(err.into());
+                    }
+                }
             } else {
                 None
             };
             let finalized_res = if !finalized_hash.is_zero() {
-                store.get_block_header_by_hash(finalized_hash)?
+                match store.get_block_header_by_hash(finalized_hash) {
+                    Ok(h) => h,
+                    Err(err) => {
+                        restore_v2_stashed_branch(v2_stashed_undo);
+                        return Err(err.into());
+                    }
+                }
             } else {
                 None
             };
@@ -757,7 +1569,7 @@ async fn reorg_apply_deep(
                 blockchain.invalidate_fcu_pool_maintenance_returning_pending();
             if let Err(err) = store
                 .forkchoice_update_locked_with_marker(
-                    &fcu_guard,
+                    fcu_guard,
                     new_canonical_blocks,
                     head.number,
                     head_hash,
@@ -769,6 +1581,26 @@ async fn reorg_apply_deep(
             {
                 if let Some(prev_work) = saved_pending {
                     blockchain.restore_fcu_pool_maintenance_if_unchanged(saved_gen, prev_work);
+                }
+                let safe_to_undo = match store.durable_canonical_head_hash().await {
+                    Ok(committed) => committed != Some(head_hash),
+                    Err(read_err) => {
+                        error!(
+                            head_block = %head_hash,
+                            error = %read_err,
+                            "Storage error reading durable canonical head after failed stashed-branch FCU; skipping EthrexDB v2 undo"
+                        );
+                        false
+                    }
+                };
+                if safe_to_undo {
+                    restore_v2_stashed_branch(v2_stashed_undo);
+                }
+                if matches!(
+                    &err,
+                    StoreError::Custom(msg) if msg.starts_with("ethrexdb v2 FCU state unreachable:")
+                ) {
+                    return Err(InvalidForkChoice::StateNotReachable);
                 }
                 return Err(err.into());
             }
@@ -791,13 +1623,62 @@ async fn reorg_apply_deep(
         );
         return Err(InvalidForkChoice::StateNotReachable);
     }
-    let edge = edge_opt.expect("edge_opt is Some after is_none_or check");
+    // `direct_only`: the caller takes the branch only if it can be executed without a
+    // journal overlay (see `apply_fork_choice_with_deep_reorg_given_head`).
+    if direct_only {
+        return Err(InvalidForkChoice::StateNotReachable);
+    }
+    debug_assert!(
+        edge_opt.is_some(),
+        "edge_opt is Some after is_none_or check"
+    );
+
+    // Work outside the Engine API that writes block state (an execution-witness request
+    // executing a block) must not straddle the layer-cache swap below, nor run while the
+    // journal edge the overlay is built from is read. (The direct replay above does not
+    // wait: it defers instead.) Such work refuses to start while
+    // a reorg pass is in flight, so only work that began before this pass can still be
+    // running: wait for it, for a bounded time, and keep new work out until the pass
+    // ends. If it does not finish in time, put the reorg off (answered SYNCING,
+    // without starting a sync: no data is missing) and let the consensus client retry,
+    // rather than hold the Engine API up.
+    let _no_state_writers = match no_state_writers_now {
+        Some(guard) => guard,
+        None => {
+            let Ok(guard) = tokio::time::timeout(
+                DEEP_REORG_STATE_WRITER_WAIT,
+                blockchain.exclude_deep_reorg_holds(),
+            )
+            .await
+            else {
+                info!(%head_hash, "deferring deep-reorg apply: an execution-witness request is executing a block");
+                return Err(InvalidForkChoice::ReorgDeferred);
+            };
+            guard
+        }
+    };
+    // A witness request that executed a block before the hold was taken handed its writes
+    // to the persist worker, which advances the journal when it commits them: let every
+    // write queued so far land, then read the edge again, so the edge the overlay is built
+    // on is the settled one.
+    store.wait_for_persistence_idle().await?;
+    // Reconciliation can also have trimmed the journal while this pass waited, so the
+    // settled edge is the one to use, not the larger of the two reads. If it no longer
+    // reaches above the pivot, the overlay this pass planned no longer applies: put the
+    // pass off (nothing changed) and let the retry take the path that now applies.
+    let Some(edge) = store
+        .highest_state_history_block_number()?
+        .filter(|settled| *settled >= to_block)
+    else {
+        info!(%head_hash, "deferring deep-reorg apply: the journal edge moved below the pivot while it waited");
+        return Err(InvalidForkChoice::ReorgDeferred);
+    };
 
     // Defer journal-backed deep reorgs while the flat-KV generator is still running.
     // `commit_to_disk` skips journaling flat-KV leaves past the generator frontier, so
     // journal entries written during (re)generation are missing those pre-images and the
     // overlay would serve stale flat-KV values. Until generation completes we return SYNCING
-    // and the CL retries once it finishes (checked after the direct stashed-branch replay
+    // and the CL retries once it finishes (checked after the direct side-branch replay
     // path above, which needs no journal overlay).
     if !store.flatkeyvalue_fully_generated()? {
         info!(%head_hash, "deferring deep-reorg apply: flat-KV generation still in progress");
@@ -813,12 +1694,23 @@ async fn reorg_apply_deep(
         }
     }
 
-    // Install the overlay. On failure the existing cache stays intact.
+    // Keep disk commits quiesced across overlay installation, deep replay, and canonical
+    // publication so a replacement block reproducing the old `safe_commit_root` can never
+    // trigger premature disk reconciliation (wiping old `STATE_HISTORY` entries needed to build
+    // `DeepReorgMarker` or surviving a replay abort). Declared BEFORE `abort_guard` so on any
+    // failure/abort, `abort_guard` aborts the overlay first and `quiesce_guard` restores
+    // `prev_root` second.
+    let quiesce_guard = store.quiesce_safe_commits_for_reorg(&fcu_guard).await?;
+
+    // Install the overlay while re-verifying under `persist_gate` that `STATE_HISTORY`'s
+    // highest edge is still `edge`. On failure the existing cache stays intact; only explicit
+    // journal/state unavailability maps to `StateNotReachable`, while storage I/O, lock, and
+    // journal decode/corruption failures propagate as `InvalidForkChoice::StoreError`.
     store
-        .install_overlay_for_reorg(edge, to_block, |n| canonical_hashes.get(&n).copied())
+        .install_overlay_for_reorg_at_current_edge(edge, to_block, &canonical_hashes)
         .map_err(|e| {
             error!(error = %e, "deep-reorg: overlay install failed");
-            InvalidForkChoice::StateNotReachable
+            map_overlay_install_error(e)
         })?;
     // The overlay rewinds the state below the flat state cache to the branch point, which
     // can sit deeper than the cache can unwind: start it over.
@@ -844,21 +1736,30 @@ async fn reorg_apply_deep(
     // (marginal and layout-dependent in debug builds). The thread is scoped, so
     // borrows stay local; the FCU task blocks on it exactly as it did on the
     // inline loop.
+    let persist_err_epoch = store.persistence_error_epoch();
     let handle = tokio::runtime::Handle::current();
     std::thread::scope(|scope| {
         std::thread::Builder::new()
             .name("deep-reorg-replay".to_string())
             .stack_size(DEEP_REORG_REPLAY_STACK_SIZE)
             .spawn_scoped(scope, move || {
-                run_reorg_replay(&handle, blockchain, store, replay_iter, false)
+                run_reorg_replay(&handle, blockchain, store, replay_iter)
             })
             .map_err(|e| {
                 error!(error = %e, "deep-reorg: failed to spawn replay thread");
-                InvalidForkChoice::Syncing
+                InvalidForkChoice::StoreError(StoreError::Custom(format!(
+                    "deep-reorg: failed to spawn replay thread: {e}"
+                )))
             })?
             .join()
             .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
     })?;
+    // Drain replay-submitted asynchronous persistence while `abort_guard` is still armed so
+    // any trie phase-1 / flush failure aborts the overlay and surfaces as an internal error
+    // instead of publishing canonical mappings and answering VALID.
+    store
+        .wait_for_persistence_idle_since(persist_err_epoch)
+        .await?;
 
     let safe_res = if !safe_hash.is_zero() {
         store.get_block_header_by_hash(safe_hash)?
@@ -894,31 +1795,63 @@ async fn reorg_apply_deep(
         }
     };
 
+    // Final soundness guard before committing the deep reorg: verify that the requested head's
+    // post-state root is actually extendable (never publish `VALID` for an unavailable state root,
+    // even if a historical aggregate journal entry skipped an intermediate state root).
+    if !store.can_extend_state_root(head.state_root)? {
+        warn!(
+            head_number = head.number,
+            head_hash = %format!("{head_hash:#x}"),
+            state_root = %format!("{:#x}", head.state_root),
+            "deep-reorg: target head state root is not extendable after overlay/replay; aborting to SYNCING"
+        );
+        return Err(InvalidForkChoice::Syncing);
+    }
+
     // Invalidate any in-flight mempool maintenance right before committing the reorged head,
     // restoring any pending sweep if the DB commit fails.
     let (saved_gen, saved_pending) = blockchain.invalidate_fcu_pool_maintenance_returning_pending();
 
+    // Transfer overlay abort responsibility into the cancellation-safe blocking commit task
+    // (which keeps `fcu_guard` held until DB completion + abort/preserve resolution) so
+    // dropping this FCU future mid-commit can neither abort an already-committed overlay nor
+    // release `fcu_lock` before `abort_reorg` finishes on a failed commit.
+    abort_guard.disarm();
+    let store_for_abort = store.clone();
+    let on_commit_finished: Box<dyn FnOnce(bool) + Send + 'static> = Box::new(move |succeeded| {
+        if !succeeded {
+            metrics!(
+                use ethrex_metrics::reorg::METRICS_REORG;
+                METRICS_REORG.deep_reorg_aborts_total.inc();
+                METRICS_REORG.overlay_entries.set(0);
+                METRICS_REORG.overlay_bytes.set(0);
+            );
+            if let Err(e) = store_for_abort.abort_reorg() {
+                error!(error = %e, "deep-reorg: abort_reorg failed after commit error");
+            }
+        }
+    });
+
     if let Err(err) = store
-        .forkchoice_update_locked_with_marker(
-            &fcu_guard,
+        .forkchoice_update_locked_with_marker_and_callback(
+            fcu_guard,
             new_canonical_blocks,
             head.number,
             head_hash,
             safe_res.map(|h| h.number),
             finalized_res.map(|h| h.number),
             Some(reorg_marker),
+            Some(on_commit_finished),
+            Some(quiesce_guard),
         )
         .await
     {
+        blockchain.clear_flat_state_cache();
         if let Some(prev_work) = saved_pending {
             blockchain.restore_fcu_pool_maintenance_if_unchanged(saved_gen, prev_work);
         }
         return Err(err.into());
     }
-
-    // forkchoice_update succeeded; new chain is canonical. Disarm the abort
-    // guard so the cache (now correct) is preserved on return.
-    abort_guard.disarm();
 
     metrics!(
         use ethrex_metrics::blocks::METRICS_BLOCKS;
@@ -957,6 +1890,25 @@ async fn reorg_apply_deep(
 /// stack (marginal and layout-dependent in debug builds).
 const DEEP_REORG_REPLAY_STACK_SIZE: usize = 16 * 1024 * 1024;
 
+/// How long a deep-reorg pass waits for an execution-witness request that is executing a
+/// block before it answers SYNCING instead.
+const DEEP_REORG_STATE_WRITER_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// The blocks of `replay` whose bodies this node does not hold, oldest first. Bodies are
+/// read one at a time and not kept, so a long branch is never held in memory at once.
+async fn missing_bodies(
+    store: &Store,
+    replay: &[(BlockNumber, H256)],
+) -> Result<Vec<H256>, InvalidForkChoice> {
+    let mut missing = Vec::new();
+    for &(_, block_hash) in replay {
+        if store.get_block_body_by_hash(block_hash).await?.is_none() {
+            missing.push(block_hash);
+        }
+    }
+    Ok(missing)
+}
+
 /// Executes the side-chain replay loop for [`reorg_apply_deep`] on the calling
 /// (dedicated, large-stack) thread. The loop body is synchronous except for the
 /// per-block fetch, which is driven via `handle.block_on` — legal here because
@@ -966,16 +1918,19 @@ fn run_reorg_replay(
     blockchain: &Blockchain,
     store: &Store,
     replay_iter: Vec<(BlockNumber, H256)>,
-    propagate_storage_errors: bool,
 ) -> Result<(), InvalidForkChoice> {
     #[cfg(feature = "metrics")]
     let mut first_block = true;
     for (number, block_hash) in replay_iter {
         let block = match handle.block_on(store.get_block_by_hash(block_hash))? {
             Some(b) => b,
+            // A body this node does not hold is missing data, not proof that the branch
+            // is invalid: like a missing state, it is SYNCING (paris.md,
+            // `engine_forkchoiceUpdatedV1`). `reorg_apply_deep` checks every body before
+            // it installs the overlay, so this is reached only if one went missing since.
             None => {
                 warn!(%number, %block_hash, "deep-reorg: side-chain block body missing");
-                return Err(InvalidForkChoice::UnlinkedHead);
+                return Err(InvalidForkChoice::StateNotReachable);
             }
         };
         let parent_hash = block.header.parent_hash;
@@ -987,20 +1942,13 @@ fn run_reorg_replay(
         let reconcile_start = first_block.then(std::time::Instant::now);
         if let Err(e) = blockchain.add_block(block) {
             error!(%number, %block_hash, error = %e, "deep-reorg: side-chain block execution failed");
-            if propagate_storage_errors {
-                match e {
-                    ChainError::StoreError(err) => return Err(InvalidForkChoice::StoreError(err)),
-                    ChainError::RLPDecodeError(err) => {
-                        return Err(InvalidForkChoice::StoreError(StoreError::RLPDecode(err)));
-                    }
-                    other => return Err(map_chain_error_for_fcu(other, parent_hash)),
-                }
-            }
             // `parent_hash` is the last block we replayed successfully (or the
             // pivot for the first iteration), i.e. the deepest still-valid head
-            // on the new chain ; the correct `latestValidHash` for an INVALID
-            // response.
-            return Err(map_chain_error_for_fcu(e, parent_hash));
+            // on the new chain; normalize PoW ancestors to zero per Engine API.
+            return Err(map_chain_error_for_fcu(
+                e,
+                engine_latest_valid_hash(store, parent_hash),
+            ));
         }
         #[cfg(feature = "metrics")]
         if let Some(start) = reconcile_start {
@@ -1048,6 +1996,12 @@ impl<'a> AbortReorgGuard<'a> {
 impl Drop for AbortReorgGuard<'_> {
     fn drop(&mut self) {
         if self.armed {
+            if self.store.is_fcu_state_indeterminate() {
+                error!(
+                    "AbortReorgGuard: canonical commit outcome is indeterminate; skipping abort_reorg to avoid tearing down a possibly-committed deep-reorg overlay"
+                );
+                return;
+            }
             metrics!(
                 use ethrex_metrics::reorg::METRICS_REORG;
                 METRICS_REORG.deep_reorg_aborts_total.inc();
@@ -1062,38 +2016,75 @@ impl Drop for AbortReorgGuard<'_> {
     }
 }
 
+/// Maps a failed deep-reorg overlay install to the fork choice answer. A failed read is
+/// answered as a storage error, not taken for missing state: that would start a sync
+/// over a fault of this node. Only a journal that does not lead to the pivot makes the
+/// head's state unreachable.
+fn map_overlay_install_error(error: InstallOverlayError) -> InvalidForkChoice {
+    match error {
+        InstallOverlayError::Store(StoreError::StateUnavailable(_))
+        | InstallOverlayError::Unreachable(_) => InvalidForkChoice::StateNotReachable,
+        InstallOverlayError::Store(error) => InvalidForkChoice::StoreError(error),
+    }
+}
+
+/// The `latestValidHash` the engine API answers for `hash`, the latest valid ancestor of
+/// a rejected block: the zero hash when that ancestor is a proof-of-work block (nonzero
+/// difficulty; paris.md, payload validation), `hash` otherwise.
+fn engine_latest_valid_hash(store: &Store, hash: H256) -> H256 {
+    match store.get_block_header_by_hash(hash) {
+        Ok(Some(header)) if !header.difficulty.is_zero() => H256::zero(),
+        _ => hash,
+    }
+}
+
 /// Maps a [`ChainError`] from a side-chain block execution to the closest
 /// [`InvalidForkChoice`] variant.
 ///
-/// A block that fails validation or execution is genuinely invalid, so we emit
-/// `InvalidAncestor(last_valid_hash)` ; the engine API then responds `INVALID`
-/// with a `latestValidHash`, telling the CL to abandon this branch. Collapsing
-/// these to `StateNotReachable` (which responds `SYNCING`) would hide the
-/// verdict and let the CL retry the same invalid branch indefinitely.
-///
-/// Infrastructure errors (missing parent block/state, DB/trie/RLP faults) are
-/// NOT a statement about block validity ; they stay `StateNotReachable` so the
-/// FCU is retried rather than the branch wrongly rejected. `EvmError` is treated
-/// as infrastructure here: genuine transaction-level EVM faults are already
-/// reclassified into `ChainError::InvalidBlock` by `From<EvmError>`, so a bare
-/// `EvmError` at this layer is a state/db problem, not an invalid block.
-///
-/// `last_valid_hash` is the failing block's parent ; the deepest block on the
-/// new chain that replayed successfully.
+/// - Consensus invalidity (`InvalidBlock`, `InvalidTransaction`, or non-local `EvmError`)
+///   -> `InvalidAncestor(last_valid_hash)` so the Engine API responds `INVALID` with the
+///   normalized `latestValidHash`.
+/// - Recoverable missing state (`ParentNotFound`, `ParentStateNotFound`, `UnknownPayload`,
+///   `EvmError::MissingState`, `StoreError::StateUnavailable`) -> `StateNotReachable` so
+///   the Engine API responds `SYNCING`.
+/// - Local storage, trie, RLP/decoding, and internal execution failures (`StoreError`,
+///   `EvmError::DB`/`Internal`/`InvalidEVM`, `TrieError`, `RLPDecodeError`,
+///   `WitnessGeneration`, `Custom`) -> `StoreError` so the Engine API returns an internal
+///   error rather than starting sync or reporting consensus `INVALID`.
 fn map_chain_error_for_fcu(err: ChainError, last_valid_hash: H256) -> InvalidForkChoice {
     match err {
         ChainError::InvalidBlock(_) | ChainError::InvalidTransaction(_) => {
             InvalidForkChoice::InvalidAncestor(last_valid_hash)
         }
+        ChainError::StoreError(StoreError::StateUnavailable(_)) => {
+            InvalidForkChoice::StateNotReachable
+        }
+        ChainError::StoreError(error) => InvalidForkChoice::StoreError(error),
+        ChainError::EvmError(EvmError::DB(message)) => {
+            InvalidForkChoice::StoreError(StoreError::Custom(message))
+        }
+        ChainError::EvmError(error) if !error.is_local_failure() => {
+            InvalidForkChoice::InvalidAncestor(last_valid_hash)
+        }
+        // A fault of this node's own machinery (a poisoned lock, a dead worker, a
+        // misconfigured EVM) says nothing about the block and is not missing data: an
+        // error object (paris.md, `engine_forkchoiceUpdatedV1`), not SYNCING.
+        ChainError::EvmError(error @ (EvmError::Internal(_) | EvmError::InvalidEVM(_))) => {
+            InvalidForkChoice::StoreError(StoreError::Custom(error.to_string()))
+        }
         ChainError::ParentNotFound
         | ChainError::ParentStateNotFound
-        | ChainError::StoreError(_)
-        | ChainError::TrieError(_)
-        | ChainError::RLPDecodeError(_)
-        | ChainError::EvmError(_)
-        | ChainError::WitnessGeneration(_)
-        | ChainError::Custom(_)
-        | ChainError::UnknownPayload => InvalidForkChoice::StateNotReachable,
+        | ChainError::UnknownPayload
+        | ChainError::EvmError(_) => InvalidForkChoice::StateNotReachable,
+        ChainError::TrieError(trie_err) => {
+            InvalidForkChoice::StoreError(StoreError::Trie(trie_err))
+        }
+        ChainError::RLPDecodeError(rlp_err) => {
+            InvalidForkChoice::StoreError(StoreError::RLPDecode(rlp_err))
+        }
+        ChainError::WitnessGeneration(msg) | ChainError::Custom(msg) => {
+            InvalidForkChoice::StoreError(StoreError::Custom(msg))
+        }
     }
 }
 
@@ -1106,6 +2097,94 @@ mod tests {
             number,
             ..Default::default()
         }
+    }
+
+    /// A side-chain block whose replay fails on a database read is not invalid and its
+    /// state is not missing: the failure must reach the engine API as a storage error
+    /// (answered -32603), not as `StateNotReachable` (answered SYNCING, starting a sync)
+    /// nor as `InvalidAncestor` (answered INVALID).
+    #[test]
+    fn replay_failure_classification() {
+        let parent = H256::repeat_byte(7);
+        for error in [
+            ChainError::StoreError(StoreError::Custom("read failed".to_string())),
+            ChainError::from(EvmError::DB("read failed".to_string())),
+        ] {
+            let mapped = map_chain_error_for_fcu(error, parent);
+            assert!(
+                matches!(&mapped, InvalidForkChoice::StoreError(_)),
+                "{mapped:?}"
+            );
+        }
+        // A parent whose state the node does not hold, however it is reported, is
+        // missing state: the node syncs it.
+        for error in [
+            ChainError::ParentStateNotFound,
+            ChainError::from(EvmError::MissingState("state root missing".to_string())),
+        ] {
+            let mapped = map_chain_error_for_fcu(error, parent);
+            assert!(
+                matches!(mapped, InvalidForkChoice::StateNotReachable),
+                "{mapped:?}"
+            );
+        }
+        assert!(matches!(
+            map_chain_error_for_fcu(
+                ChainError::from(EvmError::Transaction("nonce too low".to_string())),
+                parent
+            ),
+            InvalidForkChoice::InvalidAncestor(hash) if hash == parent
+        ));
+        // A replayed block may be executing for the first time (a payload stashed as
+        // ACCEPTED), so an EVM error that proves it invalid is answered INVALID, not
+        // SYNCING: the consensus client would otherwise retry the branch forever.
+        for error in [
+            EvmError::SystemContractCallFailed("withdrawal request predeploy has no code".into()),
+            EvmError::Custom("BAL validation failed for tx 0".to_string()),
+            EvmError::Header("bad header".to_string()),
+            EvmError::Precompile("bad precompile".to_string()),
+            EvmError::InvalidDepositRequest,
+        ] {
+            assert!(!error.is_local_failure(), "{error:?}");
+            let mapped = map_chain_error_for_fcu(ChainError::EvmError(error), parent);
+            assert!(
+                matches!(mapped, InvalidForkChoice::InvalidAncestor(hash) if hash == parent),
+                "{mapped:?}"
+            );
+        }
+        // A failure of this node's own machinery says nothing about the block, and is
+        // no missing data either: an internal error, not SYNCING.
+        for error in [
+            EvmError::Internal("merkleizer send failed".to_string()),
+            EvmError::InvalidEVM("evm misconfigured".to_string()),
+        ] {
+            let mapped = map_chain_error_for_fcu(ChainError::EvmError(error), parent);
+            assert!(
+                matches!(mapped, InvalidForkChoice::StoreError(_)),
+                "{mapped:?}"
+            );
+        }
+    }
+
+    /// A failed journal read while building the deep-reorg overlay is answered as a
+    /// storage error (-32603); only a journal that does not reach the pivot starts a
+    /// sync.
+    #[test]
+    fn overlay_install_failure_classification() {
+        let read_failed = map_overlay_install_error(InstallOverlayError::Store(
+            StoreError::Custom("read failed".to_string()),
+        ));
+        assert!(
+            matches!(read_failed, InvalidForkChoice::StoreError(_)),
+            "{read_failed:?}"
+        );
+        let unreachable = map_overlay_install_error(InstallOverlayError::Unreachable(
+            ethrex_storage::store::OverlayError::MissingEntry(7),
+        ));
+        assert!(
+            matches!(unreachable, InvalidForkChoice::StateNotReachable),
+            "{unreachable:?}"
+        );
     }
 
     #[test]
@@ -1150,3 +2229,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "fork_choice_soundness_tests.rs"]
+mod fork_choice_soundness_tests;

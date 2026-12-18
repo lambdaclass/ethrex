@@ -1,0 +1,53 @@
+{
+  "schema_version": 1,
+  "description": "CLI minimized VOPR failure seed=0x2c (24 -> 2 actions, 18 -> 1 faults): [tick 2] node 2 ACCEPTED Byzantine payload: peer 0 stale pivot block 1 (0xbde7545318663c2e804bf3f12fb9c81614de37cabe7616ccd3bd52eca73eef0d, claimed height 1) accepted!",
+  "seed": 44,
+  "original_steps": 24,
+  "original_action_count": 24,
+  "original_fault_count": 18,
+  "minimized_action_count": 2,
+  "minimized_fault_count": 1,
+  "planted_bug": "AcceptByzantineStalePivot",
+  "expected_violation": {
+    "kind_tag": "ByzantinePayloadAccepted",
+    "reason": "",
+    "node_id": 2,
+    "mutation": null
+  },
+  "expected_run_digest": null,
+  "expected_final_height": null,
+  "config": {
+    "seed": 44,
+    "honest_nodes": 5,
+    "byzantine_peers": 2,
+    "max_reorg_depth": 4,
+    "payload_cadence": 1,
+    "reorg_prob_pct": 43,
+    "invalid_block_prob_pct": 31,
+    "missed_slot_prob_pct": 20,
+    "partition_prob_pct": 15,
+    "reorder_delay_prob_pct": 45,
+    "crash_prob_pct": 12,
+    "volatile_drop_all_prob_pct": 71,
+    "byzantine_attack_prob_pct": 44,
+    "l2_l1_reorg_prob_pct": 24,
+    "l2_gas_spike_prob_pct": 27,
+    "l2_stale_rpc_prob_pct": 44,
+    "l2_tx_drop_prob_pct": 35
+  },
+  "actions": [
+    {
+      "ExtendCanonical": {
+        "count": 1,
+        "slot_skip_seconds": 0
+      }
+    },
+    {
+      "ByzantineAttack": {
+        "peer_id": 0,
+        "kind": "StalePivot",
+        "target_node": 2
+      }
+    }
+  ]
+}

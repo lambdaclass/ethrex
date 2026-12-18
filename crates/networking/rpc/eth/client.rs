@@ -213,7 +213,7 @@ async fn sync_status_settled(
     syncer: &SyncManager,
     head_tolerance: u64,
 ) -> Result<(SyncStatus, bool), RpcErr> {
-    let latest = storage.get_latest_block_header();
+    let latest = storage.try_get_latest_block_header()?;
     let canonical_head = latest.number;
     let head_hash = syncer.get_last_fcu_head();
     let at_forkchoice_head = latest.hash() == head_hash;

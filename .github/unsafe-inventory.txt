@@ -27,8 +27,8 @@
 14 crates/common/crypto/benches/bls_single_op.rs exempt FFI: blst (C), benchmark only
 2 crates/common/crypto/blake2f/aarch64.rs exempt NEON intrinsics, aarch64 only; Miri CI runs x86_64
 3 crates/common/crypto/blake2f/x86_64.rs exempt FFI: assembly _blake2b_f
-42 crates/common/crypto/bls_blst.rs exempt FFI: blst (C)
-8 crates/common/crypto/bn254/fields.rs exempt inline asm (x86_64 field arithmetic)
+45 crates/common/crypto/bls_blst.rs exempt FFI: blst (C)
+15 crates/common/crypto/bn254/fields.rs exempt inline asm (x86_64 field arithmetic)
 8 crates/common/crypto/keccak/avx512vl.rs exempt AVX-512 kernel, compiled out under cfg(miri); not yet covered
 17 crates/common/crypto/keccak/mod.rs exempt FFI: global_asm SHA3_absorb/SHA3_squeeze; Miri builds use the tiny-keccak path instead
 7 crates/common/crypto/keccak/simd_batch.rs exempt AVX2 4/8-way keccak, compiled out under cfg(miri); pure Rust, candidate for coverage
@@ -83,18 +83,14 @@
 17 crates/storage/backend/rocksdb.rs exempt FFI: RocksDB (C++)
 
 # --- LEVM: pure Rust, not yet in the Miri job ---
-47 crates/vm/levm/src/basic_block.rs exempt pure Rust (unchecked bytecode/stack access); levm not yet in the Miri job
-12 crates/vm/levm/src/call_frame.rs exempt pure Rust (unchecked stack); levm not yet in the Miri job
+11 crates/vm/levm/src/basic_block.rs exempt pure Rust (unchecked stack/calldata access); levm not yet in the Miri job
+16 crates/vm/levm/src/call_frame.rs exempt pure Rust (unchecked/MaybeUninit stack); levm not yet in the Miri job
 2 crates/vm/levm/src/db/gen_db.rs exempt pure Rust (raw &mut account reborrow); levm not yet in the Miri job
 35 crates/vm/levm/src/memory.rs exempt pure Rust (shared buffer + cached base pointer); its growth/refresh paths run under Miri (miri.sh levm, memory::), but levm does not yet deny clippy::undocumented_unsafe_blocks
 3 crates/vm/levm/src/memory/miri_growth_tests.rs exempt test only: the cached accessors under test, run by miri.sh levm; levm does not yet deny clippy::undocumented_unsafe_blocks
 1 crates/vm/levm/src/opcode_handlers/bitwise_comparison.rs exempt pure Rust; levm not yet in the Miri job
 3 crates/vm/levm/src/opcode_handlers/block.rs exempt pure Rust; levm not yet in the Miri job
-1 crates/vm/levm/src/opcode_handlers/dup.rs exempt pure Rust; levm not yet in the Miri job
-4 crates/vm/levm/src/opcode_handlers/environment.rs exempt pure Rust; levm not yet in the Miri job
-2 crates/vm/levm/src/opcode_handlers/exchange.rs exempt pure Rust; levm not yet in the Miri job
-1 crates/vm/levm/src/opcode_handlers/logging.rs exempt pure Rust; levm not yet in the Miri job
 1 crates/vm/levm/src/opcode_handlers/push.rs exempt pure Rust (get_unchecked); levm not yet in the Miri job
 3 crates/vm/levm/src/opcode_handlers/stack_memory_storage_flow.rs exempt pure Rust; levm not yet in the Miri job
-82 crates/vm/levm/src/tco_dispatch.rs exempt pure Rust (unchecked stack/bytecode/call-frame pointers); levm not yet in the Miri job
+92 crates/vm/levm/src/tco_dispatch.rs exempt pure Rust (unchecked stack/bytecode/call-frame/calldata pointers); levm not yet in the Miri job
 41 crates/vm/levm/src/vm.rs exempt pure Rust (raw call-frame pointers); levm not yet in the Miri job

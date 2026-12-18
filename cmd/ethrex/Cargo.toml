@@ -42,6 +42,7 @@ eyre.workspace = true
 directories = "5.0.1"
 serde.workspace = true
 serde_json.workspace = true
+toml.workspace = true
 tokio = { workspace = true, features = ["full"] }
 anyhow = "1.0.86"
 rand = "0.8.5"
@@ -106,6 +107,7 @@ c-kzg = [
 metrics = ["ethrex-blockchain/metrics", "ethrex-l2?/metrics", "ethrex-p2p/metrics"]
 rocksdb = ["ethrex-storage/rocksdb", "ethrex-p2p/rocksdb", "ethrex-l2?/rocksdb"]
 rocksdb-io-uring = ["rocksdb", "ethrex-storage/rocksdb-io-uring"]
+ethrexdb = ["rocksdb", "ethrex-storage/ethrexdb", "ethrex-p2p/ethrexdb", "ethrex-blockchain/ethrexdb"]
 jemalloc = ["dep:tikv-jemallocator"]
 jemalloc_profiling = [
   "jemalloc",

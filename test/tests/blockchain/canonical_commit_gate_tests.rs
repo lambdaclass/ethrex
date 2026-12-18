@@ -351,6 +351,34 @@ async fn bounded_reexec_without_fcu_bounds_memory_and_serves_window() {
     remove_test_db(&path); // clean any stale dir from a previous failed run
 
     let (genesis, chain_id) = load_funded_genesis(sender);
+
+    // Pre-build the 135-block chain on an in-memory store so the RocksDB replay below
+    // matches real `regenerate_head_state` / `run_blocks_pipeline` / `import` (replaying
+    // existing blocks without calling `add_transaction_to_pool` against genesis after the
+    // depth gate intentionally prunes genesis state off disk).
+    let (builder_store, _) = setup_store(sender).await;
+    let builder_blockchain = Blockchain::default_with_store(builder_store.clone());
+    let mut builder_parent = builder_store.get_block_header(0).unwrap().unwrap();
+    let mut blocks: Vec<Block> = Vec::with_capacity(BLOCKS as usize);
+    for nonce in 0..BLOCKS {
+        let tx = transfer_tx(chain_id, nonce, &signer).await;
+        builder_blockchain
+            .add_transaction_to_pool(tx)
+            .await
+            .expect("tx should enter builder pool");
+        let block = build_block(&builder_store, &builder_blockchain, &builder_parent).await;
+        builder_blockchain
+            .add_block_pipeline(block.clone(), None)
+            .expect("builder block should import");
+        builder_blockchain
+            .remove_block_transactions_from_pool(&block)
+            .expect("remove block txs from builder pool");
+        builder_parent = block.header.clone();
+        blocks.push(block);
+    }
+    drop(builder_blockchain);
+    drop(builder_store);
+
     let mut store = Store::new(&path, EngineType::RocksDB).expect("Failed to build RocksDB store");
     store
         .add_initial_state(genesis)
@@ -370,26 +398,15 @@ async fn bounded_reexec_without_fcu_bounds_memory_and_serves_window() {
     // Re-execute a single canonical chain through the BOUNDED path, block by block, with
     // NO forkchoice_update — exactly what regenerate_head_state / run_blocks_pipeline /
     // import do. Record each block's state root to query the retained window later.
-    let mut parent_header = genesis_header;
     let mut roots: Vec<H256> = Vec::with_capacity(BLOCKS as usize); // roots[N-1] == block N
-    for nonce in 0..BLOCKS {
-        let tx = transfer_tx(chain_id, nonce, &signer).await;
+    for block in blocks {
+        let state_root = block.header.state_root;
         blockchain
-            .add_transaction_to_pool(tx)
-            .await
-            .expect("tx should enter pool");
-
-        let block = build_block(&store, &blockchain, &parent_header).await;
-        blockchain
-            .add_block_pipeline_bounded(block.clone(), None, DB_COMMIT_THRESHOLD)
+            .add_block_pipeline_bounded(block, None, DB_COMMIT_THRESHOLD)
             .expect("block should import via the bounded re-exec path");
-        blockchain
-            .remove_block_transactions_from_pool(&block)
-            .expect("remove block txs from pool");
-        roots.push(block.header.state_root);
-        parent_header = block.header;
+        roots.push(state_root);
     }
-    let head_state_root = parent_header.state_root;
+    let head_state_root = *roots.last().expect("at least one block imported");
 
     // The bounded path acks after flush; make sure the worker has drained the backlog.
     store

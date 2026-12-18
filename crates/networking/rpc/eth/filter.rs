@@ -15,7 +15,7 @@ use std::{
 };
 use tracing::error;
 
-use crate::rpc::RpcHandler;
+use crate::rpc::{FILTER_DURATION, RpcHandler};
 use crate::{
     types::{
         block_identifier::{BlockIdentifier, BlockTag},
@@ -46,11 +46,49 @@ pub fn clean_outdated_filters(filters: ActiveFilters, filter_duration: Duration)
     });
 
     // Keep only filters that have not expired.
-    active_filters_guard
-        .retain(|_, (filter_timestamp, _)| filter_timestamp.elapsed() <= filter_duration);
+    let now = Instant::now();
+    active_filters_guard.retain(|_, (filter_timestamp, _)| {
+        now.saturating_duration_since(*filter_timestamp) < filter_duration
+    });
 }
+/// Maximum number of concurrently active pollable filters (`eth_newFilter`,
+/// `eth_newBlockFilter`, `eth_newPendingTransactionFilter`).
+pub const MAX_ACTIVE_FILTERS: usize = 1024;
+
 /// Maps IDs to active pollable filters and their timestamps.
 pub type ActiveFilters = Arc<Mutex<HashMap<u64, (Instant, PollableFilter)>>>;
+
+fn insert_active_filter(
+    filters: &ActiveFilters,
+    filter: PollableFilter,
+    filter_duration: Duration,
+) -> Result<u64, RpcErr> {
+    let mut active_filters_guard = filters.lock().unwrap_or_else(|mut poisoned_guard| {
+        error!("THREAD CRASHED WITH MUTEX TAKEN; SYSTEM MIGHT BE UNSTABLE");
+        **poisoned_guard.get_mut() = HashMap::new();
+        filters.clear_poison();
+        poisoned_guard.into_inner()
+    });
+    let now = Instant::now();
+    if active_filters_guard.len() >= MAX_ACTIVE_FILTERS {
+        // Prune expired filters first so stale entries cannot hold slots until the
+        // background cleanup interval ticks.
+        active_filters_guard.retain(|_, (created_at, _)| {
+            now.saturating_duration_since(*created_at) < filter_duration
+        });
+        if active_filters_guard.len() >= MAX_ACTIVE_FILTERS {
+            return Err(RpcErr::LimitExceeded(format!(
+                "active filter limit ({MAX_ACTIVE_FILTERS}) exceeded"
+            )));
+        }
+    }
+    let mut id: u64 = rand::random();
+    while active_filters_guard.contains_key(&id) {
+        id = rand::random();
+    }
+    active_filters_guard.insert(id, (now, filter));
+    Ok(id)
+}
 
 type NewTransactions = tokio::sync::broadcast::Receiver<(H256, MempoolTransaction)>;
 
@@ -116,24 +154,14 @@ impl NewFilterRequest {
         limits.check_filter(&self.request_data)?;
 
         let last_block_number = storage.get_latest_block_number()?;
-        let id: u64 = rand::random();
-        let timestamp = Instant::now();
-        let mut active_filters_guard = filters.lock().unwrap_or_else(|mut poisoned_guard| {
-            error!("THREAD CRASHED WITH MUTEX TAKEN; SYSTEM MIGHT BE UNSTABLE");
-            **poisoned_guard.get_mut() = HashMap::new();
-            filters.clear_poison();
-            poisoned_guard.into_inner()
-        });
-        active_filters_guard.insert(
-            id,
-            (
-                timestamp,
-                PollableFilter {
-                    last_block_number,
-                    kind: FilterKind::Logs(self.request_data.clone()),
-                },
-            ),
-        );
+        let id = insert_active_filter(
+            &filters,
+            PollableFilter {
+                last_block_number,
+                kind: FilterKind::Logs(self.request_data.clone()),
+            },
+            FILTER_DURATION,
+        )?;
         let as_hex = json!(format!("0x{:x}", id));
         Ok(as_hex)
     }
@@ -170,23 +198,14 @@ impl NewBlockFilterRequest {
         // Anchor at the current head so the first poll reports only blocks that
         // arrive after registration, matching the log filters and other clients.
         let last_block_number = storage.get_latest_block_number()?;
-        let id: u64 = rand::random();
-        let mut active_filters_guard = filters.lock().unwrap_or_else(|mut poisoned_guard| {
-            error!("THREAD CRASHED WITH MUTEX TAKEN; SYSTEM MIGHT BE UNSTABLE");
-            **poisoned_guard.get_mut() = HashMap::new();
-            filters.clear_poison();
-            poisoned_guard.into_inner()
-        });
-        active_filters_guard.insert(
-            id,
-            (
-                Instant::now(),
-                PollableFilter {
-                    last_block_number,
-                    kind: FilterKind::Blocks,
-                },
-            ),
-        );
+        let id = insert_active_filter(
+            &filters,
+            PollableFilter {
+                last_block_number,
+                kind: FilterKind::Blocks,
+            },
+            FILTER_DURATION,
+        )?;
         Ok(json!(format!("0x{:x}", id)))
     }
 
@@ -282,26 +301,17 @@ impl NewPendingTransactionFilterRequest {
     ) -> Result<serde_json::Value, crate::utils::RpcErr> {
         let last_block_number = storage.get_latest_block_number()?;
         let new_transactions = mempool.subscribe_new_transactions();
-        let id: u64 = rand::random();
-        let mut active_filters_guard = filters.lock().unwrap_or_else(|mut poisoned_guard| {
-            error!("THREAD CRASHED WITH MUTEX TAKEN; SYSTEM MIGHT BE UNSTABLE");
-            **poisoned_guard.get_mut() = HashMap::new();
-            filters.clear_poison();
-            poisoned_guard.into_inner()
-        });
-        active_filters_guard.insert(
-            id,
-            (
-                Instant::now(),
-                PollableFilter {
-                    last_block_number,
-                    kind: FilterKind::PendingTransactions {
-                        new_transactions: Arc::new(Mutex::new(new_transactions)),
-                        full_txs: self.full_txs,
-                    },
+        let id = insert_active_filter(
+            &filters,
+            PollableFilter {
+                last_block_number,
+                kind: FilterKind::PendingTransactions {
+                    new_transactions: Arc::new(Mutex::new(new_transactions)),
+                    full_txs: self.full_txs,
                 },
-            ),
-        );
+            },
+            FILTER_DURATION,
+        )?;
         Ok(json!(format!("0x{:x}", id)))
     }
 
@@ -583,7 +593,7 @@ mod tests {
         time::{Duration, Instant},
     };
 
-    use super::ActiveFilters;
+    use super::{ActiveFilters, FilterKind, MAX_ACTIVE_FILTERS};
     use crate::{
         eth::{
             filter::PollableFilter,
@@ -592,7 +602,10 @@ mod tests {
         rpc::{FILTER_DURATION, map_http_requests},
         test_utils::{TEST_GENESIS, default_context_with_storage, start_test_api},
     };
-    use crate::{types::block_identifier::BlockIdentifier, utils::RpcRequest};
+    use crate::{
+        types::block_identifier::BlockIdentifier,
+        utils::{RpcErr, RpcRequest},
+    };
     use ethrex_common::types::Genesis;
     use ethrex_storage::{EngineType, Store};
 
@@ -1405,5 +1418,68 @@ mod tests {
         assert_eq!(filter_log_blocks(&context, &id).await, vec![2]);
         add_head_block(&storage, 4, 1).await;
         assert_eq!(filter_log_blocks(&context, &id).await, vec![2]);
+    }
+
+    #[tokio::test]
+    async fn active_filters_enforces_max_cap_and_evicts_expired_entries_first() {
+        let storage = Store::new("in-mem", EngineType::InMemory).unwrap();
+        add_head_block(&storage, 0, 1).await;
+        let context = default_context_with_storage(storage.clone()).await;
+
+        // Fill active_filters to capacity with fresh entries.
+        let now = Instant::now();
+        {
+            let mut guard = context.active_filters.lock().unwrap();
+            for i in 0..MAX_ACTIVE_FILTERS as u64 {
+                guard.insert(
+                    i,
+                    (
+                        now,
+                        PollableFilter {
+                            last_block_number: 0,
+                            kind: FilterKind::Blocks,
+                        },
+                    ),
+                );
+            }
+        }
+
+        // All three filter-creation endpoints must reject with LimitExceeded when full.
+        for (method, params) in [
+            ("eth_newFilter", json!([{}])),
+            ("eth_newBlockFilter", json!([])),
+            ("eth_newPendingTransactionFilter", json!([])),
+        ] {
+            let err = map_http_requests(&rpc_call(method, params), context.clone())
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, RpcErr::LimitExceeded(_)),
+                "{method} must reject with LimitExceeded when full, got {err:?}"
+            );
+        }
+        assert_eq!(
+            context.active_filters.lock().unwrap().len(),
+            MAX_ACTIVE_FILTERS
+        );
+
+        // Age one entry past FILTER_DURATION: the next creation must prune it and succeed.
+        {
+            let mut guard = context.active_filters.lock().unwrap();
+            if let Some(entry) = guard.get_mut(&0) {
+                entry.0 = now - FILTER_DURATION - Duration::from_secs(1);
+            }
+        }
+        let created =
+            map_http_requests(&rpc_call("eth_newBlockFilter", json!([])), context.clone())
+                .await
+                .expect("evicting an expired filter must free a slot");
+        assert!(created.is_string());
+        let guard = context.active_filters.lock().unwrap();
+        assert_eq!(guard.len(), MAX_ACTIVE_FILTERS);
+        assert!(
+            !guard.contains_key(&0),
+            "expired entry 0 must have been pruned"
+        );
     }
 }

@@ -1,5 +1,28 @@
 # Ethrex Changelog
 
+## Soundness
+
+See [`soundness/CHANGELOG.md`](./soundness/CHANGELOG.md) for the full detailed soundness changelog, permanent bug-and-audit ledger, invariant history, and verification notes.
+
+### 2026-12-16
+
+- **100% of P0 Soundness (`P0.G1`–`P0.G6`) + `P1.G1` + `P1.G2` merged on `main`:**
+  - `P0.G4` ([#7980](https://github.com/lambdaclass/ethrex/pull/7980)): Real hybrid OS `SIGKILL` crash-recovery (`mid-commit`, `mid-reorg` Prague/Amsterdam), corrupt `.lidx`/`.sflt`/`.sflt.tmp` fail-closed verification, and 7-mutation invalid-block parity.
+  - `P0.G5` ([#7982](https://github.com/lambdaclass/ethrex/pull/7982)): Real 6-peer RLPx Snap Sync metamorphic equivalence (`Full Sync RocksDB == Full Sync EthrexDB v6 == Snap Sync EthrexDB v6 + .lidx + CodeSlab + healing + cold restart + Block-STM + stateless + deep reorg + Amsterdam BAL Snap/2 + Byzantine proof rejection`).
+  - `P0.G6` ([#7985](https://github.com/lambdaclass/ethrex/pull/7985)): Full-block multi-tx (192 Prague+Osaka txs) & 21-case mutated-invalid 6-way differential verification against independent `revm 43.0.3` oracle.
+  - `P1.G1` ([#7989](https://github.com/lambdaclass/ethrex/pull/7989)): Bounded arithmetic proofs (`u256_div` Knuth-D witnesses, BN254 Barrett, 3-way `CLZ`/`SDIV`/`SMOD`/`EXP`) + Alive2-style 4-way non-TCO & 3-way TCO LEVM BB-IR translation validation + 5 optional Kani CBMC harnesses + fixed `snap_sync_metamorphic_equiv.rs` RocksDB `open_read_only` CI race.
+  - `P1.G2` ([#7996](https://github.com/lambdaclass/ethrex/pull/7996)): 5-phase delta-minimization VOPR shrinker, 6 checked-in deterministic corpus fixtures (`soundness/corpus/vopr/`), parallel multi-seed sweep runner (`make -C soundness vopr-sweep`), and `MC-1` KZG priority fence & Snap Sync Phase 4 live RLPx `InconclusiveAncestry` fault-injection coverage.
+- **EIP-8141 `RECEIPTS_V2` deferred-flush codec fix ([#7999](https://github.com/lambdaclass/ethrex/pull/7999)):** Fixed `Store::flush_block_data` to use `Receipt::encode_storage()` instead of `encode_to_vec()` (preserving EIP-8141 frame-receipt top-level success & aggregated logs on deferred flush) with regression test.
+
+### 2026-12-15
+
+- **Permanent Soundness Bug & Audit Ledger (`VOPR-Finding-1` fix, `#7939`, `#7940`, `#7934`, `#7931`, `#7933`):** Fixed `VOPR-Finding-1` in `crates/storage/integrity.rs` so a corrupted canonical header at the tip or during the durable-head walk reports `ProblemKind::CorruptHeader` instead of silently rewinding `durable_head` by 1 (with regression tests and tightened VOPR tip bit-flip probe); logged all bugs found, fixed, and Codex-audited across our soundness work in [`soundness/CHANGELOG.md`](./soundness/CHANGELOG.md) (merged `#7931` 32-bit/zkVM `RETURNDATACOPY` `checked_add` overflow, merged `#7939` 3 simulated L2 PCT actor concurrency races, merged `#7934` P0 `debug_executionWitnessByBlockHash` validated-block requirement, merged `#7940` Mega-Batch #4 `environment.rs` portable address fix + `-41` net `unsafe` reduction `1,281 → 1,240` + Two-Tier `ConflictCircuitBreaker` + 8 Block-STM adversarial tests in `soundness/Makefile`, and open `#7933` P0 RocksDB/FCU/Reorg `U1`/`U2`/`U4` + indeterminate-commit + ARM 2 MiB `Box::pin` stack fix).
+
+### 2026-12-14
+
+- **Wave 1.5 Miri torture suite & P1 `RETURNDATACOPY` fix (`#7931`):** Fixed LEVM `RETURNDATACOPY` `src_offset + len` integer overflow and added Miri torture tests covering `#7919`–`#7926`.
+- **Wave 1 root `soundness/` workspace (`#7930`):** Added standalone zero-leakage `soundness/` workspace (Model–Code Drift Guard, exhaustive `52,214,775`-state `EngineApiAndReorgCoherence.tla` TLC + Rust BFS model, `parallel_equiv` pipeline equivalence & live/RocksDB reorg suite, and 21-mutant planted-bug gate).
+
 ## Observability
 
 ### 2026-06-03
@@ -10,9 +33,51 @@
 
 - Add BAL (EIP-7928) Prometheus instruments (`bal_blocks_total`, `bal_size_bytes`, `bal_size_bytes_histogram`, `bal_account_count`, `bal_slot_count`) and a BAL row in the `ethrex_l1_perf` Grafana dashboard [#6678](https://github.com/lambdaclass/ethrex/pull/6678)
 
+## Architecture, Storage & CLI
+
+### 2026-12-16
+
+- **Wave C Step 1 — Typed `ethrex.toml` configuration file (`--config`) ([#8002](https://github.com/lambdaclass/ethrex/pull/8002)):** Added validated, `#[serde(deny_unknown_fields)]` typed `EthrexConfig` with 9 sections (`[node]`, `[mempool]`, `[storage]`, `[sync]`, `[p2p]`, `[rpc]`, `[metrics]`, `[builder]`, `[runtime]`), strict `CLI > env > ethrex.toml > default` precedence, drift-proof [`docs/l1/running/ethrex.toml.example`](https://github.com/lambdaclass/ethrex/blob/main/docs/l1/running/ethrex.toml.example), and complete 42-var operational audit (zero new external crates, zero new `unsafe`, zero new env vars).
+- **Wave A Stage 1 — `ChainHistoryStore` zero-overhead trait boundary ([#7998](https://github.com/lambdaclass/ethrex/pull/7998)):** Audited & programmatically partitioned all 22 RocksDB sidecar tables in `EthrexDbHybridBackend`, extracted statically-dispatched `ChainHistoryStore` (`#![forbid(unsafe_code)]`), and verified an end-to-end pure-Rust non-RocksDB hybrid backend test preparing for complete Stage 2 RocksDB removal.
+- **Roadmap & Architecture Research ([#8000](https://github.com/lambdaclass/ethrex/pull/8000)):** Added Codex-reviewed research specs [`docs/research/instant_sync_and_local_fork.md`](https://github.com/lambdaclass/ethrex/blob/main/docs/research/instant_sync_and_local_fork.md) (`ethrex fork --attach`, `ethrex fork --instant`, `ethrex --syncmode witness`) and [`docs/research/ethrex_streams.md`](https://github.com/lambdaclass/ethrex/blob/main/docs/research/ethrex_streams.md) (`Ethrex Streams` out-of-process reorg-aware event/state-diff feed).
+
 ## Perf
 
+### 2026-12-16
+
+- **Sub-50-minute Cold Mainnet Snap Sync (`2h 35m` → `49m 48s` @ `4.08 GiB` RAM, `171 GiB` disk):**
+  - Phase 3 ([#7974](https://github.com/lambdaclass/ethrex/pull/7974)): Disk-backed sliding-window flat staging + direct 16-shard parallel EthrexDB v6 bulk build → `56m 49s` at `4.32 GiB` peak `VmHWM`.
+  - Phase 4 ([#7992](https://github.com/lambdaclass/ethrex/pull/7992)): Unblocked parallel flat storage writers (`2.23M slots/s`, `5m 00s` Accounts, `22s` final healing) + 4 production pivot/publication reliability fixes → **`49m 48s` (`47m 25s` activated, `41m 29s` pure work) at `4.08 GiB` peak snap `VmHWM`**.
+  - Pinned `ethrexdb 4b852e2` ([#8003](https://github.com/lambdaclass/ethrex/pull/8003)): Disjoint-prefix batched `verify_inline_merkle_v2` cutting full Mainnet snapshot verification by **`-25.5%` (`64.15s → 47.77s`)**.
+- **Execution, EthrexDB v6 & Multi-Core Coordination Sprint (`SIGMA` #1 on Eth PandaOps Labs; `UTILITY` closing to #1):**
+  - Wave-1 `always_active` pre-Merkle sink fix ([#7977](https://github.com/lambdaclass/ethrex/pull/7977)): `-1.92%` `ccd16`, `-3.02%` `cold_ccd16`.
+  - `prepare_finish` overlap + coalesced waves + archival RocksDB throttle ([#7978](https://github.com/lambdaclass/ethrex/pull/7978)): `16/16` paired wins (`-5.27%` `ccd16`, `-9.17%` `mask6t`, `p99 -6.42 ms`).
+  - Seer-Lite + constrained-CPU `AutoUringBuffered` cold-feeder ([#7981](https://github.com/lambdaclass/ethrex/pull/7981)): `-12.21 ms` `SIGMA` `p99`.
+  - Pinned `ethrexdb bc4ee89` ([#7986](https://github.com/lambdaclass/ethrex/pull/7986)): On-demand warm Merkle anchors (`100/100` warm skips) + bounded 1 GiB `HotStorageBucketCache` + parallel `verify_inline_merkle_v2` (`5/5` profiles faster: `ccd16 -0.55 ms`, `mask6t -0.91 ms`, `cold_ccd16 p99 -6.53 ms`, `buf_cold_mask6t p95 -9.47 ms`).
+  - `UTILITY` `48–64 GiB` cache tier upgrade (`6 → 16 GiB` page cache, `2 → 4 GiB` `FlatStateCache`), `-40` unused RocksDB `io_uring` rings, & `MC-1` `newPayload`-active KZG priority fence ([#7987](https://github.com/lambdaclass/ethrex/pull/7987)) + Two-Stage Warm Head Window & low-core KZG cap ([#7988](https://github.com/lambdaclass/ethrex/pull/7988), `4/4` `mask6t` wins, `-2.37 to -3.93 ms` on `477–526`-tx blocks).
+  - Tier-3 `ReadAhead` cold-block discovery tail collapse fix ([#7990](https://github.com/lambdaclass/ethrex/pull/7990)): `0/12` collapses, `SIGMA p99 -8.09 ms`, `-29.6 ms` on `blk 26539896`.
+  - SIMD-batched `engine_newPayload` `tx_hash` + `OrderedTrie` leaf/branch hashing ([#7991](https://github.com/lambdaclass/ethrex/pull/7991)): `decode+roots -22%..-35%`, `OrderedTrie::root -48%..-50%` (100% `no_std`).
+  - `MC-2` thread-pool consolidation ([#7993](https://github.com/lambdaclass/ethrex/pull/7993)): `-17` threads on 16c (`87 → 70`), `-7` on 6c (`48 → 41`), lazy RocksDB `shard-read` `io_uring` gating; `ccd16 11.67 ms` (`-2.74%`, `4/4w`), `mask6t 17.36 ms` (`-4.26%`), `buf_cold_mask6t p99 -5.55 ms`.
+  - `run_merkleization_v2` Core-0 preemption fix + `R4` protected-tier mempool verified-sender promotion + ascending `ecrecover` cursor + multi-chunk parallel tail receipts ([#7997](https://github.com/lambdaclass/ethrex/pull/7997)): `mask6t 6/6w -0.74 ms` (`High-Tx >=350: -0.95 ms`), `ccd16 5/6w -0.31 ms` (`p99 -1.51 ms`), `buf_cold_mask6t p99 -4.03 ms`.
+  - `R1` wait-free `NewPayloadPriorityFence` ([#8001](https://github.com/lambdaclass/ethrex/pull/8001)): Lock-free/syscall-free `newPayload` fence coordinating `AutoSfltCoordinator`, FCU pool maintenance, datadir size sampler, and RocksDB metrics collector (`200 ms` anti-starvation cap).
+
+### 2026-12-14
+
+- **Mega-Batch #3 (`#7932`):** SIGMA 32 GiB RAM/thread rebalance, deeper cold `ReadAhead` and warm-chain shadow prewarm, `2×` BN254 `MULMOD` + ADX `g1`, and `O(N)` `OrderedTrie` / `CALL`-`LOG` trim.
+
+### 2026-12-13
+
+- Hash small storage tries on the calling thread during snap/2 reconstruction. Across five local trials per build with synthetic flat state, median reconstruction time fell from 5.650 s to 1.762 s for 250,000 accounts and from 2.806 s to 1.172 s for 100,000 accounts including a 500,000-slot contract. This measures reconstruction through pivot root verification only. [#7923](https://github.com/lambdaclass/ethrex/pull/7923)
+
+- Stream verified snap/1 storage subtrees to disk and overlap account trie construction with storage and bytecode downloads. Across five paired runs on six loopback peers, median state sync time fell from 2.430 s to 0.733 s for 250,000 accounts and from 1.517 s to 0.765 s for a workload with a 500,000-slot contract. These measurements preceded the final scheduling changes and exclude public-network sync and head catch-up. [#7923](https://github.com/lambdaclass/ethrex/pull/7923)
+
 ### 2026-12-08
+
+- Reduce LEVM transaction overhead by storing initial warm addresses inline and reusing call frame buffers: 2,000-block warm mainnet replay improves mean block time by 0.34%; paired live mainnet validation with a 31 GiB memory limit improves block time 18.49 → 18.17 ms (−1.75% raw, −2.89% net), with p99 down 13.9%.
+
+- Protect execution state by partitioning the RocksDB block cache and disabling cache fills for snap serving: paired live mainnet block time improves 15.073 → 14.896 ms (−1.18% raw, −3.44% net), with 19.4% fewer NVMe read bytes; block time remains neutral under a 31 GiB memory limit.
+
+- Extend reactive read-ahead to wave-2 and non-publishing prelaunch runs, start the server earlier, and separate reactive triggers from store classification: 5,000-block cold mainnet replay total time −8.72%; paired live mainnet block time 20.64 → 20.47 ms (−0.80%), with p99 down 11.0% under a 31 GiB memory limit.
 
 - Reduce merkle drain by flushing streaming updates based on gas and pending storage writes, batching shard messages, and prefetching while peers finish routing: 2,000-block mainnet replay with 24 threads and warm caches improves block time 13.01 → 12.845 ms (−1.27%); a 375-block paired live mainnet soak on a node limited to 31 GiB RAM improves block time 19.87 → 19.29 ms (−2.91%, 95% CI [−4.02%, −1.83%]), with merkle drain down 9.12% and block-time p99 down 7.82%.
 

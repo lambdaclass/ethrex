@@ -3,7 +3,9 @@ use ethrex_common::seeded_hash::{SeededHashMap, SeededHashSet};
 use ethrex_common::{
     Address, Bytes, H256, U256,
     constants::EMPTY_KECCAK_HASH,
-    types::{AccountState, AccountUpdate, ChainConfig, Code, CodeMetadata},
+    types::{
+        AccountState, AccountUpdate, ChainConfig, Code, CodeMetadata, CompactAccountUpdateBatch,
+    },
 };
 use std::sync::{
     Arc, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
@@ -274,6 +276,31 @@ pub type StorageRootHint = (H256, Option<H256>);
 /// An [`AccountState`] paired with its optional backing [`StorageRootHint`].
 pub type AccountStateWithHint = (AccountState, Option<StorageRootHint>);
 
+/// Maximum deployed bytecode size across supported L1 forks (Amsterdam / EIP-7954: 64 KiB).
+/// Used as the conservative uncached pre-load upper bound when metadata is not resident in memory.
+const MAX_DEPLOYED_CODE_SIZE_BYTES: u64 = 65_536;
+
+/// Conservative upper bound on `Code::size()` for a bytecode of logical length `logical_len`.
+///
+/// Accounts for:
+/// - `33` bytes of `BYTECODE_PADDING` appended by `Code::from_parts_unchecked`,
+/// - `ceil((logical_len + 33) / 8)` bytes for the jumpdest bitmap,
+/// - `size_of::<H256>() + size_of::<Bytes>() + size_of::<Arc<[u8]>>()` struct overhead.
+#[inline]
+pub(crate) fn estimate_resident_code_size(logical_len: u64) -> u64 {
+    const BYTECODE_PADDING_BYTES: u64 = 33;
+    let padded = logical_len.saturating_add(BYTECODE_PADDING_BYTES);
+    let header = u64::try_from(
+        std::mem::size_of::<H256>()
+            .saturating_add(std::mem::size_of::<Bytes>())
+            .saturating_add(std::mem::size_of::<Arc<[u8]>>()),
+    )
+    .unwrap_or(128);
+    padded
+        .saturating_add(padded.div_ceil(8))
+        .saturating_add(header)
+}
+
 pub trait Database: Send + Sync {
     /// Whether this layer may return synthetic (non-backing) [`AccountState`] values — such as
     /// intra-block overlay accounts with sentinel `storage_root`s — that must never be filled
@@ -305,6 +332,19 @@ pub trait Database: Send + Sync {
         key: H256,
         _storage_root: H256,
         _hashed_address: Option<H256>,
+    ) -> Result<U256, DatabaseError> {
+        self.get_storage_value(address, key)
+    }
+    /// Reads a storage slot on behalf of an `SLOAD` instruction at `(code_hash, pc)` in
+    /// `address`'s storage context. Default: delegates to [`Self::get_storage_value`], ignoring
+    /// the instruction site (zero overhead for normal storage backends).
+    #[inline(always)]
+    fn get_storage_value_at_site(
+        &self,
+        address: Address,
+        key: H256,
+        _code_hash: H256,
+        _pc: usize,
     ) -> Result<U256, DatabaseError> {
         self.get_storage_value(address, key)
     }
@@ -371,6 +411,17 @@ pub trait Database: Send + Sync {
     /// Records state changes the block's execution made, as it sends them to the
     /// merkleizer. Default: dropped.
     fn record_block_writes(&self, _updates: &[AccountUpdate]) {}
+    /// Records compact flat-arena state changes without forcing callers on the default
+    /// non-recording path to materialize per-account `SeededHashMap`s.
+    ///
+    /// Defaults to forwarding through [`Self::record_block_writes`] so custom `Database`
+    /// implementations that only override `record_block_writes` keep receiving callbacks.
+    /// Known non-recording implementations override this as a zero-allocation no-op.
+    fn record_block_writes_compact(&self, batch: &CompactAccountUpdateBatch) {
+        if !batch.is_empty() {
+            self.record_block_writes(&batch.to_account_updates());
+        }
+    }
     /// The bytecode the backing store keeps in memory for `code_hash`, without a disk read.
     /// Default: `None`, for layers that keep none or must see every read.
     fn peek_account_code(&self, _code_hash: H256) -> Option<Code> {
@@ -584,6 +635,12 @@ pub trait Database: Send + Sync {
     fn has_resident_code(&self, _code_hash: H256) -> bool {
         false
     }
+    /// Returns `true` when [`Self::prefetch_accounts_batched`] populates an in-memory cache via a
+    /// batched backend read, so callers can prefetch chunks before reading states without issuing
+    /// redundant point reads on uncached implementations.
+    fn caches_prefetched_accounts(&self) -> bool {
+        false
+    }
     /// Prefetch a batch of accounts directly through the backend's batched `multi_get`
     /// path (e.g. RocksDB sorted `batched_multi_get_cf_opt` + `io_uring`) regardless of
     /// [`BLOATED_BATCH_THRESHOLD`], returning `(code_hashes, read_counts)` where
@@ -642,6 +699,150 @@ pub trait Database: Send + Sync {
             },
         ))
     }
+
+    /// Prefetches bytecodes under a strict byte ceiling (`max_bytes`), enforcing the cap
+    /// BEFORE loading bytecode from the backend AND before inserting into the cache so no
+    /// oversized entry or final chunk can ever exceed `max_bytes`.
+    ///
+    /// Uses cached metadata (`cached_code_metadata`) when present (accounting for the 33-byte
+    /// STOP padding, jumpdest bitmap, and struct header in `Code::size()`), and falls back to the
+    /// conservative Amsterdam max deployed code size (`65_536` bytes -> `73_846` resident bytes)
+    /// when metadata is uncached so the pre-check itself never triggers a hidden full-bytecode load.
+    ///
+    /// Returns `(charged_bytes, attempted_hashes, counts)` where `charged_bytes` accounts for all
+    /// resident bytecode bytes loaded/warmed within the budget (and charges rejected oversized
+    /// loads against the caller's remaining allowance so subsequent chunks cannot retry past the
+    /// ceiling).
+    fn prefetch_codes_batched_bounded(
+        &self,
+        code_hashes: &[H256],
+        _measure_io: bool,
+        max_bytes: u64,
+    ) -> Result<
+        (
+            u64,
+            usize,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        DatabaseError,
+    > {
+        use ethrex_common::utils::backend_read_metrics::BatchReadCounts;
+        if max_bytes == 0 || code_hashes.is_empty() {
+            return Ok((0, 0, BatchReadCounts::ZERO));
+        }
+        let mut planned = 0u64;
+        let mut attempted = 0usize;
+        let mut charged = 0u64;
+        for &h in code_hashes {
+            attempted = attempted.saturating_add(1);
+            let est = self.cached_code_metadata(h).map_or_else(
+                || estimate_resident_code_size(MAX_DEPLOYED_CODE_SIZE_BYTES),
+                |m| estimate_resident_code_size(m.length),
+            );
+            if planned.saturating_add(est) > max_bytes {
+                continue;
+            }
+            let code = self.get_account_code(h)?;
+            let sz = u64::try_from(code.size()).unwrap_or(u64::MAX);
+            // Always charge `planned` and `charged` for the loaded entry so an oversized load
+            // cannot leave budget unconsumed for subsequent retries.
+            planned = planned.saturating_add(est.max(sz));
+            if charged.saturating_add(sz) > max_bytes {
+                charged = max_bytes;
+                break;
+            }
+            charged = charged.saturating_add(sz);
+        }
+        Ok((charged, attempted, BatchReadCounts::ZERO))
+    }
+
+    /// Returns `true` iff the underlying store supports the Ira Shared Physical Read Arena.
+    fn supports_ira_read_arena(&self) -> bool {
+        false
+    }
+
+    fn ira_arena_recommended(&self) -> bool {
+        false
+    }
+
+    /// Prepares the primary immutable wave of the Ira Shared Read Arena (via
+    /// `EthrexStateView::prepare_reads`) for block-entry static keys.
+    fn prepare_ira_primary(
+        &self,
+        _accounts: &[Address],
+        _slots: &[(Address, H256)],
+        _cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<ethrex_common::utils::backend_read_metrics::BatchReadCounts, DatabaseError> {
+        Ok(ethrex_common::utils::backend_read_metrics::BatchReadCounts::ZERO)
+    }
+
+    /// Prepares the primary immutable wave of the Ira Shared Read Arena directly from an
+    /// EIP-7928 `BlockAccessList`.
+    fn prepare_ira_from_bal(
+        &self,
+        _bal: &ethrex_common::types::block_access_list::BlockAccessList,
+        _cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<bool, DatabaseError> {
+        Ok(false)
+    }
+
+    /// Coalesced mixed account + storage batch lookup returning `(accounts_with_hints, slots, counts)`
+    /// or `Ok(None)` if unsupported or cancelled.
+    #[allow(clippy::type_complexity)]
+    fn get_mixed_state_batch_counted_with_root_hints(
+        &self,
+        _accounts: &[Address],
+        _slots: &[(Address, H256)],
+        _measure_io: bool,
+        _cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<
+        Option<(
+            Vec<(AccountState, Option<StorageRootHint>)>,
+            Vec<U256>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        )>,
+        DatabaseError,
+    > {
+        Ok(None)
+    }
+
+    /// Coalesced mixed account + storage prefetch into both the Ira Shared Read Arena and
+    /// `CachingDatabase`, returning `(code_hashes, read_counts)`.
+    fn prefetch_mixed_batched(
+        &self,
+        accounts: &[Address],
+        slots: &[(Address, H256)],
+        measure_io: bool,
+        _cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<
+        (
+            Vec<H256>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        DatabaseError,
+    > {
+        let (hashes, c1) = if !accounts.is_empty() {
+            self.prefetch_accounts_batched(accounts, measure_io)?
+        } else {
+            (
+                Vec::new(),
+                ethrex_common::utils::backend_read_metrics::BatchReadCounts::ZERO,
+            )
+        };
+        let c2 = if !slots.is_empty() {
+            self.prefetch_storage_batched(slots, measure_io)?
+        } else {
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts::ZERO
+        };
+        Ok((hashes, c1.merge(c2)))
+    }
+
+    /// Cancels in-flight Ira Read Arena preparation and releases prepared pins immediately.
+    fn cancel_ira_arena(&self) {}
+
+    fn is_ira_arena_cancelled(&self) -> bool {
+        false
+    }
 }
 
 /// A database wrapper that caches state lookups for parallel pre-warming.
@@ -690,6 +891,12 @@ pub struct CachingDatabase {
     cold_accounts: ColdKeyFilter,
     /// Lock-free filter of storage slots published as cold misses (`resident: false`).
     cold_storage: ColdKeyFilter,
+    /// Set (`Release`) if any `!DIRECT_FLAT` path copies a flat-state hit into the per-block
+    /// `accounts` / `storage` shards. While `false`, every entry in a per-block shard is also
+    /// recorded in `cold_accounts` / `cold_storage`, so `DIRECT_FLAT` misses skip acquiring the
+    /// per-block shard `RwLock` whenever the corresponding lock-free Bloom filter misses.
+    has_flat_copied_accounts: AtomicBool,
+    has_flat_copied_storage: AtomicBool,
     /// Latched `true` (Release) if `inner` ever returned an uncertified account (`root_hint = None`),
     /// so `DirectFlatView` flat hits consult the shard before trusting `hit.state.storage_root`.
     /// Stays `false` on the production `StoreVmDatabase` path (zero shard locks on flat hits).
@@ -771,8 +978,12 @@ pub fn code_heap_bytes(code: &Code) -> usize {
             alloc_size_bound(len).saturating_add(BYTES_CONTROL_OVERHEAD)
         }
     };
-    let jumpdests_bytes = alloc_size_bound(ARC_HEADER_BYTES.saturating_add(code.jumpdests().len()));
-    bytecode_bytes.saturating_add(jumpdests_bytes)
+    let lazy_wrapper_bytes = alloc_size_bound(code.lazy_jumpdests_wrapper_bytes());
+    let jumpdests_bytes =
+        alloc_size_bound(ARC_HEADER_BYTES.saturating_add(code.jumpdests_size_bound()));
+    bytecode_bytes
+        .saturating_add(lazy_wrapper_bytes)
+        .saturating_add(jumpdests_bytes)
 }
 
 /// Conservative upper bound on allocator-rounded hashbrown table bytes (entries + control bytes +
@@ -903,11 +1114,133 @@ impl DeferredCachingDatabaseCaches {
         self.estimated_bytes_bounded(usize::MAX)
             .unwrap_or(usize::MAX)
     }
+
+    /// Clears all entries off the critical path and parks the empty, capacity-capped backing
+    /// tables in the bounded global recycler for reuse by the next block's [`CachingDatabase`].
+    ///
+    /// Any container whose capacity exceeds its hard ceiling is dropped immediately so outlier
+    /// blocks never pin large buffers. If the recycler is already full (or its lock is poisoned),
+    /// `self` is simply dropped.
+    pub fn recycle_or_drop(self) {
+        let recycler = caching_db_recycler();
+        let is_full = match recycler.lock() {
+            Ok(guard) => guard.len() >= MAX_RECYCLED_CACHING_DBS,
+            Err(_) => true,
+        };
+        if is_full {
+            drop(self);
+            return;
+        }
+        let Self {
+            accounts,
+            storage,
+            mut code,
+            mut code_metadata,
+            precompile_cache,
+            mut block_writes,
+        } = self;
+
+        let accounts = accounts.map(|mut shard| {
+            if shard.capacity() > MAX_RECYCLED_ACCOUNT_SHARD_CAP {
+                drop(shard);
+                AccountCache::default()
+            } else {
+                shard.clear();
+                shard
+            }
+        });
+        let storage = storage.map(|mut shard| {
+            if shard.capacity() > MAX_RECYCLED_STORAGE_SHARD_CAP {
+                drop(shard);
+                StorageCache::default()
+            } else {
+                shard.clear();
+                shard
+            }
+        });
+        if code.capacity() > MAX_RECYCLED_CODE_CAP {
+            drop(code);
+            code = CodeCache::default();
+        } else {
+            code.clear();
+        }
+        if code_metadata.capacity() > MAX_RECYCLED_CODE_CAP {
+            drop(code_metadata);
+            code_metadata = SeededHashMap::default();
+        } else {
+            code_metadata.clear();
+        }
+        let block_writes = if block_writes.capacity() > MAX_RECYCLED_BLOCK_WRITES_CAP {
+            drop(block_writes);
+            Vec::new()
+        } else {
+            block_writes.clear();
+            block_writes
+        };
+        let precompile_cache = precompile_cache.map(PrecompileCache::clear_for_recycle);
+
+        let recycled = RecycledCachingDatabaseCaches {
+            accounts,
+            storage,
+            code,
+            code_metadata,
+            precompile_cache,
+            block_writes,
+        };
+        debug_assert!(recycled.is_empty());
+
+        if let Ok(mut guard) = recycler.lock()
+            && guard.len() < MAX_RECYCLED_CACHING_DBS
+        {
+            guard.push(recycled);
+        }
+    }
+}
+
+/// Maximum cleared [`CachingDatabase`] table shells retained in the global recycler.
+const MAX_RECYCLED_CACHING_DBS: usize = 2;
+/// Hard per-shard account map capacity ceiling for recycled [`CachingDatabase`] shells.
+const MAX_RECYCLED_ACCOUNT_SHARD_CAP: usize = 512;
+/// Hard per-shard storage map capacity ceiling for recycled [`CachingDatabase`] shells.
+const MAX_RECYCLED_STORAGE_SHARD_CAP: usize = 1_024;
+/// Hard capacity ceiling for recycled `code` and `code_metadata` maps.
+const MAX_RECYCLED_CODE_CAP: usize = 2_048;
+/// Hard capacity ceiling for recycled `block_writes` vectors.
+const MAX_RECYCLED_BLOCK_WRITES_CAP: usize = 2_048;
+
+struct RecycledCachingDatabaseCaches {
+    accounts: [AccountCache; CACHE_SHARDS],
+    storage: [StorageCache; CACHE_SHARDS],
+    code: CodeCache,
+    code_metadata: SeededHashMap<H256, CodeMetadata>,
+    precompile_cache: Option<PrecompileCache>,
+    block_writes: Vec<AccountUpdate>,
+}
+
+impl RecycledCachingDatabaseCaches {
+    fn is_empty(&self) -> bool {
+        self.accounts.iter().all(SeededHashMap::is_empty)
+            && self.storage.iter().all(SeededHashMap::is_empty)
+            && self.code.is_empty()
+            && self.code_metadata.is_empty()
+            && self.block_writes.is_empty()
+            && self
+                .precompile_cache
+                .as_ref()
+                .is_none_or(|pc| pc.min_entries_bytes() == 0)
+    }
+}
+
+fn caching_db_recycler() -> &'static std::sync::Mutex<Vec<RecycledCachingDatabaseCaches>> {
+    static RECYCLER: std::sync::Mutex<Vec<RecycledCachingDatabaseCaches>> =
+        std::sync::Mutex::new(Vec::new());
+    &RECYCLER
 }
 
 const _: fn() = || {
     fn assert_send_static<T: Send + 'static>() {}
     assert_send_static::<DeferredCachingDatabaseCaches>();
+    assert_send_static::<RecycledCachingDatabaseCaches>();
 };
 
 impl CachingDatabase {
@@ -920,6 +1253,8 @@ impl CachingDatabase {
             storage: std::array::from_fn(|_| RwLock::new(StorageCache::default())),
             cold_accounts: ColdKeyFilter::new(),
             cold_storage: ColdKeyFilter::new(),
+            has_flat_copied_accounts: AtomicBool::new(false),
+            has_flat_copied_storage: AtomicBool::new(false),
             has_unverified_roots: AtomicBool::new(false),
             code: RwLock::new(CodeCache::default()),
             code_metadata: RwLock::new(SeededHashMap::default()),
@@ -927,6 +1262,54 @@ impl CachingDatabase {
             precompile_cache: precompile_cache_enabled.then(PrecompileCache::new),
             chain_config: OnceLock::new(),
             block_writes: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Creates a [`CachingDatabase`] reusing pre-cleared, capacity-capped backing tables from
+    /// the bounded recycler when available, falling back to [`Self::new`] when the pool is empty.
+    ///
+    /// All state, metadata, filters, and handles (`inner`, `flat`, `chain_config`, `cold_*`,
+    /// `record_writes`, `code_bytes`) are freshly initialized with zero entries from prior blocks.
+    pub fn new_pooled(inner: Arc<dyn Database>, precompile_cache_enabled: bool) -> Self {
+        let recycled = caching_db_recycler()
+            .try_lock()
+            .ok()
+            .and_then(|mut g| g.pop());
+        let Some(recycled) = recycled else {
+            return Self::new(inner, precompile_cache_enabled);
+        };
+        debug_assert!(recycled.is_empty());
+        let RecycledCachingDatabaseCaches {
+            accounts,
+            storage,
+            code,
+            code_metadata,
+            precompile_cache,
+            block_writes,
+        } = recycled;
+        let precompile_cache = if precompile_cache_enabled {
+            Some(precompile_cache.unwrap_or_else(PrecompileCache::new))
+        } else {
+            drop(precompile_cache);
+            None
+        };
+        Self {
+            inner,
+            flat: OnceLock::new(),
+            record_writes: AtomicBool::new(false),
+            accounts: accounts.map(RwLock::new),
+            storage: storage.map(RwLock::new),
+            cold_accounts: ColdKeyFilter::new(),
+            cold_storage: ColdKeyFilter::new(),
+            has_flat_copied_accounts: AtomicBool::new(false),
+            has_flat_copied_storage: AtomicBool::new(false),
+            has_unverified_roots: AtomicBool::new(false),
+            code: RwLock::new(code),
+            code_metadata: RwLock::new(code_metadata),
+            code_bytes: AtomicU64::new(0),
+            precompile_cache,
+            chain_config: OnceLock::new(),
+            block_writes: std::sync::Mutex::new(block_writes),
         }
     }
 
@@ -952,6 +1335,8 @@ impl CachingDatabase {
             storage,
             cold_accounts: _,
             cold_storage: _,
+            has_flat_copied_accounts: _,
+            has_flat_copied_storage: _,
             has_unverified_roots: _,
             code,
             code_metadata,
@@ -987,13 +1372,17 @@ impl CachingDatabase {
         &self,
         addr: &Address,
     ) -> Result<RwLockReadGuard<'_, AccountCache>, DatabaseError> {
-        #[expect(
-            clippy::indexing_slicing,
-            reason = "account_shard_idx masked to CACHE_SHARDS"
-        )]
-        self.accounts[account_shard_idx(addr)]
-            .read()
-            .map_err(poison_error_to_db_error)
+        self.read_account_shard_by_hash(account_key_hash(addr))
+    }
+
+    #[inline]
+    fn read_account_shard_by_hash(
+        &self,
+        hash: u64,
+    ) -> Result<RwLockReadGuard<'_, AccountCache>, DatabaseError> {
+        let idx = usize::try_from(hash & CACHE_SHARD_MASK).unwrap_or(0);
+        #[expect(clippy::indexing_slicing, reason = "idx masked to CACHE_SHARDS")]
+        self.accounts[idx].read().map_err(poison_error_to_db_error)
     }
 
     #[inline]
@@ -1001,13 +1390,17 @@ impl CachingDatabase {
         &self,
         addr: &Address,
     ) -> Result<RwLockWriteGuard<'_, AccountCache>, DatabaseError> {
-        #[expect(
-            clippy::indexing_slicing,
-            reason = "account_shard_idx masked to CACHE_SHARDS"
-        )]
-        self.accounts[account_shard_idx(addr)]
-            .write()
-            .map_err(poison_error_to_db_error)
+        self.write_account_shard_by_hash(account_key_hash(addr))
+    }
+
+    #[inline]
+    fn write_account_shard_by_hash(
+        &self,
+        hash: u64,
+    ) -> Result<RwLockWriteGuard<'_, AccountCache>, DatabaseError> {
+        let idx = usize::try_from(hash & CACHE_SHARD_MASK).unwrap_or(0);
+        #[expect(clippy::indexing_slicing, reason = "idx masked to CACHE_SHARDS")]
+        self.accounts[idx].write().map_err(poison_error_to_db_error)
     }
 
     #[inline]
@@ -1016,13 +1409,17 @@ impl CachingDatabase {
         addr: &Address,
         key: &H256,
     ) -> Result<RwLockReadGuard<'_, StorageCache>, DatabaseError> {
-        #[expect(
-            clippy::indexing_slicing,
-            reason = "storage_shard_idx masked to CACHE_SHARDS"
-        )]
-        self.storage[storage_shard_idx(addr, key)]
-            .read()
-            .map_err(poison_error_to_db_error)
+        self.read_storage_shard_by_hash(storage_key_hash(addr, key))
+    }
+
+    #[inline]
+    fn read_storage_shard_by_hash(
+        &self,
+        hash: u64,
+    ) -> Result<RwLockReadGuard<'_, StorageCache>, DatabaseError> {
+        let idx = usize::try_from(hash & CACHE_SHARD_MASK).unwrap_or(0);
+        #[expect(clippy::indexing_slicing, reason = "idx masked to CACHE_SHARDS")]
+        self.storage[idx].read().map_err(poison_error_to_db_error)
     }
 
     #[inline]
@@ -1031,13 +1428,28 @@ impl CachingDatabase {
         addr: &Address,
         key: &H256,
     ) -> Result<RwLockWriteGuard<'_, StorageCache>, DatabaseError> {
-        #[expect(
-            clippy::indexing_slicing,
-            reason = "storage_shard_idx masked to CACHE_SHARDS"
-        )]
-        self.storage[storage_shard_idx(addr, key)]
-            .write()
-            .map_err(poison_error_to_db_error)
+        self.write_storage_shard_by_hash(storage_key_hash(addr, key))
+    }
+
+    #[inline]
+    fn write_storage_shard_by_hash(
+        &self,
+        hash: u64,
+    ) -> Result<RwLockWriteGuard<'_, StorageCache>, DatabaseError> {
+        let idx = usize::try_from(hash & CACHE_SHARD_MASK).unwrap_or(0);
+        #[expect(clippy::indexing_slicing, reason = "idx masked to CACHE_SHARDS")]
+        self.storage[idx].write().map_err(poison_error_to_db_error)
+    }
+
+    #[inline]
+    fn account_shard_may_contain(&self, hash: u64) -> bool {
+        self.has_flat_copied_accounts.load(Ordering::Acquire)
+            || self.cold_accounts.may_contain(hash)
+    }
+
+    #[inline]
+    fn storage_shard_may_contain(&self, hash: u64) -> bool {
+        self.has_flat_copied_storage.load(Ordering::Acquire) || self.cold_storage.may_contain(hash)
     }
 
     /// Total [`Code::size`] of the bytecode this cache holds.
@@ -1068,10 +1480,12 @@ impl CachingDatabase {
     /// [`Self::touched_keys_where`].
     fn flat_account<const DIRECT_FLAT: bool>(&self, address: Address) -> Option<AccountState> {
         let hit = self.flat.get()?.account(address)?;
-        if !DIRECT_FLAT && let Ok(mut shard) = self.write_account_shard(&address) {
-            shard
-                .entry(address)
-                .or_insert(AccountCacheEntry::from_flat(hit));
+        if !DIRECT_FLAT
+            && let Ok(mut shard) = self.write_account_shard(&address)
+            && let std::collections::hash_map::Entry::Vacant(vac) = shard.entry(address)
+        {
+            vac.insert(AccountCacheEntry::from_flat(hit));
+            self.has_flat_copied_accounts.store(true, Ordering::Release);
         }
         Some(hit.state)
     }
@@ -1079,10 +1493,12 @@ impl CachingDatabase {
     /// The slot value held by the attached [`FlatStateLayer`], kept like [`Self::flat_account`].
     fn flat_storage<const DIRECT_FLAT: bool>(&self, address: Address, key: H256) -> Option<U256> {
         let value = self.flat.get()?.storage(address, key)?;
-        if !DIRECT_FLAT && let Ok(mut shard) = self.write_storage_shard(&address, &key) {
-            shard
-                .entry((address, key))
-                .or_insert(CacheEntry::from_flat(value));
+        if !DIRECT_FLAT
+            && let Ok(mut shard) = self.write_storage_shard(&address, &key)
+            && let std::collections::hash_map::Entry::Vacant(vac) = shard.entry((address, key))
+        {
+            vac.insert(CacheEntry::from_flat(value));
+            self.has_flat_copied_storage.store(true, Ordering::Release);
         }
         Some(value)
     }
@@ -1312,9 +1728,9 @@ impl CachingDatabase {
             let mut any_hash = false;
             for (&addr, (state, root_hint)) in addresses.iter().zip(states.iter_mut()) {
                 if let Some(hashed) = flat.fill_account_with_hash(addr, *state)
-                    && let Some((_, ref mut hint_hashed)) = *root_hint
+                    && let Some((_, ref mut hint_hashed @ None)) = *root_hint
                 {
-                    hint_hashed.get_or_insert(hashed);
+                    *hint_hashed = Some(hashed);
                     #[expect(
                         clippy::indexing_slicing,
                         reason = "account_shard_idx masked to CACHE_SHARDS"
@@ -1402,31 +1818,46 @@ impl CachingDatabase {
         &self,
         address: Address,
     ) -> Result<AccountStateWithHint, DatabaseError> {
-        if DIRECT_FLAT {
+        let acct_hash = if DIRECT_FLAT {
             if let Some(flat) = self.flat.get()
                 && let Some(hit) = flat.account(address)
             {
                 return Ok((hit.state, self.flat_hit_root_hint(address, hit)));
             }
-            if let Some(entry) = self.read_account_shard(&address)?.get(&address).copied() {
+            let h = account_key_hash(&address);
+            if self.account_shard_may_contain(h)
+                && let Some(entry) = self.read_account_shard_by_hash(h)?.get(&address).copied()
+            {
                 return Ok((entry.state, entry.root_hint));
             }
+            h
         } else {
+            let h = account_key_hash(&address);
             // Check sharded delta cache, then the flat layer, which keeps its hit there.
-            let cached = self.read_account_shard(&address)?.get(&address).copied();
+            let cached = self.read_account_shard_by_hash(h)?.get(&address).copied();
             if let Some(entry) = cached {
                 return Ok((entry.state, entry.root_hint));
             }
             if let Some(hit) = self.flat.get().and_then(|flat| flat.account(address)) {
-                if let Ok(mut shard) = self.write_account_shard(&address) {
-                    let entry = shard
-                        .entry(address)
-                        .or_insert(AccountCacheEntry::from_flat(hit));
-                    return Ok((entry.state, entry.root_hint));
+                if let Ok(mut shard) = self.write_account_shard_by_hash(h) {
+                    let res = match shard.entry(address) {
+                        std::collections::hash_map::Entry::Occupied(occ) => {
+                            let entry = occ.get();
+                            (entry.state, entry.root_hint)
+                        }
+                        std::collections::hash_map::Entry::Vacant(vac) => {
+                            let entry = vac.insert(AccountCacheEntry::from_flat(hit));
+                            let res = (entry.state, entry.root_hint);
+                            self.has_flat_copied_accounts.store(true, Ordering::Release);
+                            res
+                        }
+                    };
+                    return Ok(res);
                 }
                 return Ok((hit.state, self.flat_hit_root_hint(address, hit)));
             }
-        }
+            h
+        };
 
         // Cache miss: query underlying database, preserving its optional storage-root hint
         // verbatim so synthetic/overlay layers never have a sentinel root turned into a hint.
@@ -1437,11 +1868,11 @@ impl CachingDatabase {
         // so neither a copying reader nor a direct reader can observe an inconsistent state
         // between shard, filter, and root-hint provenance.
         {
-            let mut shard = self.write_account_shard(&address)?;
+            let mut shard = self.write_account_shard_by_hash(acct_hash)?;
             shard
                 .entry(address)
                 .or_insert(AccountCacheEntry::from_below(state, root_hint));
-            self.cold_accounts.insert(account_key_hash(&address));
+            self.cold_accounts.insert(acct_hash);
             if root_hint.is_none() {
                 self.has_unverified_roots.store(true, Ordering::Release);
             }
@@ -1453,10 +1884,12 @@ impl CachingDatabase {
         // never promote an uncertified root into a trusted hint.
         if !self.inner.has_synthetic_accounts()
             && let Some(hashed_address) = self.fill_flat_account(address, state)
-            && let Some((_, ref mut hint_hashed)) = root_hint
+            && let Some((_, ref mut hint_hashed @ None)) = root_hint
         {
-            hint_hashed.get_or_insert(hashed_address);
-            if let Some(entry) = self.write_account_shard(&address)?.get_mut(&address)
+            *hint_hashed = Some(hashed_address);
+            if let Some(entry) = self
+                .write_account_shard_by_hash(acct_hash)?
+                .get_mut(&address)
                 && let Some((_, ref mut shard_hashed)) = entry.root_hint
             {
                 shard_hashed.get_or_insert(hashed_address);
@@ -1488,23 +1921,27 @@ impl CachingDatabase {
         key: H256,
         known_root: Option<(H256, Option<H256>)>,
     ) -> Result<U256, DatabaseError> {
-        if DIRECT_FLAT {
+        let slot_hash = if DIRECT_FLAT {
             if let Some(flat) = self.flat.get()
                 && let Some(value) = flat.storage(address, key)
             {
                 return Ok(value);
             }
-            if let Some(entry) = self
-                .read_storage_shard(&address, &key)?
-                .get(&(address, key))
-                .copied()
+            let h = storage_key_hash(&address, &key);
+            if self.storage_shard_may_contain(h)
+                && let Some(entry) = self
+                    .read_storage_shard_by_hash(h)?
+                    .get(&(address, key))
+                    .copied()
             {
                 return Ok(entry.value);
             }
+            h
         } else {
+            let h = storage_key_hash(&address, &key);
             // Check sharded delta cache, then the flat layer, which keeps its hit there.
             let cached = self
-                .read_storage_shard(&address, &key)?
+                .read_storage_shard_by_hash(h)?
                 .get(&(address, key))
                 .copied();
             if let Some(entry) = cached {
@@ -1513,7 +1950,8 @@ impl CachingDatabase {
             if let Some(value) = self.flat_storage::<false>(address, key) {
                 return Ok(value);
             }
-        }
+            h
+        };
 
         // Cache miss: query underlying database
         let value = match known_root {
@@ -1529,11 +1967,11 @@ impl CachingDatabase {
         // Publish non-resident provenance and set the cold Bloom filter atomically under the
         // shard write lock BEFORE offering the fill to the flat layer.
         {
-            let mut shard = self.write_storage_shard(&address, &key)?;
+            let mut shard = self.write_storage_shard_by_hash(slot_hash)?;
             shard
                 .entry((address, key))
                 .or_insert(CacheEntry::from_below(value));
-            self.cold_storage.insert(storage_key_hash(&address, &key));
+            self.cold_storage.insert(slot_hash);
         }
         self.fill_flat_storage(address, key, value);
 
@@ -1550,8 +1988,12 @@ impl CachingDatabase {
             {
                 return Some(hit.state);
             }
+            let h = account_key_hash(&address);
+            if !self.account_shard_may_contain(h) {
+                return None;
+            }
             return self
-                .read_account_shard(&address)
+                .read_account_shard_by_hash(h)
                 .ok()?
                 .get(&address)
                 .map(|entry| entry.state);
@@ -1578,8 +2020,12 @@ impl CachingDatabase {
             {
                 return Some(value);
             }
+            let h = storage_key_hash(&address, &key);
+            if !self.storage_shard_may_contain(h) {
+                return None;
+            }
             return self
-                .read_storage_shard(&address, &key)
+                .read_storage_shard_by_hash(h)
                 .ok()?
                 .get(&(address, key))
                 .map(|entry| entry.value);
@@ -1606,11 +2052,12 @@ impl CachingDatabase {
                 // `resident: false` to the shard and before filling flat. If the filter does not
                 // match, no cold fill for `address` can have preceded this flat hit, so we skip
                 // acquiring the per-block shard lock completely.
-                if !self.cold_accounts.may_contain(account_key_hash(&address)) {
+                let h = account_key_hash(&address);
+                if !self.cold_accounts.may_contain(h) {
                     return Some((hit.state, true));
                 }
                 if let Some(entry) = self
-                    .read_account_shard(&address)
+                    .read_account_shard_by_hash(h)
                     .ok()?
                     .get(&address)
                     .copied()
@@ -1620,8 +2067,12 @@ impl CachingDatabase {
                 return Some((hit.state, true));
             }
             pause_after_residency_shard_miss();
+            let h = account_key_hash(&address);
+            if !self.account_shard_may_contain(h) {
+                return None;
+            }
             return self
-                .read_account_shard(&address)
+                .read_account_shard_by_hash(h)
                 .ok()?
                 .get(&address)
                 .map(|entry| (entry.state, entry.resident));
@@ -1648,10 +2099,19 @@ impl CachingDatabase {
         // `resident: false` after our read lock missed and before our flat lookup hit,
         // `or_insert` keeps and returns that `resident: false` entry.
         if let Ok(mut shard) = self.write_account_shard(&address) {
-            let entry = shard
-                .entry(address)
-                .or_insert(AccountCacheEntry::from_flat(hit));
-            return Some((entry.state, entry.resident));
+            let res = match shard.entry(address) {
+                std::collections::hash_map::Entry::Occupied(occ) => {
+                    let entry = occ.get();
+                    (entry.state, entry.resident)
+                }
+                std::collections::hash_map::Entry::Vacant(vac) => {
+                    let entry = vac.insert(AccountCacheEntry::from_flat(hit));
+                    let res = (entry.state, entry.resident);
+                    self.has_flat_copied_accounts.store(true, Ordering::Release);
+                    res
+                }
+            };
+            return Some(res);
         }
         Some((hit.state, true))
     }
@@ -1664,14 +2124,12 @@ impl CachingDatabase {
         if DIRECT_FLAT {
             if let Some(value) = self.flat.get().and_then(|flat| flat.storage(address, key)) {
                 pause_after_residency_shard_miss();
-                if !self
-                    .cold_storage
-                    .may_contain(storage_key_hash(&address, &key))
-                {
+                let h = storage_key_hash(&address, &key);
+                if !self.cold_storage.may_contain(h) {
                     return Some((value, true));
                 }
                 if let Some(entry) = self
-                    .read_storage_shard(&address, &key)
+                    .read_storage_shard_by_hash(h)
                     .ok()?
                     .get(&(address, key))
                     .copied()
@@ -1681,8 +2139,12 @@ impl CachingDatabase {
                 return Some((value, true));
             }
             pause_after_residency_shard_miss();
+            let h = storage_key_hash(&address, &key);
+            if !self.storage_shard_may_contain(h) {
+                return None;
+            }
             return self
-                .read_storage_shard(&address, &key)
+                .read_storage_shard_by_hash(h)
                 .ok()?
                 .get(&(address, key))
                 .map(|entry| (entry.value, entry.resident));
@@ -1704,10 +2166,19 @@ impl CachingDatabase {
                 .map(|entry| (entry.value, entry.resident));
         };
         if let Ok(mut shard) = self.write_storage_shard(&address, &key) {
-            let entry = shard
-                .entry((address, key))
-                .or_insert(CacheEntry::from_flat(value));
-            return Some((entry.value, entry.resident));
+            let res = match shard.entry((address, key)) {
+                std::collections::hash_map::Entry::Occupied(occ) => {
+                    let entry = occ.get();
+                    (entry.value, entry.resident)
+                }
+                std::collections::hash_map::Entry::Vacant(vac) => {
+                    let entry = vac.insert(CacheEntry::from_flat(value));
+                    let res = (entry.value, entry.resident);
+                    self.has_flat_copied_storage.store(true, Ordering::Release);
+                    res
+                }
+            };
+            return Some(res);
         }
         Some((value, true))
     }
@@ -1722,8 +2193,12 @@ impl CachingDatabase {
             {
                 return Some((hit.state, self.flat_hit_root_hint(address, hit)));
             }
+            let h = account_key_hash(&address);
+            if !self.account_shard_may_contain(h) {
+                return None;
+            }
             return self
-                .read_account_shard(&address)
+                .read_account_shard_by_hash(h)
                 .ok()?
                 .get(&address)
                 .map(|entry| (entry.state, entry.root_hint));
@@ -1738,10 +2213,19 @@ impl CachingDatabase {
         }
         if let Some(hit) = self.flat.get().and_then(|flat| flat.account(address)) {
             if let Ok(mut shard) = self.write_account_shard(&address) {
-                let entry = shard
-                    .entry(address)
-                    .or_insert(AccountCacheEntry::from_flat(hit));
-                return Some((entry.state, entry.root_hint));
+                let res = match shard.entry(address) {
+                    std::collections::hash_map::Entry::Occupied(occ) => {
+                        let entry = occ.get();
+                        (entry.state, entry.root_hint)
+                    }
+                    std::collections::hash_map::Entry::Vacant(vac) => {
+                        let entry = vac.insert(AccountCacheEntry::from_flat(hit));
+                        let res = (entry.state, entry.root_hint);
+                        self.has_flat_copied_accounts.store(true, Ordering::Release);
+                        res
+                    }
+                };
+                return Some(res);
             }
             return Some((hit.state, self.flat_hit_root_hint(address, hit)));
         }
@@ -1915,6 +2399,93 @@ impl CachingDatabase {
         };
         self.publish_storage_from_below(&missing, &values)?;
         Ok(read_counts)
+    }
+
+    fn prefetch_mixed_batched_impl<const DIRECT_FLAT: bool>(
+        &self,
+        accounts: &[Address],
+        slots: &[(Address, H256)],
+        measure_io: bool,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<
+        (
+            Vec<H256>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        DatabaseError,
+    > {
+        let mut code_hashes = Vec::new();
+        let mut seen_a: SeededHashSet<Address> = Default::default();
+        let mut miss_a = Vec::new();
+        for &addr in accounts {
+            if !seen_a.insert(addr) {
+                continue;
+            }
+            if let Some(state) = self.cached_account_state_impl::<DIRECT_FLAT>(addr) {
+                if state.code_hash != *EMPTY_KECCAK_HASH {
+                    code_hashes.push(state.code_hash);
+                }
+            } else {
+                miss_a.push(addr);
+            }
+        }
+        let mut seen_s: SeededHashSet<(Address, H256)> = Default::default();
+        let miss_s: Vec<(Address, H256)> = slots
+            .iter()
+            .copied()
+            .filter(|&(addr, key)| {
+                seen_s.insert((addr, key))
+                    && self
+                        .cached_storage_value_impl::<DIRECT_FLAT>(addr, key)
+                        .is_none()
+            })
+            .collect();
+        if miss_a.is_empty() && miss_s.is_empty() {
+            return Ok((
+                code_hashes,
+                ethrex_common::utils::backend_read_metrics::BatchReadCounts::ZERO,
+            ));
+        }
+        if let Some((mut acct_states, slot_vals, counts)) = self
+            .inner
+            .get_mixed_state_batch_counted_with_root_hints(&miss_a, &miss_s, measure_io, cancel)?
+        {
+            for (state, _) in &acct_states {
+                if state.code_hash != *EMPTY_KECCAK_HASH {
+                    code_hashes.push(state.code_hash);
+                }
+            }
+            if !miss_a.is_empty() {
+                self.publish_accounts_from_below(&miss_a, &mut acct_states)?;
+            }
+            if !miss_s.is_empty() {
+                self.publish_storage_from_below(&miss_s, &slot_vals)?;
+            }
+            return Ok((code_hashes, counts));
+        }
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire))
+            || self.inner.is_ira_arena_cancelled()
+        {
+            return Ok((
+                code_hashes,
+                ethrex_common::utils::backend_read_metrics::BatchReadCounts::ZERO,
+            ));
+        }
+        let (h2, c1) = if !miss_a.is_empty() {
+            self.prefetch_accounts_batched_impl::<DIRECT_FLAT>(&miss_a, measure_io)?
+        } else {
+            (
+                Vec::new(),
+                ethrex_common::utils::backend_read_metrics::BatchReadCounts::ZERO,
+            )
+        };
+        code_hashes.extend(h2);
+        let c2 = if !miss_s.is_empty() {
+            self.prefetch_storage_batched_impl::<DIRECT_FLAT>(&miss_s, measure_io)?
+        } else {
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts::ZERO
+        };
+        Ok((code_hashes, c1.merge(c2)))
     }
 }
 
@@ -2103,6 +2674,15 @@ impl Database for CachingDatabase {
         }
     }
 
+    fn record_block_writes_compact(&self, batch: &CompactAccountUpdateBatch) {
+        if self.record_writes.load(Ordering::Relaxed)
+            && !batch.is_empty()
+            && let Ok(mut writes) = self.block_writes.lock()
+        {
+            writes.extend(batch.to_account_updates());
+        }
+    }
+
     fn get_account_states_batch(
         &self,
         addresses: &[Address],
@@ -2173,6 +2753,99 @@ impl Database for CachingDatabase {
         Ok((warmed, counts))
     }
 
+    fn prefetch_codes_batched_bounded(
+        &self,
+        code_hashes: &[H256],
+        measure_io: bool,
+        max_bytes: u64,
+    ) -> Result<
+        (
+            u64,
+            usize,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        DatabaseError,
+    > {
+        use ethrex_common::utils::backend_read_metrics::BatchReadCounts;
+
+        if max_bytes == 0 || code_hashes.is_empty() {
+            return Ok((0, 0, BatchReadCounts::ZERO));
+        }
+
+        let missing: Vec<H256> = {
+            let cache = self.read_code()?;
+            let mut seen: SeededHashSet<H256> = Default::default();
+            code_hashes
+                .iter()
+                .copied()
+                .filter(|h| seen.insert(*h) && !cache.contains_key(h))
+                .collect()
+        };
+
+        if missing.is_empty() {
+            return Ok((0, 0, BatchReadCounts::ZERO));
+        }
+
+        // Pre-load ceiling check: use cached metadata (O(1), zero I/O) when available, else
+        // fall back to the conservative Amsterdam max deployed code size (64 KiB + 33B padding
+        // + bitmap + header = 73,846B) so the pre-check itself NEVER triggers a hidden
+        // full-bytecode load on a missing metadata row, and over-budget tail contracts are never
+        // loaded on any supported fork.
+        let mut admitted: Vec<H256> = Vec::with_capacity(missing.len());
+        let mut planned_bytes = 0u64;
+        let mut attempted = 0usize;
+        for hash in missing {
+            attempted = attempted.saturating_add(1);
+            let est_resident = self.cached_code_metadata(hash).map_or_else(
+                || estimate_resident_code_size(MAX_DEPLOYED_CODE_SIZE_BYTES),
+                |meta| estimate_resident_code_size(meta.length),
+            );
+            if planned_bytes.saturating_add(est_resident) > max_bytes {
+                continue;
+            }
+            planned_bytes = planned_bytes.saturating_add(est_resident);
+            admitted.push(hash);
+        }
+
+        if admitted.is_empty() {
+            return Ok((0, attempted, BatchReadCounts::ZERO));
+        }
+
+        let (codes, counts) = if measure_io {
+            self.inner.get_account_codes_batch_counted(&admitted)?
+        } else {
+            (
+                self.inner.get_account_codes_batch(&admitted)?,
+                BatchReadCounts::ZERO,
+            )
+        };
+
+        // Pre-insert ceiling check: re-verify actual loaded bytecode size BEFORE inserting into
+        // the cache so even stale or under-reported metadata can never cause an insertion above
+        // `max_bytes`. Rejected oversized loads still consume the caller's remaining budget so
+        // subsequent chunks cannot repeat over-budget loads.
+        let mut warmed = 0u64;
+        let mut charged = 0u64;
+        let mut cache = self.write_code()?;
+        for (hash, code) in admitted.into_iter().zip(codes) {
+            if let Some(code) = code {
+                let sz = u64::try_from(code.size()).unwrap_or(u64::MAX);
+                if warmed.saturating_add(sz) > max_bytes {
+                    charged = max_bytes;
+                    continue;
+                }
+                warmed = warmed.saturating_add(sz);
+                charged = charged.saturating_add(sz).min(max_bytes);
+                self.keep_code(&mut cache, hash, code);
+            }
+        }
+        Ok((charged, attempted, counts))
+    }
+
+    fn caches_prefetched_accounts(&self) -> bool {
+        true
+    }
+
     fn prefetch_accounts(&self, addresses: &[Address]) -> Result<(), DatabaseError> {
         self.prefetch_accounts_impl::<false>(addresses)
     }
@@ -2201,6 +2874,55 @@ impl Database for CachingDatabase {
         measure_io: bool,
     ) -> Result<ethrex_common::utils::backend_read_metrics::BatchReadCounts, DatabaseError> {
         self.prefetch_storage_batched_impl::<false>(keys, measure_io)
+    }
+
+    fn supports_ira_read_arena(&self) -> bool {
+        self.inner.supports_ira_read_arena()
+    }
+
+    fn ira_arena_recommended(&self) -> bool {
+        self.inner.ira_arena_recommended()
+    }
+
+    fn prepare_ira_primary(
+        &self,
+        accounts: &[Address],
+        slots: &[(Address, H256)],
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<ethrex_common::utils::backend_read_metrics::BatchReadCounts, DatabaseError> {
+        self.inner.prepare_ira_primary(accounts, slots, cancel)
+    }
+
+    fn prepare_ira_from_bal(
+        &self,
+        bal: &ethrex_common::types::block_access_list::BlockAccessList,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<bool, DatabaseError> {
+        self.inner.prepare_ira_from_bal(bal, cancel)
+    }
+
+    fn prefetch_mixed_batched(
+        &self,
+        accounts: &[Address],
+        slots: &[(Address, H256)],
+        measure_io: bool,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<
+        (
+            Vec<H256>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        DatabaseError,
+    > {
+        self.prefetch_mixed_batched_impl::<false>(accounts, slots, measure_io, cancel)
+    }
+
+    fn cancel_ira_arena(&self) {
+        self.inner.cancel_ira_arena();
+    }
+
+    fn is_ira_arena_cancelled(&self) -> bool {
+        self.inner.is_ira_arena_cancelled()
     }
 }
 
@@ -2324,6 +3046,10 @@ impl Database for DirectFlatView {
         self.cache.record_block_writes(updates);
     }
 
+    fn record_block_writes_compact(&self, batch: &CompactAccountUpdateBatch) {
+        self.cache.record_block_writes_compact(batch);
+    }
+
     fn get_account_states_batch(
         &self,
         addresses: &[Address],
@@ -2361,6 +3087,10 @@ impl Database for DirectFlatView {
         self.cache.prefetch_codes_batched(code_hashes, measure_io)
     }
 
+    fn caches_prefetched_accounts(&self) -> bool {
+        true
+    }
+
     fn prefetch_accounts(&self, addresses: &[Address]) -> Result<(), DatabaseError> {
         self.cache.prefetch_accounts_impl::<true>(addresses)
     }
@@ -2391,6 +3121,73 @@ impl Database for DirectFlatView {
     ) -> Result<ethrex_common::utils::backend_read_metrics::BatchReadCounts, DatabaseError> {
         self.cache
             .prefetch_storage_batched_impl::<true>(keys, measure_io)
+    }
+
+    fn prefetch_codes_batched_bounded(
+        &self,
+        code_hashes: &[H256],
+        measure_io: bool,
+        max_bytes: u64,
+    ) -> Result<
+        (
+            u64,
+            usize,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        DatabaseError,
+    > {
+        self.cache
+            .prefetch_codes_batched_bounded(code_hashes, measure_io, max_bytes)
+    }
+
+    fn supports_ira_read_arena(&self) -> bool {
+        self.cache.supports_ira_read_arena()
+    }
+
+    fn ira_arena_recommended(&self) -> bool {
+        self.cache.ira_arena_recommended()
+    }
+
+    fn prepare_ira_primary(
+        &self,
+        accounts: &[Address],
+        slots: &[(Address, H256)],
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<ethrex_common::utils::backend_read_metrics::BatchReadCounts, DatabaseError> {
+        self.cache.prepare_ira_primary(accounts, slots, cancel)
+    }
+
+    fn prepare_ira_from_bal(
+        &self,
+        bal: &ethrex_common::types::block_access_list::BlockAccessList,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<bool, DatabaseError> {
+        self.cache.prepare_ira_from_bal(bal, cancel)
+    }
+
+    fn prefetch_mixed_batched(
+        &self,
+        accounts: &[Address],
+        slots: &[(Address, H256)],
+        measure_io: bool,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<
+        (
+            Vec<H256>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        DatabaseError,
+    > {
+        self.cache
+            .prefetch_mixed_batched_impl::<true>(accounts, slots, measure_io, cancel)
+    }
+
+    fn cancel_ira_arena(&self) {
+        self.cache.cancel_ira_arena();
+    }
+
+    fn is_ira_arena_cancelled(&self) -> bool {
+        self.cache.is_ira_arena_cancelled()
     }
 }
 
@@ -3905,5 +4702,447 @@ mod rooted_read_tests {
             "deferred cache byte charge must size account shards with AccountCacheEntry"
         );
         drop(deferred);
+    }
+
+    static TEST_CACHING_DB_RECYCLER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn recycled_caching_db_zero_state_leakage_sync_drop_and_bounds() {
+        struct DropFlagDb {
+            dropped: Arc<AtomicBool>,
+        }
+        impl Drop for DropFlagDb {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+        impl Database for DropFlagDb {
+            fn get_account_state(&self, _address: Address) -> Result<AccountState, DatabaseError> {
+                Ok(AccountState::default())
+            }
+            fn get_storage_value(
+                &self,
+                _address: Address,
+                _key: H256,
+            ) -> Result<U256, DatabaseError> {
+                Ok(U256::zero())
+            }
+            fn get_block_hash(&self, _block_number: u64) -> Result<H256, DatabaseError> {
+                Ok(H256::zero())
+            }
+            fn get_chain_config(&self) -> Result<ChainConfig, DatabaseError> {
+                Ok(ChainConfig::default())
+            }
+            fn get_account_code(&self, _code_hash: H256) -> Result<Code, DatabaseError> {
+                Ok(Code::default())
+            }
+            fn get_code_metadata(&self, _code_hash: H256) -> Result<CodeMetadata, DatabaseError> {
+                Ok(CodeMetadata { length: 0 })
+            }
+        }
+
+        struct DropFlagFlat {
+            dropped: Arc<AtomicBool>,
+        }
+        impl Drop for DropFlagFlat {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+        impl FlatStateLayer for DropFlagFlat {
+            fn account(&self, _address: Address) -> Option<FlatAccount> {
+                None
+            }
+            fn storage(&self, _address: Address, _key: H256) -> Option<U256> {
+                None
+            }
+            fn fill_account(&self, _address: Address, _state: AccountState) {}
+            fn fill_storage(&self, _address: Address, _key: H256, _value: U256) {}
+        }
+
+        let _guard = TEST_CACHING_DB_RECYCLER_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Ok(mut pool) = caching_db_recycler().lock() {
+            pool.clear();
+        }
+
+        let db_dropped = Arc::new(AtomicBool::new(false));
+        let flat_dropped = Arc::new(AtomicBool::new(false));
+        let store1 = Arc::new(DropFlagDb {
+            dropped: Arc::clone(&db_dropped),
+        });
+        let cache1 = CachingDatabase::new_pooled(store1, true);
+        cache1.attach_flat_state(Arc::new(DropFlagFlat {
+            dropped: Arc::clone(&flat_dropped),
+        }));
+        let _ = cache1.get_account_state(address(1)).unwrap();
+        let _ = cache1.get_storage_value(address(1), key(2)).unwrap();
+        let precompile_addr = Address::from_low_u64_be(4);
+        cache1.precompile_cache().unwrap().insert(
+            precompile_addr,
+            ethrex_common::types::Fork::Prague,
+            &[0xAA],
+            &[0xBB],
+            15,
+        );
+
+        let deferred = cache1.into_caches_for_drop();
+        assert!(
+            db_dropped.load(Ordering::SeqCst),
+            "inner Database must drop synchronously before recycle_or_drop"
+        );
+        assert!(
+            flat_dropped.load(Ordering::SeqCst),
+            "FlatStateLayer must drop synchronously before recycle_or_drop"
+        );
+        deferred.recycle_or_drop();
+
+        // Pop recycled shell for a fresh store: zero stale state/precompiles/filters.
+        let store2: Arc<dyn Database> = Arc::new(CountingStore::default());
+        let cache2 = CachingDatabase::new_pooled(Arc::clone(&store2), true);
+        assert!(cache2.accounts.iter().all(|s| s.read().unwrap().is_empty()));
+        assert!(cache2.storage.iter().all(|s| s.read().unwrap().is_empty()));
+        assert!(
+            cache2
+                .accounts
+                .iter()
+                .any(|s| s.read().unwrap().capacity() > 0),
+            "recycled account shard capacity must be preserved"
+        );
+        let pc2 = cache2.precompile_cache().unwrap();
+        assert_eq!(pc2.min_entries_bytes(), 0);
+        assert!(
+            pc2.get(
+                &precompile_addr,
+                ethrex_common::types::Fork::Prague,
+                &[0xAA]
+            )
+            .is_none(),
+            "cleared precompile cache must not leak entries across blocks"
+        );
+        assert!(cache2.flat.get().is_none());
+
+        // Oversized shards must be dropped rather than pinned, and global slot cap enforced.
+        let outlier = CachingDatabase::new(Arc::new(CountingStore::default()), false);
+        outlier.accounts[0]
+            .write()
+            .unwrap()
+            .reserve(MAX_RECYCLED_ACCOUNT_SHARD_CAP + 256);
+        outlier.code.write().unwrap().reserve(64);
+        outlier.into_caches_for_drop().recycle_or_drop();
+
+        let reused = CachingDatabase::new_pooled(Arc::new(CountingStore::default()), false);
+        assert_eq!(
+            reused.accounts[0].read().unwrap().capacity(),
+            0,
+            "oversized account shard must be dropped"
+        );
+        assert!(
+            reused.code.read().unwrap().capacity() >= 64,
+            "in-bound code map still recycles"
+        );
+
+        for _ in 0..(MAX_RECYCLED_CACHING_DBS + 4) {
+            CachingDatabase::new(Arc::new(CountingStore::default()), false)
+                .into_caches_for_drop()
+                .recycle_or_drop();
+        }
+        assert_eq!(
+            caching_db_recycler().lock().unwrap().len(),
+            MAX_RECYCLED_CACHING_DBS
+        );
+    }
+
+    #[test]
+    fn prefetch_codes_batched_bounded_enforces_hard_precheck_ceiling() -> Result<(), DatabaseError>
+    {
+        use std::collections::HashMap;
+        use std::sync::atomic::AtomicUsize;
+
+        struct BoundedCodeMockDb {
+            codes: HashMap<H256, Code>,
+            meta_override: HashMap<H256, u64>,
+            code_loads: AtomicUsize,
+            uncached_meta_calls: AtomicUsize,
+        }
+
+        impl Database for BoundedCodeMockDb {
+            fn get_account_state(&self, _address: Address) -> Result<AccountState, DatabaseError> {
+                Ok(AccountState::default())
+            }
+            fn get_storage_value(
+                &self,
+                _address: Address,
+                _key: H256,
+            ) -> Result<U256, DatabaseError> {
+                Ok(U256::zero())
+            }
+            fn get_block_hash(&self, _block_number: u64) -> Result<H256, DatabaseError> {
+                Ok(H256::zero())
+            }
+            fn get_chain_config(&self) -> Result<ChainConfig, DatabaseError> {
+                Ok(ChainConfig::default())
+            }
+            fn get_account_code(&self, code_hash: H256) -> Result<Code, DatabaseError> {
+                self.code_loads.fetch_add(1, Ordering::Relaxed);
+                Ok(self.codes.get(&code_hash).cloned().unwrap_or_default())
+            }
+            fn get_account_codes_batch(
+                &self,
+                code_hashes: &[H256],
+            ) -> Result<Vec<Option<Code>>, DatabaseError> {
+                self.code_loads
+                    .fetch_add(code_hashes.len(), Ordering::Relaxed);
+                Ok(code_hashes
+                    .iter()
+                    .map(|h| self.codes.get(h).cloned())
+                    .collect())
+            }
+            fn get_code_metadata(&self, code_hash: H256) -> Result<CodeMetadata, DatabaseError> {
+                self.uncached_meta_calls.fetch_add(1, Ordering::Relaxed);
+                if let Some(&len) = self.meta_override.get(&code_hash) {
+                    return Ok(CodeMetadata { length: len });
+                }
+                let len = self
+                    .codes
+                    .get(&code_hash)
+                    .map_or(0, |c| u64::try_from(c.code().len()).unwrap_or(u64::MAX));
+                Ok(CodeMetadata { length: len })
+            }
+        }
+
+        // Case 1a & 1b: Oversized 64 KiB entry rejected BEFORE loading under 32 KiB cap,
+        // BOTH with cached metadata AND WITHOUT priming metadata!
+        let oversized_hash = H256::from_low_u64_be(1);
+        for prime_meta in [true, false] {
+            let mut map = HashMap::new();
+            map.insert(
+                oversized_hash,
+                Code::from_bytecode(
+                    Bytes::from(vec![0x00u8; 65_536]),
+                    &ethrex_crypto::NativeCrypto,
+                ),
+            );
+            let mock = Arc::new(BoundedCodeMockDb {
+                codes: map,
+                meta_override: HashMap::new(),
+                code_loads: AtomicUsize::new(0),
+                uncached_meta_calls: AtomicUsize::new(0),
+            });
+            let cache = CachingDatabase::new(mock.clone(), false);
+            if prime_meta {
+                let _ = cache.get_code_metadata(oversized_hash)?;
+            }
+            let (charged, attempted, _) =
+                cache.prefetch_codes_batched_bounded(&[oversized_hash], false, 32_768)?;
+            assert_eq!(charged, 0);
+            assert_eq!(attempted, 1);
+            assert_eq!(
+                mock.code_loads.load(Ordering::Relaxed),
+                0,
+                "oversized entry must be rejected at pre-check BEFORE loading bytecode (prime_meta={prime_meta})"
+            );
+            assert!(!cache.read_code()?.contains_key(&oversized_hash));
+            assert_eq!(cache.code_bytes.load(Ordering::Relaxed), 0);
+        }
+
+        // Case 2: Adversarial under-reported metadata (reports 10 bytes, actual is 64 KiB) under 32 KiB cap.
+        // Pre-insert check rejects insertion AND saturates charged budget to cap so caller stops retrying.
+        let mut meta_ov = HashMap::new();
+        meta_ov.insert(oversized_hash, 10u64);
+        let mut map2 = HashMap::new();
+        map2.insert(
+            oversized_hash,
+            Code::from_bytecode(
+                Bytes::from(vec![0x00u8; 65_536]),
+                &ethrex_crypto::NativeCrypto,
+            ),
+        );
+        let mock2 = Arc::new(BoundedCodeMockDb {
+            codes: map2,
+            meta_override: meta_ov,
+            code_loads: AtomicUsize::new(0),
+            uncached_meta_calls: AtomicUsize::new(0),
+        });
+        let cache2 = CachingDatabase::new(mock2, false);
+        let _ = cache2.get_code_metadata(oversized_hash)?;
+        let (charged2, _, _) =
+            cache2.prefetch_codes_batched_bounded(&[oversized_hash], false, 32_768)?;
+        assert_eq!(
+            charged2, 32_768,
+            "oversized load must exhaust caller budget"
+        );
+        assert!(!cache2.read_code()?.contains_key(&oversized_hash));
+        assert_eq!(cache2.code_bytes.load(Ordering::Relaxed), 0);
+
+        // Case 3: Exact 4 MiB boundary across:
+        // - Uncached 65,536B Amsterdam max contracts (0 hidden metadata calls, 0 overshoot!)
+        // - Cached 24,576B EIP-170 max contracts (0 overshoot!)
+        // - Cached 22,772B padded boundary fixture (0 overshoot!)
+        const CAP_4MIB: u64 = 4 * 1024 * 1024;
+        for (logical_len, prime_meta) in [
+            (65_536usize, false),
+            (24_576usize, true),
+            (22_772usize, true),
+        ] {
+            let mut map3 = HashMap::with_capacity(200);
+            let mut hashes3 = Vec::with_capacity(200);
+            for i in 1u64..=200 {
+                let h = H256::from_low_u64_be(10_000u64.saturating_add(i));
+                let mut bytes = vec![0x5bu8; logical_len];
+                if let Some(first) = bytes.first_mut() {
+                    *first = u8::try_from(i & 0xff).unwrap_or(0);
+                }
+                map3.insert(
+                    h,
+                    Code::from_bytecode(Bytes::from(bytes), &ethrex_crypto::NativeCrypto),
+                );
+                hashes3.push(h);
+            }
+            let mock3 = Arc::new(BoundedCodeMockDb {
+                codes: map3,
+                meta_override: HashMap::new(),
+                code_loads: AtomicUsize::new(0),
+                uncached_meta_calls: AtomicUsize::new(0),
+            });
+            let cache3 = CachingDatabase::new(mock3.clone(), false);
+            if prime_meta {
+                for &h in &hashes3 {
+                    let _ = cache3.get_code_metadata(h)?;
+                }
+            }
+            let meta_calls_before = mock3.uncached_meta_calls.load(Ordering::Relaxed);
+            let mut total_charged = 0u64;
+            for chunk in hashes3.chunks(16) {
+                let rem = CAP_4MIB.saturating_sub(total_charged);
+                if rem == 0 {
+                    break;
+                }
+                let (c, _, _) = cache3.prefetch_codes_batched_bounded(chunk, false, rem)?;
+                total_charged = total_charged.saturating_add(c);
+                assert!(
+                    total_charged <= CAP_4MIB,
+                    "charged {total_charged} exceeded hard 4 MiB ceiling {CAP_4MIB}"
+                );
+            }
+            assert_eq!(
+                mock3.uncached_meta_calls.load(Ordering::Relaxed),
+                meta_calls_before,
+                "pre-check must never invoke uncached get_code_metadata"
+            );
+            let per_code_size = u64::try_from(
+                Code::from_bytecode(
+                    Bytes::from(vec![0x5bu8; logical_len]),
+                    &ethrex_crypto::NativeCrypto,
+                )
+                .size(),
+            )
+            .unwrap_or(u64::MAX);
+            let expected_fit = CAP_4MIB.checked_div(per_code_size).unwrap_or(0);
+            let expected_fit_usize = usize::try_from(expected_fit).unwrap_or(0);
+            assert!(expected_fit > 0);
+            assert_eq!(total_charged, expected_fit.saturating_mul(per_code_size));
+            assert!(total_charged <= CAP_4MIB);
+            assert_eq!(
+                mock3.code_loads.load(Ordering::Relaxed),
+                expected_fit_usize,
+                "first contract exceeding remaining 4 MiB ceiling must never be loaded (len={logical_len})"
+            );
+            assert_eq!(cache3.code_bytes.load(Ordering::Relaxed), total_charged);
+            let c3 = cache3.read_code()?;
+            if let Some(&h_last_fit) = hashes3.get(expected_fit_usize.saturating_sub(1)) {
+                assert!(c3.contains_key(&h_last_fit));
+            }
+            if let Some(&h_first_over) = hashes3.get(expected_fit_usize) {
+                assert!(!c3.contains_key(&h_first_over));
+            }
+        }
+
+        // Case 4: Exercise Database trait default directly (uncached 64 KiB under 32 KiB cap -> 0 loads,
+        // and multi-chunk 64 KiB Amsterdam under 200 KiB cap -> exact 2 loads, 0 overshoot).
+        let h_a = H256::from_low_u64_be(9001);
+        let h_b = H256::from_low_u64_be(9002);
+        let h_c = H256::from_low_u64_be(9003);
+        let mut map4 = HashMap::new();
+        for &h in &[h_a, h_b, h_c] {
+            map4.insert(
+                h,
+                Code::from_bytecode(
+                    Bytes::from(vec![0x5bu8; 65_536]),
+                    &ethrex_crypto::NativeCrypto,
+                ),
+            );
+        }
+        let mock4 = BoundedCodeMockDb {
+            codes: map4,
+            meta_override: HashMap::new(),
+            code_loads: AtomicUsize::new(0),
+            uncached_meta_calls: AtomicUsize::new(0),
+        };
+        let (c0, _, _) = Database::prefetch_codes_batched_bounded(&mock4, &[h_a], false, 32_768)?;
+        assert_eq!(c0, 0);
+        assert_eq!(mock4.code_loads.load(Ordering::Relaxed), 0);
+
+        let (c2, _, _) =
+            Database::prefetch_codes_batched_bounded(&mock4, &[h_a, h_b, h_c], false, 200_000)?;
+        assert!(c2 <= 200_000);
+        assert_eq!(mock4.code_loads.load(Ordering::Relaxed), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn direct_flat_gating_respects_cold_bloom_and_flat_copied_entries() {
+        // 1. Fresh DIRECT_FLAT cache: cold miss populates `cold_storage` + shard; subsequent
+        //    read after flat eviction still hits the shard without re-reading `inner`.
+        let store = Arc::new(CountingStore::default());
+        let flat = Arc::new(FillingFlat::new());
+        let cache = Arc::new(CachingDatabase::new(store.clone(), false));
+        assert!(cache.attach_flat_state(flat.clone()));
+        let direct = cache.direct_flat_view();
+
+        let v1 = direct.get_storage_value(address(1), key(10)).unwrap();
+        assert_eq!(store.plain_slot_reads.load(Ordering::Relaxed), 1);
+        assert!(!cache.has_flat_copied_storage.load(Ordering::Acquire));
+
+        // Evict flat completely: `cold_storage` Bloom is set, so `direct` still probes the
+        // shard and avoids hitting `store` a second time.
+        flat.slots.lock().unwrap().clear();
+        let v2 = direct.get_storage_value(address(1), key(10)).unwrap();
+        assert_eq!(v1, v2);
+        assert_eq!(store.plain_slot_reads.load(Ordering::Relaxed), 1);
+
+        // 2. Shared cache where `!DIRECT_FLAT` (e.g. mempool prewarmer) copied a flat hit
+        //    into the shard: `has_flat_copied_*` flips true so `direct` still finds the entry
+        //    even if `flat` subsequently evicts it.
+        let store2 = Arc::new(CountingStore::default());
+        let flat2 = Arc::new(FillingFlat::new());
+        let warm_val = U256::from(0xCAFE_BABEu64);
+        flat2
+            .slots
+            .lock()
+            .unwrap()
+            .insert((address(2), key(20)), warm_val);
+        let cache2 = Arc::new(CachingDatabase::new(store2.clone(), false));
+        assert!(cache2.attach_flat_state(flat2.clone()));
+        let direct2 = cache2.direct_flat_view();
+
+        assert_eq!(
+            cache2.get_storage_value(address(2), key(20)).unwrap(),
+            warm_val
+        );
+        assert!(cache2.has_flat_copied_storage.load(Ordering::Acquire));
+        assert_eq!(store2.plain_slot_reads.load(Ordering::Relaxed), 0);
+
+        flat2.slots.lock().unwrap().clear();
+        assert_eq!(
+            direct2.get_storage_value(address(2), key(20)).unwrap(),
+            warm_val
+        );
+        assert_eq!(
+            direct2.cached_storage_value(address(2), key(20)),
+            Some(warm_val)
+        );
+        assert_eq!(store2.plain_slot_reads.load(Ordering::Relaxed), 0);
     }
 }

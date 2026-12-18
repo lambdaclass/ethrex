@@ -164,6 +164,12 @@ impl L1Committer {
         genesis: Genesis,
         checkpoints_dir: PathBuf,
     ) -> Result<Self, CommitterError> {
+        if store.is_inline_merkle_v2() {
+            return Err(CommitterError::FailedToCreateCheckpoint(
+                "L2 L1Committer requires MPT state trie storage for prover witness generation; EthrexDB hybrid backend is currently supported for L1 nodes only"
+                    .to_string(),
+            ));
+        }
         let eth_client = EthClient::new_with_config(
             eth_config.rpc_url.clone(),
             eth_config.max_number_of_retries,
@@ -920,17 +926,9 @@ impl L1Committer {
                 // the first block of the batch. Therefore, we need to apply the
                 // account updates of each block as we go, to be able to continue
                 // re-executing the next blocks in the batch.
-                let account_updates_list = checkpoint_store
-                    .apply_account_updates_batch(
-                        potential_batch_block.header.parent_hash,
-                        &account_updates,
-                    )?
-                    .ok_or(CommitterError::FailedToGetInformationFromStorage(
-                        "no account updated".to_owned(),
-                    ))?;
-                checkpoint_blockchain.store_block(
+                checkpoint_blockchain.apply_and_store_block(
                     potential_batch_block.clone(),
-                    account_updates_list,
+                    &account_updates,
                     BlockExecutionResult {
                         receipts,
                         requests: vec![],
@@ -1317,6 +1315,12 @@ impl L1Committer {
         path: &Path,
         rollup_store: &StoreRollup,
     ) -> Result<(Store, Arc<Blockchain>), CommitterError> {
+        if path.join("ethrexdb.dat").exists() {
+            return Err(CommitterError::FailedToCreateCheckpoint(format!(
+                "checkpoint at {} uses EthrexDB hybrid state (ethrexdb.dat), which is currently supported for L1 nodes only; L2 prover checkpoints require MPT state trie storage",
+                path.display()
+            )));
+        }
         #[cfg(feature = "rocksdb")]
         let engine_type = EngineType::RocksDB;
         #[cfg(not(feature = "rocksdb"))]
@@ -1539,6 +1543,7 @@ impl L1Committer {
 }
 
 /// Generate the blob bundle necessary for the EIP-4844 transaction.
+#[allow(unknown_lints, clippy::large_unopt_stack_frames)]
 pub fn generate_blobs_bundle(
     blocks: &[Block],
     fee_configs: &[FeeConfig],
@@ -1745,8 +1750,8 @@ pub async fn find_last_known_state_root(
 
     let mut current_last_header = last_header;
 
-    // Find the last block with a known state root
-    while !store.has_state_root(current_last_header.state_root)? {
+    // Find the last block with a known exact block state (avoids equal-state-root aliasing on v2/v6).
+    while !store.has_block_state(&current_last_header)? {
         if current_last_header.number == 0 {
             return Err(CommitterError::FailedToCreateCheckpoint(
                 "unknown state found in DB. Please run `ethrex removedb` and restart node"

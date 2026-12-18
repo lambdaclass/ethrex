@@ -55,67 +55,159 @@ impl Hook for DefaultHook {
         }
 
         let sender_address = vm.env.origin;
-        let (sender_balance, sender_nonce, sender_code_hash) = {
-            let info = &vm.db.get_account(sender_address)?.info;
-            (info.balance, info.nonce, info.code_hash)
-        };
 
-        // Compute intrinsic gas once and reuse it for both the min-gas-limit
-        // validation and `add_intrinsic_gas` below (nothing in between mutates the
-        // calldata / access-list / auth-list it depends on).
-        let intrinsic = vm.get_intrinsic_gas()?;
+        // Fuse sender read, upfront fee deduction (3), and nonce increment (7) into a single
+        // `current_accounts_state` HashMap lookup while preserving the exact original load
+        // position, validation error ordering, and `tx_reads` / `tx_touched` / `state_journal` /
+        // BAL semantics across both accepted and rejected transactions.
+        let (sender_nonce, sender_code_hash) = {
+            let mut sender_split = vm.db.load_account_split(sender_address)?;
+            let sender_balance = sender_split.account.info.balance;
+            let sender_nonce = sender_split.account.info.nonce;
+            let sender_code_hash = sender_split.account.info.code_hash;
 
-        if vm.env.config.fork >= Fork::Prague {
-            validate_min_gas_limit(vm, &intrinsic)?;
-            // EIP-7825 (Osaka to pre-Amsterdam): reject tx if gas_limit > POST_OSAKA_GAS_LIMIT_CAP.
-            // Amsterdam replaces that flat cap with the EIP-8037 reservoir model, where
-            // EIP-7825's bound applies to the execution-gas dimension and `tx.gas` as a
-            // whole is instead capped at TX_MAX_TOTAL_GAS_LIMIT_AMSTERDAM. Both are
-            // transaction validity rules, so a violation is rejected before execution.
-            let total_gas_cap = if vm.env.config.fork >= Fork::Amsterdam {
-                TX_MAX_TOTAL_GAS_LIMIT_AMSTERDAM
-            } else {
-                POST_OSAKA_GAS_LIMIT_CAP
-            };
-            if !vm.env.disable_gas_allowance_check
-                && vm.env.config.fork >= Fork::Osaka
-                && vm.tx.gas_limit() > total_gas_cap
-            {
-                return Err(VMError::from(TxValidationError::TxMaxGasLimitExceeded {
-                    tx_hash: vm.tx.hash(vm.crypto),
-                    tx_gas_limit: vm.tx.gas_limit(),
-                }));
+            // Compute intrinsic gas once and reuse it for both the min-gas-limit
+            // validation and `add_intrinsic_gas_fields` below (nothing in between mutates the
+            // calldata / access-list / auth-list it depends on).
+            let intrinsic = get_intrinsic_gas_fields(&vm.current_call_frame, &vm.env, vm.tx)?;
+
+            if vm.env.config.fork >= Fork::Prague {
+                validate_min_gas_limit_fields(
+                    &vm.current_call_frame,
+                    &vm.env,
+                    vm.tx,
+                    &mut vm.cached_min_gas_used,
+                    &intrinsic,
+                )?;
+                // EIP-7825 (Osaka to pre-Amsterdam): reject tx if gas_limit > POST_OSAKA_GAS_LIMIT_CAP.
+                // Amsterdam replaces that flat cap with the EIP-8037 reservoir model, where
+                // EIP-7825's bound applies to the execution-gas dimension and `tx.gas` as a
+                // whole is instead capped at TX_MAX_TOTAL_GAS_LIMIT_AMSTERDAM. Both are
+                // transaction validity rules, so a violation is rejected before execution.
+                let total_gas_cap = if vm.env.config.fork >= Fork::Amsterdam {
+                    TX_MAX_TOTAL_GAS_LIMIT_AMSTERDAM
+                } else {
+                    POST_OSAKA_GAS_LIMIT_CAP
+                };
+                if !vm.env.disable_gas_allowance_check
+                    && vm.env.config.fork >= Fork::Osaka
+                    && vm.tx.gas_limit() > total_gas_cap
+                {
+                    return Err(VMError::from(TxValidationError::TxMaxGasLimitExceeded {
+                        tx_hash: vm.tx.hash(vm.crypto),
+                        tx_gas_limit: vm.tx.gas_limit(),
+                    }));
+                }
             }
-        }
 
-        // (1) GASLIMIT_PRICE_PRODUCT_OVERFLOW
-        let gaslimit_price_product = checked_mul_small(vm.env.gas_price, vm.env.gas_limit.into())
-            .ok_or(TxValidationError::GasLimitPriceProductOverflow)?;
+            // (1) GASLIMIT_PRICE_PRODUCT_OVERFLOW
+            let gaslimit_price_product =
+                checked_mul_small(vm.env.gas_price, vm.env.gas_limit.into())
+                    .ok_or(TxValidationError::GasLimitPriceProductOverflow)?;
 
-        validate_sender_balance(vm, sender_balance)?;
+            // Validate sender balance against max fee * gas_limit + value + max_blob_gas_cost
+            if !vm.env.disable_balance_check {
+                let value = vm.current_call_frame.msg_value;
+                let max_blob_gas_cost =
+                    get_max_blob_gas_price(&vm.env.tx_blob_hashes, vm.env.tx_max_fee_per_blob_gas)?;
+                let gas_fee_for_valid_tx = checked_mul_small(
+                    vm.env.tx_max_fee_per_gas.unwrap_or(vm.env.gas_price),
+                    vm.env.gas_limit.into(),
+                )
+                .ok_or(TxValidationError::GasLimitPriceProductOverflow)?;
+                let balance_for_valid_tx = gas_fee_for_valid_tx
+                    .checked_add(value)
+                    .ok_or(TxValidationError::InsufficientAccountFunds)?
+                    .checked_add(max_blob_gas_cost)
+                    .ok_or(TxValidationError::InsufficientAccountFunds)?;
+                if sender_balance < balance_for_valid_tx {
+                    return Err(TxValidationError::InsufficientAccountFunds.into());
+                }
+                sender_split.observe_balance_at_least(
+                    sender_address,
+                    sender_balance,
+                    balance_for_valid_tx,
+                );
+            }
 
-        // (2) INSUFFICIENT_MAX_FEE_PER_BLOB_GAS
-        if let Some(tx_max_fee_per_blob_gas) = vm.env.tx_max_fee_per_blob_gas {
-            validate_max_fee_per_blob_gas(vm, tx_max_fee_per_blob_gas)?;
-        }
+            // (2) INSUFFICIENT_MAX_FEE_PER_BLOB_GAS
+            if let Some(tx_max_fee_per_blob_gas) = vm.env.tx_max_fee_per_blob_gas {
+                validate_max_fee_per_blob_gas_fields(
+                    vm.env.base_blob_fee_per_gas,
+                    tx_max_fee_per_blob_gas,
+                )?;
+            }
 
-        // (3) INSUFFICIENT_ACCOUNT_FUNDS
-        deduct_caller(vm, gaslimit_price_product, sender_address)?;
+            // (3) INSUFFICIENT_ACCOUNT_FUNDS
+            // Applied at its original point so `tx_touched`, `state_journal`, and BAL behave
+            // identically to `deduct_caller` even if a later validation fails and aborts.
+            let mut sender_journaled = false;
+            if !vm.env.disable_balance_check {
+                let value = vm.current_call_frame.msg_value;
+                let blob_gas_cost =
+                    calculate_blob_gas_cost(&vm.env.tx_blob_hashes, vm.env.base_blob_fee_per_gas)?;
+                let up_front_cost = gaslimit_price_product
+                    .checked_add(value)
+                    .ok_or(TxValidationError::InsufficientAccountFunds)?
+                    .checked_add(blob_gas_cost)
+                    .ok_or(TxValidationError::InsufficientAccountFunds)?;
+                if !up_front_cost.is_zero() {
+                    sender_split.mark_mut_with_journal(sender_address, &mut vm.state_journal);
+                    sender_journaled = true;
+                    let new_balance = sender_balance
+                        .checked_sub(up_front_cost)
+                        .ok_or(TxValidationError::InsufficientAccountFunds)?;
+                    sender_split.account.info.balance = new_balance;
+                    sender_split.observe_balance_at_least(
+                        sender_address,
+                        sender_balance,
+                        up_front_cost,
+                    );
+                    if let Some(recorder) = sender_split.bal_recorder.as_mut() {
+                        recorder.set_initial_balance(sender_address, sender_balance);
+                        recorder.record_balance_change(sender_address, new_balance);
+                    }
+                }
+            }
 
-        // (4) INSUFFICIENT_MAX_FEE_PER_GAS
-        validate_sufficient_max_fee_per_gas(vm)?;
+            // (4) INSUFFICIENT_MAX_FEE_PER_GAS
+            validate_sufficient_max_fee_per_gas_fields(vm.validate_base_fee, &vm.env)?;
 
-        // (5) INITCODE_SIZE_EXCEEDED
-        if vm.is_create()? {
-            validate_init_code_size(vm)?;
-        }
+            // (5) INITCODE_SIZE_EXCEEDED
+            if vm.current_call_frame.is_create {
+                validate_init_code_size_fields(
+                    vm.current_call_frame.calldata.len(),
+                    vm.env.config.fork,
+                )?;
+            }
 
-        // (6) INTRINSIC_GAS_TOO_LOW
-        vm.add_intrinsic_gas(&intrinsic)?;
+            // (6) INTRINSIC_GAS_TOO_LOW
+            add_intrinsic_gas_fields(
+                &mut vm.current_call_frame,
+                &vm.env,
+                vm.tx,
+                &mut vm.state_gas_used,
+                &mut vm.intrinsic_state_gas,
+                &mut vm.state_gas_reservoir,
+                &mut vm.state_gas_reservoir_initial,
+                vm.state_gas_storage_set,
+                &intrinsic,
+            )?;
 
-        // (7) NONCE_IS_MAX
-        vm.increment_account_nonce(sender_address)
-            .map_err(|_| TxValidationError::NonceIsMax)?;
+            // (7) NONCE_IS_MAX
+            if !sender_journaled {
+                sender_split.mark_mut_with_journal(sender_address, &mut vm.state_journal);
+            }
+            let new_nonce = sender_nonce
+                .checked_add(1)
+                .ok_or(TxValidationError::NonceIsMax)?;
+            sender_split.account.info.nonce = new_nonce;
+            if let Some(recorder) = sender_split.bal_recorder.as_mut() {
+                recorder.record_nonce_change(sender_address, new_nonce);
+            }
+
+            (sender_nonce, sender_code_hash)
+        };
 
         // check for nonce mismatch
         if !vm.env.disable_nonce_check && sender_nonce != vm.env.tx_nonce {
@@ -299,9 +391,9 @@ impl Hook for DefaultHook {
             return Ok(());
         }
 
-        transfer_value(vm)?;
+        let prefetched_recipient_code_hash = transfer_value_returning_code_hash(vm)?;
 
-        set_bytecode_and_code_address(vm)?;
+        set_bytecode_and_code_address_with_code_hash(vm, prefetched_recipient_code_hash)?;
 
         Ok(())
     }
@@ -322,7 +414,9 @@ impl Hook for DefaultHook {
         // self-destruct cleanup. Callers ignore the gas accounting fields for
         // system calls.
         if vm.env.is_system_call {
-            delete_self_destruct_accounts(vm)?;
+            if vm.substate.has_selfdestruct() {
+                delete_self_destruct_accounts(vm)?;
+            }
             return Ok(());
         }
 
@@ -377,8 +471,9 @@ impl Hook for DefaultHook {
             ctx_result.gas_used = ctx_result.gas_used.saturating_sub(vm.state_gas_reservoir);
         }
 
-        // Save pre-refund gas for EIP-7778 block accounting
+        // Save pre-refund gas for EIP-7778 block accounting and speculative discovery yield gates.
         let gas_used_pre_refund = ctx_result.gas_used;
+        vm.pre_floor_gas_used = Some(gas_used_pre_refund);
 
         // Note: compute_gas_refunded caps at gas_used / MAX_REFUND_QUOTIENT, where
         // gas_used already has the reservoir subtracted (line above). This matches
@@ -391,7 +486,9 @@ impl Hook for DefaultHook {
 
         pay_coinbase(vm, gas_spent)?;
 
-        delete_self_destruct_accounts(vm)?;
+        if vm.substate.has_selfdestruct() {
+            delete_self_destruct_accounts(vm)?;
+        }
 
         Ok(())
     }
@@ -556,7 +653,17 @@ fn pay_coinbase_fee(vm: &mut VM<'_>, coinbase_fee: U256) -> Result<(), VMError> 
 }
 
 // In Cancun the only addresses destroyed are contracts created in this transaction
+#[inline]
 pub fn delete_self_destruct_accounts(vm: &mut VM<'_>) -> Result<(), VMError> {
+    if !vm.substate.has_selfdestruct() {
+        return Ok(());
+    }
+    delete_self_destruct_accounts_slow(vm)
+}
+
+#[cold]
+#[inline(never)]
+fn delete_self_destruct_accounts_slow(vm: &mut VM<'_>) -> Result<(), VMError> {
     // EIP-8246 (Amsterdam+): SELFDESTRUCT no longer burns ETH.
     // Accounts in the selfdestruct set have nonce reset to 0, code cleared, and storage cleared,
     // but balance is preserved. If the resulting balance is zero, EIP-161 removes the account.
@@ -572,6 +679,32 @@ pub fn delete_self_destruct_accounts(vm: &mut VM<'_>) -> Result<(), VMError> {
         // Backup must be taken before mark_modified flips `exists` to true.
         let account_snapshot = vm.db.get_account(*address)?;
         vm.state_journal.record_account(*address, account_snapshot);
+
+        // Preserve any EIP-2929 warm storage keys into `substate.accessed_storage_slots` so
+        // `VM::make_access_list` retains them even after destruction wipes `account.storage`,
+        // and journal the displaced `AccountStorage` so `undo_last_transaction` restores
+        // committed prior-tx slots and pre-flush dirty baselines verbatim.
+        let tx_epoch = vm.tx_epoch;
+        let displaced = {
+            let account = vm.db.get_account_mut(*address)?;
+            for (&key, entry) in &account.storage.entries {
+                if entry.is_warm(tx_epoch) {
+                    vm.substate.has_access_list_slots = true;
+                    vm.substate
+                        .accessed_storage_slots
+                        .entry((*address, key))
+                        .or_default()
+                        .warm = true;
+                }
+            }
+            core::mem::take(&mut account.storage)
+        };
+        vm.db.pending_dirty_slots = vm
+            .db
+            .pending_dirty_slots
+            .saturating_sub(displaced.dirty_slots.len());
+        vm.state_journal
+            .record_displaced_storage(*address, displaced);
 
         if vm.env.config.fork >= Fork::Amsterdam {
             // EIP-8246: preserve balance; clear nonce, code, and storage.
@@ -605,6 +738,23 @@ pub fn delete_self_destruct_accounts(vm: &mut VM<'_>) -> Result<(), VMError> {
 }
 
 pub fn validate_min_gas_limit(vm: &mut VM<'_>, intrinsic: &IntrinsicGas) -> Result<(), VMError> {
+    validate_min_gas_limit_fields(
+        &vm.current_call_frame,
+        &vm.env,
+        vm.tx,
+        &mut vm.cached_min_gas_used,
+        intrinsic,
+    )
+}
+
+#[inline]
+fn validate_min_gas_limit_fields(
+    current_call_frame: &crate::call_frame::CallFrame,
+    env: &crate::environment::Environment,
+    tx: &ethrex_common::types::Transaction,
+    cached_min_gas_used: &mut Option<u64>,
+    intrinsic: &IntrinsicGas,
+) -> Result<(), VMError> {
     // check for gas limit is grater or equal than the minimum required
     let regular_gas = intrinsic.regular;
     let state_gas = intrinsic.state;
@@ -612,19 +762,18 @@ pub fn validate_min_gas_limit(vm: &mut VM<'_>, intrinsic: &IntrinsicGas) -> Resu
         .checked_add(state_gas)
         .ok_or(ExceptionalHalt::OutOfGas)?;
 
-    if vm.current_call_frame.gas_limit < intrinsic_gas {
+    if current_call_frame.gas_limit < intrinsic_gas {
         return Err(TxValidationError::IntrinsicGasTooLow.into());
     }
 
-    let fork = vm.env.config.fork;
+    let fork = env.config.fork;
 
     // EIP-7976 floor tokens: for the floor arm, all calldata bytes count unweighted.
     // floor_tokens_in_calldata = (zero_bytes + nonzero_bytes) * STANDARD_TOKEN_COST
     // Pre-Amsterdam uses the weighted EIP-7623 formula: (nonzero * 16 + zero * 4) / 4
     let mut tokens_in_calldata: u64 = if fork >= Fork::Amsterdam {
         // EIP-7976: floor tokens = total_bytes * STANDARD_TOKEN_COST (unweighted).
-        let total_bytes: u64 = vm
-            .current_call_frame
+        let total_bytes: u64 = current_call_frame
             .calldata
             .len()
             .try_into()
@@ -642,7 +791,7 @@ pub fn validate_min_gas_limit(vm: &mut VM<'_>, intrinsic: &IntrinsicGas) -> Resu
     // floor_tokens_in_access_list = access_list_bytes * STANDARD_TOKEN_COST
     // where access_list_bytes = 20 * address_count + 32 * storage_key_count.
     if fork >= Fork::Amsterdam {
-        let al_floor_tokens = floor_tokens_in_access_list(vm.tx.access_list());
+        let al_floor_tokens = floor_tokens_in_access_list(tx.access_list());
         tokens_in_calldata = tokens_in_calldata
             .checked_add(al_floor_tokens)
             .ok_or(InternalError::Overflow)?;
@@ -657,9 +806,9 @@ pub fn validate_min_gas_limit(vm: &mut VM<'_>, intrinsic: &IntrinsicGas) -> Resu
     let floor_base = if fork >= Fork::Amsterdam {
         tx_base_cost(fork)
             .checked_add(recipient_regular_gas(
-                &vm.tx.to(),
-                vm.tx.value(),
-                vm.env.origin,
+                &tx.to(),
+                tx.value(),
+                env.origin,
                 fork,
             ))
             .ok_or(InternalError::Overflow)?
@@ -672,7 +821,7 @@ pub fn validate_min_gas_limit(vm: &mut VM<'_>, intrinsic: &IntrinsicGas) -> Resu
         .ok_or(InternalError::Overflow)?
         .checked_add(floor_base)
         .ok_or(InternalError::Overflow)?;
-    vm.cached_min_gas_used = Some(floor_cost_by_tokens);
+    *cached_min_gas_used = Some(floor_cost_by_tokens);
 
     // EIP-8037 (Amsterdam+): Regular gas is capped at TX_MAX_GAS_LIMIT — reject if
     // intrinsic regular gas or calldata floor exceeds the cap (no amount of gas_limit
@@ -680,14 +829,14 @@ pub fn validate_min_gas_limit(vm: &mut VM<'_>, intrinsic: &IntrinsicGas) -> Resu
     // Must be checked before the floor check so the correct error is returned.
     // NOTE: We use IntrinsicGasTooLow (not TxMaxGasLimitExceeded) intentionally —
     // this matches the EELS exception mapping for this specific case.
-    if vm.env.config.fork >= Fork::Amsterdam
-        && !vm.env.disable_execution_gas_cap
+    if env.config.fork >= Fork::Amsterdam
+        && !env.disable_execution_gas_cap
         && regular_gas.max(floor_cost_by_tokens) > TX_MAX_GAS_LIMIT_AMSTERDAM
     {
         return Err(TxValidationError::IntrinsicGasTooLow.into());
     }
 
-    if vm.current_call_frame.gas_limit < floor_cost_by_tokens {
+    if current_call_frame.gas_limit < floor_cost_by_tokens {
         return Err(TxValidationError::IntrinsicGasBelowFloorGasCost.into());
     }
 
@@ -698,7 +847,14 @@ pub fn validate_max_fee_per_blob_gas(
     vm: &mut VM<'_>,
     tx_max_fee_per_blob_gas: U256,
 ) -> Result<(), VMError> {
-    let base_fee_per_blob_gas = vm.env.base_blob_fee_per_gas;
+    validate_max_fee_per_blob_gas_fields(vm.env.base_blob_fee_per_gas, tx_max_fee_per_blob_gas)
+}
+
+#[inline]
+fn validate_max_fee_per_blob_gas_fields(
+    base_fee_per_blob_gas: U256,
+    tx_max_fee_per_blob_gas: U256,
+) -> Result<(), VMError> {
     if tx_max_fee_per_blob_gas < base_fee_per_blob_gas {
         return Err(TxValidationError::InsufficientMaxFeePerBlobGas {
             base_fee_per_blob_gas,
@@ -711,15 +867,19 @@ pub fn validate_max_fee_per_blob_gas(
 }
 
 pub fn validate_init_code_size(vm: &mut VM<'_>) -> Result<(), VMError> {
+    validate_init_code_size_fields(vm.current_call_frame.calldata.len(), vm.env.config.fork)
+}
+
+#[inline]
+fn validate_init_code_size_fields(code_size: usize, fork: Fork) -> Result<(), VMError> {
     // [EIP-3860] - INITCODE_SIZE_EXCEEDED
     // [EIP-7954] - Amsterdam increases the limit
-    let code_size = vm.current_call_frame.calldata.len();
-    let max_size = if vm.env.config.fork >= Fork::Amsterdam {
+    let max_size = if fork >= Fork::Amsterdam {
         AMSTERDAM_INIT_CODE_MAX_SIZE
     } else {
         INIT_CODE_MAX_SIZE
     };
-    if code_size > max_size && vm.env.config.fork >= Fork::Shanghai {
+    if code_size > max_size && fork >= Fork::Shanghai {
         return Err(TxValidationError::InitcodeSizeExceeded {
             max_size,
             actual_size: code_size,
@@ -730,9 +890,15 @@ pub fn validate_init_code_size(vm: &mut VM<'_>) -> Result<(), VMError> {
 }
 
 pub fn validate_sufficient_max_fee_per_gas(vm: &mut VM<'_>) -> Result<(), TxValidationError> {
-    if vm.validate_base_fee
-        && vm.env.tx_max_fee_per_gas.unwrap_or(vm.env.gas_price) < vm.env.base_fee_per_gas
-    {
+    validate_sufficient_max_fee_per_gas_fields(vm.validate_base_fee, &vm.env)
+}
+
+#[inline]
+fn validate_sufficient_max_fee_per_gas_fields(
+    validate_base_fee: bool,
+    env: &crate::environment::Environment,
+) -> Result<(), TxValidationError> {
+    if validate_base_fee && env.tx_max_fee_per_gas.unwrap_or(env.gas_price) < env.base_fee_per_gas {
         return Err(TxValidationError::InsufficientMaxFeePerGas);
     }
     Ok(())
@@ -920,29 +1086,46 @@ pub fn deduct_caller(
     // technically, the sender will not be able to pay it.
 
     vm.decrease_account_balance(sender_address, up_front_cost)
-        .map_err(|_| TxValidationError::InsufficientAccountFunds)?;
+        .map_err(|e| e.unless_database(TxValidationError::InsufficientAccountFunds))?;
 
     Ok(())
 }
 
 /// Transfer msg_value to transaction recipient
 pub fn transfer_value(vm: &mut VM<'_>) -> Result<(), VMError> {
+    transfer_value_returning_code_hash(vm).map(|_| ())
+}
+
+#[inline]
+fn transfer_value_returning_code_hash(vm: &mut VM<'_>) -> Result<Option<H256>, VMError> {
     if !vm.is_create()? {
         let value = vm.current_call_frame.msg_value;
         let to = vm.current_call_frame.to;
 
-        vm.increase_account_balance(to, value)?;
+        let code_hash = if value.is_zero() {
+            None
+        } else {
+            Some(vm.increase_account_balance_returning_code_hash(to, value)?)
+        };
 
         // EIP-7708 / traceTransfers: emit transfer log for nonzero-value transactions.
         // Self-transfers (origin == to) do NOT emit consensus logs per the EIP spec;
         // trace mode includes them (see `VM::push_eth_transfer_logs`).
         vm.add_eth_transfer_logs(vm.env.origin, to, value);
+        return Ok(code_hash);
     }
-    Ok(())
+    Ok(None)
 }
 
 /// Sets bytecode and code_address to CallFrame
 pub fn set_bytecode_and_code_address(vm: &mut VM<'_>) -> Result<(), VMError> {
+    set_bytecode_and_code_address_with_code_hash(vm, None)
+}
+
+fn set_bytecode_and_code_address_with_code_hash(
+    vm: &mut VM<'_>,
+    prefetched_recipient_code_hash: Option<H256>,
+) -> Result<(), VMError> {
     // Get bytecode and code_address for assigning those values to the callframe.
     let (bytecode, code_address) = if vm.is_create()? {
         // Here bytecode is the calldata and the code_address is just the created contract address.
@@ -970,7 +1153,13 @@ pub fn set_bytecode_and_code_address(vm: &mut VM<'_>) -> Result<(), VMError> {
         }
 
         let (is_delegation, _eip7702_gas_consumed, code_address, bytecode) =
-            eip7702_get_code(vm.db, &mut vm.substate, to, vm.env.config.fork)?;
+            eip7702_get_code_opt_with_code_hash(
+                vm.db,
+                &mut vm.substate,
+                to,
+                vm.env.config.fork,
+                prefetched_recipient_code_hash,
+            )?;
 
         // If EIP-7702 delegation, also record the delegation target (code source) in BAL.
         // Skipped when the atomic prepare region rolled back (`pending_prep_oog`): EELS
@@ -986,10 +1175,21 @@ pub fn set_bytecode_and_code_address(vm: &mut VM<'_>) -> Result<(), VMError> {
             recorder.record_touched_address(code_address);
         }
 
-        (bytecode, code_address)
+        vm.current_call_frame.code_address = code_address;
+        match bytecode {
+            Some(code) => vm.current_call_frame.set_code(code)?,
+            None => {
+                // Root frame already starts with `Code::default()` (empty); avoid constructing
+                // and dropping another `Code::default()` on every simple ETH transfer.
+                if !vm.current_call_frame.bytecode.is_empty() {
+                    vm.current_call_frame.set_code(Code::default())?;
+                }
+            }
+        }
+        return Ok(());
     };
 
-    // Assign code and code_address to callframe
+    // Assign code and code_address to callframe (CREATE path)
     vm.current_call_frame.code_address = code_address;
     vm.current_call_frame.set_code(bytecode)?;
 

@@ -83,18 +83,11 @@ RUN cargo chef prepare --recipe-path recipe.json
 # or run reproducible 2-pass Rust PGO on release builds (PGO=1).
 FROM chef AS builder
 
-ARG PROFILE=release
-ARG BUILD_FLAGS=""
-# Enable RocksDB io_uring batched async I/O by default on Linux Docker builds
-# (`liburing.a` is linked statically via `LIBURING_STATIC=1` above so the binary
-# has zero runtime dependency on `liburing.so.2`; RocksDB falls back silently to
-# synchronous `pread` when a container's seccomp profile blocks `io_uring_setup`).
-# Pass `--build-arg IO_URING_FLAGS=""` to opt out.
-ARG IO_URING_FLAGS="--features rocksdb-io-uring"
 ARG TARGETARCH
 
 # Fetch solc using buildx's TARGETARCH (no shell uname).
-# Placed before GIT_SHA/GIT_BRANCH/PGO so this layer is cached across commits and modes.
+# Placed before PGO/PROFILE/BUILD_FLAGS/GIT_SHA so this layer is cached across
+# commits, build modes, and feature sets.
 RUN case "$TARGETARCH" in \
         arm64) SOLC_URL=https://github.com/ethereum/solidity/releases/download/v0.8.31/solc-static-linux-arm ;; \
         amd64) SOLC_URL=https://github.com/ethereum/solidity/releases/download/v0.8.31/solc-static-linux ;; \
@@ -106,6 +99,79 @@ RUN case "$TARGETARCH" in \
         -o /usr/bin/solc "$SOLC_URL" \
     && chmod +x /usr/bin/solc
 
+# Set PGO=1 to run reproducible 2-pass Rust PGO (plus post-link LLVM BOLT on
+# native amd64; used by release Docker builds). Validated strictly in shell
+# (never via dynamic `FROM`) so invalid values fail fast without triggering
+# external image lookups. Placed before PROFILE/BUILD_FLAGS/GIT_SHA so the amd64
+# BOLT toolchain layer stays cached across commits and feature sets while
+# remaining a no-op for PGO=0 and arm64.
+ARG PGO=0
+
+# Install LLVM 20 BOLT in the builder stage ONLY when PGO=1 and TARGETARCH=amd64.
+# PGO=0 and linux/arm64 skip this completely (zero apt bloat), and the final
+# runtime stage never receives any bolt packages. Intentionally fails closed on
+# GPG key mismatch or apt.llvm.org / BOLT failure so releases never silently
+# ship an un-BOLTed amd64 binary.
+RUN --mount=type=cache,target=/var/cache/apt,id=apt-bookworm-cache-${TARGETARCH},sharing=locked \
+    --mount=type=cache,target=/var/lib/apt,id=apt-bookworm-lib-${TARGETARCH},sharing=locked \
+    <<'EOF'
+set -eu
+case "$PGO" in
+    0)
+        exit 0
+        ;;
+    1)
+        ;;
+    *)
+        echo "unsupported PGO=$PGO (expected 0 or 1)" >&2
+        exit 1
+        ;;
+esac
+if [ "$TARGETARCH" != "amd64" ]; then
+    exit 0
+fi
+
+# Verify the Debian LLVM Packaging Team signing key
+# (6084 F3CF 814B 57C1 CF12 EFD5 15CF 4D18 AF4F 7421) before trusting apt.llvm.org.
+# Debian Bookworm's apt 2.6 natively parses ASCII-armored `.asc` keys via `signed-by`.
+install -d -m 0755 /etc/apt/keyrings
+curl -fsSL --retry 5 --retry-all-errors --retry-connrefused --connect-timeout 30 \
+    https://apt.llvm.org/llvm-snapshot.gpg.key \
+    -o /etc/apt/keyrings/apt-llvm-org.asc
+printf '%s  %s\n' \
+    "8b2a587ffd672c4687e7581dad4b2f6c1bb2ad6b480cd9771ba2ff48e0b8c75d" \
+    "/etc/apt/keyrings/apt-llvm-org.asc" | sha256sum -c -
+chmod 0644 /etc/apt/keyrings/apt-llvm-org.asc
+printf 'deb [arch=amd64 signed-by=/etc/apt/keyrings/apt-llvm-org.asc] https://apt.llvm.org/bookworm/ llvm-toolchain-bookworm-20 main\n' \
+    > /etc/apt/sources.list.d/llvm-20.list
+apt-get update -o Acquire::Retries=5
+DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    -o Acquire::Retries=5 \
+    bolt-20 \
+    libbolt-20-dev
+rm -f /etc/apt/sources.list.d/llvm-20.list
+/usr/lib/llvm-20/bin/llvm-bolt --version
+test -x /usr/lib/llvm-20/bin/merge-fdata
+test -f /usr/lib/llvm-20/lib/libbolt_rt_instr.a
+EOF
+
+ARG PROFILE=release
+ARG BUILD_FLAGS=""
+# Enable RocksDB io_uring batched async I/O by default on Linux Docker builds
+# (`liburing.a` is linked statically via `LIBURING_STATIC=1` above so the binary
+# has zero runtime dependency on `liburing.so.2`; RocksDB falls back silently to
+# synchronous `pread` when a container's seccomp profile blocks `io_uring_setup`).
+# Pass `--build-arg IO_URING_FLAGS=""` to opt out.
+ARG IO_URING_FLAGS="--features rocksdb-io-uring"
+# Compile the opt-in EthrexDB hybrid storage backend into Linux Docker builds so
+# operators can select `--storage-backend ethrexdb` (or `ETHREX_STORAGE_BACKEND=ethrexdb`)
+# without a custom build, while keeping `--storage-backend rocksdb` as the runtime default.
+# `ethrexdb` uses the pure-Rust `io-uring` crate (zero `liburing.so` dependency); in
+# containers whose default seccomp profile blocks `io_uring_setup`, set
+# `ETHREXDB_IO_BACKEND=posix` (or allow `io_uring_setup` via seccomp) when opting into
+# `ethrexdb`. Pass `--build-arg ETHREXDB_FLAGS=""` to opt out at build time.
+ARG ETHREXDB_FLAGS="--features ethrexdb"
+
 # vergen-git2 reads .git unless these env vars are set. Pass via build args
 # so we don't ship the 1 GB .git directory into the build context.
 ARG GIT_BRANCH=unknown
@@ -116,12 +182,8 @@ ENV VERGEN_GIT_BRANCH=$GIT_BRANCH \
 
 COPY --from=planner --link /ethrex/recipe.json recipe.json
 
-# Set PGO=1 to run reproducible 2-pass Rust PGO (used by release Docker builds).
-# Validated strictly in shell (never via dynamic `FROM`) so invalid values fail
-# fast without triggering external image lookups. Skips `cargo chef cook` when
-# PGO=1 to avoid a redundant third full dependency compile and extra peak disk.
-ARG PGO=0
-
+# Skips `cargo chef cook` when PGO=1 to avoid a redundant third full dependency
+# compile and extra peak disk.
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,target=/ethrex/target,id=ethrex-target-${TARGETARCH},sharing=locked \
@@ -129,7 +191,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
 set -eu
 case "$PGO" in
     0)
-        cargo chef cook --profile "$PROFILE" --recipe-path recipe.json ${IO_URING_FLAGS:-} ${BUILD_FLAGS:-}
+        cargo chef cook --profile "$PROFILE" --recipe-path recipe.json ${IO_URING_FLAGS:-} ${ETHREXDB_FLAGS:-} ${BUILD_FLAGS:-}
         ;;
     1)
         ;;
@@ -153,8 +215,8 @@ COPY --link Cargo.toml Cargo.lock ./
 COPY --link .cargo ./.cargo
 # Only these fixture subdirs are needed at build time: genesis/ and keys/ are
 # embedded via include_str!/include_bytes!, and fixtures/pgo/ (544 KB, non-LFS)
-# is the deterministic 24-block Osaka mainnet-mix PGO training workload (~208 Mgas
-# by gas used: ~64% DeFi/EVM, ~9% precompiles, ~27% state/trie + transfers).
+# provides the Osaka base genesis + system contracts used by `ethrex pgo-train`
+# (and the post-build smoke test).
 COPY --link fixtures/genesis ./fixtures/genesis
 COPY --link fixtures/keys ./fixtures/keys
 COPY --link fixtures/pgo ./fixtures/pgo
@@ -178,7 +240,7 @@ mkdir -p /ethrex/bin
 
 case "$PGO" in
     0)
-        cargo build --profile "$PROFILE" ${IO_URING_FLAGS:-} ${BUILD_FLAGS:-}
+        cargo build --profile "$PROFILE" ${IO_URING_FLAGS:-} ${ETHREXDB_FLAGS:-} ${BUILD_FLAGS:-}
         cp "/ethrex/target/${PROFILE_DIR}/ethrex" /ethrex/bin/ethrex
         ;;
     1)
@@ -192,16 +254,27 @@ case "$PGO" in
             echo "missing executable llvm-profdata at $LLVM_PROFDATA" >&2
             exit 1
         fi
+        if [ "$TARGETARCH" = "amd64" ]; then
+            LLVM_BOLT="/usr/lib/llvm-20/bin/llvm-bolt"
+            MERGE_FDATA="/usr/lib/llvm-20/bin/merge-fdata"
+            if [ ! -x "$LLVM_BOLT" ] || [ ! -x "$MERGE_FDATA" ]; then
+                echo "missing executable llvm-bolt/merge-fdata in /usr/lib/llvm-20/bin" >&2
+                exit 1
+            fi
+        fi
 
         # Prevent ambient RUSTFLAGS from overriding target.<triple>.rustflags in .cargo/config.toml.
         unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS
 
         cleanup() {
-            rm -rf /tmp/pgo-target /tmp/pgo-raw /tmp/pgo-db /tmp/pgo.profdata /tmp/pgo-train.log
+            rm -rf \
+                /tmp/pgo-target /tmp/pgo-raw /tmp/pgo-seed-raw /tmp/pgo-db /tmp/pgo.profdata /tmp/pgo-seed.log /tmp/pgo-train.log \
+                /tmp/bolt-in /tmp/bolt-inst /tmp/bolt-db /tmp/bolt-fdata /tmp/bolt-out /tmp/bolt-seed.log /tmp/bolt-train.log \
+                /tmp/bolt-verify-db /tmp/bolt-verify-seed.log /tmp/bolt-verify-train.log
         }
         trap cleanup EXIT
         cleanup
-        mkdir -p /tmp/pgo-raw /tmp/pgo-db
+        mkdir -p /tmp/pgo-raw /tmp/pgo-seed-raw
 
         # Pass 1: build instrumented binary in an isolated target dir so /ethrex/target
         # is untouched. Passing --target and --config target.<triple>.rustflags=[...]
@@ -213,30 +286,48 @@ case "$PGO" in
                 --target "$HOST_TRIPLE" \
                 --profile "$PROFILE" \
                 --config "target.${HOST_TRIPLE}.rustflags=[\"-Cprofile-generate=/tmp/pgo-raw\"]" \
-                ${IO_URING_FLAGS:-} ${BUILD_FLAGS:-}
+                ${IO_URING_FLAGS:-} ${ETHREXDB_FLAGS:-} ${BUILD_FLAGS:-}
 
         # Belt-and-suspenders: clear /tmp/pgo-raw before training so only the
-        # training run's profiles can be merged.
-        rm -rf /tmp/pgo-raw
-        mkdir -p /tmp/pgo-raw
+        # steady-state training run's profiles can be merged.
+        rm -rf /tmp/pgo-raw /tmp/pgo-seed-raw
+        mkdir -p /tmp/pgo-raw /tmp/pgo-seed-raw
 
-        # Train on the compact mainnet-mix Osaka block-import workload. Pin global
-        # Rayon/Tokio pools so worker counts stay bounded across builders, and assert
-        # all 24 blocks imported through the canonical tip hash.
+        # Phase 1 (unmerged seed): materialize two SST-backed Osaka DBs (complete FlatKeyValue,
+        # L0 Bloom + L6 Ribbon SSTs, BlobDB, LZ4 block SSTs): (1) SST-backed fixtures/pgo/chain.rlp
+        # and (2) deep 8,192-account / 24,576-slot multi-shard SST + full TCO corpus. Discard seed
+        # .profraw so cold-genesis / SST=0 / fkv_complete=false samples never pollute PGO weights.
+        if ! RAYON_NUM_THREADS=4 \
+            TOKIO_WORKER_THREADS=4 \
+            LLVM_PROFILE_FILE="/tmp/pgo-seed-raw/seed-%p-%m.profraw" \
+            "/tmp/pgo-target/${HOST_TRIPLE}/${PROFILE_DIR}/ethrex" \
+                --network /ethrex/fixtures/pgo/genesis.json \
+                pgo-train --dir /tmp/pgo-db --chain /ethrex/fixtures/pgo/chain.rlp --phase seed > /tmp/pgo-seed.log 2>&1; then
+            cat /tmp/pgo-seed.log >&2
+            exit 1
+        fi
+        cat /tmp/pgo-seed.log
+        rm -rf /tmp/pgo-seed-raw
+
+        # Phase 2 (profiled steady-state training): reopen both SST-backed DBs with cold
+        # HyperClockCache & active FlatStateCache, replay mainnet-mix fixtures/pgo/chain.rlp
+        # blocks 7..=24 (4 via loopback Auth-RPC + PrewarmedTrieHandoff, 14 via bounded pipeline
+        # at mainnet DB_COMMIT_THRESHOLD) plus 12 lean deep-SST/full-TCO/BlobDB/eth_call blocks.
         if ! RAYON_NUM_THREADS=4 \
             TOKIO_WORKER_THREADS=4 \
             LLVM_PROFILE_FILE="/tmp/pgo-raw/ethrex-%p-%m.profraw" \
             "/tmp/pgo-target/${HOST_TRIPLE}/${PROFILE_DIR}/ethrex" \
-                --datadir /tmp/pgo-db \
                 --network /ethrex/fixtures/pgo/genesis.json \
-                import-bench /ethrex/fixtures/pgo/chain.rlp > /tmp/pgo-train.log 2>&1; then
+                pgo-train --dir /tmp/pgo-db --chain /ethrex/fixtures/pgo/chain.rlp --phase train > /tmp/pgo-train.log 2>&1; then
             cat /tmp/pgo-train.log >&2
             exit 1
         fi
         cat /tmp/pgo-train.log
-        if ! grep -qF "[METRIC] BLOCK 24 0x19ae782d3d95a8c1b692799d8962b5f1ee17da718974b5277e416eb16def1008 " /tmp/pgo-train.log \
-            || ! grep -qF "Import completed blocks=24 " /tmp/pgo-train.log; then
-            echo "expected 24 imported blocks through canonical tip 0x19ae782d... during PGO training" >&2
+        if ! grep -qF "chain_final_block=24 chain_final_hash=0x19ae782d3d95a8c1b692799d8962b5f1ee17da718974b5277e416eb16def1008 " /tmp/pgo-train.log \
+            || ! grep -qF "final_block=20 final_hash=0x186ec723272ae1f917d85516c4365071d1578a85668afb12e1dd7e1fa09f55d4 " /tmp/pgo-train.log \
+            || ! grep -qF "PGO train completed chain_blocks=18 " /tmp/pgo-train.log \
+            || ! grep -qF "fkv_complete=true " /tmp/pgo-train.log; then
+            echo "expected SST-backed PGO training canonical tips 0x19ae782d... and 0x186ec723... with fkv_complete=true" >&2
             exit 1
         fi
 
@@ -256,14 +347,158 @@ case "$PGO" in
         rm -rf "/tmp/pgo-target/${HOST_TRIPLE}" /tmp/pgo-raw /tmp/pgo-db
 
         # Pass 2: build final PGO-optimized binary using the merged profile.
-        CARGO_TARGET_DIR=/tmp/pgo-target \
-            cargo build \
-                --target "$HOST_TRIPLE" \
-                --profile "$PROFILE" \
-                --config "target.${HOST_TRIPLE}.rustflags=[\"-Cprofile-use=/tmp/pgo.profdata\"]" \
-                ${IO_URING_FLAGS:-} ${BUILD_FLAGS:-}
+        # On amd64, preserve relocations (`-Wl,--emit-relocs`) so post-link
+        # instrumented LLVM BOLT can optimize code layout across both Rust and
+        # statically linked C/C++ crates (RocksDB, secp256k1, jemalloc).
+        if [ "$TARGETARCH" = "amd64" ]; then
+            CARGO_TARGET_DIR=/tmp/pgo-target \
+                cargo build \
+                    --target "$HOST_TRIPLE" \
+                    --profile "$PROFILE" \
+                    --config "target.${HOST_TRIPLE}.rustflags=[\"-Cprofile-use=/tmp/pgo.profdata\", \"-Clink-arg=-Wl,--emit-relocs\"]" \
+                    ${IO_URING_FLAGS:-} ${ETHREXDB_FLAGS:-} ${BUILD_FLAGS:-}
 
-        cp "/tmp/pgo-target/${HOST_TRIPLE}/${PROFILE_DIR}/ethrex" /ethrex/bin/ethrex
+            PASS2_BIN="/tmp/pgo-target/${HOST_TRIPLE}/${PROFILE_DIR}/ethrex"
+            if ! LC_ALL=C readelf -S "$PASS2_BIN" | grep -q '\.rela\.text'; then
+                echo "ERROR: Pass 2 binary is missing .rela.text required for LLVM BOLT" >&2
+                exit 1
+            fi
+
+            mkdir -p /tmp/bolt-in /tmp/bolt-inst /tmp/bolt-fdata /tmp/bolt-out
+            cp "$PASS2_BIN" /tmp/bolt-in/ethrex
+            # Reclaim Pass 2 target directory (~10+ GB) before BOLT instrumentation & training.
+            rm -rf /tmp/pgo-target /tmp/pgo.profdata
+
+            # Record the exact llvm-bolt version in build logs even when the
+            # apt install layer was served from BuildKit cache.
+            "$LLVM_BOLT" --version
+
+            # BOLT Step 1: instrument the PGO-optimized binary.
+            "$LLVM_BOLT" /tmp/bolt-in/ethrex \
+                --instrument \
+                --instrumentation-file=/tmp/bolt-fdata/pgo-train.fdata \
+                --instrumentation-file-append-pid \
+                -o /tmp/bolt-inst/ethrex
+
+            # BOLT Step 2 (Phase 1 seed, discarded): materialize SST-backed DBs.
+            if ! RAYON_NUM_THREADS=4 \
+                TOKIO_WORKER_THREADS=4 \
+                /tmp/bolt-inst/ethrex \
+                    --network /ethrex/fixtures/pgo/genesis.json \
+                    pgo-train --dir /tmp/bolt-db --chain /ethrex/fixtures/pgo/chain.rlp --phase seed > /tmp/bolt-seed.log 2>&1; then
+                cat /tmp/bolt-seed.log >&2
+                exit 1
+            fi
+            cat /tmp/bolt-seed.log
+            rm -f /tmp/bolt-fdata/pgo-train.fdata*
+
+            # BOLT Step 2 (Phase 2 steady-state train): collect branch/call counts.
+            if ! RAYON_NUM_THREADS=4 \
+                TOKIO_WORKER_THREADS=4 \
+                /tmp/bolt-inst/ethrex \
+                    --network /ethrex/fixtures/pgo/genesis.json \
+                    pgo-train --dir /tmp/bolt-db --chain /ethrex/fixtures/pgo/chain.rlp --phase train > /tmp/bolt-train.log 2>&1; then
+                cat /tmp/bolt-train.log >&2
+                exit 1
+            fi
+            cat /tmp/bolt-train.log
+            if ! grep -qF "chain_final_block=24 chain_final_hash=0x19ae782d3d95a8c1b692799d8962b5f1ee17da718974b5277e416eb16def1008 " /tmp/bolt-train.log \
+                || ! grep -qF "final_block=20 final_hash=0x186ec723272ae1f917d85516c4365071d1578a85668afb12e1dd7e1fa09f55d4 " /tmp/bolt-train.log \
+                || ! grep -qF "PGO train completed chain_blocks=18 " /tmp/bolt-train.log \
+                || ! grep -qF "fkv_complete=true " /tmp/bolt-train.log; then
+                echo "expected SST-backed BOLT training canonical tips 0x19ae782d... and 0x186ec723... with fkv_complete=true" >&2
+                exit 1
+            fi
+
+            rm -rf /tmp/bolt-inst /tmp/bolt-db
+
+            set -- /tmp/bolt-fdata/pgo-train.fdata*
+            if [ ! -f "$1" ]; then
+                echo "BOLT training produced no .fdata files in /tmp/bolt-fdata" >&2
+                exit 1
+            fi
+            if [ "$#" -eq 1 ]; then
+                BOLT_FDATA="$1"
+            else
+                "$MERGE_FDATA" "$@" > /tmp/bolt-fdata/merged.fdata
+                BOLT_FDATA="/tmp/bolt-fdata/merged.fdata"
+            fi
+            if [ ! -s "$BOLT_FDATA" ]; then
+                echo "BOLT profile $BOLT_FDATA is empty" >&2
+                exit 1
+            fi
+
+            # BOLT Step 3: optimize basic-block/function layout, hot/cold splitting,
+            # ICF, and PLT calls (no -hugify until container THP/seccomp verified).
+            # Intentionally fails closed rather than silently shipping an un-BOLTed binary.
+            "$LLVM_BOLT" /tmp/bolt-in/ethrex \
+                -data="$BOLT_FDATA" \
+                -o /tmp/bolt-out/ethrex \
+                -reorder-blocks=ext-tsp \
+                -reorder-functions=cdsort \
+                -split-functions \
+                -split-all-cold \
+                -split-eh \
+                -icf=all \
+                -plt=hot \
+                -use-gnu-stack \
+                -dyno-stats
+
+            # Strip only debug sections (preserving .symtab so perf, pprof, and
+            # RUST_BACKTRACE=1 retain symbol names, matching PGO=0 and arm64).
+            strip --strip-debug /tmp/bolt-out/ethrex
+            if ! LC_ALL=C readelf -S /tmp/bolt-out/ethrex | grep -q '\.bolt\.org\.text'; then
+                echo "ERROR: BOLT-optimized binary is missing .bolt.org.text section" >&2
+                exit 1
+            fi
+            if ! LC_ALL=C readelf -S /tmp/bolt-out/ethrex | grep -q '\.symtab'; then
+                echo "ERROR: BOLT-optimized binary is missing .symtab symbol table" >&2
+                exit 1
+            fi
+
+            # Functional verification of the final BOLT-rewritten binary inside
+            # the builder so every release build (including tag_release.yaml and
+            # manual_docker_performance_publish.yaml) validates version output,
+            # TCO execution, RocksDB SSTs/BlobDB, Engine API, and both canonical
+            # tips before copying the binary to /ethrex/bin/ethrex.
+            /tmp/bolt-out/ethrex --version
+            if ! RAYON_NUM_THREADS=4 \
+                TOKIO_WORKER_THREADS=4 \
+                /tmp/bolt-out/ethrex \
+                    --network /ethrex/fixtures/pgo/genesis.json \
+                    pgo-train --dir /tmp/bolt-verify-db --chain /ethrex/fixtures/pgo/chain.rlp --phase seed > /tmp/bolt-verify-seed.log 2>&1; then
+                cat /tmp/bolt-verify-seed.log >&2
+                exit 1
+            fi
+            if ! RAYON_NUM_THREADS=4 \
+                TOKIO_WORKER_THREADS=4 \
+                /tmp/bolt-out/ethrex \
+                    --network /ethrex/fixtures/pgo/genesis.json \
+                    pgo-train --dir /tmp/bolt-verify-db --chain /ethrex/fixtures/pgo/chain.rlp --phase train > /tmp/bolt-verify-train.log 2>&1; then
+                cat /tmp/bolt-verify-train.log >&2
+                exit 1
+            fi
+            cat /tmp/bolt-verify-train.log
+            if ! grep -qF "chain_final_block=24 chain_final_hash=0x19ae782d3d95a8c1b692799d8962b5f1ee17da718974b5277e416eb16def1008 " /tmp/bolt-verify-train.log \
+                || ! grep -qF "final_block=20 final_hash=0x186ec723272ae1f917d85516c4365071d1578a85668afb12e1dd7e1fa09f55d4 " /tmp/bolt-verify-train.log \
+                || ! grep -qF "PGO train completed chain_blocks=18 " /tmp/bolt-verify-train.log \
+                || ! grep -qF "fkv_complete=true " /tmp/bolt-verify-train.log; then
+                echo "ERROR: final BOLT-optimized binary failed canonical tip verification" >&2
+                exit 1
+            fi
+            rm -rf /tmp/bolt-verify-db
+
+            cp /tmp/bolt-out/ethrex /ethrex/bin/ethrex
+        else
+            CARGO_TARGET_DIR=/tmp/pgo-target \
+                cargo build \
+                    --target "$HOST_TRIPLE" \
+                    --profile "$PROFILE" \
+                    --config "target.${HOST_TRIPLE}.rustflags=[\"-Cprofile-use=/tmp/pgo.profdata\"]" \
+                    ${IO_URING_FLAGS:-} ${ETHREXDB_FLAGS:-} ${BUILD_FLAGS:-}
+
+            cp "/tmp/pgo-target/${HOST_TRIPLE}/${PROFILE_DIR}/ethrex" /ethrex/bin/ethrex
+        fi
         ;;
     *)
         echo "unsupported PGO=$PGO (expected 0 or 1)" >&2
@@ -271,19 +506,24 @@ case "$PGO" in
         ;;
 esac
 
-# Fail closed if liburing ever regresses to dynamic linking in either PGO=0 or PGO=1.
+# Fail closed if liburing or any BOLT library ever appears in DT_NEEDED.
 DYNAMIC_OUT="$(LC_ALL=C readelf -d /ethrex/bin/ethrex)"
 if printf '%s\n' "$DYNAMIC_OUT" | grep -q '(NEEDED).*liburing'; then
     echo "ERROR: ethrex dynamically links liburing; expected static liburing.a" >&2
+    exit 1
+fi
+if printf '%s\n' "$DYNAMIC_OUT" | grep -qi '(NEEDED).*bolt'; then
+    echo "ERROR: ethrex unexpectedly links a BOLT runtime library dynamically" >&2
     exit 1
 fi
 EOF
 
 
 # --- Runtime ---
-# ubuntu:24.04 keeps glibc + libssl3 available. Network genesis/bootnodes are
-# embedded into the binary via include_str!, so no extra files are needed.
-FROM ubuntu:24.04
+# debian:bookworm-slim matches the rust:1.93-slim-bookworm builder glibc/OpenSSL ABI
+# with a smaller footprint. Network genesis/bootnodes are embedded into the binary
+# via include_str!, so no extra files are needed.
+FROM debian:bookworm-slim
 
 ARG GIT_SHA=unknown
 ARG VERSION=dev
@@ -301,6 +541,7 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt,sharing=locked \
     apt-get update && apt-get install -y --no-install-recommends \
         libssl3 \
+        libstdc++6 \
         ca-certificates
 
 WORKDIR /usr/local/bin

@@ -97,6 +97,14 @@ pub struct Metrics {
     pub bytecode_download_start_time: Arc<Mutex<Option<SystemTime>>>,
     pub bytecode_download_end_time: Arc<Mutex<Option<SystemTime>>>,
 
+    // snap/2 range download
+    /// Account ranges the current snap/2 download attempt started with.
+    pub snap2_ranges_total: AtomicU64,
+    /// Account ranges the current snap/2 download attempt still has to finish.
+    pub snap2_ranges_remaining: AtomicU64,
+    /// Pivot block the snap/2 download is currently verifying responses against.
+    pub snap2_pivot_block: AtomicU64,
+
     start_time: SystemTime,
 }
 
@@ -126,6 +134,12 @@ pub enum CurrentStepValue {
     InsertingStorageRanges,
     InsertingAccountRanges,
     InsertingAccountRangesNoDb,
+    /// snap/2: downloading accounts and storage against a moving pivot.
+    Snap2DownloadingState,
+    /// snap/2: rolling the downloaded flat state forward with block access lists.
+    Snap2CatchUp,
+    /// snap/2: rebuilding the state and storage tries from the flat state.
+    Snap2ReconstructingState,
 }
 
 impl From<u8> for CurrentStepValue {
@@ -140,6 +154,9 @@ impl From<u8> for CurrentStepValue {
             7 => Self::InsertingStorageRanges,
             8 => Self::InsertingAccountRanges,
             9 => Self::InsertingAccountRangesNoDb,
+            10 => Self::Snap2DownloadingState,
+            11 => Self::Snap2CatchUp,
+            12 => Self::Snap2ReconstructingState,
             _ => Self::None,
         }
     }
@@ -158,6 +175,9 @@ impl From<CurrentStepValue> for u8 {
             CurrentStepValue::InsertingStorageRanges => 7,
             CurrentStepValue::InsertingAccountRanges => 8,
             CurrentStepValue::InsertingAccountRangesNoDb => 9,
+            CurrentStepValue::Snap2DownloadingState => 10,
+            CurrentStepValue::Snap2CatchUp => 11,
+            CurrentStepValue::Snap2ReconstructingState => 12,
         }
     }
 }
@@ -179,6 +199,11 @@ impl fmt::Display for CurrentStepValue {
                 write!(f, "Inserting Account Ranges - Writing to DB")
             }
             CurrentStepValue::InsertingAccountRangesNoDb => write!(f, "Inserting Account Ranges"),
+            CurrentStepValue::Snap2DownloadingState => write!(f, "Downloading State (snap/2)"),
+            CurrentStepValue::Snap2CatchUp => write!(f, "Applying Block Access Lists (snap/2)"),
+            CurrentStepValue::Snap2ReconstructingState => {
+                write!(f, "Reconstructing State Tries (snap/2)")
+            }
         }
     }
 }
@@ -220,6 +245,7 @@ impl Metrics {
         self.update_rate(&mut events, &self.new_connection_attempts_rate);
     }
 
+    #[allow(clippy::arithmetic_side_effects)]
     pub async fn record_new_rlpx_conn_established(&self, client_version: &str) {
         let mut events = self.connection_establishments_events.lock().await;
 
@@ -271,6 +297,7 @@ impl Metrics {
         self.update_rate(&mut events, &self.pings_sent_rate);
     }
 
+    #[allow(clippy::arithmetic_side_effects)]
     pub async fn record_new_rlpx_conn_disconnection(
         &self,
         client_version: &str,
@@ -308,6 +335,7 @@ impl Metrics {
         self.update_failures_grouped_by_reason(&mut failures_grouped_by_reason, &reason);
     }
 
+    #[allow(clippy::as_conversions)]
     pub fn update_rate(&self, events: &mut VecDeque<SystemTime>, rate_gauge: &Gauge) {
         self.clean_old_events(events);
 
@@ -345,6 +373,7 @@ impl Metrics {
         }
     }
 
+    #[allow(clippy::arithmetic_side_effects)]
     pub fn update_failures_grouped_by_reason(
         &self,
         failures_grouped_by_reason: &mut BTreeMap<String, u64>,
@@ -579,6 +608,7 @@ impl Metrics {
 }
 
 impl Default for Metrics {
+    #[allow(clippy::expect_used)]
     fn default() -> Self {
         let registry = Registry::new();
 
@@ -769,7 +799,71 @@ impl Default for Metrics {
             bytecode_download_start_time: Arc::new(Mutex::new(None)),
             bytecode_download_end_time: Arc::new(Mutex::new(None)),
 
+            // snap/2 range download
+            snap2_ranges_total: AtomicU64::new(0),
+            snap2_ranges_remaining: AtomicU64::new(0),
+            snap2_pivot_block: AtomicU64::new(0),
+
             start_time: SystemTime::now(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALL_STEPS: [CurrentStepValue; 13] = [
+        CurrentStepValue::None,
+        CurrentStepValue::HealingStorage,
+        CurrentStepValue::HealingState,
+        CurrentStepValue::RequestingBytecodes,
+        CurrentStepValue::RequestingAccountRanges,
+        CurrentStepValue::RequestingStorageRanges,
+        CurrentStepValue::DownloadingHeaders,
+        CurrentStepValue::InsertingStorageRanges,
+        CurrentStepValue::InsertingAccountRanges,
+        CurrentStepValue::InsertingAccountRangesNoDb,
+        CurrentStepValue::Snap2DownloadingState,
+        CurrentStepValue::Snap2CatchUp,
+        CurrentStepValue::Snap2ReconstructingState,
+    ];
+
+    /// Every step survives the trip through the atomic it is stored in, and no
+    /// two steps share a code.
+    #[test]
+    fn every_step_round_trips_through_its_code() {
+        let mut codes = std::collections::BTreeSet::new();
+        for step in ALL_STEPS {
+            let code = u8::from(step);
+            assert!(codes.insert(code), "{step:?} reuses code {code}");
+            assert_eq!(CurrentStepValue::from(code), step);
+        }
+    }
+
+    /// The snap/2 steps keep the codes dashboards and the stage gauge read.
+    #[test]
+    fn snap2_steps_have_stable_codes() {
+        assert_eq!(u8::from(CurrentStepValue::Snap2DownloadingState), 10);
+        assert_eq!(u8::from(CurrentStepValue::Snap2CatchUp), 11);
+        assert_eq!(u8::from(CurrentStepValue::Snap2ReconstructingState), 12);
+        assert_eq!(CurrentStepValue::from(13), CurrentStepValue::None);
+    }
+
+    /// The shared step slot reports the last snap/2 step set on it.
+    #[test]
+    fn current_step_reports_snap2_transitions() {
+        let step = CurrentStep(AtomicU8::new(0));
+        for value in [
+            CurrentStepValue::Snap2DownloadingState,
+            CurrentStepValue::Snap2CatchUp,
+            CurrentStepValue::DownloadingHeaders,
+            CurrentStepValue::Snap2DownloadingState,
+            CurrentStepValue::Snap2ReconstructingState,
+            CurrentStepValue::RequestingBytecodes,
+        ] {
+            step.set(value);
+            assert_eq!(step.get(), value);
         }
     }
 }

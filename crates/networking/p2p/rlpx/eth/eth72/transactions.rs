@@ -1,26 +1,32 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use crate::rlpx::{
     eth::transactions::{
-        MAX_POOLED_TRANSACTIONS_BYTES, POOLED_TX_SIZE_TOLERANCE, decode_announced_txs,
-        filter_announced,
+        BroadcastTxView, MAX_POOLED_TRANSACTIONS_BYTES, POOLED_TX_SIZE_TOLERANCE,
+        PooledHandleOutcome, decode_announced_txs, filter_announced,
+        handle_pooled_transactions_bounded,
     },
     message::RLPxMessage,
+    tx_admission::TxAdmissionLimiter,
     utils::{snappy_compress, snappy_decompress, snappy_decompress_bounded},
 };
 use crate::types::Node;
 use bytes::{BufMut, Bytes};
 use ethrex_blockchain::Blockchain;
 use ethrex_blockchain::error::MempoolError;
-use ethrex_common::types::{Fork, P2PTransaction, WrappedEIP4844Transaction};
+use ethrex_common::types::{
+    Fork, P2PTransaction, WrappedEIP4844Transaction,
+    wrapped_blob_carrying_canonical_len_from_sidecar_fields,
+};
 use ethrex_common::{H256, types::Transaction};
-use ethrex_crypto::NativeCrypto;
 use ethrex_rlp::{
     encode::{RLPEncode, list_length},
     error::{RLPDecodeError, RLPEncodeError},
     structs::{Decoder, Encoder},
 };
 use ethrex_storage::error::StoreError;
+use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
 /// Convert u128 to the `B_16` (uint128) `cell_mask` wire array per EIP-8070.
@@ -86,64 +92,85 @@ impl NewPooledTransactionHashes72 {
         transactions: Vec<Transaction>,
         blockchain: &Blockchain,
     ) -> Result<Self, StoreError> {
-        let transactions_len = transactions.len();
-        let mut transaction_types = Vec::with_capacity(transactions_len);
-        let mut transaction_sizes = Vec::with_capacity(transactions_len);
-        let mut transaction_hashes = Vec::with_capacity(transactions_len);
-        let mut has_blob_tx = false;
+        Self::from_transactions(transactions.iter(), blockchain)
+    }
 
-        for transaction in transactions {
-            let tx_type = transaction.tx_type();
-            let transaction_hash = transaction.hash(&NativeCrypto);
-            let transaction_size = match transaction {
+    /// Build an eth/72 announcement from borrowed transactions without cloning any
+    /// `Transaction` or `BlobsBundle`.
+    pub fn from_transactions<'a, I>(
+        transactions: I,
+        blockchain: &Blockchain,
+    ) -> Result<Self, StoreError>
+    where
+        I: IntoIterator<Item = &'a Transaction>,
+    {
+        let iter = transactions.into_iter();
+        let (lower, _) = iter.size_hint();
+        let mut views = Vec::with_capacity(lower);
+        for tx in iter {
+            views.push(BroadcastTxView::from_tx(tx));
+        }
+        Self::from_tx_views(views.iter().copied(), blockchain)
+    }
+
+    /// Build an eth/72 announcement from borrowed [`BroadcastTxView`]s, reusing
+    /// precomputed immutable metadata for ordinary transactions while reading each blob
+    /// transaction's size and cell availability mask under a single mempool read lock.
+    pub fn from_tx_views<'a, I>(views: I, blockchain: &Blockchain) -> Result<Self, StoreError>
+    where
+        I: IntoIterator<Item = BroadcastTxView<'a>>,
+    {
+        let iter = views.into_iter();
+        let (lower, _) = iter.size_hint();
+        let mut transaction_types = Vec::with_capacity(lower);
+        let mut transaction_sizes = Vec::with_capacity(lower);
+        let mut transaction_hashes = Vec::with_capacity(lower);
+        let mut has_blob_tx = false;
+        // cell_mask MUST be nil when no type-3 tx is announced (EIP-8070, devp2p
+        // changes to `NewPooledTransactionHashes`).
+        // When blob txs are present, compute the AND of available_cell_mask over
+        // every emitted type-3 hash: this is the set of columns available for ALL of them,
+        // so receivers know we can serve every requested column for the whole batch.
+        // u128::MAX is advertised when we hold the full blob payload (all 128
+        // columns derivable); otherwise the sampled-cells mask is used.
+        let mut combined_cell_mask = u128::MAX;
+
+        for view in iter {
+            let transaction_size = match view.tx {
                 // A blob-carrying tx is announced at its wrapped size: an EIP-4844 tx,
                 // and an EIP-8141 frame tx with blobs, which eth/72 carries whole since
                 // its elided encoding and `cell_mask` are defined for type 3 only.
                 transaction if transaction.is_blob_carrying() => {
-                    // See `NewPooledTransactionHashes::new`: a blob tx whose bundle is no
-                    // longer in the pool cannot be served, so it must not be announced.
-                    // An empty bundle would announce ~162 bytes for a ~137 KB transaction.
-                    let Some(tx_blobs_bundle) =
-                        blockchain.mempool.get_blobs_bundle(transaction_hash)?
+                    // See `NewPooledTransactionHashes::from_tx_views`: a blob tx whose
+                    // bundle is no longer in the pool cannot be served, so it must not be
+                    // announced. Eth/72 accepts stored elided bundles as well as full ones.
+                    let Some(info) = blockchain.mempool.blob_announcement_info(view.hash)? else {
+                        continue;
+                    };
+                    let Some(transaction_size) =
+                        wrapped_blob_carrying_canonical_len_from_sidecar_fields(
+                            transaction,
+                            info.sidecar_fields_rlp_len,
+                        )
                     else {
                         continue;
                     };
-                    let Some(p2p_tx) =
-                        P2PTransaction::with_blobs_bundle(transaction, tx_blobs_bundle)
-                    else {
-                        continue;
-                    };
-                    p2p_tx.encode_canonical_len()
+                    if matches!(transaction, Transaction::EIP4844Transaction(_)) {
+                        has_blob_tx = true;
+                        combined_cell_mask &= info.available_cell_mask;
+                    }
+                    transaction_size
                 }
-                _ => transaction.encode_canonical_len(),
+                _ => view
+                    .ordinary_canonical_len
+                    .unwrap_or_else(|| view.tx.encode_canonical_len()),
             };
-            if tx_type as u8 == 3 {
-                has_blob_tx = true;
-            }
-            transaction_types.push(tx_type as u8);
-            transaction_hashes.push(transaction_hash);
+            transaction_types.push(view.tx_type);
+            transaction_hashes.push(view.hash);
             transaction_sizes.push(transaction_size);
         }
 
-        // cell_mask MUST be nil when no type-3 tx is announced (EIP-8070, devp2p
-        // changes to `NewPooledTransactionHashes`).
-        // When blob txs are present, compute the AND of available_cell_mask over
-        // every type-3 hash: this is the set of columns available for ALL of them,
-        // so receivers know we can serve every requested column for the whole batch.
-        // u128::MAX is advertised when we hold the full blob payload (all 128
-        // columns derivable); otherwise the sampled-cells mask is used.
-        let cell_mask = if has_blob_tx {
-            let mask = transaction_hashes
-                .iter()
-                .zip(transaction_types.iter())
-                .filter(|&(_, &ty)| ty == 3)
-                .fold(u128::MAX, |acc, (hash, _)| {
-                    acc & blockchain.mempool.available_cell_mask(*hash)
-                });
-            Some(mask)
-        } else {
-            None
-        };
+        let cell_mask = has_blob_tx.then_some(combined_cell_mask);
 
         Ok(Self {
             transaction_types: transaction_types.into(),
@@ -298,6 +325,7 @@ pub fn encode_elided_canonical(wrapped: &WrappedEIP4844Transaction) -> Vec<u8> {
 }
 
 /// The length of [`encode_elided_canonical`]'s output, without encoding it.
+#[allow(clippy::arithmetic_side_effects)]
 pub fn elided_canonical_len(wrapped: &WrappedEIP4844Transaction) -> usize {
     // An empty `Vec` does not allocate.
     let empty_blobs: Vec<Vec<u8>> = Vec::new();
@@ -353,6 +381,7 @@ impl PooledTransactions72 {
     /// while eth/72 uses elided encoding.
     /// Validates that the received TXs match the request, returning each one's hash with its
     /// size as delivered (blob transactions without their blobs).
+    #[allow(clippy::as_conversions, clippy::indexing_slicing)]
     pub fn validate_requested(
         &self,
         requested: &NewPooledTransactionHashes72,
@@ -455,6 +484,29 @@ impl PooledTransactions72 {
             }
         }
         Ok(overloaded)
+    }
+
+    /// Bounded counterpart of [`Self::handle`] routing consecutive regular-transaction runs
+    /// through the shared node-wide [`TxAdmissionLimiter`] in exact wire order.
+    pub async fn handle_bounded(
+        self,
+        node: &Node,
+        blockchain: &Arc<Blockchain>,
+        is_l2_mode: bool,
+        is_requested: bool,
+        limiter: &TxAdmissionLimiter,
+        cancel: &CancellationToken,
+    ) -> Result<PooledHandleOutcome, MempoolError> {
+        handle_pooled_transactions_bounded(
+            self.pooled_transactions,
+            node,
+            blockchain,
+            is_l2_mode,
+            is_requested,
+            limiter,
+            cancel,
+        )
+        .await
     }
 }
 

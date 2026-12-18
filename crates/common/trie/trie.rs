@@ -1,4 +1,16 @@
 #![cfg_attr(not(feature = "std"), no_std)]
+// Tests may panic: the crate's panic lints (see Cargo.toml) apply to the code they test.
+#![cfg_attr(
+    test,
+    allow(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::panic,
+        clippy::unwrap_used,
+    )
+)]
 // In no_std builds the per-node hash cache (`OnceLock`) is a non-atomic, `!Sync`
 // cell (see `node::OnceLock`), which makes `Node` `!Sync` and trips
 // `arc_with_non_send_sync` on the `Arc<Node>` in `NodeRef`. The `Arc` is
@@ -65,17 +77,15 @@ pub use self::nibbles::Nibbles;
 pub use self::ordered::OrderedTrie;
 #[cfg(feature = "std")]
 pub use self::threadpool::ThreadPool;
-pub use self::verify_range::verify_range;
+pub use self::verify_range::{verify_complete_range, verify_range, verify_range_with_nodes};
 pub use self::{
     node::{Node, NodeRef, OnceLock},
     node_hash::NodeHash,
 };
 
 pub use self::error::{ExtensionNodeErrorData, InconsistentTreeError, TrieError};
-use self::{
-    node::{BranchNode, ExtensionNode, LeafNode},
-    trie_iter::TrieIterator,
-};
+use self::node::{BranchNode, ExtensionNode, LeafNode};
+pub use self::trie_iter::TrieIterator;
 
 use ethrex_rlp::decode::RLPDecode;
 
@@ -122,6 +132,7 @@ impl DeferredTrieNodes {
     /// in-memory [`NodeRef::Node`] subtrees, with allocator size-class + metadata headroom),
     /// excluding `size_of::<Self>()` (which the caller accounts for once when boxing). Stops
     /// early and returns `None` as soon as the running total exceeds `budget`.
+    #[allow(clippy::arithmetic_side_effects)]
     pub fn estimated_bytes_bounded(&self, budget: usize) -> Option<usize> {
         #[inline]
         fn alloc_bound(bytes: usize) -> usize {
@@ -239,6 +250,12 @@ impl Trie {
         self.db.as_ref()
     }
 
+    /// The database the trie reads its nodes from, giving up the trie and anything it holds in
+    /// memory.
+    pub fn into_db(self) -> Box<dyn TrieDB> {
+        self.db
+    }
+
     /// Drops the backing [`TrieDB`] synchronously on the caller's thread and returns only the
     /// owned in-memory trie structures (`root`, `pending_removal`, `dirty`) for bounded deferred
     /// deallocation.
@@ -263,6 +280,7 @@ impl Trie {
     }
 
     /// Retrieve an RLP-encoded value from the trie given its RLP-encoded path.
+    #[allow(clippy::indexing_slicing)]
     pub fn get(&self, pathrlp: &[u8]) -> Result<Option<ValueRLP>, TrieError> {
         if self.db.supports_flatkeyvalue() {
             let path = Nibbles::from_bytes(pathrlp);
@@ -278,15 +296,15 @@ impl Trie {
             let slice = path.as_ref();
             return Ok(match self.root {
                 NodeRef::Node(ref node, _) => node.get_slice(self.db.as_ref(), slice, 0)?,
-                NodeRef::Hash(hash) if hash.is_valid() => {
-                    Node::decode(&self.db.get(Nibbles::default())?.ok_or_else(|| {
+                NodeRef::Hash(hash) if hash.is_valid() => self
+                    .db
+                    .get_decoded(&[])?
+                    .ok_or_else(|| {
                         TrieError::InconsistentTree(Box::new(InconsistentTreeError::RootNotFound(
                             hash.finalize(&NativeCrypto),
                         )))
-                    })?)
-                    .map_err(TrieError::RLPDecode)?
-                    .get_slice(self.db.as_ref(), slice, 0)?
-                }
+                    })?
+                    .get_slice(self.db.as_ref(), slice, 0)?,
                 _ => None,
             });
         }
@@ -303,20 +321,21 @@ impl Trie {
 
         Ok(match self.root {
             NodeRef::Node(ref node, _) => node.get_slice(self.db.as_ref(), slice, 0)?,
-            NodeRef::Hash(hash) if hash.is_valid() => {
-                Node::decode(&self.db.get(Nibbles::default())?.ok_or_else(|| {
+            NodeRef::Hash(hash) if hash.is_valid() => self
+                .db
+                .get_decoded(&[])?
+                .ok_or_else(|| {
                     TrieError::InconsistentTree(Box::new(InconsistentTreeError::RootNotFound(
                         hash.finalize(&NativeCrypto),
                     )))
-                })?)
-                .map_err(TrieError::RLPDecode)?
-                .get_slice(self.db.as_ref(), slice, 0)?
-            }
+                })?
+                .get_slice(self.db.as_ref(), slice, 0)?,
             _ => None,
         })
     }
 
     /// Insert an RLP-encoded value into the trie.
+    #[allow(clippy::indexing_slicing)]
     pub fn insert(&mut self, path: PathRLP, value: ValueRLP) -> Result<(), TrieError> {
         let mut stack_nibbles = [0u8; 65];
         let heap_nibbles;
@@ -329,7 +348,7 @@ impl Trie {
             };
 
         if !self.pending_removal.is_empty() {
-            let nib = Nibbles::from_hex(slice.to_vec());
+            let nib = Nibbles::from_slice(slice);
             self.pending_removal_peak_cap = self
                 .pending_removal_peak_cap
                 .max(self.pending_removal.capacity());
@@ -338,7 +357,7 @@ impl Trie {
                 self.dirty.insert(nib);
             }
         } else if self.db.supports_flatkeyvalue() {
-            self.dirty.insert(Nibbles::from_hex(slice.to_vec()));
+            self.dirty.insert(Nibbles::from_slice(slice));
         }
 
         self.insert_slice_root(slice, value)
@@ -350,6 +369,7 @@ impl Trie {
     /// Intended for callers (such as the streaming merkleizer's shard workers) that track
     /// tombstones externally in a bounded-growth ordered set and never read back mutated keys
     /// through `Trie::get`, avoiding internal `FxHashSet` resize/rehash spikes on hot workers.
+    #[allow(clippy::indexing_slicing)]
     pub fn insert_untracked(&mut self, path: PathRLP, value: ValueRLP) -> Result<(), TrieError> {
         let mut stack_nibbles = [0u8; 65];
         let heap_nibbles;
@@ -367,14 +387,14 @@ impl Trie {
         if self.root.is_valid() {
             // If the trie is not empty, call the root node's insertion logic.
             self.root
-                .get_node_mut_lazy(self.db.as_ref(), Nibbles::default)?
+                .get_node_mut_slice(self.db.as_ref(), &[])?
                 .ok_or_else(|| {
                     TrieError::InconsistentTree(Box::new(InconsistentTreeError::RootNotFoundNoHash))
                 })?
                 .insert_slice(self.db.as_ref(), slice, 0, value.into())?
         } else {
             // If the trie is empty, just add a leaf.
-            self.root = Node::from(LeafNode::new(Nibbles::from_hex(slice.to_vec()), value)).into()
+            self.root = Node::from(LeafNode::new(Nibbles::from_slice(slice), value)).into()
         };
         self.root.clear_hash();
 
@@ -391,10 +411,7 @@ impl Trie {
         {
             return Ok(false);
         }
-        let Some(root_node) = self
-            .root
-            .get_node_mut_lazy(self.db.as_ref(), Nibbles::default)?
-        else {
+        let Some(root_node) = self.root.get_node_mut_slice(self.db.as_ref(), &[])? else {
             return Err(TrieError::InconsistentTree(Box::new(
                 InconsistentTreeError::RootNotFoundNoHash,
             )));
@@ -413,6 +430,7 @@ impl Trie {
     /// (flat-KV DB, pending removals, or root is not a `BranchNode`), allowing callers to fall
     /// back to sequential `get`/`insert`.
     #[cfg(all(feature = "std", not(target_os = "zkvm")))]
+    #[allow(clippy::as_conversions, clippy::expect_used, clippy::indexing_slicing)]
     pub fn try_update_branch_buckets_parallel<T, E, F>(
         &mut self,
         entries: &[([u8; 32], T)],
@@ -432,10 +450,7 @@ impl Trie {
         }
 
         // Ensure root is resolved and is a BranchNode.
-        let root_node = match self
-            .root
-            .get_node_mut_lazy(self.db.as_ref(), Nibbles::default)
-        {
+        let root_node = match self.root.get_node_mut_slice(self.db.as_ref(), &[]) {
             Ok(Some(node)) => node,
             Ok(None) => {
                 return Err(TrieError::InconsistentTree(Box::new(
@@ -486,21 +501,18 @@ impl Trie {
                                     .get_slice(db, full_path, 1)?
                             }
                             NodeRef::Hash(_) => {
-                                let cur = Nibbles::from_hex(vec![choice as u8]);
-                                let Some(rlp) = db.get(cur.clone())?.filter(|r| !r.is_empty())
-                                else {
+                                let choice_byte = [choice as u8];
+                                let Some(child) = db.get_decoded(&choice_byte)? else {
                                     return Err(TrieError::InconsistentTree(Box::new(
                                         InconsistentTreeError::NodeNotFoundOnBranchNode(
                                             choice_ref.compute_hash(crypto).finalize(crypto),
                                             NodeHash::default().finalize(crypto),
-                                            cur,
+                                            Nibbles::from_slice(&choice_byte),
                                         ),
                                     ))
                                     .into());
                                 };
-                                Node::decode(&rlp)
-                                    .map_err(TrieError::RLPDecode)?
-                                    .get_slice(db, full_path, 1)?
+                                child.get_slice(db, full_path, 1)?
                             }
                         }
                     };
@@ -510,17 +522,17 @@ impl Trie {
                     // Insert into choice_ref starting at nibble pos 1.
                     if !choice_ref.is_valid() {
                         let new_leaf =
-                            LeafNode::new(Nibbles::from_hex(full_path[1..].to_vec()), new_value);
+                            LeafNode::new(Nibbles::from_slice(&full_path[1..]), new_value);
                         *choice_ref = Node::from(new_leaf).into();
                     } else {
-                        let Some(choice_node) = choice_ref
-                            .get_node_mut_lazy(db, || Nibbles::from_hex(vec![choice as u8]))?
+                        let choice_byte = [choice as u8];
+                        let Some(choice_node) = choice_ref.get_node_mut_slice(db, &choice_byte)?
                         else {
                             return Err(TrieError::InconsistentTree(Box::new(
                                 InconsistentTreeError::NodeNotFoundOnBranchNode(
                                     choice_ref.compute_hash(crypto).finalize(crypto),
                                     NodeHash::default().finalize(crypto),
-                                    Nibbles::from_hex(vec![choice as u8]),
+                                    Nibbles::from_slice(&choice_byte),
                                 ),
                             ))
                             .into());
@@ -557,6 +569,7 @@ impl Trie {
     /// No-op if `sorted_paths` is empty or if the trie's root is empty/inline.
     /// Continues batch-fetching unresolved descendants even when `self.root` is
     /// already resolved by an earlier streaming batch.
+    #[allow(clippy::indexing_slicing)]
     pub fn prefetch_sorted(&mut self, sorted_paths: &[Nibbles]) -> Result<(), TrieError> {
         if sorted_paths.is_empty() {
             return Ok(());
@@ -577,10 +590,10 @@ impl Trie {
         match &self.root {
             NodeRef::Hash(NodeHash::Hashed(_)) => {
                 // Resolve the root itself first, exactly like the first `insert`
-                // would (a single `db.get`).
+                // would (a single `db.get_decoded_expected`).
                 if self
                     .root
-                    .get_node_mut(self.db.as_ref(), Nibbles::default())?
+                    .get_node_mut_slice(self.db.as_ref(), &[])?
                     .is_none()
                 {
                     // Root hash points to a node that isn't in the DB. Let the real
@@ -593,48 +606,218 @@ impl Trie {
             _ => return Ok(()),
         }
 
-        // Defensive guard against a malformed/cyclic trie: legitimate paths
-        // are at most 65 nibbles (64 nibbles + leaf terminator) deep.
-        const MAX_LEVELS: usize = 68;
+        with_prefetch_scratch(|scratch| {
+            // Defensive guard against a malformed/cyclic trie: legitimate paths
+            // are at most 65 nibbles (64 nibbles + leaf terminator) deep.
+            const MAX_LEVELS: usize = 68;
+            let wants_expected = self.db.wants_expected_hashes();
 
-        for _ in 0..MAX_LEVELS {
-            // Clone the root's Arc (cheap refcount bump) so the following
-            // immutable scan doesn't hold a borrow of `self.root`, freeing it
-            // up for the later mutable install pass without any `&mut`
-            // reference held across the `multi_get` call in between.
-            let root_node = match &self.root {
-                NodeRef::Node(node, _) => node.clone(),
-                _ => break,
-            };
+            for _ in 0..MAX_LEVELS {
+                // Clone the root's Arc (cheap refcount bump) so the following
+                // immutable scan doesn't hold a borrow of `self.root`, freeing it
+                // up for the later mutable install pass without any `&mut`
+                // reference held across the `multi_get` call in between.
+                let root_node = match &self.root {
+                    NodeRef::Node(node, _) => node.clone(),
+                    _ => break,
+                };
 
-            let mut to_fetch: Vec<Nibbles> = Vec::new();
-            collect_prefetch_targets(&root_node, &Nibbles::default(), paths, &mut to_fetch);
-            // Release the extra strong ref to the root before the mutable
-            // install pass, so `Arc::make_mut` below sees strong count 1 (the
-            // common single-owner case) and does not clone the resolved path.
-            drop(root_node);
-            if to_fetch.is_empty() {
-                break;
+                scratch.clear_level();
+                let mut results = if wants_expected {
+                    collect_prefetch_targets_expected(
+                        &root_node,
+                        paths,
+                        &mut scratch.cur_path,
+                        &mut scratch.path_arena,
+                        &mut scratch.expected_ranges,
+                    );
+                    // Release the extra strong ref to the root before the mutable
+                    // install pass, so `Arc::make_mut` below sees strong count 1 (the
+                    // common single-owner case) and does not clone the resolved path.
+                    drop(root_node);
+                    let expected_len = scratch.expected_ranges.len();
+                    if expected_len == 0 {
+                        break;
+                    }
+                    if expected_len == 1 {
+                        let (start, end, expected) = scratch.expected_ranges[0];
+                        let res = self
+                            .db
+                            .get_decoded_expected(&scratch.path_arena[start..end], expected);
+                        PrefetchResults::Single(Some(res))
+                    } else {
+                        let fetched = if expected_len <= 64 {
+                            let mut stack_keys: [(&[u8], H256); 64] = [(&[], H256::zero()); 64];
+                            for (dst, &(start, end, hash)) in stack_keys[..expected_len]
+                                .iter_mut()
+                                .zip(&scratch.expected_ranges)
+                            {
+                                *dst = (&scratch.path_arena[start..end], hash);
+                            }
+                            self.db
+                                .multi_get_decoded_expected_slices(&stack_keys[..expected_len])
+                        } else {
+                            let mut heap_keys: Vec<(&[u8], H256)> =
+                                Vec::with_capacity(expected_len);
+                            for &(start, end, hash) in &scratch.expected_ranges {
+                                heap_keys.push((&scratch.path_arena[start..end], hash));
+                            }
+                            self.db.multi_get_decoded_expected_slices(&heap_keys)
+                        };
+                        if fetched.len() != expected_len {
+                            return Err(TrieError::DbError(anyhow::anyhow!(
+                                "TrieDB::multi_get_decoded_expected returned {} results for {} keys",
+                                fetched.len(),
+                                expected_len
+                            )));
+                        }
+                        PrefetchResults::Batch(fetched.into_iter())
+                    }
+                } else {
+                    collect_prefetch_targets(
+                        &root_node,
+                        paths,
+                        &mut scratch.cur_path,
+                        &mut scratch.path_arena,
+                        &mut scratch.plain_ranges,
+                    );
+                    // Release the extra strong ref to the root before the mutable
+                    // install pass, so `Arc::make_mut` below sees strong count 1 (the
+                    // common single-owner case) and does not clone the resolved path.
+                    drop(root_node);
+                    let expected_len = scratch.plain_ranges.len();
+                    if expected_len == 0 {
+                        break;
+                    }
+                    if expected_len == 1 {
+                        let (start, end) = scratch.plain_ranges[0];
+                        let res = self.db.get_decoded(&scratch.path_arena[start..end]);
+                        PrefetchResults::Single(Some(res))
+                    } else {
+                        let fetched = if expected_len <= 64 {
+                            let mut stack_keys: [&[u8]; 64] = [&[]; 64];
+                            for (dst, &(start, end)) in stack_keys[..expected_len]
+                                .iter_mut()
+                                .zip(&scratch.plain_ranges)
+                            {
+                                *dst = &scratch.path_arena[start..end];
+                            }
+                            self.db
+                                .multi_get_decoded_slices(&stack_keys[..expected_len])
+                        } else {
+                            let mut heap_keys: Vec<&[u8]> = Vec::with_capacity(expected_len);
+                            for &(start, end) in &scratch.plain_ranges {
+                                heap_keys.push(&scratch.path_arena[start..end]);
+                            }
+                            self.db.multi_get_decoded_slices(&heap_keys)
+                        };
+                        if fetched.len() != expected_len {
+                            return Err(TrieError::DbError(anyhow::anyhow!(
+                                "TrieDB::multi_get_decoded returned {} results for {} keys",
+                                fetched.len(),
+                                expected_len
+                            )));
+                        }
+                        PrefetchResults::Batch(fetched.into_iter())
+                    }
+                };
+
+                let NodeRef::Node(root_arc, _) = &mut self.root else {
+                    break;
+                };
+                let root_mut = Arc::make_mut(root_arc);
+                let mut installed = 0usize;
+                install_prefetch_targets(root_mut, 0, paths, &mut results, &mut installed)?;
+                if installed == 0 {
+                    break;
+                }
             }
 
-            let fetched = self.db.multi_get_decoded(&to_fetch);
-            if fetched.len() != to_fetch.len() {
-                return Err(TrieError::DbError(anyhow::anyhow!(
-                    "TrieDB::multi_get_decoded returned {} results for {} keys",
-                    fetched.len(),
-                    to_fetch.len()
-                )));
-            }
-            let mut results = fetched.into_iter();
+            Ok(())
+        })
+    }
 
-            let NodeRef::Node(root_arc, _) = &mut self.root else {
-                break;
-            };
-            let root_mut = Arc::make_mut(root_arc);
-            install_prefetch_targets(root_mut, 0, paths, &mut results)?;
+    /// Appends all unresolved `(path_start, path_end, expected_hash)` BFS frontier targets
+    /// along `sorted_paths` (which must be sorted in ascending lexicographic order) into
+    /// `path_arena` and `out_ranges`, using `cur_path` as scratch space.
+    ///
+    /// If `self.root` is still an unresolved `NodeRef::Hash(NodeHash::Hashed(expected))`,
+    /// emits a single empty root path `""` with `expected`. If `self.root` is empty/inline or
+    /// `sorted_paths` is empty, emits nothing.
+    ///
+    /// Pairs with [`Trie::install_prefetch_nodes`] to support cross-trie level-batched BFS
+    /// prefetching across multiple tries in a single storage `multi_get` per level.
+    pub fn collect_prefetch_targets_into(
+        &self,
+        sorted_paths: &[Nibbles],
+        cur_path: &mut Vec<u8>,
+        path_arena: &mut Vec<u8>,
+        out_ranges: &mut Vec<(usize, usize, H256)>,
+    ) {
+        if sorted_paths.is_empty() {
+            return;
         }
+        match &self.root {
+            NodeRef::Hash(NodeHash::Hashed(expected)) => {
+                let pos = path_arena.len();
+                out_ranges.push((pos, pos, *expected));
+            }
+            NodeRef::Node(root_node, _) => {
+                cur_path.clear();
+                collect_prefetch_targets_expected(
+                    root_node,
+                    sorted_paths,
+                    cur_path,
+                    path_arena,
+                    out_ranges,
+                );
+            }
+            _ => {}
+        }
+    }
 
-        Ok(())
+    /// Installs `nodes` (in the exact order emitted by [`Trie::collect_prefetch_targets_into`]
+    /// for the same `sorted_paths`) hash-preservingly into `self`.
+    ///
+    /// Callers MUST authenticate every `Some(node)` against the `expected_hash` emitted by
+    /// [`Trie::collect_prefetch_targets_into`] before passing it here, because each installed
+    /// node populates `OnceLock::from(hash)` directly without re-hashing.
+    ///
+    /// Returns `Ok(true)` if at least one `NodeRef::Hash` was resolved into a `NodeRef::Node`
+    /// (meaning another BFS level may expose deeper unresolved children), or `Ok(false)` if no
+    /// node was installed (e.g. every fetched target was `None`/absent on disk or `nodes` was
+    /// empty).
+    pub fn install_prefetch_nodes(
+        &mut self,
+        sorted_paths: &[Nibbles],
+        mut nodes: impl ExactSizeIterator<Item = Result<Option<Node>, TrieError>>,
+    ) -> Result<bool, TrieError> {
+        if sorted_paths.is_empty() || nodes.len() == 0 {
+            return Ok(false);
+        }
+        match &mut self.root {
+            NodeRef::Hash(hash @ NodeHash::Hashed(_)) => {
+                let hash = *hash;
+                let decoded = nodes.next().ok_or_else(|| {
+                    TrieError::DbError(anyhow::anyhow!(
+                        "install_prefetch_nodes: missing root result"
+                    ))
+                })??;
+                if let Some(decoded) = decoded {
+                    self.root = NodeRef::Node(Arc::new(decoded), OnceLock::from(hash));
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            }
+            NodeRef::Node(root_arc, _) => {
+                let root_mut = Arc::make_mut(root_arc);
+                let mut installed = 0usize;
+                install_prefetch_targets(root_mut, 0, sorted_paths, &mut nodes, &mut installed)?;
+                Ok(installed > 0)
+            }
+            _ => Ok(false),
+        }
     }
 
     /// Remove a value from the trie given its RLP-encoded path.
@@ -838,6 +1021,7 @@ impl Trie {
     /// Note: This method has a different behavior in regard to non-existent trie root nodes. Normal
     ///   behavior is to return `Err(InconsistentTrie)`, but this method will return
     ///   `Ok(Vec::new())` instead.
+    #[allow(clippy::as_conversions, clippy::indexing_slicing)]
     pub fn get_proof(&self, path: &[u8]) -> Result<Vec<NodeRLP>, TrieError> {
         if self.root.is_valid() {
             let hash = self.root.compute_hash(&NativeCrypto);
@@ -1000,6 +1184,7 @@ impl Trie {
 
         /// Key nibbles a leaf spells. A decoded leaf path ends with the 16
         /// terminator, which is not a key nibble.
+        #[allow(clippy::arithmetic_side_effects)]
         fn leaf_path_len(leaf: &LeafNode) -> usize {
             leaf.partial.len() - usize::from(leaf.partial.is_leaf())
         }
@@ -1023,6 +1208,7 @@ impl Trie {
 
         /// Checks an extension on its own and returns the nibbles left after
         /// its path. Its child is checked to be a branch where it is decoded.
+        #[allow(clippy::arithmetic_side_effects)]
         fn check_extension(ext: &ExtensionNode, remaining: usize) -> Result<usize, TrieError> {
             if ext.prefix.is_empty() {
                 return Err(TrieError::MalformedNode("extension has an empty path"));
@@ -1045,6 +1231,7 @@ impl Trie {
         /// leaves it encoded. Its own children are inline too, since a hash
         /// reference alone takes 33 bytes.
         #[cold]
+        #[allow(clippy::arithmetic_side_effects)]
         fn check_inline(encoded: &NodeHash, remaining: usize) -> Result<bool, TrieError> {
             match Node::decode(encoded.as_ref())? {
                 Node::Leaf(leaf) => {
@@ -1076,6 +1263,7 @@ impl Trie {
             }
         }
 
+        #[allow(clippy::arithmetic_side_effects)]
         fn get_embedded_node_committed(
             all_nodes: &FxHashMap<H256, Node>,
             cur_node: &Node,
@@ -1176,6 +1364,7 @@ impl Trie {
     }
 
     /// Builds an in-memory trie from the given elements and returns its hash
+    #[allow(clippy::unwrap_used)]
     pub fn compute_hash_from_unsorted_iter(
         iter: impl Iterator<Item = (PathRLP, ValueRLP)>,
         crypto: &(impl Crypto + ?Sized),
@@ -1221,6 +1410,7 @@ impl Trie {
             _ => return Ok(vec![]),
         };
 
+        #[allow(clippy::as_conversions, clippy::indexing_slicing)]
         fn get_node_inner(
             db: &dyn TrieDB,
             current_path: Nibbles,
@@ -1263,7 +1453,7 @@ impl Trie {
                     if partial_path.skip_prefix(&extension_node.prefix)
                         && extension_node.child.is_valid()
                     {
-                        let child_path = partial_path.concat(&extension_node.prefix);
+                        let child_path = current_path.concat(&extension_node.prefix);
                         let child_node = extension_node
                             .child
                             .get_node_checked(db, child_path.clone())?
@@ -1337,6 +1527,7 @@ impl Trie {
     /// after syncing operations.
     /// Note: this operation validates the hashes because the iterator uses
     /// get_node_checked. We shouldn't downgrade that to the unchecked version
+    #[allow(clippy::arithmetic_side_effects)]
     pub fn validate(self) -> Result<(), TrieError> {
         let mut expected_count = if self.root.is_valid() { 1 } else { 0 };
         for (_, node) in self.into_iter() {
@@ -1366,6 +1557,7 @@ impl Trie {
     /// Validate the trie structure in parallel by splitting at the root branch node.
     /// Each of the root's 16 subtrees is validated independently using rayon.
     #[cfg(feature = "std")]
+    #[allow(clippy::as_conversions)]
     pub fn validate_parallel(self) -> Result<(), TrieError> {
         use rayon::prelude::*;
 
@@ -1408,6 +1600,7 @@ impl Trie {
 /// match `prefix`. Because `sorted_paths` is lexicographically sorted and every element
 /// already shares the same prefix up to `depth`, matching paths are always contiguous.
 #[inline]
+#[allow(clippy::indexing_slicing)]
 fn matching_prefix_subslice<'a>(
     sorted_paths: &'a [Nibbles],
     depth: usize,
@@ -1425,21 +1618,146 @@ fn matching_prefix_subslice<'a>(
     &rest[..len]
 }
 
+/// Reusable per-thread scratch buffers for [`Trie::prefetch_sorted`].
+///
+/// Always cleared and capacity-capped via an RAII `Drop` guard so neither normal returns
+/// nor panics retain unbounded heap memory on worker threads.
+struct PrefetchScratch {
+    cur_path: Vec<u8>,
+    path_arena: Vec<u8>,
+    plain_ranges: Vec<(usize, usize)>,
+    expected_ranges: Vec<(usize, usize, H256)>,
+}
+
+impl PrefetchScratch {
+    const MAX_CUR_PATH_CAP: usize = 256;
+    const MAX_ARENA_CAP: usize = 32 * 1024;
+    const MAX_RANGES_CAP: usize = 2048;
+
+    const fn new() -> Self {
+        Self {
+            cur_path: Vec::new(),
+            path_arena: Vec::new(),
+            plain_ranges: Vec::new(),
+            expected_ranges: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn clear_level(&mut self) {
+        self.cur_path.clear();
+        self.path_arena.clear();
+        self.plain_ranges.clear();
+        self.expected_ranges.clear();
+    }
+
+    fn reset_and_cap(&mut self) {
+        self.clear_level();
+        if self.cur_path.capacity() > Self::MAX_CUR_PATH_CAP {
+            self.cur_path = Vec::new();
+        }
+        if self.path_arena.capacity() > Self::MAX_ARENA_CAP {
+            self.path_arena = Vec::new();
+        }
+        if self.plain_ranges.capacity() > Self::MAX_RANGES_CAP {
+            self.plain_ranges = Vec::new();
+        }
+        if self.expected_ranges.capacity() > Self::MAX_RANGES_CAP {
+            self.expected_ranges = Vec::new();
+        }
+    }
+}
+
+struct PrefetchScratchGuard<'a>(&'a mut PrefetchScratch);
+
+impl Drop for PrefetchScratchGuard<'_> {
+    fn drop(&mut self) {
+        self.0.reset_and_cap();
+    }
+}
+
+#[cfg(feature = "std")]
+std::thread_local! {
+    static PREFETCH_SCRATCH: core::cell::RefCell<PrefetchScratch> =
+        const { core::cell::RefCell::new(PrefetchScratch::new()) };
+}
+
+#[inline]
+#[allow(clippy::expect_used)]
+fn with_prefetch_scratch<R>(f: impl FnOnce(&mut PrefetchScratch) -> R) -> R {
+    #[cfg(feature = "std")]
+    {
+        let mut f = Some(f);
+        if let Ok(Some(res)) = PREFETCH_SCRATCH.try_with(|cell| {
+            cell.try_borrow_mut().ok().map(|mut borrowed| {
+                let guard = PrefetchScratchGuard(&mut borrowed);
+                let func = f.take().expect("closure invoked once");
+                func(guard.0)
+            })
+        }) {
+            return res;
+        }
+        let mut local = PrefetchScratch::new();
+        let guard = PrefetchScratchGuard(&mut local);
+        let func = f.take().expect("closure invoked once");
+        func(guard.0)
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        let mut local = PrefetchScratch::new();
+        let guard = PrefetchScratchGuard(&mut local);
+        f(guard.0)
+    }
+}
+
+enum PrefetchResults {
+    Single(Option<Result<Option<Node>, TrieError>>),
+    Batch(alloc::vec::IntoIter<Result<Option<Node>, TrieError>>),
+}
+
+impl Iterator for PrefetchResults {
+    type Item = Result<Option<Node>, TrieError>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Single(opt) => opt.take(),
+            Self::Batch(iter) => iter.next(),
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = match self {
+            Self::Single(opt) => usize::from(opt.is_some()),
+            Self::Batch(iter) => iter.len(),
+        };
+        (len, Some(len))
+    }
+}
+
+impl ExactSizeIterator for PrefetchResults {}
+
 /// Immutable BFS-boundary scan used by [`Trie::prefetch_sorted`]: given an
-/// already-resolved node and the sorted slice of keys routed to it, finds every
-/// `NodeRef::Hash` child that lies on the path of at least one of those keys,
-/// stopping the recursion at the first unresolved node in each branch
-/// (already-resolved descendants, if any, are explored further in the same
-/// call). Uses contiguous subslices of `sorted_paths` with zero heap allocations.
+/// already-resolved node and the sorted slice of keys routed to it, records every
+/// `NodeRef::Hash` child path into `path_arena` / `out_ranges`, stopping the recursion
+/// at the first unresolved node in each branch (already-resolved descendants, if any,
+/// are explored further in the same call). Performs zero per-node heap allocations.
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::indexing_slicing
+)]
 fn collect_prefetch_targets(
     node: &Node,
-    path: &Nibbles,
     sorted_paths: &[Nibbles],
-    out: &mut Vec<Nibbles>,
+    cur_path: &mut Vec<u8>,
+    path_arena: &mut Vec<u8>,
+    out_ranges: &mut Vec<(usize, usize)>,
 ) {
     match node {
         Node::Branch(branch) => {
-            let depth = path.len();
+            let depth = cur_path.len();
             let mut idx = sorted_paths.partition_point(|n| n.as_ref().len() <= depth);
             while idx < sorted_paths.len() {
                 let nibble = sorted_paths[idx].as_ref()[depth];
@@ -1448,16 +1766,23 @@ fn collect_prefetch_targets(
                     end += 1;
                 }
                 if nibble < 16 {
-                    let child_path = path.append_new(nibble);
                     match &branch.choices[nibble as usize] {
-                        NodeRef::Hash(NodeHash::Hashed(_)) => out.push(child_path),
+                        NodeRef::Hash(NodeHash::Hashed(_)) => {
+                            let start = path_arena.len();
+                            path_arena.extend_from_slice(cur_path);
+                            path_arena.push(nibble);
+                            out_ranges.push((start, path_arena.len()));
+                        }
                         NodeRef::Node(child, _) => {
+                            cur_path.push(nibble);
                             collect_prefetch_targets(
                                 child,
-                                &child_path,
                                 &sorted_paths[idx..end],
-                                out,
+                                cur_path,
+                                path_arena,
+                                out_ranges,
                             );
+                            cur_path.pop();
                         }
                         // Inline (embedded, no separate disk node) or invalid/empty: nothing to fetch.
                         _ => {}
@@ -1467,23 +1792,108 @@ fn collect_prefetch_targets(
             }
         }
         Node::Extension(ext) => {
-            let matched = matching_prefix_subslice(sorted_paths, path.len(), ext.prefix.as_ref());
+            let matched =
+                matching_prefix_subslice(sorted_paths, cur_path.len(), ext.prefix.as_ref());
             if matched.is_empty() {
                 // No key continues through this prefix: they diverge and will
                 // cause the extension to be restructured on insert; nothing
                 // to prefetch here.
                 return;
             }
-            let child_path = path.concat(&ext.prefix);
             match &ext.child {
-                NodeRef::Hash(NodeHash::Hashed(_)) => out.push(child_path),
+                NodeRef::Hash(NodeHash::Hashed(_)) => {
+                    let start = path_arena.len();
+                    path_arena.extend_from_slice(cur_path);
+                    path_arena.extend_from_slice(ext.prefix.as_ref());
+                    out_ranges.push((start, path_arena.len()));
+                }
                 NodeRef::Node(child, _) => {
-                    collect_prefetch_targets(child, &child_path, matched, out);
+                    let saved_len = cur_path.len();
+                    cur_path.extend_from_slice(ext.prefix.as_ref());
+                    collect_prefetch_targets(child, matched, cur_path, path_arena, out_ranges);
+                    cur_path.truncate(saved_len);
                 }
                 _ => {}
             }
         }
         // Terminal: leaves have no children to prefetch.
+        Node::Leaf(_) => {}
+    }
+}
+
+/// Like [`collect_prefetch_targets`], also recording each unresolved child's expected
+/// `NodeHash::Hashed` for [`TrieDB::multi_get_decoded_expected_slices`].
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::indexing_slicing
+)]
+fn collect_prefetch_targets_expected(
+    node: &Node,
+    sorted_paths: &[Nibbles],
+    cur_path: &mut Vec<u8>,
+    path_arena: &mut Vec<u8>,
+    out_ranges: &mut Vec<(usize, usize, H256)>,
+) {
+    match node {
+        Node::Branch(branch) => {
+            let depth = cur_path.len();
+            let mut idx = sorted_paths.partition_point(|n| n.as_ref().len() <= depth);
+            while idx < sorted_paths.len() {
+                let nibble = sorted_paths[idx].as_ref()[depth];
+                let mut end = idx + 1;
+                while end < sorted_paths.len() && sorted_paths[end].as_ref()[depth] == nibble {
+                    end += 1;
+                }
+                if nibble < 16 {
+                    match &branch.choices[nibble as usize] {
+                        NodeRef::Hash(NodeHash::Hashed(expected)) => {
+                            let start = path_arena.len();
+                            path_arena.extend_from_slice(cur_path);
+                            path_arena.push(nibble);
+                            out_ranges.push((start, path_arena.len(), *expected));
+                        }
+                        NodeRef::Node(child, _) => {
+                            cur_path.push(nibble);
+                            collect_prefetch_targets_expected(
+                                child,
+                                &sorted_paths[idx..end],
+                                cur_path,
+                                path_arena,
+                                out_ranges,
+                            );
+                            cur_path.pop();
+                        }
+                        _ => {}
+                    }
+                }
+                idx = end;
+            }
+        }
+        Node::Extension(ext) => {
+            let matched =
+                matching_prefix_subslice(sorted_paths, cur_path.len(), ext.prefix.as_ref());
+            if matched.is_empty() {
+                return;
+            }
+            match &ext.child {
+                NodeRef::Hash(NodeHash::Hashed(expected)) => {
+                    let start = path_arena.len();
+                    path_arena.extend_from_slice(cur_path);
+                    path_arena.extend_from_slice(ext.prefix.as_ref());
+                    out_ranges.push((start, path_arena.len(), *expected));
+                }
+                NodeRef::Node(child, _) => {
+                    let saved_len = cur_path.len();
+                    cur_path.extend_from_slice(ext.prefix.as_ref());
+                    collect_prefetch_targets_expected(
+                        child, matched, cur_path, path_arena, out_ranges,
+                    );
+                    cur_path.truncate(saved_len);
+                }
+                _ => {}
+            }
+        }
         Node::Leaf(_) => {}
     }
 }
@@ -1495,16 +1905,28 @@ fn collect_prefetch_targets(
 /// hash-preservingly, exactly as `NodeRef::get_node_mut` installs a single
 /// resolved node. On a `None`/empty result the ref is left untouched (absent
 /// path); the subsequent `insert` will create it.
-fn install_prefetch_targets(
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::indexing_slicing
+)]
+fn install_prefetch_targets<I>(
     node: &mut Node,
     depth: usize,
     sorted_paths: &[Nibbles],
-    results: &mut alloc::vec::IntoIter<Result<Option<Node>, TrieError>>,
-) -> Result<(), TrieError> {
+    results: &mut I,
+    installed: &mut usize,
+) -> Result<(), TrieError>
+where
+    I: ExactSizeIterator<Item = Result<Option<Node>, TrieError>>,
+{
+    if results.len() == 0 {
+        return Ok(());
+    }
     match node {
         Node::Branch(branch) => {
             let mut idx = sorted_paths.partition_point(|n| n.as_ref().len() <= depth);
-            while idx < sorted_paths.len() {
+            while idx < sorted_paths.len() && results.len() > 0 {
                 let nibble = sorted_paths[idx].as_ref()[depth];
                 let mut end = idx + 1;
                 while end < sorted_paths.len() && sorted_paths[end].as_ref()[depth] == nibble {
@@ -1522,6 +1944,7 @@ fn install_prefetch_targets(
                             })??;
                             if let Some(decoded) = decoded {
                                 *slot = NodeRef::Node(Arc::new(decoded), OnceLock::from(hash));
+                                *installed += 1;
                             }
                         }
                         NodeRef::Node(child, _) => {
@@ -1531,6 +1954,7 @@ fn install_prefetch_targets(
                                 depth + 1,
                                 &sorted_paths[idx..end],
                                 results,
+                                installed,
                             )?;
                         }
                         _ => {}
@@ -1556,11 +1980,12 @@ fn install_prefetch_targets(
                     })??;
                     if let Some(decoded) = decoded {
                         *slot = NodeRef::Node(Arc::new(decoded), OnceLock::from(hash));
+                        *installed += 1;
                     }
                 }
                 NodeRef::Node(child, _) => {
                     let child_mut = Arc::make_mut(child);
-                    install_prefetch_targets(child_mut, next_depth, matched, results)?;
+                    install_prefetch_targets(child_mut, next_depth, matched, results, installed)?;
                 }
                 _ => {}
             }
@@ -1573,6 +1998,7 @@ fn install_prefetch_targets(
 /// Validate a subtree rooted at `start_ref`, checking that all referenced nodes exist
 /// and their hashes match.
 #[cfg(feature = "std")]
+#[allow(clippy::arithmetic_side_effects, clippy::as_conversions)]
 fn validate_subtree(
     db: &dyn TrieDB,
     start_path: Nibbles,
@@ -2078,5 +2504,170 @@ mod tests {
             deferred.estimated_bytes_bounded(deep_root_self.saturating_sub(1)),
             None
         );
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn prefetch_sorted_single_target_batch_spill_and_scratch_panic_safety() {
+        use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        struct CountingDb {
+            inner: InMemoryTrieDB,
+            single_calls: AtomicUsize,
+            batch_calls: AtomicUsize,
+            max_batch_len: AtomicUsize,
+            fail_reads: AtomicBool,
+            panic_on_batch: bool,
+        }
+
+        impl TrieDB for CountingDb {
+            fn get(&self, key: Nibbles) -> Result<Option<Vec<u8>>, TrieError> {
+                assert!(
+                    !self.fail_reads.load(Ordering::Relaxed),
+                    "unexpected backend fallback via get()"
+                );
+                self.inner.get(key)
+            }
+            fn get_decoded(&self, key: &[u8]) -> Result<Option<Node>, TrieError> {
+                assert!(
+                    !self.fail_reads.load(Ordering::Relaxed),
+                    "unexpected backend fallback via get_decoded()"
+                );
+                self.single_calls.fetch_add(1, Ordering::Relaxed);
+                self.inner.get_decoded(key)
+            }
+            fn multi_get_decoded_slices(
+                &self,
+                keys: &[&[u8]],
+            ) -> Vec<Result<Option<Node>, TrieError>> {
+                assert!(
+                    !self.fail_reads.load(Ordering::Relaxed),
+                    "unexpected backend fallback via multi_get_decoded_slices()"
+                );
+                self.batch_calls.fetch_add(1, Ordering::Relaxed);
+                self.max_batch_len.fetch_max(keys.len(), Ordering::Relaxed);
+                if self.panic_on_batch {
+                    panic!("simulated backend panic inside multi_get_decoded_slices");
+                }
+                keys.iter().map(|k| self.inner.get_decoded(k)).collect()
+            }
+            fn put_batch(&self, key_values: Vec<(Nibbles, Vec<u8>)>) -> Result<(), TrieError> {
+                self.inner.put_batch(key_values)
+            }
+        }
+
+        // Build a trie with 96 distinct keys across all 16 root buckets (6 second-nibble children
+        // per bucket) so level-2 prefetch spills past the 64-entry stack batch limit.
+        let map = Arc::new(std::sync::Mutex::new(BTreeMap::new()));
+        let mut seed_trie = Trie::new(Box::new(InMemoryTrieDB::new(Arc::clone(&map))));
+        let mut all_paths = Vec::new();
+        let mut expected_entries = Vec::new();
+        for i in 0u16..96 {
+            let mut key = [0u8; 32];
+            key[0] = ((i % 16) << 4) as u8 | ((i / 16) as u8 & 0x0f);
+            key[1] = (i.wrapping_mul(37)) as u8;
+            key[31] = (i as u8).wrapping_mul(13);
+            let value = vec![i as u8; 40];
+            seed_trie.insert(key.to_vec(), value.clone()).unwrap();
+            all_paths.push(Nibbles::from_bytes(&key));
+            expected_entries.push((key, value));
+        }
+        all_paths.sort_unstable();
+        let nodes = seed_trie.commit_without_storing_sequential(&NativeCrypto);
+        InMemoryTrieDB::new(Arc::clone(&map))
+            .put_batch(nodes)
+            .unwrap();
+        let root_hash = seed_trie.hash_no_commit_sequential(&NativeCrypto);
+
+        // 1. Single-key prefetch must use `get_decoded` (0 batch calls) and resolve cleanly.
+        let single_db = Arc::new(CountingDb {
+            inner: InMemoryTrieDB::new(Arc::clone(&map)),
+            single_calls: AtomicUsize::new(0),
+            batch_calls: AtomicUsize::new(0),
+            max_batch_len: AtomicUsize::new(0),
+            fail_reads: AtomicBool::new(false),
+            panic_on_batch: false,
+        });
+        struct ArcDb(Arc<CountingDb>);
+        impl TrieDB for ArcDb {
+            fn get(&self, key: Nibbles) -> Result<Option<Vec<u8>>, TrieError> {
+                self.0.get(key)
+            }
+            fn get_decoded(&self, key: &[u8]) -> Result<Option<Node>, TrieError> {
+                self.0.get_decoded(key)
+            }
+            fn multi_get_decoded_slices(
+                &self,
+                keys: &[&[u8]],
+            ) -> Vec<Result<Option<Node>, TrieError>> {
+                self.0.multi_get_decoded_slices(keys)
+            }
+            fn put_batch(&self, key_values: Vec<(Nibbles, Vec<u8>)>) -> Result<(), TrieError> {
+                self.0.put_batch(key_values)
+            }
+        }
+
+        let mut single_trie = Trie::open(Box::new(ArcDb(Arc::clone(&single_db))), root_hash);
+        single_trie.prefetch_sorted(&all_paths[..1]).unwrap();
+        assert!(single_db.single_calls.load(Ordering::Relaxed) >= 2);
+        assert_eq!(single_db.batch_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(single_trie.hash_no_commit(&NativeCrypto), root_hash);
+
+        // 2. Full 96-key prefetch must spill past the 64-entry stack batch limit and install
+        // every fetched node so all 96 distinct values read back with backend fallback disabled.
+        let batch_db = Arc::new(CountingDb {
+            inner: InMemoryTrieDB::new(Arc::clone(&map)),
+            single_calls: AtomicUsize::new(0),
+            batch_calls: AtomicUsize::new(0),
+            max_batch_len: AtomicUsize::new(0),
+            fail_reads: AtomicBool::new(false),
+            panic_on_batch: false,
+        });
+        let mut batch_trie = Trie::open(Box::new(ArcDb(Arc::clone(&batch_db))), root_hash);
+        batch_trie.prefetch_sorted(&all_paths).unwrap();
+        assert!(batch_db.batch_calls.load(Ordering::Relaxed) >= 1);
+        assert!(
+            batch_db.max_batch_len.load(Ordering::Relaxed) > 64,
+            "expected >64 spill batch, got max_batch_len={}",
+            batch_db.max_batch_len.load(Ordering::Relaxed)
+        );
+        batch_db.fail_reads.store(true, Ordering::Relaxed);
+        for (key, expected_value) in &expected_entries {
+            assert_eq!(
+                batch_trie.get(key).unwrap().as_deref(),
+                Some(expected_value.as_slice())
+            );
+        }
+        assert_eq!(batch_trie.hash_no_commit(&NativeCrypto), root_hash);
+
+        // 3. Panic inside backend must unwind through `PrefetchScratchGuard::drop` and leave
+        // thread-local scratch cleanly cleared and usable by subsequent calls.
+        let panic_db = Arc::new(CountingDb {
+            inner: InMemoryTrieDB::new(Arc::clone(&map)),
+            single_calls: AtomicUsize::new(0),
+            batch_calls: AtomicUsize::new(0),
+            max_batch_len: AtomicUsize::new(0),
+            fail_reads: AtomicBool::new(false),
+            panic_on_batch: true,
+        });
+        let mut panic_trie = Trie::open(Box::new(ArcDb(Arc::clone(&panic_db))), root_hash);
+        let caught = catch_unwind(AssertUnwindSafe(|| {
+            let _ = panic_trie.prefetch_sorted(&all_paths);
+        }));
+        assert!(caught.is_err());
+
+        // Subsequent prefetch on the same thread succeeds with clean scratch.
+        batch_db.fail_reads.store(false, Ordering::Relaxed);
+        let mut after_panic = Trie::open(Box::new(ArcDb(Arc::clone(&batch_db))), root_hash);
+        after_panic.prefetch_sorted(&all_paths).unwrap();
+        batch_db.fail_reads.store(true, Ordering::Relaxed);
+        for (key, expected_value) in &expected_entries {
+            assert_eq!(
+                after_panic.get(key).unwrap().as_deref(),
+                Some(expected_value.as_slice())
+            );
+        }
+        assert_eq!(after_panic.hash_no_commit(&NativeCrypto), root_hash);
     }
 }

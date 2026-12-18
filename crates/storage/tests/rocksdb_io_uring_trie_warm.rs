@@ -127,9 +127,12 @@ fn trie_warming_opens_bounded_worker_io_uring_rings_in_fresh_process() {
         after > before,
         "cold 2-key trie warming opened no worker io_uring rings (before={before}, after={after}); expected registered shard-read batched MultiGet to use io_uring"
     );
-    let max_workers = ethrex_common::utils::effective_fast_cpus()
-        .saturating_mul(3)
-        .clamp(16, 32);
+    let fast_cpus = ethrex_common::utils::effective_fast_cpus();
+    let max_workers = if fast_cpus <= 6 {
+        fast_cpus.saturating_add(4).clamp(6, 10)
+    } else {
+        fast_cpus.saturating_mul(3).clamp(16, 32)
+    };
     let opened = after - before;
     assert!(
         opened <= max_workers,

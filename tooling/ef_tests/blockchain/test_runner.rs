@@ -8,6 +8,7 @@ use ethrex_blockchain::{
     Blockchain,
     error::{ChainError, InvalidBlockError},
     fork_choice::apply_fork_choice,
+    vm::StoreVmDatabase,
 };
 use ethrex_common::types::block_access_list::{AccountChanges, BlockAccessList, SlotChange};
 use ethrex_common::types::block_execution_witness::ExecutionWitness;
@@ -15,7 +16,7 @@ use ethrex_common::types::block_execution_witness::ExecutionWitness;
 use ethrex_common::types::block_execution_witness::RpcExecutionWitness;
 use ethrex_common::{
     H256,
-    constants::EMPTY_KECCAK_HASH,
+    constants::{EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH},
     types::{
         Account as CoreAccount, Block as CoreBlock, BlockHeader as CoreBlockHeader,
         InvalidBlockHeaderError,
@@ -25,8 +26,8 @@ use ethrex_common::{
 use ethrex_rlp::decode::RLPDecode;
 use ethrex_rlp::encode::RLPEncode;
 use ethrex_rlp::structs::Encoder;
-use ethrex_storage::{EngineType, FlatStateCacheBudget, Store};
-use ethrex_vm::EvmError;
+use ethrex_storage::{EngineType, FlatStateCacheBudget, Store, integrity::IntegrityOptions};
+use ethrex_vm::{EvmError, VmDatabase};
 use regex::Regex;
 
 thread_local! {
@@ -57,6 +58,87 @@ pub const SKIPPED_TESTS: &[&str] = &[
     "createBlobhashTx",
 ];
 
+/// Which state read paths a fixture's store exercises.
+///
+/// A node reads state through its layer cache and then the flat key-value tables,
+/// which the flat key-value generator builds from the trie. Until the generator
+/// reaches a key (its frontier), reads of that key walk the trie instead. The modes
+/// pick where the generator is when the fixture's first block runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StoreMode {
+    /// The generator never runs, so every read walks the trie. No running node reads
+    /// state this way once generation has finished.
+    Trie,
+    /// The generator has finished, as on a node that synced or that generated its
+    /// tables at startup: reads go through the layer cache and the flat tables.
+    #[default]
+    Flat,
+    /// The generator stopped part-way, at the median genesis account, as on a node that
+    /// is still generating: account reads up to the frontier take the flat tables, and
+    /// the accounts past it walk the trie. Storage reads walk the trie throughout, since
+    /// the node trusts the flat storage rows only once generation has finished.
+    FlatPartial,
+    /// As [`StoreMode::Flat`], and every block's layer is committed to disk once the
+    /// next block is canonical, so reads cross from the layer cache to the flat
+    /// tables that commits write, not only to the ones the generator wrote.
+    FlatCommit,
+}
+
+impl StoreMode {
+    /// Every mode, in the order the CI runs them.
+    pub const ALL: [StoreMode; 4] = [
+        StoreMode::Flat,
+        StoreMode::FlatPartial,
+        StoreMode::FlatCommit,
+        StoreMode::Trie,
+    ];
+
+    /// The environment variable that selects the mode of the `all` test.
+    pub const ENV: &'static str = "EF_TESTS_STORE_MODE";
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            StoreMode::Trie => "trie",
+            StoreMode::Flat => "flat",
+            StoreMode::FlatPartial => "flat-partial",
+            StoreMode::FlatCommit => "flat-commit",
+        }
+    }
+
+    /// The mode [`StoreMode::ENV`] names, or the default when it is unset. Panics on
+    /// a value that names no mode, so a typo cannot run the default instead.
+    pub fn from_env() -> StoreMode {
+        match std::env::var(Self::ENV) {
+            Ok(value) => value.parse().unwrap_or_else(|e| panic!("{e}")),
+            Err(std::env::VarError::NotPresent) => StoreMode::default(),
+            Err(e) => panic!("{}: {e}", Self::ENV),
+        }
+    }
+}
+
+impl std::fmt::Display for StoreMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+impl std::str::FromStr for StoreMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|mode| mode.name() == s)
+            .ok_or_else(|| {
+                let names: Vec<_> = Self::ALL.iter().map(|m| m.name()).collect();
+                format!(
+                    "unknown store mode {s:?}, expected one of {}",
+                    names.join(", ")
+                )
+            })
+    }
+}
+
 /// How a fixture's blocks are executed.
 #[derive(Debug, Clone, Copy)]
 pub struct RunOptions {
@@ -78,6 +160,8 @@ pub struct RunOptions {
     /// Run blocks with a flat state cache of this budget kept across the fixture's blocks,
     /// instead of the in-memory store's default of none. See [`flat_state_cache_from_env`].
     pub flat_state_cache: Option<FlatStateCacheBudget>,
+    /// Which state read paths the fixture's store exercises.
+    pub store_mode: StoreMode,
 }
 
 impl Default for RunOptions {
@@ -88,6 +172,7 @@ impl Default for RunOptions {
             precompile_cache: true,
             check_exception_names: true,
             flat_state_cache: None,
+            store_mode: StoreMode::default(),
         }
     }
 }
@@ -206,6 +291,7 @@ pub fn parse_and_execute(
     let tests = parse_tests(path);
     let options = RunOptions {
         flat_state_cache: flat_state_cache_from_env(),
+        store_mode: StoreMode::from_env(),
         ..RunOptions::default()
     };
 
@@ -282,7 +368,7 @@ pub async fn run_ef_test(
         return Err("Decoded genesis header does not match expected header".to_string());
     }
 
-    let store = build_store_for_test(test).await;
+    let store = build_store_for_test_with_mode(test, options.store_mode).await;
 
     // Check world_state
     check_prestate_against_db(test_key, test, &store);
@@ -349,19 +435,31 @@ pub async fn run_ef_test(
             });
             if has_fixture_witness {
                 run_stateless_from_fixture(test, test_key).await?;
-                check_witness_generation_against_fixture(&blockchain, test, test_key).await?;
+                check_witness_generation_against_fixture(
+                    &blockchain,
+                    test,
+                    test_key,
+                    options.store_mode,
+                )
+                .await?;
+                recheck_with_head_committed(test_key, test, &store, options.store_mode).await;
                 return Ok(());
             }
         }
-        re_run_stateless(blockchain, test, test_key).await?;
+        if witnesses_regenerable(test, &store, options.store_mode) {
+            re_run_stateless(blockchain, test, test_key).await?;
+        }
     };
 
+    // Last: committing the head replaces the parent states the stateless checks above
+    // regenerate their witnesses from.
+    recheck_with_head_committed(test_key, test, &store, options.store_mode).await;
     Ok(())
 }
 
 /// With a flat state cache, checks after a fixture's blocks that the cache followed them
 /// and holds the store's values. A fixture with a block it expects to import must leave
-/// the cache at a block the store has (so blocks were applied to it, not skipped), and
+/// the cache at a block the store has (`run` checks each block was applied), and
 /// every account and storage slot the cache holds must equal the store's at that block.
 /// The fixture's own post-state check reads through the store, so without this a cache
 /// that was never attached, or held a stale entry no later block read, would go unseen.
@@ -480,6 +578,8 @@ async fn run(
             delivered_access_list(block_fixture.block_access_list(), &block)
         };
 
+        let cache_tip_before = flat_state_cache_tip(blockchain, options);
+
         // Attempt to add the block as the head of the chain
         let chain_result = blockchain.add_block_pipeline(block.clone(), bal);
 
@@ -517,17 +617,212 @@ async fn run(
                         block_fixture.expect_exception.clone()
                     ));
                 }
+                check_flat_state_cache_applied(
+                    test_key,
+                    index,
+                    blockchain,
+                    cache_tip_before,
+                    &block,
+                )?;
                 // Advance fork choice to the new head
                 apply_fork_choice(store, hash, hash, hash, None)
                     .await
                     .unwrap();
+                settle_forkchoice(store, options.store_mode).await;
             }
         }
     }
 
     // Final post-state verification
+    assert_committed_below_head(test_key, store, options.store_mode).await;
     check_poststate_against_db(test_key, test, store).await;
     Ok(())
+}
+
+/// With a flat state cache, its tip once it has applied every queued block: `None` when
+/// the run has no cache, `Some(None)` when the cache has no tip yet.
+fn flat_state_cache_tip(blockchain: &Blockchain, options: &RunOptions) -> Option<Option<H256>> {
+    options.flat_state_cache.is_some().then(|| {
+        let cache = blockchain.flat_state_cache();
+        cache.settle();
+        cache.tip()
+    })
+}
+
+/// Checks that an imported `block` that extends the flat state cache's tip (or is the
+/// first block the cache sees) was applied to it and is its tip. The cache adopts a
+/// block's parent when it attaches, so without this a cache that never applied a block
+/// would still end at a stored block. A block on another branch may run on a read-only
+/// overlay and leave the tip where it was, so only extensions are checked. The cache also
+/// drops a single block's changes past its 32 MiB queue cap; fixture blocks are far below
+/// it, and the error names it should one ever reach it.
+fn check_flat_state_cache_applied(
+    test_key: &str,
+    index: usize,
+    blockchain: &Blockchain,
+    tip_before: Option<Option<H256>>,
+    block: &CoreBlock,
+) -> Result<(), String> {
+    let Some(tip_before) = tip_before else {
+        return Ok(());
+    };
+    if tip_before.is_some_and(|tip| tip != block.header.parent_hash) {
+        return Ok(());
+    }
+    let cache = blockchain.flat_state_cache();
+    cache.settle();
+    let tip_after = cache.tip();
+    let hash = block.hash();
+    if tip_after != Some(hash) {
+        return Err(format!(
+            "{test_key}: block {index} ({hash:#x}) extends the flat state cache's tip \
+             {tip_before:?} but the cache is at {tip_after:?} after importing it, so the block \
+             was not applied to the cache (or its changes exceeded the cache's queue cap)"
+        ));
+    }
+    Ok(())
+}
+
+/// In [`StoreMode::FlatCommit`], waits until the persist worker has committed the layer
+/// the forkchoice update made committable, so the next block and the post-state check
+/// read the flat rows that commit wrote. The forkchoice update only queues the commit.
+///
+/// A fixture with an empty genesis has no flat tables to generate at setup; its first
+/// commit wakes the generator, which builds them from that state. Wait for it too, so
+/// the later blocks read the flat tables rather than racing the generator.
+async fn settle_forkchoice(store: &Store, mode: StoreMode) {
+    if mode != StoreMode::FlatCommit {
+        return;
+    }
+    store
+        .wait_for_persistence_idle()
+        .await
+        .expect("Failed to wait for the persist worker");
+    let committed = store
+        .disk_state_root_for_test()
+        .expect("Failed to read the disk state root")
+        != *EMPTY_TRIE_HASH;
+    if committed {
+        wait_for_flat_tables(store).await;
+    }
+}
+
+/// In [`StoreMode::FlatCommit`], panics unless the state on disk is the state of the
+/// block [`FLAT_COMMIT_THRESHOLD`] below the head, so the post-state check reads the
+/// head's layer over committed flat rows rather than layers all the way down.
+async fn assert_committed_below_head(test_key: &str, store: &Store, mode: StoreMode) {
+    if mode != StoreMode::FlatCommit {
+        return;
+    }
+    let head = store
+        .get_latest_block_number()
+        .expect("Failed to read the head number");
+    let Some(below) = head.checked_sub(FLAT_COMMIT_THRESHOLD as u64) else {
+        return;
+    };
+    let expected = store
+        .get_block_header(below)
+        .expect("Failed to read a canonical header")
+        .expect("a canonical header below the head")
+        .state_root;
+    let on_disk = store
+        .disk_state_root_for_test()
+        .expect("Failed to read the state root on disk");
+    assert_eq!(
+        on_disk, expected,
+        "{test_key}: a flat-commit store's disk is not at block {below}'s state"
+    );
+}
+
+/// Whether the stateless checks can regenerate the fixture's witnesses from the store.
+/// Generating a block's witness re-executes it on its parent's state, which
+/// [`StoreMode::FlatCommit`] may have committed past; the other modes keep every
+/// fixture state. A flat-commit fixture whose parent states are all still there (a
+/// single block on its genesis, say) runs the checks as in any mode.
+fn witnesses_regenerable(test: &TestUnit, store: &Store, mode: StoreMode) -> bool {
+    if mode != StoreMode::FlatCommit {
+        return true;
+    }
+    test.blocks
+        .iter()
+        .filter(|block_fixture| block_fixture.expect_exception.is_none())
+        .filter_map(|block_fixture| block_fixture.block())
+        .all(|block| {
+            parent_state_available(store, block.block_header.parent_hash)
+                .expect("Failed to read a parent state")
+        })
+}
+
+/// Whether the store still holds the state of the block `parent_hash`.
+fn parent_state_available(store: &Store, parent_hash: H256) -> Result<bool, String> {
+    let Some(parent) = store
+        .get_block_header_by_hash(parent_hash)
+        .map_err(|e| format!("reading parent header {parent_hash:#x}: {e}"))?
+    else {
+        return Ok(false);
+    };
+    store
+        .has_state_root(parent.state_root)
+        .map_err(|e| format!("reading parent state {:#x}: {e}", parent.state_root))
+}
+
+/// In [`StoreMode::FlatCommit`], commits the head's layer too and checks the post-state
+/// again, now read from disk alone. The check above reads through the head's layer,
+/// which answers for whatever the head changed (a storage wipe in the last block
+/// included), so only this one sees the flat rows the head's commit leaves.
+///
+/// The post-state check reads only the slots the fixture names, so it also runs the
+/// store's integrity check over the committed state: every flat row must match a trie
+/// leaf, which catches a row a wipe left behind for a slot written during the fixture.
+async fn recheck_with_head_committed(
+    test_key: &str,
+    test: &TestUnit,
+    store: &Store,
+    mode: StoreMode,
+) {
+    if mode != StoreMode::FlatCommit {
+        return;
+    }
+    let head = store
+        .get_latest_block_number()
+        .expect("Failed to read the head number");
+    let head_root = store
+        .get_block_header(head)
+        .expect("Failed to read the head header")
+        .expect("the head header is stored")
+        .state_root;
+    let on_disk = store
+        .disk_state_root_for_test()
+        .expect("Failed to read the state root on disk");
+    if on_disk != head_root {
+        store
+            .commit_state_root_to_disk(head_root)
+            .await
+            .unwrap_or_else(|e| panic!("{test_key}: committing the head's layer failed: {e:?}"));
+    }
+    if head_root == *EMPTY_TRIE_HASH {
+        return;
+    }
+    // On an empty genesis the head's commit may be the first, which wakes the generator.
+    wait_for_flat_tables(store).await;
+    let report = store
+        .check_integrity(&IntegrityOptions {
+            chain: false,
+            workers: 1,
+            progress_interval: None,
+            ..Default::default()
+        })
+        .unwrap_or_else(|e| panic!("{test_key}: the integrity check failed to run: {e:?}"));
+    assert!(
+        report.is_consistent(),
+        "{test_key}: the committed state is inconsistent: {:?}",
+        report.problems
+    );
+    assert_eq!(
+        report.stats.leftover_flat_storage, 0,
+        "{test_key}: flat storage rows outlive their account's storage"
+    );
+    check_poststate_against_db(test_key, test, store).await;
 }
 
 /// Tracing target of the event the runner emits when it drops a delivered access
@@ -620,12 +915,12 @@ async fn run_two_pass_parallel(
     options: &RunOptions,
 ) -> Result<(), String> {
     // ---- Pass 1: sequential, collect BALs ----
-    let store1 = build_store_for_test(test).await;
+    let store1 = build_store_for_test_with_mode(test, options.store_mode).await;
     let blockchain1 = fixture_blockchain(store1.clone(), options);
 
     let mut bals: Vec<Arc<BlockAccessList>> = Vec::with_capacity(test.blocks.len());
 
-    for block_fixture in test.blocks.iter() {
+    for (index, block_fixture) in test.blocks.iter().enumerate() {
         // Skip fixtures that expect an exception — the normal run() already verified them.
         if block_fixture.expect_exception.is_some() {
             return Ok(());
@@ -634,15 +929,18 @@ async fn run_two_pass_parallel(
         let block: CoreBlock = block_fixture.block().unwrap().clone().into();
         let hash = block.hash();
 
+        let tip_before = flat_state_cache_tip(&blockchain1, options);
         let produced_bal = blockchain1
-            .add_block_pipeline_bal(block, None)
+            .add_block_pipeline_bal(block.clone(), None)
             .map_err(|e| format!("Two-pass pass-1 failed for test {test_key}: {e:?}"))?;
+        check_flat_state_cache_applied(test_key, index, &blockchain1, tip_before, &block)?;
 
         apply_fork_choice(&store1, hash, hash, hash, None)
             .await
             .map_err(|e| {
                 format!("Two-pass pass-1 fork choice failed for test {test_key}: {e:?}")
             })?;
+        settle_forkchoice(&store1, options.store_mode).await;
 
         // If execution produced no BAL (non-Amsterdam block in a transition test), skip pass 2.
         match produced_bal {
@@ -652,26 +950,34 @@ async fn run_two_pass_parallel(
     }
 
     // ---- Pass 2: parallel (BAL-driven), verify post-state ----
-    let store2 = build_store_for_test(test).await;
+    let store2 = build_store_for_test_with_mode(test, options.store_mode).await;
     let blockchain2 = fixture_blockchain(store2.clone(), options);
 
-    for (block_fixture, bal) in test.blocks.iter().zip(bals.iter()) {
+    for (index, (block_fixture, bal)) in test.blocks.iter().zip(bals.iter()).enumerate() {
         let block: CoreBlock = block_fixture.block().unwrap().clone().into();
         let hash = block.hash();
 
+        let tip_before = flat_state_cache_tip(&blockchain2, options);
         blockchain2
-            .add_block_pipeline(block, Some(Arc::clone(bal)))
+            .add_block_pipeline(block.clone(), Some(Arc::clone(bal)))
             .map_err(|e| format!("Two-pass pass-2 (parallel) failed for test {test_key}: {e:?}"))?;
+        check_flat_state_cache_applied(test_key, index, &blockchain2, tip_before, &block)?;
 
         apply_fork_choice(&store2, hash, hash, hash, None)
             .await
             .map_err(|e| {
                 format!("Two-pass pass-2 fork choice failed for test {test_key}: {e:?}")
             })?;
+        settle_forkchoice(&store2, options.store_mode).await;
     }
 
     // Verify post-state matches expected
+    assert_committed_below_head(test_key, &store2, options.store_mode).await;
     check_poststate_against_db(test_key, test, &store2).await;
+    if options.flat_state_cache.is_some() {
+        check_flat_state_cache(test_key, test, &blockchain2, &store2)?;
+    }
+    recheck_with_head_committed(test_key, test, &store2, options.store_mode).await;
     Ok(())
 }
 
@@ -883,16 +1189,147 @@ fn parse_json_file(path: &Path) -> HashMap<String, TestUnit> {
     serde_json::from_str(&s).expect("Unable to parse JSON")
 }
 
-/// Creates a new in-memory store and adds the genesis state.
+/// Creates a new in-memory store, adds the genesis state and sets up its flat
+/// key-value tables as [`StoreMode::default`] says.
 pub async fn build_store_for_test(test: &TestUnit) -> Store {
+    build_store_for_test_with_mode(test, StoreMode::default()).await
+}
+
+/// Creates a new in-memory store, adds the genesis state and sets up its flat
+/// key-value tables as `mode` says. Panics if the store does not end up in that
+/// state, so a mode cannot quietly fall back to trie reads.
+pub async fn build_store_for_test_with_mode(test: &TestUnit, mode: StoreMode) -> Store {
+    build_store_from_genesis(test.get_genesis(), mode).await
+}
+
+/// Creates a new in-memory store holding `genesis`, with its flat key-value tables
+/// set up as `mode` says. See [`build_store_for_test_with_mode`].
+pub async fn build_store_from_genesis(
+    genesis: ethrex_common::types::Genesis,
+    mode: StoreMode,
+) -> Store {
     let mut store =
         Store::new("store.db", EngineType::InMemory).expect("Failed to build DB for testing");
-    let genesis = test.get_genesis();
+    let partial_frontier = (mode == StoreMode::FlatPartial).then(|| genesis_frontier(&genesis));
+    // The generator needs a state root to start from and an empty state has none, so
+    // it does not run on a node whose genesis allocates nothing either: such a
+    // fixture's blocks read the trie whatever the mode.
+    let empty_state = genesis.alloc.is_empty();
     store
         .add_initial_state(genesis)
         .await
         .expect("Failed to add genesis state");
+    if mode == StoreMode::FlatCommit {
+        store
+            .set_commit_threshold_for_test(FLAT_COMMIT_THRESHOLD)
+            .expect("Failed to set the commit threshold");
+    }
+    if mode == StoreMode::Trie {
+        // A trie-mode store never commits a layer. Every commit resumes the flat key-value
+        // generator, so a fixture long enough to reach the in-memory commit threshold
+        // would otherwise start building the tables under its own blocks.
+        store
+            .set_commit_threshold_for_test(usize::MAX)
+            .expect("Failed to set the commit threshold");
+    }
+    if mode == StoreMode::Trie || empty_state {
+        assert_store_mode(&store, StoreMode::Trie);
+        return store;
+    }
+    generate_flat_tables(&store).await;
+    if let Some(frontier) = partial_frontier {
+        store
+            .rewind_flatkeyvalue_frontier_for_test(&frontier)
+            .expect("Failed to rewind the flat key-value frontier");
+    }
+    assert_store_mode(&store, mode);
     store
+}
+
+/// How many blocks below the head a [`StoreMode::FlatCommit`] layer is committed to
+/// disk at. With 1, the parent of every block is on disk and the block's own layer
+/// is in memory, so each block reads through one layer into the committed state.
+///
+/// A block built on an ancestor below the committed one would find no state to
+/// extend in this mode, as one built more than the node's own threshold below the
+/// head does on a node. No fixture in the suite has one; every mode runs all of it.
+pub const FLAT_COMMIT_THRESHOLD: usize = 1;
+
+/// Runs the node's flat key-value generator over the genesis state and waits for
+/// it to finish, as a node started in full sync mode does before importing blocks.
+async fn generate_flat_tables(store: &Store) {
+    store
+        .generate_flatkeyvalue()
+        .expect("Failed to start the flat key-value generator");
+    wait_for_flat_tables(store).await;
+}
+
+/// Waits until the read paths trust the flat tables: for accounts and, through the
+/// wipe-clean flag, for storage slots.
+async fn wait_for_flat_tables(store: &Store) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    // The in-memory flags, not the durable marker: the generator raises them last,
+    // after it has published its final frontier to the read paths.
+    while !store.flatkeyvalue_reads_complete_for_test() || !store.storage_flat_reads_wipe_safe() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "flat key-value generation did not finish within 60s"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+}
+
+/// The frontier a [`StoreMode::FlatPartial`] store is rewound to: the leaf path of the
+/// median genesis account in hashed order, as the generator records it when it stops
+/// right after writing that account (64 nibbles and the leaf terminator). The accounts
+/// up to and including it are read through the flat tables, and the accounts after it
+/// walk the trie. Storage walks the trie in every account until generation finishes.
+pub fn genesis_frontier(genesis: &ethrex_common::types::Genesis) -> Vec<u8> {
+    let mut hashes: Vec<H256> = genesis.alloc.keys().map(|a| keccak(a.as_bytes())).collect();
+    hashes.sort_unstable();
+    let median = hashes.get(hashes.len() / 2).copied().unwrap_or_default();
+    account_leaf_path(median)
+}
+
+/// The path the generator writes an account's flat row at: its hashed address in
+/// nibbles, then the leaf terminator.
+fn account_leaf_path(hashed_address: H256) -> Vec<u8> {
+    let mut path: Vec<u8> = hashed_address
+        .as_bytes()
+        .iter()
+        .flat_map(|b| [b >> 4, b & 0x0f])
+        .collect();
+    path.push(16);
+    path
+}
+
+/// Panics unless the store's flat key-value tables are in the state `mode` sets up.
+pub fn assert_store_mode(store: &Store, mode: StoreMode) {
+    let durable = store
+        .flatkeyvalue_fully_generated()
+        .expect("Failed to read the flat key-value marker");
+    let in_memory = store.flatkeyvalue_reads_complete_for_test();
+    let frontier = store
+        .last_written()
+        .expect("Failed to read the flat key-value frontier");
+    match mode {
+        StoreMode::Trie => assert!(
+            !durable && !in_memory && frontier.iter().all(|&b| b == 0),
+            "a trie-mode store has flat tables (frontier {frontier:?})"
+        ),
+        StoreMode::Flat | StoreMode::FlatCommit => assert!(
+            durable && in_memory && frontier.iter().all(|&b| b == 0xff),
+            "a {mode} store's flat tables are not complete (frontier {frontier:?})"
+        ),
+        StoreMode::FlatPartial => assert!(
+            !durable
+                && !in_memory
+                && frontier.len() == 65
+                && frontier[..64].iter().all(|&b| b < 16)
+                && frontier[64] == 16,
+            "a {mode} store's frontier is not part-way (frontier {frontier:?})"
+        ),
+    }
 }
 
 /// Builds the blocks and a self-generated execution witness for a blockchain
@@ -1037,6 +1474,9 @@ async fn check_poststate_against_db(test_key: &str, test: &TestUnit, db: &Store)
             }
         }
     }
+    if let Some(post_state) = &test.post_state {
+        check_dropped_state_reads_unset(test_key, test, post_state, db, latest_block_number);
+    }
     // Check lastblockhash is in store
     let last_block_number = db.get_latest_block_number().unwrap();
     let last_block_header = db.get_block_header(last_block_number).unwrap().unwrap();
@@ -1047,6 +1487,83 @@ async fn check_poststate_against_db(test_key: &str, test: &TestUnit, db: &Store)
     );
 
     // State root was already validated by `add_block`.
+}
+
+/// Checks that what the pre-state holds and the post-state does not reads as unset at
+/// the head: an account the post-state does not list is absent, and a slot it does not
+/// list reads zero. The post-state is the whole state, so anything else is a stale value
+/// that the store still serves, such as a flat row a storage wipe left behind.
+///
+/// Every slot is read through the store's own lookup (`get_storage_at`) and through
+/// `StoreVmDatabase`, both unpinned and over a pinned state view as block execution
+/// uses it, since these consult the layer cache and the flat tables in different ways.
+fn check_dropped_state_reads_unset(
+    test_key: &str,
+    test: &TestUnit,
+    post_state: &HashMap<ethrex_common::Address, crate::types::Account>,
+    db: &Store,
+    head_number: u64,
+) {
+    let head = db
+        .get_block_header(head_number)
+        .expect("Failed to read from DB")
+        .expect("the head header is stored");
+    // Block execution reads through a state view it pins afresh at its parent; other
+    // callers (RPC simulation, payload building) open one that is not. Read through both.
+    let state_view = db
+        .extendable_state_view(head.state_root)
+        .expect("Failed to open the head state view")
+        .expect("the head state is stored");
+    let pinned_db =
+        StoreVmDatabase::from_state_view(db.clone(), head.clone(), Arc::new(state_view));
+    let vm_db = StoreVmDatabase::new(db.clone(), head).expect("Failed to open the head state");
+    for (addr, pre_account) in &test.pre {
+        let pre_account: CoreAccount = pre_account.clone().into();
+        let post_storage = post_state.get(addr).map(|account| {
+            let account: CoreAccount = account.clone().into();
+            account.storage
+        });
+        if post_storage.is_none() {
+            for (path, vm_db) in [("execution", &vm_db), ("pinned execution", &pinned_db)] {
+                let info = vm_db
+                    .get_account_state(*addr)
+                    .expect("Failed to read from DB");
+                assert!(
+                    info.is_none(),
+                    "Account {addr:#x} is not in the post-state but the {path} read path \
+                     returns {info:?} test:{test_key}"
+                );
+            }
+        }
+        for key in pre_account.storage.keys() {
+            if post_storage
+                .as_ref()
+                .is_some_and(|storage| storage.get(key).is_some_and(|v| !v.is_zero()))
+            {
+                continue;
+            }
+            let rpc = db
+                .get_storage_at(head_number, *addr, *key)
+                .expect("Failed to read from DB");
+            let execution = vm_db
+                .get_storage_slot(*addr, *key)
+                .expect("Failed to read from DB");
+            let pinned = pinned_db
+                .get_storage_slot(*addr, *key)
+                .expect("Failed to read from DB");
+            for (path, value) in [
+                ("store", rpc),
+                ("execution", execution),
+                ("pinned execution", pinned),
+            ] {
+                assert!(
+                    value.is_none_or(|v| v.is_zero()),
+                    "Slot {key:#x} of {addr:#x} is not in the post-state but the {path} read \
+                     path returns {value:?} test:{test_key}"
+                );
+            }
+        }
+    }
 }
 
 async fn re_run_stateless(
@@ -1210,6 +1727,7 @@ async fn check_witness_generation_against_fixture(
     blockchain: &Blockchain,
     test: &TestUnit,
     test_key: &str,
+    mode: StoreMode,
 ) -> Result<(), String> {
     use std::collections::BTreeSet;
 
@@ -1242,6 +1760,14 @@ async fn check_witness_generation_against_fixture(
 
         let block: CoreBlock = block_data.clone().into();
         let block_number = block.header.number;
+        // flat-commit may have committed past this block's parent (see
+        // `witnesses_regenerable`); the other blocks are still checked.
+        if mode == StoreMode::FlatCommit
+            && !parent_state_available(blockchain.store(), block.header.parent_hash)
+                .map_err(|e| format!("{test_key} block {block_number}: {e}"))?
+        {
+            continue;
+        }
         let generated_witness = blockchain
             .generate_witness_for_blocks(std::slice::from_ref(&block))
             .await
@@ -1653,5 +2179,103 @@ mod tests {
                 "parallel={parallel}: a block committing to a misordered list must be rejected"
             );
         }
+    }
+
+    /// A genesis with `n` accounts, each with code and a few storage slots, so the
+    /// flat tables hold account and storage rows on both sides of the frontier.
+    fn genesis_with_storage(n: u64) -> Genesis {
+        let mut genesis = Genesis::default();
+        for i in 1..=n {
+            let account = ethrex_common::types::GenesisAccount {
+                code: Bytes::from_static(&[0x60, 0x00, 0x54, 0x00]),
+                storage: (1..=3u64)
+                    .map(|slot| {
+                        (
+                            ethrex_common::U256::from(slot),
+                            ethrex_common::U256::from(i * 10 + slot),
+                        )
+                    })
+                    .collect(),
+                balance: ethrex_common::U256::from(i),
+                nonce: 1,
+            };
+            genesis.alloc.insert(H160::from_low_u64_be(i), account);
+        }
+        genesis
+    }
+
+    // The drift guard: the EF suite runs with flat tables unless asked not to, and
+    // each mode really leaves the store's flat tables where it says. If the store
+    // stops building them, or the runner stops asking for them, these fail rather
+    // than the suite quietly going back to trie-only reads.
+    #[test]
+    fn the_suite_runs_on_complete_flat_tables_by_default() {
+        assert_eq!(StoreMode::default(), StoreMode::Flat);
+        assert_eq!(RunOptions::default().store_mode, StoreMode::Flat);
+    }
+
+    #[test]
+    fn store_modes_parse_from_their_names() {
+        for mode in StoreMode::ALL {
+            assert_eq!(mode.name().parse::<StoreMode>(), Ok(mode));
+        }
+        assert!("flat_partial".parse::<StoreMode>().is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn every_store_mode_sets_up_the_flat_tables_it_names() {
+        let genesis = genesis_with_storage(8);
+        for mode in StoreMode::ALL {
+            // Panics if the flat tables are not in the state `mode` names.
+            let store = build_store_from_genesis(genesis.clone(), mode).await;
+            assert_store_mode(&store, mode);
+
+            // Whatever the mode, every read returns the genesis state.
+            for (address, account) in &genesis.alloc {
+                let info = store
+                    .get_account_info(0, *address)
+                    .await
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("{mode}: account {address:#x} missing"));
+                assert_eq!(info.balance, account.balance, "{mode}: {address:#x}");
+                for (slot, value) in &account.storage {
+                    let read = store
+                        .get_storage_at(0, *address, H256(slot.to_big_endian()))
+                        .unwrap();
+                    assert_eq!(read, Some(*value), "{mode}: {address:#x} slot {slot}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_empty_genesis_state_reads_the_trie_in_every_mode() {
+        for mode in StoreMode::ALL {
+            let store = build_store_from_genesis(Genesis::default(), mode).await;
+            assert_store_mode(&store, StoreMode::Trie);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_partial_frontier_splits_the_genesis_accounts() {
+        let genesis = genesis_with_storage(8);
+        let frontier = genesis_frontier(&genesis);
+        let mut paths: Vec<Vec<u8>> = genesis
+            .alloc
+            .keys()
+            .map(|a| account_leaf_path(keccak(a.as_bytes())))
+            .collect();
+        paths.sort();
+        let flat = paths.iter().filter(|p| **p <= frontier).count();
+        assert_eq!(
+            flat, 5,
+            "the accounts up to and including the median are read through the flat tables"
+        );
+        // The frontier is an account the generator wrote, as when it stops between two
+        // accounts: that account's own row stays, and its slots walk the trie.
+        assert!(paths.contains(&frontier));
+
+        let store = build_store_from_genesis(genesis, StoreMode::FlatPartial).await;
+        assert_eq!(store.last_written().unwrap(), frontier);
     }
 }

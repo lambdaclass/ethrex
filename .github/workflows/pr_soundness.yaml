@@ -1,0 +1,313 @@
+name: Soundness
+
+# Core standalone soundness verification gate (`soundness/Makefile`).
+#
+# - Pull requests, pushes to `main`, and merge queue: runs the deterministic
+#   core suite in two fast parallel jobs (`core & equiv` and `VOPR & sim`),
+#   skipping only docs/metadata-only (`inert_only`) changes, gated by a final
+#   fail-closed `Soundness` aggregate check so classification failures can never
+#   fail open. Also asserts zero transitive leakage of `soundness/` or
+#   `ethrexdb` into the default root release build graph.
+# - Nightly schedule / workflow_dispatch: additionally runs the isolated
+#   planted-bug mutation gate (`planted`) and 200-seed release VOPR soak
+#   (`vopr-soak`).
+on:
+  pull_request:
+    branches: ["**"]
+  push:
+    branches: ["main"]
+  merge_group:
+  schedule:
+    - cron: "0 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
+  cancel-in-progress: true
+
+env:
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  CARGO_NET_RETRY: "10"
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  detect-changes:
+    name: Detect changes
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    outputs:
+      run_soundness: ${{ steps.finish.outputs.run_soundness }}
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v6.1.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Classify inert changes
+        id: changes
+        if: ${{ github.event_name != 'schedule' && github.event_name != 'workflow_dispatch' }}
+        uses: $/.github/actions/detect-changes
+
+      - name: Decide whether to run soundness gate
+        id: finish
+        shell: bash
+        env:
+          INERT_ONLY: ${{ steps.changes.outputs.inert_only }}
+          BASE_REF: ${{ github.base_ref }}
+          EVENT_BEFORE: ${{ github.event.before }}
+          MERGE_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_EVENT_NAME}" == "schedule" || "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            echo "run_soundness=true" >> "$GITHUB_OUTPUT"
+          elif [[ "${INERT_ONLY}" == "false" ]]; then
+            echo "run_soundness=true" >> "$GITHUB_OUTPUT"
+          elif [[ "${INERT_ONLY}" == "true" ]]; then
+            # Independently verify completeness via full git history so an empty
+            # diff or >3,000-file PR API truncation can never fail open.
+            base_range=""
+            if [[ "${GITHUB_EVENT_NAME}" == "pull_request" && -n "${BASE_REF}" ]]; then
+              git rev-parse --verify "origin/${BASE_REF}" >/dev/null 2>&1 && base_range="origin/${BASE_REF}...HEAD"
+            elif [[ "${GITHUB_EVENT_NAME}" == "merge_group" && -n "${MERGE_BASE_SHA}" ]]; then
+              git rev-parse --verify "${MERGE_BASE_SHA}" >/dev/null 2>&1 && base_range="${MERGE_BASE_SHA}..HEAD"
+            elif [[ "${GITHUB_EVENT_NAME}" == "push" && -n "${EVENT_BEFORE}" && "${EVENT_BEFORE}" != "0000000000000000000000000000000000000000" ]]; then
+              git rev-parse --verify "${EVENT_BEFORE}" >/dev/null 2>&1 && base_range="${EVENT_BEFORE}..HEAD"
+            fi
+            if [[ -z "${base_range}" ]]; then
+              echo "Cannot verify git diff range for inert_only=true; failing closed to run_soundness=true."
+              echo "run_soundness=true" >> "$GITHUB_OUTPUT"
+            else
+              mapfile -t changed_files < <(git diff --name-only "${base_range}")
+              if [[ "${#changed_files[@]}" -eq 0 ]]; then
+                echo "Empty git diff for inert_only=true; failing closed to run_soundness=true."
+                echo "run_soundness=true" >> "$GITHUB_OUTPUT"
+              else
+                all_inert=true
+                for f in "${changed_files[@]}"; do
+                  case "$f" in
+                    docs/*|*.md|.gitignore|*/.gitignore|audits/*|LICENSE-*|.github/ISSUE_TEMPLATE/*) ;;
+                    *)
+                      echo "Non-inert file detected via git diff: $f"
+                      all_inert=false
+                      break
+                      ;;
+                  esac
+                done
+                if [[ "${all_inert}" == "true" ]]; then
+                  echo "Verified ${#changed_files[@]} changed file(s) are strictly inert."
+                  echo "run_soundness=false" >> "$GITHUB_OUTPUT"
+                else
+                  echo "run_soundness=true" >> "$GITHUB_OUTPUT"
+                fi
+              fi
+            fi
+          else
+            echo "::error::Unexpected inert_only value '${INERT_ONLY}' from detect-changes"
+            exit 1
+          fi
+
+      - name: Print decision
+        run: echo "run_soundness=${{ steps.finish.outputs.run_soundness }}"
+
+  soundness-core:
+    name: Soundness (core & equiv)
+    needs: detect-changes
+    if: ${{ needs.detect-changes.outputs.run_soundness == 'true' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Free Disk Space
+        uses: $/.github/actions/free-disk
+
+      - name: Read Rust toolchain and runner image family
+        id: rustver
+        shell: bash
+        run: |
+          set -euo pipefail
+          channel="$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml | head -n 1)"
+          image_family="${ImageOS:-unknown}"
+          echo "channel=${channel}" >> "$GITHUB_OUTPUT"
+          echo "image_family=${image_family}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.rustver.outputs.channel }}
+          components: rustfmt, clippy
+
+      - name: Cache Soundness build artifacts
+        uses: swatinem/rust-cache@v2.9.3
+        with:
+          shared-key: soundness-${{ steps.rustver.outputs.image_family }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          workspaces: |
+            soundness -> target
+            . -> target
+
+      - name: Verify zero leakage into default release graph
+        shell: bash
+        run: |
+          set -euo pipefail
+          crates="$(cargo tree --locked --manifest-path Cargo.toml --edges normal --prefix none | awk '{print $1}' | sort -u)"
+          if echo "$crates" | grep -Eq '^(ethrex-soundness(-|$)|spawned-test$|ethrexdb$)'; then
+            echo "::error::Soundness/sim/ethrexdb leaked into default root Cargo.toml release dependency graph!"
+            echo "$crates" | grep -E '^(ethrex-soundness(-|$)|spawned-test$|ethrexdb$)'
+            exit 1
+          fi
+          echo "OK: default root workspace dependency graph has zero soundness/sim/ethrexdb leakage."
+
+      - name: Format check
+        run: make -C soundness fmt-check
+
+      - name: Clippy (-D warnings)
+        run: make -C soundness clippy
+
+      - name: Model-code drift guard & unsafe inventory
+        run: make -C soundness drift-guard
+
+      - name: TLA+ Rust BFS & trace validation
+        run: make -C soundness tla REQUIRE_TLC=0
+
+      - name: Parallel & Block-STM equivalence suite
+        run: make -C soundness parallel-equiv
+
+      - name: 6-way Cross-Backend Metamorphic Equivalence (RocksDB == EthrexDB v6)
+        run: make -C soundness backend-equiv
+
+  soundness-vopr:
+    name: Soundness (VOPR & sim)
+    needs: detect-changes
+    if: ${{ needs.detect-changes.outputs.run_soundness == 'true' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Free Disk Space
+        uses: $/.github/actions/free-disk
+
+      - name: Read Rust toolchain and runner image family
+        id: rustver
+        shell: bash
+        run: |
+          set -euo pipefail
+          channel="$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml | head -n 1)"
+          image_family="${ImageOS:-unknown}"
+          echo "channel=${channel}" >> "$GITHUB_OUTPUT"
+          echo "image_family=${image_family}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.rustver.outputs.channel }}
+
+      - name: Restore Soundness build artifacts
+        uses: swatinem/rust-cache@v2.9.3
+        with:
+          shared-key: soundness-${{ steps.rustver.outputs.image_family }}
+          save-if: false
+          workspaces: |
+            soundness -> target
+            . -> target
+
+      - name: VOPR integration & 5/5 planted-bug gate
+        run: make -C soundness vopr
+
+      - name: Deterministic spawned_sim L2<->L1 actor simulation
+        run: make -C soundness vopr-sim
+
+  soundness-gate:
+    name: Soundness
+    needs: [detect-changes, soundness-core, soundness-vopr]
+    if: ${{ always() }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    env:
+      DETECT_RESULT: ${{ needs.detect-changes.result }}
+      RUN_SOUNDNESS: ${{ needs.detect-changes.outputs.run_soundness }}
+      CORE_RESULT: ${{ needs.soundness-core.result }}
+      VOPR_RESULT: ${{ needs.soundness-vopr.result }}
+    steps:
+      - name: Verify fail-closed soundness gate verdict
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "detect=${DETECT_RESULT} run=${RUN_SOUNDNESS} core=${CORE_RESULT} vopr=${VOPR_RESULT}"
+          if [[ "${DETECT_RESULT}" != "success" ]]; then
+            echo "::error::detect-changes did not succeed (${DETECT_RESULT}); refusing to fail open."
+            exit 1
+          fi
+          if [[ "${RUN_SOUNDNESS}" == "false" ]]; then
+            if [[ "${CORE_RESULT}" != "skipped" || "${VOPR_RESULT}" != "skipped" ]]; then
+              echo "::error::Expected skipped jobs for inert-only change (core=${CORE_RESULT}, vopr=${VOPR_RESULT})."
+              exit 1
+            fi
+            echo "OK: inert-only change verified; soundness gate cleanly bypassed."
+            exit 0
+          fi
+          if [[ "${RUN_SOUNDNESS}" != "true" ]]; then
+            echo "::error::Missing or invalid run_soundness decision ('${RUN_SOUNDNESS}'); refusing to fail open."
+            exit 1
+          fi
+          if [[ "${CORE_RESULT}" != "success" || "${VOPR_RESULT}" != "success" ]]; then
+            echo "::error::Soundness verification failed (core=${CORE_RESULT}, vopr=${VOPR_RESULT})."
+            exit 1
+          fi
+          echo "OK: all required soundness verification jobs passed."
+
+  soundness-nightly:
+    name: Soundness (planted & soak)
+    if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Free Disk Space
+        uses: $/.github/actions/free-disk
+
+      - name: Read Rust toolchain and runner image family
+        id: rustver
+        shell: bash
+        run: |
+          set -euo pipefail
+          channel="$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml | head -n 1)"
+          image_family="${ImageOS:-unknown}"
+          echo "channel=${channel}" >> "$GITHUB_OUTPUT"
+          echo "image_family=${image_family}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.rustver.outputs.channel }}
+
+      - name: Restore Soundness build artifacts
+        uses: swatinem/rust-cache@v2.9.3
+        with:
+          shared-key: soundness-${{ steps.rustver.outputs.image_family }}
+          save-if: false
+          workspaces: |
+            soundness -> target
+            . -> target
+
+      - name: Isolated planted-bug mutation gate
+        run: make -C soundness planted REQUIRE_TLC=0
+
+      - name: Release 200-seed VOPR soak
+        run: make -C soundness vopr-soak
