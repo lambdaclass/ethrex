@@ -12,7 +12,7 @@ use tracing::{error, info, warn};
 
 use crate::{
     Blockchain,
-    error::{ChainError, ForkChoiceElement, InvalidForkChoice},
+    error::{ChainError, ForkChoiceElement, InvalidBlockError, InvalidForkChoice},
 };
 
 /// Whether `block_hash` is the canonical block at `block_number`, read on the calling
@@ -1909,6 +1909,37 @@ async fn missing_bodies(
     Ok(missing)
 }
 
+/// Verifies that a locally stored side-chain block body still matches its stored header's
+/// commitments (`transactions_root`, `withdrawals_root`, `ommers`) BEFORE executing the block.
+///
+/// Side-chain bodies in local storage had their commitments derived or validated at ingest, so
+/// a mismatch here proves local database corruption rather than consensus invalidity of the
+/// header — returning `InvalidForkChoice::StoreError` (Engine `-32603`) instead of letting
+/// downstream execution/pre-execution checks (e.g. `BlobGasUsedMismatch` when a blob tx was
+/// dropped from a corrupted stored body) misclassify it as `InvalidAncestor` (Engine `INVALID`).
+fn validate_stored_replay_body(
+    number: BlockNumber,
+    block_hash: BlockHash,
+    block: &ethrex_common::types::Block,
+) -> Result<(), InvalidForkChoice> {
+    if let Err(body_err) = ethrex_common::types::validate_block_body(
+        &block.header,
+        &block.body,
+        &ethrex_crypto::NativeCrypto,
+    ) {
+        error!(
+            %number,
+            %block_hash,
+            error = %body_err,
+            "deep-reorg: stored side-chain block body failed commitment check"
+        );
+        return Err(InvalidForkChoice::StoreError(StoreError::Custom(format!(
+            "corrupted stored side-chain block body #{number} ({block_hash:#x}): {body_err}"
+        ))));
+    }
+    Ok(())
+}
+
 /// Executes the side-chain replay loop for [`reorg_apply_deep`] on the calling
 /// (dedicated, large-stack) thread. The loop body is synchronous except for the
 /// per-block fetch, which is driven via `handle.block_on` — legal here because
@@ -1922,7 +1953,7 @@ fn run_reorg_replay(
     #[cfg(feature = "metrics")]
     let mut first_block = true;
     for (number, block_hash) in replay_iter {
-        let block = match handle.block_on(store.get_block_by_hash(block_hash))? {
+        let mut block = match handle.block_on(store.get_block_by_hash(block_hash))? {
             Some(b) => b,
             // A body this node does not hold is missing data, not proof that the branch
             // is invalid: like a missing state, it is SYNCING (paris.md,
@@ -1933,6 +1964,8 @@ fn run_reorg_replay(
                 return Err(InvalidForkChoice::StateNotReachable);
             }
         };
+        ethrex_common::types::normalize_legacy_withdrawals(&block.header, &mut block.body);
+        validate_stored_replay_body(number, block_hash, &block)?;
         let parent_hash = block.header.parent_hash;
         // The first add_block triggers the reconciliation that folds the
         // overlay into the first new-chain disk commit. Time just the add_block
@@ -2041,9 +2074,13 @@ fn engine_latest_valid_hash(store: &Store, hash: H256) -> H256 {
 /// Maps a [`ChainError`] from a side-chain block execution to the closest
 /// [`InvalidForkChoice`] variant.
 ///
-/// - Consensus invalidity (`InvalidBlock`, `InvalidTransaction`, or non-local `EvmError`)
-///   -> `InvalidAncestor(last_valid_hash)` so the Engine API responds `INVALID` with the
-///   normalized `latestValidHash`.
+/// - Stored-body commitment failures (`InvalidBlock(InvalidBody(_))`) -> `StoreError` because
+///   `run_reorg_replay` reads bodies from local storage whose commitments were already derived
+///   or validated at ingest; a mismatch on replay indicates local DB corruption, not consensus
+///   invalidity of the header (so Engine API returns `-32603` internal error, never `INVALID`).
+/// - Consensus invalidity (`InvalidBlock` other than `InvalidBody`, `InvalidTransaction`, or
+///   non-local `EvmError`) -> `InvalidAncestor(last_valid_hash)` so the Engine API responds
+///   `INVALID` with the normalized `latestValidHash`.
 /// - Recoverable missing state (`ParentNotFound`, `ParentStateNotFound`, `UnknownPayload`,
 ///   `EvmError::MissingState`, `StoreError::StateUnavailable`) -> `StateNotReachable` so
 ///   the Engine API responds `SYNCING`.
@@ -2053,6 +2090,11 @@ fn engine_latest_valid_hash(store: &Store, hash: H256) -> H256 {
 ///   error rather than starting sync or reporting consensus `INVALID`.
 fn map_chain_error_for_fcu(err: ChainError, last_valid_hash: H256) -> InvalidForkChoice {
     match err {
+        ChainError::InvalidBlock(InvalidBlockError::InvalidBody(body_err)) => {
+            InvalidForkChoice::StoreError(StoreError::Custom(format!(
+                "corrupted stored side-chain block body: {body_err}"
+            )))
+        }
         ChainError::InvalidBlock(_) | ChainError::InvalidTransaction(_) => {
             InvalidForkChoice::InvalidAncestor(last_valid_hash)
         }
@@ -2164,6 +2206,76 @@ mod tests {
                 "{mapped:?}"
             );
         }
+        // Stored-body commitment failures during local reorg replay indicate local DB
+        // corruption, never consensus invalidity of the already-ingested header ->
+        // local `StoreError` (Engine -32603), NOT `InvalidAncestor` (Engine `INVALID`).
+        for body_err in [
+            ethrex_common::types::InvalidBlockBodyError::WithdrawalsRootNotMatch,
+            ethrex_common::types::InvalidBlockBodyError::TransactionsRootNotMatch,
+            ethrex_common::types::InvalidBlockBodyError::OmmersIsNotEmpty,
+        ] {
+            let mapped = map_chain_error_for_fcu(
+                ChainError::InvalidBlock(InvalidBlockError::InvalidBody(body_err)),
+                parent,
+            );
+            assert!(
+                matches!(mapped, InvalidForkChoice::StoreError(_)),
+                "stored body corruption must map to StoreError, got {mapped:?}"
+            );
+        }
+        // Genuine post-execution or header consensus invalidity still maps to InvalidAncestor.
+        for consensus_err in [
+            InvalidBlockError::StateRootMismatch,
+            InvalidBlockError::InvalidHeader(
+                ethrex_common::types::InvalidBlockHeaderError::BaseFeePerGasIncorrect,
+            ),
+            InvalidBlockError::InvalidTransaction("nonce too low".to_string()),
+        ] {
+            let mapped = map_chain_error_for_fcu(ChainError::InvalidBlock(consensus_err), parent);
+            assert!(
+                matches!(mapped, InvalidForkChoice::InvalidAncestor(hash) if hash == parent),
+                "consensus error must map to InvalidAncestor(parent), got {mapped:?}"
+            );
+        }
+    }
+
+    /// A locally stored side-chain body missing a blob transaction (simultaneous
+    /// `transactions_root` AND `blob_gas_used` mismatch) MUST be caught by
+    /// `validate_stored_replay_body` BEFORE pre-execution blob-gas validation runs,
+    /// returning `StoreError` (Engine -32603) instead of `InvalidAncestor` (Engine `INVALID`).
+    #[test]
+    fn stored_body_missing_blob_tx_is_classified_as_local_store_error_before_execution() {
+        let mut hdr = header(42);
+        hdr.transactions_root = H256::repeat_byte(0x99); // header commits to a non-empty blob tx list
+        hdr.blob_gas_used = Some(131_072); // header reports 1 blob used
+        hdr.withdrawals_root = Some(*ethrex_common::constants::EMPTY_TRIE_HASH);
+        let block_hash = hdr.hash();
+        let corrupted_stored_block = ethrex_common::types::Block::new(
+            hdr.clone(),
+            ethrex_common::types::BlockBody {
+                transactions: vec![], // locally corrupted body dropped the blob tx!
+                ommers: vec![],
+                withdrawals: Some(vec![]),
+            },
+        );
+        let err = validate_stored_replay_body(42, block_hash, &corrupted_stored_block)
+            .expect_err("corrupted stored body must fail pre-replay commitment check");
+        assert!(
+            matches!(err, InvalidForkChoice::StoreError(_)),
+            "corrupted stored body must map to StoreError (-32603), got {err:?}"
+        );
+
+        // Positive control: intact header + normalized legacy empty withdrawals passes cleanly.
+        let mut valid_hdr = hdr;
+        valid_hdr.transactions_root = *ethrex_common::constants::EMPTY_TRIE_HASH;
+        let mut valid_body = ethrex_common::types::BlockBody {
+            transactions: vec![],
+            ommers: vec![],
+            withdrawals: None,
+        };
+        ethrex_common::types::normalize_legacy_withdrawals(&valid_hdr, &mut valid_body);
+        let valid_block = ethrex_common::types::Block::new(valid_hdr, valid_body);
+        assert!(validate_stored_replay_body(42, valid_block.hash(), &valid_block).is_ok());
     }
 
     /// A failed journal read while building the deep-reorg overlay is answered as a

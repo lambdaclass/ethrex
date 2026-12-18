@@ -1,0 +1,76 @@
+# Audited Ethereum Execution Spec Test (EEST), EF-test, Hive, and LEVM skip allowlist.
+#
+# Enforced in CI by `soundness/drift_guard/tests/drift_guard.rs::ef_eest_hive_skip_inventory_lock`
+# (`make -C soundness drift-guard`).
+#
+# Policy (P0.C1 — Zero Silent Spec Skips):
+#   - Every skipped, ignored, or excluded EEST / EF / Hive / LEVM test MUST be listed here with an
+#     explicit category and justification.
+#   - Adding ANY new skip, `#[ignore]`, or fork/EIP allowlist filter without auditing and updating
+#     this file fails `make -C soundness drift-guard` immediately.
+#   - Removing a skip from code requires removing its entry here so skips strictly ratchet downward.
+#   - `ef-blockchain:EXTRA_SKIPS` and `ef-engine:SKIP_PATTERNS` are locked empty (0 entries).
+#   - `tooling/ef_tests/state_v2/src/modules/{runner,block_runner}.rs` are locked to 0 fork/EIP
+#     allowlist filters (no silent Osaka/Fusaka EIP filtering).
+#   - `.github/workflows/pr-main_l1.yaml` `run-hive` matrix is locked to include every post-Merge
+#     fork (Paris, Shanghai, Cancun, Prague, Osaka, BPO, Amsterdam-1, Amsterdam-2).
+#
+# Format: <suite> <category> <entry> | <justification>
+
+# --- tooling/ef_tests/blockchain/test_runner.rs :: SKIPPED_TESTS (5 entries) ---
+ef-blockchain:SKIPPED_TESTS slow-passes CALLBlake2f_MaxRounds | Passes; skipped from fast PR loop for runtime only
+ef-blockchain:SKIPPED_TESTS legacy-unrepresentable ValueOverflowParis | Legacy fixture encodes integer > U256::MAX (unparseable JSON)
+ef-blockchain:SKIPPED_TESTS legacy-unrepresentable createBlobhashTx | Legacy Create-type EIP-4844 fixture unrepresentable in typed Transaction struct (RLP decoder rejection verified separately in P0.C2)
+ef-blockchain:SKIPPED_TESTS slow-passes loopMul | Passes; skipped from fast PR loop for runtime only
+ef-blockchain:SKIPPED_TESTS slow-passes static_Call50000_sha256 | Passes; skipped from fast PR loop for runtime only
+
+# --- tooling/ef_tests/state/parser.rs :: IGNORED_TESTS (5 entries) ---
+ef-state:IGNORED_TESTS slow-passes CALLBlake2f_MaxRounds.json | Passes; skipped from fast PR loop for runtime only
+ef-state:IGNORED_TESTS legacy-unrepresentable ValueOverflow.json | Legacy fixture encodes integer > U256::MAX (unparseable JSON)
+ef-state:IGNORED_TESTS legacy-unrepresentable ValueOverflowParis.json | Legacy fixture encodes integer > U256::MAX (unparseable JSON)
+ef-state:IGNORED_TESTS slow-passes loopMul.json | Passes; skipped from fast PR loop for runtime only
+ef-state:IGNORED_TESTS slow-passes static_Call50000_sha256.json | Passes; skipped from fast PR loop for runtime only
+
+# --- tooling/ef_tests/state/parser.rs :: SPECIFIC_IGNORED_TESTS (1 entry) ---
+ef-state:SPECIFIC_IGNORED_TESTS eip7702-pre-9710 test_set_code_to_non_empty_storage[fork_Prague-state_test-zero_nonce] | Legacy EIP-7702 pre-EIPs#9710 fixture mismatch; covered by EEST blockchain/engine suites
+
+# --- tooling/ef_tests/state_v2/src/modules/parser.rs :: IGNORED_TESTS (14 entries) ---
+ef-state-v2:IGNORED_TESTS slow-passes CALLBlake2f_MaxRounds.json | Passes; skipped from fast PR loop for runtime only
+ef-state-v2:IGNORED_TESTS legacy-state-v2 HighGasPrice.json | Gas price > u64::MAX (tracked in #3629; covered by primary ef_tests-state)
+ef-state-v2:IGNORED_TESTS legacy-state-v2 HighGasPriceParis.json | Gas price > u64::MAX (tracked in #3629; covered by primary ef_tests-state)
+ef-state-v2:IGNORED_TESTS legacy-state-v2 InitCollision.json | Synthetic pre-state with storage and empty nonce/code (covered by primary ef_tests-state)
+ef-state-v2:IGNORED_TESTS legacy-state-v2 InitCollisionParis.json | Synthetic pre-state with storage and empty nonce/code (covered by primary ef_tests-state)
+ef-state-v2:IGNORED_TESTS legacy-state-v2 RevertInCreateInInitCreate2Paris.json | Synthetic pre-state with storage and empty nonce/code (covered by primary ef_tests-state)
+ef-state-v2:IGNORED_TESTS legacy-state-v2 RevertInCreateInInit_Paris.json | Synthetic pre-state with storage and empty nonce/code (covered by primary ef_tests-state)
+ef-state-v2:IGNORED_TESTS legacy-unrepresentable ValueOverflow.json | Legacy fixture encodes integer > U256::MAX (unparseable JSON)
+ef-state-v2:IGNORED_TESTS legacy-unrepresentable ValueOverflowParis.json | Legacy fixture encodes integer > U256::MAX (unparseable JSON)
+ef-state-v2:IGNORED_TESTS legacy-state-v2 contract_create.json | Requires special tx type handling in state_v2 runner (covered by primary ef_tests-state)
+ef-state-v2:IGNORED_TESTS legacy-state-v2 create2collisionStorageParis.json | Synthetic pre-state with storage and empty nonce/code (covered by primary ef_tests-state)
+ef-state-v2:IGNORED_TESTS legacy-state-v2 dynamicAccountOverwriteEmpty_Paris.json | Synthetic pre-state with storage and empty nonce/code (covered by primary ef_tests-state)
+ef-state-v2:IGNORED_TESTS slow-passes loopMul.json | Passes; skipped from fast PR loop for runtime only
+ef-state-v2:IGNORED_TESTS slow-passes static_Call50000_sha256.json | Passes; skipped from fast PR loop for runtime only
+
+# --- .github/scripts/check-hive-results.sh :: KNOWN_EXCLUDED_TESTS (10 entries; all documented in docs/known_issues.md) ---
+hive-rpc-compat:KNOWN_EXCLUDED_TESTS stale-upstream-pin eth_getBlockReceipts/get-block-receipts-latest | Pinned execution-apis d08382ae predates log blockTimestamp (docs/known_issues.md)
+hive-rpc-compat:KNOWN_EXCLUDED_TESTS stale-upstream-pin eth_getLogs/contract-addr | Pinned execution-apis d08382ae predates log blockTimestamp (docs/known_issues.md)
+hive-rpc-compat:KNOWN_EXCLUDED_TESTS stale-upstream-pin eth_getLogs/no-topics | Pinned execution-apis d08382ae predates log blockTimestamp (docs/known_issues.md)
+hive-rpc-compat:KNOWN_EXCLUDED_TESTS stale-upstream-pin eth_getLogs/topic-exact-match | Pinned execution-apis d08382ae predates log blockTimestamp (docs/known_issues.md)
+hive-rpc-compat:KNOWN_EXCLUDED_TESTS stale-upstream-pin eth_getLogs/topic-wildcard | Pinned execution-apis d08382ae predates log blockTimestamp (docs/known_issues.md)
+hive-rpc-compat:KNOWN_EXCLUDED_TESTS stale-upstream-pin eth_getStorageAt/get-storage-invalid-key | Pinned d08382ae expects -32000; ethrex returns EIP/execution-apis#712 -32602 (docs/known_issues.md)
+hive-rpc-compat:KNOWN_EXCLUDED_TESTS stale-upstream-pin eth_getStorageAt/get-storage-invalid-key-too-large | Pinned d08382ae expects -32000; ethrex returns EIP/execution-apis#712 -32602 (docs/known_issues.md)
+hive-rpc-compat:KNOWN_EXCLUDED_TESTS stale-upstream-pin eth_getTransactionReceipt/get-access-list | Pinned execution-apis d08382ae predates log blockTimestamp (docs/known_issues.md)
+hive-rpc-compat:KNOWN_EXCLUDED_TESTS stale-upstream-pin eth_getTransactionReceipt/get-blob-tx | Pinned execution-apis d08382ae predates log blockTimestamp (docs/known_issues.md)
+hive-rpc-compat:KNOWN_EXCLUDED_TESTS stale-upstream-pin eth_getTransactionReceipt/get-dynamic-fee | Pinned execution-apis d08382ae predates log blockTimestamp (docs/known_issues.md)
+
+# --- #[ignore] functions across tooling/ef_tests/ and crates/vm/levm/ (1 entry; 0 in crates/vm/levm/) ---
+rust-ignore:ef-tests-and-levm timing-guard tooling/ef_tests/engine/src/harness.rs::bench_backends_100 | Release-mode latency benchmark guard (not a consensus test)
+
+# --- Documented structural / upstream workflow exclusions (tracked for visibility) ---
+# - Pre-Merge forks (< Paris): ethrex is PoS-only by design (ef_tests/blockchain SkipReason::PreMerge,
+#   ef_tests/engine SkippedPreParis, state/state_v2 DEFAULT_FORKS = Paris..=Amsterdam).
+# - BPO1..BPO5 blob-parameter-only schedules: covered by ef_tests/blockchain, ef_tests/engine, and
+#   Hive `consume-enginex`/`consume-wirex` (`fork: BPO`), not separate state-test forks in `state`/`state_v2`.
+# - `.github/workflows/pr-main_l1.yaml`:
+#   * `devp2p` excludes `snap` (`limit: discv4|discv5|eth`) due to upstream go-ethereum devp2p harness
+#     hard-coding eth/72 message count (tracked in #7418).
+#   * `ethereum/sync` simulation is commented out (`# Investigate this test`).

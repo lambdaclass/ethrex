@@ -86,7 +86,8 @@ use ethrex_common::types::fee_config::FeeConfig;
 use ethrex_common::types::{
     AccountInfo, AccountState, AccountUpdate, BalSynthesisBatch, Block, BlockHash, BlockHeader,
     BlockNumber, Code, CompactAccountUpdateBatch, CompactBalSynthesisItem,
-    FrozenAccountUpdateBatch, Transaction, synthesize_bal_updates_flat, validate_block_body,
+    FrozenAccountUpdateBatch, Transaction, normalize_legacy_withdrawals,
+    synthesize_bal_updates_flat, validate_block_body,
 };
 #[cfg(test)]
 use ethrex_common::types::{BalSynthesisItem, synthesize_bal_updates};
@@ -5414,6 +5415,8 @@ impl Blockchain {
         // Validate the block pre-execution
         validate_block_pre_execution(block, &parent_header, &chain_config, ELASTICITY_MULTIPLIER)?;
         self.validate_l1_transaction_types(block)?;
+        validate_block_body(&block.header, &block.body, &NativeCrypto)
+            .map_err(|e| ChainError::InvalidBlock(InvalidBlockError::InvalidBody(e)))?;
 
         let vm_db = StoreVmDatabase::new(self.storage.clone(), parent_header)?;
         let mut vm = self.new_evm(vm_db)?;
@@ -9543,7 +9546,7 @@ impl Blockchain {
                     hdr.number
                 )))
             };
-            let block = self
+            let mut block = self
                 .storage
                 .get_block_by_hash_sync(hdr_hash)?
                 .ok_or_else(|| {
@@ -9552,6 +9555,7 @@ impl Blockchain {
                         hdr.number
                     )))
                 })?;
+            normalize_legacy_withdrawals(&block.header, &mut block.body);
             let (_exec_res, updates) = self.execute_block(&block).map_err(map_replay_err)?;
             let (computed_root, _, _) = self.storage.commit_flat_v2_block(
                 prev.number,
