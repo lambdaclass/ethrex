@@ -1,0 +1,17 @@
+Invariant: DSP-004
+Test: dispatch::top_level_frame_pays_for_a_delegate_before_reading_it
+Profiles: tco portable
+Expect: DSP-004
+Mutation: A frame reads its target's delegate before checking that it can pay for the delegate's access.
+
+diff --git a/crates/vm/levm/src/vm.rs b/crates/vm/levm/src/vm.rs
+--- a/crates/vm/levm/src/vm.rs
++++ b/crates/vm/levm/src/vm.rs
+@@ -3955,6 +3955,7 @@
+             match delegation {
+                 None => (target, code.unwrap_or_default()),
+                 Some((delegate, delegation_access_cost)) => {
++                    crate::utils::eip7702_load_delegate(self.db, &mut self.substate, delegate, fork)?;
+                     let Some(left) = gas_left.checked_sub(delegation_access_cost) else {
+                         self.db.observe_cold_check(delegate);
+                         fail_frame!(self, budget);

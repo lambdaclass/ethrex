@@ -440,6 +440,16 @@ mutation = "planted/hegota/DSP-003.patch"
 diagnostic = "DSP-003"
 
 [[invariant]]
+id = "DSP-004"
+spec = "EIP-8141 §Frame execution; EIP-7702"
+statement = "A frame pays its delegate's access before reading the delegate: a frame that cannot pay it halts with its whole budget without warming, reading or recording the delegate, so a state that omits the delegate still executes the transaction."
+package = "ethrex-soundness-hegota"
+test = "dispatch::top_level_frame_pays_for_a_delegate_before_reading_it"
+profiles = ["tco", "portable"]
+mutation = "planted/hegota/DSP-004.patch"
+diagnostic = "DSP-004"
+
+[[invariant]]
 id = "SM-001"
 spec = "EIP-8141"
 statement = "Every sequence of up to three body frames, batched or not, paid early or late or not at all, keeps replay protection, one payment and batch rollback, under both dispatchers."

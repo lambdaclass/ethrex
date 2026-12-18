@@ -3943,27 +3943,36 @@ impl<'a> VM<'a> {
         // Any other default code runs as empty code. An active precompile runs at
         // its own address: a delegation indicator stored there is not followed, so
         // no delegate is charged, read or recorded. Everything else resolves its
-        // code, following an EIP-7702 or EIP-7851 delegation.
-        let (is_delegation_7702, delegation_access_cost, code_address, bytecode) =
-            if runs_default_code || is_active_precompile {
-                (false, 0, target, Code::default())
-            } else {
-                crate::utils::eip7702_get_code(
-                    self.db,
-                    &mut self.substate,
-                    target,
-                    self.env.config.fork,
-                )?
-            };
-        if is_delegation_7702 {
-            let Some(left) = gas_left.checked_sub(delegation_access_cost) else {
-                fail_frame!(self, budget);
-            };
-            gas_left = left;
-            if let Some(recorder) = self.db.bal_recorder.as_mut() {
-                recorder.record_touched_address(code_address);
+        // code, following an EIP-7702 or EIP-7851 delegation. The delegate's access
+        // is paid before the delegate is read: a frame that cannot pay it halts
+        // without warming, loading or recording the delegate, as a CALL does.
+        let (code_address, bytecode) = if runs_default_code || is_active_precompile {
+            (target, Code::default())
+        } else {
+            let fork = self.env.config.fork;
+            let (code, delegation) =
+                crate::utils::eip7702_peek_delegation(self.db, &self.substate, target, fork)?;
+            match delegation {
+                None => (target, code.unwrap_or_default()),
+                Some((delegate, delegation_access_cost)) => {
+                    let Some(left) = gas_left.checked_sub(delegation_access_cost) else {
+                        self.db.observe_cold_check(delegate);
+                        fail_frame!(self, budget);
+                    };
+                    gas_left = left;
+                    let code = crate::utils::eip7702_load_delegate(
+                        self.db,
+                        &mut self.substate,
+                        delegate,
+                        fork,
+                    )?;
+                    if let Some(recorder) = self.db.bal_recorder.as_mut() {
+                        recorder.record_touched_address(delegate);
+                    }
+                    (delegate, code.unwrap_or_default())
+                }
             }
-        }
+        };
 
         // The frame's top-level call. `msg_value` carries `frame.value` so the code
         // sees it as CALLVALUE; the transfer itself, with its EIP-7708 log, is made

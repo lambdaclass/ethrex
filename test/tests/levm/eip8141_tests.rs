@@ -5830,3 +5830,47 @@ mod database_failure_in_frame {
         assert_db_cache_unchanged(&db, &accounts);
     }
 }
+
+#[test]
+fn underfunded_frame_never_reads_the_delegate_of_its_target() {
+    // A frame that pays for its target's access but not for the delegate the
+    // target's EIP-7702 indicator names halts with its whole budget before the
+    // delegate is read: the delegate never enters the database cache, so an
+    // execution witness never needs it.
+    let delegated = Address::repeat_byte(0xDA);
+    let delegate = Address::repeat_byte(0xDE);
+    let mut indicator = vec![0xef, 0x01, 0x00];
+    indicator.extend_from_slice(delegate.as_bytes());
+    // Both accounts are cold, at 3,000 gas each.
+    let budget = 3_000 + 2_999;
+    let tx = frame_tx_with_frames(vec![
+        verify_frame(FUNDED_SENDER),
+        Frame {
+            mode: u8::from(FrameMode::Default),
+            flags: 0,
+            target: Some(delegated),
+            gas_limit: budget,
+            state_gas_limit: 0,
+            value: U256::zero(),
+            data: Bytes::new(),
+        },
+    ]);
+    let accounts = [
+        (
+            FUNDED_SENDER,
+            AUTO_SEED_SENDER_BALANCE,
+            0,
+            Bytes::from_static(APPROVE_BOTH_CODE),
+        ),
+        (delegated, U256::zero(), 0, Bytes::from(indicator)),
+    ];
+    let (result, db) = run_frame_tx(&accounts, tx);
+    let report = result.expect("the transaction is valid");
+    let frame = &report.frame_results.as_ref().expect("frame receipts")[1];
+    assert_eq!((frame.0, frame.1), (FRAME_RECEIPT_STATUS_FAILURE, budget));
+    assert!(
+        !db.current_accounts_state.contains_key(&delegate)
+            && !db.initial_accounts_state.contains_key(&delegate),
+        "the frame read the delegate it did not pay for"
+    );
+}

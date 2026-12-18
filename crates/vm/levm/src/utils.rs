@@ -798,26 +798,37 @@ pub(crate) fn eip7702_get_code_opt_with_code_hash(
         return Ok((false, 0, address, bytecode));
     };
 
-    accrued_substate.add_accessed_address(auth_address);
-    let auth_account = db.get_account(auth_address)?;
-    let authorized_bytecode = if !auth_account.has_code() {
-        None
-    } else {
-        let auth_code_hash = auth_account.info.code_hash;
-        let code = db.get_code(auth_code_hash)?;
-        // From Hegota a delegation to a protocol verifier (EIP-8141) executes nothing
-        // (see `delegated_code`); its code is still read, as the access the delegation
-        // pays for.
-        if code.is_empty()
-            || (fork >= Fork::Hegota && ethrex_common::types::is_protocol_verifier(&auth_address))
-        {
-            None
-        } else {
-            Some(code.clone())
-        }
-    };
-
+    let authorized_bytecode = eip7702_load_delegate(db, accrued_substate, auth_address, fork)?;
     Ok((true, access_cost, auth_address, authorized_bytecode))
+}
+
+/// Second half of [`eip7702_get_code`]: warm `delegate`, the account a delegation
+/// designation names, and read the code a call through the designation executes
+/// (`None` when there is none). Only call it once the access to `delegate` is paid
+/// for: reading it before would put an account the caller may not reach into the
+/// execution witness.
+pub(crate) fn eip7702_load_delegate(
+    db: &mut GeneralizedDatabase,
+    accrued_substate: &mut Substate,
+    delegate: Address,
+    fork: Fork,
+) -> Result<Option<Code>, VMError> {
+    accrued_substate.add_accessed_address(delegate);
+    let auth_account = db.get_account(delegate)?;
+    if !auth_account.has_code() {
+        return Ok(None);
+    }
+    let auth_code_hash = auth_account.info.code_hash;
+    let code = db.get_code(auth_code_hash)?;
+    // From Hegota a delegation to a protocol verifier (EIP-8141) executes nothing
+    // (see `delegated_code`); its code is still read, as the access the delegation
+    // pays for.
+    if code.is_empty()
+        || (fork >= Fork::Hegota && ethrex_common::types::is_protocol_verifier(&delegate))
+    {
+        return Ok(None);
+    }
+    Ok(Some(code.clone()))
 }
 
 /// The code a call that resolves a delegation to `delegate` executes.

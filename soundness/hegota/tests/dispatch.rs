@@ -620,3 +620,86 @@ fn active_precompile_frame_ignores_a_delegation_indicator() {
         );
     }
 }
+
+#[test]
+fn top_level_frame_pays_for_a_delegate_before_reading_it() {
+    // A frame whose budget covers its target's access but not the access of the
+    // delegate the target's indicator names halts, consuming its budget, without
+    // warming, reading or recording the delegate: on a state that omits the
+    // delegate, as an execution witness omits an account no one paid to reach,
+    // the transaction still executes. One more gas pays for the delegate, whose
+    // code then runs.
+    const DELEGATED: Address = Address::repeat_byte(0xDA);
+    const DELEGATE: Address = Address::repeat_byte(0xDE);
+    // Both accounts are cold: the target's access, then the delegate's.
+    let paid = COLD_ACCOUNT + COLD_ACCOUNT;
+    for (delegation, indicator) in [
+        ("EIP-7702", eip7702_indicator(DELEGATE)),
+        ("EIP-7851", ecdsa_disabled_indicator(DELEGATE)),
+    ] {
+        for budget in [COLD_ACCOUNT, paid - 1] {
+            let tx = frame_tx(
+                SENDER,
+                vec![
+                    verify(None, 3),
+                    frame(
+                        FrameMode::Default,
+                        0,
+                        Some(DELEGATED),
+                        Bytes::new(),
+                        budget,
+                        0,
+                    ),
+                ],
+            );
+            let mut db = state_missing(
+                &[
+                    (SENDER, Seed::with_code(approve_code(3))),
+                    (DELEGATED, Seed::with_code(indicator.clone())),
+                ],
+                &[DELEGATE],
+            );
+            let report = run(&mut db, &tx).unwrap_or_else(|err| {
+                panic!("DSP-004 {delegation}, budget {budget}: the frame read the delegate it did not pay for: {err:?}")
+            });
+            assert_eq!(
+                receipt(&report, 1),
+                (0, budget, 0),
+                "DSP-004 {delegation}, budget {budget}: the frame did not halt on the delegate's access"
+            );
+            let bal = bal(&mut db);
+            assert!(
+                bal_lists(&bal, DELEGATED),
+                "DSP-004 {delegation}: the paid target was not recorded"
+            );
+            assert!(
+                !bal_lists(&bal, DELEGATE),
+                "DSP-004 {delegation}, budget {budget}: the unpaid delegate was recorded"
+            );
+        }
+
+        // Paid: the delegate is read and recorded, and its code runs.
+        let tx = frame_tx(
+            SENDER,
+            vec![
+                verify(None, 3),
+                frame(FrameMode::Default, 0, Some(DELEGATED), Bytes::new(), paid, 0),
+            ],
+        );
+        let mut db = state(&[
+            (SENDER, Seed::with_code(approve_code(3))),
+            (DELEGATED, Seed::with_code(indicator)),
+            (DELEGATE, Seed::with_code(Bytes::from_static(&[0x00]))),
+        ]);
+        let report = run(&mut db, &tx).expect("DSP-004 a valid transaction");
+        assert_eq!(
+            receipt(&report, 1),
+            (1, paid, 0),
+            "DSP-004 {delegation}: the paid delegation did not run the delegate's code"
+        );
+        assert!(
+            bal_lists(&bal(&mut db), DELEGATE),
+            "DSP-004 {delegation}: the paid delegate was not recorded"
+        );
+    }
+}
