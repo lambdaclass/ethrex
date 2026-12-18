@@ -69,6 +69,43 @@ pub enum SyncMode {
     Snap,
 }
 
+/// Which snap protocol version a snap sync uses to fetch state (`--snap-version`).
+#[derive(Debug, PartialEq, Eq, Clone, Copy, Default)]
+pub enum SnapVersion {
+    /// Use snap/2 for post-Amsterdam pivots once a snap/2 peer connects, snap/1 otherwise.
+    #[default]
+    Auto,
+    /// Always use snap/1 with trie healing, even after Amsterdam.
+    V1,
+    /// Always use snap/2, failing the sync cycle instead of falling back to snap/1.
+    V2,
+}
+
+impl std::fmt::Display for SnapVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SnapVersion::Auto => write!(f, "auto"),
+            SnapVersion::V1 => write!(f, "1"),
+            SnapVersion::V2 => write!(f, "2"),
+        }
+    }
+}
+
+impl std::str::FromStr for SnapVersion {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "auto" => Ok(SnapVersion::Auto),
+            "1" => Ok(SnapVersion::V1),
+            "2" => Ok(SnapVersion::V2),
+            other => Err(format!(
+                "invalid snap version {other:?}, expected one of auto, 1 or 2"
+            )),
+        }
+    }
+}
+
 /// Controls optional backfill of historical chain data (block bodies + receipts)
 /// for blocks below the snap-sync pivot. Snap sync itself only stores headers
 /// below the pivot; when enabled, a background task fills bodies and receipts
@@ -208,6 +245,8 @@ pub struct Syncer {
     /// unreachable-state recovery only escalates to snap when the operator did not opt out
     /// of it — escalating a `--syncmode full` node would wipe state it was told to keep.
     snap_permitted: bool,
+    /// The snap protocol version state syncs use (`--snap-version`).
+    snap_version: SnapVersion,
     peers: PeerHandler,
     // Used for cancelling long-living tasks upon shutdown
     cancel_token: CancellationToken,
@@ -219,10 +258,12 @@ pub struct Syncer {
 }
 
 impl Syncer {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         peers: PeerHandler,
         snap_enabled: Arc<AtomicBool>,
         snap_permitted: bool,
+        snap_version: SnapVersion,
         cancel_token: CancellationToken,
         blockchain: Arc<Blockchain>,
         datadir: PathBuf,
@@ -231,6 +272,7 @@ impl Syncer {
         Self {
             snap_enabled,
             snap_permitted,
+            snap_version,
             peers,
             cancel_token,
             blockchain,
@@ -320,15 +362,12 @@ impl Syncer {
                     sync_head_number,
                     "Sync head below MIN_FULL_BLOCKS ({}), using full sync", *MIN_FULL_BLOCKS
                 );
+                // Clear any stale snap checkpoint before switching mode so a
+                // failed clear never disables snap sync while leaving a
+                // checkpoint that would keep the manager re-entering FullSync.
+                store.clear_snap_state().await?;
                 self.snap_enabled.store(false, Ordering::Relaxed);
                 self.blockchain.set_state_sync_needs_trie_nodes(false);
-                // Clear any stale snap checkpoint so the manager loop in
-                // `sync_manager.rs` doesn't keep re-entering this branch
-                // after the full sync completes. Mirrors the cleanup done
-                // when the manager auto-switches to full on startup.
-                if let Err(e) = store.clear_snap_state().await {
-                    warn!("Failed to clear stale snap state: {e}");
-                }
                 return full::sync_cycle_full(
                     &mut self.peers,
                     self.blockchain.clone(),
@@ -398,6 +437,7 @@ impl Syncer {
             &mut self.peers,
             self.blockchain.clone(),
             &self.snap_enabled,
+            self.snap_version,
             sync_head,
             store,
             &self.datadir,
@@ -535,6 +575,10 @@ pub enum SyncError {
     FlatStatePoisoned,
     #[error("snap/2 catch-up stalled at block {0}: {1}")]
     Snap2CatchUpStalled(u64, String),
+    /// The snap/2 range download went too long without verified forward
+    /// progress at pivot block `.0`.
+    #[error("snap/2 state download stalled at pivot block {0}: {1}")]
+    Snap2DownloadStalled(u64, String),
     #[error("Bytecode file error")]
     BytecodeFileError,
     #[error("Error in Peer Table: {0}")]
@@ -567,6 +611,9 @@ pub enum SyncError {
         expected_parent: H256,
         actual_parent: H256,
     },
+    /// `--snap-version 2` pins state sync to snap/2, and this cycle cannot run it.
+    #[error("snap/2 state sync required by --snap-version 2 but unavailable: {0}")]
+    Snap2Unavailable(String),
 }
 
 impl SyncError {
@@ -582,7 +629,6 @@ impl SyncError {
             | SyncError::SnapshotDecodeError(_)
             | SyncError::CodeHashesSnapshotDecodeError(_)
             | SyncError::AccountState(_, _)
-            | SyncError::BytecodesNotFound
             | SyncError::AccountStateSnapshotsDirNotFound
             | SyncError::AccountStoragesSnapshotsDirNotFound
             | SyncError::CodeHashesSnapshotsDirNotFound
@@ -616,6 +662,13 @@ impl SyncError {
             // synchronization". The snap/2 path discards before returning
             // these, so retrying the cycle is the restart.
             SyncError::Snap2CatchUpStalled(_, _) => true,
+            // Same remedy for a download that stopped advancing: the partial
+            // state is discarded and the next cycle starts from a fresh pivot
+            // and peer set.
+            SyncError::Snap2DownloadStalled(_, _) => true,
+            // A stalled bytecode download may be caused by temporary peer
+            // availability; retry the sync cycle rather than exiting the node.
+            SyncError::BytecodesNotFound => true,
             SyncError::ChainReorgDetected { .. } => true,
             // A timed-out actor request is transient (mailbox pressure or a
             // slow handler — requests use spawned-concurrency's 5s default
@@ -639,6 +692,9 @@ impl SyncError {
             // Retry rather than exit: killing the process does not restore the missing
             // state, and the restart path refuses to boot without it.
             SyncError::StateUnrecoverable => true,
+            // Pinned to snap/2 with no way to run it yet: the next cycle tries
+            // again, with a newer pivot and whatever peers have connected.
+            SyncError::Snap2Unavailable(_) => true,
             // PeerHandler handled above by delegation
             SyncError::PeerHandler(_) => unreachable!(),
         }

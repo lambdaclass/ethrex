@@ -4,6 +4,7 @@ use alloc::{
     string::{String, ToString},
     vec::Vec,
 };
+use core::cmp::Ordering;
 
 use ethereum_types::H256;
 use ethrex_crypto::{NativeCrypto, keccak::keccak_hash};
@@ -191,6 +192,7 @@ fn process_proof_nodes(
     bounds: (H256, Option<H256>),
     first_key: Option<H256>,
 ) -> Result<ProofProcessingResult, TrieError> {
+    let empty_suffix = bounds.1.is_none();
     // Convert `H256` bounds into `Nibble` bounds for convenience.
     let bounds = (
         Nibbles::from_bytes(&bounds.0.0),
@@ -251,7 +253,21 @@ fn process_proof_nodes(
                 )?;
                 Vec::new()
             }
-            Node::Leaf(node) => node.value,
+            Node::Leaf(node) => {
+                // Child leaves arrive with their partial path appended by
+                // visit_child_node. A root leaf has no parent to do that.
+                if current_path.as_ref().is_empty() {
+                    current_path.extend(&node.partial);
+                }
+                // A right sibling is counted while walking branches. A leaf
+                // sharing the requested prefix may diverge only in its suffix.
+                if empty_suffix && bounds.0.compare_prefix(&current_path).is_le() {
+                    return Err(TrieError::Verify(
+                        "empty suffix proof contains a key at or after the requested start".into(),
+                    ));
+                }
+                node.value
+            }
         };
 
         if !value.is_empty() && current_path == bounds.0 {
@@ -312,6 +328,16 @@ fn visit_child_node(
             if first_key.is_some_and(|fk| fk.compare_prefix(&partial_path).is_gt()) {
                 // The subtree is not part of the path to the first available key. Treat
                 // the entire subtree as an external reference.
+                //
+                // That is only sound for keys before the left bound. A subtree on the
+                // path to the left bound can also hold keys between it and the first
+                // key, which the range should have returned, and its hash would
+                // reproduce the root just the same.
+                if cmp_l.is_eq() && holds_key_from(proof, partial_path.clone(), node, left_bound)? {
+                    return Err(TrieError::Verify(
+                        "range omits keys between the left bound and the first key".to_string(),
+                    ));
+                }
                 external_refs.push((partial_path, hash));
             } else {
                 // Append implicit leaf extension when pushing leaves.
@@ -338,4 +364,229 @@ fn visit_child_node(
     let n_right_references = if cmp_l.is_lt() && cmp_r.is_lt() { 1 } else { 0 };
 
     Ok(n_right_references)
+}
+
+/// Whether the subtree of `node` at `path`, which `left_bound` lies in, holds a key at
+/// or after `left_bound`.
+///
+/// Follows the path to `left_bound` through the proof, which must hold every node on
+/// it. A child to the right of that path holds such a key; one to the left does not.
+fn holds_key_from(
+    proof: &RangeProof,
+    mut path: Nibbles,
+    mut node: Node,
+    left_bound: &Nibbles,
+) -> Result<bool, TrieError> {
+    loop {
+        let (child_path, child) = match node {
+            Node::Branch(branch) => {
+                let mut on_path = None;
+                for (index, choice) in branch.choices.into_iter().enumerate() {
+                    if !choice.is_valid() {
+                        continue;
+                    }
+                    let nibble = u8::try_from(index)
+                        .map_err(|_| TrieError::Verify("branch choice out of range".to_string()))?;
+                    let child_path = path.append_new(nibble);
+                    match left_bound.compare_prefix(&child_path) {
+                        // Every key below this child comes before the bound.
+                        Ordering::Greater => {}
+                        Ordering::Less => return Ok(true),
+                        Ordering::Equal => on_path = Some((child_path, choice)),
+                    }
+                }
+                // A value stored in the branch belongs to a key that is a prefix of
+                // the bound, which sorts before it.
+                match on_path {
+                    Some(next) => next,
+                    None => return Ok(false),
+                }
+            }
+            Node::Extension(extension) => {
+                path.extend(&extension.prefix);
+                match left_bound.compare_prefix(&path) {
+                    Ordering::Greater => return Ok(false),
+                    Ordering::Less => return Ok(true),
+                    Ordering::Equal => (path.clone(), extension.child),
+                }
+            }
+            Node::Leaf(leaf) => {
+                path.extend(&leaf.partial);
+                return Ok(left_bound.compare_prefix(&path).is_le());
+            }
+        };
+        let NodeRef::Hash(hash) = child else {
+            return Err(TrieError::Verify(
+                "decoded proof node holds an unhashed child".to_string(),
+            ));
+        };
+        node = proof
+            .get_node(hash)?
+            .ok_or_else(|| TrieError::Verify(format!("proof node missing: {hash:?}")))?;
+        path = child_path;
+    }
+}
+
+#[cfg(all(test, feature = "std"))]
+mod tests {
+    use super::*;
+
+    /// A key whose first byte is `first` and whose other bytes are `rest`.
+    fn key(first: u8, rest: u8) -> H256 {
+        let mut key = H256::repeat_byte(rest);
+        key.0[0] = first;
+        key
+    }
+
+    fn trie_with(keys: &[H256]) -> Trie {
+        let mut trie = Trie::empty_in_memory();
+        for key in keys {
+            trie.insert(key.0.to_vec(), vec![0xab; 32]).expect("insert");
+        }
+        trie
+    }
+
+    /// Verify that `keys` is the range from `left_bound` through its last key, with the
+    /// proofs a peer sends for the two edges.
+    fn verify_slice(trie: &Trie, left_bound: H256, keys: &[H256]) -> Result<bool, TrieError> {
+        let root = trie.hash_no_commit(&NativeCrypto);
+        let mut proof = trie.get_proof(&left_bound.0).expect("left proof");
+        if let Some(last) = keys.last() {
+            proof.extend(trie.get_proof(&last.0).expect("right proof"));
+        }
+        let values = vec![vec![0xab; 32]; keys.len()];
+        verify_range(root, &left_bound, keys, &values, &proof)
+    }
+
+    /// A range SHALL be rejected when it leaves out keys at or after the left bound that
+    /// share a subtree with it, even though that subtree's hash reproduces the root.
+    #[test]
+    fn a_range_skipping_keys_after_the_left_bound_is_rejected() {
+        let (k10, k15, k20) = (key(0x10, 0), key(0x15, 0), key(0x20, 0));
+
+        // The left bound is a key, and the key after it shares its first nibble.
+        let trie = trie_with(&[k10, k15, k20]);
+        assert!(verify_slice(&trie, k10, &[k10, k15, k20]).is_ok());
+        assert!(
+            verify_slice(&trie, k10, &[k20]).is_err(),
+            "skipped 0x10 and 0x15"
+        );
+        assert!(
+            verify_slice(&trie, k10, &[k15, k20]).is_err(),
+            "skipped 0x10"
+        );
+
+        // The left bound is absent, and the leaf on its path comes after it.
+        let trie = trie_with(&[k15, k20]);
+        assert!(verify_slice(&trie, k10, &[k15, k20]).is_ok());
+        assert!(verify_slice(&trie, k10, &[k20]).is_err(), "skipped 0x15");
+    }
+
+    /// Keys before the left bound on its path SHALL still stand as one subtree outside
+    /// the range, whether a branch, an extension or a leaf holds them.
+    #[test]
+    fn keys_before_the_left_bound_stay_outside_the_range() {
+        let k20 = key(0x20, 0);
+        // Only a key before the bound, behind an empty slot of the root branch.
+        let trie = trie_with(&[key(0x05, 0), k20]);
+        assert!(matches!(
+            verify_slice(&trie, key(0x10, 0), &[k20]),
+            Ok(false)
+        ));
+        // A branch on the bound's path whose keys are all before it.
+        let trie = trie_with(&[key(0x05, 0), key(0x0a, 0), k20]);
+        assert!(matches!(
+            verify_slice(&trie, key(0x0c, 0), &[k20]),
+            Ok(false)
+        ));
+        // An extension on the bound's path that turns away before it.
+        let trie = trie_with(&[key(0x00, 0x11), key(0x00, 0x12), k20]);
+        assert!(matches!(
+            verify_slice(&trie, key(0x00, 0x50), &[k20]),
+            Ok(false)
+        ));
+        // A leaf on the bound's path before it.
+        let trie = trie_with(&[key(0x15, 0), k20]);
+        assert!(matches!(
+            verify_slice(&trie, key(0x18, 0), &[k20]),
+            Ok(false)
+        ));
+    }
+
+    #[test]
+    fn empty_suffix_rejects_leaf_at_or_after_left_bound() {
+        // Single-leaf root trie: key at or after left_bound must reject empty range.
+        let k15 = key(0x15, 0);
+        let root_leaf = trie_with(&[k15]);
+        assert!(verify_slice(&root_leaf, key(0x10, 0), &[]).is_err());
+        assert!(verify_slice(&root_leaf, k15, &[]).is_err());
+        assert!(matches!(
+            verify_slice(&root_leaf, key(0x20, 0), &[]),
+            Ok(false)
+        ));
+
+        // Nested leaf sharing prefix with left_bound and diverging after it.
+        let nested = trie_with(&[key(0x05, 0), key(0x15, 0x20)]);
+        assert!(verify_slice(&nested, key(0x15, 0x10), &[]).is_err());
+        assert!(matches!(
+            verify_slice(&nested, key(0x15, 0x30), &[]),
+            Ok(false)
+        ));
+    }
+
+    /// For every left bound and last key over tries with branches, extensions and leaves
+    /// on the edges, a range SHALL verify exactly when it holds every key from the left
+    /// bound through the last key, and SHALL say whether keys follow.
+    #[test]
+    fn verify_range_accepts_exactly_the_keys_from_the_left_bound() {
+        let mut keys: Vec<H256> = (0u8..24)
+            .map(|seed| H256(keccak_hash([seed])))
+            .chain([
+                key(0x00, 0x11),
+                key(0x00, 0x12),
+                key(0x10, 0),
+                key(0x15, 0),
+                key(0x15, 1),
+                key(0x20, 0),
+                key(0xff, 0xff),
+            ])
+            .collect();
+        keys.sort();
+        keys.dedup();
+        let trie = trie_with(&keys);
+
+        let mut probes = vec![H256::zero()];
+        for key in &keys {
+            let mut before = *key;
+            before.0[31] = before.0[31].wrapping_sub(1);
+            let mut after = *key;
+            after.0[31] = after.0[31].wrapping_add(1);
+            probes.extend([before, *key, after]);
+        }
+
+        for left_bound in probes {
+            let from: Vec<H256> = keys.iter().copied().filter(|k| *k >= left_bound).collect();
+            for end in 1..=from.len() {
+                let range = &from[..end];
+                let more = from.len() > end;
+                let verified = verify_slice(&trie, left_bound, range);
+                assert!(
+                    matches!(verified, Ok(m) if m == more),
+                    "the exact range from {left_bound:?} through {:?}: {verified:?}",
+                    range.last()
+                );
+                // Leave out each key but the last, which the right proof names.
+                for skipped in 0..end.saturating_sub(1) {
+                    let mut short = range.to_vec();
+                    short.remove(skipped);
+                    assert!(
+                        verify_slice(&trie, left_bound, &short).is_err(),
+                        "the range from {left_bound:?} through {:?} without {:?}",
+                        range.last(),
+                        range[skipped]
+                    );
+                }
+            }
+        }
+    }
 }

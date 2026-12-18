@@ -22,7 +22,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::{
     peer_handler::PeerHandler,
     sync::{
-        BackfillConfig, HistoryChain, SyncDiagnostics, SyncMode, Syncer,
+        BackfillConfig, HistoryChain, SnapVersion, SyncDiagnostics, SyncMode, Syncer,
         reconcile_history_bounds_when_synced, run_history_backfill, sync_head_executed,
     },
     utils::current_unix_time,
@@ -49,15 +49,16 @@ const RECENT_TIP_MAX_AGE_SECS: u64 = 30;
 /// Abstraction to interact with the active sync process without disturbing it
 #[derive(Debug)]
 pub struct SyncManager {
+    /// Configured snap protocol version for state sync (`--snap-version`).
+    snap_version: SnapVersion,
     /// This is also held by the Syncer and allows tracking it's latest syncmode
     /// It is a READ_ONLY value, as modifications will disrupt the current active sync progress
     snap_enabled: Arc<AtomicBool>,
     blockchain: Arc<Blockchain>,
     syncer: Arc<Mutex<Syncer>>,
-    /// Shared with the peer handler, where snap sync reads it to place its pivot.
-    last_fcu_head: Arc<Mutex<H256>>,
-    /// The same head, readable without a lock: `eth_syncing` and the sync cycle read it
-    /// here, so a concurrent reader can never make them fail or skip a cycle.
+    /// Latest forkchoice head shared lock-free with `PeerHandler`, so `eth_syncing`,
+    /// the sync cycle, and snap pivot selection always observe the same head without
+    /// lock contention or dropped updates.
     fcu_head: Arc<ArcSwap<H256>>,
     store: Store,
     diagnostics: Arc<tokio::sync::RwLock<SyncDiagnostics>>,
@@ -67,10 +68,40 @@ pub struct SyncManager {
 }
 
 impl SyncManager {
+    /// A sync manager whose snap syncs pick the snap protocol version on their own
+    /// ([`SnapVersion::Auto`]).
     #[allow(clippy::too_many_arguments)]
     pub async fn new(
         peer_handler: PeerHandler,
         sync_mode: &SyncMode,
+        cancel_token: CancellationToken,
+        blockchain: Arc<Blockchain>,
+        store: Store,
+        datadir: PathBuf,
+        backfill_config: BackfillConfig,
+        tracker: TaskTracker,
+    ) -> Self {
+        Self::new_with_snap_version(
+            peer_handler,
+            sync_mode,
+            SnapVersion::Auto,
+            cancel_token,
+            blockchain,
+            store,
+            datadir,
+            backfill_config,
+            tracker,
+        )
+        .await
+    }
+
+    /// Like [`Self::new`], with the snap protocol version state syncs use fixed by the
+    /// operator.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn new_with_snap_version(
+        peer_handler: PeerHandler,
+        sync_mode: &SyncMode,
+        snap_version: SnapVersion,
         cancel_token: CancellationToken,
         blockchain: Arc<Blockchain>,
         store: Store,
@@ -92,20 +123,20 @@ impl SyncManager {
 
         let needs_trie_nodes = state_sync_needs_trie_nodes(
             snap_enabled.load(Ordering::Relaxed),
+            snap_version,
             &store.get_chain_config(),
             current_unix_time(),
         );
         blockchain.set_state_sync_needs_trie_nodes(needs_trie_nodes);
 
-        // Fetch checkpoint once to avoid duplicate DB reads
-        let has_checkpoint = store
-            .get_header_download_checkpoint()
-            .await
-            .unwrap_or_else(|e| {
-                warn!("Failed to read header download checkpoint: {e}");
-                None
-            })
-            .is_some();
+        // Fetch checkpoint once to avoid duplicate DB reads, preserving read errors
+        // so a transient failure never skips cleanup and disables snap with a live
+        // checkpoint still on disk.
+        let checkpoint_read = store.get_header_download_checkpoint().await;
+        if let Err(ref e) = checkpoint_read {
+            warn!("Failed to read header download checkpoint: {e}");
+        }
+        let has_checkpoint = matches!(checkpoint_read, Ok(Some(_)));
 
         // Auto-switch from snap to full sync if node already has synced state.
         // For post-merge networks (terminal_total_difficulty_passed), any stored
@@ -121,24 +152,25 @@ impl SyncManager {
             } else {
                 false
             };
-            if is_synced {
+            if is_synced
+                && try_startup_full_switch(checkpoint_read, || store.clear_snap_state()).await
+            {
                 info!("Node has synced state (block {latest_block}), switching to full sync");
                 snap_enabled.store(false, Ordering::Relaxed);
                 blockchain.set_state_sync_needs_trie_nodes(false);
-                if has_checkpoint && let Err(e) = store.clear_snap_state().await {
-                    warn!("Failed to clear stale snap state: {e}");
-                }
             }
         }
 
         let diagnostics = Arc::new(tokio::sync::RwLock::new(SyncDiagnostics::default()));
         let blockchain_for_manager = blockchain.clone();
-        // Shared with every clone of the peer handler so snap sync can pivot onto it.
-        let last_fcu_head = peer_handler.latest_fcu_head.clone();
+        // Shared lock-free with every clone of the peer handler so snap sync pivots
+        // follow the exact same head as the manager without contention.
+        let fcu_head = peer_handler.latest_fcu_head.clone();
         let syncer = Arc::new(Mutex::new(Syncer::new(
             peer_handler,
             snap_enabled.clone(),
             snap_permitted,
+            snap_version,
             cancel_token,
             blockchain,
             datadir,
@@ -167,12 +199,11 @@ impl SyncManager {
                 backfill_cancel,
             ));
         }
-        let fcu_head = Arc::new(ArcSwap::from_pointee(*last_fcu_head.lock().await));
         let sync_manager = Self {
+            snap_version,
             snap_enabled,
             blockchain: blockchain_for_manager,
             syncer,
-            last_fcu_head,
             fcu_head,
             store: store.clone(),
             diagnostics,
@@ -203,6 +234,11 @@ impl SyncManager {
         } else {
             SyncMode::Full
         }
+    }
+
+    /// The snap protocol version state sync is configured to use.
+    pub fn snap_version(&self) -> SnapVersion {
+        self.snap_version
     }
 
     /// Disables snapsync mode
@@ -268,11 +304,6 @@ impl SyncManager {
         self.fcu_head.store(Arc::new(fcu_head));
         // `eth_syncing` compares the head with this target.
         self.store.forget_synced();
-        if let Ok(mut latest_fcu_head) = self.last_fcu_head.try_lock() {
-            *latest_fcu_head = fcu_head;
-        } else {
-            warn!("Failed to update the forkchoice head the snap sync pivot follows")
-        }
     }
 
     /// Returns true is the syncer is active
@@ -349,6 +380,34 @@ impl SyncManager {
     }
 }
 
+/// Whether startup auto-switch from snap to full sync may disable `snap_enabled`.
+///
+/// Only allows switching immediately when `checkpoint_read` confirmed `Ok(None)`.
+/// On `Ok(Some(_))` or `Err(_)` (transient read failure), requires `clear_snap_state`
+/// to succeed before disabling snap sync so a surviving checkpoint cannot leave the
+/// manager looping in FullSync.
+async fn try_startup_full_switch<F, Fut>(
+    checkpoint_read: Result<Option<H256>, ethrex_storage::error::StoreError>,
+    clear_snap_state: F,
+) -> bool
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<(), ethrex_storage::error::StoreError>>,
+{
+    match checkpoint_read {
+        Ok(None) => true,
+        Ok(Some(_)) | Err(_) => match clear_snap_state().await {
+            Ok(()) => true,
+            Err(e) => {
+                warn!(
+                    "Failed to clear stale snap state on startup; deferring switch to full sync: {e}"
+                );
+                false
+            }
+        },
+    }
+}
+
 /// True when the latest executed block is recent enough that this node was following the
 /// chain tip moments ago — as opposed to being cold, restarting, or mid-sync. Only then
 /// is a missing forkchoice head likely to be a payload that has not reached us through
@@ -412,12 +471,22 @@ async fn wait_for_newpayload_heal(store: &Store, fcu_head: &ArcSwap<H256>) -> bo
 /// snap/2 path permanently: withholding snap/2 means never negotiating it, which means never
 /// finding a snap/2 peer, which means always falling back to snap/1 and never clearing the
 /// flag.
+/// An operator pin overrides the fork check: [`SnapVersion::V1`] always syncs with snap/1,
+/// so it needs trie nodes after the fork too, and [`SnapVersion::V2`] never does.
 pub(crate) fn state_sync_needs_trie_nodes(
     snap_enabled: bool,
+    snap_version: SnapVersion,
     chain_config: &ChainConfig,
     now: u64,
 ) -> bool {
-    snap_enabled && !chain_config.is_amsterdam_activated(now)
+    if !snap_enabled {
+        return false;
+    }
+    match snap_version {
+        SnapVersion::Auto => !chain_config.is_amsterdam_activated(now),
+        SnapVersion::V1 => true,
+        SnapVersion::V2 => false,
+    }
 }
 
 #[cfg(test)]
@@ -436,6 +505,7 @@ mod trie_node_dependency_tests {
         for amsterdam_time in [None, Some(2_000)] {
             assert!(state_sync_needs_trie_nodes(
                 true,
+                SnapVersion::Auto,
                 &config_with_amsterdam_at(amsterdam_time),
                 1_000
             ));
@@ -446,6 +516,7 @@ mod trie_node_dependency_tests {
     fn a_snap_sync_after_the_fork_does_not_need_trie_nodes() {
         assert!(!state_sync_needs_trie_nodes(
             true,
+            SnapVersion::Auto,
             &config_with_amsterdam_at(Some(1_000)),
             1_000
         ));
@@ -455,8 +526,100 @@ mod trie_node_dependency_tests {
     fn a_full_sync_never_needs_trie_nodes() {
         assert!(!state_sync_needs_trie_nodes(
             false,
+            SnapVersion::Auto,
             &config_with_amsterdam_at(None),
             1_000
         ));
+    }
+
+    /// Pinning the snap version decides the answer on both sides of the fork, and a
+    /// node that is not snap syncing never needs trie nodes, whatever the pin.
+    #[test]
+    fn the_snap_version_pin_overrides_the_fork_check() {
+        let before_fork = config_with_amsterdam_at(Some(2_000));
+        let after_fork = config_with_amsterdam_at(Some(1_000));
+        for (snap_version, before, after) in [
+            (SnapVersion::Auto, true, false),
+            (SnapVersion::V1, true, true),
+            (SnapVersion::V2, false, false),
+        ] {
+            assert_eq!(
+                state_sync_needs_trie_nodes(true, snap_version, &before_fork, 1_000),
+                before,
+                "{snap_version} before the fork"
+            );
+            assert_eq!(
+                state_sync_needs_trie_nodes(true, snap_version, &after_fork, 1_000),
+                after,
+                "{snap_version} after the fork"
+            );
+            for config in [&before_fork, &after_fork] {
+                assert!(
+                    !state_sync_needs_trie_nodes(false, snap_version, config, 1_000),
+                    "{snap_version} without snap sync"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn startup_full_switch_requires_checkpoint_cleanup_including_on_read_error() {
+        use ethrex_storage::{EngineType, Store, error::StoreError};
+
+        let store = Store::new("", EngineType::InMemory).expect("in-memory store");
+        let checkpoint = H256::repeat_byte(0x42);
+        store
+            .set_header_download_checkpoint(checkpoint)
+            .await
+            .expect("persist checkpoint");
+
+        // Confirmed absent: switch proceeds without calling cleanup.
+        assert!(
+            try_startup_full_switch(Ok(None), || async {
+                Err(StoreError::Custom("should not run".into()))
+            })
+            .await
+        );
+
+        // Present checkpoint with failed clear: defer switch.
+        assert!(
+            !try_startup_full_switch(Ok(Some(checkpoint)), || async {
+                Err(StoreError::Custom("disk error".into()))
+            })
+            .await
+        );
+
+        // Initial read error followed by failed clear: defer switch even though a later
+        // read succeeds and finds the persisted checkpoint.
+        assert!(
+            !try_startup_full_switch(
+                Err(StoreError::Custom("transient read error".into())),
+                || async { Err(StoreError::Custom("clear failed".into())) }
+            )
+            .await
+        );
+        assert_eq!(
+            store
+                .get_header_download_checkpoint()
+                .await
+                .expect("subsequent read succeeds"),
+            Some(checkpoint)
+        );
+
+        // Initial read error followed by successful clear: checkpoint is removed and switch proceeds.
+        assert!(
+            try_startup_full_switch(
+                Err(StoreError::Custom("transient read error".into())),
+                || { store.clear_snap_state() }
+            )
+            .await
+        );
+        assert_eq!(
+            store
+                .get_header_download_checkpoint()
+                .await
+                .expect("read after clear"),
+            None
+        );
     }
 }

@@ -52,7 +52,7 @@ impl MetricsSync {
             // Current state
             stage: register_int_gauge!(
                 "ethrex_sync_stage",
-                "Current snap sync stage (0=idle, 1=headers, 2=account_ranges, 3=account_insertion, 4=storage_ranges, 5=storage_insertion, 6=state_healing, 7=storage_healing, 8=bytecodes)"
+                "Current snap sync stage (0=idle, 1=headers, 2=account_ranges, 3=account_insertion, 4=storage_ranges, 5=storage_insertion, 6=state_healing, 7=storage_healing, 8=bytecodes, 9=snap2_state_download, 10=snap2_catch_up, 11=snap2_trie_reconstruction)"
             )
             .expect("Failed to create ethrex_sync_stage"),
             pivot_block: register_int_gauge!(

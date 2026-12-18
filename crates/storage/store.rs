@@ -1678,6 +1678,22 @@ impl Store {
         Ok(Some(code))
     }
 
+    /// Whether `code_hash` is durably persisted in the `ACCOUNT_CODES` backend table.
+    ///
+    /// Unlike [`Self::get_account_code`], this ignores the in-memory `engine_newPayload`
+    /// staging buffer, avoids decoding bytecode or jumpdest bitmaps, and does not
+    /// populate the bytecode cache.
+    pub fn has_persisted_account_code(&self, code_hash: H256) -> Result<bool, StoreError> {
+        if code_hash == *ethrex_common::constants::EMPTY_KECCAK_HASH {
+            return Ok(true);
+        }
+        Ok(self
+            .backend
+            .begin_read()?
+            .get(ACCOUNT_CODES, code_hash.as_bytes())?
+            .is_some())
+    }
+
     /// Batched [`Self::get_account_code`].
     ///
     /// Resolves the buffer and the bytecode cache first, then reads whatever is left by whichever
@@ -12793,6 +12809,52 @@ mod canonical_cache_tests {
             table_hash(&store, 1),
             Some(head_hash),
             "the write committed"
+        );
+    }
+
+    #[tokio::test]
+    async fn has_persisted_account_code_ignores_unflushed_buffer() {
+        let store = Store::new("", EngineType::InMemory).expect("in-memory store");
+        let code = Code::from_bytecode(
+            bytes::Bytes::from_static(&[0x60, 0x00, 0x60, 0x00, 0xf3]),
+            &ethrex_crypto::NativeCrypto,
+        );
+        let code_hash = code.hash;
+
+        assert!(
+            store
+                .has_persisted_account_code(*ethrex_common::constants::EMPTY_KECCAK_HASH)
+                .expect("empty hash")
+        );
+        assert!(
+            !store
+                .has_persisted_account_code(code_hash)
+                .expect("absent code")
+        );
+
+        // Stage code only in the in-memory newPayload buffer: get_account_code sees it,
+        // but has_persisted_account_code must still report false until persisted.
+        store.buffer_block_with_codes_for_test(&Block::default(), vec![(code_hash, code.clone())]);
+        assert!(
+            store
+                .get_account_code(code_hash)
+                .expect("buffered")
+                .is_some()
+        );
+        assert!(
+            !store
+                .has_persisted_account_code(code_hash)
+                .expect("buffered code is not persisted")
+        );
+
+        store
+            .write_account_code_batch(vec![(code_hash, code)])
+            .await
+            .expect("persist code");
+        assert!(
+            store
+                .has_persisted_account_code(code_hash)
+                .expect("persisted code")
         );
     }
 }

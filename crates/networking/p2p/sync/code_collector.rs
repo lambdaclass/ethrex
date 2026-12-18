@@ -1,5 +1,5 @@
 use crate::peer_handler::DumpError;
-use crate::snap::constants::CODE_HASH_WRITE_BUFFER_SIZE;
+use crate::snap::{async_fs, constants::CODE_HASH_WRITE_BUFFER_SIZE};
 use crate::sync::SyncError;
 use crate::utils::{dump_to_file, get_code_hashes_snapshot_file};
 use ethrex_common::H256;
@@ -76,6 +76,22 @@ impl CodeHashCollector {
             .collect::<Result<Vec<()>, DumpError>>()
             .map_err(|_| SyncError::BytecodeFileError)?;
 
+        Ok(())
+    }
+
+    /// Discard all buffered and spilled speculative code hashes (used once exact required
+    /// code hashes have been derived from the final caught-up flat state).
+    pub async fn clear_spilled(&mut self) -> Result<(), SyncError> {
+        while !self.disk_tasks.is_empty() {
+            self.check_previous_task().await?;
+        }
+        self.buffer.clear();
+        if self.snapshots_dir.exists() {
+            let files = async_fs::read_dir_paths(&self.snapshots_dir).await?;
+            for path in files {
+                async_fs::remove_file(&path).await?;
+            }
+        }
         Ok(())
     }
 

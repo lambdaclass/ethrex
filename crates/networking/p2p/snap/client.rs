@@ -17,7 +17,7 @@ use crate::{
         },
     },
     snap::{async_fs, constants::*, encodable_to_proof, error::SnapError},
-    sync::{AccountStorageRoots, SnapBlockSyncState, block_is_stale, update_pivot},
+    sync::{AccountStorageRoots, SnapBlockSyncState, SyncError, block_is_stale, update_pivot},
     utils::{
         AccountsWithStorage, dump_accounts_to_file, dump_storages_to_file,
         get_account_state_snapshot_file, get_account_storages_snapshot_file,
@@ -160,7 +160,7 @@ pub async fn request_account_range(
     pivot_header: &mut BlockHeader,
     block_sync_state: &mut SnapBlockSyncState,
     diagnostics: &std::sync::Arc<tokio::sync::RwLock<crate::sync::SyncDiagnostics>>,
-) -> Result<(), SnapError> {
+) -> Result<(), SyncError> {
     METRICS
         .current_step
         .set(CurrentStepValue::RequestingAccountRanges);
@@ -313,8 +313,7 @@ pub async fn request_account_range(
                 block_sync_state,
                 diagnostics,
             )
-            .await
-            .expect("Should be able to update pivot")
+            .await?;
         }
 
         tokio::spawn(request_account_range_worker(
@@ -374,6 +373,23 @@ pub async fn request_bytecodes(
     peers: &mut PeerHandler,
     all_bytecode_hashes: &[H256],
 ) -> Result<Option<Vec<Bytes>>, SnapError> {
+    const MAX_BYTECODE_NO_PROGRESS_RESULTS: u32 = 128;
+    const BYTECODE_NO_PROGRESS_TIMEOUT: Duration = Duration::from_secs(180);
+    request_bytecodes_with_limits(
+        peers,
+        all_bytecode_hashes,
+        MAX_BYTECODE_NO_PROGRESS_RESULTS,
+        BYTECODE_NO_PROGRESS_TIMEOUT,
+    )
+    .await
+}
+
+pub(crate) async fn request_bytecodes_with_limits(
+    peers: &mut PeerHandler,
+    all_bytecode_hashes: &[H256],
+    max_no_progress_results: u32,
+    no_progress_timeout: Duration,
+) -> Result<Option<Vec<Bytes>>, SnapError> {
     METRICS
         .current_step
         .set(CurrentStepValue::RequestingBytecodes);
@@ -422,11 +438,15 @@ pub async fn request_bytecodes(
         .fetch_add(all_bytecode_hashes.len() as u64, Ordering::Relaxed);
 
     let mut completed_tasks = 0;
+    let mut inflight_tasks: usize = 0;
+    let mut no_progress_results: u32 = 0;
+    let mut last_progress = tokio::time::Instant::now();
 
     let mut logged_no_free_peers_count = 0;
 
     loop {
-        if let Ok(result) = task_receiver.try_recv() {
+        while let Ok(result) = task_receiver.try_recv() {
+            inflight_tasks = inflight_tasks.saturating_sub(1);
             let TaskResult {
                 start_index,
                 bytecodes,
@@ -446,10 +466,13 @@ pub async fn request_bytecodes(
                 completed_tasks += 1;
             }
             if bytecodes.is_empty() {
+                no_progress_results = no_progress_results.saturating_add(1);
                 peers.peer_table.record_failure(peer_id)?;
                 continue;
             }
 
+            no_progress_results = 0;
+            last_progress = tokio::time::Instant::now();
             downloaded_count += bytecodes.len() as u64;
 
             peers.peer_table.record_success(peer_id)?;
@@ -458,6 +481,54 @@ pub async fn request_bytecodes(
             }
         }
 
+        if completed_tasks >= chunk_count {
+            debug!("All bytecodes downloaded successfully");
+            break;
+        }
+
+        match classify_bytecode_stall(
+            last_progress.elapsed(),
+            no_progress_timeout,
+            no_progress_results,
+            max_no_progress_results,
+            inflight_tasks,
+        ) {
+            BytecodeStallAction::AbortTimeout => {
+                warn!(
+                    downloaded_count,
+                    requested = all_bytecode_hashes.len(),
+                    no_progress_results,
+                    inflight_tasks,
+                    stalled_secs = last_progress.elapsed().as_secs(),
+                    "Bytecode download timed out with no progress"
+                );
+                return Ok(None);
+            }
+            BytecodeStallAction::AbortStalled => {
+                warn!(
+                    downloaded_count,
+                    requested = all_bytecode_hashes.len(),
+                    no_progress_results,
+                    stalled_secs = last_progress.elapsed().as_secs(),
+                    "Bytecode download stalled with no peer serving the remaining code hashes"
+                );
+                return Ok(None);
+            }
+            // Once the consecutive empty-reply cap is reached, stop spawning new requests and
+            // let any slower in-flight serving requests finish before declaring a stall. A single
+            // valid reply resets `no_progress_results` and resumes spawning.
+            BytecodeStallAction::WaitInflight => {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                continue;
+            }
+            BytecodeStallAction::Continue => {}
+        }
+
+        let Some((chunk_start, chunk_end)) = tasks_queue_not_started.pop_front() else {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            continue;
+        };
+
         let Some((peer_id, mut connection, permit)) = peers
             .peer_table
             .get_best_peer(SUPPORTED_SNAP_CAPABILITIES.to_vec())
@@ -465,6 +536,7 @@ pub async fn request_bytecodes(
             .inspect_err(|err| warn!(%err, "Error requesting a peer for bytecodes"))
             .unwrap_or(None)
         else {
+            tasks_queue_not_started.push_front((chunk_start, chunk_end));
             // Log ~ once every 10 seconds
             if logged_no_free_peers_count == 0 {
                 trace!("We are missing peers in request_bytecodes");
@@ -476,15 +548,8 @@ pub async fn request_bytecodes(
             continue;
         };
 
-        let Some((chunk_start, chunk_end)) = tasks_queue_not_started.pop_front() else {
-            if completed_tasks >= chunk_count {
-                debug!("All bytecodes downloaded successfully");
-                break;
-            }
-            continue;
-        };
-
         let tx = task_sender.clone();
+        inflight_tasks = inflight_tasks.saturating_add(1);
 
         let hashes_to_request: Vec<_> = all_bytecode_hashes
             .iter()
@@ -1477,4 +1542,110 @@ async fn request_storage_ranges_worker(
     };
     tx.send(task_result).await.ok();
     Ok::<(), SnapError>(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BytecodeStallAction {
+    Continue,
+    WaitInflight,
+    AbortTimeout,
+    AbortStalled,
+}
+
+fn classify_bytecode_stall(
+    elapsed_since_progress: Duration,
+    no_progress_timeout: Duration,
+    no_progress_results: u32,
+    max_no_progress_results: u32,
+    inflight_tasks: usize,
+) -> BytecodeStallAction {
+    if elapsed_since_progress >= no_progress_timeout {
+        return BytecodeStallAction::AbortTimeout;
+    }
+    if no_progress_results >= max_no_progress_results {
+        if inflight_tasks == 0 {
+            return BytecodeStallAction::AbortStalled;
+        }
+        return BytecodeStallAction::WaitInflight;
+    }
+    BytecodeStallAction::Continue
+}
+
+#[cfg(test)]
+mod bytecode_stall_tests {
+    use super::*;
+    use crate::peer_table::PeerTableServer;
+    use ethrex_storage::EngineType;
+    use std::sync::Arc;
+
+    #[test]
+    fn empty_reply_cap_drains_inflight_requests_before_aborting() {
+        let timeout = Duration::from_secs(60);
+        // Below cap: keep spawning.
+        assert_eq!(
+            classify_bytecode_stall(Duration::from_secs(1), timeout, 127, 128, 3),
+            BytecodeStallAction::Continue
+        );
+        // At cap with in-flight tasks still pending: stop spawning and let them finish.
+        assert_eq!(
+            classify_bytecode_stall(Duration::from_secs(1), timeout, 128, 128, 1),
+            BytecodeStallAction::WaitInflight
+        );
+        // At cap once all in-flight tasks have drained without progress: abort as stalled.
+        assert_eq!(
+            classify_bytecode_stall(Duration::from_secs(1), timeout, 128, 128, 0),
+            BytecodeStallAction::AbortStalled
+        );
+        // Timeout always wins even if slow tasks remain in flight.
+        assert_eq!(
+            classify_bytecode_stall(timeout, timeout, 128, 128, 4),
+            BytecodeStallAction::AbortTimeout
+        );
+    }
+
+    #[tokio::test]
+    async fn unavailable_code_ends_bytecode_download_instead_of_hanging_forever() {
+        let store = Store::new("", EngineType::InMemory).expect("in-memory store");
+        let signer = secp256k1::SecretKey::new(&mut rand::rngs::OsRng);
+        let node = crate::types::Node::new(
+            std::net::Ipv4Addr::LOCALHOST.into(),
+            30303,
+            30303,
+            crate::utils::public_key_from_signing_key(&signer),
+        );
+        let peer_table = PeerTableServer::spawn(
+            node.node_id(),
+            crate::peer_table::TARGET_PEERS,
+            store.clone(),
+        );
+        let blockchain = Arc::new(ethrex_blockchain::Blockchain::default_with_store(
+            store.clone(),
+        ));
+        let ctx = crate::network::P2PContext::new(
+            node.clone(),
+            crate::types::NetworkConfig::from_node(&node),
+            tokio_util::task::TaskTracker::new(),
+            signer,
+            peer_table.clone(),
+            store,
+            blockchain,
+            "ethrex/bytecode-stall-test".into(),
+            None,
+            1000,
+            100.0,
+        )
+        .expect("ctx");
+        let initiator = crate::rlpx::initiator::RLPxInitiator::spawn(ctx);
+        let mut peers = PeerHandler::new(peer_table, initiator);
+
+        let missing = H256::repeat_byte(0x42);
+        let res = tokio::time::timeout(
+            Duration::from_secs(5),
+            request_bytecodes_with_limits(&mut peers, &[missing], 4, Duration::from_millis(50)),
+        )
+        .await
+        .expect("bytecode download must time out instead of hanging forever")
+        .expect("stall returns Ok(None), not a fatal SnapError");
+        assert!(res.is_none(), "expected None when no peer serves the code");
+    }
 }
