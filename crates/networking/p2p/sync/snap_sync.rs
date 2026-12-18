@@ -5990,10 +5990,10 @@ async fn reconcile_required_flat_bytecodes(
     };
     let code_commitments = scan_handle.await??;
 
-    // Note: The mandatory uncached on-disk `CodeSlab::scrub_all()` runs unconditionally inside
-    // `StreamingV6BulkCoordinator::finish` immediately after the final shard burst and right before
-    // `finish_inline_merkle_v2_sharded_bulk_session` (eliminating any temporal gap between token
-    // issuance and publication while avoiding a redundant second 10.9 GiB scan).
+    // Note: Once reconciliation finishes, `ethrexdb.code` is immutable and the mandatory uncached
+    // on-disk `CodeSlab::scrub_all()` runs unconditionally inside `StreamingV6BulkCoordinator::finish`
+    // concurrently with the final shard burst (or directly when zero burst shards remain) and joins
+    // fail-closed right before `finish_inline_merkle_v2_sharded_bulk_session`.
     let gens_after = staging.all_byte_shard_gens();
     let verified_gens = (gens_before == gens_after).then_some(gens_before);
     *METRICS.bytecode_download_end_time.lock().await = Some(SystemTime::now());
