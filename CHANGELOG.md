@@ -6,7 +6,7 @@ See [`soundness/CHANGELOG.md`](./soundness/CHANGELOG.md) for the full detailed s
 
 ### Unreleased
 
-- **Hegotá devnet-1 invariants (`hegota-devnet-1`):** `soundness/hegota/` checks 45 Hegotá execution-layer invariants, registered in `soundness/invariants.toml`, under both the tail-call and the portable LEVM dispatcher; `soundness/planted/check_hegota.sh` requires each of 42 planted regressions to be killed by its invariant test.
+- **Hegotá devnet-1 invariants (`hegota-devnet-1`):** `soundness/hegota/` checks 48 Hegotá execution-layer invariants, registered in `soundness/invariants.toml`, under both the tail-call and the portable LEVM dispatcher; `soundness/planted/check_hegota.sh` requires each of 45 planted regressions to be killed by its invariant test.
 
 ### 2026-12-16
 

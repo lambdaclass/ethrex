@@ -63,7 +63,7 @@ Each also pays the 100-gas warm entry. secp256k1 requires `v` of 0 or 1, `0 < r 
 | `SET_DELEGATE_SELECTOR` | `0xca5eb5e1` |
 | `KEY_SLOT` | `0x4cf110…c500` (`crates/common/types/transaction.rs`) |
 
-A frame runs the default code natively when its target has no code or is delegated, by `0xef0100` or `0xef0101`, to `DEFAULT_ACCOUNT`. The delegation is not followed: `DEFAULT_ACCOUNT` is never charged, warmed or recorded. A proof frame never runs the default code.
+A frame runs the default code natively when its target has no code or is delegated, by `0xef0100` or `0xef0101`, to `DEFAULT_ACCOUNT`. The delegation is not followed: `DEFAULT_ACCOUNT` is never charged, warmed or recorded. A proof frame never runs the default code. A frame at an active precompile runs the precompile at its own address and follows no delegation indicator stored there. Any other delegated target's delegate is charged its warm or cold access before it is read: a frame that cannot pay halts with its whole budget without warming, loading or recording the delegate.
 
 A keyed account, `0xef0101 || DEFAULT_ACCOUNT`, stores `verifier[20] || k[1] || key[k]` from `KEY_SLOT`: two words for a key of up to 43 bytes, three otherwise. The default code reads it with `SLOAD`s and authenticates the account with that verifier and key; every other account is authenticated by its secp256k1 address.
 
@@ -72,7 +72,9 @@ A keyed account, `0xef0101 || DEFAULT_ACCOUNT`, stores `verifier[20] || k[1] || 
 
 Both charge the sender's creation if it does not exist, `SETSELFDELEGATE_WRITE_GAS`, and the 23 indicator bytes as state gas only when the sender has no code.
 
-The public mempool admits a keyed payer's key reads in the validation prefix and records the key slots as the transaction's dependencies.
+The public mempool admits a keyed payer's key reads in the validation prefix and records the key slots, with the sender slots the prefix read, as the pending transaction's storage dependencies. The pool indexes the pending transactions by those slots (`Mempool::frame_txs_reading`), drops a transaction from the index when it is replaced or evicted, and refreshes its dependencies on every post-block revalidation, which re-simulates every pending frame transaction; a block that rotates the payer's key evicts the transactions that prove the old one.
+
+A payer that runs the default code, one without code or a keyed account, is not a paymaster: the pool bounds what it sponsors by its balance alone. Only a payer with other code counts toward the one-pending-transaction limit of a non-canonical paymaster. A revalidation that finds a payer of another kind evicts the transaction.
 
 ## EIP-7851: Construction
 
@@ -102,7 +104,7 @@ From Hegota both block access list validators accept `gas_limit / 2,000 + BAL_SY
 
 ## Soundness Harness
 
-`soundness/hegota` (`ethrex-soundness-hegota`) checks 45 invariants of this page on the production LEVM, each one test registered in `soundness/invariants.toml`. Every test runs under the tail-call dispatcher the node ships and under the portable dispatcher; the mempool limit test runs only with the tail-call profile, which builds `ethrex-blockchain`.
+`soundness/hegota` (`ethrex-soundness-hegota`) checks 48 invariants of this page on the production LEVM, each one test registered in `soundness/invariants.toml`. Every test runs under the tail-call dispatcher the node ships and under the portable dispatcher; the mempool limit test runs only with the tail-call profile, which builds `ethrex-blockchain`.
 
 ```sh
 make -C soundness hegota            # both dispatcher profiles
@@ -112,13 +114,13 @@ make -C soundness hegota-planted    # the kill matrix
 Expected output:
 
 ```text
-hegota (tco): 45 invariant tests passed
-hegota (portable): 44 invariant tests passed
+hegota (tco): 48 invariant tests passed
+hegota (portable): 47 invariant tests passed
 ...
-Hegotá kill matrix: 42/42 KILLED
+Hegotá kill matrix: 45/45 KILLED
 ```
 
-`soundness/planted/check_hegota.sh` applies each of the 42 patches in `soundness/planted/hegota/` to a disposable worktree of `HEAD`, compiles the invariant test the patch names, and requires it to fail with the patch's `Expect:` text. It reads `soundness/invariants.toml` and the patches from that worktree, and refuses to run unless the mutations the invariants declare and the patch files are the same set, with every patch header matching its invariant. A kill needs the exit status of a failed test run, exactly that test failing, and the `Expect:` text in the test's own panic output. A patch that does not apply, does not compile or fails any other way is an error, not a kill. It first and last checks that every registered test passes on the unmodified worktree. `check_hegota.sh --self-test` runs the registry and verdict checks on synthetic inputs.
+`soundness/planted/check_hegota.sh` applies each of the 45 patches in `soundness/planted/hegota/` to a disposable worktree of `HEAD`, compiles the invariant test the patch names, and requires it to fail with the patch's `Expect:` text. It reads `soundness/invariants.toml` and the patches from that worktree, and refuses to run unless the mutations the invariants declare and the patch files are the same set, with every patch header matching its invariant. A kill needs the exit status of a failed test run, exactly that test failing, and the `Expect:` text in the test's own panic output. A patch that does not apply, does not compile or fails any other way is an error, not a kill. It first and last checks that every registered test passes on the unmodified worktree. `check_hegota.sh --self-test` runs the registry and verdict checks on synthetic inputs.
 
 ## Known Limitations
 
