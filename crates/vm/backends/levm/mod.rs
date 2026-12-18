@@ -629,12 +629,25 @@ fn two_stage_warm_mid_end(
     fast_cpus: usize,
     ira_recommended: bool,
 ) -> usize {
-    const TWO_STAGE_HEAD_MIN_TXS: usize = 192;
-    const TWO_STAGE_MID_MIN_END: usize = 96;
+    const TWO_STAGE_HEAD_MIN_TXS_LOW_CORE: usize = 192;
+    const TWO_STAGE_HEAD_MIN_TXS_HIGH_CORE: usize = 96;
+    const TWO_STAGE_MID_MIN_END_LOW_CORE: usize = 96;
+    const TWO_STAGE_MID_MIN_END_HIGH_CORE: usize = 64;
     const TWO_STAGE_MID_MAX_END: usize = 144;
-    if n_txs > TWO_STAGE_HEAD_MIN_TXS && (fast_cpus >= 8 || !ira_recommended) {
+    let (min_txs, min_end) = if fast_cpus >= 8 {
+        (
+            TWO_STAGE_HEAD_MIN_TXS_HIGH_CORE,
+            TWO_STAGE_MID_MIN_END_HIGH_CORE,
+        )
+    } else {
+        (
+            TWO_STAGE_HEAD_MIN_TXS_LOW_CORE,
+            TWO_STAGE_MID_MIN_END_LOW_CORE,
+        )
+    };
+    if n_txs > min_txs && (fast_cpus >= 8 || !ira_recommended) {
         (n_txs / 2)
-            .clamp(TWO_STAGE_MID_MIN_END, TWO_STAGE_MID_MAX_END)
+            .clamp(min_end, TWO_STAGE_MID_MAX_END)
             .min(n_txs)
             .max(head_end)
     } else {
@@ -2128,6 +2141,12 @@ pub struct WarmedTx {
     /// intra-block writes), allowing `holds()` to skip `db.store` lookups for accounts/slots
     /// untouched by earlier txs.
     base_is_parent_store: bool,
+    /// True iff every account read and every storage read NOT listed in `spec_forwarded_slots`
+    /// came directly from the unmodified parent `store` (or canonical `OverlayDb` on top of it),
+    /// allowing `holds()` and `apply()` to skip `db.store` lookups for untouched accounts and
+    /// unforwarded slots while still verifying every key in `spec_forwarded_slots` against
+    /// `db.store`.
+    unforwarded_from_parent_store: bool,
     /// True iff this transaction observed at least one uncommitted cross-sender speculative
     /// storage write via [`SpeculativeForwardDb`]. Whenever `true`, `base_is_parent_store` MUST
     /// be `false`.
@@ -2491,6 +2510,7 @@ impl WarmedTx {
             cold_checked_addresses,
             prewarm_env,
             base_is_parent_store,
+            unforwarded_from_parent_store: base_is_parent_store,
             used_spec_forward: false,
             spec_forwarded_slots: Vec::new(),
             spec_pub_gen: 0,
@@ -2819,8 +2839,12 @@ impl WarmedTx {
         // and written keys are never evicted from the initial state for the rest of the block.
         // A change that publishes non-canonical values to the overlay, or evicts written keys,
         // must capture those runs with `base_is_parent_store == false`.
-        let skip_store = same_parent_store
+        let skip_all_slot_store = same_parent_store
             && self.base_is_parent_store
+            && db.shared_base.is_none()
+            && db.lazy_bal.is_none();
+        let skip_account_store = same_parent_store
+            && (self.base_is_parent_store || self.unforwarded_from_parent_store)
             && db.shared_base.is_none()
             && db.lazy_bal.is_none();
 
@@ -2860,7 +2884,9 @@ impl WarmedTx {
                             if val != before {
                                 return Ok(false);
                             }
-                        } else if !skip_store && db.store.get_storage_value(address, key)? != before
+                        } else if !skip_all_slot_store
+                            && (!skip_account_store || self.is_spec_forwarded(address, key))
+                            && db.store.get_storage_value(address, key)? != before
                         {
                             return Ok(false);
                         }
@@ -2881,7 +2907,10 @@ impl WarmedTx {
                         if !before.is_zero() {
                             return Ok(false);
                         }
-                    } else if !skip_store && db.store.get_storage_value(address, key)? != before {
+                    } else if !skip_all_slot_store
+                        && (!skip_account_store || self.is_spec_forwarded(address, key))
+                        && db.store.get_storage_value(address, key)? != before
+                    {
                         return Ok(false);
                     }
                 }
@@ -2890,10 +2919,20 @@ impl WarmedTx {
                     check_initial || !db.initial_accounts_state.contains_key(&address),
                     "initial_accounts_state contains {address:?} while current_accounts_state missed and has_evicted_current_accounts is false"
                 );
-                if !skip_store {
-                    for &(key, before) in slots {
-                        if db.store.get_storage_value(address, key)? != before {
-                            return Ok(false);
+                if !skip_all_slot_store {
+                    if !skip_account_store {
+                        for &(key, before) in slots {
+                            if db.store.get_storage_value(address, key)? != before {
+                                return Ok(false);
+                            }
+                        }
+                    } else if self.has_spec_forwarded_for(address) {
+                        for &(key, before) in slots {
+                            if self.is_spec_forwarded(address, key)
+                                && db.store.get_storage_value(address, key)? != before
+                            {
+                                return Ok(false);
+                            }
                         }
                     }
                 }
@@ -2928,7 +2967,7 @@ impl WarmedTx {
                 ) {
                     return Ok(false);
                 }
-            } else if !skip_store {
+            } else if !skip_account_store {
                 let state = db.store.get_account_state(read.address)?;
                 let is_default = state == ethrex_common::types::AccountState::default();
                 if !read.matches_fields(
@@ -3197,6 +3236,44 @@ impl WarmedTx {
     /// Writes the transaction's changes to `db`, which [`Self::holds`] its reads, appends any
     /// modified account snapshots to `overlay.pending_accounts` and flushes to `overlay` when
     /// storage/code changed (or periodically), and returns its report and precomputed logs bloom.
+    #[inline]
+    fn is_spec_forwarded(&self, address: Address, key: H256) -> bool {
+        #[cfg(feature = "rayon")]
+        {
+            self.used_spec_forward
+                && self
+                    .spec_forwarded_slots
+                    .binary_search(&(address, key))
+                    .is_ok()
+        }
+        #[cfg(not(feature = "rayon"))]
+        {
+            let _ = (address, key);
+            false
+        }
+    }
+
+    #[inline]
+    fn has_spec_forwarded_for(&self, address: Address) -> bool {
+        #[cfg(feature = "rayon")]
+        {
+            if !self.used_spec_forward || self.spec_forwarded_slots.is_empty() {
+                return false;
+            }
+            let idx = self
+                .spec_forwarded_slots
+                .partition_point(|&(a, _)| a < address);
+            self.spec_forwarded_slots
+                .get(idx)
+                .is_some_and(|&(a, _)| a == address)
+        }
+        #[cfg(not(feature = "rayon"))]
+        {
+            let _ = address;
+            false
+        }
+    }
+
     fn apply(
         self,
         db: &mut GeneralizedDatabase,
@@ -3208,7 +3285,7 @@ impl WarmedTx {
         #[cfg(feature = "rayon")]
         let mut overlay_state = overlay;
         let skip_store = same_parent_store
-            && self.base_is_parent_store
+            && (self.base_is_parent_store || self.unforwarded_from_parent_store)
             && db.shared_base.is_none()
             && db.lazy_bal.is_none()
             && db.tx_reads.is_none();
@@ -11646,7 +11723,7 @@ fn select_tail_monster_prelaunches<'a>(
     max_units: usize,
     crypto: &dyn Crypto,
     skip_pos: &dyn Fn(usize) -> bool,
-    should_stop: &dyn Fn() -> bool,
+    should_stop: &(dyn Fn() -> bool + Sync),
 ) -> Vec<WarmUnit<'a>> {
     if max_units == 0 || should_stop() {
         return Vec::new();
@@ -11685,16 +11762,42 @@ fn select_tail_monster_prelaunches<'a>(
         }
     }
 
+    // Recover the <= MAX_TAIL_MONSTER_SCAN_RECOVERIES candidate senders in parallel so
+    // `mid_with_sender` and tail monster workers never wait up to ~500 µs behind serial
+    // ecrecover on `warmer-coord`.
+    let recovered: Vec<(usize, &'a Transaction, Option<Address>)> = if top.len() > 1 {
+        use rayon::prelude::*;
+        top.par_iter()
+            .map(|&(_, _, pos, tx)| {
+                if should_stop() {
+                    (pos, tx, None)
+                } else {
+                    (pos, tx, tx.sender(crypto).ok())
+                }
+            })
+            .collect()
+    } else {
+        top.into_iter()
+            .map(|(_, _, pos, tx)| {
+                if should_stop() {
+                    (pos, tx, None)
+                } else {
+                    (pos, tx, tx.sender(crypto).ok())
+                }
+            })
+            .collect()
+    };
+
     // Track each distinct non-head sender in priority order (ranked by highest score candidate,
     // tie-broken by gas limit then earliest position) while choosing that sender's earliest
     // candidate position among the scanned top-K so a multi-tx monster sender starts at the head
     // of its nonce chain.
     let mut chosen: Vec<(Address, usize, &'a Transaction)> = Vec::with_capacity(max_units);
-    for (_, _, pos, tx) in top {
+    for (pos, tx, sender_opt) in recovered {
         if should_stop() {
             return Vec::new();
         }
-        let Ok(sender) = tx.sender(crypto) else {
+        let Some(sender) = sender_opt else {
             continue;
         };
         if head_senders.contains(&sender) {
@@ -11731,7 +11834,7 @@ fn select_tail_monster_prelaunch<'a>(
     tail_offset: usize,
     head_senders: &FxHashSet<Address>,
     crypto: &dyn Crypto,
-    should_stop: &dyn Fn() -> bool,
+    should_stop: &(dyn Fn() -> bool + Sync),
 ) -> Option<WarmUnit<'a>> {
     select_tail_monster_prelaunches(
         tail_txs,
@@ -19090,7 +19193,7 @@ impl LEVM {
                         }),
                         progress: None,
                     };
-                    let (mut db, mut tx_in_unit_idx, used_overlay, prelaunch_spec_db): (
+                    let (mut db, mut tx_in_unit_idx, _used_overlay, prelaunch_spec_db): (
                         GeneralizedDatabase,
                         usize,
                         bool,
@@ -19580,8 +19683,7 @@ impl LEVM {
                                     let forwarded = prelaunch_spec_db
                                         .as_ref()
                                         .is_some_and(|sdb| sdb.forwarded_any());
-                                    let base_is_parent_store =
-                                        !used_overlay && cur_idx == 0 && !forwarded;
+                                    let base_is_parent_store = cur_idx == 0 && !forwarded;
                                     let mut captured = coinbase_before.and_then(|cb| {
                                         WarmedTx::capture(
                                             db,
@@ -19600,6 +19702,9 @@ impl LEVM {
                                         w.used_spec_forward = true;
                                         if let Some(ref sdb) = prelaunch_spec_db {
                                             w.spec_forwarded_slots = sdb.snapshot_forwarded_slots();
+                                            if cur_idx == 0 {
+                                                w.unforwarded_from_parent_store = true;
+                                            }
                                         }
                                     }
                                     if let Some(guard) = in_flight {
@@ -21787,6 +21892,9 @@ impl LEVM {
                                     w.used_spec_forward = true;
                                     if let Some(sdb) = spec_db {
                                         w.spec_forwarded_slots = sdb.snapshot_forwarded_slots();
+                                        if using_parent_store && tx_in_unit_idx == 0 {
+                                            w.unforwarded_from_parent_store = true;
+                                        }
                                     }
                                 }
                                 if let Some(guard) = in_flight {
@@ -22700,6 +22808,7 @@ impl LEVM {
                                     w.used_spec_forward = true;
                                     if let Some(ref sdb) = spec_db {
                                         w.spec_forwarded_slots = sdb.snapshot_forwarded_slots();
+                                        w.unforwarded_from_parent_store = true;
                                     }
                                 }
                             }
@@ -26616,6 +26725,7 @@ mod reuse_tests {
             cold_checked_addresses: Vec::new(),
             prewarm_env: None,
             base_is_parent_store: false,
+            unforwarded_from_parent_store: false,
             #[cfg(feature = "rayon")]
             used_spec_forward: false,
             #[cfg(feature = "rayon")]
@@ -27073,6 +27183,92 @@ mod reuse_tests {
         let reads_before = store.slot_reads.load(Ordering::Relaxed);
         assert!(!holds_check(&w_stale, &db, &tx(4), &h, true));
         assert_eq!(store.slot_reads.load(Ordering::Relaxed), reads_before);
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn holds_and_apply_skip_unforwarded_store_probes_while_verifying_forwarded_slots() {
+        struct CountingStore {
+            acct_reads: AtomicUsize,
+            slot_reads: AtomicUsize,
+            fwd_key: H256,
+            fwd_val: U256,
+        }
+
+        impl Database for CountingStore {
+            fn get_account_state(&self, addr: Address) -> Result<AccountState, DatabaseError> {
+                self.acct_reads.fetch_add(1, Ordering::Relaxed);
+                Store.get_account_state(addr)
+            }
+            fn get_storage_value(&self, addr: Address, k: H256) -> Result<U256, DatabaseError> {
+                self.slot_reads.fetch_add(1, Ordering::Relaxed);
+                if addr == pool() && k == self.fwd_key {
+                    return Ok(self.fwd_val);
+                }
+                Store.get_storage_value(addr, k)
+            }
+            fn get_block_hash(&self, n: u64) -> Result<H256, DatabaseError> {
+                Store.get_block_hash(n)
+            }
+            fn get_chain_config(&self) -> Result<ChainConfig, DatabaseError> {
+                Store.get_chain_config()
+            }
+            fn get_account_code(&self, h: H256) -> Result<Code, DatabaseError> {
+                Store.get_account_code(h)
+            }
+            fn get_code_metadata(&self, h: H256) -> Result<CodeMetadata, DatabaseError> {
+                Store.get_code_metadata(h)
+            }
+        }
+
+        let h = header();
+        let fwd_key = H256::from_low_u64_be(99);
+        let store = Arc::new(CountingStore {
+            acct_reads: AtomicUsize::new(0),
+            slot_reads: AtomicUsize::new(0),
+            fwd_key,
+            fwd_val: U256::from(10),
+        });
+
+        // Case 1: Forwarded slot `(pool(), fwd_key)` expected 11, but producer reverted so
+        // `parent_store` still holds 10 and `pool()` is untouched in `db`. `holds()` MUST probe
+        // ONLY `fwd_key` (1 slot read, 0 account reads) and reject.
+        let mut w_stale = warmed();
+        let mut reads = TxReads::default();
+        reads.accounts.insert(sender(), snapshot(4, 100));
+        reads.accounts.insert(pool(), snapshot(4, 100));
+        reads.slots.insert((pool(), key()), U256::from(5));
+        reads.slots.insert((pool(), fwd_key), U256::from(11));
+        let CompiledReads { slot_reads, .. } = WarmedTx::compile_reads(reads, sender());
+        w_stale.base_is_parent_store = false;
+        w_stale.unforwarded_from_parent_store = true;
+        w_stale.used_spec_forward = true;
+        w_stale.spec_forwarded_slots = vec![(pool(), fwd_key)];
+        w_stale.slot_reads = slot_reads;
+        let db_stale = GeneralizedDatabase::new(store.clone());
+        assert!(!holds_check(&w_stale, &db_stale, &tx(4), &h, true));
+        assert_eq!(store.acct_reads.load(Ordering::Relaxed), 0);
+        assert_eq!(store.slot_reads.load(Ordering::Relaxed), 1);
+
+        // Case 2: Producer committed `fwd_key = 11` in `db`; `holds()` verifies `fwd_key` from
+        // `current_accounts_state` and skips `db.store` for both unforwarded `key()` and untouched
+        // accounts (0 new slot reads, 0 account reads). `apply()` also skips `db.store` for
+        // written accounts.
+        let mut db_ok = GeneralizedDatabase::new(store.clone());
+        db_ok.get_account_mut(pool()).unwrap().storage.write_slot(
+            fwd_key,
+            U256::from(11),
+            U256::from(10),
+        );
+        let acct_before = store.acct_reads.load(Ordering::Relaxed);
+        let slot_before = store.slot_reads.load(Ordering::Relaxed);
+        assert!(holds_check(&w_stale, &db_ok, &tx(4), &h, true));
+        assert_eq!(store.acct_reads.load(Ordering::Relaxed), acct_before);
+        assert_eq!(store.slot_reads.load(Ordering::Relaxed), slot_before);
+        w_stale.apply(&mut db_ok, coinbase(), true, None).unwrap();
+        // Only coinbase (not in `account_reads` writes) may read store; sender & pool skip store.
+        assert!(store.acct_reads.load(Ordering::Relaxed) <= acct_before + 1);
+        assert_eq!(store.slot_reads.load(Ordering::Relaxed), slot_before);
     }
 
     #[cfg(feature = "rayon")]
@@ -37246,12 +37442,10 @@ mod read_ahead_retry_tests {
             select_tail_monster_prelaunch(&tail_txs, 32, &head_senders, &NativeCrypto, &|| true)
                 .is_none()
         );
-        let calls = std::cell::Cell::new(0usize);
+        let calls = AtomicUsize::new(0);
         assert!(
             select_tail_monster_prelaunch(&tail_txs, 32, &head_senders, &NativeCrypto, &|| {
-                let n = calls.get();
-                calls.set(n + 1);
-                n >= 2
+                calls.fetch_add(1, Ordering::Relaxed) >= 2
             })
             .is_none()
         );
@@ -38388,6 +38582,7 @@ mod read_ahead_retry_tests {
             cold_checked_addresses: Vec::new(),
             prewarm_env: None,
             base_is_parent_store: true,
+            unforwarded_from_parent_store: true,
             #[cfg(feature = "rayon")]
             used_spec_forward: false,
             #[cfg(feature = "rayon")]
@@ -39237,12 +39432,15 @@ mod read_ahead_retry_tests {
         assert!(wave2_writes_sink_enabled(true, 7));
         assert!(wave2_writes_sink_enabled(true, 16));
         assert!(wave2_writes_sink_enabled(true, 24));
-        // Two-stage warm head window activates only on `> 192`-tx blocks, caps `mid_end` in
-        // `96..=144`, and stays disabled on constrained (`<= 7`-CPU) hosts when adaptive IRA
-        // cold-feeder admission is active.
+        // Two-stage warm head window activates on `> 96`-tx blocks on `>= 8`-CPU hosts (capping
+        // `mid_end` in `64..=144`), stays on `> 192`-tx (`96..=144`) on `< 8`-CPU hosts, and stays
+        // disabled on constrained (`<= 7`-CPU) hosts when adaptive IRA cold-feeder admission is
+        // active.
         assert_eq!(two_stage_warm_mid_end(32, 32, 6, false), 32);
         assert_eq!(two_stage_warm_mid_end(192, 32, 6, false), 32);
-        assert_eq!(two_stage_warm_mid_end(192, 32, 16, false), 32);
+        assert_eq!(two_stage_warm_mid_end(96, 32, 16, false), 32);
+        assert_eq!(two_stage_warm_mid_end(97, 32, 16, false), 64);
+        assert_eq!(two_stage_warm_mid_end(149, 32, 16, false), 74);
         assert_eq!(two_stage_warm_mid_end(193, 32, 6, false), 96);
         assert_eq!(two_stage_warm_mid_end(250, 32, 6, false), 125);
         assert_eq!(two_stage_warm_mid_end(500, 32, 6, false), 144);
