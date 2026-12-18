@@ -121,6 +121,14 @@ struct Run {
     logs: Vec<(Address, Vec<B256>, Vec<u8>)>,
 }
 
+/// A distinct nonzero hash for every index in `0..256`, so the oldest valid ancestor (index 0,
+/// age 256) cannot be confused with an out-of-window zero result.
+fn ancestor_hash(index: usize) -> B256 {
+    let mut bytes = [index as u8; 32];
+    bytes[0] = 0x80;
+    B256(bytes)
+}
+
 /// `code` at `CONTRACT`, called by `CALLER` with `value` and `calldata`, on `state` with
 /// `gas`; `is_static` for a static frame.
 fn run_on<'s>(
@@ -132,7 +140,7 @@ fn run_on<'s>(
 ) -> Run {
     let raw = blob_transaction();
     let tx = decode_transaction(&raw).unwrap();
-    let hashes: Vec<B256> = (0..256).map(|n| B256([n as u8; 32])).collect();
+    let hashes: Vec<B256> = (0..256).map(ancestor_hash).collect();
     let block = block(&hashes[..]);
     let tx_env = TxEnv {
         origin: ORIGIN,
@@ -269,11 +277,12 @@ fn run_short(op: u8) -> Halt {
 /// inside, counted back from the parent at the end of `block_hashes`.
 #[test]
 fn blockhash_reads_the_window_of_256_ancestors() {
-    // Block 300 with hashes [n; 32] for n = 0..256 standing for blocks 44..299.
+    // Block 300 with distinct nonzero hashes standing for blocks 44..299.
+    assert_ne!(ancestor_hash(0), B256::ZERO);
     let cases: [(u64, Word); 7] = [
-        (299, U256::from_be_bytes(&[255; 32]).0),
-        (44, U256::from_be_bytes(&[0; 32]).0),
-        (100, U256::from_be_bytes(&[56; 32]).0),
+        (299, U256::from_be_bytes(&ancestor_hash(255).0).0),
+        (44, U256::from_be_bytes(&ancestor_hash(0).0).0),
+        (100, U256::from_be_bytes(&ancestor_hash(56).0).0),
         (43, word(0)),
         (300, word(0)),
         (301, word(0)),
@@ -287,37 +296,60 @@ fn blockhash_reads_the_window_of_256_ancestors() {
         assert_eq!(run.halt, Halt::Stop, "{number}");
         assert_eq!((run.gas_used, run.stack), (23, vec![expected]), "{number}");
     }
-    // An ancestor in the window the block does not have makes the block invalid.
-    let source = source();
-    let mut state = State::new(&source, 8, 8);
-    state.begin_transaction();
-    let hashes = [B256([1; 32])];
-    let block = block(&hashes);
-    let tx = TxEnv {
-        origin: ORIGIN,
-        gas_price: U256::ONE,
-        blob_hashes: evm::transaction::CheckedList::EMPTY,
-        precompiles_warm: true,
+    // An ancestor in the window the block does not have makes the block invalid: test both a
+    // 1-header witness and the exact 255-header boundary (block 45 present, block 44 missing,
+    // block 43 out-of-window zero).
+    let run_blockhash = |hashes: &[B256], number: u16| -> (Halt, Vec<Word>) {
+        let source = source();
+        let mut state = State::new(&source, 8, 8);
+        state.begin_transaction();
+        let block = block(hashes);
+        let tx = TxEnv {
+            origin: ORIGIN,
+            gas_price: U256::ONE,
+            blob_hashes: evm::transaction::CheckedList::EMPTY,
+            precompiles_warm: true,
+        };
+        let mut bytecode = vec![0x61];
+        bytecode.extend(number.to_be_bytes());
+        bytecode.push(0x40);
+        let code = Code::new(&bytecode);
+        let mut pool = Pool::default();
+        let message = Message {
+            caller: CALLER,
+            target: CONTRACT,
+            value: U256::ZERO,
+            data: &[],
+            is_static: false,
+        };
+        let mut frame = Frame::for_message(&code, GasMeter::new(100, 0), message, pool.take());
+        let halt = frame.run_with::<Amsterdam, _>(&mut TxHost {
+            state: &mut state,
+            crypto: &HostCrypto,
+            block: &block,
+            tx: &tx,
+            logs: &mut Logs::new(),
+            precompile_output: None,
+        });
+        (halt, frame.stack().to_vec())
     };
-    let code = Code::new(&[0x61, 0x01, 0x2a, 0x40]);
-    let mut pool = Pool::default();
-    let message = Message {
-        caller: CALLER,
-        target: CONTRACT,
-        value: U256::ZERO,
-        data: &[],
-        is_static: false,
-    };
-    let mut frame = Frame::for_message(&code, GasMeter::new(100, 0), message, pool.take());
-    let halt = frame.run_with::<Amsterdam, _>(&mut TxHost {
-        state: &mut state,
-        crypto: &HostCrypto,
-        block: &block,
-        tx: &tx,
-        logs: &mut Logs::new(),
-        precompile_output: None,
-    });
-    assert_eq!(halt, Halt::Abort(Fatal::UnknownAncestor));
+    assert_eq!(
+        run_blockhash(&[B256([1; 32])], 298).0,
+        Halt::Abort(Fatal::UnknownAncestor)
+    );
+    let short_hashes: Vec<B256> = (1..256).map(ancestor_hash).collect();
+    assert_eq!(
+        run_blockhash(&short_hashes, 45),
+        (Halt::Stop, vec![U256::from_be_bytes(&ancestor_hash(1).0).0])
+    );
+    assert_eq!(
+        run_blockhash(&short_hashes, 44).0,
+        Halt::Abort(Fatal::UnknownAncestor)
+    );
+    assert_eq!(
+        run_blockhash(&short_hashes, 43),
+        (Halt::Stop, vec![word(0)])
+    );
 }
 
 #[test]
