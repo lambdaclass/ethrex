@@ -643,6 +643,7 @@ impl L1Committer {
         }
         .await;
 
+        drop(one_time_checkpoint_store);
         self.remove_checkpoint_dir(&one_time_checkpoint_path);
         let (new_checkpoint, _) = result?;
         Ok(new_checkpoint)
@@ -670,6 +671,24 @@ impl L1Committer {
                 batch.number, batch.first_block, batch.last_block
             )));
         };
+
+        if last_block.header.state_root != batch.state_root {
+            return Err(CommitterError::FailedToCreateCheckpoint(format!(
+                "batch {} state root {:#x} does not match block {} state root {:#x}",
+                batch.number,
+                batch.state_root,
+                last_block.header.number,
+                last_block.header.state_root
+            )));
+        }
+
+        let checkpoint_head = one_time_checkpoint_store.get_latest_block_number()?;
+        if batch.first_block > checkpoint_head.saturating_add(1) {
+            return Err(CommitterError::FailedToCreateCheckpoint(format!(
+                "batch {} starts at block {} but the checkpoint head is block {}",
+                batch.number, batch.first_block, checkpoint_head
+            )));
+        }
 
         // Re-execute the blocks in the batch to recreate the checkpoint
         for (i, block) in blocks.iter().enumerate() {
@@ -708,9 +727,6 @@ impl L1Committer {
                 None,
                 None,
             )
-            .await?;
-        one_time_checkpoint_store
-            .wait_for_persistence_idle()
             .await?;
 
         Ok(())
@@ -1320,15 +1336,23 @@ impl L1Committer {
         path: &Path,
         rollup_store: &StoreRollup,
     ) -> Result<(Store, Arc<Blockchain>), CommitterError> {
-        checkpointee.create_checkpoint(path)?;
-        Self::get_checkpoint_from_path(
-            self.genesis.clone(),
-            self.blockchain.options.clone(),
-            path,
-            rollup_store,
-        )
-        .await
-        .inspect_err(|_| self.remove_checkpoint_dir(path))
+        checkpointee.wait_for_persistence_idle().await?;
+        let existed = path.exists();
+        let result: Result<_, CommitterError> = async {
+            checkpointee.create_checkpoint(path)?;
+            Self::get_checkpoint_from_path(
+                self.genesis.clone(),
+                self.blockchain.options.clone(),
+                path,
+                rollup_store,
+            )
+            .await
+        }
+        .await;
+        if result.is_err() && !existed {
+            self.remove_checkpoint_dir(path);
+        }
+        result
     }
 
     /// Returns a checkpoint store and blockchain from the given path.
@@ -1818,12 +1842,17 @@ mod tests {
     const RECIPIENT: Address = ethrex_common::H160([0xbe; 20]);
 
     struct Harness {
-        _dir: TempDir,
         committer: L1Committer,
         builder: Arc<Blockchain>,
         signer: Signer,
         head: BlockHeader,
+        _dir: TempDir,
+        #[cfg(feature = "rocksdb")]
+        _rocksdb_guard: tokio::sync::MutexGuard<'static, ()>,
     }
+
+    #[cfg(feature = "rocksdb")]
+    static ROCKSDB_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     fn engine_type() -> EngineType {
         #[cfg(feature = "rocksdb")]
@@ -1854,6 +1883,8 @@ mod tests {
     }
 
     async fn harness() -> Harness {
+        #[cfg(feature = "rocksdb")]
+        let rocksdb_guard = ROCKSDB_TEST_LOCK.lock().await;
         let dir = tempfile::tempdir().expect("create temp dir");
         let signer: Signer =
             LocalSigner::new(SecretKey::from_slice(&[0x11; 32]).expect("valid secret key")).into();
@@ -1916,11 +1947,13 @@ mod tests {
         };
 
         Harness {
-            _dir: dir,
             committer,
             builder,
             signer,
             head,
+            _dir: dir,
+            #[cfg(feature = "rocksdb")]
+            _rocksdb_guard: rocksdb_guard,
         }
     }
 
@@ -2051,7 +2084,42 @@ mod tests {
                 "canonical hash of block {number}"
             );
         }
+        drop(one_time_store);
         h.committer.remove_checkpoint_dir(&path);
+    }
+
+    async fn assert_batch_rejected(h: &mut Harness, batch: Batch, expected: &str) {
+        let result = h.committer.generate_checkpoint_for_batch(&batch).await;
+
+        let Err(CommitterError::FailedToCreateCheckpoint(message)) = result else {
+            unreachable!("batch {} must be rejected", batch.number);
+        };
+        assert!(message.contains(expected), "{message}");
+        assert_eq!(h.leftover_checkpoints(batch.number), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn batch_with_mismatched_state_root_fails_closed() {
+        let mut h = harness().await;
+        h.build_blocks(3).await;
+        let mut batch = h.batch(1, 1, 3);
+        batch.state_root = H256::repeat_byte(0x42);
+
+        assert_batch_rejected(&mut h, batch, "does not match block 3 state root").await;
+    }
+
+    #[tokio::test]
+    async fn batch_not_following_checkpoint_head_fails_closed() {
+        let mut h = harness().await;
+        h.build_blocks(5).await;
+        let batch = h.batch(1, 3, 5);
+
+        assert_batch_rejected(
+            &mut h,
+            batch,
+            "starts at block 3 but the checkpoint head is block 0",
+        )
+        .await;
     }
 
     #[tokio::test]
@@ -2179,6 +2247,27 @@ mod tests {
     async fn checkpoint_for_small_batch_holds_batch_post_state() {
         let mut h = harness_with_checkpointed_first_batch().await;
         h.build_blocks(3).await;
+        let batch = h.batch(2, 3, 5);
+
+        let _ = assert_checkpoint_matches_batch(&mut h, batch).await;
+    }
+
+    #[cfg(feature = "rocksdb")]
+    #[tokio::test]
+    async fn checkpoint_ahead_of_batch_is_rewound_to_batch_end() {
+        let mut h = harness().await;
+        h.build_blocks(8).await;
+        let (checkpoint, _) = h
+            .committer
+            .create_checkpoint(
+                &h.committer.store,
+                &h.committer.checkpoints_dir.join(batch_checkpoint_name(1)),
+                &h.committer.rollup_store,
+            )
+            .await
+            .unwrap();
+        assert_eq!(checkpoint.get_latest_block_number().unwrap(), 8);
+        h.committer.current_checkpoint_store = checkpoint;
         let batch = h.batch(2, 3, 5);
 
         let _ = assert_checkpoint_matches_batch(&mut h, batch).await;
