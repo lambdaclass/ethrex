@@ -35,10 +35,10 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-e8dda332.js";
+            window.path_to_searchindex_js = "searchindex-54322831.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="toc-a46ef6d5.js"></script>
+        <script src="toc-df19f004.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -1790,6 +1790,113 @@ ethrex doctor --datadir /var/lib/ethrex --json
 </tbody>
 </table>
 </div>
+<div style="break-before: page; page-break-before: always;"></div><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.4/dist/katex.min.css">
+<h1 id="local-fork-mode-ethrex-fork"><a class="header" href="#local-fork-mode-ethrex-fork">Local Fork Mode (<code>ethrex fork</code>)</a></h1>
+<p><code>ethrex fork</code> is a built-in, zero-copy, cryptographically verified Ethereum fork and local development simulator (drop-in Anvil/Hardhat replacement) powered by <strong>EthrexDB</strong> and <strong>LEVM</strong>.</p>
+<ul>
+<li><strong>Zero-copy local datadir mounts (<code>--datadir</code>):</strong> Mounts an existing quiescent <code>EthrexDB</code> or <code>RocksDB</code> datadir strictly read-only (<code>O_RDONLY</code> + shared <code>flock(LOCK_SH | LOCK_NB)</code> on <code>.ethrex_datadir.lock</code> and <code>ethrexdb.dat</code>/<code>ethrexdb.code</code>) with zero bytes copied and zero mutations to disk. On EthrexDB, private copy-on-write <code>StateBranch</code> forks compute real inline Merkle <code>stateRoot</code>s and verifiable <code>eth_getProof</code> witnesses.</li>
+<li><strong>Cryptographically verified remote RPC forks (<code>--fork-url</code>):</strong> Verifies remote account and storage state via <code>eth_getProof</code> MPT proofs against the pinned block’s <code>stateRoot</code> (plus <code>keccak256</code> bytecode verification and persistent NVMe caching).</li>
+<li><strong>Instant genesis mode:</strong> Starts immediately with 10 deterministic pre-funded accounts (standard Hardhat/Anvil mnemonic), <code>Multicall3</code> + <code>CREATE2</code> + EIP-4788/2935 predeploys, copy-on-write snapshot DAG, and named branches.</li>
+</ul>
+<hr>
+<h2 id="quick-start-1"><a class="header" href="#quick-start-1">Quick Start</a></h2>
+<h3 id="1-start-ethrex-fork"><a class="header" href="#1-start-ethrex-fork">1. Start <code>ethrex fork</code></a></h3>
+<p><strong>Instant local dev chain (zero disk, zero sync):</strong></p>
+<pre><code class="language-sh">ethrex fork --port 8545
+</code></pre>
+<p><strong>Zero-copy fork of a synced local datadir (strictly read-only):</strong></p>
+<blockquote>
+<p>Note: Mounting an EthrexDB datadir (<code>ethrexdb.dat</code>) requires building <code>ethrex</code> with <code>--features ethrexdb</code> (e.g. <code>cargo build --release -p ethrex --features ethrexdb</code>). RocksDB datadirs work with default features.</p>
+</blockquote>
+<pre><code class="language-sh">ethrex fork --datadir /var/lib/ethrex --port 8545
+</code></pre>
+<p><strong>Cryptographically verified remote RPC fork:</strong></p>
+<pre><code class="language-sh">ethrex fork --fork-url https://eth.llamarpc.com --port 8545
+</code></pre>
+<p><strong>Pin to a specific historical block and also expose a local Unix IPC socket (mode <code>0600</code>):</strong></p>
+<pre><code class="language-sh">ethrex fork \
+  --fork-url https://eth.llamarpc.com \
+  --fork-block-number 22000000 \
+  --ipc /tmp/ethrex-fork.ipc
+</code></pre>
+<h3 id="2-point-foundry-forge--cast-or-hardhat-at-http1270018545"><a class="header" href="#2-point-foundry-forge--cast-or-hardhat-at-http1270018545">2. Point Foundry (<code>forge</code> / <code>cast</code>) or Hardhat at <code>http://127.0.0.1:8545</code></a></h3>
+<p><strong>Foundry <code>forge test</code>:</strong></p>
+<pre><code class="language-sh">forge test --fork-url http://127.0.0.1:8545
+</code></pre>
+<p><strong>Foundry <code>cast</code>:</strong></p>
+<pre><code class="language-sh">export ETH_RPC_URL=http://127.0.0.1:8545
+
+# Snapshot current fork state (copy-on-write)
+SNAP=$(cast rpc evm_snapshot | tr -d '"')
+
+# Fund &amp; impersonate any address on the fork branch
+cast rpc anvil_setBalance 0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045 0x56bc75e2d63100000
+cast rpc anvil_impersonateAccount 0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045
+
+# Send an unsigned impersonated transaction (auto-mined on the fork)
+cast send --unlocked \
+  --from 0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045 \
+  0x000000000000000000000000000000000000dEaD \
+  --value 1ether
+
+# Advance time by 1 hour and mine 5 blocks
+cast rpc evm_increaseTime 3600
+cast rpc anvil_mine 5 12
+
+# Roll back instantaneously to the snapshot
+cast rpc evm_revert "$SNAP"
+
+# Reset fork state (re-pins to the configured block, or resolves latest if unpinned on --fork-url)
+cast rpc anvil_reset
+</code></pre>
+<p><strong>Hardhat (<code>hardhat.config.ts</code>):</strong></p>
+<pre><code class="language-ts">networks: {
+  ethrexFork: {
+    url: "http://127.0.0.1:8545",
+  },
+}
+</code></pre>
+<p>See runnable scripts in <code>examples/fork/</code>.</p>
+<hr>
+<h2 id="common-cli-options"><a class="header" href="#common-cli-options">Common CLI Options</a></h2>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Flag</th><th>Default</th><th>Description</th></tr>
+</thead>
+<tbody>
+<tr><td><code>-p, --port &lt;PORT&gt;</code></td><td><code>8545</code></td><td>HTTP/WebSocket JSON-RPC listen port.</td></tr>
+<tr><td><code>--host &lt;IP&gt;</code></td><td><code>127.0.0.1</code></td><td>Bind IP address (non-loopback binds require <code>--auth-token</code> / <code>--auth-token-file</code> unless <code>--insecure-allow-remote</code> is explicitly passed).</td></tr>
+<tr><td><code>--datadir &lt;PATH&gt;</code></td><td>—</td><td>Mount an existing EthrexDB or RocksDB datadir strictly read-only (<code>O_RDONLY</code> + <code>LOCK_SH</code>).</td></tr>
+<tr><td><code>-f, --fork-url &lt;URL&gt;</code></td><td>—</td><td>Fork remote state over Ethereum JSON-RPC (with <code>eth_getProof</code> MPT verification enabled by default).</td></tr>
+<tr><td><code>--fork-block-number &lt;BLOCK&gt;</code></td><td>latest</td><td>Pin the fork to a specific block number.</td></tr>
+<tr><td><code>--no-verify-rpc</code></td><td><code>false</code></td><td>Disable cryptographic <code>eth_getProof</code> verification on <code>--fork-url</code> (unsafe; only for broken upstream RPCs).</td></tr>
+<tr><td><code>--hardfork &lt;NAME&gt;</code></td><td><code>osaka</code></td><td>EVM hardfork (<code>london</code>, <code>paris</code>, <code>shanghai</code>, <code>cancun</code>, <code>prague</code>, <code>osaka</code>, <code>amsterdam</code>, <code>latest</code>).</td></tr>
+<tr><td><code>--chain-id &lt;ID&gt;</code></td><td><code>31337</code> / inherited</td><td>Chain ID override (<code>31337</code> in genesis mode, or inherited from datadir/RPC).</td></tr>
+<tr><td><code>-a, --accounts &lt;N&gt;</code></td><td><code>10</code></td><td>Number of deterministic pre-funded dev accounts.</td></tr>
+<tr><td><code>--balance &lt;ETH&gt;</code></td><td><code>10000</code></td><td>Initial ETH balance per dev account.</td></tr>
+<tr><td><code>-b, --block-time &lt;SECS&gt;</code></td><td>automine</td><td>Interval mining period in seconds.</td></tr>
+<tr><td><code>--no-mining</code></td><td><code>false</code></td><td>Disable automining on startup (mine explicitly via <code>evm_mine</code> / <code>anvil_mine</code>).</td></tr>
+<tr><td><code>--ipc &lt;PATH&gt;</code></td><td>—</td><td>Also expose JSON-RPC over a local Unix Domain Socket (<code>0600</code>).</td></tr>
+<tr><td><code>--auth-token-file &lt;FILE&gt;</code></td><td>—</td><td>Require <code>Authorization: Bearer &lt;TOKEN&gt;</code> loaded from a secret file (keeps secrets out of process argv).</td></tr>
+</tbody>
+</table>
+</div>
+<p>Run <code>ethrex fork --help</code> for the complete flag list and defaults.</p>
+<hr>
+<h2 id="rpc--cheatcode-highlights"><a class="header" href="#rpc--cheatcode-highlights">RPC &amp; Cheatcode Highlights</a></h2>
+<ul>
+<li><strong>Standard Ethereum RPC:</strong> <code>eth_chainId</code>, <code>eth_blockNumber</code>, <code>eth_getBalance</code>, <code>eth_getStorageAt</code>, <code>eth_getCode</code>, <code>eth_getTransactionCount</code>, <code>eth_getProof</code>, <code>eth_call</code>, <code>eth_estimateGas</code>, <code>eth_createAccessList</code>, <code>eth_simulateV1</code>, <code>eth_sendRawTransaction</code>, <code>eth_sendTransaction</code>, <code>eth_sendUnsignedTransaction</code>, <code>eth_sign</code>, <code>eth_signTypedData_v4</code>, <code>eth_getBlockByNumber</code>, <code>eth_getBlockByHash</code>, <code>eth_getBlockReceipts</code>, <code>eth_getTransactionByHash</code>, <code>eth_getTransactionReceipt</code>, <code>eth_getLogs</code>, <code>eth_subscribe</code> / <code>eth_unsubscribe</code>, <code>debug_traceTransaction</code>, <code>debug_traceCall</code>, <code>debug_executionWitness</code>.</li>
+<li><strong>Anvil / Hardhat / EVM Cheatcodes:</strong> <code>evm_snapshot</code>, <code>evm_revert</code>, <code>evm_mine</code>, <code>anvil_mine</code>, <code>hardhat_mine</code>, <code>evm_increaseTime</code>, <code>evm_setNextBlockTimestamp</code>, <code>anvil_setTime</code>, <code>evm_setAutomine</code>, <code>evm_setIntervalMining</code>, <code>anvil_impersonateAccount</code>, <code>anvil_stopImpersonatingAccount</code>, <code>anvil_autoImpersonateAccount</code>, <code>anvil_setBalance</code>, <code>anvil_setStorageAt</code>, <code>anvil_setCode</code>, <code>anvil_setNonce</code>, <code>anvil_setNextBlockBaseFeePerGas</code>, <code>evm_setBlockGasLimit</code>, <code>anvil_setCoinbase</code>, <code>anvil_setPrevRandao</code>, <code>anvil_setChainId</code>, <code>anvil_reset</code>, <code>anvil_dumpState</code>, <code>anvil_loadState</code>, <code>anvil_dealERC20</code>.</li>
+<li><strong>Ethrex-Native Extensions:</strong> <code>ethrex_createBranch</code>, <code>ethrex_switchBranch</code>, <code>ethrex_listBranches</code>, <code>ethrex_profileCall</code>, <code>ethrex_simulateBranches</code>.</li>
+</ul>
+<hr>
+<h2 id="read-only-datadir--security-guarantees"><a class="header" href="#read-only-datadir--security-guarantees">Read-Only Datadir &amp; Security Guarantees</a></h2>
+<ol>
+<li><strong>Zero-write datadir mount:</strong> <code>Store::open_read_only</code> wraps the backend in a fail-closed <code>ReadOnlyBackend</code>, sets <code>read_only = true</code>, spawns zero background writer threads (<code>flatkeyvalue_generator</code> / <code>persist_worker</code>), suppresses read-path write backfills and shutdown flushes, and opens EthrexDB files strictly <code>O_RDONLY</code>. Existing <code>.ethrex_datadir.lock</code> files are opened strictly <code>O_RDONLY</code> (writable legacy datadirs that lack <code>.ethrex_datadir.lock</code> initialize the 0-byte coordination file without modifying any DB file; non-writable directories lacking <code>.ethrex_datadir.lock</code> fail closed).</li>
+<li><strong>Live-writer mutual exclusion:</strong> <code>Store::open_read_only</code> acquires a shared OS lock (<code>LOCK_SH</code>) on <code>.ethrex_datadir.lock</code> (plus <code>ethrexdb.dat</code> and <code>ethrexdb.code</code> on EthrexDB) and keeps it held until the store and all escaping read views drop. Unlimited concurrent <code>ethrex fork --datadir</code> mounts succeed simultaneously, while any concurrent participating <code>ethrex</code> writer, direct <code>Store::new</code>, or startup self-heal/migration (<code>LOCK_EX</code>) fails closed immediately. <em>(If mounting a legacy RocksDB datadir previously opened by an older binary that only held RocksDB’s native <code>LOCK</code> file, stop that writer before mounting.)</em></li>
+<li><strong>Hardened RPC perimeter:</strong> Binds strictly to <code>127.0.0.1</code> by default, rejects non-loopback binds without Bearer authentication (unless <code>--insecure-allow-remote</code> is explicitly passed), enforces <code>Host</code> header DNS-rebinding protection and strict CORS rejection by default, and protects <code>--fork-url</code> against SSRF.</li>
+</ol>
 <div style="break-before: page; page-break-before: always;"></div><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.4/dist/katex.min.css">
 <h1 id="monitoring-and-metrics"><a class="header" href="#monitoring-and-metrics">Monitoring and Metrics</a></h1>
 <p>Ethrex exposes metrics in Prometheus format on port <code>9090</code> by default. But the easiest way to monitor your node is to use the provided Docker Compose stack, which includes Prometheus and Grafana preconfigured. For that we are currently using port <code>3701</code>, this will match the default in the future but for now if running the containers we expected to have the ethrex metrics exposed on port <code>3701</code>.</p>
@@ -15048,7 +15155,7 @@ Here they mention two different solutions that we have to implement in order to 
 <div style="break-before: page; page-break-before: always;"></div><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.4/dist/katex.min.css">
 <h1 id="interactive-repl"><a class="header" href="#interactive-repl">Interactive REPL</a></h1>
 <p>The ethrex REPL is an interactive Read-Eval-Print Loop for Ethereum JSON-RPC. It lets you query any Ethereum node directly from your terminal using a concise <code>namespace.method</code> syntax.</p>
-<h2 id="quick-start-1"><a class="header" href="#quick-start-1">Quick Start</a></h2>
+<h2 id="quick-start-2"><a class="header" href="#quick-start-2">Quick Start</a></h2>
 <pre><code class="language-bash"># Via the ethrex binary
 ethrex repl
 
@@ -15171,7 +15278,7 @@ cargo test -p ethrex-repl
 <h1 id="cli-commands"><a class="header" href="#cli-commands">CLI Commands</a></h1>
 <h2 id="ethrex-1"><a class="header" href="#ethrex-1">ethrex</a></h2>
 <!-- BEGIN_CLI_HELP -->
-<pre><code>ethrex Execution client
+<pre><code class="language-text">ethrex Execution client
 
 Usage: ethrex [OPTIONS] [COMMAND]
 
@@ -15184,6 +15291,7 @@ Commands:
   check-db            Check the database for consistency (run it on a stopped node)
   repl                Interactive REPL for Ethereum JSON-RPC
   doctor              Run read-only host, storage, and configuration health diagnostics
+  fork                Zero-copy, cryptographically verified Ethereum fork &amp; local simulator (drop-in Anvil replacement)
   help                Print this message or the help of the given subcommand(s)
 
 Options:
@@ -15346,7 +15454,7 @@ P2P options:
 
       --snap-version &lt;SNAP_VERSION&gt;
           One of "auto" (default), "1" or "2". "auto" uses snap/2 once Amsterdam is active and a snap/2 peer connects, and snap/1 otherwise. "1" always uses snap/1 with trie healing, even after Amsterdam. "2" always uses snap/2 and fails the sync cycle, to be retried, instead of falling back to snap/1. Only applies with --syncmode snap.
-
+          
           [env: ETHREX_SNAP_VERSION=]
           [default: auto]
 
