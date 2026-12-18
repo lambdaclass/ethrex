@@ -90,10 +90,15 @@ pub use clients::{EngineClient, EthClient};
 
 pub use ipc::{IpcBindError, IpcListener};
 pub use rpc::{
-    AUTHRPC_MAX_BODY_SIZE, AUTHRPC_MAX_SHUTDOWN_TIMEOUT, AuthRpcShutdownHandle, BoundRpc,
-    DEFAULT_AUTHRPC_MAX_INFLIGHT_BODY_SIZE, DEFAULT_RPC_GAS_CAP, PreboundRpcListeners, RpcRole,
-    RpcStartupError, bind_api, bind_api_with_listeners, bind_listener, probe_listener_available,
+    AUTHRPC_MAX_BODY_SIZE, AUTHRPC_MAX_SHUTDOWN_TIMEOUT, AuthRpcShutdownHandle, BlockWorkerChannel,
+    BoundRpc, DEFAULT_AUTHRPC_MAX_INFLIGHT_BODY_SIZE, DEFAULT_RPC_GAS_CAP, PreboundRpcListeners,
+    RpcRole, RpcStartupError, bind_api, bind_api_with_listeners, bind_listener,
+    probe_listener_available, serve_read_only_http_request, serve_read_only_http_request_with,
     start_api, start_block_executor,
+};
+pub use server::{
+    HttpServerConfig, serve as serve_http,
+    serve_with_drain_timeout as serve_http_with_drain_timeout,
 };
 
 #[cfg(any(test, feature = "test-utils"))]
