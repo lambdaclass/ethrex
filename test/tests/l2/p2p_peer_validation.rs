@@ -745,15 +745,13 @@ async fn batches_with_tampered_fields_are_rejected() {
     // Block 2 is missing, so only the signature can catch a wrong state root.
     let mut node = Node::follower(&chain[..1], SequencerStatus::Following).await;
     let msg = batch_msg(batch_of(&chain, 1, 1, 2), &sequencer()).await;
-    let tamperings: [fn(&mut Batch); 9] = [
+    let tamperings: [fn(&mut Batch); 7] = [
         |batch| batch.state_root = H256::random(),
         |batch| batch.l1_in_messages_rolling_hash = H256::repeat_byte(1),
         |batch| batch.l2_in_message_rolling_hashes = vec![(1, H256::repeat_byte(1))],
         |batch| batch.non_privileged_transactions = 1,
         |batch| batch.l1_out_message_hashes = vec![H256::repeat_byte(1)],
         |batch| batch.blobs_bundle.blobs = vec![[1; BYTES_PER_BLOB]],
-        |batch| batch.blobs_bundle.commitments = vec![[1; 48]],
-        |batch| batch.blobs_bundle.proofs = vec![[1; 48]],
         |batch| {
             batch.balance_diffs = vec![BalanceDiff {
                 value: 1.into(),
@@ -777,20 +775,37 @@ async fn batches_with_tampered_fields_are_rejected() {
 }
 
 #[tokio::test]
-async fn commit_and_verify_txs_are_not_signed() {
+async fn fields_set_or_rebuilt_after_sealing_are_not_signed() {
     let chain = build_chain(1).await;
     let mut node = Node::follower(&chain, SequencerStatus::Following).await;
-    let signed = batch_msg(batch_of(&chain, 1, 1, 1), &sequencer()).await;
+    let mut batch = batch_of(&chain, 1, 1, 1);
+    batch.blobs_bundle.commitments = vec![[1; 48]];
+    batch.blobs_bundle.proofs = vec![[2; 48]];
+    let signed = batch_msg(batch, &sequencer()).await;
+
     let mut batch = (*signed.batch).clone();
     batch.commit_tx = Some(H256::repeat_byte(1));
     batch.verify_tx = Some(H256::repeat_byte(2));
-
+    batch.blobs_bundle.commitments = vec![[3; 48]];
+    batch.blobs_bundle.proofs = vec![[4; 48], [5; 48]];
     assert!(
         node.receive_batch(&BatchSealed::new(batch, signed.signature))
             .await
     );
     assert!(node.is_sealed(1).await);
     assert_eq!(node.batch_signature(1).await, Some(signed.signature));
+
+    // The store rebuilds the commitments and proofs from the blobs, so they differ from the
+    // signed ones, and the node still relays the batch with the sequencer's signature.
+    let relayed = next_batch_sealed_message(&node.blockchain, &node.l2_state)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(
+        relayed.batch.blobs_bundle.commitments,
+        signed.batch.blobs_bundle.commitments
+    );
+    assert_eq!(relayed.signature, signed.signature);
 }
 
 #[tokio::test]

@@ -90,7 +90,8 @@ pub fn new_block_hash(header: &BlockHeader, fee_config: &FeeConfig) -> H256 {
 }
 
 /// Commits to large fields by hash, so a remote signer never receives blobs. Leaves out
-/// `commit_tx` and `verify_tx`, which are set after the batch is sealed.
+/// `commit_tx` and `verify_tx`, set after the batch is sealed, and the blob commitments and
+/// proofs, which the rollup store doesn't keep but rebuilds from the blobs for the current fork.
 pub fn batch_signing_preimage(batch: &Batch) -> Bytes {
     let mut preimage = BATCH_SEALED_DOMAIN.to_vec();
     preimage.extend_from_slice(&batch.number.to_be_bytes());
@@ -103,8 +104,6 @@ pub fn batch_signing_preimage(batch: &Batch) -> Bytes {
     preimage.extend_from_slice(&batch.non_privileged_transactions.to_be_bytes());
     preimage.extend_from_slice(keccak(batch.l1_out_message_hashes.encode_to_vec()).as_bytes());
     preimage.extend_from_slice(keccak(batch.blobs_bundle.blobs.encode_to_vec()).as_bytes());
-    preimage.extend_from_slice(keccak(batch.blobs_bundle.commitments.encode_to_vec()).as_bytes());
-    preimage.extend_from_slice(keccak(batch.blobs_bundle.proofs.encode_to_vec()).as_bytes());
     preimage.extend_from_slice(keccak(batch.balance_diffs.encode_to_vec()).as_bytes());
     preimage.into()
 }
