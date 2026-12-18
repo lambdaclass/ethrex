@@ -1,8 +1,7 @@
 use crate::cli::Options as L1Options;
 use crate::initializers::{
     self, get_authrpc_socket_addr, get_http_socket_addr, get_local_node_record, get_local_p2p_node,
-    get_network, get_signer, get_ws_socket_addr, init_blockchain, init_network, init_store,
-    init_store_with_config,
+    get_network, get_signer, get_ws_socket_addr, init_blockchain, init_network,
 };
 use crate::l2::{L2Options, SequencerOptions};
 use crate::utils::{
@@ -214,22 +213,73 @@ async fn shutdown_sequencer_handles(
     }
 }
 
+/// Validates L2 storage backend compatibility with strict CLI > env precedence and centralized
+/// fallible datadir layout inspection, refusing `ethrexdb` / `ethrexdb-pure` selections, existing
+/// EthrexDB/pure-Rust datadirs (including incomplete `.chain_history.init.*` staging), and
+/// interrupted transition markers targeting EthrexDB backends.
+pub(crate) fn validate_l2_storage_backend_and_datadir(
+    cli_backend: Option<crate::cli::StorageBackendArg>,
+    datadir: Option<&Path>,
+    role: &str,
+) -> eyre::Result<()> {
+    let effective_backend = match cli_backend {
+        Some(arg) => arg.as_str(),
+        None => {
+            let env_backend =
+                crate::labs_self_heal::read_env_utf8_strict("ETHREX_STORAGE_BACKEND")?;
+            crate::labs_self_heal::normalize_storage_backend_name(env_backend.as_deref())?
+        }
+    };
+    if crate::labs_self_heal::is_ethrexdb_backend(effective_backend) {
+        return Err(eyre::eyre!(
+            "EthrexDB backends (`--storage-backend ethrexdb` / `ethrexdb-pure`) are currently supported for L1 nodes only; {role} requires MPT state trie storage for prover witness generation"
+        ));
+    }
+    if let Some(dir) = datadir
+        && !crate::utils::is_memory_datadir(dir)
+    {
+        let layout = ethrex_storage::inspect_datadir_layout(dir)?;
+        if layout.has_any_pure_rust() || layout.has_ethrexdb_files || layout.has_ethrexdb_code_slab
+        {
+            return Err(eyre::eyre!(
+                "datadir {} contains EthrexDB / pure-Rust / CodeSlab artifacts, which are supported for L1 nodes only; {role} requires MPT state trie storage",
+                dir.display()
+            ));
+        }
+        if let Some(meta) = crate::labs_self_heal::read_storage_meta_checked(dir)?
+            && crate::labs_self_heal::is_ethrexdb_backend(&meta.backend)
+        {
+            return Err(eyre::eyre!(
+                "datadir {} has persisted storage metadata for backend '{}', which is supported for L1 nodes only; {role} requires MPT state trie storage",
+                dir.display(),
+                meta.backend
+            ));
+        }
+        if dir
+            .join(crate::labs_self_heal::TRANSITION_MARKER_FILENAME)
+            .try_exists()?
+        {
+            let (source, target) = crate::labs_self_heal::read_transition_marker_backends(dir)?;
+            if crate::labs_self_heal::is_ethrexdb_backend(target)
+                || source.is_some_and(crate::labs_self_heal::is_ethrexdb_backend)
+            {
+                return Err(eyre::eyre!(
+                    "datadir {} has an interrupted transition marker (source={source:?}, target='{target}') involving EthrexDB / pure-Rust storage, which is supported for L1 nodes only; {role} requires MPT state trie storage",
+                    dir.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub async fn init_l2(
     opts: L2Options,
     log_filter_handler: Option<reload::Handle<EnvFilter, Registry>>,
 ) -> eyre::Result<()> {
     raise_fd_limit()?;
     let datadir = opts.node_opts.datadir.clone();
-    if opts.node_opts.storage_backend == Some(crate::cli::StorageBackendArg::Ethrexdb)
-        || std::env::var("ETHREX_STORAGE_BACKEND")
-            .ok()
-            .is_some_and(|v| v.trim().eq_ignore_ascii_case("ethrexdb"))
-        || datadir.join("ethrexdb.dat").exists()
-    {
-        return Err(eyre::eyre!(
-            "EthrexDB hybrid backend (`--storage-backend ethrexdb`) is currently supported for L1 nodes only; L2 requires MPT state trie storage for prover witness generation"
-        ));
-    }
+    validate_l2_storage_backend_and_datadir(opts.node_opts.storage_backend, Some(&datadir), "L2")?;
     init_datadir(&opts.node_opts.datadir);
     let _datadir_lock = if cfg!(feature = "l2-sql") || !crate::utils::is_memory_datadir(&datadir) {
         Some(crate::labs_self_heal::DatadirLock::try_acquire(&datadir)?)
@@ -252,7 +302,13 @@ pub async fn init_l2(
         .rocksdb_block_cache_size
         .map(StoreConfig::with_rocksdb_block_cache_size)
         .unwrap_or_default();
-    let store = init_store_with_config(&datadir, genesis.clone(), store_config).await?;
+    let store = crate::initializers::init_store_with_config_and_backend(
+        &datadir,
+        genesis.clone(),
+        store_config,
+        Some("rocksdb"),
+    )
+    .await?;
     if store.is_inline_merkle_v2() {
         return Err(eyre::eyre!(
             "EthrexDB hybrid backend is currently supported for L1 nodes only; L2 requires MPT state trie storage for prover witness generation"
@@ -547,16 +603,11 @@ pub async fn init_native_rollup_l2(
 
     raise_fd_limit()?;
     let datadir = opts.node_opts.datadir.clone();
-    if opts.node_opts.storage_backend == Some(crate::cli::StorageBackendArg::Ethrexdb)
-        || std::env::var("ETHREX_STORAGE_BACKEND")
-            .ok()
-            .is_some_and(|v| v.trim().eq_ignore_ascii_case("ethrexdb"))
-        || datadir.join("ethrexdb.dat").exists()
-    {
-        return Err(eyre::eyre!(
-            "EthrexDB hybrid backend (`--storage-backend ethrexdb`) is currently supported for L1 nodes only; native rollup requires MPT state trie storage for prover witness generation"
-        ));
-    }
+    validate_l2_storage_backend_and_datadir(
+        opts.node_opts.storage_backend,
+        Some(&datadir),
+        "native rollup",
+    )?;
     init_datadir(&opts.node_opts.datadir);
     let _datadir_lock = if cfg!(feature = "l2-sql") || !crate::utils::is_memory_datadir(&datadir) {
         Some(crate::labs_self_heal::DatadirLock::try_acquire(&datadir)?)
@@ -566,7 +617,13 @@ pub async fn init_native_rollup_l2(
 
     let network = get_network(&opts.node_opts);
     let genesis = network.get_genesis()?;
-    let store = init_store(&datadir, genesis).await?;
+    let store = crate::initializers::init_store_with_config_and_backend(
+        &datadir,
+        genesis,
+        StoreConfig::default(),
+        Some("rocksdb"),
+    )
+    .await?;
     if store.is_inline_merkle_v2() {
         return Err(eyre::eyre!(
             "EthrexDB hybrid backend is currently supported for L1 nodes only; native rollup requires MPT state trie storage for prover witness generation"

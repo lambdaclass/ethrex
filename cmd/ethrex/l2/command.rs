@@ -1,6 +1,6 @@
 use crate::{
-    cli::remove_db,
-    initializers::{init_l1, init_store, init_tracing},
+    cli::remove_db_l2_guarded,
+    initializers::{init_l1, init_tracing},
     l2::{
         self,
         deployer::{DeployerOptions, deploy_l1_contracts},
@@ -9,7 +9,7 @@ use crate::{
     utils::{self, default_datadir, init_datadir, parse_private_key},
 };
 use bytes::Bytes;
-use clap::{FromArgMatches, Parser, Subcommand};
+use clap::{Parser, Subcommand};
 use ethrex_blockchain::{
     Blockchain, BlockchainOptions, BlockchainType, L2Config, fork_choice::apply_fork_choice,
 };
@@ -61,43 +61,39 @@ pub struct L2Command {
 }
 
 impl L2Command {
-    pub async fn run(self) -> eyre::Result<()> {
+    pub async fn run(
+        self,
+        root_backend: Option<crate::cli::StorageBackendArg>,
+    ) -> eyre::Result<()> {
         if let Some(cmd) = self.command {
-            return cmd.run().await;
+            return cmd.run(root_backend).await;
         }
-        let mut app = clap::Command::new("init");
-        app = <Options as clap::Args>::augment_args(app);
+        let mut l2_options = self.opts.unwrap_or_default();
+        crate::config::validate_effective_options(&l2_options.node_opts)?;
+        // `CLI::parse_with_config` already resolved nested-CLI > root-CLI > env precedence into
+        // `l2_options.node_opts.storage_backend`; fall back to `root_backend` for direct callers.
+        let effective_cli_backend = l2_options.node_opts.storage_backend.or(root_backend);
+        l2_options.node_opts.storage_backend = effective_cli_backend;
 
-        let args = std::env::args().skip(2).collect::<Vec<_>>();
-        let args_with_program = std::iter::once("init".to_string())
-            .chain(args)
-            .collect::<Vec<_>>();
-
-        let matches = app.try_get_matches_from(args_with_program)?;
-        let init_options = Options::from_arg_matches(&matches)?;
-        crate::config::validate_effective_options(&init_options.node_opts)?;
-        let (log_filter_handler, _guard) = l2::init_tracing(&init_options);
-        let mut l2_options = init_options;
-
-        // Validate L2 backend compatibility BEFORE dev-mode `remove_db` or option replacement so
-        // `--storage-backend ethrexdb` / `ETHREX_STORAGE_BACKEND=ethrexdb` is always rejected
-        // up front and never performs destructive dev-mode cleanup first.
-        if l2_options.node_opts.storage_backend == Some(crate::cli::StorageBackendArg::Ethrexdb)
-            || std::env::var("ETHREX_STORAGE_BACKEND")
-                .ok()
-                .is_some_and(|v| v.trim().eq_ignore_ascii_case("ethrexdb"))
-        {
-            return Err(eyre::eyre!(
-                "EthrexDB hybrid backend (`--storage-backend ethrexdb`) is currently supported for L1 nodes only; L2 requires MPT state trie storage for prover witness generation"
-            ));
-        }
+        // Validate L2 backend compatibility (with strict CLI > env precedence and datadir layout
+        // inspection) BEFORE tracing/log-dir creation or dev-mode `remove_db` so unsupported
+        // `ethrexdb`/`ethrexdb-pure` selections always fail cleanly with zero side effects.
+        crate::l2::initializers::validate_l2_storage_backend_and_datadir(
+            effective_cli_backend,
+            Some(&l2_options.node_opts.datadir),
+            "L2",
+        )?;
+        let (log_filter_handler, _guard) = l2::init_tracing(&l2_options);
 
         // Keep any embedded L1 handle (including its `DatadirLock`) alive for the entire L2
         // process lifetime rather than dropping it at the end of the dev-mode block.
         let mut _embedded_l1_handle = None;
         if l2_options.node_opts.dev {
-            println!("Removing L1 and L2 databases...");
-            let l1_default_opts = crate::cli::Options::default_l1();
+            let mut l1_default_opts = crate::cli::Options::default_l1();
+            // Propagate the resolved CLI backend override into the embedded L1 node so an
+            // explicit `--storage-backend rocksdb` overriding `ETHREX_STORAGE_BACKEND=ethrexdb`
+            // is honored consistently on non-`ethrexdb` builds too!
+            l1_default_opts.storage_backend = effective_cli_backend;
             let l2_default_opts = crate::cli::Options::default_l2();
             let l1_effective_datadir = crate::cli::compute_effective_datadir(
                 &l1_default_opts.datadir,
@@ -109,13 +105,44 @@ impl L2Command {
                 &crate::initializers::get_network(&l2_default_opts),
                 l2_default_opts.dev,
             );
-            remove_db(&l1_default_opts.datadir, true)?;
-            if l1_effective_datadir != l1_default_opts.datadir {
-                remove_db(&l1_effective_datadir, true)?;
+            // Deduplicate and sort ALL dev-mode cleanup targets deterministically, acquire
+            // exclusive datadir locks across ALL existing targets first, validate every target
+            // under ownership (refusing any EthrexDB / pure-Rust / interrupted-marker datadir),
+            // and ONLY THEN wipe them.
+            let unique_targets: std::collections::BTreeSet<PathBuf> = [
+                l1_default_opts.datadir.clone(),
+                l1_effective_datadir.clone(),
+                l2_default_opts.datadir.clone(),
+                l2_effective_datadir.clone(),
+            ]
+            .into_iter()
+            .collect();
+            let mut held_guards = Vec::new();
+            for target_dir in &unique_targets {
+                if !crate::utils::is_memory_datadir(target_dir)
+                    && ethrex_storage::verify_dir_path_no_symlink(target_dir)?
+                {
+                    let lock = crate::labs_self_heal::DatadirLock::try_acquire(target_dir)?;
+                    crate::l2::initializers::validate_l2_storage_backend_and_datadir(
+                        effective_cli_backend,
+                        Some(target_dir),
+                        "L2",
+                    )?;
+                    let native_lock = crate::labs_self_heal::preflight_explicit_removedb(&lock)?;
+                    held_guards.push((lock, native_lock));
+                }
             }
-            remove_db(&l2_default_opts.datadir, true)?;
-            if l2_effective_datadir != l2_default_opts.datadir {
-                remove_db(&l2_effective_datadir, true)?;
+            println!("Removing L1 and L2 databases...");
+            for (lock, guards) in held_guards {
+                crate::labs_self_heal::wipe_db_state_for_explicit_removedb_with_guards(
+                    &lock, guards,
+                )
+                .map_err(|e| {
+                    eyre::eyre!(
+                        "Failed to remove database state at {}: {e}",
+                        lock.datadir().display()
+                    )
+                })?;
             }
             println!("Initializing L1");
             _embedded_l1_handle = Some(init_l1(l1_default_opts, log_filter_handler.clone()).await?);
@@ -124,6 +151,7 @@ impl L2Command {
                 l2::deployer::deploy_l1_contracts(l2::deployer::DeployerOptions::default()).await?;
 
             l2_options.node_opts = l2_default_opts;
+            l2_options.node_opts.storage_backend = effective_cli_backend;
             l2_options.populate_with_defaults();
             l2_options
                 .sequencer_opts
@@ -314,7 +342,36 @@ pub enum Command {
 
 impl Command {
     #[allow(unknown_lints, clippy::large_unopt_stack_frames)]
-    pub async fn run(self) -> eyre::Result<()> {
+    pub async fn run(
+        self,
+        root_backend: Option<crate::cli::StorageBackendArg>,
+    ) -> eyre::Result<()> {
+        // Validate L2 backend & datadir layout BEFORE initializing tracing or touching disk.
+        match &self {
+            Self::RemoveDB { datadir, .. } => {
+                crate::l2::initializers::validate_l2_storage_backend_and_datadir(
+                    root_backend,
+                    Some(datadir),
+                    "L2",
+                )?;
+            }
+            Command::Reconstruct { store_path, .. } => {
+                crate::l2::initializers::validate_l2_storage_backend_and_datadir(
+                    root_backend,
+                    Some(store_path),
+                    "L2",
+                )?;
+            }
+            Command::RevertBatch { .. } => {
+                crate::l2::initializers::validate_l2_storage_backend_and_datadir(
+                    root_backend,
+                    None,
+                    "L2",
+                )?;
+            }
+            _ => {}
+        }
+
         match &self {
             Command::Prover {
                 prover_client_options,
@@ -330,7 +387,7 @@ impl Command {
                 prover_client_options,
             } => ethrex_l2_prover::init_client(prover_client_options.into()).await,
             Self::RemoveDB { datadir, force } => {
-                remove_db(&datadir, force)?;
+                remove_db_l2_guarded(&datadir, force, root_backend)?;
             }
             Command::BlobsSaver {
                 l1_eth_rpc,
@@ -420,6 +477,11 @@ impl Command {
                 store_path,
                 osaka_activated,
             } => {
+                crate::l2::initializers::validate_l2_storage_backend_and_datadir(
+                    root_backend,
+                    Some(&store_path),
+                    "L2",
+                )?;
                 #[cfg(feature = "rocksdb")]
                 let store_type = EngineType::RocksDB;
 
@@ -607,6 +669,13 @@ impl Command {
                 delete_blocks,
                 pause_contracts,
             } => {
+                // Validate L2 backend and datadir layout BEFORE creating directories, calling L1
+                // contracts, or mutating rollup_store.
+                crate::l2::initializers::validate_l2_storage_backend_and_datadir(
+                    root_backend,
+                    Some(&datadir),
+                    "L2",
+                )?;
                 init_datadir(&datadir);
                 let _datadir_lock =
                     if cfg!(feature = "l2-sql") || !crate::utils::is_memory_datadir(&datadir) {
@@ -768,7 +837,13 @@ async fn delete_blocks_from_batch(
     let genesis = network.get_genesis()?;
 
     let mut block_to_delete = last_kept_block + 1;
-    let store = init_store(datadir, genesis).await?;
+    let store = crate::initializers::init_store_with_config_and_backend(
+        datadir,
+        genesis,
+        ethrex_storage::StoreConfig::default(),
+        Some("rocksdb"),
+    )
+    .await?;
 
     while store
         .get_canonical_block_hash(block_to_delete)

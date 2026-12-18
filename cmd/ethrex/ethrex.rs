@@ -70,8 +70,9 @@ async fn server_shutdown(
     store: &Store,
     blockchain: &Arc<Blockchain>,
     p2p_context: &ethrex_p2p::network::P2PContext,
+    resolved_backend: &'static str,
     clean_user_shutdown: bool,
-) {
+) -> bool {
     info!("Server shut down started...");
     let shutdown_started = std::time::Instant::now();
     // Close warm-start admission and stop accepting new Engine API connections/requests
@@ -154,7 +155,7 @@ async fn server_shutdown(
         .unwrap_or(canonical_head);
     info!(
         version = %get_client_version(),
-        backend = if store.is_inline_merkle_v2() { "ethrexdb" } else { "rocksdb" },
+        backend = resolved_backend,
         authrpc_drained,
         payload_drained,
         snap_drained,
@@ -201,6 +202,7 @@ async fn server_shutdown(
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
     info!("Server shutting down!");
+    store_shutdown_ok
 }
 
 /// Builds the CPU profile report and writes it to `profile.pb` in the current directory.
@@ -440,22 +442,23 @@ async fn async_main(
         store,
         blockchain,
         p2p_context,
+        resolved_backend,
     ) = init_l1(opts, Some(log_filter_handler)).await?;
 
     log_global_allocator();
 
-    tokio::select! {
+    let store_shutdown_ok = tokio::select! {
         _ = tokio::signal::ctrl_c() => {
-            server_shutdown(&datadir, &cancel_token, &authrpc_shutdown, peer_table, shared_local_node, &store, &blockchain, &p2p_context, true).await;
+            server_shutdown(&datadir, &cancel_token, &authrpc_shutdown, peer_table, shared_local_node, &store, &blockchain, &p2p_context, resolved_backend, true).await
         }
         _ = signal_terminate.recv() => {
-            server_shutdown(&datadir, &cancel_token, &authrpc_shutdown, peer_table, shared_local_node, &store, &blockchain, &p2p_context, true).await;
+            server_shutdown(&datadir, &cancel_token, &authrpc_shutdown, peer_table, shared_local_node, &store, &blockchain, &p2p_context, resolved_backend, true).await
         }
         // A fatal subsystem (e.g. the RPC server) cancels the token to abort the node.
         _ = cancel_token.cancelled() => {
-            server_shutdown(&datadir, &cancel_token, &authrpc_shutdown, peer_table, shared_local_node, &store, &blockchain, &p2p_context, false).await;
+            server_shutdown(&datadir, &cancel_token, &authrpc_shutdown, peer_table, shared_local_node, &store, &blockchain, &p2p_context, resolved_backend, false).await
         }
-    }
+    };
 
     #[cfg(feature = "cpu_profiling")]
     if let Err(e) = write_cpu_profile(profiler_guard) {
@@ -468,6 +471,12 @@ async fn async_main(
     if let Some(cause) = ethrex::initializers::fatal_shutdown_cause() {
         return Err(eyre::eyre!(
             "node shut down after a fatal subsystem failure: {cause}"
+        ));
+    }
+
+    if !store_shutdown_ok {
+        return Err(eyre::eyre!(
+            "node shutdown failed to flush {resolved_backend} database durability barrier"
         ));
     }
 
@@ -496,7 +505,7 @@ fn resolve_implicit_l1_is_ethrexdb(opts: &ethrex::cli::Options) -> bool {
         opts.dev,
         &opts.self_heal_config,
     )
-    .is_ok_and(|policy| policy.backend == "ethrexdb")
+    .is_ok_and(|policy| ethrex::labs_self_heal::is_ethrexdb_backend(policy.backend))
 }
 
 /// Returns whether global Rayon and persistent VM warming workers should register for inline
@@ -511,7 +520,9 @@ fn should_register_rocksdb_batched_reads(
 ) -> bool {
     match storage_backend {
         Some(ethrex::cli::StorageBackendArg::Rocksdb) => true,
-        Some(ethrex::cli::StorageBackendArg::Ethrexdb) => false,
+        Some(
+            ethrex::cli::StorageBackendArg::Ethrexdb | ethrex::cli::StorageBackendArg::EthrexdbPure,
+        ) => false,
         None => has_subcommand || !resolved_implicit_l1_ethrexdb,
     }
 }
@@ -532,6 +543,16 @@ mod tests {
         ));
         assert!(!should_register_rocksdb_batched_reads(
             Some(StorageBackendArg::Ethrexdb),
+            true,
+            false,
+        ));
+        assert!(!should_register_rocksdb_batched_reads(
+            Some(StorageBackendArg::EthrexdbPure),
+            false,
+            false,
+        ));
+        assert!(!should_register_rocksdb_batched_reads(
+            Some(StorageBackendArg::EthrexdbPure),
             true,
             false,
         ));
