@@ -38,4 +38,16 @@ ethrex fork --fork-url https://eth.llamarpc.com --port 8545
    ./examples/fork/foundry_fork_demo.sh http://127.0.0.1:8545
    ```
 
+3. **`branch_diff_demo.sh`** — Isolated Git-style branching & exact state-diff walkthrough (`ethrex_branch*`):
+   - Preserves the caller's active branch via an isolated demo base branch and cleans up automatically on exit
+   - `ethrex_branchCreate` & `ethrex_branchCheckout` across two parallel scenarios
+   - Divergent `anvil_setBalance`, `anvil_setStorageAt`, bytecode upgrade (`anvil_setCode`), and verified contract calls
+   - `ethrex_branchList` (active status, `parentBranch`, `dirtyAccounts`, `dirtySlots`)
+   - `ethrex_branchDiff` (exact balance, nonce, bytecode, and per-slot storage diffs)
+   - `ethrex_branchDelete` (automatic cleanup on exit)
+
+   ```sh
+   ./examples/fork/branch_diff_demo.sh http://127.0.0.1:8545
+   ```
+
 See `docs/l1/running/fork.md` for the full CLI reference, RPC compatibility highlights, and read-only safety guarantees.

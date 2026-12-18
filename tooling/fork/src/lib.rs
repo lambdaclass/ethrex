@@ -14,10 +14,17 @@ pub mod state;
 pub mod verify;
 
 pub use accounts::{DEFAULT_DERIVATION_PATH_PREFIX, DEFAULT_MNEMONIC, DevAccount};
-pub use engine::{BranchSimulationResult, ForkConfig, ForkEngine, ProfileReport};
+pub use engine::{
+    BranchSimulationResult, DEFAULT_BRANCH_NAME, ForkConfig, ForkEngine, ProfileReport,
+    validate_branch_name,
+};
 pub use error::ForkError;
 pub use rpc::{ForkServerHandle, build_router, dispatch_json_payload, start_rpc_server};
 pub use security::SecurityConfig;
+pub use state::{
+    AccountDiffStatus, BranchStateDiff, DetailedAccountBranchDiff, MAX_DIFF_ACCOUNTS,
+    MAX_DIFF_SLOTS_PER_ACCOUNT, MAX_DIFF_TOTAL_SLOTS, ValueDelta,
+};
 
 /// Render an Anvil-compatible startup banner (so scripts parsing `Listening on <addr>` and
 /// default accounts/private keys work with zero friction).
