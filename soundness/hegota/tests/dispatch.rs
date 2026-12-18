@@ -409,6 +409,17 @@ fn check_sequence(sequence: &[Step], late_payment: bool, sponsor_pays: bool) -> 
             .expect("watched")
     };
 
+    // Valid exactly when the sponsor approves payment and the static rules
+    // hold: the atomic batch flag needs a following frame that is not VERIFY,
+    // so a batched last body is invalid, whether the transaction ends there or
+    // the late pay frame follows it.
+    let expected_valid = sponsor_pays && !sequence.last().is_some_and(|step| step.batched);
+    assert_eq!(
+        outcome.gas.is_some(),
+        expected_valid,
+        "SM-001 the transaction's validity: {}",
+        outcome.result
+    );
     if outcome.gas.is_none() {
         // Invalid: nothing changes, nothing is recorded.
         let mut db = state(&seed);
@@ -435,10 +446,6 @@ fn check_sequence(sequence: &[Step], late_payment: bool, sponsor_pays: bool) -> 
         return false;
     }
     // Valid: exactly one payment, by the sponsor, took the sender's nonce once.
-    assert!(
-        sponsor_pays,
-        "SM-001 a transaction without a payer was valid"
-    );
     assert_eq!(outcome.payer, Some(SPONSOR), "SM-001 the payer");
     assert_eq!(
         account(SENDER).2,
@@ -451,11 +458,14 @@ fn check_sequence(sequence: &[Step], late_payment: bool, sponsor_pays: bool) -> 
         "SM-001 a self-destruct paid out"
     );
 
-    // Receipts: failed frames used gas and left no state gas; skipped ones
-    // neither; frames of an unrolled batch kept their status but lost their
-    // effects.
+    // Receipts, against a model of the writer's slot 0: a Writes frame succeeds
+    // and is charged a slot's state gas when it finds the slot still zero; every
+    // other body fails and skips the rest of its batch. A batch with a failing
+    // body keeps its frames' status but loses their effects, state gas and logs
+    // included, and leaves the slot as it found it.
     let first_body = outcome.receipts.len() - sequence.len() - usize::from(late_payment);
     let receipts = &outcome.receipts[first_body..first_body + sequence.len()];
+    let mut slot_set = false;
     let mut expected_writes = 0usize;
     let mut index = 0;
     while index < sequence.len() {
@@ -464,7 +474,8 @@ fn check_sequence(sequence: &[Step], late_payment: bool, sponsor_pays: bool) -> 
             end += 1;
         }
         let batch = index..=end;
-        let failed = batch.clone().any(|i| receipts[i].0 == 0);
+        let failed = batch.clone().any(|i| sequence[i].body != Body::Writes);
+        let mut slot_set_in_batch = slot_set;
         let mut skipping = false;
         for i in batch.clone() {
             let receipt = receipts[i];
@@ -474,32 +485,40 @@ fn check_sequence(sequence: &[Step], late_payment: bool, sponsor_pays: bool) -> 
             }
             match sequence[i].body {
                 Body::Writes => {
-                    assert_eq!(receipt.0, 1);
-                    if !failed {
-                        expected_writes += 1;
-                        assert_eq!(receipt.3, 1);
+                    let state_gas = if slot_set_in_batch { 0 } else { SLOT_STATE_GAS };
+                    slot_set_in_batch = true;
+                    if failed {
+                        assert_eq!(
+                            (receipt.0, receipt.2, receipt.3),
+                            (1, 0, 0),
+                            "SM-001 an unrolled write kept its state gas or log"
+                        );
                     } else {
-                        assert_eq!((receipt.2, receipt.3), (0, 0), "SM-001 unrolled effects");
+                        expected_writes += 1;
+                        assert_eq!(
+                            (receipt.0, receipt.2, receipt.3),
+                            (1, state_gas, 1),
+                            "SM-001 a surviving write's status, state gas or log"
+                        );
                     }
                 }
                 Body::Reverts | Body::SelfDestructs => {
-                    assert_eq!(receipt.0, 0);
+                    assert_eq!(
+                        (receipt.0, receipt.2, receipt.3),
+                        (0, 0, 0),
+                        "SM-001 a reverted frame's status, state gas or logs"
+                    );
                     assert!(receipt.1 < 100_000, "SM-001 a revert kept its unused gas");
-                    skipping = batch.contains(&(i + 1)) && end > i;
+                    skipping = end > i;
                 }
                 Body::Halts => {
-                    assert_eq!((receipt.0, receipt.1), (0, 100_000), "SM-001 a halt");
+                    assert_eq!(receipt, (0, 100_000, 0, 0), "SM-001 a halt");
                     skipping = end > i;
                 }
             }
-            assert_eq!(
-                receipt.2,
-                if receipt.0 == 1 && !failed && sequence[i].body == Body::Writes {
-                    receipt.2
-                } else {
-                    0
-                },
-            );
+        }
+        if !failed {
+            slot_set = slot_set_in_batch;
         }
         index = end + 1;
     }
@@ -556,9 +575,12 @@ fn bounded_frame_sequences_keep_replay_payment_rollback_and_dispatch() {
         }
     }
     assert_eq!(checked, 4 * (16 + 16 * 16 + 16 * 16 * 16));
-    assert!(
-        valid > 1_000,
-        "only {valid} valid transactions were explored"
+    // Valid: the sponsor pays, early or late, and the last body is one of the 8
+    // unbatched steps.
+    assert_eq!(
+        valid,
+        2 * 8 * (1 + 16 + 16 * 16),
+        "SM-001 the number of valid transactions"
     );
 }
 

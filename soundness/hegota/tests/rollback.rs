@@ -467,23 +467,42 @@ fn invalid_late_verify_restores_entire_transaction() {
 fn halting_and_reverting_frames_differ_only_in_gas() {
     // EIP-8141 #12776: a frame that halts exceptionally loses its state, logs,
     // refunds, warmth and approvals exactly as a reverting one, and is charged
-    // its whole budget instead of what it used.
+    // its whole budget instead of what it used. The frame clears a slot that
+    // holds 1, so it earns a refund: the control that stops keeps it, with the
+    // cleared slot and the log.
     const SENDER: Address = Address::repeat_byte(0x5E);
     const WRITER: Address = Address::repeat_byte(0x57);
-    for (tail, halts) in [(0xFDu8, false), (0xFE, true)] {
-        // SSTORE(0, 1); LOG0; then REVERT(0, 0) or INVALID.
-        let code = Bytes::from(vec![
-            0x60, 0x01, 0x5F, 0x55, 0x5F, 0x5F, 0xA0, 0x5F, 0x5F, tail,
-        ]);
+    let run_tail = |tail: &[u8]| {
+        // SSTORE(0, 0) over a 1; LOG0; then the tail.
+        let mut code = vec![0x5F, 0x5F, 0x55, 0x5F, 0x5F, 0xA0];
+        code.extend_from_slice(tail);
         let tx = frame_tx(
             SENDER,
             vec![verify(None, 3), sender_frame(Some(WRITER), Bytes::new())],
         );
         let mut db = state(&[
             (SENDER, Seed::with_code(approve_code(3))),
-            (WRITER, Seed::with_code(code)),
+            (
+                WRITER,
+                Seed::with_code(code).slot(H256::zero(), U256::one()),
+            ),
         ]);
         let report = run(&mut db, &tx).expect("valid transaction");
+        (report, db)
+    };
+
+    let (report, db) = run_tail(&[0x00]);
+    assert_eq!(receipt(&report, 1).0, 1, "RBK-003 the control frame failed");
+    assert!(
+        report.gas_refunded > 0,
+        "RBK-003 the control earned no refund to lose"
+    );
+    assert_eq!(report.logs.len(), 1, "RBK-003 the control lost its log");
+    assert_eq!(slot(&db, WRITER, H256::zero()), U256::zero());
+
+    for (tail, halts) in [(&[0x5Fu8, 0x5F, 0xFD][..], false), (&[0xFE][..], true)] {
+        let (report, db) = run_tail(tail);
+        let tail = tail[tail.len() - 1];
         let (status, execution, state_gas) = receipt(&report, 1);
         assert_eq!(status, 0, "RBK-003 tail {tail:#04x}: the frame succeeded");
         assert_eq!(state_gas, 0, "RBK-003 tail {tail:#04x}: state gas kept");
@@ -497,7 +516,7 @@ fn halting_and_reverting_frames_differ_only_in_gas() {
         );
         assert_eq!(
             slot(&db, WRITER, H256::zero()),
-            U256::zero(),
+            U256::one(),
             "RBK-003 tail {tail:#04x}: storage kept"
         );
         assert_eq!(
