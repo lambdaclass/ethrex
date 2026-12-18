@@ -17,14 +17,14 @@ impl RpcHandler for MaxPriorityFee {
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
-        self.handle_typed(context).await.map(Value::String)
+        self.handle_typed(&context).await.map(Value::String)
     }
 }
 
 impl TypedRpcHandler for MaxPriorityFee {
     type Output = String;
 
-    async fn handle_typed(&self, context: RpcApiContext) -> Result<String, RpcErr> {
+    async fn handle_typed(&self, context: &RpcApiContext) -> Result<String, RpcErr> {
         let gas_tip = estimate_gas_tip(
             &context.gas_tip_estimator,
             &context.storage,

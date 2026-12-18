@@ -1205,6 +1205,45 @@ pub fn fake_exponential(
         return Ok(factor);
     }
 
+    // Fast path using native u128 arithmetic (avoids software U256::div_mod on every
+    // Taylor iteration). Falls back to exact U256 math on any intermediate u128 overflow.
+    if factor <= U256::from(u128::MAX) && numerator <= U256::from(u128::MAX) {
+        let factor_u128 = factor.as_u128();
+        let numerator_u128 = numerator.as_u128();
+        let denom_u128 = u128::from(denominator);
+        if let Some(mut numerator_accum) = factor_u128.checked_mul(denom_u128) {
+            let mut output: u128 = 0;
+            let mut denominator_by_i: u128 = denom_u128;
+            let mut overflowed = false;
+            #[expect(
+                clippy::arithmetic_side_effects,
+                reason = "denominator is non-zero and denominator_by_i strictly grows via checked_add"
+            )]
+            {
+                while numerator_accum != 0 {
+                    let Some(next_out) = output.checked_add(numerator_accum) else {
+                        overflowed = true;
+                        break;
+                    };
+                    output = next_out;
+                    let Some(prod) = numerator_accum.checked_mul(numerator_u128) else {
+                        overflowed = true;
+                        break;
+                    };
+                    numerator_accum = prod / denominator_by_i;
+                    let Some(next_denom) = denominator_by_i.checked_add(denom_u128) else {
+                        overflowed = true;
+                        break;
+                    };
+                    denominator_by_i = next_denom;
+                }
+                if !overflowed {
+                    return Ok(U256::from(output / denom_u128));
+                }
+            }
+        }
+    }
+
     let mut output: U256 = U256::zero();
     let denominator_u256: U256 = denominator.into();
 
@@ -1993,6 +2032,63 @@ mod test {
         );
         // With u64 this overflows
         assert!(thing.is_ok());
+    }
+
+    #[test]
+    fn test_fake_exponential_u128_fast_path_matches_u256_reference() {
+        fn ref_u256(
+            factor: U256,
+            numerator: U256,
+            denominator: u64,
+        ) -> Result<U256, FakeExponentialError> {
+            if denominator == 0 {
+                return Err(FakeExponentialError::DenominatorIsZero);
+            }
+            if numerator.is_zero() {
+                return Ok(factor);
+            }
+            let mut output = U256::zero();
+            let d = U256::from(denominator);
+            let mut acc = factor
+                .checked_mul(d)
+                .ok_or(FakeExponentialError::CheckedMul)?;
+            let mut d_i = d;
+            while !acc.is_zero() {
+                output = output
+                    .checked_add(acc)
+                    .ok_or(FakeExponentialError::CheckedAdd)?;
+                acc = acc
+                    .checked_mul(numerator)
+                    .ok_or(FakeExponentialError::CheckedMul)?
+                    / d_i;
+                d_i += d;
+            }
+            output
+                .checked_div(d)
+                .ok_or(FakeExponentialError::CheckedDiv)
+        }
+
+        let cases = [
+            (U256::from(1u64), U256::from(0u64), 3_338_477u64),
+            (U256::from(1u64), U256::from(131_072u64), 3_338_477u64),
+            (U256::from(1u64), U256::from(15_000_000u64), 5_007_716u64),
+            (U256::from(1u64), U256::from(100_000_000u64), 11_684_671u64),
+            (U256::from(1u64), U256::from(400_000_000u64), 3_338_477u64),
+            (
+                U256::from(57_532_635u64),
+                U256::from(3_145_728u64),
+                3_338_477u64,
+            ),
+            (U256::from(u128::MAX), U256::from(1u64), 3_338_477u64),
+            (U256::from(1u64), U256::from(1u64), 0u64),
+        ];
+        for (factor, numerator, denom) in cases {
+            assert_eq!(
+                fake_exponential(factor, numerator, denom),
+                ref_u256(factor, numerator, denom),
+                "mismatch for factor={factor} numerator={numerator} denom={denom}"
+            );
+        }
     }
 
     #[test]

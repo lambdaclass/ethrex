@@ -157,41 +157,48 @@ impl RpcHandler for CallRequest {
         })
     }
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
-        self.handle_typed(context).await.map(Value::String)
+        self.handle_typed(&context).await.map(Value::String)
     }
 }
 
-impl TypedRpcHandler for CallRequest {
-    type Output = String;
-
-    async fn handle_typed(&self, context: RpcApiContext) -> Result<String, RpcErr> {
-        let block = self
-            .block
-            .clone()
-            .unwrap_or(BlockIdentifierOrHash::Identifier(BlockIdentifier::default()));
+impl CallRequest {
+    /// Executes `eth_call` using `take_inputs` ONLY AFTER the bounded RPC EVM permit is
+    /// acquired, so owned public dispatch moves `transaction`/`state_overrides` with zero
+    /// copies while borrowed callers (`handle_typed` / `map_http_requests`) never clone
+    /// expensive call inputs while queued or rejected.
+    async fn execute_call<F>(
+        context: &RpcApiContext,
+        block: Option<&BlockIdentifierOrHash>,
+        block_overrides: Option<&BlockOverrideSet>,
+        take_inputs: F,
+    ) -> Result<Bytes, RpcErr>
+    where
+        F: FnOnce() -> (GenericTransaction, Option<StateOverrideSet>),
+    {
+        let default_block = BlockIdentifierOrHash::Identifier(BlockIdentifier::default());
+        let block = block.unwrap_or(&default_block);
         debug!("Requested call on block: {}", block);
-        let Some(header) = block.resolve_block_header(&context.storage).await? else {
+        let Some(header) = block.resolve_block_header_arc(&context.storage).await? else {
             return Err(block.not_found());
         };
         let chain_config = context.storage.get_chain_config();
         // Built once and handed down. `None` means the call runs against the real header.
-        let effective_header = match self.block_overrides.as_ref().filter(|b| !b.is_empty()) {
-            Some(bo) => Some(bo.apply_to(header.clone(), &chain_config)?),
+        let effective_header = match block_overrides.filter(|b| !b.is_empty()) {
+            Some(bo) => Some(bo.apply_to((*header).clone(), &chain_config)?),
             None => None,
         };
-        // Acquire bounded queue + execution permit BEFORE cloning state overrides and tx inputs.
+        // Acquire bounded queue + execution permit BEFORE cloning or moving call inputs.
         let permit = crate::eth::acquire_rpc_evm_permit(
             crate::eth::RpcEvmClass::Light,
             None,
             "eth_call queue timeout",
         )
         .await?;
-        let state_overrides_req = self.state_overrides.clone();
-        let transaction_req = self.transaction.clone();
-        let storage = context.storage;
-        let blockchain = context.blockchain;
+        let (mut transaction, state_overrides_req) = take_inputs();
+        let storage = context.storage.clone();
+        let blockchain = Arc::clone(&context.blockchain);
         let rpc_gas_cap = context.rpc_gas_cap;
-        let output = crate::eth::spawn_rpc_evm_blocking(permit, move || {
+        crate::eth::spawn_rpc_evm_blocking(permit, move || {
             let env_header = effective_header.as_ref().unwrap_or(&header);
             let state_overrides = convert_state_overrides(
                 state_overrides_req,
@@ -200,7 +207,6 @@ impl TypedRpcHandler for CallRequest {
                 env_header,
             )?;
             // Bounded by the node's RPC gas cap, whatever the request asks for.
-            let mut transaction = transaction_req;
             transaction.gas = Some(simulation_gas_limit(
                 transaction.gas,
                 env_header,
@@ -220,6 +226,57 @@ impl TypedRpcHandler for CallRequest {
             )?;
             Ok(result.output())
         })
+        .await
+    }
+
+    pub(crate) async fn call_owned(
+        req: &crate::utils::RpcRequest,
+        context: &RpcApiContext,
+    ) -> Result<RpcOutput, RpcErr> {
+        let request = Self::parse(&req.params)?;
+        crate::rpc::record_rpc_call(
+            req,
+            Box::pin(async move {
+                let CallRequest {
+                    transaction,
+                    block,
+                    state_overrides,
+                    block_overrides,
+                } = request;
+                let output = Self::execute_call(
+                    context,
+                    block.as_ref(),
+                    block_overrides.as_ref(),
+                    move || (transaction, state_overrides),
+                )
+                .await?;
+                if output.is_empty() {
+                    return Ok(RpcOutput::Raw(Bytes::from_static(b"\"0x\"")));
+                }
+                let hex_len = output.len().saturating_mul(2);
+                let mut buf = vec![0u8; hex_len + 4];
+                buf[0] = b'"';
+                buf[1] = b'0';
+                buf[2] = b'x';
+                let _ = hex::encode_to_slice(&output, &mut buf[3..3 + hex_len]);
+                buf[3 + hex_len] = b'"';
+                Ok(RpcOutput::Raw(Bytes::from(buf)))
+            }),
+        )
+        .await
+    }
+}
+
+impl TypedRpcHandler for CallRequest {
+    type Output = String;
+
+    async fn handle_typed(&self, context: &RpcApiContext) -> Result<String, RpcErr> {
+        let output = Self::execute_call(
+            context,
+            self.block.as_ref(),
+            self.block_overrides.as_ref(),
+            || (self.transaction.clone(), self.state_overrides.clone()),
+        )
         .await?;
         Ok(format!("0x{output:#x}"))
     }
@@ -247,7 +304,7 @@ impl RpcHandler for GetTransactionByBlockNumberAndIndexRequest {
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
-        let tx = self.handle_typed(context).await?;
+        let tx = self.handle_typed(&context).await?;
         serde_json::to_value(tx).map_err(|error| RpcErr::Internal(error.to_string()))
     }
 }
@@ -255,7 +312,10 @@ impl RpcHandler for GetTransactionByBlockNumberAndIndexRequest {
 impl TypedRpcHandler for GetTransactionByBlockNumberAndIndexRequest {
     type Output = Option<RpcTransaction>;
 
-    async fn handle_typed(&self, context: RpcApiContext) -> Result<Option<RpcTransaction>, RpcErr> {
+    async fn handle_typed(
+        &self,
+        context: &RpcApiContext,
+    ) -> Result<Option<RpcTransaction>, RpcErr> {
         debug!(
             "Requested transaction at index: {} of block with number: {}",
             self.transaction_index, self.block,
@@ -288,7 +348,7 @@ impl RawRpcHandler for GetTransactionByBlockNumberAndIndexRequest {
     /// A kept transaction of a block whose number is known without reading the database is
     /// answered before any await; any other is answered in a boxed future, so a kept one is
     /// answered without allocating it.
-    async fn handle_raw(&self, context: RpcApiContext) -> Result<RpcOutput, RpcErr> {
+    async fn handle_raw(&self, context: &RpcApiContext) -> Result<RpcOutput, RpcErr> {
         debug!(
             "Requested transaction at index: {} of block with number: {}",
             self.transaction_index, self.block,
@@ -305,7 +365,7 @@ impl RawRpcHandler for GetTransactionByBlockNumberAndIndexRequest {
             if let Some(number) = self.block.resolve_block_number(&context.storage).await?
                 && let Some(block_hash) = context.storage.get_canonical_block_hash_sync(number)?
                 && let Some(json) =
-                    serialized_transaction(&context, number, block_hash, self.transaction_index)
+                    serialized_transaction(context, number, block_hash, self.transaction_index)
                         .await?
             {
                 return Ok(RpcOutput::Raw(json));
@@ -402,7 +462,7 @@ impl RpcHandler for GetTransactionByBlockHashAndIndexRequest {
         })
     }
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
-        let tx = self.handle_typed(context).await?;
+        let tx = self.handle_typed(&context).await?;
         serde_json::to_value(tx).map_err(|error| RpcErr::Internal(error.to_string()))
     }
 }
@@ -410,7 +470,10 @@ impl RpcHandler for GetTransactionByBlockHashAndIndexRequest {
 impl TypedRpcHandler for GetTransactionByBlockHashAndIndexRequest {
     type Output = Option<RpcTransaction>;
 
-    async fn handle_typed(&self, context: RpcApiContext) -> Result<Option<RpcTransaction>, RpcErr> {
+    async fn handle_typed(
+        &self,
+        context: &RpcApiContext,
+    ) -> Result<Option<RpcTransaction>, RpcErr> {
         debug!(
             "Requested transaction at index: {} of block with hash: {:#x}",
             self.transaction_index, self.block,
@@ -445,7 +508,7 @@ impl RawRpcHandler for GetTransactionByBlockHashAndIndexRequest {
     ///
     /// A kept transaction is answered before any await; any other is answered in a boxed
     /// future, so a kept one is answered without allocating it.
-    async fn handle_raw(&self, context: RpcApiContext) -> Result<RpcOutput, RpcErr> {
+    async fn handle_raw(&self, context: &RpcApiContext) -> Result<RpcOutput, RpcErr> {
         debug!(
             "Requested transaction at index: {} of block with hash: {:#x}",
             self.transaction_index, self.block,
@@ -467,7 +530,7 @@ impl RawRpcHandler for GetTransactionByBlockHashAndIndexRequest {
         Box::pin(async move {
             if let Some(number) = canonical_number
                 && let Some(json) =
-                    serialized_transaction(&context, number, self.block, self.transaction_index)
+                    serialized_transaction(context, number, self.block, self.transaction_index)
                         .await?
             {
                 return Ok(RpcOutput::Raw(json));
@@ -494,7 +557,7 @@ impl RpcHandler for GetTransactionByHashRequest {
         })
     }
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
-        let transaction = self.handle_typed(context).await?;
+        let transaction = self.handle_typed(&context).await?;
         serde_json::to_value(transaction).map_err(|error| RpcErr::Internal(error.to_string()))
     }
 }
@@ -502,7 +565,10 @@ impl RpcHandler for GetTransactionByHashRequest {
 impl TypedRpcHandler for GetTransactionByHashRequest {
     type Output = Option<RpcTransaction>;
 
-    async fn handle_typed(&self, context: RpcApiContext) -> Result<Option<RpcTransaction>, RpcErr> {
+    async fn handle_typed(
+        &self,
+        context: &RpcApiContext,
+    ) -> Result<Option<RpcTransaction>, RpcErr> {
         let storage = &context.storage;
         debug!(
             "Requested transaction with hash: {:#x}",
@@ -544,7 +610,7 @@ impl RawRpcHandler for GetTransactionByHashRequest {
     /// any await, or read, built and kept there in a boxed future, so a kept one is
     /// answered without allocating it; a pending one is answered from the mempool, never
     /// kept.
-    async fn handle_raw(&self, context: RpcApiContext) -> Result<RpcOutput, RpcErr> {
+    async fn handle_raw(&self, context: &RpcApiContext) -> Result<RpcOutput, RpcErr> {
         debug!(
             "Requested transaction with hash: {:#x}",
             self.transaction_hash,
@@ -570,7 +636,7 @@ impl RawRpcHandler for GetTransactionByHashRequest {
             return Ok(RpcOutput::Raw(json));
         }
         Box::pin(async move {
-            let json = serialized_transaction(&context, number, block_hash, index as usize).await?;
+            let json = serialized_transaction(context, number, block_hash, index as usize).await?;
             Ok(json.map_or_else(
                 || RpcOutput::Raw(Bytes::from_static(b"null")),
                 RpcOutput::Raw,
@@ -596,7 +662,7 @@ impl RpcHandler for GetTransactionReceiptRequest {
         })
     }
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
-        let receipt = self.handle_typed(context).await?;
+        let receipt = self.handle_typed(&context).await?;
         serde_json::to_value(receipt).map_err(|error| RpcErr::Internal(error.to_string()))
     }
 }
@@ -604,7 +670,7 @@ impl RpcHandler for GetTransactionReceiptRequest {
 impl TypedRpcHandler for GetTransactionReceiptRequest {
     type Output = Option<RpcReceipt>;
 
-    async fn handle_typed(&self, context: RpcApiContext) -> Result<Option<RpcReceipt>, RpcErr> {
+    async fn handle_typed(&self, context: &RpcApiContext) -> Result<Option<RpcReceipt>, RpcErr> {
         let storage = &context.storage;
         debug!(
             "Requested receipt for transaction {:#x}",
@@ -627,7 +693,7 @@ impl RawRpcHandler for GetTransactionReceiptRequest {
     /// slice of its block's receipts if those are kept, else on its own; any other is read
     /// and built, its receipt kept on its own, in a boxed future, so a kept receipt is
     /// answered without allocating that future.
-    async fn handle_raw(&self, context: RpcApiContext) -> Result<RpcOutput, RpcErr> {
+    async fn handle_raw(&self, context: &RpcApiContext) -> Result<RpcOutput, RpcErr> {
         debug!(
             "Requested receipt for transaction {:#x}",
             self.transaction_hash,
@@ -740,7 +806,7 @@ impl RpcHandler for CreateAccessListRequest {
         })
     }
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
-        let result = self.handle_typed(context).await?;
+        let result = self.handle_typed(&context).await?;
         serde_json::to_value(result).map_err(|error| RpcErr::Internal(error.to_string()))
     }
 }
@@ -748,7 +814,7 @@ impl RpcHandler for CreateAccessListRequest {
 impl TypedRpcHandler for CreateAccessListRequest {
     type Output = AccessListResult;
 
-    async fn handle_typed(&self, context: RpcApiContext) -> Result<AccessListResult, RpcErr> {
+    async fn handle_typed(&self, context: &RpcApiContext) -> Result<AccessListResult, RpcErr> {
         let header = match &self.block {
             Some(block) if *block != BlockTag::Latest => {
                 debug!("Requested access list creation for tx on block: {}", block);
@@ -833,7 +899,7 @@ impl RpcHandler for GetRawTransactionByBlockAndIndex {
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
-        let tx = self.handle_typed(context).await?;
+        let tx = self.handle_typed(&context).await?;
         Ok(tx.map_or(Value::Null, Value::String))
     }
 }
@@ -841,7 +907,7 @@ impl RpcHandler for GetRawTransactionByBlockAndIndex {
 impl TypedRpcHandler for GetRawTransactionByBlockAndIndex {
     type Output = Option<String>;
 
-    async fn handle_typed(&self, context: RpcApiContext) -> Result<Option<String>, RpcErr> {
+    async fn handle_typed(&self, context: &RpcApiContext) -> Result<Option<String>, RpcErr> {
         debug!(
             "Requested raw transaction at index {} of block {}",
             self.transaction_index, self.block
@@ -889,7 +955,7 @@ impl RpcHandler for GetRawTransaction {
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
-        let tx = self.handle_typed(context).await?;
+        let tx = self.handle_typed(&context).await?;
         Ok(tx.map_or(Value::Null, Value::String))
     }
 }
@@ -897,7 +963,7 @@ impl RpcHandler for GetRawTransaction {
 impl TypedRpcHandler for GetRawTransaction {
     type Output = Option<String>;
 
-    async fn handle_typed(&self, context: RpcApiContext) -> Result<Option<String>, RpcErr> {
+    async fn handle_typed(&self, context: &RpcApiContext) -> Result<Option<String>, RpcErr> {
         let mut tx = context
             .storage
             .get_transaction_by_hash(self.transaction_hash)
@@ -956,14 +1022,14 @@ impl RpcHandler for EstimateGasRequest {
         })
     }
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
-        self.handle_typed(context).await.map(Value::String)
+        self.handle_typed(&context).await.map(Value::String)
     }
 }
 
 impl TypedRpcHandler for EstimateGasRequest {
     type Output = String;
 
-    async fn handle_typed(&self, context: RpcApiContext) -> Result<String, RpcErr> {
+    async fn handle_typed(&self, context: &RpcApiContext) -> Result<String, RpcErr> {
         let block = self
             .block
             .clone()
@@ -1320,7 +1386,7 @@ pub(crate) fn simulate_tx_with_overrides(
     // Build the inner DB from the REAL header so state_root and block-hash
     // ancestor walks resolve against actual chain state. The EVM env is built
     // from the SYNTHETIC header so number/timestamp/etc. reflect the override.
-    let inner = StoreVmDatabase::new_with_state_view(storage, real_header.clone())?;
+    let inner = StoreVmDatabase::new_with_state_view_ref(storage, real_header)?;
     simulate_tx_with_db(
         transaction,
         real_header,
@@ -1386,14 +1452,14 @@ impl RpcHandler for SendRawTransactionRequest {
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
-        self.handle_typed(context).await.map(Value::String)
+        self.handle_typed(&context).await.map(Value::String)
     }
 }
 
 impl TypedRpcHandler for SendRawTransactionRequest {
     type Output = String;
 
-    async fn handle_typed(&self, context: RpcApiContext) -> Result<String, RpcErr> {
+    async fn handle_typed(&self, context: &RpcApiContext) -> Result<String, RpcErr> {
         // RPC submissions go through the *local* entry points so the
         // BlockchainOptions::private_mempool flag controls whether the tx is
         // propagated to peers. P2P-received txs continue to use the

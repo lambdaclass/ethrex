@@ -1084,11 +1084,11 @@ pub(crate) trait TypedRpcHandler: RpcHandler {
     type Output: Serialize;
 
     /// Computes the method's result.
-    async fn handle_typed(&self, context: RpcApiContext) -> Result<Self::Output, RpcErr>;
+    async fn handle_typed(&self, context: &RpcApiContext) -> Result<Self::Output, RpcErr>;
 
     /// [`RpcHandler::call`] with the result serialized directly. The handler future is
     /// boxed for the same reason as there.
-    async fn call_direct(req: &RpcRequest, context: RpcApiContext) -> Result<RpcOutput, RpcErr> {
+    async fn call_direct(req: &RpcRequest, context: &RpcApiContext) -> Result<RpcOutput, RpcErr> {
         let request = Self::parse(&req.params)?;
         record_rpc_call(
             req,
@@ -1101,7 +1101,7 @@ pub(crate) trait TypedRpcHandler: RpcHandler {
     /// polling methods answered from memory.
     async fn call_direct_unboxed(
         req: &RpcRequest,
-        context: RpcApiContext,
+        context: &RpcApiContext,
     ) -> Result<RpcOutput, RpcErr> {
         let request = Self::parse(&req.params)?;
         record_rpc_call(req, async move {
@@ -1116,10 +1116,10 @@ pub(crate) trait TypedRpcHandler: RpcHandler {
 /// with the same result.
 pub(crate) trait RawRpcHandler: RpcHandler {
     /// Computes the method's result, serialized.
-    async fn handle_raw(&self, context: RpcApiContext) -> Result<RpcOutput, RpcErr>;
+    async fn handle_raw(&self, context: &RpcApiContext) -> Result<RpcOutput, RpcErr>;
 
     /// [`RpcHandler::call`] with the serialized result. Boxed like [`TypedRpcHandler::call_direct`].
-    async fn call_raw(req: &RpcRequest, context: RpcApiContext) -> Result<RpcOutput, RpcErr> {
+    async fn call_raw(req: &RpcRequest, context: &RpcApiContext) -> Result<RpcOutput, RpcErr> {
         let request = Self::parse(&req.params)?;
         record_rpc_call(
             req,
@@ -1135,7 +1135,7 @@ pub(crate) trait RawRpcHandler: RpcHandler {
     /// dispatcher's own future does not grow.
     async fn call_raw_unboxed(
         req: &RpcRequest,
-        context: RpcApiContext,
+        context: &RpcApiContext,
     ) -> Result<RpcOutput, RpcErr> {
         let request = Self::parse(&req.params)?;
         record_rpc_call(req, async move { request.handle_raw(context).await }).await
@@ -1712,6 +1712,7 @@ async fn bind_api_inner(
     } else {
         post(handle_http_request)
     };
+    let shared_context = Arc::new(service_context.clone());
     let http_router = Router::new()
         .route("/debug/pprof/allocs", axum::routing::get(handle_get_heap))
         .route(
@@ -1720,7 +1721,7 @@ async fn bind_api_inner(
         )
         .route("/", root)
         .layer(cors.clone())
-        .with_state(service_context.clone());
+        .with_state(Arc::clone(&shared_context));
 
     // Consensus-liveness channel: the sender lives in the Auth-RPC handler state (so it
     // drops when the servers stop); the receiver is handed to `serve` to spawn the monitor.
@@ -1756,7 +1757,7 @@ async fn bind_api_inner(
             let ws_router = Router::new()
                 .route("/", axum::routing::any(ws_upgrade_handler))
                 .layer(cors)
-                .with_state(service_context.clone());
+                .with_state(Arc::clone(&shared_context));
             let ws_listener = match prebound_ws {
                 Some(listener) => listener,
                 None => bind_listener(RpcRole::Ws, ws_config.addr).await?,
@@ -2882,13 +2883,13 @@ pub fn limit_websocket_messages(ws: WebSocketUpgrade) -> WebSocketUpgrade {
 /// [`WebSocketUpgrade`] with a 4xx status (`400` for missing/invalid upgrade headers).
 async fn ws_upgrade_handler(
     ws: WebSocketUpgrade,
-    State(ctx): State<RpcApiContext>,
+    State(ctx): State<Arc<RpcApiContext>>,
 ) -> axum::response::Response {
     limit_websocket_messages(ws).on_upgrade(|socket| async move {
-        let route_context = ctx.clone();
-        serve_websocket(socket, ctx, move |req| {
-            let context = route_context.clone();
-            async move { dispatch_public_request(&req, context).await }
+        let route_context = Arc::clone(&ctx);
+        serve_websocket(socket, (*ctx).clone(), move |req| {
+            let context = Arc::clone(&route_context);
+            async move { dispatch_public_request(&req, &context).await }
         })
         .await;
     })
@@ -2985,7 +2986,7 @@ pub(crate) const PUBLIC_BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// UTF-8 in place, parsed, and dropped before any method runs: the parsed requests own
 /// what they need.
 pub(crate) async fn handle_http_request(
-    State(service_context): State<RpcApiContext>,
+    State(service_context): State<Arc<RpcApiContext>>,
     request: Request,
 ) -> Response {
     let body = match timeout(PUBLIC_BODY_READ_TIMEOUT, Bytes::from_request(request, &())).await {
@@ -3035,10 +3036,10 @@ pub(crate) async fn serve_public_body(
         return serde_json::to_vec(&err).unwrap_or_default().into();
     }
     match wrapper {
-        RpcRequestWrapper::Single(request) => serve_public_request(&request, context.clone()).await,
+        RpcRequestWrapper::Single(request) => serve_public_request(&request, context).await,
         RpcRequestWrapper::Multiple(requests) => {
             serve_batch(requests, |request| async move {
-                serve_public_request(&request, context.clone()).await
+                serve_public_request(&request, context).await
             })
             .await
         }
@@ -3048,7 +3049,7 @@ pub(crate) async fn serve_public_body(
 /// The response to one request on a public endpoint.
 pub(crate) async fn serve_public_request(
     request: &RpcRequest,
-    context: RpcApiContext,
+    context: &RpcApiContext,
 ) -> ResponseBytes {
     let result = dispatch_public_request(request, context).await;
     response_parts(&request.id, result)
@@ -4106,23 +4107,24 @@ fn public_namespace(req: &RpcRequest, context: &RpcApiContext) -> Result<RpcName
 /// serialized once, straight into the response.
 pub(crate) async fn dispatch_public_request(
     req: &RpcRequest,
-    context: RpcApiContext,
+    context: &RpcApiContext,
 ) -> Result<RpcOutput, RpcErr> {
-    let namespace = public_namespace(req, &context)?;
+    let namespace = public_namespace(req, context)?;
     // Pause speculative warm-start during state-heavy public HTTP/WS execution & state reads
     // so public traffic cannot overlap refill or contend on flat/code/trie caches.
-    let _fg_guard = (runs_evm(&req.method)
-        || matches!(
-            req.method.as_str(),
-            "eth_getProof"
-                | "eth_getStorageAt"
-                | "eth_getStorageValues"
-                | "eth_getBalance"
-                | "eth_getCode"
-                | "eth_getTransactionCount"
-                | "debug_getRawBlock"
-                | "debug_getRawReceipts"
-        ))
+    let _fg_guard = (context.blockchain.has_warm_start_worker()
+        && (runs_evm(&req.method)
+            || matches!(
+                req.method.as_str(),
+                "eth_getProof"
+                    | "eth_getStorageAt"
+                    | "eth_getStorageValues"
+                    | "eth_getBalance"
+                    | "eth_getCode"
+                    | "eth_getTransactionCount"
+                    | "debug_getRawBlock"
+                    | "debug_getRawReceipts"
+            )))
     .then(|| context.blockchain.enter_foreground_activity());
     match req.method.as_str() {
         "eth_chainId" => ChainId::call_direct_unboxed(req, context).await,
@@ -4132,9 +4134,11 @@ pub(crate) async fn dispatch_public_request(
         "eth_maxPriorityFeePerGas" => {
             eth::max_priority_fee::MaxPriorityFee::call_direct(req, context).await
         }
-        "eth_getBalance" => GetBalanceRequest::call_direct(req, context).await,
-        "eth_getTransactionCount" => GetTransactionCountRequest::call_direct(req, context).await,
-        "eth_call" => CallRequest::call_direct(req, context).await,
+        "eth_getBalance" => GetBalanceRequest::call_direct_unboxed(req, context).await,
+        "eth_getTransactionCount" => {
+            GetTransactionCountRequest::call_direct_unboxed(req, context).await
+        }
+        "eth_call" => CallRequest::call_owned(req, context).await,
         "eth_callBundle" => CallBundleRequest::call_owned(req, context).await,
         "eth_simulateV1" => EthSimulateRequest::call_owned(req, context).await,
         "eth_getBlockByNumber" => GetBlockByNumberRequest::call_raw_unboxed(req, context).await,
@@ -4151,8 +4155,8 @@ pub(crate) async fn dispatch_public_request(
         "debug_executionWitnessByBlockHash" => {
             ExecutionWitnessByBlockHashRequest::call_raw_unboxed(req, context).await
         }
-        "eth_getCode" => GetCodeRequest::call_direct(req, context).await,
-        "eth_getStorageAt" => GetStorageAtRequest::call_direct(req, context).await,
+        "eth_getCode" => GetCodeRequest::call_raw_unboxed(req, context).await,
+        "eth_getStorageAt" => GetStorageAtRequest::call_raw_unboxed(req, context).await,
         "eth_getStorageValues" => GetStorageValuesRequest::call_direct(req, context).await,
         "eth_getProof" => GetProofRequest::call_raw(req, context).await,
         "eth_getTransactionByHash" => {
@@ -4183,7 +4187,7 @@ pub(crate) async fn dispatch_public_request(
         "eth_feeHistory" => FeeHistoryRequest::call_raw(req, context).await,
         "eth_getLogs" => LogsFilter::call_raw(req, context).await,
         "eth_sendRawTransaction" => SendRawTransactionRequest::call_direct(req, context).await,
-        _ => map_public_namespace(namespace, req, context)
+        _ => map_public_namespace(namespace, req, context.clone())
             .await
             .map(RpcOutput::Value),
     }
@@ -4225,14 +4229,15 @@ async fn dispatch_authrpc_request_with_ingress(
     context: RpcApiContext,
     ingress_at: Option<std::time::Instant>,
 ) -> Result<RpcOutput, RpcErr> {
-    let _fg_guard = (req.method.starts_with("engine_newPayload")
-        || req.method.starts_with("engine_forkchoiceUpdated"))
+    let _fg_guard = (context.blockchain.has_warm_start_worker()
+        && (req.method.starts_with("engine_newPayload")
+            || req.method.starts_with("engine_forkchoiceUpdated")))
     .then(|| context.blockchain.enter_foreground_activity());
     match req.method.as_str() {
-        "engine_forkchoiceUpdatedV1" => ForkChoiceUpdatedV1::call_direct(req, context).await,
-        "engine_forkchoiceUpdatedV2" => ForkChoiceUpdatedV2::call_direct(req, context).await,
-        "engine_forkchoiceUpdatedV3" => ForkChoiceUpdatedV3::call_direct(req, context).await,
-        "engine_forkchoiceUpdatedV4" => ForkChoiceUpdatedV4::call_direct(req, context).await,
+        "engine_forkchoiceUpdatedV1" => ForkChoiceUpdatedV1::call_direct(req, &context).await,
+        "engine_forkchoiceUpdatedV2" => ForkChoiceUpdatedV2::call_direct(req, &context).await,
+        "engine_forkchoiceUpdatedV3" => ForkChoiceUpdatedV3::call_direct(req, &context).await,
+        "engine_forkchoiceUpdatedV4" => ForkChoiceUpdatedV4::call_direct(req, &context).await,
         _ => map_authrpc_requests_with_ingress(req, context, ingress_at)
             .await
             .map(RpcOutput::Value),
@@ -6050,7 +6055,7 @@ mod tests {
         ];
         for (method, params) in requests {
             let request = request(method, &params, 1);
-            let direct = dispatch_public_request(&request, context.clone()).await;
+            let direct = dispatch_public_request(&request, &context).await;
             let value = map_http_requests(&request, context.clone()).await;
             match (direct, value) {
                 (Ok(RpcOutput::Raw(raw)), Ok(value)) => assert_eq!(
@@ -6266,7 +6271,7 @@ mod tests {
         let mut answered = 0;
         for (method, params) in requests {
             let request = request(method, &params, 1);
-            let direct = dispatch_public_request(&request, context.clone()).await;
+            let direct = dispatch_public_request(&request, &context).await;
             let value = map_http_requests(&request, context.clone()).await;
             match (direct, value) {
                 (Ok(RpcOutput::Raw(raw)), Ok(value)) => {
@@ -6301,14 +6306,13 @@ mod tests {
         let context = default_context_with_storage(storage).await.into_detached();
         let body =
             r#"{"jsonrpc":"2.0","id":3,"method":"eth_getBlockByNumber","params":["latest",true]}"#;
-        let expected =
-            serve_public_request(&serde_json::from_str(body).unwrap(), context.clone()).await;
+        let expected = serve_public_request(&serde_json::from_str(body).unwrap(), &context).await;
         assert!(matches!(expected, ResponseBytes::Spliced { .. }));
         let expected = expected.into_vec();
         let router = Router::new()
             .route("/", post(handle_http_request))
             .layer(CorsLayer::permissive())
-            .with_state(context);
+            .with_state(Arc::new(context));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let stop = CancellationToken::new();
@@ -6373,8 +6377,7 @@ mod tests {
                 expected.push(b',');
             }
             let response =
-                serve_public_request(&serde_json::from_str(request).unwrap(), context.clone())
-                    .await;
+                serve_public_request(&serde_json::from_str(request).unwrap(), &context).await;
             expected.extend_from_slice(&response.into_vec());
         }
         expected.push(b']');
@@ -6389,7 +6392,7 @@ mod tests {
         let router = Router::new()
             .route("/", post(handle_http_request))
             .layer(CorsLayer::permissive())
-            .with_state(context);
+            .with_state(Arc::new(context));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let stop = CancellationToken::new();
@@ -6904,7 +6907,7 @@ mod tests {
         params: &str,
     ) -> Result<bytes::Bytes, String> {
         let request = request(method, params, 1);
-        let direct = dispatch_public_request(&request, context.clone()).await;
+        let direct = dispatch_public_request(&request, context).await;
         let value = map_http_requests(&request, context.clone()).await;
         match (direct, value) {
             (Ok(RpcOutput::Raw(raw)), Ok(value)) => {

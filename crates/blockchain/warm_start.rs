@@ -3808,6 +3808,12 @@ impl ForegroundCoordinator {
     }
 
     pub(crate) fn cancel_active_slice(&self) {
+        // Fast check on the single authoritative slot: when no warm slice is armed
+        // (`None`), `load_full()` returns immediately without invoking `ArcSwapOption::swap`
+        // (`arc_swap::Debt::pay_all` cross-thread hazard scan) on every RPC request.
+        if self.active_slice_cancel.load_full().is_none() {
+            return;
+        }
         if let Some(flag) = self.active_slice_cancel.swap(None) {
             flag.store(true, Ordering::SeqCst);
         }
@@ -6293,6 +6299,18 @@ mod tests {
         // Previous slice's cancel token MUST stay permanently cancelled!
         assert!(slice1.load(Ordering::Acquire));
         assert!(!Arc::ptr_eq(&slice1, &slice2));
+
+        // Disarming leaves the slot empty; idle enter/exit cycles remain safe and a
+        // subsequently armed slice is still cancelled on the next foreground enter.
+        coord.disarm_slice(&slice2);
+        assert!(coord.active_slice_cancel.load_full().is_none());
+        let idle_guard = coord.enter(None);
+        drop(idle_guard);
+        let slice3 = coord.try_arm_warm_slice(false).expect("slice 3 armed");
+        assert!(coord.active_slice_cancel.load_full().is_some());
+        let guard3 = coord.enter(None);
+        assert!(slice3.load(Ordering::Acquire));
+        drop(guard3);
     }
 
     /// Regression test for Round-2 P2 #2: when all selected accounts are hot, transitioning

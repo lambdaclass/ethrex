@@ -1,4 +1,4 @@
-use std::{fmt::Display, str::FromStr};
+use std::{fmt::Display, str::FromStr, sync::Arc};
 
 use ethrex_common::types::{BlockHash, BlockHeader, BlockNumber};
 use ethrex_storage::{Store, error::StoreError};
@@ -59,6 +59,18 @@ pub enum BlockTag {
 }
 
 impl BlockIdentifier {
+    /// Like [`Self::resolve_block_header`], returning a shared `Arc<BlockHeader>` without
+    /// cloning the 550+ byte header on the `"latest"` fast path.
+    pub async fn resolve_block_header_arc(
+        &self,
+        storage: &Store,
+    ) -> Result<Option<Arc<BlockHeader>>, StoreError> {
+        if matches!(self, BlockIdentifier::Tag(BlockTag::Latest)) {
+            return Ok(Some(storage.try_get_latest_block_header()?));
+        }
+        Ok(self.resolve_block_header(storage).await?.map(Arc::new))
+    }
+
     pub async fn resolve_block_number(
         &self,
         storage: &Store,
@@ -173,6 +185,21 @@ impl BlockIdentifierOrHash {
             }
             BlockIdentifierOrHash::Identifier(id) => id.resolve_block_header(storage).await,
         }
+    }
+
+    /// Like [`Self::resolve_block_header`], returning a shared `Arc<BlockHeader>` without
+    /// cloning the 550+ byte header on the `"latest"` fast path.
+    pub async fn resolve_block_header_arc(
+        &self,
+        storage: &Store,
+    ) -> Result<Option<Arc<BlockHeader>>, StoreError> {
+        if matches!(
+            self,
+            BlockIdentifierOrHash::Identifier(BlockIdentifier::Tag(BlockTag::Latest))
+        ) {
+            return Ok(Some(storage.try_get_latest_block_header()?));
+        }
+        Ok(self.resolve_block_header(storage).await?.map(Arc::new))
     }
 
     pub async fn resolve_block_number(

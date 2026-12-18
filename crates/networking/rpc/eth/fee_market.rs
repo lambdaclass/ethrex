@@ -111,8 +111,8 @@ impl RpcHandler for FeeHistoryRequest {
 }
 
 impl RawRpcHandler for FeeHistoryRequest {
-    async fn handle_raw(&self, context: RpcApiContext) -> Result<RpcOutput, RpcErr> {
-        self.fee_history(&context, |response| RpcOutput::serialize(&response))
+    async fn handle_raw(&self, context: &RpcApiContext) -> Result<RpcOutput, RpcErr> {
+        self.fee_history(context, |response| RpcOutput::serialize(&response))
             .await
     }
 }
@@ -754,7 +754,7 @@ mod tests {
                 newest_block: BlockIdentifier::Number(5),
                 reward_percentiles: reward_percentiles.clone(),
             };
-            let RpcOutput::Raw(raw) = request.handle_raw(context.clone()).await.unwrap() else {
+            let RpcOutput::Raw(raw) = request.handle_raw(&context).await.unwrap() else {
                 panic!("expected a serialized result");
             };
             let value = request.handle(context.clone()).await.unwrap();
@@ -917,7 +917,7 @@ mod tests {
             newest_block: BlockIdentifier::Number(newest),
             reward_percentiles: reward_percentiles.to_vec(),
         };
-        match request.handle_raw(context.clone()).await? {
+        match request.handle_raw(context).await? {
             RpcOutput::Raw(raw) => Ok(raw.to_vec()),
             RpcOutput::Value(_) => panic!("expected a serialized result"),
         }
