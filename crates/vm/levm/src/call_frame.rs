@@ -546,6 +546,13 @@ pub struct CallFrame {
     /// began, set for a call nested inside a frame. A failing call rolls the context
     /// back to it (see `VM::rollback_frame_context`).
     pub frame_context_checkpoint: Option<usize>,
+    /// EIP-7851: whether `to` is being created and this frame executes as it: the
+    /// initcode frame of a contract-creation transaction, `CREATE` or `CREATE2`, and
+    /// the frames that one reaches through `DELEGATECALL` or `CALLCODE`, which keep
+    /// `to`. A `CALL` or `STATICCALL` enters a frame that is not, and so does every
+    /// frame once its creation has returned. Such an authority may execute
+    /// `SETSELFDELEGATE` although its code is empty.
+    pub is_creating_authority: bool,
 }
 
 /// Compact account-metadata snapshot stored in [`StateJournal`] without an embedded
@@ -1226,6 +1233,7 @@ impl CallFrame {
             target_alive: false,
             new_account_state_gas_charged: false,
             frame_context_checkpoint: None,
+            is_creating_authority: is_create,
         }
     }
 

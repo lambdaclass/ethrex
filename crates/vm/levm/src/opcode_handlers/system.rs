@@ -36,11 +36,14 @@ use std::mem;
 ///
 /// Records `0xef0101 || delegate` as the pending code of the executing account and
 /// ends the frame, as `RETURN` with no data would, pushing nothing. The pending
-/// code is written when the top-level frame ends without reverting or halting.
-/// The executing account's own code, not the code it runs, must be a delegation
-/// indicator, and `delegate` must not be zero. The instruction costs the access,
-/// plus the write when the new indicator differs from the account's pending one,
-/// or from its code if none is pending. `delegate` is not accessed.
+/// code is written when the top-level frame ends without reverting or halting, or,
+/// for an account being created, deposited when its creation completes. The
+/// executing account's own code, not the code it runs, must be a delegation
+/// indicator, unless the account is being created, and `delegate` must not be
+/// zero. The instruction costs the access, plus, for an existing account, the
+/// write when the new indicator differs from the account's pending one, or from
+/// its code if none is pending: the creation of an account charges the 23 bytes
+/// as a code deposit instead. `delegate` is not accessed.
 pub struct OpSetSelfDelegateHandler;
 impl OpcodeHandler for OpSetSelfDelegateHandler {
     #[inline(always)]
@@ -52,9 +55,10 @@ impl OpcodeHandler for OpSetSelfDelegateHandler {
         let delegate = word_to_address(delegate);
 
         let authority = vm.current_call_frame.to;
+        let being_created = vm.current_call_frame.is_creating_authority;
         let fork = vm.env.config.fork;
         let code = vm.db.get_account_code(authority)?.code();
-        if !code_has_delegation(code, fork)? {
+        if !being_created && !code_has_delegation(code, fork)? {
             return Err(ExceptionalHalt::SelfDelegateWithoutDelegation.into());
         }
         if delegate.is_zero() {
@@ -63,13 +67,14 @@ impl OpcodeHandler for OpSetSelfDelegateHandler {
 
         // Every failure above halts and consumes the frame's gas, so the access is
         // charged once, with the write.
-        let unchanged = match vm.substate.pending_delegate(authority) {
-            Some(pending) => pending == delegate,
-            None => {
-                code.strip_prefix(&ethrex_common::types::ECDSA_DISABLED_DELEGATION_PREFIX[..])
-                    == Some(delegate.as_bytes())
-            }
-        };
+        let unchanged = being_created
+            || match vm.substate.pending_delegate(authority) {
+                Some(pending) => pending == delegate,
+                None => {
+                    code.strip_prefix(&ethrex_common::types::ECDSA_DISABLED_DELEGATION_PREFIX[..])
+                        == Some(delegate.as_bytes())
+                }
+            };
         let gas_cost = if unchanged {
             gas_cost::SETSELFDELEGATE_ACCESS_GAS
         } else {
@@ -503,6 +508,7 @@ impl OpcodeHandler for OpCallHandler {
             is_delegation_7702,
             needs_state_gas,
             None,
+            false,
         )
     }
 }
@@ -688,6 +694,7 @@ impl OpcodeHandler for OpCallCodeHandler {
             is_delegation_7702,
             false,
             Some(address),
+            true,
         )
     }
 }
@@ -848,6 +855,7 @@ impl OpcodeHandler for OpDelegateCallHandler {
             is_delegation_7702,
             false,
             None,
+            true,
         )
     }
 }
@@ -1006,6 +1014,7 @@ impl OpcodeHandler for OpStaticCallHandler {
             is_delegation_7702,
             false,
             None,
+            false,
         )
     }
 }
@@ -1641,6 +1650,7 @@ impl<'a> VM<'a> {
             is_delegation_7702,
             new_account_charged,
             callcode_target,
+            false,
         )
     }
 
@@ -1666,6 +1676,7 @@ impl<'a> VM<'a> {
         is_delegation_7702: bool,
         new_account_charged: bool,
         callcode_target: Option<Address>,
+        keeps_construction: bool,
     ) -> Result<OpcodeResult, VMError> {
         self.current_call_frame.sub_return_data.clear();
 
@@ -1800,6 +1811,10 @@ impl<'a> VM<'a> {
                 .frame_tx_context
                 .as_ref()
                 .map(FrameTxContext::checkpoint);
+            // EIP-7851: `DELEGATECALL` and `CALLCODE` keep executing as the account
+            // being created, so they keep its construction context.
+            new_call_frame.is_creating_authority =
+                keeps_construction && self.current_call_frame.is_creating_authority;
 
             self.add_callframe(new_call_frame);
 

@@ -179,12 +179,14 @@ pub struct Substate {
     pub(crate) transient_journal_epoch: u32,
     /// Event logs emitted during execution.
     logs: Vec<Log>,
-    /// EIP-7851 delegations recorded by `SETSELFDELEGATE` as `(authority, delegate)`,
-    /// in order; a later entry for an authority replaces an earlier one. Written when
-    /// the top-level frame ends without reverting or halting, and dropped with the
-    /// frame that recorded them otherwise, which restores each authority's earlier
-    /// pending delegate.
-    pending_delegations: Vec<(Address, Address)>,
+    /// EIP-7851 journal of pending delegations, append-only so that a checkpoint is
+    /// its length: `SETSELFDELEGATE` records an indicator for an authority, and the
+    /// creation of an authority consumes the one pending for it when it deposits
+    /// it as code. The last entry for an authority decides its pending indicator.
+    /// What is still pending is written when the top-level frame ends without
+    /// reverting or halting; a frame that fails drops its entries, which restores
+    /// each authority's earlier pending indicator.
+    pending_delegations: Vec<PendingDelegationOp>,
     /// Reusable scratch buffer for large custom-`Crypto` `KECCAK256` (>128B) and precompile
     /// (>256B) snapshots. Lives on `Substate` so `VM::new_pooled_with_substate` /
     /// `reclaim_into_with_substate` reuses its capacity across transactions on bump-allocated
@@ -777,24 +779,81 @@ impl Substate {
     #[inline]
     pub(crate) fn add_pending_delegation(&mut self, authority: Address, delegate: Address) {
         self.clean_in_pool = false;
-        self.pending_delegations.push((authority, delegate));
+        self.pending_delegations
+            .push(PendingDelegationOp::Set(authority, delegate));
     }
 
-    /// The delegate of `authority`'s pending EIP-7851 delegation: the one recorded
-    /// last, if any.
+    /// The delegate of `authority`'s pending EIP-7851 delegation: the one its last
+    /// journal entry recorded, unless that entry consumed it.
     #[inline]
-    pub(crate) fn pending_delegate(&self, authority: Address) -> Option<Address> {
-        self.pending_delegations
+    pub fn pending_delegate(&self, authority: Address) -> Option<Address> {
+        match self
+            .pending_delegations
             .iter()
             .rev()
-            .find(|(pending_authority, _)| *pending_authority == authority)
-            .map(|(_, delegate)| *delegate)
+            .find(|op| op.authority() == authority)?
+        {
+            PendingDelegationOp::Set(_, delegate) => Some(*delegate),
+            PendingDelegationOp::Consume(_) => None,
+        }
     }
 
-    /// Take every pending EIP-7851 delegation, in the order recorded.
+    /// Consume the pending EIP-7851 delegation of `authority`, the account a
+    /// creation just deposited it as the code of. Returns its delegate, if any.
+    #[inline]
+    pub(crate) fn consume_pending_delegation(&mut self, authority: Address) -> Option<Address> {
+        let delegate = self.pending_delegate(authority)?;
+        self.clean_in_pool = false;
+        self.pending_delegations
+            .push(PendingDelegationOp::Consume(authority));
+        Some(delegate)
+    }
+
+    /// Take the EIP-7851 delegations still pending, `(authority, delegate)`, in the
+    /// order of their last recording, and empty the journal.
     #[inline]
     pub(crate) fn take_pending_delegations(&mut self) -> Vec<(Address, Address)> {
-        std::mem::take(&mut self.pending_delegations)
+        let journal = std::mem::take(&mut self.pending_delegations);
+        journal
+            .iter()
+            .enumerate()
+            .filter_map(|(index, op)| match op {
+                PendingDelegationOp::Set(authority, delegate)
+                    if !journal
+                        .get(index.saturating_add(1)..)
+                        .is_some_and(|later| later.iter().any(|o| o.authority() == *authority)) =>
+                {
+                    Some((*authority, *delegate))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The EIP-7851 pending-delegation journal, oldest entry first.
+    pub fn pending_delegation_journal(&self) -> &[PendingDelegationOp] {
+        &self.pending_delegations
+    }
+}
+
+/// An entry of the EIP-7851 pending-delegation journal (see `Substate`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingDelegationOp {
+    /// `SETSELFDELEGATE` recorded `0xef0101 || delegate` as the pending indicator
+    /// of `authority`: `Set(authority, delegate)`.
+    Set(Address, Address),
+    /// The creation of `authority` deposited its pending indicator as its code, so
+    /// nothing is pending for it any more.
+    Consume(Address),
+}
+
+impl PendingDelegationOp {
+    fn authority(&self) -> Address {
+        match self {
+            PendingDelegationOp::Set(authority, _) | PendingDelegationOp::Consume(authority) => {
+                *authority
+            }
+        }
     }
 }
 
@@ -2872,14 +2931,7 @@ impl<'a> VM<'a> {
     /// reverting or halting. A later delegation of an authority replaces an earlier
     /// one. The write charges no gas.
     pub(crate) fn commit_pending_delegations(&mut self) -> Result<(), VMError> {
-        let pending = self.substate.take_pending_delegations();
-        for (index, &(authority, delegate)) in pending.iter().enumerate() {
-            if pending
-                .get(index.saturating_add(1)..)
-                .is_some_and(|later| later.iter().any(|(other, _)| *other == authority))
-            {
-                continue;
-            }
+        for (authority, delegate) in self.substate.take_pending_delegations() {
             self.set_ecdsa_disabled_delegation(authority, delegate)?;
         }
         Ok(())
@@ -5322,7 +5374,8 @@ impl<'a> VM<'a> {
     /// Static bans: `GASPRICE`, `BLOCKHASH`, `COINBASE`, `TIMESTAMP` (except when
     /// the current frame's target is EXPIRY_VERIFIER), `NUMBER`, `PREVRANDAO`,
     /// `GASLIMIT`, `BASEFEE`, `BLOBBASEFEE`, `SLOTNUM`, `INVALID`, `SELFDESTRUCT`,
-    /// `SETSELFDELEGATE` (EIP-7851), `BALANCE`, `SELFBALANCE`, and `CALLCODE`
+    /// `SETSELFDELEGATE` (EIP-7851) outside the construction of the sender in the
+    /// deploy frame, `BALANCE`, `SELFBALANCE`, and `CALLCODE`
     /// in non-deploy prefix frames (ERC-7562 bans CALLCODE in validation;
     /// DELEGATECALL is allowed subject to the CALL-family trace rules in the
     /// handlers). `SSTORE`/`CREATE`/`CREATE2` are allowed only inside the deploy
@@ -5377,8 +5430,15 @@ impl<'a> VM<'a> {
 
         let banned = match opcode {
             GASPRICE | BLOCKHASH | COINBASE | NUMBER | PREVRANDAO | GASLIMIT | BASEFEE
-            | BLOBBASEFEE | SLOTNUM | INVALID | SELFDESTRUCT | SETSELFDELEGATE | BALANCE
-            | SELFBALANCE => true,
+            | BLOBBASEFEE | SLOTNUM | INVALID | SELFDESTRUCT | BALANCE | SELFBALANCE => true,
+            // EIP-7851: changing an account's code is banned, except in the deploy
+            // frame for `tx.sender` while `tx.sender` is being created, where
+            // installing the sender's code is the purpose of the frame.
+            SETSELFDELEGATE => {
+                !(self.validation_observer.in_deploy_frame()
+                    && self.current_call_frame.to == self.validation_observer.sender
+                    && self.current_call_frame.is_creating_authority)
+            }
             // TIMESTAMP is permitted only when the currently executing contract
             // IS the EXPIRY_VERIFIER predeploy (checked by code_address so the
             // rule tracks the executing contract at every call depth, not just the

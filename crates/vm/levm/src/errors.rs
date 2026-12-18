@@ -114,6 +114,10 @@ pub enum ExceptionalHalt {
     /// would otherwise clear the delegation and restore the ECDSA key.
     #[error("Self Delegate To Zero Address")]
     SelfDelegateToZeroAddress,
+    /// EIP-7851: a creation whose initcode returned code while a delegation
+    /// indicator is pending for the account it creates.
+    #[error("Self Delegate Pending With Returned Code")]
+    SelfDelegatePendingWithReturnedCode,
     #[error("Precompile execution error: {0}")]
     Precompile(#[from] PrecompileError),
 }

@@ -9,6 +9,10 @@ use crate::{
 use bytes::Bytes;
 use ethrex_common::types::Fork;
 
+/// Length of an EIP-7702 or EIP-7851 delegation indicator: three prefix bytes
+/// and the delegate's 20-byte address.
+const DELEGATION_INDICATOR_LENGTH: u64 = 23;
+
 impl<'a> VM<'a> {
     pub fn handle_precompile_result(
         precompile_result: Result<Bytes, VMError>,
@@ -45,7 +49,21 @@ impl<'a> VM<'a> {
     pub fn handle_opcode_result(&mut self) -> Result<ContextResult, VMError> {
         // On successful create check output validity
         if self.is_create()? {
-            let validate_create = self.validate_contract_creation();
+            // EIP-7851: a delegation indicator pending for the account being created
+            // takes the place of the returned code, which must then be empty.
+            let contract_address = self.current_call_frame.to;
+            let pending_delegate = if self.env.config.fork >= Fork::Hegota {
+                self.substate.pending_delegate(contract_address)
+            } else {
+                None
+            };
+            let validate_create = match pending_delegate {
+                Some(_) if !self.current_call_frame.output.is_empty() => {
+                    Err(ExceptionalHalt::SelfDelegatePendingWithReturnedCode.into())
+                }
+                Some(_) => self.charge_code_deposit(DELEGATION_INDICATOR_LENGTH),
+                None => self.validate_contract_creation(),
+            };
 
             if let Err(error) = validate_create {
                 if error.should_propagate() {
@@ -86,18 +104,26 @@ impl<'a> VM<'a> {
                 });
             }
 
-            // Set bytecode to the newly created contract. Keep `current_call_frame.output` intact
-            // across all fallible/unwinding operations (`build_deployed_code`, `update_account_bytecode`,
-            // `gas_used` subtraction) and fall through to move it out only once everything succeeds.
-            let contract_address = self.current_call_frame.to;
-            let code_obj = match self.current_call_frame.output.as_bytes_ref() {
-                Some(bytes) => self.db.build_deployed_code(bytes, self.crypto),
-                None => {
-                    let deployed_bytes = self.current_call_frame.output.clone().into_bytes();
-                    self.db.build_deployed_code(&deployed_bytes, self.crypto)
-                }
-            };
-            self.update_account_bytecode(contract_address, code_obj)?;
+            if let Some(delegate) = pending_delegate {
+                // The indicator is deposited now, so the creator sees it as soon as
+                // the creation returns, and consumed, so the write at the end of the
+                // top-level frame never sets the code of an account being created.
+                // It is the one code deposit exempt from the `0xef` prefix rule.
+                self.set_ecdsa_disabled_delegation(contract_address, delegate)?;
+                self.substate.consume_pending_delegation(contract_address);
+            } else {
+                // Set bytecode to the newly created contract. Keep `current_call_frame.output` intact
+                // across all fallible/unwinding operations (`build_deployed_code`, `update_account_bytecode`,
+                // `gas_used` subtraction) and fall through to move it out only once everything succeeds.
+                let code_obj = match self.current_call_frame.output.as_bytes_ref() {
+                    Some(bytes) => self.db.build_deployed_code(bytes, self.crypto),
+                    None => {
+                        let deployed_bytes = self.current_call_frame.output.clone().into_bytes();
+                        self.db.build_deployed_code(&deployed_bytes, self.crypto)
+                    }
+                };
+                self.update_account_bytecode(contract_address, code_obj)?;
+            }
         }
 
         #[expect(clippy::as_conversions, reason = "remaining gas conversion")]
@@ -226,7 +252,6 @@ impl<'a> VM<'a> {
 
     /// Validates that the contract creation was successful, otherwise it returns an ExceptionalHalt.
     fn validate_contract_creation(&mut self) -> Result<(), VMError> {
-        let fork = self.env.config.fork;
         let code = &self.current_call_frame.output;
 
         let code_length: u64 = code
@@ -239,6 +264,13 @@ impl<'a> VM<'a> {
             return Err(ExceptionalHalt::InvalidContractPrefix.into());
         }
 
+        self.charge_code_deposit(code_length)
+    }
+
+    /// Charge the deposit of `code_length` bytes of code: the size check, then the
+    /// execution gas and, from Amsterdam, the state gas of the bytes.
+    fn charge_code_deposit(&mut self, code_length: u64) -> Result<(), VMError> {
+        let fork = self.env.config.fork;
         // EIP-8037 (Amsterdam+): Per EELS process_create_message (bal@v5.4.0):
         // 1. Size check first (reject oversized before any gas charges)
         // 2. Keccak hash cost (regular gas)

@@ -350,6 +350,7 @@ fn geth_error_string(err: &VMError) -> String {
             | OutOfBounds
             | SelfDelegateWithoutDelegation
             | SelfDelegateToZeroAddress
+            | SelfDelegatePendingWithReturnedCode
             | Precompile(_) => {
                 return err.to_string();
             }

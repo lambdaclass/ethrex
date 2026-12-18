@@ -199,6 +199,7 @@ fn failure_reason(error: &VMError) -> String {
             | OutOfBounds
             | SelfDelegateWithoutDelegation
             | SelfDelegateToZeroAddress
+            | SelfDelegatePendingWithReturnedCode
             | Precompile(_) => {
                 return error.to_string();
             }
