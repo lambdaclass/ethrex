@@ -709,6 +709,9 @@ impl L1Committer {
                 None,
             )
             .await?;
+        one_time_checkpoint_store
+            .wait_for_persistence_idle()
+            .await?;
 
         Ok(())
     }
@@ -2122,6 +2125,53 @@ mod tests {
         assert_eq!(checkpoint.get_latest_block_number().unwrap(), 2);
         h.committer.current_checkpoint_store = checkpoint;
         h
+    }
+
+    #[cfg(feature = "rocksdb")]
+    #[tokio::test]
+    async fn failed_checkpoint_reopen_removes_written_directory() {
+        let mut h = harness().await;
+        h.build_blocks(2).await;
+        let path = h.committer.checkpoints_dir.join(batch_checkpoint_name(1));
+        let rollup_store_without_fee_configs =
+            StoreRollup::new(Path::new(""), EngineTypeRollup::InMemory).unwrap();
+
+        let result = h
+            .committer
+            .create_checkpoint(&h.committer.store, &path, &rollup_store_without_fee_configs)
+            .await;
+
+        let Err(CommitterError::FailedToCreateCheckpoint(message)) = result else {
+            unreachable!("regenerating without fee configs must fail");
+        };
+        assert!(message.contains("Fee config for block"), "{message}");
+        assert!(!path.exists(), "the broken checkpoint must be removed");
+    }
+
+    #[cfg(feature = "rocksdb")]
+    #[tokio::test]
+    async fn failed_batch_checkpoint_removes_one_time_checkpoint() {
+        let mut h = harness_with_checkpointed_first_batch().await;
+        h.build_blocks(3).await;
+        let batch = h.batch(2, 3, 5);
+        let existing = h.committer.checkpoints_dir.join(batch_checkpoint_name(2));
+        std::fs::create_dir_all(&existing).unwrap();
+
+        let result = h.committer.generate_checkpoint_for_batch(&batch).await;
+
+        assert!(
+            result.is_err(),
+            "checkpointing onto an existing directory must fail"
+        );
+        assert!(
+            existing.exists(),
+            "a directory it did not write must be kept"
+        );
+        assert_eq!(
+            h.leftover_checkpoints(2),
+            vec![batch_checkpoint_name(2)],
+            "no one-time checkpoint may be left behind"
+        );
     }
 
     #[cfg(feature = "rocksdb")]
