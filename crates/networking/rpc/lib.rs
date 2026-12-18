@@ -78,6 +78,7 @@ pub mod pgo_train;
 mod response;
 pub mod rpc;
 mod server;
+pub mod streams;
 pub mod subscription_manager;
 pub mod testing;
 pub mod tracing;

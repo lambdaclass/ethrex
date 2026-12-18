@@ -44,6 +44,7 @@ pub struct EthrexConfig {
     pub p2p: P2pConfig,
     pub rpc: RpcConfig,
     pub metrics: MetricsConfig,
+    pub stream: StreamConfig,
     pub builder: BuilderConfig,
     pub runtime: RuntimeConfig,
 }
@@ -294,6 +295,19 @@ pub struct RuntimeConfig {
     pub rayon_threads: Option<usize>,
     /// Tokio multi-thread runtime worker count (`>= 1`). Overridden by `TOKIO_WORKER_THREADS`.
     pub tokio_threads: Option<usize>,
+}
+
+#[derive(Debug, Default, Clone, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct StreamConfig {
+    /// Enable the out-of-process Ethrex Streams NDJSON Unix domain socket server.
+    pub enabled: Option<bool>,
+    /// Unix domain socket path (defaults to `<datadir>/ethrex-stream.sock`).
+    pub socket: Option<PathBuf>,
+    /// Number of recent canonical blocks retained in the replay ring buffer (`1..=4096`).
+    pub buffer_blocks: Option<usize>,
+    /// Maximum concurrent subscribers (`1..=1024`).
+    pub max_subscribers: Option<usize>,
 }
 
 /// Ethereum block header extra-data length limit (in bytes).
@@ -680,6 +694,28 @@ impl EthrexConfig {
             && budget == 0
         {
             bail!("invalid config value for `rpc.log_query_work_budget`: must be >= 1, got 0");
+        }
+
+        if let Some(sock) = &self.stream.socket
+            && sock.as_os_str().is_empty()
+        {
+            bail!("invalid config value for `stream.socket`: must not be empty");
+        }
+        if let Some(blocks) = self.stream.buffer_blocks
+            && (blocks == 0 || blocks > ethrex_blockchain::streams::MAX_STREAM_BUFFER_BLOCKS)
+        {
+            bail!(
+                "invalid config value for `stream.buffer_blocks`: must be in 1..={}, got {blocks}",
+                ethrex_blockchain::streams::MAX_STREAM_BUFFER_BLOCKS
+            );
+        }
+        if let Some(subs) = self.stream.max_subscribers
+            && (subs == 0 || subs > ethrex_blockchain::streams::MAX_STREAM_MAX_SUBSCRIBERS)
+        {
+            bail!(
+                "invalid config value for `stream.max_subscribers`: must be in 1..={}, got {subs}",
+                ethrex_blockchain::streams::MAX_STREAM_MAX_SUBSCRIBERS
+            );
         }
         let min_inflight = ethrex_rpc::AUTHRPC_MAX_BODY_SIZE as u64;
         if let Some(size) = self.rpc.authrpc_max_inflight_body_size
@@ -1072,6 +1108,28 @@ impl EthrexConfig {
             opts.metrics_profiling = profiling;
         }
 
+        // [stream]
+        if let Some(enabled) = self.stream.enabled
+            && !is_explicitly_set(matches, "stream_enabled")
+        {
+            opts.stream_enabled = enabled;
+        }
+        if let Some(socket) = &self.stream.socket
+            && !is_explicitly_set(matches, "stream_socket")
+        {
+            opts.stream_socket = Some(socket.clone());
+        }
+        if let Some(buffer_blocks) = self.stream.buffer_blocks
+            && !is_explicitly_set(matches, "stream_buffer_blocks")
+        {
+            opts.stream_buffer_blocks = buffer_blocks;
+        }
+        if let Some(max_subscribers) = self.stream.max_subscribers
+            && !is_explicitly_set(matches, "stream_max_subscribers")
+        {
+            opts.stream_max_subscribers = max_subscribers;
+        }
+
         // [builder]
         if let Some(extra_data) = &self.builder.extra_data
             && !is_explicitly_set(matches, "extra_data")
@@ -1132,7 +1190,70 @@ pub fn validate_effective_options(opts: &Options) -> eyre::Result<()> {
             opts.mempool_max_size
         );
     }
+    if opts.stream_buffer_blocks == 0
+        || opts.stream_buffer_blocks > ethrex_blockchain::streams::MAX_STREAM_BUFFER_BLOCKS
+    {
+        bail!(
+            "invalid `--stream.buffer-blocks` / `stream.buffer_blocks`: must be in 1..={}, got {}",
+            ethrex_blockchain::streams::MAX_STREAM_BUFFER_BLOCKS,
+            opts.stream_buffer_blocks
+        );
+    }
+    if opts.stream_max_subscribers == 0
+        || opts.stream_max_subscribers > ethrex_blockchain::streams::MAX_STREAM_MAX_SUBSCRIBERS
+    {
+        bail!(
+            "invalid `--stream.max-subscribers` / `stream.max_subscribers`: must be in 1..={}, got {}",
+            ethrex_blockchain::streams::MAX_STREAM_MAX_SUBSCRIBERS,
+            opts.stream_max_subscribers
+        );
+    }
+    if let Some(ref sock) = opts.stream_socket
+        && sock.as_os_str().is_empty()
+    {
+        bail!("invalid `--stream.socket` / `stream.socket`: must not be empty");
+    }
+    if opts.stream_enabled {
+        if utils::is_memory_datadir(&opts.datadir) && opts.stream_socket.is_none() {
+            bail!(
+                "`--stream.socket` / `stream.socket` is required when `--stream.enabled` is used with `--datadir memory`"
+            );
+        }
+        if let Some(ipc_sock) = &opts.ipc_path {
+            let effective_network = crate::initializers::get_network(opts);
+            let effective_datadir =
+                crate::cli::compute_effective_datadir(&opts.datadir, &effective_network, opts.dev);
+            let effective_stream_sock = opts
+                .stream_socket
+                .clone()
+                .unwrap_or_else(|| effective_datadir.join("ethrex-stream.sock"));
+            if normalize_lexical_path(&effective_stream_sock) == normalize_lexical_path(ipc_sock) {
+                bail!(
+                    "`--stream.socket` ({}) must not collide with `--ipcpath` ({})",
+                    effective_stream_sock.display(),
+                    ipc_sock.display()
+                );
+            }
+        }
+    }
     Ok(())
+}
+
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 pub(crate) fn is_explicitly_set(matches: &ArgMatches, id: &str) -> bool {
@@ -1847,6 +1968,10 @@ mod tests {
         "ws_addr",
         "ws_port",
         "ipc_path",
+        "stream_enabled",
+        "stream_socket",
+        "stream_buffer_blocks",
+        "stream_max_subscribers",
         "rpc_max_blocks_per_filter",
         "rpc_max_logs_per_response",
         "rpc_max_log_query_work",
@@ -3010,5 +3135,110 @@ data_epoch = "v2-2026"
                 .validate()
                 .unwrap();
         }
+    }
+
+    #[test]
+    fn stream_section_parses_applies_cli_precedence_and_validates() {
+        let toml = r#"
+            [stream]
+            enabled = true
+            socket = "/tmp/toml-stream.sock"
+            buffer_blocks = 512
+            max_subscribers = 32
+        "#;
+        let file = write_temp_config(toml);
+
+        // 1. TOML overrides defaults.
+        let (cli, _) =
+            CLI::try_parse_from_with_config(["ethrex", "--config", file.path().to_str().unwrap()])
+                .expect("parse stream TOML");
+        assert!(cli.opts.stream_enabled);
+        assert_eq!(
+            cli.opts.stream_socket.as_deref(),
+            Some(Path::new("/tmp/toml-stream.sock"))
+        );
+        assert_eq!(cli.opts.stream_buffer_blocks, 512);
+        assert_eq!(cli.opts.stream_max_subscribers, 32);
+
+        // 2. Explicit CLI flags override TOML.
+        let (cli_over, _) = CLI::try_parse_from_with_config([
+            "ethrex",
+            "--config",
+            file.path().to_str().unwrap(),
+            "--stream.socket",
+            "/tmp/cli-stream.sock",
+            "--stream.buffer-blocks",
+            "128",
+            "--stream.max-subscribers",
+            "16",
+        ])
+        .expect("CLI overrides stream TOML");
+        assert!(cli_over.opts.stream_enabled);
+        assert_eq!(
+            cli_over.opts.stream_socket.as_deref(),
+            Some(Path::new("/tmp/cli-stream.sock"))
+        );
+        assert_eq!(cli_over.opts.stream_buffer_blocks, 128);
+        assert_eq!(cli_over.opts.stream_max_subscribers, 16);
+
+        // 3. Unknown field in [stream] fails closed.
+        let bad_field = write_temp_config("[stream]\nunknown_key = true\n");
+        assert!(EthrexConfig::from_file(bad_field.path()).is_err());
+
+        // 4. Out-of-range buffer_blocks / max_subscribers / empty socket fail closed.
+        let bad_buf = write_temp_config("[stream]\nbuffer_blocks = 0\n");
+        assert!(EthrexConfig::from_file(bad_buf.path()).is_err());
+        let bad_buf_hi = write_temp_config("[stream]\nbuffer_blocks = 99999\n");
+        assert!(EthrexConfig::from_file(bad_buf_hi.path()).is_err());
+        let bad_subs = write_temp_config("[stream]\nmax_subscribers = 0\n");
+        assert!(EthrexConfig::from_file(bad_subs.path()).is_err());
+        let bad_sock = write_temp_config("[stream]\nsocket = \"\"\n");
+        assert!(EthrexConfig::from_file(bad_sock.path()).is_err());
+
+        // 5. --datadir memory + --stream.enabled without --stream.socket fails closed.
+        assert!(
+            CLI::try_parse_from_with_config(["ethrex", "--datadir", "memory", "--stream.enabled",])
+                .is_err()
+        );
+
+        // 6. Colliding --stream.socket and --ipcpath (including effective network-suffixed
+        //    default & `./` alias) fails closed, while distinct base-dir ipcpath is allowed.
+        assert!(
+            CLI::try_parse_from_with_config([
+                "ethrex",
+                "--stream.enabled",
+                "--stream.socket",
+                "/tmp/same.sock",
+                "--ipcpath",
+                "/tmp/./same.sock",
+            ])
+            .is_err()
+        );
+        assert!(
+            CLI::try_parse_from_with_config([
+                "ethrex",
+                "--network",
+                "mainnet",
+                "--datadir",
+                "/tmp/my-ethrex",
+                "--stream.enabled",
+                "--ipcpath",
+                "/tmp/my-ethrex/mainnet/./ethrex-stream.sock",
+            ])
+            .is_err()
+        );
+        assert!(
+            CLI::try_parse_from_with_config([
+                "ethrex",
+                "--network",
+                "mainnet",
+                "--datadir",
+                "/tmp/my-ethrex",
+                "--stream.enabled",
+                "--ipcpath",
+                "/tmp/my-ethrex/ethrex-stream.sock",
+            ])
+            .is_ok()
+        );
     }
 }
