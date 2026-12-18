@@ -24,6 +24,7 @@ use ethrex_common::{
         Block, BlockHeader, DEFAULT_BUILDER_GAS_CEIL, ELASTICITY_MULTIPLIER, fee_config::FeeConfig,
     },
 };
+use ethrex_l2_common::sequencer_state::{SequencerState, SequencerStatus};
 use ethrex_p2p::rlpx::l2::{
     block_importer::L2BlockImporter, l2_connection::peer_head_on_local_chain,
 };
@@ -37,7 +38,7 @@ async fn importer_extends_the_local_head() {
     let sequencer_chain = build_chain(7).await;
     let (store, blockchain) = follower_with(&sequencer_chain[..5]).await;
     let store_rollup = rollup_store();
-    let importer = L2BlockImporter::default();
+    let importer = following_importer();
 
     // Block 7 arrives first: it has to wait for 6.
     assert!(submit(&importer, &sequencer_chain[6]));
@@ -67,7 +68,7 @@ async fn importer_extends_the_local_head() {
 async fn blocks_at_or_below_the_head_are_dropped() {
     let sequencer_chain = build_chain(7).await;
     let (store, blockchain) = follower_with(&sequencer_chain[..5]).await;
-    let importer = L2BlockImporter::default();
+    let importer = following_importer();
 
     for block in &sequencer_chain[2..] {
         submit(&importer, block);
@@ -87,7 +88,7 @@ async fn blocks_at_or_below_the_head_are_dropped() {
 #[tokio::test]
 async fn a_queued_block_is_not_queued_again() {
     let sequencer_chain = build_chain(1).await;
-    let importer = L2BlockImporter::default();
+    let importer = following_importer();
 
     assert!(submit(&importer, &sequencer_chain[0]));
     assert!(!submit(&importer, &sequencer_chain[0]));
@@ -100,7 +101,12 @@ async fn a_queued_block_is_not_queued_again() {
 async fn blocks_from_several_connections_are_imported() {
     let sequencer_chain = build_chain(10).await;
     let (store, blockchain) = follower_with(&[]).await;
-    let importer = L2BlockImporter::spawn(store.clone(), blockchain, rollup_store());
+    let importer = L2BlockImporter::spawn(
+        store.clone(),
+        blockchain,
+        rollup_store(),
+        SequencerState::from(SequencerStatus::Following),
+    );
 
     for _ in 0..4 {
         let (importer, blocks) = (importer.clone(), sequencer_chain.clone());
@@ -169,8 +175,12 @@ async fn broadcast_ignores_a_peer_head_off_our_chain() {
     );
 }
 
+fn following_importer() -> L2BlockImporter {
+    L2BlockImporter::new(SequencerState::from(SequencerStatus::Following))
+}
+
 /// Blocks 1..=`length` produced on a separate store, as the sequencer would.
-async fn build_chain(length: u64) -> Vec<Block> {
+pub(super) async fn build_chain(length: u64) -> Vec<Block> {
     let store = test_store().await;
     let blockchain = Blockchain::default_with_store(store.clone());
     let mut parent = store.get_block_header(0).unwrap().unwrap();
@@ -184,7 +194,7 @@ async fn build_chain(length: u64) -> Vec<Block> {
     chain
 }
 
-async fn follower_with(blocks: &[Block]) -> (Store, Arc<Blockchain>) {
+pub(super) async fn follower_with(blocks: &[Block]) -> (Store, Arc<Blockchain>) {
     let store = test_store().await;
     let blockchain = Arc::new(Blockchain::default_with_store(store.clone()));
     for block in blocks {
@@ -193,7 +203,7 @@ async fn follower_with(blocks: &[Block]) -> (Store, Arc<Blockchain>) {
     (store, blockchain)
 }
 
-async fn import_block(blockchain: &Blockchain, store: &Store, block: Block) {
+pub(super) async fn import_block(blockchain: &Blockchain, store: &Store, block: Block) {
     let hash = block.hash();
     blockchain.add_block_pipeline(block, None).unwrap();
     apply_fork_choice(store, hash, hash, hash, None)

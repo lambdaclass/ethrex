@@ -15,7 +15,7 @@ use spawned_concurrency::{
 use tracing::{debug, error, info, warn};
 
 use crate::{SequencerConfig, sequencer::utils::node_is_up_to_date, utils::parse::hash_to_address};
-use ethrex_l2_common::sequencer_state::{SequencerState, SequencerStatus};
+use ethrex_l2_common::sequencer_state::{SequencerState, SequencerStatus, TrustedSequencer};
 
 #[derive(Debug, thiserror::Error)]
 pub enum StateUpdaterError {
@@ -53,6 +53,7 @@ pub struct StateUpdater {
     rollup_store: StoreRollup,
     check_interval_ms: u64,
     sequencer_state: SequencerState,
+    trusted_sequencer: TrustedSequencer,
     blockchain: Arc<Blockchain>,
     stop_at: Option<u64>,
     start_at: u64,
@@ -64,6 +65,7 @@ impl StateUpdater {
     pub fn new(
         sequencer_cfg: SequencerConfig,
         sequencer_state: SequencerState,
+        trusted_sequencer: TrustedSequencer,
         blockchain: Arc<Blockchain>,
         store: Store,
         rollup_store: StoreRollup,
@@ -79,6 +81,7 @@ impl StateUpdater {
             rollup_store,
             check_interval_ms: sequencer_cfg.state_updater.check_interval_ms,
             sequencer_state,
+            trusted_sequencer,
             blockchain,
             stop_at: None,
             start_at: sequencer_cfg.state_updater.start_at,
@@ -96,6 +99,7 @@ impl StateUpdater {
     pub async fn spawn(
         sequencer_cfg: SequencerConfig,
         sequencer_state: SequencerState,
+        trusted_sequencer: TrustedSequencer,
         blockchain: Arc<Blockchain>,
         store: Store,
         rollup_store: StoreRollup,
@@ -103,6 +107,7 @@ impl StateUpdater {
         let state_updater = Self::new(
             sequencer_cfg,
             sequencer_state,
+            trusted_sequencer,
             blockchain,
             store,
             rollup_store,
@@ -196,6 +201,7 @@ impl StateUpdater {
                     ))
                 })?,
         );
+        self.trusted_sequencer.set(lead_sequencer);
 
         let node_is_up_to_date = node_is_up_to_date::<StateUpdaterError>(
             &self.eth_client,

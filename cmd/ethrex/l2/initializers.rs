@@ -13,8 +13,10 @@ use ethrex_blockchain::{Blockchain, BlockchainType, L2Config};
 use ethrex_common::Address;
 use ethrex_common::fd_limit::raise_fd_limit;
 use ethrex_common::types::fee_config::{FeeConfig, L1FeeConfig, OperatorFeeConfig};
+use ethrex_l2::SequencerConfig;
 use ethrex_l2::sequencer::block_producer::{self, block_producer_protocol};
 use ethrex_l2::sequencer::l1_committer::{self, l1_committer_protocol, regenerate_state};
+use ethrex_l2::sequencer::{SequencerState, initial_sequencer_status, initial_trusted_sequencer};
 use ethrex_p2p::{
     network::P2PContext,
     peer_handler::PeerHandler,
@@ -31,7 +33,6 @@ use ethrex_rpc::{SubscriptionManager, WebSocketConfig};
 use ethrex_storage::{Store, StoreConfig};
 use ethrex_storage_rollup::{EngineTypeRollup, StoreRollup};
 use eyre::OptionExt;
-use secp256k1::SecretKey;
 
 use spawned_concurrency::tasks::ActorRef;
 use std::{
@@ -215,7 +216,7 @@ async fn shutdown_sequencer_handles(
 }
 
 pub async fn init_l2(
-    opts: L2Options,
+    mut opts: L2Options,
     log_filter_handler: Option<reload::Handle<EnvFilter, Registry>>,
 ) -> eyre::Result<()> {
     raise_fd_limit()?;
@@ -322,8 +323,13 @@ pub async fn init_l2(
 
     let cancel_token = tokio_util::sync::CancellationToken::new();
 
+    // `opts.sequencer_opts` holds defaults from here on: read `sequencer_cfg` instead.
+    let sequencer_cfg: SequencerConfig = std::mem::take(&mut opts.sequencer_opts).try_into()?;
+    let sequencer_state = SequencerState::from(initial_sequencer_status(&sequencer_cfg));
+    let trusted_sequencer = initial_trusted_sequencer(&sequencer_cfg);
+
     let (peer_handler, syncer, p2p_context) = if !opts.node_opts.p2p_disabled {
-        if !opts.sequencer_opts.based {
+        if !sequencer_cfg.based.enabled {
             blockchain.set_synced();
         }
         let peer_table = PeerTableServer::spawn(
@@ -343,23 +349,13 @@ pub async fn init_l2(
             #[cfg(feature = "l2")]
             Some(P2PBasedContext {
                 store_rollup: rollup_store.clone(),
+                signer: Arc::new(sequencer_cfg.l1_committer.signer.clone()),
+                trusted_sequencer: trusted_sequencer.clone(),
                 block_importer: L2BlockImporter::spawn(
                     store.clone(),
                     blockchain.clone(),
                     rollup_store.clone(),
-                ),
-                // TODO: The Web3Signer refactor introduced a limitation where the committer key cannot be accessed directly because the signer could be either Local or Remote.
-                // The Signer enum cannot be used in the P2PBasedContext struct due to cyclic dependencies between the l2-rpc and p2p crates.
-                // As a temporary solution, a dummy committer key is used until a proper mechanism to utilize the Signer enum is implemented.
-                // This should be replaced with the Signer enum once the refactor is complete.
-                committer_key: Arc::new(
-                    SecretKey::from_slice(
-                        &hex::decode(
-                            "385c546456b6a603a1cfcaa9ec9494ba4832da08dd6bcf4de9a71e4a01b74924",
-                        )
-                        .expect("Invalid committer key"),
-                    )
-                    .expect("Failed to create committer key"),
+                    sequencer_state.clone(),
                 ),
             }),
             opts.node_opts.tx_broadcasting_time_interval,
@@ -410,11 +406,8 @@ pub async fn init_l2(
     };
 
     let l2_gas_limit = ethrex_l2::sequencer::utils::get_l2_gas_limit(
-        opts.sequencer_opts.eth_opts.rpc_url.clone(),
-        opts.sequencer_opts
-            .watcher_opts
-            .bridge_address
-            .ok_or_else(|| eyre::eyre!("Bridge address required to fetch L2 gas limit"))?,
+        sequencer_cfg.eth.rpc_url.clone(),
+        sequencer_cfg.l1_watcher.bridge_address,
     )
     .await?;
 
@@ -469,7 +462,9 @@ pub async fn init_l2(
         store,
         rollup_store,
         blockchain.clone(),
-        opts.sequencer_opts.try_into()?,
+        sequencer_cfg,
+        sequencer_state,
+        trusted_sequencer,
         sequencer_cancellation_token.clone(),
         l2_url,
         genesis,

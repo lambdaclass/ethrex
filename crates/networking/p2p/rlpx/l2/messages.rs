@@ -1,17 +1,16 @@
 use crate::rlpx::{
-    error::PeerConnectionError,
     message::{Message, RLPxMessage},
     utils::{snappy_compress, snappy_decompress},
 };
-use bytes::BufMut;
+use bytes::{BufMut, Bytes};
 use ethrex_common::utils::keccak;
 use ethrex_common::{
     H256, Signature,
-    types::{Block, batch::Batch, fee_config::FeeConfig},
+    types::{Block, BlockHeader, batch::Batch, fee_config::FeeConfig},
 };
+use ethrex_rlp::encode::RLPEncode as _;
 use ethrex_rlp::error::{RLPDecodeError, RLPEncodeError};
 use ethrex_rlp::structs::{Decoder, Encoder};
-use secp256k1::{Message as SecpMessage, SecretKey};
 use std::{ops::Deref as _, sync::Arc};
 
 #[derive(Debug, Clone)]
@@ -66,28 +65,6 @@ pub struct BatchSealed {
 }
 
 impl BatchSealed {
-    pub fn from_batch_and_key(
-        batch: Batch,
-        secret_key: &SecretKey,
-    ) -> Result<Self, PeerConnectionError> {
-        let hash = batch_hash(&batch);
-        let (recovery_id, signature) = secp256k1::SECP256K1
-            .sign_ecdsa_recoverable(&SecpMessage::from_digest(hash.into()), secret_key)
-            .serialize_compact();
-        let recovery_id: u8 = Into::<i32>::into(recovery_id).try_into().map_err(|e| {
-            PeerConnectionError::InternalError(format!(
-                "Failed to convert recovery id to u8: {e}. This is a bug."
-            ))
-        })?;
-        let mut sig = [0u8; 65];
-        sig[..64].copy_from_slice(&signature);
-        sig[64] = recovery_id;
-        let signature = Signature::from_slice(&sig);
-        Ok(Self {
-            batch: Arc::new(batch),
-            signature,
-        })
-    }
     pub fn new(batch: Batch, signature: Signature) -> Self {
         Self {
             batch: Arc::new(batch),
@@ -96,13 +73,43 @@ impl BatchSealed {
     }
 }
 
-pub fn batch_hash(sealed_batch: &Batch) -> H256 {
-    let input = [
-        sealed_batch.first_block.to_be_bytes(),
-        sealed_batch.last_block.to_be_bytes(),
-        sealed_batch.number.to_be_bytes(),
-    ];
-    keccak(input.as_flattened())
+/// The leading `0x19` keeps these preimages from ever being a valid Ethereum transaction, which
+/// the same committer key also signs.
+const NEW_BLOCK_DOMAIN: &[u8] = b"\x19ethrex-l2-new-block-v1";
+const BATCH_SEALED_DOMAIN: &[u8] = b"\x19ethrex-l2-batch-sealed-v1";
+
+pub fn new_block_signing_preimage(header: &BlockHeader, fee_config: &FeeConfig) -> Bytes {
+    let mut preimage = NEW_BLOCK_DOMAIN.to_vec();
+    preimage.extend_from_slice(header.hash().as_bytes());
+    preimage.extend_from_slice(&fee_config.to_vec());
+    preimage.into()
+}
+
+pub fn new_block_hash(header: &BlockHeader, fee_config: &FeeConfig) -> H256 {
+    keccak(new_block_signing_preimage(header, fee_config))
+}
+
+/// Commits to large fields by hash, so a remote signer never receives blobs. Leaves out
+/// `commit_tx` and `verify_tx`, set after the batch is sealed, and the blob commitments and
+/// proofs, which the rollup store doesn't keep but rebuilds from the blobs for the current fork.
+pub fn batch_signing_preimage(batch: &Batch) -> Bytes {
+    let mut preimage = BATCH_SEALED_DOMAIN.to_vec();
+    preimage.extend_from_slice(&batch.number.to_be_bytes());
+    preimage.extend_from_slice(&batch.first_block.to_be_bytes());
+    preimage.extend_from_slice(&batch.last_block.to_be_bytes());
+    preimage.extend_from_slice(batch.state_root.as_bytes());
+    preimage.extend_from_slice(batch.l1_in_messages_rolling_hash.as_bytes());
+    preimage
+        .extend_from_slice(keccak(batch.l2_in_message_rolling_hashes.encode_to_vec()).as_bytes());
+    preimage.extend_from_slice(&batch.non_privileged_transactions.to_be_bytes());
+    preimage.extend_from_slice(keccak(batch.l1_out_message_hashes.encode_to_vec()).as_bytes());
+    preimage.extend_from_slice(keccak(batch.blobs_bundle.blobs.encode_to_vec()).as_bytes());
+    preimage.extend_from_slice(keccak(batch.balance_diffs.encode_to_vec()).as_bytes());
+    preimage.into()
+}
+
+pub fn batch_hash(batch: &Batch) -> H256 {
+    keccak(batch_signing_preimage(batch))
 }
 
 impl RLPxMessage for BatchSealed {

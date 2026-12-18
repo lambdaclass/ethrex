@@ -9,6 +9,8 @@ mod native_rollup_l1_messages_root;
 mod native_rollup_sol_offsets;
 #[cfg(feature = "l2")]
 mod p2p_block_import;
+#[cfg(feature = "l2")]
+mod p2p_peer_validation;
 mod sdk;
 #[cfg(feature = "l2")]
 mod shared_bridge;

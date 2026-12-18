@@ -1,22 +1,27 @@
 use crate::rlpx::connection::server::send;
 use crate::rlpx::l2::messages::{BatchSealed, L2Message, NewBlock};
 use crate::rlpx::{connection::server::Established, error::PeerConnectionError, message::Message};
+use bytes::Bytes;
 use ethereum_types::Address;
 use ethereum_types::Signature;
+use ethrex_blockchain::Blockchain;
 use ethrex_common::H256;
 use ethrex_common::types::Block;
 use ethrex_common::types::batch::Batch;
 use ethrex_crypto::{Crypto as _, NativeCrypto};
+use ethrex_l2_common::sequencer_state::{SequencerState, SequencerStatus, TrustedSequencer};
 use ethrex_storage::{Store, error::StoreError};
 use ethrex_storage_rollup::StoreRollup;
-use secp256k1::{Message as SecpMessage, SecretKey};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use tokio::time::Instant;
 use tracing::{debug, error, info, warn};
 
 use super::block_importer::L2BlockImporter;
-use super::messages::batch_hash;
+use super::messages::{
+    batch_hash, batch_signing_preimage, new_block_hash, new_block_signing_preimage,
+};
+use super::signer::L2P2pSigner;
 use super::{PERIODIC_BATCH_BROADCAST_INTERVAL, PERIODIC_BLOCK_BROADCAST_INTERVAL};
 
 /// Batches carry their blobs, so a peer catching up on them is sent at most this many per
@@ -27,18 +32,41 @@ const MAX_BATCHES_PER_BROADCAST: usize = 16;
 pub struct L2ConnectedState {
     pub latest_block_sent: u64,
     pub latest_batch_sent: u64,
-    pub batches_on_queue: BTreeMap<u64, Arc<Batch>>,
+    pub batches_on_queue: BTreeMap<u64, BatchSealed>,
     pub store_rollup: StoreRollup,
-    pub committer_key: Arc<SecretKey>,
+    pub signer: Arc<dyn L2P2pSigner>,
+    pub trusted_sequencer: TrustedSequencer,
     pub next_block_broadcast: Instant,
     pub next_batch_broadcast: Instant,
     pub block_importer: L2BlockImporter,
 }
 
+impl L2ConnectedState {
+    #[allow(clippy::arithmetic_side_effects)]
+    pub fn new(ctxt: &P2PBasedContext) -> Self {
+        Self {
+            latest_block_sent: 0,
+            batches_on_queue: BTreeMap::new(),
+            latest_batch_sent: 0,
+            store_rollup: ctxt.store_rollup.clone(),
+            signer: ctxt.signer.clone(),
+            trusted_sequencer: ctxt.trusted_sequencer.clone(),
+            next_block_broadcast: Instant::now() + PERIODIC_BLOCK_BROADCAST_INTERVAL,
+            next_batch_broadcast: Instant::now() + PERIODIC_BATCH_BROADCAST_INTERVAL,
+            block_importer: ctxt.block_importer.clone(),
+        }
+    }
+
+    pub fn sequencer_state(&self) -> &SequencerState {
+        self.block_importer.sequencer_state()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct P2PBasedContext {
     pub store_rollup: StoreRollup,
-    pub committer_key: Arc<SecretKey>,
+    pub signer: Arc<dyn L2P2pSigner>,
+    pub trusted_sequencer: TrustedSequencer,
     /// Shared by every connection of the node, which hand it the blocks they receive.
     pub block_importer: L2BlockImporter,
 }
@@ -96,22 +124,11 @@ impl L2ConnState {
         }
     }
 
-    #[allow(clippy::arithmetic_side_effects)]
     pub(crate) fn set_established(&mut self) -> Result<(), PeerConnectionError> {
         match self {
             Self::Unsupported => Err(PeerConnectionError::IncompatibleProtocol),
             Self::Disconnected(ctxt) => {
-                let state = L2ConnectedState {
-                    latest_block_sent: 0,
-                    batches_on_queue: BTreeMap::new(),
-                    latest_batch_sent: 0,
-                    store_rollup: ctxt.store_rollup.clone(),
-                    committer_key: ctxt.committer_key.clone(),
-                    next_block_broadcast: Instant::now() + PERIODIC_BLOCK_BROADCAST_INTERVAL,
-                    next_batch_broadcast: Instant::now() + PERIODIC_BATCH_BROADCAST_INTERVAL,
-                    block_importer: ctxt.block_importer.clone(),
-                };
-                *self = L2ConnState::Connected(state);
+                *self = L2ConnState::Connected(L2ConnectedState::new(ctxt));
                 Ok(())
             }
             Self::Connected(_) => Ok(()),
@@ -170,42 +187,80 @@ fn has_outbound_headroom(established: &Established) -> bool {
     established.outbound_tx.capacity() >= established.outbound_tx.max_capacity() / 2
 }
 
-fn validate_signature(_recovered_lead_sequencer: Address) -> bool {
-    // Until the RPC module can be included in the P2P crate, we skip the validation
-    true
+pub fn validate_signature(trusted_sequencer: &TrustedSequencer, recovered: Address) -> bool {
+    trusted_sequencer
+        .address()
+        .is_some_and(|expected| expected != Address::zero() && recovered == expected)
+}
+
+fn is_sequencing(l2_state: &L2ConnectedState) -> bool {
+    l2_state.sequencer_state().status() == SequencerStatus::Sequencing
+}
+
+fn recover_signer(signature: &Signature, digest: H256) -> Option<Address> {
+    NativeCrypto
+        .recover_signer(&signature.to_fixed_bytes(), &digest.to_fixed_bytes())
+        .ok()
 }
 
 pub(crate) async fn handle_based_capability_message(
     established: &mut Established,
     msg: L2Message,
 ) -> Result<(), PeerConnectionError> {
-    established.l2_state.connection_state()?;
-    match msg {
+    let is_synced = established.blockchain.is_synced();
+    let rebroadcast = match msg {
         L2Message::BatchSealed(ref batch_sealed_msg) => {
-            if should_process_batch_sealed(established, batch_sealed_msg).await? {
-                established
-                    .l2_state
-                    .connection_state_mut()?
-                    .batches_on_queue
-                    .entry(batch_sealed_msg.batch.number)
-                    .or_insert_with(|| batch_sealed_msg.batch.clone());
-                broadcast_message(established, msg.into())?;
-            }
-            process_batches_on_queue(established).await?;
+            let l2_state = established.l2_state.connection_state_mut()?;
+            handle_batch_sealed(&established.storage, is_synced, l2_state, batch_sealed_msg).await?
         }
         L2Message::NewBlock(ref new_block_msg) => {
-            if should_process_new_block(established, new_block_msg).await?
-                && established
-                    .l2_state
-                    .connection_state()?
-                    .block_importer
-                    .submit(new_block_msg.block.clone(), new_block_msg.fee_config)
-            {
-                broadcast_message(established, msg.into())?;
-            }
+            let l2_state = established.l2_state.connection_state()?;
+            handle_new_block(&established.storage, is_synced, l2_state, new_block_msg).await?
         }
+    };
+    if rebroadcast {
+        broadcast_message(established, msg.into())?;
     }
     Ok(())
+}
+
+/// Returns whether `msg` must be re-broadcast.
+pub async fn handle_new_block(
+    storage: &Store,
+    is_synced: bool,
+    l2_state: &L2ConnectedState,
+    msg: &NewBlock,
+) -> Result<bool, PeerConnectionError> {
+    if !should_process_new_block(storage, is_synced, l2_state, msg).await?
+        || !l2_state
+            .block_importer
+            .submit(msg.block.clone(), msg.fee_config)
+    {
+        return Ok(false);
+    }
+    l2_state
+        .store_rollup
+        .store_signature_by_block(msg.block.hash(), msg.signature)
+        .await?;
+    Ok(true)
+}
+
+/// Returns whether `msg` must be re-broadcast.
+pub async fn handle_batch_sealed(
+    storage: &Store,
+    is_synced: bool,
+    l2_state: &mut L2ConnectedState,
+    msg: &BatchSealed,
+) -> Result<bool, PeerConnectionError> {
+    let accepted = should_process_batch_sealed(storage, is_synced, l2_state, msg).await?;
+    if accepted {
+        l2_state
+            .batches_on_queue
+            .entry(msg.batch.number)
+            .or_insert_with(|| msg.clone());
+    }
+    process_batches_on_queue(storage, l2_state).await?;
+    Ok(accepted)
 }
 
 pub(crate) async fn handle_l2_broadcast(
@@ -271,90 +326,27 @@ pub(crate) fn broadcast_l2_message(
         ))),
     }
 }
+
 #[allow(clippy::arithmetic_side_effects)]
 pub(crate) async fn send_new_block(
     established: &mut Established,
 ) -> Result<(), PeerConnectionError> {
     let latest_block_number = established.storage.get_latest_block_number()?;
-    let latest_block_sent = established
-        .l2_state
-        .connection_state_mut()?
-        .latest_block_sent;
+    let latest_block_sent = established.l2_state.connection_state()?.latest_block_sent;
     for block_number in latest_block_sent + 1..=latest_block_number {
         if !has_outbound_headroom(established) {
             break;
         }
-        let new_block_msg = {
-            let l2_state = established.l2_state.connection_state_mut()?;
-            debug!(
-                "Broadcasting new block, current: {}, last broadcasted: {}",
-                block_number, l2_state.latest_block_sent
-            );
-
-            let new_block_body = established
-                .storage
-                .get_block_body(block_number)
-                .await?
-                .ok_or(PeerConnectionError::InternalError(
-                    "Block body not found after querying for the block number".to_owned(),
-                ))?;
-            let new_block_header = established.storage.get_block_header(block_number)?.ok_or(
-                PeerConnectionError::InternalError(
-                    "Block header not found after querying for the block number".to_owned(),
-                ),
-            )?;
-            let new_block = Block {
-                header: new_block_header,
-                body: new_block_body,
-            };
-            let signature = match l2_state
-                .store_rollup
-                .get_signature_by_block(new_block.hash())
-                .await?
-            {
-                Some(sig) => sig,
-                None => {
-                    let (recovery_id, signature) = secp256k1::SECP256K1
-                        .sign_ecdsa_recoverable(
-                            &SecpMessage::from_digest(new_block.hash().to_fixed_bytes()),
-                            &l2_state.committer_key,
-                        )
-                        .serialize_compact();
-                    let recovery_id: u8 =
-                        Into::<i32>::into(recovery_id).try_into().map_err(|e| {
-                            PeerConnectionError::InternalError(format!(
-                                "Failed to convert recovery id to u8: {e}. This is a bug."
-                            ))
-                        })?;
-                    let mut sig = [0u8; 65];
-                    sig[..64].copy_from_slice(&signature);
-                    sig[64] = recovery_id;
-                    let signature = Signature::from_slice(&sig);
-                    l2_state
-                        .store_rollup
-                        .store_signature_by_block(new_block.hash(), signature)
-                        .await?;
-                    signature
-                }
-            };
-
-            let Some(fee_config) = l2_state
-                .store_rollup
-                .get_fee_config_by_block(block_number)
-                .await?
-            else {
-                return Err(PeerConnectionError::InternalError(
-                    "Fee config not found in rollup store for block".to_owned(),
-                ));
-            };
-
-            NewBlock {
-                block: new_block.into(),
-                signature,
-                fee_config,
-            }
+        let l2_state = established.l2_state.connection_state()?;
+        debug!(
+            "Broadcasting new block, current: {block_number}, last broadcasted: {}",
+            l2_state.latest_block_sent
+        );
+        let Some(new_block_msg) =
+            new_block_message(&established.storage, l2_state, block_number).await?
+        else {
+            break;
         };
-
         send(established, new_block_msg.into()).await?;
         established
             .l2_state
@@ -365,20 +357,114 @@ pub(crate) async fn send_new_block(
     Ok(())
 }
 
+pub async fn new_block_message(
+    storage: &Store,
+    l2_state: &L2ConnectedState,
+    block_number: u64,
+) -> Result<Option<NewBlock>, PeerConnectionError> {
+    let new_block_body =
+        storage
+            .get_block_body(block_number)
+            .await?
+            .ok_or(PeerConnectionError::InternalError(
+                "Block body not found after querying for the block number".to_owned(),
+            ))?;
+    let new_block_header =
+        storage
+            .get_block_header(block_number)?
+            .ok_or(PeerConnectionError::InternalError(
+                "Block header not found after querying for the block number".to_owned(),
+            ))?;
+    let new_block = Block {
+        header: new_block_header,
+        body: new_block_body,
+    };
+    let Some(fee_config) = l2_state
+        .store_rollup
+        .get_fee_config_by_block(block_number)
+        .await?
+    else {
+        return Err(PeerConnectionError::InternalError(
+            "Fee config not found in rollup store for block".to_owned(),
+        ));
+    };
+
+    let block_hash = new_block.hash();
+    let cached = l2_state
+        .store_rollup
+        .get_signature_by_block(block_hash)
+        .await?;
+    let Some(signature) = trusted_signature(
+        l2_state,
+        cached,
+        new_block_hash(&new_block.header, &fee_config),
+        new_block_signing_preimage(&new_block.header, &fee_config),
+    )
+    .await?
+    else {
+        debug!("No trusted sequencer signature for block {block_number}, not broadcasting it");
+        return Ok(None);
+    };
+    if cached != Some(signature) {
+        l2_state
+            .store_rollup
+            .store_signature_by_block(block_hash, signature)
+            .await?;
+    }
+
+    Ok(Some(NewBlock {
+        block: new_block.into(),
+        signature,
+        fee_config,
+    }))
+}
+
+/// Never signs unless our signer is the trusted sequencer: peers would reject anything else.
+async fn trusted_signature(
+    l2_state: &L2ConnectedState,
+    cached: Option<Signature>,
+    digest: H256,
+    preimage: Bytes,
+) -> Result<Option<Signature>, PeerConnectionError> {
+    let Some(trusted) = l2_state.trusted_sequencer.address() else {
+        return Ok(None);
+    };
+    if let Some(signature) = cached
+        && recover_signer(&signature, digest) == Some(trusted)
+    {
+        return Ok(Some(signature));
+    }
+    if l2_state.signer.address() != trusted {
+        return Ok(None);
+    }
+    let signature = l2_state
+        .signer
+        .sign(preimage)
+        .await
+        .map_err(|e| PeerConnectionError::InternalError(format!("Failed to sign: {e}")))?;
+    if recover_signer(&signature, digest) != Some(trusted) {
+        return Err(PeerConnectionError::InternalError(
+            "The signer's signature doesn't recover to its address".to_owned(),
+        ));
+    }
+    Ok(Some(signature))
+}
+
 async fn should_process_new_block(
-    established: &mut Established,
+    storage: &Store,
+    is_synced: bool,
+    l2_state: &L2ConnectedState,
     msg: &NewBlock,
 ) -> Result<bool, PeerConnectionError> {
-    let l2_state = established.l2_state.connection_state_mut()?;
-    if !established.blockchain.is_synced() {
+    if is_sequencing(l2_state) {
+        debug!("Not processing new block, we are the sequencer");
+        return Ok(false);
+    }
+    if !is_synced {
         debug!("Not processing new block, blockchain is not synced");
         return Ok(false);
     }
-    if established
-        .storage
-        .get_block_header(msg.block.header.number)?
-        .is_some()
-    {
+    if storage.get_block_header(msg.block.header.number)?.is_some() {
         debug!(
             "Block {} received by peer already stored, ignoring it",
             msg.block.header.number
@@ -394,72 +480,86 @@ async fn should_process_new_block(
     }
 
     let block_hash = msg.block.hash();
-
+    let digest = new_block_hash(&msg.block.header, &msg.fee_config);
     let msg_signature = msg.signature;
-    let recovered_lead_sequencer = tokio::task::spawn_blocking(move || {
-        NativeCrypto.recover_signer(
-            &msg_signature.to_fixed_bytes(),
-            &block_hash.to_fixed_bytes(),
-        )
-    })
-    .await
-    .map_err(|_| PeerConnectionError::InternalError("Recover Address task failed".to_string()))?
-    .map_err(|e| {
-        error!(
-            peer=%established.node,
-            error=%e,
-            "Failed to recover lead sequencer",
-        );
-        PeerConnectionError::CryptographyError(e.to_string())
-    })?;
-
-    if !validate_signature(recovered_lead_sequencer) {
+    let recovered = tokio::task::spawn_blocking(move || recover_signer(&msg_signature, digest))
+        .await
+        .map_err(|_| {
+            PeerConnectionError::InternalError("Recover Address task failed".to_string())
+        })?;
+    let Some(recovered) = recovered else {
+        warn!("Could not recover the signer of block {block_hash:#x}, ignoring it");
+        return Ok(false);
+    };
+    if !validate_signature(&l2_state.trusted_sequencer, recovered) {
+        warn!("Block {block_hash:#x} not signed by the trusted sequencer, ignoring it");
         return Ok(false);
     }
-    l2_state
-        .store_rollup
-        .store_signature_by_block(block_hash, msg.signature)
-        .await?;
     Ok(true)
 }
 
 async fn should_process_batch_sealed(
-    established: &mut Established,
+    storage: &Store,
+    is_synced: bool,
+    l2_state: &L2ConnectedState,
     msg: &BatchSealed,
 ) -> Result<bool, PeerConnectionError> {
-    let l2_state = established.l2_state.connection_state_mut()?;
-    if !established.blockchain.is_synced() {
+    let batch = &msg.batch;
+    if is_sequencing(l2_state) {
+        debug!("Not processing BatchSealedMessage, we are the sequencer");
+        return Ok(false);
+    }
+    if !is_synced {
         debug!("Not processing BatchSealedMessage, blockchain is not synced");
         return Ok(false);
     }
-    if l2_state
-        .store_rollup
-        .contains_batch(&msg.batch.number)
-        .await?
-    {
-        debug!("Batch {} already sealed, ignoring it", msg.batch.number);
+    if batch.number == 0 || !has_valid_range(batch) {
+        warn!(
+            "Batch {} has invalid blocks {}..={}, ignoring it",
+            batch.number, batch.first_block, batch.last_block
+        );
         return Ok(false);
     }
-    let hash = batch_hash(&msg.batch);
-
-    let recovered_lead_sequencer = NativeCrypto
-        .recover_signer(&msg.signature.to_fixed_bytes(), &hash.to_fixed_bytes())
-        .map_err(|e| {
-            error!(
-                peer=%established.node,
-                error=%e,
-                "Failed to recover lead sequencer",
-            );
-            PeerConnectionError::CryptographyError(e.to_string())
-        })?;
-
-    if !validate_signature(recovered_lead_sequencer) {
+    if l2_state.store_rollup.contains_batch(&batch.number).await? {
+        debug!("Batch {} already sealed, ignoring it", batch.number);
         return Ok(false);
     }
-    l2_state
-        .store_rollup
-        .store_signature_by_batch(msg.batch.number, msg.signature)
-        .await?;
+    if l2_state.batches_on_queue.contains_key(&batch.number) {
+        debug!("Batch {} already queued, ignoring it", batch.number);
+        return Ok(false);
+    }
+
+    let Some(recovered) = recover_signer(&msg.signature, batch_hash(batch)) else {
+        warn!(
+            "Could not recover the signer of batch {}, ignoring it",
+            batch.number
+        );
+        return Ok(false);
+    };
+    if !validate_signature(&l2_state.trusted_sequencer, recovered) {
+        warn!(
+            "Batch {} not signed by the trusted sequencer, ignoring it",
+            batch.number
+        );
+        return Ok(false);
+    }
+    if let Some(latest_stored_batch) = l2_state.store_rollup.get_batch_number().await? {
+        if batch.number <= latest_stored_batch {
+            debug!("Batch {} already sealed, ignoring it", batch.number);
+            return Ok(false);
+        }
+        if Some(batch.number) == latest_stored_batch.checked_add(1) {
+            match check_next_batch(storage, &l2_state.store_rollup, batch, latest_stored_batch)
+                .await?
+            {
+                NextBatch::Ready | NextBatch::MissingBlocks => {}
+                NextBatch::Invalid(reason) => {
+                    warn!("Batch {} {reason}, ignoring it", batch.number);
+                    return Ok(false);
+                }
+            }
+        }
+    }
     Ok(true)
 }
 
@@ -473,7 +573,10 @@ pub(crate) async fn send_sealed_batch(
         if !has_outbound_headroom(established) {
             break;
         }
-        let Some(batch_sealed_msg) = next_batch_sealed_msg(established).await? else {
+        let l2_state = established.l2_state.connection_state()?;
+        let Some(batch_sealed_msg) =
+            next_batch_sealed_message(&established.blockchain, l2_state).await?
+        else {
             break;
         };
         send(established, batch_sealed_msg.into()).await?;
@@ -486,10 +589,10 @@ pub(crate) async fn send_sealed_batch(
 }
 
 #[allow(clippy::arithmetic_side_effects)]
-async fn next_batch_sealed_msg(
-    established: &mut Established,
+pub async fn next_batch_sealed_message(
+    blockchain: &Blockchain,
+    l2_state: &L2ConnectedState,
 ) -> Result<Option<BatchSealed>, PeerConnectionError> {
-    let l2_state = established.l2_state.connection_state_mut()?;
     let next_batch_to_send = l2_state.latest_batch_sent + 1;
     if !l2_state
         .store_rollup
@@ -498,7 +601,7 @@ async fn next_batch_sealed_msg(
     {
         return Ok(None);
     }
-    let l1_fork = established.blockchain.current_fork()?;
+    let l1_fork = blockchain.current_fork()?;
     let Some(batch) = l2_state
         .store_rollup
         .get_batch(next_batch_to_send, l1_fork)
@@ -506,64 +609,178 @@ async fn next_batch_sealed_msg(
     else {
         return Ok(None);
     };
-    let msg = match l2_state
+    let cached = l2_state
         .store_rollup
         .get_signature_by_batch(next_batch_to_send)
-        .await
-        .inspect_err(|err| {
-            warn!(
-                "Fetching signature from store returned an error, \
-             defaulting to signing with committer key: {err}"
-            )
-        }) {
-        Ok(Some(recovered_sig)) => BatchSealed::new(batch, recovered_sig),
-        Ok(None) | Err(_) => {
-            let msg =
-                BatchSealed::from_batch_and_key(batch, l2_state.committer_key.clone().as_ref())?;
-            l2_state
-                .store_rollup
-                .store_signature_by_batch(msg.batch.number, msg.signature)
-                .await?;
-            msg
-        }
+        .await?;
+    let Some(signature) = trusted_signature(
+        l2_state,
+        cached,
+        batch_hash(&batch),
+        batch_signing_preimage(&batch),
+    )
+    .await?
+    else {
+        debug!(
+            "No trusted sequencer signature for batch {next_batch_to_send}, not broadcasting it"
+        );
+        return Ok(None);
     };
-    Ok(Some(msg))
+    if cached != Some(signature) {
+        l2_state
+            .store_rollup
+            .store_signature_by_batch(next_batch_to_send, signature)
+            .await?;
+    }
+    Ok(Some(BatchSealed::new(batch, signature)))
 }
 
-#[allow(clippy::arithmetic_side_effects)]
-pub async fn process_batches_on_queue(
+pub(crate) async fn process_queued_batches(
     established: &mut Established,
 ) -> Result<(), PeerConnectionError> {
     let l2_state = established.l2_state.connection_state_mut()?;
-    let Some(latest_stored_batch) = l2_state.store_rollup.get_batch_number().await? else {
+    process_batches_on_queue(&established.storage, l2_state).await
+}
+
+fn has_valid_range(batch: &Batch) -> bool {
+    batch.first_block > 0 && batch.first_block <= batch.last_block
+}
+
+enum NextBatch {
+    Ready,
+    MissingBlocks,
+    Invalid(String),
+}
+
+async fn check_next_batch(
+    storage: &Store,
+    store_rollup: &StoreRollup,
+    batch: &Batch,
+    latest_stored_batch: u64,
+) -> Result<NextBatch, PeerConnectionError> {
+    if !has_valid_range(batch) {
+        return Ok(NextBatch::Invalid(format!(
+            "has invalid blocks {}..={}",
+            batch.first_block, batch.last_block
+        )));
+    }
+    let Some(prev_last_block) = store_rollup
+        .get_block_numbers_by_batch(latest_stored_batch)
+        .await?
+        .and_then(|blocks| blocks.last().copied())
+    else {
+        return Err(PeerConnectionError::InternalError(format!(
+            "No blocks stored for sealed batch {latest_stored_batch}"
+        )));
+    };
+    if Some(batch.first_block) != prev_last_block.checked_add(1) {
+        return Ok(NextBatch::Invalid(format!(
+            "starts at block {} instead of {prev_last_block} + 1",
+            batch.first_block
+        )));
+    }
+    let Some(last_header) = storage.get_block_header(batch.last_block)? else {
+        return Ok(NextBatch::MissingBlocks);
+    };
+    if last_header.state_root != batch.state_root {
+        return Ok(NextBatch::Invalid(format!(
+            "has state root {:#x}, but block {} has {:#x}",
+            batch.state_root, batch.last_block, last_header.state_root
+        )));
+    }
+    Ok(NextBatch::Ready)
+}
+
+/// Invalid batches must be removed from the queue, or they block every later batch.
+pub async fn process_batches_on_queue(
+    storage: &Store,
+    l2_state: &mut L2ConnectedState,
+) -> Result<(), PeerConnectionError> {
+    if is_sequencing(l2_state) {
+        l2_state.batches_on_queue.clear();
+        return Ok(());
+    }
+    let Some(mut latest_stored_batch) = l2_state.store_rollup.get_batch_number().await? else {
         return Ok(());
     };
-    let mut next_batch_to_seal = latest_stored_batch + 1;
-    while let Some(batch) = l2_state.batches_on_queue.get(&next_batch_to_seal) {
-        let last_block_on_next_batch = batch.last_block;
-        if established
-            .storage
-            .get_block_by_number(last_block_on_next_batch)
-            .await?
-            .is_none()
-        {
-            debug!("Missing blocks from the next batch to seal");
+    l2_state
+        .batches_on_queue
+        .retain(|&number, _| number > latest_stored_batch);
+    loop {
+        if is_sequencing(l2_state) {
+            l2_state.batches_on_queue.clear();
             return Ok(());
         }
-        let Some(batch) = l2_state.batches_on_queue.remove(&next_batch_to_seal) else {
+        let Some(next_batch_to_seal) = latest_stored_batch.checked_add(1) else {
+            return Ok(());
+        };
+        let Some(queued) = l2_state.batches_on_queue.get(&next_batch_to_seal) else {
+            return Ok(());
+        };
+        match check_next_batch(
+            storage,
+            &l2_state.store_rollup,
+            &queued.batch,
+            latest_stored_batch,
+        )
+        .await?
+        {
+            NextBatch::MissingBlocks => {
+                debug!("Missing blocks from the next batch to seal");
+                return Ok(());
+            }
+            NextBatch::Invalid(reason) => {
+                l2_state.batches_on_queue.remove(&next_batch_to_seal);
+                warn!("Dropping queued batch {next_batch_to_seal}: it {reason}");
+                return Ok(());
+            }
+            NextBatch::Ready => {}
+        }
+        let Some(BatchSealed { batch, signature }) =
+            l2_state.batches_on_queue.remove(&next_batch_to_seal)
+        else {
             return Ok(());
         };
         let batch = Arc::unwrap_or_clone(batch);
-        let (batch_number, batch_first_block, batch_last_block) =
-            (batch.number, batch.first_block, batch.last_block);
+        let (batch_first_block, batch_last_block) = (batch.first_block, batch.last_block);
         l2_state.store_rollup.seal_batch(batch).await?;
+        l2_state
+            .store_rollup
+            .store_signature_by_batch(next_batch_to_seal, signature)
+            .await?;
         info!(
-            "Sealed batch {} with blocks from {} to {}",
-            batch_number, batch_first_block, batch_last_block
+            "Sealed batch {next_batch_to_seal} with blocks from {batch_first_block} to {batch_last_block}"
         );
+        latest_stored_batch = next_batch_to_seal;
+    }
+}
 
-        next_batch_to_seal += 1;
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_trusted_sequencer_is_valid() {
+        let sequencer = Address::repeat_byte(1);
+        let other = Address::repeat_byte(2);
+
+        let trusted = TrustedSequencer::new(Some(sequencer));
+        assert!(validate_signature(&trusted, sequencer));
+        assert!(!validate_signature(&trusted, other));
+
+        trusted.set(other);
+        assert!(validate_signature(&trusted, other));
+        assert!(!validate_signature(&trusted, sequencer));
     }
 
-    Ok(())
+    #[test]
+    fn no_trusted_sequencer_rejects_every_signer() {
+        for trusted in [
+            TrustedSequencer::new(None),
+            TrustedSequencer::new(Some(Address::zero())),
+        ] {
+            assert!(!validate_signature(&trusted, Address::repeat_byte(1)));
+            assert!(!validate_signature(&trusted, Address::zero()));
+        }
+    }
 }
