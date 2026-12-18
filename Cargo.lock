@@ -4511,6 +4511,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "ethrex-verified-rpc"
+version = "33.0.0"
+dependencies = [
+ "axum 0.8.9",
+ "bytes",
+ "clap",
+ "ethrex-common",
+ "ethrex-crypto",
+ "ethrex-fork",
+ "ethrex-rlp",
+ "ethrex-storage",
+ "ethrex-trie",
+ "ethrex-vm",
+ "hex",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "ethrex-vm"
 version = "33.0.0"
 dependencies = [
