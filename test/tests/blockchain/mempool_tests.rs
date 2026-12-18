@@ -1263,6 +1263,36 @@ async fn mempool_accepts_frame_tx_with_deadline_at_head_timestamp() {
     );
 }
 
+#[tokio::test]
+async fn mempool_counts_the_expiry_frame_in_the_declared_verify_gas() {
+    // The expiry verifier frame runs in the validation prefix, so its limit counts
+    // toward MAX_VERIFY_GAS with the limits of the frames of the prefix shape.
+    let store = setup_hegota_store_ts1000().await;
+    let blockchain = Blockchain::default_with_store(store);
+
+    let mut frame_tx = frame_tx_with_expiry(1000);
+    let expiry_gas = frame_tx.frames[0].gas_limit;
+    frame_tx.frames[1].gas_limit = FRAME_TX_MAX_VERIFY_GAS - expiry_gas;
+    let tx = Transaction::FrameTransaction(frame_tx.clone());
+    let at_limit = blockchain
+        .validate_transaction(&tx, tx.sender(&NativeCrypto).unwrap())
+        .await;
+    assert!(
+        at_limit.is_ok(),
+        "a prefix declaring exactly MAX_VERIFY_GAS must be admitted; got {at_limit:?}"
+    );
+
+    frame_tx.frames[1].gas_limit += 1;
+    let tx = Transaction::FrameTransaction(frame_tx);
+    let over = blockchain
+        .validate_transaction(&tx, tx.sender(&NativeCrypto).unwrap())
+        .await;
+    assert!(
+        matches!(over, Err(MempoolError::FrameTxVerifyGasBudgetExceeded)),
+        "a prefix declaring MAX_VERIFY_GAS + 1 with its expiry frame must be rejected; got {over:?}"
+    );
+}
+
 #[test]
 fn blobs_bundle_insert_and_remove() {
     // Insert two bundles with 2 blobs, and where both bundles contain one specific blob.

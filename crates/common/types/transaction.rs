@@ -4741,7 +4741,9 @@ impl FrameTransaction {
     /// - No frame in the prefix has the atomic-batch flag set.
     /// - An expiry verifier frame, if present, is the first frame after the proof frames.
     /// - No VERIFY frame follows the validation prefix.
-    /// - Total gas budget: Σ(prefix frame gas_limits), proof frames included, ≤ `max_verify_gas`.
+    /// - Total gas budget: Σ(gas_limit) over every frame through the one that sets the
+    ///   payer (proof and expiry verifier frames included) ≤ `max_verify_gas`, and
+    ///   likewise Σ(state_gas_limit) ≤ `FRAME_TX_MAX_VERIFY_STATE_GAS`.
     ///
     /// `max_verify_gas` is the node's `MAX_VERIFY_GAS` budget; the spec value is
     /// [`FRAME_TX_MAX_VERIFY_GAS`], but it is mempool policy and therefore
@@ -4868,13 +4870,20 @@ impl FrameTransaction {
             return Err(FrameValidationError::VerifyFrameAfterPrefix { frame_index });
         }
 
-        // Gas budget: prefix frame gas limits, proof frames included, ≤ MAX_VERIFY_GAS.
-        let prefix_gas: u64 = prefix
-            .frame_indices
-            .iter()
-            .map(|&i| self.frames[i].gas_limit)
-            .fold(0u64, |acc, g| acc.saturating_add(g));
-        let total_verify_gas = prefix_gas.saturating_add(self.proof_frames_gas());
+        // The declared budgets cover the whole validation prefix, every frame up
+        // to the one that sets the payer: its proof frames, its expiry verifier
+        // frame and the frames of its shape. Simulation runs each of them.
+        let prefix_end = prefix.frame_indices.iter().copied().max().unwrap_or(0);
+        let prefix_frames = || {
+            self.frames
+                .iter()
+                .enumerate()
+                .filter(move |(i, frame)| *i <= prefix_end || frame.is_proof())
+                .map(|(_, frame)| frame)
+        };
+
+        // Gas budget (rule 6): Σ(prefix frame `limits.execution`) ≤ MAX_VERIFY_GAS.
+        let total_verify_gas = prefix_frames().fold(0u64, |acc, f| acc.saturating_add(f.gas_limit));
         if total_verify_gas > max_verify_gas {
             return Err(FrameValidationError::VerifyGasBudgetExceeded {
                 actual: total_verify_gas,
@@ -4885,11 +4894,8 @@ impl FrameTransaction {
         // State budget (rule 6): Σ(prefix frame `limits.state`) ≤ MAX_VERIFY_STATE_GAS.
         // The whole prefix counts, deploy frame included: the cap bounds the state a
         // public-mempool transaction may create while establishing its payer.
-        let prefix_state_gas: u64 = prefix
-            .frame_indices
-            .iter()
-            .map(|&i| self.frames[i].state_gas_limit)
-            .fold(0u64, |acc, g| acc.saturating_add(g));
+        let prefix_state_gas =
+            prefix_frames().fold(0u64, |acc, f| acc.saturating_add(f.state_gas_limit));
         if prefix_state_gas > FRAME_TX_MAX_VERIFY_STATE_GAS {
             return Err(FrameValidationError::VerifyStateBudgetExceeded {
                 actual: prefix_state_gas,
@@ -8638,6 +8644,51 @@ mod tests {
             Err(FrameValidationError::VerifyGasBudgetExceeded {
                 actual: prefix_gas,
                 limit: prefix_gas - 1,
+            })
+        );
+    }
+
+    #[test]
+    fn declared_prefix_budgets_count_the_expiry_verifier_frame() {
+        // [proof, expiry_verify, self_verify]: the expiry verifier frame is
+        // skipped when matching the shape, but it runs in the prefix and its
+        // limits count toward both budgets, with the proof frame's.
+        let mut tx = make_test_frame_tx_with_proof();
+        tx.frames[1].target = None;
+        tx.frames.insert(1, expiry_frame(1_000));
+        let prefix = tx.validation_prefix().unwrap();
+        assert_eq!(prefix.frame_indices, vec![2]);
+        let proof_gas = tx.frames[0].gas_limit;
+        let expiry_gas = tx.frames[1].gas_limit;
+        tx.frames[2].gas_limit = FRAME_TX_MAX_VERIFY_GAS - proof_gas - expiry_gas;
+        assert!(
+            tx.validate_prefix_structure(&prefix, FRAME_TX_MAX_VERIFY_GAS)
+                .is_ok()
+        );
+        tx.frames[2].gas_limit += 1;
+        assert_eq!(
+            tx.validate_prefix_structure(&prefix, FRAME_TX_MAX_VERIFY_GAS),
+            Err(FrameValidationError::VerifyGasBudgetExceeded {
+                actual: FRAME_TX_MAX_VERIFY_GAS + 1,
+                limit: FRAME_TX_MAX_VERIFY_GAS,
+            })
+        );
+        tx.frames[2].gas_limit -= 1;
+
+        // The state budget runs through the same frames. Static validation keeps
+        // an expiry verifier frame's state limit at zero, so give it one directly.
+        tx.frames[2].state_gas_limit = FRAME_TX_MAX_VERIFY_STATE_GAS - 1;
+        tx.frames[1].state_gas_limit = 1;
+        assert!(
+            tx.validate_prefix_structure(&prefix, FRAME_TX_MAX_VERIFY_GAS)
+                .is_ok()
+        );
+        tx.frames[1].state_gas_limit = 2;
+        assert_eq!(
+            tx.validate_prefix_structure(&prefix, FRAME_TX_MAX_VERIFY_GAS),
+            Err(FrameValidationError::VerifyStateBudgetExceeded {
+                actual: FRAME_TX_MAX_VERIFY_STATE_GAS + 1,
+                limit: FRAME_TX_MAX_VERIFY_STATE_GAS,
             })
         );
     }
