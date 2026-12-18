@@ -179,7 +179,7 @@ P2P options:
           [default: snap]
 
       --snap-version <SNAP_VERSION>
-          One of "auto" (default), "1" or "2". "auto" uses snap/2 once Amsterdam is active and a snap/2 peer connects, and snap/1 otherwise. "1" always uses snap/1 with trie healing, even after Amsterdam. "2" always uses snap/2 and fails the sync cycle, to be retried, instead of falling back to snap/1. Only applies with --syncmode snap.
+          One of "auto" (default), "1" or "2". "auto" uses snap/2 once Amsterdam is active and a snap/2 peer connects, and snap/1 otherwise (on `ethrexdb-pure`, "auto" constrains to snap/1 and explicit "2" is rejected). "1" always uses snap/1 with trie healing, even after Amsterdam. "2" always uses snap/2 and fails the sync cycle, to be retried, instead of falling back to snap/1. Only applies to sync negotiation with --syncmode snap (except explicit "2" rejection on `ethrexdb-pure`).
           
           [env: ETHREX_SNAP_VERSION=]
           [default: auto]
@@ -263,10 +263,10 @@ P2P options:
 
 Storage options:
       --storage-backend <BACKEND>
-          Storage backend engine (`rocksdb` or `ethrexdb`). When omitted, an existing datadir keeps the backend it was created with, and a new one uses `ethrexdb` for L1 snap sync on Linux builds compiled with `--features ethrexdb` (the release binaries and Docker images) and `rocksdb` otherwise. A backend that does not match the existing datadir is refused, and nothing is deleted unless `ETHREX_AUTO_RESET_ON_MISMATCH=1` is set. `ethrexdb` requires building with `--features ethrexdb` and is currently supported for L1 nodes only.
+          Storage backend engine (`rocksdb`, `ethrexdb`, or `ethrexdb-pure`). When omitted, an existing datadir keeps the backend it was created with, and a new one uses `ethrexdb` for L1 snap sync on Linux builds compiled with `--features ethrexdb` (the release binaries and Docker images) and `rocksdb` otherwise. A backend that does not match the existing datadir is refused, and nothing is deleted unless `ETHREX_AUTO_RESET_ON_MISMATCH=1` is set. `ethrexdb-pure` is the opt-in zero-RocksDB pure-Rust backend (EthrexDB v6 + pure-Rust chain history). Selecting `ethrexdb` or `ethrexdb-pure` requires building with `--features ethrexdb` and is currently supported for L1 nodes only.
           
           [env: ETHREX_STORAGE_BACKEND=]
-          [possible values: rocksdb, ethrexdb]
+          [possible values: rocksdb, ethrexdb, ethrexdb-pure]
 
       --rocksdb.block-cache-size <BYTES>
           RocksDB shared block cache size in bytes, the effective ceiling on RocksDB's resident memory. Defaults to 40% of the memory available to the process (physical or cgroup limit, whichever is lower), clamped to 512 MiB..=12 GiB (..=8.5 GiB when that memory is 8 to 32 GiB; separately, the flat state cache defaults to 2 GiB on 8..<28 GiB hosts, 3 GiB on 28..=32 GiB hosts, and 4 GiB on >32 GiB hosts); where no limit can be detected (no readable /proc, e.g. outside Linux) it defaults to the 12 GiB ceiling.
@@ -512,7 +512,7 @@ P2P options:
           [default: snap]
 
       --snap-version <SNAP_VERSION>
-          One of "auto" (default), "1" or "2". "auto" uses snap/2 once Amsterdam is active and a snap/2 peer connects, and snap/1 otherwise. "1" always uses snap/1 with trie healing, even after Amsterdam. "2" always uses snap/2 and fails the sync cycle, to be retried, instead of falling back to snap/1. Only applies with --syncmode snap.
+          One of "auto" (default), "1" or "2". "auto" uses snap/2 once Amsterdam is active and a snap/2 peer connects, and snap/1 otherwise (on `ethrexdb-pure`, "auto" constrains to snap/1 and explicit "2" is rejected). "1" always uses snap/1 with trie healing, even after Amsterdam. "2" always uses snap/2 and fails the sync cycle, to be retried, instead of falling back to snap/1. Only applies to sync negotiation with --syncmode snap (except explicit "2" rejection on `ethrexdb-pure`).
 
           [env: ETHREX_SNAP_VERSION=]
           [default: auto]

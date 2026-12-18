@@ -413,7 +413,7 @@ async fn interrupted_command() {
     let command = L2Command::try_parse_from(command.concat()).expect("command");
     let point = CrashPoint::from_name(&point).expect("point");
     failpoint::arm(point, Trigger::AtBlock(2), None);
-    command.run().await.expect("command");
+    command.run(None).await.expect("command");
 }
 
 fn interrupt(datadir: &Path, point: CrashPoint) {

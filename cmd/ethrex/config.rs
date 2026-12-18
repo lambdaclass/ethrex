@@ -104,7 +104,7 @@ pub struct MempoolConfig {
 #[derive(Debug, Default, Clone, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct StorageConfig {
-    /// Storage backend engine (`"rocksdb"` or `"ethrexdb"`).
+    /// Storage backend engine (`"rocksdb"`, `"ethrexdb"`, or `"ethrexdb-pure"`).
     pub backend: Option<String>,
     /// RocksDB shared block cache size in bytes.
     pub rocksdb_block_cache_size: Option<usize>,
@@ -464,9 +464,10 @@ impl EthrexConfig {
         let storage_backend = match self.storage.backend.as_deref() {
             Some("rocksdb") => Some(StorageBackendArg::Rocksdb),
             Some("ethrexdb") => Some(StorageBackendArg::Ethrexdb),
+            Some("ethrexdb-pure") => Some(StorageBackendArg::EthrexdbPure),
             Some(other) => {
                 bail!(
-                    "invalid config value for `storage.backend` ({other:?}): expected \"rocksdb\" or \"ethrexdb\""
+                    "invalid config value for `storage.backend` ({other:?}): expected \"rocksdb\", \"ethrexdb\", or \"ethrexdb-pure\""
                 );
             }
             None => None,
@@ -3240,5 +3241,74 @@ data_epoch = "v2-2026"
             ])
             .is_ok()
         );
+    }
+
+    #[test]
+    fn storage_backend_ethrexdb_pure_parses_from_toml_and_cli() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        std::io::Write::write_all(&mut file, b"[storage]\nbackend = \"ethrexdb-pure\"\n").unwrap();
+        let (cli, _) =
+            CLI::try_parse_from_with_config(["ethrex", "--config", file.path().to_str().unwrap()])
+                .unwrap();
+        assert_eq!(
+            cli.opts.storage_backend,
+            Some(StorageBackendArg::EthrexdbPure)
+        );
+
+        let (cli_override, _) = CLI::try_parse_from_with_config([
+            "ethrex",
+            "--config",
+            file.path().to_str().unwrap(),
+            "--storage-backend",
+            "rocksdb",
+        ])
+        .unwrap();
+        assert_eq!(
+            cli_override.opts.storage_backend,
+            Some(StorageBackendArg::Rocksdb)
+        );
+
+        let (cli_direct, _) =
+            CLI::try_parse_from_with_config(["ethrex", "--storage-backend", "ethrexdb-pure"])
+                .unwrap();
+        assert_eq!(
+            cli_direct.opts.storage_backend,
+            Some(StorageBackendArg::EthrexdbPure)
+        );
+
+        // P0 #2 regression: standalone `removedb` without `--config` MUST inherit global
+        // `--datadir` unless `removedb --datadir` is explicitly passed on the subcommand.
+        let (cli_global_rm, _) = CLI::try_parse_from_with_config([
+            "ethrex",
+            "--datadir",
+            "/tmp/global-removedb-target",
+            "removedb",
+            "--force",
+        ])
+        .unwrap();
+        match cli_global_rm.command {
+            Some(crate::cli::Subcommand::RemoveDB { datadir, force }) => {
+                assert_eq!(datadir, PathBuf::from("/tmp/global-removedb-target"));
+                assert!(force);
+            }
+            _ => panic!("expected RemoveDB subcommand"),
+        }
+
+        let (cli_sub_rm, _) = CLI::try_parse_from_with_config([
+            "ethrex",
+            "--datadir",
+            "/tmp/global-removedb-ignored",
+            "removedb",
+            "--datadir",
+            "/tmp/subcommand-removedb-override",
+            "--force",
+        ])
+        .unwrap();
+        match cli_sub_rm.command {
+            Some(crate::cli::Subcommand::RemoveDB { datadir, .. }) => {
+                assert_eq!(datadir, PathBuf::from("/tmp/subcommand-removedb-override"));
+            }
+            _ => panic!("expected RemoveDB subcommand"),
+        }
     }
 }

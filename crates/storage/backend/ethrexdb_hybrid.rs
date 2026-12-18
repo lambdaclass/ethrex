@@ -3595,11 +3595,23 @@ fn read_history_metadata_value_readonly(
     Ok(None)
 }
 
-/// `--authrpc.jwtsecret`, `node.key`, or `--ipcpath` before any destructive transition.
-pub(crate) fn configured_external_code_slab_paths_with_config(
+/// Returns configured and persisted external CodeSlab paths plus their `.cidx` and `.cidx.tmp`
+/// sibling index paths so CLI preflight can reject collisions with `--authrpc.jwtsecret`,
+/// `node.key`, or `--ipcpath` before any destructive transition. When `skip_persisted` is `true`,
+/// superseded persisted-history metadata reads are skipped (while all explicitly configured
+/// `ETHREXDB_CODE_SLAB_PATH` / `[storage.ethrexdb]` paths are still validated).
+pub(crate) fn configured_external_code_slab_paths_with_config_opts(
     datadir: &Path,
     cfg: &crate::store::EthrexDbConfig,
+    skip_persisted: bool,
 ) -> Result<Vec<PathBuf>, StoreError> {
+    if skip_persisted {
+        return configured_external_code_slab_paths_for_opts::<RocksDbChainHistory>(
+            datadir,
+            cfg.code_slab_path.as_deref(),
+            true,
+        );
+    }
     let has_current = datadir.join("CURRENT").try_exists().map_err(|e| {
         StoreError::Custom(format!(
             "failed to stat {}/CURRENT while discovering external CodeSlab paths: {e}",
@@ -3617,19 +3629,21 @@ pub(crate) fn configured_external_code_slab_paths_with_config(
             ))
         })?;
     if has_pure_rust && !has_current {
-        return configured_external_code_slab_paths_for::<
+        return configured_external_code_slab_paths_for_opts::<
             crate::backend::pure_rust_history::EthrexDbChainHistory,
-        >(datadir, cfg.code_slab_path.as_deref());
+        >(datadir, cfg.code_slab_path.as_deref(), false);
     }
-    configured_external_code_slab_paths_for::<RocksDbChainHistory>(
+    configured_external_code_slab_paths_for_opts::<RocksDbChainHistory>(
         datadir,
         cfg.code_slab_path.as_deref(),
+        false,
     )
 }
 
-pub(crate) fn configured_external_code_slab_paths_for<H: ChainHistoryStore>(
+fn configured_external_code_slab_paths_for_opts<H: ChainHistoryStore>(
     datadir: &Path,
     config_code_slab_path: Option<&Path>,
+    skip_persisted: bool,
 ) -> Result<Vec<PathBuf>, StoreError> {
     let mut slab_bases: Vec<PathBuf> = Vec::new();
     let normalize = |raw: &str| -> Result<PathBuf, StoreError> {
@@ -3651,8 +3665,11 @@ pub(crate) fn configured_external_code_slab_paths_for<H: ChainHistoryStore>(
     // Check persisted metadata FIRST so self-contained checkpoints (`@checkpoint/code.slab`)
     // ignore process-level `ETHREXDB_CODE_SLAB_PATH` / `config_code_slab_path` identically to
     // `EthrexDbHybridBackend::new` and `validate_ethrexdb_code_slab_config_readonly`.
-    let persisted_raw =
-        H::read_metadata_value_readonly(datadir, MISC_VALUES, CODE_SLAB_PATH_META_KEY)?;
+    let persisted_raw = if skip_persisted {
+        None
+    } else {
+        H::read_metadata_value_readonly(datadir, MISC_VALUES, CODE_SLAB_PATH_META_KEY)?
+    };
     let persisted_str = persisted_raw
         .map(|raw| {
             String::from_utf8(raw).map_err(|err| {
@@ -4183,12 +4200,13 @@ pub(crate) fn validate_ethrexdb_code_slab_config_readonly(
     }
 
     // 4) Validate managed `<datadir>/ethrexdb.code`:
-    //    - Startup's pre-wipe `probe_ethrexdb_io_capabilities_with_config` unconditionally refuses
-    //      disabling CodeSlab when no external slab is configured and a non-empty managed slab
-    //      exists on disk (even before an authorized backend/epoch wipe).
+    //    - Unless a pre-open wipe will supersede persisted state (`ignore_persisted_metadata`),
+    //      refuse disabling CodeSlab when no external slab is configured and a non-empty managed
+    //      slab exists on disk (matching `probe_ethrexdb_io_capabilities_with_config_opts`).
     //    - On normal open (not a pre-open wipe), also verify the 64-byte CodeSlab header when
     //      the managed slab is the active slab.
-    if requested_external_slab.is_none()
+    if !ignore_persisted_metadata
+        && requested_external_slab.is_none()
         && explicit_disable_code_slab
         && let Ok(meta) = std::fs::metadata(&managed_code_path)
         && meta.is_file()
@@ -4272,9 +4290,10 @@ pub(crate) fn validate_ethrexdb_code_slab_config_readonly(
 /// `ETHREXDB_CODE_SLAB` / `ETHREXDB_CODE_SLAB_PATH` settings, locked/unwritable/malformed external
 /// CodeSlabs, blocked `.cidx`/`.cidx.tmp` paths, and non-fallback I/O errors (`ENOMEM`, `EACCES`,
 /// `EROFS`, `ENOSPC`, or unavailable explicit `uring-*`) BEFORE any wipe.
-pub(crate) fn probe_ethrexdb_io_capabilities_with_config(
+pub(crate) fn probe_ethrexdb_io_capabilities_with_config_opts(
     datadir: &Path,
     cfg: &crate::store::EthrexDbConfig,
+    skip_persisted: bool,
 ) -> Result<(), StoreError> {
     use std::io::Read as _;
     let mode = EthrexDbIoMode::from_env_and_config(cfg)?;
@@ -4365,7 +4384,8 @@ pub(crate) fn probe_ethrexdb_io_capabilities_with_config(
     let code_slab_env = read_env_utf8_strict("ETHREXDB_CODE_SLAB")?;
     let parsed_code_slab = parse_code_slab_env(code_slab_env.as_deref())?.or(cfg.code_slab);
     let explicit_disable_code_slab = parsed_code_slab == Some(false);
-    let is_checkpoint_managed_slab = datadir.is_dir()
+    let is_checkpoint_managed_slab = !skip_persisted
+        && datadir.is_dir()
         && read_history_metadata_value_readonly(datadir, MISC_VALUES, CODE_SLAB_PATH_META_KEY)?
             .as_deref()
             == Some(CHECKPOINT_MANAGED_CODE_SLAB_SENTINEL.as_bytes());
@@ -4604,7 +4624,7 @@ pub(crate) fn probe_ethrexdb_io_capabilities_with_config(
         }
         external_slab_path = Some(normalized);
     }
-    if external_slab_path.is_none() && explicit_disable_code_slab {
+    if !skip_persisted && external_slab_path.is_none() && explicit_disable_code_slab {
         let managed_code = datadir.join(ETHREXDB_CODE_FILENAME);
         if let Ok(meta) = std::fs::metadata(&managed_code)
             && meta.is_file()
@@ -6941,17 +6961,6 @@ impl EthrexDbHybridBackend<RocksDbChainHistory> {
         })
     }
 
-    /// Attaches a lifetime-scoped exclusive datadir lock guard to this writable backend and its
-    /// underlying chain-history sidecar so `LOCK_EX` stays held until the backend, its sidecar,
-    /// and all escaping handles have closed.
-    pub(crate) fn set_exclusive_datadir_lock(
-        &mut self,
-        lock: Arc<dyn std::any::Any + Send + Sync>,
-    ) {
-        self.history.set_exclusive_datadir_lock(Arc::clone(&lock));
-        self._datadir_lock = Some(lock);
-    }
-
     pub fn open(path: impl AsRef<Path>, block_cache_size: usize) -> Result<Self, StoreError> {
         Self::open_with_config(
             path,
@@ -7014,6 +7023,17 @@ impl EthrexDbHybridBackend<RocksDbChainHistory> {
 }
 
 impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
+    /// Attaches a lifetime-scoped exclusive datadir lock guard to this writable backend and its
+    /// underlying chain-history sidecar so `LOCK_EX` stays held until the backend, its sidecar,
+    /// and all escaping handles have closed.
+    pub(crate) fn set_exclusive_datadir_lock(
+        &mut self,
+        lock: Arc<dyn std::any::Any + Send + Sync>,
+    ) {
+        self.history.set_exclusive_datadir_lock(Arc::clone(&lock));
+        self._datadir_lock = Some(lock);
+    }
+
     #[inline]
     fn state_store(&self) -> Arc<EthrexStateStore> {
         self.state_store.load_full()
