@@ -23,6 +23,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
+use ethrex_blockchain::error::{ChainError, InvalidBlockError};
 use ethrex_blockchain::payload::{BuildPayloadArgs, HeadTransaction, PayloadBuildContext};
 use ethrex_blockchain::{Blockchain, fork_choice::apply_fork_choice, payload::create_payload};
 use ethrex_common::types::{EIP1559Transaction, MempoolTransaction, Transaction, TxKind};
@@ -61,6 +62,14 @@ fn relayer_tx_gas_limit(msg_gas_limit: u64) -> u64 {
         .saturating_mul(64)
         .saturating_div(63)
         .saturating_add(RELAYER_GAS_BODY_ALLOWANCE)
+}
+
+/// The mempool txs a block build included, and those that failed in it: both leave the pool
+/// once the block is canonical.
+#[derive(Debug, Default)]
+struct BuiltMempoolTxs {
+    included: Vec<H256>,
+    failed: Vec<H256>,
 }
 
 /// Configuration for the native block producer.
@@ -132,71 +141,34 @@ impl NativeBlockProducer {
     /// Produce a single L2 block following the payload_builder.rs pattern.
     async fn produce_block(&mut self) -> Result<(), NativeBlockProducerError> {
         // 1. Select (without dequeuing) L1 messages that fit within the block gas
-        //    limit and build relayer txs. They are removed from the queue only after
-        //    the block is stored and made canonical (step 10), so a failure in any
-        //    intermediate step retries them instead of dropping them.
-        let l1_messages = self.select_l1_messages_for_block();
-        let relayer_txs = if !l1_messages.is_empty() {
-            debug!(
-                "NativeBlockProducer: building relayer txs for {} L1 messages",
-                l1_messages.len()
-            );
-            self.build_relayer_transactions(&l1_messages).await?
-        } else {
-            VecDeque::new()
+        //    limit. They are removed from the queue only after the block is stored
+        //    and made canonical (step 10), so a failure in any intermediate step
+        //    retries them instead of dropping them.
+        let mut l1_messages = self.select_l1_messages_for_block();
+
+        // 2.-7. Build the block. One whose access list goes past the EIP-7928 item cap
+        //    is invalid, so it is built again, taking back each mempool tx that would
+        //    take it there, and while the L1 messages alone do, with half of them.
+        let mut take_back = false;
+        let (context, built_txs) = loop {
+            match self.build_block(&l1_messages, take_back).await {
+                Err(NativeBlockProducerError::Chain(ChainError::InvalidBlock(
+                    InvalidBlockError::BlockAccessListSizeExceeded { items, max_items },
+                ))) if !take_back || !l1_messages.is_empty() => {
+                    if take_back {
+                        l1_messages.truncate(l1_messages.len() / 2);
+                    }
+                    take_back = true;
+                    warn!(
+                        "NativeBlockProducer: block access list of {items} items is past the \
+                         limit of {max_items}, building the block again with {} L1 messages",
+                        l1_messages.len()
+                    );
+                }
+                built => break built?,
+            }
         };
-
-        // 2. Create initial payload (same as L2 block producer)
-        let head_header = {
-            let current_block_number = self.store.get_latest_block_number()?;
-            self.store
-                .get_block_header(current_block_number)?
-                .ok_or(NativeBlockProducerError::MissingParentHeader)?
-        };
-        let head_hash = head_header.hash();
-
-        // Compute L1 messages Merkle root for parent_beacon_block_root.
-        // This value will be stored by the EIP-4788 system contract during
-        // block processing, making it accessible to L2 contracts via
-        // BEACON_ROOTS_ADDRESS.
-        let message_hashes: Vec<H256> = l1_messages.iter().map(L1Message::compute_hash).collect();
-        let l1_merkle_root = compute_merkle_root(&message_hashes);
-
-        let args = BuildPayloadArgs {
-            parent: head_hash,
-            timestamp: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
-            fee_recipient: self.config.coinbase,
-            random: H256::zero(),
-            withdrawals: Some(vec![]),
-            beacon_root: Some(l1_merkle_root),
-            // EIP-7843: the L2 provides its own slot number (there is no CL). This
-            // defaults to the block number — a monotonic value always available and
-            // consistent with the RLP `Some` invariant on LStar blocks. The value is
-            // an L2 policy choice; a rollup may substitute any provided/arbitrary u64.
-            slot_number: Some(head_header.number.saturating_add(1)),
-            version: 3,
-            elasticity_multiplier: 2, // EIP-1559 default
-            gas_ceil: self.config.block_gas_limit,
-        };
-        let payload = create_payload(&args, &self.store, Bytes::new())?;
-        let block_number = payload.header.number;
-
-        // 3. Build PayloadBuildContext with BlockchainType::L1 (VMType::L1)
-        let mut context =
-            PayloadBuildContext::new(payload, &self.store, &self.blockchain.options.r#type)?;
-
-        // 4. Apply system operations (beacon root, block hash history)
-        self.blockchain.apply_system_operations(&mut context)?;
-
-        // 5. Fill transactions: relayer txs first, then mempool
-        self.fill_transactions(&mut context, relayer_txs).await?;
-
-        // 6. Extract requests and apply withdrawals (match L1 execute_block order)
-        self.blockchain.extract_requests(&mut context)?;
-        self.blockchain.apply_withdrawals(&mut context)?;
-
-        // 7. Finalize payload (compute state root, receipts root, etc.)
-        self.blockchain.finalize_payload(&mut context)?;
+        let block_number = context.payload.header.number;
 
         // 8. Store block
         let block = context.payload;
@@ -282,12 +254,117 @@ impl NativeBlockProducer {
         let consumed = l1_messages.len();
         self.pending_l1_messages.drain(..consumed);
 
+        // 11. The mempool txs of the block, and those that failed in it, leave the pool only
+        //     now: a block built again for the EIP-7928 item cap, or one that fails before it
+        //     is canonical, leaves them in. A tx can fail on a block that is built again only
+        //     because of a tx or L1 message the next build leaves out.
+        for tx_hash in built_txs.included.iter().chain(&built_txs.failed) {
+            self.blockchain.remove_transaction_from_pool(tx_hash)?;
+        }
+
         info!(
             "NativeBlockProducer: produced block {} ({:?}) with {} txs, gas_used={}",
             block_number, block_hash, transactions_count, context.cumulative_gas_spent
         );
 
         Ok(())
+    }
+
+    /// Runs the calls that end a block, after its transactions, as the L1 builder and block
+    /// import do: at the access list index after the last transaction (EIP-7928), the
+    /// withdrawals, then the request system calls.
+    fn close_block(
+        &self,
+        context: &mut PayloadBuildContext,
+    ) -> Result<(), NativeBlockProducerError> {
+        context.set_post_transaction_bal_index();
+        self.blockchain.apply_withdrawals(context)?;
+        self.blockchain.extract_requests(context)?;
+        Ok(())
+    }
+
+    /// Whether the block, ended where it is, has an access list within the EIP-7928 item cap.
+    fn ends_within_access_list_limit(
+        &self,
+        context: &PayloadBuildContext,
+    ) -> Result<bool, NativeBlockProducerError> {
+        let mut ended = context.clone();
+        self.close_block(&mut ended)?;
+        Ok(!ended.exceeds_block_access_list_limit())
+    }
+
+    /// Steps 1 to 7 of `produce_block`: the block with `l1_messages`, finalized, and the
+    /// mempool txs it included and failed. With `take_back`, a mempool tx after which the
+    /// block would end past the EIP-7928 item cap is taken back.
+    async fn build_block(
+        &self,
+        l1_messages: &[L1Message],
+        take_back: bool,
+    ) -> Result<(PayloadBuildContext, BuiltMempoolTxs), NativeBlockProducerError> {
+        // 1. Build the relayer txs of the L1 messages.
+        let relayer_txs = if !l1_messages.is_empty() {
+            debug!(
+                "NativeBlockProducer: building relayer txs for {} L1 messages",
+                l1_messages.len()
+            );
+            self.build_relayer_transactions(l1_messages).await?
+        } else {
+            VecDeque::new()
+        };
+
+        // 2. Create initial payload (same as L2 block producer)
+        let head_header = {
+            let current_block_number = self.store.get_latest_block_number()?;
+            self.store
+                .get_block_header(current_block_number)?
+                .ok_or(NativeBlockProducerError::MissingParentHeader)?
+        };
+        let head_hash = head_header.hash();
+
+        // Compute L1 messages Merkle root for parent_beacon_block_root.
+        // This value will be stored by the EIP-4788 system contract during
+        // block processing, making it accessible to L2 contracts via
+        // BEACON_ROOTS_ADDRESS.
+        let message_hashes: Vec<H256> = l1_messages.iter().map(L1Message::compute_hash).collect();
+        let l1_merkle_root = compute_merkle_root(&message_hashes);
+
+        let args = BuildPayloadArgs {
+            parent: head_hash,
+            timestamp: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
+            fee_recipient: self.config.coinbase,
+            random: H256::zero(),
+            withdrawals: Some(vec![]),
+            beacon_root: Some(l1_merkle_root),
+            // EIP-7843: the L2 provides its own slot number (there is no CL). This
+            // defaults to the block number — a monotonic value always available and
+            // consistent with the RLP `Some` invariant on LStar blocks. The value is
+            // an L2 policy choice; a rollup may substitute any provided/arbitrary u64.
+            slot_number: Some(head_header.number.saturating_add(1)),
+            version: 3,
+            elasticity_multiplier: 2, // EIP-1559 default
+            gas_ceil: self.config.block_gas_limit,
+        };
+        let payload = create_payload(&args, &self.store, Bytes::new())?;
+
+        // 3. Build PayloadBuildContext with BlockchainType::L1 (VMType::L1)
+        let mut context =
+            PayloadBuildContext::new(payload, &self.store, &self.blockchain.options.r#type)?;
+
+        // 4. Apply system operations (beacon root, block hash history)
+        self.blockchain.apply_system_operations(&mut context)?;
+
+        // 5. Fill transactions: relayer txs first, then mempool
+        let mempool_txs = self
+            .fill_transactions(&mut context, relayer_txs, take_back)
+            .await?;
+
+        // 6. Apply withdrawals and extract requests (match L1 execute_block order)
+        self.close_block(&mut context)?;
+
+        // 7. Finalize payload (compute state root, receipts root, etc.)
+        self.blockchain.finalize_payload(&mut context)?;
+
+        Ok((context, mempool_txs))
     }
 
     // -- Helpers --
@@ -437,12 +514,18 @@ impl NativeBlockProducer {
     /// Relayer txs are popped first (before touching the mempool) to guarantee
     /// L1 messages always get included. Once drained, remaining gas is filled
     /// from regular mempool txs.
+    ///
+    /// Returns the mempool txs included and failed, which stay in the pool until the block is
+    /// canonical. With `take_back`, a mempool tx after which the block would end past the
+    /// EIP-7928 item cap is taken back, and stays in the pool for a later block.
     async fn fill_transactions(
         &self,
         context: &mut PayloadBuildContext,
         mut relayer_txs: VecDeque<HeadTransaction>,
-    ) -> Result<(), NativeBlockProducerError> {
+        take_back: bool,
+    ) -> Result<BuiltMempoolTxs, NativeBlockProducerError> {
         let (mut txs, mut blob_txs) = self.blockchain.fetch_mempool_transactions(context)?;
+        let mut built = BuiltMempoolTxs::default();
 
         // Discard blob txs — not supported in native rollup
         while blob_txs.peek().is_some() {
@@ -502,7 +585,7 @@ impl NativeBlockProducer {
                     tx_hash
                 );
                 txs.pop();
-                self.blockchain.remove_transaction_from_pool(&tx_hash)?;
+                built.failed.push(tx_hash);
                 continue;
             }
 
@@ -516,11 +599,24 @@ impl NativeBlockProducer {
             // recomputes during advance(), making settlement revert with a block_hash
             // mismatch. It also appends the tx + receipt and, on failure, rolls the BAL
             // recorder back so rejected txs leave no trace.
+            // A tx cannot be undone on the L1 VM, so taking one back means returning to the
+            // context before it.
+            let before = (take_back && !is_relayer_tx).then(|| context.clone());
             match self.blockchain.apply_tx_to_payload(head_tx, context) {
                 Ok(()) => {
+                    if let Some(before) = before
+                        && !self.ends_within_access_list_limit(context)?
+                    {
+                        debug!(
+                            "NativeBlockProducer: taking back tx {tx_hash}: the block access list is full"
+                        );
+                        *context = before;
+                        txs.pop();
+                        continue;
+                    }
                     if !is_relayer_tx {
                         txs.shift()?;
-                        self.blockchain.remove_transaction_from_pool(&tx_hash)?;
+                        built.included.push(tx_hash);
                     }
                 }
                 Err(e) => {
@@ -531,12 +627,12 @@ impl NativeBlockProducer {
                     }
                     debug!("NativeBlockProducer: failed to execute tx {}: {e}", tx_hash);
                     txs.pop();
-                    self.blockchain.remove_transaction_from_pool(&tx_hash)?;
+                    built.failed.push(tx_hash);
                 }
             }
         }
 
-        Ok(())
+        Ok(built)
     }
 }
 
@@ -593,8 +689,27 @@ impl NativeBlockProducer {
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used)]
 mod tests {
-    use super::{RELAYER_GAS_BODY_ALLOWANCE, relayer_tx_gas_limit};
+    use super::{L1Message, NATIVE_ROLLUP_L2_BRIDGE};
+    use super::{
+        NativeBlockProducer, NativeBlockProducerConfig, NativeBlockProducerError,
+        RELAYER_GAS_BODY_ALLOWANCE, relayer_tx_gas_limit,
+    };
+    use bytes::Bytes;
+    use ethrex_blockchain::Blockchain;
+    use ethrex_blockchain::error::{ChainError, InvalidBlockError};
+    use ethrex_common::constants::DEFAULT_REQUESTS_HASH;
+    use ethrex_common::types::{
+        Block, EIP1559Transaction, Genesis, GenesisAccount, MempoolTransaction, Transaction, TxKind,
+    };
+    use ethrex_common::{Address, H256, U256};
+    use ethrex_crypto::NativeCrypto;
+    use ethrex_l2_rpc::signer::{LocalSigner, Signable, Signer};
+    use ethrex_storage::{EngineType, Store};
+    use ethrex_vm::system_contracts::WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS;
+    use secp256k1::SecretKey;
+    use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
 
     /// C1 regression: a message sent at the contract's maximum allowed gasLimit
     /// — `(block_gas_limit - RELAYER_GAS_BODY_ALLOWANCE) * 63 / 64`, the cap in
@@ -615,5 +730,335 @@ mod tests {
                  block_gas_limit ({block_gas_limit})"
             );
         }
+    }
+
+    /// Reads 30 storage slots, for 63_150 gas.
+    const READS_SLOTS: Address = Address::repeat_byte(0xb1);
+    /// An account without code.
+    const RECIPIENT: Address = Address::repeat_byte(0xde);
+
+    fn relayer() -> Signer {
+        Signer::Local(LocalSigner::new(SecretKey::from_slice(&[1; 32]).unwrap()))
+    }
+
+    /// Reads the storage slots from `first` to `first + count - 1`, or from that much past the
+    /// first argument of the call with `from_argument`.
+    fn reads(first: u8, count: u8, from_argument: bool) -> Vec<u8> {
+        let mut code = Vec::new();
+        if from_argument {
+            code.extend([0x60, 0x04, 0x35]); // PUSH1 4 CALLDATALOAD
+        }
+        for slot in first..first + count {
+            if from_argument {
+                // DUP1 PUSH1 slot ADD SLOAD POP
+                code.extend([0x80, 0x60, slot, 0x01, 0x54, 0x50]);
+            } else {
+                // PUSH1 slot SLOAD POP
+                code.extend([0x60, slot, 0x54, 0x50]);
+            }
+        }
+        code.push(0x00); // STOP
+        code
+    }
+
+    fn account(code: Vec<u8>, storage: BTreeMap<U256, U256>) -> GenesisAccount {
+        GenesisAccount {
+            code: Bytes::from(code),
+            storage,
+            balance: U256::from(10_000_000_000_000_000_000u128),
+            nonce: 0,
+        }
+    }
+
+    /// An Amsterdam genesis with a gas limit of `gas_limit`, which allows `gas_limit / 2000`
+    /// access list items, the accounts of `alloc`, and the senders of `txs` and the relayer
+    /// funded.
+    fn genesis(
+        gas_limit: u64,
+        alloc: Vec<(Address, GenesisAccount)>,
+        txs: &[Transaction],
+    ) -> Genesis {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/genesis/execution-api.json"
+        );
+        let mut genesis = Genesis::try_from(Path::new(path)).unwrap();
+        genesis.config.osaka_time = Some(0);
+        genesis.config.amsterdam_time = Some(0);
+        genesis.slot_number = Some(0);
+        genesis.gas_limit = gas_limit;
+        genesis.alloc.extend(alloc);
+        let senders = txs.iter().map(|tx| tx.sender(&NativeCrypto).unwrap());
+        for sender in senders.chain([relayer().address()]) {
+            genesis
+                .alloc
+                .insert(sender, account(Vec::new(), BTreeMap::new()));
+        }
+        genesis
+    }
+
+    fn user_tx(chain_id: u64, to: Address, gas_limit: u64, tip: u64) -> Transaction {
+        Transaction::EIP1559Transaction(EIP1559Transaction {
+            chain_id,
+            max_priority_fee_per_gas: tip,
+            max_fee_per_gas: 1_000_000_000_000 + tip,
+            gas_limit,
+            to: TxKind::Call(to),
+            signature_r: U256::from(1u64),
+            signature_s: U256::from(tip),
+            ..Default::default()
+        })
+    }
+
+    /// A producer on a chain from `genesis` with `txs` in the pool.
+    async fn producer(genesis: &Genesis, txs: &[Transaction]) -> (NativeBlockProducer, Store) {
+        let mut store = Store::new("", EngineType::InMemory).unwrap();
+        store.add_initial_state(genesis.clone()).await.unwrap();
+        let blockchain = Arc::new(Blockchain::default_with_store(store.clone()));
+        for tx in txs {
+            let sender = tx.sender(&NativeCrypto).unwrap();
+            let pooled = MempoolTransaction::new(tx.clone(), sender);
+            let hash = tx.hash(&NativeCrypto);
+            blockchain
+                .mempool
+                .add_transaction(hash, sender, pooled, None, None)
+                .unwrap();
+        }
+        let config = NativeBlockProducerConfig {
+            block_time_ms: 1_000,
+            coinbase: Address::from_low_u64_be(0xfeed),
+            block_gas_limit: genesis.gas_limit,
+            chain_id: genesis.config.chain_id,
+            relayer_signer: relayer(),
+        };
+        let producer = NativeBlockProducer::new(store.clone(), config, blockchain);
+        (producer, store)
+    }
+
+    /// Produces the next block, a second after the last one, and returns the head after it.
+    async fn produce(producer: &mut NativeBlockProducer, store: &Store) -> Block {
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+        producer.produce_block().await.expect("a block");
+        let number = store.get_latest_block_number().unwrap();
+        let header = store.get_block_header(number).unwrap().unwrap();
+        let body = store.get_block_body(number).await.unwrap().unwrap();
+        Block::new(header, body)
+    }
+
+    /// Queues `count` withdrawal requests in the EIP-7002 contract of `genesis`, as earlier
+    /// blocks past its 16 requests per block would leave them: the system call that ends the
+    /// next block dequeues them, reading 3 slots for each, and writes the queue's tail.
+    fn queue_withdrawal_requests(genesis: &mut Genesis, count: u64) {
+        let contract = genesis
+            .alloc
+            .get_mut(&WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS.address)
+            .expect("the EIP-7002 contract in the genesis");
+        // Slot 3 is the queue's tail, and the queue starts at slot 4.
+        contract.storage.insert(U256::from(3), U256::from(count));
+        for index in 0..count {
+            let slot = 4 + 3 * index;
+            let source = U256::from(0x7002_0000 + index);
+            contract.storage.insert(U256::from(slot), source);
+            contract
+                .storage
+                .insert(U256::from(slot + 1), U256::from(index + 1));
+            contract.storage.insert(U256::from(slot + 2), U256::from(1));
+        }
+    }
+
+    /// Asserts that a node that executes the blocks accepts them.
+    async fn assert_valid(genesis: Genesis, blocks: &[Block]) {
+        let mut store = Store::new("", EngineType::InMemory).unwrap();
+        store.add_initial_state(genesis).await.unwrap();
+        let validator = Blockchain::default_with_store(store);
+        for block in blocks {
+            validator.add_block(block.clone()).expect("valid block");
+        }
+    }
+
+    /// A mempool transaction after which the block would end past the EIP-7928 item cap stays
+    /// in the pool, and the blocks go on without it. The chain's gas limit, 100_000, allows 50
+    /// items. The transaction reads 30 slots: they fit with the system calls that open the
+    /// block, and not with those that end it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn transaction_past_the_access_list_limit_waits_in_the_pool() {
+        let chain_id = genesis(0, vec![], &[]).config.chain_id;
+        let over = user_tx(chain_id, READS_SLOTS, 100_000, 2);
+        let transfer = user_tx(chain_id, RECIPIENT, 21_000, 1);
+        let txs = [over.clone(), transfer.clone()];
+        let alloc = vec![(READS_SLOTS, account(reads(1, 30, false), BTreeMap::new()))];
+        let genesis = genesis(100_000, alloc, &txs);
+        let (mut producer, store) = producer(&genesis, &txs).await;
+        let blockchain = producer.blockchain.clone();
+        let in_pool = |tx: &Transaction| {
+            let hash = tx.hash(&NativeCrypto);
+            blockchain.mempool.contains_tx(hash).unwrap()
+        };
+
+        let first = produce(&mut producer, &store).await;
+        assert_eq!(first.header.number, 1);
+        assert_eq!(first.body.transactions, std::slice::from_ref(&transfer));
+        let second = produce(&mut producer, &store).await;
+        assert_eq!(second.header.number, 2);
+        assert!(second.body.transactions.is_empty());
+        assert!(in_pool(&over));
+        assert!(!in_pool(&transfer));
+        assert_valid(genesis, &[first, second]).await;
+    }
+
+    /// While the L1 messages alone take the block past the EIP-7928 item cap, half of them
+    /// wait in the queue for the next block. Each message's call reads the balance of every
+    /// precompile and 130 slots: the gas limit, 600_000, allows the items of one message, and
+    /// not of two.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn l1_messages_past_the_access_list_limit_wait_for_the_next_block() {
+        let mut code = Vec::new();
+        for precompile in (0x01..=0x11).chain([0x100u16]) {
+            let [high, low] = precompile.to_be_bytes();
+            // PUSH2 precompile BALANCE POP
+            code.extend([0x61, high, low, 0x31, 0x50]);
+        }
+        code.extend(reads(1, 130, true));
+        let bridge = (NATIVE_ROLLUP_L2_BRIDGE, account(code, BTreeMap::new()));
+        let genesis = genesis(600_000, vec![bridge], &[]);
+        let (mut producer, store) = producer(&genesis, &[]).await;
+        let message = |sender| L1Message {
+            sender: Address::from_low_u64_be(sender),
+            to: RECIPIENT,
+            nonce: U256::from(sender),
+            value: U256::zero(),
+            gas_limit: 0,
+            data: Bytes::new(),
+            data_hash: H256::zero(),
+        };
+        producer
+            .pending_l1_messages
+            .extend([message(0x1000), message(0x2000)]);
+        assert_eq!(producer.select_l1_messages_for_block().len(), 2);
+
+        let first = produce(&mut producer, &store).await;
+        assert_eq!(first.header.number, 1);
+        assert_eq!(first.body.transactions.len(), 1);
+        let pending: Vec<_> = producer
+            .pending_l1_messages
+            .iter()
+            .map(|m| m.sender)
+            .collect();
+        assert_eq!(pending, [Address::from_low_u64_be(0x2000)]);
+        let second = produce(&mut producer, &store).await;
+        assert_eq!(second.header.number, 2);
+        assert_eq!(second.body.transactions.len(), 1);
+        assert!(producer.pending_l1_messages.is_empty());
+        assert_valid(genesis, &[first, second]).await;
+    }
+
+    /// EIP-7928: the calls that end a block take the access list index after its last
+    /// transaction. The EIP-7002 queue has a withdrawal request here, so the call that dequeues
+    /// it writes the contract's storage after the block's transfer, and a node that executes
+    /// the block finds the same access list. A mempool tx that fails on the block, for a nonce
+    /// ahead of its sender's, leaves the pool with the one included once the block is
+    /// canonical.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn block_that_dequeues_a_withdrawal_request_is_valid() {
+        let chain_id = genesis(0, vec![], &[]).config.chain_id;
+        let transfer = user_tx(chain_id, RECIPIENT, 21_000, 1);
+        let mut nonce_ahead = user_tx(chain_id, RECIPIENT, 21_000, 3);
+        if let Transaction::EIP1559Transaction(tx) = &mut nonce_ahead {
+            tx.nonce = 5;
+        }
+        let txs = [transfer.clone(), nonce_ahead.clone()];
+        let mut genesis = genesis(100_000, vec![], &txs);
+        queue_withdrawal_requests(&mut genesis, 1);
+        let (mut producer, store) = producer(&genesis, &txs).await;
+        let in_pool = |producer: &NativeBlockProducer, tx: &Transaction| {
+            let hash = tx.hash(&NativeCrypto);
+            producer.blockchain.mempool.contains_tx(hash).unwrap()
+        };
+
+        let block = produce(&mut producer, &store).await;
+        assert_eq!(block.header.number, 1);
+        assert_eq!(block.body.transactions, std::slice::from_ref(&transfer));
+        assert!(!in_pool(&producer, &transfer));
+        assert!(!in_pool(&producer, &nonce_ahead));
+        let requests_hash = block.header.requests_hash.expect("a Prague header");
+        assert_ne!(requests_hash, *DEFAULT_REQUESTS_HASH);
+        assert_valid(genesis, &[block]).await;
+    }
+
+    /// A mempool tx that fails on a block the producer then builds again, for the EIP-7928
+    /// item cap, stays in the pool, and the block built again includes it. The relayer sends
+    /// it with nonce 1: it fails on the block with two L1 messages, whose relayer txs take
+    /// nonces 0 and 1, and the access list of that block is past the cap, so the block is built
+    /// again with one message, where nonce 1 is the relayer's next. The gas limit, 600_000,
+    /// allows 300 items. Each message's call reads the balance of every precompile and 115
+    /// slots, and the end of the block dequeues 16 withdrawal requests, 48 slots more.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn transaction_failing_on_a_block_built_again_stays_in_the_pool() {
+        let mut code = Vec::new();
+        for precompile in (0x01..=0x11).chain([0x100u16]) {
+            let [high, low] = precompile.to_be_bytes();
+            // PUSH2 precompile BALANCE POP
+            code.extend([0x61, high, low, 0x31, 0x50]);
+        }
+        code.extend(reads(1, 115, true));
+        let bridge = (NATIVE_ROLLUP_L2_BRIDGE, account(code, BTreeMap::new()));
+        let mut genesis = genesis(600_000, vec![bridge], &[]);
+        queue_withdrawal_requests(&mut genesis, 16);
+        let mut relayer_tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+            chain_id: genesis.config.chain_id,
+            nonce: 1,
+            max_priority_fee_per_gas: 1,
+            max_fee_per_gas: 1_000_000_000_001,
+            gas_limit: 21_000,
+            to: TxKind::Call(RECIPIENT),
+            ..Default::default()
+        });
+        relayer_tx.sign_inplace(&relayer()).await.unwrap();
+        let (mut producer, store) = producer(&genesis, std::slice::from_ref(&relayer_tx)).await;
+        let in_pool = |producer: &NativeBlockProducer| {
+            let hash = relayer_tx.hash(&NativeCrypto);
+            producer.blockchain.mempool.contains_tx(hash).unwrap()
+        };
+        let message = |sender| L1Message {
+            sender: Address::from_low_u64_be(sender),
+            to: RECIPIENT,
+            nonce: U256::from(sender),
+            value: U256::zero(),
+            gas_limit: 0,
+            data: Bytes::new(),
+            data_hash: H256::zero(),
+        };
+        producer
+            .pending_l1_messages
+            .extend([message(0x1000), message(0x2000)]);
+        let messages = producer.select_l1_messages_for_block();
+        assert_eq!(messages.len(), 2);
+
+        // The first build, which the producer discards.
+        let build = producer.build_block(&messages, false).await;
+        assert!(matches!(
+            build,
+            Err(NativeBlockProducerError::Chain(ChainError::InvalidBlock(
+                InvalidBlockError::BlockAccessListSizeExceeded { .. }
+            )))
+        ));
+        assert!(in_pool(&producer));
+
+        let first = produce(&mut producer, &store).await;
+        assert_eq!(first.header.number, 1);
+        assert_eq!(first.body.transactions.len(), 2);
+        assert_eq!(first.body.transactions.get(1), Some(&relayer_tx));
+        assert!(!in_pool(&producer));
+        let pending: Vec<_> = producer
+            .pending_l1_messages
+            .iter()
+            .map(|m| m.sender)
+            .collect();
+        assert_eq!(pending, [Address::from_low_u64_be(0x2000)]);
+        let second = produce(&mut producer, &store).await;
+        assert_eq!(second.header.number, 2);
+        assert_eq!(second.body.transactions.len(), 1);
+        assert!(producer.pending_l1_messages.is_empty());
+        assert_valid(genesis, &[first, second]).await;
     }
 }

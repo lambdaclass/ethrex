@@ -23,7 +23,6 @@ use ethrex_common::types::{
     Transaction, calc_excess_blob_gas, calculate_base_fee_per_gas, compute_receipts_root,
     compute_transactions_root, compute_withdrawals_root,
 };
-use ethrex_common::validation::validate_block_access_list_size;
 use ethrex_common::{Bloom, H256, U256};
 use ethrex_crypto::NativeCrypto;
 use ethrex_storage::{EngineType, Store};
@@ -242,7 +241,10 @@ pub fn run(args: T8nArgs) -> Result<(), T8nError> {
             ..Default::default()
         },
     );
-    let (result, build_rejections, build_block_exception) = blockchain
+    // Block-level validity that only shows post-build, as an access list past the EIP-7928
+    // item cap: reported as `blockException` so fillers can match expected-invalid blocks.
+    // State tests omit it.
+    let (result, build_rejections, block_exception) = blockchain
         .build_payload_t8n(
             Block::new(header, body),
             transactions,
@@ -261,15 +263,136 @@ pub fn run(args: T8nArgs) -> Result<(), T8nError> {
     }
     rejections.sort_by_key(|rejection| rejection.index);
 
-    // Block-level validity that only shows post-build: reported as
-    // `blockException` so fillers can match expected-invalid blocks.
-    let block_exception = build_block_exception.or_else(|| {
-        result.block_access_list.as_ref().and_then(|bal| {
-            validate_block_access_list_size(&result.payload.header, &config, bal)
-                .err()
-                .map(|error| error.to_string())
-        })
-    });
-
     output::write_outputs(&args, &inputs.alloc, &result, &rejections, block_exception)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ethrex_common::Address;
+    use ethrex_common::types::GenesisAccount;
+    use ethrex_common::types::block_access_list::BlockAccessList;
+    use ethrex_rlp::decode::RLPDecode;
+    use serde_json::{Value, json};
+    use std::path::Path;
+
+    /// Runs the t8n on an Amsterdam block whose gas limit, 30_000, allows 15 access list items,
+    /// and whose transaction reads the balance of every precompile: precompiles are warm, so
+    /// its 18 reads cost 100 gas each, and the block goes past the limit with the transaction
+    /// alone. Returns the result JSON.
+    fn run_block_past_the_access_list_limit(state_test: bool) -> Value {
+        let dir = std::env::temp_dir().join(format!(
+            "ethrex-evm-t8n-{}-{state_test}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let contract = Address::from_low_u64_be(0xbead);
+        let mut code = Vec::new();
+        for precompile in (0x01..=0x11).chain([0x100u16]) {
+            let [high, low] = precompile.to_be_bytes();
+            // PUSH2 precompile BALANCE POP
+            code.extend([0x61, high, low, 0x31, 0x50]);
+        }
+        code.push(0x00); // STOP
+        let tx = json!({
+            "type": "0x2",
+            "chainId": "0x1",
+            "nonce": "0x0",
+            "maxPriorityFeePerGas": "0x1",
+            "maxFeePerGas": "0x3b9aca00",
+            "gas": "0x7530",
+            "to": contract,
+            "value": "0x0",
+            "input": "0x",
+            "accessList": [],
+            "v": "0x0",
+            "r": "0x1",
+            "s": "0x1",
+        });
+        let sender = serde_json::from_value::<tx::TxJson>(tx.clone())
+            .map_err(|e| e.to_string())
+            .and_then(|tx| tx::to_ethrex_transaction(&tx))
+            .unwrap()
+            .sender(&NativeCrypto)
+            .unwrap();
+
+        // The system contracts, so that the block's system calls succeed.
+        let genesis = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/genesis/execution-api.json"
+        );
+        let mut alloc = Genesis::try_from(Path::new(genesis)).unwrap().alloc;
+        let account = |code: Vec<u8>, balance| GenesisAccount {
+            code: Bytes::from(code),
+            storage: Default::default(),
+            balance,
+            nonce: 0,
+        };
+        alloc.insert(contract, account(code, U256::zero()));
+        alloc.insert(
+            sender,
+            account(Vec::new(), U256::from(10u64).pow(18.into())),
+        );
+        let env = json!({
+            "currentCoinbase": Address::from_low_u64_be(0xfeed),
+            "currentGasLimit": "0x7530",
+            "currentNumber": "0x1",
+            "currentTimestamp": "0xc",
+            "currentBaseFee": "0x7",
+            "currentExcessBlobGas": "0x0",
+            "parentBeaconBlockRoot": H256::zero(),
+            "slotNumber": "0x1",
+            "withdrawals": [],
+        });
+        let write = |name: &str, value: &Value| {
+            let path = dir.join(name);
+            std::fs::write(&path, value.to_string()).unwrap();
+            path.display().to_string()
+        };
+        let args = T8nArgs {
+            input_alloc: write("alloc.json", &serde_json::to_value(&alloc).unwrap()),
+            input_env: write("env.json", &env),
+            input_txs: write("txs.json", &json!([tx])),
+            input_blob_params: None,
+            output_basedir: dir.join("out"),
+            output_result: "result.json".to_string(),
+            output_alloc: "alloc.json".to_string(),
+            output_body: "txs.rlp".to_string(),
+            fork: "Amsterdam".to_string(),
+            chain_id: 1,
+            reward: 0,
+            state_test,
+        };
+        run(args).unwrap();
+        let result = std::fs::read_to_string(dir.join("out/result.json")).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        serde_json::from_str(&result).unwrap()
+    }
+
+    /// The access list of the block in `result`, and its number of items.
+    fn access_list_items(result: &Value) -> u64 {
+        let encoded = result["blockAccessList"].as_str().unwrap();
+        let encoded = hex::decode(encoded.trim_start_matches("0x")).unwrap();
+        BlockAccessList::decode(&encoded).unwrap().item_count()
+    }
+
+    /// A block past the EIP-7928 item cap has the error of the access list validation as its
+    /// `blockException`, and in a state test, none.
+    #[test]
+    fn block_past_the_access_list_limit_has_a_block_exception_outside_state_tests() {
+        let result = run_block_past_the_access_list_limit(false);
+        assert_eq!(result["receipts"].as_array().unwrap().len(), 1);
+        let items = access_list_items(&result);
+        let expected =
+            format!("Block access list exceeds gas limit, {items} items exceeds limit of 15");
+        assert_eq!(result["blockException"], json!(expected));
+
+        let result = run_block_past_the_access_list_limit(true);
+        assert_eq!(result["receipts"].as_array().unwrap().len(), 1);
+        assert!(access_list_items(&result) > 15);
+        let result = result.as_object().unwrap();
+        assert!(!result.contains_key("blockException"), "{result:?}");
+    }
 }

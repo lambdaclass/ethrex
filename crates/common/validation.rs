@@ -323,7 +323,12 @@ fn validate_block_pre_execution_inner(
     precomputed_rlp_size: BoundRlpSize,
 ) -> Result<(), InvalidBlockError> {
     // Verify initial header validity against parent
-    validate_block_header(&block.header, parent_header, elasticity_multiplier)?;
+    validate_block_header(
+        &block.header,
+        parent_header,
+        chain_config,
+        elasticity_multiplier,
+    )?;
 
     // EIP-4895: a Shanghai+ header commits to withdrawals, an earlier one does not. The
     // engine API's payload versions enforce this for payloads, but a block can also reach
@@ -763,6 +768,104 @@ mod tests {
     use super::*;
     use crate::H256;
     use crate::types::{Block, BlockBody, BlockHeader, ChainConfig, Transaction};
+
+    /// EIP-1559: a block has a base fee from the one that activates London on, and an earlier
+    /// one does not, whatever its parent has. The block that activates London, by the chain
+    /// config's `london_block`, has the initial base fee and twice its parent's gas limit, also
+    /// on a parent with a base fee, as on a custom genesis that sets one.
+    #[test]
+    fn base_fee_follows_the_london_block() {
+        use crate::types::{INITIAL_BASE_FEE, InvalidBlockHeaderError, calculate_base_fee_per_gas};
+        let parent = |base_fee_per_gas| BlockHeader {
+            ommers_hash: *crate::constants::DEFAULT_OMMERS_HASH,
+            gas_limit: 30_000_000,
+            base_fee_per_gas,
+            ..Default::default()
+        };
+        let block = |parent: &BlockHeader, gas_limit, base_fee_per_gas| Block {
+            header: BlockHeader {
+                parent_hash: parent.hash(),
+                ommers_hash: *crate::constants::DEFAULT_OMMERS_HASH,
+                number: 1,
+                timestamp: 12,
+                gas_limit,
+                base_fee_per_gas,
+                ..Default::default()
+            },
+            body: BlockBody::default(),
+        };
+        let validate = |block: &Block, parent: &BlockHeader, london_block| {
+            let config = ChainConfig {
+                london_block,
+                ..Default::default()
+            };
+            validate_block_pre_execution(block, parent, &config, 2)
+        };
+        let has_error = |result, error: InvalidBlockHeaderError| {
+            matches!(
+                result,
+                Err(InvalidBlockError::InvalidHeader(found))
+                    if found.to_string() == error.to_string()
+            )
+        };
+
+        for parent_base_fee in [None, Some(7), Some(INITIAL_BASE_FEE)] {
+            let parent = parent(parent_base_fee);
+            let first_london = block(&parent, 60_000_000, Some(INITIAL_BASE_FEE));
+            let before_london = block(&parent, 30_000_000, None);
+            let case = format!("parent base fee {parent_base_fee:?}");
+            validate(&first_london, &parent, Some(1)).expect(&case);
+            for london_block in [Some(0), Some(1)] {
+                assert!(
+                    has_error(
+                        validate(&before_london, &parent, london_block),
+                        InvalidBlockHeaderError::BaseFeePerGasNotPresent
+                    ),
+                    "{case}"
+                );
+            }
+            for london_block in [None, Some(2)] {
+                validate(&before_london, &parent, london_block).expect(&case);
+                assert!(
+                    has_error(
+                        validate(&first_london, &parent, london_block),
+                        InvalidBlockHeaderError::BaseFeePerGasPresent
+                    ),
+                    "{case}"
+                );
+            }
+            // After the block that activates London, the base fee follows the parent's.
+            match parent_base_fee {
+                Some(parent_base_fee) => {
+                    let base_fee =
+                        calculate_base_fee_per_gas(30_000_000, 30_000_000, 0, parent_base_fee, 2);
+                    let later = block(&parent, 30_000_000, base_fee);
+                    validate(&later, &parent, Some(0)).expect(&case);
+                    assert!(
+                        has_error(
+                            validate(&later, &parent, Some(1)),
+                            InvalidBlockHeaderError::GasLimitTooFarFromParent
+                        ),
+                        "{case}"
+                    );
+                    assert!(
+                        has_error(
+                            validate(&first_london, &parent, Some(0)),
+                            InvalidBlockHeaderError::GasLimitTooFarFromParent
+                        ),
+                        "{case}"
+                    );
+                }
+                None => assert!(
+                    has_error(
+                        validate(&first_london, &parent, Some(0)),
+                        InvalidBlockHeaderError::BaseFeePerGasIncorrect
+                    ),
+                    "{case}"
+                ),
+            }
+        }
+    }
 
     /// Minimal cancun-active ChainConfig: only cancun_time set (= 0), default
     /// blob schedule (max = 6 blobs per block).

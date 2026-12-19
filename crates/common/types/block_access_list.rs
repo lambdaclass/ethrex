@@ -1464,6 +1464,24 @@ impl BlockAccessListRecorder {
         bal
     }
 
+    /// The [`BlockAccessList::item_count`] of the list [`Self::build`] would return now: one per
+    /// touched address, and one per storage slot read or written.
+    pub fn item_count(&self) -> u64 {
+        let written: usize = self.storage_writes.values().map(|slots| slots.len()).sum();
+        let only_read: usize = self
+            .storage_reads
+            .iter()
+            .map(|(address, slots)| match self.storage_writes.get(address) {
+                Some(writes) => slots
+                    .iter()
+                    .filter(|slot| !writes.contains_key(*slot))
+                    .count(),
+                None => slots.len(),
+            })
+            .sum();
+        (self.touched_addresses.len() + written + only_read) as u64
+    }
+
     /// Returns true if the recorder has no recorded data.
     pub fn is_empty(&self) -> bool {
         self.touched_addresses.is_empty()
@@ -2816,6 +2834,50 @@ mod checkpoint_restore_tests {
         assert!(r.balance_changes.contains_key(&addr(99)));
         // current_index rewound to tx 2's start (= tx 2's index).
         assert_eq!(r.current_index, 2);
+    }
+
+    /// The count follows the list through every way a slot moves between its reads and its
+    /// writes: promoted, written back to its first value, reverted, and dropped with a
+    /// rejected transaction.
+    #[test]
+    fn item_count_is_that_of_the_list_built() {
+        let slot = U256::from;
+        let mut r = BlockAccessListRecorder::new();
+        let check = |r: &BlockAccessListRecorder, items| {
+            assert_eq!(r.item_count(), items);
+            assert_eq!(r.clone().build().item_count(), items);
+        };
+        check(&r, 0);
+
+        r.set_block_access_index(1);
+        r.record_touched_address(addr(1));
+        r.record_storage_read(addr(2), slot(1));
+        r.record_storage_read(addr(2), slot(2));
+        check(&r, 4);
+        // A slot read and then written is one item, whichever comes first.
+        r.capture_pre_storage(addr(2), slot(2), slot(0));
+        r.record_storage_write(addr(2), slot(2), slot(5));
+        r.record_storage_write(addr(3), slot(1), slot(5));
+        r.record_storage_read(addr(3), slot(1));
+        check(&r, 6);
+
+        // Written back to its value before the transaction, a slot is a read again.
+        r.set_block_access_index(2);
+        r.capture_pre_storage(addr(2), slot(2), slot(5));
+        r.record_storage_write(addr(2), slot(2), slot(6));
+        r.record_storage_write(addr(2), slot(2), slot(5));
+        check(&r, 6);
+
+        // A reverted call leaves the slots it wrote as reads.
+        r.set_block_access_index(3);
+        let transaction = r.tx_checkpoint();
+        let call = r.checkpoint();
+        r.record_storage_write(addr(4), slot(1), slot(5));
+        check(&r, 8);
+        r.restore(call);
+        check(&r, 8);
+        r.tx_restore(transaction);
+        check(&r, 6);
     }
 
     #[test]

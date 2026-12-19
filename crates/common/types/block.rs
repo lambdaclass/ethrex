@@ -1,6 +1,6 @@
 use super::{
     BASE_FEE_MAX_CHANGE_DENOMINATOR, ChainConfig, Fork, ForkBlobSchedule,
-    GAS_LIMIT_ADJUSTMENT_FACTOR, GAS_LIMIT_MINIMUM, INITIAL_BASE_FEE,
+    GAS_LIMIT_ADJUSTMENT_FACTOR, GAS_LIMIT_MINIMUM, INITIAL_BASE_FEE, MAX_GAS_LIMIT,
 };
 use crate::{
     Address, H256, U256,
@@ -29,6 +29,7 @@ use rkyv::{Archive, Deserialize as RDeserialize, Serialize as RSerialize};
 use serde::{Deserialize, Serialize};
 
 use std::cmp::{Ordering, max};
+use std::ops::RangeInclusive;
 
 pub type BlockNumber = u64;
 pub type BlockHash = H256;
@@ -1164,13 +1165,33 @@ impl RLPDecode for Withdrawal {
     }
 }
 
-// Checks that the gas_limit fits the gas bounds set by its parent block
-fn check_gas_limit(gas_limit: u64, parent_gas_limit: u64) -> bool {
-    let max_adjustment_delta = parent_gas_limit / GAS_LIMIT_ADJUSTMENT_FACTOR;
+/// The gas limits a child of a block with `parent_gas_limit` can have: those from
+/// `GAS_LIMIT_MINIMUM` to `MAX_GAS_LIMIT` that differ from `parent_gas_limit * multiplier` by
+/// less than its `GAS_LIMIT_ADJUSTMENT_FACTOR`th part. `None` if there are none, as for a
+/// `multiplier` of 0.
+///
+/// `multiplier` is 1, but for the block that activates London: EIP-1559 bounds its gas limit by
+/// the parent's times the elasticity multiplier, so that the gas target is not halved.
+pub fn child_gas_limits(parent_gas_limit: u64, multiplier: u64) -> Option<RangeInclusive<u64>> {
+    // An elasticity multiplier of 0 is never valid.
+    if multiplier == 0 {
+        return None;
+    }
+    // In `u128`, since the product can be past `u64::MAX`. The sum below then saturates only
+    // for limits far past `MAX_GAS_LIMIT`.
+    let center = u128::from(parent_gas_limit) * u128::from(multiplier);
+    // The bound is strict, so a center under the factor leaves no gas limit, not even itself.
+    let max_change = (center / u128::from(GAS_LIMIT_ADJUSTMENT_FACTOR)).checked_sub(1)?;
+    let lowest = (center - max_change).max(GAS_LIMIT_MINIMUM.into());
+    let highest = center.saturating_add(max_change).min(MAX_GAS_LIMIT.into());
+    let (lowest, highest) = (lowest.try_into().ok()?, highest.try_into().ok()?);
+    (lowest <= highest).then_some(lowest..=highest)
+}
 
-    gas_limit < parent_gas_limit + max_adjustment_delta
-        && gas_limit > parent_gas_limit - max_adjustment_delta
-        && gas_limit >= GAS_LIMIT_MINIMUM
+/// Whether a block with `parent_gas_limit` can have a child with `gas_limit`, the block that
+/// activates London aside; see [`child_gas_limits`].
+pub fn check_gas_limit(gas_limit: u64, parent_gas_limit: u64) -> bool {
+    child_gas_limits(parent_gas_limit, 1).is_some_and(|limits| limits.contains(&gas_limit))
 }
 
 /// Calculates the base fee per blob gas for the current block based on
@@ -1294,7 +1315,10 @@ pub enum FakeExponentialError {
 }
 
 // Calculates the base fee for the current block based on its gas_limit and parent's gas and fee
-// Returns None if the block gas limit is not valid in relation to its parent's gas limit
+// Returns None if the block gas limit is not valid in relation to its parent's gas limit, or if
+// the elasticity multiplier is 0 or larger than the parent's gas limit, which leaves the parent
+// without a gas target. The block that activates London does not use it: EIP-1559 gives that
+// one the initial base fee, and takes the parent's gas limit as the parent's gas target.
 pub fn calculate_base_fee_per_gas(
     block_gas_limit: u64,
     parent_gas_limit: u64,
@@ -1302,13 +1326,14 @@ pub fn calculate_base_fee_per_gas(
     parent_base_fee_per_gas: u64,
     elasticity_multiplier: u64,
 ) -> Option<u64> {
-    // Check gas limit, if the check passes we can also rest assured that none of the
-    // following divisions will have zero as a divider
     if !check_gas_limit(block_gas_limit, parent_gas_limit) {
         return None;
     }
 
-    let parent_gas_target = parent_gas_limit / elasticity_multiplier;
+    // The divisions below are by the target, so it cannot be 0
+    let parent_gas_target = parent_gas_limit
+        .checked_div(elasticity_multiplier)
+        .filter(|target| *target != 0)?;
 
     match parent_gas_used.cmp(&parent_gas_target) {
         Ordering::Equal => Some(parent_base_fee_per_gas),
@@ -1350,6 +1375,10 @@ pub enum InvalidBlockHeaderError {
     GasLimitTooFarFromParent,
     #[error("Base fee per gas is incorrect")]
     BaseFeePerGasIncorrect,
+    #[error("Base fee per gas is not present in a block from London on")]
+    BaseFeePerGasNotPresent,
+    #[error("Base fee per gas is present in a block before London")]
+    BaseFeePerGasPresent,
     #[error("Timestamp is not greater than parent timestamp")]
     TimestampNotGreaterThanParent,
     #[error("Block number is not one greater than parent number")]
@@ -1411,28 +1440,57 @@ pub enum InvalidBlockBodyError {
 }
 
 /// Validates that the header fields are correct in reference to the parent_header
+///
+/// The chain config tells, by block number, whether the header is before London, the block
+/// that activates it, or a later one.
 pub fn validate_block_header(
     header: &BlockHeader,
     parent_header: &BlockHeader,
+    chain_config: &ChainConfig,
     elasticity_multiplier: u64,
 ) -> Result<(), InvalidBlockHeaderError> {
     if header.gas_used > header.gas_limit {
         return Err(InvalidBlockHeaderError::GasUsedGreaterThanGasLimit);
     }
 
-    let expected_base_fee_per_gas = if let Some(base_fee) = calculate_base_fee_per_gas(
-        header.gas_limit,
-        parent_header.gas_limit,
-        parent_header.gas_used,
-        parent_header.base_fee_per_gas.unwrap_or(INITIAL_BASE_FEE),
-        elasticity_multiplier,
-    ) {
-        base_fee
-    } else {
-        return Err(InvalidBlockHeaderError::GasLimitTooFarFromParent);
-    };
+    // EIP-1559: a header has a base fee from the block that activates London on, and an earlier
+    // one does not.
+    let is_london = chain_config.is_london_activated(header.number);
+    match (is_london, header.base_fee_per_gas) {
+        (true, None) => return Err(InvalidBlockHeaderError::BaseFeePerGasNotPresent),
+        (false, Some(_)) => return Err(InvalidBlockHeaderError::BaseFeePerGasPresent),
+        _ => {}
+    }
 
-    if expected_base_fee_per_gas != header.base_fee_per_gas.unwrap_or(INITIAL_BASE_FEE) {
+    // `None` if the gas limit is not valid.
+    let expected_base_fee_per_gas = if chain_config.london_block == Some(header.number) {
+        // EIP-1559: the block that activates London has the initial base fee, whatever its
+        // parent has, and its gas limit is bounded by the parent's times the elasticity
+        // multiplier, as the parent's gas target is its gas limit.
+        child_gas_limits(parent_header.gas_limit, elasticity_multiplier)
+            .is_some_and(|limits| limits.contains(&header.gas_limit))
+            .then_some(Some(INITIAL_BASE_FEE))
+    } else if is_london {
+        // The parent is from London on too, so it has a base fee. Without it, there is no
+        // base fee the header could have.
+        let Some(parent_base_fee_per_gas) = parent_header.base_fee_per_gas else {
+            return Err(InvalidBlockHeaderError::BaseFeePerGasIncorrect);
+        };
+        calculate_base_fee_per_gas(
+            header.gas_limit,
+            parent_header.gas_limit,
+            parent_header.gas_used,
+            parent_base_fee_per_gas,
+            elasticity_multiplier,
+        )
+        .map(Some)
+    } else {
+        // Before London only the gas limit is checked, whatever base fee the parent has.
+        check_gas_limit(header.gas_limit, parent_header.gas_limit).then_some(None)
+    }
+    .ok_or(InvalidBlockHeaderError::GasLimitTooFarFromParent)?;
+
+    if expected_base_fee_per_gas != header.base_fee_per_gas {
         return Err(InvalidBlockHeaderError::BaseFeePerGasIncorrect);
     }
 
@@ -1690,7 +1748,9 @@ pub fn calc_excess_blob_gas(parent: &BlockHeader, schedule: ForkBlobSchedule, fo
 mod test {
     use super::*;
     use crate::constants::EMPTY_KECCAK_HASH;
-    use crate::types::{BLOB_BASE_FEE_UPDATE_FRACTION, ELASTICITY_MULTIPLIER, INITIAL_BASE_FEE};
+    use crate::types::{
+        BLOB_BASE_FEE_UPDATE_FRACTION, ELASTICITY_MULTIPLIER, INITIAL_BASE_FEE, MAX_GAS_LIMIT,
+    };
     use ethereum_types::H160;
     use hex_literal::hex;
     use std::str::FromStr;
@@ -1810,9 +1870,354 @@ mod test {
             requests_hash: Some(*EMPTY_KECCAK_HASH),
             ..Default::default()
         };
-        assert!(validate_block_header(&block, &parent_block, ELASTICITY_MULTIPLIER).is_ok());
+        let config = london_from(0);
+        assert!(
+            validate_block_header(&block, &parent_block, &config, ELASTICITY_MULTIPLIER).is_ok()
+        );
         assert_eq!(parent_block.encode_to_vec().len(), parent_block.length());
         assert_eq!(block.encode_to_vec().len(), block.length());
+    }
+
+    /// A chain config that activates London at `block`.
+    fn london_from(block: u64) -> ChainConfig {
+        ChainConfig {
+            london_block: Some(block),
+            ..Default::default()
+        }
+    }
+
+    /// EIP-1559: the block that activates London, block 1 here, has the initial base fee
+    /// whatever its parent used, and a gas limit bounded by twice its parent's, also on a
+    /// parent with a base fee, as a custom genesis can have.
+    #[test]
+    fn first_london_block_has_the_initial_base_fee_and_twice_the_gas_limit_bound() {
+        let cases = [0, 15_000_000, 30_000_000]
+            .into_iter()
+            .flat_map(|used| [None, Some(7), Some(INITIAL_BASE_FEE)].map(|fee| (used, fee)));
+        for (parent_gas_used, parent_base_fee) in cases {
+            let parent = BlockHeader {
+                ommers_hash: *DEFAULT_OMMERS_HASH,
+                gas_limit: 30_000_000,
+                gas_used: parent_gas_used,
+                base_fee_per_gas: parent_base_fee,
+                ..Default::default()
+            };
+            let validate = |gas_limit, base_fee_per_gas| {
+                let header = BlockHeader {
+                    parent_hash: parent.hash(),
+                    ommers_hash: *DEFAULT_OMMERS_HASH,
+                    number: 1,
+                    timestamp: 1,
+                    gas_limit,
+                    base_fee_per_gas: Some(base_fee_per_gas),
+                    ..Default::default()
+                };
+                validate_block_header(&header, &parent, &london_from(1), ELASTICITY_MULTIPLIER)
+            };
+            let case = format!("used {parent_gas_used}, parent base fee {parent_base_fee:?}");
+            // Within 60_000_000 / 1024 = 58_593 of 60_000_000, not of 30_000_000.
+            for gas_limit in [60_000_000, 59_941_408, 60_058_592] {
+                assert!(
+                    validate(gas_limit, INITIAL_BASE_FEE).is_ok(),
+                    "{case}, limit {gas_limit}"
+                );
+            }
+            for gas_limit in [30_000_000, 59_941_407, 60_058_593] {
+                assert!(
+                    matches!(
+                        validate(gas_limit, INITIAL_BASE_FEE),
+                        Err(InvalidBlockHeaderError::GasLimitTooFarFromParent)
+                    ),
+                    "{case}, limit {gas_limit}"
+                );
+            }
+            // Among them the base fees that the parent's use would give a later block.
+            let from_parent = parent_base_fee.map(|parent_base_fee| {
+                calculate_base_fee_per_gas(
+                    30_000_000,
+                    30_000_000,
+                    parent_gas_used,
+                    parent_base_fee,
+                    ELASTICITY_MULTIPLIER,
+                )
+                .expect("a base fee")
+            });
+            let wrong = [875_000_000, 1_125_000_000, INITIAL_BASE_FEE + 1]
+                .into_iter()
+                .chain(from_parent)
+                .filter(|fee| *fee != INITIAL_BASE_FEE);
+            for base_fee_per_gas in wrong {
+                assert!(
+                    matches!(
+                        validate(60_000_000, base_fee_per_gas),
+                        Err(InvalidBlockHeaderError::BaseFeePerGasIncorrect)
+                    ),
+                    "{case}, base fee {base_fee_per_gas}"
+                );
+            }
+        }
+    }
+
+    /// The bounds of a child's gas limit hold for every pair of values, also where the
+    /// parent's gas limit plus or minus its delta is out of range.
+    #[test]
+    fn check_gas_limit_is_defined_for_every_pair() {
+        let max = MAX_GAS_LIMIT;
+        let max_delta = max / GAS_LIMIT_ADJUSTMENT_FACTOR;
+        // The highest parent with a valid child: `highest - (highest / 1024 - 1)` is `max`.
+        let highest = 9_232_388_040_800_870_406;
+        for (gas_limit, parent_gas_limit, valid) in [
+            (max, max, true),
+            (max - max_delta + 1, max, true),
+            (max - max_delta, max, false),
+            (max, max - 1, true),
+            // Never over the maximum gas limit, 2^63 - 1.
+            (max + 1, max, false),
+            (u64::MAX, max, false),
+            (u64::MAX, u64::MAX, false),
+            // A parent over it has children only if it can come down to it.
+            (max, highest, true),
+            (max - 1, highest, false),
+            (max, highest + 1, false),
+            (max, u64::MAX, false),
+            (0, max, false),
+            (max, 0, false),
+            (0, 0, false),
+            // A parent under the adjustment factor has no valid child.
+            (1_023, 1_023, false),
+            (5_000, 1_023, false),
+            // Nor one too far under the minimum to reach it.
+            (5_000, 4_996, false),
+            (5_000, 4_997, true),
+            (4_999, 5_000, false),
+            (5_000, 5_000, true),
+        ] {
+            assert_eq!(
+                check_gas_limit(gas_limit, parent_gas_limit),
+                valid,
+                "limit {gas_limit}, parent {parent_gas_limit}"
+            );
+        }
+    }
+
+    /// The first London block takes twice its parent's gas limit, which the maximum gas limit
+    /// caps too: past half of it, a parent has no valid first London block.
+    #[test]
+    fn first_london_block_gas_limit_is_at_most_the_maximum() {
+        let max = MAX_GAS_LIMIT;
+        // The parent's gas limit, and the gas limits of the first London block on it, valid or
+        // not.
+        let cases = [
+            (
+                max / 2,
+                vec![max - 1, max],
+                vec![max + 1, 1 << 63, u64::MAX],
+            ),
+            (max, vec![], vec![max, max - 1, 1 << 63, u64::MAX]),
+            (u64::MAX, vec![], vec![max, 1 << 63, u64::MAX]),
+        ];
+        for (parent_gas_limit, valid, invalid) in cases {
+            let parent = BlockHeader {
+                ommers_hash: *DEFAULT_OMMERS_HASH,
+                gas_limit: parent_gas_limit,
+                ..Default::default()
+            };
+            let validate = |gas_limit| {
+                let header = BlockHeader {
+                    parent_hash: parent.hash(),
+                    ommers_hash: *DEFAULT_OMMERS_HASH,
+                    number: 1,
+                    timestamp: 1,
+                    gas_limit,
+                    base_fee_per_gas: Some(INITIAL_BASE_FEE),
+                    ..Default::default()
+                };
+                validate_block_header(&header, &parent, &london_from(1), ELASTICITY_MULTIPLIER)
+            };
+            for gas_limit in valid {
+                assert!(
+                    validate(gas_limit).is_ok(),
+                    "parent {parent_gas_limit}, limit {gas_limit}"
+                );
+            }
+            for gas_limit in invalid {
+                assert!(
+                    matches!(
+                        validate(gas_limit),
+                        Err(InvalidBlockHeaderError::GasLimitTooFarFromParent)
+                    ),
+                    "parent {parent_gas_limit}, limit {gas_limit}"
+                );
+            }
+        }
+        assert_eq!(
+            child_gas_limits(max / 2, 2),
+            Some(max - 1 - 9_007_199_254_740_990..=max)
+        );
+        assert_eq!(child_gas_limits(max, 2), None);
+        assert_eq!(child_gas_limits(u64::MAX, u64::MAX), None);
+    }
+
+    /// An elasticity multiplier of 0, or one past the parent's gas limit, leaves the parent
+    /// without a gas target, and there is no base fee for its child after London.
+    #[test]
+    fn no_base_fee_without_a_gas_target() {
+        for parent_gas_used in [0, 1, 15_000_000, 30_000_000] {
+            for elasticity_multiplier in [0, 30_000_001, u64::MAX] {
+                let base_fee = calculate_base_fee_per_gas(
+                    30_000_000,
+                    30_000_000,
+                    parent_gas_used,
+                    INITIAL_BASE_FEE,
+                    elasticity_multiplier,
+                );
+                assert_eq!(
+                    base_fee, None,
+                    "used {parent_gas_used}, multiplier {elasticity_multiplier}"
+                );
+            }
+        }
+        for parent_gas_limit in [0, 5_000, 30_000_000, MAX_GAS_LIMIT, u64::MAX] {
+            assert_eq!(child_gas_limits(parent_gas_limit, 0), None);
+        }
+        let header = |gas_limit, base_fee_per_gas| BlockHeader {
+            ommers_hash: *DEFAULT_OMMERS_HASH,
+            gas_limit,
+            base_fee_per_gas,
+            ..Default::default()
+        };
+        let validate = |parent_base_fee, london_block, gas_limit, elasticity_multiplier| {
+            let parent = header(5_000, parent_base_fee);
+            let child = BlockHeader {
+                parent_hash: parent.hash(),
+                number: 1,
+                timestamp: 1,
+                ..header(gas_limit, Some(INITIAL_BASE_FEE))
+            };
+            validate_block_header(
+                &child,
+                &parent,
+                &london_from(london_block),
+                elasticity_multiplier,
+            )
+        };
+        let too_far = |result| {
+            matches!(
+                result,
+                Err(InvalidBlockHeaderError::GasLimitTooFarFromParent)
+            )
+        };
+        // A multiplier of 0 leaves no gas limit for the block that activates London, block 1
+        // when London is from 1, and no gas target after it.
+        for (parent_base_fee, london_block) in [(None, 1), (Some(INITIAL_BASE_FEE), 1)] {
+            for gas_limit in [0, 5_000, 10_000] {
+                assert!(too_far(validate(
+                    parent_base_fee,
+                    london_block,
+                    gas_limit,
+                    0
+                )));
+            }
+        }
+        assert!(too_far(validate(Some(INITIAL_BASE_FEE), 0, 5_000, 0)));
+        // EIP-1559 takes the parent's gas limit as its gas target on the block that activates
+        // London, so a multiplier past it is valid there: a parent with 5_000 gas and a
+        // multiplier of 5_001 have the gas limits around 25_005_000 as children. After London
+        // the same parent has a gas target of 5_000 / 5_001 = 0, and no child.
+        let first_london_limits = child_gas_limits(5_000, 5_001).expect("gas limits");
+        assert_eq!(first_london_limits, 24_980_583..=25_029_417);
+        for gas_limit in [24_980_583, 25_005_000, 25_029_417] {
+            validate(None, 1, gas_limit, 5_001).expect("valid block activating London");
+        }
+        for gas_limit in [5_000, 24_980_582, 25_029_418] {
+            assert!(too_far(validate(None, 1, gas_limit, 5_001)));
+        }
+        for gas_limit in [5_000, 25_005_000] {
+            assert!(too_far(validate(
+                Some(INITIAL_BASE_FEE),
+                0,
+                gas_limit,
+                5_001
+            )));
+        }
+    }
+
+    /// A header before London has no base fee, whatever its parent has, and only its gas limit
+    /// is checked. One from London on has a base fee, and so does its parent but for the
+    /// block that activates London.
+    #[test]
+    fn base_fee_presence_follows_the_london_block() {
+        let parent = |gas_used, base_fee_per_gas| BlockHeader {
+            ommers_hash: *DEFAULT_OMMERS_HASH,
+            gas_limit: 30_000_000,
+            gas_used,
+            base_fee_per_gas,
+            ..Default::default()
+        };
+        let child = |parent: &BlockHeader, gas_limit, base_fee_per_gas| BlockHeader {
+            parent_hash: parent.hash(),
+            ommers_hash: *DEFAULT_OMMERS_HASH,
+            number: 1,
+            timestamp: 1,
+            gas_limit,
+            base_fee_per_gas,
+            ..Default::default()
+        };
+        let before_london = [
+            ChainConfig::default(),
+            london_from(2),
+            london_from(u64::MAX),
+        ];
+        for gas_used in [0, 15_000_000, 30_000_000] {
+            for parent_base_fee in [None, Some(7), Some(INITIAL_BASE_FEE)] {
+                let parent = parent(gas_used, parent_base_fee);
+                for config in &before_london {
+                    let validate = |gas_limit, base_fee_per_gas| {
+                        let child = child(&parent, gas_limit, base_fee_per_gas);
+                        validate_block_header(&child, &parent, config, ELASTICITY_MULTIPLIER)
+                    };
+                    for gas_limit in [30_000_000, 30_029_295, 29_970_705] {
+                        validate(gas_limit, None).expect("valid header before London");
+                    }
+                    for gas_limit in [30_029_296, 29_970_704, 60_000_000] {
+                        assert!(matches!(
+                            validate(gas_limit, None),
+                            Err(InvalidBlockHeaderError::GasLimitTooFarFromParent)
+                        ));
+                    }
+                    assert!(matches!(
+                        validate(30_000_000, Some(INITIAL_BASE_FEE)),
+                        Err(InvalidBlockHeaderError::BaseFeePerGasPresent)
+                    ));
+                }
+                for london_block in [0, 1] {
+                    let config = london_from(london_block);
+                    assert!(matches!(
+                        validate_block_header(
+                            &child(&parent, 30_000_000, None),
+                            &parent,
+                            &config,
+                            ELASTICITY_MULTIPLIER
+                        ),
+                        Err(InvalidBlockHeaderError::BaseFeePerGasNotPresent)
+                    ));
+                }
+            }
+            // After the block that activates London, a parent without a base fee leaves none for
+            // its child.
+            let parent = parent(gas_used, None);
+            for base_fee_per_gas in [INITIAL_BASE_FEE, 875_000_000, 1_125_000_000] {
+                assert!(matches!(
+                    validate_block_header(
+                        &child(&parent, 30_000_000, Some(base_fee_per_gas)),
+                        &parent,
+                        &london_from(0),
+                        ELASTICITY_MULTIPLIER
+                    ),
+                    Err(InvalidBlockHeaderError::BaseFeePerGasIncorrect)
+                ));
+            }
+        }
     }
 
     #[test]
