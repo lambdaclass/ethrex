@@ -21,9 +21,10 @@ set -euo pipefail
 # target directory are never touched. The registry and the patches are read from
 # that worktree, so the matrix checks exactly what HEAD commits:
 #
-#   1. Registry: the patches in `planted/hegota/` and the mutations the invariants
-#      declare are the same set, one patch per invariant, and every header matches
-#      its invariant. Any difference is an error, whatever patches are selected.
+#   1. Registry: no invariant ID is declared twice, the patches in
+#      `planted/hegota/` and the mutations the invariants declare are the same
+#      set, one patch per invariant, and every header matches its invariant. Any
+#      difference is an error, whatever patches are selected.
 #   2. Control: every registered test passes, by name, in each of its profiles.
 #   3. Each patch is applied, the named test is compiled and run alone, and the
 #      patch is reverted. KILLED requires the exit status of a failed test run,
@@ -68,12 +69,17 @@ with open(invariants_path, "rb") as f:
     data = tomllib.load(f)
 
 seen = {}
+ids = set()
 registry = []
 declared = {}
 for inv in data["invariant"]:
+    iid = inv["id"]
+    if iid in ids:
+        errors.append(f"{iid}: declared twice")
+        continue
+    ids.add(iid)
     if inv["package"] != package:
         continue
-    iid = inv["id"]
     target, function = inv["test"].split("::")
     if seen.setdefault(function, target) != target:
         errors.append(f"test function {function} is registered under two targets")
@@ -228,6 +234,30 @@ TOML
     expect_registry ok "a matching registry"
     [[ "$(wc -l <"$dir/m" | tr -d ' ')" == 1 && "$(wc -l <"$dir/r" | tr -d ' ')" == 3 ]] ||
         die "self-test: the registry lists the wrong entries"
+    cp "$dir/invariants.toml" "$dir/invariants.ok"
+    cat >>"$dir/invariants.toml" <<'TOML'
+
+[[invariant]]
+id = "AAA-001"
+package = "ethrex-soundness-hegota"
+test = "alpha::kills_again"
+profiles = ["tco"]
+mutation = "planted/hegota/AAA-001.patch"
+diagnostic = "AAA-001"
+TOML
+    expect_registry "AAA-001: declared twice" "a mutation's invariant ID declared twice"
+    cp "$dir/invariants.ok" "$dir/invariants.toml"
+    cat >>"$dir/invariants.toml" <<'TOML'
+
+[[invariant]]
+id = "AAA-002"
+package = "ethrex-soundness-hegota"
+test = "alpha::no_mutation_again"
+profiles = ["tco"]
+TOML
+    expect_registry "AAA-002: declared twice" "an invariant ID without a mutation declared twice"
+    mv "$dir/invariants.ok" "$dir/invariants.toml"
+    expect_registry ok "the registry restored"
     touch "$dir/hegota/AAA-009.patch"
     expect_registry "AAA-009.patch: no invariant declares it" "a stray patch"
     rm "$dir/hegota/AAA-009.patch" "$dir/hegota/AAA-001.patch"
