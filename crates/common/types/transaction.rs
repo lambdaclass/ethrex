@@ -1144,7 +1144,10 @@ impl Transaction {
     }
 
     /// Returns a reference to the `cached_canonical` cell for non-legacy
-    /// transaction types, or `None` for legacy transactions.
+    /// transaction types, or `None` for legacy transactions and for a frame
+    /// transaction with a malformed proof claim. Such a transaction's encoding is
+    /// never cached, so no bytes encoded with the malformed claim outlive its
+    /// repair.
     fn cached_canonical_cell(&self) -> Option<&OnceCell<Vec<u8>>> {
         match self {
             Transaction::LegacyTransaction(_) => None,
@@ -1154,7 +1157,9 @@ impl Transaction {
             Transaction::EIP7702Transaction(t) => Some(&t.cached_canonical),
             Transaction::PrivilegedL2Transaction(t) => Some(&t.cached_canonical),
             Transaction::FeeTokenTransaction(t) => Some(&t.cached_canonical),
-            Transaction::FrameTransaction(t) => Some(&t.cached_canonical),
+            Transaction::FrameTransaction(t) => {
+                t.check_claims().is_ok().then_some(&t.cached_canonical)
+            }
         }
     }
 }
@@ -2355,9 +2360,10 @@ impl Transaction {
                 // no EIP-8141 hash. Decoding rejects such a frame, so only a
                 // transaction built in memory reaches here; it takes the hash of
                 // its encoding, whose preimage is a 7-item list and so never
-                // equals the 2-item preimage of a valid identifying hash. That
-                // hash is never cached (see `hash`), and `try_hash` reports the
-                // claim's error instead.
+                // equals the 2-item preimage of a valid identifying hash. Neither
+                // that hash nor the encoding is cached (see `hash` and
+                // `cached_canonical_cell`), and `try_hash` reports the claim's
+                // error instead.
             }
             _ => {}
         }
@@ -2750,8 +2756,9 @@ impl Transaction {
         }
         // A frame transaction without an EIP-8141 hash gets the hash of its encoding,
         // which is not cached: it is no identity, and must not outlive a repaired claim.
+        // The claims are checked even when a hash is cached, so a claim made malformed
+        // after hashing never answers the identity it had before.
         if let Transaction::FrameTransaction(tx) = self
-            && tx.inner_hash.get().is_none()
             && tx.check_claims().is_err()
         {
             return self.compute_hash(crypto);
@@ -8574,6 +8581,60 @@ mod tests {
             })
         );
         assert_eq!(tx.frames[0].data, Bytes::from(vec![32u8, 32]));
+    }
+
+    #[test]
+    fn a_malformed_claim_caches_no_hash_or_encoding_and_hides_a_cached_hash() {
+        let malformed_claim = Bytes::from(vec![32u8, 32]);
+        let error = ProofClaimError::Truncated {
+            claim_length: 66,
+            data_length: 2,
+        };
+        let fresh_encoding = |tx: &Transaction| {
+            let mut buf = Vec::new();
+            tx.encode_canonical(&mut buf);
+            buf
+        };
+
+        // Nothing cached: hashing, encoding and borrowing the encoding of a
+        // transaction with a malformed claim leave both cells empty.
+        let mut tx = make_test_frame_tx_with_proof();
+        tx.frames[0].data = malformed_claim.clone();
+        let as_tx = Transaction::FrameTransaction(tx);
+        let encoding = fresh_encoding(&as_tx);
+        assert_eq!(as_tx.hash(&NativeCrypto), keccak(&encoding));
+        assert_eq!(as_tx.try_hash(&NativeCrypto), Err(error));
+        assert_eq!(as_tx.encode_canonical_to_vec(), encoding);
+        assert!(as_tx.with_canonical_bytes(|bytes| bytes == encoding.as_slice()));
+        let Transaction::FrameTransaction(tx) = &as_tx else {
+            unreachable!("a frame transaction")
+        };
+        assert!(
+            tx.inner_hash.get().is_none(),
+            "the fallback hash was cached"
+        );
+        assert!(
+            tx.cached_canonical.get().is_none(),
+            "the malformed encoding was cached"
+        );
+
+        // Cached while valid: a claim made malformed afterwards answers neither
+        // the cached identity nor the cached encoding.
+        let mut as_tx = Transaction::FrameTransaction(make_test_frame_tx_with_proof());
+        let hash = as_tx.hash(&NativeCrypto);
+        let valid_encoding = as_tx.encode_canonical_to_vec();
+        let Transaction::FrameTransaction(tx) = &mut as_tx else {
+            unreachable!("a frame transaction")
+        };
+        assert_eq!(tx.inner_hash.get(), Some(&hash));
+        assert_eq!(tx.cached_canonical.get(), Some(&valid_encoding));
+        tx.frames[0].data = malformed_claim;
+        let encoding = fresh_encoding(&as_tx);
+        assert_ne!(encoding, valid_encoding);
+        assert_eq!(as_tx.try_hash(&NativeCrypto), Err(error));
+        assert_eq!(as_tx.hash(&NativeCrypto), keccak(&encoding));
+        assert_ne!(as_tx.hash(&NativeCrypto), hash);
+        assert_eq!(as_tx.encode_canonical_to_vec(), encoding);
     }
 
     #[test]
