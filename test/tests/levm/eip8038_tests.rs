@@ -126,8 +126,8 @@ fn access_list_tx(access_list: Vec<(Address, Vec<H256>)>) -> Transaction {
     Transaction::EIP1559Transaction(EIP1559Transaction {
         chain_id: 1,
         nonce: 0,
-        max_priority_fee_per_gas: 0,
-        max_fee_per_gas: 0,
+        max_priority_fee_per_gas: U256::from(0u64),
+        max_fee_per_gas: U256::from(0u64),
         gas_limit: 1_000_000,
         to: TxKind::Call(Address::from_low_u64_be(0xBEEF)),
         value: U256::zero(),
@@ -323,8 +323,8 @@ fn sstore_tx() -> Transaction {
     Transaction::EIP1559Transaction(EIP1559Transaction {
         chain_id: 1,
         nonce: 0,
-        max_priority_fee_per_gas: 0,
-        max_fee_per_gas: 0,
+        max_priority_fee_per_gas: U256::from(0u64),
+        max_fee_per_gas: U256::from(0u64),
         gas_limit: 1_000_000,
         to: TxKind::Call(CONTRACT),
         value: U256::zero(),
@@ -736,8 +736,8 @@ fn test_sstore_stipend_sentry_amsterdam_no_bal_read_on_oog() {
     let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
         chain_id: 1,
         nonce: 0,
-        max_priority_fee_per_gas: 0,
-        max_fee_per_gas: 0,
+        max_priority_fee_per_gas: U256::from(0u64),
+        max_fee_per_gas: U256::from(0u64),
         gas_limit,
         to: TxKind::Call(CONTRACT),
         value: U256::zero(),

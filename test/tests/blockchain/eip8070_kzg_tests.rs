@@ -169,8 +169,8 @@ mod eip8070_kzg {
         // Build the matching EIP-4844 tx with the correct versioned hash.
         let eip4844_tx = EIP4844Transaction {
             nonce: 0,
-            max_priority_fee_per_gas: 0,
-            max_fee_per_gas: 0,
+            max_priority_fee_per_gas: 0.into(),
+            max_fee_per_gas: 0.into(),
             max_fee_per_blob_gas: 0.into(),
             gas: 21_000,
             to: ethrex_common::Address::from_low_u64_be(1),

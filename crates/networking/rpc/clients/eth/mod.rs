@@ -136,7 +136,9 @@ pub fn estimate_gas_call_object(transaction: GenericTransaction) -> Result<Value
     // Send the one that gives a non-zero price. The server computes
     // min(tip + basefee, max_fee_per_gas), so a zero or missing cap means zero whatever
     // the tip is, and gas_price is the better choice then.
-    let has_fee_cap = transaction.max_fee_per_gas.is_some_and(|cap| cap != 0);
+    let has_fee_cap = transaction
+        .max_fee_per_gas
+        .is_some_and(|cap| !cap.is_zero());
     if let Value::Object(ref mut map) = data {
         if !has_fee_cap && !transaction.gas_price.is_zero() {
             map.insert(
@@ -724,8 +726,8 @@ mod estimate_gas_call_object_tests {
         GenericTransaction {
             to: TxKind::Create,
             from: Address::repeat_byte(0xaa),
-            max_fee_per_gas: Some(2_000_000_000),
-            max_priority_fee_per_gas: Some(1_000_000_000),
+            max_fee_per_gas: Some(U256::from(2_000_000_000u64)),
+            max_priority_fee_per_gas: Some(U256::from(1_000_000_000u64)),
             ..Default::default()
         }
     }
@@ -816,8 +818,8 @@ mod estimate_gas_call_object_tests {
             for tip in [None, Some(0), Some(1_000_000_000)] {
                 for gas_price in [U256::zero(), U256::from(7u64)] {
                     let data = estimate_gas_call_object(GenericTransaction {
-                        max_fee_per_gas: cap,
-                        max_priority_fee_per_gas: tip,
+                        max_fee_per_gas: cap.map(U256::from),
+                        max_priority_fee_per_gas: tip.map(U256::from),
                         gas_price,
                         ..eip1559_tx()
                     })
@@ -840,7 +842,7 @@ mod estimate_gas_call_object_tests {
     #[test]
     fn an_unusable_cap_yields_to_a_usable_gas_price() {
         let zero_cap = GenericTransaction {
-            max_fee_per_gas: Some(0),
+            max_fee_per_gas: Some(U256::zero()),
             gas_price: U256::from(7u64),
             ..eip1559_tx()
         };

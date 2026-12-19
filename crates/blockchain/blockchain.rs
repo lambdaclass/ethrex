@@ -12159,7 +12159,7 @@ impl Blockchain {
         }
 
         // Check priority fee is less or equal than gas fee gap
-        if tx.max_priority_fee().unwrap_or(0) > tx.max_fee_per_gas().unwrap_or(0) {
+        if tx.max_priority_fee().unwrap_or_default() > tx.max_fee_per_gas().unwrap_or_default() {
             return Err(MempoolError::TxTipAboveFeeCapError);
         }
 
@@ -18220,8 +18220,8 @@ mod tests {
                     let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
                         chain_id,
                         nonce: 0,
-                        max_priority_fee_per_gas: 1,
-                        max_fee_per_gas: 20_000_000_000,
+                        max_priority_fee_per_gas: U256::from(1u64),
+                        max_fee_per_gas: U256::from(20_000_000_000u64),
                         gas_limit: 500_000,
                         to: to.clone(),
                         value,
@@ -18601,8 +18601,8 @@ mod tests {
                 let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
                     chain_id: 1,
                     nonce: 0,
-                    max_priority_fee_per_gas: 1,
-                    max_fee_per_gas: 1_000_000_000_000,
+                    max_priority_fee_per_gas: U256::from(1u64),
+                    max_fee_per_gas: U256::from(1_000_000_000_000u64),
                     gas_limit: 200_000,
                     to: TxKind::Call(to),
                     value,
@@ -26485,7 +26485,7 @@ mod fcu_pool_maintenance_tests {
         Transaction::EIP1559Transaction(EIP1559Transaction {
             chain_id: 1,
             nonce,
-            max_fee_per_gas: 10,
+            max_fee_per_gas: U256::from(10u64),
             gas_limit: 21_000,
             to: TxKind::Call(Address::repeat_byte(1)),
             ..Default::default()

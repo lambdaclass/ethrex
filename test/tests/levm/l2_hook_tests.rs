@@ -257,8 +257,8 @@ fn fee_token_storage_rolled_back_on_validation_failure() {
         value: U256::zero(),
         data: Bytes::new(),
         gas_limit,
-        max_fee_per_gas: gas_price,
-        max_priority_fee_per_gas: 2000, // > max_fee_per_gas → will fail validation
+        max_fee_per_gas: U256::from(gas_price),
+        max_priority_fee_per_gas: U256::from(2000u64), // > max_fee_per_gas → will fail validation
         ..Default::default()
     });
 
@@ -344,8 +344,8 @@ fn finalize_mutation_failure_reverts_all_changes() {
         value: U256::zero(),
         data: Bytes::new(),
         gas_limit,
-        max_fee_per_gas: gas_price,
-        max_priority_fee_per_gas: gas_price - base_fee_per_gas,
+        max_fee_per_gas: U256::from(gas_price),
+        max_priority_fee_per_gas: U256::from(gas_price - base_fee_per_gas),
         ..Default::default()
     });
 
@@ -471,8 +471,8 @@ fn fee_token_revert_during_finalize_triggers_rollback() {
         value: tx_value,
         data: Bytes::new(),
         gas_limit,
-        max_fee_per_gas: gas_price,
-        max_priority_fee_per_gas: gas_price - base_fee_per_gas,
+        max_fee_per_gas: U256::from(gas_price),
+        max_priority_fee_per_gas: U256::from(gas_price - base_fee_per_gas),
         ..Default::default()
     });
 
@@ -707,8 +707,8 @@ fn undo_last_transaction_restores_storage_slots() {
     let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
         chain_id: 1,
         nonce: 0,
-        max_priority_fee_per_gas: 0,
-        max_fee_per_gas: gas_price,
+        max_priority_fee_per_gas: U256::from(0u64),
+        max_fee_per_gas: U256::from(gas_price),
         gas_limit,
         to: TxKind::Call(contract),
         value: U256::zero(),

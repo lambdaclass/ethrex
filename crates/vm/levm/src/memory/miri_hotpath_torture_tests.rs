@@ -168,7 +168,7 @@ fn make_tx(
     Transaction::EIP1559Transaction(EIP1559Transaction {
         chain_id: 1,
         nonce,
-        max_fee_per_gas: 1,
+        max_fee_per_gas: U256::from(1u64),
         gas_limit,
         to: TxKind::Call(to),
         data: Bytes::copy_from_slice(calldata),

@@ -478,8 +478,8 @@ fn sign_eip4844_tx(
     let mut tx = Transaction::EIP4844Transaction(EIP4844Transaction {
         chain_id,
         nonce,
-        max_priority_fee_per_gas,
-        max_fee_per_gas,
+        max_priority_fee_per_gas: U256::from(max_priority_fee_per_gas),
+        max_fee_per_gas: U256::from(max_fee_per_gas),
         gas,
         to,
         value,

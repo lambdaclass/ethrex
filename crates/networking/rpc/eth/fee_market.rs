@@ -402,7 +402,7 @@ fn fee_history_response(
                 let fees = entry.sorted_priority_fees.as_deref().unwrap_or_default();
                 percentiles_of(fees, reward_percentiles)
                     .into_iter()
-                    .map(u64_to_hex_str)
+                    .map(u256_to_hex_str)
                     .collect()
             })
             .collect()
@@ -432,29 +432,15 @@ fn fee_history_response(
 
 /// The effective priority fees of `transactions` in a block whose base fee is
 /// `base_fee_per_gas`, sorted.
-fn sorted_priority_fees(transactions: &[Transaction], base_fee_per_gas: u64) -> Vec<u64> {
-    let mut fees: Vec<u64> = transactions
+fn sorted_priority_fees(transactions: &[Transaction], base_fee_per_gas: u64) -> Vec<U256> {
+    let mut fees: Vec<U256> = transactions
         .iter()
-        .map(|transaction| match transaction {
-            Transaction::LegacyTransaction(_) | Transaction::EIP2930Transaction(_) => 0,
-            Transaction::EIP1559Transaction(t) => t
-                .max_priority_fee_per_gas
-                .min(t.max_fee_per_gas.saturating_sub(base_fee_per_gas)),
-            Transaction::EIP4844Transaction(t) => t
-                .max_priority_fee_per_gas
-                .min(t.max_fee_per_gas.saturating_sub(base_fee_per_gas)),
-            Transaction::EIP7702Transaction(t) => t
-                .max_priority_fee_per_gas
-                .min(t.max_fee_per_gas.saturating_sub(base_fee_per_gas)),
-            Transaction::PrivilegedL2Transaction(t) => t
-                .max_priority_fee_per_gas
-                .min(t.max_fee_per_gas.saturating_sub(base_fee_per_gas)),
-            Transaction::FeeTokenTransaction(t) => t
-                .max_priority_fee_per_gas
-                .min(t.max_fee_per_gas.saturating_sub(base_fee_per_gas)),
-            Transaction::FrameTransaction(t) => t
-                .max_priority_fee_per_gas
-                .min(t.max_fee_per_gas.saturating_sub(base_fee_per_gas)),
+        .map(|tx| {
+            tx.max_priority_fee()
+                .zip(tx.max_fee_per_gas())
+                .map_or(U256::zero(), |(tip, cap)| {
+                    tip.min(cap.saturating_sub(U256::from(base_fee_per_gas)))
+                })
         })
         .collect();
     fees.sort();
@@ -463,7 +449,7 @@ fn sorted_priority_fees(transactions: &[Transaction], base_fee_per_gas: u64) -> 
 
 /// The fee at each of `percentiles` among the `sorted` fees of a block, `0` for a block
 /// without transactions.
-fn percentiles_of(sorted: &[u64], percentiles: &[f32]) -> Vec<u64> {
+fn percentiles_of(sorted: &[U256], percentiles: &[f32]) -> Vec<U256> {
     let t_len = sorted.len() as f32;
     percentiles
         .iter()
@@ -505,7 +491,7 @@ impl FeeHistoryScan {
         let mut base_fee_per_blob_gas = vec![U256::zero(); block_count + 1];
         let mut gas_used_ratio = vec![0_f64; block_count];
         let mut blob_gas_used_ratio = vec![0_f64; block_count];
-        let mut reward = Vec::<Vec<u64>>::with_capacity(block_count);
+        let mut reward = Vec::<Vec<U256>>::with_capacity(block_count);
 
         for block_number in start_block..=end_block {
             let idx: usize = (block_number - start_block) as usize;
@@ -573,7 +559,7 @@ impl FeeHistoryScan {
             blob_gas_used_ratio,
             reward: reward
                 .into_iter()
-                .map(|v| v.into_iter().map(u64_to_hex_str).collect())
+                .map(|v| v.into_iter().map(u256_to_hex_str).collect())
                 .collect(),
         }))
     }
@@ -639,45 +625,12 @@ async fn get_range(
 }
 
 #[cfg(test)]
-fn calculate_percentiles_for_block(block: Block, percentiles: &[f32]) -> Vec<u64> {
+fn calculate_percentiles_for_block(block: Block, percentiles: &[f32]) -> Vec<U256> {
     let base_fee_per_gas = block.header.base_fee_per_gas.unwrap_or_default();
-    let mut effective_priority_fees: Vec<u64> = block
-        .body
-        .transactions
-        .into_iter()
-        .map(|t: Transaction| match t {
-            Transaction::LegacyTransaction(_) | Transaction::EIP2930Transaction(_) => 0,
-            Transaction::EIP1559Transaction(t) => t
-                .max_priority_fee_per_gas
-                .min(t.max_fee_per_gas.saturating_sub(base_fee_per_gas)),
-            Transaction::EIP4844Transaction(t) => t
-                .max_priority_fee_per_gas
-                .min(t.max_fee_per_gas.saturating_sub(base_fee_per_gas)),
-            Transaction::EIP7702Transaction(t) => t
-                .max_priority_fee_per_gas
-                .min(t.max_fee_per_gas.saturating_sub(base_fee_per_gas)),
-            Transaction::PrivilegedL2Transaction(t) => t
-                .max_priority_fee_per_gas
-                .min(t.max_fee_per_gas.saturating_sub(base_fee_per_gas)),
-            Transaction::FeeTokenTransaction(t) => t
-                .max_priority_fee_per_gas
-                .min(t.max_fee_per_gas.saturating_sub(base_fee_per_gas)),
-            Transaction::FrameTransaction(t) => t
-                .max_priority_fee_per_gas
-                .min(t.max_fee_per_gas.saturating_sub(base_fee_per_gas)),
-        })
-        .collect();
-
-    effective_priority_fees.sort();
-    let t_len = effective_priority_fees.len() as f32;
-
-    percentiles
-        .iter()
-        .map(|x: &f32| {
-            let i = (x * t_len / 100_f32) as usize;
-            effective_priority_fees.get(i).cloned().unwrap_or_default()
-        })
-        .collect()
+    percentiles_of(
+        &sorted_priority_fees(&block.body.transactions, base_fee_per_gas),
+        percentiles,
+    )
 }
 
 #[cfg(test)]
@@ -832,8 +785,10 @@ mod tests {
                 }
                 Transaction::EIP1559Transaction(EIP1559Transaction {
                     nonce: i,
-                    max_fee_per_gas: 999_000_000 + (number * (i + 1) * 31_337) % 500_000_000,
-                    max_priority_fee_per_gas: (number + i + u64::from(tag)) * 1_000,
+                    max_fee_per_gas: U256::from(
+                        999_000_000 + (number * (i + 1) * 31_337) % 500_000_000,
+                    ),
+                    max_priority_fee_per_gas: U256::from((number + i + u64::from(tag)) * 1_000),
                     ..Default::default()
                 })
             })
@@ -1096,5 +1051,24 @@ mod tests {
             served(&context, 30, 30, &percentiles).await.unwrap(),
             uncached(&context, 30, 30, &percentiles).await
         );
+    }
+
+    #[test]
+    fn reward_of_fee_caps_of_2_pow_64_is_cap_minus_base_fee() {
+        // Fixture state: one type-2 tx with tip = cap = 2^64, and a legacy tx, at base fee 1.
+        let two_pow_64 = U256::from(u64::MAX) + 1;
+        let wide = Transaction::EIP1559Transaction(ethrex_common::types::EIP1559Transaction {
+            max_priority_fee_per_gas: two_pow_64,
+            max_fee_per_gas: two_pow_64,
+            ..Default::default()
+        });
+        let legacy = Transaction::LegacyTransaction(Default::default());
+        // Expected outcome: the legacy tx earns 0 and the wide one min(2^64, 2^64 - 1).
+        assert_eq!(
+            sorted_priority_fees(&[wide.clone(), legacy], 1),
+            vec![U256::zero(), U256::from(u64::MAX)]
+        );
+        // At base fee 0 the reward is the full 2^64, which a fee saturated to u64 cannot reach.
+        assert_eq!(sorted_priority_fees(&[wide], 0), vec![two_pow_64]);
     }
 }

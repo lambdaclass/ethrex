@@ -580,16 +580,10 @@ impl From<Transaction> for EIP1559Transaction {
                 .map(|id| id.try_into().unwrap())
                 .unwrap_or(1 /*mainnet*/), // TODO: Consider converting this into Option
             nonce: val.nonce.try_into().unwrap(),
-            max_priority_fee_per_gas: val
-                .max_priority_fee_per_gas
-                .unwrap_or_default()
-                .try_into()
-                .unwrap(), // TODO: Consider converting this into Option
+            max_priority_fee_per_gas: val.max_priority_fee_per_gas.unwrap_or_default(), // TODO: Consider converting this into Option
             max_fee_per_gas: val
                 .max_fee_per_gas
-                .unwrap_or(val.gas_price.unwrap_or_default())
-                .try_into()
-                .unwrap(), // TODO: Consider converting this into Option
+                .unwrap_or(val.gas_price.unwrap_or_default()), // TODO: Consider converting this into Option
             gas_limit: val.gas_limit.try_into().unwrap(),
             // to: match val.to {
             //     zero if zero == H160::zero() => TxKind::Create,
@@ -620,16 +614,10 @@ impl From<Transaction> for EIP4844Transaction {
                 .map(|id: U256| id.try_into().unwrap())
                 .unwrap_or(1), // TODO: Consider converting this into Option
             nonce: val.nonce.try_into().unwrap(),
-            max_priority_fee_per_gas: val
-                .max_priority_fee_per_gas
-                .unwrap_or_default()
-                .try_into()
-                .unwrap(), // TODO: Consider converting this into Option
+            max_priority_fee_per_gas: val.max_priority_fee_per_gas.unwrap_or_default(), // TODO: Consider converting this into Option
             max_fee_per_gas: val
                 .max_fee_per_gas
-                .unwrap_or(val.gas_price.unwrap_or_default())
-                .try_into()
-                .unwrap(),
+                .unwrap_or(val.gas_price.unwrap_or_default()),
             gas: val.gas_limit.try_into().unwrap(),
             to: match val.to {
                 TxKind::Call(address) => address,
@@ -661,16 +649,10 @@ impl From<Transaction> for EIP7702Transaction {
                 .map(|id: U256| id.try_into().unwrap())
                 .unwrap_or(1), // TODO: Consider converting this into Option
             nonce: val.nonce.try_into().unwrap(),
-            max_priority_fee_per_gas: val
-                .max_priority_fee_per_gas
-                .unwrap_or_default()
-                .try_into()
-                .unwrap(), // TODO: Consider converting this into Option
+            max_priority_fee_per_gas: val.max_priority_fee_per_gas.unwrap_or_default(), // TODO: Consider converting this into Option
             max_fee_per_gas: val
                 .max_fee_per_gas
-                .unwrap_or(val.gas_price.unwrap_or_default())
-                .try_into()
-                .unwrap(),
+                .unwrap_or(val.gas_price.unwrap_or_default()),
             gas_limit: val.gas_limit.try_into().unwrap(),
             to: match val.to {
                 TxKind::Call(address) => address,

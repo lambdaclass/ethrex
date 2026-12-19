@@ -23374,8 +23374,8 @@ impl LEVM {
             block_excess_blob_gas,
             block_blob_gas_used: block_header.blob_gas_used,
             tx_blob_hashes: tx.blob_versioned_hashes(),
-            tx_max_priority_fee_per_gas: tx.max_priority_fee().map(U256::from),
-            tx_max_fee_per_gas: tx.max_fee_per_gas().map(U256::from),
+            tx_max_priority_fee_per_gas: tx.max_priority_fee(),
+            tx_max_fee_per_gas: tx.max_fee_per_gas(),
             tx_max_fee_per_blob_gas: tx.max_fee_per_blob_gas(),
             tx_nonce: tx.nonce(),
             block_gas_limit: block_header.gas_limit,
@@ -24578,15 +24578,14 @@ pub fn calculate_gas_price_for_generic(tx: &GenericTransaction, basefee: u64) ->
         tx.gas_price
     } else {
         // Backfill the legacy gas price for EVM execution, (zero if max_fee_per_gas is zero).
-        // The caller sets the priority fee and nothing bounds it. The cap is a `u64` too, so it
+        // The caller sets the priority fee and nothing bounds it. The cap is a `U256` too, so it
         // is the price whenever the sum does not fit one, as it is when the sum saturates.
         min(
             tx.max_priority_fee_per_gas
-                .unwrap_or(0)
-                .saturating_add(basefee),
-            tx.max_fee_per_gas.unwrap_or(0),
+                .unwrap_or_default()
+                .saturating_add(U256::from(basefee)),
+            tx.max_fee_per_gas.unwrap_or_default(),
         )
-        .into()
     }
 }
 
@@ -24610,13 +24609,12 @@ pub fn calculate_gas_price_for_tx(
         fee_per_gas = fee_per_gas.saturating_add(operator_fee_config.operator_fee_per_gas);
     }
 
-    // The sender sets the priority fee and nothing bounds it. The cap is a `u64` too, so it is
+    // The sender sets the priority fee and nothing bounds it. The cap is a `U256` too, so it is
     // the price whenever the sum does not fit one, as it is when the sum saturates.
     Ok(min(
-        max_priority_fee.saturating_add(fee_per_gas),
+        max_priority_fee.saturating_add(U256::from(fee_per_gas)),
         max_fee_per_gas,
-    )
-    .into())
+    ))
 }
 
 /// Rejects a call that carries a blob fee cap or blobs and no blob hash: either makes it a blob
@@ -24743,8 +24741,8 @@ pub(crate) fn env_from_generic(
         block_excess_blob_gas,
         block_blob_gas_used: header.blob_gas_used,
         tx_blob_hashes: tx.blob_versioned_hashes.clone(),
-        tx_max_priority_fee_per_gas: tx.max_priority_fee_per_gas.map(U256::from),
-        tx_max_fee_per_gas: tx.max_fee_per_gas.map(U256::from),
+        tx_max_priority_fee_per_gas: tx.max_priority_fee_per_gas,
+        tx_max_fee_per_gas: tx.max_fee_per_gas,
         tx_max_fee_per_blob_gas: max_fee_per_blob_gas,
         tx_nonce: tx.nonce.unwrap_or_default(),
         block_gas_limit: header.gas_limit,
@@ -25563,8 +25561,8 @@ mod burned_fees_tests {
         let tx = EIP1559Transaction {
             chain_id: 1,
             nonce,
-            max_priority_fee_per_gas: 1,
-            max_fee_per_gas: base_fee + 10,
+            max_priority_fee_per_gas: U256::from(1u64),
+            max_fee_per_gas: U256::from(base_fee + 10),
             gas_limit: 21_000,
             to: TxKind::Call(to),
             value: U256::zero(),
@@ -25659,8 +25657,8 @@ mod burned_fees_tests {
         let tx = EIP1559Transaction {
             chain_id: 1,
             nonce,
-            max_priority_fee_per_gas: 1,
-            max_fee_per_gas: base_fee + 10,
+            max_priority_fee_per_gas: U256::from(1u64),
+            max_fee_per_gas: U256::from(base_fee + 10),
             gas_limit,
             to: TxKind::Call(to),
             value: U256::zero(),
@@ -26282,8 +26280,8 @@ mod simulated_tx_encoding_tests {
         Transaction::EIP1559Transaction(EIP1559Transaction {
             chain_id: 9_999,
             nonce: 42,
-            max_priority_fee_per_gas: 1_000_000_000,
-            max_fee_per_gas: 2_000_000_000,
+            max_priority_fee_per_gas: U256::from(1_000_000_000u64),
+            max_fee_per_gas: U256::from(2_000_000_000u64),
             gas_limit,
             to: TxKind::Create,
             value: U256::from(1u64),
@@ -26303,8 +26301,8 @@ mod simulated_tx_encoding_tests {
             input: data,
             nonce: Some(42),
             gas: Some(gas_limit),
-            max_fee_per_gas: Some(2_000_000_000),
-            max_priority_fee_per_gas: Some(1_000_000_000),
+            max_fee_per_gas: Some(U256::from(2_000_000_000u64)),
+            max_priority_fee_per_gas: Some(U256::from(1_000_000_000u64)),
             chain_id: Some(9_999),
             ..Default::default()
         }
@@ -26340,8 +26338,8 @@ mod transaction_gas_price_tests {
     fn price(max_priority_fee_per_gas: u64, max_fee_per_gas: u64, vm_type: VMType) -> U256 {
         const BASE_FEE: u64 = 1;
         let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
-            max_priority_fee_per_gas,
-            max_fee_per_gas,
+            max_priority_fee_per_gas: U256::from(max_priority_fee_per_gas),
+            max_fee_per_gas: U256::from(max_fee_per_gas),
             ..Default::default()
         });
         calculate_gas_price_for_tx(&tx, BASE_FEE, &vm_type).expect("the transaction has a fee cap")
@@ -28890,8 +28888,8 @@ mod reuse_tests {
         let unsigned = EIP1559Transaction {
             chain_id: 1,
             nonce: 0,
-            max_priority_fee_per_gas: 1,
-            max_fee_per_gas: 10,
+            max_priority_fee_per_gas: U256::from(1u64),
+            max_fee_per_gas: U256::from(10u64),
             gas_limit: 5_000_000,
             to: TxKind::Call(to_addr),
             value: U256::from(1_000),
@@ -29700,8 +29698,8 @@ mod reuse_tests {
             Transaction::EIP1559Transaction(EIP1559Transaction {
                 chain_id: 1,
                 nonce: 0,
-                max_priority_fee_per_gas: 2,
-                max_fee_per_gas: 10,
+                max_priority_fee_per_gas: U256::from(2u64),
+                max_fee_per_gas: U256::from(10u64),
                 gas_limit: 5_000_000,
                 to: TxKind::Call(to),
                 ..Default::default()
@@ -32420,8 +32418,8 @@ mod read_ahead_retry_tests {
     fn call(contract: Address, gas_limit: u64) -> Transaction {
         Transaction::EIP1559Transaction(EIP1559Transaction {
             chain_id: 1,
-            max_priority_fee_per_gas: 1,
-            max_fee_per_gas: 2_000_000_000,
+            max_priority_fee_per_gas: U256::from(1u64),
+            max_fee_per_gas: U256::from(2_000_000_000u64),
             gas_limit,
             to: TxKind::Call(contract),
             ..Default::default()
@@ -34393,8 +34391,8 @@ mod read_ahead_retry_tests {
             Transaction::EIP1559Transaction(ethrex_common::types::EIP1559Transaction {
                 chain_id: 1,
                 nonce: 0,
-                max_priority_fee_per_gas: 1,
-                max_fee_per_gas: 2_000_000_000,
+                max_priority_fee_per_gas: U256::from(1u64),
+                max_fee_per_gas: U256::from(2_000_000_000u64),
                 gas_limit: 12_000_000,
                 to: TxKind::Call(to),
                 value: U256::zero(),
@@ -34684,8 +34682,8 @@ mod read_ahead_retry_tests {
         let non_priv = Transaction::EIP1559Transaction(ethrex_common::types::EIP1559Transaction {
             chain_id: 1,
             nonce: 0,
-            max_priority_fee_per_gas: 1,
-            max_fee_per_gas: 2_000_000_000,
+            max_priority_fee_per_gas: U256::from(1u64),
+            max_fee_per_gas: U256::from(2_000_000_000u64),
             gas_limit: 25_000_000,
             to: TxKind::Call(CONFIG_GUARD),
             value: U256::zero(),
@@ -37561,8 +37559,8 @@ mod read_ahead_retry_tests {
             let tx = ethrex_common::types::EIP1559Transaction {
                 chain_id: 1,
                 nonce: 0,
-                max_priority_fee_per_gas: 1,
-                max_fee_per_gas: 10,
+                max_priority_fee_per_gas: U256::from(1u64),
+                max_fee_per_gas: U256::from(10u64),
                 gas_limit,
                 to: ethrex_common::types::TxKind::Call(Address::from_low_u64_be(0xcafe)),
                 data: bytes::Bytes::from(vec![0xaau8; data_len]),
@@ -37627,8 +37625,8 @@ mod read_ahead_retry_tests {
             let tx = ethrex_common::types::EIP1559Transaction {
                 chain_id: 1,
                 nonce,
-                max_priority_fee_per_gas: 1,
-                max_fee_per_gas: 10,
+                max_priority_fee_per_gas: U256::from(1u64),
+                max_fee_per_gas: U256::from(10u64),
                 gas_limit,
                 to: ethrex_common::types::TxKind::Call(Address::from_low_u64_be(0xdead)),
                 ..Default::default()
@@ -41318,8 +41316,8 @@ mod cross_sender_speculative_forwarding_tests {
             let tx = ethrex_common::types::EIP1559Transaction {
                 chain_id: 1,
                 nonce,
-                max_priority_fee_per_gas: 1,
-                max_fee_per_gas: 10,
+                max_priority_fee_per_gas: U256::from(1u64),
+                max_fee_per_gas: U256::from(10u64),
                 gas_limit: 100_000,
                 to: TxKind::Call(contract),
                 ..Default::default()

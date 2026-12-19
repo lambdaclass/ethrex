@@ -858,8 +858,8 @@ mod tests {
         let eip1559 = Transaction::EIP1559Transaction(EIP1559Transaction {
             chain_id: 1,
             nonce: 3,
-            max_priority_fee_per_gas: 1_000_000_000,
-            max_fee_per_gas: 30_000_000_000,
+            max_priority_fee_per_gas: U256::from(1_000_000_000u64),
+            max_fee_per_gas: U256::from(30_000_000_000u64),
             gas_limit: 100_000,
             to: TxKind::Create,
             value: U256::zero(),
@@ -873,8 +873,8 @@ mod tests {
         let eip4844 = Transaction::EIP4844Transaction(EIP4844Transaction {
             chain_id: 1,
             nonce: 4,
-            max_priority_fee_per_gas: 1_000_000_000,
-            max_fee_per_gas: 30_000_000_000,
+            max_priority_fee_per_gas: U256::from(1_000_000_000u64),
+            max_fee_per_gas: U256::from(30_000_000_000u64),
             gas: 150_000,
             to: Address::repeat_byte(0x55),
             value: U256::from(1),
@@ -889,8 +889,8 @@ mod tests {
         let eip7702 = Transaction::EIP7702Transaction(EIP7702Transaction {
             chain_id: 1,
             nonce: 5,
-            max_priority_fee_per_gas: 1_000_000_000,
-            max_fee_per_gas: 30_000_000_000,
+            max_priority_fee_per_gas: U256::from(1_000_000_000u64),
+            max_fee_per_gas: U256::from(30_000_000_000u64),
             gas_limit: 200_000,
             to: Address::repeat_byte(0x66),
             value: U256::zero(),
@@ -989,8 +989,8 @@ mod tests {
         let oversized_tx = Transaction::EIP1559Transaction(crate::types::EIP1559Transaction {
             chain_id: 1,
             nonce: 0,
-            max_priority_fee_per_gas: 1,
-            max_fee_per_gas: 1_000_000_000,
+            max_priority_fee_per_gas: 1.into(),
+            max_fee_per_gas: 1_000_000_000.into(),
             gas_limit: 100_000,
             data: bytes::Bytes::from(vec![0xaa; MAX_RLP_BLOCK_SIZE as usize + 1024]),
             ..Default::default()

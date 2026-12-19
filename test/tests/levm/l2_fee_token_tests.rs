@@ -198,8 +198,8 @@ fn fee_token_lock_reverted_on_validation_failure() {
         value: U256::zero(),
         data: Bytes::new(),
         gas_limit,
-        max_fee_per_gas: gas_price,
-        max_priority_fee_per_gas: 1,
+        max_fee_per_gas: U256::from(gas_price),
+        max_priority_fee_per_gas: U256::from(1u64),
         ..Default::default()
     });
 

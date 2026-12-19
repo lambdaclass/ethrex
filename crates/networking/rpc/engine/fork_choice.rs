@@ -2322,7 +2322,7 @@ mod tests {
         let transaction = Transaction::EIP1559Transaction(EIP1559Transaction {
             chain_id: 1,
             nonce: 0,
-            max_fee_per_gas: 10,
+            max_fee_per_gas: 10u64.into(),
             gas_limit: 21_000,
             to: TxKind::Call(Address::repeat_byte(1)),
             ..Default::default()

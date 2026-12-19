@@ -404,8 +404,8 @@ impl Node {
         let tx = EIP1559Transaction {
             chain_id,
             nonce,
-            max_priority_fee_per_gas: 0,
-            max_fee_per_gas: 1_000_000_000,
+            max_priority_fee_per_gas: U256::from(0u64),
+            max_fee_per_gas: U256::from(1_000_000_000u64),
             gas_limit: 50_000,
             to: TxKind::Call(recipient),
             value: amount.into(),
@@ -438,8 +438,8 @@ impl Node {
         let tx = EIP1559Transaction {
             chain_id,
             nonce,
-            max_priority_fee_per_gas: 0,
-            max_fee_per_gas: 1_000_000_000,
+            max_priority_fee_per_gas: U256::from(0u64),
+            max_fee_per_gas: U256::from(1_000_000_000u64),
             gas_limit: 50_000,
             to: TxKind::Call(contract),
             data,
@@ -476,8 +476,8 @@ impl Node {
         let tx = EIP1559Transaction {
             chain_id,
             nonce,
-            max_priority_fee_per_gas: 0,
-            max_fee_per_gas: 1_000_000_000,
+            max_priority_fee_per_gas: U256::from(0u64),
+            max_fee_per_gas: U256::from(1_000_000_000u64),
             gas_limit: 100_000,
             to: TxKind::Create,
             data: contract_deploy_bytecode,

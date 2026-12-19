@@ -778,7 +778,7 @@ mod tests {
             ethrex_common::types::EIP1559Transaction {
                 chain_id: h.node.chain_id() + 1,
                 nonce: 1,
-                max_fee_per_gas: 1,
+                max_fee_per_gas: U256::from(1u64),
                 gas_limit: 21_000,
                 to: TxKind::Call(bob),
                 ..Default::default()

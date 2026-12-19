@@ -115,8 +115,8 @@ async fn signed_transfer(sk: &SecretKey, nonce: u64) -> Transaction {
         nonce,
         value: 1_u64.into(),
         gas_limit: 250_000_u64,
-        max_fee_per_gas: 10_000_000_000_u64,
-        max_priority_fee_per_gas: 10_u64,
+        max_fee_per_gas: U256::from(10_000_000_000_u64),
+        max_priority_fee_per_gas: U256::from(10_u64),
         chain_id: L1_CHAIN_ID,
         to: TxKind::Call(H160::random()),
         ..Default::default()
