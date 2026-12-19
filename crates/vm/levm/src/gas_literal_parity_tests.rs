@@ -1069,6 +1069,8 @@ fn cases(fork: Fork, op: u8) -> Vec<Case> {
         // EIP-7851 SETSELFDELEGATE halts unless the executing account's code is a
         // delegation indicator, which the code under test here is not.
         0xA7 => vec![unchecked("SETSELFDELEGATE", &[0])],
+        // EIP-8565 VOUCH writes no state, so it costs the same every time.
+        0xA5 => vec![pure("VOUCH", &[1, 2], g::VOUCH)],
         // EIP-8141 frame-transaction opcodes (APPROVE, TXPARAM, FRAMEDATALOAD,
         // FRAMEDATACOPY, FRAMEPARAM, HASCLAIM) need a frame transaction context.
         0xAA | 0xB0..=0xB4 => vec![unchecked(

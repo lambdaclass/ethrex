@@ -2910,6 +2910,15 @@ mod tests {
     }
 
     #[test]
+    fn state_writes_are_never_block_ops() {
+        // SSTORE, TSTORE and EIP-8565 VOUCH write state or a store of their own, so each
+        // ends a fused block and runs through its handler.
+        for op in [0x55u8, 0x5D, 0xA5] {
+            assert!(classify_block_op(op).is_none(), "{op:#04x}");
+        }
+    }
+
+    #[test]
     fn ignores_jumpdest_byte_inside_push_immediate() {
         let code = [0x60, 0x5B, 0x60, 0x01, 0x01, 0x50, 0x00, 0x00];
         let table = BasicBlockTable::analyze(&code).unwrap();

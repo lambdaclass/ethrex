@@ -59,13 +59,6 @@ pub struct SlotAccess {
     pub original: Option<U256>,
 }
 
-/// `keccak256(b"EIP-8151 vouch")`: the domain separator of the transient storage keys
-/// under which an account vouches for a signature `ecrecover` recovers to it.
-pub const ECRECOVER_VOUCH_PREFIX: [u8; 32] = [
-    0x0a, 0x49, 0xdf, 0x07, 0x1b, 0x52, 0xad, 0x38, 0x5c, 0xf3, 0xb8, 0x68, 0xcf, 0xb9, 0xa2, 0x2d,
-    0xcb, 0x15, 0xcf, 0x05, 0x31, 0x6e, 0xb1, 0x81, 0xa1, 0xc9, 0x4a, 0x3b, 0x7e, 0xf6, 0x8e, 0x19,
-];
-
 /// Addresses accessed by a transaction (EIP-2929). Seeded: contracts choose which
 /// addresses they touch.
 pub type AccessedAddresses = SeededHashSet<Address>;
@@ -119,6 +112,7 @@ pub(crate) struct SubstateCheckpoint {
     logs_len: usize,
     refunded_gas: u64,
     transient_journal_len: usize,
+    vouch_journal_len: usize,
     pending_delegations_len: usize,
     tx_originals_len: usize,
 }
@@ -177,6 +171,14 @@ pub struct Substate {
     /// same `(Address, U256)` within one checkpoint interval emit at most one undo entry.
     /// Saturates at `u32::MAX` (disabling elision) so wrap-around can never alias an earlier frame.
     pub(crate) transient_journal_epoch: u32,
+    /// EIP-8565 vouch storage: the non-zero values `VOUCH` set, by executing account and
+    /// key. Only `ecrecover` reads it. Unlike transient storage it lasts across the
+    /// frames of a frame transaction; it is discarded at the end of the transaction.
+    vouch_storage: SeededHashMap<(Address, U256), U256>,
+    /// Undo journal of `vouch_storage`: each write made under a checkpoint, with the
+    /// value it replaced (`None` for zero). A checkpoint is its length, so a reverted or
+    /// halted call, a failed frame and an unrolled batch restore the vouches they found.
+    vouch_journal: Vec<((Address, U256), Option<U256>)>,
     /// Event logs emitted during execution.
     logs: Vec<Log>,
     /// EIP-7851 journal of pending delegations, append-only so that a checkpoint is
@@ -235,6 +237,8 @@ impl Substate {
             transient_storage: TransientStorage::default(),
             transient_journal: Vec::new(),
             transient_journal_epoch: 0,
+            vouch_storage: SeededHashMap::default(),
+            vouch_journal: Vec::new(),
             logs: Vec::new(),
             pending_delegations: Vec::new(),
             keccak_scratch: std::sync::Mutex::new(Vec::new()),
@@ -328,6 +332,7 @@ impl Substate {
             logs_len: self.logs.len(),
             refunded_gas: self.refunded_gas,
             transient_journal_len: self.transient_journal.len(),
+            vouch_journal_len: self.vouch_journal.len(),
             pending_delegations_len: self.pending_delegations.len(),
             tx_originals_len: self.tx_originals.len(),
         });
@@ -343,6 +348,7 @@ impl Substate {
             if self.checkpoints.is_empty() {
                 self.journal.clear();
                 self.transient_journal.clear();
+                self.vouch_journal.clear();
             }
         }
     }
@@ -367,6 +373,8 @@ impl Substate {
         // each authority's earlier pending delegate.
         self.pending_delegations
             .truncate(cp.pending_delegations_len);
+        // EIP-8565: a reverted frame restores the vouch storage it found.
+        self.revert_vouches(cp.vouch_journal_len);
         if self.transient_journal.len() <= cp.transient_journal_len
             && self.journal.len() <= cp.journal_len
         {
@@ -392,6 +400,8 @@ impl Substate {
         // each authority's earlier pending delegate.
         self.pending_delegations
             .truncate(cp.pending_delegations_len);
+        // EIP-8565: a reverted frame restores the vouch storage it found.
+        self.revert_vouches(cp.vouch_journal_len);
         if self.tx_originals.len() > cp.tx_originals_len {
             // Only truncate `tx_originals` when we can also clear `SLOT_FLAG_HAS_ORIGINAL`
             // on the attached database's `SlotEntry` records; standalone `Substate::revert_backup`
@@ -699,7 +709,53 @@ impl Substate {
         }
     }
 
-    /// Clear all transient storage (used between frames in frame transactions).
+    /// The executing account `address`'s vouch storage at `key` (EIP-8565): zero
+    /// unless `VOUCH` set it in this transaction.
+    #[inline]
+    pub fn get_vouch(&self, address: &Address, key: &U256) -> U256 {
+        self.vouch_storage
+            .get(&(*address, *key))
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// `VOUCH`: set `address`'s vouch storage at `key` to `value`, a zero `value`
+    /// clearing it. Under a checkpoint the write is journaled with the value it
+    /// replaced; with no checkpoint open nothing can revert it before the
+    /// transaction ends.
+    pub(crate) fn set_vouch(&mut self, address: Address, key: U256, value: U256) {
+        self.clean_in_pool = false;
+        let previous = if value.is_zero() {
+            self.vouch_storage.remove(&(address, key))
+        } else {
+            self.vouch_storage.insert((address, key), value)
+        };
+        if !self.checkpoints.is_empty() {
+            self.vouch_journal.push(((address, key), previous));
+        }
+    }
+
+    /// Undo the vouch storage writes journaled after the first `journal_len`, newest
+    /// first.
+    #[inline]
+    fn revert_vouches(&mut self, journal_len: usize) {
+        while self.vouch_journal.len() > journal_len {
+            let Some((entry, previous)) = self.vouch_journal.pop() else {
+                break;
+            };
+            match previous {
+                Some(value) => {
+                    self.vouch_storage.insert(entry, value);
+                }
+                None => {
+                    self.vouch_storage.remove(&entry);
+                }
+            }
+        }
+    }
+
+    /// Clear all transient storage (used between frames in frame transactions). The
+    /// vouch storage of EIP-8565 lasts across frames and is left as it is.
     pub fn clear_transient_storage(&mut self) {
         if self.checkpoints.is_empty() {
             self.transient_storage.clear();
@@ -5792,11 +5848,11 @@ impl<'a> VM<'a> {
     /// holding only what the calldata determines. An unpaid check halts the call out
     /// of gas and accesses nothing.
     ///
-    /// An account holding other code can still vouch for one signature: its address
-    /// is returned while its own transient storage holds a non-zero value under
-    /// `keccak256(ECRECOVER_VOUCH_PREFIX || input)`, where `input` is the call's four
-    /// words as recovery read them (see [`Self::ecrecover_input`]). Only code running
-    /// as the account can write there. Looking up the vouch costs no gas, warms
+    /// EIP-8565: an account holding other code can still vouch for one signature: its
+    /// address is returned while its vouch storage holds a non-zero value under
+    /// `keccak256(input)`, where `input` is the call's four words as recovery read them
+    /// (see [`Self::ecrecover_input`]). Only `VOUCH` executed as the account writes
+    /// there; transient storage is never read. Looking up the vouch costs no gas, warms
     /// nothing and is no storage access for the block access list.
     ///
     /// During mempool simulation the observer records the signer checked, whatever
@@ -5856,8 +5912,8 @@ impl<'a> VM<'a> {
         Self::handle_precompile_result(Ok(output), gas_limit, *gas_remaining)
     }
 
-    /// Whether `signer` vouches, in its own transient storage, for the signature in
-    /// the 128-byte `input` (EIP-8151).
+    /// Whether `signer` vouches for the signature in the 128-byte `input` (EIP-8565):
+    /// its vouch storage holds a non-zero value under `keccak256(hash || v || r || s)`.
     fn ecrecover_vouched(
         &self,
         signer: Address,
@@ -5865,12 +5921,8 @@ impl<'a> VM<'a> {
     ) -> Result<bool, VMError> {
         let input = input
             .ok_or_else(|| InternalError::Custom("ecrecover input was not captured".to_string()))?;
-        let mut preimage = [0u8; 160];
-        let (prefix, words) = preimage.split_at_mut(32);
-        prefix.copy_from_slice(&ECRECOVER_VOUCH_PREFIX);
-        words.copy_from_slice(&input);
-        let key = U256::from_big_endian(&self.crypto.keccak256(&preimage));
-        Ok(!self.substate.get_transient(&signer, &key).is_zero())
+        let key = U256::from_big_endian(&self.crypto.keccak256(&input));
+        Ok(!self.substate.get_vouch(&signer, &key).is_zero())
     }
 
     /// The four words an EIP-8151 `ecrecover` call at `code_address` reads: its call
@@ -6680,6 +6732,9 @@ impl Substate {
         self.transient_storage.clear();
         self.transient_journal.clear();
         self.transient_journal_epoch = 0;
+        // EIP-8565: no vouch outlives its transaction.
+        self.vouch_storage.clear();
+        self.vouch_journal.clear();
         self.logs.clear();
         self.pending_delegations.clear();
         // Keep `keccak_scratch` capacity across transactions in the block so bump-allocated
@@ -6708,6 +6763,8 @@ impl Substate {
             || self.created_accounts.capacity() > 64
             || self.transient_storage.capacity() > 64
             || self.transient_journal.capacity() > 64
+            || self.vouch_storage.capacity() > 64
+            || self.vouch_journal.capacity() > 64
             || self.logs.capacity() > 64
         {
             self.shrink_oversized_buffers();
@@ -6748,6 +6805,12 @@ impl Substate {
         if self.transient_journal.capacity() > 64 {
             self.transient_journal.shrink_to(0);
         }
+        if self.vouch_storage.capacity() > 64 {
+            self.vouch_storage.shrink_to(0);
+        }
+        if self.vouch_journal.capacity() > 64 {
+            self.vouch_journal.shrink_to(0);
+        }
         if self.logs.capacity() > 64 {
             self.logs.shrink_to(0);
         }
@@ -6766,6 +6829,10 @@ impl Substate {
         self.created_accounts.shrink_to(0);
         self.transient_storage.clear();
         self.transient_storage.shrink_to(0);
+        self.vouch_storage.clear();
+        self.vouch_storage.shrink_to(0);
+        self.vouch_journal.clear();
+        self.vouch_journal.shrink_to(0);
         self.accessed_addresses.clear();
         self.accessed_addresses.shrink_to(256);
         self.accessed_storage_slots.clear();
@@ -6805,6 +6872,8 @@ impl Substate {
             debug_assert!(self.created_accounts.is_empty());
             debug_assert!(self.transient_storage.is_empty());
             debug_assert!(self.transient_journal.is_empty());
+            debug_assert!(self.vouch_storage.is_empty());
+            debug_assert!(self.vouch_journal.is_empty());
             debug_assert!(self.logs.is_empty());
             debug_assert!(self.pending_delegations.is_empty());
         }
@@ -7144,6 +7213,11 @@ mod substate_pool_tests {
             data: Bytes::from_static(b"dirty"),
         });
         pooled.refunded_gas = 123_456;
+        pooled.set_vouch(
+            Address::from_low_u64_be(0x8888),
+            U256::from(1u64),
+            U256::from(7u64),
+        );
 
         pooled.reset_for_reuse(&env, &tx);
 
@@ -7155,6 +7229,8 @@ mod substate_pool_tests {
         assert!(pooled.selfdestruct_set.is_empty());
         assert!(pooled.created_accounts.is_empty());
         assert!(pooled.transient_storage.is_empty());
+        assert!(pooled.vouch_storage.is_empty());
+        assert!(pooled.vouch_journal.is_empty());
         assert!(pooled.logs.is_empty());
         assert_eq!(
             pooled.initial_access_list_addresses,
@@ -7347,13 +7423,51 @@ mod substate_pool_tests {
         assert_eq!(sub.get_transient(&addr, &key1), U256::from(100u64));
     }
 
+    /// EIP-8565: a vouch survives the transient storage clear between frames, a
+    /// reverted checkpoint restores every vouch it found, a cleared one included, and
+    /// the journal empties when the outermost checkpoint commits.
     #[test]
-    fn the_ecrecover_vouch_prefix_is_the_hash_of_its_domain() {
-        use ethrex_crypto::{Crypto, NativeCrypto};
-        assert_eq!(
-            NativeCrypto.keccak256(b"EIP-8151 vouch"),
-            super::ECRECOVER_VOUCH_PREFIX
+    fn vouch_journal_restores_across_nested_checkpoints() {
+        let addr = Address::from_low_u64_be(0x1234);
+        let other = Address::from_low_u64_be(0x5678);
+        let key = U256::from(1u64);
+
+        let mut sub = Substate::from_accesses(
+            Fork::Hegota,
+            AccessedAddresses::default(),
+            AccessedStorageSlots::default(),
         );
+
+        // With no checkpoint open nothing is journaled.
+        sub.set_vouch(addr, key, U256::from(5u64));
+        assert!(sub.vouch_journal.is_empty());
+        sub.clear_transient_storage();
+        assert_eq!(sub.get_vouch(&addr, &key), U256::from(5u64));
+
+        sub.push_backup();
+        sub.set_vouch(addr, key, U256::zero());
+        sub.set_vouch(other, key, U256::from(7u64));
+        assert_eq!(sub.get_vouch(&addr, &key), U256::zero());
+        sub.push_backup();
+        sub.set_vouch(addr, key, U256::from(9u64));
+        sub.revert_backup();
+        assert_eq!(sub.get_vouch(&addr, &key), U256::zero());
+        sub.revert_backup();
+        assert_eq!(sub.get_vouch(&addr, &key), U256::from(5u64));
+        assert_eq!(sub.get_vouch(&other, &key), U256::zero());
+        assert!(sub.vouch_storage.get(&(other, key)).is_none());
+
+        sub.push_backup();
+        sub.set_vouch(other, key, U256::from(3u64));
+        sub.commit_backup();
+        assert!(sub.vouch_journal.is_empty());
+        assert_eq!(sub.get_vouch(&other, &key), U256::from(3u64));
+        // Transient storage never sees a vouch.
+        assert_eq!(sub.get_transient(&other, &key), U256::zero());
+
+        sub.clear_for_pool();
+        assert!(sub.vouch_storage.is_empty());
+        assert_eq!(sub.get_vouch(&addr, &key), U256::zero());
     }
 
     #[test]

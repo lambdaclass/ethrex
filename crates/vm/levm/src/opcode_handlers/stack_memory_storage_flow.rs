@@ -264,6 +264,28 @@ impl OpcodeHandler for OpTStoreHandler {
     }
 }
 
+/// Implementation for the `VOUCH` opcode (EIP-8565).
+///
+/// Pops `key`, then `value`, charges `VOUCH_GAS`, halts in a static context and sets
+/// the vouch storage of the executing account, the one `TSTORE` writes to, at `key`
+/// to `value`. A `value` of zero clears the vouch. It accesses no state: nothing is
+/// warmed or refunded and nothing enters the block access list.
+pub struct OpVouchHandler;
+impl OpcodeHandler for OpVouchHandler {
+    #[inline(always)]
+    fn eval(vm: &mut VM<'_>) -> Result<OpcodeResult, VMError> {
+        let [key, value] = *vm.current_call_frame.stack.pop()?;
+        vm.current_call_frame
+            .increase_consumed_gas(gas_cost::VOUCH)?;
+        if vm.current_call_frame.is_static {
+            return Err(ExceptionalHalt::OpcodeNotAllowedInStaticContext.into());
+        }
+        vm.substate.set_vouch(vm.current_call_frame.to, key, value);
+
+        Ok(OpcodeResult::Continue)
+    }
+}
+
 /// Implementation for the `SLOAD` opcode.
 pub struct OpSLoadHandler;
 impl OpcodeHandler for OpSLoadHandler {

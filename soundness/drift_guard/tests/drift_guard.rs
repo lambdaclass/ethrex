@@ -523,6 +523,7 @@ fn opcode_byte_lock(op: Opcode) -> u8 {
         Opcode::LOG2 => 0xA2,
         Opcode::LOG3 => 0xA3,
         Opcode::LOG4 => 0xA4,
+        Opcode::VOUCH => 0xA5,
         Opcode::SETSELFDELEGATE => 0xA7,
         Opcode::APPROVE => 0xAA,
         Opcode::TXPARAM => 0xB0,
@@ -764,8 +765,8 @@ fn compile_time_exhaustive_enum_and_struct_surface_lock() {
     }
     assert_eq!(
         distinct_valid_opcodes.len(),
-        160,
-        "DRIFT DETECTED: LEVM active Opcode count changed from 160!"
+        161,
+        "DRIFT DETECTED: LEVM active Opcode count changed from 161!"
     );
 }
 

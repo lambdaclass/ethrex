@@ -5,13 +5,13 @@ Expect: EXT-001
 Mutation: EXTENSION (0xae) stops instead of halting.
 
 diff --git a/crates/vm/levm/src/opcodes.rs b/crates/vm/levm/src/opcodes.rs
-index d663d0e..4448816 100644
+index 9429749a86..415467cb9b 100644
 --- a/crates/vm/levm/src/opcodes.rs
 +++ b/crates/vm/levm/src/opcodes.rs
-@@ -686,6 +686,7 @@ impl<'a> VM<'a> {
-         // EIP-7851
-         opcode_table[Opcode::SETSELFDELEGATE as usize] =
+@@ -691,6 +691,7 @@ impl<'a> VM<'a> {
              OpCodeFn::new::<OpSetSelfDelegateHandler>();
+         // EIP-8565
+         opcode_table[Opcode::VOUCH as usize] = OpCodeFn::new::<OpVouchHandler>();
 +        opcode_table[0xAE] = OpCodeFn::new::<OpStopHandler>();
  
          opcode_table

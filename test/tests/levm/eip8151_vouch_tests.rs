@@ -1,10 +1,11 @@
-//! EIP-8151 vouching: an account whose code `ecrecover` rejects can vouch for one
-//! signature in its own transient storage.
+//! EIP-8565 vouching: an account whose code EIP-8151's `ecrecover` rejects can vouch
+//! for one signature with `VOUCH` (`0xa5`).
 //!
-//! While the signer's transient storage holds a non-zero value under
-//! `keccak256(keccak256("EIP-8151 vouch") || input)`, where `input` is the four
-//! words recovery read, `ecrecover` returns the signer. The lookup costs no gas and
-//! adds nothing to the block access list.
+//! While the signer's vouch storage holds a non-zero value under `keccak256(input)`,
+//! where `input` is the four words recovery read, `ecrecover` returns the signer. The
+//! lookup costs no gas and adds nothing to the block access list. Transient storage
+//! is never read, and the vouch storage lasts across the frames of a frame
+//! transaction.
 //!
 //! The signer here runs `vouch_code`, which takes the 128-byte input, the value to
 //! store and a revert flag, and writes the vouch. A probe contract calls it and then
@@ -27,7 +28,7 @@ use ethrex_levm::{
     environment::{EVMConfig, Environment},
     errors::ExecutionReport,
     tracing::LevmCallTracer,
-    vm::{ECRECOVER_VOUCH_PREFIX, VM, VMType},
+    vm::{VM, VMType},
 };
 use rustc_hash::FxHashMap;
 use secp256k1::{Message, PublicKey, SECP256K1, SecretKey};
@@ -41,7 +42,7 @@ const OTHER_PROBE: Address = Address::repeat_byte(0x21);
 /// Holds `vouch_code`, for a signer that delegates to it.
 const VOUCHER: Address = Address::repeat_byte(0x30);
 const FRAME_SENDER: Address = Address::repeat_byte(0x40);
-const GAS_LIMIT: u64 = 1_000_000;
+const GAS_LIMIT: u64 = 4_000_000;
 const SENTINEL: u8 = 0xff;
 const COLD_CHECKED_RECOVERY: u32 = 5900;
 const WARM_CHECKED_RECOVERY: u32 = 3000;
@@ -90,19 +91,32 @@ fn malleated(input: &[u8; 128]) -> [u8; 128] {
 
 // ==================== Bytecode ====================
 
-/// Stores, in the executing account's transient storage, the word after the first
-/// 128 bytes of call data under the vouch key of those 128 bytes, then reverts if
-/// the word after that is non-zero.
-fn vouch_code() -> Bytes {
-    let mut code = vec![0x7f];
-    code.extend_from_slice(&ECRECOVER_VOUCH_PREFIX);
-    code.extend_from_slice(&[
-        0x60, 0x00, 0x52, // MSTORE(0, prefix)
-        0x60, 0x80, 0x60, 0x00, 0x60, 0x20, 0x37, // CALLDATACOPY(32, 0, 128)
-        0x60, 0xa0, 0x60, 0x00, 0x20, // KECCAK256(0, 160)
-        0x60, 0x80, 0x35, 0x90, 0x5d, // TSTORE(key, CALLDATALOAD(128))
+/// `VOUCH`, EIP-8565.
+const VOUCH: u8 = 0xa5;
+const TSTORE: u8 = 0x5d;
+const CALL: u8 = 0xf1;
+const CALLCODE: u8 = 0xf2;
+const DELEGATECALL: u8 = 0xf4;
+const STATICCALL: u8 = 0xfa;
+
+/// `keccak256(b"EIP-8151 vouch")`, the domain separator of the transient storage
+/// vouch EIP-8151 specified before EIP-8565 replaced it.
+const OLD_TRANSIENT_VOUCH_PREFIX: [u8; 32] = [
+    0x0a, 0x49, 0xdf, 0x07, 0x1b, 0x52, 0xad, 0x38, 0x5c, 0xf3, 0xb8, 0x68, 0xcf, 0xb9, 0xa2, 0x2d,
+    0xcb, 0x15, 0xcf, 0x05, 0x31, 0x6e, 0xb1, 0x81, 0xa1, 0xc9, 0x4a, 0x3b, 0x7e, 0xf6, 0x8e, 0x19,
+];
+
+/// Writes the word after the first 128 bytes of call data under `keccak256` of those
+/// 128 bytes with `store` (`VOUCH`, or `TSTORE` to show that transient storage is
+/// not a vouch), then reverts if the word after that is non-zero.
+fn store_code(store: u8) -> Bytes {
+    let mut code = vec![
+        0x60, 0x80, 0x60, 0x00, 0x60, 0x00, 0x37, // CALLDATACOPY(0, 0, 128)
+        0x60, 0x80, 0x35, // value = CALLDATALOAD(128)
+        0x60, 0x80, 0x60, 0x00, 0x20,  // key = KECCAK256(0, 128)
+        store, // VOUCH(key, value) or TSTORE(key, value)
         0x60, 0xa0, 0x35, // CALLDATALOAD(160)
-    ]);
+    ];
     let revert = u8::try_from(code.len() + 4).unwrap();
     code.extend_from_slice(&[0x60, revert, 0x57, 0x00]); // JUMPI(revert); STOP
     code.extend_from_slice(&[0x5b, 0x60, 0x00, 0x60, 0x00, 0xfd]); // REVERT(0, 0)
@@ -110,17 +124,89 @@ fn vouch_code() -> Bytes {
     code.into()
 }
 
+/// Vouches with `VOUCH`, as EIP-8565 specifies.
+fn vouch_code() -> Bytes {
+    store_code(VOUCH)
+}
+
+/// `TSTORE`s the value under the key EIP-8151 used to read,
+/// `keccak256(OLD_TRANSIENT_VOUCH_PREFIX || input)`.
+fn old_transient_vouch_code() -> Bytes {
+    let mut code = vec![0x7f];
+    code.extend_from_slice(&OLD_TRANSIENT_VOUCH_PREFIX);
+    code.extend_from_slice(&[
+        0x60, 0x00, 0x52, // MSTORE(0, prefix)
+        0x60, 0x80, 0x60, 0x00, 0x60, 0x20, 0x37, // CALLDATACOPY(32, 0, 128)
+        0x60, 0x80, 0x35, // value = CALLDATALOAD(128)
+        0x60, 0xa0, 0x60, 0x00, 0x20, // key = KECCAK256(0, 160)
+        TSTORE, 0x00,
+    ]);
+    code.into()
+}
+
+/// Runs `VOUCHER`'s code as the executing account through `opcode`
+/// (`DELEGATECALL` or `CALLCODE`), forwarding the call data.
+fn forwarding_code(opcode: u8) -> Bytes {
+    let mut code = vec![0x36, 0x5f, 0x5f, 0x37]; // CALLDATACOPY(0, 0, CALLDATASIZE)
+    code.extend_from_slice(&[0x5f, 0x5f, 0x36, 0x5f]); // retSize, retOffset, argsSize, argsOffset
+    if opcode == CALLCODE {
+        code.push(0x5f); // value
+    }
+    code.push(0x73);
+    code.extend_from_slice(VOUCHER.as_bytes());
+    code.extend_from_slice(&[0x5a, opcode, 0x50, 0x00]); // GAS; opcode; POP; STOP
+    code.into()
+}
+
 struct Probe {
     code: Vec<u8>,
     recoveries: u8,
+    calls: u8,
 }
+
+/// The slot of the success flag of the probe's `n`-th stored call.
+const CALL_RESULT_SLOT: u8 = 0x80;
 
 impl Probe {
     fn new() -> Self {
         Probe {
             code: Vec::new(),
             recoveries: 0,
+            calls: 0,
         }
+    }
+
+    /// Calls `account` with `opcode` (`CALL`, which sends `call_value`, or
+    /// `STATICCALL`) and `gas`, asking it to store `value` as its vouch for `input`,
+    /// and stores the call's success flag at `CALL_RESULT_SLOT + n`.
+    fn call(
+        mut self,
+        opcode: u8,
+        gas: u32,
+        call_value: u8,
+        account: Address,
+        input: &[u8; 128],
+        value: u8,
+    ) -> Self {
+        let mut data = input.to_vec();
+        data.extend_from_slice(H256::from_low_u64_be(value.into()).as_bytes());
+        data.extend_from_slice(H256::zero().as_bytes());
+        self.write(&data);
+        // retSize, retOffset, argsSize, argsOffset
+        self.code
+            .extend_from_slice(&[0x60, 0x00, 0x60, 0x00, 0x60, 0xc0, 0x60, 0x00]);
+        if opcode != STATICCALL {
+            self.code.extend_from_slice(&[0x60, call_value]);
+        }
+        self.code.push(0x73);
+        self.code.extend_from_slice(account.as_bytes());
+        self.code.push(0x63);
+        self.code.extend_from_slice(&gas.to_be_bytes());
+        self.code.push(opcode);
+        self.code
+            .extend_from_slice(&[0x60, CALL_RESULT_SLOT + self.calls, 0x55]);
+        self.calls += 1;
+        self
     }
 
     /// Writes `data` to memory from offset 0, zero-padded to whole words.
@@ -400,7 +486,63 @@ fn a_vouch_covers_only_its_signature() {
 }
 
 #[test]
-fn a_vouch_does_not_outlive_its_frame() {
+fn a_transient_storage_vouch_does_not_count() {
+    // EIP-8565: `ecrecover` reads the vouch storage only. A `TSTORE` under the key
+    // EIP-8151 used to read, or under the key `VOUCH` takes, vouches for nothing.
+    let input = input_for(b"transient");
+    for signer_code in [old_transient_vouch_code(), store_code(TSTORE)] {
+        let probe = Probe::new()
+            .vouch(signer(), &input, 1, false)
+            .recover(&input, WARM_CHECKED_RECOVERY);
+        assert_eq!(
+            Run::probe(probe, signer_code).recovery(PROBE, 0),
+            withheld()
+        );
+    }
+}
+
+#[test]
+fn a_vouch_through_delegatecall_or_callcode_is_the_callers() {
+    // The signer runs `VOUCHER`'s code as itself: the vouch is the signer's.
+    let input = input_for(b"library");
+    for opcode in [DELEGATECALL, CALLCODE] {
+        let probe = Probe::new()
+            .vouch(signer(), &input, 1, false)
+            .recover(&input, WARM_CHECKED_RECOVERY);
+        assert_eq!(
+            Run::probe(probe, forwarding_code(opcode)).recovery(PROBE, 0),
+            returned(),
+            "opcode {opcode:#04x}"
+        );
+    }
+}
+
+#[test]
+fn a_vouch_fits_the_call_stipend_and_halts_when_static() {
+    let input = input_for(b"stipend");
+    // A plain transfer forwards only the 2,300-gas stipend, which covers `VOUCH`.
+    let probe = Probe::new()
+        .call(CALL, 0, 1, signer(), &input, 1)
+        .recover(&input, WARM_CHECKED_RECOVERY);
+    let run = Run::probe(probe, vouch_code());
+    assert_eq!(run.slot(PROBE, CALL_RESULT_SLOT), U256::one());
+    assert_eq!(
+        run.recovery(PROBE, 0),
+        returned(),
+        "vouched with the stipend"
+    );
+
+    // In a static call `VOUCH` halts, and nothing is vouched.
+    let probe = Probe::new()
+        .call(STATICCALL, 100_000, 0, signer(), &input, 1)
+        .recover(&input, WARM_CHECKED_RECOVERY);
+    let run = Run::probe(probe, vouch_code());
+    assert_eq!(run.slot(PROBE, CALL_RESULT_SLOT), U256::zero());
+    assert_eq!(run.recovery(PROBE, 0), withheld(), "static");
+}
+
+#[test]
+fn a_vouch_lasts_across_the_frames_of_a_frame_transaction() {
     let input = input_for(b"one frame");
     let accounts = vec![
         // APPROVE(0, 0, 3)
@@ -474,7 +616,7 @@ fn a_vouch_does_not_outlive_its_frame() {
     assert_eq!(run.recovery(PROBE, 0), returned(), "within the frame");
     assert_eq!(
         run.recovery(OTHER_PROBE, 0),
-        withheld(),
+        returned(),
         "in the next frame"
     );
 }

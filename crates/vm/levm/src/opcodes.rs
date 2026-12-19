@@ -172,6 +172,8 @@ pub enum Opcode {
     LOG2 = 0xA2,
     LOG3 = 0xA3,
     LOG4 = 0xA4,
+    // EIP-8565
+    VOUCH = 0xA5,
     // EIP-7851
     SETSELFDELEGATE = 0xA7,
     // EIP-8141 Frame Transaction opcodes
@@ -336,6 +338,7 @@ impl From<u8> for Opcode {
             table[0xA2] = Opcode::LOG2;
             table[0xA3] = Opcode::LOG3;
             table[0xA4] = Opcode::LOG4;
+            table[0xA5] = Opcode::VOUCH;
             table[0xA7] = Opcode::SETSELFDELEGATE;
             table[0xAA] = Opcode::APPROVE;
             table[0xB0] = Opcode::TXPARAM;
@@ -686,6 +689,8 @@ impl<'a> VM<'a> {
         // EIP-7851
         opcode_table[Opcode::SETSELFDELEGATE as usize] =
             OpCodeFn::new::<OpSetSelfDelegateHandler>();
+        // EIP-8565
+        opcode_table[Opcode::VOUCH as usize] = OpCodeFn::new::<OpVouchHandler>();
 
         opcode_table
     }
@@ -780,7 +785,7 @@ mod tests {
         // 0xEF is never assigned in any table -> it holds the invalid handler.
         for fork in [Fork::Osaka, Fork::Amsterdam] {
             let table = VM::build_opcode_table(fork);
-            for byte in [0xA7usize, 0xAA, 0xB0, 0xB1, 0xB2, 0xB3, 0xB4] {
+            for byte in [0xA5usize, 0xA7, 0xAA, 0xB0, 0xB1, 0xB2, 0xB3, 0xB4] {
                 assert!(
                     same_handler(table[byte], table[0xEF]),
                     "Hegota opcode {byte:#x} must be invalid at {fork:?}"
@@ -790,9 +795,11 @@ mod tests {
         let hegota = VM::build_opcode_table(Fork::Hegota);
         assert!(!same_handler(hegota[0xAA], hegota[0xEF]));
         assert!(!same_handler(hegota[0xA7], hegota[0xEF]));
-        // A proof frame's pure context admits no SETSELFDELEGATE.
+        assert!(!same_handler(hegota[0xA5], hegota[0xEF]));
+        // A proof frame's pure context admits neither SETSELFDELEGATE nor VOUCH.
         let pure = VM::pure_opcode_table();
         assert!(same_handler(pure[0xA7], hegota[0xEF]));
+        assert!(same_handler(pure[0xA5], hegota[0xEF]));
     }
 
     #[test]
@@ -803,6 +810,8 @@ mod tests {
         assert!(!is_instruction(Fork::Osaka, 0xe6));
         assert!(is_instruction(Fork::Hegota, 0xaa)); // APPROVE
         assert!(!is_instruction(Fork::Amsterdam, 0xaa));
+        assert!(is_instruction(Fork::Hegota, 0xa5)); // VOUCH
+        assert!(!is_instruction(Fork::Amsterdam, 0xa5));
         assert!(!is_instruction(Fork::Hegota, 0xfe)); // INVALID
         assert!(!is_instruction(Fork::Hegota, 0xef));
     }

@@ -420,6 +420,7 @@ pub fn opcode_name(byte: u8) -> Option<&'static str> {
         0xA2 => Some("LOG2"),
         0xA3 => Some("LOG3"),
         0xA4 => Some("LOG4"),
+        0xA5 => Some("VOUCH"),
         0xE6 => Some("DUPN"),
         0xE7 => Some("SWAPN"),
         0xE8 => Some("EXCHANGE"),
