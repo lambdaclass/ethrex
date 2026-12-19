@@ -3587,6 +3587,37 @@ impl Frame {
         self.execution_mode() == FrameMode::Verify
             && self.target == Some(frame_tx_expiry_verifier())
     }
+
+    /// The bytes of a proof frame's `data` after its claim, when the frame names a
+    /// protocol verifier as its target (EIP-8141 `frame_floor_gas`). Every other
+    /// frame, and a proof frame whose claim is malformed, which static validation
+    /// rejects, has none.
+    fn protocol_proof_len(&self) -> usize {
+        if !self.is_proof()
+            || !self
+                .target
+                .is_some_and(|target| is_protocol_verifier(&target))
+        {
+            return 0;
+        }
+        claim_length(&self.data)
+            .ok()
+            .and_then(|claim_len| self.data.len().checked_sub(claim_len))
+            .unwrap_or(0)
+    }
+
+    /// EIP-8141 `frame_floor_gas`: `FLOOR_GAS_PER_BYTE` for every byte of the frame's
+    /// encoding but the proof of a protocol verifier, which is priced at
+    /// `PROOF_FLOOR_GAS_PER_BYTE`. The claim, the list and string headers, the other
+    /// fields and every proof a contract verifier checks stay at the full rate.
+    pub fn floor_gas(&self) -> u64 {
+        let encoded_len = self.length() as u64;
+        let proof_len = (self.protocol_proof_len() as u64).min(encoded_len);
+        encoded_len
+            .saturating_sub(proof_len)
+            .saturating_mul(FRAME_TX_FLOOR_GAS_PER_BYTE)
+            .saturating_add(proof_len.saturating_mul(PROOF_FLOOR_GAS_PER_BYTE))
+    }
 }
 
 impl RLPEncode for Frame {
@@ -3920,8 +3951,13 @@ pub const FRAME_TX_MAX_BLOB_COUNT: usize = 6;
 /// applies and needs no fork parameter.
 const FRAME_TX_TOTAL_COST_FLOOR_PER_TOKEN: u64 = 16;
 /// EIP-8141 `FLOOR_GAS_PER_BYTE`: the floor price of one non-zero calldata byte
-/// (4 tokens), charged on every byte of every encoded frame.
+/// (4 tokens), charged on every byte of every encoded frame but the proofs of
+/// protocol verifiers.
 pub const FRAME_TX_FLOOR_GAS_PER_BYTE: u64 = FRAME_TX_TOTAL_COST_FLOOR_PER_TOKEN * 4;
+/// EIP-8141 `PROOF_FLOOR_GAS_PER_BYTE`: the floor price of a byte of the proof of a
+/// proof frame that targets a protocol verifier, which accepts only a valid
+/// signature of one fixed length, so its bytes cannot carry arbitrary data.
+pub const PROOF_FLOOR_GAS_PER_BYTE: u64 = 48;
 /// EIP-7825 `TX_MAX_GAS_LIMIT`: the cap on a frame transaction's execution
 /// dimension, its intrinsic cost plus the frames' execution budgets, and on its
 /// calldata floor.
@@ -4347,9 +4383,9 @@ impl FrameTransaction {
             .saturating_add(self.elided_proof_len().saturating_mul(16))
     }
 
-    /// EIP-8141 `content_bytes`: the length of every frame's RLP encoding as the
-    /// transaction payload carries it, proof bytes included. Blob versioned hashes
-    /// are not frame bytes, so they are not counted.
+    /// The length of every frame's RLP encoding as the transaction payload carries
+    /// it, proof bytes included. Blob versioned hashes are not frame bytes, so they
+    /// are not counted.
     pub fn content_bytes(&self) -> u64 {
         self.frames
             .iter()
@@ -4410,14 +4446,15 @@ impl FrameTransaction {
             .fold(0u64, |acc, f| acc.saturating_add(f.gas_limit))
     }
 
-    /// EIP-8141 `calldata_floor_gas`: the intrinsic cost plus `FLOOR_GAS_PER_BYTE`
-    /// for every encoded frame byte, the least the transaction pays for its
-    /// execution dimension whatever execution consumes.
+    /// EIP-8141 `calldata_floor_gas`: the intrinsic cost plus every frame's
+    /// [`Frame::floor_gas`], the least the transaction pays for its execution
+    /// dimension whatever execution consumes.
     pub fn calldata_floor_total(&self) -> u64 {
-        FRAME_TX_INTRINSIC_COST.saturating_add(
-            self.content_bytes()
-                .saturating_mul(FRAME_TX_FLOOR_GAS_PER_BYTE),
-        )
+        self.frames
+            .iter()
+            .fold(FRAME_TX_INTRINSIC_COST, |acc, frame| {
+                acc.saturating_add(frame.floor_gas())
+            })
     }
 
     /// EIP-8141 execution reservation: `max(frame_tx_intrinsic_gas +
@@ -8726,12 +8763,20 @@ mod tests {
         let claim_cost = 2 * 16 + (12 + 32 + 18) * 4 + 2 * 16;
         assert_eq!(ones.data_cost(), without_proof_frame + claim_cost + 65 * 16);
 
-        // The floor counts every byte of the encoded proof frame, its proof
-        // included: a 2-byte list prefix over mode, flags, the 21-byte target, the
-        // 5-byte limits list, value and the 2-byte prefixed 131-byte data.
+        // The encoding counts every byte of the proof frame, its proof included: a
+        // 2-byte list prefix over mode, flags, the 21-byte target, the 5-byte limits
+        // list, value and the 2-byte prefixed 131-byte data.
+        let frame_len = 2 + 1 + 1 + 21 + 5 + 1 + 2 + 131;
         assert_eq!(
             ones.content_bytes(),
-            make_test_frame_tx().content_bytes() + 2 + 1 + 1 + 21 + 5 + 1 + 2 + 131
+            make_test_frame_tx().content_bytes() + frame_len
+        );
+        // The floor prices the 65-byte proof of the secp256k1 verifier at
+        // PROOF_FLOOR_GAS_PER_BYTE and every other byte of the frame, the claim
+        // included, at FLOOR_GAS_PER_BYTE.
+        assert_eq!(
+            ones.calldata_floor_total(),
+            make_test_frame_tx().calldata_floor_total() + (frame_len - 65) * 64 + 65 * 48
         );
         assert_eq!(zeros.calldata_floor_total(), ones.calldata_floor_total());
     }

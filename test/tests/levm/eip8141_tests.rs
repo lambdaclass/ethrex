@@ -3442,7 +3442,7 @@ mod proof_frame_tests {
     use super::*;
     use ethrex_common::types::{
         FRAME_TX_LEANSPHINCS_VERIFIER, FRAME_TX_SECP256K1_VERIFIER, LEANSPHINCS_VERIFIER_GAS,
-        SECP256K1_VERIFIER_GAS,
+        PROOF_FLOOR_GAS_PER_BYTE, SECP256K1_VERIFIER_GAS,
     };
     use ethrex_levm::errors::TxValidationError;
     use k256::ecdsa::SigningKey;
@@ -4148,10 +4148,11 @@ mod proof_frame_tests {
         let report = result.expect("the account's own key signed the transaction");
         assert_eq!(report.payer_address, Some(FUNDED_SENDER));
         assert_eq!(storage_of(&db, target, 0), U256::one());
-        // The proof travels in the transaction: 6,772 bytes at the calldata floor
-        // dominate what it is charged.
+        // The proof travels in the transaction: 6,772 bytes at the proof floor rate
+        // of a protocol verifier dominate what it is charged.
         let floor = tx.calldata_floor_total();
-        assert!(floor > 6_772 * 64);
+        assert!(floor > 6_772 * PROOF_FLOOR_GAS_PER_BYTE);
+        assert!(floor < 6_772 * 64);
         assert!(report.gas_spent >= floor);
 
         // One gas short of the verifier's cost and its warm access, the proof frame

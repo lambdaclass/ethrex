@@ -1,14 +1,16 @@
 //! EIP-8141 calldata floor over encoded frames.
 //!
-//! `calldata_floor_gas = FRAME_TX_INTRINSIC_COST + FLOOR_GAS_PER_BYTE * content_bytes`,
-//! where `content_bytes` sums the RLP encoding of every frame. The per-frame and
-//! value transfer costs stay on the standard side only.
+//! `calldata_floor_gas = FRAME_TX_INTRINSIC_COST + sum(frame_floor_gas(frame))`, where
+//! `frame_floor_gas` prices every byte of the frame's RLP encoding at
+//! `FLOOR_GAS_PER_BYTE`, except the proof of a proof frame that targets a protocol
+//! verifier, which it prices at `PROOF_FLOOR_GAS_PER_BYTE`. The per-frame and value
+//! transfer costs stay on the standard side only.
 
 use bytes::Bytes;
 use ethrex_common::types::{
-    FRAME_TX_FLOOR_GAS_PER_BYTE, FRAME_TX_INTRINSIC_COST, FRAME_TX_MAX_GAS_LIMIT,
-    FRAME_TX_PER_FRAME_COST, FRAME_TX_SECP256K1_VERIFIER, Frame, FrameMode, FrameTransaction,
-    TX_VALUE_COST,
+    FRAME_TX_FLOOR_GAS_PER_BYTE, FRAME_TX_INTRINSIC_COST, FRAME_TX_LEANSPHINCS_VERIFIER,
+    FRAME_TX_MAX_GAS_LIMIT, FRAME_TX_PER_FRAME_COST, FRAME_TX_SECP256K1_VERIFIER, Frame, FrameMode,
+    FrameTransaction, PROOF_FLOOR_GAS_PER_BYTE, TX_VALUE_COST,
 };
 use ethrex_common::{Address, H256, U256};
 use ethrex_rlp::decode::RLPDecode;
@@ -137,6 +139,29 @@ fn proof_frame(proof_len: usize) -> Frame {
     }
 }
 
+/// A leanSPHINCS proof frame: the 82-byte claim of a 40-byte key and a 40-byte
+/// message, followed by the 6,772-byte signature.
+fn lean_proof_frame() -> Frame {
+    let mut data = vec![40u8, 40];
+    data.extend_from_slice(&[0x11; 40]);
+    data.extend_from_slice(&[0u8; 40]);
+    data.extend(std::iter::repeat_n(0x5A, 6_772));
+    Frame {
+        mode: FrameMode::Proof as u8,
+        flags: 0,
+        target: Some(FRAME_TX_LEANSPHINCS_VERIFIER),
+        gas_limit: 23_600,
+        state_gas_limit: 0,
+        value: U256::zero(),
+        data: Bytes::from(data),
+    }
+}
+
+/// `frame` at the full `FLOOR_GAS_PER_BYTE` over its whole encoding.
+fn full_rate(frame: &Frame) -> u64 {
+    FRAME_TX_FLOOR_GAS_PER_BYTE * frame.encode_to_vec().len() as u64
+}
+
 fn tx_with_frames(frames: Vec<Frame>) -> FrameTransaction {
     FrameTransaction {
         chain_id: 1,
@@ -149,10 +174,33 @@ fn tx_with_frames(frames: Vec<Frame>) -> FrameTransaction {
     }
 }
 
+/// The bytes after the claim `2 + k + m` of a proof frame's data at a protocol
+/// verifier, read from the raw data; zero for every other frame. The claims of
+/// these tests are well formed.
+fn proof_bytes_by_definition(frame: &Frame) -> usize {
+    let protocol_verifier = matches!(
+        frame.target,
+        Some(target) if target == FRAME_TX_SECP256K1_VERIFIER
+            || target == FRAME_TX_LEANSPHINCS_VERIFIER
+    );
+    if frame.mode != FrameMode::Proof as u8 || !protocol_verifier {
+        return 0;
+    }
+    let claim_len = 2 + usize::from(frame.data[0]) + usize::from(frame.data[1]);
+    frame.data.len() - claim_len
+}
+
 /// The floor from its definition, over the frames' actual encodings.
 fn floor_by_definition(tx: &FrameTransaction) -> u64 {
-    let content_bytes: usize = tx.frames.iter().map(|f| f.encode_to_vec().len()).sum();
-    FRAME_TX_INTRINSIC_COST + FRAME_TX_FLOOR_GAS_PER_BYTE * content_bytes as u64
+    let frames_floor: usize = tx
+        .frames
+        .iter()
+        .map(|frame| {
+            let proof_bytes = proof_bytes_by_definition(frame);
+            64 * (frame.encode_to_vec().len() - proof_bytes) + 48 * proof_bytes
+        })
+        .sum();
+    FRAME_TX_INTRINSIC_COST + frames_floor as u64
 }
 
 /// The longest run of `0x01` bytes whose frame payload, with the other fields of
@@ -172,6 +220,12 @@ fn data_len_for_frame_payload(payload_len: usize) -> usize {
 fn floor_gas_per_byte_is_the_floor_price_of_a_non_zero_byte() {
     // TOTAL_COST_FLOOR_PER_TOKEN (16) times the 4 tokens of a non-zero byte.
     assert_eq!(FRAME_TX_FLOOR_GAS_PER_BYTE, 64);
+}
+
+#[test]
+fn proof_floor_gas_per_byte_is_48() {
+    assert_eq!(PROOF_FLOOR_GAS_PER_BYTE, 48);
+    assert_eq!(FRAME_TX_INTRINSIC_COST, 9_000);
 }
 
 #[test]
@@ -298,6 +352,103 @@ fn frames_with_empty_data_reach_the_floor_through_their_encoding() {
     assert_eq!(tx.calldata_floor_total(), floor_by_definition(&tx));
     assert!(tx.calldata_floor_total() > tx.standard_gas_limit());
     assert_eq!(tx.max_gas(), tx.calldata_floor_total());
+}
+
+#[test]
+fn the_proof_of_a_protocol_verifier_is_floored_at_48_per_byte() {
+    // secp256k1: the 66-byte claim and every header at 64, the 65-byte proof at 48.
+    let secp = proof_frame(65);
+    let secp_len = secp.encode_to_vec().len() as u64;
+    assert_eq!(secp.floor_gas(), 64 * (secp_len - 65) + 48 * 65);
+    assert_eq!(full_rate(&secp) - secp.floor_gas(), 1_040);
+
+    // leanSPHINCS: the 82-byte claim at 64, the 6,772-byte signature at 48.
+    let lean = lean_proof_frame();
+    let lean_len = lean.encode_to_vec().len() as u64;
+    assert_eq!(lean.floor_gas(), 64 * (lean_len - 6_772) + 48 * 6_772);
+    assert_eq!(full_rate(&lean) - lean.floor_gas(), 108_352);
+
+    let tx = tx_with_frames(vec![secp, lean, self_verify_frame()]);
+    assert_eq!(tx.calldata_floor_total(), floor_by_definition(&tx));
+    assert_eq!(
+        FRAME_TX_INTRINSIC_COST + FRAME_TX_FLOOR_GAS_PER_BYTE * tx.content_bytes()
+            - tx.calldata_floor_total(),
+        1_040 + 108_352
+    );
+}
+
+#[test]
+fn only_protocol_verifier_proofs_are_discounted() {
+    let secp = proof_frame(65);
+    // The same data proved by a contract verifier, by the sender (no target), or
+    // carried by a frame of another mode at the verifier's address: every byte at 64.
+    let contract_verifier = Frame {
+        target: Some(Address::from_low_u64_be(0x81a2)),
+        ..secp.clone()
+    };
+    let sender_verifier = Frame {
+        target: None,
+        ..secp.clone()
+    };
+    let mut others = vec![contract_verifier, sender_verifier];
+    for mode in [FrameMode::Default, FrameMode::Verify, FrameMode::Sender] {
+        for target in [FRAME_TX_SECP256K1_VERIFIER, FRAME_TX_LEANSPHINCS_VERIFIER] {
+            others.push(Frame {
+                mode: mode as u8,
+                target: Some(target),
+                ..secp.clone()
+            });
+        }
+    }
+    for frame in &others {
+        assert_eq!(frame.floor_gas(), full_rate(frame), "{frame:?}");
+    }
+    let tx = tx_with_frames(others);
+    assert_eq!(tx.calldata_floor_total(), floor_by_definition(&tx));
+    assert_eq!(
+        tx.calldata_floor_total(),
+        FRAME_TX_INTRINSIC_COST + FRAME_TX_FLOOR_GAS_PER_BYTE * tx.content_bytes()
+    );
+}
+
+#[test]
+fn a_long_claim_is_floored_at_the_full_rate() {
+    // A claim of a 64-byte key and a 64-byte message: its 130 bytes stay at 64,
+    // only the 10 proof bytes after it are discounted.
+    let mut data = vec![64u8, 64];
+    data.extend_from_slice(&[0x22; 64]);
+    data.extend_from_slice(&[0x33; 64]);
+    data.extend_from_slice(&[0x44; 10]);
+    let frame = Frame {
+        data: Bytes::from(data),
+        ..proof_frame(0)
+    };
+    let len = frame.encode_to_vec().len() as u64;
+    assert_eq!(frame.floor_gas(), 64 * (len - 10) + 48 * 10);
+    // A proof frame with an empty proof has nothing to discount.
+    let bare = proof_frame(0);
+    assert_eq!(bare.floor_gas(), full_rate(&bare));
+}
+
+#[test]
+fn a_malformed_claim_is_floored_at_the_full_rate() {
+    // Data shorter than its claim, a key length out of range, a zero key and data
+    // without the two length bytes: no claim length, so no proof bytes, and no
+    // underflow. Static validation rejects every one of these transactions.
+    let mut short = vec![64u8, 64];
+    short.extend_from_slice(&[0x55; 20]);
+    let mut wide_key = vec![65u8, 32];
+    wide_key.extend_from_slice(&[0x55; 200]);
+    let mut zero_key = vec![32u8, 32];
+    zero_key.extend_from_slice(&[0u8; 64]);
+    zero_key.extend_from_slice(&[0x55; 65]);
+    for data in [short, wide_key, zero_key, vec![32u8], Vec::new()] {
+        let frame = Frame {
+            data: Bytes::from(data),
+            ..proof_frame(0)
+        };
+        assert_eq!(frame.floor_gas(), full_rate(&frame), "{frame:?}");
+    }
 }
 
 #[test]
