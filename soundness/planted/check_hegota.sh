@@ -28,9 +28,11 @@ set -euo pipefail
 #   2. Control: every registered test passes, by name, in each of its profiles.
 #   3. Each patch is applied, the named test is compiled and run alone, and the
 #      patch is reverted. KILLED requires the exit status of a failed test run,
-#      exactly that one test failing, and a panic printing the `Expect:` text in
-#      the test's own output block. A patch that does not apply, a compile error,
-#      a timeout or any other failure is an ERROR, never a kill.
+#      exactly that one test failing, and the `Expect:` text in the message of a
+#      panic of the test's own thread, in the test's own output block. Text the
+#      test printed outside that message, or another thread's panic, does not
+#      count. A patch that does not apply, a compile error, a timeout or any
+#      other failure is an ERROR, never a kill.
 #   4. Control: the reverted worktree is clean and the tests pass again.
 #
 # Usage: check_hegota.sh [ID ...]   (no IDs: every declared patch)
@@ -153,7 +155,7 @@ PY
 # Prints `KILLED`, `SURVIVED` or `ERROR`, a tab and a detail, for one run of the
 # test `function` with a patch applied.
 verdict() {
-    local log="$1" status="$2" function="$3" expect="$4" block
+    local log="$1" status="$2" function="$3" expect="$4" block message
     if [[ "$status" -eq 0 ]]; then
         if grep -Fxq "test $function ... ok" "$log"; then
             printf 'SURVIVED\t%s passed\n' "$function"
@@ -182,15 +184,29 @@ verdict() {
         inside && ($0 == "failures:" || /^---- .* stdout ----$/) { exit }
         inside { print }
     ' "$log")"
-    if ! grep -q "panicked at" <<<"$block"; then
-        printf 'ERROR\t%s failed without a panic in its own output\n' "$function"
+    # A panic of the test's own thread, named after the test, opens with
+    # `thread '<name>' panicked at <location>:` (newer toolchains print the
+    # thread's id after its name); its message is the lines after that, up to
+    # the backtrace note or the next panic.
+    local own_panic="^thread '$function'( [(][0-9]+[)])? panicked at "
+    if ! grep -Eq "$own_panic" <<<"$block"; then
+        printf 'ERROR\t%s failed without a panic of its own thread\n' "$function"
         return
     fi
-    if ! grep -Fq -- "$expect" <<<"$block"; then
-        printf 'ERROR\t%s failed without the expected assertion (%s)\n' "$function" "$expect"
+    message="$(awk -v own="$own_panic" '
+        $0 ~ own { inside = 1; next }
+        /^thread .* panicked at / || /^note: run with `RUST_BACKTRACE=/ || /^stack backtrace:$/ {
+            inside = 0
+            next
+        }
+        inside { print }
+    ' <<<"$block")"
+    if ! grep -Fq -- "$expect" <<<"$message"; then
+        printf 'ERROR\t%s failed without the expected assertion in its panic message (%s)\n' \
+            "$function" "$expect"
         return
     fi
-    printf 'KILLED\t%s\n' "$(grep -F -m 1 -- "$expect" <<<"$block" | sed 's/^ *//' | cut -c 1-110)"
+    printf 'KILLED\t%s\n' "$(grep -F -m 1 -- "$expect" <<<"$message" | sed 's/^ *//' | cut -c 1-110)"
 }
 
 # The registry and verdict checks on synthetic inputs: each failure mode they
@@ -274,16 +290,26 @@ TOML
         [[ "$got" == "$want" ]] || die "self-test: $name: $got, not $want"
         checks=$((checks + 1))
     }
+    # failed_run <panic message> [what the test printed before it]
     failed_run() {
-        printf 'running 1 test\ntest kills ... FAILED\n\nfailures:\n\n---- kills stdout ----\n\n'
-        printf "thread 'kills' panicked at tests/alpha.rs:1:1:\n%s\n\n\n" "$1"
+        printf 'running 1 test\ntest kills ... FAILED\n\nfailures:\n\n---- kills stdout ----\n%s\n' "${2:-}"
+        printf "thread 'kills' (1234) panicked at tests/alpha.rs:1:1:\n%s\n" "$1"
+        # shellcheck disable=SC2016
+        printf 'note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\n\n'
         printf 'failures:\n    kills\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored\n'
     }
     failed_run "AAA-001 the invariant broke" >"$dir/log"
     expect_verdict KILLED "a kill" "$TEST_FAILED_STATUS"
     expect_verdict ERROR "a kill under another exit status" 124
+    failed_run "assertion \`left == right\` failed: AAA-001 the invariant broke" |
+        sed "s/^thread 'kills' (1234) /thread 'kills' /" >"$dir/log"
+    expect_verdict KILLED "a kill without the thread's id" "$TEST_FAILED_STATUS"
     { echo "warning: AAA-001 in an unrelated message"; failed_run "an unrelated assertion"; } >"$dir/log"
     expect_verdict ERROR "the expected text outside the test's block" "$TEST_FAILED_STATUS"
+    failed_run "an unrelated assertion" "AAA-001 printed by the test" >"$dir/log"
+    expect_verdict ERROR "the expected text printed before an unrelated panic" "$TEST_FAILED_STATUS"
+    failed_run "an unrelated assertion" "$(printf "thread '<unnamed>' (99) panicked at src/a.rs:1:1:\nAAA-001 the invariant broke")" >"$dir/log"
+    expect_verdict ERROR "the expected text in another thread's panic" "$TEST_FAILED_STATUS"
     printf 'error[E0308]: mismatched types\nAAA-001\n' >"$dir/log"
     expect_verdict ERROR "a compile error" "$TEST_FAILED_STATUS"
     failed_run "AAA-001 the invariant broke" | sed 's/0 passed; 1 failed/0 passed; 2 failed/' >"$dir/log"
