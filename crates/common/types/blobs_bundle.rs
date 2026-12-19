@@ -8,7 +8,7 @@ use crate::{Bytes, H256};
 
 use ethrex_rlp::{
     decode::RLPDecode,
-    encode::RLPEncode,
+    encode::{RLPEncode, list_length},
     error::RLPDecodeError,
     structs::{Decoder, Encoder},
 };
@@ -251,9 +251,11 @@ impl BlobsBundle {
     }
 
     /// Structural validation for eth/72 elided bundles: blobs are omitted while
-    /// commitments and cell proofs are present. Skips the empty-blob check and
-    /// KZG proof verification (proofs are verified once cells are fetched via
-    /// `GetCells`). The commitment list defines the blob count.
+    /// commitments and cell proofs are present. Skips KZG proof verification
+    /// (proofs are verified once cells are fetched via `GetCells`), so a bundle
+    /// that does carry blobs is rejected: it must go through [`Self::validate`].
+    /// The commitment list defines the blob count, held to the same limits as
+    /// [`Self::validate_cheap`], including the per-transaction cap from Osaka.
     #[cfg(feature = "c-kzg")]
     pub fn validate_elided(
         &self,
@@ -263,7 +265,7 @@ impl BlobsBundle {
         use super::CELLS_PER_EXT_BLOB;
 
         if !self.blobs.is_empty() {
-            return Err(BlobsBundleError::BlobsBundleWrongLen);
+            return Err(BlobsBundleError::UnexpectedBlobs);
         }
 
         let blob_count = self.commitments.len();
@@ -432,6 +434,18 @@ impl RLPEncode for BlobsBundle {
             .encode_optional_field(&(self.version != 0).then_some(self.version))
             .finish();
     }
+
+    /// Computed from the length of each field, as `encode` writes them. The default would
+    /// encode the whole bundle, blobs included, into a buffer only to measure it.
+    fn length(&self) -> usize {
+        let version = (self.version != 0).then_some(self.version);
+        list_length(
+            self.blobs.length()
+                + self.commitments.length()
+                + self.proofs.length()
+                + version.map_or(0, |version| version.length()),
+        )
+    }
 }
 
 impl RLPDecode for BlobsBundle {
@@ -486,6 +500,8 @@ pub enum BlobsBundleError {
     MaxBlobsExceeded,
     #[error("Invalid blob version for the current fork")]
     InvalidBlobVersionForFork,
+    #[error("Blob bundle carries blobs where they must be elided")]
+    UnexpectedBlobs,
     #[cfg(feature = "c-kzg")]
     #[error("KZG related error: {0}")]
     Kzg(#[from] ethrex_crypto::kzg::KzgError),
@@ -493,6 +509,48 @@ pub enum BlobsBundleError {
 
 #[cfg(test)]
 mod tests {
+    /// The length of a bundle is the size of its encoding, for version 0 and version 1
+    /// bundles with their blobs and without them, an empty one, and a version byte that
+    /// does not encode as itself.
+    #[test]
+    fn length_is_the_size_of_the_encoding() {
+        use super::BlobsBundle;
+        use crate::types::{BYTES_PER_BLOB, CELLS_PER_EXT_BLOB};
+        use ethrex_rlp::encode::RLPEncode;
+
+        let bundle = |blobs: usize, commitments: usize, proofs: usize, version: u8| BlobsBundle {
+            blobs: vec![[0x5a; BYTES_PER_BLOB]; blobs],
+            commitments: vec![[0xc1; 48]; commitments],
+            proofs: vec![[0x9f; 48]; proofs],
+            version,
+        };
+        let bundles = [
+            BlobsBundle::default(),
+            // Version 0: one proof for each blob.
+            bundle(1, 1, 1, 0),
+            bundle(2, 2, 2, 0),
+            bundle(0, 2, 2, 0),
+            // Version 1: the cell proofs of each blob.
+            bundle(1, 1, CELLS_PER_EXT_BLOB, 1),
+            bundle(2, 2, 2 * CELLS_PER_EXT_BLOB, 1),
+            bundle(0, 1, CELLS_PER_EXT_BLOB, 1),
+            bundle(0, 6, 6 * CELLS_PER_EXT_BLOB, 1),
+            bundle(0, 0, 0, 1),
+            bundle(0, 1, 1, 0x80),
+        ];
+        for bundle in bundles {
+            assert_eq!(
+                bundle.length(),
+                bundle.encode_to_vec().len(),
+                "{} blobs, {} commitments, {} proofs, version {}",
+                bundle.blobs.len(),
+                bundle.commitments.len(),
+                bundle.proofs.len(),
+                bundle.version
+            );
+        }
+    }
+
     mod shared {
         #[cfg(feature = "c-kzg")]
         pub fn convert_str_to_bytes48(s: &str) -> [u8; 48] {
@@ -983,7 +1041,7 @@ mod tests {
         // Non-empty blobs must fail validate_elided
         assert!(matches!(
             full.validate_elided(&tx, crate::types::Fork::Osaka),
-            Err(crate::types::BlobsBundleError::BlobsBundleWrongLen)
+            Err(crate::types::BlobsBundleError::UnexpectedBlobs)
         ));
 
         // Version != 1 must fail validate_elided
