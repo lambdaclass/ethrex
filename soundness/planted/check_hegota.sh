@@ -31,8 +31,10 @@ set -euo pipefail
 #      exactly that one test failing, and the `Expect:` text in the message of a
 #      panic of the test's own thread, in the test's own output block. Text the
 #      test printed outside that message, or another thread's panic, does not
-#      count. A patch that does not apply, a compile error, a timeout or any
-#      other failure is an ERROR, never a kill.
+#      count, and more than one panic of a thread named after the test is an
+#      ERROR, as the test's own cannot be told apart. A patch that does not
+#      apply, a compile error, a timeout or any other failure is an ERROR, never
+#      a kill.
 #   4. Control: the reverted worktree is clean and the tests pass again.
 #
 # Usage: check_hegota.sh [ID ...]   (no IDs: every declared patch)
@@ -187,10 +189,17 @@ verdict() {
     # A panic of the test's own thread, named after the test, opens with
     # `thread '<name>' panicked at <location>:` (newer toolchains print the
     # thread's id after its name); its message is the lines after that, up to
-    # the backtrace note or the next panic.
-    local own_panic="^thread '$function'( [(][0-9]+[)])? panicked at "
-    if ! grep -Eq "$own_panic" <<<"$block"; then
+    # the backtrace note or the next panic. A thread the test spawns can take
+    # the same name, so the block must hold exactly one such panic.
+    local own_panic="^thread '$function'( [(][0-9]+[)])? panicked at " panics
+    panics="$(grep -Ec "$own_panic" <<<"$block" || true)"
+    if [[ "$panics" -eq 0 ]]; then
         printf 'ERROR\t%s failed without a panic of its own thread\n' "$function"
+        return
+    fi
+    if [[ "$panics" -gt 1 ]]; then
+        printf 'ERROR\t%s failed with %s panics of threads named after the test\n' \
+            "$function" "$panics"
         return
     fi
     message="$(awk -v own="$own_panic" '
@@ -310,6 +319,8 @@ TOML
     expect_verdict ERROR "the expected text printed before an unrelated panic" "$TEST_FAILED_STATUS"
     failed_run "an unrelated assertion" "$(printf "thread '<unnamed>' (99) panicked at src/a.rs:1:1:\nAAA-001 the invariant broke")" >"$dir/log"
     expect_verdict ERROR "the expected text in another thread's panic" "$TEST_FAILED_STATUS"
+    failed_run "an unrelated assertion" "$(printf "thread 'kills' (99) panicked at src/a.rs:1:1:\nAAA-001 the invariant broke")" >"$dir/log"
+    expect_verdict ERROR "the expected text in the panic of a thread named after the test" "$TEST_FAILED_STATUS"
     printf 'error[E0308]: mismatched types\nAAA-001\n' >"$dir/log"
     expect_verdict ERROR "a compile error" "$TEST_FAILED_STATUS"
     failed_run "AAA-001 the invariant broke" | sed 's/0 passed; 1 failed/0 passed; 2 failed/' >"$dir/log"
