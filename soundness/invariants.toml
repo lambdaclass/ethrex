@@ -94,6 +94,16 @@ test = "claims::round_trip_keeps_every_claim_byte"
 profiles = ["tco", "portable"]
 
 [[invariant]]
+id = "FLR-001"
+spec = "EIP-8141 §Gas accounting, frame_floor_gas; EIPs#12966; EIPs#12919"
+statement = "calldata_floor_gas is FRAME_TX_INTRINSIC_COST (9,000) plus every frame's encoded bytes at FLOOR_GAS_PER_BYTE (64), except the proof after the claim of a PROOF frame whose target is SECP256K1_VERIFIER or LEANSPHINCS_VERIFIER, at PROOF_FLOOR_GAS_PER_BYTE (48); a floor-bound transaction is charged exactly that floor."
+package = "ethrex-soundness-hegota"
+test = "floor::calldata_floor_discounts_only_protocol_verifier_proofs"
+profiles = ["tco", "portable"]
+mutation = "planted/hegota/FLR-001.patch"
+diagnostic = "FLR-001"
+
+[[invariant]]
 id = "NON-001"
 spec = "EIP-8141 §APPROVE"
 statement = "A payment approval increments the sender's nonce, creating a sender that does not exist, so a sponsored transaction never replays."
@@ -378,6 +388,36 @@ test = "recovery::unpaid_recovery_check_leaves_no_bal_read"
 profiles = ["tco", "portable"]
 mutation = "planted/hegota/REC-002.patch"
 diagnostic = "REC-002"
+
+[[invariant]]
+id = "REC-003"
+spec = "EIP-8565 §ecRecover"
+statement = "ecrecover returns a signer its code check rejects only while the signer's vouch storage holds a non-zero value under keccak256 of the four input words; transient storage under either key never counts, and the lookup costs no gas and records no storage access."
+package = "ethrex-soundness-hegota"
+test = "recovery::ecrecover_reads_only_the_vouch_storage"
+profiles = ["tco", "portable"]
+mutation = "planted/hegota/REC-003.patch"
+diagnostic = "REC-003"
+
+[[invariant]]
+id = "VCH-001"
+spec = "EIP-8565 §VOUCH"
+statement = "VOUCH (0xa5) exists from Hegota only, costs 100 gas within the call stipend, halts on stack underflow, in a static call, a VERIFY frame and a proof frame's verifier, writes the vouch storage of the account SSTORE writes (through DELEGATECALL, CALLCODE, init code or a delegation) and is invisible to TLOAD and the block access list."
+package = "ethrex-soundness-hegota"
+test = "recovery::vouch_writes_the_executing_account_for_its_gas"
+profiles = ["tco", "portable"]
+mutation = "planted/hegota/VCH-001.patch"
+diagnostic = "VCH-001"
+
+[[invariant]]
+id = "VCH-002"
+spec = "EIP-8565 §Vouch Storage"
+statement = "The vouch storage lasts across the frames of a frame transaction; a call or frame that reverts or halts and an unrolled atomic batch restore it; it is empty when the next transaction begins, through execute, execute_fresh and the block's substate pool."
+package = "ethrex-soundness-hegota"
+test = "recovery::vouch_storage_lasts_the_transaction_and_rolls_back"
+profiles = ["tco", "portable"]
+mutation = "planted/hegota/VCH-002.patch"
+diagnostic = "VCH-002"
 
 [[invariant]]
 id = "PQ-001"

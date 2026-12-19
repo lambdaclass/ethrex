@@ -1,0 +1,27 @@
+Invariant: VCH-002
+Test: recovery::vouch_storage_lasts_the_transaction_and_rolls_back
+Profiles: tco
+Expect: VCH-002
+Mutation: A revert that grew neither the substate journal nor the transient journal skips the vouch journal.
+
+diff --git a/crates/vm/levm/src/vm.rs b/crates/vm/levm/src/vm.rs
+index 56433707f1..870289d862 100644
+--- a/crates/vm/levm/src/vm.rs
++++ b/crates/vm/levm/src/vm.rs
+@@ -400,8 +400,6 @@ impl Substate {
+         // each authority's earlier pending delegate.
+         self.pending_delegations
+             .truncate(cp.pending_delegations_len);
+-        // EIP-8565: a reverted frame restores the vouch storage it found.
+-        self.revert_vouches(cp.vouch_journal_len);
+         if self.tx_originals.len() > cp.tx_originals_len {
+             // Only truncate `tx_originals` when we can also clear `SLOT_FLAG_HAS_ORIGINAL`
+             // on the attached database's `SlotEntry` records; standalone `Substate::revert_backup`
+@@ -414,6 +412,7 @@ impl Substate {
+             self.bump_transient_epoch();
+             return;
+         }
++        self.revert_vouches(cp.vouch_journal_len);
+         self.revert_backup_slow(cp, Some(db), tx_epoch);
+     }
+ 

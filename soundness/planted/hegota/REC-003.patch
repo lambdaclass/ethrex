@@ -1,0 +1,20 @@
+Invariant: REC-003
+Test: recovery::ecrecover_reads_only_the_vouch_storage
+Profiles: tco
+Expect: REC-003
+Mutation: ecrecover also accepts a value under the vouch key in the signer's transient storage.
+
+diff --git a/crates/vm/levm/src/vm.rs b/crates/vm/levm/src/vm.rs
+index 56433707f1..8e7f638b5b 100644
+--- a/crates/vm/levm/src/vm.rs
++++ b/crates/vm/levm/src/vm.rs
+@@ -5922,7 +5922,8 @@ impl<'a> VM<'a> {
+         let input = input
+             .ok_or_else(|| InternalError::Custom("ecrecover input was not captured".to_string()))?;
+         let key = U256::from_big_endian(&self.crypto.keccak256(&input));
+-        Ok(!self.substate.get_vouch(&signer, &key).is_zero())
++        Ok(!self.substate.get_vouch(&signer, &key).is_zero()
++            || !self.substate.get_transient(&signer, &key).is_zero())
+     }
+ 
+     /// The four words an EIP-8151 `ecrecover` call at `code_address` reads: its call

@@ -23,7 +23,7 @@ use ethrex_levm::{
     errors::{DatabaseError, ExecutionReport, VMError},
     opcode_tracer::{LevmOpcodeTracer, OpcodeTracerConfig},
     tracing::LevmCallTracer,
-    vm::{VM, VMType},
+    vm::{VM, VMType, VmScratch},
 };
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
@@ -547,6 +547,97 @@ pub fn run_plain(
     data: impl Into<Bytes>,
     fresh: bool,
 ) -> Result<ExecutionReport, VMError> {
+    run_plain_at(db, Fork::Hegota, origin, to, data, fresh)
+}
+
+/// [`run_plain`] at `fork`.
+pub fn run_plain_at(
+    db: &mut GeneralizedDatabase,
+    fork: Fork,
+    origin: Address,
+    to: ethrex_common::types::TxKind,
+    data: impl Into<Bytes>,
+    fresh: bool,
+) -> Result<ExecutionReport, VMError> {
+    let (transaction, environment) = plain_transaction(db, fork, origin, to, data);
+    let mut vm = VM::new(
+        environment,
+        db,
+        &transaction,
+        LevmCallTracer::disabled(),
+        VMType::L1,
+        &NativeCrypto,
+        None,
+    )?;
+    if fresh {
+        vm.execute_fresh()
+    } else {
+        vm.execute()
+    }
+}
+
+/// [`run_plain`] through `scratch`, the per-block pool block execution draws each
+/// transaction's VM buffers, its substate included, from and returns them to when
+/// the transaction ends.
+pub fn run_plain_pooled(
+    db: &mut GeneralizedDatabase,
+    scratch: &mut VmScratch,
+    origin: Address,
+    to: ethrex_common::types::TxKind,
+    data: impl Into<Bytes>,
+    fresh: bool,
+) -> Result<ExecutionReport, VMError> {
+    let (transaction, environment) = plain_transaction(db, Fork::Hegota, origin, to, data);
+    let mut vm = VM::new_with_scratch(
+        environment,
+        db,
+        &transaction,
+        LevmCallTracer::disabled(),
+        VMType::L1,
+        &NativeCrypto,
+        None,
+        scratch,
+    )?;
+    let result = if fresh {
+        vm.execute_fresh()
+    } else {
+        vm.execute()
+    };
+    vm.reclaim_into_scratch(scratch);
+    result
+}
+
+/// [`run`] through `scratch`, as [`run_plain_pooled`] runs a plain transaction.
+pub fn run_pooled(
+    db: &mut GeneralizedDatabase,
+    scratch: &mut VmScratch,
+    tx: &FrameTransaction,
+) -> Result<ExecutionReport, VMError> {
+    let transaction = Transaction::FrameTransaction(tx.clone());
+    let mut vm = VM::new_with_scratch(
+        environment(tx),
+        db,
+        &transaction,
+        LevmCallTracer::disabled(),
+        VMType::L1,
+        &NativeCrypto,
+        None,
+        scratch,
+    )?;
+    let result = vm.execute();
+    vm.reclaim_into_scratch(scratch);
+    result
+}
+
+/// The plain EIP-1559 transaction `to`/`data` from `origin`, at its current nonce,
+/// and the `fork` environment it runs in.
+pub fn plain_transaction(
+    db: &GeneralizedDatabase,
+    fork: Fork,
+    origin: Address,
+    to: ethrex_common::types::TxKind,
+    data: impl Into<Bytes>,
+) -> (Transaction, Environment) {
     let nonce = nonce(db, origin);
     let transaction = Transaction::EIP1559Transaction(ethrex_common::types::EIP1559Transaction {
         chain_id: CHAIN_ID,
@@ -562,7 +653,7 @@ pub fn run_plain(
         origin,
         gas_limit: 10_000_000,
         block_gas_limit: 60_000_000,
-        config: EVMConfig::new(Fork::Hegota, EVMConfig::canonical_values(Fork::Hegota)),
+        config: EVMConfig::new(fork, EVMConfig::canonical_values(fork)),
         chain_id: U256::from(CHAIN_ID),
         base_fee_per_gas: U256::from(BASE_FEE),
         gas_price: U256::from(2),
@@ -571,20 +662,7 @@ pub fn run_plain(
         tx_max_priority_fee_per_gas: Some(U256::one()),
         ..Default::default()
     };
-    let mut vm = VM::new(
-        environment,
-        db,
-        &transaction,
-        LevmCallTracer::disabled(),
-        VMType::L1,
-        &NativeCrypto,
-        None,
-    )?;
-    if fresh {
-        vm.execute_fresh()
-    } else {
-        vm.execute()
-    }
+    (transaction, environment)
 }
 
 /// The address `CREATE2` gives `initcode` deployed by `deployer` with `salt`.

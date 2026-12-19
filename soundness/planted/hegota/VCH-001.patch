@@ -1,0 +1,20 @@
+Invariant: VCH-001
+Test: recovery::vouch_writes_the_executing_account_for_its_gas
+Profiles: tco portable
+Expect: VCH-001
+Mutation: VOUCH writes the vouch storage of the account whose code runs, not of the executing account.
+
+diff --git a/crates/vm/levm/src/opcode_handlers/stack_memory_storage_flow.rs b/crates/vm/levm/src/opcode_handlers/stack_memory_storage_flow.rs
+index 6c11fed981..1dd6024158 100644
+--- a/crates/vm/levm/src/opcode_handlers/stack_memory_storage_flow.rs
++++ b/crates/vm/levm/src/opcode_handlers/stack_memory_storage_flow.rs
+@@ -280,7 +280,8 @@ impl OpcodeHandler for OpVouchHandler {
+         if vm.current_call_frame.is_static {
+             return Err(ExceptionalHalt::OpcodeNotAllowedInStaticContext.into());
+         }
+-        vm.substate.set_vouch(vm.current_call_frame.to, key, value);
++        vm.substate
++            .set_vouch(vm.current_call_frame.code_address, key, value);
+ 
+         Ok(OpcodeResult::Continue)
+     }
