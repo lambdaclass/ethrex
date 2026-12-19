@@ -511,6 +511,23 @@ pub struct Options {
     )]
     pub history_transactions: u64,
     #[arg(
+        long = "history.era-dir",
+        value_name = "DIR",
+        help = "Directory of .era1 history files full sync executes blocks from, before downloading the rest from peers.",
+        help_heading = "P2P options",
+        env = "ETHREX_HISTORY_ERA_DIR"
+    )]
+    pub history_era_dir: Option<PathBuf>,
+    #[arg(
+        long = "history.accumulators",
+        value_name = "FILE",
+        requires = "history_era_dir",
+        help = "File of trusted accumulator roots for --history.era-dir, one hex root per line in epoch order.",
+        help_heading = "P2P options",
+        env = "ETHREX_HISTORY_ACCUMULATORS"
+    )]
+    pub history_accumulators: Option<PathBuf>,
+    #[arg(
         long = "metrics.addr",
         value_name = "ADDRESS",
         default_value = "0.0.0.0",
@@ -989,6 +1006,55 @@ pub struct Options {
         env = "ETHREX_MAX_REORG_DEPTH"
     )]
     pub max_reorg_depth: Option<u64>,
+    #[cfg(feature = "archive")]
+    #[arg(
+        long = "archive",
+        action = ArgAction::SetTrue,
+        default_value = "false",
+        help = "Keep the state of every executed block, so state reads, proofs, calls and traces can be served at any past block. Requires --syncmode full on RocksDB; on --storage-backend ethrexdb, also supports --syncmode snap (archiving from the verified pivot onward until pre-pivot history is joined via `ethrex archive backfill-join`).",
+        help_heading = "Archive options",
+        env = "ETHREX_ARCHIVE"
+    )]
+    pub archive: bool,
+    #[cfg(feature = "archive")]
+    #[arg(
+        long = "archive.mode",
+        default_value = "plain",
+        value_name = "MODE",
+        help = "What the archive keeps: \"plain\" (account and storage values), \"sparse\" (values plus periodic Merkle checkpoints for full historical proofs on both RocksDB and EthrexDB v6), or \"full\" (values plus full trie nodes, RocksDB backend only). Cannot change once the archive exists.",
+        help_heading = "Archive options",
+        env = "ETHREX_ARCHIVE_MODE"
+    )]
+    pub archive_mode: ethrex_archive::ArchiveMode,
+    #[cfg(feature = "archive")]
+    #[arg(
+        long = "archive.trie-stride",
+        value_name = "BLOCKS",
+        value_parser = clap::value_parser!(u64).range(1..),
+        help = "Blocks between two trie checkpoints of a sparse archive (--archive.mode sparse). Defaults to 4096 for a new archive. Cannot change once the archive exists.",
+        help_heading = "Archive options",
+        env = "ETHREX_ARCHIVE_TRIE_STRIDE"
+    )]
+    pub archive_trie_stride: Option<u64>,
+    #[cfg(feature = "archive")]
+    #[arg(
+        long = "archive.bulk-ingest",
+        action = ArgAction::SetTrue,
+        default_value = "false",
+        help = "Write the archive's large commits (full sync batches) as sorted SST files ingested into it, instead of through its write-ahead log.",
+        help_heading = "Archive options",
+        env = "ETHREX_ARCHIVE_BULK_INGEST"
+    )]
+    pub archive_bulk_ingest: bool,
+    #[cfg(feature = "archive")]
+    #[arg(
+        long = "archive.datadir",
+        value_name = "PATH",
+        help = "Directory of the archive database. Defaults to `archive` inside the node's data directory.",
+        help_heading = "Archive options",
+        env = "ETHREX_ARCHIVE_DATADIR"
+    )]
+    pub archive_datadir: Option<PathBuf>,
     /// Typed `[storage.ethrexdb]` overrides loaded from `ethrex.toml` (not a CLI flag).
     #[arg(skip)]
     pub ethrexdb_config: ethrex_storage::EthrexDbConfig,
@@ -1081,6 +1147,8 @@ impl Default for Options {
             snap_version: Default::default(),
             history_chain: Default::default(),
             history_transactions: Default::default(),
+            history_era_dir: None,
+            history_accumulators: None,
             metrics_addr: "0.0.0.0".to_owned(),
             metrics_port: Default::default(),
             metrics_enabled: Default::default(),
@@ -1110,6 +1178,16 @@ impl Default for Options {
             blob_sampling: false,
             blob_eager_provider: false,
             max_reorg_depth: None,
+            #[cfg(feature = "archive")]
+            archive: false,
+            #[cfg(feature = "archive")]
+            archive_mode: Default::default(),
+            #[cfg(feature = "archive")]
+            archive_trie_stride: None,
+            #[cfg(feature = "archive")]
+            archive_bulk_ingest: false,
+            #[cfg(feature = "archive")]
+            archive_datadir: None,
             ethrexdb_config: Default::default(),
             self_heal_config: Default::default(),
         }
@@ -1355,6 +1433,12 @@ pub enum Subcommand {
         about = "Run a partial stateful node: proven partial state kept current with block access lists"
     )]
     PartialStatefulNode(crate::partial::PartialCommand),
+    #[cfg(feature = "archive")]
+    #[command(
+        name = "archive",
+        about = "Maintain an archive node's database: import era1 history files, show its extent and size, verify it"
+    )]
+    Archive(crate::archive::ArchiveCommand),
 }
 
 impl Subcommand {
@@ -1370,6 +1454,8 @@ impl Subcommand {
             Self::Fork(_) => None,
             #[cfg(feature = "partial")]
             Self::PartialStatefulNode(_) => None,
+            #[cfg(feature = "archive")]
+            Self::Archive(_) => None,
             _ => {
                 let (_, guard) = init_tracing(opts);
                 guard
@@ -1723,6 +1809,8 @@ impl Subcommand {
             Subcommand::Fork(command) => command.run().await?,
             #[cfg(feature = "partial")]
             Subcommand::PartialStatefulNode(command) => command.run().await?,
+            #[cfg(feature = "archive")]
+            Subcommand::Archive(command) => command.run().await?,
         }
 
         Ok(())

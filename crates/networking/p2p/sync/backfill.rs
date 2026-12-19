@@ -11,7 +11,7 @@ use std::sync::Arc;
 use ethrex_blockchain::{Blockchain, BlockchainType};
 use ethrex_common::types::{BlockHeader, BlockNumber};
 use ethrex_crypto::NativeCrypto;
-use ethrex_storage::{BackfilledBlock, Store};
+use ethrex_storage::{BackfilledBlock, ChainHistoryRetention, Store};
 use tokio::time::{Duration, sleep};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
@@ -59,7 +59,10 @@ async fn resolve_postmerge_floor(store: &Store) -> Result<Option<BlockNumber>, S
 ///
 /// Runs in O(log head) evaluations of `is_pos`.
 #[allow(clippy::arithmetic_side_effects)]
-fn first_pos_block<F, E>(head: BlockNumber, mut is_pos: F) -> Result<Option<BlockNumber>, E>
+pub(super) fn first_pos_block<F, E>(
+    head: BlockNumber,
+    mut is_pos: F,
+) -> Result<Option<BlockNumber>, E>
 where
     F: FnMut(BlockNumber) -> Result<bool, E>,
 {
@@ -105,17 +108,25 @@ async fn resolve_floor(
             None => return Ok(None),
         },
     };
-    if requested < byzantium {
+    let floor = if requested < byzantium {
         warn!(
             requested,
             byzantium,
-            "Requested history floor is below the Byzantium fork; clamping to it. \
-             Pre-Byzantium receipts use the pre-EIP-658 post-state-root format, \
-             which ethrex cannot represent."
+            "Requested P2P history backfill floor is below the Byzantium fork; clamping to it. \
+             Network receipt backfill starts at Byzantium (EIP-658); use full/era1 archive sync \
+             or offline archive backfill-join for pre-Byzantium history."
         );
-        return Ok(Some(byzantium));
-    }
-    Ok(Some(requested))
+        byzantium
+    } else {
+        requested
+    };
+    Ok(Some(match store.chain_history_retention()? {
+        // From block 1 on, every payload is kept.
+        ChainHistoryRetention::PostMerge { first_pos_block } if first_pos_block > 1 => {
+            floor.max(first_pos_block)
+        }
+        ChainHistoryRetention::PostMerge { .. } | ChainHistoryRetention::All => floor,
+    }))
 }
 
 /// Recompute the true backfill frontier: the lowest block in the head-contiguous
@@ -131,6 +142,14 @@ async fn resolve_floor(
 /// Also used by snap sync to record the true frontier at the end of each cycle.
 #[allow(clippy::arithmetic_side_effects)]
 pub(crate) async fn reconcile_frontier(store: &Store) -> Result<BlockNumber, SyncError> {
+    if let Some((pivot_number, pivot_hash, _)) = store.pending_backfill_join()? {
+        return Err(SyncError::Store(ethrex_storage::error::StoreError::Custom(
+            format!(
+                "refusing history frontier reconciliation while archive backfill-join targeting \
+                 pivot {pivot_number} ({pivot_hash:#x}) is incomplete"
+            ),
+        )));
+    }
     let head = store.get_latest_block_number()?;
     if head == 0 {
         return Ok(0);
@@ -169,6 +188,16 @@ async fn reconcile_history_bounds(
 ) -> Result<bool, SyncError> {
     if cancel_token.is_cancelled() {
         return Ok(false);
+    }
+    // A database that keeps payloads only from the first proof-of-stake block on executed its
+    // history from genesis, with the bounds tracked from the start, and moves them itself in
+    // the writes that delete payloads: there is nothing to correct, and a search reading
+    // bodies while one such write lands could undo its move.
+    if store.recorded_chain_history()?.is_some() {
+        if !store.history_bounds_reconciled().await? {
+            store.mark_history_bounds_reconciled(None).await?;
+        }
+        return Ok(true);
     }
     let recorded = store.get_earliest_block_number().await?;
     if cancel_token.is_cancelled() {

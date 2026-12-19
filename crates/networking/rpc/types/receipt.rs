@@ -101,6 +101,7 @@ impl RpcReceipt {
         let Receipt {
             tx_type,
             succeeded,
+            post_state_root,
             cumulative_gas_used,
             logs,
             payer,
@@ -110,6 +111,7 @@ impl RpcReceipt {
         let receipt = RpcReceiptInfo {
             tx_type,
             status: succeeded,
+            root: post_state_root,
             cumulative_gas_used,
             logs_bloom: bloom_from_logs(&logs, &ethrex_crypto::NativeCrypto),
         };
@@ -135,16 +137,40 @@ impl RpcReceipt {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+/// Serialized with `status` from Byzantium on and with `root` in its place before,
+/// as the receipt itself carries one or the other (EIP-658).
+#[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RpcReceiptInfo {
     #[serde(rename = "type")]
     pub tx_type: TxType,
-    #[serde(with = "serde_utils::bool")]
+    /// Reads `false` from a receipt that has `root` instead.
+    #[serde(with = "serde_utils::bool", default)]
     pub status: bool,
+    /// The state root after the transaction, carried by receipts before Byzantium.
+    #[serde(default)]
+    pub root: Option<H256>,
     #[serde(with = "serde_utils::u64::hex_str")]
     pub cumulative_gas_used: u64,
     pub logs_bloom: Bloom,
+}
+
+impl Serialize for RpcReceiptInfo {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut state = serializer.serialize_struct("RpcReceiptInfo", 4)?;
+        state.serialize_field("type", &self.tx_type)?;
+        match &self.root {
+            Some(root) => state.serialize_field("root", root)?,
+            None => state.serialize_field("status", &format!("{:#x}", u8::from(self.status)))?,
+        }
+        state.serialize_field(
+            "cumulativeGasUsed",
+            &format!("{:#x}", self.cumulative_gas_used),
+        )?;
+        state.serialize_field("logsBloom", &self.logs_bloom)?;
+        state.end()
+    }
 }
 
 impl From<Receipt> for RpcReceiptInfo {
@@ -152,6 +178,7 @@ impl From<Receipt> for RpcReceiptInfo {
         Self {
             tx_type: receipt.tx_type,
             status: receipt.succeeded,
+            root: receipt.post_state_root,
             cumulative_gas_used: receipt.cumulative_gas_used,
             logs_bloom: bloom_from_logs(&receipt.logs, &ethrex_crypto::NativeCrypto),
         }
@@ -364,7 +391,11 @@ impl RpcReceiptTxInfo {
         base_fee_per_gas: Option<u64>,
     ) -> Result<Self, RpcErr> {
         let nonce = transaction.nonce();
-        let from = transaction.sender(&NativeCrypto)?;
+        // The transaction is in a block, so it passed that block's signature rules; one
+        // from Frontier may carry a high `s` that later rules reject.
+        let from = transaction
+            .sender(&NativeCrypto)
+            .or_else(|_| transaction.sender_allowing_high_s(&NativeCrypto))?;
         let effective_gas_price =
             transaction
                 .effective_gas_price(base_fee_per_gas)
@@ -420,6 +451,7 @@ mod tests {
             Receipt {
                 tx_type: TxType::EIP4844,
                 succeeded: true,
+                post_state_root: None,
                 cumulative_gas_used: 147,
                 logs: vec![Log {
                     address: Address::zero(),
@@ -465,6 +497,7 @@ mod tests {
             Receipt {
                 tx_type: TxType::EIP1559,
                 succeeded: true,
+                post_state_root: None,
                 cumulative_gas_used: 21_000,
                 logs: vec![Log {
                     address: Address::zero(),
@@ -610,6 +643,7 @@ mod tests {
                         Receipt {
                             tx_type,
                             succeeded,
+                            post_state_root: None,
                             cumulative_gas_used: 21_000 * (index as u64 + 1),
                             logs: logs.clone(),
                             payer: is_frame.then(|| Address::repeat_byte(0x9a)),

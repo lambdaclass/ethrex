@@ -21,13 +21,36 @@
 use crate::error::StoreError;
 use std::{
     fmt::Debug,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     thread::ThreadId,
     time::Duration,
 };
 
 pub mod tables;
+
+/// Store-scoped RAII permit bounding lookahead prefetch to at most one in-flight task across all
+/// concurrent or cancelled batches.
+pub struct LookaheadPermit(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl LookaheadPermit {
+    pub fn try_acquire(flag: &std::sync::Arc<std::sync::atomic::AtomicBool>) -> Option<Self> {
+        flag.compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .ok()
+        .map(|_| Self(std::sync::Arc::clone(flag)))
+    }
+}
+
+impl Drop for LookaheadPermit {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
 
 /// Type alias for the result of a prefix iterator.
 pub type PrefixResult = Result<(Box<[u8]>, Box<[u8]>), StoreError>;
@@ -242,6 +265,94 @@ pub struct CanonicalCheckpointAdvance {
     pub code_slab_flush: Duration,
     pub wal_sync: Duration,
     pub seal: Duration,
+}
+
+/// A durable checkpoint about to advance the durable head, as a [`CheckpointArchiveHook`] sees it.
+///
+/// The checkpoint holds its own locks meanwhile, and one that copies the database shuts every
+/// other use of the backend out, so a hook must read and write through this alone: opening a view
+/// of the backend would wait for the checkpoint that is waiting for the hook.
+pub struct CheckpointSeal<'a> {
+    /// Number, hash and state root of the durable head before the seal. The hash is zero for a
+    /// database that holds nothing but the genesis state.
+    pub durable: (u64, ethrex_common::H256, ethrex_common::H256),
+    /// Number and hash of the canonical block to seal, reserved until the checkpoint ends.
+    pub target: (u64, ethrex_common::H256),
+    /// The store of the chain history, already synced to disk.
+    pub history: &'a dyn StorageBackend,
+    /// Opens the state after the block with this hash and state root, from the durable head up to
+    /// the target.
+    pub state_of: &'a dyn Fn(
+        ethrex_common::H256,
+        ethrex_common::H256,
+    ) -> Result<Arc<dyn StorageReadView>, StoreError>,
+}
+
+/// Commits an attached archive ahead of every durable checkpoint, so that the durable head never
+/// passes the blocks the archive holds, whatever asked for the checkpoint and whenever the node
+/// stops.
+///
+/// Checkpoints run one at a time, and each calls:
+///
+/// 1. [`Self::enter`], before it takes any lock of its own, holding the guard until it ends.
+/// 2. [`Self::before_superblock_seal`], once its target is reserved and the chain history is on
+///    disk, right before the durable head advances. If this fails the checkpoint fails with it,
+///    and the durable head stays where it was.
+/// 3. [`Self::after_superblock_seal`], right after, with how the seal went.
+///
+/// [`Self::before_superblock_seal`] must not wait for canonical updates or block commits: they
+/// may be waiting for the checkpoint.
+pub trait CheckpointArchiveHook: Debug + Send + Sync {
+    /// Shuts out whatever must not overlap a checkpoint, such as replacing the database, until
+    /// the guard drops.
+    fn enter(&self) -> Result<MutexGuard<'_, ()>, StoreError>;
+
+    /// Makes the archive hold, on disk, every block above the durable head up to the target.
+    fn before_superblock_seal(
+        &self,
+        seal: &CheckpointSeal<'_>,
+    ) -> Result<ArchiveSealToken, StoreError>;
+
+    /// Settles what [`Self::before_superblock_seal`] committed. After a failed seal, either durable
+    /// head may be the one on disk, so the blocks stay archived and every later checkpoint is
+    /// refused until a restart brings the archive in line with the head it finds.
+    fn after_superblock_seal(
+        &self,
+        seal: &CheckpointSeal<'_>,
+        token: ArchiveSealToken,
+        seal_result: &Result<(), StoreError>,
+    ) -> Result<(), StoreError>;
+}
+
+/// The archive holds every block up to the target of a checkpoint that has not said yet whether it
+/// sealed it. Dropped before [`CheckpointArchiveHook::after_superblock_seal`] settles it, as when
+/// the seal panics, it raises the flag that refuses later checkpoints.
+#[must_use = "the checkpoint must say how the seal went"]
+#[derive(Debug, Default)]
+pub struct ArchiveSealToken {
+    unsettled: Option<Arc<std::sync::atomic::AtomicBool>>,
+}
+
+impl ArchiveSealToken {
+    /// A token that raises `unsettled` unless it is settled. The default one has nothing to
+    /// settle.
+    pub(crate) fn new(unsettled: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        Self {
+            unsettled: Some(unsettled),
+        }
+    }
+
+    pub(crate) fn settle(mut self) {
+        self.unsettled = None;
+    }
+}
+
+impl Drop for ArchiveSealToken {
+    fn drop(&mut self) {
+        if let Some(unsettled) = self.unsettled.take() {
+            unsettled.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
 }
 
 /// Streaming iterator yielding sorted `(account_hash, AccountState)` entries for bulk ingestion.
@@ -497,6 +608,76 @@ pub trait InlineMerkleV2PreviewBranch: Send {
     fn ensure_rows_fit(&self, accounts: usize, slots: usize) -> Result<(), StoreError>;
 }
 
+/// Private, non-publishing incremental state-root session for pre-Byzantium per-transaction
+/// receipt state roots on Format v2/v6 inline-Merkle backends.
+///
+/// Each [`Self::apply`] advances only the private continuation branch (or evaluates against
+/// the pinned base branch if the private continuation hits its depth or overlay byte budget)
+/// and leaves canonical head, durable head, rollback floor, archive contents, and publication
+/// epoch untouched. Failed calls leave session state unmodified.
+pub trait IntermediateRootSession: Send {
+    fn apply(
+        &mut self,
+        updates: &[ethrex_common::types::AccountUpdate],
+    ) -> Result<ethrex_common::H256, StoreError>;
+}
+
+/// Snapshot of active speculative overlay ring occupancy and byte pressure for Format v2/v6
+/// inline-Merkle storage.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InlineMerkleV2OverlayPressure {
+    pub active_layers: usize,
+    pub sealed_layers: usize,
+    pub max_window: usize,
+    pub active_bytes: usize,
+    pub budget_bytes: usize,
+    pub durable_block_number: u64,
+    pub head_block_number: u64,
+    pub chunks_ready: usize,
+    pub chunks_total: usize,
+    pub chunk_bytes: usize,
+    pub reclaim_pending_bytes: usize,
+}
+
+/// Per-phase timing breakdown (in microseconds) and counters for the most recently completed
+/// Format v2/v6 durable checkpoint.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InlineMerkleV2CheckpointTimings {
+    pub target_block: u64,
+    pub blocks: u64,
+    pub flat_ops: usize,
+    pub merkle_ops: usize,
+    pub dirty_pages: usize,
+    pub fl_pages: usize,
+    pub code_slab_us: u64,
+    pub wal_sync_us: u64,
+    pub fold_us: u64,
+    pub prefetch_us: u64,
+    pub flat_mutate_us: u64,
+    pub merkle_mutate_us: u64,
+    pub fl_finalize_us: u64,
+    pub write_pages_us: u64,
+    pub sync1_us: u64,
+    pub root_write_us: u64,
+    pub sync2_us: u64,
+    pub cache_admit_us: u64,
+    pub row_cache_us: u64,
+    pub anchor_cache_us: u64,
+    pub rebase_us: u64,
+    pub db_total_us: u64,
+    pub cover_folded: usize,
+    pub cover_raw: usize,
+    pub flat_mutate_only_us: u64,
+    pub flat_encode_us: u64,
+    pub flat_drop_us: u64,
+    pub wb_kicks: u64,
+    pub wb_us: u64,
+    pub cadm_admitted: usize,
+    pub cadm_snap_rebuilds: u32,
+    pub ring_peak_layers: usize,
+    pub ring_peak_bytes: usize,
+}
+
 /// Canonical Yellow Paper MPT account + storage proof synthesized on demand from a Format v2/v6
 /// inline-Merkle database snapshot.
 #[derive(Debug, Clone)]
@@ -526,6 +707,38 @@ pub trait InlineMerkleV2ProofReader: Send + Sync {
     ) -> Result<InlineMerkleV2Proof, StoreError>;
 }
 
+/// Backend-agnostic MPT child reference exported from an inline-Merkle database snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NativeMptChildRef {
+    Empty,
+    Hash(ethrex_common::H256),
+    Inline(Vec<u8>),
+}
+
+/// Backend-agnostic canonical subtree commitment exported from an inline-Merkle database snapshot.
+///
+/// Contains purely logical Ethereum MPT semantics (zero physical page IDs or internal layouts).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NativeSubtreeSummary {
+    Empty,
+    SingleLeaf {
+        key: ethrex_common::H256,
+        value_rlp: Vec<u8>,
+    },
+    HashedSingleLeaf {
+        key: ethrex_common::H256,
+        leaf_hash: ethrex_common::H256,
+        child_depth: u8,
+    },
+    BranchAt {
+        branch_path: Vec<u8>,
+        branch_ref: NativeMptChildRef,
+        is_split: bool,
+        is_colocated_split: bool,
+        inline_children: Option<Box<[NativeSubtreeSummary; 16]>>,
+    },
+}
+
 /// This trait provides a minimal set of operations required from a database backend.
 /// Implementations should focus on providing efficient access to the underlying storage
 /// without implementing business logic.
@@ -540,7 +753,7 @@ pub trait StorageBackend: Debug + Send + Sync {
     /// [`crate::backend::chain_history::CHAIN_HISTORY_TABLES`], such as headers, bodies,
     /// receipts, canonical hashes, block numbers and transaction locations, and
     /// `CHAIN_DATA`, the chain's metadata such as the earliest, safe and finalized block
-    /// numbers. A backend that keeps the state apart from the history opens it without
+    /// numbers, and `FULLSYNC_REPLAY`. A backend that keeps the state apart from the history opens it without
     /// pinning a state snapshot, which these reads never need, and fails reads of any
     /// other table through it, so state, code and reads mixing both go through
     /// `begin_read`.
@@ -656,6 +869,18 @@ pub trait StorageBackend: Debug + Send + Sync {
         0
     }
 
+    /// Snapshot of active speculative overlay ring occupancy and byte pressure on Format v2
+    /// inline-Merkle storage. Returns `None` on legacy backends.
+    fn inline_merkle_v2_overlay_pressure(&self) -> Option<InlineMerkleV2OverlayPressure> {
+        None
+    }
+
+    /// Per-phase timing breakdown for the most recently completed Format v2 durable checkpoint.
+    /// Returns `None` on legacy backends.
+    fn inline_merkle_v2_last_checkpoint_timings(&self) -> Option<InlineMerkleV2CheckpointTimings> {
+        None
+    }
+
     /// Target `(block_number, block_hash)` of any in-flight durable checkpoint operation on
     /// Format v2 inline-Merkle storage. Returns `None` when no checkpoint is in flight or on
     /// legacy backends.
@@ -688,6 +913,28 @@ pub trait StorageBackend: Debug + Send + Sync {
         &self,
     ) -> Option<(u64, ethrex_common::H256, ethrex_common::H256)> {
         None
+    }
+
+    /// Number of durable folded delta runs currently stacked above the physical CoW base.
+    fn inline_merkle_v2_durable_delta_run_count(&self) -> usize {
+        0
+    }
+
+    /// Reserve the store-scoped single lookahead prefetch permit before collecting hint vectors
+    /// or queuing a blocking worker.
+    fn try_acquire_lookahead_permit(&self) -> Option<LookaheadPermit> {
+        None
+    }
+
+    /// Best-effort read-only prefetch warming the backend page cache for upcoming blocks'
+    /// accounts and pre-hashed `(account_hash, slot_hash)` storage pairs, stopping promptly
+    /// if `cancel` becomes `true`.
+    fn prefetch_flat_state_hints(
+        &self,
+        _accounts: &[ethrex_common::Address],
+        _storage: &[(ethrex_common::H256, ethrex_common::H256)],
+        _cancel: &std::sync::atomic::AtomicBool,
+    ) {
     }
 
     /// Generates a canonical Yellow Paper MPT account + storage proof from a Format v2/v6
@@ -781,6 +1028,12 @@ pub trait StorageBackend: Debug + Send + Sync {
     fn inline_merkle_v2_overlay_budget_exhausted(&self) -> bool {
         false
     }
+
+    /// Attaches the archive that every durable checkpoint this backend takes from then on, of any
+    /// kind, must commit to before it advances the durable head (see [`CheckpointArchiveHook`]).
+    /// The backend then also leaves the recovery files of a pivot installation in place until the
+    /// archive has been brought to the pivot. Backends without durable checkpoints ignore it.
+    fn set_checkpoint_archive_hook(&self, _hook: Arc<dyn CheckpointArchiveHook>) {}
 
     /// Flush any attached bytecode slab (`CodeSlab`) durably to disk before publishing dependent state.
     fn flush_code_slab(&self) -> Result<(), StoreError> {
@@ -920,6 +1173,18 @@ pub trait StorageBackend: Debug + Send + Sync {
         Ok(())
     }
 
+    /// Verify the active pivot installation matches `(block_number, block_hash, state_root)` and
+    /// fsync RocksDB's WAL containing the canonical FCU and `flushed_upto` BEFORE persisting
+    /// dependent archive pivot metadata and BEFORE retiring the pivot manifest.
+    fn sync_committed_pivot_wal(
+        &self,
+        _block_number: u64,
+        _block_hash: ethrex_common::H256,
+        _state_root: ethrex_common::H256,
+    ) -> Result<(), StoreError> {
+        Ok(())
+    }
+
     /// Mark an active pivot installation complete after RocksDB canonical head and `flushed_upto`
     /// are durable, removing the pivot-installation manifest and previous database backup.
     fn complete_pivot_installation(
@@ -929,6 +1194,15 @@ pub trait StorageBackend: Debug + Send + Sync {
         _state_root: ethrex_common::H256,
     ) -> Result<(), StoreError> {
         Ok(())
+    }
+
+    /// If backend open recovered an already-committed SnapSync pivot installation whose
+    /// post-FCU `complete_pivot_installation` was interrupted by a crash, returns that
+    /// verified `(block_number, block_hash, state_root)`.
+    fn recovered_pivot_installation(
+        &self,
+    ) -> Option<(u64, ethrex_common::H256, ethrex_common::H256)> {
+        None
     }
 
     /// Visit every durable flat account in an inline-Merkle v2 backend (used for post-sync
@@ -1001,6 +1275,22 @@ pub trait StorageBackend: Debug + Send + Sync {
         Err(StoreError::Custom(
             "begin_flat_v2_preview_branch not supported by backend".to_string(),
         ))
+    }
+
+    /// Open a private, non-publishing incremental `StateBranch` session anchored at
+    /// `(parent_block_number, parent_block_hash, parent_state_root)` for computing sequential
+    /// pre-Byzantium per-transaction receipt state roots in O(delta) per transaction.
+    ///
+    /// Returns `Ok(None)` when the backend does not support inline-Merkle v2 or when the
+    /// requested parent block/state is outside the readable snapshot window.
+    fn begin_intermediate_root_session(
+        &self,
+        _parent_block_number: u64,
+        _parent_block_hash: ethrex_common::H256,
+        _parent_state_root: ethrex_common::H256,
+        _max_depth: usize,
+    ) -> Result<Option<Box<dyn IntermediateRootSession>>, StoreError> {
+        Ok(None)
     }
 
     /// Begin a streaming Format v2 Unified Inline-Merkle block commit session overlapping page
@@ -1095,6 +1385,15 @@ pub trait StorageBackend: Debug + Send + Sync {
         self.begin_snapshot_read()
     }
 
+    /// Opens a read view pinned to a specific `block_hash` when the backend supports multi-block
+    /// MVCC snapshots (immune to equal-state-root children sharing a durable root).
+    fn begin_snapshot_read_at_block_hash(
+        &self,
+        _block_hash: ethrex_common::types::BlockHash,
+    ) -> Result<Arc<dyn StorageReadView>, StoreError> {
+        self.begin_snapshot_read()
+    }
+
     /// Creates a new write batch.
     fn begin_write(&self) -> Result<Box<dyn StorageWriteBatch + 'static>, StoreError>;
 
@@ -1151,6 +1450,18 @@ pub trait StorageBackend: Debug + Send + Sync {
     fn flush_for_shutdown(&self) -> Result<(), StoreError> {
         self.flush()
     }
+
+    /// [`Self::flush_for_shutdown`], leaving the `retain` newest canonical blocks above the
+    /// durable head, so that a reorg of them after the restart needs no state from below it.
+    /// Backends without durable checkpoints retain nothing.
+    fn flush_for_shutdown_retaining(&self, _retain: u64) -> Result<(), StoreError> {
+        self.flush_for_shutdown()
+    }
+
+    /// Makes the next durable checkpoint fail: with `sealed` unset, before the durable head
+    /// advances, and otherwise after, as when only the last write of a checkpoint fails.
+    #[cfg(any(test, feature = "testing"))]
+    fn fail_next_checkpoint_for_test(&self, _sealed: bool) {}
 
     /// Flushes every column family to SST files and compacts them to the bottommost level.
     /// Used by offline tooling (such as PGO training DB seeding) to materialize real L6 SST
@@ -1241,6 +1552,56 @@ pub trait StorageBackend: Debug + Send + Sync {
     fn scrub_code_slab_on_disk(&self) -> Result<(), StoreError> {
         Ok(())
     }
+
+    /// Compacts the whole table now, so the space its deleted entries held is returned to
+    /// the file system without waiting for background compaction. Blocks until done.
+    /// Defaults to a no-op for backends that reclaim space as they delete.
+    fn compact_table(&self, _table: &'static str) -> Result<(), StoreError> {
+        Ok(())
+    }
+
+    /// A directory on the database's own file system for sorted files of rows the database
+    /// takes whole (see [`Self::ingest_sst_files`]), so taking one in moves it instead of
+    /// copying it; `None` for a backend that takes no such files, whose callers write rows
+    /// instead.
+    fn sst_ingest_dir(&self) -> Option<PathBuf> {
+        None
+    }
+
+    /// A writer of a sorted file of rows for `table` at `path`, a file in
+    /// [`Self::sst_ingest_dir`], built with the table's own options so the database reads it
+    /// as one of the table's files. Defaults to an error for backends that take no such files.
+    fn sst_file_writer<'a>(
+        &'a self,
+        table: &'static str,
+        path: &Path,
+    ) -> Result<Box<dyn SortedFileWriter + 'a>, StoreError> {
+        let _ = path;
+        Err(StoreError::Custom(format!(
+            "this database takes no sorted files of rows into {table}"
+        )))
+    }
+
+    /// Takes the sorted files at `paths`, written by [`Self::sst_file_writer`] for `table`
+    /// and holding key ranges that do not overlap, into `table` whole, moving them. Defaults
+    /// to an error for backends that take no such files.
+    fn ingest_sst_files(&self, table: &'static str, paths: &[PathBuf]) -> Result<(), StoreError> {
+        let _ = paths;
+        Err(StoreError::Custom(format!(
+            "this database takes no sorted files of rows into {table}"
+        )))
+    }
+
+    /// Bulk-inserts raw contract bytecodes directly into an attached `CodeSlab`, returning
+    /// `Ok(true)` when handled by `CodeSlab` (each entry is Keccak-256 verified and bypasses
+    /// `compute_jumpdests`, RLP wrapping, and sidecar `ACCOUNT_CODE_METADATA` writes) or
+    /// `Ok(false)` when callers should fall back to standard table writes.
+    fn put_raw_codes_to_code_slab(
+        &self,
+        _codes: &[(ethrex_common::H256, &[u8])],
+    ) -> Result<bool, StoreError> {
+        Ok(false)
+    }
 }
 
 /// Outcome of a cooperative periodic hot-page cache hint checkpoint.
@@ -1255,6 +1616,17 @@ pub enum SaveHotPagesOutcome {
     Cancelled,
     /// Backend does not support hot-page cache hint persistence.
     Unsupported,
+}
+
+/// A file of rows for one table, written in strictly ascending key order, that the database
+/// takes whole (see [`StorageBackend::ingest_sst_files`]).
+pub trait SortedFileWriter: Send {
+    /// Adds the row `key` holding `value`: each key follows the one before.
+    fn put(&mut self, key: &[u8], value: &[u8]) -> Result<(), StoreError>;
+
+    /// Finishes the file and returns whether it holds rows. A file of none is removed
+    /// instead: no database takes an empty one.
+    fn finish(self: Box<Self>) -> Result<bool, StoreError>;
 }
 
 /// Best-effort SST filter/index warmup probe key for one live L1..L6 table file.
@@ -1392,6 +1764,105 @@ pub trait StorageReadView: Send + Sync {
         _slot_hashes: &[ethrex_common::H256],
     ) -> Result<Option<InlineMerkleV2Proof>, StoreError> {
         Ok(None)
+    }
+
+    /// Returns the state root pinned by this read view when known natively by the backend
+    /// (e.g. inline-Merkle `ethrexdb` snapshots that do not store legacy `ACCOUNT_TRIE_NODES`).
+    fn state_root(&self) -> Option<ethrex_common::H256> {
+        None
+    }
+
+    /// Visits every live `(hashed_address, AccountState)` whose 64-nibble account hash starts
+    /// with `prefix_nibbles` (each byte `0..=15`) in strictly ascending order at this pinned
+    /// snapshot. Returns `Ok(true)` when supported natively by the backend, `Ok(false)` otherwise.
+    fn visit_flat_accounts_prefix(
+        &self,
+        _prefix_nibbles: &[u8],
+        _visitor: &mut dyn FnMut(
+            ethrex_common::H256,
+            ethrex_common::types::AccountState,
+        ) -> Result<(), StoreError>,
+    ) -> Result<bool, StoreError> {
+        Ok(false)
+    }
+
+    /// Visits every live `(hashed_slot, U256)` of `hashed_address` whose 64-nibble slot hash
+    /// starts with `prefix_nibbles` (each byte `0..=15`) in strictly ascending order at this
+    /// pinned snapshot (generation-isolated against prior wiped incarnations). Returns `Ok(true)`
+    /// when supported natively by the backend, `Ok(false)` otherwise.
+    fn visit_flat_storage_prefix(
+        &self,
+        _hashed_address: ethrex_common::H256,
+        _prefix_nibbles: &[u8],
+        _visitor: &mut dyn FnMut(
+            ethrex_common::H256,
+            ethrex_common::U256,
+        ) -> Result<(), StoreError>,
+    ) -> Result<bool, StoreError> {
+        Ok(false)
+    }
+
+    /// Returns `true` when this read view is pinned to a historical snapshot rather than live
+    /// storage; callers must bypass mutable live-head chunk caches for pinned views.
+    fn is_pinned_snapshot(&self) -> bool {
+        false
+    }
+
+    /// Extracts the 16 depth-1 state `NativeSubtreeSummary` anchors (`0x0..=0xf`) from an
+    /// inline-Merkle v2/v6 snapshot in O(1) without scanning depth-3 buckets. Returns `Ok(None)`
+    /// on legacy backends.
+    fn extract_v6_state_level1_anchors(
+        &self,
+    ) -> Result<Option<[NativeSubtreeSummary; 16]>, StoreError> {
+        Ok(None)
+    }
+
+    /// Extracts all 4,096 depth-3 state `NativeSubtreeSummary` anchors (`0x000..=0xfff`) from an
+    /// inline-Merkle v2/v6 snapshot. Returns `Ok(None)` on legacy backends.
+    fn extract_v6_state_level3_anchors(
+        &self,
+    ) -> Result<Option<Vec<NativeSubtreeSummary>>, StoreError> {
+        Ok(None)
+    }
+
+    /// Extracts an adaptive deeper state `NativeSubtreeSummary` anchor at `prefix_nibbles`
+    /// (`len >= 3`), routing to co-located `physical_root` vs `merkle_root`.
+    fn extract_v6_state_anchor_routed(
+        &self,
+        _prefix_nibbles: &[u8],
+        _colocated: bool,
+    ) -> Result<Option<NativeSubtreeSummary>, StoreError> {
+        Ok(None)
+    }
+
+    /// Extracts the root storage `NativeSubtreeSummary` anchor for `hashed_address` at its active
+    /// generation.
+    fn extract_v6_storage_root_anchor(
+        &self,
+        _hashed_address: ethrex_common::H256,
+    ) -> Result<Option<NativeSubtreeSummary>, StoreError> {
+        Ok(None)
+    }
+
+    /// Extracts an adaptive deeper storage `NativeSubtreeSummary` anchor for `hashed_address` at
+    /// `prefix_nibbles`.
+    fn extract_v6_storage_anchor_routed(
+        &self,
+        _hashed_address: ethrex_common::H256,
+        _prefix_nibbles: &[u8],
+        _colocated: bool,
+    ) -> Result<Option<NativeSubtreeSummary>, StoreError> {
+        Ok(None)
+    }
+
+    /// Sequentially visits all verified `(code_hash, raw_bytecode)` entries held in an
+    /// out-of-band bytecode slab (such as EthrexDB's `CodeSlab`). Returns `Ok(true)` if a slab
+    /// was scanned or `Ok(false)` if no bytecode slab is attached.
+    fn visit_code_slab_codes(
+        &self,
+        _visitor: &mut dyn FnMut(ethrex_common::H256, &[u8]) -> Result<(), StoreError>,
+    ) -> Result<bool, StoreError> {
+        Ok(false)
     }
 
     /// Returns `true` iff this read view supports the Ira Shared Physical Read Arena.
@@ -1617,6 +2088,25 @@ pub trait StorageReadView: Send + Sync {
         prefix: &[u8],
     ) -> Result<Box<dyn Iterator<Item = PrefixResult> + '_>, StoreError>;
 
+    /// Returns the key-value pairs of `table` in `[start, end)` (or from `start` onward
+    /// when `end` is `None`), in key order, for a scan that reads each of them once.
+    /// Backends that cache what they read leave these blocks out of their cache and read
+    /// the files ahead.
+    fn range_scan_iterator(
+        &self,
+        table: &'static str,
+        start: &[u8],
+        end: Option<&[u8]>,
+    ) -> Result<Box<dyn Iterator<Item = PrefixResult> + '_>, StoreError> {
+        let end = end.map(<[u8]>::to_vec);
+        Ok(Box::new(self.prefix_iterator(table, start)?.take_while(
+            move |entry| match (entry, &end) {
+                (Ok((key, _)), Some(end)) => key.as_ref() < end.as_slice(),
+                _ => true,
+            },
+        )))
+    }
+
     /// Returns the lowest key in `table` by lexicographic order, or `None` if the table is
     /// empty. Backends that support forward iteration (e.g. RocksDB `IteratorMode::Start`)
     /// should implement this in O(1).
@@ -1649,6 +2139,22 @@ pub trait StorageWriteBatch: Send {
     /// Removes a key-value pair from the specified table.
     fn delete(&mut self, table: &'static str, key: &[u8]) -> Result<(), StoreError>;
 
+    /// Stages every entry of `entries` in `table`, in order: a put of the value, or a delete
+    /// for `None`. Backends that look a table up per write override it to look it up once.
+    fn write_slice_batch(
+        &mut self,
+        table: &'static str,
+        entries: &[(&[u8], Option<&[u8]>)],
+    ) -> Result<(), StoreError> {
+        for (key, value) in entries {
+            match value {
+                Some(value) => self.put(table, key, value)?,
+                None => self.delete(table, key)?,
+            }
+        }
+        Ok(())
+    }
+
     /// Removes every key in `[start, end)` from the specified table.
     ///
     /// Half-open range; `end` is exclusive. Equivalent to enumerating each key
@@ -1674,6 +2180,11 @@ pub trait StorageWriteBatch: Send {
     /// Currently used for `TRANSACTION_LOCATIONS`. Calling on a table without
     /// a registered merge function is an error.
     fn merge(&mut self, table: &'static str, key: &[u8], operand: &[u8]) -> Result<(), StoreError>;
+
+    /// Hints that about `bytes` of writes are about to be staged, so a backend can size its
+    /// batch for them at once. Only a hint: backends may ignore it, and staging more or less
+    /// is fine.
+    fn reserve_bytes(&mut self, _bytes: usize) {}
 
     /// Commits all changes made in this transaction.
     fn commit(&mut self) -> Result<(), StoreError>;

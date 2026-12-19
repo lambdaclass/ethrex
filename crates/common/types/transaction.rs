@@ -1808,6 +1808,78 @@ impl Transaction {
         }
     }
 
+    /// Recovers the sender of each of `txs` that has none cached into its sender cache, as
+    /// [`Self::sender`] would, eight at a time: their signing payloads are encoded into eight
+    /// buffers reused across the batch, hashed side by side in one batched Keccak call, and
+    /// their signatures recovered in one batched call of `crypto` (see
+    /// [`Crypto::recover_signers_batch`]).
+    ///
+    /// Meant for blocks run in bulk, whose transactions were never seen before: the
+    /// process-wide signer cache [`Self::sender`] probes and fills would miss on every one, so
+    /// it is neither read nor written. A transaction whose sender does not recover, a high-`s`
+    /// signature included (EIP-2), is left without one: [`Self::sender`] then reports its
+    /// error, in order, when the transaction runs. Signatures are checked as from Homestead
+    /// on; blocks before it recover their senders through [`Self::sender_allowing_high_s`].
+    pub fn recover_senders_batch(txs: &[Transaction], crypto: &dyn Crypto) {
+        const LANES: usize = 8;
+        let mut payloads: [Vec<u8>; LANES] = Default::default();
+        let mut sigs = [[0u8; 65]; LANES];
+        let mut cells: [Option<&OnceCell<Address>>; LANES] = [None; LANES];
+        let mut lanes = 0;
+        let flush = |payloads: &[Vec<u8>; LANES],
+                     sigs: &[[u8; 65]; LANES],
+                     cells: &[Option<&OnceCell<Address>>; LANES],
+                     lanes: usize| {
+            let inputs: [&[u8]; LANES] = core::array::from_fn(|lane| payloads[lane].as_slice());
+            let mut msgs = [[0u8; 32]; LANES];
+            crypto.keccak256_batch(&inputs[..lanes], &mut msgs[..lanes]);
+            let mut senders: [Result<Address, CryptoError>; LANES] =
+                core::array::from_fn(|_| Err(CryptoError::RecoveryFailed));
+            crypto.recover_signers_batch(&sigs[..lanes], &msgs[..lanes], &mut senders[..lanes]);
+            for (cell, sender) in cells[..lanes].iter().zip(senders) {
+                if let (Some(cell), Ok(sender)) = (cell, sender) {
+                    let _ = cell.set(sender);
+                }
+            }
+        };
+        for tx in txs {
+            let cell = match tx {
+                Transaction::LegacyTransaction(tx) => &tx.sender_cache,
+                Transaction::EIP2930Transaction(tx) => &tx.sender_cache,
+                Transaction::EIP1559Transaction(tx) => &tx.sender_cache,
+                Transaction::EIP4844Transaction(tx) => &tx.sender_cache,
+                Transaction::EIP7702Transaction(tx) => &tx.sender_cache,
+                Transaction::FeeTokenTransaction(tx) => &tx.sender_cache,
+                // Explicit senders: nothing to recover.
+                Transaction::PrivilegedL2Transaction(tx) => {
+                    let _ = tx.sender_cache.set(tx.from);
+                    continue;
+                }
+                Transaction::FrameTransaction(_) => continue,
+            };
+            if cell.get().is_some() {
+                continue;
+            }
+            let Some(payload) = payloads.get_mut(lanes) else {
+                continue;
+            };
+            // A malformed signature is left for `sender` to report.
+            let Ok(Some(sig)) = tx.signing_payload_into(payload) else {
+                continue;
+            };
+            sigs[lanes] = sig;
+            cells[lanes] = Some(cell);
+            lanes += 1;
+            if lanes == LANES {
+                flush(&payloads, &sigs, &cells, lanes);
+                lanes = 0;
+            }
+        }
+        if lanes > 0 {
+            flush(&payloads, &sigs, &cells, lanes);
+        }
+    }
+
     /// The bytes that were signed, plus the 65-byte `r || s || v` signature.
     ///
     /// `Ok(None)` for transactions that carry an explicit sender and no signature
@@ -1817,7 +1889,16 @@ impl Transaction {
     /// reuse this logic: the per-variant EIP-155 and typed-transaction handling
     /// below is subtle and must exist in exactly one place.
     pub fn signing_payload(&self) -> Result<Option<SigningPayload>, CryptoError> {
-        let (buf, sig) = match self {
+        let mut buf = Vec::new();
+        Ok(self.signing_payload_into(&mut buf)?.map(|sig| (buf, sig)))
+    }
+
+    /// [`Self::signing_payload`] into `buf`, cleared first, so a caller recovering many
+    /// transactions reuses one buffer: returns the signature, and leaves the signed bytes in
+    /// `buf`.
+    pub fn signing_payload_into(&self, buf: &mut Vec<u8>) -> Result<Option<[u8; 65]>, CryptoError> {
+        buf.clear();
+        let sig = match self {
             Transaction::LegacyTransaction(tx) => {
                 // EIP-155: valid legacy `v` is 27/28 (pre-155) or
                 // {35,36} + chain_id * 2. Any other value is a malformed
@@ -1834,9 +1915,8 @@ impl Transaction {
                     None if tx.v == U256::from(28) => true,
                     None => return Err(CryptoError::InvalidSignature),
                 };
-                let mut buf = vec![];
                 match chain_id {
-                    None => Encoder::new(&mut buf)
+                    None => Encoder::new(&mut *buf)
                         .encode_field(&tx.nonce)
                         .encode_field(&tx.gas_price)
                         .encode_field(&tx.gas)
@@ -1844,7 +1924,7 @@ impl Transaction {
                         .encode_field(&tx.value)
                         .encode_field(&tx.data)
                         .finish(),
-                    Some(chain_id) => Encoder::new(&mut buf)
+                    Some(chain_id) => Encoder::new(&mut *buf)
                         .encode_field(&tx.nonce)
                         .encode_field(&tx.gas_price)
                         .encode_field(&tx.gas)
@@ -1860,11 +1940,11 @@ impl Transaction {
                 sig[..32].copy_from_slice(&tx.r.to_big_endian());
                 sig[32..64].copy_from_slice(&tx.s.to_big_endian());
                 sig[64] = signature_y_parity as u8;
-                (buf, sig)
+                sig
             }
             Transaction::EIP2930Transaction(tx) => {
-                let mut buf = vec![self.tx_type() as u8];
-                Encoder::new(&mut buf)
+                buf.push(self.tx_type() as u8);
+                Encoder::new(&mut *buf)
                     .encode_field(&tx.chain_id)
                     .encode_field(&tx.nonce)
                     .encode_field(&tx.gas_price)
@@ -1878,11 +1958,11 @@ impl Transaction {
                 sig[..32].copy_from_slice(&tx.signature_r.to_big_endian());
                 sig[32..64].copy_from_slice(&tx.signature_s.to_big_endian());
                 sig[64] = signature_parity(tx.signature_y_parity)?;
-                (buf, sig)
+                sig
             }
             Transaction::EIP1559Transaction(tx) => {
-                let mut buf = vec![self.tx_type() as u8];
-                Encoder::new(&mut buf)
+                buf.push(self.tx_type() as u8);
+                Encoder::new(&mut *buf)
                     .encode_field(&tx.chain_id)
                     .encode_field(&tx.nonce)
                     .encode_field(&tx.max_priority_fee_per_gas)
@@ -1897,11 +1977,11 @@ impl Transaction {
                 sig[..32].copy_from_slice(&tx.signature_r.to_big_endian());
                 sig[32..64].copy_from_slice(&tx.signature_s.to_big_endian());
                 sig[64] = signature_parity(tx.signature_y_parity)?;
-                (buf, sig)
+                sig
             }
             Transaction::EIP4844Transaction(tx) => {
-                let mut buf = vec![self.tx_type() as u8];
-                Encoder::new(&mut buf)
+                buf.push(self.tx_type() as u8);
+                Encoder::new(&mut *buf)
                     .encode_field(&tx.chain_id)
                     .encode_field(&tx.nonce)
                     .encode_field(&tx.max_priority_fee_per_gas)
@@ -1918,11 +1998,11 @@ impl Transaction {
                 sig[..32].copy_from_slice(&tx.signature_r.to_big_endian());
                 sig[32..64].copy_from_slice(&tx.signature_s.to_big_endian());
                 sig[64] = signature_parity(tx.signature_y_parity)?;
-                (buf, sig)
+                sig
             }
             Transaction::EIP7702Transaction(tx) => {
-                let mut buf = vec![self.tx_type() as u8];
-                Encoder::new(&mut buf)
+                buf.push(self.tx_type() as u8);
+                Encoder::new(&mut *buf)
                     .encode_field(&tx.chain_id)
                     .encode_field(&tx.nonce)
                     .encode_field(&tx.max_priority_fee_per_gas)
@@ -1938,15 +2018,15 @@ impl Transaction {
                 sig[..32].copy_from_slice(&tx.signature_r.to_big_endian());
                 sig[32..64].copy_from_slice(&tx.signature_s.to_big_endian());
                 sig[64] = signature_parity(tx.signature_y_parity)?;
-                (buf, sig)
+                sig
             }
             // Explicit sender, no signature: nothing to recover from.
             Transaction::PrivilegedL2Transaction(_) | Transaction::FrameTransaction(_) => {
                 return Ok(None);
             }
             Transaction::FeeTokenTransaction(tx) => {
-                let mut buf = vec![self.tx_type() as u8];
-                Encoder::new(&mut buf)
+                buf.push(self.tx_type() as u8);
+                Encoder::new(&mut *buf)
                     .encode_field(&tx.chain_id)
                     .encode_field(&tx.nonce)
                     .encode_field(&tx.max_priority_fee_per_gas)
@@ -1962,10 +2042,26 @@ impl Transaction {
                 sig[..32].copy_from_slice(&tx.signature_r.to_big_endian());
                 sig[32..64].copy_from_slice(&tx.signature_s.to_big_endian());
                 sig[64] = signature_parity(tx.signature_y_parity)?;
-                (buf, sig)
+                sig
             }
         };
-        Ok(Some((buf, sig)))
+        Ok(Some(sig))
+    }
+
+    /// The sender as Frontier recovered it, before EIP-2 bounded the signature's `s`
+    /// to the lower half of the curve order. Not cached: only blocks before Homestead
+    /// call it, and [`Self::sender`] must keep rejecting high-`s` signatures.
+    pub fn sender_allowing_high_s(&self, crypto: &dyn Crypto) -> Result<Address, CryptoError> {
+        match self {
+            Transaction::PrivilegedL2Transaction(tx) => return Ok(tx.from),
+            Transaction::FrameTransaction(tx) => return Ok(tx.sender),
+            _ => {}
+        }
+        let Some((buf, sig)) = self.signing_payload()? else {
+            return Err(CryptoError::InvalidSignature);
+        };
+        let msg = crypto.keccak256(&buf);
+        crypto.recover_signer_allowing_high_s(&sig, &msg)
     }
 
     fn compute_sender(&self, crypto: &dyn Crypto) -> Result<Address, CryptoError> {
@@ -3088,6 +3184,52 @@ impl Transaction {
                 }
             };
             Some(VerifiedSignerRecord { tx_hash, sender })
+        }
+    }
+
+    /// Pre-populates the cached transaction hash from already-computed canonical bytes
+    /// (identical to `self.encode_canonical_to_vec()`), avoiding a second canonical RLP
+    /// re-encoding when the caller already serialized the transaction (e.g. for the
+    /// transactions trie root). No-op for `PrivilegedL2Transaction`, which uses its own hash.
+    pub fn seed_hash_from_canonical(&self, canonical: &[u8], crypto: &dyn Crypto) -> Option<H256> {
+        let inner_hash = match self {
+            Transaction::LegacyTransaction(tx) => &tx.inner_hash,
+            Transaction::EIP2930Transaction(tx) => &tx.inner_hash,
+            Transaction::EIP1559Transaction(tx) => &tx.inner_hash,
+            Transaction::EIP4844Transaction(tx) => &tx.inner_hash,
+            Transaction::EIP7702Transaction(tx) => &tx.inner_hash,
+            Transaction::PrivilegedL2Transaction(_) => return None,
+            Transaction::FeeTokenTransaction(tx) => &tx.inner_hash,
+            Transaction::FrameTransaction(tx) => &tx.inner_hash,
+        };
+        Some(*inner_hash.get_or_init(|| H256(crypto.keccak256(canonical))))
+    }
+
+    /// Probes the process-level `GLOBAL_SIGNER_CACHE` for `tx_hash` and, on a hit, populates
+    /// this transaction's `sender_cache` without performing ECDSA recovery. Safe to call during
+    /// parallel payload decoding: misses are left uninitialized so consensus error ordering is
+    /// unchanged.
+    pub fn seed_sender_from_global_cache(&self, tx_hash: H256) {
+        let sender_cache = match self {
+            Transaction::LegacyTransaction(tx) => &tx.sender_cache,
+            Transaction::EIP2930Transaction(tx) => &tx.sender_cache,
+            Transaction::EIP1559Transaction(tx) => &tx.sender_cache,
+            Transaction::EIP4844Transaction(tx) => &tx.sender_cache,
+            Transaction::EIP7702Transaction(tx) => &tx.sender_cache,
+            Transaction::PrivilegedL2Transaction(tx) => &tx.sender_cache,
+            Transaction::FeeTokenTransaction(tx) => &tx.sender_cache,
+            Transaction::FrameTransaction(_) => return,
+        };
+        if sender_cache.get().is_some() {
+            return;
+        }
+        let shard = &GLOBAL_SIGNER_CACHE[(tx_hash.0[0] as usize) & (SIGNER_CACHE_SHARDS - 1)];
+        let hit = {
+            let mut cache = shard.lock().unwrap_or_else(|e| e.into_inner());
+            cache.get(&tx_hash)
+        };
+        if let Some(addr) = hit {
+            let _ = sender_cache.set(addr);
         }
     }
 
@@ -6798,6 +6940,122 @@ mod tests {
         assert_eq!(generic_tx.access_list.len(), 1);
         assert_eq!(generic_tx.access_list[0].address, access_list[0].0);
         assert_eq!(generic_tx.access_list[0].storage_keys, access_list[0].1);
+    }
+
+    /// `Transaction::recover_senders_batch` SHALL cache, for every signed transaction type,
+    /// the sender `Transaction::sender` recovers, over two full batches of eight and a partial
+    /// one, and leave every transaction whose signature does not recover (a high `s`, an
+    /// invalid legacy `v`) without one, for `sender` to report. `compute_transactions_root`
+    /// caches each transaction's hash, the hash `Transaction::hash` computes.
+    #[test]
+    fn transaction_recover_senders_batch_matches_single() {
+        let secret = secp256k1::SecretKey::from_byte_array(&[0x22; 32]).unwrap();
+        let sign = |tx: Transaction| -> Transaction {
+            let (payload, _) = tx.signing_payload().unwrap().unwrap();
+            let msg = secp256k1::Message::from_digest(NativeCrypto.keccak256(&payload));
+            let (recovery_id, signature) = secp256k1::SECP256K1
+                .sign_ecdsa_recoverable(&msg, &secret)
+                .serialize_compact();
+            let r = U256::from_big_endian(&signature[..32]);
+            let s = U256::from_big_endian(&signature[32..]);
+            let parity = U256::from(i32::from(recovery_id));
+            match tx {
+                Transaction::LegacyTransaction(mut tx) => {
+                    tx.r = r;
+                    tx.s = s;
+                    tx.v += parity;
+                    Transaction::LegacyTransaction(tx)
+                }
+                Transaction::EIP2930Transaction(mut tx) => {
+                    (tx.signature_r, tx.signature_s, tx.signature_y_parity) = (r, s, parity);
+                    Transaction::EIP2930Transaction(tx)
+                }
+                Transaction::EIP1559Transaction(mut tx) => {
+                    (tx.signature_r, tx.signature_s, tx.signature_y_parity) = (r, s, parity);
+                    Transaction::EIP1559Transaction(tx)
+                }
+                Transaction::EIP4844Transaction(mut tx) => {
+                    (tx.signature_r, tx.signature_s, tx.signature_y_parity) = (r, s, parity);
+                    Transaction::EIP4844Transaction(tx)
+                }
+                Transaction::EIP7702Transaction(mut tx) => {
+                    (tx.signature_r, tx.signature_s, tx.signature_y_parity) = (r, s, parity);
+                    Transaction::EIP7702Transaction(tx)
+                }
+                other => other,
+            }
+        };
+        let mut txs = Vec::new();
+        for nonce in 0..4u64 {
+            txs.push(sign(Transaction::LegacyTransaction(LegacyTransaction {
+                nonce,
+                gas_price: U256::from(1_000_000_000u64),
+                gas: 21_000,
+                to: TxKind::Call(Address::repeat_byte(0xde)),
+                value: U256::from(nonce),
+                v: U256::from(35 + 2),
+                ..Default::default()
+            })));
+            txs.push(sign(Transaction::EIP2930Transaction(EIP2930Transaction {
+                chain_id: 1,
+                nonce,
+                ..Default::default()
+            })));
+            txs.push(sign(Transaction::EIP1559Transaction(EIP1559Transaction {
+                chain_id: 1,
+                nonce,
+                ..Default::default()
+            })));
+            txs.push(sign(Transaction::EIP4844Transaction(EIP4844Transaction {
+                chain_id: 1,
+                nonce,
+                blob_versioned_hashes: vec![H256::repeat_byte(0x01)],
+                ..Default::default()
+            })));
+            txs.push(sign(Transaction::EIP7702Transaction(EIP7702Transaction {
+                chain_id: 1,
+                nonce,
+                ..Default::default()
+            })));
+        }
+        let signed = txs.len();
+        // A high `s` (EIP-2) and an invalid legacy `v`, among valid ones.
+        let curve_order = U256::from_big_endian(&hex!(
+            "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141"
+        ));
+        if let Some(Transaction::EIP1559Transaction(tx)) = txs.get(2).cloned() {
+            let mut high_s = tx;
+            high_s.signature_s = curve_order - high_s.signature_s;
+            high_s.signature_y_parity = U256::one() - high_s.signature_y_parity;
+            txs.insert(3, Transaction::EIP1559Transaction(high_s));
+        }
+        txs.insert(
+            9,
+            Transaction::LegacyTransaction(LegacyTransaction {
+                v: U256::from(30),
+                r: U256::one(),
+                s: U256::one(),
+                ..Default::default()
+            }),
+        );
+
+        let single = txs.clone();
+        let batched = txs.clone();
+        Transaction::recover_senders_batch(&batched, &NativeCrypto);
+        let mut recovered = 0;
+        for (one, many) in single.iter().zip(&batched) {
+            match one.sender(&NativeCrypto) {
+                Ok(sender) => {
+                    assert_eq!(many.cached_sender(), Some(sender), "{one:?}");
+                    recovered += 1;
+                }
+                Err(_) => {
+                    assert_eq!(many.cached_sender(), None, "{one:?}");
+                    assert!(many.sender(&NativeCrypto).is_err(), "{one:?}");
+                }
+            }
+        }
+        assert_eq!(recovered, signed);
     }
 
     #[test]

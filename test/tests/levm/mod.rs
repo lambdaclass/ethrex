@@ -16,6 +16,7 @@ mod difffuzz_coverage;
 mod difffuzz_kzg;
 mod difffuzz_ops;
 pub(crate) mod difffuzz_precompiles;
+mod eip161_tests;
 mod eip2780_tests;
 mod eip7702_tests;
 mod eip7708_tests;

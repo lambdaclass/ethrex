@@ -597,8 +597,8 @@ async fn ensure_retained(
     number: BlockNumber,
     including_earliest: bool,
 ) -> Result<(), RpcErr> {
-    // Never stored above the head.
-    if number > storage.get_latest_block_number()? {
+    // Never stored above the head, and every database keeps the genesis block whole.
+    if number == 0 || number > storage.get_latest_block_number()? {
         return Ok(());
     }
     let earliest = storage.get_earliest_block_number().await?;

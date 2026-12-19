@@ -309,6 +309,29 @@ pub trait Database: Send + Sync {
         false
     }
     fn get_account_state(&self, address: Address) -> Result<AccountState, DatabaseError>;
+    /// Whether the account is in the state at all. Only blocks from before the Merge
+    /// ask: until EIP-161 cleared them, accounts could exist with no code, nonce or
+    /// balance, which `get_account_state` cannot tell apart from absent ones. The
+    /// default treats a default state as absent, which holds after the Merge (EIP-7523);
+    /// layers over a store that keeps empty accounts must answer from it.
+    fn account_exists(&self, address: Address) -> Result<bool, DatabaseError> {
+        Ok(self.get_account_state(address)? != AccountState::default())
+    }
+    /// The account's state, or `None` when it is not in the state at all: what
+    /// [`Self::get_account_state`] and [`Self::account_exists`] answer together. A layer
+    /// whose backing store already tells an absent account from an empty one answers in one
+    /// read instead of two.
+    fn get_account_state_opt(
+        &self,
+        address: Address,
+    ) -> Result<Option<AccountState>, DatabaseError> {
+        let state = self.get_account_state(address)?;
+        if state != AccountState::default() || self.account_exists(address)? {
+            Ok(Some(state))
+        } else {
+            Ok(None)
+        }
+    }
     /// Like [`Self::get_account_state`], also returning an optional [`StorageRootHint`]
     /// valid at this layer's backing state so callers can pass it to
     /// [`Self::get_storage_value_with_root`] even if an intermediate flat cache evicts the account.
@@ -2502,6 +2525,26 @@ impl Database for CachingDatabase {
         self.get_account_state_impl::<false>(address)
     }
 
+    fn account_exists(&self, address: Address) -> Result<bool, DatabaseError> {
+        if self.get_account_state_impl::<false>(address)? != AccountState::default() {
+            Ok(true)
+        } else {
+            self.inner.account_exists(address)
+        }
+    }
+
+    fn get_account_state_opt(
+        &self,
+        address: Address,
+    ) -> Result<Option<AccountState>, DatabaseError> {
+        let state = self.get_account_state_impl::<false>(address)?;
+        if state != AccountState::default() {
+            Ok(Some(state))
+        } else {
+            self.inner.get_account_state_opt(address)
+        }
+    }
+
     fn get_account_state_with_root_hint(
         &self,
         address: Address,
@@ -2933,6 +2976,26 @@ impl Database for DirectFlatView {
 
     fn get_account_state(&self, address: Address) -> Result<AccountState, DatabaseError> {
         self.cache.get_account_state_impl::<true>(address)
+    }
+
+    fn account_exists(&self, address: Address) -> Result<bool, DatabaseError> {
+        if self.cache.get_account_state_impl::<true>(address)? != AccountState::default() {
+            Ok(true)
+        } else {
+            self.cache.inner.account_exists(address)
+        }
+    }
+
+    fn get_account_state_opt(
+        &self,
+        address: Address,
+    ) -> Result<Option<AccountState>, DatabaseError> {
+        let state = self.cache.get_account_state_impl::<true>(address)?;
+        if state != AccountState::default() {
+            Ok(Some(state))
+        } else {
+            self.cache.inner.get_account_state_opt(address)
+        }
     }
 
     fn get_account_state_with_root_hint(

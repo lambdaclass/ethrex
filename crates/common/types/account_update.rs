@@ -69,6 +69,16 @@ impl AccountUpdate {
         writes
     }
 
+    /// Folds `other`, a later update of the same account, into this one, so that applying
+    /// the result gives the state applying both in order gives.
+    ///
+    /// A removal voids everything before it. An update after a removal re-creates the
+    /// account: it is no longer removed, since applying an update short-circuits on
+    /// `removed` and would drop the new state, and its storage is wiped instead
+    /// (`removed_storage`), so no slot from before the removal survives. Its info is the
+    /// update's, or the default one when the update leaves it as the removal left it,
+    /// so the state before the removal does not show through. A storage wipe, like a
+    /// re-creation, voids the slots written before it.
     pub fn merge(&mut self, other: AccountUpdate) {
         if other.removed {
             self.removed = true;
@@ -78,7 +88,6 @@ impl AccountUpdate {
             self.added_storage.clear();
             return;
         }
-
         let recreated = self.removed
             && (other.removed_storage
                 || other.info.is_some()
@@ -94,7 +103,6 @@ impl AccountUpdate {
             self.removed_storage = true;
             self.added_storage.clear();
         }
-
         if let Some(info) = other.info {
             if other.code.is_none()
                 && self
@@ -105,6 +113,8 @@ impl AccountUpdate {
                 self.code = None;
             }
             self.info = Some(info);
+        } else if recreated {
+            self.info = Some(AccountInfo::default());
         }
         if let Some(code) = other.code {
             self.code = Some(code);

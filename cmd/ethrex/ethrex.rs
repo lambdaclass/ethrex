@@ -140,7 +140,7 @@ async fn server_shutdown(
     }
     let store_shutdown_ok = if authrpc_drained && payload_drained && snap_drained {
         info!("Flushing database to disk...");
-        match store.shutdown().await {
+        match store.shutdown_preserving_reorg_lag().await {
             Ok(()) => true,
             Err(err) => {
                 error!("Failed to flush database on shutdown: {err}");

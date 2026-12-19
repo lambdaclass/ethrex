@@ -270,7 +270,7 @@ impl Blockchain {
                 }
                 StoreVmDatabase::from_state_view(self.storage.clone(), parent.clone(), view)
             }
-            None => StoreVmDatabase::new_with_state_view(self.storage.clone(), parent.clone())
+            None => StoreVmDatabase::new_read_only(self.storage.clone(), parent.clone())
                 .map_err(internal)?,
         };
         let overrides = options.state_overrides.unwrap_or_default();

@@ -1,0 +1,30 @@
+[package]
+name = "ethrex-soundness-archive-equiv"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+bytes.workspace = true
+ethrex-archive.workspace = true
+ethrex-blockchain.workspace = true
+ethrex-common.workspace = true
+ethrex-crypto.workspace = true
+ethrex-rlp.workspace = true
+ethrex-storage = { path = "../../crates/storage", features = ["rocksdb", "ethrexdb", "testing"] }
+ethrex-trie.workspace = true
+ethrex-vm.workspace = true
+secp256k1.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+ethrex-p2p = { path = "../../crates/networking/p2p", features = ["test-utils"] }
+ethrexdb = { git = "https://github.com/lambdaclass/ethrexdb.git", rev = "22a10129393e7beddb01f1cd96871dc37805ea1c" }
+tempfile.workspace = true
+tokio-util = "0.7.15"
+
+[lints]
+workspace = true

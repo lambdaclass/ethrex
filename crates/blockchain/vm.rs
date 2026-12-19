@@ -977,6 +977,53 @@ impl StoreVmDatabase {
         }
     }
 
+    /// Opens a database on `block_header`'s state for read-only calls, gas estimation, and
+    /// tracing: serves live state when held, otherwise historical state from an attached archive.
+    pub fn new_read_only(store: Store, block_header: BlockHeader) -> Result<Self, EvmError> {
+        Self::new_read_only_with_block_hash_cache(store, block_header, BTreeMap::new())
+    }
+
+    /// [`Self::new_read_only`] with a pre-populated `block_hash_cache`.
+    pub fn new_read_only_with_block_hash_cache(
+        store: Store,
+        block_header: BlockHeader,
+        mut block_hash_cache: BTreeMap<BlockNumber, BlockHash>,
+    ) -> Result<Self, EvmError> {
+        let Some(view) = store
+            .state_view_at(block_header.number, block_header.state_root)
+            .map_err(|e| EvmError::DB(e.to_string()))?
+        else {
+            return Err(EvmError::MissingState(format!(
+                "state root missing for block {} (state_root {:#x})",
+                block_header.number, block_header.state_root
+            )));
+        };
+        let block_hash = block_header.hash();
+        block_hash_cache
+            .entry(block_header.number)
+            .or_insert(block_hash);
+        if block_header.number > 0 {
+            block_hash_cache
+                .entry(block_header.number - 1)
+                .or_insert(block_header.parent_hash);
+        }
+        Ok(StoreVmDatabase {
+            store,
+            block_hash,
+            block_hash_cache: Arc::new(Mutex::new(block_hash_cache)),
+            account_state_cache: Arc::new(RwLock::new(AccountStateCache::default())),
+            state_root: block_header.state_root,
+            state_view: Some(Arc::new(view)),
+        })
+    }
+
+    /// Whether this database reads archived historical state rather than live state.
+    pub fn is_historical(&self) -> bool {
+        self.state_view
+            .as_ref()
+            .is_some_and(|view| view.is_historical())
+    }
+
     /// [`Self::new`] for a read-only simulation, such as an RPC call, whose single account
     /// and slot reads go through [`Store::state_view`]: against the head's state they reuse
     /// the snapshot and the reads every other view of the head shares. Only committed
@@ -1117,6 +1164,7 @@ impl StoreVmDatabase {
         }
 
         let loaded = match &self.state_view {
+            Some(view) if view.is_historical() => view.account_info(address),
             Some(view) => view.account_state(address),
             None => self
                 .store

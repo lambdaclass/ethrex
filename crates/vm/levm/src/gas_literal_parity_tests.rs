@@ -1297,6 +1297,15 @@ fn all_dispatch_paths_charge_gas_cost_for_every_opcode_and_fork() {
                             }
                         }
 
+                        // Pre-Berlin forks dispatch state-access, SSTORE, and call opcodes
+                        // through `opcode_handlers::legacy` (pre-EIP-2929 / pre-EIP-150 rules),
+                        // whereas `gas_cost` models Berlin+ schedules. Cross-path parity was
+                        // verified above for all 28 forks; exact `gas_cost` comparison applies
+                        // from Berlin onward.
+                        if fork < Fork::Berlin {
+                            continue;
+                        }
+
                         // Every path agrees with gas_cost and ends the right way.
                         let expected = match case.first {
                             Cost::Exact(first) => Some(
@@ -1750,4 +1759,187 @@ fn superinstructions_charge_the_sum_of_their_opcodes_on_every_path() {
         failures.len(),
         failures.join("\n")
     );
+}
+
+#[test]
+fn premerge_fast_vs_untraced_generic_parity() {
+    let premerge_forks: Vec<Fork> = ALL_FORKS.into_iter().filter(|&f| f < Fork::Paris).collect();
+    assert_eq!(premerge_forks.len(), 15);
+
+    // Helper: run `bytecode` with exact initial frame gas on BOTH `run_execution` (which now
+    // routes to `run_dispatch_fast` on all pre-Merge forks) and untraced `run_dispatch::<false, false>()`,
+    // asserting identical result, remaining gas, PC, stack, memory, refund, and zero BB table.
+    let run_pair = |fork: Fork, bytecode: &[u8], frame_gas: i64| {
+        let exec_one = |use_fast: bool| {
+            let hash = H256(ethrex_crypto::keccak::keccak_hash(bytecode));
+            let code = Code::from_bytecode_unchecked(Bytes::copy_from_slice(bytecode), hash);
+            let sender = Address::from_low_u64_be(SENDER);
+            let tx = Transaction::LegacyTransaction(LegacyTransaction {
+                nonce: 0,
+                gas_price: U256::from(1u64),
+                gas: TX_GAS_LIMIT,
+                to: TxKind::Call(Address::from_low_u64_be(TARGET)),
+                value: U256::from(3u64),
+                data: Bytes::from_static(&[0x11; 40]),
+                ..Default::default()
+            });
+            let mut env = Environment {
+                origin: sender,
+                gas_limit: TX_GAS_LIMIT,
+                block_gas_limit: 30_000_000,
+                block_number: 6_350_000,
+                coinbase: Address::from_low_u64_be(0xC0C0),
+                chain_id: U256::from(1),
+                gas_price: U256::from(1u64),
+                ..Default::default()
+            };
+            env.config.fork = fork;
+            let mut db = GeneralizedDatabase::new(Arc::new(OneContractDb { code }));
+            let mut vm = VM::new(
+                env,
+                &mut db,
+                &tx,
+                crate::tracing::LevmCallTracer::disabled(),
+                VMType::L1,
+                ethrex_crypto::native_crypto(),
+                None,
+            )
+            .expect("VM::new");
+            #[cfg(feature = "debug")]
+            {
+                vm.debug_mode.enabled = false;
+            }
+            vm.prepare_execution().expect("prepare_execution");
+            vm.current_call_frame.gas_remaining = frame_gas;
+            let res = if use_fast {
+                vm.run_execution()
+            } else {
+                vm.run_dispatch_generic_for_test()
+            }
+            .expect("dispatch ok");
+            assert!(
+                vm.current_call_frame.basic_blocks.is_none(),
+                "pre-Merge fork {fork:?} must not attach Shanghai BB-IR table"
+            );
+            (
+                res,
+                vm.current_call_frame.gas_remaining,
+                vm.current_call_frame.pc,
+                vm.current_call_frame.stack.len(),
+                vm.substate.refunded_gas,
+            )
+        };
+        let fast = exec_one(true);
+        let generic = exec_one(false);
+        assert_eq!(
+            fast, generic,
+            "pre-Merge fast vs untraced generic mismatch on {fork:?}, gas={frame_gas}, code={bytecode:02x?}"
+        );
+    };
+
+    // Core boundary programs: superinstructions, memory growth, invalid jumps, truncated PUSH,
+    // raw post-Merge opcodes (0x5F/0xEE/0xEF), fork-edge opcodes (0x1B/0x3D/0x46/0x48), and
+    // stack overflow/underflow.
+    let mut stack_1023_then_push_jump = [0x60u8, 0x01].repeat(1023);
+    stack_1023_then_push_jump.extend_from_slice(&[0x60, 0x00, 0x56]); // PUSH1 0; JUMP at depth 1023
+    let mut stack_1024_then_push_mload = [0x60u8, 0x01].repeat(1024);
+    stack_1024_then_push_mload.extend_from_slice(&[0x60, 0x00, 0x51]); // PUSH1 0; MLOAD at depth 1024 (overflow!)
+    let mut stack_1024_then_iszero_push_jumpi = [0x60u8, 0x00].repeat(1024);
+    stack_1024_then_iszero_push_jumpi.extend_from_slice(&[0x15, 0x60, 0x00, 0x57]); // intermediate stack overflow
+
+    let programs: Vec<(&str, Vec<u8>, Vec<i64>)> = vec![
+        (
+            "push1_mstore_mload_memgrow",
+            vec![
+                0x60, 0x42, 0x60, 0x00, 0x52, 0x60, 0x00, 0x51, 0x60, 0x20, 0x52, 0x00,
+            ],
+            vec![0, 5, 6, 8, 9, 12, 15, 20, 100],
+        ),
+        (
+            "push1_jump_valid_and_exact_gas",
+            vec![0x60, 0x03, 0x56, 0x5B, 0x00],
+            vec![0, 2, 3, 10, 11, 12, 13],
+        ),
+        (
+            "push2_jump_valid",
+            vec![0x61, 0x00, 0x04, 0x56, 0x5B, 0x00],
+            vec![0, 10, 11, 12, 20],
+        ),
+        (
+            "push1_jump_into_push_imm_invalid",
+            vec![0x60, 0x01, 0x5B, 0x60, 0x02, 0x56],
+            vec![10, 11, 100],
+        ),
+        (
+            "push1_jumpi_false_ignores_bad_dest",
+            vec![0x60, 0x00, 0x60, 0xFF, 0x57, 0x00],
+            vec![12, 13, 15, 16, 100],
+        ),
+        (
+            "iszero_push1_jumpi_taken_and_nottaken",
+            vec![0x60, 0x00, 0x15, 0x60, 0x06, 0x57, 0x5B, 0x00],
+            vec![15, 16, 18, 19, 20, 100],
+        ),
+        (
+            "swap1_pop_underflow_and_ok",
+            vec![0x60, 0x01, 0x90, 0x50],
+            vec![4, 5, 7, 8, 100],
+        ),
+        (
+            "swap1_pop_two_items",
+            vec![0x60, 0x01, 0x60, 0x02, 0x90, 0x50, 0x00],
+            vec![10, 11, 12, 100],
+        ),
+        (
+            "truncated_push4_eof",
+            vec![0x63, 0xAA, 0xBB],
+            vec![2, 3, 4, 100],
+        ),
+        (
+            "raw_push0_invalid_pre_shanghai",
+            vec![0x5F, 0x00],
+            vec![1, 2, 100],
+        ),
+        (
+            "raw_0xee_0xef_invalid_pre_shanghai",
+            vec![0xEE, 0xEF, 0x00],
+            vec![100],
+        ),
+        (
+            "fork_edge_shl_returndatasize_chainid_basefee",
+            vec![0x60, 0x01, 0x60, 0x02, 0x1B, 0x3D, 0x46, 0x48, 0x00],
+            vec![100],
+        ),
+        (
+            "high_limb_jump_invalid",
+            vec![
+                0x7F, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0x04, 0x56, 0x5B,
+            ],
+            vec![100],
+        ),
+        (
+            "stack_1023_push_jump",
+            stack_1023_then_push_jump,
+            vec![10_000],
+        ),
+        (
+            "stack_1024_push_mload_overflow",
+            stack_1024_then_push_mload,
+            vec![10_000],
+        ),
+        (
+            "stack_1024_iszero_push_jumpi_overflow",
+            stack_1024_then_iszero_push_jumpi,
+            vec![10_000],
+        ),
+    ];
+
+    for fork in premerge_forks {
+        for (_label, code, gas_cases) in &programs {
+            for &g in gas_cases {
+                run_pair(fork, code, g);
+            }
+        }
+    }
 }

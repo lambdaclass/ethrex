@@ -1,31 +1,60 @@
 //! Full sync implementation
 //!
 //! This module contains the logic for full synchronization mode where all blocks
-//! are fetched via p2p eth requests and executed to rebuild the state.
+//! are fetched via p2p eth requests (or local verified `.era1` history files) and
+//! executed to rebuild the state.
 
-use std::cmp::min;
-use std::sync::Arc;
+mod bodies;
+mod headers;
+pub mod history;
+mod peers;
+#[cfg(test)]
+mod test_chain;
+#[cfg(test)]
+mod test_peers;
+pub use history::HistoryFiles;
+use history::{FileHeaders, HistoryPhase};
+
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use bodies::{BodyDownloadConfig, BodyDownloader, BodyWindow, NextBatch};
 use ethrex_blockchain::{BatchBlockProcessingFailure, Blockchain, error::ChainError};
+#[cfg(test)]
+use ethrex_common::types::BlockBody;
 use ethrex_common::{
     H256,
-    types::{Block, BlockBody, BlockHeader, block_access_list::BlockAccessList},
+    types::{
+        Block, BlockHeader, BlockNumber, ChainConfig, Fork, Transaction,
+        block_access_list::BlockAccessList,
+    },
 };
+use ethrex_crypto::NativeCrypto;
 use ethrex_storage::{
-    CapacityReliefOutcome, DB_COMMIT_THRESHOLD, ExtendedBlockGuard, Store, error::StoreError,
+    CapacityReliefOutcome, DB_COMMIT_THRESHOLD, ExtendedBlockGuard, RecordedChainHistory,
+    StateHistorySkipGuard, Store, chain_history::check_first_pos_block, error::StoreError,
 };
-use tokio::sync::RwLock;
+use headers::{HeaderChain, HeaderDownloadConfig, HeaderRangeSource};
+use peers::SyncPeers;
+use tokio::sync::{RwLock, mpsc::error::TryRecvError};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use crate::peer_handler::{BlockRequestOrder, HeaderFetchOutcome, PeerHandler};
-use crate::snap::constants::{
-    MAX_BLOCK_BODIES_TO_REQUEST, MAX_BODY_FETCH_ATTEMPTS, MAX_HEADER_FETCH_ATTEMPTS,
-};
+use crate::snap::constants::MAX_HEADER_FETCH_ATTEMPTS;
 
 use super::{EXECUTE_BATCH_SIZE, SyncDiagnostics, SyncError};
+
+/// Minimum number of fast CPUs required before recovering transaction senders ahead of execution.
+const SENDER_RECOVERY_AHEAD_MIN_FAST_CPUS: usize = 8;
+/// Number of worker threads dedicated to background sender recovery ahead of execution.
+const SENDER_RECOVERY_AHEAD_THREADS: usize = 4;
+/// Number of blocks recovered per chunk before re-checking whether execution is waiting.
+const SENDER_RECOVERY_AHEAD_CHUNK: usize = 16;
 
 /// Forkchoice heads older than this (in seconds) trigger a "consensus is behind"
 /// warning during sync. A synced consensus client always advertises a head only
@@ -37,6 +66,12 @@ const STALE_FORKCHOICE_HEAD_SECS: u64 = 1800;
 /// Below this we suppress the per-cycle sync-target logging to avoid noise on an
 /// already-synced node, which runs a sync cycle on every slot.
 const FOLLOW_DISTANCE: u64 = 8;
+
+/// Blocks within this distance of a full-sync cycle's target keep their `STATE_HISTORY`
+/// entries, so the node can serve reorgs near the head once the cycle ends: 32 epochs on
+/// L1. The cycle commits the blocks below it without entries (see
+/// [`skip_journal_far_below_target`]).
+const FULL_SYNC_JOURNAL_MARGIN: u64 = 1024;
 
 /// Sentinel custom error message returned by [`run_blocks_pipeline`] when a speculative
 /// full-sync batch is cancelled because an authoritative FCU advanced `fcu_epoch`.
@@ -69,53 +104,85 @@ fn humanize_secs(secs: u64) -> String {
     }
 }
 
-/// Request block bodies for `headers`, retrying with backoff when peers don't serve them.
-///
-/// Mirrors the header-fetch resilience loop: peers transiently failing to return bodies
-/// (a `None` from `request_block_bodies`) is not a fatal condition, especially on a
-/// degraded network. Returns `Ok(None)` only after all attempts are exhausted, signalling
-/// the caller to stop the cycle gracefully and wait for a fresh sync head rather than
-/// aborting the whole cycle with an error (which would discard the downloaded headers and
-/// re-walk them from scratch on every retry).
-async fn request_bodies_with_retry(
-    peers: &mut PeerHandler,
-    headers: &[BlockHeader],
-    cancel_token: &CancellationToken,
-) -> Result<Option<Vec<BlockBody>>, SyncError> {
-    for attempt in 1..=MAX_BODY_FETCH_ATTEMPTS {
-        if cancel_token.is_cancelled() {
-            return Ok(None);
-        }
-        let bodies = tokio::select! {
-            biased;
-            _ = cancel_token.cancelled() => return Ok(None),
-            res = peers.request_block_bodies(headers) => res?,
-        };
-        if let Some(bodies) = bodies {
-            return Ok(Some(bodies));
-        }
-        // On the final attempt don't log "retrying" or sleep: the loop is about to give up.
-        // The caller emits the "bodies unavailable after retries" message. Mirrors the
-        // header-fetch loop, which checks the limit before sleeping.
-        if attempt == MAX_BODY_FETCH_ATTEMPTS {
-            break;
-        }
-        let from = headers.first().map(|h| h.number).unwrap_or_default();
-        let to = headers.last().map(|h| h.number).unwrap_or_default();
-        let eth_capable_peers = peers.eth_capable_peer_count().await;
-        warn!(
-            eth_capable_peers,
-            from,
-            to,
-            "Failed to fetch block bodies (attempt {attempt}/{MAX_BODY_FETCH_ATTEMPTS}), retrying in 2s"
-        );
-        tokio::select! {
-            biased;
-            _ = cancel_token.cancelled() => return Ok(None),
-            _ = tokio::time::sleep(Duration::from_secs(2)) => {}
-        }
+/// Stores walked headers into `FULLSYNC_HEADERS`, clearing any prior parallel-download
+/// checkpoint unless a parallel download already wrote the upper stretch.
+async fn store_walked_headers(
+    store: &Store,
+    headers: Vec<BlockHeader>,
+    downloaded_in_parallel: bool,
+) -> Result<(), SyncError> {
+    if downloaded_in_parallel {
+        store.add_fullsync_batch(headers).await?;
+    } else {
+        store
+            .add_fullsync_batch_with_checkpoint(headers, None)
+            .await?;
     }
-    Ok(None)
+    Ok(())
+}
+
+/// Clears `FULLSYNC_HEADERS` once the cycle reached its target; keeps verified headers on
+/// early pause so the next cycle resumes without re-downloading them.
+async fn keep_headers_unless_done(store: &Store, reached_target: bool) -> Result<(), SyncError> {
+    if reached_target {
+        store.clear_fullsync_headers().await?;
+    }
+    Ok(())
+}
+
+/// Thread pool that recovers transaction senders ahead of execution while execution is busy.
+fn sender_recovery_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(SENDER_RECOVERY_AHEAD_THREADS)
+            .thread_name(|index| format!("body-sender-recover-{index}"))
+            .build()
+            .ok()
+    })
+    .as_ref()
+}
+
+/// Recovers senders and caches transaction hashes for `blocks` while the execution loop is busy
+/// with an earlier batch, aborting promptly as soon as `execution_waiting` becomes true.
+fn recover_senders_ahead(
+    blocks: &[Block],
+    chain_config: &ChainConfig,
+    execution_waiting: &AtomicBool,
+) {
+    use rayon::prelude::*;
+    let Some(pool) = sender_recovery_pool() else {
+        return;
+    };
+    for chunk in blocks.chunks(SENDER_RECOVERY_AHEAD_CHUNK) {
+        if execution_waiting.load(Ordering::Acquire) {
+            return;
+        }
+        pool.install(|| {
+            chunk.par_iter().for_each(|block| {
+                for tx in &block.body.transactions {
+                    let _ = tx.hash(&NativeCrypto);
+                }
+                if chain_config.fork_for_header(&block.header) >= Fork::Homestead {
+                    Transaction::recover_senders_batch(&block.body.transactions, &NativeCrypto);
+                }
+            });
+        });
+    }
+}
+
+/// Child cancellation guard that cancels `token` when dropped and aborts its background FCU-epoch
+/// watcher task so stale parallel header/body downloads stop immediately on authoritative FCU.
+struct CycleCancelGuard {
+    token: CancellationToken,
+    watcher: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for CycleCancelGuard {
+    fn drop(&mut self) {
+        self.token.cancel();
+        self.watcher.abort();
+    }
 }
 
 /// A block is a valid full-sync resume point only if it is canonical AND its post-state is
@@ -152,6 +219,310 @@ pub fn is_resume_point(store: &Store, header: &BlockHeader) -> Result<bool, Sync
 /// steady-state occurrence, not a corner case. Canonicality is deliberately not required:
 /// right after `engine_newPayload` executes the block, the follow-up FCU that would
 /// canonicalize it has not been applied yet.
+/// Whether `header`, read from the database under `hash`, is the block `hash` names. The hash
+/// is computed from the header's fields: a lookup by `hash` can fill the header's cached hash
+/// with the key itself, which then proves nothing.
+pub(super) fn hashes_to(header: &BlockHeader, hash: H256) -> bool {
+    header.compute_block_hash(&NativeCrypto) == hash
+}
+
+/// The blocks the consensus client delivered that lead up to `sync_head`, oldest first: the
+/// pending block with that hash, its pending parent, and so on, down to the first block that
+/// is not pending, is canonical already, or is not the block its hash names.
+pub(super) async fn pending_chain(store: &Store, sync_head: H256) -> Result<Vec<Block>, SyncError> {
+    let mut blocks = Vec::new();
+    let mut hash = sync_head;
+    while let Some(block) = store.get_pending_block(hash).await? {
+        if !hashes_to(&block.header, hash) {
+            warn!(
+                ?hash,
+                "Ignoring the pending block stored under a hash it does not hash to"
+            );
+            break;
+        }
+        if store.is_canonical_sync(block.hash())? {
+            // Ignore canonical blocks still in pending
+            break;
+        }
+        hash = block.header.parent_hash;
+        blocks.push(block);
+    }
+    blocks.reverse();
+    Ok(blocks)
+}
+
+/// The headers of the chain a cycle is about to execute, assembled from every segment that
+/// holds a part of it: canonical blocks, optional local history files above them, downloaded
+/// headers (`downloaded` when in memory, else in `FULLSYNC_HEADERS`), and consensus-delivered
+/// `pending` blocks above them.
+struct CycleHeaders<'a> {
+    store: &'a Store,
+    /// Local history files between canonical blocks and `start`, before they execute.
+    files: Option<&'a FileHeaders>,
+    /// First block whose header the cycle downloaded.
+    start: BlockNumber,
+    /// Number and hash of the newest header the cycle downloaded; the block before `start`
+    /// when it downloaded none.
+    top: (BlockNumber, H256),
+    /// Downloaded headers held in memory, ascending; empty when stored.
+    downloaded: &'a [BlockHeader],
+    /// Blocks from the consensus client above the downloaded headers, ascending.
+    pending: &'a [Block],
+}
+
+impl CycleHeaders<'_> {
+    /// The newest block of the chain.
+    fn newest(&self) -> BlockNumber {
+        self.pending
+            .last()
+            .map_or(self.top.0, |block| block.header.number)
+    }
+
+    fn header(&self, number: BlockNumber) -> Result<Option<BlockHeader>, SyncError> {
+        if number < self.start {
+            return match self.files {
+                Some(files) if files.hold(number) => files.header(number).map(Some),
+                _ => Ok(self.store.get_block_header(number)?),
+            };
+        }
+        let nth = |first: BlockNumber| {
+            number
+                .checked_sub(first)
+                .and_then(|index| usize::try_from(index).ok())
+        };
+        let header = if number > self.top.0 {
+            self.pending
+                .first()
+                .and_then(|first| self.pending.get(nth(first.header.number)?))
+                .map(|block| block.header.clone())
+        } else if let Some(first) = self.downloaded.first() {
+            nth(first.number)
+                .and_then(|index| self.downloaded.get(index))
+                .cloned()
+        } else {
+            self.store.get_fullsync_header(number)?
+        };
+        Ok(header.filter(|header| header.number == number))
+    }
+
+    async fn downloaded_hold(&self) -> Result<bool, SyncError> {
+        if self.top.0 < self.start {
+            return Ok(true);
+        }
+        let Some(base) = self.start.checked_sub(1) else {
+            return Ok(false);
+        };
+        let Some(base) = self.header(base)? else {
+            return Ok(false);
+        };
+        if self.downloaded.is_empty() {
+            let verified = self
+                .store
+                .verify_fullsync_chain(self.top.0, self.top.1, self.start, self.top)
+                .await?;
+            if verified.is_none() {
+                self.store.clear_fullsync_headers().await?;
+            }
+            return Ok(verified.is_some_and(|chain| {
+                chain.low_number == self.start && chain.low_parent_hash == base.hash()
+            }));
+        }
+        let mut expected = self.top.1;
+        for number in (self.start..=self.top.0).rev() {
+            match self.header(number)? {
+                Some(header) if header.hash() == expected => expected = header.parent_hash,
+                _ => return Ok(false),
+            }
+        }
+        Ok(expected == base.hash())
+    }
+
+    async fn verify_downloaded(&self) -> Result<(), SyncError> {
+        if self.downloaded_hold().await? {
+            return Ok(());
+        }
+        Err(SyncError::MergeBoundary(format!(
+            "the headers downloaded for blocks {} to {} are not one chain; the next cycle \
+             downloads the broken ones again",
+            self.start, self.top.0
+        )))
+    }
+
+    fn turns_proof_of_stake_at(&self, first: BlockNumber) -> Result<bool, SyncError> {
+        let newest = self.newest();
+        if newest < first {
+            return Ok(self
+                .header(newest)?
+                .is_some_and(|header| !header.difficulty.is_zero()));
+        }
+        let Some(boundary) = self.header(first)? else {
+            return Ok(false);
+        };
+        let Some(parent) = first.checked_sub(1) else {
+            return Ok(boundary.difficulty.is_zero());
+        };
+        Ok(self
+            .header(parent)?
+            .is_some_and(|parent| check_first_pos_block(&parent, &boundary).is_ok()))
+    }
+
+    pub(super) fn settles(&self, recorded: Option<BlockNumber>) -> Result<bool, SyncError> {
+        if let Some(first_pos_block) = recorded {
+            return self.turns_proof_of_stake_at(first_pos_block);
+        }
+        let newest = self.newest();
+        let proof_of_work = self
+            .header(newest)?
+            .is_some_and(|header| !header.difficulty.is_zero());
+        if proof_of_work {
+            debug!(
+                newest,
+                "The chain has no proof-of-stake block yet; keeping every block whole"
+            );
+        }
+        Ok(proof_of_work)
+    }
+
+    pub(super) fn first_pos_block(
+        &self,
+        recorded: Option<BlockNumber>,
+    ) -> Result<BlockNumber, SyncError> {
+        let (lowest, newest) = match self.files {
+            None => (0, self.newest()),
+            Some(files) => {
+                let last = files.last();
+                if files.header(last)?.difficulty.is_zero() {
+                    (0, last)
+                } else {
+                    (self.start, self.newest())
+                }
+            }
+        };
+        find_first_pos_block(lowest, newest, |number| self.header(number))?.ok_or_else(|| {
+            SyncError::MergeBoundary(match recorded {
+                Some(recorded) => format!(
+                    "the chain is still proof-of-work at block {newest}, and the database \
+                     recorded block {recorded} as its first proof-of-stake block"
+                ),
+                None => format!("block {newest} is proof-of-work"),
+            })
+        })
+    }
+}
+
+fn find_first_pos_block(
+    lowest: BlockNumber,
+    newest: BlockNumber,
+    mut header_at: impl FnMut(BlockNumber) -> Result<Option<BlockHeader>, SyncError>,
+) -> Result<Option<BlockNumber>, SyncError> {
+    let mut header = |number: BlockNumber| {
+        header_at(number)?.ok_or_else(|| {
+            SyncError::MergeBoundary(format!("the header of block {number} is missing"))
+        })
+    };
+    let Some(first) = super::backfill::first_pos_block(newest, |number| {
+        Ok::<_, SyncError>(number >= lowest && header(number)?.difficulty.is_zero())
+    })?
+    else {
+        return Ok(None);
+    };
+    if let Some(parent) = first.checked_sub(1) {
+        check_first_pos_block(&header(parent)?, &header(first)?)
+            .map_err(SyncError::MergeBoundary)?;
+    }
+    Ok(Some(first))
+}
+
+async fn resolve_retention_boundary(headers: &CycleHeaders<'_>) -> Result<(), SyncError> {
+    let store = headers.store;
+    let recorded = match store.recorded_chain_history()? {
+        Some(RecordedChainHistory::PostMergePending) => None,
+        Some(RecordedChainHistory::PostMerge { first_pos_block }) => Some(first_pos_block),
+        Some(RecordedChainHistory::PostMergeDeclined { .. }) | None => return Ok(()),
+    };
+    let verify_first = recorded.is_some_and(|first_pos_block| first_pos_block >= headers.start);
+    if verify_first {
+        debug!(
+            first_pos_block = recorded,
+            start = headers.start,
+            newest = headers.top.0,
+            "Verifying the downloaded headers before checking the recorded first \
+             proof-of-stake block on them"
+        );
+        headers.verify_downloaded().await?;
+    }
+    if headers.settles(recorded)? {
+        return Ok(());
+    }
+    if !verify_first {
+        info!(
+            start = headers.start,
+            newest = headers.top.0,
+            "Verifying the header chain to locate its first proof-of-stake block"
+        );
+        headers.verify_downloaded().await?;
+    }
+    record_first_pos_block(store, recorded, headers.first_pos_block(recorded)?).await
+}
+
+pub(super) async fn record_first_pos_block(
+    store: &Store,
+    recorded: Option<BlockNumber>,
+    first_pos_block: BlockNumber,
+) -> Result<(), SyncError> {
+    if let Some(recorded) = recorded {
+        warn!(
+            recorded,
+            first_pos_block,
+            "The chain's first proof-of-stake block is not the one the database recorded: the \
+             branch it was read from was replaced"
+        );
+    }
+    match store.resolve_post_merge_retention(first_pos_block).await? {
+        Some(RecordedChainHistory::PostMergeDeclined { .. }) => warn!(
+            first_pos_block,
+            "Blocks from before the first proof-of-stake block were stored whole before the \
+             chain reached it: the database keeps every block's body, receipts and transaction \
+             indices. Start from an empty datadir to keep them only from that block on"
+        ),
+        _ => info!(
+            first_pos_block,
+            "Keeping block bodies, receipts and transaction indices from the first \
+             proof-of-stake block on; the blocks before it are executed and their headers and \
+             state kept"
+        ),
+    }
+    Ok(())
+}
+
+/// Skips `STATE_HISTORY` reverse-journal writes for blocks far below `target`, pruning any
+/// older journal entries already on disk, so long full-sync catch-ups neither bloat disk nor
+/// hold back `FULLSYNC_REPLAY` pruning.
+pub(super) async fn skip_journal_far_below_target(
+    store: &Store,
+    first_block: BlockNumber,
+    target: BlockNumber,
+) -> Result<Option<StateHistorySkipGuard>, SyncError> {
+    let Some(cutoff) = target
+        .checked_sub(FULL_SYNC_JOURNAL_MARGIN)
+        .filter(|cutoff| first_block <= *cutoff)
+    else {
+        return Ok(None);
+    };
+    let guard = store.skip_state_history_upto(cutoff);
+    let pruning_store = store.clone();
+    let pruned =
+        tokio::task::spawn_blocking(move || pruning_store.prune_state_history_below(cutoff))
+            .await??;
+    info!(
+        cutoff,
+        target,
+        pruned,
+        "Full sync commits blocks at or below the cutoff without STATE_HISTORY entries"
+    );
+    Ok(Some(guard))
+}
+
 pub fn sync_head_executed(store: &Store, sync_head: H256) -> Result<bool, SyncError> {
     // Read the header BEFORE checking `is_block_stashed_accepted` so this matches the
     // mark-before-persist ordering in `stash_accepted_block`: a concurrent stash that marks
@@ -159,6 +530,9 @@ pub fn sync_head_executed(store: &Store, sync_head: H256) -> Result<bool, SyncEr
     let Some(header) = store.get_block_header_by_hash(sync_head)? else {
         return Ok(false);
     };
+    if !hashes_to(&header, sync_head) {
+        return Ok(false);
+    }
     if store.try_is_block_stashed_accepted(sync_head)? {
         return Ok(false);
     }
@@ -187,6 +561,9 @@ pub(crate) fn sync_head_executed_verified(
     let Some(header) = store.get_block_header_by_hash(sync_head)? else {
         return Ok(false);
     };
+    if !hashes_to(&header, sync_head) {
+        return Ok(false);
+    }
     if !store.is_block_validated(header.number, sync_head, header.state_root)? {
         return Ok(false);
     }
@@ -1237,11 +1614,37 @@ pub(crate) async fn sync_cycle_full_with_target(
     peers: &mut PeerHandler,
     blockchain: Arc<Blockchain>,
     cancel_token: CancellationToken,
+    sync_head: H256,
+    store: Store,
+    diagnostics: &Arc<RwLock<SyncDiagnostics>>,
+    target: SyncTargetGuard,
+    preserve_headers_on_unrecoverable: bool,
+) -> Result<(), SyncError> {
+    sync_cycle_full_with_target_and_history(
+        peers,
+        blockchain,
+        cancel_token,
+        sync_head,
+        store,
+        diagnostics,
+        target,
+        preserve_headers_on_unrecoverable,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn sync_cycle_full_with_target_and_history(
+    peers: &mut PeerHandler,
+    blockchain: Arc<Blockchain>,
+    cancel_token: CancellationToken,
     mut sync_head: H256,
     store: Store,
     diagnostics: &Arc<RwLock<SyncDiagnostics>>,
     target: SyncTargetGuard,
     preserve_headers_on_unrecoverable: bool,
+    history: Option<&HistoryFiles>,
 ) -> Result<(), SyncError> {
     let target = target.with_cancel_token(cancel_token.clone());
     let expected_fcu_epoch = target.target_fcu_epoch;
@@ -1278,30 +1681,39 @@ pub(crate) async fn sync_cycle_full_with_target(
     }
 
     // Check if the sync_head is a pending block, if so, gather all pending blocks belonging to its chain
-    let mut pending_blocks = vec![];
-    while let Some(block) = store.get_pending_block(sync_head).await? {
-        if store.is_canonical_sync(block.hash())? {
-            // Ignore canonical blocks still in pending
-            break;
+    let pending_blocks = pending_chain(&store, sync_head).await?;
+    if let Some(oldest) = pending_blocks.first() {
+        sync_head = oldest.header.parent_hash;
+        // Pending blocks may branch off below the last block the files hold.
+        if let Some(history) = history {
+            let newest_first = pending_blocks.iter().rev().map(|block| &block.header);
+            history.check_agrees(newest_first).await?;
         }
-        sync_head = block.header.parent_hash;
-        pending_blocks.insert(0, block);
     }
 
     // If the gap to the forkchoice head is entirely covered by pending blocks (delivered
     // via engine_newPayload), the rewound sync_head is already on our canonical chain with
-    // its post-state on disk: no peer data is needed. Skip the header/body download and
-    // execute the pending blocks directly. Without this, a node that receives every block
-    // through newPayload stalls behind head whenever peers don't serve headers: the
-    // header-fetch abort below returns without executing `pending_blocks`, each retry runs
-    // against a head that has moved further ahead, and the node trails the chain
-    // indefinitely, never reporting synced and answering every newPayload with SYNCING.
+    // its post-state on disk: no peer data is needed.
     if !pending_blocks.is_empty() && store.is_canonical_sync(sync_head)? {
         let parent_has_state = match store.get_block_header_by_hash(sync_head)? {
             Some(parent) => has_executable_block_state(&store, &parent)?,
             None => false,
         };
         if parent_has_state {
+            let first_pending = pending_blocks
+                .first()
+                .ok_or(SyncError::NoBlocks)?
+                .header
+                .number;
+            resolve_retention_boundary(&CycleHeaders {
+                store: &store,
+                files: None,
+                start: first_pending,
+                top: (first_pending.saturating_sub(1), sync_head),
+                downloaded: &[],
+                pending: &pending_blocks,
+            })
+            .await?;
             info!(
                 "Executing {} pending blocks for full sync (gap fully covered by blocks from the consensus client, no peer download needed). First block hash: {:#?} Last block hash: {:#?}",
                 pending_blocks.len(),
@@ -1323,6 +1735,100 @@ pub(crate) async fn sync_cycle_full_with_target(
         }
     }
 
+    let mut cycle_epoch_rx = store.subscribe_fcu_epoch();
+    let cycle_cancel = cancel_token.child_token();
+    let _cycle_cancel_guard = {
+        let watcher_cancel = cycle_cancel.clone();
+        let watcher_store = store.clone();
+        let mut watcher_rx = store.subscribe_fcu_epoch();
+        let watcher = tokio::spawn(async move {
+            loop {
+                if watcher_store.fcu_epoch() != expected_fcu_epoch {
+                    watcher_cancel.cancel();
+                    return;
+                }
+                tokio::select! {
+                    biased;
+                    _ = watcher_cancel.cancelled() => return,
+                    changed = watcher_rx.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+        CycleCancelGuard {
+            token: cycle_cancel.clone(),
+            watcher,
+        }
+    };
+
+    // Stream verified local history files (e.g. `.era1`) directly from disk when available
+    // before falling through to P2P header/body download.
+    if let Some(history) = history {
+        match history::sync_from_history(
+            peers,
+            &blockchain,
+            &cycle_cancel,
+            fcu_head_hash,
+            &store,
+            diagnostics,
+            history,
+            &target,
+        )
+        .await?
+        {
+            HistoryPhase::Stopped => return Ok(()),
+            HistoryPhase::ExecutedThrough(_, last_hash)
+                if last_hash == fcu_head_hash
+                    || sync_head_executed_verified(&store, fcu_head_hash)? =>
+            {
+                return Ok(());
+            }
+            HistoryPhase::NotNeeded | HistoryPhase::ExecutedThrough(_, _) => {}
+        }
+        // Local history may have advanced the canonical head right up to the parent of
+        // consensus-delivered `pending_blocks`; execute them directly without peer fetches.
+        if !pending_blocks.is_empty() && store.is_canonical_sync(sync_head)? {
+            let parent_has_state = match store.get_block_header_by_hash(sync_head)? {
+                Some(parent) => has_executable_block_state(&store, &parent)?,
+                None => false,
+            };
+            if parent_has_state {
+                let first_pending = pending_blocks
+                    .first()
+                    .ok_or(SyncError::NoBlocks)?
+                    .header
+                    .number;
+                resolve_retention_boundary(&CycleHeaders {
+                    store: &store,
+                    files: None,
+                    start: first_pending,
+                    top: (first_pending.saturating_sub(1), sync_head),
+                    downloaded: &[],
+                    pending: &pending_blocks,
+                })
+                .await?;
+                add_blocks_in_batch(
+                    blockchain.clone(),
+                    cycle_cancel.clone(),
+                    pending_blocks,
+                    true,
+                    store.clone(),
+                    peers,
+                    &target,
+                )
+                .await?;
+                store.clear_fullsync_headers().await?;
+                return Ok(());
+            }
+        }
+    }
+    // Refresh `local_head` after partial local history consumption so P2P header downloads
+    // never walk past blocks already executed from files.
+    let local_head = store.get_latest_block_number()?;
+
     // The consensus-provided forkchoice head, captured before `sync_head` is rewound
     // over the pending blocks above. Used for sync-target diagnostics so we report the
     // actual head rather than the rewound ancestor we end up requesting headers from.
@@ -1330,13 +1836,16 @@ pub(crate) async fn sync_cycle_full_with_target(
         .last()
         .map(|block| (block.header.number, block.header.timestamp));
 
-    // Request all block headers between the sync head and our local chain
-    // We will begin from the sync head so that we download the latest state first, ensuring we follow the correct chain
-    // This step is not parallelized
-    let mut start_block_number;
+    // Request all block headers between the sync head and our local chain.
+    // For short catch-ups we walk backwards by hash; when far from our executed state head,
+    // we hand off to authenticated parallel window downloads (`headers::download_header_chain`).
+    let mut start_block_number = 0;
     let mut end_block_number = 0;
+    let mut downloaded_top: Option<(BlockNumber, H256)> = None;
     let mut headers = vec![];
     let mut single_batch = true;
+    let mut downloaded_in_parallel = false;
+    let state_head = headers::find_state_head(&store, local_head)?;
 
     let mut attempts = 0;
 
@@ -1346,405 +1855,498 @@ pub(crate) async fn sync_cycle_full_with_target(
     let mut started_behind = false;
     let mut sync_target_logged = false;
 
-    let mut cycle_epoch_rx = store.subscribe_fcu_epoch();
+    // If `ChainLink` (or an earlier cycle) already verified and stored the headers from
+    // `sync_head` down to `state_head` in `FULLSYNC_HEADERS`, reuse them directly without
+    // asking peers for headers again.
+    let mut headers_ready = false;
+    if let Some(state_head) = state_head
+        && let Some(cached_top_num) =
+            headers::cached_chain_reaches(&store, sync_head, state_head).await?
+    {
+        start_block_number = state_head.0.saturating_add(1);
+        end_block_number = cached_top_num;
+        downloaded_top = Some((cached_top_num, sync_head));
+        single_batch = false;
+        diagnostics.write().await.executed_head = state_head.0;
+        store.notify_sync_status_changed();
+        headers_ready = true;
+    }
 
     // Request and store all block headers from the advertised sync head
-    loop {
-        // Re-check between peer round-trips: when the FCU raced its payload's
-        // `engine_newPayload`, peers may not have the block either (the payload has not
-        // propagated anywhere yet), and the head routinely arrives through newPayload
-        // while this loop retries. Stop instead of re-downloading and re-executing what
-        // the engine already applied.
-        if sync_head_executed_verified(&store, fcu_head_hash)? {
-            info!(
-                ?fcu_head_hash,
-                "Sync head executed via engine_newPayload during header fetch; ending sync cycle"
-            );
-            store.clear_fullsync_headers().await?;
-            return Ok(());
-        }
-        if store.fcu_epoch() != expected_fcu_epoch {
-            info!(
-                ?fcu_head_hash,
-                expected_fcu_epoch,
-                current_fcu_epoch = store.fcu_epoch(),
-                "Authoritative FCU advanced during header fetch; aborting stale full sync cycle"
-            );
-            store.clear_fullsync_headers().await?;
-            return Ok(());
-        }
-        let outcome = tokio::select! {
-            biased;
-            _ = cancel_token.cancelled() => {
+    if !headers_ready {
+        loop {
+            // Re-check between peer round-trips: when the FCU raced its payload's
+            // `engine_newPayload`, peers may not have the block either (the payload has not
+            // propagated anywhere yet), and the head routinely arrives through newPayload
+            // while this loop retries. Stop instead of re-downloading and re-executing what
+            // the engine already applied.
+            if sync_head_executed_verified(&store, fcu_head_hash)? {
+                info!(
+                    ?fcu_head_hash,
+                    "Sync head executed via engine_newPayload during header fetch; ending sync cycle"
+                );
                 store.clear_fullsync_headers().await?;
                 return Ok(());
             }
-            changed = cycle_epoch_rx.changed() => {
-                if changed.is_ok() && store.fcu_epoch() != expected_fcu_epoch {
-                    info!(
-                        ?fcu_head_hash,
-                        expected_fcu_epoch,
-                        current_fcu_epoch = store.fcu_epoch(),
-                        "Authoritative FCU advanced during header fetch; aborting stale full sync cycle"
-                    );
-                    store.clear_fullsync_headers().await?;
-                    return Ok(());
-                }
-                continue;
-            }
-            res = peers.request_block_headers_from_hash(sync_head, BlockRequestOrder::NewToOld) => res?,
-        };
-        let mut block_headers = match outcome {
-            HeaderFetchOutcome::Headers(headers) => headers,
-            // No headers this round: `reason` (from `HeaderFetchOutcome::failure_reason`) says
-            // whether we couldn't find a peer to query or a peer was queried but didn't serve, so
-            // operators can tell connectivity apart from peers withholding data.
-            other => {
-                let reason = other.failure_reason();
-                let eth_capable_peers = peers.eth_capable_peer_count().await;
-                if attempts >= MAX_HEADER_FETCH_ATTEMPTS {
-                    warn!(
-                        eth_capable_peers,
-                        reason,
-                        ?sync_head,
-                        "Sync failed to find target block header after {attempts} attempts, aborting to wait for a newer sync head"
-                    );
-                    return Ok(());
-                }
-                attempts += 1;
-                warn!(
-                    eth_capable_peers,
-                    reason,
-                    "Failed to fetch headers for sync head (attempt {attempts}/{MAX_HEADER_FETCH_ATTEMPTS}), retrying in 2s"
-                );
-                tokio::select! {
-                    biased;
-                    _ = cancel_token.cancelled() => {
-                        store.clear_fullsync_headers().await?;
-                        return Ok(());
-                    }
-                    changed = cycle_epoch_rx.changed() => {
-                        if changed.is_ok() && store.fcu_epoch() != expected_fcu_epoch {
-                            info!(
-                                ?fcu_head_hash,
-                                expected_fcu_epoch,
-                                current_fcu_epoch = store.fcu_epoch(),
-                                "Authoritative FCU advanced during header fetch backoff; aborting stale full sync cycle"
-                            );
-                            store.clear_fullsync_headers().await?;
-                            return Ok(());
-                        }
-                    }
-                    _ = tokio::time::sleep(Duration::from_secs(2)) => {}
-                }
-                continue;
-            }
-        };
-        debug!("Sync Log 9: Received {} block headers", block_headers.len());
-        // Reset failure counter on success so it tracks consecutive failures
-        attempts = 0;
-
-        let first_header = block_headers.first().ok_or(SyncError::NoBlocks)?;
-        let last_header = block_headers.last().ok_or(SyncError::NoBlocks)?;
-
-        debug!(
-            "Received {} block headers | First Number: {} Last Number: {}",
-            block_headers.len(),
-            first_header.number,
-            last_header.number,
-        );
-
-        // On the first batch, report the distance to the consensus-provided head and
-        // warn if that head is stale (a strong signal the consensus client is behind).
-        if !sync_target_logged {
-            sync_target_logged = true;
-            let (target, target_ts) =
-                fcu_head.unwrap_or((first_header.number, first_header.timestamp));
-            let local_head = store.get_latest_block_number()?;
-            let behind = target.saturating_sub(local_head);
-            if behind > FOLLOW_DISTANCE {
-                started_behind = true;
-                info!(
-                    "Sync target from consensus forkchoice: block {target} ({behind} blocks ahead of local head {local_head})"
-                );
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
-                let age = now.saturating_sub(target_ts);
-                if age > STALE_FORKCHOICE_HEAD_SECS {
-                    warn!(
-                        "Consensus forkchoice head (block {target}) is {} old. This can happen while the consensus client is still catching up to chain head; \
-                         if so, execution will only advance as fast as it does. If sync seems slow, it may be worth checking the consensus client's sync status.",
-                        humanize_secs(age)
-                    );
-                }
-            }
-        }
-
-        end_block_number = end_block_number.max(first_header.number);
-        // This batch's newest block number, captured before `block_headers` is drained.
-        // `start_block_number` is finalized in the break branch below.
-        let batch_newest_number = first_header.number;
-
-        sync_head = last_header.parent_hash;
-        // We can only resume execution from a block whose post-state is actually on disk.
-        // `is_canonical_sync` alone is insufficient: an FCU can canonicalize a head before
-        // its state is computed (`apply_fork_choice` gates only on the branch link block),
-        // so the canonical chain can extend past the executed-state head. Anchoring on such
-        // a canonical-but-stateless block makes execution fail forever with `state root
-        // missing`. A block is a valid resume point only if it is canonical AND stateful;
-        // canonical-but-stateless blocks are kept and re-executed to backfill their state.
-        let parent_is_resume_point = match store.get_block_header_by_hash(sync_head)? {
-            Some(parent) => is_resume_point(&store, &parent)?,
-            None => false,
-        };
-        // The batch may itself straddle our executed/state head — the walk has reached down
-        // into the region we have state for. Checking only `parent_is_resume_point` (the parent
-        // of the batch's OLDEST header) misses this: when our stateful head sits in the MIDDLE of
-        // a batch the parent check is false, so the walk blew past our own local head and kept
-        // descending all the way to genesis (the issue #9 overshoot). Scan the batch interior too.
-        let batch_resume_index = first_resume_point_in_batch(&store, &block_headers, local_head)?;
-        if parent_is_resume_point || batch_resume_index.is_some() || sync_head.is_zero() {
-            // Incoming chain merged with our executed state.
-            // Drop only the already-executed (canonical + stateful) prefix; keep any
-            // canonical-but-stateless blocks so they get re-executed. State is retained for a
-            // recent window down from the executed head, so the first canonical+stateful header
-            // scanning newest->oldest is exactly that state head.
-            let first_skippable = batch_resume_index.unwrap_or(block_headers.len());
-            block_headers.drain(first_skippable..block_headers.len());
-            match block_headers.last() {
-                Some(last_header) => start_block_number = last_header.number,
-                // Whole batch was already executed; the blocks we keep (if any) live in
-                // newer, already-stored batches that start one above this batch's newest.
-                None => start_block_number = batch_newest_number.saturating_add(1),
-            }
-            // Guard against resuming onto a base whose post-state is gone. Execution begins at
-            // `start_block_number`, whose parent (`start_block_number - 1`) must have its post-state
-            // on disk. That holds when we broke on a stateful resume point (the normal catch-up and
-            // the FCU-ahead backfill cases, where the parent is the executed/state head). It does NOT
-            // hold when the walk bottomed out at genesis (`sync_head.is_zero()`) after reconciling the
-            // consensus sync head only to a canonical block whose state was already pruned: the layered
-            // store keeps state for a recent window and drops genesis-era layers as the head advances
-            // (see `TrieLayerCache`), so a fork/deep-reorg head that diverges below that window has no
-            // stateful resume point and the walk descends to block 0. Re-executing from such a pruned
-            // base fails forever with `state root missing for block {parent}`. Detect it and pause the
-            // cycle gracefully (Ok) — mirroring the body-fetch exhaustion path — until a forkchoice head
-            // reconciles to a block whose state we still retain. (Pre-#6803 the walk anchored on the
-            // pruned canonical block and failed at block N; the stateful-resume-point gate now walks
-            // past it to genesis, so this guard is required to avoid a doomed re-exec from block 0.)
-            // Revalidate target ownership BEFORE deciding state is unrecoverable: a concurrent
-            // authoritative FCU can move canonical head / prune the old target's branch while
-            // leaving a healthy winning chain, and a stale cycle must never escalate to snap.
             if store.fcu_epoch() != expected_fcu_epoch {
                 info!(
                     ?fcu_head_hash,
                     expected_fcu_epoch,
                     current_fcu_epoch = store.fcu_epoch(),
-                    "Authoritative FCU advanced before resume check; aborting stale full sync cycle"
+                    "Authoritative FCU advanced during header fetch; aborting stale full sync cycle"
                 );
                 store.clear_fullsync_headers().await?;
                 return Ok(());
             }
-            let resume_parent_number = start_block_number.saturating_sub(1);
-            let resume_parent_has_state = match store.get_block_header(resume_parent_number)? {
-                Some(parent) => has_executable_block_state(&store, &parent)?,
+            let outcome = tokio::select! {
+                biased;
+                _ = cancel_token.cancelled() => {
+                    store.clear_fullsync_headers().await?;
+                    return Ok(());
+                }
+                changed = cycle_epoch_rx.changed() => {
+                    if changed.is_ok() && store.fcu_epoch() != expected_fcu_epoch {
+                        info!(
+                            ?fcu_head_hash,
+                            expected_fcu_epoch,
+                            current_fcu_epoch = store.fcu_epoch(),
+                            "Authoritative FCU advanced during header fetch; aborting stale full sync cycle"
+                        );
+                        store.clear_fullsync_headers().await?;
+                        return Ok(());
+                    }
+                    continue;
+                }
+                res = peers.request_block_headers_from_hash(sync_head, BlockRequestOrder::NewToOld) => res?,
+            };
+            let mut block_headers = match outcome {
+                HeaderFetchOutcome::Headers(headers) => headers,
+                // No headers this round: `reason` (from `HeaderFetchOutcome::failure_reason`) says
+                // whether we couldn't find a peer to query or a peer was queried but didn't serve, so
+                // operators can tell connectivity apart from peers withholding data.
+                other => {
+                    let reason = other.failure_reason();
+                    let eth_capable_peers = peers.eth_capable_peer_count().await;
+                    if attempts >= MAX_HEADER_FETCH_ATTEMPTS {
+                        warn!(
+                            eth_capable_peers,
+                            reason,
+                            ?sync_head,
+                            "Sync failed to find target block header after {attempts} attempts, aborting to wait for a newer sync head"
+                        );
+                        return Ok(());
+                    }
+                    attempts = attempts.saturating_add(1);
+                    warn!(
+                        eth_capable_peers,
+                        reason,
+                        "Failed to fetch headers for sync head (attempt {attempts}/{MAX_HEADER_FETCH_ATTEMPTS}), retrying in 2s"
+                    );
+                    tokio::select! {
+                        biased;
+                        _ = cancel_token.cancelled() => {
+                            store.clear_fullsync_headers().await?;
+                            return Ok(());
+                        }
+                        changed = cycle_epoch_rx.changed() => {
+                            if changed.is_ok() && store.fcu_epoch() != expected_fcu_epoch {
+                                info!(
+                                    ?fcu_head_hash,
+                                    expected_fcu_epoch,
+                                    current_fcu_epoch = store.fcu_epoch(),
+                                    "Authoritative FCU advanced during header fetch backoff; aborting stale full sync cycle"
+                                );
+                                store.clear_fullsync_headers().await?;
+                                return Ok(());
+                            }
+                        }
+                        _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                    }
+                    continue;
+                }
+            };
+            debug!("Sync Log 9: Received {} block headers", block_headers.len());
+            // Reset failure counter on success so it tracks consecutive failures
+            attempts = 0;
+
+            let first_header = block_headers.first().ok_or(SyncError::NoBlocks)?;
+            let last_header = block_headers.last().ok_or(SyncError::NoBlocks)?;
+            if downloaded_top.is_none() {
+                downloaded_top = Some((first_header.number, first_header.hash()));
+            }
+            if let Some(history) = history {
+                history.check_agrees(block_headers.iter()).await?;
+            }
+
+            debug!(
+                "Received {} block headers | First Number: {} Last Number: {}",
+                block_headers.len(),
+                first_header.number,
+                last_header.number,
+            );
+
+            // On the first batch, report the distance to the consensus-provided head and
+            // warn if that head is stale (a strong signal the consensus client is behind).
+            if !sync_target_logged {
+                sync_target_logged = true;
+                let (target, target_ts) =
+                    fcu_head.unwrap_or((first_header.number, first_header.timestamp));
+                let local_head = store.get_latest_block_number()?;
+                let behind = target.saturating_sub(local_head);
+                if behind > FOLLOW_DISTANCE {
+                    started_behind = true;
+                    info!(
+                        "Sync target from consensus forkchoice: block {target} ({behind} blocks ahead of local head {local_head})"
+                    );
+                    let now = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs();
+                    let age = now.saturating_sub(target_ts);
+                    if age > STALE_FORKCHOICE_HEAD_SECS {
+                        warn!(
+                            "Consensus forkchoice head (block {target}) is {} old. This can happen while the consensus client is still catching up to chain head; \
+                         if so, execution will only advance as fast as it does. If sync seems slow, it may be worth checking the consensus client's sync status.",
+                            humanize_secs(age)
+                        );
+                    }
+                }
+            }
+
+            end_block_number = end_block_number.max(first_header.number);
+            // This batch's newest block number, captured before `block_headers` is drained.
+            // `start_block_number` is finalized in the break branch below.
+            let batch_newest_number = first_header.number;
+
+            sync_head = last_header.parent_hash;
+            // We can only resume execution from a block whose post-state is actually on disk.
+            // `is_canonical_sync` alone is insufficient: an FCU can canonicalize a head before
+            // its state is computed (`apply_fork_choice` gates only on the branch link block),
+            // so the canonical chain can extend past the executed-state head. Anchoring on such
+            // a canonical-but-stateless block makes execution fail forever with `state root
+            // missing`. A block is a valid resume point only if it is canonical AND stateful;
+            // canonical-but-stateless blocks are kept and re-executed to backfill their state.
+            let parent_is_resume_point = match store.get_block_header_by_hash(sync_head)? {
+                Some(parent) => is_resume_point(&store, &parent)?,
                 None => false,
             };
-            if !resume_parent_has_state {
-                // Verify OUTSIDE `fcu_lock` that the current sync target is still `fcu_head_hash`
-                // or positively extends it (so advancing consensus slots during a long reverse
-                // header walk never starve Snap recovery, while competing branches are rejected),
-                // then revalidate under `Store::lock_fcu` alongside the missing resume-parent state.
-                // `end_block_number` is still inclusive here (it becomes exclusive only after
-                // this resume-check block), so do not subtract 1 when computing `fcu_head_number`.
-                let fcu_head_number = pending_blocks
-                    .last()
-                    .map(|b| b.header.number)
-                    .unwrap_or(end_block_number);
-                let (superseded, still_missing_state, approved_rev) = match target
-                    .acquire_fcu_if_extending_with_rev(
-                        &store,
-                        Some(peers),
-                        fcu_head_hash,
-                        fcu_head_number,
-                    )
-                    .await?
-                {
-                    None => (true, false, None),
-                    Some((_fcu_guard, approved_rev)) => {
-                        let has_state = match store.get_block_header(resume_parent_number)? {
-                            Some(parent) => store.can_extend_state_root(parent.state_root)?,
-                            None => false,
-                        };
-                        (false, !has_state, Some(approved_rev))
-                    }
-                };
-                if superseded {
+            // The batch may itself straddle our executed/state head — the walk has reached down
+            // into the region we have state for. Checking only `parent_is_resume_point` (the parent
+            // of the batch's OLDEST header) misses this: when our stateful head sits in the MIDDLE of
+            // a batch the parent check is false, so the walk blew past our own local head and kept
+            // descending all the way to genesis (the issue #9 overshoot). Scan the batch interior too.
+            let batch_resume_index =
+                first_resume_point_in_batch(&store, &block_headers, local_head)?;
+            if parent_is_resume_point || batch_resume_index.is_some() || sync_head.is_zero() {
+                // Incoming chain merged with our executed state.
+                // Drop only the already-executed (canonical + stateful) prefix; keep any
+                // canonical-but-stateless blocks so they get re-executed. State is retained for a
+                // recent window down from the executed head, so the first canonical+stateful header
+                // scanning newest->oldest is exactly that state head.
+                let first_skippable = batch_resume_index.unwrap_or(block_headers.len());
+                block_headers.drain(first_skippable..block_headers.len());
+                match block_headers.last() {
+                    Some(last_header) => start_block_number = last_header.number,
+                    // Whole batch was already executed; the blocks we keep (if any) live in
+                    // newer, already-stored batches that start one above this batch's newest.
+                    None => start_block_number = batch_newest_number.saturating_add(1),
+                }
+                // Guard against resuming onto a base whose post-state is gone. Execution begins at
+                // `start_block_number`, whose parent (`start_block_number - 1`) must have its post-state
+                // on disk. That holds when we broke on a stateful resume point (the normal catch-up and
+                // the FCU-ahead backfill cases, where the parent is the executed/state head). It does NOT
+                // hold when the walk bottomed out at genesis (`sync_head.is_zero()`) after reconciling the
+                // consensus sync head only to a canonical block whose state was already pruned: the layered
+                // store keeps state for a recent window and drops genesis-era layers as the head advances
+                // (see `TrieLayerCache`), so a fork/deep-reorg head that diverges below that window has no
+                // stateful resume point and the walk descends to block 0. Re-executing from such a pruned
+                // base fails forever with `state root missing for block {parent}`. Detect it and pause the
+                // cycle gracefully (Ok) — mirroring the body-fetch exhaustion path — until a forkchoice head
+                // reconciles to a block whose state we still retain. (Pre-#6803 the walk anchored on the
+                // pruned canonical block and failed at block N; the stateful-resume-point gate now walks
+                // past it to genesis, so this guard is required to avoid a doomed re-exec from block 0.)
+                // Revalidate target ownership BEFORE deciding state is unrecoverable: a concurrent
+                // authoritative FCU can move canonical head / prune the old target's branch while
+                // leaving a healthy winning chain, and a stale cycle must never escalate to snap.
+                if store.fcu_epoch() != expected_fcu_epoch {
                     info!(
                         ?fcu_head_hash,
                         expected_fcu_epoch,
                         current_fcu_epoch = store.fcu_epoch(),
-                        "Sync target superseded during resume check; aborting stale full sync cycle"
+                        "Authoritative FCU advanced before resume check; aborting stale full sync cycle"
                     );
                     store.clear_fullsync_headers().await?;
                     return Ok(());
                 }
-                if still_missing_state {
-                    let local_head = store.get_latest_block_number()?;
-                    // Enforce configured `--max-reorg-depth` BEFORE escalating to Snap recovery:
-                    // if the requested branch shares no canonical ancestor within `limit` blocks
-                    // of `local_head`, refuse to trigger a prohibited reorg via Snap.
-                    if let Some(limit) = blockchain.options.max_reorg_depth
-                        && local_head > 0
+                let resume_parent_number = start_block_number.saturating_sub(1);
+                let resume_parent_has_state = match store.get_block_header(resume_parent_number)? {
+                    Some(parent) => has_executable_block_state(&store, &parent)?,
+                    None => false,
+                };
+                if !resume_parent_has_state {
+                    // Verify OUTSIDE `fcu_lock` that the current sync target is still `fcu_head_hash`
+                    // or positively extends it (so advancing consensus slots during a long reverse
+                    // header walk never starve Snap recovery, while competing branches are rejected),
+                    // then revalidate under `Store::lock_fcu` alongside the missing resume-parent state.
+                    // `end_block_number` is still inclusive here (it becomes exclusive only after
+                    // this resume-check block), so do not subtract 1 when computing `fcu_head_number`.
+                    let fcu_head_number = pending_blocks
+                        .last()
+                        .map(|b| b.header.number)
+                        .unwrap_or(end_block_number);
+                    let (superseded, still_missing_state, approved_rev) = match target
+                        .acquire_fcu_if_extending_with_rev(
+                            &store,
+                            Some(peers),
+                            fcu_head_hash,
+                            fcu_head_number,
+                        )
+                        .await?
                     {
-                        let min_allowed_ancestor = local_head.saturating_sub(limit);
-                        let mut within_reorg_limit = resume_parent_number >= min_allowed_ancestor
-                            && store
-                                .get_canonical_block_hash_sync(resume_parent_number)?
-                                .is_some_and(|h| h == sync_head);
-                        if !within_reorg_limit {
-                            let check_hi = local_head.min(fcu_head_number);
-                            let check_lo = min_allowed_ancestor.max(start_block_number);
-                            if check_lo <= check_hi {
-                                for h in (check_lo..=check_hi).rev() {
-                                    let branch_hash = if let Some(hdr) =
-                                        block_headers.iter().find(|hdr| hdr.number == h)
-                                    {
-                                        Some(hdr.hash())
-                                    } else if let Some(b) =
-                                        pending_blocks.iter().find(|b| b.header.number == h)
-                                    {
-                                        Some(b.hash())
-                                    } else if !single_batch {
-                                        store
-                                            .read_fullsync_batch(h, 1)
-                                            .await?
-                                            .into_iter()
-                                            .next()
-                                            .flatten()
-                                            .map(|hdr| hdr.hash())
-                                    } else {
-                                        None
-                                    };
-                                    if let Some(bh) = branch_hash
-                                        && store
-                                            .get_canonical_block_hash_sync(h)?
-                                            .is_some_and(|ch| ch == bh)
-                                    {
-                                        within_reorg_limit = true;
-                                        break;
+                        None => (true, false, None),
+                        Some((_fcu_guard, approved_rev)) => {
+                            let has_state = match store.get_block_header(resume_parent_number)? {
+                                Some(parent) => store.can_extend_state_root(parent.state_root)?,
+                                None => false,
+                            };
+                            (false, !has_state, Some(approved_rev))
+                        }
+                    };
+                    if superseded {
+                        info!(
+                            ?fcu_head_hash,
+                            expected_fcu_epoch,
+                            current_fcu_epoch = store.fcu_epoch(),
+                            "Sync target superseded during resume check; aborting stale full sync cycle"
+                        );
+                        store.clear_fullsync_headers().await?;
+                        return Ok(());
+                    }
+                    if still_missing_state {
+                        let local_head = store.get_latest_block_number()?;
+                        // Enforce configured `--max-reorg-depth` BEFORE escalating to Snap recovery:
+                        // if the requested branch shares no canonical ancestor within `limit` blocks
+                        // of `local_head`, refuse to trigger a prohibited reorg via Snap.
+                        if let Some(limit) = blockchain.options.max_reorg_depth
+                            && local_head > 0
+                        {
+                            let min_allowed_ancestor = local_head.saturating_sub(limit);
+                            let mut within_reorg_limit = resume_parent_number
+                                >= min_allowed_ancestor
+                                && store
+                                    .get_canonical_block_hash_sync(resume_parent_number)?
+                                    .is_some_and(|h| h == sync_head);
+                            if !within_reorg_limit {
+                                let check_hi = local_head.min(fcu_head_number);
+                                let check_lo = min_allowed_ancestor.max(start_block_number);
+                                if check_lo <= check_hi {
+                                    for h in (check_lo..=check_hi).rev() {
+                                        let branch_hash = if let Some(hdr) =
+                                            block_headers.iter().find(|hdr| hdr.number == h)
+                                        {
+                                            Some(hdr.hash())
+                                        } else if let Some(b) =
+                                            pending_blocks.iter().find(|b| b.header.number == h)
+                                        {
+                                            Some(b.hash())
+                                        } else if !single_batch {
+                                            store
+                                                .read_fullsync_batch(h, 1)
+                                                .await?
+                                                .into_iter()
+                                                .next()
+                                                .flatten()
+                                                .map(|hdr| hdr.hash())
+                                        } else {
+                                            None
+                                        };
+                                        if let Some(bh) = branch_hash
+                                            && store
+                                                .get_canonical_block_hash_sync(h)?
+                                                .is_some_and(|ch| ch == bh)
+                                        {
+                                            within_reorg_limit = true;
+                                            break;
+                                        }
                                     }
                                 }
                             }
-                        }
-                        if !within_reorg_limit {
-                            warn!(
-                                local_head,
-                                limit,
-                                resume_parent_number,
-                                "Skipping Snap recovery escalation: competing branch exceeds configured max_reorg_depth"
-                            );
-                            // Revalidate under `Store::lock_fcu` that the active target is STILL
-                            // literally `fcu_head_hash` at `approved_rev` (not a newer descendant
-                            // target whose actual reorg depth may be within limit) before recording
-                            // terminal rejection.
-                            if let Some(approved_rev) = approved_rev {
-                                let rej_guard = store.lock_fcu().await;
-                                if target.revalidate_exact_target_under_fcu_lock(
-                                    &store,
-                                    &rej_guard,
-                                    approved_rev,
-                                    fcu_head_hash,
-                                ) {
-                                    target.mark_reorg_rejected(approved_rev);
+                            if !within_reorg_limit {
+                                warn!(
+                                    local_head,
+                                    limit,
+                                    resume_parent_number,
+                                    "Skipping Snap recovery escalation: competing branch exceeds configured max_reorg_depth"
+                                );
+                                // Revalidate under `Store::lock_fcu` that the active target is STILL
+                                // literally `fcu_head_hash` at `approved_rev` (not a newer descendant
+                                // target whose actual reorg depth may be within limit) before recording
+                                // terminal rejection.
+                                if let Some(approved_rev) = approved_rev {
+                                    let rej_guard = store.lock_fcu().await;
+                                    if target.revalidate_exact_target_under_fcu_lock(
+                                        &store,
+                                        &rej_guard,
+                                        approved_rev,
+                                        fcu_head_hash,
+                                    ) {
+                                        target.mark_reorg_rejected(approved_rev);
+                                    }
                                 }
+                                store.clear_fullsync_headers().await?;
+                                return Ok(());
                             }
-                            store.clear_fullsync_headers().await?;
-                            return Ok(());
                         }
-                    }
-                    // Retain the verified `fcu_head_hash` header in memory on `target` across
-                    // Full->Snap escalation (never persisting an unexecuted header into `HEADERS`,
-                    // which could make `sync_head_executed` suppress recovery if a competing block
-                    // shares a materialized state root).
-                    let fcu_head_hdr = block_headers
-                        .iter()
-                        .find(|hdr| hdr.hash() == fcu_head_hash)
-                        .cloned()
-                        .or_else(|| {
-                            pending_blocks
-                                .iter()
-                                .find(|b| b.hash() == fcu_head_hash)
-                                .map(|b| b.header.clone())
-                        });
-                    let fcu_head_hdr = match fcu_head_hdr {
-                        Some(hdr) => Some(hdr),
-                        None if !single_batch => store
-                            .read_fullsync_batch(fcu_head_number, 1)
-                            .await?
-                            .into_iter()
-                            .next()
-                            .flatten()
-                            .filter(|hdr| hdr.hash() == fcu_head_hash),
-                        None => None,
-                    };
-                    target.record_unrecoverable_context(
-                        resume_parent_number,
-                        fcu_head_number,
-                        fcu_head_hdr,
-                    );
-                    warn!(
-                        resume_parent_number,
-                        local_head,
-                        "Full sync cannot resume: post-state for block {resume_parent_number} is absent \
+                        // Retain the verified `fcu_head_hash` header in memory on `target` across
+                        // Full->Snap escalation (never persisting an unexecuted header into `HEADERS`,
+                        // which could make `sync_head_executed` suppress recovery if a competing block
+                        // shares a materialized state root).
+                        let fcu_head_hdr = block_headers
+                            .iter()
+                            .find(|hdr| hdr.hash() == fcu_head_hash)
+                            .cloned()
+                            .or_else(|| {
+                                pending_blocks
+                                    .iter()
+                                    .find(|b| b.hash() == fcu_head_hash)
+                                    .map(|b| b.header.clone())
+                            });
+                        let fcu_head_hdr = match fcu_head_hdr {
+                            Some(hdr) => Some(hdr),
+                            None if !single_batch => store
+                                .read_fullsync_batch(fcu_head_number, 1)
+                                .await?
+                                .into_iter()
+                                .next()
+                                .flatten()
+                                .filter(|hdr| hdr.hash() == fcu_head_hash),
+                            None => None,
+                        };
+                        target.record_unrecoverable_context(
+                            resume_parent_number,
+                            fcu_head_number,
+                            fcu_head_hdr,
+                        );
+                        warn!(
+                            resume_parent_number,
+                            local_head,
+                            "Full sync cannot resume: post-state for block {resume_parent_number} is absent \
                          (pruned from the layered store, or never executed). The consensus sync head does \
                          not reconcile to a block whose state we retain, so there is nothing to execute \
                          on top of; handing over to snap sync to rebuild state from a recent pivot."
-                    );
-                    if !preserve_headers_on_unrecoverable {
-                        store.clear_fullsync_headers().await?;
+                        );
+                        if !preserve_headers_on_unrecoverable {
+                            store.clear_fullsync_headers().await?;
+                        }
+                        // Returning Ok here would pause the cycle and wait for a forkchoice head that
+                        // reconciles to state we retain. When the walk has already bottomed out at
+                        // genesis no such head exists — the state is gone, not merely unreferenced —
+                        // so the wait never ends and the node stops following the chain entirely.
+                        // Report it so the caller can escalate to snap sync.
+                        return Err(SyncError::StateUnrecoverable);
                     }
-                    // Returning Ok here would pause the cycle and wait for a forkchoice head that
-                    // reconciles to state we retain. When the walk has already bottomed out at
-                    // genesis no such head exists — the state is gone, not merely unreferenced —
-                    // so the wait never ends and the node stops following the chain entirely.
-                    // Report it so the caller can escalate to snap sync.
-                    return Err(SyncError::StateUnrecoverable);
+                }
+                // If we are resuming at or below the canonical head, the canonical chain extends
+                // past the executed-state head: an FCU canonicalized blocks before their state
+                // was computed. Surface it explicitly; these canonical-but-stateless blocks are
+                // re-executed below, and the warning flags the underlying gap for investigation.
+                let canonical_head = store.get_latest_block_number()?;
+                // `start_block_number - 1` is the highest block whose post-state is on
+                // disk (the executed/state head). Record it so `eth_syncing` reports real
+                // progress instead of the canonical pointer, which an FCU may have advanced
+                // past the executed state.
+                let state_head = start_block_number.saturating_sub(1);
+                diagnostics.write().await.executed_head = state_head;
+                store.notify_sync_status_changed();
+                if start_block_number <= canonical_head {
+                    warn!(
+                        state_head,
+                        canonical_head,
+                        gap = canonical_head
+                            .saturating_add(1)
+                            .saturating_sub(start_block_number),
+                        "Full sync resuming below canonical head: re-executing canonical-but-stateless blocks (FCU canonicalized past executed state)"
+                    );
+                }
+                // If the fullsync consists of a single batch of headers we can just keep them in memory instead of writing them to Store
+                if single_batch {
+                    headers = block_headers.into_iter().rev().collect();
+                } else {
+                    store_walked_headers(&store, block_headers, downloaded_in_parallel).await?;
+                }
+                break;
+            }
+            // Far from the executed state head: download the rest in authenticated parallel windows
+            // instead of one serial batch after another.
+            if single_batch
+                && let Some(state_head) = state_head
+                && headers::applies(&block_headers, state_head.0)
+            {
+                downloaded_in_parallel = true;
+                let outcome = headers::download_header_chain(
+                    peers,
+                    &store,
+                    &cycle_cancel,
+                    block_headers,
+                    state_head,
+                    local_head,
+                    fcu_head_hash,
+                    &HeaderDownloadConfig::PRODUCTION,
+                )
+                .await?;
+                match outcome {
+                    HeaderChain::Ready { start, target } => {
+                        start_block_number = start;
+                        end_block_number = target;
+                        single_batch = false;
+                        let executed = start.saturating_sub(1);
+                        diagnostics.write().await.executed_head = executed;
+                        store.notify_sync_status_changed();
+                        let canonical_head = store.get_latest_block_number()?;
+                        if start <= canonical_head {
+                            warn!(
+                                state_head = executed,
+                                canonical_head,
+                                gap = canonical_head.saturating_add(1).saturating_sub(start),
+                                "Full sync resuming below canonical head: re-executing canonical-but-stateless blocks (FCU canonicalized past executed state)"
+                            );
+                        }
+                        break;
+                    }
+                    HeaderChain::ContinueFrom(hash) => {
+                        sync_head = hash;
+                        single_batch = false;
+                        continue;
+                    }
+                    HeaderChain::Paused => {
+                        if store.fcu_epoch() != expected_fcu_epoch {
+                            info!(
+                                ?fcu_head_hash,
+                                expected_fcu_epoch,
+                                current_fcu_epoch = store.fcu_epoch(),
+                                "Authoritative FCU advanced during parallel header download; aborting stale full sync cycle"
+                            );
+                            store.clear_fullsync_headers().await?;
+                        } else if !cancel_token.is_cancelled() {
+                            warn!(
+                                "Full sync header download paused before reaching the executed state; the headers verified so far are kept for the next cycle"
+                            );
+                        }
+                        return Ok(());
+                    }
+                    HeaderChain::HeadExecuted => {
+                        info!(
+                            ?fcu_head_hash,
+                            "Sync head executed via engine_newPayload during header fetch; ending sync cycle"
+                        );
+                        store.clear_fullsync_headers().await?;
+                        return Ok(());
+                    }
                 }
             }
-            // If we are resuming at or below the canonical head, the canonical chain extends
-            // past the executed-state head: an FCU canonicalized blocks before their state
-            // was computed. Surface it explicitly; these canonical-but-stateless blocks are
-            // re-executed below, and the warning flags the underlying gap for investigation.
-            let canonical_head = store.get_latest_block_number()?;
-            // `start_block_number - 1` is the highest block whose post-state is on
-            // disk (the executed/state head). Record it so `eth_syncing` reports real
-            // progress instead of the canonical pointer, which an FCU may have advanced
-            // past the executed state.
-            let state_head = start_block_number.saturating_sub(1);
-            diagnostics.write().await.executed_head = state_head;
-            store.notify_sync_status_changed();
-            if start_block_number <= canonical_head {
-                warn!(
-                    state_head,
-                    canonical_head,
-                    gap = canonical_head
-                        .saturating_add(1)
-                        .saturating_sub(start_block_number),
-                    "Full sync resuming below canonical head: re-executing canonical-but-stateless blocks (FCU canonicalized past executed state)"
-                );
-            }
-            // If the fullsync consists of a single batch of headers we can just keep them in memory instead of writing them to Store
-            if single_batch {
-                headers = block_headers.into_iter().rev().collect();
-            } else {
-                store.add_fullsync_batch(block_headers).await?;
-            }
-            break;
+            store_walked_headers(&store, block_headers, downloaded_in_parallel).await?;
+            single_batch = false;
         }
-        store.add_fullsync_batch(block_headers).await?;
-        single_batch = false;
     }
     // Last chance before paying for body downloads and execution: the head having
     // post-state means the whole chain below it is executed too, so the work this
@@ -1768,18 +2370,49 @@ pub(crate) async fn sync_cycle_full_with_target(
         store.clear_fullsync_headers().await?;
         return Ok(());
     }
-    end_block_number += 1;
-    start_block_number = start_block_number.max(1);
+    let top = downloaded_top.unwrap_or((start_block_number.saturating_sub(1), H256::zero()));
+    resolve_retention_boundary(&CycleHeaders {
+        store: &store,
+        files: None,
+        start: start_block_number.max(1),
+        top,
+        downloaded: if single_batch { &headers } else { &[] },
+        pending: &pending_blocks,
+    })
+    .await?;
 
-    // Pipeline: download block bodies in a background task while the main loop executes.
-    // This overlaps network I/O with block execution for better throughput.
+    let target_number = pending_blocks
+        .last()
+        .map_or(end_block_number, |block| block.header.number);
+    end_block_number = end_block_number.saturating_add(1);
+    start_block_number = start_block_number.max(1);
+    let _journal_skip =
+        skip_journal_far_below_target(&store, start_block_number, target_number).await?;
+
+    let source = if single_batch {
+        HeaderRangeSource::Single(headers)
+    } else {
+        HeaderRangeSource::Stored {
+            start: start_block_number,
+            end: end_block_number.saturating_sub(1),
+        }
+    };
+    let anchor = source.executed_anchor(&store)?;
+    let batch_len = u64::try_from(*EXECUTE_BATCH_SIZE).unwrap_or(1024);
+
+    // Pipeline: download block bodies concurrently across peers in a background task while the
+    // main loop executes. Up to 6 batches buffer ahead of execution, with optional background
+    // transaction sender recovery when execution is not waiting.
     let (body_tx, mut body_rx) =
-        tokio::sync::mpsc::channel::<Result<(Vec<Block>, bool), SyncError>>(2);
+        tokio::sync::mpsc::channel::<Result<(Vec<Block>, bool), SyncError>>(6);
+    let execution_waiting = Arc::new(AtomicBool::new(true));
+    let download_waiting = execution_waiting.clone();
+    let recover_ahead =
+        ethrex_common::utils::effective_fast_cpus() >= SENDER_RECOVERY_AHEAD_MIN_FAST_CPUS;
 
     // Dedicated child cancellation token for `download_task` so an early exit (stale FCU or
-    // batch execution error) cancels in-flight body retries immediately instead of stalling
-    // for up to the full retry budget.
-    let download_cancel = cancel_token.child_token();
+    // batch execution error) cancels in-flight body requests immediately.
+    let download_cancel = cycle_cancel.child_token();
     struct CancelOnDrop(CancellationToken);
     impl Drop for CancelOnDrop {
         fn drop(&mut self) {
@@ -1788,124 +2421,101 @@ pub(crate) async fn sync_cycle_full_with_target(
     }
     let _download_cancel_guard = CancelOnDrop(download_cancel.clone());
 
-    // Clone resources for the background download task
-    let mut download_peers = peers.clone();
+    let mut ranges = headers::publish_header_ranges(
+        store.clone(),
+        source,
+        anchor,
+        batch_len,
+        download_cancel.clone(),
+    );
+    let mut bodies = BodyDownloader::new(peers.clone(), BodyDownloadConfig::PRODUCTION);
     let download_store = store.clone();
     let task_cancel = download_cancel.clone();
 
     let download_task = tokio::spawn(async move {
-        // If single_batch, we already have headers in memory — send them as the one and only batch.
-        if single_batch {
-            let final_batch = true;
-            let mut batch_headers = headers;
-            let mut blocks = Vec::new();
-            while !batch_headers.is_empty() {
-                let end = min(MAX_BLOCK_BODIES_TO_REQUEST, batch_headers.len());
-                let header_batch = &batch_headers[..end];
-                match request_bodies_with_retry(&mut download_peers, header_batch, &task_cancel)
-                    .await
-                {
-                    Ok(Some(bodies)) => {
-                        debug!("Obtained: {} block bodies", bodies.len());
-                        let block_batch = batch_headers
-                            .drain(..bodies.len())
-                            .zip(bodies)
-                            .map(|(header, body)| Block { header, body });
-                        blocks.extend(block_batch);
+        let mut expected = anchor;
+        let mut ranges_open = true;
+        let mut window = BodyWindow::new();
+        let mut range_error: Option<SyncError> = None;
+        loop {
+            while ranges_open && range_error.is_none() && window.has_room() {
+                let published = if window.is_empty() {
+                    tokio::select! {
+                        biased;
+                        _ = task_cancel.cancelled() => return,
+                        _ = body_tx.closed() => return,
+                        published = ranges.recv() => published,
                     }
-                    Ok(None) => {
-                        if task_cancel.is_cancelled() {
-                            return;
+                } else {
+                    match ranges.try_recv() {
+                        Ok(published) => Some(published),
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Disconnected) => None,
+                    }
+                };
+                match published {
+                    None => ranges_open = false,
+                    Some(Err(e)) => range_error = Some(e),
+                    Some(Ok((range, final_range))) => {
+                        if !range.builds_on(expected) {
+                            warn!(
+                                first = range.first,
+                                expected = expected.0.saturating_add(1),
+                                "A header range does not continue the chain before it"
+                            );
+                            range_error = Some(SyncError::InvalidRangeReceived);
+                            continue;
                         }
-                        // Bodies unavailable after retries: stop gracefully (drop the sender)
-                        // so the executor finishes what it has and the cycle ends without an
-                        // error. The next forkchoice head will trigger a fresh attempt.
-                        let eth_capable_peers = download_peers.eth_capable_peer_count().await;
-                        warn!(
-                            eth_capable_peers,
-                            "Block bodies unavailable from peers after retries; pausing full sync until a new forkchoice head arrives"
-                        );
-                        return;
-                    }
-                    Err(e) => {
-                        let _ = body_tx.send(Err(e)).await;
-                        return;
+                        expected = (range.last, range.last_hash);
+                        bodies.admit_batch(&mut window, range.headers, final_range);
                     }
                 }
             }
-            if !blocks.is_empty() {
-                let _ = body_tx.send(Ok((blocks, final_batch))).await;
-            }
-            return;
-        }
-
-        // Multi-batch path: iterate through all batches, download bodies, and send them.
-        for start in (start_block_number..end_block_number).step_by(*EXECUTE_BATCH_SIZE) {
-            if task_cancel.is_cancelled() {
-                return;
-            }
-            let batch_size = EXECUTE_BATCH_SIZE.min((end_block_number - start) as usize);
-            let final_batch = end_block_number == start + batch_size as u64;
-
-            let batch_headers = match download_store
-                .read_fullsync_batch(start, batch_size as u64)
-                .await
-            {
-                Ok(h) => h,
-                Err(e) => {
-                    let _ = body_tx.send(Err(e.into())).await;
+            let (blocks, final_batch) = match bodies.next_batch(&mut window, &task_cancel).await {
+                Ok(NextBatch::Blocks(blocks, final_batch)) => (blocks, final_batch),
+                Ok(NextBatch::Drained) => {
+                    if let Some(e) = range_error.take() {
+                        let _ = body_tx.send(Err(e)).await;
+                    }
                     return;
                 }
-            };
-            let mut batch_headers: Vec<_> = match batch_headers
-                .into_iter()
-                .map(|opt| opt.ok_or(SyncError::MissingFullsyncBatch))
-                .collect()
-            {
-                Ok(h) => h,
+                Ok(NextBatch::Unavailable) => {
+                    if task_cancel.is_cancelled() {
+                        return;
+                    }
+                    let eth_capable_peers = bodies.peers().eth_peer_count().await;
+                    warn!(
+                        eth_capable_peers,
+                        "Block bodies unavailable from peers after retries; pausing full sync until a new forkchoice head arrives"
+                    );
+                    return;
+                }
+                Ok(NextBatch::Cancelled) => return,
                 Err(e) => {
                     let _ = body_tx.send(Err(e)).await;
                     return;
                 }
             };
-
-            let mut blocks = Vec::new();
-            while !batch_headers.is_empty() {
-                let end = min(MAX_BLOCK_BODIES_TO_REQUEST, batch_headers.len());
-                let header_batch = &batch_headers[..end];
-                match request_bodies_with_retry(&mut download_peers, header_batch, &task_cancel)
-                    .await
+            debug!("Obtained: {} block bodies", blocks.len());
+            let blocks = if recover_ahead && !download_waiting.load(Ordering::Acquire) {
+                let chain_config = download_store.get_chain_config();
+                let waiting = download_waiting.clone();
+                match tokio::task::spawn_blocking(move || {
+                    recover_senders_ahead(&blocks, &chain_config, &waiting);
+                    blocks
+                })
+                .await
                 {
-                    Ok(Some(bodies)) => {
-                        debug!("Obtained: {} block bodies", bodies.len());
-                        let block_batch = batch_headers
-                            .drain(..bodies.len())
-                            .zip(bodies)
-                            .map(|(header, body)| Block { header, body });
-                        blocks.extend(block_batch);
-                    }
-                    Ok(None) => {
-                        if task_cancel.is_cancelled() {
-                            return;
-                        }
-                        // Bodies unavailable after retries: stop gracefully (drop the sender)
-                        // so the executor finishes what it has and the cycle ends without an
-                        // error. The next forkchoice head will trigger a fresh attempt.
-                        let eth_capable_peers = download_peers.eth_capable_peer_count().await;
-                        warn!(
-                            eth_capable_peers,
-                            "Block bodies unavailable from peers after retries; pausing full sync until a new forkchoice head arrives"
-                        );
-                        return;
-                    }
+                    Ok(blocks) => blocks,
                     Err(e) => {
-                        let _ = body_tx.send(Err(e)).await;
+                        let _ = body_tx.send(Err(e.into())).await;
                         return;
                     }
                 }
-            }
-            if !blocks.is_empty() && body_tx.send(Ok((blocks, final_batch))).await.is_err() {
-                // Receiver dropped (execution loop stopped), stop downloading
+            } else {
+                blocks
+            };
+            if body_tx.send(Ok((blocks, final_batch))).await.is_err() {
                 return;
             }
         }
@@ -1920,6 +2530,7 @@ pub(crate) async fn sync_cycle_full_with_target(
             superseded_by_fcu = true;
             break;
         }
+        execution_waiting.store(true, Ordering::Release);
         let next_batch = tokio::select! {
             biased;
             changed = cycle_epoch_rx.changed() => {
@@ -1931,10 +2542,12 @@ pub(crate) async fn sync_cycle_full_with_target(
             }
             maybe_res = body_rx.recv() => maybe_res,
         };
+        execution_waiting.store(false, Ordering::Release);
         let Some(result) = next_batch else {
             break;
         };
         let (blocks, final_batch) = result?;
+        let executed_head = blocks.last().ok_or(SyncError::NoBlocks)?.header.number;
         debug!(
             "Executing {} blocks for full sync. First block hash: {:#?} Last block hash: {:#?}",
             blocks.len(),
@@ -1955,6 +2568,8 @@ pub(crate) async fn sync_cycle_full_with_target(
             superseded_by_fcu = true;
             break;
         }
+        diagnostics.write().await.executed_head = executed_head;
+        store.notify_sync_status_changed();
         if final_batch && pending_blocks.is_empty() {
             reached_target = true;
         }
@@ -1998,6 +2613,11 @@ pub(crate) async fn sync_cycle_full_with_target(
                 pending_blocks.first().ok_or(SyncError::NoBlocks)?.hash(),
                 pending_blocks.last().ok_or(SyncError::NoBlocks)?.hash()
             );
+            let executed_head = pending_blocks
+                .last()
+                .ok_or(SyncError::NoBlocks)?
+                .header
+                .number;
             let outcome = add_blocks_in_batch(
                 blockchain.clone(),
                 cancel_token.clone(),
@@ -2009,6 +2629,8 @@ pub(crate) async fn sync_cycle_full_with_target(
             )
             .await?;
             if outcome == BatchPublishOutcome::Published {
+                diagnostics.write().await.executed_head = executed_head;
+                store.notify_sync_status_changed();
                 reached_target = true;
             }
         }
@@ -2031,7 +2653,7 @@ pub(crate) async fn sync_cycle_full_with_target(
         }
     }
 
-    store.clear_fullsync_headers().await?;
+    keep_headers_unless_done(&store, reached_target).await?;
     Ok(())
 }
 
@@ -2288,6 +2910,7 @@ async fn acquire_fcu_and_check_eligibility(
     Ok(None)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 async fn publish_synced_batch(
     store: &Store,
@@ -2300,6 +2923,36 @@ async fn publish_synced_batch(
     last_block_hash: H256,
     last_block_state_root: H256,
     max_reorg_depth: Option<u64>,
+) -> Result<BatchPublishOutcome, SyncError> {
+    publish_synced_batch_with_ckpt_interval(
+        store,
+        peers,
+        target,
+        first_block_number,
+        first_block_parent_hash,
+        numbers_and_hashes,
+        last_block_number,
+        last_block_hash,
+        last_block_state_root,
+        max_reorg_depth,
+        1,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn publish_synced_batch_with_ckpt_interval(
+    store: &Store,
+    peers: Option<&mut PeerHandler>,
+    target: &SyncTargetGuard,
+    first_block_number: u64,
+    first_block_parent_hash: H256,
+    numbers_and_hashes: Vec<(u64, H256)>,
+    last_block_number: u64,
+    last_block_hash: H256,
+    last_block_state_root: H256,
+    max_reorg_depth: Option<u64>,
+    checkpoint_min_progress: u64,
 ) -> Result<BatchPublishOutcome, SyncError> {
     let Some((fcu_guard, eligibility)) = acquire_fcu_and_check_eligibility(
         store,
@@ -2361,13 +3014,14 @@ async fn publish_synced_batch(
     }
 
     store
-        .forkchoice_update_from_sync_locked(
+        .forkchoice_update_from_sync_locked_with_ckpt_interval(
             fcu_guard,
             numbers_and_hashes,
             last_block_number,
             last_block_hash,
             None,
             None,
+            checkpoint_min_progress,
         )
         .await?;
     Ok(BatchPublishOutcome::Published)
@@ -2489,17 +3143,18 @@ async fn add_blocks_in_batch(
     // 2. In-memory trie-layer depth stays bounded by `DB_COMMIT_THRESHOLD` across large
     //    sync batches because each validated chunk is drained and published canonically
     //    (triggering canonical safe-root disk commits) before the next chunk runs.
-    // On Format v2 inline-Merkle (`EthrexDB`), further bound each speculative execution chunk
-    // strictly within the available unsealed headroom (`rollback_window - fcu_lag`) so
-    // consecutive full-sync chunks never stall waiting for an FCU checkpoint and a failed chunk
-    // can never seal its canonical rollback target.
+    // On Format v2 inline-Merkle (`EthrexDB`), bound each speculative execution chunk strictly
+    // within the available unsealed headroom (`rollback_window - fcu_lag`) so consecutive
+    // full-sync chunks never stall waiting for a checkpoint and a failed chunk can never seal
+    // its canonical rollback target, while amortizing each durable checkpoint across up to
+    // `V6_FULLSYNC_CHUNK_TARGET` blocks. Legacy RocksDB stays bounded by `DB_COMMIT_THRESHOLD`.
+    const V6_FULLSYNC_CHUNK_TARGET: usize = 192;
     let chunk_cap = if store.is_inline_merkle_v2() {
         let rollback_window = store.inline_merkle_v2_rollback_window();
         let fcu_lag = store.inline_merkle_v2_fcu_checkpoint_lag() as usize;
         rollback_window
             .saturating_sub(fcu_lag)
-            .clamp(1, 64)
-            .min(DB_COMMIT_THRESHOLD.max(1))
+            .clamp(1, V6_FULLSYNC_CHUNK_TARGET)
     } else {
         DB_COMMIT_THRESHOLD.max(1)
     };
@@ -2854,7 +3509,15 @@ async fn add_blocks_in_batch(
             }
         }
 
-        let publish_res = publish_synced_batch(
+        // The large ring of a bulk ingest holds several chunks above the checkpoint lag, so let
+        // one durable checkpoint cover them. The standard ring has no room for that.
+        let checkpoint_min_progress =
+            if !is_final_chunk && store.inline_merkle_v2_rollback_window() >= 1536 {
+                768
+            } else {
+                1
+            };
+        let publish_res = publish_synced_batch_with_ckpt_interval(
             &store,
             Some(peers),
             &batch_target,
@@ -2865,6 +3528,7 @@ async fn add_blocks_in_batch(
             chunk_last_hash,
             chunk_last_state_root,
             blockchain.options.max_reorg_depth,
+            checkpoint_min_progress,
         )
         .await;
         match publish_res {

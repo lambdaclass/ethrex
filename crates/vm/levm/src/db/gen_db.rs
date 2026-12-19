@@ -8,6 +8,7 @@ use ethrex_common::types::AccountInfo;
 use ethrex_common::types::AccountState;
 use ethrex_common::types::Code;
 use ethrex_common::types::CodeMetadata;
+use ethrex_common::types::Fork;
 #[cfg(feature = "rayon")]
 use ethrex_common::types::block_access_list::SlotChange;
 use ethrex_common::types::block_access_list::{
@@ -503,6 +504,7 @@ fn load_from_shared_base_or_store(
     parent_storage_meta_peak_cap: &mut usize,
     skip_initial_tracking: bool,
     has_evicted_current_accounts: &mut bool,
+    empty_account_rule: EmptyAccountRule,
 ) -> Result<(LevmAccount, bool), InternalError> {
     // Check shared_base (read-only pre-block snapshot) before hitting store.
     // Clone info-only for live accounts so `lazy_bal` prefix writes always take
@@ -526,8 +528,18 @@ fn load_from_shared_base_or_store(
         return Ok((clone, already_dirty));
     }
 
-    // Store fallback.
-    let (state, root_hint) = store.get_account_state_with_root_hint(address)?;
+    // Store fallback. Before the Merge an empty account may be in the state, and a default
+    // state does not say whether it is: the store tells them apart.
+    let (account, root_hint) = if empty_account_rule == EmptyAccountRule::NoneLeft {
+        let (state, root_hint) = store.get_account_state_with_root_hint(address)?;
+        (LevmAccount::from(state), root_hint)
+    } else {
+        let state = store.get_account_state_opt(address)?;
+        let exists = state.is_some();
+        let mut account = LevmAccount::from(state.unwrap_or_default());
+        account.exists = exists;
+        (account, None)
+    };
     let same_store = same_store_as_weak(parent_storage_meta_store, store);
     if !same_store {
         parent_storage_meta.clear();
@@ -543,11 +555,38 @@ fn load_from_shared_base_or_store(
             parent_storage_meta.remove(&address);
         }
     }
-    let account = LevmAccount::from(state);
     if !skip_initial_tracking {
         initial_accounts_state.insert(address, account.clone());
     }
     Ok((account, false))
+}
+
+/// How a fork treats empty accounts: no code, nonce zero and balance zero.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EmptyAccountRule {
+    /// From the Merge on no empty account is left in the state (EIP-7523), so only an
+    /// account that becomes empty is deleted.
+    #[default]
+    NoneLeft,
+    /// Spurious Dragon to the Merge (EIP-161): every account a transaction touches that
+    /// is empty at its end is deleted, including one that already was, and no account
+    /// comes into existence empty.
+    DeleteTouched,
+    /// Before Spurious Dragon empty accounts are created and kept like any other; only a
+    /// self-destruct deletes an account.
+    Keep,
+}
+
+impl EmptyAccountRule {
+    pub fn for_fork(fork: Fork) -> Self {
+        if fork >= Fork::Paris {
+            Self::NoneLeft
+        } else if fork >= Fork::SpuriousDragon {
+            Self::DeleteTouched
+        } else {
+            Self::Keep
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -621,6 +660,8 @@ pub struct GeneralizedDatabase {
     /// do without interpreting their code. Off on every consensus path: the interpreter reads
     /// the contracts' code from the store, and an execution witness records those reads.
     pub native_system_contracts: bool,
+    /// How the fork being executed treats empty accounts. Set by each `VM` from its fork.
+    pub empty_account_rule: EmptyAccountRule,
     /// High-water marks of capacities recorded before `.remove()` calls on tables that delete
     /// entries, so hashbrown tombstones never understate allocated bucket tables on drop.
     current_accounts_peak_cap: usize,
@@ -1026,6 +1067,7 @@ impl GeneralizedDatabase {
             parent_storage_meta_store,
             precompile_moves,
             native_system_contracts: _,
+            empty_account_rule: _,
             current_accounts_peak_cap,
             codes_peak_cap,
             parent_storage_meta_peak_cap,
@@ -1090,6 +1132,7 @@ impl GeneralizedDatabase {
             parent_storage_meta_store: None,
             precompile_moves: None,
             native_system_contracts: false,
+            empty_account_rule: EmptyAccountRule::NoneLeft,
             current_accounts_peak_cap: 0,
             codes_peak_cap: 0,
             parent_storage_meta_peak_cap: 0,
@@ -1171,6 +1214,7 @@ impl GeneralizedDatabase {
             parent_storage_meta_store: None,
             precompile_moves: None,
             native_system_contracts: false,
+            empty_account_rule: EmptyAccountRule::NoneLeft,
             current_accounts_peak_cap,
             codes_peak_cap,
             parent_storage_meta_peak_cap,
@@ -1220,6 +1264,7 @@ impl GeneralizedDatabase {
             parent_storage_meta_store: None,
             precompile_moves: None,
             native_system_contracts: false,
+            empty_account_rule: EmptyAccountRule::NoneLeft,
             current_accounts_peak_cap: 0,
             codes_peak_cap: 0,
             parent_storage_meta_peak_cap: 0,
@@ -1303,6 +1348,7 @@ impl GeneralizedDatabase {
             parent_storage_meta_store: None,
             precompile_moves: None,
             native_system_contracts: false,
+            empty_account_rule: EmptyAccountRule::NoneLeft,
             current_accounts_peak_cap: 0,
             codes_peak_cap: 0,
             parent_storage_meta_peak_cap: 0,
@@ -1383,6 +1429,7 @@ impl GeneralizedDatabase {
                         &mut self.parent_storage_meta_peak_cap,
                         self.skip_initial_tracking,
                         &mut self.has_evicted_current_accounts,
+                        self.empty_account_rule,
                     )?
                 };
                 if already_dirty {
@@ -1553,6 +1600,7 @@ impl GeneralizedDatabase {
             &mut self.parent_storage_meta_peak_cap,
             self.skip_initial_tracking,
             &mut self.has_evicted_current_accounts,
+            self.empty_account_rule,
         )?;
         if mark_dirty || already_dirty {
             self.dirty_accounts.push(address);
@@ -1763,7 +1811,11 @@ impl GeneralizedDatabase {
         address: Address,
         parent_snapshot: &AccountSnapshot,
     ) -> Result<&mut LevmAccount, InternalError> {
-        if self.tx_reads.is_some() || self.shared_base.is_some() || self.lazy_bal.is_some() {
+        if self.tx_reads.is_some()
+            || self.shared_base.is_some()
+            || self.lazy_bal.is_some()
+            || self.empty_account_rule != EmptyAccountRule::NoneLeft
+        {
             return self.get_account_mut(address);
         }
         if let Some(touched) = self.tx_touched.as_mut()
@@ -2368,6 +2420,73 @@ impl GeneralizedDatabase {
         Ok(())
     }
 
+    /// Builds the [`AccountUpdate`] slice for accounts and slots recorded in `touched` since the
+    /// start of a pre-Byzantium transaction, used to compute intermediate post-tx state roots.
+    pub fn touched_account_updates(
+        &self,
+        touched: &TxTouched,
+    ) -> Result<Vec<AccountUpdate>, VMError> {
+        let mut slots_by_address: SeededHashMap<Address, Vec<H256>> = Default::default();
+        let mut addresses: Vec<Address> = Vec::new();
+        let mut seen: SeededHashSet<Address> = Default::default();
+        for &address in &touched.accounts {
+            if seen.insert(address) {
+                addresses.push(address);
+            }
+        }
+        for &(address, key) in &touched.slots {
+            if seen.insert(address) {
+                addresses.push(address);
+            }
+            slots_by_address.entry(address).or_default().push(key);
+        }
+
+        let mut updates = Vec::with_capacity(addresses.len());
+        for address in addresses {
+            let Some(account) = self.current_accounts_state.get(&address) else {
+                continue;
+            };
+            // A write a failed frame undid, on an account nothing else changed.
+            if account.is_unmodified() {
+                continue;
+            }
+            let absent = match self.empty_account_rule {
+                EmptyAccountRule::Keep => !account.exists,
+                EmptyAccountRule::DeleteTouched | EmptyAccountRule::NoneLeft => account.is_empty(),
+            };
+            if absent {
+                updates.push(AccountUpdate::removed(address));
+                continue;
+            }
+            let destroyed = matches!(
+                account.status,
+                AccountStatus::Destroyed | AccountStatus::DestroyedModified
+            );
+            let mut added_storage: SeededHashMap<H256, U256> = Default::default();
+            if destroyed {
+                added_storage.extend(account.storage.iter().map(|(key, value)| (*key, *value)));
+            } else if let Some(keys) = slots_by_address.get(&address) {
+                for key in keys {
+                    let value = account.storage.get(key).copied().ok_or_else(|| {
+                        VMError::from(InternalError::Custom(format!(
+                            "written slot {key:#x} of {address:#x} is not cached"
+                        )))
+                    })?;
+                    added_storage.insert(*key, value);
+                }
+            }
+            updates.push(AccountUpdate {
+                address,
+                removed: false,
+                info: Some(account.info.clone()),
+                code: None,
+                added_storage,
+                removed_storage: destroyed,
+            });
+        }
+        Ok(updates)
+    }
+
     pub fn get_state_transitions(&mut self) -> Result<Vec<AccountUpdate>, VMError> {
         self.get_state_transitions_compact()
             .map(CompactAccountUpdateBatch::into_account_updates)
@@ -2496,12 +2615,35 @@ impl GeneralizedDatabase {
                 None
             };
 
-            // "At the end of the transaction, any account touched by the execution of that transaction which is now empty SHALL instead become non-existent (i.e. deleted)."
-            // ethrex is a post-Merge client, empty accounts have already been pruned from the trie on Mainnet by the Merge (see EIP-161), so we won't have any empty accounts in the trie.
-            let was_empty = initial_state_account.is_empty();
-            let removed = new_state_account.is_empty() && !was_empty;
+            let (removed, info) = match self.empty_account_rule {
+                // "At the end of the transaction, any account touched by the execution of
+                // that transaction which is now empty SHALL instead become non-existent
+                // (i.e. deleted)." No empty account is left after the Merge (EIP-7523), so
+                // only one that just became empty can be deleted.
+                EmptyAccountRule::NoneLeft => (
+                    new_state_account.is_empty() && !initial_state_account.is_empty(),
+                    info,
+                ),
+                // Before the Merge an empty account touched here may have been in the
+                // state since before EIP-161, and goes now.
+                EmptyAccountRule::DeleteTouched => (
+                    new_state_account.is_empty() && initial_state_account.exists,
+                    info,
+                ),
+                // Before EIP-161 an account a transaction brings into existence stays,
+                // empty or not, and only a self-destruct removes one.
+                EmptyAccountRule::Keep if new_state_account.exists => (
+                    false,
+                    if initial_state_account.exists {
+                        info
+                    } else {
+                        Some(new_state_account.info.clone())
+                    },
+                ),
+                EmptyAccountRule::Keep => (initial_state_account.exists, info),
+            };
 
-            if !removed && !acc_info_updated && !storage_updated && !removed_storage {
+            if !removed && info.is_none() && !storage_updated && !removed_storage {
                 // Account hasn't been updated
                 continue;
             }
@@ -2709,10 +2851,35 @@ impl GeneralizedDatabase {
 
             let info = acc_info_updated.then(|| new_state_account.info.clone());
 
-            let was_empty = initial_state_account.is_empty();
-            let removed = new_state_account.is_empty() && !was_empty;
+            let (removed, info) = match self.empty_account_rule {
+                // "At the end of the transaction, any account touched by the execution of
+                // that transaction which is now empty SHALL instead become non-existent
+                // (i.e. deleted)." No empty account is left after the Merge (EIP-7523), so
+                // only one that just became empty can be deleted.
+                EmptyAccountRule::NoneLeft => (
+                    new_state_account.is_empty() && !initial_state_account.is_empty(),
+                    info,
+                ),
+                // Before the Merge an empty account touched here may have been in the
+                // state since before EIP-161, and goes now.
+                EmptyAccountRule::DeleteTouched => (
+                    new_state_account.is_empty() && initial_state_account.exists,
+                    info,
+                ),
+                // Before EIP-161 an account a transaction brings into existence stays,
+                // empty or not, and only a self-destruct removes one.
+                EmptyAccountRule::Keep if new_state_account.exists => (
+                    false,
+                    if initial_state_account.exists {
+                        info
+                    } else {
+                        Some(new_state_account.info.clone())
+                    },
+                ),
+                EmptyAccountRule::Keep => (initial_state_account.exists, info),
+            };
 
-            if !removed && !acc_info_updated && !storage_updated && !removed_storage {
+            if !removed && info.is_none() && !storage_updated && !removed_storage {
                 if !currently_destroyed && !baseline_destroyed {
                     // Never evict a live account from `current_accounts_state`: its `storage`
                     // table is the single source of truth for committed writes from earlier txs
@@ -2743,19 +2910,33 @@ impl GeneralizedDatabase {
                     ) {
                         initial_state_account.info = removed_account.info;
                         initial_state_account.status = AccountStatus::Unmodified;
-                        initial_state_account.has_storage = removed_account.has_storage;
-                        initial_state_account.exists = removed_account.exists;
-                        initial_state_account
-                            .storage
-                            .extend(removed_account.storage);
+                        if removed {
+                            // A deleted account leaves the state with its storage.
+                            initial_state_account.exists = false;
+                            initial_state_account.has_storage = false;
+                        } else {
+                            initial_state_account.has_storage = removed_account.has_storage;
+                            initial_state_account.exists = removed_account.exists;
+                        }
+                        if removed_storage || removed {
+                            initial_state_account.storage.clear();
+                        } else {
+                            initial_state_account
+                                .storage
+                                .extend(removed_account.storage);
+                        }
                     } else {
+                        if removed {
+                            removed_account.exists = false;
+                            removed_account.has_storage = false;
+                        }
                         *initial_state_account = removed_account;
                     }
                 }
             } else {
                 // Per-slot baselines were drained above; update baseline header fields and keep
                 // `new_state_account` warm in `current_accounts_state` as the single source of truth.
-                if acc_info_updated {
+                if info.is_some() {
                     initial_state_account.info = new_state_account.info.clone();
                 }
                 initial_state_account.status = AccountStatus::Unmodified;
@@ -2911,8 +3092,18 @@ impl<'a> VM<'a> {
         if value != U256::zero() {
             self.decrease_account_balance(from, value)?;
             self.increase_account_balance(to, value)?;
+        } else if self.env.config.fork < Fork::Paris {
+            self.touch_account(to)?;
         }
 
+        Ok(())
+    }
+
+    /// Before the Merge every message call reaches its target whatever value it moves:
+    /// it brings the account into existence before Spurious Dragon and touches it for
+    /// EIP-161 after. A frame that fails undoes the touch with the rest of its state.
+    pub fn touch_account(&mut self, address: Address) -> Result<(), InternalError> {
+        self.get_account_mut(address)?;
         Ok(())
     }
 
@@ -3280,7 +3471,7 @@ mod tx_reads_tests {
     }
 
     /// An account destroyed and flushed SHALL leave nothing behind once forgotten: the baseline
-    /// the flush keeps for it says it still exists.
+    /// the flush keeps for it says it is gone, whatever the store holds by now.
     #[test]
     fn a_forgotten_account_is_loaded_from_the_store_again() {
         let mut db = GeneralizedDatabase::new(Arc::new(OneAccount));
@@ -3291,7 +3482,7 @@ mod tx_reads_tests {
         assert!(updates[0].removed);
         assert!(!db.current_accounts_state.contains_key(&holder()));
         let emptied = db.get_account(holder()).unwrap();
-        assert!(emptied.is_empty() && emptied.exists, "the flushed baseline");
+        assert!(emptied.is_empty() && !emptied.exists, "flushed baseline");
 
         db.forget_account(holder());
         assert!(!db.current_accounts_state.contains_key(&holder()));

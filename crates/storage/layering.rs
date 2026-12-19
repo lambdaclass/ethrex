@@ -1656,6 +1656,38 @@ impl TrieLayerCache {
         None
     }
 
+    /// Returns the layer `keep_depth` below `state_root` once at least `max_layers` layers sit
+    /// at or below that depth, or those layers together hold at least `max_keys` entries.
+    pub(crate) fn get_commitable_by_depth_batched(
+        &self,
+        mut state_root: H256,
+        keep_depth: usize,
+        max_layers: usize,
+        max_keys: usize,
+    ) -> Option<H256> {
+        let keep_depth = keep_depth.max(1);
+        let max_layers = max_layers.max(1);
+        let mut depth = 0usize;
+        let mut commit_root = None;
+        let mut committable_layers = 0usize;
+        let mut committable_keys = 0usize;
+        while let Some(entry) = self.layers.get(&state_root) {
+            depth += 1;
+            if depth == keep_depth {
+                commit_root = Some(state_root);
+            }
+            if depth >= keep_depth {
+                committable_layers += 1;
+                committable_keys = committable_keys.saturating_add(entry.layer.nodes.entries.len());
+                if committable_layers >= max_layers || committable_keys >= max_keys {
+                    return commit_root;
+                }
+            }
+            state_root = entry.layer.parent;
+        }
+        None
+    }
+
     /// Inserts a new diff-layer into the cache, keyed by `state_root` and pointing to `parent`.
     ///
     /// In regular sync each call adds one block's trie diffs. In full sync (batch mode), each

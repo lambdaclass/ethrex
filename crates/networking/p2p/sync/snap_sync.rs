@@ -1794,10 +1794,15 @@ pub(crate) async fn sync_cycle_snap_with_target(
     target: super::full::SyncTargetGuard,
 ) -> Result<(), SyncError> {
     if store.is_canonical_wal_sync_pending() {
-        // A prior snap pivot publication committed to RocksDB memtables but failed WAL fsync;
-        // confirm canonical WAL durability before starting any new snap cycle or fallback path.
+        // A prior snap pivot publication committed to RocksDB memtables but failed WAL fsync or
+        // deferred archive pivot completion; finalize both before starting any new snap cycle.
         let store_for_wal = store.clone();
-        tokio::task::spawn_blocking(move || store_for_wal.confirm_canonical_wal_sync()).await??;
+        tokio::task::spawn_blocking(move || {
+            store_for_wal
+                .finalize_pending_canonical_wal(None, || {})
+                .map(|_| ())
+        })
+        .await??;
     }
     // Require an explicit Engine API FCU matching THIS cycle's target before downloading or
     // checkpointing Snap headers: neither a non-explicit `newPayload` download hint nor a racing
@@ -2178,10 +2183,15 @@ async fn sequential_snap(
         if can_fallback {
             if store.is_canonical_wal_sync_pending() {
                 // A prior snap pivot publication committed to RocksDB memtables but failed WAL
-                // fsync; confirm WAL durability before discarding staging or reopening FullSync.
+                // fsync or deferred archive pivot completion; finalize both before discarding
+                // staging or reopening FullSync.
                 let store_for_wal = store.clone();
-                tokio::task::spawn_blocking(move || store_for_wal.confirm_canonical_wal_sync())
-                    .await??;
+                tokio::task::spawn_blocking(move || {
+                    store_for_wal
+                        .finalize_pending_canonical_wal(None, || {})
+                        .map(|_| ())
+                })
+                .await??;
             }
             if store.is_inline_merkle_v2() && store.get_latest_block_number()? > 0 {
                 let staging_dir = datadir.join(FLAT_STAGING_DIR_NAME);
@@ -8213,6 +8223,8 @@ pub(super) async fn publish_ethrexdb_snap_pivot_if_current(
     let canonical_wal_synced = Arc::new(AtomicBool::new(false));
     let canonical_wal_synced_cb = Arc::clone(&canonical_wal_synced);
     let store_for_cb = store.clone();
+    let pivot_complete_ok_shared = Arc::new(AtomicBool::new(true));
+    let pivot_complete_ok_cb = Arc::clone(&pivot_complete_ok_shared);
     let on_commit_finished: Option<Box<dyn FnOnce(bool) + Send + 'static>> = Some(Box::new(
         move |succeeded| {
             if succeeded {
@@ -8236,7 +8248,8 @@ pub(super) async fn publish_ethrexdb_snap_pivot_if_current(
                 }
                 // Finalize the pivot-installation manifest INSIDE the cancellation-safe commit
                 // callback while `fcu_guard` is still held and BEFORE reopening Full execution so
-                // a concurrent head advancement can never race manifest finalization (P2-2).
+                // a concurrent head advancement can never race manifest finalization.
+                let mut pivot_complete_ok = true;
                 if complete_v2_manifest
                     && let Err(err) = store_for_cb.complete_pivot_installation(
                         pivot_num,
@@ -8244,13 +8257,29 @@ pub(super) async fn publish_ethrexdb_snap_pivot_if_current(
                         pivot_state_root,
                     )
                 {
-                    warn!(
-                        pivot = pivot_num,
-                        error = %err,
-                        "Post-commit complete_pivot_installation failed under fcu_guard (canonical WAL already synced; startup/checkpoint reconciliation will clean up)"
-                    );
+                    if store_for_cb.has_archive() {
+                        pivot_complete_ok = false;
+                        pivot_complete_ok_cb.store(false, Ordering::Release);
+                        store_for_cb.mark_archive_pivot_pending();
+                        if let Some((_, ref snap_recovery, _)) = cleanup_handles {
+                            snap_recovery.store(true, Ordering::Release);
+                        }
+                        error!(
+                            pivot = pivot_num,
+                            error = %err,
+                            "Post-commit complete_pivot_installation failed with archive attached; keeping snap-sync fence active until pivot recovery succeeds"
+                        );
+                    } else {
+                        warn!(
+                            pivot = pivot_num,
+                            error = %err,
+                            "Post-commit complete_pivot_installation failed under fcu_guard (canonical WAL already synced; startup/checkpoint reconciliation will clean up)"
+                        );
+                    }
                 }
-                if let Some((snap_enabled, snap_recovery, blockchain)) = cleanup_handles {
+                if pivot_complete_ok
+                    && let Some((snap_enabled, snap_recovery, blockchain)) = cleanup_handles
+                {
                     snap_recovery.store(false, Ordering::Release);
                     snap_enabled.store(false, Ordering::Release);
                     store_for_cb.set_snap_sync_active(false);
@@ -8350,6 +8379,13 @@ pub(super) async fn publish_ethrexdb_snap_pivot_if_current(
     .await
     {
         warn!("Post-snap code_hashes_dir cleanup failed (pivot already published): {err}");
+    }
+    if !pivot_complete_ok_shared.load(Ordering::Acquire) {
+        return Err(SyncError::Store(StoreError::Custom(format!(
+            "snap pivot {pivot_num} ({pivot_hash:#x}) committed to canonical storage, but \
+             complete_pivot_installation failed with an archive attached; keeping snap-sync fence \
+             active until restart recovery completes archive pivot initialization"
+        ))));
     }
     Ok(true)
 }

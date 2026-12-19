@@ -2,6 +2,7 @@ use bytes::Bytes;
 use ethereum_types::{Address, Bloom, BloomInput, H256};
 use ethrex_crypto::Crypto;
 use ethrex_rlp::{
+    constants::RLP_NULL,
     decode::{RLPDecode, decode_bytes, decode_rlp_item, is_encoded_as_bytes},
     encode::RLPEncode,
     error::RLPDecodeError,
@@ -62,7 +63,13 @@ impl RLPDecode for FrameReceipt {
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Receipt {
     pub tx_type: TxType,
+    /// Whether the transaction succeeded. Receipts from before Byzantium carry no
+    /// status: one decoded from that form reads `true`.
     pub succeeded: bool,
+    /// The state root after the transaction, which receipts carried in place of the
+    /// status before Byzantium (EIP-658). `None` from Byzantium on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_state_root: Option<H256>,
     /// Cumulative gas used by this and all previous transactions in the block.
     /// This is always post-refund gas.
     /// Note: Block-level gas accounting (pre-refund for EIP-7778) uses BlockExecutionResult::block_gas_used.
@@ -81,6 +88,7 @@ impl Receipt {
         Self {
             tx_type,
             succeeded,
+            post_state_root: None,
             cumulative_gas_used,
             logs,
             payer: None,
@@ -88,6 +96,16 @@ impl Receipt {
         }
     }
 
+    /// The status-or-root field this receipt encodes first.
+    fn outcome(&self) -> ReceiptOutcome {
+        ReceiptOutcome {
+            succeeded: self.succeeded,
+            post_state_root: self.post_state_root,
+        }
+    }
+
+    /// The network form: an RLP list that holds the type as its first field. Lengths are
+    /// computed first so the list is written once into a buffer of its exact size.
     pub fn encode_inner(&self) -> Vec<u8> {
         let tx_type: u8 = self.tx_type as u8;
         if self.tx_type == TxType::Frame {
@@ -111,14 +129,15 @@ impl Receipt {
             frame_receipts.encode(&mut encoded_data);
             encoded_data
         } else {
+            let outcome = self.outcome();
             let payload_len = tx_type.length()
-                + self.succeeded.length()
+                + outcome.length()
                 + self.cumulative_gas_used.length()
                 + self.logs.length();
             let mut encoded_data = Vec::with_capacity(ethrex_rlp::encode::list_length(payload_len));
             ethrex_rlp::encode::encode_length(payload_len, &mut encoded_data);
             tx_type.encode(&mut encoded_data);
-            self.succeeded.encode(&mut encoded_data);
+            outcome.encode(&mut encoded_data);
             self.cumulative_gas_used.encode(&mut encoded_data);
             self.logs.encode(&mut encoded_data);
             encoded_data
@@ -182,6 +201,7 @@ impl Receipt {
         Ok(Receipt {
             tx_type: TxType::Frame,
             succeeded,
+            post_state_root: None,
             cumulative_gas_used,
             logs,
             payer: if payer == Address::zero() {
@@ -323,7 +343,8 @@ impl Receipt {
             payer.encode(encode_buf);
             frame_receipts.encode(encode_buf);
         } else {
-            let payload_len = self.succeeded.length()
+            let outcome = self.outcome();
+            let payload_len = outcome.length()
                 + self.cumulative_gas_used.length()
                 + bloom.length()
                 + self.logs.length();
@@ -334,7 +355,7 @@ impl Receipt {
                 encode_buf.push(self.tx_type as u8);
             }
             ethrex_rlp::encode::encode_length(payload_len, encode_buf);
-            self.succeeded.encode(encode_buf);
+            outcome.encode(encode_buf);
             self.cumulative_gas_used.encode(encode_buf);
             bloom.encode(encode_buf);
             self.logs.encode(encode_buf);
@@ -399,6 +420,7 @@ impl Receipt {
                 Receipt {
                     tx_type,
                     succeeded,
+                    post_state_root: None,
                     cumulative_gas_used,
                     logs: Vec::new(),
                     payer,
@@ -408,7 +430,7 @@ impl Receipt {
             ))
         } else {
             let decoder = Decoder::new(payload)?;
-            let (succeeded, decoder) = decoder.decode_field("succeeded")?;
+            let (outcome, decoder): (ReceiptOutcome, _) = decoder.decode_field("succeeded")?;
             let (cumulative_gas_used, decoder) = decoder.decode_field("cumulative_gas_used")?;
             // Decode and discard the bloom: it is derivable from the logs and is
             // not stored on `Receipt`.
@@ -418,7 +440,8 @@ impl Receipt {
             Ok((
                 Receipt {
                     tx_type,
-                    succeeded,
+                    succeeded: outcome.succeeded,
+                    post_state_root: outcome.post_state_root,
                     cumulative_gas_used,
                     logs,
                     payer: None,
@@ -551,6 +574,7 @@ impl RLPDecode for Receipt {
                 Receipt {
                     tx_type,
                     succeeded,
+                    post_state_root: None,
                     cumulative_gas_used,
                     logs: Vec::new(),
                     payer,
@@ -559,13 +583,14 @@ impl RLPDecode for Receipt {
                 decoder.finish()?,
             ))
         } else {
-            let (succeeded, decoder) = decoder.decode_field("succeeded")?;
+            let (outcome, decoder): (ReceiptOutcome, _) = decoder.decode_field("succeeded")?;
             let (cumulative_gas_used, decoder) = decoder.decode_field("cumulative_gas_used")?;
             let (logs, decoder) = decoder.decode_field("logs")?;
             Ok((
                 Receipt {
                     tx_type,
-                    succeeded,
+                    succeeded: outcome.succeeded,
+                    post_state_root: outcome.post_state_root,
                     cumulative_gas_used,
                     logs,
                     payer: None,
@@ -581,7 +606,11 @@ impl RLPDecode for Receipt {
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ReceiptWithBloom {
     pub tx_type: TxType,
+    /// See [`Receipt::succeeded`].
     pub succeeded: bool,
+    /// See [`Receipt::post_state_root`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_state_root: Option<H256>,
     /// Cumulative gas used by this and all previous transactions in the block.
     /// This is always post-refund gas.
     /// Note: Block-level gas accounting (pre-refund for EIP-7778) uses BlockExecutionResult::block_gas_used.
@@ -595,9 +624,18 @@ impl ReceiptWithBloom {
         Self {
             tx_type,
             succeeded,
+            post_state_root: None,
             cumulative_gas_used,
             bloom: bloom_from_logs(&logs, &ethrex_crypto::NativeCrypto),
             logs,
+        }
+    }
+
+    /// The status-or-root field this receipt encodes first.
+    fn outcome(&self) -> ReceiptOutcome {
+        ReceiptOutcome {
+            succeeded: self.succeeded,
+            post_state_root: self.post_state_root,
         }
     }
 
@@ -619,7 +657,8 @@ impl ReceiptWithBloom {
     /// A) Legacy receipts: rlp(receipt)
     /// B) Non legacy receipts: tx_type | rlp(receipt).
     pub fn encode_inner(&self) -> Vec<u8> {
-        let payload_len = self.succeeded.length()
+        let outcome = self.outcome();
+        let payload_len = outcome.length()
             + self.cumulative_gas_used.length()
             + self.bloom.length()
             + self.logs.length();
@@ -630,7 +669,7 @@ impl ReceiptWithBloom {
             encode_buff.push(self.tx_type as u8);
         }
         ethrex_rlp::encode::encode_length(payload_len, &mut encode_buff);
-        self.succeeded.encode(&mut encode_buff);
+        outcome.encode(&mut encode_buff);
         self.cumulative_gas_used.encode(&mut encode_buff);
         self.bloom.encode(&mut encode_buff);
         self.logs.encode(&mut encode_buff);
@@ -664,7 +703,7 @@ impl ReceiptWithBloom {
             _ => (TxType::Legacy, rlp),
         };
         let decoder = Decoder::new(rlp)?;
-        let (succeeded, decoder) = decoder.decode_field("succeeded")?;
+        let (outcome, decoder): (ReceiptOutcome, _) = decoder.decode_field("succeeded")?;
         let (cumulative_gas_used, decoder) = decoder.decode_field("cumulative_gas_used")?;
         let (bloom, decoder) = decoder.decode_field("bloom")?;
         let (logs, decoder) = decoder.decode_field("logs")?;
@@ -672,7 +711,8 @@ impl ReceiptWithBloom {
 
         Ok(Self {
             tx_type,
-            succeeded,
+            succeeded: outcome.succeeded,
+            post_state_root: outcome.post_state_root,
             cumulative_gas_used,
             bloom,
             logs,
@@ -732,7 +772,7 @@ impl RLPDecode for ReceiptWithBloom {
         };
 
         let decoder = Decoder::new(rlp)?;
-        let (succeeded, decoder) = decoder.decode_field("succeeded")?;
+        let (outcome, decoder): (ReceiptOutcome, _) = decoder.decode_field("succeeded")?;
         let (cumulative_gas_used, decoder) = decoder.decode_field("cumulative_gas_used")?;
         let (bloom, decoder) = decoder.decode_field("bloom")?;
         let (logs, decoder) = decoder.decode_field("logs")?;
@@ -740,7 +780,8 @@ impl RLPDecode for ReceiptWithBloom {
         Ok((
             ReceiptWithBloom {
                 tx_type,
-                succeeded,
+                succeeded: outcome.succeeded,
+                post_state_root: outcome.post_state_root,
                 cumulative_gas_used,
                 bloom,
                 logs,
@@ -760,6 +801,7 @@ impl From<&Receipt> for ReceiptWithBloom {
         Self {
             tx_type: receipt.tx_type,
             succeeded: receipt.succeeded,
+            post_state_root: receipt.post_state_root,
             cumulative_gas_used: receipt.cumulative_gas_used,
             bloom: bloom_from_logs(&receipt.logs, &ethrex_crypto::NativeCrypto),
             logs: receipt.logs.clone(),
@@ -772,10 +814,68 @@ impl From<&ReceiptWithBloom> for Receipt {
         Self {
             tx_type: receipt.tx_type,
             succeeded: receipt.succeeded,
+            post_state_root: receipt.post_state_root,
             cumulative_gas_used: receipt.cumulative_gas_used,
             logs: receipt.logs.clone(),
             payer: None,
             frame_receipts: None,
+        }
+    }
+}
+
+/// The first field of a non-frame receipt. Before Byzantium it held the state root
+/// after the transaction; EIP-658 replaced it with a status code (`0x01` or empty).
+/// A 32-byte string is the root; anything else must decode as the status.
+struct ReceiptOutcome {
+    succeeded: bool,
+    post_state_root: Option<H256>,
+}
+
+impl RLPEncode for ReceiptOutcome {
+    fn encode(&self, buf: &mut dyn bytes::BufMut) {
+        match &self.post_state_root {
+            Some(root) => root.encode(buf),
+            None => self.succeeded.encode(buf),
+        }
+    }
+
+    fn length(&self) -> usize {
+        match &self.post_state_root {
+            Some(root) => root.length(),
+            None => self.succeeded.length(),
+        }
+    }
+}
+
+impl RLPDecode for ReceiptOutcome {
+    fn decode_unfinished(rlp: &[u8]) -> Result<(Self, &[u8]), RLPDecodeError> {
+        // A status is the single byte 0x01 or the empty string 0x80, as `bool` encodes
+        // it; anything else must be a 32-byte root.
+        let status = |succeeded, rest| {
+            Ok((
+                ReceiptOutcome {
+                    succeeded,
+                    post_state_root: None,
+                },
+                rest,
+            ))
+        };
+        match rlp.split_first() {
+            Some((0x01, rest)) => status(true, rest),
+            Some((&RLP_NULL, rest)) => status(false, rest),
+            _ => {
+                let (payload, rest) = decode_bytes(rlp)?;
+                if payload.len() != 32 {
+                    return Err(RLPDecodeError::MalformedBoolean);
+                }
+                Ok((
+                    ReceiptOutcome {
+                        succeeded: true,
+                        post_state_root: Some(H256::from_slice(payload)),
+                    },
+                    rest,
+                ))
+            }
         }
     }
 }
@@ -823,29 +923,19 @@ impl RLPDecode for Log {
 #[cfg(test)]
 mod test {
     use super::*;
+    use ethereum_types::H160;
     use ethrex_rlp::structs::Encoder;
 
     fn h256_from_hex(s: &str) -> H256 {
         H256::from_slice(&hex::decode(s).unwrap())
     }
 
-    /// Before Byzantium (EIP-658) a receipt's first field is a 32-byte post-state
-    /// root, not a status flag. `Receipt` has no field for it, so such a receipt
-    /// cannot be decoded — the `bool` decode of field 0 rejects the 32-byte
-    /// string. This is why history backfill clamps its floor at the Byzantium
-    /// block instead of descending to genesis: pre-Byzantium receipts can never be
-    /// fetched, and trying would fail every request and penalize honest peers.
-    ///
-    /// If this test ever starts passing, `Receipt` has gained a representation for
-    /// the pre-EIP-658 form and that clamp can be revisited.
+    /// Before Byzantium (EIP-658) a receipt's first field is the 32-byte state root
+    /// after the transaction rather than a status flag. Both forms must survive every
+    /// encoding: the consensus form behind the receipts root, the `RLPEncode` form
+    /// and the `ReceiptWithBloom` form peers exchange.
     #[test]
-    fn pre_byzantium_receipt_cannot_be_decoded() {
-        // rlp([post_state_root(32B), cumulative_gas_used, bloom(256B), logs]) —
-        // the pre-EIP-658 consensus form.
-        // Two receipts identical except for field 0: a post-Byzantium status flag
-        // versus a pre-Byzantium 32-byte post-state root. Encoding both and
-        // decoding each isolates the failure to that field, without inspecting
-        // error text.
+    fn pre_and_post_byzantium_receipts_round_trip() {
         fn encode_with_first_field<T: RLPEncode>(first: &T) -> Vec<u8> {
             let mut buf = Vec::new();
             Encoder::new(&mut buf)
@@ -856,18 +946,85 @@ mod test {
                 .finish();
             buf
         }
+        let root = H256::from([0x11u8; 32]);
+
+        // Consensus form: the root takes the status slot byte for byte.
+        let pre_byzantium = encode_with_first_field(&root);
+        let (decoded, rest) = Receipt::decode_inner_with_bloom(&pre_byzantium)
+            .expect("a post-state-root receipt decodes");
+        assert!(rest.is_empty());
+        assert_eq!(decoded.post_state_root, Some(root));
+        assert_eq!(
+            decoded.encode_inner_with_bloom(&ethrex_crypto::NativeCrypto),
+            pre_byzantium
+        );
 
         let post_byzantium = encode_with_first_field(&true);
-        assert!(
-            Receipt::decode_inner_with_bloom(&post_byzantium).is_ok(),
-            "a status-flag (post-Byzantium) receipt must decode"
+        let (decoded, _) = Receipt::decode_inner_with_bloom(&post_byzantium)
+            .expect("a status-flag receipt decodes");
+        assert_eq!(decoded.post_state_root, None);
+        assert!(decoded.succeeded);
+        assert_eq!(
+            decoded.encode_inner_with_bloom(&ethrex_crypto::NativeCrypto),
+            post_byzantium
         );
+        let failed = encode_with_first_field(&false);
+        let (decoded, _) =
+            Receipt::decode_inner_with_bloom(&failed).expect("a failed status receipt decodes");
+        assert!(!decoded.succeeded);
+        assert_eq!(decoded.post_state_root, None);
 
-        let pre_byzantium = encode_with_first_field(&H256::from([0x11u8; 32]));
-        assert!(
-            Receipt::decode_inner_with_bloom(&pre_byzantium).is_err(),
-            "a post-state-root (pre-Byzantium) receipt must not decode"
-        );
+        // A first field that is neither a status nor a 32-byte root is rejected.
+        let bad = encode_with_first_field(&H160::from([0x22u8; 20]));
+        assert!(Receipt::decode_inner_with_bloom(&bad).is_err());
+
+        let log = Log {
+            address: Address::from([0x33u8; 20]),
+            topics: vec![H256::from([0x44u8; 32])],
+            data: Bytes::from_static(b"data"),
+        };
+        for tx_type in [TxType::Legacy, TxType::EIP2930, TxType::EIP1559] {
+            for post_state_root in [None, Some(root)] {
+                let mut receipt = Receipt::new(tx_type, true, 42_000, vec![log.clone()]);
+                receipt.post_state_root = post_state_root;
+
+                let encoded = receipt.encode_to_vec();
+                assert_eq!(Receipt::decode(&encoded).expect("RLPEncode form"), receipt);
+                assert_eq!(
+                    Receipt::decode_storage(&receipt.encode_storage()).expect("storage form"),
+                    receipt
+                );
+                let (from_trie, _) = Receipt::decode_inner_with_bloom(
+                    &receipt.encode_inner_with_bloom(&ethrex_crypto::NativeCrypto),
+                )
+                .expect("consensus form");
+                assert_eq!(from_trie, receipt);
+
+                let with_bloom = ReceiptWithBloom::from(&receipt);
+                assert_eq!(with_bloom.post_state_root, post_state_root);
+                let wire = with_bloom.encode_to_vec();
+                assert_eq!(
+                    ReceiptWithBloom::decode(&wire).expect("wire form"),
+                    with_bloom
+                );
+                assert_eq!(
+                    ReceiptWithBloom::decode_inner(&with_bloom.encode_inner()).expect("inner form"),
+                    with_bloom
+                );
+                assert_eq!(Receipt::from(&with_bloom), receipt);
+            }
+        }
+    }
+
+    /// A pre-Byzantium receipt that comes back from storage reads as succeeded, since
+    /// its encoding has no status; the root is what it carries.
+    #[test]
+    fn pre_byzantium_receipt_drops_the_status() {
+        let mut receipt = Receipt::new(TxType::Legacy, false, 21_000, vec![]);
+        receipt.post_state_root = Some(H256::from([0x55u8; 32]));
+        let decoded = Receipt::decode_storage(&receipt.encode_storage()).expect("decodes");
+        assert!(decoded.succeeded);
+        assert_eq!(decoded.post_state_root, receipt.post_state_root);
     }
 
     #[test]
@@ -875,6 +1032,7 @@ mod test {
         let receipt = Receipt {
             tx_type: TxType::Legacy,
             succeeded: true,
+            post_state_root: None,
             cumulative_gas_used: 1200,
             logs: vec![Log {
                 address: Address::random(),
@@ -893,6 +1051,7 @@ mod test {
         let receipt = Receipt {
             tx_type: TxType::EIP4844,
             succeeded: true,
+            post_state_root: None,
             cumulative_gas_used: 1500,
             logs: vec![Log {
                 address: Address::random(),
@@ -911,6 +1070,7 @@ mod test {
         let receipt = ReceiptWithBloom {
             tx_type: TxType::Legacy,
             succeeded: true,
+            post_state_root: None,
             cumulative_gas_used: 1200,
             bloom: Bloom::random(),
             logs: vec![Log {
@@ -931,6 +1091,7 @@ mod test {
         let receipt = ReceiptWithBloom {
             tx_type: TxType::EIP4844,
             succeeded: true,
+            post_state_root: None,
             cumulative_gas_used: 1500,
             bloom: Bloom::random(),
             logs: vec![Log {
@@ -951,6 +1112,7 @@ mod test {
         let receipt = Receipt {
             tx_type: TxType::EIP1559,
             succeeded: true,
+            post_state_root: None,
             cumulative_gas_used: 1500,
             logs: vec![Log {
                 address: Address::random(),
@@ -1030,6 +1192,7 @@ mod test {
         let receipt = Receipt {
             tx_type: TxType::Frame,
             succeeded: true,
+            post_state_root: None,
             cumulative_gas_used: 315000,
             logs: vec![],
             payer: Some(Address::from_low_u64_be(0x1234)),
@@ -1065,6 +1228,7 @@ mod test {
         let receipt = Receipt {
             tx_type: TxType::Frame,
             succeeded: true, // will be overridden on decode
+            post_state_root: None,
             cumulative_gas_used: 100000,
             logs: vec![],
             payer: Some(Address::from_low_u64_be(0x1)),
@@ -1093,6 +1257,7 @@ mod test {
         let receipt = Receipt {
             tx_type: TxType::Frame,
             succeeded: false,
+            post_state_root: None,
             cumulative_gas_used: 100000,
             logs: vec![],
             payer: Some(Address::from_low_u64_be(0x1)),
@@ -1124,6 +1289,7 @@ mod test {
         let receipt = Receipt {
             tx_type: TxType::Frame,
             succeeded: true, // VM rule: no SENDER frame reverted
+            post_state_root: None,
             cumulative_gas_used: 50_000,
             logs: vec![log.clone()], // aggregated frame logs
             payer: Some(Address::from_low_u64_be(2)),
@@ -1159,6 +1325,7 @@ mod test {
         let receipt = Receipt {
             tx_type: TxType::Frame,
             succeeded: true,
+            post_state_root: None,
             cumulative_gas_used: 100_000,
             logs: Vec::new(),
             payer: Some(Address::from_low_u64_be(0xBEEF)),
@@ -1189,6 +1356,7 @@ mod test {
         let receipt = Receipt {
             tx_type: TxType::EIP1559,
             succeeded: true,
+            post_state_root: None,
             cumulative_gas_used: 54321,
             logs: vec![Log {
                 address: Address::from_low_u64_be(0xabcd),
@@ -1247,6 +1415,7 @@ mod test {
         let receipt = Receipt {
             tx_type: TxType::Legacy,
             succeeded: false,
+            post_state_root: None,
             cumulative_gas_used: 100,
             logs: vec![],
             payer: None,
@@ -1265,6 +1434,7 @@ mod test {
         let receipt = Receipt {
             tx_type: TxType::Frame,
             succeeded: true,
+            post_state_root: None,
             cumulative_gas_used: 315000,
             logs: vec![],
             payer: Some(Address::from_low_u64_be(0x1234)),
@@ -1303,6 +1473,7 @@ mod test {
         let receipt = Receipt {
             tx_type: TxType::Frame,
             succeeded: true,
+            post_state_root: None,
             cumulative_gas_used: 21000,
             logs: vec![],
             payer: None,
@@ -1780,6 +1951,7 @@ mod test {
             Receipt {
                 tx_type: TxType::Frame,
                 succeeded: true,
+                post_state_root: None,
                 cumulative_gas_used: 2_500_000,
                 logs: Vec::new(),
                 payer: None,
@@ -1788,6 +1960,7 @@ mod test {
             Receipt {
                 tx_type: TxType::Frame,
                 succeeded: true,
+                post_state_root: None,
                 cumulative_gas_used: 3_000_000,
                 logs: logs_large.clone(),
                 payer: Some(Address::from_low_u64_be(0xface)),

@@ -17,6 +17,8 @@ mod p256_awslc;
 pub mod provider;
 #[cfg(feature = "std")]
 mod safegcd;
+#[cfg(all(target_arch = "x86_64", feature = "std", not(miri)))]
+mod secp256k1_avx512;
 pub mod u256_div;
 #[cfg(feature = "std")]
 pub use native::native_crypto_arc;

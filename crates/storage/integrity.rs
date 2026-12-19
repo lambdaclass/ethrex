@@ -81,7 +81,7 @@ use crate::{
     api::{
         PrefixResult, StorageReadView,
         tables::{
-            ACCOUNT_CODES, ACCOUNT_FLATKEYVALUE, ACCOUNT_TRIE_NODES, BLOCK_NUMBERS, BODIES,
+            ACCOUNT_CODES, ACCOUNT_FLATKEYVALUE, ACCOUNT_TRIE_NODES, BLOCK_NUMBERS,
             CANONICAL_BLOCK_HASHES, CHAIN_DATA, HEADERS, MISC_VALUES, SNAP_STATE, STATE_HISTORY,
             STORAGE_FLATKEYVALUE, STORAGE_TRIE_NODES,
         },
@@ -135,6 +135,26 @@ pub const TABLE_COVERAGE: &[(&str, TableCoverage)] = {
         (
             BODIES,
             Checked("head: bodies of the blocks re-executed on start exist and decode"),
+        ),
+        (
+            BODIES_V2,
+            Checked(
+                "head: packed 64-block body chunks for blocks re-executed on start exist and decode",
+            ),
+        ),
+        (
+            RECEIPTS_V3,
+            NotChecked("packed per-block receipts verified against header receipts_root on write"),
+        ),
+        (
+            RECEIPTS_V4,
+            NotChecked(
+                "packed 64-block receipt chunks verified against header receipts_root on write",
+            ),
+        ),
+        (
+            FULLSYNC_REPLAY,
+            NotChecked("transient pre-Merge full-sync replay payloads pruned once durable"),
         ),
         (
             BLOCK_NUMBERS,
@@ -1171,7 +1191,7 @@ fn check_replay_range(
             parent = None;
             continue;
         };
-        match view.get(BODIES, &block_hash_key(hash))? {
+        match crate::packed_history::read_block_body_bytes(view, hash, Some(m), None)? {
             None => sink.report(
                 ProblemKind::MissingBody,
                 location.clone(),

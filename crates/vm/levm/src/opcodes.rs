@@ -2,8 +2,8 @@ use crate::{
     errors::{OpcodeResult, VMError},
     opcode_handlers::{
         OpInvalidHandler, OpStopHandler, OpcodeHandler, arithmetic::*, bitwise_comparison::*,
-        block::*, dup::*, environment::*, exchange::*, frame_tx::*, keccak::*, logging::*, push::*,
-        stack_memory_storage_flow::*, system::*,
+        block::*, dup::*, environment::*, exchange::*, frame_tx::*, keccak::*, legacy::*,
+        logging::*, push::*, stack_memory_storage_flow::*, system::*,
     },
     vm::VM,
 };
@@ -446,6 +446,13 @@ impl<'a> VM<'a> {
         static PRE_OSAKA: [OpCodeFn; 256] = VM::<'static>::build_opcode_table_pre_osaka();
         static PRE_CANCUN: [OpCodeFn; 256] = VM::<'static>::build_opcode_table_pre_cancun();
         static PRE_SHANGHAI: [OpCodeFn; 256] = VM::<'static>::build_opcode_table_pre_shanghai();
+        static LONDON: [OpCodeFn; 256] = VM::<'static>::build_opcode_table_london();
+        static BERLIN: [OpCodeFn; 256] = VM::<'static>::build_opcode_table_berlin();
+        static ISTANBUL: [OpCodeFn; 256] = VM::<'static>::build_opcode_table_istanbul();
+        static CONSTANTINOPLE: [OpCodeFn; 256] = VM::<'static>::build_opcode_table_constantinople();
+        static BYZANTIUM: [OpCodeFn; 256] = VM::<'static>::build_opcode_table_byzantium();
+        static HOMESTEAD: [OpCodeFn; 256] = VM::<'static>::build_opcode_table_homestead();
+        static FRONTIER: [OpCodeFn; 256] = VM::<'static>::build_opcode_table_frontier();
 
         if fork >= Fork::Hegota {
             &HEGOTA
@@ -457,9 +464,109 @@ impl<'a> VM<'a> {
             &PRE_OSAKA
         } else if fork >= Fork::Shanghai {
             &PRE_CANCUN
-        } else {
+        } else if fork >= Fork::Paris {
             &PRE_SHANGHAI
+        } else if fork >= Fork::London {
+            &LONDON
+        } else if fork >= Fork::Berlin {
+            &BERLIN
+        } else if fork >= Fork::Istanbul {
+            &ISTANBUL
+        } else if fork >= Fork::Constantinople {
+            &CONSTANTINOPLE
+        } else if fork >= Fork::Byzantium {
+            &BYZANTIUM
+        } else if fork >= Fork::Homestead {
+            &HOMESTEAD
+        } else {
+            &FRONTIER
         }
+    }
+
+    // The tables of the forks before the Merge are derived downward from the Paris one,
+    // which none of them changes: each removes the opcodes its fork did not have yet and
+    // swaps in the `legacy` handlers for the opcodes priced differently then.
+
+    /// London, Arrow Glacier and Gray Glacier: `0x44` is `DIFFICULTY` (EIP-4399 made it
+    /// `PREVRANDAO` at the Merge), and `SELFDESTRUCT` touches its beneficiary even when
+    /// it moves nothing (EIP-161).
+    #[allow(clippy::as_conversions, clippy::indexing_slicing)]
+    const fn build_opcode_table_london() -> [OpCodeFn; 256] {
+        let mut opcode_table = Self::build_opcode_table_pre_shanghai();
+        opcode_table[Opcode::PREVRANDAO as usize] = OpCodeFn::new::<OpDifficultyHandler>();
+        opcode_table[Opcode::SELFDESTRUCT as usize] =
+            OpCodeFn::new::<OpSelfDestructLegacyHandler>();
+        opcode_table
+    }
+
+    /// Berlin: no `BASEFEE` (EIP-3198), and the `SSTORE` refunds London (EIP-3529) cut.
+    #[allow(clippy::as_conversions, clippy::indexing_slicing)]
+    const fn build_opcode_table_berlin() -> [OpCodeFn; 256] {
+        let mut opcode_table = Self::build_opcode_table_london();
+        opcode_table[Opcode::BASEFEE as usize] = OpCodeFn::new::<OpInvalidHandler>();
+        opcode_table[Opcode::SSTORE as usize] = OpCodeFn::new::<OpSStoreLegacyHandler>();
+        opcode_table
+    }
+
+    /// Istanbul and Muir Glacier: flat state-access prices, before access lists
+    /// (EIP-2929).
+    #[allow(clippy::as_conversions, clippy::indexing_slicing)]
+    const fn build_opcode_table_istanbul() -> [OpCodeFn; 256] {
+        let mut opcode_table = Self::build_opcode_table_berlin();
+        opcode_table[Opcode::SLOAD as usize] = OpCodeFn::new::<OpSLoadLegacyHandler>();
+        opcode_table[Opcode::BALANCE as usize] = OpCodeFn::new::<OpBalanceLegacyHandler>();
+        opcode_table[Opcode::EXTCODESIZE as usize] = OpCodeFn::new::<OpExtCodeSizeLegacyHandler>();
+        opcode_table[Opcode::EXTCODECOPY as usize] = OpCodeFn::new::<OpExtCodeCopyLegacyHandler>();
+        opcode_table[Opcode::EXTCODEHASH as usize] = OpCodeFn::new::<OpExtCodeHashLegacyHandler>();
+        opcode_table[Opcode::CALL as usize] = OpCodeFn::new::<OpCallLegacyHandler>();
+        opcode_table[Opcode::CALLCODE as usize] = OpCodeFn::new::<OpCallCodeLegacyHandler>();
+        opcode_table[Opcode::DELEGATECALL as usize] =
+            OpCodeFn::new::<OpDelegateCallLegacyHandler>();
+        opcode_table[Opcode::STATICCALL as usize] = OpCodeFn::new::<OpStaticCallLegacyHandler>();
+        opcode_table
+    }
+
+    /// Constantinople and Petersburg: no `CHAINID` (EIP-1344) or `SELFBALANCE`
+    /// (EIP-1884).
+    #[allow(clippy::as_conversions, clippy::indexing_slicing)]
+    const fn build_opcode_table_constantinople() -> [OpCodeFn; 256] {
+        let mut opcode_table = Self::build_opcode_table_istanbul();
+        opcode_table[Opcode::CHAINID as usize] = OpCodeFn::new::<OpInvalidHandler>();
+        opcode_table[Opcode::SELFBALANCE as usize] = OpCodeFn::new::<OpInvalidHandler>();
+        opcode_table
+    }
+
+    /// Byzantium: no shifts (EIP-145), `EXTCODEHASH` (EIP-1052) or `CREATE2` (EIP-1014).
+    #[allow(clippy::as_conversions, clippy::indexing_slicing)]
+    const fn build_opcode_table_byzantium() -> [OpCodeFn; 256] {
+        let mut opcode_table = Self::build_opcode_table_constantinople();
+        opcode_table[Opcode::SHL as usize] = OpCodeFn::new::<OpInvalidHandler>();
+        opcode_table[Opcode::SHR as usize] = OpCodeFn::new::<OpInvalidHandler>();
+        opcode_table[Opcode::SAR as usize] = OpCodeFn::new::<OpInvalidHandler>();
+        opcode_table[Opcode::EXTCODEHASH as usize] = OpCodeFn::new::<OpInvalidHandler>();
+        opcode_table[Opcode::CREATE2 as usize] = OpCodeFn::new::<OpInvalidHandler>();
+        opcode_table
+    }
+
+    /// Homestead to Spurious Dragon: no `REVERT` (EIP-140), return data (EIP-211) or
+    /// `STATICCALL` (EIP-214), and `EXP` at its older price.
+    #[allow(clippy::as_conversions, clippy::indexing_slicing)]
+    const fn build_opcode_table_homestead() -> [OpCodeFn; 256] {
+        let mut opcode_table = Self::build_opcode_table_byzantium();
+        opcode_table[Opcode::REVERT as usize] = OpCodeFn::new::<OpInvalidHandler>();
+        opcode_table[Opcode::RETURNDATASIZE as usize] = OpCodeFn::new::<OpInvalidHandler>();
+        opcode_table[Opcode::RETURNDATACOPY as usize] = OpCodeFn::new::<OpInvalidHandler>();
+        opcode_table[Opcode::STATICCALL as usize] = OpCodeFn::new::<OpInvalidHandler>();
+        opcode_table[Opcode::EXP as usize] = OpCodeFn::new::<OpExpLegacyHandler>();
+        opcode_table
+    }
+
+    /// Frontier: no `DELEGATECALL` (EIP-7).
+    #[allow(clippy::as_conversions, clippy::indexing_slicing)]
+    const fn build_opcode_table_frontier() -> [OpCodeFn; 256] {
+        let mut opcode_table = Self::build_opcode_table_homestead();
+        opcode_table[Opcode::DELEGATECALL as usize] = OpCodeFn::new::<OpInvalidHandler>();
+        opcode_table
     }
 
     #[allow(clippy::as_conversions, clippy::indexing_slicing)]
@@ -724,5 +831,84 @@ mod tests {
         assert!(!is_instruction(Fork::Amsterdam, 0xaa));
         assert!(!is_instruction(Fork::Hegota, 0xfe)); // INVALID
         assert!(!is_instruction(Fork::Hegota, 0xef));
+    }
+
+    /// Each opcode is invalid before the fork that introduced it and valid from it on.
+    #[test]
+    #[allow(
+        clippy::indexing_slicing,
+        reason = "fixed 256-entry table indexed by u8"
+    )]
+    fn opcodes_appear_at_their_forks() {
+        fn same_handler(a: OpCodeFn, b: OpCodeFn) -> bool {
+            std::ptr::fn_addr_eq(a.0, b.0)
+        }
+        let is_invalid = |fork: Fork, opcode: Opcode| {
+            let table = VM::build_opcode_table(fork);
+            same_handler(table[usize::from(opcode)], table[0xEF])
+        };
+        for (opcode, introduced, before) in [
+            (Opcode::DELEGATECALL, Fork::Homestead, Fork::Frontier),
+            (Opcode::REVERT, Fork::Byzantium, Fork::SpuriousDragon),
+            (
+                Opcode::RETURNDATASIZE,
+                Fork::Byzantium,
+                Fork::SpuriousDragon,
+            ),
+            (
+                Opcode::RETURNDATACOPY,
+                Fork::Byzantium,
+                Fork::SpuriousDragon,
+            ),
+            (Opcode::STATICCALL, Fork::Byzantium, Fork::SpuriousDragon),
+            (Opcode::SHL, Fork::Constantinople, Fork::Byzantium),
+            (Opcode::SAR, Fork::Constantinople, Fork::Byzantium),
+            (Opcode::EXTCODEHASH, Fork::Constantinople, Fork::Byzantium),
+            (Opcode::CREATE2, Fork::Constantinople, Fork::Byzantium),
+            (Opcode::CHAINID, Fork::Istanbul, Fork::Petersburg),
+            (Opcode::SELFBALANCE, Fork::Istanbul, Fork::Petersburg),
+            (Opcode::BASEFEE, Fork::London, Fork::Berlin),
+            (Opcode::PUSH0, Fork::Shanghai, Fork::Paris),
+        ] {
+            assert!(
+                is_invalid(before, opcode),
+                "{opcode:?} before {introduced:?}"
+            );
+            assert!(
+                !is_invalid(introduced, opcode),
+                "{opcode:?} at {introduced:?}"
+            );
+            assert!(
+                !is_invalid(Fork::Cancun, opcode),
+                "{opcode:?} after the Merge"
+            );
+        }
+        // 0x44 reads the difficulty before the Merge and the beacon randomness after.
+        let london = VM::build_opcode_table(Fork::GrayGlacier);
+        let paris = VM::build_opcode_table(Fork::Paris);
+        let difficulty = usize::from(Opcode::PREVRANDAO);
+        assert!(same_handler(
+            london[difficulty],
+            OpCodeFn::new::<OpDifficultyHandler>()
+        ));
+        assert!(same_handler(
+            paris[difficulty],
+            OpCodeFn::new::<OpPrevRandaoHandler>()
+        ));
+        // The Paris table is shared from the Merge to Shanghai, untouched.
+        assert!(std::ptr::eq(
+            VM::build_opcode_table(Fork::Paris),
+            VM::build_opcode_table(Fork::Paris)
+        ));
+        for byte in 0..=255u8 {
+            let index = usize::from(byte);
+            let opcode = Opcode::from(byte);
+            if opcode != Opcode::PREVRANDAO && opcode != Opcode::SELFDESTRUCT {
+                assert!(
+                    same_handler(london[index], paris[index]),
+                    "London and Paris differ only at 0x44 and SELFDESTRUCT ({byte:#x})"
+                );
+            }
+        }
     }
 }

@@ -679,4 +679,54 @@ mod rpc {
         .collect();
         assert_eq!(named, TX_TYPES.iter().copied().collect());
     }
+
+    /// Pre-Byzantium state-root receipts (EIP-658) and post-Byzantium status receipts both
+    /// round-trip canonically through RLP decoding/encoding, while malformed status/root lengths
+    /// are rejected.
+    #[test]
+    fn pre_byzantium_receipt_and_proof_rpc_coverage() {
+        use ethrex_common::{
+            H256,
+            types::{Receipt, ReceiptWithBloom, TxType},
+        };
+        use ethrex_rlp::{decode::RLPDecode, encode::RLPEncode};
+
+        let pre_byz = Receipt {
+            post_state_root: Some(H256::repeat_byte(0xab)),
+            ..Receipt::new(TxType::Legacy, true, 21_000, Vec::new())
+        };
+        let pre_byz_rlp = pre_byz.encode_to_vec();
+        assert_eq!(pre_byz.length(), pre_byz_rlp.len());
+        let decoded = Receipt::decode(&pre_byz_rlp).expect("decode pre-Byzantium receipt");
+        assert_eq!(decoded, pre_byz);
+        assert_eq!(decoded.encode_to_vec(), pre_byz_rlp);
+
+        let with_bloom = ReceiptWithBloom::from(&pre_byz);
+        let bloom_rlp = with_bloom.encode_to_vec();
+        assert_eq!(with_bloom.length(), bloom_rlp.len());
+        let decoded_bloom =
+            ReceiptWithBloom::decode(&bloom_rlp).expect("decode pre-Byzantium ReceiptWithBloom");
+        assert_eq!(decoded_bloom.encode_to_vec(), bloom_rlp);
+
+        // A 31-byte first field is neither a 0/1 status nor a 32-byte post-state root.
+        let mut malformed_payload = Vec::new();
+        [0xcd_u8; 31].as_slice().encode(&mut malformed_payload);
+        21_000_u64.encode(&mut malformed_payload);
+        Vec::<ethrex_common::types::Log>::new().encode(&mut malformed_payload);
+        let mut malformed = Vec::new();
+        ethrex_rlp::encode::encode_length(malformed_payload.len(), &mut malformed);
+        malformed.extend_from_slice(&malformed_payload);
+        assert!(
+            Receipt::decode(&malformed).is_err(),
+            "31-byte receipt status/root field must be rejected"
+        );
+
+        let post_byz = Receipt::new(TxType::Legacy, true, 21_000, Vec::new());
+        let post_byz_rlp = post_byz.encode_to_vec();
+        assert_eq!(post_byz.length(), post_byz_rlp.len());
+        assert_eq!(
+            Receipt::decode(&post_byz_rlp).expect("decode post-Byzantium receipt"),
+            post_byz
+        );
+    }
 }

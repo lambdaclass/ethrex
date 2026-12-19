@@ -523,7 +523,7 @@ impl CallBundleRequest {
                 validate_blobs(&decoded, &header, &chain_config)?;
                 let state_overrides = match state_overrides.filter(|set| !set.is_empty()) {
                     Some(set) => Some(Arc::new(set.into_overrides(
-                        chain_config.fork(header.timestamp),
+                        chain_config.fork_for_header(&header),
                         blockchain.vm_type()?,
                     )?)),
                     None => None,
@@ -779,7 +779,7 @@ fn validate_blobs(
             "blob gas usage exceeds the limit of {max_blob_gas} gas per block."
         )));
     }
-    let fork = chain_config.fork(header.timestamp);
+    let fork = chain_config.fork_for_header(header);
     for bundle_tx in txs {
         if let (Transaction::EIP4844Transaction(blob_tx), Some(blobs_bundle)) =
             (&bundle_tx.tx, &bundle_tx.blobs_bundle)

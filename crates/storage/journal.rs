@@ -46,6 +46,17 @@
 //! nothing; entries appear when finality falls behind the commit edge, which is when a
 //! deep reorg can need them. See `journal_skip_ceiling` in `store.rs`.
 //!
+//! ## Bulk execution far below the head
+//!
+//! Full sync and era1 import execute blocks far below the chain head, which finality,
+//! and so pruning, does not reach until they are done. While one runs
+//! (`Store::skip_state_history_upto`), layers at or below its cutoff commit without
+//! entries: full sync stops `FULL_SYNC_JOURNAL_MARGIN` blocks short of its target, era1
+//! import skips every layer. A commit that skips a layer deletes, in the same write,
+//! every entry at or below the cutoff, so the journal is always empty or a contiguous
+//! run ending at the block whose state is on disk. The disk edge (`MISC_VALUES`) names
+//! that block whether or not it has an entry; interrupted-batch recovery reads it.
+//!
 //! ## Batch mode (full sync)
 //!
 //! When `batch_mode == true` (full sync), the commit path skips journaling

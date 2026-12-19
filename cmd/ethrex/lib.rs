@@ -1,3 +1,5 @@
+#[cfg(feature = "archive")]
+pub mod archive;
 pub mod cli;
 pub mod config;
 pub mod doctor;

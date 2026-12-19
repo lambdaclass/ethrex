@@ -51,4 +51,8 @@ pub enum InvalidBlockError {
     UnsupportedTransactionType(u8),
     #[error("Transaction has invalid chain id: have {have}, want {want}")]
     InvalidTransactionChainId { have: u64, want: u64 },
+    #[error("Transaction type {0:#x} is not active at this block's fork")]
+    TransactionTypeBeforeFork(u8),
+    #[error("Invalid ommer: {0}")]
+    InvalidOmmer(String),
 }

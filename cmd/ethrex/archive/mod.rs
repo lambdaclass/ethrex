@@ -1,0 +1,2337 @@
+//! Archive mode. `--archive` opens the archive database and attaches it to the store;
+//! `ethrex archive` maintains an archive node's database: it imports era1 history files
+//! into it, reports its extent and size, and verifies it.
+
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use clap::{ArgAction, Parser, Subcommand};
+use ethrex_archive::{
+    ArchiveMode, RocksDbArchiveStore, archive_block_cache_size,
+    block_source::{
+        BlockSource, CompositeBlockSource, Era1BlockSource, RlpBlockFileSource, StoreBlockSource,
+    },
+    era_parallel::{
+        CONSUME_MERGE_STATE_FILE, ERA_DONE_FILE, EraDirs, EraDoneManifest, EraOptions,
+        EraStartRecord, export_checkpoint_with_archive, has_pending_consume_merge,
+        import_era_from_source, merge_eras, merge_eras_consuming, merge_eras_consuming_checked,
+    },
+    era1::{Era1ImportOptions, import_era1_dir, parse_accumulator_list},
+    erae::EraEBlockSource,
+    verify::{VerifyOptions, verify_archive, verify_archive_state},
+};
+use ethrex_blockchain::{BlockchainOptions, BlockchainType};
+use ethrex_common::{H256, fd_limit::raise_fd_limit};
+use ethrex_config::networks::Network;
+use ethrex_p2p::sync::{HistoryFiles, SyncMode};
+use ethrex_storage::{ArchiveBackend, Store, StoreConfig, error::StoreError, has_valid_db};
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
+use tracing::{info, warn};
+
+use crate::{
+    cli::{Options, compute_effective_datadir},
+    initializers::{
+        get_network, init_blockchain, init_store_with_config_and_backend, init_tracing,
+        load_store_with_config_and_backend, migrate_datadir_if_needed, open_store_with_backend,
+        regenerate_head_state,
+    },
+    utils::{init_datadir, is_memory_datadir},
+};
+
+/// How often the wait for flat key-value generation reports that it is still waiting.
+const FLAT_KEY_VALUE_PROGRESS_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Default number of blocks `ethrex archive verify` checks.
+const DEFAULT_VERIFY_SAMPLE: u64 = 32;
+
+/// The era1 files in `dir` as the history full sync executes before it asks peers for blocks
+/// (`--history.era-dir`), each file's accumulator checked against the trusted roots in the
+/// file `accumulators`, when given.
+pub fn open_history_files(
+    dir: &Path,
+    accumulators: Option<&Path>,
+    network: &Network,
+) -> eyre::Result<HistoryFiles> {
+    let options = Era1ImportOptions {
+        // Files of a public network carry its name; a custom genesis names its own.
+        network: matches!(network, Network::PublicNetwork(_)).then(|| network.to_string()),
+        max_block: None,
+        expected_accumulators: accumulators.map(read_accumulators).transpose()?,
+    };
+    let source = Era1BlockSource::new(dir, options)
+        .map_err(|error| eyre::eyre!("--history.era-dir {}: {error}", dir.display()))?;
+    Ok(HistoryFiles::new(Box::new(source)))
+}
+
+/// The trusted accumulator roots in the file at `path`, by epoch.
+fn read_accumulators(path: &Path) -> eyre::Result<Vec<H256>> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| eyre::eyre!("Failed to read {}: {error}", path.display()))?;
+    parse_accumulator_list(&text).map_err(|error| eyre::eyre!("{}: {error}", path.display()))
+}
+
+/// Opens the archive `--archive` asks for, or `None` without the flag.
+///
+/// On RocksDB, the archive requires `--syncmode full`. On EthrexDB v6, `--archive` supports both
+/// `--syncmode full` and `--syncmode snap` (archiving from the verified SnapSync pivot onward,
+/// with pre-pivot history joinable via `ethrex archive backfill-join`), in either `plain` or
+/// `sparse` mode.
+pub fn open_archive(
+    opts: &Options,
+    datadir: &Path,
+    requested_backend: &str,
+) -> eyre::Result<Option<Arc<RocksDbArchiveStore>>> {
+    if !opts.archive {
+        return Ok(None);
+    }
+    // `--dev` always runs full sync, whatever `--syncmode` says. On EthrexDB v6, `--syncmode snap`
+    // is supported with `--archive` (archiving immediately from the verified SnapSync pivot
+    // onward while historical pre-pivot blocks can be joined via verified backfill).
+    if !opts.dev && opts.syncmode != SyncMode::Full && requested_backend != "ethrexdb" {
+        return Err(eyre::eyre!(
+            "--archive requires --syncmode full on --storage-backend {requested_backend}: use \
+             --storage-backend ethrexdb for --syncmode snap with --archive"
+        ));
+    }
+    if requested_backend == "ethrexdb" && opts.archive_mode == ArchiveMode::Full {
+        return Err(eyre::eyre!(
+            "--archive.mode full is not supported with --storage-backend ethrexdb: use \
+             --archive.mode sparse (for full historical proofs on EthrexDB v6) or \
+             --archive.mode plain"
+        ));
+    }
+    let path = archive_path(opts, datadir)?;
+    let archive = open_archive_store(opts, &path)?;
+    archive.set_bulk_ingest(opts.archive_bulk_ingest);
+    info!(
+        path = %path.display(),
+        mode = %opts.archive_mode,
+        layout_version = archive.schema().version(),
+        trie_stride = ?archive.trie_stride(),
+        bulk_ingest = opts.archive_bulk_ingest,
+        backend = requested_backend,
+        "Archive mode enabled"
+    );
+    Ok(Some(Arc::new(archive)))
+}
+
+/// Resolves the storage backend for offline archive subcommands from `--storage-backend`
+/// (taking precedence over `ETHREX_STORAGE_BACKEND`), returning `(explicit_override, normalized_name)`.
+fn resolve_archive_backend(opts: &Options) -> eyre::Result<(Option<&'static str>, &'static str)> {
+    let explicit = opts
+        .storage_backend
+        .map(crate::cli::StorageBackendArg::as_str);
+    let env_backend = std::env::var("ETHREX_STORAGE_BACKEND").ok();
+    let requested_raw = explicit.or_else(|| {
+        env_backend
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+    });
+    let normalized = crate::labs_self_heal::normalize_storage_backend_name(requested_raw)
+        .map_err(|error| eyre::eyre!("{error}"))?;
+    Ok((explicit, normalized))
+}
+
+fn check_backend_archive_mode(requested_backend: &str, mode: ArchiveMode) -> eyre::Result<()> {
+    if requested_backend == "ethrexdb" && mode == ArchiveMode::Full {
+        return Err(eyre::eyre!(
+            "--archive.mode full is not supported with --storage-backend ethrexdb: use \
+             --archive.mode sparse (for full historical proofs on EthrexDB v6) or \
+             --archive.mode plain"
+        ));
+    }
+    Ok(())
+}
+
+/// Opens (or creates) the archive at `path` in the mode and trie stride the options ask for.
+fn open_archive_store(opts: &Options, path: &Path) -> eyre::Result<RocksDbArchiveStore> {
+    RocksDbArchiveStore::open_with_options(
+        path,
+        opts.archive_mode,
+        archive_block_cache_size(),
+        opts.archive_trie_stride,
+    )
+    .map_err(|error| eyre::eyre!("Failed to open the archive at {}: {error}", path.display()))
+}
+
+/// Samples the archive's coverage, size and RocksDB internals into its Prometheus gauges
+/// (`ethrex_archive_*`), at once and then on the main database collector's interval (see
+/// `spawn_rocksdb_metrics_collector`). Spawned beside that collector when metrics are on.
+pub fn spawn_archive_metrics_collector(
+    archive: Arc<RocksDbArchiveStore>,
+    store: Store,
+    tracker: &TaskTracker,
+    cancel_token: CancellationToken,
+) {
+    tracker.spawn(async move {
+        loop {
+            // RocksDB property reads, kept off the async runtime like the main collector's.
+            let sampled = {
+                let archive = archive.clone();
+                let store = store.clone();
+                tokio::task::spawn_blocking(
+                    move || -> Result<(), ethrex_storage::error::StoreError> {
+                        archive.record_db_metrics()?;
+                        let header =
+                            match ethrex_storage::archive::ArchiveBackend::highest_archived_block(
+                                archive.as_ref(),
+                            )? {
+                                Some(highest) => store.get_block_header(highest)?,
+                                None => None,
+                            }
+                            .unwrap_or_else(|| (*store.get_latest_block_header()).clone());
+                        let fork = store.get_chain_config().fork_for_header(&header);
+                        ethrex_archive::metrics::record_current_fork(&format!("{fork:?}"));
+                        let sync_head = ethrex_p2p::current_sync_head_block();
+                        if sync_head > 0 {
+                            ethrex_archive::metrics::record_sync_target_block(sync_head);
+                        }
+                        Ok(())
+                    },
+                )
+                .await
+            };
+            match sampled {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => warn!("Archive metrics sample failed: {error}"),
+                Err(error) => warn!("Archive metrics sample panicked: {error}"),
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(crate::initializers::DB_METRICS_SAMPLE_INTERVAL) => {}
+                _ = cancel_token.cancelled() => return,
+            }
+        }
+    });
+}
+
+/// The archive's directory: `--archive.datadir`, or `archive` inside the node's data
+/// directory.
+fn archive_path(opts: &Options, datadir: &Path) -> eyre::Result<PathBuf> {
+    match &opts.archive_datadir {
+        Some(path) => Ok(path.clone()),
+        None if is_memory_datadir(datadir) => Err(eyre::eyre!(
+            "--archive with an in-memory data directory needs --archive.datadir"
+        )),
+        None => Ok(datadir.join("archive")),
+    }
+}
+
+/// Waits until flat key-value generation has completed, starting it first when
+/// `start_generation` is set (the caller has not started it). Fails as soon as the generator
+/// stops on an error.
+pub async fn wait_for_flat_key_values(store: &Store, start_generation: bool) -> eyre::Result<()> {
+    if store.is_inline_merkle_v2() {
+        return Ok(());
+    }
+    if start_generation {
+        store.generate_flatkeyvalue()?;
+    }
+    let mut last_report = Instant::now();
+    while !store.flatkeyvalue_fully_generated()? {
+        if last_report.elapsed() >= FLAT_KEY_VALUE_PROGRESS_INTERVAL {
+            info!("Archive mode: waiting for flat key-value generation to complete");
+            last_report = Instant::now();
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Ok(())
+}
+
+/// `ethrex archive`.
+#[derive(Parser)]
+pub struct ArchiveCommand {
+    #[command(subcommand)]
+    pub command: ArchiveSubcommand,
+}
+
+#[derive(Subcommand)]
+pub enum ArchiveSubcommand {
+    /// Import era1 history files into an archive node's database, executing every block
+    /// from genesis (or from the database's head) so the archive holds the state of each.
+    #[command(name = "import-era1")]
+    ImportEra1(ImportEra1Command),
+    /// Show the archive's block range, mode and size on disk.
+    #[command(name = "stats")]
+    Stats(StatsCommand),
+    /// Check sampled archived blocks against their headers: servable state, receipts, and
+    /// account proofs against each block's state root.
+    #[command(name = "verify")]
+    Verify(VerifyCommand),
+    /// Write the state of one block as a checkpoint an era of the chain can start from (see
+    /// `import-era`).
+    #[command(name = "export-checkpoint")]
+    ExportCheckpoint(ExportCheckpointCommand),
+    /// Run one era of the chain from era1 files into a new data directory, with its archive:
+    /// from genesis, or from a checkpoint of the block it starts after, installed only once
+    /// it hashes to that block's state root.
+    #[command(name = "import-era")]
+    ImportEra(ImportEraCommand),
+    /// Assemble, from the data directories of consecutive eras, the data directory of a node
+    /// that ran them all: the last era's state, every era's blocks, and one archive serving
+    /// every block from genesis on.
+    #[command(name = "merge-eras")]
+    MergeEras(MergeErasCommand),
+    /// Run multiple consecutive eras in parallel on a single machine with bounded CPU/RAM
+    /// budgets per worker, then merge and cryptographically verify the assembled archive.
+    #[command(name = "import-parallel")]
+    ImportParallel(ImportParallelCommand),
+    /// Cryptographically verify and prepend a genesis-through-pivot backfill archive onto a
+    /// SnapSynced EthrexDB archive node so it serves every block from genesis onward.
+    #[command(name = "backfill-join")]
+    BackfillJoin(BackfillJoinCommand),
+}
+
+impl ArchiveCommand {
+    pub async fn run(self) -> eyre::Result<()> {
+        match self.command {
+            ArchiveSubcommand::ImportEra1(command) => command.run().await,
+            ArchiveSubcommand::Stats(command) => command.run().await,
+            ArchiveSubcommand::Verify(command) => command.run().await,
+            ArchiveSubcommand::ExportCheckpoint(command) => command.run().await,
+            ArchiveSubcommand::ImportEra(command) => command.run().await,
+            ArchiveSubcommand::MergeEras(command) => command.run().await,
+            ArchiveSubcommand::ImportParallel(command) => command.run().await,
+            ArchiveSubcommand::BackfillJoin(command) => command.run().await,
+        }
+    }
+}
+
+/// `ethrex archive import-era1`.
+#[derive(Parser)]
+pub struct ImportEra1Command {
+    /// Directory of era1 files, named `<network>-<epoch>-<short-root>.era1`.
+    #[arg(value_name = "DIR")]
+    pub dir: PathBuf,
+    /// Stop after this block.
+    #[arg(long = "max-block", value_name = "NUMBER")]
+    pub max_block: Option<u64>,
+    /// File of trusted accumulator roots, one hex root per line in epoch order. Each era1
+    /// file's accumulator must then be its epoch's root, which ties the files to a known
+    /// history before any of their blocks executes.
+    #[arg(long = "era1.accumulators", value_name = "FILE")]
+    pub accumulators: Option<PathBuf>,
+    /// Network, data directory, archive and logging options.
+    #[command(flatten)]
+    pub opts: Options,
+}
+
+impl ImportEra1Command {
+    pub async fn run(self) -> eyre::Result<()> {
+        let (_filter, _guard) = init_tracing(&self.opts);
+        let opts = &self.opts;
+        let network = get_network(opts);
+        let datadir = compute_effective_datadir(&opts.datadir, &network, opts.dev);
+        if is_memory_datadir(&datadir) {
+            return Err(eyre::eyre!(
+                "importing era1 files needs a data directory on disk"
+            ));
+        }
+        // Both databases keep their table files open, as on a node.
+        raise_fd_limit()?;
+        migrate_datadir_if_needed(&opts.datadir, &datadir, &network, opts.no_migrate);
+        init_datadir(&datadir);
+
+        let expected_accumulators = self
+            .accumulators
+            .as_deref()
+            .map(read_accumulators)
+            .transpose()?;
+
+        let (backend_override, requested_backend) = resolve_archive_backend(opts)?;
+        check_backend_archive_mode(requested_backend, opts.archive_mode)?;
+
+        let archive_path = archive_path(opts, &datadir)?;
+        let archive = Arc::new(open_archive_store(opts, &archive_path)?);
+        // An import's commits are large and far below any head: SST files ingested beat the
+        // write-ahead log for them, unless explicitly disabled for memory-constrained hosts.
+        let disable_bulk = std::env::var("ETHREX_ARCHIVE_BULK_INGEST")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "0" | "false" | "FALSE" | "off" | "OFF"));
+        archive.set_bulk_ingest(!disable_bulk);
+        let store_config = StoreConfig {
+            code_cache_size: opts.code_cache_size,
+            archive: Some(archive.clone()),
+            ..opts
+                .rocksdb_block_cache_size
+                .map(StoreConfig::with_rocksdb_block_cache_size)
+                .unwrap_or_default()
+        };
+        let store = init_store_with_config_and_backend(
+            &datadir,
+            network.get_genesis()?,
+            store_config,
+            backend_override,
+        )
+        .await
+        .map_err(|error| eyre::eyre!("Failed to open the database: {error}"))?;
+        wait_for_flat_key_values(&store, true).await?;
+        let blockchain = init_blockchain(
+            store.clone(),
+            BlockchainOptions {
+                r#type: BlockchainType::L1,
+                ..Default::default()
+            },
+        );
+        // The state of the blocks above the disk edge was left in memory by the last run.
+        regenerate_head_state(&store, &blockchain).await?;
+
+        let options = Era1ImportOptions {
+            // Files of a public network carry its name; a custom genesis names its own.
+            network: matches!(network, Network::PublicNetwork(_)).then(|| network.to_string()),
+            max_block: self.max_block,
+            expected_accumulators,
+        };
+        info!(
+            dir = %self.dir.display(),
+            datadir = %datadir.display(),
+            archive = %archive_path.display(),
+            mode = %archive.mode(),
+            "Importing era1 files"
+        );
+        let cancel = CancellationToken::new();
+        let ctrl_c = {
+            let cancel = cancel.clone();
+            tokio::spawn(async move {
+                if tokio::signal::ctrl_c().await.is_ok() {
+                    info!("Stopping the import after the current block");
+                    cancel.cancel();
+                }
+            })
+        };
+        let result = import_era1_dir(
+            &store,
+            &blockchain,
+            &self.dir,
+            &options,
+            Some(&archive),
+            &cancel,
+        )
+        .await;
+        ctrl_c.abort();
+        // Flush what was imported, the head included, whether or not the import failed.
+        let shutdown = store.shutdown().await;
+        let summary = result?;
+        shutdown?;
+        println!(
+            "{} blocks imported from {} era1 files; head {}{}",
+            summary.blocks_imported,
+            summary.files_checked,
+            summary.head,
+            if summary.interrupted {
+                " (interrupted: run again to resume)"
+            } else {
+                ""
+            }
+        );
+        Ok(())
+    }
+}
+
+/// `ethrex archive export-checkpoint`.
+#[derive(Parser)]
+pub struct ExportCheckpointCommand {
+    /// The block whose state to write: the head, or a block the archive holds. Blocks the
+    /// flat key-values on disk or the archive's flat history give are read in one pass over
+    /// them; any other needs the archive to keep trie nodes.
+    #[arg(long = "block", value_name = "NUMBER")]
+    pub block: u64,
+    /// Directory to write the checkpoint into.
+    #[arg(long = "out", value_name = "DIR")]
+    pub out: PathBuf,
+    /// Network, data directory, archive and logging options.
+    #[command(flatten)]
+    pub opts: Options,
+}
+
+impl ExportCheckpointCommand {
+    pub async fn run(self) -> eyre::Result<()> {
+        let (_filter, _guard) = init_tracing(&self.opts);
+        let (store, archive) = open_era_datadir(&self.opts).await?;
+        let body =
+            export_checkpoint_with_archive(&store, archive.as_deref(), self.block, &self.out)
+                .map(|manifest| {
+                    println!(
+                        "checkpoint of block {} ({:#x}, state {:#x}) in {}: {} accounts, {} slots, \
+                     {} codes",
+                        manifest.block_number,
+                        manifest.block_hash,
+                        manifest.state_root,
+                        self.out.display(),
+                        manifest.account_count,
+                        manifest.storage_count,
+                        manifest.code_count
+                    );
+                })
+                .map_err(|error| eyre::eyre!("Failed to export the checkpoint: {error}"));
+        with_shutdown(&store, body).await
+    }
+}
+
+/// `ethrex archive import-era`.
+#[derive(Parser)]
+pub struct ImportEraCommand {
+    /// Directory of era1 files, named `<network>-<epoch>-<short-root>.era1`: the era's blocks,
+    /// up to the last block the files hold when `--blocks-file`, `--erae-dir`, or
+    /// `--source-datadir` gives the blocks after it.
+    #[arg(long = "era1-dir", value_name = "DIR")]
+    pub era1_dir: Option<PathBuf>,
+    /// Directory of `.erae` history files (`<network>-<epoch>-<short-id>.erae`), supporting both
+    /// pre-Merge and post-Merge execution blocks with O(1) component-index seeks.
+    #[arg(
+        long = "erae-dir",
+        value_name = "DIR",
+        conflicts_with_all = ["blocks_file", "source_datadir"]
+    )]
+    pub erae_dir: Option<PathBuf>,
+    /// File of RLP-encoded blocks back to back, as `ethrex export` writes them, or a directory
+    /// of such `.rlp` files read in the order of their names: the era's blocks, or with
+    /// `--era1-dir` those after the last block the era1 files hold.
+    #[arg(
+        long = "blocks-file",
+        value_name = "PATH",
+        conflicts_with = "source_datadir"
+    )]
+    pub blocks_file: Option<PathBuf>,
+    /// Data directory of another node, which must not be running: its canonical blocks are
+    /// the era's blocks, or with `--era1-dir` those after the last block the era1 files hold.
+    #[arg(long = "source-datadir", value_name = "DIR")]
+    pub source_datadir: Option<PathBuf>,
+    /// The hash the era's last block must have, from a source trusted for it (a finalized
+    /// block's hash, say). Every block the era runs must be the child of the one before it,
+    /// from its start block on, so this ties all of them to that chain; the era ends without
+    /// its manifest when its last block has another hash.
+    #[arg(long = "expected-end-hash", value_name = "HASH", value_parser = parse_block_hash)]
+    pub expected_end_hash: Option<H256>,
+    /// The block the era starts after: 0 to start at genesis.
+    #[arg(long = "from", value_name = "NUMBER")]
+    pub from: u64,
+    /// The era's last block.
+    #[arg(long = "to", value_name = "NUMBER")]
+    pub to: u64,
+    /// Checkpoint of block `--from` (see `export-checkpoint`); required unless `--from` is 0.
+    #[arg(long = "checkpoint", value_name = "DIR")]
+    pub checkpoint: Option<PathBuf>,
+    /// File of trusted accumulator roots, one hex root per line in epoch order: each era1
+    /// file read, the one holding the era's start block included, must carry its epoch's.
+    #[arg(long = "era1.accumulators", value_name = "FILE")]
+    pub accumulators: Option<PathBuf>,
+    /// Network, data directory, archive and logging options.
+    #[command(flatten)]
+    pub opts: Options,
+}
+
+/// Parses a 32-byte block hash written in hex, with or without `0x`.
+fn parse_block_hash(text: &str) -> Result<H256, String> {
+    let digits = text.strip_prefix("0x").unwrap_or(text);
+    let bytes = hex::decode(digits).map_err(|error| format!("not a hex hash: {error}"))?;
+    if bytes.len() != 32 {
+        return Err(format!("a block hash is 32 bytes, not {}", bytes.len()));
+    }
+    Ok(H256::from_slice(&bytes))
+}
+
+impl ImportEraCommand {
+    pub async fn run(self) -> eyre::Result<()> {
+        let (_filter, _guard) = init_tracing(&self.opts);
+        let opts = &self.opts;
+        let network = get_network(opts);
+        let datadir = compute_effective_datadir(&opts.datadir, &network, opts.dev);
+        if is_memory_datadir(&datadir) {
+            return Err(eyre::eyre!("an era runs into a data directory on disk"));
+        }
+        if self.era1_dir.is_none()
+            && self.erae_dir.is_none()
+            && self.blocks_file.is_none()
+            && self.source_datadir.is_none()
+        {
+            return Err(eyre::eyre!(
+                "an era needs its blocks: give --era1-dir, --erae-dir, --blocks-file or --source-datadir"
+            ));
+        }
+        if self.erae_dir.is_some() && self.expected_end_hash.is_none() {
+            return Err(eyre::eyre!(
+                "--erae-dir requires --expected-end-hash to anchor post-Merge history to a trusted canonical chain"
+            ));
+        }
+        if std::env::var_os("ETHREX_EXIT_ON_STDIN_EOF").is_some() {
+            // When launched by `import-parallel`, exit promptly if the parent orchestrator is
+            // terminated (including SIGKILL), closing the inherited stdin pipe.
+            std::thread::Builder::new()
+                .name("ethrex-parent-watch".to_string())
+                .spawn(|| {
+                    use std::io::Read;
+                    let mut stdin = std::io::stdin().lock();
+                    let mut buf = [0u8; 16];
+                    loop {
+                        match stdin.read(&mut buf) {
+                            Ok(0) | Err(_) => std::process::exit(130),
+                            Ok(_) => {}
+                        }
+                    }
+                })
+                .map_err(|e| eyre::eyre!("failed to start parent-lifetime watcher: {e}"))?;
+        }
+        if let Some(source) = &self.source_datadir
+            && (is_memory_datadir(source) || source == &datadir)
+        {
+            return Err(eyre::eyre!(
+                "--source-datadir must be another node's data directory on disk"
+            ));
+        }
+        // A finished era of these blocks has nothing left to run.
+        if datadir.join(ERA_DONE_FILE).exists() {
+            let done = EraDoneManifest::read(&datadir)
+                .map_err(|error| eyre::eyre!("Failed to read the era's manifest: {error}"))?;
+            if (done.start_block, done.end_block) != (self.from, self.to) {
+                return Err(eyre::eyre!(
+                    "{} holds the finished era of the blocks after {} to {}",
+                    datadir.display(),
+                    done.start_block,
+                    done.end_block
+                ));
+            }
+            if let Some(expected) = self.expected_end_hash
+                && expected != done.end_block_hash
+            {
+                return Err(eyre::eyre!(
+                    "the finished era's last block is {:#x}, not the expected {expected:#x}",
+                    done.end_block_hash
+                ));
+            }
+            println!(
+                "the era after block {} through block {} is done already: state {:#x} at block \
+                 {} ({:#x})",
+                done.start_block,
+                done.end_block,
+                done.end_state_root,
+                done.end_block,
+                done.end_block_hash
+            );
+            return Ok(());
+        }
+        // An era that started records where; a database without that record is someone
+        // else's, which an era from a checkpoint must not run into.
+        let started = EraStartRecord::read(&datadir)
+            .map_err(|error| eyre::eyre!("Failed to read the era's start: {error}"))?;
+        if self.from > 0 && has_valid_db(&datadir) && started.is_none() {
+            return Err(eyre::eyre!(
+                "an era from a checkpoint runs into a new data directory, and {} holds one",
+                datadir.display()
+            ));
+        }
+        raise_fd_limit()?;
+        init_datadir(&datadir);
+        let expected_accumulators = self
+            .accumulators
+            .as_deref()
+            .map(read_accumulators)
+            .transpose()?;
+
+        let (backend_override, requested_backend) = resolve_archive_backend(opts)?;
+        check_backend_archive_mode(requested_backend, opts.archive_mode)?;
+
+        let archive_path = archive_path(opts, &datadir)?;
+        let archive = Arc::new(open_archive_store(opts, &archive_path)?);
+        let disable_bulk = std::env::var("ETHREX_ARCHIVE_BULK_INGEST")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "0" | "false" | "FALSE" | "off" | "OFF"));
+        archive.set_bulk_ingest(!disable_bulk);
+        let store_config = StoreConfig {
+            code_cache_size: opts.code_cache_size,
+            archive: Some(archive.clone()),
+            ..opts
+                .rocksdb_block_cache_size
+                .map(StoreConfig::with_rocksdb_block_cache_size)
+                .unwrap_or_default()
+        };
+        let genesis = network.get_genesis()?;
+        // Whether a database with a chain is there to resume: its head is then anchored to
+        // what is on disk, and the state of its blocks above the disk edge executed again.
+        let mut resumed = false;
+        let store = if self.from == 0 {
+            let store = init_store_with_config_and_backend(
+                &datadir,
+                genesis,
+                store_config,
+                backend_override,
+            )
+            .await
+            .map_err(|error| eyre::eyre!("Failed to open the database: {error}"))?;
+            wait_for_flat_key_values(&store, true).await?;
+            resumed = true;
+            store
+        } else {
+            // The checkpoint brings the state and the head: the database starts empty, with
+            // only the network's chain configuration, unless a stopped run of this era left
+            // its chain there.
+            let mut store = open_store_with_backend(&datadir, backend_override, store_config)
+                .map_err(|error| eyre::eyre!("Failed to open the database: {error}"))?;
+            store.set_chain_config(&genesis.config).await?;
+            if started.is_some() {
+                match store.load_initial_state().await {
+                    Ok(()) => resumed = true,
+                    Err(StoreError::MissingLatestBlockNumber) => {}
+                    Err(error) => {
+                        return Err(eyre::eyre!("Failed to load the era's database: {error}"));
+                    }
+                }
+            }
+            store
+        };
+        let blockchain = init_blockchain(
+            store.clone(),
+            BlockchainOptions {
+                r#type: BlockchainType::L1,
+                ..Default::default()
+            },
+        );
+        if resumed {
+            regenerate_head_state(&store, &blockchain).await?;
+        }
+
+        let mut source = self.block_source(&network, expected_accumulators).await?;
+        let options = EraOptions {
+            from: self.from,
+            to: self.to,
+            checkpoint: self.checkpoint.clone(),
+            expected_end_block_hash: self.expected_end_hash,
+        };
+        info!(
+            era1_dir = ?self.era1_dir,
+            blocks_file = ?self.blocks_file,
+            source_datadir = ?self.source_datadir,
+            datadir = %datadir.display(),
+            from = self.from,
+            to = self.to,
+            resuming = started.is_some(),
+            mode = %archive.mode(),
+            "Running an era"
+        );
+        let cancel = CancellationToken::new();
+        let ctrl_c = {
+            let cancel = cancel.clone();
+            tokio::spawn(async move {
+                if tokio::signal::ctrl_c().await.is_ok() {
+                    info!("Stopping the era after the current blocks; run it again to resume");
+                    cancel.cancel();
+                }
+            })
+        };
+        let result = import_era_from_source(
+            &store,
+            &blockchain,
+            source.as_mut(),
+            &options,
+            Some(&archive),
+            &datadir,
+            &cancel,
+        )
+        .await;
+        ctrl_c.abort();
+        drop(source);
+        let shutdown = store.shutdown().await;
+        let manifest = result.map_err(|error| eyre::eyre!("The era failed: {error}"))?;
+        shutdown?;
+        println!(
+            "era after block {} through block {} done: state {:#x} at block {} ({:#x})",
+            manifest.start_block,
+            manifest.end_block,
+            manifest.end_state_root,
+            manifest.end_block,
+            manifest.end_block_hash
+        );
+        Ok(())
+    }
+
+    /// The era's blocks: the era1 files, the block files or the other node's database, or the
+    /// era1 files up to the last block they hold and the other source after it.
+    async fn block_source(
+        &self,
+        network: &Network,
+        expected_accumulators: Option<Vec<H256>>,
+    ) -> eyre::Result<Box<dyn BlockSource>> {
+        let era1 = self
+            .era1_dir
+            .as_ref()
+            .map(|dir| {
+                Era1BlockSource::new(
+                    dir,
+                    Era1ImportOptions {
+                        // Files of a public network carry its name; a custom genesis names its
+                        // own.
+                        network: matches!(network, Network::PublicNetwork(_))
+                            .then(|| network.to_string()),
+                        max_block: Some(self.to),
+                        expected_accumulators,
+                    },
+                )
+            })
+            .transpose()
+            .map_err(|error| eyre::eyre!("Failed to read the era1 files: {error}"))?;
+        let other: Option<Box<dyn BlockSource>> =
+            match (&self.erae_dir, &self.blocks_file, &self.source_datadir) {
+                (Some(dir), _, _) => {
+                    let net =
+                        matches!(network, Network::PublicNetwork(_)).then(|| network.to_string());
+                    let src = EraEBlockSource::new(dir, net.as_deref()).map_err(|error| {
+                        eyre::eyre!("Failed to read .erae files in {}: {error}", dir.display())
+                    })?;
+                    Some(Box::new(src))
+                }
+                (None, Some(path), _) => {
+                    Some(Box::new(RlpBlockFileSource::new(path).map_err(
+                        |error| eyre::eyre!("Failed to read {}: {error}", path.display()),
+                    )?))
+                }
+                (None, None, Some(dir)) => {
+                    let (backend_override, _) = resolve_archive_backend(&self.opts)?;
+                    let source = load_store_with_config_and_backend(
+                        dir,
+                        StoreConfig::default(),
+                        backend_override,
+                    )
+                    .await
+                    .map_err(|error| {
+                        eyre::eyre!(
+                            "Failed to open the source database at {} (it must not be running): \
+                         {error}",
+                            dir.display()
+                        )
+                    })?;
+                    Some(Box::new(StoreBlockSource::new(source)))
+                }
+                (None, None, None) => None,
+            };
+        match (era1, other) {
+            (Some(mut era1), Some(other)) => {
+                // The era1 files end where history files end, at the Merge on a public
+                // network: the other source gives the blocks after their last one.
+                let split = era1
+                    .last_block()
+                    .map_err(|error| eyre::eyre!("Failed to read the era1 files: {error}"))?;
+                info!(
+                    split,
+                    "Blocks up to {split} from the era1 files, and after it from the other source"
+                );
+                Ok(Box::new(CompositeBlockSource::new(
+                    Box::new(era1),
+                    split,
+                    other,
+                )))
+            }
+            (Some(era1), None) => Ok(Box::new(era1)),
+            (None, Some(other)) => Ok(other),
+            (None, None) => Err(eyre::eyre!(
+                "an era needs its blocks: give --era1-dir, --erae-dir, --blocks-file or --source-datadir"
+            )),
+        }
+    }
+}
+
+/// `ethrex archive merge-eras`.
+#[derive(Parser)]
+pub struct MergeErasCommand {
+    /// The eras' data directories, oldest first: the first runs from genesis, and each next
+    /// one from the block the one before it ends at (see `import-era`).
+    #[arg(long = "eras", value_name = "DIR", num_args = 2.., required = true)]
+    pub eras: Vec<PathBuf>,
+    /// The data directory to assemble; must not exist yet.
+    #[arg(long = "out-datadir", value_name = "DIR")]
+    pub out_datadir: PathBuf,
+    /// Low-disk-overhead consuming merge for EthrexDB v6 eras on the same filesystem: moves the
+    /// newest era into a fenced staging directory (avoiding copying `ethrexdb.dat` and
+    /// `ethrexdb.code`) and prepends older eras newest-to-oldest, deleting each source era only
+    /// after its history and archive records are durably committed and verified.
+    #[arg(long = "consume-eras", action = ArgAction::SetTrue)]
+    pub consume_eras: bool,
+    /// Logging and database options.
+    #[command(flatten)]
+    pub opts: Options,
+}
+
+impl MergeErasCommand {
+    pub async fn run(self) -> eyre::Result<()> {
+        let (_filter, _guard) = init_tracing(&self.opts);
+        raise_fd_limit()?;
+        let eras: Vec<EraDirs> = self
+            .eras
+            .iter()
+            .map(|dir| EraDirs::of_datadir(dir))
+            .collect();
+        let out = EraDirs::of_datadir(&self.out_datadir);
+        let (backend_override, _) = resolve_archive_backend(&self.opts)?;
+        let block_cache = self.opts.rocksdb_block_cache_size;
+        let open = |path: &Path| {
+            open_store_with_backend(
+                path,
+                backend_override,
+                block_cache
+                    .map(StoreConfig::with_rocksdb_block_cache_size)
+                    .unwrap_or_default(),
+            )
+        };
+        let report = if self.consume_eras {
+            merge_eras_consuming(&eras, &out, open).await
+        } else {
+            merge_eras(&eras, &out, open).await
+        }
+        .map_err(|error| eyre::eyre!("Failed to merge the eras: {error}"))?;
+        println!(
+            "{} eras merged into {}: blocks {}..={}, {} archive records and {} blocks, codes and \
+             trie nodes copied",
+            report.eras_merged,
+            self.out_datadir.display(),
+            report.lowest_block,
+            report.highest_block,
+            report.archive_entries_merged,
+            report.main_entries_merged
+        );
+        Ok(())
+    }
+}
+
+/// One era partition specification passed to `ethrex archive import-parallel --era`:
+/// `<from>:<to>:<expected_end_hash>` (when `from == 0`) or
+/// `<from>:<to>:<expected_end_hash>:<checkpoint_dir>` (when `from > 0`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EraSpec {
+    pub from: u64,
+    pub to: u64,
+    pub expected_end_hash: H256,
+    pub checkpoint: Option<PathBuf>,
+}
+
+fn parse_era_spec(text: &str) -> Result<EraSpec, String> {
+    let mut parts = text.splitn(4, ':');
+    let from_str = parts
+        .next()
+        .ok_or_else(|| "missing <from> in --era spec".to_string())?;
+    let to_str = parts
+        .next()
+        .ok_or_else(|| "missing <to> in --era spec".to_string())?;
+    let hash_str = parts
+        .next()
+        .ok_or_else(|| "missing <expected_end_hash> in --era spec".to_string())?;
+    let checkpoint = parts.next().filter(|s| !s.is_empty()).map(PathBuf::from);
+    let from = from_str
+        .parse::<u64>()
+        .map_err(|e| format!("invalid <from> block '{from_str}': {e}"))?;
+    let to = to_str
+        .parse::<u64>()
+        .map_err(|e| format!("invalid <to> block '{to_str}': {e}"))?;
+    if to <= from {
+        return Err(format!("era end {to} must be greater than start {from}"));
+    }
+    let expected_end_hash = parse_block_hash(hash_str)?;
+    if from == 0 && checkpoint.is_some() {
+        return Err("genesis era (from=0) must not specify a checkpoint directory".to_string());
+    }
+    if from > 0 && checkpoint.is_none() {
+        return Err(format!(
+            "non-genesis era (from={from}) requires :<checkpoint_dir> in --era spec"
+        ));
+    }
+    Ok(EraSpec {
+        from,
+        to,
+        expected_end_hash,
+        checkpoint,
+    })
+}
+
+/// `ethrex archive import-parallel`.
+///
+/// Orchestrates multiple consecutive `ethrex archive import-era` workers on a single machine
+/// with explicit per-worker CPU and RAM caps, then merges and cryptographically verifies the
+/// resulting archive. Every era requires an independently trusted `--era ...:<expected_end_hash>`
+/// anchor and (for non-genesis eras) a verified state checkpoint directory.
+#[derive(Parser)]
+pub struct ImportParallelCommand {
+    /// Era specifications, oldest first: `<from>:<to>:<expected_end_hash>` for genesis (`from=0`)
+    /// and `<from>:<to>:<expected_end_hash>:<checkpoint_dir>` for each subsequent era.
+    #[arg(
+        long = "era",
+        value_name = "FROM:TO:END_HASH[:CHECKPOINT]",
+        value_parser = parse_era_spec,
+        required = true,
+        action = ArgAction::Append,
+        num_args = 1..
+    )]
+    pub eras: Vec<EraSpec>,
+    /// Working directory holding isolated per-era datadirs (`era-0`, `era-1`, ...).
+    #[arg(long = "work-dir", value_name = "DIR")]
+    pub work_dir: PathBuf,
+    /// Final merged node data directory (must not exist yet).
+    #[arg(long = "out-datadir", value_name = "DIR")]
+    pub out_datadir: PathBuf,
+    /// Directory of `.era1` files.
+    #[arg(long = "era1-dir", value_name = "DIR")]
+    pub era1_dir: Option<PathBuf>,
+    /// Directory of `.erae` files (pre-Merge and post-Merge).
+    #[arg(
+        long = "erae-dir",
+        value_name = "DIR",
+        conflicts_with_all = ["blocks_file", "source_datadir"]
+    )]
+    pub erae_dir: Option<PathBuf>,
+    /// RLP block file or directory of `.rlp` files.
+    #[arg(
+        long = "blocks-file",
+        value_name = "PATH",
+        conflicts_with = "source_datadir"
+    )]
+    pub blocks_file: Option<PathBuf>,
+    /// Another stopped node's data directory holding canonical blocks.
+    #[arg(long = "source-datadir", value_name = "DIR")]
+    pub source_datadir: Option<PathBuf>,
+    /// Trusted era1 accumulator roots file.
+    #[arg(long = "era1.accumulators", value_name = "FILE")]
+    pub accumulators: Option<PathBuf>,
+    /// Maximum concurrent era worker processes (defaults to 2 for single-machine safety).
+    #[arg(long = "workers", value_name = "COUNT", default_value_t = 2)]
+    pub workers: usize,
+    /// Per-worker EthrexDB state cache budget in bytes (defaults to 4 GiB when workers >= 2).
+    #[arg(long = "ethrexdb-cache-bytes", value_name = "BYTES")]
+    pub ethrexdb_cache_bytes: Option<u64>,
+    /// Per-worker Rayon & EthrexDB CPU worker thread cap.
+    #[arg(long = "cpu-workers", value_name = "THREADS")]
+    pub cpu_workers: Option<usize>,
+    /// Blocks per import pipeline batch (defaults to 1024 to amortize EthrexDB v6 checkpoints).
+    #[arg(long = "batch-size", value_name = "BLOCKS", default_value_t = 1024)]
+    pub batch_size: usize,
+    /// Use low-disk-overhead consuming merge (`--consume-eras`) on EthrexDB v6.
+    #[arg(long = "consume-eras", action = ArgAction::SetTrue)]
+    pub consume_eras: bool,
+    /// Number of sampled blocks to cryptographically verify after merge (0 = every block).
+    #[arg(long = "verify-sample", value_name = "COUNT", default_value_t = DEFAULT_VERIFY_SAMPLE)]
+    pub verify_sample: u64,
+    /// Skip post-merge `archive verify`.
+    #[arg(long = "skip-verify", action = ArgAction::SetTrue)]
+    pub skip_verify: bool,
+    /// Network, storage backend, archive mode, stride, cache, and logging options.
+    #[command(flatten)]
+    pub opts: Options,
+}
+
+impl ImportParallelCommand {
+    pub async fn run(self) -> eyre::Result<()> {
+        let (_filter, _guard) = init_tracing(&self.opts);
+        if self.era1_dir.is_none()
+            && self.erae_dir.is_none()
+            && self.blocks_file.is_none()
+            && self.source_datadir.is_none()
+        {
+            return Err(eyre::eyre!(
+                "import-parallel needs a block source: give --era1-dir, --erae-dir, --blocks-file or --source-datadir"
+            ));
+        }
+        if self.eras.len() < 2 {
+            return Err(eyre::eyre!(
+                "import-parallel requires at least 2 contiguous --era specifications"
+            ));
+        }
+        let network = get_network(&self.opts);
+        let (backend_override, requested_backend) = resolve_archive_backend(&self.opts)?;
+        check_backend_archive_mode(requested_backend, self.opts.archive_mode)?;
+        let final_effective_out =
+            compute_effective_datadir(&self.out_datadir, &network, self.opts.dev);
+        let resuming_post_publish =
+            self.consume_eras && final_effective_out.join(CONSUME_MERGE_STATE_FILE).exists();
+        if final_effective_out.exists() && !resuming_post_publish {
+            return Err(eyre::eyre!(
+                "output datadir {} already exists",
+                final_effective_out.display()
+            ));
+        }
+
+        // Validate contiguous era partition, stride alignment, and checkpoint manifests BEFORE
+        // spawning any worker.
+        if self.eras[0].from != 0 {
+            return Err(eyre::eyre!(
+                "first --era must start at block 0 (genesis), got {}",
+                self.eras[0].from
+            ));
+        }
+        let stride = (self.opts.archive_mode == ArchiveMode::Sparse).then_some(
+            self.opts
+                .archive_trie_stride
+                .unwrap_or(ethrex_archive::DEFAULT_TRIE_CHECKPOINT_STRIDE),
+        );
+        for (idx, era) in self.eras.iter().enumerate() {
+            if idx > 0 {
+                let prev = &self.eras[idx - 1];
+                if era.from != prev.to {
+                    return Err(eyre::eyre!(
+                        "era {idx} starts at {}, expected previous era end {}",
+                        era.from,
+                        prev.to
+                    ));
+                }
+                if let Some(s) = stride
+                    && s > 0
+                    && !era.from.is_multiple_of(s)
+                {
+                    return Err(eyre::eyre!(
+                        "sparse archive era {idx} start {} must be a multiple of trie stride {s}",
+                        era.from
+                    ));
+                }
+                let ckpt_dir = era.checkpoint.as_ref().ok_or_else(|| {
+                    eyre::eyre!("non-genesis era {idx} requires a checkpoint directory")
+                })?;
+                let ckpt_manifest = ethrex_archive::era_parallel::CheckpointManifest::read(
+                    ckpt_dir,
+                )
+                .map_err(|e| {
+                    eyre::eyre!(
+                        "failed to read checkpoint manifest in {}: {e}",
+                        ckpt_dir.display()
+                    )
+                })?;
+                if ckpt_manifest.block_number != era.from
+                    || ckpt_manifest.block_hash != prev.expected_end_hash
+                {
+                    return Err(eyre::eyre!(
+                        "checkpoint in {} is for block {} ({:#x}), expected block {} ({:#x})",
+                        ckpt_dir.display(),
+                        ckpt_manifest.block_number,
+                        ckpt_manifest.block_hash,
+                        era.from,
+                        prev.expected_end_hash
+                    ));
+                }
+            }
+        }
+
+        std::fs::create_dir_all(&self.work_dir).map_err(|e| {
+            eyre::eyre!(
+                "failed to create work directory {}: {e}",
+                self.work_dir.display()
+            )
+        })?;
+
+        let concurrency = self.workers.clamp(1, self.eras.len());
+        if self.source_datadir.is_some() && concurrency > 1 {
+            return Err(eyre::eyre!(
+                "--source-datadir opens a writable database handle and cannot be shared across \
+                 {concurrency} concurrent workers; pass --workers 1 or use --era1-dir/--erae-dir/--blocks-file"
+            ));
+        }
+        let avail_cpus = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(4);
+        let worker_threads = self
+            .cpu_workers
+            .unwrap_or_else(|| (avail_cpus / concurrency).clamp(2, 4));
+        let worker_ethrexdb_cache = self.ethrexdb_cache_bytes.unwrap_or_else(|| {
+            if concurrency >= 2 {
+                4 * 1024 * 1024 * 1024
+            } else {
+                8 * 1024 * 1024 * 1024
+            }
+        });
+        let worker_code_cache = self
+            .opts
+            .code_cache_size
+            .unwrap_or(512 * 1024 * 1024)
+            .min(512 * 1024 * 1024);
+        let worker_rocks_cache = self
+            .opts
+            .rocksdb_block_cache_size
+            .unwrap_or(512 * 1024 * 1024);
+
+        let exe = std::env::current_exe()
+            .map_err(|e| eyre::eyre!("failed to locate current ethrex executable: {e}"))?;
+        let total_start = Instant::now();
+        let exec_start = Instant::now();
+        info!(
+            eras = self.eras.len(),
+            workers = concurrency,
+            worker_threads,
+            worker_ethrexdb_cache_mib = worker_ethrexdb_cache / (1024 * 1024),
+            backend = requested_backend,
+            mode = %self.opts.archive_mode,
+            consume_eras = self.consume_eras,
+            "Starting parallel era archive import"
+        );
+
+        let worker_batch_size = self.batch_size.clamp(64, 4096);
+        let bootstrap_lock_path = self.work_dir.join(".bootstrap.lock");
+        let resuming_consume_merge =
+            self.consume_eras && has_pending_consume_merge(&final_effective_out);
+        let mut worker_times = Vec::with_capacity(self.eras.len());
+        let exec_elapsed = if resuming_consume_merge {
+            info!(
+                out = %final_effective_out.display(),
+                "Detected interrupted consuming merge staging journal; skipping era workers and resuming merge"
+            );
+            Duration::ZERO
+        } else {
+            let cpu_masks = detect_disjoint_cpu_masks(concurrency);
+            let (slot_tx, slot_rx) = tokio::sync::mpsc::channel::<usize>(concurrency);
+            for slot in 0..concurrency {
+                let _ = slot_tx.try_send(slot);
+            }
+            let slot_rx = Arc::new(tokio::sync::Mutex::new(slot_rx));
+            let cancel = CancellationToken::new();
+            let ctrl_c = {
+                let cancel = cancel.clone();
+                tokio::spawn(async move {
+                    if tokio::signal::ctrl_c().await.is_ok() {
+                        warn!("Received Ctrl-C; terminating parallel era workers");
+                        cancel.cancel();
+                    }
+                })
+            };
+
+            let mut join_set = tokio::task::JoinSet::new();
+            let network_arg: std::ffi::OsString = match &network {
+                ethrex_config::networks::Network::GenesisPath(path) => {
+                    path.as_os_str().to_os_string()
+                }
+                other => std::ffi::OsString::from(other.to_string()),
+            };
+            let is_dev = self.opts.dev;
+            let explicit_network = self.opts.network.is_some();
+            let archive_mode_str = self.opts.archive_mode.to_string();
+            let log_level_str = self.opts.log_level.to_string();
+            for (idx, era) in self.eras.iter().cloned().enumerate() {
+                let slot_tx = slot_tx.clone();
+                let slot_rx = Arc::clone(&slot_rx);
+                let cpu_masks = cpu_masks.clone();
+                let bootstrap_lock_path = bootstrap_lock_path.clone();
+                let cancel = cancel.clone();
+                let exe = exe.clone();
+                let era_datadir = self.work_dir.join(format!("era-{idx}"));
+                let era1_dir = self.era1_dir.clone();
+                let erae_dir = self.erae_dir.clone();
+                let blocks_file = self.blocks_file.clone();
+                let source_datadir = self.source_datadir.clone();
+                let accumulators = self.accumulators.clone();
+                let network_arg = network_arg.clone();
+                let archive_mode_str = archive_mode_str.clone();
+                let log_level_str = log_level_str.clone();
+                let stride = self.opts.archive_trie_stride;
+                let requested_backend = requested_backend.to_string();
+
+                join_set.spawn(async move {
+                    let worker_slot = tokio::select! {
+                        s = async { slot_rx.lock().await.recv().await } => {
+                            s.ok_or_else(|| eyre::eyre!("worker slot pool closed"))?
+                        }
+                        _ = cancel.cancelled() => return Err(eyre::eyre!("era {idx} cancelled before start")),
+                    };
+                    struct SlotGuard {
+                        slot: usize,
+                        tx: tokio::sync::mpsc::Sender<usize>,
+                    }
+                    impl Drop for SlotGuard {
+                        fn drop(&mut self) {
+                            let _ = self.tx.try_send(self.slot);
+                        }
+                    }
+                    let _slot_guard = SlotGuard {
+                        slot: worker_slot,
+                        tx: slot_tx,
+                    };
+                    let cpu_mask = cpu_masks.get(worker_slot).cloned();
+                    let started = Instant::now();
+                    info!(
+                        era = idx,
+                        slot = worker_slot,
+                        cpu_mask = ?cpu_mask,
+                        from = era.from,
+                        to = era.to,
+                        datadir = %era_datadir.display(),
+                        "Launching era worker"
+                    );
+                    let mut cmd = if let Some(ref mask) = cpu_mask {
+                        let mut c = tokio::process::Command::new("taskset");
+                        c.arg("-c").arg(mask).arg(&exe);
+                        c
+                    } else {
+                        tokio::process::Command::new(&exe)
+                    };
+                    cmd.kill_on_drop(true);
+                    cmd.stdin(std::process::Stdio::piped());
+                    cmd.env("ETHREX_EXIT_ON_STDIN_EOF", "1");
+                    cmd.arg("archive").arg("import-era");
+                    if explicit_network || !is_dev {
+                        cmd.arg("--network").arg(&network_arg);
+                    }
+                    if is_dev {
+                        cmd.arg("--dev");
+                    }
+                    cmd.arg("--datadir")
+                        .arg(&era_datadir)
+                        .arg("--storage-backend")
+                        .arg(&requested_backend)
+                        .arg("--archive.mode")
+                        .arg(&archive_mode_str)
+                        .arg("--from")
+                        .arg(era.from.to_string())
+                        .arg("--to")
+                        .arg(era.to.to_string())
+                        .arg("--expected-end-hash")
+                        .arg(format!("{:#x}", era.expected_end_hash))
+                        .arg("--code-cache-size")
+                        .arg(worker_code_cache.to_string())
+                        .arg("--rocksdb.block-cache-size")
+                        .arg(worker_rocks_cache.to_string())
+                        .arg("--log.level")
+                        .arg(&log_level_str);
+                    if let Some(s) = stride {
+                        cmd.arg("--archive.trie-stride").arg(s.to_string());
+                    }
+                    if let Some(ref ckpt) = era.checkpoint {
+                        cmd.arg("--checkpoint").arg(ckpt);
+                    }
+                    if let Some(ref d) = era1_dir {
+                        cmd.arg("--era1-dir").arg(d);
+                    }
+                    if let Some(ref d) = erae_dir {
+                        cmd.arg("--erae-dir").arg(d);
+                    }
+                    if let Some(ref f) = blocks_file {
+                        cmd.arg("--blocks-file").arg(f);
+                    }
+                    if let Some(ref d) = source_datadir {
+                        cmd.arg("--source-datadir").arg(d);
+                    }
+                    if let Some(ref a) = accumulators {
+                        cmd.arg("--era1.accumulators").arg(a);
+                    }
+
+                    // Explicit per-worker resource caps so parallel processes do not oversubscribe
+                    // CPU cores or OOM host RAM, plus machine-wide bootstrap lock serialization.
+                    cmd.env("RAYON_NUM_THREADS", worker_threads.to_string())
+                        .env("TOKIO_WORKER_THREADS", "2")
+                        .env("ETHREXDB_WORKERS", "2")
+                        .env("ETHREXDB_CPU_WORKERS", worker_threads.to_string())
+                        .env("ETHREXDB_CACHE_BYTES", worker_ethrexdb_cache.to_string())
+                        .env("ETHREXDB_FLAT_CACHE_MIB", "1024")
+                        .env("ETHREX_IMPORT_BATCH_SIZE", worker_batch_size.to_string())
+                        .env("ETHREX_BOOTSTRAP_LOCK_PATH", &bootstrap_lock_path)
+                        .env_remove("ETHREXDB_CODE_SLAB_PATH");
+                    if requested_backend == "ethrexdb"
+                        && std::env::var_os("ETHREXDB_CODE_SLAB").is_none()
+                    {
+                        cmd.env("ETHREXDB_CODE_SLAB", "1");
+                    }
+
+                    let mut child = cmd
+                        .spawn()
+                        .map_err(|e| eyre::eyre!("failed to spawn era {idx} worker: {e}"))?;
+                    // Keep the write end of the child's stdin pipe alive for the entire duration of
+                    // this worker; if the orchestrator dies or cancels, EOF terminates the worker.
+                    let _stdin_guard = child.stdin.take();
+                    let status = tokio::select! {
+                        res = child.wait() => res.map_err(|e| eyre::eyre!("era {idx} wait failed: {e}"))?,
+                        _ = cancel.cancelled() => {
+                            let _ = child.kill().await;
+                            let _ = child.wait().await;
+                            return Err(eyre::eyre!("era {idx} cancelled"));
+                        }
+                    };
+                    if !status.success() {
+                        return Err(eyre::eyre!(
+                            "era {idx} ({}..={}) exited with status {status}",
+                            era.from,
+                            era.to
+                        ));
+                    }
+                    let elapsed = started.elapsed();
+                    info!(
+                        era = idx,
+                        from = era.from,
+                        to = era.to,
+                        elapsed_s = format!("{:.2}", elapsed.as_secs_f64()),
+                        "Era worker completed"
+                    );
+                    Ok::<(usize, Duration), eyre::Error>((idx, elapsed))
+                });
+            }
+
+            while let Some(res) = join_set.join_next().await {
+                match res {
+                    Ok(Ok(done)) => worker_times.push(done),
+                    Ok(Err(err)) => {
+                        cancel.cancel();
+                        while join_set.join_next().await.is_some() {}
+                        ctrl_c.abort();
+                        return Err(err);
+                    }
+                    Err(join_err) => {
+                        cancel.cancel();
+                        while join_set.join_next().await.is_some() {}
+                        ctrl_c.abort();
+                        return Err(eyre::eyre!("era worker task panicked: {join_err}"));
+                    }
+                }
+            }
+            ctrl_c.abort();
+            worker_times.sort_by_key(|(idx, _)| *idx);
+            exec_start.elapsed()
+        };
+
+        // Merge all completed eras into the final datadir.
+        let merge_start = Instant::now();
+        raise_fd_limit()?;
+        let era_dirs: Vec<EraDirs> = (0..self.eras.len())
+            .map(|idx| {
+                let raw = self.work_dir.join(format!("era-{idx}"));
+                let eff = compute_effective_datadir(&raw, &network, self.opts.dev);
+                EraDirs::of_datadir(&eff)
+            })
+            .collect();
+        let out_dirs = EraDirs::of_datadir(&final_effective_out);
+        let block_cache = self.opts.rocksdb_block_cache_size;
+        let open = |path: &Path| {
+            open_store_with_backend(
+                path,
+                backend_override,
+                block_cache
+                    .map(StoreConfig::with_rocksdb_block_cache_size)
+                    .unwrap_or_default(),
+            )
+        };
+        let expected_eras: Vec<(u64, u64, H256)> = self
+            .eras
+            .iter()
+            .map(|e| (e.from, e.to, e.expected_end_hash))
+            .collect();
+        let report = if self.consume_eras {
+            merge_eras_consuming_checked(&era_dirs, &out_dirs, Some(&expected_eras), open).await
+        } else {
+            merge_eras(&era_dirs, &out_dirs, open).await
+        }
+        .map_err(|error| eyre::eyre!("Failed to merge parallel eras: {error}"))?;
+        if self.consume_eras {
+            for idx in 0..self.eras.len() {
+                let raw = self.work_dir.join(format!("era-{idx}"));
+                let _ = std::fs::remove_dir(&raw);
+            }
+            let _ = std::fs::remove_file(&bootstrap_lock_path);
+        }
+        let merge_elapsed = merge_start.elapsed();
+
+        // Post-merge cryptographic verification.
+        let verify_start = Instant::now();
+        if !self.skip_verify {
+            let mut verify_opts = self.opts.clone();
+            verify_opts.datadir = self.out_datadir.clone();
+            let (store, _archive, _) = open_for_inspection(&verify_opts).await?;
+            let verify_res = verify_archive(
+                &store,
+                &VerifyOptions {
+                    from: 0,
+                    to: report.highest_block,
+                    sample: self.verify_sample,
+                    full_trie: false,
+                },
+            )
+            .await;
+            let shutdown = store.shutdown().await;
+            let vreport = verify_res?;
+            shutdown?;
+            if !vreport.is_ok() {
+                return Err(eyre::eyre!(
+                    "post-merge archive verification failed on {} of {} checked blocks",
+                    vreport.failures.len(),
+                    vreport.blocks.len()
+                ));
+            }
+            info!(
+                checked = vreport.blocks.len(),
+                proofs = vreport.proofs_checked,
+                "Post-merge archive verification passed"
+            );
+        }
+        let verify_elapsed = verify_start.elapsed();
+        let total_elapsed = total_start.elapsed();
+
+        println!(
+            "parallel archive complete in {}: blocks {}..={} ({} eras, workers={}) | \
+             exec={:.2}s merge={:.2}s verify={:.2}s total={:.2}s | {} archive records, {} main entries",
+            final_effective_out.display(),
+            report.lowest_block,
+            report.highest_block,
+            report.eras_merged,
+            concurrency,
+            exec_elapsed.as_secs_f64(),
+            merge_elapsed.as_secs_f64(),
+            verify_elapsed.as_secs_f64(),
+            total_elapsed.as_secs_f64(),
+            report.archive_entries_merged,
+            report.main_entries_merged
+        );
+        Ok(())
+    }
+}
+
+/// Partitions physical CPU cores (keeping SMT siblings together) into `workers` disjoint Linux
+/// `taskset -c` masks so parallel era workers do not contend for the same physical execution cores.
+/// Returns an empty vector on non-Linux hosts, when `workers < 2`, when `taskset` is absent, or
+/// when fewer than `workers` physical cores are detected.
+fn detect_disjoint_cpu_masks(workers: usize) -> Vec<String> {
+    if workers < 2 || !cfg!(target_os = "linux") {
+        return Vec::new();
+    }
+    let taskset_ok = std::process::Command::new("taskset")
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !taskset_ok {
+        return Vec::new();
+    }
+    // If `/proc/self/status` cannot be read or parsed (restricted cpuset/container), disable
+    // explicit `taskset` pinning cleanly rather than generating masks with disallowed CPUs.
+    let Some(allowed_cpus) = parse_linux_cpus_allowed() else {
+        return Vec::new();
+    };
+    let mut by_core: std::collections::BTreeMap<(u32, u32), Vec<u32>> =
+        std::collections::BTreeMap::new();
+    let Ok(entries) = std::fs::read_dir("/sys/devices/system/cpu") else {
+        return Vec::new();
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some(cpu_str) = name_str.strip_prefix("cpu") else {
+            continue;
+        };
+        let Ok(cpu_id) = cpu_str.parse::<u32>() else {
+            continue;
+        };
+        if !allowed_cpus.contains(&cpu_id) {
+            continue;
+        }
+        let topo = entry.path().join("topology");
+        let Ok(core_str) = std::fs::read_to_string(topo.join("core_id")) else {
+            continue;
+        };
+        let Ok(core_id) = core_str.trim().parse::<u32>() else {
+            continue;
+        };
+        let pkg_id = std::fs::read_to_string(topo.join("physical_package_id"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(0);
+        by_core.entry((pkg_id, core_id)).or_default().push(cpu_id);
+    }
+    let mut cores: Vec<Vec<u32>> = by_core
+        .into_values()
+        .map(|mut cpus| {
+            cpus.sort_unstable();
+            cpus
+        })
+        .collect();
+    cores.sort_by_key(|cpus| cpus.first().copied().unwrap_or(u32::MAX));
+    partition_physical_cores_to_masks(&cores, workers)
+}
+
+fn parse_linux_cpus_allowed() -> Option<std::collections::HashSet<u32>> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let line = status
+        .lines()
+        .find(|l| l.starts_with("Cpus_allowed_list:"))?;
+    let list = line.split_once(':')?.1.trim();
+    parse_cpu_list(list)
+}
+
+fn parse_cpu_list(list: &str) -> Option<std::collections::HashSet<u32>> {
+    let mut allowed = std::collections::HashSet::new();
+    for part in list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some((a, b)) = part.split_once('-') {
+            let lo: u32 = a.trim().parse().ok()?;
+            let hi: u32 = b.trim().parse().ok()?;
+            if lo > hi {
+                return None;
+            }
+            for cpu in lo..=hi {
+                allowed.insert(cpu);
+            }
+        } else {
+            allowed.insert(part.parse().ok()?);
+        }
+    }
+    (!allowed.is_empty()).then_some(allowed)
+}
+
+fn partition_physical_cores_to_masks(cores: &[Vec<u32>], workers: usize) -> Vec<String> {
+    if workers < 2 || cores.len() < workers {
+        return Vec::new();
+    }
+    let base = cores.len() / workers;
+    let extra = cores.len() % workers;
+    let mut masks = Vec::with_capacity(workers);
+    let mut start = 0usize;
+    for w in 0..workers {
+        let len = base + usize::from(w < extra);
+        let mut cpus: Vec<u32> = cores[start..start + len]
+            .iter()
+            .flat_map(|c| c.iter().copied())
+            .collect();
+        cpus.sort_unstable();
+        let mask = cpus
+            .into_iter()
+            .map(|c| c.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        masks.push(mask);
+        start += len;
+    }
+    masks
+}
+
+/// `ethrex archive backfill-join`.
+#[derive(Parser)]
+pub struct BackfillJoinCommand {
+    /// Data directory holding the verified backfill database and archive covering `0..=pivot`.
+    #[arg(long = "backfill-datadir", value_name = "DIR")]
+    pub backfill_datadir: PathBuf,
+    /// Path to the backfill archive directory if it does not live at `<backfill-datadir>/archive`.
+    #[arg(long = "backfill-archive-dir", value_name = "DIR")]
+    pub backfill_archive_dir: Option<PathBuf>,
+    /// Target SnapSynced node's network, data directory, archive and logging options.
+    #[command(flatten)]
+    pub opts: Options,
+}
+
+impl BackfillJoinCommand {
+    pub async fn run(self) -> eyre::Result<()> {
+        let (_filter, _guard) = init_tracing(&self.opts);
+        let (target_store, target_archive, target_archive_path) =
+            open_for_inspection(&self.opts).await?;
+        let pivot_base = match target_archive.pivot_base()? {
+            Some(base) => base,
+            None => {
+                if target_archive.oldest_archived_block()? == Some(0) {
+                    // Recover ONLY when both markers agree on the same completed join identity:
+                    // - Identity-bound archive marker + matching main-store marker: publish
+                    //   `(earliest=0, tx_index_floor=0)` and clear both markers.
+                    // - Legacy 1-byte `[1u8]` archive marker + main-store marker: independently
+                    //   verify `0..=pivot` history in `target_store` before lowering floors.
+                    // - Single-sided marker (archive-only OR store-only): NEVER lower floors;
+                    //   allow cleanup ONLY if `earliest == 0 && tx_index_floor == Some(0)` are
+                    //   already durably published.
+                    let archive_pending = target_archive.pending_earliest_floor_state()?;
+                    let store_pending = target_store.pending_backfill_join()?;
+                    if archive_pending.is_some() || store_pending.is_some() {
+                        let finish = async {
+                            match (archive_pending, store_pending) {
+                                (
+                                    Some(ethrex_archive::store::PendingEarliestFloor::Bound(arch_id)),
+                                    Some(store_id),
+                                ) => {
+                                    if (arch_id.block_number, arch_id.block_hash, arch_id.state_root)
+                                        != store_id
+                                    {
+                                        return Err(eyre::eyre!(
+                                            "pending backfill-join identity mismatch: archive \
+                                             recorded pivot ({}, {:#x}, {:#x}) but main database \
+                                             recorded ({}, {:#x}, {:#x}); refusing to publish floors",
+                                            arch_id.block_number,
+                                            arch_id.block_hash,
+                                            arch_id.state_root,
+                                            store_id.0,
+                                            store_id.1,
+                                            store_id.2,
+                                        ));
+                                    }
+                                    if target_store.get_block_header(0)?.is_none() {
+                                        return Err(eyre::eyre!(
+                                            "pending backfill-join earliest-floor repair failed: genesis header missing in main database"
+                                        ));
+                                    }
+                                    target_store.publish_backfill_history_bounds(0, 0).await?;
+                                    target_store.flush_all_cfs()?;
+                                    target_archive.clear_pending_earliest_floor()?;
+                                    target_store.clear_pending_backfill_join()?;
+                                }
+                                (
+                                    Some(ethrex_archive::store::PendingEarliestFloor::Legacy),
+                                    Some((pivot_num, pivot_hash, _pivot_root)),
+                                ) => {
+                                    // Independently verify all historical headers, bodies, receipts,
+                                    // and tx locations across `0..=pivot_num` before lowering floors
+                                    // for a legacy 1-byte archive marker.
+                                    target_store
+                                        .verify_history_range_checked(
+                                            0,
+                                            pivot_num,
+                                            pivot_hash,
+                                            None,
+                                            Some(0),
+                                        )
+                                        .await?;
+                                    target_store.publish_backfill_history_bounds(0, 0).await?;
+                                    target_store.flush_all_cfs()?;
+                                    target_archive.clear_pending_earliest_floor()?;
+                                    target_store.clear_pending_backfill_join()?;
+                                }
+                                (Some(_arch_only), None) => {
+                                    let earliest = target_store.get_earliest_block_number().await?;
+                                    let tx_floor = target_store.get_tx_index_floor().await?;
+                                    if earliest != 0 || tx_floor != Some(0) {
+                                        return Err(eyre::eyre!(
+                                            "archive has pending earliest-floor marker without a \
+                                             matching main-database backfill-join fence and floors \
+                                             are not published (earliest={earliest}, tx_index_floor={tx_floor:?}); \
+                                             refusing to lower main-store floors"
+                                        ));
+                                    }
+                                    target_archive.clear_pending_earliest_floor()?;
+                                }
+                                (None, Some(_store_only)) => {
+                                    let earliest = target_store.get_earliest_block_number().await?;
+                                    let tx_floor = target_store.get_tx_index_floor().await?;
+                                    if earliest != 0 || tx_floor != Some(0) {
+                                        return Err(eyre::eyre!(
+                                            "main database has pending backfill-join fence without \
+                                             a matching archive completion record and floors are \
+                                             not published (earliest={earliest}, tx_index_floor={tx_floor:?}); \
+                                             refusing to lower floors for uncopied history"
+                                        ));
+                                    }
+                                    target_store.clear_pending_backfill_join()?;
+                                }
+                                (None, None) => unreachable!(),
+                            }
+                            println!(
+                                "completed pending backfill-join finalization (earliest_block_number=0, tx_index_floor=0) for archive at {}",
+                                target_archive_path.display()
+                            );
+                            Ok(())
+                        }
+                        .await;
+                        return with_shutdown(&target_store, finish).await;
+                    }
+                    let err = eyre::eyre!(
+                        "archive at {} already covers from genesis (block 0)",
+                        target_archive_path.display()
+                    );
+                    return with_shutdown(&target_store, Err(err)).await;
+                }
+                let err = eyre::eyre!(
+                    "archive at {} has no SnapSync pivot base recorded",
+                    target_archive_path.display()
+                );
+                return with_shutdown(&target_store, Err(err)).await;
+            }
+        };
+
+        let bf_archive_path = self
+            .backfill_archive_dir
+            .clone()
+            .unwrap_or_else(|| self.backfill_datadir.join("archive"));
+        if !has_valid_db(&self.backfill_datadir) {
+            return with_shutdown(
+                &target_store,
+                Err(eyre::eyre!(
+                    "no backfill database at {}",
+                    self.backfill_datadir.display()
+                )),
+            )
+            .await;
+        }
+        if !bf_archive_path.is_dir() {
+            return with_shutdown(
+                &target_store,
+                Err(eyre::eyre!(
+                    "no backfill archive at {}",
+                    bf_archive_path.display()
+                )),
+            )
+            .await;
+        }
+
+        let bf_archive = Arc::new(
+            RocksDbArchiveStore::open_existing(&bf_archive_path).map_err(|error| {
+                eyre::eyre!(
+                    "Failed to open backfill archive at {}: {error}",
+                    bf_archive_path.display()
+                )
+            })?,
+        );
+        let (backend_override, _) = resolve_archive_backend(&self.opts)?;
+        let bf_store_config = StoreConfig {
+            archive: Some(bf_archive.clone()),
+            ..self
+                .opts
+                .rocksdb_block_cache_size
+                .map(StoreConfig::with_rocksdb_block_cache_size)
+                .unwrap_or_default()
+        };
+        let bf_store =
+            open_store_with_backend(&self.backfill_datadir, backend_override, bf_store_config)
+                .map_err(|error| {
+                    eyre::eyre!(
+                        "Failed to open backfill database at {}: {error}",
+                        self.backfill_datadir.display()
+                    )
+                })?;
+        let network = get_network(&self.opts);
+        let genesis = network.get_genesis()?;
+
+        let body = async {
+            let mut bf_store = bf_store;
+            bf_store
+                .add_initial_state(genesis)
+                .await
+                .map_err(|error| eyre::eyre!("Failed to load backfill database: {error}"))?;
+
+            // Cryptographically verify the backfill store's durable state matches the live
+            // archive's recorded SnapSync pivot `(block_number, block_hash, state_root)`.
+            let bf_end_state_root = if let Some((bf_num, bf_hash, bf_root)) =
+                bf_store.inline_merkle_v2_durable_head_block()
+            {
+                if bf_num != pivot_base.block_number || bf_hash != pivot_base.block_hash {
+                    return Err(eyre::eyre!(
+                        "backfill durable head is block {bf_num} ({bf_hash:#x}), expected pivot \
+                         block {} ({:#x})",
+                        pivot_base.block_number,
+                        pivot_base.block_hash
+                    ));
+                }
+                bf_root
+            } else {
+                let snap = bf_store.disk_snapshot()?;
+                if snap.edge_block != Some(pivot_base.block_number)
+                    || snap.edge_hash != Some(pivot_base.block_hash)
+                {
+                    return Err(eyre::eyre!(
+                        "backfill disk edge is ({:?}, {:?}), expected pivot block {} ({:#x})",
+                        snap.edge_block,
+                        snap.edge_hash,
+                        pivot_base.block_number,
+                        pivot_base.block_hash
+                    ));
+                }
+                snap.view
+                    .state_root()
+                    .or_else(|| {
+                        bf_store
+                            .get_block_header(pivot_base.block_number)
+                            .ok()
+                            .flatten()
+                            .map(|h| h.state_root)
+                    })
+                    .ok_or_else(|| {
+                        eyre::eyre!(
+                            "backfill database has no header or state_root at pivot block {}",
+                            pivot_base.block_number
+                        )
+                    })?
+            };
+            if bf_end_state_root != pivot_base.state_root {
+                return Err(eyre::eyre!(
+                    "backfill state_root {bf_end_state_root:#x} at pivot block {} does not match \
+                     target pivot state_root {:#x}",
+                    pivot_base.block_number,
+                    pivot_base.state_root
+                ));
+            }
+            // Validate archive compatibility and genesis-through-pivot bounds BEFORE mutating
+            // the target main database.
+            if bf_archive.schema() != target_archive.schema()
+                || bf_archive.mode() != target_archive.mode()
+                || bf_archive.trie_stride() != target_archive.trie_stride()
+            {
+                return Err(eyre::eyre!(
+                    "backfill archive ({}, layout v{}, stride {:?}) does not match target archive \
+                     ({}, layout v{}, stride {:?})",
+                    bf_archive.mode(),
+                    bf_archive.schema().version(),
+                    bf_archive.trie_stride(),
+                    target_archive.mode(),
+                    target_archive.schema().version(),
+                    target_archive.trie_stride(),
+                ));
+            }
+            if bf_archive.oldest_archived_block()? != Some(0)
+                || bf_archive.highest_archived_block()? != Some(pivot_base.block_number)
+            {
+                return Err(eyre::eyre!(
+                    "backfill archive coverage ({:?}..={:?}) must be exactly 0..={}",
+                    bf_archive.oldest_archived_block()?,
+                    bf_archive.highest_archived_block()?,
+                    pivot_base.block_number
+                ));
+            }
+
+            // Cryptographically verify every historical header, parent link, body commitment,
+            // receipt completeness/root, and transaction index entry across `0..=P` BEFORE
+            // writing a single row to the target store or archive.
+            bf_store
+                .verify_history_range(0, pivot_base.block_number, pivot_base.block_hash)
+                .await?;
+
+            // Durably fence live node startup BEFORE mutating the target store or archive so an
+            // interrupted join can never expose partial history or confuse frontier reconciliation.
+            target_store.set_pending_backfill_join(
+                pivot_base.block_number,
+                pivot_base.block_hash,
+                pivot_base.state_root,
+            )?;
+
+            // Import pre-pivot historical blocks, receipts, tx locations, and contract bytecodes
+            // (including EthrexDB CodeSlab entries) BEFORE publishing expanded archive bounds,
+            // then atomically publish `earliest_block_number=0` + `tx_index_floor=0` once the
+            // verified archive join is durable, and clear the outer join fence LAST.
+            let main_entries = target_store
+                .import_history_from(&bf_store, 0, pivot_base.block_number)
+                .await?;
+            target_store.flush_code_slab()?;
+            target_store.flush_all_cfs()?;
+
+            let archive_entries = target_archive.prepend_verified_backfill(
+                &bf_archive,
+                bf_end_state_root,
+                pivot_base.block_hash,
+                pivot_base.state_root,
+            )?;
+            target_store.publish_backfill_history_bounds(0, 0).await?;
+            target_store.flush_all_cfs()?;
+            target_archive.clear_pending_earliest_floor()?;
+            target_store.clear_pending_backfill_join()?;
+            let bf_shutdown = bf_store.shutdown().await;
+            bf_shutdown?;
+
+            let highest = target_archive.highest_archived_block()?;
+            println!(
+                "verified backfill 0..={} joined into {}: {} archive records and {} history/code \
+                 entries imported; archive now serves 0..={}",
+                pivot_base.block_number,
+                target_archive_path.display(),
+                archive_entries,
+                main_entries,
+                highest.map_or_else(|| pivot_base.block_number.to_string(), |h| h.to_string())
+            );
+            Ok(())
+        }
+        .await;
+        with_shutdown(&target_store, body).await
+    }
+}
+
+/// Opens an existing database, with its archive attached when it has one, to read it, and
+/// returns the archive too. Unlike [`open_for_inspection`], accepts a database without a
+/// genesis block, as an era started from a checkpoint holds.
+async fn open_era_datadir(
+    opts: &Options,
+) -> eyre::Result<(Store, Option<Arc<RocksDbArchiveStore>>)> {
+    let network = get_network(opts);
+    let datadir = compute_effective_datadir(&opts.datadir, &network, opts.dev);
+    if is_memory_datadir(&datadir) || !has_valid_db(&datadir) {
+        return Err(eyre::eyre!("no database at {}", datadir.display()));
+    }
+    raise_fd_limit()?;
+    let archive_path = archive_path(opts, &datadir)?;
+    let archive = archive_path
+        .is_dir()
+        .then(|| RocksDbArchiveStore::open_existing(&archive_path))
+        .transpose()
+        .map_err(|error| {
+            eyre::eyre!(
+                "Failed to open the archive at {}: {error}",
+                archive_path.display()
+            )
+        })?
+        .map(Arc::new);
+    let store_config = StoreConfig {
+        archive: archive
+            .clone()
+            .map(|archive| archive as Arc<dyn ArchiveBackend>),
+        ..opts
+            .rocksdb_block_cache_size
+            .map(StoreConfig::with_rocksdb_block_cache_size)
+            .unwrap_or_default()
+    };
+    let (backend_override, _) = resolve_archive_backend(opts)?;
+    let mut store = open_store_with_backend(&datadir, backend_override, store_config)
+        .map_err(|error| eyre::eyre!("Failed to open the database: {error}"))?;
+    store
+        .set_chain_config(&network.get_genesis()?.config)
+        .await?;
+    store.load_initial_state().await?;
+    Ok((store, archive))
+}
+
+/// Opens an existing archive node's database for inspection, the way the node opens it at
+/// start: the archive is attached (in the mode it was created in) and reconciled with the
+/// database.
+async fn open_for_inspection(
+    opts: &Options,
+) -> eyre::Result<(Store, Arc<RocksDbArchiveStore>, PathBuf)> {
+    let network = get_network(opts);
+    let datadir = compute_effective_datadir(&opts.datadir, &network, opts.dev);
+    if is_memory_datadir(&datadir) || !has_valid_db(&datadir) {
+        return Err(eyre::eyre!("no database at {}", datadir.display()));
+    }
+    let archive_path = archive_path(opts, &datadir)?;
+    if !archive_path.is_dir() {
+        return Err(eyre::eyre!("no archive at {}", archive_path.display()));
+    }
+    raise_fd_limit()?;
+    let archive = Arc::new(
+        RocksDbArchiveStore::open_existing(&archive_path).map_err(|error| {
+            eyre::eyre!(
+                "Failed to open the archive at {}: {error}",
+                archive_path.display()
+            )
+        })?,
+    );
+    let store_config = StoreConfig {
+        archive: Some(archive.clone()),
+        ..opts
+            .rocksdb_block_cache_size
+            .map(StoreConfig::with_rocksdb_block_cache_size)
+            .unwrap_or_default()
+    };
+    let (backend_override, _) = resolve_archive_backend(opts)?;
+    let genesis = network.get_genesis()?;
+    let genesis_hash = genesis.get_block().hash();
+    let mut store = open_store_with_backend(&datadir, backend_override, store_config)
+        .map_err(|error| eyre::eyre!("Failed to open the database: {error}"))?;
+    // Inspection never writes a genesis into a database that has none, and never opens
+    // another network's database: both are refused before `add_initial_state`, which
+    // would create the first and refuses the second only once the store is loaded.
+    let refusal = match store.stored_genesis_hash() {
+        Ok(None) => Some(eyre::eyre!(
+            "the database at {} holds no chain",
+            datadir.display()
+        )),
+        Ok(Some(hash)) if hash != genesis_hash => Some(eyre::eyre!(
+            "the database at {} belongs to another network: its genesis block is {hash:#x}, \
+             {network}'s is {genesis_hash:#x}",
+            datadir.display()
+        )),
+        Ok(Some(_)) => None,
+        Err(error) => Some(eyre::eyre!("Failed to read the database: {error}")),
+    };
+    let loaded = match refusal {
+        Some(error) => Err(error),
+        None => store
+            .add_initial_state(genesis)
+            .await
+            .map_err(|error| eyre::eyre!("Failed to open the database: {error}")),
+    };
+    if let Err(error) = loaded {
+        if let Err(shutdown_error) = store.shutdown().await {
+            warn!("Failed to flush the database: {shutdown_error}");
+        }
+        return Err(error);
+    }
+    Ok((store, archive, archive_path))
+}
+
+/// Runs `body` on an inspected database, then flushes the database whatever `body`
+/// returned. The body's error comes first.
+async fn with_shutdown<T>(store: &Store, body: eyre::Result<T>) -> eyre::Result<T> {
+    let shutdown = store.shutdown().await;
+    let value = body?;
+    shutdown?;
+    Ok(value)
+}
+
+/// `ethrex archive stats`.
+#[derive(Parser)]
+pub struct StatsCommand {
+    /// Network, data directory, archive and logging options.
+    #[command(flatten)]
+    pub opts: Options,
+}
+
+impl StatsCommand {
+    pub async fn run(self) -> eyre::Result<()> {
+        let (_filter, _guard) = init_tracing(&self.opts);
+        let (store, archive, archive_path) = open_for_inspection(&self.opts).await?;
+        let body = print_stats(&store, &archive, &archive_path);
+        with_shutdown(&store, body).await
+    }
+}
+
+/// Prints what `ethrex archive stats` reports.
+fn print_stats(
+    store: &Store,
+    archive: &RocksDbArchiveStore,
+    archive_path: &Path,
+) -> eyre::Result<()> {
+    let lowest = archive.oldest_archived_block()?;
+    let highest = archive.highest_archived_block()?;
+    let disk_edge = store.disk_edge_block()?;
+    let head = store.get_latest_block_number()?;
+
+    println!("archive          {}", archive_path.display());
+    println!("mode             {}", archive.mode());
+    println!("layout version   {}", archive.schema().version());
+    if let Some(stride) = archive.trie_stride() {
+        println!("trie stride      {stride} blocks");
+    }
+    match (lowest, highest) {
+        (Some(lowest), Some(highest)) => {
+            println!("archived blocks  {lowest}..={highest}")
+        }
+        (Some(lowest), None) => {
+            println!("archived blocks  none yet; serves from block {lowest}")
+        }
+        _ => println!("archived blocks  none yet"),
+    }
+    if let Some(pivot) = archive.pivot_base()? {
+        println!(
+            "pivot base       {} ({:#x}, state {:#x})",
+            pivot.block_number, pivot.block_hash, pivot.state_root
+        );
+    }
+    println!(
+        "disk edge block  {}",
+        disk_edge.map_or_else(|| "none".to_string(), |edge| edge.to_string())
+    );
+    println!(
+        "head block       {head} (blocks above the disk edge are re-executed when the \
+         node starts)"
+    );
+    println!("column families");
+    let sizes = archive.column_family_sizes()?;
+    for size in &sizes {
+        println!(
+            "  {:<22} {:>12}  ~{} keys{}",
+            size.name,
+            human_bytes(size.sst_bytes),
+            size.estimated_keys,
+            if size.memtable_bytes > 0 {
+                format!(" (+{} in memory)", human_bytes(size.memtable_bytes))
+            } else {
+                String::new()
+            }
+        );
+    }
+    let on_disk: u64 = sizes.iter().map(|size| size.sst_bytes).sum();
+    let in_memory: u64 = sizes.iter().map(|size| size.memtable_bytes).sum();
+    println!(
+        "  {:<22} {:>12}  ({} on disk + {} in memory)",
+        "total",
+        human_bytes(on_disk + in_memory),
+        human_bytes(on_disk),
+        human_bytes(in_memory)
+    );
+    Ok(())
+}
+
+/// `ethrex archive verify`.
+#[derive(Parser)]
+pub struct VerifyCommand {
+    /// First block to check. Defaults to the archive's oldest block.
+    #[arg(long = "from", value_name = "NUMBER")]
+    pub from: Option<u64>,
+    /// Last block to check. Defaults to the disk edge block, the newest block whose state is
+    /// at hand without a running node.
+    #[arg(long = "to", value_name = "NUMBER")]
+    pub to: Option<u64>,
+    /// How many blocks of the range to check, evenly spread with both ends included; 0
+    /// checks every block.
+    #[arg(long = "sample", value_name = "COUNT", default_value_t = DEFAULT_VERIFY_SAMPLE)]
+    pub sample: u64,
+    /// Also walk each checked block's whole state trie, and the storage tries of the
+    /// accounts it touched, checking every node's hash. Slow on a large state. With
+    /// --state-only, walks the state trie alone.
+    #[arg(long = "full-trie", action = ArgAction::SetTrue)]
+    pub full_trie: bool,
+    /// Check each block's header and state without its body and receipts, for a database that
+    /// no longer keeps them for every block (--history.chain postmerge with --syncmode full).
+    /// The accounts and storage slots checked are drawn from the archive's own history and
+    /// proven against the block's state root: a block whose trie the archive does not keep
+    /// (a plain archive's historical blocks) fails.
+    #[arg(long = "state-only", action = ArgAction::SetTrue)]
+    pub state_only: bool,
+    /// Network, data directory, archive and logging options.
+    #[command(flatten)]
+    pub opts: Options,
+}
+
+impl VerifyCommand {
+    pub async fn run(self) -> eyre::Result<()> {
+        let (_filter, _guard) = init_tracing(&self.opts);
+        let (store, archive, _) = open_for_inspection(&self.opts).await?;
+        let body = self.verify(&store, &archive).await;
+        with_shutdown(&store, body).await
+    }
+
+    async fn verify(&self, store: &Store, archive: &RocksDbArchiveStore) -> eyre::Result<()> {
+        let edge = store.disk_edge_block()?.unwrap_or_default();
+        let lowest = archive.oldest_archived_block()?.unwrap_or(edge);
+        let mut from = self.from.unwrap_or(lowest);
+        let mut to = self.to.unwrap_or(edge);
+        if from < lowest {
+            warn!(
+                from,
+                lowest, "The archive starts later; checking from its oldest block"
+            );
+            from = lowest;
+        }
+        if to > edge {
+            warn!(
+                to,
+                edge,
+                "Blocks above the disk edge have state only while a node runs; checking up to \
+                 the disk edge"
+            );
+            to = edge;
+        }
+        if from > to {
+            return Err(eyre::eyre!(
+                "nothing to verify: the requested range ends before it starts once limited to \
+                 the blocks the archive serves offline, {lowest}..={edge}"
+            ));
+        }
+        if self.full_trie && archive.mode() == ArchiveMode::Plain {
+            println!(
+                "note: a plain archive keeps no trie nodes, so proofs and trie walks run only \
+                 at the disk edge block, whose state is on disk; historical blocks are \
+                 checked through their flat values"
+            );
+        }
+        let options = VerifyOptions {
+            from,
+            to,
+            sample: self.sample,
+            full_trie: self.full_trie,
+        };
+        let report = if self.state_only {
+            verify_archive_state(store, archive, &options).await?
+        } else {
+            // Block 0 keeps its body whatever the database retains.
+            let earliest = store.get_earliest_block_number().await?;
+            if from.max(1) < earliest {
+                println!(
+                    "note: the database keeps bodies and receipts only from block {earliest} on; \
+                     blocks before it fail these checks, and --state-only checks them without"
+                );
+            }
+            verify_archive(store, &options).await?
+        };
+        if report.blocks.is_empty() {
+            return Err(eyre::eyre!("no block of {from}..={to} was checked"));
+        }
+        println!(
+            "checked {} blocks in {from}..={to}: {} accounts read, {} proofs checked, {} tries \
+             walked",
+            report.blocks.len(),
+            report.accounts_read,
+            report.proofs_checked,
+            report.tries_walked
+        );
+        if self.state_only {
+            println!(
+                "state only: {} storage slots read, {} slot proofs checked; bodies and receipts \
+                 not checked for {} blocks",
+                report.slots_read, report.slot_proofs_checked, report.payload_checks_skipped
+            );
+            if report.proofs_skipped > 0 {
+                println!(
+                    "{} values were read but cannot be proven against a state root: a plain \
+                     archive keeps no trie nodes for historical blocks, whose checks fail",
+                    report.proofs_skipped
+                );
+            }
+        }
+        for (block, reason) in &report.failures {
+            println!("block {block}: {reason}");
+        }
+        if !report.is_ok() {
+            return Err(eyre::eyre!(
+                "{} of {} blocks failed verification",
+                report.failures.len(),
+                report.blocks.len()
+            ));
+        }
+        println!("all checked blocks are consistent");
+        Ok(())
+    }
+}
+
+fn human_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn verify_command(args: &[&str]) -> VerifyCommand {
+        let command = ArchiveCommand::parse_from(["archive", "verify"].iter().chain(args));
+        match command.command {
+            ArchiveSubcommand::Verify(command) => command,
+            _ => panic!("`archive verify` parses as another subcommand"),
+        }
+    }
+
+    /// `archive verify` SHALL check bodies and receipts unless `--state-only` leaves them out,
+    /// with or without the trie walk.
+    #[test]
+    fn verify_checks_payloads_unless_state_only() {
+        let command = verify_command(&[]);
+        assert!(!command.state_only && !command.full_trie);
+        let command = verify_command(&["--state-only", "--from", "7", "--sample", "0"]);
+        assert!(command.state_only && !command.full_trie);
+        assert_eq!((command.from, command.sample), (Some(7), 0));
+        let command = verify_command(&["--state-only", "--full-trie"]);
+        assert!(command.state_only && command.full_trie);
+    }
+
+    #[test]
+    fn parse_era_spec_enforces_pinned_hash_and_checkpoint_rules() {
+        let h = "0x1111111111111111111111111111111111111111111111111111111111111111";
+        let g = parse_era_spec(&format!("0:131072:{h}")).expect("valid genesis era");
+        assert_eq!((g.from, g.to), (0, 131072));
+        assert!(g.checkpoint.is_none());
+
+        let r = parse_era_spec(&format!("131072:262144:{h}:/tmp/ckpt")).expect("valid era");
+        assert_eq!((r.from, r.to), (131072, 262144));
+        assert_eq!(r.checkpoint, Some(PathBuf::from("/tmp/ckpt")));
+
+        assert!(parse_era_spec(&format!("0:131072:{h}:/tmp/ckpt")).is_err());
+        assert!(parse_era_spec(&format!("131072:262144:{h}")).is_err());
+        assert!(parse_era_spec(&format!("131072:131072:{h}:/tmp/ckpt")).is_err());
+        assert!(parse_era_spec("0:131072:notahash").is_err());
+    }
+
+    #[test]
+    fn partition_physical_cores_keeps_smt_siblings_together() {
+        let epyc_8c16t: Vec<Vec<u32>> = (0..8).map(|c| vec![c, c + 8]).collect();
+        let masks = partition_physical_cores_to_masks(&epyc_8c16t, 2);
+        assert_eq!(masks, vec!["0,1,2,3,8,9,10,11", "4,5,6,7,12,13,14,15"]);
+        let masks3 = partition_physical_cores_to_masks(&epyc_8c16t, 3);
+        assert_eq!(masks3, vec!["0,1,2,8,9,10", "3,4,5,11,12,13", "6,7,14,15"]);
+    }
+
+    #[test]
+    fn parse_cpu_list_handles_ranges_singles_and_rejects_inverted() {
+        let parsed = parse_cpu_list("0-3,8,10-11").expect("valid cpuset");
+        let expected: std::collections::HashSet<u32> =
+            [0, 1, 2, 3, 8, 10, 11].into_iter().collect();
+        assert_eq!(parsed, expected);
+        assert!(parse_cpu_list("5-2").is_none());
+        assert!(parse_cpu_list("").is_none());
+    }
+}

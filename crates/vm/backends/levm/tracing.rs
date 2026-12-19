@@ -9,7 +9,7 @@ use ethrex_common::{
 use ethrex_crypto::Crypto;
 use ethrex_levm::StatelessValidator;
 use ethrex_levm::account::{AccountStatus, LevmAccount};
-use ethrex_levm::db::gen_db::CacheDB;
+use ethrex_levm::db::gen_db::{CacheDB, EmptyAccountRule};
 use ethrex_levm::utils::get_base_fee_per_blob_gas;
 use ethrex_levm::vm::VMType;
 use ethrex_levm::{
@@ -56,16 +56,16 @@ impl LEVM {
         stateless_validator: Option<&dyn StatelessValidator>,
         cancel: Option<&(dyn Fn() -> bool + Sync)>,
     ) -> Result<(), EvmError> {
+        let chain_config = db.store.get_chain_config()?;
+        let fork = chain_config.fork_for_header(&block.header);
+        db.empty_account_rule = EmptyAccountRule::for_fork(fork);
         Self::prepare_block(block, db, vm_type, crypto)?;
+        if fork < Fork::Paris {
+            Self::apply_dao_fork(block, db, &chain_config)?;
+        }
 
         // Executes transactions and stops when the index matches the stop index.
-        for (index, (tx, sender)) in block
-            .body
-            .get_transactions_with_sender(crypto)
-            .map_err(|error| EvmError::Transaction(error.to_string()))?
-            .into_iter()
-            .enumerate()
-        {
+        for (index, (tx, sender)) in block_senders(block, fork, crypto)?.into_iter().enumerate() {
             if stop_index.is_some_and(|stop| stop == index) {
                 break;
             }
@@ -82,8 +82,13 @@ impl LEVM {
             )?;
         }
 
-        // Process withdrawals only if the whole block has been executed.
+        // Pay the block reward and process withdrawals only if the whole block has been
+        // executed.
+        if stop_index.is_none() && fork < Fork::Paris {
+            Self::pay_block_rewards(block, db, fork)?;
+        }
         if stop_index.is_none()
+            && fork >= Fork::Shanghai
             && let Some(withdrawals) = &block.body.withdrawals
         {
             Self::process_withdrawals(db, withdrawals)?;
@@ -130,9 +135,7 @@ impl LEVM {
         crypto: &dyn Crypto,
         cancel: Option<&(dyn Fn() -> bool + Sync)>,
     ) -> Result<PrestateResult, EvmError> {
-        let sender = tx
-            .sender(crypto)
-            .map_err(|e| EvmError::Transaction(format!("Couldn't recover sender: {e}")))?;
+        let sender = block_tx_sender(tx, block_header, db, crypto)?;
         let env = Self::setup_env(tx, sender, block_header, db, vm_type)?;
         Self::run_prestate_trace(
             db,
@@ -269,9 +272,7 @@ impl LEVM {
     ) -> Result<OpcodeTraceResult, EvmError> {
         let env = Self::setup_env(
             tx,
-            tx.sender(crypto).map_err(|error| {
-                EvmError::Transaction(format!("Couldn't recover addresses with error: {error}"))
-            })?,
+            block_tx_sender(tx, block_header, db, crypto)?,
             block_header,
             db,
             vm_type,
@@ -378,9 +379,7 @@ impl LEVM {
     ) -> Result<CallTrace, EvmError> {
         let env = Self::setup_env(
             tx,
-            tx.sender(crypto).map_err(|error| {
-                EvmError::Transaction(format!("Couldn't recover addresses with error: {error}"))
-            })?,
+            block_tx_sender(tx, block_header, db, crypto)?,
             block_header,
             db,
             vm_type,
@@ -553,11 +552,8 @@ impl LEVM {
         // Running block-absolute log index: the whole block is traced from tx 0, so each
         // tx's logs continue where the previous tx left off (geth's cumulative `logSize`).
         let mut log_index_base = 0u64;
-        for (tx, sender) in block
-            .body
-            .get_transactions_with_sender(crypto)
-            .map_err(|e| EvmError::Transaction(e.to_string()))?
-        {
+        let fork = db.store.get_chain_config()?.fork_for_header(&block.header);
+        for (tx, sender) in block_senders(block, fork, crypto)? {
             check_cancel(cancel)?;
             let env = Self::setup_env_with_config(
                 tx,
@@ -599,11 +595,8 @@ impl LEVM {
         Self::rerun_block(db, block, Some(0), vm_type, crypto, None)?;
         let (config, chain_id, base_blob_fee) = block_trace_env_config(db, &block.header)?;
         let mut traces = Vec::with_capacity(block.body.transactions.len());
-        for (tx, sender) in block
-            .body
-            .get_transactions_with_sender(crypto)
-            .map_err(|e| EvmError::Transaction(e.to_string()))?
-        {
+        let fork = db.store.get_chain_config()?.fork_for_header(&block.header);
+        for (tx, sender) in block_senders(block, fork, crypto)? {
             let env = Self::setup_env_with_config(
                 tx,
                 sender,
@@ -653,11 +646,8 @@ impl LEVM {
         Self::rerun_block(db, block, Some(0), vm_type, crypto, None)?;
         let (config, chain_id, base_blob_fee) = block_trace_env_config(db, &block.header)?;
         let mut traces = Vec::with_capacity(block.body.transactions.len());
-        for (tx, sender) in block
-            .body
-            .get_transactions_with_sender(crypto)
-            .map_err(|e| EvmError::Transaction(e.to_string()))?
-        {
+        let fork = db.store.get_chain_config()?.fork_for_header(&block.header);
+        for (tx, sender) in block_senders(block, fork, crypto)? {
             check_cancel(cancel)?;
             let env = Self::setup_env_with_config(
                 tx,
@@ -681,6 +671,39 @@ fn check_cancel(cancel: Option<&(dyn Fn() -> bool + Sync)>) -> Result<(), EvmErr
         return Err(EvmError::Custom("execution cancelled".to_string()));
     }
     Ok(())
+}
+
+/// The transactions of `block` with their senders, recovered under the rules of `fork`:
+/// Frontier accepted a signature with a high `s`, which EIP-2 (Homestead) rejects.
+fn block_senders<'b>(
+    block: &'b Block,
+    fork: Fork,
+    crypto: &dyn Crypto,
+) -> Result<Vec<(&'b Transaction, Address)>, EvmError> {
+    if fork < Fork::Homestead {
+        block
+            .body
+            .get_transactions_with_sender_allowing_high_s(crypto)
+    } else {
+        block.body.get_transactions_with_sender(crypto)
+    }
+    .map_err(|e| EvmError::Transaction(format!("Couldn't recover addresses with error: {e}")))
+}
+
+/// The sender of `tx`, a transaction of the block with `header` (see [`block_senders`]).
+fn block_tx_sender(
+    tx: &Transaction,
+    header: &BlockHeader,
+    db: &GeneralizedDatabase,
+    crypto: &dyn Crypto,
+) -> Result<Address, EvmError> {
+    let fork = db.store.get_chain_config()?.fork_for_header(header);
+    if fork < Fork::Homestead {
+        tx.sender_allowing_high_s(crypto)
+    } else {
+        tx.sender(crypto)
+    }
+    .map_err(|e| EvmError::Transaction(format!("Couldn't recover sender: {e}")))
 }
 
 /// Computes the block-invariant `(EVMConfig, chain_id, base_blob_fee)` once so a

@@ -271,9 +271,8 @@ fn sanitize_blocks(
 /// inherited from the parent, prevRandao defaults to zero, the base fee is computed
 /// per EIP-1559 only with `validation: true` (zero otherwise, so zero-priced calls
 /// run like `eth_call`), and the blob fee market rolls forward in both modes.
-/// Difficulty defaults to zero rather than to the parent's: geth inherits it and then
-/// zeroes it for a post-merge block, so that post-merge forks are recognized as
-/// active, and every chain this engine can simulate is post-merge.
+/// Difficulty is inherited too: it tells the proof-of-work blocks, whose fork goes by their
+/// number, from the ones after the merge, which have none.
 fn make_sim_header(
     parent: &BlockHeader,
     parent_hash: H256,
@@ -284,7 +283,12 @@ fn make_sim_header(
     let overrides = &sanitized.spec.overrides;
     let number = sanitized.number;
     let timestamp = sanitized.timestamp;
-    let fork = chain_config.fork(timestamp);
+    let difficulty = overrides.difficulty.unwrap_or(parent.difficulty);
+    let fork = chain_config.get_fork_at(
+        number,
+        timestamp,
+        chain_config.is_proof_of_stake(number, timestamp, difficulty),
+    );
     let gas_limit = overrides.gas_limit.unwrap_or(parent.gas_limit);
 
     let base_fee_per_gas = match overrides.base_fee_per_gas {
@@ -333,7 +337,7 @@ fn make_sim_header(
         state_root: parent.state_root,
         transactions_root: *EMPTY_TRIE_HASH,
         receipts_root: *EMPTY_TRIE_HASH,
-        difficulty: overrides.difficulty.unwrap_or_default(),
+        difficulty,
         number,
         gas_limit,
         gas_used: 0,
@@ -1019,6 +1023,12 @@ impl Simulation<'_> {
             &self.chain_config,
             self.sim_config.validate,
         )?;
+        // Before the merge an account can be in the state and empty, and the cache of an EVM kept
+        // from another block does not tell it from one that is not there.
+        if self.chain_config.fork_for_header(&header) < Fork::Paris {
+            self.strategy = Strategy::BLOCK_BY_BLOCK;
+            self.evm = None;
+        }
         let parent_hash_write = self.can_run_ahead(&header, &block.spec)?;
         if parent_hash_write.is_none() {
             self.seal(&BlockChanges::default())?;
@@ -1279,7 +1289,7 @@ impl Simulation<'_> {
         ahead: Option<ParentHashWrite>,
     ) -> Result<BlockRun, SimulationError> {
         let mut evm = self.take_evm(spec)?;
-        let fork = self.chain_config.fork(header.timestamp);
+        let fork = self.chain_config.fork_for_header(&header);
         let is_cancelled = || self.cancellation.is_set();
         // Stops a call inside the interpreter too. Without a flag there is nothing to check,
         // and the interpreter runs exactly as it does without one.
@@ -1634,12 +1644,28 @@ impl Blockchain {
         let cancellation = Cancellation(request.cancelled);
         cancellation.check()?;
 
-        let store_db = StoreVmDatabase::new_with_state_view(self.storage.clone(), base.clone())
-            .map_err(internal)?;
-        // Format v2/v6 inline-Merkle storage (`EthrexDB`) stores no tries: a private branch of
-        // the base block takes each root step's changes instead. One step per block, and one
-        // more ahead of each block with an override that may empty an account's storage.
-        let state_roots = if self.storage.is_inline_merkle_v2() {
+        let store_db =
+            StoreVmDatabase::new_read_only(self.storage.clone(), base.clone()).map_err(internal)?;
+        if store_db.is_historical() && self.storage.archive_supports_proofs() == Some(false) {
+            return Err(SimulationError::Internal(format!(
+                "the state of block {} is archived without trie nodes, so simulated blocks on \
+                 it cannot be given state roots",
+                base.number
+            )));
+        }
+        // An archived base state gives its roots through its own tries, whatever holds the live
+        // state, and its blocks run one by one. Live Format v2/v6 inline-Merkle storage
+        // (`EthrexDB`) stores no tries: a private branch of the base block takes each root step's
+        // changes instead. One step per block, and one more ahead of each block with an override
+        // that may empty an account's storage.
+        let mut strategy = strategy;
+        let state_roots = if store_db.is_historical() {
+            strategy = Strategy::BLOCK_BY_BLOCK;
+            match store_db.state_view() {
+                Some(view) => StateRootSource::Tries(SimulatedStateRoots::over(view.clone())?),
+                None => StateRootSource::Unavailable,
+            }
+        } else if self.storage.is_inline_merkle_v2() {
             let max_depth = blocks.len()
                 + blocks
                     .iter()
@@ -1651,7 +1677,7 @@ impl Blockchain {
                             .any(StateOverride::might_empty_storage)
                     })
                     .count();
-            match self
+            let branch = self
                 .storage
                 .begin_flat_v2_preview_branch(
                     base.number,
@@ -1660,10 +1686,21 @@ impl Blockchain {
                     max_depth.max(1),
                     branch_overlay_bytes,
                 )
-                .map_err(store_error)?
-            {
+                .map_err(store_error)?;
+            match branch {
                 Some(branch) => StateRootSource::Branch(branch),
-                None => StateRootSource::Unavailable,
+                // A checkpoint may have sealed the base block away since its state was opened.
+                None => match self
+                    .storage
+                    .archived_state_view_at(base.number, base.state_root)
+                    .map_err(internal)?
+                {
+                    Some(view) => {
+                        strategy = Strategy::BLOCK_BY_BLOCK;
+                        StateRootSource::Tries(SimulatedStateRoots::over(Arc::new(view))?)
+                    }
+                    None => StateRootSource::Unavailable,
+                },
             }
         } else {
             match store_db.state_view() {
@@ -3324,6 +3361,45 @@ mod inline_merkle_simulation_tests {
             }
             assert_untouched(&store, head, &base);
         }
+    }
+
+    /// Before the Merge an account can be in the state and empty, which changes what calling it
+    /// costs. Those blocks SHALL run one by one, each on an EVM of its own, whatever strategy was
+    /// asked for.
+    #[tokio::test]
+    async fn blocks_before_the_merge_run_one_by_one() {
+        // `CALL`s `FRESH_ACCOUNT` with no value, creating it empty before EIP-161.
+        let call = Bytes::from_static(&[
+            0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x61, 0x53, 0x00, 0x61,
+            0x75, 0x30, 0xf1, 0x00,
+        ]);
+        let mut genesis = Genesis {
+            config: ChainConfig {
+                chain_id: 1,
+                homestead_block: Some(0),
+                ..Default::default()
+            },
+            gas_limit: 30_000_000,
+            difficulty: U256::from(0x20000),
+            ..Default::default()
+        };
+        genesis.alloc.insert(address(SENDER), funded());
+        genesis
+            .alloc
+            .insert(address(STORE_CONTRACT), contract(call, &[]));
+        let (blocks, stats) = answer_every_way(genesis, |_| {
+            let block = || spec(vec![plain_call(STORE_CONTRACT, 0, Bytes::new(), false)]);
+            vec![block(), block(), block()]
+        })
+        .await;
+        let gas: Vec<_> = blocks.iter().map(|block| block.calls[0].gas_used).collect();
+        assert_eq!(gas, [gas[0], gas[0] - 25_000, gas[0] - 25_000]);
+        assert!(blocks.iter().all(|b| !b.block.header.difficulty.is_zero()));
+        let one_by_one = RunStats {
+            evms: 3,
+            ..Default::default()
+        };
+        assert_eq!(stats, one_by_one);
     }
 
     /// Runs `blocks` every way, expecting them to succeed, and returns the answer.

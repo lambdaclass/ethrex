@@ -150,6 +150,27 @@ impl LevmDatabase for DatabaseLogger {
         Ok(state)
     }
 
+    fn account_exists(&self, address: CoreAddress) -> Result<bool, DatabaseError> {
+        self.state_accessed
+            .lock()
+            .map_err(|_| DatabaseError::Custom("Could not lock mutex".to_string()))?
+            .entry(address)
+            .or_default();
+        self.store.as_ref().account_exists(address)
+    }
+
+    fn get_account_state_opt(
+        &self,
+        address: CoreAddress,
+    ) -> Result<Option<AccountState>, DatabaseError> {
+        self.state_accessed
+            .lock()
+            .map_err(|_| DatabaseError::Custom("Could not lock mutex".to_string()))?
+            .entry(address)
+            .or_default();
+        self.store.as_ref().get_account_state_opt(address)
+    }
+
     fn get_account_state_with_root_hint(
         &self,
         address: CoreAddress,
@@ -395,6 +416,19 @@ impl LevmDatabase for DynVmDatabase {
         })
         .map_err(|e| DatabaseError::Custom(e.to_string()))?;
         Ok((state_opt.unwrap_or_default(), root_hint))
+    }
+
+    fn account_exists(&self, address: CoreAddress) -> Result<bool, DatabaseError> {
+        store_read(|| <dyn VmDatabase>::account_exists(self.as_ref(), address))
+            .map_err(|e| DatabaseError::Custom(e.to_string()))
+    }
+
+    fn get_account_state_opt(
+        &self,
+        address: CoreAddress,
+    ) -> Result<Option<AccountState>, DatabaseError> {
+        store_read(|| <dyn VmDatabase>::get_account_state(self.as_ref(), address))
+            .map_err(|e| DatabaseError::Custom(e.to_string()))
     }
 
     fn get_account_states_batch(

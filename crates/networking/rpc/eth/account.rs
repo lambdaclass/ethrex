@@ -164,7 +164,7 @@ pub(crate) fn pin_state(
     blockchain: &Blockchain,
     header: &BlockHeader,
 ) -> Result<StateView, RpcErr> {
-    let state = match storage.state_view(header.state_root) {
+    let state = match storage.state_view_at(header.number, header.state_root) {
         Ok(state) => state,
         // Sealed away by a durable checkpoint while it was being opened.
         Err(StoreError::StateUnavailable(_)) => None,
@@ -256,6 +256,14 @@ fn state_unavailable_err(context: &RpcApiContext, target: &ResolvedStateTarget) 
         )),
         Err(err) => err,
     }
+}
+
+/// The error of a code read of an account whose bytecode the node does not hold, which must
+/// not look like an account without code.
+fn missing_code_err(address: Address, code_hash: H256) -> RpcErr {
+    RpcErr::Internal(format!(
+        "missing contract bytecode for code_hash {code_hash:#x} of account {address:#x}"
+    ))
 }
 
 /// Encodes `code` directly into a JSON string `"0x..."` in a single allocation.
@@ -500,11 +508,20 @@ impl TypedRpcHandler for GetBalanceRequest {
         );
 
         let target = resolve_state_root(context, &self.block).await?;
-        let Some(account) = context
+        let account = match context
             .storage
             .pinned_account_state(target.state_root(), self.address)?
-        else {
-            return Err(state_unavailable_err(context, &target));
+        {
+            Some(account) => account,
+            None => {
+                let Some(state) = context
+                    .storage
+                    .state_view_at(target.number(), target.state_root())?
+                else {
+                    return Err(state_unavailable_err(context, &target));
+                };
+                state.account_info(self.address)?
+            }
         };
         let balance = account.map(|acc| acc.balance).unwrap_or_default();
         Ok(HexQuantity(balance))
@@ -544,20 +561,30 @@ impl TypedRpcHandler for GetCodeRequest {
         );
 
         let target = resolve_state_root(context, &self.block).await?;
-        let Some(account) = context
+        let account = match context
             .storage
             .pinned_account_state(target.state_root(), self.address)?
-        else {
-            return Err(state_unavailable_err(context, &target));
+        {
+            Some(account) => account,
+            None => {
+                let Some(state) = context
+                    .storage
+                    .state_view_at(target.number(), target.state_root())?
+                else {
+                    return Err(state_unavailable_err(context, &target));
+                };
+                state.account_info(self.address)?
+            }
         };
         // Returned, not executed: the raw bytes, without the `JUMPDEST` analysis a VM read
         // computes on a cache miss.
         let code = match account {
-            Some(account) if account.code_hash != *EMPTY_KECCAK_HASH => context
+            Some(account) if account.code_hash == *EMPTY_KECCAK_HASH => Default::default(),
+            Some(account) => context
                 .storage
                 .get_account_code_bytes(account.code_hash)?
-                .unwrap_or_default(),
-            _ => Default::default(),
+                .ok_or_else(|| missing_code_err(self.address, account.code_hash))?,
+            None => Default::default(),
         };
 
         Ok(format!("0x{}", hex::encode(&code)))
@@ -572,19 +599,29 @@ impl RawRpcHandler for GetCodeRequest {
         );
 
         let target = resolve_state_root(context, &self.block).await?;
-        let Some(account) = context
+        let account = match context
             .storage
             .pinned_account_state(target.state_root(), self.address)?
-        else {
-            return Err(state_unavailable_err(context, &target));
+        {
+            Some(account) => account,
+            None => {
+                let Some(state) = context
+                    .storage
+                    .state_view_at(target.number(), target.state_root())?
+                else {
+                    return Err(state_unavailable_err(context, &target));
+                };
+                state.account_info(self.address)?
+            }
         };
         let encoded = match account {
             // Raw bytes, as for the typed read above.
             Some(account) if account.code_hash != *EMPTY_KECCAK_HASH => {
-                match context.storage.get_account_code_bytes(account.code_hash)? {
-                    Some(code) => encode_hex_json_bytes(&code),
-                    None => Bytes::from_static(b"\"0x\""),
-                }
+                let code = context
+                    .storage
+                    .get_account_code_bytes(account.code_hash)?
+                    .ok_or_else(|| missing_code_err(self.address, account.code_hash))?;
+                encode_hex_json_bytes(&code)
             }
             _ => Bytes::from_static(b"\"0x\""),
         };
@@ -627,13 +664,21 @@ impl TypedRpcHandler for GetStorageAtRequest {
         );
 
         let target = resolve_state_root(context, &self.block).await?;
-        let Some(slot) = context.storage.pinned_storage_at(
+        let slot = match context.storage.pinned_storage_at(
             target.state_root(),
             self.address,
             self.storage_slot,
-        )?
-        else {
-            return Err(state_unavailable_err(context, &target));
+        )? {
+            Some(slot) => slot,
+            None => {
+                let Some(state) = context
+                    .storage
+                    .state_view_at(target.number(), target.state_root())?
+                else {
+                    return Err(state_unavailable_err(context, &target));
+                };
+                state.storage_at(self.address, self.storage_slot)?
+            }
         };
         let storage_value = H256::from_uint(&slot.unwrap_or_default());
         Ok(format!("{storage_value:#x}"))
@@ -648,13 +693,21 @@ impl RawRpcHandler for GetStorageAtRequest {
         );
 
         let target = resolve_state_root(context, &self.block).await?;
-        let Some(slot) = context.storage.pinned_storage_at(
+        let slot = match context.storage.pinned_storage_at(
             target.state_root(),
             self.address,
             self.storage_slot,
-        )?
-        else {
-            return Err(state_unavailable_err(context, &target));
+        )? {
+            Some(slot) => slot,
+            None => {
+                let Some(state) = context
+                    .storage
+                    .state_view_at(target.number(), target.state_root())?
+                else {
+                    return Err(state_unavailable_err(context, &target));
+                };
+                state.storage_at(self.address, self.storage_slot)?
+            }
         };
         let storage_value = H256::from_uint(&slot.unwrap_or_default());
         Ok(RpcOutput::Raw(encode_h256_json_bytes(storage_value)))
@@ -703,11 +756,20 @@ impl TypedRpcHandler for GetTransactionCountRequest {
         } else {
             resolve_state_root(context, &self.block).await?
         };
-        let Some(account) = context
+        let account = match context
             .storage
             .pinned_account_state(target.state_root(), self.address)?
-        else {
-            return Err(state_unavailable_err(context, &target));
+        {
+            Some(account) => account,
+            None => {
+                let Some(state) = context
+                    .storage
+                    .state_view_at(target.number(), target.state_root())?
+                else {
+                    return Err(state_unavailable_err(context, &target));
+                };
+                state.account_info(self.address)?
+            }
         };
         let account_nonce = account.map(|acc| acc.nonce).unwrap_or_default();
 
@@ -861,6 +923,13 @@ impl GetProofRequest {
         // take it away.
         read_state(context, &self.block, move |state, _| {
             let Some(account_proof) = state.account_proof(address, &storage_keys)? else {
+                // An archive without trie nodes answers reads but cannot prove them.
+                if state.is_historical() {
+                    return Err(RpcErr::PrunedHistoryUnavailable(format!(
+                        "proofs against state root {:#x} are unavailable: the archive keeps no trie nodes",
+                        state.state_root()
+                    )));
+                }
                 return Err(RpcErr::Internal("Could not get account proof".to_owned()));
             };
             let storage_proof = account_proof

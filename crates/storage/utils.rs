@@ -14,6 +14,15 @@ pub enum ChainDataIndex {
     // `EarliestBlockNumber` first, so it already stood for both bounds and the value
     // is kept.
     HistoryBoundsReconciled = 7,
+    /// The stretch of `FULLSYNC_HEADERS` full sync has verified as one chain, a
+    /// `FullSyncHeadersCheckpoint`. Absent on databases written before it existed.
+    FullSyncHeadersCheckpoint = 8,
+    /// The chain history the database keeps, a `RecordedChainHistory`. Absent on a database
+    /// that keeps all of it.
+    ChainHistoryRetention = 9,
+    /// Highest block whose `FULLSYNC_REPLAY` row has been deleted, once any has. Absent
+    /// before the first deletion.
+    FullSyncReplayPrunedThrough = 10,
 }
 
 /// Represents the key for each unique value of the snap state stored in the db

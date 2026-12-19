@@ -360,8 +360,13 @@ impl BlockBody {
         crypto: &dyn Crypto,
     ) -> Result<Vec<(&Transaction, Address)>, CryptoError> {
         // Recovering addresses is computationally expensive.
-        // Computing them in parallel greatly reduces execution time.
+        // Computing them in parallel greatly reduces execution time, unless they are already
+        // known or the block is small.
         // Without rayon, use sequential iteration
+        #[cfg(feature = "rayon")]
+        if let Some(senders) = senders_without_pool(&self.transactions, crypto)? {
+            return Ok(senders);
+        }
         #[cfg(feature = "rayon")]
         return self
             .transactions
@@ -377,6 +382,60 @@ impl BlockBody {
     }
 }
 
+/// Fewest transactions whose senders are worth recovering on the thread pool: fewer are
+/// recovered one by one, which costs less than waking the pool.
+#[cfg(feature = "rayon")]
+const PARALLEL_SENDER_RECOVERY_MIN_TXS: usize = 16;
+
+/// The senders of `transactions`, paired with them, without the thread pool when that costs
+/// less: every sender already known (recovered ahead, or a frame transaction's own), or
+/// fewer than [`PARALLEL_SENDER_RECOVERY_MIN_TXS`] transactions. `None` otherwise.
+#[cfg(feature = "rayon")]
+fn senders_without_pool<'a>(
+    transactions: &'a [Transaction],
+    crypto: &dyn Crypto,
+) -> Result<Option<Vec<(&'a Transaction, Address)>>, CryptoError> {
+    let mut senders = Vec::with_capacity(transactions.len());
+    for tx in transactions {
+        let Some(sender) = tx.cached_sender() else {
+            break;
+        };
+        senders.push((tx, sender));
+    }
+    if senders.len() == transactions.len() {
+        return Ok(Some(senders));
+    }
+    if transactions.len() >= PARALLEL_SENDER_RECOVERY_MIN_TXS {
+        return Ok(None);
+    }
+    for tx in transactions.iter().skip(senders.len()) {
+        senders.push((tx, tx.sender(crypto)?));
+    }
+    Ok(Some(senders))
+}
+
+impl BlockBody {
+    /// [`Self::get_transactions_with_sender`] under Frontier's signature rules, which
+    /// accept a high `s` (see [`Transaction::sender_allowing_high_s`]).
+    pub fn get_transactions_with_sender_allowing_high_s(
+        &self,
+        crypto: &dyn Crypto,
+    ) -> Result<Vec<(&Transaction, Address)>, CryptoError> {
+        #[cfg(feature = "rayon")]
+        return self
+            .transactions
+            .par_iter()
+            .map(|tx| Ok((tx, tx.sender_allowing_high_s(crypto)?)))
+            .collect::<Result<Vec<(&Transaction, Address)>, CryptoError>>();
+
+        #[cfg(not(feature = "rayon"))]
+        self.transactions
+            .iter()
+            .map(|tx| Ok((tx, tx.sender_allowing_high_s(crypto)?)))
+            .collect()
+    }
+}
+
 pub fn compute_transactions_root(transactions: &[Transaction], crypto: &dyn Crypto) -> H256 {
     if transactions.is_empty() {
         return *crate::constants::EMPTY_TRIE_HASH;
@@ -384,7 +443,7 @@ pub fn compute_transactions_root(transactions: &[Transaction], crypto: &dyn Cryp
     const LEAF_CHUNK: usize = 16;
     let trie = ethrex_trie::OrderedTrie::new(transactions.len());
     #[cfg(feature = "rayon")]
-    if transactions.len() >= 16 {
+    if transactions.len() >= 512 {
         let mut leaf_hashes = vec![ethrex_trie::NodeHash::default(); transactions.len()];
         transactions
             .par_chunks(LEAF_CHUNK)
@@ -449,7 +508,7 @@ pub fn compute_receipts_root(receipts: &[Receipt], crypto: &dyn Crypto) -> H256 
     #[cfg(feature = "rayon")]
     {
         let total_logs: usize = receipts.iter().map(|r| r.logs.len()).sum();
-        if receipts.len() >= 16 || total_logs >= 256 {
+        if receipts.len() >= 256 || total_logs >= 512 {
             let par = receipts.par_iter().enumerate();
             let leaf_hashes: Vec<ethrex_trie::NodeHash> = if total_logs >= 256 {
                 par.with_max_len(1)
@@ -508,7 +567,7 @@ pub fn compute_receipts_root_and_logs_bloom(
     #[cfg(feature = "rayon")]
     {
         let total_logs: usize = receipts.iter().map(|r| r.logs.len()).sum();
-        if receipts.len() >= 16 || total_logs >= 256 {
+        if receipts.len() >= 256 || total_logs >= 512 {
             let par = receipts.par_iter().enumerate();
             let items: Vec<(ethrex_trie::NodeHash, Bloom)> = if total_logs >= 256 {
                 par.with_max_len(1)
@@ -1459,6 +1518,15 @@ pub enum InvalidBlockHeaderError {
     WithdrawalsRootPresent,
     #[error("Burned fees is present")]
     BurnedFeesPresent,
+    // Proof-of-work errors
+    #[error("Difficulty is incorrect")]
+    DifficultyIncorrect,
+    #[error("Extra data does not mark the DAO fork")]
+    DaoExtraDataIncorrect,
+    #[error("A proof-of-work block cannot follow a proof-of-stake block")]
+    ProofOfWorkAfterMerge,
+    #[error("The chain configures no transition to proof of stake")]
+    ProofOfStakeNotConfigured,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1471,6 +1539,10 @@ pub enum InvalidBlockBodyError {
     OmmersIsNotEmpty,
     #[error("Ommers hash does not match")]
     OmmersHashNotMatch,
+    #[error("A block may include at most two ommers")]
+    TooManyOmmers,
+    #[error("Ommer included twice")]
+    DuplicateOmmer,
 }
 
 /// Validates that the header fields are correct in reference to the parent_header
@@ -1485,6 +1557,23 @@ pub fn validate_block_header(
 ) -> Result<(), InvalidBlockHeaderError> {
     if header.gas_used > header.gas_limit {
         return Err(InvalidBlockHeaderError::GasUsedGreaterThanGasLimit);
+    }
+
+    let fork = chain_config.fork_for_header(header);
+    let is_proof_of_work = fork < Fork::Paris;
+    let follows_proof_of_work = chain_config.fork_for_header(parent_header) < Fork::Paris;
+    if is_proof_of_work {
+        if !follows_proof_of_work {
+            return Err(InvalidBlockHeaderError::ProofOfWorkAfterMerge);
+        }
+        // Withdrawals start at Shanghai, after the Merge.
+        if header.withdrawals_root.is_some() {
+            return Err(InvalidBlockHeaderError::WithdrawalsRootPresent);
+        }
+    } else if follows_proof_of_work && !chain_config.is_merge_configured() {
+        // The first proof-of-stake block follows a proof-of-work one only on a chain
+        // that schedules the Merge.
+        return Err(InvalidBlockHeaderError::ProofOfStakeNotConfigured);
     }
 
     // EIP-1559: a header has a base fee from the block that activates London on, and an earlier
@@ -1540,16 +1629,20 @@ pub fn validate_block_header(
         return Err(InvalidBlockHeaderError::ExtraDataTooLong);
     }
 
-    if !header.difficulty.is_zero() {
-        return Err(InvalidBlockHeaderError::DifficultyNotZero);
-    }
+    if is_proof_of_work {
+        validate_proof_of_work_fields(header, parent_header, chain_config, fork)?;
+    } else {
+        if !header.difficulty.is_zero() {
+            return Err(InvalidBlockHeaderError::DifficultyNotZero);
+        }
 
-    if header.nonce != 0 {
-        return Err(InvalidBlockHeaderError::NonceNotZero);
-    }
+        if header.nonce != 0 {
+            return Err(InvalidBlockHeaderError::NonceNotZero);
+        }
 
-    if header.ommers_hash != *DEFAULT_OMMERS_HASH {
-        return Err(InvalidBlockHeaderError::OmmersHashNotDefault);
+        if header.ommers_hash != *DEFAULT_OMMERS_HASH {
+            return Err(InvalidBlockHeaderError::OmmersHashNotDefault);
+        }
     }
 
     if header.parent_hash != parent_header.hash() {
@@ -1557,6 +1650,118 @@ pub fn validate_block_header(
     }
 
     Ok(())
+}
+
+/// The extra data the blocks of the DAO fork range carry on the chain that took it.
+pub const DAO_FORK_EXTRA_DATA: &[u8] = b"dao-hard-fork";
+/// How many blocks, from the DAO fork block on, must carry [`DAO_FORK_EXTRA_DATA`].
+pub const DAO_FORK_EXTRA_RANGE: u64 = 10;
+
+/// The fields whose rules only a proof-of-work block has: its difficulty and the DAO fork's
+/// extra data. The seal itself (the proof-of-work nonce and mix hash) is not checked.
+fn validate_proof_of_work_fields(
+    header: &BlockHeader,
+    parent_header: &BlockHeader,
+    chain_config: &ChainConfig,
+    fork: Fork,
+) -> Result<(), InvalidBlockHeaderError> {
+    let expected_difficulty = calculate_block_difficulty(
+        fork,
+        header.number,
+        header.timestamp,
+        parent_header.timestamp,
+        parent_header.difficulty,
+        parent_header.ommers_hash != *DEFAULT_OMMERS_HASH,
+    );
+    if expected_difficulty != Some(header.difficulty) {
+        return Err(InvalidBlockHeaderError::DifficultyIncorrect);
+    }
+
+    // The DAO fork range carries the marker on the chain that took the fork, and must
+    // not carry it on the chain that refused it.
+    if let Some(dao_block) = chain_config.dao_fork_block
+        && header.number >= dao_block
+        && header.number - dao_block < DAO_FORK_EXTRA_RANGE
+        && chain_config.dao_fork_support != (header.extra_data.as_ref() == DAO_FORK_EXTRA_DATA)
+    {
+        return Err(InvalidBlockHeaderError::DaoExtraDataIncorrect);
+    }
+
+    Ok(())
+}
+
+/// The lowest difficulty a proof-of-work block may have.
+pub const MINIMUM_DIFFICULTY: u64 = 131_072;
+
+/// How many blocks the difficulty bomb is held back by, per fork: EIP-649
+/// (Byzantium), EIP-1234 (Constantinople), EIP-2384 (Muir Glacier), EIP-3554
+/// (London), EIP-4345 (Arrow Glacier) and EIP-5133 (Gray Glacier).
+fn bomb_delay_blocks(fork: Fork) -> u64 {
+    match fork {
+        Fork::GrayGlacier => 11_400_000,
+        Fork::ArrowGlacier => 10_700_000,
+        Fork::London => 9_700_000,
+        Fork::MuirGlacier | Fork::Berlin => 9_000_000,
+        Fork::Constantinople | Fork::Petersburg | Fork::Istanbul => 5_000_000,
+        Fork::Byzantium => 3_000_000,
+        _ => 0,
+    }
+}
+
+/// The difficulty a proof-of-work block must have, given its parent. `None` when
+/// the result does not fit 256 bits, which no header can carry.
+///
+/// Frontier moves the parent difficulty by 1/2048 up or down around a 13-second
+/// block time. Homestead (EIP-2) scales the step with the time taken; Byzantium
+/// (EIP-100) adds the parent's ommers to the target and delays the bomb, and later
+/// forks only delay the bomb further.
+pub fn calculate_block_difficulty(
+    fork: Fork,
+    block_number: u64,
+    block_timestamp: u64,
+    parent_timestamp: u64,
+    parent_difficulty: U256,
+    parent_has_ommers: bool,
+) -> Option<U256> {
+    let step = parent_difficulty / U256::from(2048u64);
+    let elapsed = block_timestamp.saturating_sub(parent_timestamp);
+    let difficulty = if fork < Fork::Homestead {
+        if elapsed < 13 {
+            parent_difficulty.checked_add(step)?
+        } else {
+            parent_difficulty.saturating_sub(step)
+        }
+    } else {
+        let (target, period) = if fork < Fork::Byzantium {
+            (1i64, 10u64)
+        } else {
+            (if parent_has_ommers { 2 } else { 1 }, 9)
+        };
+        let factor = i64::try_from(elapsed / period)
+            .map(|periods| target.saturating_sub(periods))
+            .unwrap_or(i64::MIN)
+            .max(-99);
+        let adjustment = step.checked_mul(U256::from(factor.unsigned_abs()))?;
+        if factor >= 0 {
+            parent_difficulty.checked_add(adjustment)?
+        } else {
+            parent_difficulty.saturating_sub(adjustment)
+        }
+    };
+
+    // The floor applies before the bomb. The execution specs apply it after; the two
+    // orders only differ for a difficulty near the floor once the bomb has started,
+    // which mainnet never had, and the EF difficulty vectors pass with either.
+    let difficulty = difficulty.max(U256::from(MINIMUM_DIFFICULTY));
+
+    // The bomb adds 2^(n - 2) after n full periods of 100,000 blocks past the delay.
+    let periods = block_number.saturating_sub(bomb_delay_blocks(fork)) / 100_000;
+    if block_number >= bomb_delay_blocks(fork) && periods >= 2 {
+        let exponent = usize::try_from(periods - 2).ok().filter(|e| *e < 256)?;
+        difficulty.checked_add(U256::one() << exponent)
+    } else {
+        Some(difficulty)
+    }
 }
 
 /// Validates that the body matches with the header
@@ -1567,11 +1772,16 @@ pub fn validate_block_body(
 ) -> Result<(), InvalidBlockBodyError> {
     // Validates that:
     //  - Transactions root and withdrawals root matches with the header
-    //  - Ommers is empty -> https://eips.ethereum.org/EIPS/eip-3675
+    //  - Since the Merge, ommers is empty -> https://eips.ethereum.org/EIPS/eip-3675
+    //  - Before it, ommers is a valid list that the header commits to
     validate_body_transactions(block_header, block_body, crypto)?;
 
-    if !block_body.ommers.is_empty() {
-        return Err(InvalidBlockBodyError::OmmersIsNotEmpty);
+    if block_header.difficulty.is_zero() {
+        if !block_body.ommers.is_empty() {
+            return Err(InvalidBlockBodyError::OmmersIsNotEmpty);
+        }
+    } else {
+        validate_ommers_list(block_header, &block_body.ommers, crypto)?;
     }
 
     validate_body_withdrawals(block_header, block_body, crypto)
@@ -1579,9 +1789,10 @@ pub fn validate_block_body(
 
 /// Validates that the body matches with the header of a block of any fork
 ///
-/// A block from before the Merge has the ommers that its header commits to, which
-/// [`validate_block_body`] never accepts. A header since the Merge commits to an empty list, so
-/// for it both accept the same bodies.
+/// A block from before the Merge has the ommers that its header commits to, and only that is
+/// checked here: [`validate_block_body`] also applies the rules for the list that a block to
+/// execute must follow. A header since the Merge commits to an empty list, so for it both accept
+/// the same bodies.
 pub fn validate_historical_block_body(
     block_header: &BlockHeader,
     block_body: &BlockBody,
@@ -1631,6 +1842,36 @@ fn validate_body_withdrawals(
         _ => return Err(InvalidBlockBodyError::WithdrawalsRootNotMatch),
     }
 
+    Ok(())
+}
+
+/// The most ommers a proof-of-work block may include.
+pub const MAX_OMMERS: usize = 2;
+
+/// Body rules for the ommers of a proof-of-work block: the list hashes to the
+/// header's ommers hash, holds at most two headers, and holds each one once. Their
+/// relation to the chain is checked where the chain is known.
+fn validate_ommers_list(
+    block_header: &BlockHeader,
+    ommers: &[BlockHeader],
+    crypto: &dyn Crypto,
+) -> Result<(), InvalidBlockBodyError> {
+    let mut encoded = Vec::new();
+    ethrex_rlp::encode::encode_length(ommers.iter().map(RLPEncode::length).sum(), &mut encoded);
+    for ommer in ommers {
+        ommer.encode(&mut encoded);
+    }
+    if crypto.keccak256(&encoded) != block_header.ommers_hash.0 {
+        return Err(InvalidBlockBodyError::OmmersHashNotMatch);
+    }
+    if ommers.len() > MAX_OMMERS {
+        return Err(InvalidBlockBodyError::TooManyOmmers);
+    }
+    if let [first, second] = ommers
+        && first.hash() == second.hash()
+    {
+        return Err(InvalidBlockBodyError::DuplicateOmmer);
+    }
     Ok(())
 }
 
@@ -1867,6 +2108,640 @@ mod test {
         ));
         let root = compute_withdrawals_root(&withdrawals, &ethrex_crypto::NativeCrypto);
         assert_eq!(root, expected_root);
+    }
+
+    /// A proof-of-work child of `parent` valid under `config`, which the tests then break.
+    fn pow_child(config: &ChainConfig, parent: &BlockHeader) -> BlockHeader {
+        let number = parent.number + 1;
+        let timestamp = parent.timestamp + 13;
+        let fork = config.get_fork_at(number, timestamp, false);
+        let gas_limit = if config.london_block == Some(number) {
+            parent.gas_limit * ELASTICITY_MULTIPLIER
+        } else {
+            parent.gas_limit
+        };
+        let base_fee_per_gas = if config.london_block == Some(number) {
+            Some(INITIAL_BASE_FEE)
+        } else if fork >= Fork::London {
+            calculate_base_fee_per_gas(
+                gas_limit,
+                parent.gas_limit,
+                parent.gas_used,
+                parent.base_fee_per_gas.unwrap(),
+                ELASTICITY_MULTIPLIER,
+            )
+        } else {
+            None
+        };
+        let in_dao_range = config
+            .dao_fork_block
+            .is_some_and(|block| number >= block && number - block < DAO_FORK_EXTRA_RANGE);
+        BlockHeader {
+            parent_hash: parent.hash(),
+            number,
+            timestamp,
+            gas_limit,
+            base_fee_per_gas,
+            difficulty: calculate_block_difficulty(
+                fork,
+                number,
+                timestamp,
+                parent.timestamp,
+                parent.difficulty,
+                parent.ommers_hash != *DEFAULT_OMMERS_HASH,
+            )
+            .unwrap(),
+            extra_data: if in_dao_range && config.dao_fork_support {
+                Bytes::from_static(DAO_FORK_EXTRA_DATA)
+            } else {
+                Bytes::new()
+            },
+            nonce: 7,
+            ommers_hash: *DEFAULT_OMMERS_HASH,
+            ..Default::default()
+        }
+    }
+
+    fn pow_genesis() -> BlockHeader {
+        BlockHeader {
+            difficulty: U256::from(MINIMUM_DIFFICULTY),
+            gas_limit: 10_000_000,
+            ommers_hash: *DEFAULT_OMMERS_HASH,
+            ..Default::default()
+        }
+    }
+
+    fn validate(config: &ChainConfig, header: &BlockHeader, parent: &BlockHeader) -> bool {
+        validate_block_header(header, parent, config, ELASTICITY_MULTIPLIER).is_ok()
+    }
+
+    #[test]
+    fn base_fee_follows_london() {
+        let config = ChainConfig {
+            homestead_block: Some(0),
+            london_block: Some(2),
+            ..Default::default()
+        };
+        let genesis = pow_genesis();
+        let block_1 = pow_child(&config, &genesis);
+        assert!(validate(&config, &block_1, &genesis));
+        // No base fee before London.
+        let with_fee = BlockHeader {
+            base_fee_per_gas: Some(INITIAL_BASE_FEE),
+            ..block_1.clone()
+        };
+        assert!(!validate(&config, &with_fee, &genesis));
+
+        // The fork block doubles the gas limit and starts the base fee at its initial value.
+        let block_2 = pow_child(&config, &block_1);
+        assert_eq!(block_2.gas_limit, 2 * block_1.gas_limit);
+        assert!(validate(&config, &block_2, &block_1));
+        let wrong_fee = BlockHeader {
+            base_fee_per_gas: Some(INITIAL_BASE_FEE + 1),
+            ..block_2.clone()
+        };
+        assert!(!validate(&config, &wrong_fee, &block_1));
+        let no_fee = BlockHeader {
+            base_fee_per_gas: None,
+            ..block_2.clone()
+        };
+        assert!(!validate(&config, &no_fee, &block_1));
+        let undoubled = BlockHeader {
+            gas_limit: block_1.gas_limit,
+            ..block_2.clone()
+        };
+        assert!(!validate(&config, &undoubled, &block_1));
+
+        // After the fork block, the EIP-1559 formula.
+        let block_3 = pow_child(&config, &block_2);
+        assert!(validate(&config, &block_3, &block_2));
+        let wrong_difficulty = BlockHeader {
+            difficulty: block_3.difficulty + 1,
+            ..block_3
+        };
+        assert!(!validate(&config, &wrong_difficulty, &block_2));
+    }
+
+    #[test]
+    fn dao_marker_on_both_sides_of_the_fork() {
+        let supporting = ChainConfig {
+            homestead_block: Some(0),
+            dao_fork_block: Some(1),
+            dao_fork_support: true,
+            ..Default::default()
+        };
+        let genesis = pow_genesis();
+        let marked = pow_child(&supporting, &genesis);
+        assert_eq!(marked.extra_data.as_ref(), DAO_FORK_EXTRA_DATA);
+        assert!(validate(&supporting, &marked, &genesis));
+        let unmarked = BlockHeader {
+            extra_data: Bytes::new(),
+            ..marked.clone()
+        };
+        assert!(!validate(&supporting, &unmarked, &genesis));
+
+        let refusing = ChainConfig {
+            dao_fork_support: false,
+            ..supporting
+        };
+        assert!(validate(&refusing, &unmarked, &genesis));
+        assert!(!validate(&refusing, &marked, &genesis));
+    }
+
+    #[test]
+    fn proof_of_work_never_follows_proof_of_stake() {
+        // A terminal total difficulty the chain never reaches: only the difficulty field
+        // tells the two kinds of block apart.
+        let config = ChainConfig {
+            homestead_block: Some(0),
+            london_block: Some(0),
+            terminal_total_difficulty: Some(U256::MAX),
+            ..Default::default()
+        };
+        let genesis = BlockHeader {
+            base_fee_per_gas: Some(INITIAL_BASE_FEE),
+            ..pow_genesis()
+        };
+        let block_1 = pow_child(&config, &genesis);
+        assert!(validate(&config, &block_1, &genesis));
+        // A proof-of-stake parent.
+        let pos_parent = BlockHeader {
+            difficulty: U256::zero(),
+            nonce: 0,
+            ..block_1.clone()
+        };
+        let pow_after = BlockHeader {
+            parent_hash: pos_parent.hash(),
+            ..pow_child(&ChainConfig::default(), &block_1)
+        };
+        assert!(matches!(
+            validate_block_header(&pow_after, &pos_parent, &config, ELASTICITY_MULTIPLIER),
+            Err(InvalidBlockHeaderError::ProofOfWorkAfterMerge)
+        ));
+    }
+
+    #[test]
+    fn proof_of_work_header_has_no_withdrawals_root() {
+        let config = ChainConfig {
+            homestead_block: Some(0),
+            ..Default::default()
+        };
+        let genesis = pow_genesis();
+        let block_1 = pow_child(&config, &genesis);
+        assert!(validate(&config, &block_1, &genesis));
+        for withdrawals_root in [*EMPTY_WITHDRAWALS_HASH, H256::repeat_byte(0xAB)] {
+            let with_withdrawals = BlockHeader {
+                withdrawals_root: Some(withdrawals_root),
+                ..block_1.clone()
+            };
+            assert!(matches!(
+                validate_block_header(&with_withdrawals, &genesis, &config, ELASTICITY_MULTIPLIER),
+                Err(InvalidBlockHeaderError::WithdrawalsRootPresent)
+            ));
+        }
+    }
+
+    #[test]
+    fn proof_of_stake_needs_a_configured_merge() {
+        let no_merge = ChainConfig {
+            homestead_block: Some(0),
+            london_block: Some(0),
+            ..Default::default()
+        };
+        let genesis = BlockHeader {
+            base_fee_per_gas: Some(INITIAL_BASE_FEE),
+            ..pow_genesis()
+        };
+        let pos_child = BlockHeader {
+            parent_hash: genesis.hash(),
+            number: 1,
+            timestamp: 12,
+            gas_limit: genesis.gas_limit,
+            base_fee_per_gas: calculate_base_fee_per_gas(
+                genesis.gas_limit,
+                genesis.gas_limit,
+                0,
+                INITIAL_BASE_FEE,
+                ELASTICITY_MULTIPLIER,
+            ),
+            ommers_hash: *DEFAULT_OMMERS_HASH,
+            ..Default::default()
+        };
+        assert!(matches!(
+            validate_block_header(&pos_child, &genesis, &no_merge, ELASTICITY_MULTIPLIER),
+            Err(InvalidBlockHeaderError::ProofOfStakeNotConfigured)
+        ));
+        let merging = ChainConfig {
+            terminal_total_difficulty: Some(U256::from(0x20000)),
+            ..no_merge
+        };
+        assert!(validate(&merging, &pos_child, &genesis));
+    }
+
+    /// Cases sampled from the difficulty vectors of the EF legacy tests
+    /// (`BasicTests/difficulty*.json`): every formula, bombs and parents with ommers.
+    #[test]
+    fn block_difficulty_matches_reference_vectors() {
+        let cases: [(Fork, u64, u64, u64, &str, bool, &str); 40] = [
+            (
+                Fork::Frontier,
+                1000000,
+                30448302265,
+                30448302265,
+                "0x4186b5cec65016d6",
+                false,
+                "0x418ee6a58028e1d8",
+            ),
+            (
+                Fork::Frontier,
+                1100000,
+                28734095759,
+                28734095759,
+                "0x5035ce41b60d75f2",
+                false,
+                "0x503fd4fb7e4439a0",
+            ),
+            (
+                Fork::Frontier,
+                1200000,
+                13371616232,
+                13371616232,
+                "0x7f920654365494ff",
+                false,
+                "0x7fa1f89500db6391",
+            ),
+            (
+                Fork::Frontier,
+                100000,
+                33874620833,
+                33874620833,
+                "0x311e39717f101259",
+                true,
+                "0x31245d38ad3ff45b",
+            ),
+            (
+                Fork::Frontier,
+                200000,
+                16305663709,
+                16305663709,
+                "0x7bff9faf45ea0f1f",
+                true,
+                "0x7c0f1fa33bd2cc61",
+            ),
+            (
+                Fork::Frontier,
+                100000,
+                31458435210,
+                31458435210,
+                "0x6a8007579a9bec39",
+                false,
+                "0x6a8d5758858f3fb6",
+            ),
+            (
+                Fork::Frontier,
+                1000000,
+                5592809032,
+                5592809024,
+                "0x3145c540e4282305",
+                true,
+                "0x314bedf98c44a909",
+            ),
+            (
+                Fork::Frontier,
+                1900000,
+                22201277409,
+                22201277391,
+                "0x18b030229729af62",
+                false,
+                "0x18ad1a1c92d8ca2d",
+            ),
+            (
+                Fork::Homestead,
+                1000000,
+                31320690524,
+                31320690524,
+                "0x2a31cebfaa59b620",
+                false,
+                "0x2a3714f9824f0256",
+            ),
+            (
+                Fork::Homestead,
+                1100000,
+                21513998791,
+                21513998791,
+                "0x54d93f8be43343c5",
+                false,
+                "0x54e3dab3d5afcc2d",
+            ),
+            (
+                Fork::Homestead,
+                1200000,
+                24373303213,
+                24373303213,
+                "0x4312da398800b2d8",
+                false,
+                "0x431b3c94cf31b6ee",
+            ),
+            (
+                Fork::Homestead,
+                100000,
+                764637311,
+                764637311,
+                "0x1c31c40a353190b8",
+                true,
+                "0x1c354a42b67836ea",
+            ),
+            (
+                Fork::Homestead,
+                200000,
+                6308055711,
+                6308055711,
+                "0x1975731ee7515b45",
+                true,
+                "0x1978a1cd4b2e4571",
+            ),
+            (
+                Fork::Homestead,
+                100000,
+                27989683724,
+                27989683724,
+                "0x6aa9fe0e7a00ac12",
+                false,
+                "0x6ab7534e3bcfec27",
+            ),
+            (
+                Fork::Homestead,
+                1000000,
+                845732252,
+                845732244,
+                "0x390e3eda549bc01d",
+                true,
+                "0x391560a22fe65495",
+            ),
+            (
+                Fork::Homestead,
+                1900000,
+                6763072090,
+                6763072072,
+                "0x24c297fea844ed15",
+                false,
+                "0x24c297fea846ed15",
+            ),
+            (
+                Fork::Byzantium,
+                1000000,
+                17727837036,
+                17727837036,
+                "0x6d0e8c64f05abcfa",
+                false,
+                "0x6d1c2e367cf8c851",
+            ),
+            (
+                Fork::Byzantium,
+                1100000,
+                16952696188,
+                16952696188,
+                "0x0ee74ab36df45d97",
+                false,
+                "0x0ee9279cc4621c22",
+            ),
+            (
+                Fork::Byzantium,
+                1200000,
+                8399096479,
+                8399096479,
+                "0x043e9d08653ad043",
+                false,
+                "0x043f24dc0647779d",
+            ),
+            (
+                Fork::Byzantium,
+                100000,
+                17653377826,
+                17653377826,
+                "0x1809537a2ca8a643",
+                true,
+                "0x180f55cf0b33d06b",
+            ),
+            (
+                Fork::Byzantium,
+                200000,
+                18849552958,
+                18849552958,
+                "0x3041e213c4910c9d",
+                true,
+                "0x304df28c498230df",
+            ),
+            (
+                Fork::Byzantium,
+                100000,
+                10957703192,
+                10957703192,
+                "0x6963001f28ba95c2",
+                false,
+                "0x69702c7f2c9fad14",
+            ),
+            (
+                Fork::Byzantium,
+                1000000,
+                21570469232,
+                21570469224,
+                "0x7613cde963e56f2a",
+                true,
+                "0x763152dcde3e6884",
+            ),
+            (
+                Fork::Byzantium,
+                1900000,
+                12403162823,
+                12403162805,
+                "0x4a4e035726609e29",
+                false,
+                "0x4a44b996bb7bd216",
+            ),
+            (
+                Fork::Constantinople,
+                1000000,
+                14865972680,
+                14865972680,
+                "0x61f014c863b8b083",
+                false,
+                "0x61fc52cafcc52799",
+            ),
+            (
+                Fork::Constantinople,
+                1100000,
+                5537251663,
+                5537251663,
+                "0x2fb9182be22ee5e3",
+                false,
+                "0x2fbf0f4ee7ab2bbf",
+            ),
+            (
+                Fork::Constantinople,
+                1200000,
+                9330943862,
+                9330943862,
+                "0x68ccd071e708751d",
+                false,
+                "0x68d9ea0bf545562b",
+            ),
+            (
+                Fork::Constantinople,
+                100000,
+                25556262596,
+                25556262596,
+                "0x0ee0544ce26d799c",
+                true,
+                "0x0ee40c61f5a614fa",
+            ),
+            (
+                Fork::Constantinople,
+                200000,
+                22882111502,
+                22882111502,
+                "0x0bed21b42ec7c25a",
+                true,
+                "0x0bf01cfc9bd3744a",
+            ),
+            (
+                Fork::Constantinople,
+                100000,
+                26824051176,
+                26824051176,
+                "0x56bba5a95b3dff04",
+                false,
+                "0x56c67d1e106966c3",
+            ),
+            (
+                Fork::Constantinople,
+                1000000,
+                17283500052,
+                17283500044,
+                "0x18afb0df7ead9a59",
+                true,
+                "0x18b5dccbb68d45bf",
+            ),
+            (
+                Fork::Constantinople,
+                1900000,
+                13898756201,
+                13898756183,
+                "0x470d29d79f9f7f82",
+                false,
+                "0x4704483264ab8b93",
+            ),
+            (
+                Fork::MuirGlacier,
+                1000000,
+                14865972680,
+                14865972680,
+                "0x61f014c863b8b083",
+                false,
+                "0x61fc52cafcc52799",
+            ),
+            (
+                Fork::MuirGlacier,
+                2000000,
+                29006023531,
+                29006023511,
+                "0x5540f93a4f1693ea",
+                false,
+                "0x5536511b27ccb118",
+            ),
+            (
+                Fork::MuirGlacier,
+                2100000,
+                24114350325,
+                24114350305,
+                "0x12ddd0998db7411c",
+                false,
+                "0x12db74df7a858a34",
+            ),
+            (
+                Fork::MuirGlacier,
+                100000,
+                30998259653,
+                30998259633,
+                "0x38698bd3384bdef3",
+                true,
+                "0x38698bd3384bdef3",
+            ),
+            (
+                Fork::MuirGlacier,
+                200000,
+                16732635665,
+                16732635645,
+                "0x48deff67ba1d1916",
+                true,
+                "0x48deff67ba1d1916",
+            ),
+            (
+                Fork::MuirGlacier,
+                100000,
+                26824051176,
+                26824051176,
+                "0x56bba5a95b3dff04",
+                false,
+                "0x56c67d1e106966c3",
+            ),
+            (
+                Fork::MuirGlacier,
+                3100000,
+                8868630369,
+                8868630341,
+                "0x33f29308e7fc0c52",
+                false,
+                "0x33e5966425c20d50",
+            ),
+            (
+                Fork::MuirGlacier,
+                4500000,
+                11456991209,
+                11456991173,
+                "0x12d4e62ac04e45ad",
+                false,
+                "0x12cdd65470462855",
+            ),
+        ];
+        for (fork, number, timestamp, parent_timestamp, parent, has_ommers, expected) in cases {
+            let parent = U256::from_str_radix(parent.trim_start_matches("0x"), 16).unwrap();
+            let expected = U256::from_str_radix(expected.trim_start_matches("0x"), 16).unwrap();
+            assert_eq!(
+                calculate_block_difficulty(
+                    fork,
+                    number,
+                    timestamp,
+                    parent_timestamp,
+                    parent,
+                    has_ommers
+                ),
+                Some(expected),
+                "{fork:?} block {number}"
+            );
+        }
+    }
+
+    #[test]
+    fn block_difficulty_floor_applies_before_the_bomb() {
+        // A slow block brings the difficulty under the floor; the bomb (2^1 at block
+        // 300,000) is added on top of the floor.
+        assert_eq!(
+            calculate_block_difficulty(
+                Fork::Homestead,
+                300_000,
+                2_000,
+                1_000,
+                U256::from(MINIMUM_DIFFICULTY),
+                false
+            ),
+            Some(U256::from(MINIMUM_DIFFICULTY + 2))
+        );
+        // No difficulty fits once the bomb exceeds 256 bits.
+        assert_eq!(
+            calculate_block_difficulty(Fork::Frontier, 30_000_000, 2, 1, U256::MAX, false),
+            None
+        );
     }
 
     #[test]
@@ -2987,9 +3862,11 @@ mod test {
                 Err(InvalidBlockBodyError::OmmersHashNotMatch)
             ));
         }
-        // The body of a block to execute has none, whatever its header says.
+        // A block to execute has them only from before the Merge, whatever its header commits to.
+        assert!(validate_block_body(&header, &body_with_ommers(&ommers), &NativeCrypto).is_ok());
+        let since_the_merge = header_with_ommers(0, &ommers);
         assert!(matches!(
-            validate_block_body(&header, &body_with_ommers(&ommers), &NativeCrypto),
+            validate_block_body(&since_the_merge, &body_with_ommers(&ommers), &NativeCrypto),
             Err(InvalidBlockBodyError::OmmersIsNotEmpty)
         ));
     }

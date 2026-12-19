@@ -1614,6 +1614,13 @@ pub struct VM<'a> {
     /// `except ExceptionalHalt: evm.regular_gas_used += evm.gas_left; evm.gas_left = 0`)
     /// instead of a tx-level rejection `Err` that would wrongly invalidate the block.
     pub pending_prep_oog: bool,
+    /// Before the Merge, the recipient's status and existence just before the
+    /// transaction credited it with value, so a failed transaction can put them back.
+    pub(crate) recipient_before_transfer: Option<(crate::account::AccountStatus, bool)>,
+    /// Whether a call reached the RIPEMD-160 precompile (address 3) during this
+    /// transaction, from Spurious Dragon to the Merge. That touch outlives a failing
+    /// frame, unlike every other; see `touch_ripemd_if_reached`.
+    pub ripemd_touched: bool,
     /// The opcode table mapping opcodes to opcode handlers for fast lookup.
     /// A shared `&'static` reference to a per-fork table that is `const`-built once for the
     /// whole process (immutable), so each VM holds only a pointer instead of a 2 KB inline copy.
@@ -2072,6 +2079,7 @@ impl<'a> VM<'a> {
         state_journal: StateJournal,
     ) -> Result<Self, VMError> {
         db.tx_backup = None; // If BackupHook is enabled, it will contain backup at the end of tx execution.
+        db.empty_account_rule = crate::db::gen_db::EmptyAccountRule::for_fork(env.config.fork);
 
         let mut substate = match pooled_substate {
             Some(mut s) => {
@@ -2154,6 +2162,8 @@ impl<'a> VM<'a> {
             prep_baseline_state_gas_spill: 0,
             prep_region_backup_marker: PrepareRegionBackupMarker::default(),
             pending_prep_oog: false,
+            recipient_before_transfer: None,
+            ripemd_touched: false,
             current_call_frame: CallFrame::new(
                 env.origin,
                 callee,
@@ -5382,6 +5392,11 @@ impl<'a> VM<'a> {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn run_dispatch_generic_for_test(&mut self) -> Result<ContextResult, VMError> {
+        self.run_dispatch::<false, false>()
+    }
+
     /// Opcode dispatch loop, monomorphized over whether a struct-log tracer is
     /// active. With `TRACED = false` the compiler eliminates the tracer branches
     /// and the cold `trace_*_step` calls entirely, so the hot loop body stays
@@ -6806,6 +6821,7 @@ impl<'a> VM<'a> {
             Stack::default(),
             Memory::default(),
         );
+        db.empty_account_rule = crate::db::gen_db::EmptyAccountRule::for_fork(fork);
         let tx_epoch = db.begin_tx();
         VM {
             call_frames: Vec::new(),
@@ -6842,6 +6858,8 @@ impl<'a> VM<'a> {
             prep_baseline_state_gas_spill: 0,
             prep_region_backup_marker: PrepareRegionBackupMarker::default(),
             pending_prep_oog: false,
+            recipient_before_transfer: None,
+            ripemd_touched: false,
             opcode_table: VM::build_opcode_table(fork),
             crypto,
             stateless_validator: None,

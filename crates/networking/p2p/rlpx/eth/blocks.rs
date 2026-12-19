@@ -382,13 +382,36 @@ impl BodiesResponse {
     }
 }
 
+/// Whether this node no longer keeps the body and receipts of block `hash`: a block it knows,
+/// other than genesis, below the earliest one whose payload it keeps. Its receipts read as
+/// none, which a peer would take for a block without transactions.
+///
+/// Asked once a read of the payload found nothing: payloads are deleted in the write that
+/// raises the earliest block, so reading that block first could miss a deletion in between.
+pub(crate) async fn payload_pruned(storage: &Store, hash: BlockHash) -> Result<bool, StoreError> {
+    let Some(number) = storage.get_block_number(hash).await? else {
+        return Ok(false);
+    };
+    Ok(number > 0 && number < storage.get_earliest_block_number().await?)
+}
+
+/// Synchronous counterpart of [`payload_pruned`] for bounded `spawn_blocking` RLPx handlers.
+pub(crate) fn payload_pruned_sync(storage: &Store, hash: BlockHash) -> Result<bool, StoreError> {
+    let Some(number) = storage.get_block_number_sync(hash)? else {
+        return Ok(false);
+    };
+    Ok(number > 0 && number < storage.get_earliest_block_number_sync()?)
+}
+
 impl GetBlockBodies {
     pub fn new(id: u64, block_hashes: Vec<BlockHash>) -> Self {
         Self { block_hashes, id }
     }
 
     /// The bodies of the requested blocks that the node has, in order: of the first
-    /// [`BLOCK_BODY_LIMIT`] hashes, up to [`BLOCK_BODIES_SOFT_RESPONSE_LIMIT`] of response.
+    /// [`BLOCK_BODY_LIMIT`] hashes, up to [`BLOCK_BODIES_SOFT_RESPONSE_LIMIT`] of response. The
+    /// answer stops at the first block whose payload it no longer keeps, so a peer matching
+    /// bodies to the blocks it asked for in order never takes one for an earlier block's.
     pub async fn fetch_blocks(&self, storage: &Store) -> Vec<BlockBody> {
         let mut response = BodiesResponse::new(self.id);
         for block_hash in self.block_hashes.iter().take(BLOCK_BODY_LIMIT) {
@@ -398,9 +421,16 @@ impl GetBlockBodies {
                         break;
                     }
                 }
-                Ok(None) => {
-                    continue;
-                }
+                Ok(None) => match payload_pruned(storage, *block_hash).await {
+                    Ok(true) => break,
+                    Ok(false) => continue,
+                    Err(err) => {
+                        error!(
+                            "Error accessing DB while building block bodies response for peer: {err}"
+                        );
+                        return vec![];
+                    }
+                },
                 Err(err) => {
                     error!(
                         "Error accessing DB while building block bodies response for peer: {err}"
@@ -417,8 +447,8 @@ impl GetBlockBodies {
     ///
     /// Bounds both total hashes visited (including misses, capped at [`BLOCK_BODY_LIMIT`])
     /// and encoded response bytes ([`BLOCK_BODIES_SOFT_RESPONSE_LIMIT`], 2 MiB, always
-    /// serving at least one body if present). Returns `None` if `cancel` fires before
-    /// completion.
+    /// serving at least one body if present). Stops at the first pruned block. Returns `None`
+    /// if `cancel` fires before completion.
     pub fn fetch_blocks_sync(
         &self,
         storage: &Store,
@@ -435,9 +465,16 @@ impl GetBlockBodies {
                         break;
                     }
                 }
-                Ok(None) => {
-                    continue;
-                }
+                Ok(None) => match payload_pruned_sync(storage, *block_hash) {
+                    Ok(true) => break,
+                    Ok(false) => continue,
+                    Err(err) => {
+                        error!(
+                            "Error accessing DB while building block bodies response for peer: {err}"
+                        );
+                        return Some(vec![]);
+                    }
+                },
                 Err(err) => {
                     error!(
                         "Error accessing DB while building block bodies response for peer: {err}"

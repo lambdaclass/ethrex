@@ -9,6 +9,10 @@
 //! chain as it is when the target is reserved, so a reorg that lowered the head in between is
 //! taken into account.
 //!
+//! An attached archive commits the blocks of every checkpoint before it is sealed (see
+//! [`crate::api::CheckpointArchiveHook`]), on the thread that runs the checkpoint, so it never
+//! delays a forkchoice update either.
+//!
 //! A block that a child is being committed on is held with an [`ExtendedBlockGuard`] meanwhile,
 //! and no checkpoint seals past its newest canonical ancestor, so that the child stays
 //! committable even if the canonical chain moves away from that block.
@@ -60,10 +64,31 @@ pub(crate) fn under_capacity_pressure(backend: &dyn StorageBackend) -> bool {
         || backend.inline_merkle_v2_overlay_budget_exhausted()
 }
 
+/// Whether the overlays above the durable checkpoint use enough of their memory budget that a
+/// checkpoint may not wait for more blocks to seal at once: heavy blocks can spend the budget
+/// long before the ring is full.
+fn overlay_budget_mostly_used(backend: &dyn StorageBackend) -> bool {
+    backend
+        .inline_merkle_v2_overlay_pressure()
+        .is_some_and(|pressure| {
+            pressure.budget_bytes > 0 && pressure.active_bytes >= pressure.budget_bytes / 10 * 7
+        })
+}
+
+/// A pass about to run.
+#[derive(Debug, Clone, Copy)]
+struct Pass {
+    generation: u64,
+    /// See [`CheckpointWorker::notify_once_sealing`].
+    min_progress: u64,
+}
+
 #[derive(Debug, Default)]
 struct WorkerState {
     /// A pass was asked for and has not started.
     pending: bool,
+    /// The fewest blocks any of the pending notifications wants sealed.
+    min_progress: u64,
     running: bool,
     /// Pauses of either kind: no pass starts while one is held.
     paused_count: usize,
@@ -93,6 +118,17 @@ enum PassOutcome {
 struct PauseControl {
     state: Mutex<WorkerState>,
     changed: Condvar,
+}
+
+impl WorkerState {
+    fn ask_for_pass(&mut self, min_progress: u64) {
+        self.min_progress = if self.pending {
+            self.min_progress.min(min_progress)
+        } else {
+            min_progress
+        };
+        self.pending = true;
+    }
 }
 
 impl PauseControl {
@@ -193,6 +229,13 @@ impl CheckpointWorker {
     /// store opened read-only, which never get a thread: a read-only store refuses every
     /// write, and its shutdown joins no thread.
     pub(crate) fn notify(self: &Arc<Self>) {
+        self.notify_once_sealing(1);
+    }
+
+    /// [`Self::notify`], but the pass seals nothing until it can seal at least `min_progress`
+    /// blocks at once, so that a bulk sync spreads the cost of a checkpoint over them. It does not
+    /// wait for that when an earlier pass failed, nor while the overlays are close to a limit.
+    pub(crate) fn notify_once_sealing(self: &Arc<Self>, min_progress: u64) {
         if self.read_only || !self.backend.is_inline_merkle_v2() {
             return;
         }
@@ -202,7 +245,8 @@ impl CheckpointWorker {
             if state.shutting_down {
                 return;
             }
-            state.pending = true;
+            let retrying = state.last_error.is_some();
+            state.ask_for_pass(if retrying { 1 } else { min_progress.max(1) });
         }
         self.control.changed.notify_all();
         self.ensure_thread();
@@ -347,14 +391,18 @@ impl CheckpointWorker {
     }
 
     fn run(&self) {
-        while let Some(generation) = self.next_pass() {
-            let outcome = catch_unwind(AssertUnwindSafe(|| self.checkpoint_pass(generation)));
+        while let Some(pass) = self.next_pass() {
+            let outcome = catch_unwind(AssertUnwindSafe(|| self.checkpoint_pass(pass)));
             let mut state = self.control.lock_state();
             state.running = false;
             match outcome {
                 Ok(Ok(PassOutcome::Finished)) => state.last_error = None,
                 // Run again once the pause ends, unless the store is shutting down.
-                Ok(Ok(PassOutcome::Superseded)) => state.pending = !state.shutting_down,
+                Ok(Ok(PassOutcome::Superseded)) => {
+                    if !state.shutting_down {
+                        state.ask_for_pass(pass.min_progress);
+                    }
+                }
                 Ok(Err(err)) => {
                     warn!(
                         error = %err,
@@ -372,9 +420,8 @@ impl CheckpointWorker {
         }
     }
 
-    /// Waits for a pass to be due and marks it running, returning the generation it belongs to;
-    /// `None` on shutdown.
-    fn next_pass(&self) -> Option<u64> {
+    /// Waits for a pass to be asked for and marks it running; `None` on shutdown.
+    fn next_pass(&self) -> Option<Pass> {
         let mut state = self.control.lock_state();
         loop {
             if state.shutting_down {
@@ -384,7 +431,10 @@ impl CheckpointWorker {
             if state.pending && state.paused_count == 0 {
                 state.pending = false;
                 state.running = true;
-                return Some(state.generation);
+                return Some(Pass {
+                    generation: state.generation,
+                    min_progress: state.min_progress,
+                });
             }
             state = self.control.wait_for_change(state);
         }
@@ -396,19 +446,26 @@ impl CheckpointWorker {
     }
 
     /// Whether the canonical head is far enough above the durable one for a pass to have
-    /// something to seal. Spares the persist drain on repeated updates of the same head.
-    fn is_due(&self, retain: u64) -> bool {
+    /// `min_progress` blocks to seal. Spares the persist drain on repeated updates of the same
+    /// head.
+    fn is_due(&self, retain: u64, min_progress: u64) -> bool {
         let durable = self
             .backend
             .inline_merkle_v2_durable_head_block()
             .map_or(0, |(number, _, _)| number);
-        (self.canonical_head)().saturating_sub(retain) > durable
+        (self.canonical_head)().saturating_sub(retain) >= durable.saturating_add(min_progress)
     }
 
-    fn checkpoint_pass(&self, generation: u64) -> Result<PassOutcome, StoreError> {
+    fn checkpoint_pass(&self, pass: Pass) -> Result<PassOutcome, StoreError> {
+        let Pass {
+            generation,
+            min_progress,
+        } = pass;
         let backend = self.backend.as_ref();
         let retain = fcu_checkpoint_lag(backend);
-        if !self.is_due(retain) && !under_capacity_pressure(backend) {
+        let due = self.is_due(retain, min_progress)
+            || (min_progress > 1 && self.is_due(retain, 1) && overlay_budget_mostly_used(backend));
+        if !due && !under_capacity_pressure(backend) {
             return Ok(PassOutcome::Finished);
         }
 

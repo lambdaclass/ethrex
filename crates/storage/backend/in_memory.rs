@@ -100,6 +100,10 @@ pub struct InMemoryReadTx {
 }
 
 impl StorageReadView for InMemoryReadTx {
+    fn is_pinned_snapshot(&self) -> bool {
+        true
+    }
+
     fn get(&self, table: &str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
         Ok(self
             .snapshot
@@ -459,15 +463,11 @@ mod tests {
     /// A write that changes no row copies nothing under an open view: neither the table it
     /// names nor the map of tables. The end of a deleted range is exclusive, and a range that
     /// ends before it starts is empty.
-    #[tokio::test]
-    async fn a_write_that_changes_no_row_copies_nothing_under_an_open_view() {
-        use crate::Store;
+    #[test]
+    fn a_write_that_changes_no_row_copies_nothing_under_an_open_view() {
         use crate::api::tables::RECEIPTS_V2;
-        use ethrex_common::H256;
 
-        let backend = Arc::new(InMemoryBackend::open().unwrap());
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::from_backend_for_test(backend.clone(), dir.path()).unwrap();
+        let backend = InMemoryBackend::open().unwrap();
         let mut write = backend.begin_write().unwrap();
         write.put(RECEIPTS_V2, b"b", b"row").unwrap();
         write.put(RECEIPTS_V2, b"d", b"row").unwrap();
@@ -489,8 +489,6 @@ mod tests {
             );
         };
 
-        store.add_receipts(H256::zero(), vec![]).await.unwrap();
-        assert_nothing_copied("adding no receipts");
         for table in [RECEIPTS_V2, "no table"] {
             let mut write = backend.begin_write().unwrap();
             write.put_batch(table, vec![]).unwrap();
@@ -538,11 +536,12 @@ mod tests {
 
     /// Undoing a replay puts back the receipts its block had, with the gaps between them,
     /// from the view opened before the replay. The receipts are the only table copied, once,
-    /// by the replay's write; no other block's receipts change.
+    /// by the replay's write; no other block's receipts change, and the row the replay added for
+    /// all of the block's is gone.
     #[tokio::test]
     async fn undoing_a_replay_restores_sparse_receipts_and_copies_no_other_table() {
         use crate::Store;
-        use crate::api::tables::{HEADERS, RECEIPTS_V2};
+        use crate::api::tables::{HEADERS, RECEIPTS_V2, RECEIPTS_V3};
         use ethrex_common::types::{Block, BlockBody, BlockHeader, Receipt, TxType};
 
         let receipt = |gas: u64| Receipt::new(TxType::Legacy, true, gas, vec![]);
@@ -580,7 +579,8 @@ mod tests {
         let after = database();
         assert_eq!(after[RECEIPTS_V2], before[RECEIPTS_V2]);
         assert_eq!(after_replay, Arc::as_ptr(&after[RECEIPTS_V2]));
-        assert_eq!(after.len(), before.len());
+        assert!(after[RECEIPTS_V3].is_empty());
+        assert_eq!(after.len(), before.len() + 1);
         for (table, rows) in before.iter().filter(|(table, _)| **table != RECEIPTS_V2) {
             assert!(Arc::ptr_eq(rows, &after[table]), "{table} was copied");
         }

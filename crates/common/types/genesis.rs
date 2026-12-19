@@ -466,16 +466,153 @@ impl ChainConfig {
         self.cancun_time.is_some_and(|time| time <= block_timestamp)
     }
 
+    pub fn is_homestead_activated(&self, block_number: BlockNumber) -> bool {
+        self.homestead_block.is_some_and(|num| num <= block_number)
+    }
+
+    /// Whether the DAO fork block has been reached. Says nothing about which side of
+    /// the fork the chain took; see `dao_fork_support`.
+    pub fn is_dao_fork_activated(&self, block_number: BlockNumber) -> bool {
+        self.dao_fork_block.is_some_and(|num| num <= block_number)
+    }
+
+    /// Tangerine Whistle.
+    pub fn is_eip150_activated(&self, block_number: BlockNumber) -> bool {
+        self.eip150_block.is_some_and(|num| num <= block_number)
+    }
+
+    pub fn is_eip155_activated(&self, block_number: BlockNumber) -> bool {
+        self.eip155_block.is_some_and(|num| num <= block_number)
+    }
+
+    /// Spurious Dragon.
+    pub fn is_eip158_activated(&self, block_number: BlockNumber) -> bool {
+        self.eip158_block.is_some_and(|num| num <= block_number)
+    }
+
+    pub fn is_byzantium_activated(&self, block_number: BlockNumber) -> bool {
+        self.byzantium_block.is_some_and(|num| num <= block_number)
+    }
+
+    pub fn is_constantinople_activated(&self, block_number: BlockNumber) -> bool {
+        self.constantinople_block
+            .is_some_and(|num| num <= block_number)
+    }
+
+    /// Petersburg only activates where `petersburg_block` says so. A chain that sets
+    /// `constantinople_block` without `petersburg_block` runs Constantinople with
+    /// EIP-1283, as the EF `Constantinople` test network does; mainnet sets both to
+    /// the same block, so Constantinople alone never runs there.
+    pub fn is_petersburg_activated(&self, block_number: BlockNumber) -> bool {
+        self.petersburg_block.is_some_and(|num| num <= block_number)
+    }
+
     pub fn is_istanbul_activated(&self, block_number: BlockNumber) -> bool {
         self.istanbul_block.is_some_and(|num| num <= block_number)
+    }
+
+    pub fn is_muir_glacier_activated(&self, block_number: BlockNumber) -> bool {
+        self.muir_glacier_block
+            .is_some_and(|num| num <= block_number)
+    }
+
+    pub fn is_berlin_activated(&self, block_number: BlockNumber) -> bool {
+        self.berlin_block.is_some_and(|num| num <= block_number)
     }
 
     pub fn is_london_activated(&self, block_number: BlockNumber) -> bool {
         self.london_block.is_some_and(|num| num <= block_number)
     }
 
-    pub fn is_eip155_activated(&self, block_number: BlockNumber) -> bool {
-        self.eip155_block.is_some_and(|num| num <= block_number)
+    pub fn is_arrow_glacier_activated(&self, block_number: BlockNumber) -> bool {
+        self.arrow_glacier_block
+            .is_some_and(|num| num <= block_number)
+    }
+
+    pub fn is_gray_glacier_activated(&self, block_number: BlockNumber) -> bool {
+        self.gray_glacier_block
+            .is_some_and(|num| num <= block_number)
+    }
+
+    /// Whether a block was produced under proof of stake.
+    ///
+    /// A zero difficulty marks a proof-of-stake block, and so does reaching the
+    /// configured merge-netsplit block, a terminal total difficulty of zero (proof of
+    /// stake from genesis) or any timestamp-scheduled fork, all of which come after the
+    /// Merge. Total difficulty is not tracked, so a chain that configures only a
+    /// terminal total difficulty (mainnet) is told apart by the difficulty field alone:
+    /// every proof-of-work block has a non-zero difficulty.
+    pub fn is_proof_of_stake(
+        &self,
+        block_number: BlockNumber,
+        block_timestamp: u64,
+        difficulty: U256,
+    ) -> bool {
+        difficulty.is_zero()
+            || self.terminal_total_difficulty == Some(U256::zero())
+            || self
+                .merge_netsplit_block
+                .is_some_and(|num| num <= block_number)
+            || self.get_fork(block_timestamp) > Fork::Paris
+    }
+
+    /// Whether the chain configures a transition to proof of stake at all.
+    pub fn is_merge_configured(&self) -> bool {
+        self.terminal_total_difficulty.is_some()
+            || self.merge_netsplit_block.is_some()
+            || self.terminal_total_difficulty_passed
+    }
+
+    /// The fork whose rules apply to a block.
+    ///
+    /// Proof-of-stake blocks resolve through the timestamp-scheduled forks, exactly as
+    /// [`Self::get_fork`] does, and are never older than Paris. Proof-of-work blocks
+    /// resolve through the block-number-scheduled forks.
+    pub fn get_fork_at(
+        &self,
+        block_number: BlockNumber,
+        block_timestamp: u64,
+        is_proof_of_stake: bool,
+    ) -> Fork {
+        if is_proof_of_stake {
+            return self.get_fork(block_timestamp);
+        }
+        if self.is_gray_glacier_activated(block_number) {
+            Fork::GrayGlacier
+        } else if self.is_arrow_glacier_activated(block_number) {
+            Fork::ArrowGlacier
+        } else if self.is_london_activated(block_number) {
+            Fork::London
+        } else if self.is_berlin_activated(block_number) {
+            Fork::Berlin
+        } else if self.is_muir_glacier_activated(block_number) {
+            Fork::MuirGlacier
+        } else if self.is_istanbul_activated(block_number) {
+            Fork::Istanbul
+        } else if self.is_petersburg_activated(block_number) {
+            Fork::Petersburg
+        } else if self.is_constantinople_activated(block_number) {
+            Fork::Constantinople
+        } else if self.is_byzantium_activated(block_number) {
+            Fork::Byzantium
+        } else if self.is_eip158_activated(block_number) {
+            Fork::SpuriousDragon
+        } else if self.is_eip150_activated(block_number) {
+            Fork::Tangerine
+        } else if self.is_dao_fork_activated(block_number) {
+            Fork::DaoFork
+        } else if self.is_homestead_activated(block_number) {
+            Fork::Homestead
+        } else {
+            Fork::Frontier
+        }
+    }
+
+    /// The fork whose rules apply to the block with this header.
+    pub fn fork_for_header(&self, header: &BlockHeader) -> Fork {
+        let is_proof_of_stake =
+            self.is_proof_of_stake(header.number, header.timestamp, header.difficulty);
+        self.get_fork_at(header.number, header.timestamp, is_proof_of_stake)
     }
 
     pub fn display_config(&self) -> String {
@@ -822,7 +959,11 @@ impl Genesis {
         BlockBody {
             transactions: vec![],
             ommers: vec![],
-            withdrawals: Some(vec![]),
+            // Withdrawals exist from Shanghai on; an older genesis has none.
+            withdrawals: self
+                .config
+                .is_shanghai_activated(self.timestamp)
+                .then(Vec::new),
         }
     }
 
@@ -1977,5 +2118,146 @@ mod tests {
 
         config.bpo3_time = Some(0);
         assert_eq!(config.get_fork_blob_schedule(0), Some(bpo3));
+    }
+
+    /// The mainnet schedule as the bundled genesis file states it.
+    fn mainnet_config() -> ChainConfig {
+        let genesis: Genesis = serde_json::from_str(include_str!(
+            "../../../cmd/ethrex/networks/mainnet/genesis.json"
+        ))
+        .expect("mainnet genesis parses");
+        genesis.config
+    }
+
+    #[test]
+    fn mainnet_proof_of_work_blocks_resolve_by_number() {
+        let config = mainnet_config();
+        // Mainnet's genesis marks the terminal total difficulty as passed, which says the
+        // chain merged at some point, not that a given block is proof of stake.
+        assert!(config.terminal_total_difficulty_passed);
+        let pow = U256::from(17_179_869_184u64);
+        let at = |number: u64| config.get_fork_at(number, 0, false);
+        for (first_block, fork, previous) in [
+            (1_150_000, Fork::Homestead, Fork::Frontier),
+            (1_920_000, Fork::DaoFork, Fork::Homestead),
+            (2_463_000, Fork::Tangerine, Fork::DaoFork),
+            (2_675_000, Fork::SpuriousDragon, Fork::Tangerine),
+            (4_370_000, Fork::Byzantium, Fork::SpuriousDragon),
+            // Constantinople and Petersburg activate together on mainnet.
+            (7_280_000, Fork::Petersburg, Fork::Byzantium),
+            (9_069_000, Fork::Istanbul, Fork::Petersburg),
+            (9_200_000, Fork::MuirGlacier, Fork::Istanbul),
+            (12_244_000, Fork::Berlin, Fork::MuirGlacier),
+            (12_965_000, Fork::London, Fork::Berlin),
+            (13_773_000, Fork::ArrowGlacier, Fork::London),
+            (15_050_000, Fork::GrayGlacier, Fork::ArrowGlacier),
+        ] {
+            assert_eq!(at(first_block), fork, "block {first_block}");
+            assert_eq!(at(first_block - 1), previous, "block {}", first_block - 1);
+            assert!(!config.is_proof_of_stake(first_block, 0, pow));
+        }
+        assert_eq!(at(0), Fork::Frontier);
+        // The last proof-of-work block keeps the Gray Glacier rules.
+        let terminal = BlockHeader {
+            number: 15_537_393,
+            timestamp: 1_663_224_162,
+            difficulty: U256::from(11_055_787_484_078_698u64),
+            ..Default::default()
+        };
+        assert_eq!(config.fork_for_header(&terminal), Fork::GrayGlacier);
+    }
+
+    #[test]
+    fn mainnet_proof_of_stake_blocks_resolve_by_timestamp() {
+        let config = mainnet_config();
+        let first_pos = BlockHeader {
+            number: 15_537_394,
+            timestamp: 1_663_224_179,
+            ..Default::default()
+        };
+        assert_eq!(config.fork_for_header(&first_pos), Fork::Paris);
+        let shanghai = BlockHeader {
+            number: 17_034_870,
+            timestamp: 1_681_338_455,
+            ..Default::default()
+        };
+        assert_eq!(config.fork_for_header(&shanghai), Fork::Shanghai);
+        // Past a timestamp fork a block is proof of stake whatever its difficulty
+        // says, so it can never be validated by proof-of-work rules.
+        let bogus = BlockHeader {
+            difficulty: U256::one(),
+            ..shanghai
+        };
+        assert_eq!(config.fork_for_header(&bogus), Fork::Shanghai);
+        // Proof-of-stake blocks match `get_fork` exactly.
+        for timestamp in [0, 1_681_338_455, 1_710_338_135, 1_746_612_311, u64::MAX] {
+            let header = BlockHeader {
+                number: 20_000_000,
+                timestamp,
+                ..Default::default()
+            };
+            assert_eq!(config.fork_for_header(&header), config.get_fork(timestamp));
+        }
+    }
+
+    #[test]
+    fn proof_of_stake_markers() {
+        let pow = U256::from(131_072u64);
+        let netsplit = ChainConfig {
+            merge_netsplit_block: Some(100),
+            ..Default::default()
+        };
+        assert!(!netsplit.is_proof_of_stake(99, 0, pow));
+        assert!(netsplit.is_proof_of_stake(100, 0, pow));
+        let pos_from_genesis = ChainConfig {
+            terminal_total_difficulty: Some(U256::zero()),
+            ..Default::default()
+        };
+        assert!(pos_from_genesis.is_proof_of_stake(0, 0, pow));
+        // A default config has no fork scheduled and resolves to Paris, as before.
+        let default = ChainConfig::default();
+        assert_eq!(
+            default.fork_for_header(&BlockHeader::default()),
+            Fork::Paris
+        );
+        assert!(!default.is_merge_configured());
+        assert!(netsplit.is_merge_configured());
+    }
+
+    #[test]
+    fn petersburg_needs_its_own_block() {
+        let constantinople_only = ChainConfig {
+            byzantium_block: Some(0),
+            constantinople_block: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(
+            constantinople_only.get_fork_at(5, 0, false),
+            Fork::Constantinople
+        );
+        let both = ChainConfig {
+            petersburg_block: Some(0),
+            ..constantinople_only
+        };
+        assert_eq!(both.get_fork_at(5, 0, false), Fork::Petersburg);
+        let later = ChainConfig {
+            petersburg_block: Some(10),
+            ..constantinople_only
+        };
+        assert_eq!(later.get_fork_at(9, 0, false), Fork::Constantinople);
+        assert_eq!(later.get_fork_at(10, 0, false), Fork::Petersburg);
+    }
+
+    #[test]
+    fn genesis_body_has_withdrawals_only_from_shanghai() {
+        let mut genesis = Genesis {
+            config: mainnet_config(),
+            ..Default::default()
+        };
+        assert_eq!(genesis.get_block().body.withdrawals, None);
+        assert_eq!(genesis.get_block().header.withdrawals_root, None);
+        genesis.config.shanghai_time = Some(0);
+        assert_eq!(genesis.get_block().body.withdrawals, Some(vec![]));
+        assert!(genesis.get_block().header.withdrawals_root.is_some());
     }
 }

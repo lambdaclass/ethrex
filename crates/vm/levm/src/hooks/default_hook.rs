@@ -1,6 +1,7 @@
 use crate::{
     account::LevmAccount,
     constants::*,
+    db::gen_db::EmptyAccountRule,
     errors::{ContextResult, ExceptionalHalt, InternalError, TxValidationError, VMError},
     gas_cost::{
         STANDARD_TOKEN_COST, WARM_ADDRESS_ACCESS_COST, cold_account_access_cost,
@@ -418,8 +419,20 @@ impl Hook for DefaultHook {
             return Ok(());
         }
 
+        // Where this transaction's touches start in the state journal (see
+        // `wipe_touched_empty_accounts`). A failed transaction touches nothing but what
+        // finalization writes after undoing its value transfer.
+        let mut touched_from = 0;
         if !ctx_result.is_success() {
             undo_value_transfer(vm)?;
+            touched_from = vm.state_journal.accounts.len();
+        } else if vm.env.config.fork < Fork::Paris {
+            // Before the Merge a successful transaction reaches its target whatever value
+            // it moves (see `VM::touch_account`); a failed one leaves no trace of it.
+            if !vm.is_create()? {
+                vm.touch_account(vm.current_call_frame.to)?;
+            }
+            touch_ripemd_if_reached(vm)?;
         }
 
         // EIP-8037 (Amsterdam+): CREATE-tx address collision.
@@ -488,8 +501,69 @@ impl Hook for DefaultHook {
             delete_self_destruct_accounts(vm)?;
         }
 
+        if vm.db.empty_account_rule == EmptyAccountRule::DeleteTouched {
+            wipe_touched_empty_accounts(vm, touched_from)?;
+        }
+
         Ok(())
     }
+}
+
+/// EIP-161 deletes, at the end of each transaction, every account the transaction
+/// touched that is empty, storage included. One that also holds storage is reset here,
+/// so a later transaction of the block that sends it ether finds no storage left. An
+/// empty account without storage needs nothing: the block's state changes delete it if it
+/// stays empty and write its new state if not.
+///
+/// The transaction touched the accounts the state journal records from `touched_from`
+/// on: the journal starts empty after the transaction's preparation, drops what failed
+/// frames changed, and records the touches finalization adds (the target, RIPEMD-160,
+/// the coinbase). Other modified accounts in the cache are left alone: when blocks from
+/// before Spurious Dragon are replayed on the same cache, empty accounts they created
+/// stay modified without a later transaction touching them.
+fn wipe_touched_empty_accounts(vm: &mut VM<'_>, touched_from: usize) -> Result<(), VMError> {
+    let mut wiped: Vec<Address> = vm
+        .state_journal
+        .accounts
+        .get(touched_from..)
+        .unwrap_or_default()
+        .iter()
+        .map(|(address, _)| *address)
+        .filter(|address| {
+            vm.db
+                .current_accounts_state
+                .get(address)
+                .is_some_and(|account| {
+                    !account.is_unmodified() && account.has_storage && account.is_empty()
+                })
+        })
+        .collect();
+    wiped.sort_unstable();
+    wiped.dedup();
+    for address in wiped {
+        let Some(account) = vm.db.current_accounts_state.get_mut(&address) else {
+            continue;
+        };
+        let had_slots = !account.storage.is_empty();
+        *account = LevmAccount::default();
+        account.mark_destroyed();
+        // The wiped slots stay only in the initial state.
+        if had_slots {
+            vm.db.mark_current_accounts_evicted();
+        }
+    }
+    Ok(())
+}
+
+/// From Spurious Dragon to the Merge, a call that reached the RIPEMD-160 precompile
+/// leaves it touched even when that call or a frame above it failed: in block 2,675,119
+/// the empty account at address 3 was cleared that way, and the rule keeps that history.
+/// Only the failure of the whole transaction discards the touch.
+fn touch_ripemd_if_reached(vm: &mut VM<'_>) -> Result<(), VMError> {
+    if vm.ripemd_touched {
+        vm.touch_account(crate::precompiles::RIPEMD_160.address)?;
+    }
+    Ok(())
 }
 
 pub fn undo_value_transfer(vm: &mut VM<'_>) -> Result<(), VMError> {
@@ -499,7 +573,16 @@ pub fn undo_value_transfer(vm: &mut VM<'_>) -> Result<(), VMError> {
     // it here would both underflow and spuriously read `tx.to` out of the witness.
     // The sender is still re-credited its upfront value debit below.
     if !vm.is_create()? && !vm.pending_prep_oog {
-        vm.decrease_account_balance(vm.current_call_frame.to, vm.current_call_frame.msg_value)?;
+        let to = vm.current_call_frame.to;
+        vm.decrease_account_balance(to, vm.current_call_frame.msg_value)?;
+        // Before the Merge a failed transaction leaves no trace on its recipient: the
+        // credit neither brought it into existence nor touched it for EIP-161.
+        if let Some((status, exists)) = vm.recipient_before_transfer.take()
+            && let Some(account) = vm.db.current_accounts_state.get_mut(&to)
+        {
+            account.status = status;
+            account.exists = exists;
+        }
     }
 
     vm.increase_account_balance(vm.env.origin, vm.current_call_frame.msg_value)?;
@@ -578,11 +661,17 @@ pub fn refund_sender(
 
 // [EIP-3529](https://eips.ethereum.org/EIPS/eip-3529)
 pub fn compute_gas_refunded(vm: &VM<'_>, ctx_result: &ContextResult) -> Result<u64, VMError> {
-    Ok(vm
-        .substate
-        .refunded_gas
-        .min(ctx_result.gas_used / MAX_REFUND_QUOTIENT))
+    // EIP-3529 (London) lowered the cap from half the gas used to a fifth.
+    let cap = if vm.env.config.fork < Fork::London {
+        ctx_result.gas_used / MAX_REFUND_QUOTIENT_BEFORE_LONDON
+    } else {
+        ctx_result.gas_used / MAX_REFUND_QUOTIENT
+    };
+    Ok(vm.substate.refunded_gas.min(cap))
 }
+
+/// The refund cap's divisor before EIP-3529.
+const MAX_REFUND_QUOTIENT_BEFORE_LONDON: u64 = 2;
 
 // Calculate actual gas used in the whole transaction. Since Prague there is a base minimum to be consumed.
 pub fn compute_actual_gas_used(
@@ -636,6 +725,10 @@ fn pay_coinbase_fee(vm: &mut VM<'_>, coinbase_fee: U256) -> Result<(), VMError> 
     // Only pay coinbase if there's actually a fee to pay.
     if !coinbase_fee.is_zero() {
         vm.increase_account_balance(vm.env.coinbase, coinbase_fee)?;
+    } else if vm.env.config.fork < Fork::Paris {
+        // Before the Merge the fee is credited even when it is zero: that brings the
+        // coinbase into existence before Spurious Dragon and touches it after.
+        vm.touch_account(vm.env.coinbase)?;
     } else if !vm.env.is_system_call {
         // The spec reads the coinbase account unconditionally during user-tx
         // fee transfer (EELS `process_transaction` calls `get_account` before
@@ -1099,6 +1192,10 @@ fn transfer_value_returning_code_hash(vm: &mut VM<'_>) -> Result<Option<H256>, V
         let value = vm.current_call_frame.msg_value;
         let to = vm.current_call_frame.to;
 
+        if vm.env.config.fork < Fork::Paris && !value.is_zero() {
+            let recipient = vm.db.get_account(to)?;
+            vm.recipient_before_transfer = Some((recipient.status.clone(), recipient.exists));
+        }
         let code_hash = if value.is_zero() {
             None
         } else {

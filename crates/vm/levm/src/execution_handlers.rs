@@ -152,9 +152,19 @@ impl<'a> VM<'a> {
             recorder.record_touched_address(new_contract_address);
         }
 
-        let new_account = self.get_account_mut(new_contract_address)?;
+        // Before the Merge a creation that collides must leave the address untouched:
+        // EIP-161 would otherwise delete an account there that is empty but for its
+        // storage.
+        let collides = if self.env.config.fork < Fork::Paris {
+            self.db
+                .get_account(new_contract_address)?
+                .create_would_collide()
+        } else {
+            self.get_account_mut(new_contract_address)?
+                .create_would_collide()
+        };
 
-        if new_account.create_would_collide() {
+        if collides {
             // EIP-8037: `prepare_execution`'s in-region CREATE `NEW_ACCOUNT` charge
             // runs before this collision check and fires whenever the
             // target's pre-state was EMPTY_ACCOUNT — which can be true even for a
@@ -203,7 +213,10 @@ impl<'a> VM<'a> {
         // creation transactions. Origin is sender, new_contract_address is the recipient.
         self.add_eth_transfer_logs(self.env.origin, new_contract_address, value);
 
-        self.increment_account_nonce(new_contract_address)?;
+        // EIP-161 (Spurious Dragon) starts a contract's nonce at 1.
+        if self.env.config.fork >= Fork::SpuriousDragon {
+            self.increment_account_nonce(new_contract_address)?;
+        }
 
         Ok(None)
     }
@@ -219,7 +232,8 @@ impl<'a> VM<'a> {
             .map_err(|_| InternalError::TypeConversion)?;
 
         // 1. If the first byte of code is 0xEF
-        if code.first().is_some_and(|v| v == &EOF_PREFIX) {
+        // EIP-3541 (London).
+        if fork >= Fork::London && code.first().is_some_and(|v| v == &EOF_PREFIX) {
             return Err(ExceptionalHalt::InvalidContractPrefix.into());
         }
 
@@ -247,13 +261,24 @@ impl<'a> VM<'a> {
                 self.increase_state_gas(state)?;
             }
         } else {
-            // Pre-Amsterdam: size check first, then regular gas charge
-            if code_length > MAX_CODE_SIZE {
+            // Pre-Amsterdam: size check first (EIP-170, from Spurious Dragon), then
+            // regular gas charge
+            if fork >= Fork::SpuriousDragon && code_length > MAX_CODE_SIZE {
                 return Err(ExceptionalHalt::ContractOutputTooBig.into());
             }
             let regular = code_length
                 .checked_mul(CODE_DEPOSIT_COST)
                 .ok_or(InternalError::Overflow)?;
+            if fork < Fork::Homestead {
+                // Frontier keeps a contract that cannot pay for its code, with no code,
+                // and charges nothing for it.
+                if self.current_call_frame.check_gas(regular).is_ok() {
+                    self.current_call_frame.increase_consumed_gas(regular)?;
+                } else {
+                    self.current_call_frame.output = Bytes::new().into();
+                }
+                return Ok(());
+            }
             self.current_call_frame.increase_consumed_gas(regular)?;
         }
 

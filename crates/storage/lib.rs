@@ -65,9 +65,13 @@
 //! without requiring full trie traversal for recent blocks.
 
 pub mod api;
+pub mod archive;
+pub mod archive_checkpoint;
+pub mod archive_support;
 pub mod backend;
 pub mod block_data_buffer;
 mod canonical_cache;
+pub mod chain_history;
 mod checkpoint_worker;
 pub mod error;
 #[cfg(any(test, feature = "testing"))]
@@ -76,6 +80,7 @@ pub mod integrity;
 pub mod journal;
 mod layering;
 pub mod migrations;
+pub mod packed_history;
 mod recent_headers;
 pub mod reorg_marker;
 pub mod rlp;
@@ -83,12 +88,27 @@ pub mod store;
 pub mod trie;
 pub mod trie_handoff;
 pub mod utils;
+pub mod v6_archive;
 pub mod witness_cache;
 
-pub use api::{CfStats, RocksDbStats, SaveHotPagesOutcome, SpeculativeBatchResult, SstFilterProbe};
+pub use api::{
+    CfStats, RocksDbStats, SaveHotPagesOutcome, SortedFileWriter, SpeculativeBatchResult,
+    SstFilterProbe,
+};
+pub use archive::{
+    ArchiveBackend, ArchiveCommitLayer, ArchiveCommitLayerRef, HistoricalStateView,
+    UNCOMPUTED_STORAGE_ROOT,
+};
+pub use archive_checkpoint::DiskSnapshot;
+pub use archive_support::{
+    ARCHIVE_COMMIT_BATCH_LAYERS, ARCHIVE_COMMIT_BATCH_MAX_KEYS, CheckpointCounts,
+    DEFAULT_ROCKSDB_BOTTOMMOST_ZSTD_LEVEL, FullSyncHeadersCheckpoint, IntermediateStateRoots,
+    StateHistorySkipGuard, StateTries, read_disk_edge_block, rocksdb_bottommost_zstd_level,
+};
 pub use backend::read_only::ReadOnlyBackend;
 #[cfg(feature = "ethrexdb")]
 pub use backend::read_only::{ReadOnlyEthrexDb, ReadOnlyStateBranch};
+pub use chain_history::{ChainHistoryRetention, RecordedChainHistory, check_first_pos_block};
 pub use checkpoint_worker::{CheckpointPauseGuard, ExtendedBlockGuard};
 #[cfg(feature = "ethrexdb")]
 pub use ethrexdb;
@@ -111,12 +131,12 @@ pub use store::{
     has_canonical_block_1_body_read_only, has_valid_db, hash_address, hash_key, host_memory_info,
     inspect_db_identity_read_only, inspect_db_schema_version_read_only,
     inspect_rocksdb_identity_components_read_only, inspect_rocksdb_identity_ignoring_schema_file,
-    is_rocksdb_structural_remnant_error, mentions_exact_lock_path, mentions_lock_status_text,
-    read_chain_id_from_db, rocksdb_block_cache_size_beside_flat_state_for,
-    rocksdb_block_cache_size_for, thread_trie_root_wait_us,
-    validate_rocksdb_genesis_header_read_only, validate_v2_reconcile_head_read_only,
-    verify_ethrexdb_head_ancestry_at_latest_read_only, verify_ethrexdb_head_ancestry_read_only,
-    verify_pgo_seed_db_read_only,
+    is_rocksdb_structural_remnant_error, memory_limit_bytes, mentions_exact_lock_path,
+    mentions_lock_status_text, read_chain_id_from_db,
+    rocksdb_block_cache_size_beside_flat_state_for, rocksdb_block_cache_size_for,
+    thread_trie_root_wait_us, validate_rocksdb_genesis_header_read_only,
+    validate_v2_reconcile_head_read_only, verify_ethrexdb_head_ancestry_at_latest_read_only,
+    verify_ethrexdb_head_ancestry_read_only, verify_pgo_seed_db_read_only,
 };
 pub use trie_handoff::{HandoffInsertOutcome, PrewarmedTrieHandoff, TrieHandoffOutcome};
 pub use witness_cache::{
@@ -239,6 +259,49 @@ pub fn is_ethrexdb_artifact_filename(name: &str) -> bool {
         || name
             .strip_prefix(".ethrexdb.dat.migrate.tmp.")
             .is_some_and(is_uuid_str)
+        || is_ethrexdb_delta_run_sidecar_filename(name)
+}
+
+fn is_ethrexdb_delta_run_sidecar_filename(name: &str) -> bool {
+    #[cfg(feature = "ethrexdb")]
+    {
+        let cand = std::ffi::OsStr::new(name);
+        ethrexdb::is_owned_delta_sidecar_name(std::ffi::OsStr::new(ETHREXDB_STATE_FILENAME), cand)
+            || ethrexdb::is_owned_delta_sidecar_name(
+                std::ffi::OsStr::new(ETHREXDB_PREV_STATE_FILENAME),
+                cand,
+            )
+    }
+    #[cfg(not(feature = "ethrexdb"))]
+    {
+        let matches_for = |base: &str| {
+            let Some(rest) = name.strip_prefix(base) else {
+                return false;
+            };
+            let Some(suffix) = rest.strip_prefix(".drun.") else {
+                return false;
+            };
+            let suffix = if let Some((head, tail)) = suffix.split_once(".tmp.") {
+                let mut parts = tail.split('.');
+                let (Some(p1), Some(p2), None) = (parts.next(), parts.next(), parts.next()) else {
+                    return false;
+                };
+                if !is_ascii_digits(p1) || !is_ascii_digits(p2) {
+                    return false;
+                }
+                head
+            } else {
+                suffix
+            };
+            if suffix == "manifest" || suffix == "manifest.pending" {
+                return true;
+            }
+            suffix
+                .strip_suffix(".seg")
+                .is_some_and(|d| d.len() >= 8 && is_ascii_digits(d))
+        };
+        matches_for(ETHREXDB_STATE_FILENAME) || matches_for(ETHREXDB_PREV_STATE_FILENAME)
+    }
 }
 
 /// Validates a RocksDB `block_cache_size` against RocksDB's exact open-time bounds before any
@@ -934,5 +997,32 @@ pub fn remove_dir_all_cancellable_nofollow(
             }
         }
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod artifact_matcher_tests {
+    use super::is_ethrexdb_artifact_filename;
+
+    #[test]
+    fn delta_run_sidecar_filename_matcher_is_exact() {
+        assert!(is_ethrexdb_artifact_filename("ethrexdb.dat.drun.manifest"));
+        assert!(is_ethrexdb_artifact_filename(
+            "ethrexdb.dat.drun.00000000.seg"
+        ));
+        assert!(is_ethrexdb_artifact_filename(
+            "ethrexdb.dat.drun.manifest.tmp.1234.56"
+        ));
+        assert!(is_ethrexdb_artifact_filename(
+            "ethrexdb.dat.drun.00000007.seg.tmp.99.1"
+        ));
+        assert!(is_ethrexdb_artifact_filename(
+            "ethrexdb.dat.prev.drun.manifest"
+        ));
+        assert!(!is_ethrexdb_artifact_filename("ethrexdb.dat.drun.backup"));
+        assert!(!is_ethrexdb_artifact_filename("ethrexdb.dat.drun.123.seg"));
+        assert!(!is_ethrexdb_artifact_filename(
+            "ethrexdb.dat.drun.manifest.bak"
+        ));
     }
 }

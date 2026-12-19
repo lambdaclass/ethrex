@@ -26,8 +26,9 @@ use ethrex_common::validate_supplied_block_access_list;
 use ethrex_common::{
     H256,
     types::{
-        BlockBody, BlockHeader, Receipt, Transaction, block_access_list::BlockAccessList,
-        compute_receipts_root, validate_historical_block_body,
+        BlockBody, BlockHeader, InvalidBlockBodyError, Receipt, Transaction,
+        block_access_list::BlockAccessList, compute_receipts_root, validate_block_body,
+        validate_historical_block_body,
     },
 };
 use ethrex_crypto::NativeCrypto;
@@ -1419,6 +1420,54 @@ fn header_behind(headers: &[BlockHeader], head: H256, distance: u64) -> Option<B
         && first.number.checked_sub(distance) == Some(last.number)
         && are_block_headers_chained(headers, &BlockRequestOrder::NewToOld))
     .then(|| last.clone())
+}
+
+/// How much of a block-bodies reply to the request for `headers` can be used.
+pub(crate) struct BlockBodiesCheck {
+    /// Length of the leading run of bodies that each match the header at their position.
+    pub usable: usize,
+    /// The first body that does not, if any.
+    pub mismatch: Option<BodyMismatch>,
+}
+
+/// The first body of a reply that does not match the header at its position.
+pub(crate) struct BodyMismatch {
+    /// Its position in the reply.
+    pub index: usize,
+    /// Whether it matches no later requested header either, so the peer made it up. A
+    /// body that matches a later header means the peer left out blocks it does not hold,
+    /// which peers with partly expired history do: the list is compacted, not truncated.
+    pub fabricated: bool,
+    /// Why it does not match the header at its position.
+    pub error: InvalidBlockBodyError,
+}
+
+/// Checks a reply of `bodies` to a request for the blocks of `headers`, in order: keeps the
+/// leading run that validates and stops at the first body that does not.
+pub(crate) fn check_block_bodies(
+    headers: &[BlockHeader],
+    bodies: &[BlockBody],
+) -> BlockBodiesCheck {
+    for (index, (header, body)) in headers.iter().zip(bodies).enumerate() {
+        if let Err(error) = validate_block_body(header, body, &NativeCrypto) {
+            let later_headers = headers.get(index.saturating_add(1)..).unwrap_or_default();
+            let fabricated = !later_headers
+                .iter()
+                .any(|later| validate_block_body(later, body, &NativeCrypto).is_ok());
+            return BlockBodiesCheck {
+                usable: index,
+                mismatch: Some(BodyMismatch {
+                    index,
+                    fabricated,
+                    error,
+                }),
+            };
+        }
+    }
+    BlockBodiesCheck {
+        usable: bodies.len().min(headers.len()),
+        mismatch: None,
+    }
 }
 
 /// Truncates headers sorted old to new to their longest prefix that forms a single chain,

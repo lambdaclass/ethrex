@@ -180,6 +180,35 @@ pub trait Crypto: Send + Sync + core::fmt::Debug {
         Ok(Address::from_slice(&hash[12..]))
     }
 
+    /// Recover signer addresses for a batch of `(sig, msg)` pairs.
+    fn recover_signers_batch(
+        &self,
+        sigs: &[[u8; 65]],
+        msgs: &[[u8; 32]],
+        out: &mut [Result<Address, CryptoError>],
+    ) {
+        for ((sig, msg), out) in sigs.iter().zip(msgs).zip(out.iter_mut()) {
+            *out = self.recover_signer(sig, msg);
+        }
+    }
+
+    /// [`Self::recover_signer`] without the EIP-2 bound on `s`: Frontier accepted any
+    /// `s` below the curve order, so its transactions recover through this.
+    fn recover_signer_allowing_high_s(
+        &self,
+        sig: &[u8; 65],
+        msg: &[u8; 32],
+    ) -> Result<Address, CryptoError> {
+        let hash = self.secp256k1_ecrecover(
+            sig[..64]
+                .try_into()
+                .map_err(|_| CryptoError::InvalidSignature)?,
+            sig[64],
+            msg,
+        )?;
+        Ok(Address::from_slice(&hash[12..]))
+    }
+
     // ── Hashing ────────────────────────────────────────────────────────
 
     /// Keccak-256 hash. Used by the KECCAK256 opcode (0x20) and address derivation.

@@ -1,0 +1,3752 @@
+{
+  "annotations": {
+    "list": [
+      {
+        "builtIn": 1,
+        "datasource": {
+          "type": "grafana",
+          "uid": "-- Grafana --"
+        },
+        "enable": true,
+        "hide": true,
+        "iconColor": "rgba(0, 211, 255, 1)",
+        "name": "Annotations & Alerts",
+        "type": "dashboard"
+      }
+    ]
+  },
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "links": [],
+  "panels": [
+    {
+      "type": "row",
+      "title": "Overview",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 0
+      },
+      "id": 1,
+      "panels": []
+    },
+    {
+      "type": "stat",
+      "title": "Archive Mode",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 5,
+        "w": 3,
+        "x": 0,
+        "y": 1
+      },
+      "id": 2,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "ethrex_archive_info{instance=~\"$instance\"}",
+          "refId": "A",
+          "legendFormat": "{{mode}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "steps": [
+              {
+                "color": "blue",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "area",
+        "justifyMode": "center",
+        "textMode": "name",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        }
+      },
+      "description": "The mode the archive keeps history in: sparse (flat history + checkpoint trie snapshots), full (flat values and trie nodes for every block), or plain (flat values only)."
+    },
+    {
+      "type": "stat",
+      "title": "Lowest Block",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 5,
+        "w": 3,
+        "x": 3,
+        "y": 1
+      },
+      "id": 3,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "ethrex_archive_lowest_block{instance=~\"$instance\"}",
+          "refId": "A",
+          "legendFormat": "Lowest block"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "steps": [
+              {
+                "color": "blue",
+                "value": null
+              }
+            ]
+          },
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "area",
+        "justifyMode": "center",
+        "textMode": "value_and_name",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        }
+      },
+      "description": "Lowest block whose state the archive serves."
+    },
+    {
+      "type": "stat",
+      "title": "Highest Block",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 5,
+        "w": 3,
+        "x": 6,
+        "y": 1
+      },
+      "id": 4,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "ethrex_archive_highest_block{instance=~\"$instance\"}",
+          "refId": "A",
+          "legendFormat": "Highest block"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "steps": [
+              {
+                "color": "blue",
+                "value": null
+              }
+            ]
+          },
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "area",
+        "justifyMode": "center",
+        "textMode": "value_and_name",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        }
+      },
+      "description": "Highest block the archive has archived. It trails the chain head by the commit threshold (128 blocks), since blocks are archived when their state is committed to disk."
+    },
+    {
+      "type": "stat",
+      "title": "Covered Blocks Span",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 5,
+        "w": 3,
+        "x": 9,
+        "y": 1
+      },
+      "id": 5,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "ethrex_archive_span_blocks{instance=~\"$instance\"}",
+          "refId": "A",
+          "legendFormat": "Blocks served"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "steps": [
+              {
+                "color": "blue",
+                "value": null
+              }
+            ]
+          },
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "area",
+        "justifyMode": "center",
+        "textMode": "value_and_name",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        }
+      },
+      "description": "Blocks whose state the archive serves: highest - lowest + 1."
+    },
+    {
+      "type": "stat",
+      "title": "Archive Total Disk",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 5,
+        "w": 3,
+        "x": 12,
+        "y": 1
+      },
+      "id": 6,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "ethrex_archive_total_live_sst_bytes{instance=~\"$instance\"}",
+          "refId": "A",
+          "legendFormat": "Archive live SST"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "steps": [
+              {
+                "color": "blue",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "area",
+        "justifyMode": "center",
+        "textMode": "value_and_name",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        }
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Main DB Total Disk",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 5,
+        "w": 3,
+        "x": 15,
+        "y": 1
+      },
+      "id": 7,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "ethrex_db_total_live_sst_bytes{instance=~\"$instance\"}",
+          "refId": "A",
+          "legendFormat": "Main DB live SST"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "steps": [
+              {
+                "color": "blue",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "area",
+        "justifyMode": "center",
+        "textMode": "value_and_name",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        }
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Archive Share of Total Disk",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 5,
+        "w": 3,
+        "x": 18,
+        "y": 1
+      },
+      "id": 8,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "ethrex_archive_total_live_sst_bytes{instance=~\"$instance\"} / (ethrex_archive_total_live_sst_bytes{instance=~\"$instance\"} + ethrex_db_total_live_sst_bytes{instance=~\"$instance\"})",
+          "refId": "A",
+          "legendFormat": "Archive share"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "steps": [
+              {
+                "color": "blue",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "area",
+        "justifyMode": "center",
+        "textMode": "value_and_name",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        }
+      },
+      "description": "Archive live SST bytes over archive plus main database live SST bytes."
+    },
+    {
+      "type": "stat",
+      "title": "Running Compactions",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 5,
+        "w": 3,
+        "x": 21,
+        "y": 1
+      },
+      "id": 9,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "ethrex_archive_running_compactions{instance=~\"$instance\"}",
+          "refId": "A",
+          "legendFormat": "Archive compactions"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "steps": [
+              {
+                "color": "blue",
+                "value": null
+              }
+            ]
+          },
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "area",
+        "justifyMode": "center",
+        "textMode": "value_and_name",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        }
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Network",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 5,
+        "w": 3,
+        "x": 0,
+        "y": 6
+      },
+      "id": 51,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "ethrex_info{instance=~\"$instance\"}",
+          "refId": "A",
+          "legendFormat": "{{network}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "steps": [
+              {
+                "color": "purple",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "center",
+        "textMode": "name",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        }
+      },
+      "description": "Active Ethereum network reported by ethrex_info (e.g., mainnet, sepolia, hoodi)."
+    },
+    {
+      "type": "stat",
+      "title": "Current Fork",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 5,
+        "w": 3,
+        "x": 3,
+        "y": 6
+      },
+      "id": 54,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "max by (fork) ((ethrex_archive_fork_info{instance=~\"$instance\"} == 1) or ((label_replace((ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"mainnet\"}) < 1150000, \"fork\", \"Frontier\", \"\", \"\") or label_replace(((ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"mainnet\"}) >= 1150000 and (ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"mainnet\"}) < 1920000), \"fork\", \"Homestead\", \"\", \"\") or label_replace(((ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"mainnet\"}) >= 1920000 and (ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"mainnet\"}) < 2463000), \"fork\", \"DaoFork\", \"\", \"\") or label_replace(((ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"mainnet\"}) >= 2463000 and (ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"mainnet\"}) < 2675000), \"fork\", \"Tangerine\", \"\", \"\") or label_replace(((ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"mainnet\"}) >= 2675000 and (ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"mainnet\"}) < 4370000), \"fork\", \"SpuriousDragon\", \"\", \"\") or label_replace(((ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"mainnet\"}) >= 4370000 and (ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"mainnet\"}) < 7280000), \"fork\", \"Byzantium\", \"\", \"\") or label_replace(((ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"mainnet\"}) >= 7280000 and (ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"mainnet\"}) < 9069000), \"fork\", \"Constantinople\", \"\", \"\") or label_replace(((ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"mainnet\"}) >= 9069000 and (ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"mainnet\"}) < 9200000), \"fork\", \"Istanbul\", \"\", \"\") or label_replace(((ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"mainnet\"}) >= 9200000 and (ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"mainnet\"}) < 12244000), \"fork\", \"MuirGlacier\", \"\", \"\") or label_replace(((ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"mainnet\"}) >= 12244000 and (ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"mainnet\"}) < 12965000), \"fork\", \"Berlin\", \"\", \"\") or label_replace(((ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"mainnet\"}) >= 12965000 and (ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"mainnet\"}) < 13773000), \"fork\", \"London\", \"\", \"\") or label_replace(((ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"mainnet\"}) >= 13773000 and (ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"mainnet\"}) < 15050000), \"fork\", \"ArrowGlacier\", \"\", \"\") or label_replace(((ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"mainnet\"}) >= 15050000 and (ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"mainnet\"}) < 15537394), \"fork\", \"GrayGlacier\", \"\", \"\") or label_replace(((ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"mainnet\"}) >= 15537394 and (ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"mainnet\"}) < 17034870), \"fork\", \"Paris\", \"\", \"\") or label_replace(((ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"mainnet\"}) >= 17034870 and (ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"mainnet\"}) < 19426587), \"fork\", \"Shanghai\", \"\", \"\") or label_replace(((ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"mainnet\"}) >= 19426587 and (ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"mainnet\"}) < 22431084), \"fork\", \"Cancun\", \"\", \"\") or label_replace(((ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"mainnet\"}) >= 22431084 and (ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"mainnet\"}) < 23935694), \"fork\", \"Prague\", \"\", \"\") or label_replace((ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"mainnet\"}) >= 23935694, \"fork\", \"Osaka\", \"\", \"\") or label_replace((ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"sepolia\"}) < 1450409, \"fork\", \"MergeNetsplit\", \"\", \"\") or label_replace(((ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"sepolia\"}) >= 1450409 and (ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"sepolia\"}) < 2990908), \"fork\", \"Paris\", \"\", \"\") or label_replace(((ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"sepolia\"}) >= 2990908 and (ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"sepolia\"}) < 5187023), \"fork\", \"Shanghai\", \"\", \"\") or label_replace(((ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"sepolia\"}) >= 5187023 and (ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"sepolia\"}) < 7836331), \"fork\", \"Cancun\", \"\", \"\") or label_replace(((ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"sepolia\"}) >= 7836331 and (ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"sepolia\"}) < 9411548), \"fork\", \"Prague\", \"\", \"\") or label_replace((ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"sepolia\"}) >= 9411548, \"fork\", \"Osaka\", \"\", \"\")) unless on(instance) (ethrex_archive_fork_info{instance=~\"$instance\"} == 1)))",
+          "refId": "A",
+          "legendFormat": "{{fork}}",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "steps": [
+              {
+                "color": "orange",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "center",
+        "textMode": "name",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        }
+      },
+      "description": "Active Ethereum fork at the archive's highest archived block (from ethrex_archive_fork_info, with block-height fallback for mainnet/sepolia)."
+    },
+    {
+      "type": "stat",
+      "title": "Node Uptime",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 5,
+        "w": 3,
+        "x": 6,
+        "y": 6
+      },
+      "id": 42,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "time() - process_start_time_seconds{instance=~\"$instance\"}",
+          "refId": "A",
+          "legendFormat": "Uptime"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "dtdurations",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "center",
+        "textMode": "value_and_name",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        }
+      },
+      "description": "Time elapsed since the ethrex node process started."
+    },
+    {
+      "type": "stat",
+      "title": "Sync Speed (Ggas/s)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 5,
+        "w": 4,
+        "x": 9,
+        "y": 6
+      },
+      "id": 43,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "gigagas{instance=~\"$instance\"}",
+          "refId": "A",
+          "legendFormat": "Ggas/s"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "steps": [
+              {
+                "color": "red",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 0.5
+              },
+              {
+                "color": "green",
+                "value": 1.5
+              }
+            ]
+          },
+          "decimals": 2
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "area",
+        "justifyMode": "center",
+        "textMode": "value_and_name",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        }
+      },
+      "description": "Current execution throughput in Gigagas/s."
+    },
+    {
+      "type": "stat",
+      "title": "Sync Speed (Blocks/s)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 5,
+        "w": 4,
+        "x": 13,
+        "y": 6
+      },
+      "id": 44,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "rate(ethrex_archive_committed_layers_total{instance=~\"$instance\"}[1m])",
+          "refId": "A",
+          "legendFormat": "Blocks/s"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": " blk/s",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "decimals": 1
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "area",
+        "justifyMode": "center",
+        "textMode": "value_and_name",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        }
+      },
+      "description": "Archived blocks committed per second (1m rate)."
+    },
+    {
+      "type": "stat",
+      "title": "Process Memory (RSS)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 5,
+        "w": 3,
+        "x": 17,
+        "y": 6
+      },
+      "id": 45,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "process_resident_memory_bytes{instance=~\"$instance\"}",
+          "refId": "A",
+          "legendFormat": "RSS"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "steps": [
+              {
+                "color": "blue",
+                "value": null
+              }
+            ]
+          },
+          "decimals": 1
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "area",
+        "justifyMode": "center",
+        "textMode": "value_and_name",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        }
+      },
+      "description": "Resident memory (RSS) currently used by the ethrex process."
+    },
+    {
+      "type": "stat",
+      "title": "Total Node Disk (Main + Archive)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 5,
+        "w": 4,
+        "x": 20,
+        "y": 6
+      },
+      "id": 52,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "ethrex_archive_total_live_sst_bytes{instance=~\"$instance\"} + ethrex_db_total_live_sst_bytes{instance=~\"$instance\"}",
+          "legendFormat": "Total Disk",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "steps": [
+              {
+                "color": "blue",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "area",
+        "justifyMode": "center",
+        "textMode": "value_and_name",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        }
+      },
+      "description": "Combined live SST disk usage of Main DB + Archive DB."
+    },
+    {
+      "type": "stat",
+      "title": "Sync Progress",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 5,
+        "w": 4,
+        "x": 0,
+        "y": 11
+      },
+      "id": 55,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "clamp_max(100 * (max by (instance) (ethrex_archive_highest_block{instance=~\"$instance\"})) / ((max by (instance) (ethrex_archive_sync_target_block{instance=~\"$instance\"}) > 0) or on(instance) (max by (instance) ((ethrex_info{instance=~\"$instance\",network=\"mainnet\"} * (26645610 + (time() - 1797456911) / 12.05)) or (ethrex_info{instance=~\"$instance\",network=\"sepolia\"} * (12351847 + (time() - 1797455194) / 12.05))))), 100)",
+          "refId": "A",
+          "legendFormat": "{{instance}}",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "decimals": 2,
+          "min": 0,
+          "max": 100,
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "orange",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 50
+              },
+              {
+                "color": "green",
+                "value": 90
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "area",
+        "justifyMode": "center",
+        "textMode": "value",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        }
+      },
+      "description": "Percentage of blocks archived relative to the current network tip."
+    },
+    {
+      "type": "stat",
+      "title": "Remaining Blocks to Tip",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 5,
+        "w": 5,
+        "x": 4,
+        "y": 11
+      },
+      "id": 56,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "clamp_min(((max by (instance) (ethrex_archive_sync_target_block{instance=~\"$instance\"}) > 0) or on(instance) (max by (instance) ((ethrex_info{instance=~\"$instance\",network=\"mainnet\"} * (26645610 + (time() - 1797456911) / 12.05)) or (ethrex_info{instance=~\"$instance\",network=\"sepolia\"} * (12351847 + (time() - 1797455194) / 12.05))))) - (max by (instance) (ethrex_archive_highest_block{instance=~\"$instance\"})), 0)",
+          "refId": "A",
+          "legendFormat": "{{instance}}",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 2,
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 100000
+              },
+              {
+                "color": "blue",
+                "value": 1000000
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "center",
+        "textMode": "value",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        }
+      },
+      "description": "Blocks remaining between highest archived block and the live network tip."
+    },
+    {
+      "type": "stat",
+      "title": "ETA to Tip (15m Pace)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 5,
+        "w": 5,
+        "x": 9,
+        "y": 11
+      },
+      "id": 57,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "((clamp_min(((max by (instance) (ethrex_archive_sync_target_block{instance=~\"$instance\"}) > 0) or on(instance) (max by (instance) ((ethrex_info{instance=~\"$instance\",network=\"mainnet\"} * (26645610 + (time() - 1797456911) / 12.05)) or (ethrex_info{instance=~\"$instance\",network=\"sepolia\"} * (12351847 + (time() - 1797455194) / 12.05))))) - (max by (instance) (ethrex_archive_highest_block{instance=~\"$instance\"})), 0)) / clamp_min((max by (instance) (deriv(ethrex_archive_highest_block{instance=~\"$instance\"}[15m]))) - 0.083, 0.01)) * ((clamp_min(((max by (instance) (ethrex_archive_sync_target_block{instance=~\"$instance\"}) > 0) or on(instance) (max by (instance) ((ethrex_info{instance=~\"$instance\",network=\"mainnet\"} * (26645610 + (time() - 1797456911) / 12.05)) or (ethrex_info{instance=~\"$instance\",network=\"sepolia\"} * (12351847 + (time() - 1797455194) / 12.05))))) - (max by (instance) (ethrex_archive_highest_block{instance=~\"$instance\"})), 0)) > bool 16)",
+          "refId": "A",
+          "legendFormat": "{{instance}}",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "decimals": 1,
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 86400
+              },
+              {
+                "color": "orange",
+                "value": 259200
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "area",
+        "justifyMode": "center",
+        "textMode": "value",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        }
+      },
+      "description": "Linear catch-up time to network tip at the 15-minute archive sync pace (accounting for ~0.083 blk/s live chain growth). Note: later Mainnet eras carry more gas per block."
+    },
+    {
+      "type": "stat",
+      "title": "ETA to Tip (1h Pace)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 5,
+        "w": 5,
+        "x": 14,
+        "y": 11
+      },
+      "id": 58,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "((clamp_min(((max by (instance) (ethrex_archive_sync_target_block{instance=~\"$instance\"}) > 0) or on(instance) (max by (instance) ((ethrex_info{instance=~\"$instance\",network=\"mainnet\"} * (26645610 + (time() - 1797456911) / 12.05)) or (ethrex_info{instance=~\"$instance\",network=\"sepolia\"} * (12351847 + (time() - 1797455194) / 12.05))))) - (max by (instance) (ethrex_archive_highest_block{instance=~\"$instance\"})), 0)) / clamp_min((max by (instance) (deriv(ethrex_archive_highest_block{instance=~\"$instance\"}[1h]))) - 0.083, 0.01)) * ((clamp_min(((max by (instance) (ethrex_archive_sync_target_block{instance=~\"$instance\"}) > 0) or on(instance) (max by (instance) ((ethrex_info{instance=~\"$instance\",network=\"mainnet\"} * (26645610 + (time() - 1797456911) / 12.05)) or (ethrex_info{instance=~\"$instance\",network=\"sepolia\"} * (12351847 + (time() - 1797455194) / 12.05))))) - (max by (instance) (ethrex_archive_highest_block{instance=~\"$instance\"})), 0)) > bool 16)",
+          "refId": "A",
+          "legendFormat": "{{instance}}",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "decimals": 1,
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 86400
+              },
+              {
+                "color": "orange",
+                "value": 259200
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "center",
+        "textMode": "value",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        }
+      },
+      "description": "Smoothed linear catch-up ETA to network tip using the 1-hour average archive sync slope (accounting for ~0.083 blk/s live chain growth)."
+    },
+    {
+      "type": "stat",
+      "title": "ETA to Next Fork",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 5,
+        "w": 5,
+        "x": 19,
+        "y": 11
+      },
+      "id": 59,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "label_replace((1150000 - ((max by (instance) (ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"mainnet\"}) < 1150000))) / clamp_min((max by (instance) (deriv(ethrex_archive_highest_block{instance=~\"$instance\"}[15m]))), 0.01), \"next_fork\", \"Homestead\", \"\", \"\") or label_replace((1920000 - ((max by (instance) (ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"mainnet\"}) >= 1150000 and max by (instance) (ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"mainnet\"}) < 1920000))) / clamp_min((max by (instance) (deriv(ethrex_archive_highest_block{instance=~\"$instance\"}[15m]))), 0.01), \"next_fork\", \"DaoFork\", \"\", \"\") or label_replace((2463000 - ((max by (instance) (ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"mainnet\"}) >= 1920000 and max by (instance) (ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"mainnet\"}) < 2463000))) / clamp_min((max by (instance) (deriv(ethrex_archive_highest_block{instance=~\"$instance\"}[15m]))), 0.01), \"next_fork\", \"Tangerine\", \"\", \"\") or label_replace((2675000 - ((max by (instance) (ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"mainnet\"}) >= 2463000 and max by (instance) (ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"mainnet\"}) < 2675000))) / clamp_min((max by (instance) (deriv(ethrex_archive_highest_block{instance=~\"$instance\"}[15m]))), 0.01), \"next_fork\", \"SpuriousDragon\", \"\", \"\") or label_replace((4370000 - ((max by (instance) (ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"mainnet\"}) >= 2675000 and max by (instance) (ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"mainnet\"}) < 4370000))) / clamp_min((max by (instance) (deriv(ethrex_archive_highest_block{instance=~\"$instance\"}[15m]))), 0.01), \"next_fork\", \"Byzantium\", \"\", \"\") or label_replace((7280000 - ((max by (instance) (ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"mainnet\"}) >= 4370000 and max by (instance) (ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"mainnet\"}) < 7280000))) / clamp_min((max by (instance) (deriv(ethrex_archive_highest_block{instance=~\"$instance\"}[15m]))), 0.01), \"next_fork\", \"Constantinople\", \"\", \"\") or label_replace((9069000 - ((max by (instance) (ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"mainnet\"}) >= 7280000 and max by (instance) (ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"mainnet\"}) < 9069000))) / clamp_min((max by (instance) (deriv(ethrex_archive_highest_block{instance=~\"$instance\"}[15m]))), 0.01), \"next_fork\", \"Istanbul\", \"\", \"\") or label_replace((9200000 - ((max by (instance) (ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"mainnet\"}) >= 9069000 and max by (instance) (ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"mainnet\"}) < 9200000))) / clamp_min((max by (instance) (deriv(ethrex_archive_highest_block{instance=~\"$instance\"}[15m]))), 0.01), \"next_fork\", \"MuirGlacier\", \"\", \"\") or label_replace((12244000 - ((max by (instance) (ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"mainnet\"}) >= 9200000 and max by (instance) (ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"mainnet\"}) < 12244000))) / clamp_min((max by (instance) (deriv(ethrex_archive_highest_block{instance=~\"$instance\"}[15m]))), 0.01), \"next_fork\", \"Berlin\", \"\", \"\") or label_replace((12965000 - ((max by (instance) (ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"mainnet\"}) >= 12244000 and max by (instance) (ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"mainnet\"}) < 12965000))) / clamp_min((max by (instance) (deriv(ethrex_archive_highest_block{instance=~\"$instance\"}[15m]))), 0.01), \"next_fork\", \"London\", \"\", \"\") or label_replace((13773000 - ((max by (instance) (ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"mainnet\"}) >= 12965000 and max by (instance) (ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"mainnet\"}) < 13773000))) / clamp_min((max by (instance) (deriv(ethrex_archive_highest_block{instance=~\"$instance\"}[15m]))), 0.01), \"next_fork\", \"ArrowGlacier\", \"\", \"\") or label_replace((15050000 - ((max by (instance) (ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"mainnet\"}) >= 13773000 and max by (instance) (ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"mainnet\"}) < 15050000))) / clamp_min((max by (instance) (deriv(ethrex_archive_highest_block{instance=~\"$instance\"}[15m]))), 0.01), \"next_fork\", \"GrayGlacier\", \"\", \"\") or label_replace((15537394 - ((max by (instance) (ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"mainnet\"}) >= 15050000 and max by (instance) (ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"mainnet\"}) < 15537394))) / clamp_min((max by (instance) (deriv(ethrex_archive_highest_block{instance=~\"$instance\"}[15m]))), 0.01), \"next_fork\", \"Paris\", \"\", \"\") or label_replace((17034870 - ((max by (instance) (ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"mainnet\"}) >= 15537394 and max by (instance) (ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"mainnet\"}) < 17034870))) / clamp_min((max by (instance) (deriv(ethrex_archive_highest_block{instance=~\"$instance\"}[15m]))), 0.01), \"next_fork\", \"Shanghai\", \"\", \"\") or label_replace((19426587 - ((max by (instance) (ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"mainnet\"}) >= 17034870 and max by (instance) (ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"mainnet\"}) < 19426587))) / clamp_min((max by (instance) (deriv(ethrex_archive_highest_block{instance=~\"$instance\"}[15m]))), 0.01), \"next_fork\", \"Cancun\", \"\", \"\") or label_replace((22431084 - ((max by (instance) (ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"mainnet\"}) >= 19426587 and max by (instance) (ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"mainnet\"}) < 22431084))) / clamp_min((max by (instance) (deriv(ethrex_archive_highest_block{instance=~\"$instance\"}[15m]))), 0.01), \"next_fork\", \"Prague\", \"\", \"\") or label_replace((23935694 - ((max by (instance) (ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"mainnet\"}) >= 22431084 and max by (instance) (ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"mainnet\"}) < 23935694))) / clamp_min((max by (instance) (deriv(ethrex_archive_highest_block{instance=~\"$instance\"}[15m]))), 0.01), \"next_fork\", \"Osaka\", \"\", \"\") or label_replace((1450409 - ((max by (instance) (ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"sepolia\"}) < 1450409))) / clamp_min((max by (instance) (deriv(ethrex_archive_highest_block{instance=~\"$instance\"}[15m]))), 0.01), \"next_fork\", \"Paris\", \"\", \"\") or label_replace((2990908 - ((max by (instance) (ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"sepolia\"}) >= 1450409 and max by (instance) (ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"sepolia\"}) < 2990908))) / clamp_min((max by (instance) (deriv(ethrex_archive_highest_block{instance=~\"$instance\"}[15m]))), 0.01), \"next_fork\", \"Shanghai\", \"\", \"\") or label_replace((5187023 - ((max by (instance) (ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"sepolia\"}) >= 2990908 and max by (instance) (ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"sepolia\"}) < 5187023))) / clamp_min((max by (instance) (deriv(ethrex_archive_highest_block{instance=~\"$instance\"}[15m]))), 0.01), \"next_fork\", \"Cancun\", \"\", \"\") or label_replace((7836331 - ((max by (instance) (ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"sepolia\"}) >= 5187023 and max by (instance) (ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"sepolia\"}) < 7836331))) / clamp_min((max by (instance) (deriv(ethrex_archive_highest_block{instance=~\"$instance\"}[15m]))), 0.01), \"next_fork\", \"Prague\", \"\", \"\") or label_replace((9411548 - ((max by (instance) (ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"sepolia\"}) >= 7836331 and max by (instance) (ethrex_archive_highest_block{instance=~\"$instance\"} * on(instance) group_left() ethrex_info{instance=~\"$instance\",network=\"sepolia\"}) < 9411548))) / clamp_min((max by (instance) (deriv(ethrex_archive_highest_block{instance=~\"$instance\"}[15m]))), 0.01), \"next_fork\", \"Osaka\", \"\", \"\")",
+          "refId": "A",
+          "legendFormat": "\u2192 {{next_fork}}",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "decimals": 1,
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "super-light-blue",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "center",
+        "textMode": "value_and_name",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        }
+      },
+      "description": "Estimated time to reach the next hard-fork activation block at the current 15-minute sync pace."
+    },
+    {
+      "type": "timeseries",
+      "title": "Archive vs Main DB Size Over Time",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 24,
+        "x": 0,
+        "y": 22
+      },
+      "id": 10,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "ethrex_archive_total_live_sst_bytes{instance=~\"$instance\"}",
+          "refId": "A",
+          "legendFormat": "Archive live SST"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "ethrex_db_total_live_sst_bytes{instance=~\"$instance\"}",
+          "refId": "B",
+          "legendFormat": "Main DB live SST"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "ethrex_archive_total_memtable_bytes{instance=~\"$instance\"}",
+          "refId": "C",
+          "legendFormat": "Archive memtables"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "ethrex_archive_total_live_sst_bytes{instance=~\"$instance\"} + ethrex_db_total_live_sst_bytes{instance=~\"$instance\"}",
+          "refId": "D",
+          "legendFormat": "Total Node Disk (Main + Archive)"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Block Height Growth Over Time",
+      "description": "Cumulative block height over the selected time range (without rate or throughput units). The slope shows how fast blocks are advancing across the active Grafana period, and Diff in the legend shows total blocks gained in that window.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 29
+      },
+      "id": 53,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "ethrex_archive_highest_block{instance=~\"$instance\"}",
+          "refId": "A",
+          "legendFormat": "Archived block"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "block_number{instance=~\"$instance\"}",
+          "refId": "B",
+          "legendFormat": "Head block"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "decimals": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "fillOpacity": 12,
+            "gradientMode": "opacity",
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true,
+          "calcs": [
+            "firstNotNull",
+            "lastNotNull",
+            "diff"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Projected ETA to Tip Over Time",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 37
+      },
+      "id": 60,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "((clamp_min(((max by (instance) (ethrex_archive_sync_target_block{instance=~\"$instance\"}) > 0) or on(instance) (max by (instance) ((ethrex_info{instance=~\"$instance\",network=\"mainnet\"} * (26645610 + (time() - 1797456911) / 12.05)) or (ethrex_info{instance=~\"$instance\",network=\"sepolia\"} * (12351847 + (time() - 1797455194) / 12.05))))) - (max by (instance) (ethrex_archive_highest_block{instance=~\"$instance\"})), 0)) / clamp_min((max by (instance) (deriv(ethrex_archive_highest_block{instance=~\"$instance\"}[15m]))) - 0.083, 0.01)) * ((clamp_min(((max by (instance) (ethrex_archive_sync_target_block{instance=~\"$instance\"}) > 0) or on(instance) (max by (instance) ((ethrex_info{instance=~\"$instance\",network=\"mainnet\"} * (26645610 + (time() - 1797456911) / 12.05)) or (ethrex_info{instance=~\"$instance\",network=\"sepolia\"} * (12351847 + (time() - 1797455194) / 12.05))))) - (max by (instance) (ethrex_archive_highest_block{instance=~\"$instance\"})), 0)) > bool 16)",
+          "refId": "A",
+          "legendFormat": "ETA (15m pace)"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "((clamp_min(((max by (instance) (ethrex_archive_sync_target_block{instance=~\"$instance\"}) > 0) or on(instance) (max by (instance) ((ethrex_info{instance=~\"$instance\",network=\"mainnet\"} * (26645610 + (time() - 1797456911) / 12.05)) or (ethrex_info{instance=~\"$instance\",network=\"sepolia\"} * (12351847 + (time() - 1797455194) / 12.05))))) - (max by (instance) (ethrex_archive_highest_block{instance=~\"$instance\"})), 0)) / clamp_min((max by (instance) (deriv(ethrex_archive_highest_block{instance=~\"$instance\"}[1h]))) - 0.083, 0.01)) * ((clamp_min(((max by (instance) (ethrex_archive_sync_target_block{instance=~\"$instance\"}) > 0) or on(instance) (max by (instance) ((ethrex_info{instance=~\"$instance\",network=\"mainnet\"} * (26645610 + (time() - 1797456911) / 12.05)) or (ethrex_info{instance=~\"$instance\",network=\"sepolia\"} * (12351847 + (time() - 1797455194) / 12.05))))) - (max by (instance) (ethrex_archive_highest_block{instance=~\"$instance\"})), 0)) > bool 16)",
+          "refId": "B",
+          "legendFormat": "ETA (1h avg pace)"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "fillOpacity": 12,
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "min",
+            "mean"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "description": "Historical trajectory of projected catch-up time to network tip (15-minute vs 1-hour average velocity). Drops reflect sync speedups; rises reflect heavier gas eras."
+    },
+    {
+      "type": "row",
+      "title": "Sync Speed & Execution Over Time",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 45
+      },
+      "id": 46,
+      "panels": []
+    },
+    {
+      "type": "timeseries",
+      "title": "Execution Throughput Over Time (Ggas/s)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 46
+      },
+      "id": 47,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "gigagas{instance=~\"$instance\"}",
+          "refId": "A",
+          "legendFormat": "Current Ggas/s"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "histogram_quantile(0.5, sum by (le) (rate(gigagas_histogram_bucket{instance=~\"$instance\"}[5m])))",
+          "refId": "B",
+          "legendFormat": "p50 (5m)"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(gigagas_histogram_bucket{instance=~\"$instance\"}[5m])))",
+          "refId": "C",
+          "legendFormat": "p95 (5m)"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "fillOpacity": 10,
+            "showPoints": "never"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "description": "Evolution of execution throughput (Gigagas/s) over time, with 5m p50/p95 quantiles from gigagas_histogram."
+    },
+    {
+      "type": "timeseries",
+      "title": "Sync Rate Over Time (Blocks/s)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 46
+      },
+      "id": 48,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "rate(ethrex_archive_committed_layers_total{instance=~\"$instance\"}[1m])",
+          "refId": "A",
+          "legendFormat": "Archived blocks/s (1m)"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "rate(ethrex_archive_committed_layers_total{instance=~\"$instance\"}[5m])",
+          "refId": "B",
+          "legendFormat": "Archived blocks/s (5m)"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "clamp_min(deriv(block_number{instance=~\"$instance\"}[1m]), 0)",
+          "refId": "C",
+          "legendFormat": "Executed blocks/s (1m)"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": " blk/s",
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "fillOpacity": 10,
+            "showPoints": "never"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "description": "Evolution of executed and archived blocks per second over time (1m and 5m windows)."
+    },
+    {
+      "type": "timeseries",
+      "title": "Block Gas Used Over Time",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 54
+      },
+      "id": 49,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "gas_used{instance=~\"$instance\"}",
+          "refId": "A",
+          "legendFormat": "Gas used / block"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "gas_limit{instance=~\"$instance\"}",
+          "refId": "B",
+          "legendFormat": "Block gas limit"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "fillOpacity": 10,
+            "showPoints": "never"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "description": "Gas used per block vs block gas limit over time (explains Ggas/s vs blocks/s across sparse and dense eras)."
+    },
+    {
+      "type": "timeseries",
+      "title": "Node Memory (RSS) & CPU Usage Over Time",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 54
+      },
+      "id": 50,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "process_resident_memory_bytes{instance=~\"$instance\"}",
+          "refId": "A",
+          "legendFormat": "RSS Memory"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "rate(process_cpu_seconds_total{instance=~\"$instance\"}[1m])",
+          "refId": "B",
+          "legendFormat": "CPU cores used"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "fillOpacity": 10,
+            "showPoints": "never"
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "CPU cores used"
+            },
+            "properties": [
+              {
+                "id": "custom.axisPlacement",
+                "value": "right"
+              },
+              {
+                "id": "unit",
+                "value": "short"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "description": "Process resident memory (RSS) and CPU core utilization across both initial sync and steady-state operation."
+    },
+    {
+      "type": "row",
+      "title": "Archive Storage Breakdown",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 62
+      },
+      "id": 11,
+      "panels": []
+    },
+    {
+      "type": "timeseries",
+      "title": "Archive Size by CF (live SST)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 0,
+        "y": 63
+      },
+      "id": 12,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "ethrex_archive_cf_size_bytes{instance=~\"$instance\"}",
+          "refId": "A",
+          "legendFormat": "{{cf}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 25,
+            "showPoints": "never",
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            }
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "description": "Stacked live SST bytes per archive column family: flat and trie history, the per-block index and metadata."
+    },
+    {
+      "type": "bargauge",
+      "title": "Current Archive Size by Column Family",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 12,
+        "y": 63
+      },
+      "id": 13,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "sort_desc(ethrex_archive_cf_size_bytes{instance=~\"$instance\"})",
+          "refId": "A",
+          "legendFormat": "{{cf}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "color": {
+            "mode": "continuous-GrYlRd"
+          },
+          "thresholds": {
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "displayMode": "gradient",
+        "orientation": "horizontal",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "showUnfilled": true,
+        "sortBy": "Value",
+        "sortDescending": true
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Logical Live Data vs Total SST by CF",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 72
+      },
+      "id": 14,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "ethrex_archive_cf_live_data_bytes{instance=~\"$instance\"}",
+          "refId": "A",
+          "legendFormat": "{{cf}} live data"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "ethrex_archive_cf_total_sst_bytes{instance=~\"$instance\"}",
+          "refId": "B",
+          "legendFormat": "{{cf}} total SST"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "description": "Estimated logical data against SST bytes on disk, including files not yet compacted away."
+    },
+    {
+      "type": "timeseries",
+      "title": "Space Amplification by CF (total SST / live data)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 72
+      },
+      "id": 15,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "ethrex_archive_cf_total_sst_bytes{instance=~\"$instance\"} / (ethrex_archive_cf_live_data_bytes{instance=~\"$instance\"} > 0)",
+          "refId": "A",
+          "legendFormat": "{{cf}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "description": "Total SST bytes over estimated live data bytes. 1 means no overhead; column families with no live data are left out."
+    },
+    {
+      "type": "timeseries",
+      "title": "Keys per CF",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 80
+      },
+      "id": 16,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "ethrex_archive_cf_num_keys{instance=~\"$instance\"}",
+          "refId": "A",
+          "legendFormat": "{{cf}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "SST Files per CF",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 80
+      },
+      "id": 17,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "ethrex_archive_cf_num_files{instance=~\"$instance\"}",
+          "refId": "A",
+          "legendFormat": "{{cf}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Pending Compaction Bytes by CF (write debt)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 88
+      },
+      "id": 18,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "ethrex_archive_cf_pending_compaction_bytes{instance=~\"$instance\"}",
+          "refId": "A",
+          "legendFormat": "{{cf}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Memtable Bytes by CF",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 88
+      },
+      "id": 19,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "ethrex_archive_cf_memtable_bytes{instance=~\"$instance\"}",
+          "refId": "A",
+          "legendFormat": "{{cf}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Archive Block Cache Usage vs Capacity",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 96
+      },
+      "id": 20,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "ethrex_archive_block_cache_usage_bytes{instance=~\"$instance\"}",
+          "refId": "A",
+          "legendFormat": "Usage"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "ethrex_archive_block_cache_capacity_bytes{instance=~\"$instance\"}",
+          "refId": "B",
+          "legendFormat": "Capacity"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "ethrex_archive_block_cache_pinned_bytes{instance=~\"$instance\"}",
+          "refId": "C",
+          "legendFormat": "Pinned (index/filter)"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "description": "The block cache every archive column family shares, separate from the main database's."
+    },
+    {
+      "type": "row",
+      "title": "Archive Write & Commit Pipeline",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 104
+      },
+      "id": 21,
+      "panels": []
+    },
+    {
+      "type": "timeseries",
+      "title": "Archived Blocks/s",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 105
+      },
+      "id": 22,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "rate(ethrex_archive_committed_layers_total{instance=~\"$instance\"}[1m])",
+          "refId": "A",
+          "legendFormat": "Blocks/s"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "description": "Blocks archived per second. A deep reorg's blocks count when the reorg is applied."
+    },
+    {
+      "type": "timeseries",
+      "title": "Commit Batches/s & Average Blocks per Commit",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 105
+      },
+      "id": 23,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "rate(ethrex_archive_commits_total{instance=~\"$instance\"}[1m])",
+          "refId": "A",
+          "legendFormat": "Commits/s"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "rate(ethrex_archive_committed_layers_total{instance=~\"$instance\"}[5m]) / rate(ethrex_archive_commits_total{instance=~\"$instance\"}[5m])",
+          "refId": "B",
+          "legendFormat": "Avg blocks/commit"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          },
+          "min": 0
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Avg blocks/commit"
+            },
+            "properties": [
+              {
+                "id": "custom.axisPlacement",
+                "value": "right"
+              },
+              {
+                "id": "unit",
+                "value": "short"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "description": "Archive writes per second, one per main-database commit, and the blocks each carries on average: one while following the head, up to 128 during bulk execution."
+    },
+    {
+      "type": "timeseries",
+      "title": "Commit Duration p50/p95/p99",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 113
+      },
+      "id": 24,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "histogram_quantile(0.5, sum by (le) (rate(ethrex_archive_commit_duration_seconds_bucket{instance=~\"$instance\"}[5m])))",
+          "refId": "A",
+          "legendFormat": "p50"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(ethrex_archive_commit_duration_seconds_bucket{instance=~\"$instance\"}[5m])))",
+          "refId": "B",
+          "legendFormat": "p95"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(ethrex_archive_commit_duration_seconds_bucket{instance=~\"$instance\"}[5m])))",
+          "refId": "C",
+          "legendFormat": "p99"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "description": "Duration of the archive write made for one main-database commit, which the commit waits for."
+    },
+    {
+      "type": "timeseries",
+      "title": "History Entries Written/s by CF",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 113
+      },
+      "id": 25,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "rate(ethrex_archive_committed_entries_total{instance=~\"$instance\"}[1m])",
+          "refId": "A",
+          "legendFormat": "{{cf}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Reorg Truncations",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 121
+      },
+      "id": 26,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "increase(ethrex_archive_reorg_truncations_total{instance=~\"$instance\"}[5m])",
+          "refId": "A",
+          "legendFormat": "Truncations (5m)"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "bars",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "description": "Archive writes that removed archived blocks: a deep reorg applied, or blocks archived for a main-database commit that never landed rolled back."
+    },
+    {
+      "type": "row",
+      "title": "Historical Read Performance",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 129
+      },
+      "id": 27,
+      "panels": []
+    },
+    {
+      "type": "timeseries",
+      "title": "Archive Reads/s by Kind",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 130
+      },
+      "id": 28,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "sum by (kind) (rate(ethrex_archive_reads_total{instance=~\"$instance\"}[1m]))",
+          "refId": "A",
+          "legendFormat": "{{kind}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "description": "Historical reads served by the archive: account and storage values, and account and storage trie nodes (proofs, witnesses)."
+    },
+    {
+      "type": "timeseries",
+      "title": "Read Latency p50/p95/p99 by Kind",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 130
+      },
+      "id": 29,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "histogram_quantile(0.5, sum by (le, kind) (rate(ethrex_archive_read_duration_seconds_bucket{instance=~\"$instance\"}[5m])))",
+          "refId": "A",
+          "legendFormat": "p50 {{kind}}"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "histogram_quantile(0.95, sum by (le, kind) (rate(ethrex_archive_read_duration_seconds_bucket{instance=~\"$instance\"}[5m])))",
+          "refId": "B",
+          "legendFormat": "p95 {{kind}}"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "histogram_quantile(0.99, sum by (le, kind) (rate(ethrex_archive_read_duration_seconds_bucket{instance=~\"$instance\"}[5m])))",
+          "refId": "C",
+          "legendFormat": "p99 {{kind}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "row",
+      "title": "Main DB Sync & Health Context",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 138
+      },
+      "id": 30,
+      "panels": []
+    },
+    {
+      "type": "timeseries",
+      "title": "Main DB STATE_HISTORY Size",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 139
+      },
+      "id": 31,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "ethrex_db_cf_size_bytes{instance=~\"$instance\", cf=\"state_history\"}",
+          "refId": "A",
+          "legendFormat": "state_history"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "description": "The main database's reorg journal, which an archive node keeps bounded during bulk sync."
+    },
+    {
+      "type": "timeseries",
+      "title": "Backfill Frontier Block",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 8,
+        "y": 139
+      },
+      "id": 32,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "ethrex_db_backfill_frontier_block{instance=~\"$instance\"}",
+          "refId": "A",
+          "legendFormat": "Backfill frontier"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Archive Lag Behind Head",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 139
+      },
+      "id": 33,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "clamp_min(((head_height{instance=~\"$instance\"} > 0) or block_number{instance=~\"$instance\"}) - ethrex_archive_highest_block{instance=~\"$instance\"}, 0)",
+          "refId": "A",
+          "legendFormat": "Blocks behind head"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "description": "Blocks between the current execution head (head_height at tip, or block_number during initial sync) and the highest archived block."
+    },
+    {
+      "type": "timeseries",
+      "title": "Archive Highest Block vs Main DB Block Cache Usage",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 147
+      },
+      "id": 34,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "ethrex_archive_highest_block{instance=~\"$instance\"}",
+          "refId": "A",
+          "legendFormat": "Archive highest block"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "ethrex_db_block_cache_usage_bytes{instance=~\"$instance\"}",
+          "refId": "B",
+          "legendFormat": "Main DB block cache usage"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Main DB block cache usage"
+            },
+            "properties": [
+              {
+                "id": "custom.axisPlacement",
+                "value": "right"
+              },
+              {
+                "id": "unit",
+                "value": "bytes"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "row",
+      "title": "Sparse Tries & Bulk Ingest",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 155
+      },
+      "id": 35,
+      "panels": []
+    },
+    {
+      "type": "timeseries",
+      "title": "Bulk Ingested Bytes/s",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 156
+      },
+      "id": 36,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "rate(ethrex_archive_bulk_ingested_bytes_total{instance=~\"$instance\"}[5m])",
+          "refId": "A",
+          "legendFormat": "bytes/s"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "Bps",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "description": "Bytes of the SST files bulk archive writes ingested, per second."
+    },
+    {
+      "type": "timeseries",
+      "title": "Bulk Ingests/s & Ingested Files/s",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 156
+      },
+      "id": 37,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "rate(ethrex_archive_bulk_ingests_total{instance=~\"$instance\"}[5m])",
+          "refId": "A",
+          "legendFormat": "ingests/s"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "rate(ethrex_archive_bulk_ingested_files_total{instance=~\"$instance\"}[5m])",
+          "refId": "B",
+          "legendFormat": "files/s"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "description": "Archive writes made by ingesting SST files, and the files they ingested, per second."
+    },
+    {
+      "type": "timeseries",
+      "title": "Average Ingested SST File Size",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 164
+      },
+      "id": 38,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "increase(ethrex_archive_bulk_ingested_bytes_total{instance=~\"$instance\"}[15m]) / (increase(ethrex_archive_bulk_ingested_files_total{instance=~\"$instance\"}[15m]) > 0)",
+          "refId": "A",
+          "legendFormat": "bytes/file"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "description": "Average size of the SST files bulk writes ingested over the last 15 minutes. Small files land in level 0 and keep compactions busy."
+    },
+    {
+      "type": "timeseries",
+      "title": "Sparse Trie Entries Skipped/s vs Written/s",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 164
+      },
+      "id": 39,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "rate(ethrex_archive_sparse_trie_entries_skipped_total{instance=~\"$instance\"}[1m])",
+          "refId": "A",
+          "legendFormat": "skipped"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "sum(rate(ethrex_archive_committed_entries_total{instance=~\"$instance\", cf=~\".*trie.*\"}[1m]))",
+          "refId": "B",
+          "legendFormat": "written"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "description": "Trie history entries a sparse archive left out because the checkpoint interval had already recorded the node, against the trie entries it wrote."
+    },
+    {
+      "type": "timeseries",
+      "title": "Sparse Trie Rebuilds/s & Cache Hits/s",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 172
+      },
+      "id": 40,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "rate(ethrex_archive_sparse_overlay_builds_total{instance=~\"$instance\"}[5m])",
+          "refId": "A",
+          "legendFormat": "rebuilds/s"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "rate(ethrex_archive_sparse_overlay_hits_total{instance=~\"$instance\"}[5m])",
+          "refId": "B",
+          "legendFormat": "cache hits/s"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "description": "Account tries a sparse archive rebuilt from a checkpoint for reads at other blocks, and those served from the rebuilt tries it keeps."
+    },
+    {
+      "type": "timeseries",
+      "title": "Sparse Trie Rebuild Duration p50/p95/p99",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 172
+      },
+      "id": 41,
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "histogram_quantile(0.5, sum by (le) (rate(ethrex_archive_sparse_overlay_build_duration_seconds_bucket{instance=~\"$instance\"}[5m])))",
+          "refId": "A",
+          "legendFormat": "p50"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(ethrex_archive_sparse_overlay_build_duration_seconds_bucket{instance=~\"$instance\"}[5m])))",
+          "refId": "B",
+          "legendFormat": "p95"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(ethrex_archive_sparse_overlay_build_duration_seconds_bucket{instance=~\"$instance\"}[5m])))",
+          "refId": "C",
+          "legendFormat": "p99"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "description": "Duration of one account trie rebuild from a checkpoint, the cost of a cold proof or witness at a block that is not a checkpoint."
+    },
+    {
+      "id": 61,
+      "type": "row",
+      "title": "SnapSync Pivot & Archive Backfill",
+      "collapsed": false,
+      "gridPos": {
+        "x": 0,
+        "y": 16,
+        "w": 24,
+        "h": 1
+      },
+      "panels": []
+    },
+    {
+      "id": 62,
+      "type": "stat",
+      "title": "Archive Backfill Status",
+      "description": "0 = Genesis-complete archive (0..head). >0 = SnapSync pivot active; pre-pivot blocks [0..lowest) still need backfill.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 17,
+        "w": 4,
+        "h": 5
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "((ethrex_archive_lowest_block{instance=~\"$instance\"} > bool 0) and on(instance) (ethrex_archive_highest_block{instance=~\"$instance\"} > 0))",
+          "legendFormat": "Status",
+          "refId": "A",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "Genesis Complete",
+                  "color": "green"
+                },
+                "1": {
+                  "text": "Pivot Only (Backfill Pending)",
+                  "color": "orange"
+                }
+              }
+            }
+          ],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 1
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "auto"
+      }
+    },
+    {
+      "id": 63,
+      "type": "stat",
+      "title": "Archive Genesis Coverage (%)",
+      "description": "Percentage of blocks from genesis (0) to current archived highest block actually covered by the archive.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "x": 4,
+        "y": 17,
+        "w": 5,
+        "h": 5
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "clamp_max(100 * (ethrex_archive_span_blocks{instance=~\"$instance\"}) / clamp_min(ethrex_archive_highest_block{instance=~\"$instance\"} + 1, 1), 100)",
+          "legendFormat": "Coverage %",
+          "refId": "A",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "decimals": 3,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "orange",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 50
+              },
+              {
+                "color": "green",
+                "value": 99.9
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "area",
+        "textMode": "auto"
+      }
+    },
+    {
+      "id": 64,
+      "type": "stat",
+      "title": "Pre-Pivot Archive Gap (0..lowest)",
+      "description": "Number of historical blocks below the archive lowest/pivot block awaiting backfill or backfill-join.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "x": 9,
+        "y": 17,
+        "w": 5,
+        "h": 5
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "ethrex_archive_lowest_block{instance=~\"$instance\"}",
+          "legendFormat": "Missing pre-pivot blocks",
+          "refId": "A",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "decimals": 0,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 1
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "area",
+        "textMode": "auto"
+      }
+    },
+    {
+      "id": 65,
+      "type": "stat",
+      "title": "History Backfill Frontier",
+      "description": "Lowest block with full chain bodies & receipts in main DB (ethrex_db_backfill_frontier_block). Counts down toward 0 during P2P backfill or backfill-join.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "x": 14,
+        "y": 17,
+        "w": 5,
+        "h": 5
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "ethrex_db_backfill_frontier_block{instance=~\"$instance\"}",
+          "legendFormat": "History frontier",
+          "refId": "A",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "decimals": 0,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "blue",
+                "value": 1
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "area",
+        "textMode": "auto"
+      }
+    },
+    {
+      "id": 66,
+      "type": "stat",
+      "title": "Backfill Speed (Blocks/s, 5m)",
+      "description": "Rate at which the history backfill frontier is moving down toward genesis (positive when backfilling).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "x": 19,
+        "y": 17,
+        "w": 5,
+        "h": 5
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "clamp_min(-deriv(ethrex_db_backfill_frontier_block{instance=~\"$instance\"}[5m]), 0)",
+          "legendFormat": "Backfill blk/s",
+          "refId": "A",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "decimals": 1,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "text",
+                "value": null
+              },
+              {
+                "color": "green",
+                "value": 1
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "area",
+        "textMode": "auto"
+      }
+    }
+  ],
+  "refresh": "30s",
+  "schemaVersion": 39,
+  "tags": [
+    "ethrex",
+    "archive",
+    "storage",
+    "rocksdb"
+  ],
+  "templating": {
+    "list": [
+      {
+        "current": {
+          "text": "Prometheus",
+          "value": "${DS_PROMETHEUS}"
+        },
+        "hide": 2,
+        "name": "DS_PROMETHEUS",
+        "options": [],
+        "query": "prometheus",
+        "refresh": 1,
+        "type": "datasource"
+      },
+      {
+        "current": {},
+        "definition": "label_values(ethrex_archive_info, instance)",
+        "includeAll": false,
+        "multi": false,
+        "name": "instance",
+        "options": [],
+        "query": {
+          "qryType": 1,
+          "query": "label_values(ethrex_archive_info, instance)",
+          "refId": "PrometheusVariableQueryEditor-VariableQuery"
+        },
+        "refresh": 2,
+        "regex": "",
+        "type": "query"
+      }
+    ]
+  },
+  "time": {
+    "from": "now-6h",
+    "to": "now"
+  },
+  "timepicker": {},
+  "timezone": "",
+  "title": "Ethrex Archive Node",
+  "uid": "ethrex-archive-node",
+  "version": 2
+}

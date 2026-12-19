@@ -152,6 +152,7 @@ mod tests {
                 Receipt {
                     tx_type: TxType::Legacy,
                     succeeded: true,
+                    post_state_root: None,
                     cumulative_gas_used: 21000,
                     logs: vec![Log {
                         address: Address::from_low_u64_be(0xaa),
@@ -164,6 +165,7 @@ mod tests {
                 Receipt {
                     tx_type: TxType::EIP1559,
                     succeeded: false,
+                    post_state_root: None,
                     cumulative_gas_used: 42000,
                     logs: vec![],
                     payer: None,
@@ -173,6 +175,7 @@ mod tests {
             vec![Receipt {
                 tx_type: TxType::EIP4844,
                 succeeded: true,
+                post_state_root: None,
                 cumulative_gas_used: 100000,
                 logs: vec![Log {
                     address: Address::from_low_u64_be(0xbb),
@@ -220,6 +223,7 @@ mod tests {
         let receipt = Receipt {
             tx_type: TxType::EIP1559,
             succeeded: true,
+            post_state_root: None,
             cumulative_gas_used: 12345,
             logs: vec![],
             payer: None,
@@ -254,6 +258,7 @@ mod tests {
         let frame = Receipt {
             tx_type: TxType::Frame,
             succeeded: true,
+            post_state_root: None,
             cumulative_gas_used: 250000,
             logs: vec![],
             payer: Some(Address::from_low_u64_be(0x1234)),
@@ -303,6 +308,7 @@ mod tests {
         let nonframe = Receipt {
             tx_type: TxType::EIP1559,
             succeeded: true,
+            post_state_root: None,
             cumulative_gas_used: 21000,
             logs: vec![Log {
                 address: Address::from_low_u64_be(1),
@@ -315,6 +321,7 @@ mod tests {
         let frame = Receipt {
             tx_type: TxType::Frame,
             succeeded: true,
+            post_state_root: None,
             cumulative_gas_used: 50000,
             logs: vec![],
             payer: Some(Address::from_low_u64_be(2)),
@@ -327,6 +334,7 @@ mod tests {
         let legacy = Receipt {
             tx_type: TxType::Legacy,
             succeeded: false,
+            post_state_root: None,
             cumulative_gas_used: 100,
             logs: vec![],
             payer: None,

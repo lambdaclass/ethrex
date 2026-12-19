@@ -778,7 +778,8 @@ async fn fetch_logs(
             limits.check_work(&work)?;
             let hold = LogQueryHold::new(limits.reserve(&work)?);
             // Before the scan, so the answer does not depend on the blooms, as in reth.
-            ensure_history_retained(&storage, from).await?;
+            // Genesis does not count: every database keeps it whole.
+            ensure_history_retained(&storage, from.max(1).min(to)).await?;
             // Derived once the query is accepted: the address and topic blooms make each
             // block's header-bloom check a cheap bit-subset test.
             let scan_filter = Arc::new(LogScanFilter::new(&address_filter, &filter.topics));

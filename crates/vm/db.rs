@@ -15,6 +15,12 @@ pub type VmAccountStateWithRootHint = (Option<AccountState>, Option<VmStorageRoo
 
 pub trait VmDatabase: Send + Sync + DynClone {
     fn get_account_state(&self, address: Address) -> Result<Option<AccountState>, EvmError>;
+    /// Whether the account is in this database's state at all, empty accounts included.
+    /// Default: reads the account, so a wrapper that logs or overlays its reads keeps doing
+    /// so; a backend that caches accounts can answer from its cache.
+    fn account_exists(&self, address: Address) -> Result<bool, EvmError> {
+        Ok(self.get_account_state(address)?.is_some())
+    }
     /// Like [`Self::get_account_state`], also returning an optional [`VmStorageRootHint`]
     /// certified valid for [`Self::get_storage_slot_with_root`] at this database's state.
     ///

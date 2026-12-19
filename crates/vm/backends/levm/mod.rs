@@ -1,6 +1,7 @@
 pub mod block_stm;
 pub mod db;
 pub(crate) mod native_system_contracts;
+pub mod proof_of_work;
 mod tracing;
 
 #[cfg(feature = "rayon")]
@@ -64,13 +65,12 @@ use ethrex_levm::constants::{
 };
 #[cfg(not(any(feature = "rayon", test)))]
 use ethrex_levm::db::gen_db::BlockEnvReads;
-use ethrex_levm::db::gen_db::{AccountSnapshot, GeneralizedDatabase};
+use ethrex_levm::db::gen_db::{AccountSnapshot, EmptyAccountRule, GeneralizedDatabase, TxTouched};
 #[cfg(any(feature = "rayon", test))]
 use ethrex_levm::db::gen_db::{BlockEnvReads, TxReads};
 #[cfg(feature = "rayon")]
 use ethrex_levm::db::gen_db::{
-    LazyBalCursor, TxTouched, code_from_bal, post_value_at_or_before,
-    seed_one_address_info_from_bal,
+    LazyBalCursor, code_from_bal, post_value_at_or_before, seed_one_address_info_from_bal,
 };
 #[cfg(feature = "rayon")]
 use ethrex_levm::db::{Database, gen_db::CacheDB};
@@ -89,6 +89,7 @@ use ethrex_levm::{
     errors::{ExecutionReport, TxResult, VMError},
     vm::VM,
 };
+use proof_of_work::{DAO_ACCOUNTS, DAO_RECOVERY_ADDRESS, block_reward_wei};
 #[cfg(feature = "rayon")]
 use rayon::iter::{
     IndexedParallelIterator, IntoParallelIterator, IntoParallelRefIterator,
@@ -1373,6 +1374,7 @@ pub struct PrewarmHeaderEnv {
     pub base_blob_fee_per_gas: Option<U256>,
     pub coinbase: Address,
     pub prev_randao: H256,
+    pub difficulty: U256,
 }
 
 impl PrewarmHeaderEnv {
@@ -1392,6 +1394,7 @@ impl PrewarmHeaderEnv {
             base_blob_fee_per_gas,
             coinbase: header.coinbase,
             prev_randao: header.prev_randao,
+            difficulty: header.difficulty,
         }
     }
 }
@@ -2490,6 +2493,11 @@ impl WarmedTx {
         if should_stop() {
             return None;
         }
+        if let Some(after) = db.current_accounts_state.get(&coinbase)
+            && destroyed(&after.status)
+        {
+            return None;
+        }
         let coinbase_after = coinbase_balance(db, coinbase).ok()?;
         let coinbase_credit = coinbase_after.checked_sub(coinbase_before)?;
         let coinbase_touch =
@@ -2716,8 +2724,14 @@ impl WarmedTx {
         if self.env_reads.used_gaslimit && header.gas_limit != env.gas_limit {
             return false;
         }
-        if self.env_reads.used_prevrandao && header.prev_randao != env.prev_randao {
-            return false;
+        if self.env_reads.used_prevrandao {
+            if env.fork < Fork::Paris {
+                if header.difficulty != env.difficulty {
+                    return false;
+                }
+            } else if header.prev_randao != env.prev_randao {
+                return false;
+            }
         }
         if header.coinbase != env.coinbase
             && (self.env_reads.used_coinbase
@@ -2830,7 +2844,12 @@ impl WarmedTx {
             } else {
                 let state = db.store.get_account_state(coinbase)?;
                 let is_default = state == ethrex_common::types::AccountState::default();
-                (!is_default, state.balance, false)
+                let exists = if db.empty_account_rule == EmptyAccountRule::NoneLeft {
+                    !is_default
+                } else {
+                    !is_default || db.store.account_exists(coinbase)?
+                };
+                (exists, state.balance, false)
             };
             if destroyed
                 || balance.checked_add(self.coinbase_credit).is_none()
@@ -2978,12 +2997,17 @@ impl WarmedTx {
             } else if !skip_account_store {
                 let state = db.store.get_account_state(read.address)?;
                 let is_default = state == ethrex_common::types::AccountState::default();
+                let exists = if db.empty_account_rule == EmptyAccountRule::NoneLeft {
+                    !is_default
+                } else {
+                    !is_default || db.store.account_exists(read.address)?
+                };
                 if !read.matches_fields(
                     state.nonce,
                     state.balance,
                     state.code_hash,
                     state.storage_root != *EMPTY_TRIE_HASH,
-                    !is_default,
+                    exists,
                     false,
                 ) {
                     return Ok(false);
@@ -3019,9 +3043,14 @@ impl WarmedTx {
                 } else {
                     let state = db.store.get_account_state(coinbase)?;
                     let is_default = state == ethrex_common::types::AccountState::default();
+                    let exists = if db.empty_account_rule == EmptyAccountRule::NoneLeft {
+                        !is_default
+                    } else {
+                        !is_default || db.store.account_exists(coinbase)?
+                    };
                     (
                         state.code_hash,
-                        !is_default,
+                        exists,
                         state.balance,
                         state.nonce,
                         state.storage_root != *EMPTY_TRIE_HASH,
@@ -3338,7 +3367,16 @@ impl WarmedTx {
             }
         }
         if self.coinbase_credit.is_zero() {
-            db.get_account(coinbase)?;
+            if db.empty_account_rule != EmptyAccountRule::NoneLeft {
+                let account = db.get_account_mut(coinbase)?;
+                #[cfg(feature = "rayon")]
+                if let Some(buf) = overlay_state.as_mut() {
+                    buf.pending_accounts
+                        .push((coinbase, OverlayAccount::of(account)));
+                }
+            } else {
+                db.get_account(coinbase)?;
+            }
         } else {
             let account = db.get_account_mut(coinbase)?;
             account.info.balance = account
@@ -4122,6 +4160,30 @@ impl Database for OverlayDb {
             return Ok(acct.to_account_state());
         }
         self.base.get_account_state(address)
+    }
+
+    fn account_exists(&self, address: Address) -> Result<bool, ethrex_levm::errors::DatabaseError> {
+        if self.overlay.acct_bloom_might_contain(address)
+            && let Ok(log) = self.overlay.log.read()
+            && let Some(acct) = log.latest_account(address, self.snap_id)
+        {
+            return Ok(acct.exists && !acct.destroyed);
+        }
+        self.base.account_exists(address)
+    }
+
+    fn get_account_state_opt(
+        &self,
+        address: Address,
+    ) -> Result<Option<ethrex_common::types::AccountState>, ethrex_levm::errors::DatabaseError>
+    {
+        if self.overlay.acct_bloom_might_contain(address)
+            && let Ok(log) = self.overlay.log.read()
+            && let Some(acct) = log.latest_account(address, self.snap_id)
+        {
+            return Ok((acct.exists && !acct.destroyed).then(|| acct.to_account_state()));
+        }
+        self.base.get_account_state_opt(address)
     }
 
     fn get_account_state_with_root_hint(
@@ -5267,6 +5329,18 @@ impl Database for SpeculativeForwardDb {
         address: Address,
     ) -> Result<ethrex_common::types::AccountState, ethrex_levm::errors::DatabaseError> {
         self.base.get_account_state(address)
+    }
+
+    fn account_exists(&self, address: Address) -> Result<bool, ethrex_levm::errors::DatabaseError> {
+        self.base.account_exists(address)
+    }
+
+    fn get_account_state_opt(
+        &self,
+        address: Address,
+    ) -> Result<Option<ethrex_common::types::AccountState>, ethrex_levm::errors::DatabaseError>
+    {
+        self.base.get_account_state_opt(address)
     }
 
     fn get_account_state_with_root_hint(
@@ -7517,6 +7591,20 @@ impl Database for WarmingStore {
     ) -> Result<ethrex_common::types::AccountState, ethrex_levm::errors::DatabaseError> {
         self.check()?;
         self.inner.get_account_state(address)
+    }
+
+    fn account_exists(&self, address: Address) -> Result<bool, ethrex_levm::errors::DatabaseError> {
+        self.check()?;
+        self.inner.account_exists(address)
+    }
+
+    fn get_account_state_opt(
+        &self,
+        address: Address,
+    ) -> Result<Option<ethrex_common::types::AccountState>, ethrex_levm::errors::DatabaseError>
+    {
+        self.check()?;
+        self.inner.get_account_state_opt(address)
     }
 
     fn get_account_state_with_root_hint(
@@ -10712,6 +10800,45 @@ impl Database for DiscoveryDb {
         })
     }
 
+    fn account_exists(&self, address: Address) -> Result<bool, ethrex_levm::errors::DatabaseError> {
+        if let Some((state, resident)) = self.cache.cached_account_state_with_residency(address)
+            && state != ethrex_common::types::AccountState::default()
+        {
+            if resident {
+                self.observed_reads.fetch_add(1, Ordering::Relaxed);
+            }
+            return Ok(true);
+        }
+        // Cache misses and cached default states cannot distinguish absent vs pre-EIP-161 empty
+        // accounts without a backend probe; mark synthetic so discovery never captures a stale
+        // `WarmedTx` on ambiguous existence.
+        self.record(|misses| {
+            misses.accounts.insert(address);
+        });
+        self.answered_synthetic.store(true, Ordering::Relaxed);
+        Ok(false)
+    }
+
+    fn get_account_state_opt(
+        &self,
+        address: Address,
+    ) -> Result<Option<ethrex_common::types::AccountState>, ethrex_levm::errors::DatabaseError>
+    {
+        if let Some((state, resident)) = self.cache.cached_account_state_with_residency(address)
+            && state != ethrex_common::types::AccountState::default()
+        {
+            if resident {
+                self.observed_reads.fetch_add(1, Ordering::Relaxed);
+            }
+            return Ok(Some(state));
+        }
+        self.record(|misses| {
+            misses.accounts.insert(address);
+        });
+        self.answered_synthetic.store(true, Ordering::Relaxed);
+        Ok(None)
+    }
+
     fn get_storage_value(
         &self,
         address: Address,
@@ -11386,6 +11513,20 @@ impl Database for AbortableStore {
     ) -> Result<ethrex_common::types::AccountState, ethrex_levm::errors::DatabaseError> {
         self.check_aborted()?;
         self.inner.get_account_state(address)
+    }
+
+    fn account_exists(&self, address: Address) -> Result<bool, ethrex_levm::errors::DatabaseError> {
+        self.check_aborted()?;
+        self.inner.account_exists(address)
+    }
+
+    fn get_account_state_opt(
+        &self,
+        address: Address,
+    ) -> Result<Option<ethrex_common::types::AccountState>, ethrex_levm::errors::DatabaseError>
+    {
+        self.check_aborted()?;
+        self.inner.get_account_state_opt(address)
     }
 
     fn get_account_state_with_root_hint(
@@ -14952,6 +15093,10 @@ type DrainPriorFn<'a> = &'a (dyn Fn(bool, &mut VmScratch, &dyn Fn() -> bool) + S
 /// that confirms it. A call that still accesses something new after this many runs gets an error.
 const MAX_ACCESS_LIST_RUNS: usize = 16;
 
+/// Turns what one transaction changed into the state root after it; see
+/// [`LEVM::execute_block_with_state_roots`].
+pub type StateRootAfter<'a> = dyn FnMut(&[AccountUpdate]) -> Result<H256, EvmError> + 'a;
+
 impl LEVM {
     /// Execute a block and return the execution result.
     ///
@@ -14964,7 +15109,39 @@ impl LEVM {
         crypto: &dyn Crypto,
         stateless_validator: Option<&dyn StatelessValidator>,
     ) -> Result<(BlockExecutionResult, Option<BlockAccessList>), EvmError> {
+        Self::execute_block_inner(block, db, vm_type, crypto, stateless_validator, None)
+    }
+
+    /// [`Self::execute_block`] for a block from before Byzantium, whose receipts carry
+    /// the state root after each transaction (EIP-658 later replaced it with a status).
+    /// `state_root_after` is called once per transaction, in order, with what that
+    /// transaction changed (see `GeneralizedDatabase::touched_account_updates`), and
+    /// returns the state root after it.
+    pub fn execute_block_with_state_roots(
+        block: &Block,
+        db: &mut GeneralizedDatabase,
+        vm_type: VMType,
+        crypto: &dyn Crypto,
+        state_root_after: &mut StateRootAfter<'_>,
+    ) -> Result<(BlockExecutionResult, Option<BlockAccessList>), EvmError> {
+        let result =
+            Self::execute_block_inner(block, db, vm_type, crypto, None, Some(state_root_after));
+        // The write log only lives for the block, which may have stopped at an error.
+        db.tx_touched = None;
+        result
+    }
+
+    fn execute_block_inner(
+        block: &Block,
+        db: &mut GeneralizedDatabase,
+        vm_type: VMType,
+        crypto: &dyn Crypto,
+        stateless_validator: Option<&dyn StatelessValidator>,
+        mut state_root_after: Option<&mut StateRootAfter<'_>>,
+    ) -> Result<(BlockExecutionResult, Option<BlockAccessList>), EvmError> {
         let chain_config = db.store.get_chain_config()?;
+        let fork = chain_config.fork_for_header(&block.header);
+        db.empty_account_rule = EmptyAccountRule::for_fork(fork);
         let is_amsterdam = chain_config.is_amsterdam_activated(block.header.timestamp);
         // EIP-8079 (LStar+): compute burned fees
         let is_lstar = chain_config.is_lstar_activated(block.header.timestamp);
@@ -14985,7 +15162,15 @@ impl LEVM {
             db.set_bal_index(0);
         }
 
+        let per_tx_roots = state_root_after.is_some();
+        if per_tx_roots {
+            db.tx_touched = Some(TxTouched::default());
+        }
+
         Self::prepare_block(block, db, vm_type, crypto)?;
+        if fork < Fork::Paris {
+            Self::apply_dao_fork(block, db, &chain_config)?;
+        }
 
         // Block-invariant EVM config + chain id + base blob fee, computed once and
         // reused by every tx (mirrors `execute_block_pipeline`): avoids a per-tx
@@ -15009,13 +15194,16 @@ impl LEVM {
         // EIP-8037 (Amsterdam+): track regular and state gas separately for block-level max()
         let mut block_regular_gas_used = 0_u64;
         let mut block_state_gas_used = 0_u64;
-        let transactions_with_sender =
+        let transactions_with_sender = if fork < Fork::Homestead {
             block
                 .body
-                .get_transactions_with_sender(crypto)
-                .map_err(|error| {
-                    EvmError::Transaction(format!("Couldn't recover addresses with error: {error}"))
-                })?;
+                .get_transactions_with_sender_allowing_high_s(crypto)
+        } else {
+            block.body.get_transactions_with_sender(crypto)
+        }
+        .map_err(|error| {
+            EvmError::Transaction(format!("Couldn't recover addresses with error: {error}"))
+        })?;
 
         for (tx_idx, (tx, tx_sender)) in transactions_with_sender.into_iter().enumerate() {
             // Pre-tx gas limit guard:
@@ -15122,7 +15310,25 @@ impl LEVM {
                 receipt.frame_receipts = frame_receipts_from(report.frame_results);
             }
 
+            if per_tx_roots && let Some(state_root_after) = state_root_after.as_mut() {
+                let touched = db
+                    .tx_touched
+                    .replace(TxTouched::default())
+                    .unwrap_or_default();
+                let updates = db
+                    .touched_account_updates(&touched)
+                    .map_err(EvmError::from)?;
+                receipt.post_state_root = Some(state_root_after(&updates)?);
+            }
+
             receipts.push(receipt);
+        }
+        if per_tx_roots {
+            db.tx_touched = None;
+        }
+
+        if fork < Fork::Paris {
+            Self::pay_block_rewards(block, db, fork)?;
         }
 
         // EIP-7778 (Amsterdam+): block-level gas overflow check.
@@ -15163,7 +15369,9 @@ impl LEVM {
             }
         }
 
-        if let Some(withdrawals) = &block.body.withdrawals {
+        if fork >= Fork::Shanghai
+            && let Some(withdrawals) = &block.body.withdrawals
+        {
             Self::process_withdrawals(db, withdrawals)?;
         }
 
@@ -15271,6 +15479,8 @@ impl LEVM {
         let chain_config = db.store.get_chain_config()?;
         let is_amsterdam = chain_config.is_amsterdam_activated(block.header.timestamp);
         let is_lstar = chain_config.is_lstar_activated(block.header.timestamp);
+        let fork = chain_config.fork_for_header(&block.header);
+        db.empty_account_rule = EmptyAccountRule::for_fork(fork);
         // Block-invariant EVM config + chain id, computed once and reused by every tx
         // (avoids a per-tx chain-config dyn-dispatch copy + fork/blob-schedule recompute).
         let evm_config = EVMConfig::new_from_chain_config(&chain_config, &block.header);
@@ -15608,7 +15818,6 @@ impl LEVM {
         // reads (and parallel BAL blocks already warm all BAL slots synchronously upfront).
         #[cfg(feature = "rayon")]
         if warmed.is_some() && matches!(vm_type, VMType::L1) && store_reads_are_cold() {
-            let fork = chain_config.fork(block.header.timestamp);
             let (sys_slots, sys_len) = protocol_system_storage_slots(&block.header, fork, vm_type);
             if sys_len > 0 {
                 let mut uncached: Vec<(Address, H256)> = Vec::with_capacity(sys_len);
@@ -15623,6 +15832,9 @@ impl LEVM {
             }
         }
         Self::prepare_block(block, db, vm_type, crypto)?;
+        if fork < Fork::Paris {
+            Self::apply_dao_fork(block, db, &chain_config)?;
+        }
         // Publish system-contract writes (EIP-4788 / EIP-2935) into the committed overlay
         // so Wave-2 workers re-warming transactions that read those slots see the updated values.
         #[cfg(feature = "rayon")]
@@ -15712,7 +15924,12 @@ impl LEVM {
             // block warmer recovers them in parallel into the same per-transaction cache, so
             // this is usually a cache read; recovering them here on the rayon pool made
             // execution wait behind warming for a worker before its first transaction.
-            let tx_sender = tx.sender(crypto).map_err(|error| {
+            let tx_sender = if fork < Fork::Homestead {
+                tx.sender_allowing_high_s(crypto)
+            } else {
+                tx.sender(crypto)
+            }
+            .map_err(|error| {
                 EvmError::Transaction(format!("Couldn't recover addresses with error: {error}"))
             })?;
             // Pre-tx gas limit guard:
@@ -16201,6 +16418,10 @@ impl LEVM {
             );
         }
 
+        if fork < Fork::Paris {
+            Self::pay_block_rewards(block, db, fork)?;
+        }
+
         // Always flush the tail of the transaction loop immediately so the concurrent merkleizer
         // starts hashing the last batch while withdrawals + requests run below.
         LEVM::send_state_transitions_tx(&merkleizer, db, queue_length)?;
@@ -16222,7 +16443,9 @@ impl LEVM {
 
         // Withdrawals precede the request system calls; see the ordering note on the
         // sequential path above.
-        if let Some(withdrawals) = &block.body.withdrawals {
+        if fork >= Fork::Shanghai
+            && let Some(withdrawals) = &block.body.withdrawals
+        {
             Self::process_withdrawals(db, withdrawals)?;
         }
 
@@ -16857,7 +17080,7 @@ impl LEVM {
         // the block out.
         check_minimum_block_work(
             txs_with_sender.iter().map(|(tx, sender)| (*tx, *sender)),
-            chain_config.fork(header.timestamp),
+            chain_config.fork_for_header(header),
             header.gas_limit,
         )?;
 
@@ -18520,7 +18743,7 @@ impl LEVM {
             push_a(sys_addr);
         }
         {
-            let fork = block_chain_config.fork(block.header.timestamp);
+            let fork = block_chain_config.fork_for_header(&block.header);
             let (sys_slots, sys_len) = protocol_system_storage_slots(&block.header, fork, vm_type);
             for (addr, k) in sys_slots[..sys_len].iter().flatten().copied() {
                 if static_slots.len() < MAX_IRA_FEEDER_STATIC_SLOTS
@@ -19001,7 +19224,7 @@ impl LEVM {
             .filter(|w| wave1_writes_sink_enabled(w.always_active(), discovery && cold, fast_cpus));
         let block_chain_config = store.get_chain_config()?;
         let block_chain_id = block_chain_config.chain_id;
-        let block_fork = block_chain_config.fork(block.header.timestamp);
+        let block_fork = block_chain_config.fork_for_header(&block.header);
         // Gate cross-sender speculative forwarding strictly to native-L1, pre-Amsterdam blocks
         // (matching Core 0's replay eligibility gate), leaving no-BAL Amsterdam/LStar/L2 cache
         // warming and cold-store sampling completely unaffected.
@@ -19249,6 +19472,8 @@ impl LEVM {
                                         view.clone(),
                                         Some(results),
                                     ));
+                                    db.empty_account_rule =
+                                        EmptyAccountRule::for_fork(evm_config.fork);
                                     let mut disc_scratch = VmScratch::new();
                                     if is_first_attempt
                                         && keep_results
@@ -19339,6 +19564,8 @@ impl LEVM {
                                                 view.clone(),
                                                 Some(results),
                                             ));
+                                            db.empty_account_rule =
+                                                EmptyAccountRule::for_fork(evm_config.fork);
                                         }
                                     }
                                     Self::run_tx_in_block_for_discovery(
@@ -19505,12 +19732,9 @@ impl LEVM {
                         } else {
                             (store_ref.clone(), false, None)
                         };
-                        (
-                            GeneralizedDatabase::new(run_store),
-                            0usize,
-                            used_overlay,
-                            spec_db,
-                        )
+                        let mut init_db = GeneralizedDatabase::new(run_store);
+                        init_db.empty_account_rule = EmptyAccountRule::for_fork(evm_config.fork);
+                        (init_db, 0usize, used_overlay, spec_db)
                     };
                     let mut chain_valid = true;
                     let mut rebase_through_tx = 0usize;
@@ -19590,6 +19814,8 @@ impl LEVM {
                                             results.overlay.clone(),
                                             cid,
                                         )));
+                                        db.empty_account_rule =
+                                            EmptyAccountRule::for_fork(evm_config.fork);
                                     }
                                     if published_through >= *rebase_through_tx {
                                         *rebase_through_tx = 0;
@@ -21060,9 +21286,10 @@ impl LEVM {
         );
         if let Some(results) = results {
             let read_ahead = &results.read_ahead;
-            if read_ahead.stats.posted.load(Ordering::Relaxed) > 0
+            if (read_ahead.stats.posted.load(Ordering::Relaxed) > 0
                 || read_ahead.stats.wave1_posted.load(Ordering::Relaxed) > 0
-                || read_ahead.stats.upfront_rounds.load(Ordering::Relaxed) > 0
+                || read_ahead.stats.upfront_rounds.load(Ordering::Relaxed) > 0)
+                && block.header.number.is_multiple_of(1024)
             {
                 ::tracing::info!(
                     block = block.header.number,
@@ -22037,6 +22264,7 @@ impl LEVM {
                             view.clone(),
                             block_results,
                         ));
+                        db.empty_account_rule = EmptyAccountRule::for_fork(evm_config.fork);
                         let mut disc_scratch = VmScratch::new();
                         if is_first_attempt
                             && keep_results
@@ -22121,6 +22349,7 @@ impl LEVM {
                                     view.clone(),
                                     block_results,
                                 ));
+                                db.empty_account_rule = EmptyAccountRule::for_fork(evm_config.fork);
                             }
                         }
                         Self::run_tx_in_block_for_discovery(
@@ -22285,6 +22514,7 @@ impl LEVM {
                 };
                 let view = Arc::new(DiscoveryDb::new(disc_base));
                 let mut db = GeneralizedDatabase::new(WarmingStore::wrap(view.clone(), results));
+                db.empty_account_rule = EmptyAccountRule::for_fork(evm_config.fork);
                 // Absent answers can leave the sender's nonce wrong.
                 let (warmed, pass_gas, completed) =
                     run(&mut db, true, false, true, disc_spec_db.as_deref());
@@ -22447,6 +22677,7 @@ impl LEVM {
                 _ => base_store,
             };
             let mut db = GeneralizedDatabase::new(run_store);
+            db.empty_account_rule = EmptyAccountRule::for_fork(evm_config.fork);
             let disable_nonce_check = unit.shadow_prewarm
                 || (prior_overlay_cid.is_none() && (unit.split || unit.prior_head_sender));
             let _ = run(
@@ -22760,6 +22991,7 @@ impl LEVM {
                                 run_db
                             };
                             let mut db = GeneralizedDatabase::new(guarded_db);
+                            db.empty_account_rule = EmptyAccountRule::for_fork(evm_config.fork);
                             let coinbase_before = coinbase_balance(&mut db, header.coinbase).ok();
                             db.tx_reads = Some(TxReads::default());
                             let use_cutoff = near_frontier
@@ -23052,6 +23284,7 @@ impl LEVM {
                 }
                 // Each unit gets its own db instance for state propagation.
                 let mut group_db = GeneralizedDatabase::new(store.clone());
+                group_db.empty_account_rule = EmptyAccountRule::for_fork(evm_config.fork);
                 let mut prev_ok = true;
                 let mut any_uncaptured = false;
                 let mut unit_visited = 0usize;
@@ -23993,6 +24226,80 @@ impl LEVM {
         Ok(db.get_state_transitions_tx_compact()?)
     }
 
+    /// On the chain that took the DAO fork, its block moves the whole balance of every
+    /// account in [`DAO_ACCOUNTS`] to [`DAO_RECOVERY_ADDRESS`] before any transaction
+    /// runs. Each account is written even when it holds nothing, which brings it into
+    /// existence, as every write did before EIP-161.
+    pub fn apply_dao_fork(
+        block: &Block,
+        db: &mut GeneralizedDatabase,
+        chain_config: &ethrex_common::types::ChainConfig,
+    ) -> Result<(), EvmError> {
+        if !chain_config.dao_fork_support
+            || chain_config.dao_fork_block != Some(block.header.number)
+        {
+            return Ok(());
+        }
+        let mut recovered = U256::zero();
+        for address in DAO_ACCOUNTS {
+            let account = db
+                .get_account_mut(address)
+                .map_err(|e| EvmError::DB(format!("DAO account {address}: {e}")))?;
+            recovered = recovered
+                .checked_add(account.info.balance)
+                .ok_or_else(|| EvmError::Custom("DAO recovery balance overflow".to_string()))?;
+            account.info.balance = U256::zero();
+        }
+        let recovery = db
+            .get_account_mut(DAO_RECOVERY_ADDRESS)
+            .map_err(|e| EvmError::DB(format!("DAO recovery account: {e}")))?;
+        recovery.info.balance = recovery
+            .info
+            .balance
+            .checked_add(recovered)
+            .ok_or_else(|| EvmError::Custom("DAO recovery balance overflow".to_string()))?;
+        Ok(())
+    }
+
+    /// The proof-of-work block reward, credited after the last transaction: the
+    /// coinbase gets the base reward plus 1/32 of it per included ommer, and each
+    /// ommer's coinbase gets `(8 - age) / 8` of it, where `age` is how many blocks the
+    /// ommer is older than this one. The base reward is 5 ether until Byzantium
+    /// (EIP-649 makes it 3) and 2 ether from Constantinople (EIP-1234).
+    pub fn pay_block_rewards(
+        block: &Block,
+        db: &mut GeneralizedDatabase,
+        fork: Fork,
+    ) -> Result<(), EvmError> {
+        let base_reward = U256::from(block_reward_wei(fork));
+        let ommer_count = U256::from(block.body.ommers.len());
+        let miner_reward = base_reward + ommer_count * (base_reward / U256::from(32u64));
+        Self::credit_reward(db, block.header.coinbase, miner_reward)?;
+        for ommer in &block.body.ommers {
+            let age = block.header.number.saturating_sub(ommer.number);
+            let ommer_reward =
+                U256::from(8u64.saturating_sub(age)) * base_reward / U256::from(8u64);
+            Self::credit_reward(db, ommer.coinbase, ommer_reward)?;
+        }
+        Ok(())
+    }
+
+    fn credit_reward(
+        db: &mut GeneralizedDatabase,
+        address: Address,
+        reward: U256,
+    ) -> Result<(), EvmError> {
+        let account = db
+            .get_account_mut(address)
+            .map_err(|e| EvmError::DB(format!("Reward account {address}: {e}")))?;
+        account.info.balance = account
+            .info
+            .balance
+            .checked_add(reward)
+            .ok_or_else(|| EvmError::Custom("block reward balance overflow".to_string()))?;
+        Ok(())
+    }
+
     pub fn process_withdrawals(
         db: &mut GeneralizedDatabase,
         withdrawals: &[Withdrawal],
@@ -24326,7 +24633,7 @@ impl LEVM {
     ) -> Result<(), EvmError> {
         let chain_config = db.store.get_chain_config()?;
         let block_header = &block.header;
-        let fork = chain_config.fork(block_header.timestamp);
+        let fork = chain_config.fork_for_header(block_header);
 
         // TODO: I don't like deciding the behavior based on the VMType here.
         if let VMType::L2(_) = vm_type {
@@ -24526,7 +24833,7 @@ fn extract_system_requests_levm(
         ));
     }
     let chain_config = db.store.get_chain_config()?;
-    let fork = chain_config.fork(header.timestamp);
+    let fork = chain_config.fork_for_header(header);
     if fork < Fork::Prague {
         return Ok(None);
     }
@@ -42804,5 +43111,294 @@ mod cross_sender_speculative_forwarding_tests {
             assert!(r.succeeded, "tx {i} unexpectedly reverted");
             assert_eq!(r.logs.len(), 1, "tx {i} must emit 1 LOG1");
         }
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn pre_merge_byzantium_warmed_txs_matches_serial_oracle() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct ByzantiumMapDb {
+            inner: MapDb,
+            existing_empty: std::collections::HashSet<Address>,
+        }
+        impl Database for ByzantiumMapDb {
+            fn get_account_state(&self, address: Address) -> Result<AccountState, DatabaseError> {
+                self.inner.get_account_state(address)
+            }
+            fn account_exists(&self, address: Address) -> Result<bool, DatabaseError> {
+                if self.existing_empty.contains(&address) {
+                    return Ok(true);
+                }
+                Ok(self.inner.get_account_state(address)? != AccountState::default())
+            }
+            fn get_account_state_opt(
+                &self,
+                address: Address,
+            ) -> Result<Option<AccountState>, DatabaseError> {
+                let st = self.inner.get_account_state(address)?;
+                if st != AccountState::default() || self.existing_empty.contains(&address) {
+                    Ok(Some(st))
+                } else {
+                    Ok(None)
+                }
+            }
+            fn get_storage_value(
+                &self,
+                address: Address,
+                key: H256,
+            ) -> Result<U256, DatabaseError> {
+                self.inner.get_storage_value(address, key)
+            }
+            fn get_block_hash(&self, block_number: u64) -> Result<H256, DatabaseError> {
+                self.inner.get_block_hash(block_number)
+            }
+            fn get_chain_config(&self) -> Result<ethrex_common::types::ChainConfig, DatabaseError> {
+                Ok(ethrex_common::types::ChainConfig {
+                    chain_id: 1,
+                    homestead_block: Some(0),
+                    eip150_block: Some(0),
+                    eip155_block: Some(0),
+                    eip158_block: Some(0),
+                    byzantium_block: Some(0),
+                    ..Default::default()
+                })
+            }
+            fn get_account_code(&self, code_hash: H256) -> Result<Code, DatabaseError> {
+                self.inner.get_account_code(code_hash)
+            }
+            fn get_code_metadata(
+                &self,
+                code_hash: H256,
+            ) -> Result<ethrex_common::types::CodeMetadata, DatabaseError> {
+                self.inner.get_code_metadata(code_hash)
+            }
+            fn cached_account_state(&self, address: Address) -> Option<AccountState> {
+                self.inner.cached_account_state(address)
+            }
+            fn cached_storage_value(&self, address: Address, key: H256) -> Option<U256> {
+                self.inner.cached_storage_value(address, key)
+            }
+            fn cached_storage_value_with_residency(
+                &self,
+                address: Address,
+                key: H256,
+            ) -> Option<(U256, bool)> {
+                self.inner.cached_storage_value_with_residency(address, key)
+            }
+        }
+
+        let crypto = ethrex_crypto::NativeCrypto;
+        let coinbase = Address::repeat_byte(0xCC);
+        let empty_existing_target = Address::repeat_byte(0xE1);
+        let balance_target = Address::repeat_byte(0xB1);
+        let contract = Address::repeat_byte(0x7B);
+
+        // Contract: loads calldata[0..32] as slot, reads BALANCE(balance_target) + DIFFICULTY,
+        // stores (balance + difficulty + slot) into slot, and emits LOG1.
+        let mut code_vec = Vec::new();
+        // PUSH20 balance_target, BALANCE, DIFFICULTY, ADD, PUSH1 0, CALLDATALOAD, ADD
+        code_vec.push(0x73);
+        code_vec.extend_from_slice(balance_target.as_bytes());
+        code_vec.extend_from_slice(&[
+            0x31, // BALANCE
+            0x44, // DIFFICULTY
+            0x01, // ADD
+            0x60, 0x00, 0x35, // PUSH1 0, CALLDATALOAD (slot)
+            0x80, // DUP1 (slot)
+            0x91, // SWAP2
+            0x01, // ADD (val = balance + difficulty + slot)
+            0x80, 0x60, 0x00, 0x52, // DUP1, PUSH1 0, MSTORE  -> stack: [slot, val]
+            0x80, 0x91,
+            0x55, // DUP1, SWAP2, SSTORE          -> stores val at slot; stack: [val]
+            0x60, 0x20, 0x60, 0x00, 0xA1, // LOG1 (offset=0, size=32, topic0=val)
+            0x00, // STOP
+        ]);
+        let code = Code::from_bytecode(Bytes::from(code_vec), &crypto);
+        let code_hash = code.hash;
+
+        let mut base_inner = MapDb::new();
+        base_inner.accounts.insert(
+            contract,
+            AccountState {
+                nonce: 1,
+                balance: U256::zero(),
+                storage_root: *EMPTY_TRIE_HASH,
+                code_hash,
+            },
+        );
+        base_inner.accounts.insert(
+            balance_target,
+            AccountState {
+                nonce: 0,
+                balance: U256::from(1_000_000u64),
+                storage_root: *EMPTY_TRIE_HASH,
+                code_hash: *EMPTY_KECCAK_HASH,
+            },
+        );
+        base_inner.codes.insert(code_hash, code);
+
+        let mut existing_empty = std::collections::HashSet::new();
+        existing_empty.insert(empty_existing_target);
+        existing_empty.insert(coinbase);
+
+        let mut r_cand = 501u64;
+        let mut make_tx = |gas_price: u64, to: Address, value: u64, slot: Option<u64>| {
+            let mut data = Vec::new();
+            if let Some(s) = slot {
+                data.resize(32, 0u8);
+                data[24..32].copy_from_slice(&s.to_be_bytes());
+            }
+            loop {
+                let cand = Transaction::LegacyTransaction(LegacyTransaction {
+                    nonce: 0,
+                    gas_price: U256::from(gas_price),
+                    gas: 200_000,
+                    to: TxKind::Call(to),
+                    value: U256::from(value),
+                    data: Bytes::from(data.clone()),
+                    v: U256::from(27),
+                    r: U256::from(r_cand),
+                    s: U256::from(1),
+                    ..Default::default()
+                });
+                r_cand += 1;
+                if let Ok(sender) = cand.sender(&crypto)
+                    && !base_inner.accounts.contains_key(&sender)
+                    && !existing_empty.contains(&sender)
+                {
+                    base_inner.accounts.insert(
+                        sender,
+                        AccountState {
+                            nonce: 0,
+                            balance: U256::from(10_000_000_000_000_000_000u128),
+                            storage_root: *EMPTY_TRIE_HASH,
+                            code_hash: *EMPTY_KECCAK_HASH,
+                        },
+                    );
+                    return cand;
+                }
+            }
+        };
+
+        // Tx 0: 0-gas-price call to existing pre-EIP-161 empty target (also touches empty coinbase!)
+        // Tx 1..=4: independent contract calls reading BALANCE(balance_target) + DIFFICULTY
+        // Tx 5: transfers 500 wei to balance_target (invalidating Wave-1 BALANCE reads for Tx 6..7)
+        // Tx 6..=7: contract calls reading updated BALANCE(balance_target) + DIFFICULTY
+        let txs = vec![
+            make_tx(0, empty_existing_target, 0, None),
+            make_tx(1_000_000_000, contract, 0, Some(1)),
+            make_tx(1_000_000_000, contract, 0, Some(2)),
+            make_tx(1_000_000_000, contract, 0, Some(3)),
+            make_tx(1_000_000_000, contract, 0, Some(4)),
+            make_tx(1_000_000_000, balance_target, 500, None),
+            make_tx(1_000_000_000, contract, 0, Some(6)),
+            make_tx(1_000_000_000, contract, 0, Some(7)),
+        ];
+        let n_txs = txs.len();
+
+        let header = BlockHeader {
+            number: 5_000_000,
+            timestamp: 1_517_000_000,
+            gas_limit: 8_000_000,
+            difficulty: U256::from(2_500_000_000_000u64),
+            coinbase,
+            ..Default::default()
+        };
+        let block = Block::new(
+            header,
+            ethrex_common::types::BlockBody {
+                transactions: txs,
+                ommers: Vec::new(),
+                withdrawals: None,
+            },
+        );
+        let store: Arc<dyn Database> = Arc::new(ByzantiumMapDb {
+            inner: base_inner,
+            existing_empty,
+        });
+
+        let warmed = Arc::new(WarmedTxs::new(n_txs));
+        warmed.disable_speculative_forwarding();
+        warmed.set_parent_store(&store);
+        let warmed_wait = Arc::clone(&warmed);
+        let waiter = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while warmed_wait.warmed_count() < n_txs && std::time::Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            warmed_wait.finish();
+        });
+        let cancelled = AtomicBool::new(false);
+        LEVM::warm_block(
+            &block,
+            Arc::clone(&store),
+            VMType::L1,
+            &crypto,
+            &cancelled,
+            None,
+            Some(&warmed),
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+        waiter.join().unwrap();
+
+        let mut opt_db = GeneralizedDatabase::new(Arc::clone(&store));
+        let queue_len = AtomicUsize::new(0);
+        let (merkle_tx, merkle_rx) = std::sync::mpsc::channel();
+        let (opt_res, _) = LEVM::execute_block_pipeline(
+            &block,
+            &mut opt_db,
+            VMType::L1,
+            Some(merkle_tx),
+            &queue_len,
+            &crypto,
+            None,
+            false,
+            None,
+            Some(&warmed),
+        )
+        .unwrap();
+        let mut streamed_updates: Vec<ethrex_common::types::AccountUpdate> = Vec::new();
+        while let Ok(batch) = merkle_rx.try_recv() {
+            streamed_updates.extend(batch);
+        }
+        streamed_updates.extend(opt_db.get_state_transitions().unwrap());
+
+        assert!(
+            warmed.reused_holds_passed() >= 4,
+            "expected >=4 reused pre-Merge Byzantium txs, got {}",
+            warmed.reused_holds_passed()
+        );
+
+        let mut serial_db = GeneralizedDatabase::new(store);
+        let (serial_res, _) =
+            LEVM::execute_block(&block, &mut serial_db, VMType::L1, &crypto, None).unwrap();
+        let serial_updates = serial_db.get_state_transitions().unwrap();
+
+        assert_eq!(opt_res.receipts, serial_res.receipts);
+        assert_eq!(opt_res.block_gas_used, serial_res.block_gas_used);
+        // Verify pre-EIP-161 empty target was removed identically in both paths.
+        assert!(
+            serial_updates
+                .iter()
+                .any(|u| u.address == empty_existing_target && u.removed),
+            "serial oracle must delete touched pre-EIP-161 empty account"
+        );
+        assert!(
+            streamed_updates
+                .iter()
+                .any(|u| u.address == empty_existing_target && u.removed),
+            "warmed pipeline must delete touched pre-EIP-161 empty account"
+        );
+        // Verify post-conflict txs 6 and 7 observed the updated +500 wei balance.
+        assert_ne!(
+            opt_res.receipts[1].logs[0].data,
+            opt_res.receipts[6].logs[0].data
+        );
+        assert_eq!(opt_res.receipts[6].logs, serial_res.receipts[6].logs);
+        assert_eq!(opt_res.receipts[7].logs, serial_res.receipts[7].logs);
     }
 }

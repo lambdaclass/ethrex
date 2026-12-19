@@ -1139,4 +1139,44 @@ mod tests {
         assert_eq!(fuzzed_fork(Fork::Amsterdam), Ok(CaseFork::Amsterdam));
         assert!(fuzzed_fork(Fork::Hegota).is_err());
     }
+
+    /// Every pre-Paris historical fork supported by LEVM for archive execution is strictly
+    /// ordered before `Fork::Paris`, explicitly classified by `fuzzed_fork`, and gates
+    /// historical opcodes at their EIP activation forks.
+    #[test]
+    fn pre_paris_forks_are_explicitly_classified_and_ordered() {
+        let pre_paris = [
+            Fork::Frontier,
+            Fork::FrontierThawing,
+            Fork::Homestead,
+            Fork::DaoFork,
+            Fork::Tangerine,
+            Fork::SpuriousDragon,
+            Fork::Byzantium,
+            Fork::Constantinople,
+            Fork::Petersburg,
+            Fork::Istanbul,
+            Fork::MuirGlacier,
+            Fork::Berlin,
+            Fork::London,
+            Fork::ArrowGlacier,
+            Fork::GrayGlacier,
+        ];
+        assert!(pre_paris.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(*pre_paris.last().unwrap() < Fork::Paris);
+        for fork in pre_paris {
+            let reason = fuzzed_fork(fork).expect_err("pre-Paris fork must be classified");
+            assert!(!reason.is_empty(), "{fork:?}");
+        }
+        // Historical opcode activation boundaries: REVERT (0xfd, Byzantium),
+        // SHL (0x1b, Constantinople), CHAINID (0x46, Istanbul), BASEFEE (0x48, London).
+        assert!(!is_instruction(Fork::SpuriousDragon, 0xfd));
+        assert!(is_instruction(Fork::Byzantium, 0xfd));
+        assert!(!is_instruction(Fork::Byzantium, 0x1b));
+        assert!(is_instruction(Fork::Constantinople, 0x1b));
+        assert!(!is_instruction(Fork::Petersburg, 0x46));
+        assert!(is_instruction(Fork::Istanbul, 0x46));
+        assert!(!is_instruction(Fork::Berlin, 0x48));
+        assert!(is_instruction(Fork::London, 0x48));
+    }
 }

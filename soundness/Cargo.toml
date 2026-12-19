@@ -13,6 +13,7 @@ members = [
     "tla",
     "parallel_equiv",
     "backend_equiv",
+    "archive_equiv",
     "vopr",
     "kani",
 ]
@@ -24,6 +25,7 @@ authors = ["LambdaClass"]
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
+ethrex-archive = { path = "../tooling/archive" }
 ethrex-blockchain = { path = "../crates/blockchain", features = ["ethrexdb"] }
 ethrex-common = { path = "../crates/common" }
 ethrex-crypto = { path = "../crates/common/crypto" }
@@ -62,6 +64,9 @@ redundant_clone = "warn"
 opt-level = 2
 
 [profile.dev.package.ethrex-soundness-vopr]
+opt-level = 2
+
+[profile.dev.package.ethrex-soundness-archive-equiv]
 opt-level = 2
 
 [patch.crates-io]

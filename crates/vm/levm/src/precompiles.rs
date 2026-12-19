@@ -1,14 +1,13 @@
 use bytes::{Buf, Bytes};
 use ethrex_common::H160;
-use ethrex_common::seeded_hash::SeededHashMap;
+use ethrex_common::seeded_hash::SeededState;
 use ethrex_common::utils::u256_from_big_endian_const;
 use ethrex_common::{
     Address, H256, U256, types::Fork, types::Fork::*, utils::u256_from_big_endian,
 };
 use ethrex_crypto::{Crypto, CryptoError};
-use rustc_hash::FxHashMap;
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, hash_map::Entry};
+use std::collections::{BTreeMap, BTreeSet, HashMap, hash_map::Entry};
 use std::sync::RwLock;
 
 use crate::gas_cost::{MODEXP_STATIC_COST, P256_VERIFY_COST};
@@ -73,7 +72,7 @@ pub const ECRECOVER: Precompile = Precompile {
         0x00, 0x00, 0x00, 0x00, 0x01,
     ]),
     name: "ECREC",
-    active_since_fork: Paris,
+    active_since_fork: Frontier,
 };
 
 pub const SHA2_256: Precompile = Precompile {
@@ -82,7 +81,7 @@ pub const SHA2_256: Precompile = Precompile {
         0x00, 0x00, 0x00, 0x00, 0x02,
     ]),
     name: "SHA256",
-    active_since_fork: Paris,
+    active_since_fork: Frontier,
 };
 
 pub const RIPEMD_160: Precompile = Precompile {
@@ -91,7 +90,7 @@ pub const RIPEMD_160: Precompile = Precompile {
         0x00, 0x00, 0x00, 0x00, 0x03,
     ]),
     name: "RIPEMD160",
-    active_since_fork: Paris,
+    active_since_fork: Frontier,
 };
 
 pub const IDENTITY: Precompile = Precompile {
@@ -100,7 +99,7 @@ pub const IDENTITY: Precompile = Precompile {
         0x00, 0x00, 0x00, 0x00, 0x04,
     ]),
     name: "ID",
-    active_since_fork: Paris,
+    active_since_fork: Frontier,
 };
 
 pub const MODEXP: Precompile = Precompile {
@@ -109,7 +108,7 @@ pub const MODEXP: Precompile = Precompile {
         0x00, 0x00, 0x00, 0x00, 0x05,
     ]),
     name: "MODEXP",
-    active_since_fork: Paris,
+    active_since_fork: Byzantium,
 };
 
 pub const ECADD: Precompile = Precompile {
@@ -118,7 +117,7 @@ pub const ECADD: Precompile = Precompile {
         0x00, 0x00, 0x00, 0x00, 0x06,
     ]),
     name: "BN254_ADD",
-    active_since_fork: Paris,
+    active_since_fork: Byzantium,
 };
 
 pub const ECMUL: Precompile = Precompile {
@@ -127,7 +126,7 @@ pub const ECMUL: Precompile = Precompile {
         0x00, 0x00, 0x00, 0x00, 0x07,
     ]),
     name: "BN254_MUL",
-    active_since_fork: Paris,
+    active_since_fork: Byzantium,
 };
 
 pub const ECPAIRING: Precompile = Precompile {
@@ -136,7 +135,7 @@ pub const ECPAIRING: Precompile = Precompile {
         0x00, 0x00, 0x00, 0x00, 0x08,
     ]),
     name: "BN254_PAIRING",
-    active_since_fork: Paris,
+    active_since_fork: Byzantium,
 };
 
 pub const BLAKE2F: Precompile = Precompile {
@@ -145,7 +144,7 @@ pub const BLAKE2F: Precompile = Precompile {
         0x00, 0x00, 0x00, 0x00, 0x09,
     ]),
     name: "BLAKE2F",
-    active_since_fork: Paris,
+    active_since_fork: Istanbul,
 };
 
 pub const POINT_EVALUATION: Precompile = Precompile {
@@ -410,11 +409,144 @@ pub const PRECOMPILE_CACHE_MAX_BYTES: usize = 128 * 1024 * 1024;
 /// a pairing check over a few pairs or an RSA-sized MODEXP, are far smaller.
 pub const PRECOMPILE_CACHE_MAX_INPUT_BYTES: usize = 4096;
 
-/// Number of lock shards in [`PrecompileCache`]. Sharding by the low byte of the precompile
-/// address eliminates cross-precompile `RwLock` write contention between warmer threads and Core 0.
-const PRECOMPILE_CACHE_SHARDS: usize = 16;
+/// Number of lock shards in [`PrecompileCache`]. A call's shard follows from the seeded hash
+/// of its `(address, fork, calldata)`, so calls to one hot precompile (such as `ECRECOVER` or
+/// `BN254`) spread across all shards instead of queueing on one lock. Must be a power of two.
+const PRECOMPILE_CACHE_SHARDS: usize = 64;
 
-type PrecompileShardMap = FxHashMap<(Address, Fork), SeededHashMap<Bytes, (Bytes, u64)>>;
+/// Bit offset of the shard index inside a call's 64-bit hash: above the low bits used for
+/// table bucket indexing and below the top seven bits used for hashbrown control tags.
+const PRECOMPILE_CACHE_SHARD_SHIFT: u32 = 32;
+
+/// A cached call key: its precompile address, fork, owned calldata copy, and precomputed
+/// seeded hash.
+struct CallKey {
+    hash: u64,
+    address: Address,
+    fork: Fork,
+    calldata: Bytes,
+}
+
+/// Borrowed-or-owned view of a precompile call key so lookups never allocate or copy calldata.
+trait CallView {
+    fn call_hash(&self) -> u64;
+    fn call_address(&self) -> &Address;
+    fn call_fork(&self) -> Fork;
+    fn call_input(&self) -> &[u8];
+}
+
+impl CallView for CallKey {
+    #[inline]
+    fn call_hash(&self) -> u64 {
+        self.hash
+    }
+    #[inline]
+    fn call_address(&self) -> &Address {
+        &self.address
+    }
+    #[inline]
+    fn call_fork(&self) -> Fork {
+        self.fork
+    }
+    #[inline]
+    fn call_input(&self) -> &[u8] {
+        &self.calldata
+    }
+}
+
+struct BorrowedCall<'a> {
+    hash: u64,
+    address: &'a Address,
+    fork: Fork,
+    calldata: &'a [u8],
+}
+
+impl CallView for BorrowedCall<'_> {
+    #[inline]
+    fn call_hash(&self) -> u64 {
+        self.hash
+    }
+    #[inline]
+    fn call_address(&self) -> &Address {
+        self.address
+    }
+    #[inline]
+    fn call_fork(&self) -> Fork {
+        self.fork
+    }
+    #[inline]
+    fn call_input(&self) -> &[u8] {
+        self.calldata
+    }
+}
+
+impl core::hash::Hash for dyn CallView + '_ {
+    #[inline]
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        state.write_u64(self.call_hash());
+    }
+}
+
+impl PartialEq for dyn CallView + '_ {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.call_hash() == other.call_hash()
+            && self.call_fork() == other.call_fork()
+            && self.call_address() == other.call_address()
+            && self.call_input() == other.call_input()
+    }
+}
+
+impl Eq for dyn CallView + '_ {}
+
+impl core::hash::Hash for CallKey {
+    #[inline]
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        let view: &dyn CallView = self;
+        core::hash::Hash::hash(view, state);
+    }
+}
+
+impl PartialEq for CallKey {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        let lhs: &dyn CallView = self;
+        let rhs: &dyn CallView = other;
+        lhs == rhs
+    }
+}
+
+impl Eq for CallKey {}
+
+impl<'a> core::borrow::Borrow<dyn CallView + 'a> for CallKey {
+    #[inline]
+    fn borrow(&self) -> &(dyn CallView + 'a) {
+        self
+    }
+}
+
+/// Identity hasher that forwards the precomputed seeded 64-bit hash stored in [`CallView`],
+/// avoiding hashing calldata twice (once for shard selection and once for bucket lookup).
+#[derive(Default)]
+struct CallHasher(u64);
+
+impl core::hash::Hasher for CallHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, _bytes: &[u8]) {
+        debug_assert!(false, "CallHasher only expects write_u64");
+    }
+    #[inline]
+    fn write_u64(&mut self, hash: u64) {
+        self.0 = hash;
+    }
+}
+
+type PrecompileShardMap =
+    HashMap<CallKey, (Bytes, u64), core::hash::BuildHasherDefault<CallHasher>>;
 
 /// Per-block cache for precompile results shared between warmer and executor.
 ///
@@ -424,8 +556,10 @@ type PrecompileShardMap = FxHashMap<(Address, Fork), SeededHashMap<Bytes, (Bytes
 /// Nothing is evicted: the cache is dropped with its block, so there is no recency worth
 /// tracking, and lookups stay on the shared read lock.
 pub struct PrecompileCache {
+    hasher: SeededState,
     shards: [RwLock<PrecompileShardMap>; PRECOMPILE_CACHE_SHARDS],
     used_bytes: core::sync::atomic::AtomicUsize,
+    payload_bytes: core::sync::atomic::AtomicUsize,
     max_bytes: usize,
 }
 
@@ -443,14 +577,16 @@ impl PrecompileCache {
     /// A cache that holds at most `max_bytes`, as counted by [`PrecompileCache::entry_size`].
     pub fn with_max_bytes(max_bytes: usize) -> Self {
         Self {
+            hasher: SeededState::default(),
             shards: core::array::from_fn(|_| RwLock::default()),
             used_bytes: core::sync::atomic::AtomicUsize::new(0),
+            payload_bytes: core::sync::atomic::AtomicUsize::new(0),
             max_bytes,
         }
     }
 
     /// Clears every cached precompile entry and resets byte accounting while preserving bounded
-    /// outer shard table capacities for reuse by a subsequent block.
+    /// shard table capacities for reuse by a subsequent block.
     ///
     /// Oversized shard maps (`capacity() > MAX_RECYCLED_SHARD_CAP`) are dropped and replaced with
     /// empty default tables so outlier blocks never pin large allocations.
@@ -469,28 +605,29 @@ impl PrecompileCache {
             }
         });
         Self {
+            hasher: SeededState::default(),
             shards,
             used_bytes: core::sync::atomic::AtomicUsize::new(0),
-            max_bytes: PRECOMPILE_CACHE_MAX_BYTES,
+            payload_bytes: core::sync::atomic::AtomicUsize::new(0),
+            max_bytes: self.max_bytes,
         }
     }
 
-    /// O(1) lower bound covering the outer shard hash tables before walking cached entries.
+    /// O(1) lower bound covering the shard hash tables before walking cached entries.
     pub fn fixed_table_bytes(&self) -> Option<usize> {
         let mut total = 0usize;
         for shard_lock in &self.shards {
             let shard = shard_lock
                 .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            total = total.checked_add(crate::db::hash_map_table_bytes::<
-                (Address, Fork),
-                SeededHashMap<Bytes, (Bytes, u64)>,
-            >(shard.capacity()))?;
+            total = total.checked_add(crate::db::hash_map_table_bytes::<CallKey, (Bytes, u64)>(
+                shard.capacity(),
+            ))?;
         }
         Some(total)
     }
 
-    /// Estimates per-entry heap bytes (inner maps plus copied calldata/output buffers), excluding
+    /// Estimates per-entry heap bytes (copied calldata and output buffers), excluding
     /// [`Self::fixed_table_bytes`], stopping early and returning `None` once `budget` is exceeded.
     pub fn estimated_entries_bytes_bounded(&self, budget: usize) -> Option<usize> {
         let mut total = 0usize;
@@ -498,20 +635,12 @@ impl PrecompileCache {
             let shard = shard_lock
                 .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            for inner in shard.values() {
-                total = total.checked_add(
-                    crate::db::hash_map_table_bytes::<Bytes, (Bytes, u64)>(inner.capacity()),
-                )?;
+            for (key, (output, _)) in shard.iter() {
+                total = total
+                    .checked_add(crate::db::bytes_heap_bytes(&key.calldata))?
+                    .checked_add(crate::db::bytes_heap_bytes(output))?;
                 if total > budget {
                     return None;
-                }
-                for (calldata, (output, _)) in inner {
-                    total = total
-                        .checked_add(crate::db::bytes_heap_bytes(calldata))?
-                        .checked_add(crate::db::bytes_heap_bytes(output))?;
-                    if total > budget {
-                        return None;
-                    }
                 }
             }
         }
@@ -519,10 +648,11 @@ impl PrecompileCache {
     }
 
     /// O(1) lower bound on [`Self::estimated_entries_bytes_bounded`], derived from the atomic
-    /// `used_bytes` counter maintained on insert (`calldata.len() + output.len() + entry slot`,
-    /// which never exceeds the inner table plus allocator-rounded buffer bytes).
+    /// `payload_bytes` counter maintained on insert (`calldata.len() + output.len()`, which
+    /// never exceeds allocator-rounded buffer bytes).
     pub fn min_entries_bytes(&self) -> usize {
-        self.used_bytes.load(core::sync::atomic::Ordering::Acquire)
+        self.payload_bytes
+            .load(core::sync::atomic::Ordering::Acquire)
     }
 
     /// Estimates heap bytes retained by this cache (excluding `size_of::<Self>()`, which the
@@ -538,26 +668,37 @@ impl PrecompileCache {
     }
 
     /// Estimates heap bytes retained by this cache (excluding `size_of::<Self>()`, which the
-    /// enclosing owner charges once), including both outer and inner allocator-rounded hash
-    /// tables plus copied calldata/output buffers.
+    /// enclosing owner charges once), including shard hash tables plus copied calldata/output
+    /// buffers.
     pub fn estimated_bytes(&self) -> usize {
         self.estimated_bytes_bounded(usize::MAX)
             .unwrap_or(usize::MAX)
     }
 
     #[inline]
-    fn shard_index(address: &Address) -> usize {
-        (usize::from(address.0[18]) ^ usize::from(address.0[19])) & (PRECOMPILE_CACHE_SHARDS - 1)
+    fn hash_call(&self, address: &Address, fork: Fork, calldata: &[u8]) -> u64 {
+        use core::hash::{BuildHasher, Hash, Hasher};
+        let mut hasher = self.hasher.build_hasher();
+        address.hash(&mut hasher);
+        fork.hash(&mut hasher);
+        calldata.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    #[inline]
+    fn shard_index(hash: u64) -> usize {
+        const MASK: u64 = 63;
+        const _: () = assert!(PRECOMPILE_CACHE_SHARDS == 64);
+        usize::try_from((hash >> PRECOMPILE_CACHE_SHARD_SHIFT) & MASK).unwrap_or(0)
     }
 
     /// Bytes one entry is charged against the budget: its calldata and output, plus
-    /// the fixed size of the key and value it is stored as. Hash-table slack and the
-    /// per-precompile tables are not counted, so the budget is approximate, not an exact
-    /// resident size.
+    /// the fixed size of the key and value it is stored as. Hash-table slack is not
+    /// counted, so the budget is approximate, not an exact resident size.
     pub fn entry_size(calldata_len: usize, output_len: usize) -> usize {
         calldata_len
             .saturating_add(output_len)
-            .saturating_add(size_of::<(Bytes, (Bytes, u64))>())
+            .saturating_add(size_of::<(CallKey, (Bytes, u64))>())
     }
 
     /// Looks up a cached precompile result scoped to `(address, fork)` so fork-dependent
@@ -565,13 +706,20 @@ impl PrecompileCache {
     /// [`Database`](crate::db::Database) shares one cache across forks.
     #[expect(clippy::indexing_slicing)]
     pub fn get(&self, address: &Address, fork: Fork, calldata: &[u8]) -> Option<(Bytes, u64)> {
-        // Graceful degradation: if the lock is poisoned (a thread panicked while
-        // holding it), skip the cache rather than propagating the panic. The cache
-        // is a pure optimization — missing it only costs a recomputation.
-        let shard = self.shards[Self::shard_index(address)]
+        let hash = self.hash_call(address, fork, calldata);
+        let lookup = BorrowedCall {
+            hash,
+            address,
+            fork,
+            calldata,
+        };
+        // Recover poisoned shard locks rather than propagating a panic; entries are pure
+        // memoized precompile outputs scoped to `(address, fork, calldata)`.
+        let shard = self.shards[Self::shard_index(hash)]
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        shard.get(&(*address, fork))?.get(calldata).cloned()
+        let view: &dyn CallView = &lookup;
+        shard.get(view).cloned()
     }
 
     /// Stores copies of `calldata` and `output` scoped to `(address, fork)`, never the caller's
@@ -601,28 +749,35 @@ impl PrecompileCache {
         {
             return;
         }
-        let key = (address, fork);
-        let shard_lock = &self.shards[Self::shard_index(&address)];
+        let hash = self.hash_call(&address, fork, calldata);
+        let shard_lock = &self.shards[Self::shard_index(hash)];
         {
+            let lookup = BorrowedCall {
+                hash,
+                address: &address,
+                fork,
+                calldata,
+            };
             let shard = shard_lock
                 .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if shard
-                .get(&key)
-                .is_some_and(|calls| calls.contains_key(calldata))
-            {
+            let view: &dyn CallView = &lookup;
+            if shard.contains_key(view) {
                 return;
             }
         }
-        let calldata = Bytes::copy_from_slice(calldata);
+        let payload_len = calldata.len().saturating_add(output.len());
+        let key = CallKey {
+            hash,
+            address,
+            fork,
+            calldata: Bytes::copy_from_slice(calldata),
+        };
         let output = Bytes::copy_from_slice(output);
         let mut shard = shard_lock
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if shard
-            .get(&key)
-            .is_some_and(|calls| calls.contains_key(calldata.as_ref()))
-        {
+        if shard.contains_key(&key) {
             return;
         }
         // Reserve budget atomically only once we know this entry is vacant.
@@ -646,8 +801,9 @@ impl PrecompileCache {
         }
         // The warmer and the executor can both compute the same call; the result is
         // identical, so keep the first one and charge it once.
-        if let Entry::Vacant(slot) = shard.entry(key).or_default().entry(calldata) {
+        if let Entry::Vacant(slot) = shard.entry(key) {
             slot.insert((output, gas_cost));
+            self.payload_bytes.fetch_add(payload_len, Ordering::Release);
         } else {
             self.used_bytes.fetch_sub(entry_size, Ordering::AcqRel);
         }
@@ -1079,7 +1235,12 @@ fn modexp_parse_header(calldata: &[u8], fork: Fork) -> Result<ModExpHeader, VMEr
 
     // Defer converting to a U256 after the zero check on pre-Osaka forks.
     if fork < Fork::Osaka && base_bytes == [0u8; 32] && mod_bytes == [0u8; 32] {
-        return Ok(ModExpHeader::ZeroEarlyReturn(MODEXP_STATIC_COST));
+        let early_cost = if fork >= Fork::Berlin {
+            MODEXP_STATIC_COST
+        } else {
+            0
+        };
+        return Ok(ModExpHeader::ZeroEarlyReturn(early_cost));
     }
 
     let base_size = u256_from_big_endian_const::<32>(base_bytes);
@@ -1131,13 +1292,17 @@ fn modexp_parse_header(calldata: &[u8], fork: Fork) -> Result<ModExpHeader, VMEr
     // without allocating a `malachite::Natural`.
     let exp_head_bits = significant_bits_be(exp_head_slice);
 
-    let gas_cost = gas_cost::modexp_with_head_bits(
-        exp_head_bits,
-        base_size,
-        exponent_size,
-        modulus_size,
-        fork,
-    )?;
+    let gas_cost = if fork < Fork::Berlin {
+        gas_cost::modexp_eip198(exp_head_bits, base_size, exponent_size, modulus_size)?
+    } else {
+        gas_cost::modexp_with_head_bits(
+            exp_head_bits,
+            base_size,
+            exponent_size,
+            modulus_size,
+            fork,
+        )?
+    };
 
     Ok(ModExpHeader::Computed {
         base_size,
@@ -1283,13 +1448,18 @@ pub fn increase_left_pad(result: &Bytes, m_size: usize) -> Bytes {
 pub fn ecadd(
     calldata: &[u8],
     gas_remaining: &mut u64,
-    _fork: Fork,
+    fork: Fork,
     crypto: &dyn Crypto,
 ) -> Result<Bytes, VMError> {
     // If calldata does not reach the required length, we should fill the rest with zeros
     let calldata = fill_with_zeros(calldata, 128);
 
-    increase_precompile_consumed_gas(ECADD_COST, gas_remaining)?;
+    let cost = if fork < Fork::Istanbul {
+        gas_cost::ECADD_COST_BYZANTIUM
+    } else {
+        ECADD_COST
+    };
+    increase_precompile_consumed_gas(cost, gas_remaining)?;
 
     let (Some(first_point), Some(second_point)) =
         (parse_bn254_g1(&calldata, 0), parse_bn254_g1(&calldata, 64))
@@ -1311,12 +1481,17 @@ pub fn ecadd(
 pub fn ecmul(
     calldata: &[u8],
     gas_remaining: &mut u64,
-    _fork: Fork,
+    fork: Fork,
     crypto: &dyn Crypto,
 ) -> Result<Bytes, VMError> {
     // If calldata does not reach the required length, we should fill the rest with zeros
     let calldata = fill_with_zeros(calldata, 96);
-    increase_precompile_consumed_gas(ECMUL_COST, gas_remaining)?;
+    let cost = if fork < Fork::Istanbul {
+        gas_cost::ECMUL_COST_BYZANTIUM
+    } else {
+        ECMUL_COST
+    };
+    increase_precompile_consumed_gas(cost, gas_remaining)?;
 
     let (Some(g1), Some(_scalar)) = (
         parse_bn254_g1(&calldata, 0),
@@ -1414,7 +1589,7 @@ fn validate_bn254_g2_coords(g2: &G2) -> Result<(), VMError> {
 pub fn ecpairing(
     calldata: &[u8],
     gas_remaining: &mut u64,
-    _fork: Fork,
+    fork: Fork,
     crypto: &dyn Crypto,
 ) -> Result<Bytes, VMError> {
     // The input must always be a multiple of 192 (6 32-byte values)
@@ -1423,7 +1598,11 @@ pub fn ecpairing(
     }
 
     let inputs_amount = calldata.len() / 192;
-    let gas_cost = gas_cost::ecpairing(inputs_amount)?;
+    let gas_cost = if fork < Fork::Istanbul {
+        gas_cost::ecpairing_byzantium(inputs_amount)?
+    } else {
+        gas_cost::ecpairing(inputs_amount)?
+    };
     increase_precompile_consumed_gas(gas_cost, gas_remaining)?;
 
     let mut pairs: Vec<(&[u8], &[u8])> = Vec::new();
@@ -2403,16 +2582,40 @@ mod seeded_calldata_tests {
         assert_ne!(state.hash_one(&calldata), S::default().hash_one(&calldata));
     }
 
-    /// Calldata is chosen by the calling contract, so the per-precompile result map must
-    /// not let crafted inputs share one bucket.
+    /// Calldata is chosen by the calling contract, so the per-precompile cache must hash
+    /// with a seeded hasher and spread calls to one precompile across shards.
     #[test]
     fn precompile_results_are_seeded() {
-        let mut shard = PrecompileShardMap::default();
-        assert_seeded(
-            shard
-                .entry((Address::zero(), Fork::default()))
-                .or_default()
-                .hasher(),
+        let cache = PrecompileCache::new();
+        assert_seeded(&cache.hasher);
+
+        let ecrecover = Address::from_low_u64_be(1);
+        for i in 0..256u32 {
+            let input = i.to_be_bytes();
+            cache.insert(ecrecover, Fork::Prague, &input, &input, 3_000);
+        }
+        let non_empty_shards = cache
+            .shards
+            .iter()
+            .filter(|s| !s.read().unwrap().is_empty())
+            .count();
+        assert!(
+            non_empty_shards >= 32,
+            "calls to one precompile must spread across 64 shards, got {non_empty_shards}"
         );
+        // Fork scoping: Prague entry must not collide with Osaka.
+        let sample = 7u32.to_be_bytes();
+        assert!(cache.get(&ecrecover, Fork::Prague, &sample).is_some());
+        assert!(cache.get(&ecrecover, Fork::Osaka, &sample).is_none());
+        // Lower bound invariant: fixed + min_entries <= estimated_bytes.
+        let fixed = cache.fixed_table_bytes().unwrap();
+        let min_entries = cache.min_entries_bytes();
+        let est = cache.estimated_bytes();
+        assert!(fixed + min_entries <= est);
+
+        // Recycle clears all entries and resets payload/used accounting.
+        let recycled = cache.clear_for_recycle();
+        assert_eq!(recycled.min_entries_bytes(), 0);
+        assert!(recycled.get(&ecrecover, Fork::Prague, &sample).is_none());
     }
 }

@@ -1015,6 +1015,44 @@ impl Trie {
         });
     }
 
+    /// Returns whether an in-memory node currently exists at `path`.
+    pub fn holds_node_at(&self, path: &[u8]) -> bool {
+        let mut node_ref = &self.root;
+        let mut depth = 0usize;
+        loop {
+            let NodeRef::Node(node, _) = node_ref else {
+                return false;
+            };
+            let Some(rest) = path.get(depth..) else {
+                return false;
+            };
+            if rest.is_empty() {
+                return true;
+            }
+            match node.as_ref() {
+                Node::Branch(branch) => {
+                    let Some(child) = rest
+                        .first()
+                        .and_then(|choice| branch.choices.get(usize::from(*choice)))
+                    else {
+                        return false;
+                    };
+                    node_ref = child;
+                    depth = depth.saturating_add(1);
+                }
+                Node::Extension(extension) => {
+                    let prefix = extension.prefix.as_ref();
+                    if !rest.starts_with(prefix) || prefix.is_empty() {
+                        return false;
+                    }
+                    node_ref = &extension.child;
+                    depth = depth.saturating_add(prefix.len());
+                }
+                Node::Leaf(_) => return false,
+            }
+        }
+    }
+
     /// Obtain a merkle proof for the given path.
     /// The proof will contain all the encoded nodes traversed until reaching the node where the path is stored (including this last node).
     /// The proof will still be constructed even if the path is not stored in the trie, proving its absence.

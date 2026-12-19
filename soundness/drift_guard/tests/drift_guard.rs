@@ -245,6 +245,14 @@ fn invalid_block_error_lock(err: &InvalidBlockError) -> &'static str {
             assert_exact_type::<u64>(want);
             "InvalidTransactionChainId"
         }
+        InvalidBlockError::TransactionTypeBeforeFork(ty) => {
+            assert_exact_type::<u8>(ty);
+            "TransactionTypeBeforeFork"
+        }
+        InvalidBlockError::InvalidOmmer(msg) => {
+            assert_exact_type::<String>(msg);
+            "InvalidOmmer"
+        }
     }
 }
 
@@ -1689,8 +1697,42 @@ fn protocol_ordering_anchors_new_payload_persistence_and_reorg() {
                 TopLevelExpectation::DirectStmtPrefix(
                     "let needs_durable_stash_clear = match apply_trie_phase1(",
                 ),
-                TopLevelExpectation::Unconditional("let flushed = flush_block_data("),
+                TopLevelExpectation::DirectStmtPrefix(
+                    "let defer_for_packed_group = persist_backend.is_inline_merkle_v2()",
+                ),
+                TopLevelExpectation::Unconditional(
+                    "let flushed = flush_block_data_or_defer(defer_for_packed_group,",
+                ),
             ],
+        );
+        let defer_stmt = arm_stmts
+            .iter()
+            .find(|s| s.tokens.starts_with("let defer_for_packed_group ="))
+            .expect("defer_for_packed_group stmt verified above");
+        let defer_compact: String = defer_stmt
+            .tokens
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        assert!(
+            defer_compact.contains("persist_backend.is_inline_merkle_v2()")
+                && defer_compact.contains("bp.ack.is_none()")
+                && defer_compact.contains("!needs_durable_stash_clear"),
+            "DRIFT DETECTED: `defer_for_packed_group` must remain gated on `is_inline_merkle_v2()`, `bp.ack.is_none()`, and `!needs_durable_stash_clear`!"
+        );
+        let helper_stmts = extract_unique_fn_stmts(&store_src, None, "flush_block_data_or_defer")
+            .unwrap_or_else(|e| {
+                panic!("DRIFT DETECTED extracting `flush_block_data_or_defer`: {e}")
+            });
+        let helper_s0: String = helper_stmts
+            .first()
+            .map(|s| s.tokens.chars().filter(|c| !c.is_whitespace()).collect())
+            .unwrap_or_default();
+        assert!(
+            helper_stmts.len() == 2
+                && helper_s0 == "ifdefer_for_packed_group{returnOk(());}"
+                && helper_stmts[1].matches_terminal_direct_call("flush_block_data"),
+            "DRIFT DETECTED: `flush_block_data_or_defer` must consist solely of `if defer_for_packed_group {{ return Ok(()); }}` followed by a direct `flush_block_data(...)` call!"
         );
         let commit_closure = and_then_chains.last().unwrap_or_else(|| {
             panic!(
@@ -4516,5 +4558,209 @@ fn ef_eest_hive_skip_inventory_lock() {
             && active_run_hive_block
                 .contains("(?!.*tests/(amsterdam|cancun|prague)/).*fork_Amsterdam.*"),
         "DRIFT DETECTED: `run-hive:` Amsterdam-1 / Amsterdam-2 complementary lookahead partition regexes drifted!"
+    );
+}
+
+// ============================================================================
+// PILLAR 7: ARCHIVE, PACKED-HISTORY, POST-MERGE & ERA1 SAFETY ANCHORS
+// ============================================================================
+
+#[test]
+fn archive_protocol_ordering_and_safety_anchors() {
+    let assert_token_order =
+        |rel_path: &str, impl_type: Option<&str>, fn_name: &str, anchors: &[&str]| {
+            let src = std::fs::read_to_string(repo_root().join(rel_path))
+                .unwrap_or_else(|e| panic!("read {rel_path}: {e}"));
+            let tokens = extract_unique_fn_tokens(&src, impl_type, fn_name)
+                .unwrap_or_else(|e| panic!("DRIFT DETECTED extracting {rel_path}::{fn_name}: {e}"));
+            let compact = compact_rust_tokens(&tokens);
+            let mut cursor = 0usize;
+            let mut prev_anchor: Option<&str> = None;
+            for &anchor in anchors {
+                let needle = compact_rust_tokens(anchor);
+                let Some(rel_pos) = compact[cursor..].find(&needle) else {
+                    if compact.contains(&needle) {
+                        panic!(
+                            "DRIFT DETECTED (ORDERING VIOLATION) in {rel_path}::{fn_name}: \
+                         anchor `{anchor}` appeared BEFORE `{}`!",
+                            prev_anchor.unwrap_or("<start>")
+                        );
+                    }
+                    panic!(
+                        "DRIFT DETECTED (MISSING ANCHOR) in {rel_path}::{fn_name}: \
+                     missing required safety anchor `{anchor}`!"
+                    );
+                };
+                cursor += rel_pos + needle.len();
+                prev_anchor = Some(anchor);
+            }
+        };
+
+    // 1. EthrexDB v6 3-DB archive checkpoint ordering, whatever asks for the checkpoint:
+    //    `seal_durable_head` MUST commit the attached archive (`before_superblock_seal`), and
+    //    propagate its error, strictly BEFORE it advances EthrexDB's superblock, and MUST settle
+    //    the archive (`after_superblock_seal`) with the outcome strictly AFTER.
+    const HYBRID: &str = "crates/storage/backend/ethrexdb_hybrid.rs";
+    const HYBRID_BACKEND: Option<&str> = Some("EthrexDbHybridBackend");
+    assert_token_order(
+        HYBRID,
+        HYBRID_BACKEND,
+        "seal_durable_head",
+        &[
+            "let token = archive.map(|hook| hook.before_superblock_seal(&seal)).transpose()?;",
+            "let sealed = self.advance_superblock(store, target);",
+            "self.sealed_rollback_floor.fetch_max(selected.number, Ordering::AcqRel);",
+            "hook.after_superblock_seal(&seal, token, &sealed)?;",
+            "sealed?;",
+        ],
+    );
+    //    Both the checkpoints of the background worker, of capacity relief, of explicit requests,
+    //    flushes and shutdown (`flush_or_checkpoint_canonical`), and the one that a copy of the
+    //    database takes (`create_checkpoint`), MUST go through it, with their locks taken in one
+    //    order and the chain history synced to disk first.
+    assert_token_order(
+        HYBRID,
+        HYBRID_BACKEND,
+        "flush_or_checkpoint_canonical",
+        &[
+            "archive.as_deref().map(|hook| hook.enter()).transpose()?;",
+            "self.ckpt_lock.lock()",
+            "self.v2_branch_lock.lock()",
+            "self.pub_fence.acquire_shared()?;",
+            "store.flush_code_slab()",
+            "self.history.flush()?;",
+            "StorageBackend::sync_wal(&*self.history)?;",
+            "self.seal_durable_head(&store, archive.as_deref(), selected)?;",
+        ],
+    );
+    assert_token_order(
+        HYBRID,
+        HYBRID_BACKEND,
+        "create_checkpoint",
+        &[
+            "archive.as_deref().map(|hook| hook.enter()).transpose()?;",
+            "self.ckpt_lock.lock()",
+            "self.v2_branch_lock.lock()",
+            "self.pub_fence.acquire_exclusive()?;",
+            "store.flush_code_slab()",
+            "self.history.flush()?;",
+            "self.seal_durable_head(&store, archive.as_deref(), selected)?;",
+            "self.history.create_checkpoint(path)?;",
+        ],
+    );
+    //    Nothing else in production may advance the superblock: a second call site would bypass
+    //    the archive.
+    let hybrid = std::fs::read_to_string(repo_root().join(HYBRID))
+        .unwrap_or_else(|e| panic!("read {HYBRID}: {e}"));
+    let production = compact_rust_tokens(
+        hybrid
+            .split("\n#[cfg(test)]\nmod tests {")
+            .next()
+            .unwrap_or_default(),
+    );
+    for (call, caller) in [
+        (".checkpoint_through(", "advance_superblock"),
+        ("self.advance_superblock(", "seal_durable_head"),
+    ] {
+        let calls = production.matches(call).count();
+        assert_eq!(
+            calls, 1,
+            "DRIFT DETECTED (SECOND CALL SITE) in {HYBRID}: `{call}..)` is called {calls} times, \
+             but only `{caller}` may call it!"
+        );
+    }
+    //    The archive side: the durable Archive RocksDB commit MUST have succeeded before the token
+    //    that lets the seal go on exists, a failed seal MUST fence later checkpoints, and nothing
+    //    is evicted before the seal succeeded.
+    assert_token_order(
+        "crates/storage/v6_archive.rs",
+        Some("V6ArchiveCheckpoints"),
+        "before_superblock_seal",
+        &[
+            "self.check_not_fenced()?;",
+            "let layers = self.layers_of(&blocks)?;",
+            "self.archive.on_before_commit_with_native_merkle(",
+            ")?;",
+            "Ok(ArchiveSealToken::new(Arc::clone(&self.indeterminate)))",
+        ],
+    );
+    assert_token_order(
+        "crates/storage/v6_archive.rs",
+        Some("V6ArchiveCheckpoints"),
+        "after_superblock_seal",
+        &[
+            "if let Err(err) = seal_result",
+            "self.indeterminate.store(true, Ordering::SeqCst);",
+            "return Ok(());",
+            "token.settle();",
+            "self.archive.on_after_commit(None)?;",
+            ".evict_through(target_number);",
+        ],
+    );
+
+    // 2. Global lock order in `commit_to_disk_inner`:
+    //    `commits.lock_commit_outcome_write()` MUST be acquired strictly BEFORE
+    //    `stage_replay_prune` (which takes `replay_prune_lock`), and strictly BEFORE
+    //    `write_tx.commit()`.
+    assert_token_order(
+        "crates/storage/store.rs",
+        None,
+        "commit_to_disk_inner",
+        &[
+            "let _outcome_guard = commits.lock_commit_outcome_write();",
+            "crate::packed_history::stage_replay_prune(",
+            "result = write_tx.commit();",
+        ],
+    );
+
+    // 3. `packed_history::delete_legacy_receipts_v2` MUST guard `prefix_iterator` with
+    //    `if !key.starts_with(prefix) { break; }` strictly BEFORE `tx.delete(RECEIPTS_V2, &key)?`
+    //    so overwriting one block's receipts can NEVER wipe lexicographically larger blocks.
+    assert_token_order(
+        "crates/storage/packed_history.rs",
+        None,
+        "delete_legacy_receipts_v2",
+        &[
+            "read.prefix_iterator(RECEIPTS_V2, prefix)?",
+            "if !key.starts_with(prefix) { break; }",
+            "tx.delete(RECEIPTS_V2, &key)?;",
+        ],
+    );
+
+    // 4. RLPx eth/68/69 and eth/70 receipt handlers MUST check `payload_pruned_sync` and
+    //    `break` strictly BEFORE pushing an empty receipt list for a pruned block.
+    assert_token_order(
+        "crates/networking/p2p/rlpx/connection/server.rs",
+        None,
+        "fetch_receipts_bounded_sync",
+        &[
+            "if block_receipts.is_empty() && payload_pruned_sync(storage, *hash)",
+            "break;",
+            "all_receipts.push(block_receipts);",
+        ],
+    );
+    assert_token_order(
+        "crates/networking/p2p/rlpx/connection/server.rs",
+        None,
+        "fetch_receipts_70_bounded_sync",
+        &[
+            "payload_pruned_sync(storage, *hash)",
+            "break;",
+            "all_receipts.push(block_receipt_list);",
+        ],
+    );
+
+    // 5. Offline `.era1` import MUST bound each batch by `execution_subchunk_capacity`
+    //    strictly BEFORE executing blocks so EthrexDB v6's 255-slot rollback ring is never
+    //    overflowed.
+    assert_token_order(
+        "tooling/archive/src/era1.rs",
+        Some("Import"),
+        "execute_chunk",
+        &[
+            "let cap = execution_subchunk_capacity(self.store, self.head.1)?;",
+            "add_blocks_in_batch",
+            "self.canonicalize_through((last_number, last_hash)).await?",
+        ],
     );
 }

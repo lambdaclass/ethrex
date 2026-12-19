@@ -11,6 +11,7 @@ pub mod environment;
 pub mod exchange;
 pub mod frame_tx;
 pub mod keccak;
+pub mod legacy;
 pub mod logging;
 pub mod push;
 pub mod stack_memory_storage_flow;

@@ -97,3 +97,10 @@ pub mod test_utils;
 pub use discovery::DiscoveryConfig;
 pub use network::periodically_show_peer_stats;
 pub use network::start_network;
+
+/// Returns the latest resolved network sync target block height (`0` if unknown).
+pub fn current_sync_head_block() -> u64 {
+    metrics::METRICS
+        .sync_head_block
+        .load(std::sync::atomic::Ordering::Relaxed)
+}

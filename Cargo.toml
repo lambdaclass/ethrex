@@ -24,6 +24,7 @@ members = [
   "crates/vm/levm",
   "crates/vm/levm/runner",
   "crates/common/config",
+  "tooling/archive",
   "tooling/history_validator",
   "tooling/partial",
   "tooling/fork",
@@ -105,6 +106,7 @@ ethrex-guest-program = { path = "./crates/guest-program", default-features = fal
 ethrex-storage-rollup = { path = "./crates/l2/storage", version = "33.0.0" }
 ethrex = { path = "./cmd/ethrex" }
 ethrex-l2-rpc = { path = "./crates/l2/networking/rpc", version = "33.0.0" }
+ethrex-archive = { path = "./tooling/archive" }
 ethrex-monitor = { path = "./tooling/monitor" }
 ethrex-partial = { path = "./tooling/partial" }
 ethrex-fork = { path = "./tooling/fork" }

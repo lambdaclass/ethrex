@@ -156,7 +156,9 @@ async fn resolve_bal(
         .storage
         .get_block_header_by_hash(header.parent_hash)?
     {
-        Some(parent) => context.storage.has_state_root(parent.state_root)?,
+        Some(parent) => context
+            .storage
+            .has_historical_state_at(parent.number, parent.state_root)?,
         None => false,
     };
     if !parent_state_available {

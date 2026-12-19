@@ -32,6 +32,7 @@
 8 crates/common/crypto/keccak/avx512vl.rs exempt AVX-512 kernel, compiled out under cfg(miri); not yet covered
 17 crates/common/crypto/keccak/mod.rs exempt FFI: global_asm SHA3_absorb/SHA3_squeeze; Miri builds use the tiny-keccak path instead
 7 crates/common/crypto/keccak/simd_batch.rs exempt AVX2 4/8-way keccak, compiled out under cfg(miri); pure Rust, candidate for coverage
+12 crates/common/crypto/secp256k1_avx512.rs exempt AVX-512 IFMA 8-way secp256k1 recovery kernel, compiled out under cfg(miri)
 1 crates/common/crypto/u256_div.rs exempt inline asm (x86_64 div)
 
 # --- ethrex-common: OS calls ---

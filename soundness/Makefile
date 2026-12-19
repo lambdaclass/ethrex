@@ -1,5 +1,5 @@
 SHELL := /usr/bin/env bash
-.PHONY: help fmt-check drift-guard tla bounded-proofs kani parallel-equiv backend-equiv vopr vopr-sweep vopr-sim vopr-soak planted unsafe-inventory miri fuzz-diff clippy check-all
+.PHONY: help fmt-check drift-guard tla bounded-proofs kani parallel-equiv backend-equiv archive-equiv vopr vopr-sweep vopr-sim vopr-soak planted unsafe-inventory miri fuzz-diff clippy check-all
 
 ROOT_DIR := $(abspath $(CURDIR)/..)
 MANIFEST := $(CURDIR)/Cargo.toml
@@ -40,19 +40,20 @@ help:
 	@echo "  kani              Run #[cfg(kani)] formal CBMC harnesses in soundness/kani (requires cargo-kani)"
 	@echo "  parallel-equiv    Run P1.1 bounded-proofs + Optimized (pipeline / FlatStateCache / BAL) == Naive Serial equivalence & live reorg suite"
 	@echo "  backend-equiv     Run Cross-Backend Metamorphic Equivalence (P0.G2), Optimization-Independence Matrix (P0.G3), & Real OS SIGKILL Crash Suite (P0.G4)"
+	@echo "  archive-equiv     Run Archive 4-way Metamorphic, Cross-255-Ring, Packed History, Fault/Reorg, Post-Merge RLPx & .sflt Suite"
 	@echo "  vopr              Run TigerBeetle-style multi-node deterministic VOPR integration tests, 5/5 planted-bug gate, corpus replay, delta-shrinker proof, & bounded vopr-sweep"
 	@echo "  vopr-sweep        Run parallel deterministic multi-seed VOPR sweep (VOPR_SEEDS, VOPR_START_SEED, VOPR_THREADS, VOPR_STEPS, VOPR_CORPUS_DIR, VOPR_RELEASE=0|1)"
 	@echo "  vopr-sim          Run spawned 0.9.2 --cfg spawned_sim deterministic L2<->L1 actor simulation tests"
 	@echo "  vopr-soak         Run 200-seed release ethrex-vopr soak + planted-bug + determinism verification"
-	@echo "  planted           Run isolated planted-bug mutation checks proving tests kill 31 injected regressions (incl. 3 TLC mutants; set REQUIRE_TLC=1)"
+	@echo "  planted           Run isolated planted-bug mutation checks proving tests kill 31 injected Rust regressions (plus 3 TLC mutants; set REQUIRE_TLC=1)"
 	@echo "  clippy            Run clippy -D warnings across all soundness targets"
 	@echo "  unsafe-inventory  Verify .github/unsafe-inventory.txt matches crates/"
 	@echo "  miri              Run repo Miri suite (.github/scripts/miri.sh)"
 	@echo "  fuzz-diff         Opt-in wrapper for upstream fuzz-diff planted check (requires ALLOW_IN_PLACE_MUTATION=1; not part of check-all)"
-	@echo "  check-all         Run fmt-check, drift-guard, tla, parallel-equiv, backend-equiv, vopr, vopr-sim, planted, and clippy"
+	@echo "  check-all         Run fmt-check, drift-guard, tla, parallel-equiv, backend-equiv, archive-equiv, vopr, vopr-sim, planted, and clippy"
 
 fmt-check:
-	@$(TOOLCHAIN_ENV); cargo fmt --manifest-path "$(MANIFEST)" -p ethrex-soundness-drift-guard -p ethrex-soundness-tla -p ethrex-soundness-parallel-equiv -p ethrex-soundness-backend-equiv -p ethrex-soundness-vopr -p ethrex-soundness-kani --check
+	@$(TOOLCHAIN_ENV); cargo fmt --manifest-path "$(MANIFEST)" -p ethrex-soundness-drift-guard -p ethrex-soundness-tla -p ethrex-soundness-parallel-equiv -p ethrex-soundness-backend-equiv -p ethrex-soundness-archive-equiv -p ethrex-soundness-vopr -p ethrex-soundness-kani --check
 
 drift-guard:
 	@set -euo pipefail; $(TOOLCHAIN_ENV); \
@@ -67,7 +68,8 @@ drift-guard:
 		sanitizer_and_tla_parser_self_tests \
 		bidirectional_tla_spec_and_rust_registry_lock \
 		unsafe_inventory_exists_and_passes_verification \
-		ef_eest_hive_skip_inventory_lock; do \
+		ef_eest_hive_skip_inventory_lock \
+		archive_protocol_ordering_and_safety_anchors; do \
 		grep -Fq "test $$t ... ok" "$$log" || { echo "ERROR: required drift_guard test did not pass: $$t" >&2; exit 1; }; \
 	done
 
@@ -290,6 +292,24 @@ backend-equiv:
 		grep -Fxq "test $$t ... ok" "$$log" || { echo "ERROR: required precompile_and_dos_soundness test did not pass: $$t" >&2; exit 1; }; \
 	done
 
+archive-equiv:
+	@set -euo pipefail; $(TOOLCHAIN_ENV); \
+	log=$$(mktemp "$${TMPDIR:-/tmp}/ethrex-archive-equiv.XXXXXX"); \
+	trap 'rm -f "$$log"' EXIT; \
+	RUST_MIN_STACK=16777216 cargo test --locked --manifest-path "$(MANIFEST)" -p ethrex-soundness-archive-equiv --test archive_equiv -- --test-threads=1 | tee "$$log"; \
+	grep -Fq "test result: ok. 8 passed; 0 failed; 0 ignored;" "$$log" || { echo "ERROR: archive-equiv did not run all 8 expected tests!" >&2; exit 1; }; \
+	for t in \
+		archive_plain_vs_sparse_vs_ethrexdb_vs_rocksdb_four_way_equiv \
+		archive_ethrexdb_v6_cross_255_ring_window_and_era_parallel_equiv \
+		archive_packed_history_vs_legacy_and_mutations_equiv \
+		archive_ethrexdb_v6_checkpoint_crash_and_reorg_recovery \
+		archive_post_merge_retention_and_rlpx_pruned_boundary_equiv \
+		archive_cold_vs_warm_cache_and_sflt_filter_independence \
+		archive_pre_byzantium_incremental_state_roots_three_way_equiv \
+		archive_byzantium_to_london_pipelined_pow_three_way_equiv; do \
+		grep -Fq "test $$t ... ok" "$$log" || { echo "ERROR: required archive-equiv test did not pass: $$t" >&2; exit 1; }; \
+	done
+
 # NOTE: Every new soundness integration test (including VOPR and future Block-STM
 # adversarial suites) MUST be explicitly listed by exact test identity in its gate
 # target below so no test can ever sit unrun or be silently skipped by env overrides.
@@ -399,4 +419,4 @@ fuzz-diff:
 		echo "fuzz-diff planted check script not found"; exit 1; \
 	fi
 
-check-all: fmt-check drift-guard tla bounded-proofs parallel-equiv backend-equiv vopr vopr-sim planted clippy
+check-all: fmt-check drift-guard tla bounded-proofs parallel-equiv backend-equiv archive-equiv vopr vopr-sim planted clippy

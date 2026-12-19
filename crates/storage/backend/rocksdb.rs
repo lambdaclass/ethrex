@@ -1,9 +1,9 @@
 use crate::api::tables::{
     ACCOUNT_CODE_METADATA, ACCOUNT_CODES, ACCOUNT_FLATKEYVALUE, ACCOUNT_TRIE_NODES, BAD_BLOCKS,
-    BLOCK_ACCESS_LISTS, BLOCK_NUMBERS, BODIES, CANONICAL_BLOCK_HASHES, CHAIN_DATA,
-    EXECUTION_WITNESSES, FULLSYNC_HEADERS, HEADERS, INVALID_CHAINS, MISC_VALUES, PENDING_BLOCKS,
-    RECEIPTS_V2, SNAP_STATE, STATE_HISTORY, STORAGE_FLATKEYVALUE, STORAGE_TRIE_NODES,
-    TRANSACTION_LOCATIONS,
+    BLOCK_ACCESS_LISTS, BLOCK_NUMBERS, BODIES, BODIES_V2, CANONICAL_BLOCK_HASHES, CHAIN_DATA,
+    EXECUTION_WITNESSES, FULLSYNC_HEADERS, FULLSYNC_REPLAY, HEADERS, INVALID_CHAINS, MISC_VALUES,
+    PENDING_BLOCKS, RECEIPTS_V2, RECEIPTS_V3, RECEIPTS_V4, SNAP_STATE, STATE_HISTORY,
+    STORAGE_FLATKEYVALUE, STORAGE_TRIE_NODES, TRANSACTION_LOCATIONS,
 };
 use crate::api::{
     PinnedSliceResult, PrefixResult, SpeculativeBatchResult, SstFilterProbe, StorageBackend,
@@ -1342,7 +1342,7 @@ pub(crate) fn warm_up_runtime() {
 }
 
 /// Column families pre-resolved at DB open time, ordered with the hottest state/trie tables first.
-const CACHED_TABLES: [&str; 22] = [
+const CACHED_TABLES: [&str; 26] = [
     STORAGE_FLATKEYVALUE,
     ACCOUNT_FLATKEYVALUE,
     STORAGE_TRIE_NODES,
@@ -1365,6 +1365,10 @@ const CACHED_TABLES: [&str; 22] = [
     INVALID_CHAINS,
     FULLSYNC_HEADERS,
     BAD_BLOCKS,
+    BODIES_V2,
+    RECEIPTS_V3,
+    RECEIPTS_V4,
+    FULLSYNC_REPLAY,
 ];
 
 #[inline]
@@ -1392,6 +1396,10 @@ fn cached_table_index(table: &str) -> Option<usize> {
         INVALID_CHAINS => Some(19),
         FULLSYNC_HEADERS => Some(20),
         BAD_BLOCKS => Some(21),
+        BODIES_V2 => Some(22),
+        RECEIPTS_V3 => Some(23),
+        RECEIPTS_V4 => Some(24),
+        FULLSYNC_REPLAY => Some(25),
         _ => None,
     }
 }
@@ -3246,9 +3254,13 @@ impl RocksDBBackend {
             BLOCK_NUMBERS,
             HEADERS,
             BODIES,
+            BODIES_V2,
             RECEIPTS_V2,
+            RECEIPTS_V3,
+            RECEIPTS_V4,
             TRANSACTION_LOCATIONS,
             FULLSYNC_HEADERS,
+            FULLSYNC_REPLAY,
         ];
 
         // Open all column families
@@ -3377,8 +3389,28 @@ impl RocksDBBackend {
                     cf_opts.set_write_buffer_size(128 * 1024 * 1024); // 128MB
                     cf_opts.set_max_write_buffer_number(4);
                     cf_opts.set_target_file_size_base(256 * 1024 * 1024); // 256MB
+                    cf_opts.set_enable_blob_files(true);
+                    cf_opts.set_min_blob_size(0);
+                    cf_opts.set_blob_file_size(256 * 1024 * 1024); // 256MB
+                    cf_opts.set_blob_compression_type(rocksdb::DBCompressionType::Zstd);
+                    cf_opts.set_enable_blob_gc(false);
+                    // The bodies are in the blob files, which the block cache does not hold.
+                    cf_opts.set_blob_cache(cache);
 
                     block_opts.set_block_size(32 * 1024); // 32KB blocks
+                }
+                BODIES_V2 | RECEIPTS_V4 => {
+                    cf_opts.set_write_buffer_size(128 * 1024 * 1024); // 128MB
+                    cf_opts.set_max_write_buffer_number(3);
+                    cf_opts.set_target_file_size_base(256 * 1024 * 1024); // 256MB
+                    cf_opts.set_enable_blob_files(true);
+                    cf_opts.set_min_blob_size(0);
+                    cf_opts.set_blob_file_size(256 * 1024 * 1024); // 256MB
+                    cf_opts.set_blob_compression_type(rocksdb::DBCompressionType::Zstd);
+                    cf_opts.set_enable_blob_gc(false);
+
+                    block_opts.set_block_size(4 * 1024); // 4KB
+                    block_opts.set_bloom_filter(10.0, false);
                 }
                 CANONICAL_BLOCK_HASHES | BLOCK_NUMBERS => {
                     cf_opts.set_write_buffer_size(64 * 1024 * 1024); // 64MB
@@ -3509,12 +3541,20 @@ impl RocksDBBackend {
                         block_opts.set_block_size(16 * 1024); // 16KB
                     }
                 }
-                RECEIPTS_V2 => {
+                RECEIPTS_V2 | RECEIPTS_V3 => {
                     cf_opts.set_write_buffer_size(128 * 1024 * 1024); // 128MB
                     cf_opts.set_max_write_buffer_number(3);
                     cf_opts.set_target_file_size_base(256 * 1024 * 1024); // 256MB
+                    cf_opts.set_enable_blob_files(true);
+                    cf_opts.set_min_blob_size(0);
+                    cf_opts.set_blob_file_size(256 * 1024 * 1024); // 256MB
+                    cf_opts.set_blob_compression_type(rocksdb::DBCompressionType::Zstd);
+                    cf_opts.set_enable_blob_gc(false);
+                    // The receipts are in the blob files, which the block cache does not hold.
+                    cf_opts.set_blob_cache(cache);
 
-                    block_opts.set_block_size(32 * 1024); // 32KB
+                    block_opts.set_block_size(4 * 1024); // 4KB
+                    block_opts.set_bloom_filter(10.0, false);
                 }
                 _ => {
                     // Default for other CFs
@@ -4227,6 +4267,18 @@ impl StorageBackend for RocksDBBackend {
         }
         Ok(())
     }
+
+    fn compact_table(&self, table: &'static str) -> Result<(), StoreError> {
+        let cf = self
+            .db
+            .cf_handle_fast(table)
+            .ok_or_else(|| StoreError::Custom(format!("Column family not found: {table}")))?;
+        self.db
+            .flush_cf(cf.as_cf())
+            .map_err(|e| StoreError::Custom(format!("RocksDB flush_cf({table}) failed: {e}")))?;
+        self.db.compact_range_cf(cf.as_cf());
+        Ok(())
+    }
 }
 
 /// Read-only view for RocksDB
@@ -4762,6 +4814,10 @@ impl RocksDBSnapshotReadTx {
 }
 
 impl StorageReadView for RocksDBSnapshotReadTx {
+    fn is_pinned_snapshot(&self) -> bool {
+        true
+    }
+
     fn get(&self, table: &'static str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
         let cf = self.cf(table)?;
         self.db_ref()

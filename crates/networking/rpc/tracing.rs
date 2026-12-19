@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use ethrex_common::H256;
 use ethrex_common::types::{
-    Block, BlockHash, BlockHeader, ChainConfig, GenericTransaction, Transaction,
+    Block, BlockBody, BlockHash, BlockHeader, ChainConfig, GenericTransaction, Transaction,
 };
 use ethrex_common::{
     serde_utils,
@@ -23,8 +23,8 @@ use crate::{
         map_each_in_order,
     },
     eth::{
-        RpcEvmClass, acquire_rpc_evm_permit, spawn_rpc_evm_blocking_with_timeout,
-        transaction::simulation_gas_limit,
+        RpcEvmClass, acquire_rpc_evm_permit, block::ensure_history_retained,
+        spawn_rpc_evm_blocking_with_timeout, transaction::simulation_gas_limit,
     },
     response::RpcOutput,
     rpc::{RawRpcHandler, RpcApiContext, RpcHandler, TypedRpcHandler},
@@ -527,11 +527,13 @@ impl TraceBlockByNumberRequest {
             .resolve_block_number(&context.storage)
             .await?
             .ok_or(RpcErr::Internal("Block not Found".to_string()))?;
-        context
-            .storage
-            .get_block_by_number(block_number)
-            .await?
-            .ok_or(RpcErr::Internal("Block not Found".to_string()))
+        let Some(block) = context.storage.get_block_by_number(block_number).await? else {
+            if context.storage.get_block_header(block_number)?.is_some() {
+                ensure_history_retained(&context.storage, block_number).await?;
+            }
+            return Err(RpcErr::Internal("Block not Found".to_string()));
+        };
+        Ok(block)
     }
 }
 
@@ -586,11 +588,13 @@ impl RawRpcHandler for TraceBlockByHashRequest {
 
 impl TraceBlockByHashRequest {
     async fn block_to_trace(&self, context: &RpcApiContext) -> Result<Block, RpcErr> {
-        context
-            .storage
-            .get_block_by_hash(self.block_hash)
-            .await?
-            .ok_or(RpcErr::Internal("Block not Found".to_string()))
+        let Some(block) = context.storage.get_block_by_hash(self.block_hash).await? else {
+            if let Some(header) = context.storage.get_block_header_by_hash(self.block_hash)? {
+                ensure_history_retained(&context.storage, header.number).await?;
+            }
+            return Err(RpcErr::Internal("Block not Found".to_string()));
+        };
+        Ok(block)
     }
 }
 
@@ -800,11 +804,12 @@ async fn cached_block_trace(
     // this large debug state machine across its nested `async` frames (avoiding 2 MiB debug
     // stack overflow on ARM test runners).
     let build = Box::pin(async {
-        let block = context
-            .storage
-            .get_block_by_hash(block_hash)
-            .await?
-            .ok_or(RpcErr::Internal("Block not Found".to_string()))?;
+        let Some(block) = context.storage.get_block_by_hash(block_hash).await? else {
+            if let Some(header) = context.storage.get_block_header_by_hash(block_hash)? {
+                ensure_history_retained(&context.storage, header.number).await?;
+            }
+            return Err(RpcErr::Internal("Block not Found".to_string()));
+        };
         trace_block(block, tracer, reexec, deadline, context.clone(), |output| {
             serialize_block_trace(&output).map(Bytes::from)
         })
@@ -1016,7 +1021,7 @@ fn trace_call_overrides(
     let fork_header = effective_header.as_ref().unwrap_or(header);
     let state = std::sync::Arc::new(match state_overrides {
         Some(set) => set.into_overrides(
-            chain_config.fork(fork_header.timestamp),
+            chain_config.fork_for_header(fork_header),
             blockchain.vm_type()?,
         )?,
         None => Default::default(),
@@ -1077,36 +1082,39 @@ impl RawRpcHandler for TraceCallRequest {
         let started = Instant::now();
         let storage = &context.storage;
         let not_found = || RpcErr::Internal("Block not Found".to_string());
+        let tx_index = self.trace_config.tx_index.map(|i| i as usize);
+        let reads_state_only = tx_index.is_none();
         let (_block_number, block_hash, header) = if self.block == BlockTag::Latest {
             // The head, whose header is in memory.
             let latest = storage.try_get_latest_block_header()?;
             (latest.number, latest.hash(), (*latest).clone())
         } else {
-            let block_number = self
-                .block
-                .resolve_block_number(storage)
-                .await?
-                .ok_or_else(not_found)?;
-            let block_hash = storage
-                .get_canonical_block_hash_sync(block_number)?
-                .ok_or_else(not_found)?;
-            let header = storage
-                .get_block_header_by_hash(block_hash)?
-                .ok_or_else(not_found)?;
-            (block_number, block_hash, header)
+            let header = match &self.block {
+                BlockIdentifierOrHash::Identifier(id) if !reads_state_only => {
+                    match id.resolve_block_number(storage).await? {
+                        Some(block_number) => storage.get_block_header(block_number)?,
+                        None => None,
+                    }
+                }
+                block => block.resolve_block_header(storage).await?,
+            }
+            .ok_or_else(not_found)?;
+            (header.number, header.hash(), header)
         };
-        let tx_index = self.trace_config.tx_index.map(|i| i as usize);
-        let on_stored_state = tx_index.is_none()
-            && storage
+        let on_stored_state = reads_state_only
+            && (storage
                 .has_state_root_memoized(header.state_root)
-                .map_err(store_trace_error)?;
+                .map_err(store_trace_error)?
+                || storage
+                    .has_historical_state_at(header.number, header.state_root)
+                    .map_err(store_trace_error)?);
         let block = if on_stored_state {
             None
         } else {
-            let body = storage
-                .get_block_body_by_hash(block_hash)
-                .await?
-                .ok_or_else(not_found)?;
+            let Some(body) = storage.get_block_body_by_hash(block_hash).await? else {
+                ensure_history_retained(storage, header.number).await?;
+                return Err(not_found());
+            };
             let block = Block::new(header.clone(), body);
             Self::check_tx_index(tx_index, &block)?;
             Some(block)
@@ -1134,12 +1142,22 @@ impl RawRpcHandler for TraceCallRequest {
                 // a concurrent FCU); when the block's state is not stored (the replay case),
                 // leave nonce unset instead of failing before replay.
                 if transaction.nonce.is_none() {
-                    transaction.nonce =
-                        match storage.get_account_info_by_hash(block_hash, transaction.from) {
-                            Ok(info) => info.map(|i| i.nonce),
-                            Err(StoreError::StateUnavailable(_)) => None,
-                            Err(err) => return Err(err.into()),
-                        };
+                    transaction.nonce = match storage
+                        .state_view_at(block.header.number, block.header.state_root)?
+                    {
+                        Some(state) => Some(
+                            state
+                                .account_info(transaction.from)?
+                                .map_or(0, |account| account.nonce),
+                        ),
+                        None => {
+                            match storage.get_account_info_by_hash(block_hash, transaction.from) {
+                                Ok(info) => info.map(|i| i.nonce),
+                                Err(StoreError::StateUnavailable(_)) => None,
+                                Err(err) => return Err(err.into()),
+                            }
+                        }
+                    };
                 }
                 let parents = blockchain
                     .trace_parents(block.header.parent_hash, reexec)
@@ -1193,7 +1211,7 @@ impl RawRpcHandler for TraceCallRequest {
                 transaction.gas = Some(simulation_gas_limit(
                     transaction.gas,
                     env_header,
-                    chain_config.fork(env_header.timestamp),
+                    chain_config.fork_for_header(env_header),
                     rpc_gas_cap,
                 ));
                 let json = match tracer {
@@ -1292,16 +1310,32 @@ impl RpcHandler for TraceCallRequest {
         &self,
         context: crate::rpc::RpcApiContext,
     ) -> Result<serde_json::Value, crate::utils::RpcErr> {
-        let block_number = self
-            .block
-            .resolve_block_number(&context.storage)
-            .await?
-            .ok_or(RpcErr::Internal("Block not Found".to_string()))?;
-        let block = context
-            .storage
-            .get_block_by_number(block_number)
-            .await?
-            .ok_or(RpcErr::Internal("Block not Found".to_string()))?;
+        let reads_state_only = self.trace_config.tx_index.is_none();
+        let header = match &self.block {
+            BlockIdentifierOrHash::Identifier(id) if !reads_state_only => {
+                match id.resolve_block_number(&context.storage).await? {
+                    Some(block_number) => context.storage.get_block_header(block_number)?,
+                    None => None,
+                }
+            }
+            block => block.resolve_block_header(&context.storage).await?,
+        }
+        .ok_or(RpcErr::Internal("Block not Found".to_string()))?;
+        let block_number = header.number;
+        let block = match context.storage.get_block_by_hash(header.hash()).await? {
+            Some(block) => block,
+            None if reads_state_only
+                && context
+                    .storage
+                    .has_historical_state_at(block_number, header.state_root)? =>
+            {
+                Block::new(header, BlockBody::default())
+            }
+            None => {
+                ensure_history_retained(&context.storage, block_number).await?;
+                return Err(RpcErr::Internal("Block not Found".to_string()));
+            }
+        };
 
         // `None` traces on top of the full block (geth's default); `Some(i)` runs the
         // call against the state just before the block's transaction `i`.
@@ -1333,11 +1367,21 @@ impl RpcHandler for TraceCallRequest {
             None => {
                 let nonce = match context
                     .storage
-                    .get_account_info_by_hash(block.hash(), self.transaction.from)
+                    .state_view_at(block.header.number, block.header.state_root)?
                 {
-                    Ok(info) => info.map(|i| i.nonce),
-                    Err(StoreError::StateUnavailable(_)) => None,
-                    Err(err) => return Err(err.into()),
+                    Some(state) => Some(
+                        state
+                            .account_info(self.transaction.from)?
+                            .map_or(0, |account| account.nonce),
+                    ),
+                    None => match context
+                        .storage
+                        .get_account_info_by_hash(block.hash(), self.transaction.from)
+                    {
+                        Ok(info) => info.map(|i| i.nonce),
+                        Err(StoreError::StateUnavailable(_)) => None,
+                        Err(err) => return Err(err.into()),
+                    },
                 };
                 let mut transaction = self.transaction.clone();
                 transaction.nonce = nonce;
@@ -1351,7 +1395,7 @@ impl RpcHandler for TraceCallRequest {
             let fork = context
                 .storage
                 .get_chain_config()
-                .fork(env_header.timestamp);
+                .fork_for_header(env_header);
             transaction.gas = Some(simulation_gas_limit(
                 transaction.gas,
                 env_header,

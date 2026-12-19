@@ -220,10 +220,19 @@ async fn shutdown_sequencer_handles(
     }
 }
 
+/// Fails when `opts` names local history files: an L2 chain has none.
+fn refuse_history_files(opts: &L2Options) -> eyre::Result<()> {
+    if opts.node_opts.history_era_dir.is_some() {
+        return Err(eyre::eyre!("--history.era-dir does not apply to L2 nodes"));
+    }
+    Ok(())
+}
+
 pub async fn init_l2(
     mut opts: L2Options,
     log_filter_handler: Option<reload::Handle<EnvFilter, Registry>>,
 ) -> eyre::Result<()> {
+    refuse_history_files(&opts)?;
     raise_fd_limit()?;
     let datadir = opts.node_opts.datadir.clone();
     if opts.node_opts.storage_backend == Some(crate::cli::StorageBackendArg::Ethrexdb)
@@ -601,6 +610,7 @@ pub async fn init_native_rollup_l2(
     use ethrex_l2::NativeRollupConfig;
     use ethrex_l2_rpc::signer::LocalSigner;
 
+    refuse_history_files(&opts)?;
     raise_fd_limit()?;
     let datadir = opts.node_opts.datadir.clone();
     if opts.node_opts.storage_backend == Some(crate::cli::StorageBackendArg::Ethrexdb)

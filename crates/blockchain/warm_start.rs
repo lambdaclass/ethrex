@@ -2230,7 +2230,7 @@ impl WarmStartSession {
             return WarmWindowOutcome::Cancelled(WarmWindowStats::default());
         }
 
-        let fork = store.get_chain_config().fork(head_header.timestamp);
+        let fork = store.get_chain_config().fork_for_header(head_header);
         let head_hash = head_header.hash();
         let (flat_view, flat_gen, slot_gen) = match flat_state.try_view_at(head_hash, fork) {
             TryViewOutcome::Attached {

@@ -551,7 +551,9 @@ fn block_state_calls_to_specs(
         prev_timestamp = timestamp;
         specs.push(block_state_call_to_spec(
             entry,
+            number,
             timestamp,
+            base_header.difficulty,
             chain_config,
             vm_type,
         )?);
@@ -568,7 +570,9 @@ fn block_state_calls_to_specs(
 /// header, so it honors `withdrawals`, which `apply_to` rejects.
 fn block_state_call_to_spec(
     entry: BlockStateCall,
+    number: u64,
     timestamp: u64,
+    default_difficulty: ethrex_common::U256,
     chain_config: &ChainConfig,
     vm_type: VMType,
 ) -> Result<SimulationBlockSpec, RpcErr> {
@@ -587,7 +591,13 @@ fn block_state_call_to_spec(
         ));
     }
     let excess_blob_gas = block_overrides.resolved_excess_blob_gas(chain_config, timestamp);
-    let fork = chain_config.fork(timestamp);
+    // Inherit the base header's PoW/PoS regime unless an explicit difficulty override is given.
+    let difficulty = block_overrides.difficulty.unwrap_or(default_difficulty);
+    let fork = chain_config.get_fork_at(
+        number,
+        timestamp,
+        chain_config.is_proof_of_stake(number, timestamp, difficulty),
+    );
     let state_overrides = entry
         .state_overrides
         .map(|set| set.into_overrides(fork, vm_type))

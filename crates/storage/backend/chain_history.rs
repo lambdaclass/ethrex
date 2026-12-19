@@ -18,10 +18,10 @@ use std::path::Path;
 use crate::api::StorageBackend;
 use crate::api::tables::{
     ACCOUNT_CODE_METADATA, ACCOUNT_CODES, ACCOUNT_FLATKEYVALUE, ACCOUNT_TRIE_NODES, BAD_BLOCKS,
-    BLOCK_ACCESS_LISTS, BLOCK_NUMBERS, BODIES, CANONICAL_BLOCK_HASHES, CHAIN_DATA,
-    EXECUTION_WITNESSES, FULLSYNC_HEADERS, HEADERS, INVALID_CHAINS, MISC_VALUES, PENDING_BLOCKS,
-    RECEIPTS_V2, SNAP_STATE, STATE_HISTORY, STORAGE_FLATKEYVALUE, STORAGE_TRIE_NODES,
-    TRANSACTION_LOCATIONS,
+    BLOCK_ACCESS_LISTS, BLOCK_NUMBERS, BODIES, BODIES_V2, CANONICAL_BLOCK_HASHES, CHAIN_DATA,
+    EXECUTION_WITNESSES, FULLSYNC_HEADERS, FULLSYNC_REPLAY, HEADERS, INVALID_CHAINS, MISC_VALUES,
+    PENDING_BLOCKS, RECEIPTS_V2, RECEIPTS_V3, RECEIPTS_V4, SNAP_STATE, STATE_HISTORY,
+    STORAGE_FLATKEYVALUE, STORAGE_TRIE_NODES, TRANSACTION_LOCATIONS,
 };
 #[cfg(feature = "rocksdb")]
 use crate::backend::rocksdb::RocksDBBackend;
@@ -30,10 +30,13 @@ use crate::error::StoreError;
 /// Category 1 — Cold chain history tables served by the [`ChainHistoryStore`] sidecar today
 /// and targeted for pure-Rust flat static files (with per-table indexing/merge/pruning
 /// contracts) in Stage 2.
-pub const CHAIN_HISTORY_TABLES: [&str; 8] = [
+pub const CHAIN_HISTORY_TABLES: [&str; 11] = [
     HEADERS,
     BODIES,
+    BODIES_V2,
     RECEIPTS_V2,
+    RECEIPTS_V3,
+    RECEIPTS_V4,
     CANONICAL_BLOCK_HASHES,
     BLOCK_NUMBERS,
     TRANSACTION_LOCATIONS,
@@ -44,11 +47,12 @@ pub const CHAIN_HISTORY_TABLES: [&str; 8] = [
 /// Category 2 — Mutable consensus, sync, pending-block, and operational metadata tables stored
 /// in the [`ChainHistoryStore`] sidecar today and targeted for a pure-Rust transactional
 /// metadata/auxiliary store in Stage 2.
-pub const SIDECAR_METADATA_TABLES: [&str; 7] = [
+pub const SIDECAR_METADATA_TABLES: [&str; 8] = [
     CHAIN_DATA,
     MISC_VALUES,
     SNAP_STATE,
     FULLSYNC_HEADERS,
+    FULLSYNC_REPLAY,
     PENDING_BLOCKS,
     INVALID_CHAINS,
     BAD_BLOCKS,

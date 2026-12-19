@@ -165,6 +165,23 @@ fn g1_add_on<const ADX: bool>(p1: &[u8], p2: &[u8]) -> Result<[u8; 64], CryptoEr
 
 /// ECMUL: `k * p` for a 64-byte encoded point and a 32-byte big-endian scalar.
 pub(crate) fn g1_mul(point: &[u8], scalar: &[u8]) -> Result<[u8; 64], CryptoError> {
+    let Some(scalar_slice) = scalar.get(..32) else {
+        return Err(CryptoError::InvalidInput("scalar must be 32 bytes"));
+    };
+    let scalar_arr: &[u8; 32] = scalar_slice
+        .try_into()
+        .map_err(|_| CryptoError::InvalidInput("scalar must be 32 bytes"))?;
+    #[cfg(all(feature = "std", not(target_os = "zkvm")))]
+    if let Some(encoded) = point
+        .get(..64)
+        .and_then(|bytes| <&[u8; 64]>::try_from(bytes).ok())
+    {
+        return if fields::adx_supported() {
+            fast::g1_mul::<true>(encoded, scalar_arr)
+        } else {
+            fast::g1_mul::<false>(encoded, scalar_arr)
+        };
+    }
     if fields::adx_supported() {
         g1_mul_on::<true>(point, scalar)
     } else {
@@ -196,10 +213,15 @@ fn g1_mul_on<const ADX: bool>(point: &[u8], scalar: &[u8]) -> Result<[u8; 64], C
     // all), which a short scalar does not win back: for k = 2 double-and-add takes
     // 0.95 us against 3.3 us. The two break even at about 19 bits for dense scalars
     // (the worst case for double-and-add), so the cut-off at 16 bits leaves a margin.
-    if k[1] == 0 && k[2] == 0 && k[3] == 0 && k[0] < (1u64 << SMALL_SCALAR_BITS) {
+    if is_small_scalar(&k) {
         return Ok(encode_g1_on(&mul_double_and_add(x, y, &k)));
     }
     Ok(encode_g1_on(&mul_glv(x, y, &k)))
+}
+
+#[inline]
+fn is_small_scalar(k: &[u64; 4]) -> bool {
+    k[1] == 0 && k[2] == 0 && k[3] == 0 && k[0] < (1u64 << SMALL_SCALAR_BITS)
 }
 
 /// Scalars up to this many bits go through double-and-add instead of GLV.
@@ -631,18 +653,29 @@ const MAX_WNAF_DIGITS: usize = 130;
 
 /// Scalar multiplication with the GLV endomorphism and interleaved wNAF.
 fn mul_glv<const ADX: bool>(x: Fe<ADX>, y: Fe<ADX>, k: &[u64; 4]) -> G1<ADX> {
+    let table = odd_multiples::<ADX, TABLE_SIZE>(x, y);
+    let beta = Fe::<ADX>::from_ark(GLV_BETA);
+    let beta_xs = table.map(|(px, _)| beta * px);
+    mul_glv_with_table::<ADX, WNAF_WIDTH, TABLE_SIZE>(k, &table, &beta_xs)
+}
+
+/// Scalar multiplication with the GLV endomorphism and width-`WIDTH` interleaved wNAF
+/// over a precomputed table of odd multiples `[P, 3P, ...]` and their `beta * x` images.
+fn mul_glv_with_table<const ADX: bool, const WIDTH: u32, const TABLE: usize>(
+    k: &[u64; 4],
+    table: &[(Fe<ADX>, Fe<ADX>); TABLE],
+    beta_xs: &[Fe<ADX>; TABLE],
+) -> G1<ADX> {
     let Some(((k1_positive, k1), (k2_positive, k2))) = glv_split(k) else {
         // Unreachable for these lattice constants; keep a correct fallback.
+        let (x, y) = table[0];
         return mul_double_and_add(x, y, k);
     };
 
-    let table = odd_multiples(x, y);
-    let beta = Fe::<ADX>::from_ark(GLV_BETA);
-
     let mut digits1 = [0i8; MAX_WNAF_DIGITS];
     let mut digits2 = [0i8; MAX_WNAF_DIGITS];
-    let len1 = wnaf(k1, &mut digits1);
-    let len2 = wnaf(k2, &mut digits2);
+    let len1 = wnaf::<WIDTH>(k1, &mut digits1);
+    let len2 = wnaf::<WIDTH>(k2, &mut digits2);
 
     let mut acc = Jacobian::<ADX>::INFINITY;
     for i in (0..len1.max(len2)).rev() {
@@ -655,10 +688,11 @@ fn mul_glv<const ADX: bool>(x: Fe<ADX>, y: Fe<ADX>, k: &[u64; 4]) -> G1<ADX> {
         }
         let d2 = digits2[i];
         if d2 != 0 {
-            let (px, py) = table[usize::from(d2.unsigned_abs() >> 1)];
+            let idx = usize::from(d2.unsigned_abs() >> 1);
+            let py = table[idx].1;
             let negate = (d2 < 0) == k2_positive;
             // phi(x, y) = (beta * x, y) maps the table for P to the table for phi(P).
-            acc = acc.add_affine(beta * px, if negate { -py } else { py });
+            acc = acc.add_affine(beta_xs[idx], if negate { -py } else { py });
         }
     }
     acc.to_affine()
@@ -784,24 +818,24 @@ fn signed_128(value: &[u64; 4]) -> Option<(bool, u128)> {
     ))
 }
 
-/// Writes the width-`WNAF_WIDTH` NAF of `k` (least significant digit first)
+/// Writes the width-`WIDTH` NAF of `k` (least significant digit first)
 /// and returns the number of digits.
-fn wnaf(mut k: u128, digits: &mut [i8; MAX_WNAF_DIGITS]) -> usize {
-    const WINDOW: u128 = 1 << WNAF_WIDTH;
-    const HALF: u128 = 1 << (WNAF_WIDTH - 1);
+fn wnaf<const WIDTH: u32>(mut k: u128, digits: &mut [i8; MAX_WNAF_DIGITS]) -> usize {
+    let window_size: u128 = 1 << WIDTH;
+    let half: u128 = 1 << (WIDTH - 1);
     // `k` is below 2^128 but adding back a negative digit can carry into
     // bit 128, so track that carry separately.
     let mut carry = false;
     let mut len = 0;
     while k != 0 || carry {
         let digit = if k & 1 == 1 {
-            let window = k & (WINDOW - 1);
-            if window >= HALF {
-                let (sum, overflow) = k.overflowing_add(WINDOW - window);
+            let window = k & (window_size - 1);
+            if window >= half {
+                let (sum, overflow) = k.overflowing_add(window_size - window);
                 k = sum;
                 carry |= overflow;
-                // `window - WINDOW` is in `(-2^(W-1), 0)`.
-                let magnitude = i8::try_from(WINDOW - window);
+                // `window - window_size` is in `(-2^(W-1), 0)`.
+                let magnitude = i8::try_from(window_size - window);
                 debug_assert!(magnitude.is_ok(), "wNAF digit does not fit in i8");
                 -magnitude.unwrap_or(0)
             } else {
@@ -824,13 +858,16 @@ fn wnaf(mut k: u128, digits: &mut [i8; MAX_WNAF_DIGITS]) -> usize {
     len
 }
 
-/// Affine `[P, 3P, 5P, ..., (2*TABLE_SIZE - 1)P]`, normalized with a single
+/// Affine `[P, 3P, 5P, ..., (2*TABLE - 1)P]`, normalized with a single
 /// inversion (Montgomery's trick).
-fn odd_multiples<const ADX: bool>(x: Fe<ADX>, y: Fe<ADX>) -> [(Fe<ADX>, Fe<ADX>); TABLE_SIZE] {
+fn odd_multiples<const ADX: bool, const TABLE: usize>(
+    x: Fe<ADX>,
+    y: Fe<ADX>,
+) -> [(Fe<ADX>, Fe<ADX>); TABLE] {
     let base = Jacobian::from_affine(x, y);
     let double = base.double();
-    let mut jacobian = [base; TABLE_SIZE];
-    for i in 1..TABLE_SIZE {
+    let mut jacobian = [base; TABLE];
+    for i in 1..TABLE {
         jacobian[i] = jacobian[i - 1].add(&double);
     }
 
@@ -841,7 +878,7 @@ fn odd_multiples<const ADX: bool>(x: Fe<ADX>, y: Fe<ADX>) -> [(Fe<ADX>, Fe<ADX>)
         "odd multiple of a G1 point is infinity"
     );
     if jacobian.iter().any(Jacobian::is_infinity) {
-        let mut table = [(x, y); TABLE_SIZE];
+        let mut table = [(x, y); TABLE];
         for (entry, point) in table.iter_mut().zip(jacobian.iter()) {
             if let Some(affine) = point.to_affine() {
                 *entry = affine;
@@ -850,7 +887,7 @@ fn odd_multiples<const ADX: bool>(x: Fe<ADX>, y: Fe<ADX>) -> [(Fe<ADX>, Fe<ADX>)
         return table;
     }
 
-    let mut prefix = [Fe::ONE; TABLE_SIZE];
+    let mut prefix = [Fe::ONE; TABLE];
     let mut running = Fe::ONE;
     for (i, point) in jacobian.iter().enumerate() {
         prefix[i] = running;
@@ -859,8 +896,8 @@ fn odd_multiples<const ADX: bool>(x: Fe<ADX>, y: Fe<ADX>) -> [(Fe<ADX>, Fe<ADX>)
     let inv = running.inverse();
     debug_assert!(inv.is_some(), "product of nonzero z coordinates is zero");
     let mut inv = inv.unwrap_or(Fe::ZERO);
-    let mut table = [(x, y); TABLE_SIZE];
-    for i in (0..TABLE_SIZE).rev() {
+    let mut table = [(x, y); TABLE];
+    for i in (0..TABLE).rev() {
         let z_inv = inv * prefix[i];
         inv = inv * jacobian[i].z;
         let z_inv_squared = z_inv.square();
@@ -870,6 +907,301 @@ fn odd_multiples<const ADX: bool>(x: Fe<ADX>, y: Fe<ADX>) -> [(Fe<ADX>, Fe<ADX>)
         );
     }
     table
+}
+
+/// Host-only ECMUL accelerators: a fixed-base GLV table for the generator `(1, 2)` and a
+/// 64-slot per-thread cache of odd-multiple tables for repeated G1 points.
+#[cfg(all(feature = "std", not(target_os = "zkvm")))]
+mod fast {
+    use std::{cell::RefCell, sync::OnceLock};
+
+    use super::*;
+
+    /// The generator `(1, 2)`, encoded as ECMUL takes it. A coordinate must be below the
+    /// field modulus, so this is its only encoding.
+    pub(super) const GENERATOR_BYTES: [u8; 64] = {
+        let mut bytes = [0u8; 64];
+        bytes[31] = 1;
+        bytes[63] = 2;
+        bytes
+    };
+
+    /// Windows of the generator's table: a GLV half is below 2^128, and its signed base-256
+    /// digits take one more than its 16 bytes, for the last carry.
+    pub(super) const GENERATOR_WINDOWS: usize = 17;
+    /// Multiples of each window's base the table holds: `1..=128`, the magnitudes of signed
+    /// base-256 digits.
+    const GENERATOR_MULTIPLES: usize = 128;
+
+    /// `d * 256^i * G` at `[i][d - 1]`, affine, for `i < 17` and `d` from 1 to 128: 136 KiB.
+    pub(super) type GeneratorTable = [[(Fq, Fq); GENERATOR_MULTIPLES]; GENERATOR_WINDOWS];
+
+    static GENERATOR_TABLE: OnceLock<Option<Box<GeneratorTable>>> = OnceLock::new();
+
+    /// The generator's table, built at the first call; `None` if it could not be built,
+    /// which a prime-order group rules out.
+    pub(super) fn generator_table() -> Option<&'static GeneratorTable> {
+        GENERATOR_TABLE
+            .get_or_init(|| {
+                if fields::adx_supported() {
+                    build_generator_table::<true>()
+                } else {
+                    build_generator_table::<false>()
+                }
+            })
+            .as_deref()
+    }
+
+    /// Builds [`GeneratorTable`]: each window's 128 multiples of its base by repeated mixed
+    /// additions, and 256 times the base, the next window's, all normalized together.
+    fn build_generator_table<const ADX: bool>() -> Option<Box<GeneratorTable>> {
+        let mut table = vec![[(Fq::ZERO, Fq::ZERO); GENERATOR_MULTIPLES]; GENERATOR_WINDOWS];
+        let mut base = (Fe::<ADX>::ONE, Fe::<ADX>::from_ark(Fq::from(2u64)));
+        for window in table.iter_mut() {
+            let mut points = [Jacobian::<ADX>::INFINITY; GENERATOR_MULTIPLES + 1];
+            let mut multiple = Jacobian::from_affine(base.0, base.1);
+            for point in points.iter_mut().take(GENERATOR_MULTIPLES) {
+                *point = multiple;
+                // The first addition is of the base to itself, which doubles it.
+                multiple = multiple.add_affine(base.0, base.1);
+            }
+            points[GENERATOR_MULTIPLES] = points[GENERATOR_MULTIPLES - 1].double();
+            let affine = batch_to_affine(&points)?;
+            for (entry, (x, y)) in window.iter_mut().zip(&affine) {
+                *entry = (x.to_ark(), y.to_ark());
+            }
+            base = *affine.last()?;
+        }
+        table.into_boxed_slice().try_into().ok()
+    }
+
+    /// The affine coordinates of `points` with one field inversion (Montgomery's trick);
+    /// `None` when one of them is the point at infinity.
+    fn batch_to_affine<const ADX: bool>(
+        points: &[Jacobian<ADX>],
+    ) -> Option<Vec<(Fe<ADX>, Fe<ADX>)>> {
+        let mut prefix = Vec::with_capacity(points.len());
+        let mut running = Fe::<ADX>::ONE;
+        for point in points {
+            if point.is_infinity() {
+                return None;
+            }
+            prefix.push(running);
+            running = running * point.z;
+        }
+        let mut inv = running.inverse()?;
+        let mut affine = vec![(Fe::<ADX>::ZERO, Fe::<ADX>::ZERO); points.len()];
+        for i in (0..points.len()).rev() {
+            let z_inv = inv * prefix[i];
+            inv = inv * points[i].z;
+            let z_inv_squared = z_inv.square();
+            affine[i] = (
+                points[i].x * z_inv_squared,
+                points[i].y * z_inv_squared * z_inv,
+            );
+        }
+        Some(affine)
+    }
+
+    /// The signed base-256 digits of `k`, least significant first: each in `[-127, 128]`,
+    /// with `k = sum(d_i * 256^i)` exactly. A byte above 128 becomes itself minus 256 and
+    /// carries one into the next; the last digit is the final carry, 0 or 1.
+    pub(super) fn signed_base256_digits(k: u128) -> [i16; GENERATOR_WINDOWS] {
+        let mut digits = [0i16; GENERATOR_WINDOWS];
+        let mut carry = 0i16;
+        for (i, digit) in digits.iter_mut().take(GENERATOR_WINDOWS - 1).enumerate() {
+            let value = i16::from((k >> (8 * i)) as u8) + carry;
+            if value > 128 {
+                *digit = value - 256;
+                carry = 1;
+            } else {
+                *digit = value;
+                carry = 0;
+            }
+        }
+        digits[GENERATOR_WINDOWS - 1] = carry;
+        digits
+    }
+
+    /// `k * G` from [`GeneratorTable`] via GLV split and signed base-256 digits (no doublings).
+    fn mul_generator<const ADX: bool>(table: &GeneratorTable, k: &[u64; 4]) -> G1<ADX> {
+        let Some(((k1_positive, k1), (k2_positive, k2))) = glv_split(k) else {
+            return mul_double_and_add(Fe::<ADX>::ONE, Fe::<ADX>::from_ark(Fq::from(2u64)), k);
+        };
+        let beta = Fe::<ADX>::from_ark(GLV_BETA);
+        let mut acc = Jacobian::<ADX>::INFINITY;
+        for (half, positive, endomorphism) in [(k1, k1_positive, false), (k2, k2_positive, true)] {
+            for (window, digit) in table.iter().zip(signed_base256_digits(half)) {
+                if digit == 0 {
+                    continue;
+                }
+                let (x, y) = window[usize::from(digit.unsigned_abs()) - 1];
+                let (x, y) = (Fe::<ADX>::from_ark(x), Fe::<ADX>::from_ark(y));
+                let x = if endomorphism { beta * x } else { x };
+                let negate = (digit < 0) == positive;
+                acc = acc.add_affine(x, if negate { -y } else { y });
+            }
+        }
+        acc.to_affine()
+    }
+
+    /// Width of the wNAF a cached point's table serves: one more than an uncached point's,
+    /// since a table built once serves every later multiplication of the point.
+    const CACHED_WNAF_WIDTH: u32 = 6;
+    /// Odd multiples `P, 3P, ..., 31P` a cached point keeps.
+    const CACHED_TABLE_SIZE: usize = 1 << (CACHED_WNAF_WIDTH - 2);
+    /// Slots of each thread's cache of points.
+    const CACHE_SLOTS: usize = 64;
+
+    /// A point a thread multiplied, as it was encoded, with its table of odd multiples and
+    /// that table's x-coordinates times beta (see [`mul_glv_with_table`]).
+    #[derive(Clone, Copy)]
+    struct CachedPoint {
+        filled: bool,
+        encoded: [u8; 64],
+        multiples: [(Fq, Fq); CACHED_TABLE_SIZE],
+        beta_xs: [Fq; CACHED_TABLE_SIZE],
+    }
+
+    impl CachedPoint {
+        const EMPTY: Self = Self {
+            filled: false,
+            encoded: [0; 64],
+            multiples: [(Fq::ZERO, Fq::ZERO); CACHED_TABLE_SIZE],
+            beta_xs: [Fq::ZERO; CACHED_TABLE_SIZE],
+        };
+    }
+
+    thread_local! {
+        /// Each thread's points, one per slot (see [`slot_of`]); a point takes the slot of
+        /// the one before it there.
+        static POINT_CACHE: RefCell<Vec<CachedPoint>> =
+            RefCell::new(vec![CachedPoint::EMPTY; CACHE_SLOTS]);
+    }
+
+    /// The slot of the point encoded as `encoded`: the low bytes of both coordinates,
+    /// mixed. Points chosen to share a slot only evict each other, which costs time, never
+    /// a wrong product: a slot serves only the exact encoding it holds.
+    pub(super) fn slot_of(encoded: &[u8; 64]) -> usize {
+        let mut x = [0u8; 8];
+        let mut y = [0u8; 8];
+        x.copy_from_slice(&encoded[24..32]);
+        y.copy_from_slice(&encoded[56..64]);
+        let mixed = (u64::from_be_bytes(x) ^ u64::from_be_bytes(y).rotate_left(29))
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        (mixed >> (64 - CACHE_SLOTS.trailing_zeros())) as usize
+    }
+
+    /// The tables of the point encoded as `encoded`, if this thread's cache holds it.
+    #[allow(clippy::type_complexity)]
+    fn cached_tables<const ADX: bool>(
+        slot: usize,
+        encoded: &[u8; 64],
+    ) -> Option<(
+        [(Fe<ADX>, Fe<ADX>); CACHED_TABLE_SIZE],
+        [Fe<ADX>; CACHED_TABLE_SIZE],
+    )> {
+        POINT_CACHE
+            .try_with(|cache| {
+                let cache = cache.try_borrow().ok()?;
+                let entry = cache.get(slot)?;
+                (entry.filled && entry.encoded == *encoded).then(|| {
+                    (
+                        entry
+                            .multiples
+                            .map(|(x, y)| (Fe::<ADX>::from_ark(x), Fe::<ADX>::from_ark(y))),
+                        entry.beta_xs.map(Fe::<ADX>::from_ark),
+                    )
+                })
+            })
+            .ok()
+            .flatten()
+    }
+
+    /// Keeps the tables of the point encoded as `encoded`, a point on the curve other than
+    /// the point at infinity, in this thread's cache, in place of the point in its slot.
+    fn remember<const ADX: bool>(
+        slot: usize,
+        encoded: &[u8; 64],
+        multiples: &[(Fe<ADX>, Fe<ADX>); CACHED_TABLE_SIZE],
+        beta_xs: &[Fe<ADX>; CACHED_TABLE_SIZE],
+    ) {
+        let _ = POINT_CACHE.try_with(|cache| {
+            if let Ok(mut cache) = cache.try_borrow_mut()
+                && let Some(entry) = cache.get_mut(slot)
+            {
+                *entry = CachedPoint {
+                    filled: true,
+                    encoded: *encoded,
+                    multiples: multiples.map(|(x, y)| (x.to_ark(), y.to_ark())),
+                    beta_xs: beta_xs.map(Fe::to_ark),
+                };
+            }
+        });
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_cached(encoded: &[u8; 64]) -> bool {
+        cached_tables::<false>(slot_of(encoded), encoded).is_some()
+    }
+
+    /// [`super::g1_mul`] of `encoded` and 32-byte `scalar` on backend `ADX`.
+    pub(super) fn g1_mul<const ADX: bool>(
+        encoded: &[u8; 64],
+        scalar: &[u8; 32],
+    ) -> Result<[u8; 64], CryptoError> {
+        if *encoded == GENERATOR_BYTES {
+            let k = reduce_scalar_mod_r(scalar);
+            if k == [0; 4] {
+                return Ok([0u8; 64]);
+            }
+            if k == [1, 0, 0, 0] {
+                return Ok(*encoded);
+            }
+            let product = match generator_table() {
+                Some(table) => mul_generator::<ADX>(table, &k),
+                None => mul_glv(Fe::<ADX>::ONE, Fe::<ADX>::from_ark(Fq::from(2u64)), &k),
+            };
+            return Ok(encode_g1_on(&product));
+        }
+        let slot = slot_of(encoded);
+        if let Some((multiples, beta_xs)) = cached_tables::<ADX>(slot, encoded) {
+            let k = reduce_scalar_mod_r(scalar);
+            if k == [0; 4] {
+                return Ok([0u8; 64]);
+            }
+            if k == [1, 0, 0, 0] {
+                return Ok(*encoded);
+            }
+            return Ok(encode_g1_on(&mul_glv_with_table::<
+                ADX,
+                CACHED_WNAF_WIDTH,
+                CACHED_TABLE_SIZE,
+            >(&k, &multiples, &beta_xs)));
+        }
+        let Some((x, y)) = decode_g1_on::<ADX>(encoded)? else {
+            return Ok([0u8; 64]);
+        };
+        let k = reduce_scalar_mod_r(scalar);
+        if k == [0; 4] {
+            return Ok([0u8; 64]);
+        }
+        if k == [1, 0, 0, 0] {
+            return Ok(*encoded);
+        }
+        if is_small_scalar(&k) {
+            return Ok(encode_g1_on(&mul_double_and_add(x, y, &k)));
+        }
+        let multiples = odd_multiples::<ADX, CACHED_TABLE_SIZE>(x, y);
+        let beta = Fe::<ADX>::from_ark(GLV_BETA);
+        let beta_xs = multiples.map(|(px, _)| beta * px);
+        remember::<ADX>(slot, encoded, &multiples, &beta_xs);
+        Ok(encode_g1_on(&mul_glv_with_table::<
+            ADX,
+            CACHED_WNAF_WIDTH,
+            CACHED_TABLE_SIZE,
+        >(&k, &multiples, &beta_xs)))
+    }
 }
 
 /// Field inversion; `None` for zero.
@@ -1261,7 +1593,7 @@ mod tests {
     fn wnaf_reconstructs_scalar() {
         for value in [0u128, 1, 15, 16, 31, 0xffff, u128::MAX >> 1, u128::MAX] {
             let mut digits = [0i8; MAX_WNAF_DIGITS];
-            let len = wnaf(value, &mut digits);
+            let len = wnaf::<WNAF_WIDTH>(value, &mut digits);
             // value == sum(digits[i] * 2^i)
             let mut total = num_like::Big::zero();
             for i in (0..len).rev() {
@@ -1771,5 +2103,172 @@ mod tests {
         if fields::adx_supported() {
             differential_g1_on::<true>();
         }
+    }
+
+    #[cfg(all(feature = "std", not(target_os = "zkvm")))]
+    fn boundary_and_random_scalars() -> Vec<[u8; 32]> {
+        let mut scalars = vec![
+            [0u8; 32],
+            [0xff; 32],
+            {
+                let mut one = [0u8; 32];
+                one[31] = 1;
+                one
+            },
+            {
+                let mut two = [0u8; 32];
+                two[31] = 2;
+                two
+            },
+            {
+                let mut small = [0u8; 32];
+                small[30] = 0xff;
+                small[31] = 0xff;
+                small
+            },
+            {
+                let mut edge = [0u8; 32];
+                edge[29] = 1;
+                edge
+            },
+            {
+                let mut r_bytes = [0u8; 32];
+                encode_limbs(FR_MODULUS, &mut r_bytes);
+                r_bytes
+            },
+            {
+                let mut r_minus_1 = FR_MODULUS;
+                r_minus_1[0] -= 1;
+                let mut bytes = [0u8; 32];
+                encode_limbs(r_minus_1, &mut bytes);
+                bytes
+            },
+            {
+                let mut r_plus_1 = FR_MODULUS;
+                r_plus_1[0] += 1;
+                let mut bytes = [0u8; 32];
+                encode_limbs(r_plus_1, &mut bytes);
+                bytes
+            },
+        ];
+        for seed in 0..128u64 {
+            scalars.push(random_bytes(seed + 51_000_000));
+        }
+        scalars
+    }
+
+    #[cfg(all(feature = "std", not(target_os = "zkvm")))]
+    fn cached_products_match<const ADX: bool>(point: &G1Affine) {
+        let encoded = ark_encode(point);
+        for (i, scalar) in boundary_and_random_scalars().iter().enumerate() {
+            let k = Fr::from_be_bytes_mod_order(scalar);
+            assert_eq!(
+                fast::g1_mul::<ADX>(&encoded, scalar).unwrap(),
+                ark_encode(&(*point * k).into_affine()),
+                "ADX={ADX} scalar #{i}"
+            );
+        }
+        assert!(fast::is_cached(&encoded));
+    }
+
+    #[cfg(all(feature = "std", not(target_os = "zkvm")))]
+    #[test]
+    fn generator_table_and_cached_points_match_reference() {
+        let g = G1Affine::generator();
+        assert_eq!(ark_encode(&g), fast::GENERATOR_BYTES);
+        for (i, scalar) in boundary_and_random_scalars().iter().enumerate() {
+            let k = Fr::from_be_bytes_mod_order(scalar);
+            let expected = ark_encode(&(g * k).into_affine());
+            assert_eq!(
+                fast::g1_mul::<false>(&fast::GENERATOR_BYTES, scalar).unwrap(),
+                expected,
+                "generator portable #{i}"
+            );
+            if fields::adx_supported() {
+                assert_eq!(
+                    fast::g1_mul::<true>(&fast::GENERATOR_BYTES, scalar).unwrap(),
+                    expected,
+                    "generator adx #{i}"
+                );
+            }
+        }
+
+        let long = random_bytes(52_000_000);
+        let long_again = random_bytes(52_000_001);
+        let mut seven = [0u8; 32];
+        seven[31] = 7;
+        let product = |point: &G1Affine, scalar: &[u8; 32]| {
+            ark_encode(&(*point * Fr::from_be_bytes_mod_order(scalar)).into_affine())
+        };
+
+        for seed in 0..24u64 {
+            let point = random_point(seed + 53_000_000);
+            let encoded = ark_encode(&point);
+            if !fast::is_cached(&encoded) {
+                assert_eq!(g1_mul(&encoded, &seven).unwrap(), product(&point, &seven));
+                assert!(!fast::is_cached(&encoded), "point #{seed}");
+            }
+            assert_eq!(g1_mul(&encoded, &long).unwrap(), product(&point, &long));
+            assert!(fast::is_cached(&encoded), "point #{seed}");
+            assert_eq!(
+                g1_mul(&encoded, &long_again).unwrap(),
+                product(&point, &long_again)
+            );
+            assert_eq!(g1_mul(&encoded, &seven).unwrap(), product(&point, &seven));
+            assert_eq!(g1_mul(&encoded, &[0u8; 32]).unwrap(), [0u8; 64]);
+        }
+
+        cached_products_match::<false>(&random_point(54_000_000));
+        if fields::adx_supported() {
+            cached_products_match::<true>(&random_point(54_000_000));
+            cached_products_match::<true>(&random_point(54_000_001));
+            cached_products_match::<false>(&random_point(54_000_001));
+        }
+
+        // Two points sharing a cache slot evict each other without corrupting results.
+        let first = random_point(55_000_000);
+        let first_encoded = ark_encode(&first);
+        let slot = fast::slot_of(&first_encoded);
+        let second = (1..10_000u64)
+            .map(|seed| random_point(seed + 55_000_000))
+            .find(|candidate| {
+                let encoded = ark_encode(candidate);
+                encoded != first_encoded && fast::slot_of(&encoded) == slot
+            })
+            .expect("a point sharing the slot");
+        let second_encoded = ark_encode(&second);
+        assert_eq!(
+            g1_mul(&first_encoded, &long).unwrap(),
+            product(&first, &long)
+        );
+        assert!(fast::is_cached(&first_encoded));
+        assert_eq!(
+            g1_mul(&second_encoded, &long).unwrap(),
+            product(&second, &long)
+        );
+        assert!(fast::is_cached(&second_encoded));
+        assert!(!fast::is_cached(&first_encoded));
+        assert_eq!(
+            g1_mul(&first_encoded, &long_again).unwrap(),
+            product(&first, &long_again)
+        );
+        assert!(fast::is_cached(&first_encoded));
+        assert!(!fast::is_cached(&second_encoded));
+
+        // Invalid points and infinity are never cached.
+        let mut off_curve = [0u8; 64];
+        off_curve[31] = 1;
+        off_curve[63] = 1;
+        let mut past_modulus = [0xffu8; 64];
+        past_modulus[32..].copy_from_slice(&[0u8; 32]);
+        for _ in 0..2 {
+            assert!(g1_mul(&off_curve, &long).is_err());
+            assert!(g1_mul(&off_curve, &[0u8; 32]).is_err());
+            assert!(g1_mul(&past_modulus, &long).is_err());
+            assert_eq!(g1_mul(&[0u8; 64], &long).unwrap(), [0u8; 64]);
+        }
+        assert!(!fast::is_cached(&off_curve));
+        assert!(!fast::is_cached(&past_modulus));
+        assert!(!fast::is_cached(&[0u8; 64]));
     }
 }

@@ -378,6 +378,7 @@ pub const IDENTITY_DYNAMIC_BASE: u64 = 3;
 
 pub const MODEXP_STATIC_COST: u64 = 200;
 pub const MODEXP_DYNAMIC_QUOTIENT: u64 = 3;
+pub const MODEXP_DYNAMIC_QUOTIENT_BYZANTIUM: u64 = 20;
 pub const MODEXP_EXPONENT_FACTOR: u64 = 8;
 
 pub const MODEXP_STATIC_COST_OSAKA: u64 = 500;
@@ -385,10 +386,16 @@ pub const MODEXP_DYNAMIC_QUOTIENT_OSAKA: u64 = 1;
 pub const MODEXP_EXPONENT_FACTOR_OSAKA: u64 = 16;
 
 pub const ECADD_COST: u64 = 150;
+pub const ECADD_COST_BYZANTIUM: u64 = 500;
 pub const ECMUL_COST: u64 = 6000;
+pub const ECMUL_COST_BYZANTIUM: u64 = 40000;
 
 pub const ECPAIRING_BASE_COST: u64 = 45000;
 pub const ECPAIRING_GROUP_COST: u64 = 34000;
+pub const ECPAIRING_BASE_COST_BYZANTIUM: u64 = 100000;
+pub const ECPAIRING_GROUP_COST_BYZANTIUM: u64 = 80000;
+/// A non-zero calldata byte before EIP-2028 (Istanbul).
+pub const CALLDATA_COST_NON_ZERO_BYTE_BEFORE_ISTANBUL: u64 = 68;
 
 pub const POINT_EVALUATION_COST: u64 = 50000;
 
@@ -479,7 +486,7 @@ pub fn returndatacopy(
     )
 }
 
-fn copy_behavior(
+pub(crate) fn copy_behavior(
     new_memory_size: usize,
     current_memory_size: usize,
     size: usize,
@@ -821,6 +828,18 @@ pub fn tx_calldata(calldata: &[u8]) -> Result<u64, VMError> {
         .ok_or(OutOfGas)?;
 
     non_zero_cost.checked_add(zero_cost).ok_or(OutOfGas.into())
+}
+
+/// The calldata price before EIP-2028 (Istanbul): 4 gas per zero byte, 68 per other.
+pub fn tx_calldata_before_istanbul(calldata: &[u8]) -> Result<u64, VMError> {
+    let len = u64::try_from(calldata.len()).map_err(|_| InternalError::TypeConversion)?;
+    let non_zero_bytes = u64::try_from(calldata.iter().filter(|&&byte| byte != 0).count())
+        .map_err(|_| InternalError::TypeConversion)?;
+    let zero_bytes = len.saturating_sub(non_zero_bytes);
+    non_zero_bytes
+        .checked_mul(CALLDATA_COST_NON_ZERO_BYTE_BEFORE_ISTANBUL)
+        .and_then(|cost| cost.checked_add(zero_bytes.checked_mul(CALLDATA_COST_ZERO_BYTE)?))
+        .ok_or(OutOfGas.into())
 }
 
 /// Returns the total byte-size of an access list:
@@ -1225,6 +1244,54 @@ fn precompile(data_size: usize, static_cost: u64, dynamic_base: u64) -> Result<u
     let dynamic_gas = dynamic_base.checked_mul(data_word_cost).ok_or(OutOfGas)?;
 
     static_gas.checked_add(dynamic_gas).ok_or(OutOfGas.into())
+}
+
+pub fn modexp_eip198(
+    exponent_head_significant_bits: u64,
+    base_size: usize,
+    exponent_size: usize,
+    modulus_size: usize,
+) -> Result<u64, VMError> {
+    let max_length = u128::try_from(base_size.max(modulus_size))
+        .map_err(|_| PrecompileError::ParsingInputError)?;
+    let exponent_size =
+        u128::try_from(exponent_size).map_err(|_| PrecompileError::ParsingInputError)?;
+    let square = max_length.checked_pow(2).ok_or(OutOfGas)?;
+    let (divisor, linear, offset) = if max_length <= 64 {
+        (1, 0, 0)
+    } else if max_length <= 1024 {
+        (4, 96, 3072)
+    } else {
+        (16, 480, 199_680)
+    };
+    let complexity = square
+        .checked_div(divisor)
+        .and_then(|part| part.checked_add(max_length.checked_mul(linear)?))
+        .and_then(|part| part.checked_sub(offset))
+        .ok_or(OutOfGas)?;
+    let head_bits = u128::from(exponent_head_significant_bits.saturating_sub(1));
+    let iterations = match exponent_size.checked_sub(32) {
+        None => head_bits,
+        Some(extra_bytes) => extra_bytes
+            .checked_mul(8)
+            .and_then(|bits| bits.checked_add(head_bits))
+            .ok_or(OutOfGas)?,
+    }
+    .max(1);
+    let cost = complexity
+        .checked_mul(iterations)
+        .and_then(|cost| cost.checked_div(u128::from(MODEXP_DYNAMIC_QUOTIENT_BYZANTIUM)))
+        .ok_or(OutOfGas)?;
+    u64::try_from(cost).map_err(|_| OutOfGas.into())
+}
+
+/// The `ECPAIRING` price of EIP-197, from Byzantium until EIP-1108 (Istanbul).
+pub fn ecpairing_byzantium(groups_number: usize) -> Result<u64, VMError> {
+    let groups_number = u64::try_from(groups_number).map_err(|_| InternalError::TypeConversion)?;
+    groups_number
+        .checked_mul(ECPAIRING_GROUP_COST_BYZANTIUM)
+        .and_then(|cost| cost.checked_add(ECPAIRING_BASE_COST_BYZANTIUM))
+        .ok_or(OutOfGas.into())
 }
 
 pub fn ecpairing(groups_number: usize) -> Result<u64, VMError> {

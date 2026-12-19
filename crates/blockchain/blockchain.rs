@@ -48,6 +48,7 @@ pub mod error;
 pub mod flat_state_cache;
 pub mod fork_choice;
 mod glamsterdam;
+pub mod history;
 pub mod mempool;
 pub mod payload;
 pub mod prewarm;
@@ -69,7 +70,8 @@ use constants::{AMSTERDAM_MAX_INITCODE_SIZE, MAX_INITCODE_SIZE, POST_OSAKA_GAS_L
 use error::MempoolError;
 use error::{ChainError, InvalidBlockError};
 use ethrex_common::constants::{
-    EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH, MIN_BASE_FEE_PER_BLOB_GAS, TX_MAX_TOTAL_GAS_LIMIT_AMSTERDAM,
+    DEFAULT_OMMERS_HASH, EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH, MIN_BASE_FEE_PER_BLOB_GAS,
+    TX_MAX_TOTAL_GAS_LIMIT_AMSTERDAM,
 };
 
 // Re-export stateless validation functions for backwards compatibility
@@ -111,7 +113,8 @@ use ethrex_rlp::decode::RLPDecode;
 use ethrex_rlp::encode::RLPEncode;
 use ethrex_storage::{
     AccountUpdatesList, CapacityReliefOutcome, DB_COMMIT_THRESHOLD, InlineMerkleV2CapacityRelief,
-    Store, TrieReadContext, UpdateBatch, error::StoreError, hash_address, hash_key,
+    IntermediateStateRoots, Store, TrieReadContext, UpdateBatch, error::StoreError, hash_address,
+    hash_key,
 };
 use ethrex_trie::node::{BranchNode, ExtensionNode, LeafNode};
 use ethrex_trie::{Nibbles, Node, NodeRef, Trie, TrieError, TrieLogger, TrieNode};
@@ -1863,6 +1866,7 @@ type BlockExecutionPipelineResult = (
     u64,                         // merkleizer thread PendingTrieRoots wait (microseconds)
     Option<InternalBlockStateChanges>, // changes for the flat state cache, once the block is stored
     DeferredPipelineTeardown,    // deferred warmer join + cache/snapshot teardown
+    Option<ethrex_storage::archive::ArchiveCommitLayer>, // private v6 archive diff staged only on accept
 );
 
 type AddBlockPipelineInnerResult = (
@@ -2129,6 +2133,7 @@ type MerkleCoordOutput = Result<
         Vec<(H256, H256)>,
         Vec<(Address, H256)>,
         Vec<Arc<FrozenAccountUpdateBatch>>,
+        Option<ethrex_storage::archive::ArchiveCommitLayer>,
         usize,
         Instant,
         Instant,
@@ -2208,6 +2213,7 @@ fn run_merkle_coord_job(job: MerkleCoordJob) -> MerkleCoordOutput {
             storage_roots,
             prior_storage_roots,
             flat_write_batches,
+            v6_archive_layer,
         ) = match work {
             MerkleCoordWork::SynthesizedBal { prepared } => {
                 if storage.is_inline_merkle_v2() {
@@ -2232,7 +2238,7 @@ fn run_merkle_coord_job(job: MerkleCoordJob) -> MerkleCoordOutput {
                     #[cfg(test)]
                     None,
                 )?;
-                (list, None, storage_roots, Vec::new(), Vec::new())
+                (list, None, storage_roots, Vec::new(), Vec::new(), None)
             }
             MerkleCoordWork::Streaming {
                 rx,
@@ -2268,26 +2274,28 @@ fn run_merkle_coord_job(job: MerkleCoordJob) -> MerkleCoordOutput {
                 collect_witness,
             } => {
                 let merkle_pool = Blockchain::resolve_merkle_pool(merkle_pool.as_ref());
-                Blockchain::run_merkleization_with_handoff(
-                    &storage,
-                    merkle_pool.as_ref(),
-                    account_trie_cold_streak.as_ref(),
-                    rx,
-                    parent_state_root,
-                    Some(parent_trie_ctx),
-                    streaming_trie_handoff,
-                    &signals.queue_length,
-                    &mut max_queue_length,
-                    collect_witness,
-                    &signals.warming_done,
-                    flat_state_active,
-                    block_cache.as_ref(),
-                    cache_commit_gen,
-                    #[cfg(test)]
-                    None,
-                    #[cfg(test)]
-                    None,
-                )?
+                let (list, witness, sroots, prior_sroots, fwb) =
+                    Blockchain::run_merkleization_with_handoff(
+                        &storage,
+                        merkle_pool.as_ref(),
+                        account_trie_cold_streak.as_ref(),
+                        rx,
+                        parent_state_root,
+                        Some(parent_trie_ctx),
+                        streaming_trie_handoff,
+                        &signals.queue_length,
+                        &mut max_queue_length,
+                        collect_witness,
+                        &signals.warming_done,
+                        flat_state_active,
+                        block_cache.as_ref(),
+                        cache_commit_gen,
+                        #[cfg(test)]
+                        None,
+                        #[cfg(test)]
+                        None,
+                    )?;
+                (list, witness, sroots, prior_sroots, fwb, None)
             }
         };
         let merkle_end_instant = Instant::now();
@@ -2300,6 +2308,7 @@ fn run_merkle_coord_job(job: MerkleCoordJob) -> MerkleCoordOutput {
             storage_roots,
             prior_storage_roots,
             flat_write_batches,
+            v6_archive_layer,
             max_queue_length,
             merkle_start_instant,
             merkle_end_instant,
@@ -2680,12 +2689,19 @@ pub struct PayloadTelemetry {
 const TAIL_SAMPLE_THRESHOLD_MS: f64 = 50.0;
 /// Block executor queue wait threshold (ms) above which a block is always sampled.
 const QUEUE_WAIT_SAMPLE_THRESHOLD_MS: f64 = 5.0;
-/// Deterministic block-number stride for periodic correlation sampling so candidate and
-/// control nodes sample the exact same blocks for matched-block comparison.
+/// Deterministic block-number stride for periodic correlation sampling on live `engine_newPayload`
+/// traffic so candidate and control nodes sample the exact same blocks for matched-block comparison.
 const CORRELATION_SAMPLE_STRIDE: u64 = 16;
+/// Deterministic block-number stride for periodic correlation sampling during historical pipeline
+/// sync, preventing multi-gigabyte INFO log growth while retaining matched-block telemetry.
+const PIPELINE_CORRELATION_SAMPLE_STRIDE: u64 = 1024;
+/// Minimum persist-worker backlog depth that triggers a `persist_backlog` sample during historical
+/// pipeline sync (where backlog=1..2 is normal healthy overlap with the background persist worker).
+const PIPELINE_PERSIST_BACKLOG_SAMPLE_THRESHOLD: usize = 8;
 
 #[inline]
 fn correlation_sample_reason(
+    source: ethrex_metrics::ImportSource,
     block_number: u64,
     gas_used: u64,
     total_ms: f64,
@@ -2695,6 +2711,18 @@ fn correlation_sample_reason(
 ) -> Option<&'static str> {
     if total_ms >= TAIL_SAMPLE_THRESHOLD_MS {
         Some("tail")
+    } else if matches!(source, ethrex_metrics::ImportSource::Pipeline) {
+        if persist_backlog.is_some_and(|b| b > PIPELINE_PERSIST_BACKLOG_SAMPLE_THRESHOLD)
+            || trie_root_wait_ms >= QUEUE_WAIT_SAMPLE_THRESHOLD_MS
+        {
+            Some("persist_backlog")
+        } else if queue_wait_ms.is_some_and(|ms| ms >= QUEUE_WAIT_SAMPLE_THRESHOLD_MS) {
+            Some("queue_wait")
+        } else if block_number.is_multiple_of(PIPELINE_CORRELATION_SAMPLE_STRIDE) {
+            Some("periodic")
+        } else {
+            None
+        }
     } else if persist_backlog.is_some_and(|b| b > 0) || trie_root_wait_ms > 0.0 {
         Some("persist_backlog")
     } else if queue_wait_ms.is_some_and(|ms| ms >= QUEUE_WAIT_SAMPLE_THRESHOLD_MS) {
@@ -4527,7 +4555,7 @@ fn log_batch_progress(batch_size: u32, current_block: u32) {
     if progress_needed {
         PERCENT_MARKS.iter().for_each(|mark| {
             if (batch_size * mark) / 100 == current_block {
-                info!("[SYNCING] {mark}% of batch processed");
+                ::tracing::debug!("[SYNCING] {mark}% of batch processed");
             }
         });
     }
@@ -5157,7 +5185,7 @@ impl Blockchain {
         // If `regenerate_head_state` replayed 0 blocks, adopt the verified durable head
         // synchronously (pure in-memory) so background refill only ever uses `try_view_at`
         // without moving the tip.
-        let head_fork = chain_config.fork(head_header.timestamp);
+        let head_fork = chain_config.fork_for_header(&head_header);
         let _ = self
             .flat_state
             .init_tip_if_empty(head_header.hash(), head_fork);
@@ -5540,6 +5568,10 @@ impl Blockchain {
                 "a block whose header was built from its body does not match that header"
             ),
         }
+        let block_fork = chain_config.fork_for_header(&block.header);
+        if block_fork < Fork::Paris {
+            self.validate_ommer_ancestry(block, parent_header, &chain_config)?;
+        }
         // Everything the pipeline drives from a supplied BAL (synthesized trie updates, the
         // storage and trie-node prefetches, the warmer, the parallel executor's indices)
         // does work in proportion to the BAL's size rather than to gas. A BAL over the
@@ -5564,7 +5596,10 @@ impl Blockchain {
         // collection uses it too: its reads are logged above the cache, where a
         // cached entry hides nothing.
         let original_store = vm.db.store.clone();
-        let block_fork = chain_config.fork(block.header.timestamp);
+        let block_fork = chain_config.fork_for_header(&block.header);
+        if block_fork < Fork::Paris {
+            prewarmed = None;
+        }
         // Keep discovery enabled even when a mempool prewarmer cache is present:
         // `warm_units_discovering` already skips every unit seeded from `prewarmed`, so only
         // unseeded private/MEV/late-arriving transactions ever run discovery passes, and they
@@ -5664,16 +5699,29 @@ impl Blockchain {
             let _ = block.body.get_transactions_with_sender(&NativeCrypto);
         }
         // Without a BAL, execution takes the warmer's result for each transaction that read
-        // nothing an earlier transaction changed. Witness collection executes every
-        // transaction itself: a result taken from the warmer was read beneath the witness
-        // log, which would miss those reads. The warmer still runs, filling the cache.
-        let warmed_owned =
-            (cfg!(feature = "rayon") && bal.is_none() && !collect_witness).then(|| {
+        // nothing an earlier transaction changed. Pre-Byzantium PoW blocks (which require per-tx
+        // intermediate receipt state roots) never reach `execute_block_pipeline` (`LegacyPow`).
+        // Witness collection executes every transaction itself: a result taken from the warmer was
+        // read beneath the witness log, which would miss those reads. The warmer still runs,
+        // filling the cache.
+        let warmed_owned = (cfg!(feature = "rayon")
+            && bal.is_none()
+            && !collect_witness
+            && block_fork >= Fork::Byzantium)
+            .then(|| {
                 Arc::new(ethrex_vm::backends::levm::WarmedTxs::new_pooled(
                     block.body.transactions.len(),
                 ))
             });
         let warmed = warmed_owned.as_deref();
+        // Keep cross-sender speculative slot forwarding disabled pre-Merge while retaining
+        // Wave-1 + Wave-2 parallel warming and canonical `holds_inner` reuse.
+        #[cfg(feature = "rayon")]
+        if let Some(warmed) = warmed
+            && block_fork < Fork::Paris
+        {
+            warmed.disable_speculative_forwarding();
+        }
         // Register parent store identity synchronously BEFORE spawning the warmer or starting
         // execution so `same_parent_store` is guaranteed true from TX 0 even without prewarm.
         #[cfg(feature = "rayon")]
@@ -6357,6 +6405,7 @@ impl Blockchain {
                 storage_roots,
                 prior_storage_roots,
                 flat_write_batches,
+                v6_archive_layer,
                 max_queue_length,
                 merkle_start_instant,
                 merkle_end_instant,
@@ -6412,6 +6461,7 @@ impl Blockchain {
             merkle_trie_wait_us,
             flat_state_changes,
             deferred_teardown,
+            v6_archive_layer,
         ))
     }
 
@@ -7761,20 +7811,6 @@ impl Blockchain {
         fee_configs: Option<&[FeeConfig]>,
         should_stop: witness::ShouldStop<'_>,
     ) -> Result<(ExecutionWitness, Vec<WitnessBlockOutput>), ChainError> {
-        if self.storage.is_inline_merkle_v2() {
-            return self.generate_v2_witness_and_outputs_for_blocks_with_fee_configs(
-                blocks,
-                fee_configs,
-                should_stop,
-            );
-        }
-        let first_block_header = &blocks
-            .first()
-            .ok_or(ChainError::WitnessGeneration(
-                "Empty block batch".to_string(),
-            ))?
-            .header;
-
         // Never execute or persist blocks stashed as unvalidated `ACCEPTED`.
         for block in blocks {
             if self
@@ -7790,11 +7826,92 @@ impl Blockchain {
                 )));
             }
         }
+        self.generate_witness_and_outputs_for_blocks_with_fee_configs_sync(
+            blocks,
+            fee_configs,
+            true,
+            should_stop,
+        )
+    }
 
-        // Get state at previous block
+    fn generate_witness_and_outputs_for_blocks_with_fee_configs_sync(
+        &self,
+        blocks: &[Block],
+        fee_configs: Option<&[FeeConfig]>,
+        skip_stashed_check: bool,
+        should_stop: witness::ShouldStop<'_>,
+    ) -> Result<(ExecutionWitness, Vec<WitnessBlockOutput>), ChainError> {
+        if self.storage.is_inline_merkle_v2() {
+            let first_block_header = &blocks
+                .first()
+                .ok_or_else(|| ChainError::WitnessGeneration("Empty block batch".to_string()))?
+                .header;
+            let first_parent = self
+                .storage
+                .get_block_header_by_hash(first_block_header.parent_hash)
+                .map_err(ChainError::StoreError)?
+                .ok_or(ChainError::ParentNotFound)?;
+            if !self.storage.has_archive()
+                || self
+                    .storage
+                    .has_block_state(&first_parent)
+                    .map_err(ChainError::StoreError)?
+            {
+                return self.generate_v2_witness_and_outputs_for_blocks_with_fee_configs(
+                    blocks,
+                    fee_configs,
+                    should_stop,
+                );
+            }
+            if self.storage.archive_supports_proofs() == Some(false)
+                && self
+                    .storage
+                    .has_historical_state_at(first_parent.number, first_parent.state_root)
+                    .map_err(ChainError::StoreError)?
+            {
+                return Err(ChainError::WitnessGeneration(format!(
+                    "the state of parent block {} is archived without trie nodes, so execution \
+                     witnesses cannot be generated",
+                    first_parent.number
+                )));
+            }
+            // Otherwise fall through to the trie-backed historical witness generator, which opens
+            // archived tries when a proof-capable archive holds `first_parent`, or returns
+            // `ParentStateNotFound` when no state is available.
+        }
+        let first_block_header = &blocks
+            .first()
+            .ok_or(ChainError::WitnessGeneration(
+                "Empty block batch".to_string(),
+            ))?
+            .header;
+
+        // Never execute or persist blocks stashed as unvalidated `ACCEPTED`.
+        if !skip_stashed_check {
+            for block in blocks {
+                if self
+                    .storage
+                    .try_is_block_stashed_accepted(block.hash())
+                    .map_err(ChainError::StoreError)?
+                {
+                    return Err(ChainError::WitnessGeneration(format!(
+                        "Block {} ({:#x}) is stashed as unvalidated ACCEPTED",
+                        block.header.number,
+                        block.hash()
+                    )));
+                }
+            }
+        }
+
+        // Get state at previous block (live or archived).
+        let first_parent = self
+            .storage
+            .get_block_header_by_hash(first_block_header.parent_hash)
+            .map_err(ChainError::StoreError)?
+            .ok_or(ChainError::ParentNotFound)?;
         let trie = self
             .storage
-            .state_trie(first_block_header.parent_hash)
+            .state_trie_at(first_parent.number, first_parent.state_root)
             // A failed read stays a storage error; only an absent state is missing.
             .map_err(ChainError::StoreError)?
             .ok_or(ChainError::ParentStateNotFound)?;
@@ -7843,7 +7960,7 @@ impl Blockchain {
             // will fail in the second iteration of this for loop. To ensure this
             // doesn't fail for multi-block callers starting from pre-state only,
             // we validate and store missing intermediate block states below.
-            let vm_db: DynVmDatabase = Box::new(StoreVmDatabase::new(
+            let vm_db: DynVmDatabase = Box::new(StoreVmDatabase::new_read_only(
                 self.storage.clone(),
                 parent_header.clone(),
             )?);
@@ -7935,15 +8052,43 @@ impl Blockchain {
             // Record all the storage nodes for the initial state
             for (account, acc_keys) in state_accessed.iter() {
                 // Access the account from the state trie to record the nodes used to access it
-                trie.get(&hash_address(account)).map_err(|_e| {
+                let hashed_addr = hash_address(account);
+                let account_bytes = trie.get(&hashed_addr).map_err(|_e| {
                     ChainError::WitnessGeneration("Failed to access account from trie".to_string())
                 })?;
-                // Get storage trie at before updates
+                // Get storage trie before updates (live or archived), failing closed on decode
+                // or storage-trie open errors when an existing account has non-empty storage.
                 if !acc_keys.is_empty()
-                    && let Ok(Some(storage_trie)) = self.storage.storage_trie(parent_hash, *account)
+                    && let Some(bytes) = account_bytes
                 {
+                    let account_state = AccountState::decode(&bytes).map_err(|err| {
+                        ChainError::WitnessGeneration(format!(
+                            "Failed to decode account state for {account:#x}: {err}"
+                        ))
+                    })?;
+                    let storage_trie = if account_state.storage_root == *EMPTY_TRIE_HASH {
+                        Trie::new_temp()
+                    } else {
+                        self.storage
+                            .storage_trie_at(
+                                parent_header.number,
+                                parent_header.state_root,
+                                H256::from_slice(&hashed_addr),
+                                account_state.storage_root,
+                            )
+                            .map_err(|err| {
+                                ChainError::WitnessGeneration(format!(
+                                    "Failed to open storage trie for {account:#x}: {err}"
+                                ))
+                            })?
+                            .ok_or_else(|| {
+                                ChainError::WitnessGeneration(format!(
+                                    "Missing storage trie for {account:#x} at block {}",
+                                    parent_header.number
+                                ))
+                            })?
+                    };
                     let (storage_trie_witness, storage_trie) = TrieLogger::open_trie(storage_trie);
-                    // Access all the keys
                     for storage_key in acc_keys {
                         let hashed_key = hash_key(storage_key);
                         storage_trie.get(&hashed_key).map_err(|_e| {
@@ -7952,7 +8097,6 @@ impl Blockchain {
                             )
                         })?;
                     }
-                    // Store the tries to reuse when applying account updates
                     used_storage_tries.insert(*account, (storage_trie_witness, storage_trie));
                 }
             }
@@ -8022,12 +8166,12 @@ impl Blockchain {
                     .is_some()
                     && self
                         .storage
-                        .has_state_root(block.header.state_root)
+                        .has_historical_state_at(block.header.number, block.header.state_root)
                         .map_err(ChainError::StoreError)?;
 
                 let updated_base_trie = if has_materialized_state {
                     self.storage
-                        .state_trie(block_hash)
+                        .state_trie_at(block.header.number, block.header.state_root)
                         .map_err(ChainError::StoreError)?
                         .ok_or(ChainError::ParentStateNotFound)?
                 } else {
@@ -8469,19 +8613,36 @@ impl Blockchain {
             .storage
             .get_block_by_hash_sync(block_hash)?
             .ok_or_else(|| ChainError::WitnessGeneration("Block not found".to_string()))?;
-        if self.storage.is_inline_merkle_v2() {
-            return self.build_block_witness_json_from_proofs(&block);
-        }
         let parent_header = self
             .storage
             .get_block_header_by_hash(block.header.parent_hash)?
             .ok_or(ChainError::ParentNotFound)?;
-        // One snapshot for execution and for the replay.
-        let parent_state = Arc::new(
-            self.storage
-                .unshared_state_view(parent_header.state_root)?
-                .ok_or(ChainError::ParentStateNotFound)?,
-        );
+        let build_from_archive = || -> Result<Bytes, ChainError> {
+            let (witness, _) = self.generate_witness_and_outputs_for_blocks_with_fee_configs_sync(
+                std::slice::from_ref(&block),
+                None,
+                false,
+                &|| false,
+            )?;
+            let witness =
+                ethrex_common::types::block_execution_witness::RpcExecutionWitness::try_from(
+                    witness,
+                )
+                .map_err(|e| ChainError::WitnessGeneration(e.to_string()))?;
+            Ok(witness.to_json_bytes().into())
+        };
+        if self.storage.is_inline_merkle_v2() {
+            if !self.storage.has_archive() || self.storage.has_block_state(&parent_header)? {
+                return self.build_block_witness_json_from_proofs(&block);
+            }
+            return build_from_archive();
+        }
+        // One snapshot for execution and for the replay; fall back to archived historical tries
+        // when live state no longer holds `parent_header`.
+        let Some(parent_state) = self.storage.unshared_state_view(parent_header.state_root)? else {
+            return build_from_archive();
+        };
+        let parent_state = Arc::new(parent_state);
         let trie_ctx = parent_state.trie_read_context();
         let vm_db: DynVmDatabase = Box::new(StoreVmDatabase::from_state_view(
             self.storage.clone(),
@@ -8602,6 +8763,7 @@ impl Blockchain {
             Vec<(H256, H256)>,
             Vec<(Address, H256)>,
             Vec<Arc<FrozenAccountUpdateBatch>>,
+            Option<ethrex_storage::archive::ArchiveCommitLayer>,
         ),
         StoreError,
     > {
@@ -8652,8 +8814,9 @@ impl Blockchain {
         } else {
             Vec::with_capacity(256)
         };
+        let collect_merged_updates = collect_witness || storage.has_archive();
         let mut accumulator: Option<SeededHashMap<Address, AccountUpdate>> =
-            collect_witness.then(SeededHashMap::default);
+            collect_merged_updates.then(SeededHashMap::default);
         let mut flat_write_batches: Option<Vec<Arc<FrozenAccountUpdateBatch>>> =
             report_storage_roots.then(Vec::new);
         let mut prior_storage_roots: Vec<(Address, H256)> = Vec::new();
@@ -8769,12 +8932,43 @@ impl Blockchain {
         coord_pin.sync(false);
 
         // Pure-memory pre-finalization (materializing `FlatBlockUpdate` and freeing per-session
-        // hash caches) runs BEFORE `v2_commit_gate` so it overlaps Core-0 post-tx validation
-        // (`receipts_hasher.finish()`, `finish_all_requests_levm`, header checks) without
-        // publishing or mutating any database state.
-        if let Some(session) = v2_session.as_mut() {
-            session.prepare_finish();
-        }
+        // hash caches) and read-only reverse-diff capture run BEFORE `v2_commit_gate` so both
+        // overlap Core-0 post-tx validation (`receipts_hasher.finish()`, `finish_all_requests_levm`,
+        // header checks) without publishing or mutating any database state.
+        let merged_updates_vec: Option<Vec<AccountUpdate>> =
+            accumulator.map(|acc| acc.into_values().collect());
+        let prebuilt_v6_archive_layer = if storage.has_archive() {
+            let updates_slice: &[AccountUpdate] = merged_updates_vec.as_deref().unwrap_or(&[]);
+            let parent_view = parent_trie_ctx.read_view();
+            if let Some(session) = v2_session.as_mut() {
+                let (_, archive_res) = rayon::join(
+                    || session.prepare_finish(),
+                    || {
+                        storage.build_v6_archive_block_with_view(
+                            block_number,
+                            block_hash,
+                            parent_state_root,
+                            updates_slice,
+                            parent_view,
+                        )
+                    },
+                );
+                Some(archive_res)
+            } else {
+                Some(storage.build_v6_archive_block_with_view(
+                    block_number,
+                    block_hash,
+                    parent_state_root,
+                    updates_slice,
+                    parent_view,
+                ))
+            }
+        } else {
+            if let Some(session) = v2_session.as_mut() {
+                session.prepare_finish();
+            }
+            None
+        };
 
         // Require an explicit completion signal before committing. If execution or post-execution
         // validation failed or panicked, drop the session WITHOUT publishing partial state.
@@ -8783,6 +8977,7 @@ impl Blockchain {
                 Ok(true) => {}
                 Ok(false) | Err(_) => {
                     drop(v2_session);
+                    drop(prebuilt_v6_archive_layer);
                     v2_aborted_by_gate.store(true, Ordering::Release);
                     return Err(StoreError::Custom(
                         "aborted v2 merkleization: block execution or validation failed"
@@ -8792,30 +8987,41 @@ impl Blockchain {
             }
         }
 
-        let (state_trie_hash, storage_roots, _dirty_buckets) = if let Some(session) = v2_session {
-            session.finish()?
+        let v6_archive_layer = match prebuilt_v6_archive_layer {
+            Some(res) => res?,
+            None => None,
+        };
+        let (v6_archive_layer, (state_trie_hash, storage_roots, _dirty_buckets)) = if let Some(
+            session,
+        ) = v2_session
+        {
+            (v6_archive_layer, session.finish()?)
         } else {
             // Competing sibling extending a non-head ancestor in the rollback window: compute the
             // exact Yellow Paper state root via non-publishing `begin_branch` so the currently
             // active canonical branch stays live for RPC & payload building until FCU selects this
             // fork!
             let state_root = storage
-                .preview_flat_v2_state_root(
-                    parent_block_number,
-                    parent_block_hash,
-                    parent_state_root,
-                    &all_updates,
-                )?
-                .ok_or_else(|| {
-                    StoreError::Custom(format!(
-                        "parent state unavailable for non-publishing v2 competing branch preview at block {parent_block_number} ({parent_block_hash})"
-                    ))
-                })?;
-            (state_root, Vec::new(), 0usize)
+                    .preview_flat_v2_state_root(
+                        parent_block_number,
+                        parent_block_hash,
+                        parent_state_root,
+                        &all_updates,
+                    )?
+                    .ok_or_else(|| {
+                        StoreError::Custom(format!(
+                            "parent state unavailable for non-publishing v2 competing branch preview at block {parent_block_number} ({parent_block_hash})"
+                        ))
+                    })?;
+            (v6_archive_layer, (state_root, Vec::new(), 0usize))
         };
 
         let code_updates: Vec<(H256, Code)> = latest_code_by_account.into_values().collect();
-        let streaming_witness = accumulator.map(|acc| acc.into_values().collect());
+        let streaming_witness = if collect_witness {
+            merged_updates_vec
+        } else {
+            None
+        };
         let list = AccountUpdatesList {
             state_trie_hash,
             state_updates: Vec::new(),
@@ -8829,6 +9035,7 @@ impl Blockchain {
             storage_roots,
             prior_storage_roots,
             flat_write_batches.unwrap_or_default(),
+            v6_archive_layer,
         ))
     }
 
@@ -9160,6 +9367,19 @@ impl Blockchain {
             committed: None,
             disarmed: false,
         };
+        let v6_archive_layer = if self.storage.is_inline_merkle_v2()
+            && self.storage.has_archive()
+            && let Some((_, _, parent_state_root)) = parent_block_id
+        {
+            self.storage.build_v6_archive_block(
+                block_number,
+                block_hash,
+                parent_state_root,
+                account_updates,
+            )?
+        } else {
+            None
+        };
         let applied = self
             .storage
             .apply_account_updates_for_block_with_generation(
@@ -9199,6 +9419,9 @@ impl Blockchain {
             return Err(ChainError::ParentStateNotFound);
         }
         self.store_block(block, account_updates_list, execution_result)?;
+        if let Some(layer) = v6_archive_layer {
+            self.storage.stage_v6_archive_layer(layer);
+        }
         guard.disarmed = true;
         Ok(None)
     }
@@ -9399,7 +9622,52 @@ impl Blockchain {
                     )))
                 })?;
             normalize_legacy_withdrawals(&block.header, &mut block.body);
-            let (_exec_res, updates) = self.execute_block(&block).map_err(map_replay_err)?;
+            let chain_config = self.storage.get_chain_config();
+            let updates = if chain_config.fork_for_header(&hdr) < Fork::Byzantium
+                && !block.body.transactions.is_empty()
+            {
+                let vm_db = StoreVmDatabase::new(self.storage.clone(), prev.clone())
+                    .map_err(|e| map_replay_err(e.into()))?;
+                let mut vm = self.new_evm(vm_db).map_err(|e| map_replay_err(e.into()))?;
+                let mut state_roots = IntermediateStateRoots::new_for_parent_hash(
+                    &self.storage,
+                    prev.number,
+                    hdr.parent_hash,
+                    prev.state_root,
+                )?
+                .ok_or(ChainError::ParentStateNotFound)
+                .map_err(map_replay_err)?;
+                let (exec_res, _) = vm
+                    .execute_block_with_state_roots(&block, &mut |u| {
+                        state_roots
+                            .apply(u)
+                            .map_err(|e| EvmError::DB(e.to_string()))
+                    })
+                    .map_err(|e| map_replay_err(e.into()))?;
+                validate_gas_used(exec_res.block_gas_used, &block.header)
+                    .map_err(|e| map_replay_err(e.into()))?;
+                validate_receipts_root_and_logs_bloom(
+                    &block.header,
+                    &exec_res.receipts,
+                    &NativeCrypto,
+                )
+                .map_err(|e| map_replay_err(e.into()))?;
+                vm.get_state_transitions()
+                    .map_err(|e| map_replay_err(e.into()))?
+            } else {
+                let (_exec_res, updates) = self.execute_block(&block).map_err(map_replay_err)?;
+                updates
+            };
+            let v6_archive_layer = if self.storage.has_archive() {
+                self.storage.build_v6_archive_block(
+                    hdr.number,
+                    hdr_hash,
+                    prev.state_root,
+                    &updates,
+                )?
+            } else {
+                None
+            };
             let (computed_root, _, _) = self.storage.commit_flat_v2_block(
                 prev.number,
                 prev.hash(),
@@ -9420,7 +9688,248 @@ impl Blockchain {
                     hdr.number, hdr.state_root
                 ))));
             }
+            if let Some(layer) = v6_archive_layer {
+                self.storage.stage_v6_archive_layer(layer);
+            }
             prev = hdr;
+        }
+        Ok(())
+    }
+
+    /// Validates, executes, and merkleizes a pre-Merge proof-of-work block.
+    ///
+    /// Supports both legacy RocksDB (`IntermediateStateRoots::LegacyTrie` / `apply_account_updates_batch`)
+    /// and Format v2/v6 inline-Merkle (`IntermediateStateRoots::InlineMerkleV2` + `record_v6_archive_block`
+    /// + `commit_flat_v2_block` / `preview_flat_v2_state_root`).
+    fn execute_proof_of_work_block(
+        &self,
+        block: &Block,
+        parent_header: &BlockHeader,
+        body_check: BodyCheck,
+        v2_expected_generation: Option<u64>,
+        v2_head_matches_parent: bool,
+    ) -> Result<
+        (
+            BlockExecutionResult,
+            AccountUpdatesList,
+            Vec<AccountUpdate>,
+            Option<ethrex_storage::archive::ArchiveCommitLayer>,
+        ),
+        ChainError,
+    > {
+        let chain_config = self.storage.get_chain_config();
+        validate_block_pre_execution(block, parent_header, &chain_config, ELASTICITY_MULTIPLIER)?;
+        self.validate_l1_transaction_types(block)?;
+        match body_check {
+            BodyCheck::Verify => validate_block_body(&block.header, &block.body, &NativeCrypto)
+                .map_err(|e| ChainError::InvalidBlock(InvalidBlockError::InvalidBody(e)))?,
+            BodyCheck::DerivedFromBody => debug_assert!(
+                validate_block_body(&block.header, &block.body, &NativeCrypto).is_ok(),
+                "a block whose header was built from its body does not match that header"
+            ),
+        }
+        self.validate_ommer_ancestry(block, parent_header, &chain_config)?;
+
+        let vm_db = StoreVmDatabase::new(self.storage.clone(), parent_header.clone())?;
+        let mut vm = self.new_evm(vm_db)?;
+        let mut state_roots = if chain_config.fork_for_header(&block.header) < Fork::Byzantium
+            && !block.body.transactions.is_empty()
+        {
+            Some(
+                IntermediateStateRoots::new_for_parent_hash(
+                    &self.storage,
+                    parent_header.number,
+                    block.header.parent_hash,
+                    parent_header.state_root,
+                )?
+                .ok_or(ChainError::ParentStateNotFound)?,
+            )
+        } else {
+            None
+        };
+        let (execution_result, _) = match state_roots.as_mut() {
+            Some(state_roots) => vm.execute_block_with_state_roots(block, &mut |updates| {
+                state_roots
+                    .apply(updates)
+                    .map_err(|e| EvmError::DB(e.to_string()))
+            })?,
+            None => vm.execute_block(block)?,
+        };
+        let account_updates = vm.get_state_transitions()?;
+
+        if let Err(e) = validate_gas_used(execution_result.block_gas_used, &block.header) {
+            ethrex_vm::log_gas_used_mismatch(
+                &execution_result.tx_gas_breakdowns,
+                block.header.number,
+                execution_result.block_gas_used,
+                block.header.gas_used,
+            );
+            return Err(e.into());
+        }
+        validate_receipts_root_and_logs_bloom(
+            &block.header,
+            &execution_result.receipts,
+            &NativeCrypto,
+        )?;
+
+        let mut v6_archive_layer = None;
+        let account_updates_list = if self.storage.is_inline_merkle_v2() {
+            let block_hash = block.hash();
+            if self.storage.has_archive() {
+                v6_archive_layer = self.storage.build_v6_archive_block(
+                    block.header.number,
+                    block_hash,
+                    parent_header.state_root,
+                    &account_updates,
+                )?;
+            }
+            let state_trie_hash = if v2_head_matches_parent {
+                let (root, _, _) = self.storage.commit_flat_v2_block(
+                    parent_header.number,
+                    block.header.parent_hash,
+                    parent_header.state_root,
+                    block.header.number,
+                    block_hash,
+                    v2_expected_generation,
+                    &account_updates,
+                )?;
+                root
+            } else {
+                self.storage
+                    .preview_flat_v2_state_root(
+                        parent_header.number,
+                        block.header.parent_hash,
+                        parent_header.state_root,
+                        &account_updates,
+                    )?
+                    .ok_or(ChainError::ParentStateNotFound)?
+            };
+            AccountUpdatesList {
+                state_trie_hash,
+                state_updates: Vec::new(),
+                storage_updates: Vec::new(),
+                code_updates: code_updates_of(&account_updates),
+                wiped_storages: Vec::new(),
+            }
+        } else {
+            match state_roots {
+                Some(mut state_roots)
+                    if chain_config.dao_fork_block != Some(block.header.number) =>
+                {
+                    state_roots.apply(&reward_updates(block, &account_updates))?;
+                    state_roots.finish(code_updates_of(&account_updates))?
+                }
+                _ => self
+                    .storage
+                    .apply_account_updates_batch(block.header.parent_hash, &account_updates)?
+                    .ok_or(ChainError::ParentStateNotFound)?,
+            }
+        };
+        Ok((
+            execution_result,
+            account_updates_list,
+            account_updates,
+            v6_archive_layer,
+        ))
+    }
+
+    fn validate_ommer_ancestry(
+        &self,
+        block: &Block,
+        parent_header: &BlockHeader,
+        chain_config: &ethrex_common::types::ChainConfig,
+    ) -> Result<(), ChainError> {
+        self.validate_ommer_ancestry_with_recent(block, parent_header, chain_config, &[])
+    }
+
+    fn validate_ommer_ancestry_with_recent(
+        &self,
+        block: &Block,
+        parent_header: &BlockHeader,
+        chain_config: &ethrex_common::types::ChainConfig,
+        recent: &[(BlockHeader, Vec<H256>)],
+    ) -> Result<(), ChainError> {
+        const MAX_OMMER_DEPTH: u64 = 6;
+        if block.body.ommers.is_empty() {
+            return Ok(());
+        }
+        let invalid =
+            |reason: &str| ChainError::InvalidBlock(InvalidBlockError::InvalidOmmer(reason.into()));
+
+        let mut ancestors = vec![parent_header.clone()];
+        while ancestors.len() <= MAX_OMMER_DEPTH as usize {
+            let Some(oldest) = ancestors.last() else {
+                break;
+            };
+            if oldest.number == 0 {
+                break;
+            }
+            let parent_hash = oldest.parent_hash;
+            let header = match recent.iter().rev().find(|(h, _)| h.hash() == parent_hash) {
+                Some((header, _)) => header.clone(),
+                None => self
+                    .storage
+                    .get_block_header_by_hash(parent_hash)?
+                    .ok_or(ChainError::ParentNotFound)?,
+            };
+            ancestors.push(header);
+        }
+        let ancestor_hashes: FxHashSet<H256> = ancestors.iter().map(BlockHeader::hash).collect();
+        let mut included_ommers = FxHashSet::default();
+        for ancestor in &ancestors {
+            let ancestor_hash = ancestor.hash();
+            if let Some((_, ommer_hashes)) =
+                recent.iter().rev().find(|(h, _)| h.hash() == ancestor_hash)
+            {
+                included_ommers.extend(ommer_hashes.iter().copied());
+            } else if ancestor.ommers_hash == *DEFAULT_OMMERS_HASH {
+                // Empty ommer list committed by header.
+            } else if let Some(body) = self.storage.get_block_body_by_hash_sync(ancestor_hash)? {
+                included_ommers.extend(body.ommers.iter().map(BlockHeader::hash));
+            } else {
+                return Err(ChainError::Custom(format!(
+                    "the body of block {} ({ancestor_hash:#x}), an ancestor whose ommers block {} \
+                     must not include again, is missing",
+                    ancestor.number, block.header.number
+                )));
+            }
+        }
+
+        let block_hash = block.hash();
+        for ommer in &block.body.ommers {
+            if ommer.difficulty.is_zero() {
+                return Err(invalid("the ommer has no proof-of-work difficulty"));
+            }
+            if ommer.withdrawals_root.is_some() {
+                return Err(invalid("the ommer has a withdrawals root"));
+            }
+            ethrex_common::types::validate_pre_cancun_header_fields(ommer)
+                .map_err(|e| invalid(&e.to_string()))?;
+            let ommer_hash = ommer.hash();
+            if ommer_hash == block_hash || ancestor_hashes.contains(&ommer_hash) {
+                return Err(invalid("the ommer is the block or one of its ancestors"));
+            }
+            if included_ommers.contains(&ommer_hash) {
+                return Err(invalid("the ommer is already included"));
+            }
+            let age = block.header.number.saturating_sub(ommer.number);
+            if !(1..=MAX_OMMER_DEPTH).contains(&age) {
+                return Err(invalid("the ommer is not one to six generations old"));
+            }
+            if ommer.parent_hash == block.header.parent_hash {
+                return Err(invalid("the ommer is a sibling of the block"));
+            }
+            let Some(ommer_parent) = ancestors.iter().find(|h| h.hash() == ommer.parent_hash)
+            else {
+                return Err(invalid("the ommer's parent is not a recent ancestor"));
+            };
+            ethrex_common::types::validate_block_header(
+                ommer,
+                ommer_parent,
+                chain_config,
+                ELASTICITY_MULTIPLIER,
+            )
+            .map_err(|e| invalid(&e.to_string()))?;
         }
         Ok(())
     }
@@ -9430,6 +9939,25 @@ impl Blockchain {
             return self.add_block_pipeline(block, None);
         }
         let since = Instant::now();
+        let chain_config = self.storage.get_chain_config();
+        if chain_config.fork_for_header(&block.header) < Fork::Paris {
+            let parent_header = find_parent_header(&block.header, &self.storage)?;
+            let (res, account_updates_list, _, v6_archive_layer) = self
+                .execute_proof_of_work_block(
+                    &block,
+                    &parent_header,
+                    BodyCheck::Verify,
+                    None,
+                    false,
+                )?;
+            let store_res = self.store_block(block, account_updates_list, res);
+            if store_res.is_ok()
+                && let Some(layer) = v6_archive_layer
+            {
+                self.storage.stage_v6_archive_layer(layer);
+            }
+            return store_res;
+        }
         let (res, updates) = self.execute_block(&block)?;
         let executed = Instant::now();
 
@@ -9974,8 +10502,10 @@ impl Blockchain {
                 block.header.timestamp,
             );
 
-        let should_store_witness = self.options.precompute_witnesses && self.is_synced();
-        let collect_witness = should_store_witness || force_witness;
+        let block_fork = chain_config.fork_for_header(&block.header);
+        let should_store_witness =
+            block_fork >= Fork::Paris && self.options.precompute_witnesses && self.is_synced();
+        let collect_witness = block_fork >= Fork::Paris && (should_store_witness || force_witness);
         // A witness only stored for later requests is built on the witness thread once the
         // block is imported; one the caller gets back is built here.
         let background_witness =
@@ -10256,20 +10786,143 @@ impl Blockchain {
             disarmed: false,
         };
 
+        #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+        enum BlockExecutionMode {
+            LegacyPow,
+            PipelinedPow,
+            PostMerge,
+        }
+
+        if block_fork < Fork::Paris && force_witness {
+            return Err(ChainError::WitnessGeneration(
+                "pipelined execution witness generation is not supported for pre-Merge blocks; use debug_executionWitness"
+                    .to_string(),
+            ));
+        }
+
+        // Route pre-Byzantium PoW blocks (per-tx intermediate receipt state roots), L2 chains,
+        // non-inline-Merkle backends, and displaced/competing PoW branches through the sequential
+        // PoW executor. Canonical linear Byzantium..Paris L1 blocks on Format v2 inline-Merkle
+        // use the overlapped streaming pipeline (`merkle-coord` + parallel v2 Merkle workers +
+        // read-only warming, with speculative TX reuse disabled pre-Merge).
+        let execution_mode = if block_fork >= Fork::Paris {
+            BlockExecutionMode::PostMerge
+        } else if block_fork >= Fork::Byzantium
+            && matches!(self.options.r#type, BlockchainType::L1)
+            && self.storage.is_inline_merkle_v2()
+            && v2_head_matches_parent
+            && !displaced_to_parent
+        {
+            BlockExecutionMode::PipelinedPow
+        } else {
+            BlockExecutionMode::LegacyPow
+        };
+
+        if matches!(execution_mode, BlockExecutionMode::LegacyPow) {
+            let (execution_result, account_updates_list, _, v6_archive_layer) = self
+                .execute_proof_of_work_block(
+                    block,
+                    &parent_header,
+                    body_check,
+                    self.storage.is_inline_merkle_v2().then_some(v2_gen_before),
+                    v2_head_matches_parent,
+                )?;
+            if self.storage.is_inline_merkle_v2() && v2_head_matches_parent {
+                v2_rollback_guard.committed = Some((
+                    target_block_number,
+                    target_block_hash,
+                    account_updates_list.state_trie_hash,
+                ));
+                if self.storage.inline_merkle_v2_generation() != v2_gen_before
+                    || self.storage.inline_merkle_v2_head_block()
+                        != Some((
+                            target_block_number,
+                            target_block_hash,
+                            account_updates_list.state_trie_hash,
+                        ))
+                {
+                    return Err(ChainError::ParentStateNotFound);
+                }
+            }
+            if account_updates_list.state_trie_hash != block.header.state_root {
+                return Err(ChainError::InvalidBlock(
+                    InvalidBlockError::StateRootMismatch,
+                ));
+            }
+            let witness = None;
+            if displaced_to_parent
+                && !self.is_reorg_in_progress()
+                && let Some(canon_hdr) = canonical_header_before_displace
+                && self.storage.inline_merkle_v2_generation() == v2_gen_before
+            {
+                let mut restored = false;
+                if let Some((prev_num, prev_hash, prev_root)) = prev_v2_head
+                    && prev_hash != H256::zero()
+                {
+                    if self.storage.inline_merkle_v2_head_block()
+                        == Some((prev_num, prev_hash, prev_root))
+                    {
+                        restored = true;
+                    } else if let Ok(Some(prev_header)) =
+                        self.storage.get_block_header_by_hash(prev_hash)
+                        && self.reconcile_v2_state_to_block(&prev_header).is_ok()
+                    {
+                        restored = true;
+                    }
+                }
+                if !restored
+                    && !self.storage.inline_merkle_v2_has_block(
+                        canon_hdr.number,
+                        canon_hdr.hash(),
+                        canon_hdr.state_root,
+                    )
+                    && let Err(restore_err) = self.reconcile_v2_state_to_block(&canon_hdr)
+                {
+                    let canon_hash = canon_hdr.hash();
+                    v2_rollback_guard.disarm();
+                    return Err(ChainError::StoreError(StoreError::Custom(format!(
+                        "failed to restore canonical EthrexDB v2 head {} ({canon_hash:#x}) after competing PoW validation: {restore_err}",
+                        canon_hdr.number
+                    ))));
+                }
+                v2_rollback_guard.disarm();
+            }
+            let result = self.store_block_arc_with_depth_and_parent_root(
+                sized_block.into_block(),
+                account_updates_list,
+                execution_result,
+                commit_depth,
+                parent_state_root,
+            );
+            if result.is_ok() {
+                if let Some(layer) = v6_archive_layer {
+                    self.storage.stage_v6_archive_layer(layer);
+                }
+                v2_rollback_guard.disarm();
+            }
+            return Ok((
+                None,
+                witness,
+                result,
+                None,
+                PostValidCleanup { inner: None },
+            ));
+        }
+
         // Check/take a matching `PrewarmedEntry` BEFORE calling `extendable_state_view`.
         // When `(parent_hash, parent_state_root, fork)` matches, `commit_generation` is even
         // and unchanged, flat-KV generation is still valid, and `can_extend_state_root` holds,
         // reuse the prewarmer's already-pinned `Arc<StateView>` directly — skipping a throwaway
         // RocksDB snapshot + throwaway `StoreVmDatabase` on Core 0. Fall back cleanly to
         // `extendable_state_view` on any mismatch or after a v2 branch displacement.
-        let block_fork = chain_config.fork(block.header.timestamp);
         let now_unix = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let mut prewarmed = if displaced_to_parent {
-            // A block on a displaced branch starts cold, but still evicts any expired entry
-            // off-lock so an old RocksDB snapshot is not pinned across slots.
+        let mut prewarmed = if displaced_to_parent || block_fork < Fork::Paris {
+            // A block on a displaced branch or a pre-Merge pipelined PoW block starts without
+            // mempool prewarm reuse, while still evicting expired entries off-lock so stale
+            // snapshots cannot stay pinned.
             #[cfg(feature = "rayon")]
             self.prewarmed.evict_expired(now_unix, 0);
             None
@@ -10351,6 +11004,7 @@ impl Blockchain {
             merkle_trie_wait_us,
             flat_state_changes,
             mut deferred_teardown,
+            v6_archive_layer,
         ) = self.execute_block_pipeline(
             &sized_block,
             &parent_header,
@@ -10560,6 +11214,9 @@ impl Blockchain {
             parent_state_root,
         );
         if result.is_ok() {
+            if let Some(layer) = v6_archive_layer {
+                self.storage.stage_v6_archive_layer(layer);
+            }
             v2_rollback_guard.disarm();
         } else {
             deferred_teardown.finish();
@@ -10695,6 +11352,7 @@ impl Blockchain {
                         .map(|d| d.as_secs_f64() * 1000.0);
                     let persist_backlog = persist_start.map(|s| s.backlog);
                     correlation_sample_reason(
+                        source,
                         block_number,
                         gas_used,
                         timings.total_ms,
@@ -10742,7 +11400,9 @@ impl Blockchain {
                 } else {
                     None
                 };
-                Some(DeferredPerfLogs {
+                let emit_perf_logs = !matches!(source, ethrex_metrics::ImportSource::Pipeline)
+                    || correlation.is_some();
+                emit_perf_logs.then_some(DeferredPerfLogs {
                     gas_used,
                     gas_limit,
                     block_number,
@@ -11044,22 +11704,127 @@ impl Blockchain {
             blocks.len(),
         );
 
+        if blocks.len() > 1 {
+            use rayon::prelude::*;
+            let chain_config = self.storage.get_chain_config();
+            blocks.par_iter().for_each(|block| {
+                if chain_config.fork_for_header(&block.header) >= Fork::Homestead {
+                    Transaction::recover_senders_batch(&block.body.transactions, &NativeCrypto);
+                }
+            });
+        }
+
+        // Cross-block lookahead prefetch for Format v2/v6 inline-Merkle backends: pre-extract
+        // Lazy, cancellable cross-block flat-state lookahead prefetch: when executing a
+        // multi-block batch on EthrexDB, warm EthrexDB's page cache one 32-block window ahead of
+        // sequential execution without eager pre-cancellation work or overlapping tasks.
+        const LOOKAHEAD_CHUNK_BLOCKS: usize = 32;
+        let lookahead_enabled = blocks.len() > 1
+            && self.storage.is_inline_merkle_v2()
+            && !matches!(
+                std::env::var("ETHREXDB_LOOKAHEAD_PREFETCH")
+                    .ok()
+                    .as_deref()
+                    .map(str::trim),
+                Some("0" | "false" | "FALSE" | "off" | "OFF")
+            );
+        let lookahead_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        struct LookaheadCancelOnDrop(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for LookaheadCancelOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+        let _lookahead_guard = LookaheadCancelOnDrop(Arc::clone(&lookahead_cancel));
+        let mut in_flight_lookahead: Option<tokio::task::JoinHandle<()>> = None;
+        let mut next_prefetch_chunk = 0usize;
+
         let mut last_valid_hash = blocks
             .first()
             .map(|block| block.header.parent_hash)
             .unwrap_or_default();
         let blocks_len = blocks.len();
+        let total_prefetch_chunks = blocks_len.div_ceil(LOOKAHEAD_CHUNK_BLOCKS);
         let mut total_gas_used = 0u64;
         let mut transactions_count = 0usize;
         let mut last_block_number = 0u64;
         let mut last_block_gas_limit = 0u64;
         let interval = Instant::now();
 
-        for (i, block) in blocks.into_iter().enumerate() {
+        for (i, block) in blocks.iter().enumerate() {
             if cancellation_token.is_cancelled() {
                 info!("Received shutdown signal, aborting");
                 return Err((ChainError::Custom(String::from("shutdown signal")), None));
             }
+            if lookahead_enabled {
+                let target_chunk = (i / LOOKAHEAD_CHUNK_BLOCKS + 1).min(total_prefetch_chunks);
+                let ready = in_flight_lookahead
+                    .as_ref()
+                    .is_none_or(tokio::task::JoinHandle::is_finished);
+                if ready
+                    && next_prefetch_chunk <= target_chunk
+                    && next_prefetch_chunk < total_prefetch_chunks
+                    && let Some(permit) = self.storage.try_acquire_lookahead_permit()
+                {
+                    let chunk_start = (next_prefetch_chunk * LOOKAHEAD_CHUNK_BLOCKS).max(i);
+                    let chunk_end =
+                        ((next_prefetch_chunk + 1) * LOOKAHEAD_CHUNK_BLOCKS).min(blocks_len);
+                    next_prefetch_chunk += 1;
+                    if chunk_start < chunk_end {
+                        let mut seen_addrs: FxHashSet<Address> = FxHashSet::default();
+                        let mut addrs: Vec<Address> = Vec::new();
+                        let mut seen_slots: FxHashSet<(H256, H256)> = FxHashSet::default();
+                        let mut slots: Vec<(H256, H256)> = Vec::new();
+                        for blk in &blocks[chunk_start..chunk_end] {
+                            if seen_addrs.insert(blk.header.coinbase) {
+                                addrs.push(blk.header.coinbase);
+                            }
+                            if let Some(withdrawals) = blk.body.withdrawals.as_deref() {
+                                for w in withdrawals {
+                                    if seen_addrs.insert(w.address) {
+                                        addrs.push(w.address);
+                                    }
+                                }
+                            }
+                            for tx in &blk.body.transactions {
+                                if let Ok(sender) = tx.sender(&NativeCrypto)
+                                    && seen_addrs.insert(sender)
+                                {
+                                    addrs.push(sender);
+                                }
+                                if let ethrex_common::types::TxKind::Call(to) = tx.to()
+                                    && seen_addrs.insert(to)
+                                {
+                                    addrs.push(to);
+                                }
+                                for (al_addr, al_keys) in tx.access_list() {
+                                    if seen_addrs.insert(*al_addr) {
+                                        addrs.push(*al_addr);
+                                    }
+                                    if !al_keys.is_empty() {
+                                        let ah = keccak(al_addr);
+                                        for k in al_keys {
+                                            let pair = (ah, keccak(k));
+                                            if seen_slots.insert(pair) {
+                                                slots.push(pair);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if !addrs.is_empty() || !slots.is_empty() {
+                            let store = self.storage.clone();
+                            let cancel = Arc::clone(&lookahead_cancel);
+                            in_flight_lookahead = Some(tokio::task::spawn_blocking(move || {
+                                let _permit = permit;
+                                store.prefetch_flat_state_hints(&addrs, &slots, &cancel);
+                            }));
+                        }
+                    }
+                }
+            }
+            let block = Arc::clone(block);
 
             let block_hash = block.hash();
             let block_number = block.header.number;
@@ -17918,6 +18683,30 @@ pub fn latest_canonical_block_hash(storage: &Store) -> Result<H256, ChainError> 
 
 /// Searchs the header of the parent block header. If the parent header is missing,
 /// Returns a ChainError::ParentNotFound. If the storage has an error it propagates it
+fn reward_updates(block: &Block, account_updates: &[AccountUpdate]) -> Vec<AccountUpdate> {
+    let mut recipients: Vec<Address> = std::iter::once(block.header.coinbase)
+        .chain(block.body.ommers.iter().map(|ommer| ommer.coinbase))
+        .collect();
+    recipients.sort_unstable();
+    recipients.dedup();
+    account_updates
+        .iter()
+        .filter(|update| !update.removed && recipients.binary_search(&update.address).is_ok())
+        .map(|update| AccountUpdate {
+            address: update.address,
+            info: update.info.clone(),
+            ..Default::default()
+        })
+        .collect()
+}
+
+fn code_updates_of(account_updates: &[AccountUpdate]) -> Vec<(H256, Code)> {
+    account_updates
+        .iter()
+        .filter_map(|update| Some((update.info.as_ref()?.code_hash, update.code.clone()?)))
+        .collect()
+}
+
 pub fn find_parent_header(
     block_header: &BlockHeader,
     storage: &Store,
@@ -18890,7 +19679,7 @@ mod tests {
             StoreVmDatabase::new(check_store.clone(), genesis_header.clone()).expect("vm db");
         let vm = check_chain.new_evm_pooled(vm_db, None).expect("vm");
         let sized = SizedBlock::new(block.clone());
-        let (_, account_updates_list, accumulated_updates, _, _, _, _, _, _, _, _) = check_chain
+        let (_, account_updates_list, accumulated_updates, _, _, _, _, _, _, _, _, _) = check_chain
             .execute_block_pipeline(
                 &sized,
                 &genesis_header,
@@ -27321,36 +28110,61 @@ mod fcu_pool_maintenance_tests {
 
     #[test]
     fn correlation_sampling_prioritizes_tails_backlog_queue_heavy_and_periodic() {
+        use ethrex_metrics::ImportSource::{NewPayload, Pipeline};
+
         assert_eq!(
-            correlation_sample_reason(1, 10_000_000, 12.0, Some(0.2), Some(0), 0.0),
+            correlation_sample_reason(NewPayload, 1, 10_000_000, 12.0, Some(0.2), Some(0), 0.0),
             None
         );
         assert_eq!(
-            correlation_sample_reason(1, 10_000_000, 12.0, Some(0.2), None, 0.0),
+            correlation_sample_reason(NewPayload, 1, 10_000_000, 12.0, Some(0.2), None, 0.0),
             None
         );
         assert_eq!(
-            correlation_sample_reason(16, 10_000_000, 12.0, Some(0.2), Some(0), 0.0),
+            correlation_sample_reason(NewPayload, 16, 10_000_000, 12.0, Some(0.2), Some(0), 0.0),
             Some("periodic")
         );
         assert_eq!(
-            correlation_sample_reason(1, 35_000_000, 12.0, Some(0.2), Some(0), 0.0),
+            correlation_sample_reason(NewPayload, 1, 35_000_000, 12.0, Some(0.2), Some(0), 0.0),
             Some("heavy_gas")
         );
         assert_eq!(
-            correlation_sample_reason(1, 10_000_000, 12.0, Some(5.0), Some(0), 0.0),
+            correlation_sample_reason(NewPayload, 1, 10_000_000, 12.0, Some(5.0), Some(0), 0.0),
             Some("queue_wait")
         );
         assert_eq!(
-            correlation_sample_reason(1, 10_000_000, 12.0, Some(0.2), Some(1), 0.0),
+            correlation_sample_reason(NewPayload, 1, 10_000_000, 12.0, Some(0.2), Some(1), 0.0),
             Some("persist_backlog")
         );
         assert_eq!(
-            correlation_sample_reason(1, 10_000_000, 12.0, Some(0.2), None, 0.5),
+            correlation_sample_reason(NewPayload, 1, 10_000_000, 12.0, Some(0.2), None, 0.5),
             Some("persist_backlog")
         );
         assert_eq!(
-            correlation_sample_reason(1, 40_000_000, 50.0, Some(10.0), Some(2), 1.0),
+            correlation_sample_reason(NewPayload, 1, 40_000_000, 50.0, Some(10.0), Some(2), 1.0),
+            Some("tail")
+        );
+
+        // Historical pipeline sync suppresses routine backlog=1..2 and small waits while
+        // preserving real stalls, tails, and 1024-block matched-block periodic sampling.
+        assert_eq!(
+            correlation_sample_reason(Pipeline, 16, 35_000_000, 12.0, Some(0.2), Some(2), 0.5),
+            None
+        );
+        assert_eq!(
+            correlation_sample_reason(Pipeline, 1024, 10_000_000, 12.0, Some(0.2), Some(1), 0.0),
+            Some("periodic")
+        );
+        assert_eq!(
+            correlation_sample_reason(Pipeline, 1, 10_000_000, 12.0, Some(0.2), Some(9), 0.0),
+            Some("persist_backlog")
+        );
+        assert_eq!(
+            correlation_sample_reason(Pipeline, 1, 10_000_000, 12.0, Some(0.2), Some(1), 5.0),
+            Some("persist_backlog")
+        );
+        assert_eq!(
+            correlation_sample_reason(Pipeline, 1, 10_000_000, 50.0, Some(0.2), Some(1), 0.0),
             Some("tail")
         );
     }

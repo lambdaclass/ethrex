@@ -1296,6 +1296,10 @@ pub(crate) fn get_intrinsic_gas_fields(
     // 4 gas for each zero byte in the transaction data 16 gas for each non-zero byte in the transaction.
     let calldata_cost = if current_call_frame.calldata.is_empty() {
         0
+    } else if fork < Fork::Istanbul {
+        current_call_frame
+            .calldata
+            .with_slice(gas_cost::tx_calldata_before_istanbul)??
     } else {
         current_call_frame
             .calldata
@@ -1341,7 +1345,7 @@ pub(crate) fn get_intrinsic_gas_fields(
         regular_gas = regular_gas.checked_add(TX_BASE_COST).ok_or(OutOfGas)?;
 
         // Create Cost
-        if is_create {
+        if is_create && fork >= Fork::Homestead {
             // https://eips.ethereum.org/EIPS/eip-2#specification
             regular_gas = regular_gas.checked_add(CREATE_BASE_COST).ok_or(OutOfGas)?;
         }
@@ -1556,8 +1560,12 @@ pub fn intrinsic_gas_dimensions(
     let mut regular_gas: u64 = 0;
     let state_gas: u64 = 0;
 
-    // Calldata cost (EIP-2028 weighted)
-    let calldata_cost = gas_cost::tx_calldata(tx.data())?;
+    // Calldata cost (EIP-2028 weighted from Istanbul on)
+    let calldata_cost = if fork < Fork::Istanbul {
+        gas_cost::tx_calldata_before_istanbul(tx.data())?
+    } else {
+        gas_cost::tx_calldata(tx.data())?
+    };
     regular_gas = regular_gas.checked_add(calldata_cost).ok_or(OutOfGas)?;
 
     let to = tx.to();
@@ -1592,7 +1600,7 @@ pub fn intrinsic_gas_dimensions(
         // Base cost
         regular_gas = regular_gas.checked_add(TX_BASE_COST).ok_or(OutOfGas)?;
 
-        if is_create {
+        if is_create && fork >= Fork::Homestead {
             regular_gas = regular_gas.checked_add(CREATE_BASE_COST).ok_or(OutOfGas)?;
         }
     }

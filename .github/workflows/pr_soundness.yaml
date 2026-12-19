@@ -184,6 +184,9 @@ jobs:
       - name: 6-way Cross-Backend Metamorphic Equivalence (RocksDB == EthrexDB v6)
         run: make -C soundness backend-equiv
 
+      - name: Archive Metamorphic, Fault-Injection & Post-Merge RLPx Equivalence
+        run: make -C soundness archive-equiv
+
   soundness-vopr:
     name: Soundness (VOPR & sim)
     needs: detect-changes

@@ -413,10 +413,14 @@ impl Blockchain {
         reexec: u32,
         overrides: &TraceCallOverrides,
     ) -> Result<Evm, ChainError> {
-        if tx_index.is_none() && self.storage.has_state_root(block.header.state_root)? {
+        if tx_index.is_none()
+            && self
+                .storage
+                .has_historical_state_at(block.header.number, block.header.state_root)?
+        {
             // Built from the real header even under a Block Override Set, so `state_root`
             // resolves; the synthetic header only feeds the EVM environment.
-            let vm_db = StoreVmDatabase::new(self.storage.clone(), block.header.clone())?;
+            let vm_db = StoreVmDatabase::new_read_only(self.storage.clone(), block.header.clone())?;
             if overrides.needs_overlay(block.header.number) {
                 return Ok(self.new_overlaid_evm(
                     vm_db,
@@ -526,8 +530,8 @@ impl Blockchain {
             .iter()
             .map(|b| (b.header.number, b.hash()))
             .collect();
-        // A recent head's state is read through the view other readers of it share.
-        let vm_db = StoreVmDatabase::new_with_shared_state_and_block_hash_cache(
+        // Live recent heads reuse the shared pinned view; archived blocks open from the archive.
+        let vm_db = StoreVmDatabase::new_read_only_with_block_hash_cache(
             self.storage.clone(),
             parents.base,
             block_hash_cache,
@@ -758,7 +762,7 @@ impl Blockchain {
                 let base_block_number = header.number;
                 // Built from the real header even under a Block Override Set, so the state
                 // root resolves; the synthetic header only feeds the EVM environment.
-                let vm_db = StoreVmDatabase::new_with_state_view(self.storage.clone(), header)?;
+                let vm_db = StoreVmDatabase::new_read_only(self.storage.clone(), header)?;
                 if transaction.nonce.is_none() {
                     transaction.nonce = vm_db
                         .get_account_state(transaction.from)?
@@ -866,7 +870,7 @@ async fn get_missing_state_parents(
         let Some(header) = store.get_block_header_by_hash(parent_hash)? else {
             return Err(ChainError::Custom("Parent Block not Found".to_string()));
         };
-        if store.has_state_root(header.state_root)? {
+        if store.has_historical_state_at(header.number, header.state_root)? {
             return Ok(TraceParents {
                 base: header,
                 missing: missing_state_parents,

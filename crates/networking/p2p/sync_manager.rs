@@ -23,7 +23,7 @@ use crate::{
     peer_handler::{MAX_BLOCK_BODIES_TO_REQUEST, PeerHandler},
     peer_table::{PeerTableServerProtocol, SnapSlotReserveCheck},
     sync::{
-        BackfillConfig, HistoryChain, SnapVersion, SyncDiagnostics, SyncMode, Syncer,
+        BackfillConfig, HistoryChain, HistoryFiles, SnapVersion, SyncDiagnostics, SyncMode, Syncer,
         reconcile_history_bounds_when_synced, run_history_backfill, sync_head_executed_verified,
     },
     utils::current_unix_time,
@@ -132,7 +132,7 @@ impl SyncManager {
         backfill_config: BackfillConfig,
         tracker: TaskTracker,
     ) -> Self {
-        Self::new_with_snap_version(
+        Self::new_with_snap_version_and_history(
             peer_handler,
             sync_mode,
             SnapVersion::Auto,
@@ -142,6 +142,34 @@ impl SyncManager {
             datadir,
             backfill_config,
             tracker,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn new_with_history(
+        peer_handler: PeerHandler,
+        sync_mode: &SyncMode,
+        cancel_token: CancellationToken,
+        blockchain: Arc<Blockchain>,
+        store: Store,
+        datadir: PathBuf,
+        backfill_config: BackfillConfig,
+        tracker: TaskTracker,
+        history: Option<HistoryFiles>,
+    ) -> Self {
+        Self::new_with_snap_version_and_history(
+            peer_handler,
+            sync_mode,
+            SnapVersion::Auto,
+            cancel_token,
+            blockchain,
+            store,
+            datadir,
+            backfill_config,
+            tracker,
+            history,
         )
         .await
     }
@@ -159,6 +187,35 @@ impl SyncManager {
         datadir: PathBuf,
         backfill_config: BackfillConfig,
         tracker: TaskTracker,
+    ) -> Self {
+        Self::new_with_snap_version_and_history(
+            peer_handler,
+            sync_mode,
+            snap_version,
+            cancel_token,
+            blockchain,
+            store,
+            datadir,
+            backfill_config,
+            tracker,
+            None,
+        )
+        .await
+    }
+
+    /// Like [`Self::new_with_snap_version`], also accepting pre-loaded local history files.
+    #[allow(clippy::arithmetic_side_effects, clippy::too_many_arguments)]
+    pub async fn new_with_snap_version_and_history(
+        peer_handler: PeerHandler,
+        sync_mode: &SyncMode,
+        snap_version: SnapVersion,
+        cancel_token: CancellationToken,
+        blockchain: Arc<Blockchain>,
+        store: Store,
+        datadir: PathBuf,
+        backfill_config: BackfillConfig,
+        tracker: TaskTracker,
+        history: Option<HistoryFiles>,
     ) -> Self {
         // Fail CLOSED if reading the durable recovery marker fails at startup: never default to
         // `false` (which could switch an interrupted recovery to Full mode and delete its
@@ -260,14 +317,16 @@ impl SyncManager {
                 blockchain.set_state_sync_needs_trie_nodes(false);
             }
         }
-        // Bind the 25% snap-peer slot reserve directly to `blockchain.is_state_sync_active()` so
-        // it tracks the exact same live predicate as RLPx `Hello` snap capability advertisement
-        // with zero mode-transition drift on Full-mode EthrexDB nodes or Snap->Full handoffs.
-        let bc_for_reserve = blockchain.clone();
+        // Bind the 25% snap-peer slot reserve directly to `blockchain.is_state_sync_active()` via
+        // a weak reference so it tracks the exact same live predicate as RLPx `Hello` snap
+        // capability advertisement without extending `Blockchain`/`Store` lifetime past shutdown.
+        let bc_for_reserve = Arc::downgrade(&blockchain);
         let _ = peer_handler
             .peer_table
             .bind_snap_slot_reserve_check(SnapSlotReserveCheck(Arc::new(move || {
-                bc_for_reserve.is_state_sync_active()
+                bc_for_reserve
+                    .upgrade()
+                    .is_some_and(|bc| bc.is_state_sync_active())
             })));
         // P1-2 + P2-1: Startup GC of any superseded live `snap1_flat_staging` directory left
         // behind by a crash right after canonical pivot activation completed (before
@@ -316,7 +375,7 @@ impl SyncManager {
         // Bind every clone of `peer_handler` directly to the authoritative `SyncTargetState`
         // so snap pivot selection reads it lock-free without a separate mutable mirror.
         let _ = peer_handler.shared_sync_target.set(fcu_head.clone());
-        let syncer_inner = Syncer::new(
+        let syncer_inner = Syncer::new_with_history(
             peer_handler,
             snap_enabled.clone(),
             snap_permitted,
@@ -325,6 +384,7 @@ impl SyncManager {
             blockchain,
             datadir,
             diagnostics.clone(),
+            history,
         );
         if snap_recovery_in_progress {
             syncer_inner.set_snap_recovery_in_progress(true);
@@ -447,7 +507,7 @@ impl SyncManager {
                         _ = recovery_cancel.cancelled() => return,
                         _ = tokio::time::sleep(backoff) => {}
                     }
-                    backoff = (backoff * 2).min(max_backoff);
+                    backoff = backoff.saturating_mul(2).min(max_backoff);
                 }
             });
         } else if has_checkpoint && sync_manager.snap_enabled.load(Ordering::Relaxed) {

@@ -210,7 +210,7 @@ impl CallRequest {
             transaction.gas = Some(simulation_gas_limit(
                 transaction.gas,
                 env_header,
-                chain_config.fork(env_header.timestamp),
+                chain_config.fork_for_header(env_header),
                 rpc_gas_cap,
             ));
             // Nothing an `eth_call` runs is ever submitted, so after Amsterdam it may spend its
@@ -847,12 +847,12 @@ impl TypedRpcHandler for CreateAccessListRequest {
             transaction.gas = Some(simulation_gas_limit(
                 transaction.gas,
                 &header,
-                chain_config.fork(header.timestamp),
+                chain_config.fork_for_header(&header),
                 rpc_gas_cap,
             ));
             // Build the Evm with optional override wrapper. createAccessList does not
             // accept a Block Override Set, so the header is always the real one.
-            let inner = StoreVmDatabase::new_with_state_view(storage, header.clone())?;
+            let inner = StoreVmDatabase::new_read_only(storage, header.clone())?;
             let (gas_used, access_list, error) = match state_overrides {
                 Some(overrides) => {
                     let mut vm = blockchain.new_overlaid_evm(inner, overrides, header.number)?;
@@ -1110,7 +1110,7 @@ impl GasEstimate {
             chain_config,
             rpc_gas_cap,
         } = self;
-        let db = StoreVmDatabase::new_with_state_view(storage, block_header.clone())?;
+        let db = StoreVmDatabase::new_read_only(storage, block_header.clone())?;
         let simulate = |transaction: &GenericTransaction| {
             simulate_tx_with_db(
                 transaction,
@@ -1125,7 +1125,7 @@ impl GasEstimate {
         // The header the transaction executes against: the synthetic one when a Block
         // Override Set was given, the real one otherwise.
         let env_header = effective_header.as_ref().unwrap_or(&block_header);
-        let current_fork = chain_config.fork(env_header.timestamp);
+        let current_fork = chain_config.fork_for_header(env_header);
 
         // Account reads come from the real block's state, which `db` reads.
         let account = |address: Address| {
@@ -1268,7 +1268,7 @@ fn convert_state_overrides(
     let Some(set) = set.filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
-    let fork = chain_config.fork(effective_header.timestamp);
+    let fork = chain_config.fork_for_header(effective_header);
     Ok(Some(Arc::new(
         set.into_overrides(fork, blockchain.vm_type()?)?,
     )))
@@ -1383,7 +1383,7 @@ pub(crate) fn simulate_tx_with_overrides(
     // Build the inner DB from the REAL header so state_root and block-hash
     // ancestor walks resolve against actual chain state. The EVM env is built
     // from the SYNTHETIC header so number/timestamp/etc. reflect the override.
-    let inner = StoreVmDatabase::new_with_state_view_ref(storage, real_header)?;
+    let inner = StoreVmDatabase::new_read_only(storage, real_header.clone())?;
     simulate_tx_with_db(
         transaction,
         real_header,

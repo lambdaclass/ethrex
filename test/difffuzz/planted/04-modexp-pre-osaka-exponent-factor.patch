@@ -6,7 +6,7 @@ diff --git a/crates/vm/levm/src/gas_cost.rs b/crates/vm/levm/src/gas_cost.rs
 index 7f06a12..1054d75 100644
 --- a/crates/vm/levm/src/gas_cost.rs
 +++ b/crates/vm/levm/src/gas_cost.rs
-@@ -382,7 +382,7 @@ pub const MODEXP_EXPONENT_FACTOR: u64 = 8;
+@@ -383,7 +383,7 @@ pub const MODEXP_EXPONENT_FACTOR: u64 = 8;
  
  pub const MODEXP_STATIC_COST_OSAKA: u64 = 500;
  pub const MODEXP_DYNAMIC_QUOTIENT_OSAKA: u64 = 1;
@@ -14,4 +14,4 @@ index 7f06a12..1054d75 100644
 +pub const MODEXP_EXPONENT_FACTOR_OSAKA: u64 = 8;
  
  pub const ECADD_COST: u64 = 150;
- pub const ECMUL_COST: u64 = 6000;
+ pub const ECADD_COST_BYZANTIUM: u64 = 500;

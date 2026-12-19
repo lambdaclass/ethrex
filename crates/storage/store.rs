@@ -12,9 +12,10 @@ use crate::{
         StorageReadView, StorageWriteBatch, V2CommitOutput,
         tables::{
             ACCOUNT_CODE_METADATA, ACCOUNT_CODES, ACCOUNT_FLATKEYVALUE, ACCOUNT_TRIE_NODES,
-            BAD_BLOCKS, BLOCK_ACCESS_LISTS, BLOCK_NUMBERS, BODIES, CANONICAL_BLOCK_HASHES,
-            CHAIN_DATA, EXECUTION_WITNESSES, FULLSYNC_HEADERS, HEADERS, INVALID_CHAINS,
-            MISC_VALUES, PENDING_BLOCKS, RECEIPTS_V2, SNAP_STATE, STATE_HISTORY,
+            BAD_BLOCKS, BLOCK_ACCESS_LISTS, BLOCK_NUMBERS, BODIES, BODIES_V2,
+            CANONICAL_BLOCK_HASHES, CHAIN_DATA, EXECUTION_WITNESSES, FULLSYNC_HEADERS,
+            FULLSYNC_REPLAY, HEADERS, INVALID_CHAINS, MISC_VALUES, PACKED_CHUNK_BLOCKS,
+            PENDING_BLOCKS, RECEIPTS_V2, RECEIPTS_V3, RECEIPTS_V4, SNAP_STATE, STATE_HISTORY,
             STORAGE_FLATKEYVALUE, STORAGE_TRIE_NODES, TRANSACTION_LOCATIONS,
         },
     },
@@ -2249,11 +2250,12 @@ fn physical_memory_bytes() -> Option<usize> {
     kib.checked_mul(1024)
 }
 
-/// The cgroup memory limit that applies to this process, in bytes: `memory.max`
-/// under cgroup v2, falling back to `memory.limit_in_bytes` under v1. Both report
-/// "no limit" out of band — v2 with the literal `max`, v1 with a sentinel near
-/// `u64::MAX` — which yields `None` here (v1's sentinel simply exceeds any real
-/// `MemTotal`, so the `min` above discards it).
+/// The cgroup memory limit that applies to this process, in bytes: under cgroup v2 the
+/// smaller of `memory.max` and `memory.high` (see [`cgroup_v2_memory_limit_bytes`]),
+/// falling back to `memory.limit_in_bytes` under v1. Both report "no limit" out of
+/// band — v2 with the literal `max`, v1 with a sentinel near `u64::MAX` — which yields
+/// `None` here (v1's sentinel simply exceeds any real `MemTotal`, so the `min` above
+/// discards it).
 ///
 /// The limit may sit on any cgroup between the one the process belongs to and the
 /// mount root — a systemd slice, a Kubernetes pod's parent, an outer container — and
@@ -2265,9 +2267,7 @@ fn cgroup_memory_limit_bytes() -> Option<usize> {
     let v2 = cgroups
         .lines()
         .find_map(|line| line.strip_prefix("0::"))
-        .and_then(|relative| {
-            cgroup_limit_up_to_root(Path::new("/sys/fs/cgroup"), relative, "memory.max")
-        });
+        .and_then(|relative| cgroup_v2_memory_limit_bytes(Path::new("/sys/fs/cgroup"), relative));
     v2.or_else(|| {
         let relative = cgroups.lines().find_map(|line| {
             // `hierarchy-ID:controller-list:cgroup-path`
@@ -2285,6 +2285,20 @@ fn cgroup_memory_limit_bytes() -> Option<usize> {
             "memory.limit_in_bytes",
         )
     })
+}
+
+/// The cgroup v2 memory limit of `<mount>/<relative>`, in bytes: the smallest of
+/// `memory.max` and `memory.high` across it and each of its ancestors up to `mount`
+/// (see [`cgroup_limit_up_to_root`]). `memory.max` is the hard limit, past which the
+/// kernel reclaims and then kills the process; `memory.high` is where it starts
+/// throttling the cgroup's allocations and reclaiming hard (systemd's `MemoryHigh=`),
+/// so caches sized against `memory.max` alone keep the process throttled and swapping.
+/// `None` when neither file sets a limit at any level.
+fn cgroup_v2_memory_limit_bytes(mount: &Path, relative: &str) -> Option<usize> {
+    ["memory.max", "memory.high"]
+        .into_iter()
+        .filter_map(|file| cgroup_limit_up_to_root(mount, relative, file))
+        .min()
 }
 
 /// Smallest value of `file` across `<mount>/<relative>` and each of its ancestors up
@@ -2379,6 +2393,10 @@ pub struct StoreConfig {
     /// blocks — that is the backpressure that throttles `newPayload`.
     /// Clamped to `max(1)` at construction (0 would make a rendezvous channel).
     pub persist_channel_capacity: usize,
+    /// Optional archive backend recording historical state reverse diffs across commits.
+    pub archive: Option<Arc<dyn crate::archive::ArchiveBackend>>,
+    /// Which blocks' payloads (bodies, receipts, tx index) the store retains permanently.
+    pub chain_history_retention: crate::chain_history::ChainHistoryRetention,
     /// Typed EthrexDB operational defaults loaded from `ethrex.toml` `[storage.ethrexdb]`.
     /// Environment variables (`ETHREXDB_*`) take precedence when set.
     pub ethrexdb: EthrexDbConfig,
@@ -2394,6 +2412,8 @@ impl StoreConfig {
             rocksdb_block_cache_size,
             code_cache_size: None,
             persist_channel_capacity: DEFAULT_PERSIST_CHANNEL_CAPACITY,
+            archive: None,
+            chain_history_retention: crate::chain_history::ChainHistoryRetention::All,
             ethrexdb: EthrexDbConfig::default(),
         }
     }
@@ -3971,6 +3991,7 @@ struct FcuCommitContext {
     fcu_epoch_tx: Arc<tokio::sync::watch::Sender<u64>>,
     safe_commit_root: Arc<RwLock<H256>>,
     journal_pruning_paused: Arc<std::sync::atomic::AtomicBool>,
+    replay_prune_lock: Arc<Mutex<()>>,
     sync_status_changed: Arc<tokio::sync::watch::Sender<()>>,
     canonical: Arc<CanonicalChainCache>,
     deep_reorg_marker_active: Arc<std::sync::atomic::AtomicBool>,
@@ -3985,6 +4006,10 @@ struct FcuCommitContext {
     fkv_table_gen: Arc<AtomicU64>,
     v2_validated_blocks: Arc<RwLock<V2ValidatedBlocks>>,
     checkpoint_worker: Arc<CheckpointWorker>,
+    archive: Option<Arc<dyn crate::archive::ArchiveBackend>>,
+    v6_archive_ckpt_lock: Arc<Mutex<()>>,
+    v6_archive_ckpt_indeterminate: Arc<std::sync::atomic::AtomicBool>,
+    v6_archive_pivot_pending: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl FcuCommitContext {
@@ -4333,7 +4358,18 @@ impl FcuCommitContext {
                         hdr
                     }
                 };
-                if is_sparse_fcu && head_hdr.number > 0 {
+                let is_fresh_checkpoint_bootstrap = latest == 0
+                    && sparse_proposed.is_empty()
+                    && db.inline_merkle_v2_durable_head_block()
+                        == Some((head_number, head_hash, head_hdr.state_root))
+                    && db
+                        .begin_read()?
+                        .get(
+                            CHAIN_DATA,
+                            &chain_data_key(ChainDataIndex::LatestBlockNumber),
+                        )?
+                        .is_none();
+                if is_sparse_fcu && head_hdr.number > 0 && !is_fresh_checkpoint_bootstrap {
                     let min_proposed = sparse_proposed
                         .keys()
                         .copied()
@@ -4397,15 +4433,15 @@ impl FcuCommitContext {
                         cur_parent = parent_hdr.parent_hash;
                     }
                 }
-                if !db.inline_merkle_v2_has_block(head_number, head_hash, head_hdr.state_root) {
-                    return Err(StoreError::Custom(format!(
-                        "ethrexdb v2 FCU state unreachable: block {head_number} ({head_hash:#x}, root={:#x}) is not materialized in EthrexDB",
-                        head_hdr.state_root
-                    )));
-                }
-                if let Some((ckpt_num, ckpt_hash)) =
-                    db.inline_merkle_v2_in_flight_checkpoint_target()
-                {
+                // Snapshot the in-flight target and monotonic rollback floor BEFORE checking
+                // materialization so a concurrent checkpoint completion (which clears
+                // `in_flight_ckpt_target` after advancing `durable_head`) can never let an FCU
+                // observe stale materialization alongside an absent in-flight target.
+                // Holding `v2_branch_lock` prevents any new checkpoint target from being selected
+                // while we validate.
+                let in_flight_target = db.inline_merkle_v2_in_flight_checkpoint_target();
+                let pre_floor = db.inline_merkle_v2_rollback_floor().unwrap_or(0);
+                if let Some((ckpt_num, ckpt_hash)) = in_flight_target {
                     let conflict = if head_number < ckpt_num {
                         true
                     } else if head_number == ckpt_num {
@@ -4430,8 +4466,31 @@ impl FcuCommitContext {
                         )));
                     }
                 }
+                if head_number < pre_floor {
+                    return Err(StoreError::Custom(format!(
+                        "ethrexdb v2 FCU state unreachable: target block {head_number} ({head_hash:#x}) is below effective rollback floor {pre_floor}"
+                    )));
+                }
+                if !db.inline_merkle_v2_has_block(head_number, head_hash, head_hdr.state_root) {
+                    return Err(StoreError::Custom(format!(
+                        "ethrexdb v2 FCU state unreachable: block {head_number} ({head_hash:#x}, root={:#x}) is not materialized in EthrexDB",
+                        head_hdr.state_root
+                    )));
+                }
+                let post_floor = db.inline_merkle_v2_rollback_floor().unwrap_or(0);
+                if head_number < post_floor {
+                    return Err(StoreError::Custom(format!(
+                        "ethrexdb v2 FCU state unreachable: target block {head_number} ({head_hash:#x}) fell below effective rollback floor {post_floor} during validation"
+                    )));
+                }
             }
 
+            // Serialize canonical chain writes against any commit deleting `FULLSYNC_REPLAY`
+            // rows (global lock order: `trie_commits` -> `replay_prune_lock`).
+            let _replay_prune_settled = self
+                .replay_prune_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut txn = db.begin_write()?;
 
             for (block_number, block_hash) in new_canonical_blocks.iter() {
@@ -4932,6 +4991,34 @@ pub struct Store {
 
     background_threads: Arc<ThreadList>,
 
+    /// Optional attached archive backend recording historical state across durable commits.
+    archive: Option<Arc<dyn crate::archive::ArchiveBackend>>,
+
+    /// Bounded LRU caches of decompressed 64-block packed body and receipt chunks.
+    packed_bodies_cache: Arc<crate::packed_history::PackedChunkCache>,
+    packed_receipts_cache: Arc<crate::packed_history::PackedChunkCache>,
+
+    /// Speculative per-block reverse flat diffs awaiting EthrexDB v6 canonical checkpointing.
+    v6_archive_buf: Arc<Mutex<crate::v6_archive::SpeculativeV6ArchiveBuffer>>,
+    /// Held by every EthrexDB v6 checkpoint of an archived database from its start to its end, and
+    /// by whatever replaces the database or checks that the archive is still empty in order to.
+    /// Taken before every backend lock (see [`crate::v6_archive`]).
+    v6_archive_ckpt_lock: Arc<Mutex<()>>,
+    /// Latched fail-closed if EthrexDB fails to seal a checkpoint after Archive RocksDB already
+    /// persisted its blocks; preserves those blocks and fences further checkpoints until startup
+    /// reconciles against whichever EthrexDB root page won.
+    v6_archive_ckpt_indeterminate: Arc<std::sync::atomic::AtomicBool>,
+    /// Latched while post-commit `complete_pivot_installation` has not yet durably initialized
+    /// the attached archive; cleared once a retry of `complete_pivot_installation` succeeds.
+    v6_archive_pivot_pending: Arc<std::sync::atomic::AtomicBool>,
+    /// Non-zero storage slot hashes present in genesis allocations (keyed by hashed address),
+    /// ensuring wipe-safe storage enumeration on EthrexDB v6 even for genesis contracts.
+    genesis_storage_slots: Arc<RwLock<rustc_hash::FxHashMap<H256, Vec<H256>>>>,
+    /// Cutoff up to which bulk full sync skips `STATE_HISTORY` journaling (0 = disabled).
+    state_history_skip_upto: Arc<AtomicU64>,
+    /// Serializes `FULLSYNC_REPLAY` pruning against concurrent journal/reorg transitions.
+    replay_prune_lock: Arc<Mutex<()>>,
+
     /// Test-only fault injection: the account whose state reads by state root fail with a
     /// [`StoreError`], and how many single-account reads have failed that way. See
     /// [`Store::fail_account_state_reads`]. Not compiled into production builds.
@@ -5386,47 +5473,7 @@ pub fn tx_locations_merge(
     existing: Option<&[u8]>,
     operands: impl IntoIterator<Item = impl AsRef<[u8]>>,
 ) -> Option<Vec<u8>> {
-    // Fold one RLP-encoded `Vec` chunk into `list`, deduping by block_hash
-    // (later entry wins). Returns false on decode failure so the caller can
-    // abort the whole merge.
-    fn fold_chunk(
-        list: &mut Vec<(BlockNumber, BlockHash, Index)>,
-        bytes: &[u8],
-        what: &str,
-    ) -> bool {
-        match <Vec<(BlockNumber, BlockHash, Index)>>::decode(bytes) {
-            Ok(entries) => {
-                for (bn, bh, idx) in entries {
-                    list.retain(|(_, existing_bh, _)| *existing_bh != bh);
-                    list.push((bn, bh, idx));
-                }
-                true
-            }
-            Err(e) => {
-                error!(
-                    "tx_locations_merge: failed to decode {what} ({} bytes): {e}; \
-                     aborting merge to avoid silent data loss",
-                    bytes.len()
-                );
-                false
-            }
-        }
-    }
-
-    let mut list: Vec<(BlockNumber, BlockHash, Index)> = Vec::new();
-
-    // Order matters: RocksDB delivers operands oldest-first.
-    if let Some(bytes) = existing
-        && !fold_chunk(&mut list, bytes, "existing value")
-    {
-        return None;
-    }
-    for op in operands {
-        if !fold_chunk(&mut list, op.as_ref(), "operand") {
-            return None;
-        }
-    }
-    Some(list.encode_to_vec())
+    crate::packed_history::tx_locations_merge_compact(existing, operands)
 }
 
 impl Store {
@@ -5511,6 +5558,18 @@ impl Store {
     /// used for further writes. Idempotent only in the sense that a second call
     /// errors on the closed channel — call it exactly once, on shutdown.
     pub async fn shutdown(&self) -> Result<(), StoreError> {
+        self.shutdown_inner(false).await
+    }
+
+    /// Graceful live-node shutdown that drains the persist worker and flushes RocksDB WAL/memtables
+    /// while preserving the live FCU checkpoint lag (`DEFAULT_ETHREXDB_FCU_CHECKPOINT_LAG`) on
+    /// archive-attached EthrexDB v6 stores so shallow post-restart reorgs across the recent tail
+    /// remain executable.
+    pub async fn shutdown_preserving_reorg_lag(&self) -> Result<(), StoreError> {
+        self.shutdown_inner(true).await
+    }
+
+    async fn shutdown_inner(&self, preserve_v6_archive_lag: bool) -> Result<(), StoreError> {
         // A pinned state holds a database snapshot.
         self.latest_block_header.release_pinned_states(|_| true);
         if self.read_only {
@@ -5524,7 +5583,7 @@ impl Store {
         let bg_flush_guard = self.bg_flush_guard.clone();
         let checkpoint_worker = self.checkpoint_worker.clone();
         let persist_tx = self.persist_tx.clone();
-        let backend = self.backend.clone();
+        let store = self.clone();
         tokio::task::spawn_blocking(move || {
             // A checkpoint in progress may be waiting for the persist worker, so let it finish
             // before that worker exits. The flush below seals up to the canonical tip anyway.
@@ -5546,9 +5605,18 @@ impl Store {
                 .map_err(|e| StoreError::Custom(format!("shutdown ack: {e}")))??;
             // Reap any cancelled background CF flush before the authoritative shutdown flush.
             bg_flush_guard.cancel_and_join();
-            // Worker has flushed block data to the WAL/memtables; make canonical
-            // metadata and state durable for a clean restart.
-            backend.flush_for_shutdown()
+            // Worker has flushed block data to the WAL/memtables; make canonical metadata and state
+            // durable for a clean restart. An archived live node keeps the live checkpoint lag, so
+            // that a shallow reorg across the restart stays executable; anything else, offline
+            // import and export included, seals through the canonical tip.
+            if preserve_v6_archive_lag
+                && store.archive.is_some()
+                && store.backend.is_inline_merkle_v2()
+            {
+                let lag = store.inline_merkle_v2_fcu_checkpoint_lag();
+                return store.backend.flush_for_shutdown_retaining(lag);
+            }
+            store.backend.flush_for_shutdown()
         })
         .await
         .map_err(|e| StoreError::Custom(format!("shutdown join: {e}")))?
@@ -5823,9 +5891,29 @@ impl Store {
         block_hash: BlockHash,
         block_body: BlockBody,
     ) -> Result<(), StoreError> {
+        let backend = self.backend.clone();
+        let packed_bodies_cache = self.packed_bodies_cache.clone();
         let hash_key = block_hash.encode_to_vec();
         let body_value = BlockBodyRLP::from(block_body).into_vec();
-        self.write_async(BODIES, hash_key, body_value).await
+        tokio::task::spawn_blocking(move || {
+            let _write_guard = packed_bodies_cache.lock_write();
+            let read = backend.begin_read()?;
+            let mut txn = backend.begin_write()?;
+            let unpacked = crate::packed_history::unpack_bodies_chunk_excluding(
+                txn.as_mut(),
+                read.as_ref(),
+                None,
+                block_hash,
+            )?;
+            txn.put(BODIES, &hash_key, &body_value)?;
+            let committed = txn.commit();
+            if let Some(chunk_index) = unpacked {
+                packed_bodies_cache.invalidate(chunk_index);
+            }
+            committed
+        })
+        .await
+        .map_err(|e| StoreError::Custom(format!("Task panicked: {e}")))?
     }
 
     /// Backfill historical chain data for a contiguous range of already-canonical
@@ -5873,8 +5961,27 @@ impl Store {
             tx_index_floor = Some(current.map_or(floor, |current| current.max(floor)));
         }
         let backend = self.backend.clone();
+        let packed_bodies_cache = self.packed_bodies_cache.clone();
+        let packed_receipts_cache = self.packed_receipts_cache.clone();
         tokio::task::spawn_blocking(move || {
+            let _bodies_guard = packed_bodies_cache.lock_write();
+            let _receipts_guard = packed_receipts_cache.lock_write();
+            let read = backend.begin_read()?;
             let mut txn = backend.begin_write()?;
+            let targets: Vec<(BlockNumber, BlockHash)> = blocks
+                .iter()
+                .map(|block| (block.header.number, block.header.hash()))
+                .collect();
+            let unpacked_bodies = crate::packed_history::unpack_bodies_chunks_excluding_batch(
+                txn.as_mut(),
+                read.as_ref(),
+                &targets,
+            )?;
+            let unpacked_receipts = crate::packed_history::unpack_receipts_chunks_excluding_batch(
+                txn.as_mut(),
+                read.as_ref(),
+                &targets,
+            )?;
             for block in &blocks {
                 let hash = block.header.hash();
                 let hash_key = hash.encode_to_vec();
@@ -5883,13 +5990,14 @@ impl Store {
                     &hash_key,
                     &BlockBodyRLP::from(block.body.clone()).into_vec(),
                 )?;
-                for (index, receipt) in block.receipts.iter().enumerate() {
-                    txn.put(
-                        RECEIPTS_V2,
-                        &receipt_key(&hash, index as u64),
-                        &receipt.encode_storage(),
-                    )?;
-                }
+                let encoded_receipts =
+                    crate::packed_history::encode_block_receipts_authoritative(&block.receipts)?;
+                txn.put(RECEIPTS_V3, hash.as_bytes(), &encoded_receipts)?;
+                crate::packed_history::delete_legacy_receipts_v2(
+                    txn.as_mut(),
+                    read.as_ref(),
+                    hash,
+                )?;
                 if block.index_transactions {
                     for (index, transaction) in block.body.transactions.iter().enumerate() {
                         txn.merge(
@@ -5912,7 +6020,14 @@ impl Store {
                     &floor.to_le_bytes(),
                 )?;
             }
-            txn.commit()
+            let committed = txn.commit();
+            for chunk_index in unpacked_bodies {
+                packed_bodies_cache.invalidate(chunk_index);
+            }
+            for chunk_index in unpacked_receipts {
+                packed_receipts_cache.invalidate(chunk_index);
+            }
+            committed
         })
         .await
         .map_err(|e| StoreError::Custom(format!("Backfill write task panicked: {e}")))?
@@ -5988,14 +6103,34 @@ impl Store {
         block_number: BlockNumber,
         hash: BlockHash,
     ) -> Result<(), StoreError> {
+        let _bodies_guard = self.packed_bodies_cache.lock_write();
+        let _receipts_guard = self.packed_receipts_cache.lock_write();
         let hash_key = hash.encode_to_vec();
-
+        let read = self.backend.begin_read()?;
         let mut txn = self.backend.begin_write()?;
+        let unpacked_bodies = crate::packed_history::unpack_bodies_chunk_excluding(
+            txn.as_mut(),
+            read.as_ref(),
+            Some(block_number),
+            hash,
+        )?;
+        let (unpacked_receipts, _) = crate::packed_history::unpack_receipts_chunk_excluding(
+            txn.as_mut(),
+            read.as_ref(),
+            Some(block_number),
+            hash,
+        )?;
         txn.delete(
             CANONICAL_BLOCK_HASHES,
             block_number.to_le_bytes().as_slice(),
         )?;
         txn.delete(BODIES, &hash_key)?;
+        txn.delete(RECEIPTS_V3, hash.as_bytes())?;
+        crate::packed_history::delete_legacy_receipts_v2(txn.as_mut(), read.as_ref(), hash)?;
+        txn.delete(
+            FULLSYNC_REPLAY,
+            &crate::chain_history::replay_key(block_number, hash),
+        )?;
         txn.delete(HEADERS, &hash_key)?;
         txn.delete(BLOCK_NUMBERS, &hash_key)?;
         let committed = txn.commit();
@@ -6004,6 +6139,12 @@ impl Store {
         self.canonical.invalidate([block_number]);
         self.recent_headers.remove(block_number, &hash);
         self.recent_body_hashes.remove(hash);
+        if let Some(chunk_index) = unpacked_bodies {
+            self.packed_bodies_cache.invalidate(chunk_index);
+        }
+        if let Some(chunk_index) = unpacked_receipts {
+            self.packed_receipts_cache.invalidate(chunk_index);
+        }
         committed
     }
 
@@ -6017,6 +6158,7 @@ impl Store {
         // TODO: Implement read bulk
         let block_buffer = self.block_data_buffer.clone();
         let backend = self.backend.clone();
+        let packed_bodies_cache = self.packed_bodies_cache.clone();
         let fcu_state_indeterminate = self.fcu_state_indeterminate.clone();
         let fcu_commit_gen = self.fcu_commit_gen.clone();
         tokio::task::spawn_blocking(move || {
@@ -6050,19 +6192,22 @@ impl Store {
                 .collect();
 
             let mut fresh_txn = None;
-            for (slot, hash_opt) in block_bodies.iter_mut().zip(hashes) {
+            for ((slot, hash_opt), number) in block_bodies.iter_mut().zip(hashes).zip(from..=to) {
                 if slot.is_some() {
                     continue;
                 }
                 let Some(hash) = hash_opt else {
                     continue;
                 };
-                let hash_key = hash.encode_to_vec();
-                let mut block_body_opt = txn
-                    .get(BODIES, &hash_key)?
-                    .map(|bytes| BlockBodyRLP::from_bytes(bytes).to())
-                    .transpose()
-                    .map_err(StoreError::from)?;
+                let mut block_body_opt = crate::packed_history::read_block_body_bytes(
+                    txn.as_ref(),
+                    hash,
+                    Some(number),
+                    Some(&packed_bodies_cache),
+                )?
+                .map(|bytes| BlockBodyRLP::from_bytes(bytes).to())
+                .transpose()
+                .map_err(StoreError::from)?;
                 if block_body_opt.is_none() {
                     // Handle the narrow window where a concurrent flush committed and evicted
                     // the body between `txn = backend.begin_history_read()` and the buffer
@@ -6071,11 +6216,15 @@ impl Store {
                         Some(t) => t,
                         None => fresh_txn.insert(backend.begin_history_read()?),
                     };
-                    block_body_opt = retry_txn
-                        .get(BODIES, &hash_key)?
-                        .map(|bytes| BlockBodyRLP::from_bytes(bytes).to())
-                        .transpose()
-                        .map_err(StoreError::from)?;
+                    block_body_opt = crate::packed_history::read_block_body_bytes(
+                        retry_txn.as_ref(),
+                        hash,
+                        Some(number),
+                        Some(&packed_bodies_cache),
+                    )?
+                    .map(|bytes| BlockBodyRLP::from_bytes(bytes).to())
+                    .transpose()
+                    .map_err(StoreError::from)?;
                 }
                 *slot = block_body_opt;
             }
@@ -6093,6 +6242,7 @@ impl Store {
     ) -> Result<Vec<BlockBody>, StoreError> {
         let block_buffer = self.block_data_buffer.clone();
         let backend = self.backend.clone();
+        let packed_bodies_cache = self.packed_bodies_cache.clone();
         // TODO: Implement read bulk
         tokio::task::spawn_blocking(move || {
             // Check the in-memory buffer BEFORE opening the read snapshot: flush commits to
@@ -6127,13 +6277,16 @@ impl Store {
                     block_bodies.push(buffered.body().clone());
                     continue;
                 }
-                let hash_key = hash.encode_to_vec();
 
-                let Some(block_body) = txn
-                    .get(BODIES, &hash_key)?
-                    .map(|bytes| BlockBodyRLP::from_bytes(bytes).to())
-                    .transpose()
-                    .map_err(StoreError::from)?
+                let Some(block_body) = crate::packed_history::read_block_body_bytes(
+                    txn.as_ref(),
+                    hash,
+                    None,
+                    Some(&packed_bodies_cache),
+                )?
+                .map(|bytes| BlockBodyRLP::from_bytes(bytes).to())
+                .transpose()
+                .map_err(StoreError::from)?
                 else {
                     return Err(StoreError::Custom(format!(
                         "Block body not found for hash: {hash}"
@@ -6147,6 +6300,14 @@ impl Store {
         .map_err(|e| StoreError::Custom(format!("Task panicked: {}", e)))?
     }
 
+    /// [`Self::get_block_body_by_hash`] for callers that cannot await.
+    pub fn get_block_body_by_hash_blocking(
+        &self,
+        block_hash: BlockHash,
+    ) -> Result<Option<BlockBody>, StoreError> {
+        self.get_block_body_by_hash_sync(block_hash)
+    }
+
     /// [`Self::get_block_body_by_hash`] on the calling thread, for callers already off the
     /// async executor.
     pub fn get_block_body_by_hash_sync(
@@ -6157,17 +6318,21 @@ impl Store {
         if let Some(b) = buffered {
             return Ok(Some(b.body().clone()));
         }
-        self.read_history(BODIES, block_hash.encode_to_vec())?
-            .map(|bytes| BlockBodyRLP::from_bytes(bytes).to())
-            .transpose()
-            .map_err(StoreError::from)
+        let read = self.backend.begin_history_read()?;
+        crate::packed_history::read_block_body_bytes(
+            read.as_ref(),
+            block_hash,
+            None,
+            Some(&self.packed_bodies_cache),
+        )?
+        .map(|bytes| BlockBodyRLP::from_bytes(bytes).to())
+        .transpose()
+        .map_err(StoreError::from)
     }
 
     /// Fast existence check for a block body in the positive persisted-body cache, the
-    /// in-memory write buffer, or `BODIES` table without RLP-decoding the body payload. Used on
-    /// the Engine API FCU path so unexecuted header-only downloads (e.g. Snap header sync) can
-    /// never masquerade as executed blocks while avoiding synchronous RocksDB lookups after
-    /// `flush_block_data` evicts a flushed block from `block_data_buffer`.
+    /// in-memory write buffer, or on-disk body tables (`BODIES_V2`, `BODIES`, `FULLSYNC_REPLAY`)
+    /// without RLP-decoding the body payload.
     pub fn has_block_body_sync(&self, block_hash: BlockHash) -> Result<bool, StoreError> {
         if self.recent_body_hashes.contains(block_hash) {
             return Ok(true);
@@ -6181,11 +6346,13 @@ impl Store {
             return Ok(true);
         }
         let body_gen = self.recent_body_hashes.generation();
-        let mut found = false;
-        self.backend
-            .get_pinned_with(BODIES, block_hash.encode_to_vec().as_slice(), &mut |_| {
-                found = true
-            })?;
+        let read = self.backend.begin_history_read()?;
+        let found = crate::packed_history::has_block_body_on_disk(
+            read.as_ref(),
+            block_hash,
+            None,
+            Some(&self.packed_bodies_cache),
+        )?;
         if found {
             self.recent_body_hashes.insert_if_gen(block_hash, body_gen);
         }
@@ -6201,11 +6368,10 @@ impl Store {
         if let Some(b) = buffered {
             return Ok(Some(b.body().clone()));
         }
-        self.read_history_async(BODIES, block_hash.encode_to_vec())
-            .await?
-            .map(|bytes| BlockBodyRLP::from_bytes(bytes).to())
-            .transpose()
-            .map_err(StoreError::from)
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || store.get_block_body_by_hash_sync(block_hash))
+            .await
+            .map_err(|e| StoreError::Custom(format!("Task panicked: {e}")))?
     }
 
     pub fn get_block_header_by_hash(
@@ -6321,13 +6487,49 @@ impl Store {
         // The buffer is read first: a flush commits to disk before it evicts, so an
         // entry that has left the buffer since is on disk by now.
         let db = self.backend.clone();
+        let bodies_cache = self.packed_bodies_cache.clone();
         tokio::task::spawn_blocking(move || {
             let tx = db.begin_history_read()?;
             let Some(bytes) = tx.get(TRANSACTION_LOCATIONS, transaction_hash.as_bytes())? else {
                 return Ok(false);
             };
-            let locations = <Vec<(BlockNumber, BlockHash, Index)>>::decode(&bytes)?;
-            Ok(locations.iter().any(|(_, hash, _)| *hash == block_hash))
+            let locations = crate::packed_history::decode_tx_locations(&bytes)?;
+            let mut block_number_for_hash: Option<Option<BlockNumber>> = None;
+            for loc in locations {
+                match loc.block_hash {
+                    Some(hash) => {
+                        if hash == block_hash {
+                            return Ok(true);
+                        }
+                    }
+                    None => {
+                        let target_num = match block_number_for_hash {
+                            Some(n) => n,
+                            None => {
+                                let n = tx
+                                    .get(BLOCK_NUMBERS, &block_hash.encode_to_vec())?
+                                    .map(decode_block_number)
+                                    .transpose()?;
+                                block_number_for_hash = Some(n);
+                                n
+                            }
+                        };
+                        if target_num == Some(loc.block_number)
+                            && crate::packed_history::block_holds_transaction_at(
+                                tx.as_ref(),
+                                block_hash,
+                                loc.block_number,
+                                loc.index,
+                                transaction_hash,
+                                Some(&bodies_cache),
+                            )?
+                        {
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
+            Ok(false)
         })
         .await
         .map_err(|e| StoreError::Custom(format!("Task panicked: {}", e)))?
@@ -6377,11 +6579,17 @@ impl Store {
             return Ok(Some(location));
         }
         let db = self.backend.clone();
+        let bodies_cache = self.packed_bodies_cache.clone();
         let fcu_state_indeterminate = self.fcu_state_indeterminate.clone();
         let fcu_commit_gen = self.fcu_commit_gen.clone();
         tokio::task::spawn_blocking(move || {
             read_canonical_under_fcu_gen(&fcu_state_indeterminate, &fcu_commit_gen, || {
-                canonical_transaction_location(db.as_ref(), transaction_hash, &buffered)
+                canonical_transaction_location(
+                    db.as_ref(),
+                    transaction_hash,
+                    &buffered,
+                    Some(&bodies_cache),
+                )
             })
         })
         .await
@@ -6401,7 +6609,12 @@ impl Store {
             return Ok(Some(location));
         }
         read_canonical_under_fcu_gen(&self.fcu_state_indeterminate, &self.fcu_commit_gen, || {
-            canonical_transaction_location(self.backend.as_ref(), transaction_hash, &buffered)
+            canonical_transaction_location(
+                self.backend.as_ref(),
+                transaction_hash,
+                &buffered,
+                Some(&self.packed_bodies_cache),
+            )
         })
     }
 
@@ -6444,12 +6657,87 @@ impl Store {
         index: Index,
         receipt: Receipt,
     ) -> Result<(), StoreError> {
+        let backend = self.backend.clone();
+        let packed_receipts_cache = self.packed_receipts_cache.clone();
         let key = receipt_key(&block_hash, index);
         // Storage codec (NOT wire/consensus): preserves frame-receipt
         // `succeeded` + aggregated logs; identical to encode_to_vec for
         // non-frame receipts.
         let value = receipt.encode_storage();
-        self.write_async(RECEIPTS_V2, key, value).await
+        tokio::task::spawn_blocking(move || {
+            let _receipts_guard = packed_receipts_cache.lock_write();
+            let read = backend.begin_read()?;
+            let mut txn = backend.begin_write()?;
+            let (unpacked, prior_v4) = crate::packed_history::unpack_receipts_chunk_excluding(
+                txn.as_mut(),
+                read.as_ref(),
+                None,
+                block_hash,
+            )?;
+            let prior_packed = match prior_v4 {
+                Some(bytes) => Some((bytes, true)),
+                None => match read.get(RECEIPTS_V3, block_hash.as_bytes())? {
+                    Some(bytes) => Some((bytes, false)),
+                    None if crate::packed_history::has_legacy_receipts_v2(
+                        read.as_ref(),
+                        block_hash,
+                    )? =>
+                    {
+                        None
+                    }
+                    None => crate::packed_history::read_replay_receipts(
+                        read.as_ref(),
+                        block_hash,
+                        None,
+                    )?
+                    .map(|bytes| (bytes, true)),
+                },
+            };
+            if let Some((packed, allow_empty_sentinel)) = prior_packed {
+                let mut existing = if allow_empty_sentinel && packed.is_empty() {
+                    Vec::new()
+                } else {
+                    crate::packed_history::decode_block_receipts_from(&packed, 0, None)?
+                };
+                let target_idx = usize::try_from(index).unwrap_or(usize::MAX);
+                if target_idx <= existing.len() {
+                    if target_idx == existing.len() {
+                        existing.push(receipt);
+                    } else {
+                        existing[target_idx] = receipt;
+                    }
+                    let encoded =
+                        crate::packed_history::encode_block_receipts_authoritative(&existing)?;
+                    txn.put(RECEIPTS_V3, block_hash.as_bytes(), &encoded)?;
+                    crate::packed_history::delete_legacy_receipts_v2(
+                        txn.as_mut(),
+                        read.as_ref(),
+                        block_hash,
+                    )?;
+                } else {
+                    // Sparse index update past current dense length: materialize existing rows in
+                    // RECEIPTS_V2 and delete any packed V3 row so indexed reads find all rows.
+                    for (existing_idx, existing_receipt) in existing.into_iter().enumerate() {
+                        txn.put(
+                            RECEIPTS_V2,
+                            &receipt_key(&block_hash, existing_idx as u64),
+                            &existing_receipt.encode_storage(),
+                        )?;
+                    }
+                    txn.delete(RECEIPTS_V3, block_hash.as_bytes())?;
+                    txn.put(RECEIPTS_V2, &key, &value)?;
+                }
+            } else {
+                txn.put(RECEIPTS_V2, &key, &value)?;
+            }
+            let committed = txn.commit();
+            if let Some(chunk_index) = unpacked {
+                packed_receipts_cache.invalidate(chunk_index);
+            }
+            committed
+        })
+        .await
+        .map_err(|e| StoreError::Custom(format!("Task panicked: {e}")))?
     }
 
     /// Add receipts
@@ -6458,16 +6746,37 @@ impl Store {
         block_hash: BlockHash,
         receipts: Vec<Receipt>,
     ) -> Result<(), StoreError> {
-        let batch_items: Vec<_> = receipts
-            .into_iter()
-            .enumerate()
-            .map(|(index, receipt)| {
-                let key = receipt_key(&block_hash, index as u64);
-                let value = receipt.encode_storage();
-                (key, value)
-            })
-            .collect();
-        self.write_batch_async(RECEIPTS_V2, batch_items).await
+        let backend = self.backend.clone();
+        let packed_receipts_cache = self.packed_receipts_cache.clone();
+        let packed_receipts =
+            crate::packed_history::encode_block_receipts_authoritative(&receipts)?;
+        tokio::task::spawn_blocking(move || {
+            let _receipts_guard = packed_receipts_cache.lock_write();
+            let read = backend.begin_read()?;
+            let mut txn = backend.begin_write()?;
+            let (unpacked, _) = crate::packed_history::unpack_receipts_chunk_excluding(
+                txn.as_mut(),
+                read.as_ref(),
+                None,
+                block_hash,
+            )?;
+            // Write authoritative RECEIPTS_V3 (including empty list `[1, 0, 0, 0, 0]`) so both
+            // indexed and bulk readers agree even when a `FULLSYNC_REPLAY` row still holds the
+            // block's body for crash recovery.
+            txn.put(RECEIPTS_V3, block_hash.as_bytes(), &packed_receipts)?;
+            crate::packed_history::delete_legacy_receipts_v2(
+                txn.as_mut(),
+                read.as_ref(),
+                block_hash,
+            )?;
+            let committed = txn.commit();
+            if let Some(chunk_index) = unpacked {
+                packed_receipts_cache.invalidate(chunk_index);
+            }
+            committed
+        })
+        .await
+        .map_err(|e| StoreError::Custom(format!("Task panicked: {e}")))?
     }
 
     /// Obtain receipt for a canonical block represented by the block number.
@@ -6492,12 +6801,20 @@ impl Store {
         if let Some(r) = self.buffer()?.get_receipt(&block_hash, index) {
             return Ok(Some(r));
         }
-        let key = receipt_key(&block_hash, index);
-        self.read_history_async(RECEIPTS_V2, key)
-            .await?
-            .map(|bytes| Receipt::decode_storage(bytes.as_slice()))
-            .transpose()
-            .map_err(StoreError::from)
+        let backend = self.backend.clone();
+        let cache = self.packed_receipts_cache.clone();
+        tokio::task::spawn_blocking(move || {
+            let read = backend.begin_history_read()?;
+            crate::packed_history::read_receipt_at(
+                read.as_ref(),
+                block_hash,
+                None,
+                index,
+                Some(&cache),
+            )
+        })
+        .await
+        .map_err(|e| StoreError::Custom(format!("Task panicked: {e}")))?
     }
 
     /// Capacity of the bytecode cache, in [`Code::size`] bytes, which is how much
@@ -7484,13 +7801,23 @@ impl Store {
         if let Some(transaction) = self.buffer()?.get_transaction(&block_hash, index) {
             return Ok(transaction);
         }
-        let Some(body) = self
-            .read_history_async(BODIES, block_hash.encode_to_vec())
-            .await?
-        else {
-            return Ok(None);
-        };
-        Ok(decode_body_transaction(&body, index)?)
+        let backend = self.backend.clone();
+        let packed_bodies_cache = self.packed_bodies_cache.clone();
+        tokio::task::spawn_blocking(move || {
+            let txn = backend.begin_history_read()?;
+            let Some(body) = crate::packed_history::read_block_body_bytes(
+                txn.as_ref(),
+                block_hash,
+                None,
+                Some(&packed_bodies_cache),
+            )?
+            else {
+                return Ok(None);
+            };
+            Ok(decode_body_transaction(&body, index)?)
+        })
+        .await
+        .map_err(|e| StoreError::Custom(format!("Task panicked: {e}")))?
     }
 
     /// [`Self::get_transaction_by_location`] on the calling thread, for callers already off
@@ -7504,7 +7831,14 @@ impl Store {
         if let Some(transaction) = self.buffer()?.get_transaction(&block_hash, index) {
             return Ok(transaction);
         }
-        let Some(body) = self.read_history(BODIES, block_hash.encode_to_vec())? else {
+        let txn = self.backend.begin_history_read()?;
+        let Some(body) = crate::packed_history::read_block_body_bytes(
+            txn.as_ref(),
+            block_hash,
+            None,
+            Some(&self.packed_bodies_cache),
+        )?
+        else {
             return Ok(None);
         };
         Ok(decode_body_transaction(&body, index)?)
@@ -7523,9 +7857,16 @@ impl Store {
             return Ok(Some(selected));
         }
         let backend = self.backend.clone();
+        let packed_bodies_cache = self.packed_bodies_cache.clone();
         tokio::task::spawn_blocking(move || {
             let txn = backend.begin_history_read()?;
-            let Some(body) = txn.get(BODIES, &block_hash.encode_to_vec())? else {
+            let Some(body) = crate::packed_history::read_block_body_bytes(
+                txn.as_ref(),
+                block_hash,
+                None,
+                Some(&packed_bodies_cache),
+            )?
+            else {
                 return Ok(None);
             };
             Ok(Some(decode_body_transactions_at(&body, &indices)?))
@@ -7544,7 +7885,14 @@ impl Store {
         if let Some(selected) = self.buffered_transactions_at(&block_hash, indices)? {
             return Ok(Some(selected));
         }
-        let Some(body) = self.read_history(BODIES, block_hash.encode_to_vec())? else {
+        let txn = self.backend.begin_history_read()?;
+        let Some(body) = crate::packed_history::read_block_body_bytes(
+            txn.as_ref(),
+            block_hash,
+            None,
+            Some(&self.packed_bodies_cache),
+        )?
+        else {
             return Ok(None);
         };
         Ok(Some(decode_body_transactions_at(&body, indices)?))
@@ -7674,6 +8022,38 @@ impl Store {
         self.write_async(CHAIN_DATA, key, value).await
     }
 
+    /// Atomically publishes verified history coverage bounds after a completed backfill join:
+    /// updates `EarliestBlockNumber`, `TxIndexFloor`, and `HistoryBoundsReconciled` together in
+    /// one write batch so capabilities never advertise a stale transaction-index floor.
+    pub async fn publish_backfill_history_bounds(
+        &self,
+        earliest_block: BlockNumber,
+        tx_index_floor: BlockNumber,
+    ) -> Result<(), StoreError> {
+        let backend = self.backend.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut txn = backend.begin_write()?;
+            txn.put(
+                CHAIN_DATA,
+                &chain_data_key(ChainDataIndex::EarliestBlockNumber),
+                &earliest_block.to_le_bytes(),
+            )?;
+            txn.put(
+                CHAIN_DATA,
+                &chain_data_key(ChainDataIndex::TxIndexFloor),
+                &tx_index_floor.to_le_bytes(),
+            )?;
+            txn.put(
+                CHAIN_DATA,
+                &chain_data_key(ChainDataIndex::HistoryBoundsReconciled),
+                &1u64.to_le_bytes(),
+            )?;
+            txn.commit()
+        })
+        .await
+        .map_err(|e| StoreError::Custom(format!("backfill bounds task panicked: {e}")))?
+    }
+
     /// Reads a block number stored under the given chain-data index.
     async fn read_chain_data_block_number(
         &self,
@@ -7723,6 +8103,155 @@ impl Store {
     pub async fn get_tx_index_floor(&self) -> Result<Option<BlockNumber>, StoreError> {
         self.read_chain_data_block_number(ChainDataIndex::TxIndexFloor)
             .await
+    }
+
+    /// The persisted chain history retention record, if any.
+    pub fn recorded_chain_history(
+        &self,
+    ) -> Result<Option<crate::chain_history::RecordedChainHistory>, StoreError> {
+        crate::packed_history::read_recorded_chain_history(
+            self.backend.begin_history_read()?.as_ref(),
+        )
+    }
+
+    /// Which blocks' payloads the database keeps for good.
+    pub fn chain_history_retention(
+        &self,
+    ) -> Result<crate::chain_history::ChainHistoryRetention, StoreError> {
+        Ok(self
+            .recorded_chain_history()?
+            .map_or(crate::chain_history::ChainHistoryRetention::All, |r| {
+                r.retention()
+            }))
+    }
+
+    /// Records that the database keeps the chain's payloads only from the first
+    /// proof-of-stake block on, before that block is known.
+    pub async fn request_post_merge_retention(&self) -> Result<(), StoreError> {
+        if self.recorded_chain_history()?.is_some() {
+            return Ok(());
+        }
+        self.write_async(
+            CHAIN_DATA,
+            chain_data_key(ChainDataIndex::ChainHistoryRetention),
+            crate::chain_history::RecordedChainHistory::PostMergePending.encode(),
+        )
+        .await
+    }
+
+    /// Drops a pending post-Merge retention request before the first PoS block is known.
+    pub async fn drop_pending_post_merge_retention(&self) -> Result<(), StoreError> {
+        if self.recorded_chain_history()?
+            != Some(crate::chain_history::RecordedChainHistory::PostMergePending)
+        {
+            return Ok(());
+        }
+        let backend = self.backend.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut txn = backend.begin_write()?;
+            txn.delete(
+                CHAIN_DATA,
+                &chain_data_key(ChainDataIndex::ChainHistoryRetention),
+            )?;
+            txn.commit()
+        })
+        .await
+        .map_err(|e| StoreError::Custom(format!("Task panicked: {e}")))?
+    }
+
+    /// Names `first_pos_block`, the first proof-of-stake block of the chain, for a database
+    /// that requested post-Merge retention.
+    pub async fn resolve_post_merge_retention(
+        &self,
+        first_pos_block: BlockNumber,
+    ) -> Result<Option<crate::chain_history::RecordedChainHistory>, StoreError> {
+        use crate::chain_history::RecordedChainHistory;
+        let backend = self.backend.clone();
+        let retention_lock = self.buffer()?.retention_lock();
+        tokio::task::spawn_blocking(move || {
+            let _settled = retention_lock
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let read = backend.begin_read()?;
+            let replaced = match crate::packed_history::read_recorded_chain_history(read.as_ref())?
+            {
+                None => return Ok(None),
+                Some(RecordedChainHistory::PostMergePending) => None,
+                Some(
+                    recorded @ (RecordedChainHistory::PostMerge {
+                        first_pos_block: named,
+                    }
+                    | RecordedChainHistory::PostMergeDeclined {
+                        first_pos_block: named,
+                    }),
+                ) if named == first_pos_block => return Ok(Some(recorded)),
+                Some(RecordedChainHistory::PostMerge {
+                    first_pos_block: named,
+                }) if !crate::packed_history::read_holds_payload_kept_for_good(read.as_ref())?
+                    && crate::packed_history::read_highest_replayed(read.as_ref())?
+                        < first_pos_block =>
+                {
+                    Some(named)
+                }
+                Some(
+                    RecordedChainHistory::PostMerge {
+                        first_pos_block: named,
+                    }
+                    | RecordedChainHistory::PostMergeDeclined {
+                        first_pos_block: named,
+                    },
+                ) => {
+                    return Err(StoreError::Custom(format!(
+                        "the database holds blocks stored with block {named} as the first \
+                         proof-of-stake block of the chain; block {first_pos_block} cannot \
+                         replace it"
+                    )));
+                }
+            };
+            let record = if replaced.is_none()
+                && first_pos_block > 1
+                && crate::packed_history::read_holds_payload_above_genesis(read.as_ref())?
+            {
+                RecordedChainHistory::PostMergeDeclined { first_pos_block }
+            } else {
+                RecordedChainHistory::PostMerge { first_pos_block }
+            };
+            let floor_key = chain_data_key(ChainDataIndex::TxIndexFloor);
+            let floor = read
+                .get(CHAIN_DATA, &floor_key)?
+                .map(decode_block_number)
+                .transpose()?;
+            let mut txn = backend.begin_write()?;
+            txn.put(
+                CHAIN_DATA,
+                &chain_data_key(ChainDataIndex::ChainHistoryRetention),
+                &record.encode(),
+            )?;
+            if matches!(record, RecordedChainHistory::PostMerge { .. })
+                && first_pos_block > 0
+                && floor.is_none_or(|floor| floor < first_pos_block || Some(floor) == replaced)
+            {
+                txn.put(CHAIN_DATA, &floor_key, &first_pos_block.to_le_bytes())?;
+            }
+            txn.commit()?;
+            Ok(Some(record))
+        })
+        .await
+        .map_err(|e| StoreError::Custom(format!("Task panicked: {e}")))?
+    }
+
+    /// Whether the database holds the payload of a block other than genesis.
+    pub fn holds_payload_above_genesis(&self) -> Result<bool, StoreError> {
+        crate::packed_history::read_holds_payload_above_genesis(
+            self.backend.begin_history_read()?.as_ref(),
+        )
+    }
+
+    /// Highest block whose `FULLSYNC_REPLAY` row has been pruned, if any.
+    pub fn fullsync_replay_pruned_through(&self) -> Result<Option<BlockNumber>, StoreError> {
+        crate::packed_history::read_replay_pruned_through(
+            self.backend.begin_history_read()?.as_ref(),
+        )
     }
 
     /// Whether the history bounds (`earliest_block_number` and the transaction index
@@ -8012,6 +8541,34 @@ impl Store {
                         .to_string(),
                 ));
             }
+            if store.v6_archive_ckpt_indeterminate.load(Ordering::Acquire)
+                || store.v6_archive_pivot_pending.load(Ordering::Acquire)
+            {
+                return Err(StoreError::Custom(
+                    "v6 archive state is indeterminate or awaiting pivot completion; refusing destructive Snap invalidation until restart"
+                        .to_string(),
+                ));
+            }
+            // Keep background checkpoints from starting, and wait for one in progress, BEFORE
+            // taking `v6_archive_ckpt_lock`, then re-check the indeterminate fence under the lock.
+            let _checkpoint_pause = store.fcu_commit_ctx.checkpoint_worker.pause_and_quiesce();
+            // Acquire `v6_archive_ckpt_lock` BEFORE `persist_gate` and `deep_reorg_marker_lock`
+            // so the global lock hierarchy (`fcu_lock -> v6_archive_ckpt_lock -> {persist_gate,
+            // deep_reorg_marker_lock, v2_branch_lock}`) remains strictly acyclic while serializing
+            // archive eligibility checks and `snap_recovery_latched` activation against concurrent
+            // EthrexDB v6 checkpoint writers.
+            let _ckpt_guard = store
+                .v6_archive_ckpt_lock
+                .lock()
+                .map_err(|_| StoreError::LockError)?;
+            if store.v6_archive_ckpt_indeterminate.load(Ordering::Acquire)
+                || store.v6_archive_pivot_pending.load(Ordering::Acquire)
+            {
+                return Err(StoreError::Custom(
+                    "v6 archive state became indeterminate or pivot-pending while draining checkpoints; refusing destructive Snap invalidation until restart"
+                        .to_string(),
+                ));
+            }
             let _persist_gate = store
                 .persist_gate
                 .lock()
@@ -8045,6 +8602,11 @@ impl Store {
             // generator was actively clearing/scanning and is now paused in `fkv_wait_for_continue`
             // (as opposed to parked in the initial or post-completion wait loop).
             let fkv_was_active = store.fkv_generator_active.load(Ordering::SeqCst);
+
+            // Pre-check archive eligibility BEFORE latching `SNAP_RECOVERY_IN_PROGRESS_KEY` or
+            // deleting `STATE_HISTORY` so Full->Snap escalation never mutates disk state when
+            // an attached archive already contains history.
+            store.ensure_archive_eligible_for_pivot()?;
 
             // Latch FCU exclusion BEFORE committing the destructive DB write so even if the
             // awaiting async Snap future is dropped/cancelled mid-commit (dropping
@@ -8101,6 +8663,7 @@ impl Store {
                     }
                     drop(_marker_lock);
                     drop(_persist_gate);
+                    drop(_ckpt_guard);
                     // Drop `store` (releasing channel senders) BEFORE invoking `on_invalidated`
                     // so a callback holding the last `Store` clone cannot deadlock `ThreadList::drop`.
                     drop(store);
@@ -8134,6 +8697,7 @@ impl Store {
                     }
                     drop(_marker_lock);
                     drop(_persist_gate);
+                    drop(_ckpt_guard);
                     drop(store);
                     if let Some(cb) = on_invalidated {
                         cb(true);
@@ -8168,6 +8732,7 @@ impl Store {
                     }
                     drop(_marker_lock);
                     drop(_persist_gate);
+                    drop(_ckpt_guard);
                     drop(store);
                     if let Some(cb) = on_invalidated {
                         cb(true);
@@ -8433,10 +8998,17 @@ impl Store {
             return Ok(receipts);
         }
         let backend = self.backend.clone();
+        let receipts_cache = self.packed_receipts_cache.clone();
         let block_hash = *block_hash;
 
         tokio::task::spawn_blocking(move || {
-            read_receipts_from_index(backend.as_ref(), &block_hash, start_index, max_count)
+            read_receipts_from_index(
+                backend.as_ref(),
+                &block_hash,
+                start_index,
+                max_count,
+                Some(&receipts_cache),
+            )
         })
         .await
         .map_err(|e| StoreError::Custom(format!("Task panicked: {e}")))?
@@ -8462,16 +9034,21 @@ impl Store {
         if let Some(receipts) = self.buffered_receipts(block_hash, start_index, max_count)? {
             return Ok(receipts);
         }
-        read_receipts_from_index(self.backend.as_ref(), block_hash, start_index, max_count)
+        read_receipts_from_index(
+            self.backend.as_ref(),
+            block_hash,
+            start_index,
+            max_count,
+            Some(&self.packed_receipts_cache),
+        )
     }
 
     /// Visits receipts for `block_hash` from `start_index` onward on the calling thread,
     /// stopping immediately when `visit` returns [`std::ops::ControlFlow::Break`].
     ///
     /// Checks the in-memory block buffer first (releasing the buffer guard before cloning),
-    /// then seeks directly to `block_hash || start_index` in `RECEIPTS_V2`, so bounded
-    /// serving (such as eth/68–70 receipt responses) never decodes receipts past its byte
-    /// budget or cancellation point.
+    /// then reads packed (`RECEIPTS_V4`/`RECEIPTS_V3`/`FULLSYNC_REPLAY`) or legacy
+    /// (`RECEIPTS_V2`) receipt storage.
     pub fn visit_receipts_for_block_from_index_sync<F>(
         &self,
         block_hash: &BlockHash,
@@ -8493,7 +9070,13 @@ impl Store {
             }
             return Ok(());
         }
-        visit_receipts_from_index(self.backend.as_ref(), block_hash, start_index, visit)
+        visit_receipts_from_index(
+            self.backend.as_ref(),
+            block_hash,
+            start_index,
+            Some(&self.packed_receipts_cache),
+            visit,
+        )
     }
 
     /// [`Self::get_receipts_for_block_from_index`] of a block still buffered, `None` for
@@ -8554,12 +9137,33 @@ impl Store {
             }
             return Ok((block.receipts.len(), matched));
         }
+        let txn = self.backend.begin_history_read()?;
+        if let Some(receipts) = crate::packed_history::read_block_receipts_from_disk(
+            txn.as_ref(),
+            *block_hash,
+            None,
+            0,
+            None,
+            Some(&self.packed_receipts_cache),
+        )? {
+            for (tx_index, receipt) in receipts.iter().enumerate() {
+                if !receipt.succeeded {
+                    continue;
+                }
+                for log in &receipt.logs {
+                    if matches(log.address, &log.topics) {
+                        matched.push((tx_index, block_log_index, log.clone()));
+                    }
+                    block_log_index += 1;
+                }
+            }
+            return Ok((receipts.len(), matched));
+        }
         // The key of the block's first receipt, as `read_receipts_from_index` seeks it.
         let mut seek_key = [0_u8; 40];
         let (hash_part, index_part) = seek_key.split_at_mut(32);
         hash_part.copy_from_slice(block_hash.as_bytes());
         index_part.copy_from_slice(&0_u64.to_be_bytes());
-        let txn = self.backend.begin_history_read()?;
         let mut receipt_count = 0;
         for result in txn.prefix_iterator(RECEIPTS_V2, &seek_key)? {
             let (key, value) = result?;
@@ -9023,17 +9627,101 @@ impl Store {
         start: BlockNumber,
         limit: u64,
     ) -> Result<Vec<Option<BlockHeader>>, StoreError> {
-        let mut res = vec![];
-        let read_tx = self.backend.begin_read()?;
-        // TODO: use read_bulk here
-        for key in start..start + limit {
-            let header_opt = read_tx
-                .get(FULLSYNC_HEADERS, &key.to_le_bytes())?
-                .map(|header| BlockHeader::decode(&header))
-                .transpose()?;
-            res.push(header_opt);
+        if limit == 0 {
+            return Ok(Vec::new());
         }
-        Ok(res)
+        if limit == 1 {
+            return Ok(vec![self.get_fullsync_header_sync(start)?]);
+        }
+        let n = usize::try_from(limit)
+            .map_err(|_| StoreError::Custom(format!("fullsync batch limit overflow: {limit}")))?;
+        let end = start.checked_add(limit).ok_or_else(|| {
+            StoreError::Custom(format!(
+                "fullsync batch range overflow: start={start}, limit={limit}"
+            ))
+        })?;
+        let backend = self.backend.clone();
+        tokio::task::spawn_blocking(move || -> Result<Vec<Option<BlockHeader>>, StoreError> {
+            // `FULLSYNC_HEADERS` keys are stored in little-endian (`u64::to_le_bytes`), so
+            // consecutive block numbers scatter across 256 byte-0 buckets. Sorting the batch by
+            // encoded key groups `N, N+256, N+512, ...` into contiguous RocksDB SST runs so
+            // `multi_get_pinned_with` reads each data block once instead of thrashing block cache.
+            let mut sorted: Vec<([u8; 8], usize)> = (start..end)
+                .enumerate()
+                .map(|(orig_idx, key)| (key.to_le_bytes(), orig_idx))
+                .collect();
+            sorted.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+
+            const PAR_CHUNK_KEYS: usize = 2_048;
+            let decoded_chunks: Result<Vec<Vec<(usize, Option<BlockHeader>)>>, StoreError> = if n
+                >= PAR_CHUNK_KEYS * 2
+            {
+                sorted
+                    .par_chunks(PAR_CHUNK_KEYS)
+                    .map(|chunk| {
+                        let read_tx = backend.begin_read()?;
+                        let key_slices: Vec<&[u8]> =
+                            chunk.iter().map(|(k, _)| k.as_slice()).collect();
+                        let mut chunk_out: Vec<(usize, Option<BlockHeader>)> =
+                            Vec::with_capacity(chunk.len());
+                        let mut first_err: Option<StoreError> = None;
+                        read_tx.multi_get_pinned_with(
+                            FULLSYNC_HEADERS,
+                            &key_slices,
+                            &mut |idx, res| {
+                                if first_err.is_some() {
+                                    return;
+                                }
+                                match res {
+                                    Ok(Some(raw)) => match BlockHeader::decode(raw) {
+                                        Ok(hdr) => chunk_out.push((chunk[idx].1, Some(hdr))),
+                                        Err(e) => first_err = Some(StoreError::from(e)),
+                                    },
+                                    Ok(None) => chunk_out.push((chunk[idx].1, None)),
+                                    Err(e) => first_err = Some(e),
+                                }
+                            },
+                        );
+                        if let Some(err) = first_err {
+                            return Err(err);
+                        }
+                        Ok(chunk_out)
+                    })
+                    .collect()
+            } else {
+                let read_tx = backend.begin_read()?;
+                let key_slices: Vec<&[u8]> = sorted.iter().map(|(k, _)| k.as_slice()).collect();
+                let mut chunk_out: Vec<(usize, Option<BlockHeader>)> = Vec::with_capacity(n);
+                let mut first_err: Option<StoreError> = None;
+                read_tx.multi_get_pinned_with(FULLSYNC_HEADERS, &key_slices, &mut |idx, res| {
+                    if first_err.is_some() {
+                        return;
+                    }
+                    match res {
+                        Ok(Some(raw)) => match BlockHeader::decode(raw) {
+                            Ok(hdr) => chunk_out.push((sorted[idx].1, Some(hdr))),
+                            Err(e) => first_err = Some(StoreError::from(e)),
+                        },
+                        Ok(None) => chunk_out.push((sorted[idx].1, None)),
+                        Err(e) => first_err = Some(e),
+                    }
+                });
+                if let Some(err) = first_err {
+                    return Err(err);
+                }
+                Ok(vec![chunk_out])
+            };
+
+            let mut out: Vec<Option<BlockHeader>> = vec![None; n];
+            for chunk in decoded_chunks? {
+                for (orig_idx, hdr) in chunk {
+                    out[orig_idx] = hdr;
+                }
+            }
+            Ok(out)
+        })
+        .await
+        .map_err(|e| StoreError::Custom(format!("Task panicked: {e}")))?
     }
 
     /// Reads a single staged header from `FULLSYNC_HEADERS` by block number.
@@ -9049,8 +9737,142 @@ impl Store {
             .map_err(StoreError::from)
     }
 
+    /// The stretch of `FULLSYNC_HEADERS` full sync has verified as one chain, if any.
+    pub fn get_fullsync_headers_checkpoint(
+        &self,
+    ) -> Result<Option<crate::archive_support::FullSyncHeadersCheckpoint>, StoreError> {
+        self.backend
+            .begin_read()?
+            .get(
+                CHAIN_DATA,
+                &chain_data_key(ChainDataIndex::FullSyncHeadersCheckpoint),
+            )?
+            .map(|bytes| crate::archive_support::FullSyncHeadersCheckpoint::decode(&bytes))
+            .transpose()
+    }
+
+    /// The header full sync downloaded for block `number`, if it holds one.
+    pub fn get_fullsync_header(
+        &self,
+        number: BlockNumber,
+    ) -> Result<Option<BlockHeader>, StoreError> {
+        self.get_fullsync_header_sync(number)
+    }
+
+    /// Writes `headers` to `FULLSYNC_HEADERS` and sets the checkpoint atomically.
+    pub async fn add_fullsync_batch_with_checkpoint(
+        &self,
+        headers: Vec<BlockHeader>,
+        checkpoint: Option<crate::archive_support::FullSyncHeadersCheckpoint>,
+    ) -> Result<(), StoreError> {
+        let backend = self.backend.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut txn = backend.begin_write()?;
+            txn.put_batch(
+                FULLSYNC_HEADERS,
+                headers
+                    .iter()
+                    .map(|header| (header.number.to_le_bytes().to_vec(), header.encode_to_vec()))
+                    .collect(),
+            )?;
+            let key = chain_data_key(ChainDataIndex::FullSyncHeadersCheckpoint);
+            match checkpoint {
+                Some(checkpoint) => txn.put(CHAIN_DATA, &key, &checkpoint.encode())?,
+                None => txn.delete(CHAIN_DATA, &key)?,
+            }
+            txn.commit()
+        })
+        .await
+        .map_err(|e| StoreError::Custom(format!("Task panicked: {e}")))?
+    }
+
+    /// Verifies that `FULLSYNC_HEADERS` holds one linked chain from `top` down to `bottom`,
+    /// persisting intermediate checkpoints along the way.
+    pub async fn verify_fullsync_chain(
+        &self,
+        top: BlockNumber,
+        top_hash: H256,
+        bottom: BlockNumber,
+        high: (BlockNumber, H256),
+    ) -> Result<Option<crate::archive_support::FullSyncHeadersCheckpoint>, StoreError> {
+        // 65,536 consecutive block numbers supply 256 contiguous keys per little-endian byte-0
+        // bucket, maximizing RocksDB SST block locality in `read_fullsync_batch` while keeping
+        // memory bounded (~35 MiB per chunk).
+        const VERIFY_CHUNK: u64 = 65_536;
+        let mut checkpoint = None;
+        if top < bottom {
+            return Ok(checkpoint);
+        }
+        let mut expected = top_hash;
+        let mut chunk_top = top;
+        loop {
+            let chunk_bottom = chunk_top.saturating_sub(VERIFY_CHUNK - 1).max(bottom);
+            let headers = self
+                .read_fullsync_batch(chunk_bottom, chunk_top - chunk_bottom + 1)
+                .await?;
+            let hashed: Vec<Option<(H256, BlockHeader)>> = tokio::task::spawn_blocking(move || {
+                headers
+                    .into_par_iter()
+                    .map(|h| h.map(|hdr| (hdr.hash(), hdr)))
+                    .collect()
+            })
+            .await
+            .map_err(|e| StoreError::Custom(format!("Task panicked: {e}")))?;
+
+            let mut lowest: Option<(BlockNumber, H256, H256)> = None;
+            let mut broken = false;
+            for (number, entry) in (chunk_bottom..=chunk_top)
+                .rev()
+                .zip(hashed.into_iter().rev())
+            {
+                match entry {
+                    Some((hash, header)) if header.number == number && hash == expected => {
+                        expected = header.parent_hash;
+                        lowest = Some((number, hash, header.parent_hash));
+                    }
+                    _ => {
+                        broken = true;
+                        break;
+                    }
+                }
+            }
+            if let Some((low_number, low_hash, low_parent_hash)) = lowest {
+                let ckpt = crate::archive_support::FullSyncHeadersCheckpoint {
+                    low_number,
+                    low_hash,
+                    low_parent_hash,
+                    high_number: high.0,
+                    high_hash: high.1,
+                };
+                self.write_async(
+                    CHAIN_DATA,
+                    chain_data_key(ChainDataIndex::FullSyncHeadersCheckpoint),
+                    ckpt.encode().to_vec(),
+                )
+                .await?;
+                checkpoint = Some(ckpt);
+            }
+            if broken || chunk_bottom == bottom {
+                break;
+            }
+            chunk_top = chunk_bottom - 1;
+        }
+        Ok(checkpoint)
+    }
+
     pub async fn clear_fullsync_headers(&self) -> Result<(), StoreError> {
-        self.backend.clear_table(FULLSYNC_HEADERS)
+        self.backend.clear_table(FULLSYNC_HEADERS)?;
+        let backend = self.backend.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut txn = backend.begin_write()?;
+            txn.delete(
+                CHAIN_DATA,
+                &chain_data_key(ChainDataIndex::FullSyncHeadersCheckpoint),
+            )?;
+            txn.commit()
+        })
+        .await
+        .map_err(|e| StoreError::Custom(format!("Task panicked: {e}")))?
     }
 
     /// Delete a key from a table
@@ -9125,6 +9947,27 @@ impl Store {
     #[inline]
     pub fn is_inline_merkle_v2(&self) -> bool {
         self.backend.is_inline_merkle_v2()
+    }
+
+    /// Reserve the store-scoped single lookahead prefetch permit before collecting hint vectors
+    /// or queuing a blocking worker.
+    #[inline]
+    pub fn try_acquire_lookahead_permit(&self) -> Option<crate::api::LookaheadPermit> {
+        self.backend.try_acquire_lookahead_permit()
+    }
+
+    /// Best-effort read-only prefetch warming the backend page cache for upcoming blocks'
+    /// accounts and pre-hashed `(account_hash, slot_hash)` storage pairs, stopping promptly
+    /// if `cancel` becomes `true`.
+    #[inline]
+    pub fn prefetch_flat_state_hints(
+        &self,
+        accounts: &[Address],
+        storage: &[(H256, H256)],
+        cancel: &AtomicBool,
+    ) {
+        self.backend
+            .prefetch_flat_state_hints(accounts, storage, cancel);
     }
 
     /// Returns the current head `state_root` of a Format v2 Unified Inline-Merkle backend.
@@ -9412,10 +10255,18 @@ impl Store {
             return Ok(V2StartupReconcileOutcome::NotApplicable);
         }
         let _v2_guard = self.lock_v2_branch_mutation()?;
+        if let Ok(mut buf) = self.v6_archive_buf.lock() {
+            buf.clear();
+        }
         let Some((d_num, d_hash, d_root)) = self.backend.inline_merkle_v2_durable_head_block()
         else {
             return Ok(V2StartupReconcileOutcome::NotApplicable);
         };
+        if let Some(archive) = &self.archive
+            && (d_num > 0 || !d_hash.is_zero())
+        {
+            crate::v6_archive::reconcile_v6_archive_on_startup(archive.as_ref(), d_num, d_hash)?;
+        }
         let view = self.backend.begin_read()?;
         let Some(latest_bytes) = view.get(
             CHAIN_DATA,
@@ -9554,7 +10405,12 @@ impl Store {
                         all_replayable = false;
                         break;
                     };
-                    if view.get(BODIES, &key)?.is_none() {
+                    if !crate::packed_history::has_block_body_on_disk(
+                        view.as_ref(),
+                        h,
+                        Some(n),
+                        Some(&self.packed_bodies_cache),
+                    )? {
                         all_replayable = false;
                         break;
                     }
@@ -10118,6 +10974,173 @@ impl Store {
         Ok(false)
     }
 
+    /// Collects the complete set of block hashes on EthrexDB's active unsealed lineage
+    /// (`durable_head + 1 ..= active_head`) so speculative archive buffer cap enforcement never
+    /// evicts any layer needed to checkpoint the active branch.
+    ///
+    /// Returns `None` (fail-closed) if any header lookup fails or is missing before reaching
+    /// `durable_head`, instructing callers to skip eviction rather than risk discarding an active
+    /// ancestor.
+    fn collect_protected_v6_archive_hashes(&self) -> Option<rustc_hash::FxHashSet<BlockHash>> {
+        let mut protected = rustc_hash::FxHashSet::default();
+        let durable_num = self
+            .backend
+            .inline_merkle_v2_durable_head_block()
+            .map(|(n, _, _)| n)
+            .unwrap_or(0);
+        if let Some((head_num, head_hash, _)) = self.backend.inline_merkle_v2_head_block() {
+            let max_steps = self.inline_merkle_v2_rollback_window().max(512);
+            let mut cursor_num = head_num;
+            let mut cursor_hash = head_hash;
+            let mut steps = 0usize;
+            while cursor_num > durable_num {
+                if cursor_hash.is_zero() || steps >= max_steps {
+                    return None;
+                }
+                protected.insert(cursor_hash);
+                let hdr = self.get_block_header_by_hash(cursor_hash).ok()??;
+                cursor_num = cursor_num.saturating_sub(1);
+                cursor_hash = hdr.parent_hash;
+                steps += 1;
+            }
+        }
+        Some(protected)
+    }
+
+    /// Stages a validated EthrexDB v6 archive commit layer for `(block_number, block_hash)`.
+    /// Layers remain in memory until [`Self::checkpoint_inline_merkle_v2_through`] commits the
+    /// canonical stretch durably to Archive RocksDB BEFORE advancing EthrexDB's durable head.
+    pub fn stage_v6_archive_layer(&self, layer: crate::archive::ArchiveCommitLayer) {
+        // Check capacity and insert atomically under `v6_archive_buf` when strictly below cap so
+        // concurrent callers can never cross `MAX_SPECULATIVE_V6_ARCHIVE_LAYERS` without a
+        // verified protected lineage set.
+        let layer = {
+            let Ok(mut buf) = self.v6_archive_buf.lock() else {
+                return;
+            };
+            if buf.len() < crate::v6_archive::MAX_SPECULATIVE_V6_ARCHIVE_LAYERS {
+                buf.insert_without_evicting(layer);
+                return;
+            }
+            layer
+        };
+        let protected = self.collect_protected_v6_archive_hashes().map(|mut set| {
+            if let Ok(Some(canon)) = self.get_canonical_block_hash_sync(layer.block_number) {
+                set.insert(canon);
+            }
+            set
+        });
+        if let Ok(mut buf) = self.v6_archive_buf.lock() {
+            match protected {
+                Some(ref set) => buf.insert_with_protected(layer, set),
+                None => buf.insert_without_evicting(layer),
+            }
+        }
+    }
+
+    /// Builds a wipe-safe reverse flat diff layer for block `(block_number, block_hash)` executed
+    /// on top of `parent_state_root` using an already-pinned `parent_snapshot`, WITHOUT staging
+    /// it into `v6_archive_buf`. Callers stage the returned layer via [`Self::stage_v6_archive_layer`]
+    /// only after execution, commit/preview, state-root validation, and block storage all succeed.
+    pub fn build_v6_archive_block_with_view(
+        &self,
+        block_number: BlockNumber,
+        block_hash: BlockHash,
+        parent_state_root: H256,
+        account_updates: &[AccountUpdate],
+        parent_snapshot: &dyn StorageReadView,
+    ) -> Result<Option<crate::archive::ArchiveCommitLayer>, StoreError> {
+        let Some(archive) = &self.archive else {
+            return Ok(None);
+        };
+        if !self.backend.is_inline_merkle_v2() {
+            return Ok(None);
+        }
+        let genesis_slots = self
+            .genesis_storage_slots
+            .read()
+            .map_err(|_| StoreError::LockError)?;
+        let layer = crate::v6_archive::build_v6_archive_layer(
+            block_number,
+            block_hash,
+            parent_state_root,
+            account_updates,
+            parent_snapshot,
+            archive.as_ref(),
+            &self.v6_archive_buf,
+            &genesis_slots,
+        )?;
+        Ok(Some(layer))
+    }
+
+    /// Builds a wipe-safe reverse flat diff layer for block `(block_number, block_hash)` executed
+    /// on top of `parent_state_root` using an EthrexDB snapshot pinned at `parent_state_root`,
+    /// WITHOUT staging it into `v6_archive_buf`.
+    pub fn build_v6_archive_block(
+        &self,
+        block_number: BlockNumber,
+        block_hash: BlockHash,
+        parent_state_root: H256,
+        account_updates: &[AccountUpdate],
+    ) -> Result<Option<crate::archive::ArchiveCommitLayer>, StoreError> {
+        if self.archive.is_none() || !self.backend.is_inline_merkle_v2() {
+            return Ok(None);
+        }
+        let parent_snapshot = self
+            .backend
+            .begin_snapshot_read_at_state_root(parent_state_root)?;
+        self.build_v6_archive_block_with_view(
+            block_number,
+            block_hash,
+            parent_state_root,
+            account_updates,
+            parent_snapshot.as_ref(),
+        )
+    }
+
+    /// Captures and stages a wipe-safe reverse flat diff layer for block `(block_number, block_hash)`
+    /// executed on top of `parent_state_root` using an already-pinned `parent_snapshot`.
+    pub fn record_v6_archive_block_with_view(
+        &self,
+        block_number: BlockNumber,
+        block_hash: BlockHash,
+        parent_state_root: H256,
+        account_updates: &[AccountUpdate],
+        parent_snapshot: &dyn StorageReadView,
+    ) -> Result<(), StoreError> {
+        if let Some(layer) = self.build_v6_archive_block_with_view(
+            block_number,
+            block_hash,
+            parent_state_root,
+            account_updates,
+            parent_snapshot,
+        )? {
+            self.stage_v6_archive_layer(layer);
+        }
+        Ok(())
+    }
+
+    /// Captures and stages a wipe-safe reverse flat diff layer for block `(block_number, block_hash)`
+    /// executed on top of `parent_state_root` using `parent_snapshot` (an EthrexDB snapshot pinned
+    /// at `parent_state_root`). No-op if no archive is attached or backend is not inline-Merkle v2.
+    pub fn record_v6_archive_block(
+        &self,
+        block_number: BlockNumber,
+        block_hash: BlockHash,
+        parent_state_root: H256,
+        account_updates: &[AccountUpdate],
+    ) -> Result<(), StoreError> {
+        if let Some(layer) = self.build_v6_archive_block(
+            block_number,
+            block_hash,
+            parent_state_root,
+            account_updates,
+        )? {
+            self.stage_v6_archive_layer(layer);
+        }
+        Ok(())
+    }
+
     /// Advance Format v2 durable checkpoint through a validated, durable canonical `block_hash`.
     /// Fails with [`StoreError::CheckpointConflictsWithHeldBlock`], sealing nothing, while that
     /// would seal past the newest canonical ancestor of a block held with
@@ -10126,9 +11149,1469 @@ impl Store {
     /// Drains the persist worker first: a forkchoice update returns before the worker has
     /// written its blocks, and a checkpoint seals only blocks already flushed, so one taken
     /// right after the update would otherwise seal nothing.
+    ///
+    /// Like every checkpoint, it commits the blocks to an attached archive before it seals them
+    /// (see [`crate::v6_archive`]), and fails, sealing nothing, when that fails.
     pub fn checkpoint_inline_merkle_v2_through(&self, block_hash: H256) -> Result<(), StoreError> {
+        self.check_archive_checkpoints_determinate()?;
         self.drain_persist_worker_sync()?;
         self.backend.checkpoint_inline_merkle_v2_through(block_hash)
+    }
+
+    /// Fails once a checkpoint failed after the archive had committed its blocks: the durable head
+    /// in memory may then not be the one on disk, so nothing can be said to be sealed, nor copied,
+    /// before a restart settles it.
+    fn check_archive_checkpoints_determinate(&self) -> Result<(), StoreError> {
+        if self.v6_archive_ckpt_indeterminate.load(Ordering::Acquire) {
+            return Err(StoreError::Custom(
+                "v6 archive checkpoint fenced after prior indeterminate EthrexDB checkpoint error; restart required to reconcile durable root"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Makes the next durable checkpoint fail: with `sealed` unset, before EthrexDB's superblock
+    /// is written, so that the old root is on disk on reopen, and otherwise after, as when only
+    /// the final `sync_data` fails.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn fail_next_inline_merkle_v2_checkpoint(&self, sealed: bool) {
+        self.backend.fail_next_checkpoint_for_test(sealed);
+    }
+
+    // ===========================================================================
+    // Historical state (archive) & full-sync checkpoint helpers.
+    // ===========================================================================
+
+    /// The block whose post-state the on-disk state holds, or `None` if uncommitted.
+    pub fn disk_edge_block(&self) -> Result<Option<BlockNumber>, StoreError> {
+        if self.backend.is_inline_merkle_v2() {
+            return Ok(self
+                .backend
+                .inline_merkle_v2_durable_head_block()
+                .map(|(n, _, _)| n));
+        }
+        crate::archive_support::read_disk_edge_block(self.backend.begin_read()?.as_ref())
+    }
+
+    /// Test-only helper that writes a synthetic disk-edge marker `(number, hash)` directly into
+    /// `MISC_VALUES` to simulate a crash where disk state advanced past the canonical head.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn put_disk_edge_for_test(
+        &self,
+        number: BlockNumber,
+        hash: BlockHash,
+    ) -> Result<(), StoreError> {
+        let mut tx = self.backend.begin_write()?;
+        tx.put(
+            MISC_VALUES,
+            crate::archive_support::DISK_EDGE_BLOCK_KEY,
+            &number.to_be_bytes(),
+        )?;
+        tx.put(
+            MISC_VALUES,
+            crate::archive_support::DISK_EDGE_BLOCK_HASH_KEY,
+            hash.as_bytes(),
+        )?;
+        tx.commit()
+    }
+
+    /// The disk edge block number and hash, read consistently through one snapshot.
+    pub fn disk_edge_block_and_hash(&self) -> Result<Option<(BlockNumber, BlockHash)>, StoreError> {
+        if self.backend.is_inline_merkle_v2() {
+            let Some((n, h, _)) = self.backend.inline_merkle_v2_durable_head_block() else {
+                return Ok(None);
+            };
+            if h.is_zero() {
+                return Ok(self.get_canonical_block_hash_sync(n)?.map(|ch| (n, ch)));
+            }
+            return Ok(Some((n, h)));
+        }
+        let read = self.backend.begin_snapshot_read()?;
+        let number = crate::archive_support::read_disk_edge_block(read.as_ref())?;
+        let hash = crate::archive_support::read_disk_edge_block_hash(read.as_ref())?;
+        Ok(number.zip(hash))
+    }
+
+    /// EthrexDB's durable block, its number and hash, with a snapshot pinned at its state, or
+    /// `None` on a backend without one.
+    ///
+    /// To read an archived block, open the archive's own snapshot only after this one: every
+    /// checkpoint commits its blocks to the archive before it advances the durable head, so the
+    /// archive then covers this block at least, and a read ignores what it holds above it. That
+    /// takes no lock, so archived reads neither wait for a checkpoint nor can deadlock with one
+    /// when their thread holds the EthrexDB branch lock.
+    #[allow(clippy::type_complexity)]
+    fn open_durable_edge(
+        &self,
+    ) -> Result<Option<(BlockNumber, BlockHash, Arc<dyn StorageReadView>)>, StoreError> {
+        loop {
+            let durable = self.backend.inline_merkle_v2_durable_head_block();
+            let Some((number, hash, state_root)) = durable else {
+                return Ok(None);
+            };
+            match Self::open_backend_durable_snapshot(self.backend.as_ref(), hash, state_root) {
+                Ok(snapshot) => return Ok(Some((number, hash, snapshot))),
+                // A checkpoint advanced the durable head meanwhile, and took this state away.
+                Err(_) if self.backend.inline_merkle_v2_durable_head_block() != durable => {}
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    /// Opens an archived [`HistoricalStateView`] for `(block_number, state_root)`, pairing the
+    /// main DB snapshot and archive snapshot (see [`Self::open_durable_edge`]).
+    fn open_archived_view(
+        &self,
+        block_number: BlockNumber,
+        state_root: H256,
+    ) -> Result<Option<Box<dyn crate::archive::HistoricalStateView>>, StoreError> {
+        let Some(archive) = &self.archive else {
+            return Ok(None);
+        };
+        if self.backend.is_inline_merkle_v2() {
+            let Some((d_num, d_hash, live_snapshot)) = self.open_durable_edge()? else {
+                return Ok(None);
+            };
+            if block_number > d_num {
+                return Ok(None);
+            }
+            let edge_hash = (!d_hash.is_zero()).then_some(d_hash);
+            return archive.state_view(block_number, state_root, d_num, edge_hash, live_snapshot);
+        }
+        let live_snapshot = self.backend.begin_snapshot_read()?;
+        let Some(disk_edge_block) =
+            crate::archive_support::read_disk_edge_block(live_snapshot.as_ref())?
+        else {
+            return Ok(None);
+        };
+        if block_number > disk_edge_block {
+            return Ok(None);
+        }
+        let disk_edge_hash =
+            crate::archive_support::read_disk_edge_block_hash(live_snapshot.as_ref())?;
+        archive.state_view(
+            block_number,
+            state_root,
+            disk_edge_block,
+            disk_edge_hash,
+            live_snapshot,
+        )
+    }
+
+    /// Opens a [`StateView`] of block `block_number` (`state_root`): live state when held,
+    /// otherwise archived state when an attached archive holds that block.
+    pub fn state_view_at(
+        &self,
+        block_number: BlockNumber,
+        state_root: H256,
+    ) -> Result<Option<StateView>, StoreError> {
+        if self.has_state_root(state_root)? {
+            match self.state_view(state_root) {
+                Ok(Some(view)) => return Ok(Some(view)),
+                // Sealed away by a durable checkpoint while it was being opened, and so archived.
+                Err(StoreError::StateUnavailable(_)) if self.archive.is_some() => {}
+                Ok(None) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        self.archived_state_view_at(block_number, state_root)
+    }
+
+    /// Opens a [`StateView`] of block `block_number` (`state_root`) from an attached archive, or
+    /// `None` when none holds that block.
+    pub fn archived_state_view_at(
+        &self,
+        block_number: BlockNumber,
+        state_root: H256,
+    ) -> Result<Option<StateView>, StoreError> {
+        Ok(self
+            .open_archived_view(block_number, state_root)?
+            .map(|view| StateView::archived(self.clone(), state_root, view)))
+    }
+
+    /// Pins block `block_number`'s tries (`state_root`) for reading, live or archived.
+    pub fn tries_at(
+        &self,
+        block_number: BlockNumber,
+        state_root: H256,
+    ) -> Result<Option<crate::archive_support::StateTries>, StoreError> {
+        if !self.backend.is_inline_merkle_v2() && self.has_state_root(state_root)? {
+            return Ok(Some(crate::archive_support::StateTries {
+                store: self.clone(),
+                state_root,
+                archived: None,
+            }));
+        }
+        let Some(view) = self.open_archived_view(block_number, state_root)? else {
+            return Ok(None);
+        };
+        Ok(Some(crate::archive_support::StateTries {
+            store: self.clone(),
+            state_root,
+            archived: Some(Arc::from(view)),
+        }))
+    }
+
+    /// Whether block `block_number`'s state (`state_root`) can be read (live or archived).
+    pub fn has_historical_state_at(
+        &self,
+        block_number: BlockNumber,
+        state_root: H256,
+    ) -> Result<bool, StoreError> {
+        if self.has_state_root(state_root)? {
+            return Ok(true);
+        }
+        let Some(archive) = &self.archive else {
+            return Ok(false);
+        };
+        if self.backend.is_inline_merkle_v2() {
+            let Some((d_num, d_hash, live_snapshot)) = self.open_durable_edge()? else {
+                return Ok(false);
+            };
+            if block_number > d_num {
+                return Ok(false);
+            }
+            let edge_hash = (!d_hash.is_zero()).then_some(d_hash);
+            return archive.has_historical_state(
+                block_number,
+                state_root,
+                d_num,
+                edge_hash,
+                live_snapshot.as_ref(),
+            );
+        }
+        let live_snapshot = self.backend.begin_snapshot_read()?;
+        let Some(disk_edge_block) =
+            crate::archive_support::read_disk_edge_block(live_snapshot.as_ref())?
+        else {
+            return Ok(false);
+        };
+        if block_number > disk_edge_block {
+            return Ok(false);
+        }
+        let disk_edge_hash =
+            crate::archive_support::read_disk_edge_block_hash(live_snapshot.as_ref())?;
+        archive.has_historical_state(
+            block_number,
+            state_root,
+            disk_edge_block,
+            disk_edge_hash,
+            live_snapshot.as_ref(),
+        )
+    }
+
+    /// Opens the state trie of block `block_number` (`state_root`), live or archived.
+    pub fn state_trie_at(
+        &self,
+        block_number: BlockNumber,
+        state_root: H256,
+    ) -> Result<Option<Trie>, StoreError> {
+        match self.tries_at(block_number, state_root)? {
+            Some(tries) => tries.state_trie(),
+            None => Ok(None),
+        }
+    }
+
+    /// Opens the storage trie of `hashed_address` at `block_number`, live or archived.
+    pub fn storage_trie_at(
+        &self,
+        block_number: BlockNumber,
+        state_root: H256,
+        hashed_address: H256,
+        storage_root: H256,
+    ) -> Result<Option<Trie>, StoreError> {
+        match self.tries_at(block_number, state_root)? {
+            Some(tries) => tries.storage_trie(hashed_address, storage_root),
+            None => Ok(None),
+        }
+    }
+
+    /// Applies `account_updates` against block `block_number`'s state (`state_root`) without
+    /// persisting, returning `None` when historical tries are unavailable (e.g. plain archives).
+    pub fn apply_account_updates_at(
+        &self,
+        block_number: BlockNumber,
+        state_root: H256,
+        account_updates: &[AccountUpdate],
+    ) -> Result<Option<AccountUpdatesList>, StoreError> {
+        let Some(mut roots) =
+            crate::archive_support::IntermediateStateRoots::new(self, block_number, state_root)?
+        else {
+            return Ok(None);
+        };
+        roots.apply(account_updates)?;
+        let code_updates = account_updates
+            .iter()
+            .filter_map(|u| u.code.as_ref().map(|code| (code.hash, code.clone())))
+            .collect();
+        Ok(Some(roots.finish(code_updates)?))
+    }
+
+    /// Tombstones for every slot of `hashed_address`'s storage trie at `(state_root, storage_root)`,
+    /// optionally restricted to paths starting with nibble `shard`. Fails closed if the root or any
+    /// reachable node is missing or mismatched.
+    pub fn storage_wipe_tombstones(
+        &self,
+        state_root: H256,
+        hashed_address: H256,
+        storage_root: H256,
+        shard: Option<u8>,
+    ) -> Result<Vec<(Nibbles, Vec<u8>)>, StoreError> {
+        if storage_root == EMPTY_TRIE_HASH {
+            return Ok(Vec::new());
+        }
+        let trie = self.open_storage_trie(hashed_address, state_root, storage_root)?;
+        Ok(trie_leaf_paths(&trie, shard)?
+            .into_iter()
+            .map(|path| (path, Vec::new()))
+            .collect())
+    }
+
+    /// Generates an EIP-1186 account/storage proof at `block_number` (`state_root`), live or archived.
+    pub async fn get_account_proof_at(
+        &self,
+        block_number: BlockNumber,
+        state_root: H256,
+        address: Address,
+        storage_keys: &[H256],
+    ) -> Result<Option<AccountProof>, StoreError> {
+        let store = self.clone();
+        let storage_keys = storage_keys.to_vec();
+        tokio::task::spawn_blocking(move || {
+            store.account_proof_at(block_number, state_root, address, &storage_keys)
+        })
+        .await
+        .map_err(|e| StoreError::Custom(format!("account proof task: {e}")))?
+    }
+
+    pub fn get_account_proof_at_sync(
+        &self,
+        block_number: BlockNumber,
+        state_root: H256,
+        address: Address,
+        storage_keys: &[H256],
+    ) -> Result<Option<AccountProof>, StoreError> {
+        self.account_proof_at(block_number, state_root, address, storage_keys)
+    }
+
+    fn account_proof_at(
+        &self,
+        block_number: BlockNumber,
+        state_root: H256,
+        address: Address,
+        storage_keys: &[H256],
+    ) -> Result<Option<AccountProof>, StoreError> {
+        match self.state_view_at(block_number, state_root)? {
+            Some(state) => state.account_proof(address, storage_keys),
+            None => Ok(None),
+        }
+    }
+
+    /// With an archive attached: its oldest servable block and whether it can produce proofs.
+    pub fn archive_state_bounds(&self) -> Result<Option<(BlockNumber, bool)>, StoreError> {
+        let Some(archive) = &self.archive else {
+            return Ok(None);
+        };
+        let oldest = match archive.oldest_archived_block()? {
+            Some(oldest) => oldest,
+            None => self.disk_edge_block()?.unwrap_or_default(),
+        };
+        Ok(Some((oldest, archive.supports_proofs())))
+    }
+
+    /// The hash of the genesis block stored on disk, if any.
+    pub fn stored_genesis_hash(&self) -> Result<Option<BlockHash>, StoreError> {
+        Ok(self.load_block_header(0)?.map(|header| header.hash()))
+    }
+
+    /// Whether an archive backend is attached.
+    pub fn has_archive(&self) -> bool {
+        self.archive.is_some()
+    }
+
+    /// Reference to the attached archive backend, if any.
+    pub fn archive(&self) -> Option<&Arc<dyn crate::archive::ArchiveBackend>> {
+        self.archive.as_ref()
+    }
+
+    /// Whether the flat key-values are complete (in-memory atomic check).
+    pub fn is_fkv_complete(&self) -> bool {
+        self.fkv_complete.load(Ordering::Acquire)
+    }
+
+    /// Whether an attached archive keeps trie diffs.
+    pub fn archive_needs_trie_diffs(&self) -> bool {
+        self.archive
+            .as_ref()
+            .is_some_and(|archive| archive.needs_trie_diffs())
+    }
+
+    /// The attached archive's deferred merkle stride (`None` on EthrexDB v6 or when disabled).
+    pub fn archive_deferred_merkle_stride(&self) -> Option<u64> {
+        if self.backend.is_inline_merkle_v2() {
+            return None;
+        }
+        self.archive
+            .as_ref()
+            .and_then(|archive| archive.deferred_merkle_stride())
+    }
+
+    /// Whether the attached archive can produce state proofs.
+    pub fn archive_supports_proofs(&self) -> Option<bool> {
+        self.archive
+            .as_ref()
+            .map(|archive| archive.supports_proofs())
+    }
+
+    /// Suppresses `STATE_HISTORY` journaling for commits at or below `cutoff` while the returned
+    /// guard lives (used during bulk irreversible full sync).
+    pub fn skip_state_history_upto(
+        &self,
+        cutoff: BlockNumber,
+    ) -> crate::archive_support::StateHistorySkipGuard {
+        self.state_history_skip_upto
+            .store(cutoff, Ordering::Release);
+        crate::archive_support::StateHistorySkipGuard {
+            skip_upto: self.state_history_skip_upto.clone(),
+        }
+    }
+
+    /// Commits the state of every block up to the canonical head to disk (and archive), leaving
+    /// none speculative in memory.
+    pub async fn commit_through_head(&self) -> Result<(), StoreError> {
+        if self.backend.is_inline_merkle_v2() {
+            let store = self.clone();
+            return tokio::task::spawn_blocking(move || -> Result<(), StoreError> {
+                let head = store.latest_block_header.get();
+                store.checkpoint_inline_merkle_v2_through(head.hash())
+            })
+            .await
+            .map_err(|e| StoreError::Custom(format!("commit_through_head join: {e}")))?;
+        }
+        let head = self.latest_block_header.get();
+        let root = head.state_root;
+        self.set_safe_commit_root(root)?;
+        let persist_tx = self.persist_tx.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), StoreError> {
+            let guard = persist_tx.lock().map_err(|_| StoreError::LockError)?;
+            let tx = guard
+                .as_ref()
+                .ok_or_else(|| StoreError::Custom("the store is shut down".to_string()))?;
+            tx.send(PersistMessage::Commit(root))
+                .map_err(|e| StoreError::Custom(format!("commit send: {e}")))
+        })
+        .await
+        .map_err(|e| StoreError::Custom(format!("commit task: {e}")))??;
+        self.wait_for_persistence_idle().await?;
+        let disk_edge = self.disk_edge_block()?;
+        if disk_edge != Some(head.number) {
+            return Err(StoreError::Custom(format!(
+                "committing through block {} left the disk at {disk_edge:?}",
+                head.number
+            )));
+        }
+        Ok(())
+    }
+
+    /// Seeds ancestor headers and bodies below an installed checkpoint head.
+    pub async fn seed_checkpoint_ancestors(
+        &self,
+        headers: &[BlockHeader],
+        bodies: &[(H256, BlockBody)],
+    ) -> Result<(), StoreError> {
+        let head = self.latest_block_header.get();
+        if self.disk_edge_block()? != Some(head.number) {
+            return Err(StoreError::Custom(
+                "ancestors are seeded only below an installed checkpoint's head".to_string(),
+            ));
+        }
+        let head_hash = head.hash();
+        if read_canonical_block_hash_raw(self.backend.as_ref(), head.number)? != Some(head_hash) {
+            return Err(StoreError::Custom(format!(
+                "checkpoint head block {} ({head_hash:#x}) is not canonical",
+                head.number
+            )));
+        }
+        let mut child: BlockHeader = (*head).clone();
+        for header in headers.iter().rev() {
+            if header.hash() != child.parent_hash
+                || header.number.checked_add(1) != Some(child.number)
+            {
+                return Err(StoreError::Custom(format!(
+                    "ancestor {} is not the parent of block {}",
+                    header.number, child.number
+                )));
+            }
+            child = header.clone();
+        }
+        let mut blocks = Vec::with_capacity(bodies.len());
+        for (hash, body) in bodies {
+            let header = if *hash == head_hash {
+                (*head).clone()
+            } else {
+                headers
+                    .iter()
+                    .find(|header| header.hash() == *hash)
+                    .cloned()
+                    .ok_or_else(|| {
+                        StoreError::Custom(format!("a body of block {hash:#x}, not an ancestor"))
+                    })?
+            };
+            ethrex_common::types::validate_block_body(&header, body, &NativeCrypto).map_err(
+                |error| {
+                    StoreError::Custom(format!(
+                        "the body of block {} is not its block's: {error:?}",
+                        header.number
+                    ))
+                },
+            )?;
+            blocks.push(Block::new(header, body.clone()));
+        }
+        self.add_block_headers(headers.to_vec()).await?;
+        self.add_blocks(blocks).await?;
+        // Write the verified ancestor chain directly into `CANONICAL_BLOCK_HASHES` rather than
+        // going through `forkchoice_update`: a checkpoint installed at height >= 256 holds only
+        // the `ERA_ANCESTOR_HEADERS` window below `head.number` and intentionally has no canonical
+        // entry at `headers[0].number - 1`.
+        let pairs: Vec<(BlockNumber, BlockHash)> = headers
+            .iter()
+            .map(|header| (header.number, header.hash()))
+            .collect();
+        let mut txn = self.backend.begin_write()?;
+        for &(number, hash) in &pairs {
+            let key = number.to_le_bytes();
+            let value = encode_h256_rlp_stack(hash);
+            txn.put(CANONICAL_BLOCK_HASHES, &key, &value)?;
+        }
+        txn.commit()?;
+        self.backend.sync_wal()?;
+        self.canonical.committed(pairs.into_iter(), 1..=0);
+        Ok(())
+    }
+
+    async fn ensure_no_chain_for_checkpoint(&self) -> Result<(), StoreError> {
+        if self.backend.is_inline_merkle_v2() {
+            let has_non_empty_v2_head = self
+                .backend
+                .inline_merkle_v2_durable_head_block()
+                .is_some_and(|(n, h, r)| {
+                    n != 0 || !h.is_zero() || (!r.is_zero() && r != EMPTY_TRIE_HASH)
+                });
+            if has_non_empty_v2_head || self.load_latest_block_number().await?.is_some() {
+                return Err(StoreError::Custom(
+                    "a checkpoint installs only on a store that holds no chain".to_string(),
+                ));
+            }
+            return Ok(());
+        }
+        if self.disk_edge_block()?.is_some() || self.load_latest_block_number().await?.is_some() {
+            return Err(StoreError::Custom(
+                "a checkpoint installs only on a store that holds no chain".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Installs a verified flat-state checkpoint in 16 nibble-sharded parallel passes.
+    pub async fn install_verified_checkpoint_sharded<C, A, S, F, G>(
+        &self,
+        header: &BlockHeader,
+        open_codes: G,
+        open_shard: F,
+    ) -> Result<crate::CheckpointCounts, StoreError>
+    where
+        G: Fn(u8) -> Result<C, StoreError> + Send + Sync,
+        C: Iterator<Item = Result<(H256, ethrex_common::Bytes), StoreError>> + Send,
+        F: Fn(u8) -> Result<(A, S), StoreError> + Send + Sync,
+        A: Iterator<Item = Result<(H256, AccountState), StoreError>> + Send,
+        S: Iterator<Item = Result<(H256, H256, U256), StoreError>> + Send,
+    {
+        self.install_verified_checkpoint_sharded_with_expected_counts(
+            header, None, open_codes, open_shard,
+        )
+        .await
+    }
+
+    /// Like [`Self::install_verified_checkpoint_sharded`], additionally verifying `expected_counts`
+    /// BEFORE activating or publishing any live state so a manifest mismatch leaves the store clean.
+    pub async fn install_verified_checkpoint_sharded_with_expected_counts<C, A, S, F, G>(
+        &self,
+        header: &BlockHeader,
+        expected_counts: Option<crate::CheckpointCounts>,
+        open_codes: G,
+        open_shard: F,
+    ) -> Result<crate::CheckpointCounts, StoreError>
+    where
+        G: Fn(u8) -> Result<C, StoreError> + Send + Sync,
+        C: Iterator<Item = Result<(H256, ethrex_common::Bytes), StoreError>> + Send,
+        F: Fn(u8) -> Result<(A, S), StoreError> + Send + Sync,
+        A: Iterator<Item = Result<(H256, AccountState), StoreError>> + Send,
+        S: Iterator<Item = Result<(H256, H256, U256), StoreError>> + Send,
+    {
+        self.install_verified_checkpoint_sharded_with_seek(
+            header,
+            expected_counts,
+            open_codes,
+            &open_shard,
+            |account_hash: H256| {
+                let (_, slots) = open_shard(account_hash.0[0] >> 4)?;
+                Ok(slots)
+            },
+        )
+        .await
+    }
+
+    /// Like [`Self::install_verified_checkpoint_sharded_with_expected_counts`], additionally
+    /// accepting a direct per-account storage seek opener `open_account_slots` so revisiting an
+    /// uncached large contract during inline-Merkle v2 bulk staging seeks directly to
+    /// `account_hash` in O(log N) rather than rescanning the entire nibble shard.
+    pub async fn install_verified_checkpoint_sharded_with_seek<C, A, S, RS, F, G, H>(
+        &self,
+        header: &BlockHeader,
+        expected_counts: Option<crate::CheckpointCounts>,
+        open_codes: G,
+        open_shard: F,
+        open_account_slots: H,
+    ) -> Result<crate::CheckpointCounts, StoreError>
+    where
+        G: Fn(u8) -> Result<C, StoreError> + Send + Sync,
+        C: Iterator<Item = Result<(H256, ethrex_common::Bytes), StoreError>> + Send,
+        F: Fn(u8) -> Result<(A, S), StoreError> + Send + Sync,
+        A: Iterator<Item = Result<(H256, AccountState), StoreError>> + Send,
+        S: Iterator<Item = Result<(H256, H256, U256), StoreError>> + Send,
+        H: Fn(H256) -> Result<RS, StoreError> + Send + Sync,
+        RS: Iterator<Item = Result<(H256, H256, U256), StoreError>> + Send,
+    {
+        use crate::archive_checkpoint::{
+            CHECKPOINT_SHARD_STOPPED, InstallFiles, ShardOutcome, ShardRows,
+            install_checkpoint_code_shard, install_checkpoint_shard, run_checkpoint_shards,
+            stitch_checkpoint_state_root,
+        };
+
+        self.ensure_no_chain_for_checkpoint().await?;
+        if self.backend.is_inline_merkle_v2() {
+            return self
+                .install_verified_checkpoint_sharded_inline_merkle_v2(
+                    header,
+                    expected_counts,
+                    open_codes,
+                    open_shard,
+                    open_account_slots,
+                )
+                .await;
+        }
+        let files = InstallFiles::new(&self.backend)?;
+        let mut counts = crate::CheckpointCounts::default();
+        let mut kept: Vec<(&'static str, Vec<(Vec<u8>, Vec<u8>)>)> = Vec::new();
+
+        let code_shards = run_checkpoint_shards(|nibble, failed| {
+            let codes = open_codes(nibble)?.map(|entry| {
+                if failed.load(Ordering::Relaxed) {
+                    return Err(StoreError::Custom(CHECKPOINT_SHARD_STOPPED.to_string()));
+                }
+                entry
+            });
+            install_checkpoint_code_shard(nibble, codes, files.as_ref())
+        })?;
+        let mut code_hashes: rustc_hash::FxHashSet<H256> = Default::default();
+        code_hashes.reserve(code_shards.iter().map(|shard| shard.hashes.len()).sum());
+        for shard in code_shards {
+            counts.codes += shard.count;
+            code_hashes.extend(shard.hashes);
+            kept.extend(shard.rows);
+        }
+
+        let failed = std::sync::atomic::AtomicBool::new(false);
+        let shards: Vec<Result<ShardOutcome, StoreError>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..16u8)
+                .map(|nibble| {
+                    let files = files.as_ref();
+                    let code_hashes = &code_hashes;
+                    let open_shard = &open_shard;
+                    let failed = &failed;
+                    scope.spawn(move || {
+                        let shard = || -> Result<ShardOutcome, StoreError> {
+                            let (accounts, storages) = open_shard(nibble)?;
+                            let accounts = accounts.map(|entry| {
+                                if failed.load(Ordering::Relaxed) {
+                                    return Err(StoreError::Custom(
+                                        CHECKPOINT_SHARD_STOPPED.to_string(),
+                                    ));
+                                }
+                                entry
+                            });
+                            let out = ShardRows::new(files, nibble);
+                            let (top, counts) = install_checkpoint_shard(
+                                nibble,
+                                accounts,
+                                storages,
+                                code_hashes,
+                                &out,
+                            )?;
+                            Ok((top, counts, out.finish()?))
+                        };
+                        let outcome = shard();
+                        if outcome.is_err() {
+                            failed.store(true, Ordering::Relaxed);
+                        }
+                        outcome
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle.join().unwrap_or_else(|_| {
+                        Err(StoreError::Custom(
+                            "a checkpoint shard panicked".to_string(),
+                        ))
+                    })
+                })
+                .collect()
+        });
+        let mut stopped = None;
+        let mut outcomes = Vec::with_capacity(shards.len());
+        for shard in shards {
+            match shard {
+                Ok(outcome) => outcomes.push(outcome),
+                Err(StoreError::Custom(message)) if message == CHECKPOINT_SHARD_STOPPED => {
+                    stopped = Some(StoreError::Custom(message));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        if let Some(error) = stopped {
+            return Err(error);
+        }
+        let mut tops = Vec::new();
+        for (nibble, (top, shard_counts, rows)) in (0u8..).zip(outcomes) {
+            counts.accounts += shard_counts.accounts;
+            counts.storage_slots += shard_counts.storage_slots;
+            if let Some(top) = top {
+                tops.push((nibble, top));
+            }
+            kept.extend(rows);
+        }
+        let (state_root, root_rows) = stitch_checkpoint_state_root(tops)?;
+        if state_root != header.state_root {
+            return Err(StoreError::Custom(format!(
+                "checkpoint state hashes to {state_root:#x}, block {} has state root {:#x}",
+                header.number, header.state_root
+            )));
+        }
+        if let Some(expected) = expected_counts
+            && (counts.accounts != expected.accounts
+                || counts.storage_slots != expected.storage_slots
+                || counts.codes != expected.codes)
+        {
+            return Err(StoreError::Custom(format!(
+                "the checkpoint holds {counts:?}, its manifest says {} accounts, {} slots and {} codes",
+                expected.accounts, expected.storage_slots, expected.codes
+            )));
+        }
+
+        if let Some(files) = files {
+            files.ingest()?;
+        }
+        for (table, rows) in kept {
+            self.put_rows(table, rows)?;
+        }
+        self.put_rows(ACCOUNT_TRIE_NODES, root_rows)?;
+        self.finish_checkpoint_install(header).await?;
+        Ok(counts)
+    }
+
+    /// Inline-Merkle v2 (`EthrexDB` v6) implementation of [`Self::install_verified_checkpoint_sharded`]:
+    /// streams verified bytecodes into `CodeSlab` in bounded batches, builds and cryptographically
+    /// verifies a staged Format v6 database directly across all 16 nibble shards via
+    /// [`StorageBackend::stage_inline_merkle_v2_sharded_pivot`], validates stream completeness and
+    /// manifest counts BEFORE activating, then publishes canonical metadata and completes pivot
+    /// installation (initializing any attached archive at `header.number`).
+    async fn install_verified_checkpoint_sharded_inline_merkle_v2<C, A, S, RS, F, G, H>(
+        &self,
+        header: &BlockHeader,
+        expected_counts: Option<crate::CheckpointCounts>,
+        open_codes: G,
+        open_shard: F,
+        open_account_slots: H,
+    ) -> Result<crate::CheckpointCounts, StoreError>
+    where
+        G: Fn(u8) -> Result<C, StoreError> + Send + Sync,
+        C: Iterator<Item = Result<(H256, ethrex_common::Bytes), StoreError>> + Send,
+        F: Fn(u8) -> Result<(A, S), StoreError> + Send + Sync,
+        A: Iterator<Item = Result<(H256, AccountState), StoreError>> + Send,
+        S: Iterator<Item = Result<(H256, H256, U256), StoreError>> + Send,
+        H: Fn(H256) -> Result<RS, StoreError> + Send + Sync,
+        RS: Iterator<Item = Result<(H256, H256, U256), StoreError>> + Send,
+    {
+        use std::cell::RefCell;
+        use std::iter::Peekable;
+        use std::rc::Rc;
+        use std::sync::atomic::AtomicU64;
+
+        use crate::api::{
+            BulkAccountIter, BulkSlotIter, ShardedFlatStateSlotOpener, ShardedFlatStateSource,
+        };
+        use crate::archive_checkpoint::{CHECKPOINT_SHARD_STOPPED, run_checkpoint_shards};
+
+        // Stream and verify each code shard directly into `CodeSlab` / RocksDB in bounded batches
+        // rather than retaining all 16 shards' bytecodes in RAM simultaneously. When `CodeSlab` is
+        // active, `put_raw_codes_to_code_slab` Keccak-verifies and writes raw bytecodes directly
+        // without paying `compute_jumpdests`, RLP wrapping, or RocksDB sidecar traffic.
+        const CODE_FLUSH_BATCH: usize = 4_096;
+        let use_code_slab = self.backend.put_raw_codes_to_code_slab(&[])?;
+        let mut counts = crate::CheckpointCounts::default();
+        let code_shards = run_checkpoint_shards(|nibble, failed| {
+            let mut hashes = Vec::new();
+            let mut raw_batch: Vec<(H256, ethrex_common::Bytes)> = if use_code_slab {
+                Vec::with_capacity(CODE_FLUSH_BATCH)
+            } else {
+                Vec::new()
+            };
+            let mut code_rows = if use_code_slab {
+                Vec::new()
+            } else {
+                Vec::with_capacity(CODE_FLUSH_BATCH)
+            };
+            let mut meta_rows = if use_code_slab {
+                Vec::new()
+            } else {
+                Vec::with_capacity(CODE_FLUSH_BATCH)
+            };
+            let mut previous: Option<H256> = None;
+            let mut count = 0u64;
+            for entry in open_codes(nibble)? {
+                if failed.load(Ordering::Relaxed) {
+                    return Err(StoreError::Custom(CHECKPOINT_SHARD_STOPPED.to_string()));
+                }
+                let (code_hash, code) = entry?;
+                if (code_hash.0[0] >> 4) != nibble {
+                    return Err(StoreError::Custom(format!(
+                        "checkpoint code {code_hash:#x} given to the shard of nibble {nibble:x}"
+                    )));
+                }
+                if previous.is_some_and(|prev| code_hash <= prev) {
+                    return Err(StoreError::Custom(format!(
+                        "checkpoint codes out of order at {code_hash:#x}"
+                    )));
+                }
+                previous = Some(code_hash);
+                hashes.push(code_hash);
+                count += 1;
+                if use_code_slab {
+                    raw_batch.push((code_hash, code));
+                    if raw_batch.len() >= CODE_FLUSH_BATCH {
+                        let refs: Vec<(H256, &[u8])> =
+                            raw_batch.iter().map(|(h, c)| (*h, c.as_ref())).collect();
+                        self.backend.put_raw_codes_to_code_slab(&refs)?;
+                        raw_batch.clear();
+                    }
+                } else {
+                    let actual = ethrex_common::utils::keccak(&code);
+                    if actual != code_hash {
+                        return Err(StoreError::Custom(format!(
+                            "checkpoint code hash mismatch: key {code_hash:#x} != keccak {actual:#x}"
+                        )));
+                    }
+                    let code_len = code.len() as u64;
+                    let jumpdests = ethrex_common::types::Code::compute_jumpdests(&code);
+                    let encoded = encode_code(&ethrex_common::types::Code::from_parts_unchecked(
+                        code_hash, &code, jumpdests,
+                    ));
+                    code_rows.push((code_hash.as_bytes().to_vec(), encoded));
+                    meta_rows.push((
+                        code_hash.as_bytes().to_vec(),
+                        code_len.to_be_bytes().to_vec(),
+                    ));
+                    if code_rows.len() >= CODE_FLUSH_BATCH {
+                        self.put_rows(ACCOUNT_CODES, std::mem::take(&mut code_rows))?;
+                        self.put_rows(ACCOUNT_CODE_METADATA, std::mem::take(&mut meta_rows))?;
+                    }
+                }
+            }
+            if !raw_batch.is_empty() {
+                let refs: Vec<(H256, &[u8])> =
+                    raw_batch.iter().map(|(h, c)| (*h, c.as_ref())).collect();
+                self.backend.put_raw_codes_to_code_slab(&refs)?;
+            }
+            if !code_rows.is_empty() {
+                self.put_rows(ACCOUNT_CODES, code_rows)?;
+                self.put_rows(ACCOUNT_CODE_METADATA, meta_rows)?;
+            }
+            Ok((count, hashes))
+        })?;
+        let mut code_hashes: rustc_hash::FxHashSet<H256> = Default::default();
+        code_hashes.reserve(code_shards.iter().map(|(_, h)| h.len()).sum());
+        for (count, hashes) in code_shards {
+            counts.codes += count;
+            code_hashes.extend(hashes);
+        }
+
+        struct CheckpointV2SlotOpener<'a, H, RS, S>
+        where
+            H: Fn(H256) -> Result<RS, StoreError> + Send + Sync,
+            RS: Iterator<Item = Result<(H256, H256, U256), StoreError>>,
+            S: Iterator<Item = Result<(H256, H256, U256), StoreError>>,
+        {
+            nibble: u8,
+            open_account_slots: &'a H,
+            stream: Rc<RefCell<Peekable<S>>>,
+            last_account: Option<H256>,
+            storage_count: &'a AtomicU64,
+            trailing_error: &'a std::sync::Mutex<Option<StoreError>>,
+            _marker: std::marker::PhantomData<fn() -> RS>,
+        }
+
+        impl<H, RS, S> Drop for CheckpointV2SlotOpener<'_, H, RS, S>
+        where
+            H: Fn(H256) -> Result<RS, StoreError> + Send + Sync,
+            RS: Iterator<Item = Result<(H256, H256, U256), StoreError>>,
+            S: Iterator<Item = Result<(H256, H256, U256), StoreError>>,
+        {
+            fn drop(&mut self) {
+                let mut stream = self.stream.borrow_mut();
+                if let Some(peeked) = stream.peek() {
+                    match peeked {
+                        Ok((acct, slot, _)) => {
+                            let err = StoreError::Custom(format!(
+                                "checkpoint shard {:x} has trailing orphan storage slot {slot:#x} for account {acct:#x}",
+                                self.nibble
+                            ));
+                            if let Ok(mut slot_err) = self.trailing_error.lock()
+                                && slot_err.is_none()
+                            {
+                                *slot_err = Some(err);
+                            }
+                        }
+                        Err(_) => {
+                            if let Some(Err(err)) = stream.next()
+                                && let Ok(mut slot_err) = self.trailing_error.lock()
+                                && slot_err.is_none()
+                            {
+                                *slot_err = Some(err);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        struct ContractSlotIter<'a, S>
+        where
+            S: Iterator<Item = Result<(H256, H256, U256), StoreError>>,
+        {
+            nibble: u8,
+            stream: Rc<RefCell<Peekable<S>>>,
+            account_hash: H256,
+            prev_slot: Option<H256>,
+            storage_count: Option<&'a AtomicU64>,
+            allow_skip_before: bool,
+            done: bool,
+        }
+
+        impl<S> Iterator for ContractSlotIter<'_, S>
+        where
+            S: Iterator<Item = Result<(H256, H256, U256), StoreError>>,
+        {
+            type Item = Result<(H256, U256), StoreError>;
+
+            fn next(&mut self) -> Option<Self::Item> {
+                if self.done {
+                    return None;
+                }
+                let mut stream = self.stream.borrow_mut();
+                loop {
+                    match stream.peek() {
+                        None => {
+                            self.done = true;
+                            return None;
+                        }
+                        Some(Err(_)) => {
+                            self.done = true;
+                            return stream.next().map(|r| match r {
+                                Err(e) => Err(e),
+                                Ok(_) => unreachable!(),
+                            });
+                        }
+                        Some(Ok((acct, slot, _val))) => {
+                            if (*acct).0[0] >> 4 != self.nibble {
+                                let acct = *acct;
+                                self.done = true;
+                                return Some(Err(StoreError::Custom(format!(
+                                    "checkpoint storage slot for account {acct:#x} given to shard {:x}",
+                                    self.nibble
+                                ))));
+                            }
+                            if *acct < self.account_hash {
+                                if self.allow_skip_before {
+                                    let _ = stream.next();
+                                    continue;
+                                }
+                                let acct = *acct;
+                                let slot = *slot;
+                                self.done = true;
+                                return Some(Err(StoreError::Custom(format!(
+                                    "checkpoint shard {:x} has orphan storage slot {slot:#x} for account {acct:#x} before {:#x}",
+                                    self.nibble, self.account_hash
+                                ))));
+                            }
+                            if *acct > self.account_hash {
+                                self.done = true;
+                                return None;
+                            }
+                            let Ok((_, slot, val)) = stream.next()? else {
+                                unreachable!()
+                            };
+                            if self.prev_slot.is_some_and(|p| slot <= p) {
+                                self.done = true;
+                                return Some(Err(StoreError::Custom(format!(
+                                    "checkpoint storage slots out of order for account {:#x} at slot {slot:#x}",
+                                    self.account_hash
+                                ))));
+                            }
+                            self.prev_slot = Some(slot);
+                            if val.is_zero() {
+                                self.done = true;
+                                return Some(Err(StoreError::Custom(format!(
+                                    "checkpoint contains zero-valued storage slot {slot:#x} for account {:#x}",
+                                    self.account_hash
+                                ))));
+                            }
+                            if let Some(counter) = self.storage_count {
+                                counter.fetch_add(1, Ordering::Relaxed);
+                            }
+                            return Some(Ok((slot, val)));
+                        }
+                    }
+                }
+            }
+        }
+
+        impl<'a, H, RS, S> ShardedFlatStateSlotOpener<'a> for CheckpointV2SlotOpener<'a, H, RS, S>
+        where
+            H: Fn(H256) -> Result<RS, StoreError> + Send + Sync,
+            RS: Iterator<Item = Result<(H256, H256, U256), StoreError>> + 'a,
+            S: Iterator<Item = Result<(H256, H256, U256), StoreError>> + 'a,
+        {
+            fn open_slots(&mut self, account_hash: H256) -> Result<BulkSlotIter<'a>, StoreError> {
+                if self.last_account.is_some_and(|prev| account_hash <= prev) {
+                    // Direct O(log N) per-account seek when revisiting an uncached large contract
+                    // within a depth-3 bucket (avoids rescanning the nibble shard from byte 0),
+                    // without double-counting into `storage_count`.
+                    let fresh_slots = (self.open_account_slots)(account_hash)?;
+                    let fresh = Rc::new(RefCell::new(fresh_slots.peekable()));
+                    return Ok(Box::new(ContractSlotIter {
+                        nibble: self.nibble,
+                        stream: fresh,
+                        account_hash,
+                        prev_slot: None,
+                        storage_count: None,
+                        allow_skip_before: true,
+                        done: false,
+                    }));
+                }
+                self.last_account = Some(account_hash);
+                Ok(Box::new(ContractSlotIter {
+                    nibble: self.nibble,
+                    stream: Rc::clone(&self.stream),
+                    account_hash,
+                    prev_slot: None,
+                    storage_count: Some(self.storage_count),
+                    allow_skip_before: false,
+                    done: false,
+                }))
+            }
+        }
+
+        struct CheckpointV2ShardedSource<'s, F, H, A, S, RS> {
+            ranges: [(u8, u8); 16],
+            open_shard: &'s F,
+            open_account_slots: &'s H,
+            code_hashes: &'s rustc_hash::FxHashSet<H256>,
+            account_count: AtomicU64,
+            storage_count: AtomicU64,
+            trailing_error: std::sync::Mutex<Option<StoreError>>,
+            _marker: std::marker::PhantomData<fn() -> (A, S, RS)>,
+        }
+
+        impl<'s, F, H, A, S, RS> ShardedFlatStateSource for CheckpointV2ShardedSource<'s, F, H, A, S, RS>
+        where
+            F: Fn(u8) -> Result<(A, S), StoreError> + Send + Sync,
+            H: Fn(H256) -> Result<RS, StoreError> + Send + Sync,
+            A: Iterator<Item = Result<(H256, AccountState), StoreError>> + Send + 's,
+            S: Iterator<Item = Result<(H256, H256, U256), StoreError>> + Send + 's,
+            RS: Iterator<Item = Result<(H256, H256, U256), StoreError>> + Send + 's,
+        {
+            fn shard_ranges(&self) -> &[(u8, u8)] {
+                &self.ranges
+            }
+
+            fn open_shard<'a>(
+                &'a self,
+                shard_idx: usize,
+                _bucket_lo: u8,
+                _bucket_hi: u8,
+            ) -> Result<
+                (
+                    BulkAccountIter<'a>,
+                    Box<dyn ShardedFlatStateSlotOpener<'a> + 'a>,
+                ),
+                StoreError,
+            > {
+                let nibble = shard_idx as u8;
+                let (accounts, slots) = (self.open_shard)(nibble)?;
+                let code_hashes = self.code_hashes;
+                let account_count = &self.account_count;
+                let mut prev_acct: Option<H256> = None;
+                let verified_accounts = accounts.map(move |res| {
+                    let (addr_hash, state) = res?;
+                    if (addr_hash.0[0] >> 4) != nibble {
+                        return Err(StoreError::Custom(format!(
+                            "checkpoint account {addr_hash:#x} given to shard of nibble {nibble:x}"
+                        )));
+                    }
+                    if prev_acct.is_some_and(|p| addr_hash <= p) {
+                        return Err(StoreError::Custom(format!(
+                            "checkpoint accounts out of order at {addr_hash:#x}"
+                        )));
+                    }
+                    prev_acct = Some(addr_hash);
+                    if state.code_hash != *ethrex_common::constants::EMPTY_KECCAK_HASH
+                        && !code_hashes.contains(&state.code_hash)
+                    {
+                        return Err(StoreError::Custom(format!(
+                            "checkpoint account {addr_hash:#x} references missing code {:#x}",
+                            state.code_hash
+                        )));
+                    }
+                    account_count.fetch_add(1, Ordering::Relaxed);
+                    Ok((addr_hash, state))
+                });
+                let opener = CheckpointV2SlotOpener {
+                    nibble,
+                    open_account_slots: self.open_account_slots,
+                    stream: Rc::new(RefCell::new(slots.peekable())),
+                    last_account: None,
+                    storage_count: &self.storage_count,
+                    trailing_error: &self.trailing_error,
+                    _marker: std::marker::PhantomData,
+                };
+                Ok((Box::new(verified_accounts), Box::new(opener)))
+            }
+        }
+
+        let ranges: [(u8, u8); 16] =
+            std::array::from_fn(|i| ((i as u8) << 4, ((i as u8) << 4) | 0x0f));
+        let source: CheckpointV2ShardedSource<'_, F, H, A, S, RS> = CheckpointV2ShardedSource {
+            ranges,
+            open_shard: &open_shard,
+            open_account_slots: &open_account_slots,
+            code_hashes: &code_hashes,
+            account_count: AtomicU64::new(0),
+            storage_count: AtomicU64::new(0),
+            trailing_error: std::sync::Mutex::new(None),
+            _marker: std::marker::PhantomData,
+        };
+        let block_hash = header.hash();
+        let staged = self.backend.stage_inline_merkle_v2_sharded_pivot(
+            header.number,
+            block_hash,
+            Some(header.state_root),
+            true,
+            &source,
+        )?;
+        if let Some(err) = source
+            .trailing_error
+            .lock()
+            .map_err(|_| StoreError::LockError)?
+            .take()
+        {
+            return Err(err);
+        }
+        let computed_root = staged.computed_root();
+        if computed_root != header.state_root {
+            return Err(StoreError::Custom(format!(
+                "checkpoint state hashes to {computed_root:#x}, block {} has state root {:#x}",
+                header.number, header.state_root
+            )));
+        }
+        counts.accounts = source.account_count.load(Ordering::Relaxed);
+        counts.storage_slots = source.storage_count.load(Ordering::Relaxed);
+        if let Some(expected) = expected_counts
+            && (counts.accounts != expected.accounts
+                || counts.storage_slots != expected.storage_slots
+                || counts.codes != expected.codes)
+        {
+            return Err(StoreError::Custom(format!(
+                "the checkpoint holds {counts:?}, its manifest says {} accounts, {} slots and {} codes",
+                expected.accounts, expected.storage_slots, expected.codes
+            )));
+        }
+
+        self.activate_staged_inline_merkle_v2_pivot(staged)?;
+        self.add_block_header(block_hash, header.clone()).await?;
+        self.update_earliest_block_number(header.number).await?;
+        self.mark_history_bounds_reconciled(None).await?;
+        self.forkchoice_update(vec![], header.number, block_hash, None, None)
+            .await?;
+        self.complete_pivot_installation(header.number, block_hash, header.state_root)?;
+        Ok(counts)
+    }
+
+    async fn finish_checkpoint_install(&self, header: &BlockHeader) -> Result<(), StoreError> {
+        let block_hash = header.hash();
+        self.add_block_header(block_hash, header.clone()).await?;
+        let mut tx = self.backend.begin_write()?;
+        tx.put(
+            MISC_VALUES,
+            crate::archive_support::DISK_EDGE_BLOCK_KEY,
+            &header.number.to_be_bytes(),
+        )?;
+        tx.put(
+            MISC_VALUES,
+            crate::archive_support::DISK_EDGE_BLOCK_HASH_KEY,
+            block_hash.as_bytes(),
+        )?;
+        tx.put(MISC_VALUES, "last_written".as_bytes(), &[0xff])?;
+        tx.commit()?;
+        *self
+            .last_computed_flatkeyvalue
+            .write()
+            .map_err(|_| StoreError::LockError)? = vec![0xff; 131];
+        self.fkv_complete.store(true, Ordering::Release);
+        self.update_earliest_block_number(header.number).await?;
+        self.mark_history_bounds_reconciled(None).await?;
+        self.forkchoice_update(vec![], header.number, block_hash, None, None)
+            .await?;
+        Ok(())
+    }
+
+    /// Copies canonical block history and bytecodes from `source` for `[first, last]`.
+    pub async fn import_history_from(
+        &self,
+        source: &Store,
+        first: BlockNumber,
+        last: BlockNumber,
+    ) -> Result<u64, StoreError> {
+        let unindexed_below = source.get_tx_index_floor().await?;
+        let target = self.backend.clone();
+        let source = source.backend.clone();
+        let packed_bodies_cache = self.packed_bodies_cache.clone();
+        let packed_receipts_cache = self.packed_receipts_cache.clone();
+        tokio::task::spawn_blocking(move || {
+            let _bodies_guard = packed_bodies_cache.lock_write();
+            let _receipts_guard = packed_receipts_cache.lock_write();
+            let res = crate::archive_checkpoint::import_history(
+                target.as_ref(),
+                source.as_ref(),
+                first,
+                last,
+                unindexed_below,
+            );
+            packed_bodies_cache.clear();
+            packed_receipts_cache.clear();
+            res
+        })
+        .await
+        .map_err(|error| StoreError::Custom(format!("history import task: {error}")))?
+    }
+
+    /// Cryptographically verifies every canonical block in `first..=last` held by `self`
+    /// (header hash, parent linkage, body commitments, receipt completeness/root, and transaction
+    /// location entries above `tx_index_floor`).
+    pub async fn verify_history_range(
+        &self,
+        first: BlockNumber,
+        last: BlockNumber,
+        expected_end_hash: BlockHash,
+    ) -> Result<(), StoreError> {
+        let unindexed_below = self.get_tx_index_floor().await?;
+        self.verify_history_range_checked(first, last, expected_end_hash, None, unindexed_below)
+            .await
+    }
+
+    /// Cryptographically verifies every canonical block in `first..=last` with explicit first-block
+    /// parent linkage (`expected_first_parent`) and explicit transaction index floor.
+    pub async fn verify_history_range_checked(
+        &self,
+        first: BlockNumber,
+        last: BlockNumber,
+        expected_end_hash: BlockHash,
+        expected_first_parent: Option<BlockHash>,
+        unindexed_below: Option<BlockNumber>,
+    ) -> Result<(), StoreError> {
+        let source = self.backend.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::archive_checkpoint::verify_history_range_checked(
+                source.as_ref(),
+                first,
+                last,
+                expected_end_hash,
+                expected_first_parent,
+                unindexed_below,
+            )
+        })
+        .await
+        .map_err(|error| StoreError::Custom(format!("history verify task: {error}")))?
+    }
+
+    /// Durably records an in-progress offline `backfill-join` targeting
+    /// `(pivot_number, pivot_hash, pivot_state_root)` in `MISC_VALUES` before mutating any
+    /// history or archive rows, fencing live node startup until the join completes.
+    pub fn set_pending_backfill_join(
+        &self,
+        pivot_number: BlockNumber,
+        pivot_hash: BlockHash,
+        pivot_state_root: H256,
+    ) -> Result<(), StoreError> {
+        let mut payload = Vec::with_capacity(72);
+        payload.extend_from_slice(&pivot_number.to_be_bytes());
+        payload.extend_from_slice(pivot_hash.as_bytes());
+        payload.extend_from_slice(pivot_state_root.as_bytes());
+        let mut tx = self.backend.begin_write()?;
+        tx.put(MISC_VALUES, b"pending_backfill_join_v1", &payload)?;
+        tx.commit()?;
+        self.backend.sync_wal()
+    }
+
+    /// Returns any durably recorded incomplete offline `backfill-join` marker.
+    pub fn pending_backfill_join(
+        &self,
+    ) -> Result<Option<(BlockNumber, BlockHash, H256)>, StoreError> {
+        let view = self.backend.begin_read()?;
+        let Some(raw) = view.get(MISC_VALUES, b"pending_backfill_join_v1")? else {
+            return Ok(None);
+        };
+        if raw.len() != 72 {
+            return Err(StoreError::Custom(format!(
+                "corrupted pending_backfill_join_v1 marker length {}",
+                raw.len()
+            )));
+        }
+        let num = u64::from_be_bytes(raw[0..8].try_into().expect("8 bytes"));
+        let hash = BlockHash::from_slice(&raw[8..40]);
+        let root = H256::from_slice(&raw[40..72]);
+        Ok(Some((num, hash, root)))
+    }
+
+    /// Durably clears the offline `backfill-join` fence after all history, archive, and capability
+    /// bounds have been verified and persisted.
+    pub fn clear_pending_backfill_join(&self) -> Result<(), StoreError> {
+        let mut tx = self.backend.begin_write()?;
+        tx.delete(MISC_VALUES, b"pending_backfill_join_v1")?;
+        tx.commit()?;
+        self.backend.sync_wal()
+    }
+
+    /// Copies trie nodes that `source` holds under paths missing from `self`.
+    pub fn import_trie_nodes_from(&self, source: &Store) -> Result<u64, StoreError> {
+        use crate::archive_checkpoint::{
+            NIBBLE_KEY_SHARD_BOUNDARIES, copy_missing_trie_nodes, first_byte_shards,
+            run_import_tasks,
+        };
+        let target = self.backend.as_ref();
+        let source = source.backend.as_ref();
+        let shards = first_byte_shards(&NIBBLE_KEY_SHARD_BOUNDARIES);
+        let tasks: Vec<(&'static str, &(Vec<u8>, Option<u8>))> =
+            [ACCOUNT_TRIE_NODES, STORAGE_TRIE_NODES]
+                .into_iter()
+                .flat_map(|table| shards.iter().map(move |shard| (table, shard)))
+                .collect();
+        let copied = run_import_tasks(tasks.len(), |task| {
+            let Some((table, (start, end))) = tasks.get(task) else {
+                return Ok(0);
+            };
+            copy_missing_trie_nodes(target, source, *table, start, *end)
+        })?;
+        Ok(copied.into_iter().sum())
+    }
+
+    /// A read view of the main database as it is on disk.
+    pub fn disk_read_view(&self) -> Result<Arc<dyn StorageReadView>, StoreError> {
+        self.backend.begin_read()
+    }
+
+    /// Returns `true` iff this inline-Merkle v2/v6 backend can open an exact parent branch
+    /// snapshot for `(block_number, block_hash, state_root)` (never matching an equal-root
+    /// child whose block hash differs from `block_hash`).
+    pub fn can_preview_inline_merkle_v2_parent(
+        &self,
+        block_number: BlockNumber,
+        block_hash: BlockHash,
+        state_root: H256,
+    ) -> bool {
+        if !self.is_inline_merkle_v2() {
+            return false;
+        }
+        if let Ok(snap) = self.backend.begin_snapshot_read_at_block_hash(block_hash)
+            && snap.state_root() == Some(state_root)
+        {
+            return true;
+        }
+        if block_number == 0
+            && let Some((head_num, head_hash, head_root)) =
+                self.backend.inline_merkle_v2_head_block()
+            && head_num == 0
+            && head_hash.is_zero()
+            && head_root == state_root
+        {
+            return true;
+        }
+        false
+    }
+
+    /// A snapshot of the main database on disk along with its disk edge metadata.
+    pub fn disk_snapshot(&self) -> Result<crate::DiskSnapshot, StoreError> {
+        if self.is_inline_merkle_v2() {
+            let Some((d_num, d_hash, view)) = self.open_durable_edge()? else {
+                let view = self.backend.begin_snapshot_read()?;
+                return Ok(crate::DiskSnapshot {
+                    view,
+                    edge_block: None,
+                    edge_hash: None,
+                    flat_state_complete: true,
+                });
+            };
+            let edge_hash = if d_hash.is_zero() {
+                self.get_canonical_block_hash_sync(d_num)?
+            } else {
+                Some(d_hash)
+            };
+            return Ok(crate::DiskSnapshot {
+                view,
+                edge_block: Some(d_num),
+                edge_hash,
+                flat_state_complete: true,
+            });
+        }
+        let view = self.backend.begin_snapshot_read()?;
+        let edge_block = crate::archive_support::read_disk_edge_block(view.as_ref())?;
+        let edge_hash = crate::archive_support::read_disk_edge_block_hash(view.as_ref())?;
+        let marker = view.get(MISC_VALUES, "last_written".as_bytes())?;
+        Ok(crate::DiskSnapshot {
+            flat_state_complete: Self::flatkeyvalue_generation_complete(marker.as_deref()),
+            view,
+            edge_block,
+            edge_hash,
+        })
+    }
+
+    pub(crate) fn backend_arc(&self) -> Arc<dyn StorageBackend> {
+        self.backend.clone()
+    }
+
+    pub(crate) fn put_rows(
+        &self,
+        table: &'static str,
+        rows: Vec<(Vec<u8>, Vec<u8>)>,
+    ) -> Result<(), StoreError> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self.backend.begin_write()?;
+        tx.put_batch(table, rows)?;
+        tx.commit()
     }
 
     /// Flush attached `CodeSlab` durably to disk.
@@ -10400,6 +12883,116 @@ impl Store {
         self.backend.scrub_code_slab_on_disk()
     }
 
+    /// Pins an exact durable-base read snapshot for an inline-Merkle v2 (`EthrexDB` v6) backend
+    /// at `(d_hash, d_root)`. Always attempts `begin_snapshot_read_at_block_hash(d_hash)` first
+    /// (including hashless genesis `H256::zero()`, where `At::BlockHash(H256::zero())` uniquely
+    /// identifies the durable base without matching an equal-root unsealed child), falling back
+    /// to `At::StateRoot(d_root)` only when `d_hash` is zero and absent from the block-hash index.
+    fn open_backend_durable_snapshot(
+        backend: &dyn StorageBackend,
+        d_hash: BlockHash,
+        d_root: H256,
+    ) -> Result<Arc<dyn StorageReadView>, StoreError> {
+        match backend.begin_snapshot_read_at_block_hash(d_hash) {
+            Ok(v) => Ok(v),
+            Err(_) if d_hash.is_zero() => backend.begin_snapshot_read_at_state_root(d_root),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Extracts a depth-3 (`4,096`-bucket) native Merkle snapshot from a pinned `StorageReadView`
+    /// along with canonical account RLP for any pre-hashed singletons.
+    pub(crate) fn capture_v6_native_merkle_snapshot(
+        b_num: BlockNumber,
+        b_hash: BlockHash,
+        b_root: H256,
+        snap: &dyn StorageReadView,
+    ) -> Result<crate::archive::NativeMerkleSnapshotInput, StoreError> {
+        let level3 = snap.extract_v6_state_level3_anchors()?.ok_or_else(|| {
+            StoreError::Custom(format!(
+                "v6 sparse archive checkpoint: snapshot for block {b_num} does not expose depth-3 anchors"
+            ))
+        })?;
+        let mut singleton_values = Vec::new();
+        for s in &level3 {
+            if let crate::api::NativeSubtreeSummary::HashedSingleLeaf { key, .. } = s {
+                let acct_rlp = match snap.get_flat_account_typed(&key.0) {
+                    Some(Ok(Some(acct))) => acct.encode_to_vec(),
+                    Some(Ok(None)) => {
+                        return Err(StoreError::Custom(format!(
+                            "v6 sparse archive checkpoint: missing singleton account {key:#x} at block {b_num}"
+                        )));
+                    }
+                    Some(Err(err)) => return Err(err),
+                    None => {
+                        let leaf_key = crate::layering::account_leaf_key(key);
+                        snap.get(ACCOUNT_FLATKEYVALUE, &leaf_key)?.ok_or_else(|| {
+                            StoreError::Custom(format!(
+                                "v6 sparse archive checkpoint: missing singleton account {key:#x} at block {b_num}"
+                            ))
+                        })?
+                    }
+                };
+                singleton_values.push((*key, acct_rlp));
+            }
+        }
+        Ok(crate::archive::NativeMerkleSnapshotInput {
+            block_number: b_num,
+            block_hash: b_hash,
+            state_root: b_root,
+            level3,
+            singleton_values,
+        })
+    }
+
+    /// Latches the SnapSync recovery fence and archive-pivot checkpoint gate when post-commit
+    /// `complete_pivot_installation` fails with an archive attached, preventing subsequent sync
+    /// cycles from falling back to FullSync or advancing EthrexDB ahead of an uninitialized archive.
+    pub fn mark_archive_pivot_pending(&self) {
+        self.snap_recovery_latched.store(true, Ordering::SeqCst);
+        self.v6_archive_pivot_pending.store(true, Ordering::SeqCst);
+    }
+
+    fn ensure_archive_eligible_for_pivot_ref(
+        archive: Option<&Arc<dyn crate::archive::ArchiveBackend>>,
+        v6_archive_ckpt_indeterminate: &std::sync::atomic::AtomicBool,
+        v6_archive_pivot_pending: &std::sync::atomic::AtomicBool,
+    ) -> Result<(), StoreError> {
+        if v6_archive_ckpt_indeterminate.load(Ordering::Acquire)
+            || v6_archive_pivot_pending.load(Ordering::Acquire)
+        {
+            return Err(StoreError::Custom(
+                "v6 archive state is indeterminate or awaiting pivot completion; restart required before SnapSync pivot activation"
+                    .to_string(),
+            ));
+        }
+        if let Some(archive) = archive {
+            if let Some(hi) = archive.highest_archived_block()? {
+                return Err(StoreError::Custom(format!(
+                    "cannot activate SnapSync pivot while attached archive already holds blocks up to {hi}"
+                )));
+            }
+            if let Some(lo) = archive.oldest_archived_block()?
+                && lo != 0
+            {
+                return Err(StoreError::Custom(format!(
+                    "cannot activate SnapSync pivot while attached archive is already anchored at block {lo}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Verifies that an attached archive (if any) is empty or genesis-anchored before activating
+    /// a staged inline-Merkle v2 pivot, so neither SnapSync nor checkpoint bootstrap can overwrite
+    /// live state ahead of existing archive coverage.
+    fn ensure_archive_eligible_for_pivot(&self) -> Result<(), StoreError> {
+        Self::ensure_archive_eligible_for_pivot_ref(
+            self.archive.as_ref(),
+            &self.v6_archive_ckpt_indeterminate,
+            &self.v6_archive_pivot_pending,
+        )
+    }
     /// Atomically activate a staged inline-Merkle v2 pivot handle into the live database (keeping
     /// the durable pivot manifest and `.prev` backup until [`Self::complete_pivot_installation`]).
     pub fn activate_staged_inline_merkle_v2_pivot(
@@ -10407,7 +13000,12 @@ impl Store {
         staged: Box<dyn crate::api::StagedInlineMerkleV2Pivot>,
     ) -> Result<H256, StoreError> {
         let _checkpoint_pause = self.fcu_commit_ctx.checkpoint_worker.pause_and_quiesce();
+        let _ckpt_guard = self
+            .v6_archive_ckpt_lock
+            .lock()
+            .map_err(|_| StoreError::LockError)?;
         let _gen_guard = FkvTableGenGuard::enter(&self.fkv_table_gen);
+        self.ensure_archive_eligible_for_pivot()?;
         let root = self
             .backend
             .activate_staged_inline_merkle_v2_pivot(staged, true);
@@ -10416,6 +13014,9 @@ impl Store {
         let root = root?;
         if let Ok(mut guard) = self.v2_validated_blocks.write() {
             guard.clear();
+        }
+        if let Ok(mut buf) = self.v6_archive_buf.lock() {
+            buf.clear();
         }
         Ok(root)
     }
@@ -10432,17 +13033,118 @@ impl Store {
         if let Ok(mut guard) = self.v2_validated_blocks.write() {
             guard.clear();
         }
+        if let Ok(mut buf) = self.v6_archive_buf.lock() {
+            buf.clear();
+        }
         Ok(())
     }
 
     /// Mark an active pivot installation complete after RocksDB canonical metadata and
     /// `flushed_upto` are durable, cleaning up the pivot manifest and `.prev` backup.
+    ///
+    /// When an archive is attached on EthrexDB v6, initializes its verified pivot base at
+    /// `(block_number, block_hash, state_root)` (including its initial depth-3 sparse checkpoint
+    /// in `--archive.mode sparse`) before clearing the pivot manifest.
     pub fn complete_pivot_installation(
         &self,
         block_number: u64,
         block_hash: H256,
         state_root: H256,
     ) -> Result<(), StoreError> {
+        if self.backend.is_inline_merkle_v2()
+            && let Some(archive) = &self.archive
+        {
+            // Hold `v6_archive_ckpt_lock` from BEFORE WAL sync through publication of the failure
+            // fence so no concurrent Snap invalidation or checkpoint writer can slip between a
+            // completion error and `mark_archive_pivot_pending()`.
+            let _ckpt_guard = match self.v6_archive_ckpt_lock.lock() {
+                Ok(guard) => guard,
+                Err(_) => {
+                    self.mark_archive_pivot_pending();
+                    return Err(StoreError::LockError);
+                }
+            };
+            let res: Result<(), StoreError> = (|| {
+                // Strict durability order:
+                // 1. Verify manifest/live head and fsync main RocksDB WAL (canonical FCU + flushed_upto)
+                //    BEFORE writing archive pivot state so power loss can never leave the archive on a
+                //    pivot whose authorizing RocksDB FCU disappeared.
+                // 2. Sync archive pivot metadata and initial sparse Merkle checkpoint.
+                // 3. Retire `ethrexdb.pivot_manifest` and `.prev` backup LAST.
+                let t_total = std::time::Instant::now();
+                let t_wal = std::time::Instant::now();
+                self.backend
+                    .sync_committed_pivot_wal(block_number, block_hash, state_root)?;
+                let pivot_wal_sync_ms = t_wal.elapsed().as_secs_f64() * 1000.0;
+                if let Ok(mut buf) = self.v6_archive_buf.lock() {
+                    buf.clear();
+                }
+                let t_extract = std::time::Instant::now();
+                let pivot_snap = if archive.supports_proofs() {
+                    let snap = match self.backend.begin_snapshot_read_at_block_hash(block_hash) {
+                        Ok(v) => v,
+                        Err(_) if block_hash.is_zero() => {
+                            self.backend.begin_snapshot_read_at_state_root(state_root)?
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    Some(Self::capture_v6_native_merkle_snapshot(
+                        block_number,
+                        block_hash,
+                        state_root,
+                        snap.as_ref(),
+                    )?)
+                } else {
+                    None
+                };
+                let archive_anchor_extract_ms = t_extract.elapsed().as_secs_f64() * 1000.0;
+                let archive_singleton_count = pivot_snap
+                    .as_ref()
+                    .map_or(0, |snap| snap.singleton_values.len());
+                let t_init = std::time::Instant::now();
+                archive.initialize_at_verified_pivot(
+                    block_number,
+                    block_hash,
+                    state_root,
+                    pivot_snap.as_ref(),
+                )?;
+                let archive_init_ms = t_init.elapsed().as_secs_f64() * 1000.0;
+                let t_retire = std::time::Instant::now();
+                self.backend
+                    .complete_pivot_installation(block_number, block_hash, state_root)?;
+                let pivot_manifest_retire_ms = t_retire.elapsed().as_secs_f64() * 1000.0;
+                let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
+                info!(
+                    pivot_block = block_number,
+                    pivot_hash = %format!("{block_hash:#x}"),
+                    pivot_state_root = %format!("{state_root:#x}"),
+                    pivot_wal_sync_ms = format_args!("{pivot_wal_sync_ms:.2}"),
+                    archive_anchor_extract_ms = format_args!("{archive_anchor_extract_ms:.2}"),
+                    archive_singleton_count,
+                    archive_init_ms = format_args!("{archive_init_ms:.2}"),
+                    pivot_manifest_retire_ms = format_args!("{pivot_manifest_retire_ms:.2}"),
+                    total_ms = format_args!("{total_ms:.2}"),
+                    "Completed EthrexDB v6 archive pivot installation"
+                );
+                Ok(())
+            })();
+            if res.is_err() {
+                // Fence all callers (SnapSync, checkpoint bootstrap, etc.) BEFORE releasing
+                // `_ckpt_guard` so neither FullSync fallback, checkpoint advancement, nor a
+                // retryable Snap invalidation can overwrite `SNAP_RECOVERY_IN_PROGRESS_KEY` or
+                // advance past an uninitialized pivot.
+                self.mark_archive_pivot_pending();
+            } else {
+                // Read the disk recovery marker BEFORE clearing `v6_archive_pivot_pending` so a
+                // transient read error propagates without stranding `snap_recovery_latched`.
+                let recovery_in_progress = self.is_snap_recovery_in_progress()?;
+                let was_pending = self.v6_archive_pivot_pending.swap(false, Ordering::SeqCst);
+                if was_pending && !recovery_in_progress {
+                    self.snap_recovery_latched.store(false, Ordering::SeqCst);
+                }
+            }
+            return res;
+        }
         self.backend
             .complete_pivot_installation(block_number, block_hash, state_root)
     }
@@ -10624,6 +13326,11 @@ impl Store {
         if !wait_for_flush {
             // Surface any deferred failure from the prior async flush before staging new data.
             take_last_flush_error(&self.last_flush_error)?;
+            if self.snap_recovery_latched.load(Ordering::SeqCst) {
+                return Err(StoreError::Custom(
+                    "snap recovery in progress; refusing block persistence".to_string(),
+                ));
+            }
 
             // On a fresh DB using deferred persistence, durably seed `FLUSHED_UPTO_KEY` before
             // staging the very first buffered block so a crash before the first flush cannot be
@@ -10942,6 +13649,7 @@ impl Store {
             strict_fkv_wipe_clean_enabled(),
             true,
             true,
+            None,
         )?;
         store.uses_cow_snapshots = false;
         let code_cache_size = config.code_cache_size.unwrap_or(64 * 1024 * 1024);
@@ -11297,11 +14005,12 @@ impl Store {
                     crate::migrations::run_pending_migrations(rocksdb.as_ref(), &db_path, v)?;
                     rocksdb.drop_obsolete_cfs(&path);
                     let backend: Arc<dyn crate::api::StorageBackend> = rocksdb;
-                    let mut store = Self::from_backend(
+                    let mut store = Self::from_backend_with_archive(
                         backend,
                         db_path,
                         DB_COMMIT_THRESHOLD,
                         config.persist_channel_capacity,
+                        config.archive,
                     )?;
                     store.uses_cow_snapshots = false;
                     return Ok(store);
@@ -11321,7 +14030,7 @@ impl Store {
             }
         }
 
-        match engine_type {
+        let store = match engine_type {
             #[cfg(feature = "rocksdb")]
             EngineType::RocksDB => {
                 let rocksdb = RocksDBBackend::open(&path, config.rocksdb_block_cache_size)?;
@@ -11330,20 +14039,27 @@ impl Store {
                 }
                 rocksdb.drop_obsolete_cfs(&path);
                 let backend: Arc<dyn StorageBackend> = Arc::new(rocksdb);
-                let mut store = Self::from_backend(
+                let mut store = Self::from_backend_with_archive(
                     backend,
                     db_path,
                     DB_COMMIT_THRESHOLD,
                     config.persist_channel_capacity,
+                    config.archive,
                 )?;
                 store.uses_cow_snapshots = false;
-                Ok(store)
+                store
             }
             #[cfg(feature = "ethrexdb")]
             EngineType::EthrexDbHybrid => {
-                let mut hybrid = EthrexDbHybridBackend::open_with_config(
+                let bulk_ingest = config
+                    .archive
+                    .as_ref()
+                    .is_some_and(|archive| archive.is_bulk_ingest());
+                let mut hybrid = EthrexDbHybridBackend::open_with_options_and_config(
                     &path,
                     config.rocksdb_block_cache_size,
+                    config.archive.is_some(),
+                    bulk_ingest,
                     &config.ethrexdb,
                 )?;
                 if let Some(lock) = exclusive_datadir_lock {
@@ -11358,25 +14074,28 @@ impl Store {
                     );
                 }
                 let backend: Arc<dyn StorageBackend> = Arc::new(hybrid);
-                let mut store = Self::from_backend(
+                let mut store = Self::from_backend_with_archive(
                     backend,
                     db_path,
                     DB_COMMIT_THRESHOLD,
                     config.persist_channel_capacity,
+                    config.archive,
                 )?;
                 store.uses_cow_snapshots = false;
-                Ok(store)
+                store
             }
             EngineType::InMemory => {
                 let backend = Arc::new(InMemoryBackend::open()?);
-                Self::from_backend(
+                Self::from_backend_with_archive(
                     backend,
                     db_path,
                     IN_MEMORY_COMMIT_THRESHOLD,
                     config.persist_channel_capacity,
-                )
+                    config.archive,
+                )?
             }
-        }
+        };
+        Ok(store)
     }
 
     /// Builds a store over a caller-supplied backend, so a test in another crate can wrap
@@ -11397,6 +14116,7 @@ impl Store {
             strict_fkv_wipe_clean_enabled(),
             false,
             false,
+            None,
         )
     }
 
@@ -11406,12 +14126,31 @@ impl Store {
         commit_threshold: usize,
         persist_channel_capacity: usize,
     ) -> Result<Self, StoreError> {
-        Self::from_backend_inner(
+        Self::from_backend_with_archive(
+            backend,
+            db_path,
+            commit_threshold,
+            persist_channel_capacity,
+            None,
+        )
+    }
+
+    fn from_backend_with_archive(
+        backend: Arc<dyn StorageBackend>,
+        db_path: PathBuf,
+        commit_threshold: usize,
+        persist_channel_capacity: usize,
+        archive: Option<Arc<dyn crate::archive::ArchiveBackend>>,
+    ) -> Result<Self, StoreError> {
+        Self::from_backend_inner_with_options(
             backend,
             db_path,
             commit_threshold,
             persist_channel_capacity,
             strict_fkv_wipe_clean_enabled(),
+            true,
+            false,
+            archive,
         )
     }
 
@@ -11430,9 +14169,11 @@ impl Store {
             strict_fkv_wipe_clean,
             true,
             false,
+            None,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn from_backend_inner_with_options(
         backend: Arc<dyn StorageBackend>,
         db_path: PathBuf,
@@ -11441,7 +14182,143 @@ impl Store {
         strict_fkv_wipe_clean: bool,
         allow_disk_root_cache: bool,
         read_only: bool,
+        archive: Option<Arc<dyn crate::archive::ArchiveBackend>>,
     ) -> Result<Self, StoreError> {
+        let journal_pruning_paused = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let replay_prune_lock: Arc<Mutex<()>> = Arc::default();
+        let snap_recovery_latched = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let v6_archive_buf: Arc<Mutex<crate::v6_archive::SpeculativeV6ArchiveBuffer>> =
+            Arc::default();
+        let v6_archive_ckpt_lock: Arc<Mutex<()>> = Arc::default();
+        let v6_archive_ckpt_indeterminate = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let v6_archive_pivot_pending = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // Bring any attached archive back in line with the durable disk state before spawning
+        // background workers or accepting new commits.
+        if let Some(archive_ref) = &archive {
+            if backend.is_inline_merkle_v2() {
+                // From here on no checkpoint, whatever asks for it, advances EthrexDB's superblock
+                // ahead of Archive RocksDB, and a pivot installation keeps its recovery files
+                // until the archive is brought to the pivot below.
+                backend.set_checkpoint_archive_hook(Arc::new(
+                    crate::v6_archive::V6ArchiveCheckpoints {
+                        archive: Arc::clone(archive_ref),
+                        layers: v6_archive_buf.clone(),
+                        gate: v6_archive_ckpt_lock.clone(),
+                        indeterminate: v6_archive_ckpt_indeterminate.clone(),
+                        pivot_pending: v6_archive_pivot_pending.clone(),
+                        snap_recovery_latched: snap_recovery_latched.clone(),
+                        journal_pruning_paused: journal_pruning_paused.clone(),
+                        replay_prune_lock: replay_prune_lock.clone(),
+                    },
+                ));
+                if let Some((d_num, d_hash, d_root)) = backend.inline_merkle_v2_durable_head_block()
+                {
+                    if d_num > 0 || !d_hash.is_zero() {
+                        // If a crash occurred between RocksDB FCU and `complete_pivot_installation`
+                        // during SnapSync pivot publication, `EthrexDbHybridBackend::open_with_options`
+                        // verified the committed pivot manifest (retaining it on disk until we
+                        // finish here so even repeated crashes mid-recovery remain recoverable).
+                        // Initialize the empty/genesis-anchored archive at that exact verified
+                        // pivot, sync Archive RocksDB, and ONLY THEN retire `ethrexdb.pivot_manifest`.
+                        let recovered_pivot =
+                            backend.recovered_pivot_installation() == Some((d_num, d_hash, d_root));
+                        let mut retired_manifest = false;
+                        if recovered_pivot {
+                            let arch_hi = archive_ref.highest_archived_block()?;
+                            let arch_lo = archive_ref.oldest_archived_block()?;
+                            if arch_hi.is_none()
+                                && (arch_lo.is_none()
+                                    || arch_lo == Some(0)
+                                    || arch_lo == Some(d_num))
+                            {
+                                let pivot_merkle = if archive_ref.supports_proofs() {
+                                    let snap = Self::open_backend_durable_snapshot(
+                                        backend.as_ref(),
+                                        d_hash,
+                                        d_root,
+                                    )?;
+                                    Some(Self::capture_v6_native_merkle_snapshot(
+                                        d_num,
+                                        d_hash,
+                                        d_root,
+                                        snap.as_ref(),
+                                    )?)
+                                } else {
+                                    None
+                                };
+                                archive_ref.initialize_at_verified_pivot(
+                                    d_num,
+                                    d_hash,
+                                    d_root,
+                                    pivot_merkle.as_ref(),
+                                )?;
+                                backend.complete_pivot_installation(d_num, d_hash, d_root)?;
+                                retired_manifest = true;
+                            }
+                        }
+                        if d_num == 0
+                            && recovered_pivot
+                            && (archive_ref.highest_archived_block()?.is_some()
+                                || archive_ref
+                                    .oldest_archived_block()?
+                                    .is_some_and(|lo| lo > 0))
+                        {
+                            return Err(StoreError::Custom(
+                                "recovered block-0 pivot installation conflicts with a populated or non-genesis-anchored archive; refusing to roll back or retire pivot recovery files"
+                                    .to_string(),
+                            ));
+                        }
+                        crate::v6_archive::reconcile_v6_archive_on_startup(
+                            archive_ref.as_ref(),
+                            d_num,
+                            d_hash,
+                        )?;
+                        // If a block-0 pivot installation was recovered (or an already-aligned
+                        // archive reconciled cleanly), retire the pivot manifest ONLY AFTER
+                        // startup reconciliation succeeds so incompatible archives never lose
+                        // recovery artifacts.
+                        if recovered_pivot && !retired_manifest {
+                            backend.complete_pivot_installation(d_num, d_hash, d_root)?;
+                        }
+                    } else if let Some(highest) = archive_ref.highest_archived_block()? {
+                        return Err(StoreError::Custom(format!(
+                            "the archive holds blocks up to {highest}, but EthrexDB is empty at block 0: the archive belongs to another database"
+                        )));
+                    }
+                }
+            } else {
+                let read = backend.begin_read()?;
+                match crate::archive_support::read_disk_edge_block(read.as_ref())? {
+                    Some(disk_edge_block) => {
+                        let disk_edge_hash =
+                            crate::archive_support::read_disk_edge_block_hash(read.as_ref())?;
+                        archive_ref.reconcile_to(disk_edge_block, disk_edge_hash)?;
+                    }
+                    None => {
+                        if let Some(highest) = archive_ref.highest_archived_block()? {
+                            return Err(StoreError::Custom(format!(
+                                "the archive holds blocks up to {highest}, but the database \
+                                 records no committed state: the archive belongs to another database"
+                            )));
+                        }
+                        if let Some(latest) = read
+                            .get(
+                                CHAIN_DATA,
+                                &chain_data_key(ChainDataIndex::LatestBlockNumber),
+                            )?
+                            .map(decode_block_number)
+                            .transpose()?
+                            && latest > 0
+                        {
+                            return Err(StoreError::Custom(format!(
+                                "an archive can only be attached to a new database or to one that \
+                                 already has an archive (database is at block {latest})"
+                            )));
+                        }
+                    }
+                }
+            }
+        }
         debug!("Initializing Store with {commit_threshold} in-memory diff-layers");
         let (fkv_tx, fkv_rx) = std::sync::mpsc::sync_channel(0);
         let persist_cap = persist_channel_capacity.max(1); // clamp: 0 would be a rendezvous channel
@@ -11558,7 +14435,6 @@ impl Store {
         let fcu_epoch = Arc::new(AtomicU64::new(0));
         let fcu_epoch_waiters = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let fcu_epoch_tx = Arc::new(tokio::sync::watch::Sender::new(0));
-        let journal_pruning_paused = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let sync_status_changed = Arc::new(tokio::sync::watch::Sender::new(()));
         let canonical: Arc<CanonicalChainCache> = Arc::default();
         let deep_reorg_marker_active =
@@ -11570,8 +14446,7 @@ impl Store {
             false,
         )));
         let persist_gate = Arc::new(Mutex::new(()));
-        let snap_recovery_latched =
-            Arc::new(std::sync::atomic::AtomicBool::new(has_snap_recovery_marker));
+        snap_recovery_latched.store(has_snap_recovery_marker, Ordering::SeqCst);
         let fcu_state_indeterminate = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let fcu_commit_gen = Arc::new(AtomicU64::new(0));
         let trie_commits = Arc::new(TrieCommits::new(
@@ -11614,6 +14489,7 @@ impl Store {
             fcu_epoch_tx: fcu_epoch_tx.clone(),
             safe_commit_root: safe_commit_root.clone(),
             journal_pruning_paused: journal_pruning_paused.clone(),
+            replay_prune_lock: replay_prune_lock.clone(),
             sync_status_changed: sync_status_changed.clone(),
             canonical: canonical.clone(),
             deep_reorg_marker_active: deep_reorg_marker_active.clone(),
@@ -11628,7 +14504,22 @@ impl Store {
             fkv_table_gen: fkv_table_gen.clone(),
             v2_validated_blocks: v2_validated_blocks.clone(),
             checkpoint_worker: checkpoint_worker.clone(),
+            archive: archive.clone(),
+            v6_archive_ckpt_lock: v6_archive_ckpt_lock.clone(),
+            v6_archive_ckpt_indeterminate: v6_archive_ckpt_indeterminate.clone(),
+            v6_archive_pivot_pending: v6_archive_pivot_pending.clone(),
         });
+        let initial_genesis_storage_slots = if backend.is_inline_merkle_v2() {
+            match backend
+                .begin_read()?
+                .get(MISC_VALUES, crate::v6_archive::V6_GENESIS_STORAGE_SLOTS_KEY)?
+            {
+                Some(bytes) => crate::v6_archive::decode_genesis_storage_slots(&bytes)?,
+                None => Default::default(),
+            }
+        } else {
+            Default::default()
+        };
         let mut store = Self {
             db_path: Arc::new(db_path),
             #[cfg(unix)]
@@ -11703,6 +14594,16 @@ impl Store {
             witness_cache: Arc::default(),
             canonical,
             background_threads: Default::default(),
+            archive,
+            packed_bodies_cache: Arc::default(),
+            packed_receipts_cache: Arc::default(),
+            v6_archive_buf,
+            v6_archive_ckpt_lock,
+            v6_archive_ckpt_indeterminate,
+            v6_archive_pivot_pending,
+            genesis_storage_slots: Arc::new(std::sync::RwLock::new(initial_genesis_storage_slots)),
+            state_history_skip_upto: Arc::new(AtomicU64::new(0)),
+            replay_prune_lock,
             #[cfg(any(test, feature = "testing"))]
             injected_account_read_failure: Arc::default(),
         };
@@ -11778,6 +14679,8 @@ impl Store {
         let persist_buffer = store.block_data_buffer.clone();
         let persist_recent_headers = store.recent_headers.clone();
         let persist_recent_body_hashes = store.recent_body_hashes.clone();
+        let persist_packed_bodies_cache = store.packed_bodies_cache.clone();
+        let persist_packed_receipts_cache = store.packed_receipts_cache.clone();
         let persist_trie_cache = store.trie_cache.clone();
         let persist_trie_commits = store.trie_commits.clone();
         let persist_gate = store.persist_gate.clone();
@@ -11803,6 +14706,10 @@ impl Store {
         let persist_latest_block_header = store.latest_block_header.clone();
         let persist_last_flush_error = store.last_flush_error.clone();
         let persist_stats = store.persist_stats.clone();
+        let persist_archive = store.archive.clone();
+        let persist_skip_history_upto = store.state_history_skip_upto.clone();
+        let persist_journal_pruning_paused = store.journal_pruning_paused.clone();
+        let persist_replay_prune_lock = store.replay_prune_lock.clone();
         background_threads.push(std::thread::spawn(move || {
             let rx = persist_rx;
             let drain_pending_safe_commit = || {
@@ -11830,7 +14737,7 @@ impl Store {
                     };
                     let trie = guard.clone();
                     drop(guard);
-                    if let Err(err) = commit_to_disk_with_fkv_trust(
+                    if let Err(err) = commit_to_disk_inner(
                         persist_backend.as_ref(),
                         &persist_fkv_ctl,
                         &persist_trie_cache,
@@ -11849,6 +14756,10 @@ impl Store {
                         &trie,
                         root,
                         false,
+                        persist_archive.as_deref(),
+                        persist_skip_history_upto.load(Ordering::Acquire),
+                        Some((&persist_journal_pruning_paused, &persist_replay_prune_lock)),
+                        Some(&persist_buffer),
                     ) {
                         error!("commit_to_disk failed: {err}");
                         record_flush_error(&persist_last_flush_error, err);
@@ -11951,11 +14862,31 @@ impl Store {
                             }
                         };
                         // Flush block data + commit bottom trie layer when due.
-                        let flushed = flush_block_data(
+                        // During speculative FullSync batches (`speculative_depth_commit_suppressors > 0`
+                        // with no synchronous ack or durable stash clear), defer per-block flushes until
+                        // an aligned `PACKED_CHUNK_BLOCKS` (64-block) boundary or 128-block cap so
+                        // `BODIES_V2` and `RECEIPTS_V4` receive complete aligned 64-block groups and
+                        // compress them in parallel. `Ping`, `FlushAndPing`, and `Shutdown` always drain.
+                        let defer_for_packed_group = persist_backend.is_inline_merkle_v2()
+                            && persist_depth_commit_suppressors.load(Ordering::SeqCst) > 0
+                            && bp.ack.is_none()
+                            && !needs_durable_stash_clear
+                            && !bp
+                                .block_number
+                                .wrapping_add(1)
+                                .is_multiple_of(PACKED_CHUNK_BLOCKS)
+                            && persist_buffer
+                                .read()
+                                .map(|b| b.unflushed_len() < (PACKED_CHUNK_BLOCKS as usize) * 2)
+                                .unwrap_or(false);
+                        let flushed = flush_block_data_or_defer(
+                            defer_for_packed_group,
                             persist_backend.as_ref(),
                             &persist_buffer,
                             &persist_recent_headers,
                             &persist_recent_body_hashes,
+                            &persist_packed_bodies_cache,
+                            &persist_packed_receipts_cache,
                         )
                         .inspect_err(|err| error!("flush_block_data failed: {err}"))
                         .and_then(|_| {
@@ -12001,6 +14932,10 @@ impl Store {
                                 bp.parent_state_root,
                                 effective_commit_depth,
                                 bp.wait_for_flush,
+                                persist_archive.as_deref(),
+                                persist_skip_history_upto.load(Ordering::Acquire),
+                                Some((&persist_journal_pruning_paused, &persist_replay_prune_lock)),
+                                Some(&persist_buffer),
                             )
                         });
                         drop(persist_guard);
@@ -12059,7 +14994,7 @@ impl Store {
                                 // journaling is enabled: pass `is_batch = false`. Record any
                                 // error in `persist_last_flush_error` so subsequent drains
                                 // observe commit failures instead of silently swallowing them.
-                                if let Err(err) = commit_to_disk_with_fkv_trust(
+                                if let Err(err) = commit_to_disk_inner(
                                     persist_backend.as_ref(),
                                     &persist_fkv_ctl,
                                     &persist_trie_cache,
@@ -12078,6 +15013,13 @@ impl Store {
                                     &trie,
                                     root,
                                     false,
+                                    persist_archive.as_deref(),
+                                    persist_skip_history_upto.load(Ordering::Acquire),
+                                    Some((
+                                        &persist_journal_pruning_paused,
+                                        &persist_replay_prune_lock,
+                                    )),
+                                    Some(&persist_buffer),
                                 ) {
                                     error!("commit_to_disk failed: {err}");
                                     record_flush_error(&persist_last_flush_error, err);
@@ -12093,6 +15035,24 @@ impl Store {
                         }
                     }
                     Ok(PersistMessage::Ping(ack)) => {
+                        // Drain any deferred FullSync block-data tail so `wait_for_persistence_idle()`
+                        // always observes all previously queued blocks persisted on disk.
+                        if persist_buffer
+                            .read()
+                            .map(|b| b.unflushed_len() > 0)
+                            .unwrap_or(true)
+                            && let Err(err) = flush_block_data(
+                                persist_backend.as_ref(),
+                                &persist_buffer,
+                                &persist_recent_headers,
+                                &persist_recent_body_hashes,
+                                &persist_packed_bodies_cache,
+                                &persist_packed_receipts_cache,
+                            )
+                        {
+                            error!("flush_block_data on Ping failed: {err}");
+                            record_flush_error(&persist_last_flush_error, err);
+                        }
                         // Drain any coalesced `safe_commit_pending` before acking `Ping` so
                         // `wait_for_persistence_idle()` observes restored/backfill safe commits
                         // as complete (during `quiesce_safe_commits_for_reorg` both
@@ -12116,6 +15076,8 @@ impl Store {
                             &persist_buffer,
                             &persist_recent_headers,
                             &persist_recent_body_hashes,
+                            &persist_packed_bodies_cache,
+                            &persist_packed_receipts_cache,
                         );
                         let prior = take_last_flush_error(&persist_last_flush_error);
                         let _ = ack.send(prior.and(flush_res));
@@ -12248,6 +15210,8 @@ impl Store {
                             &persist_buffer,
                             &persist_recent_headers,
                             &persist_recent_body_hashes,
+                            &persist_packed_bodies_cache,
+                            &persist_packed_receipts_cache,
                         )
                         .and_then(|_| {
                             if !shutdown_durable_clears.is_empty() {
@@ -12505,6 +15469,26 @@ impl Store {
         Ok(self
             .apply_account_updates_batch(block_hash, account_updates)?
             .map(|applied| applied.state_trie_hash))
+    }
+
+    /// Open a private, non-publishing incremental `StateBranch` session anchored at
+    /// `(block_number, block_hash, state_root)` for pre-Byzantium per-transaction receipt roots.
+    pub fn begin_intermediate_root_session(
+        &self,
+        block_number: BlockNumber,
+        block_hash: BlockHash,
+        state_root: H256,
+        max_depth: usize,
+    ) -> Result<Option<Box<dyn crate::api::IntermediateRootSession>>, StoreError> {
+        if !self.backend.is_inline_merkle_v2() {
+            return Ok(None);
+        }
+        self.backend.begin_intermediate_root_session(
+            block_number,
+            block_hash,
+            state_root,
+            max_depth,
+        )
     }
 
     /// Apply `account_updates` for a block being committed (`block_number`, `block_hash`) on top
@@ -12961,15 +15945,19 @@ impl Store {
                 let (_witness, storage_trie) = match storage_tries.entry(update.address) {
                     Entry::Occupied(value) => value.into_mut(),
                     Entry::Vacant(vacant) => {
-                        let trie = match trie_ctx {
-                            Some(ctx) => {
-                                ctx.open_storage_trie(acct_hash, account_state.storage_root)?
+                        let trie = if account_state.storage_root == EMPTY_TRIE_HASH {
+                            Trie::new_temp()
+                        } else {
+                            match trie_ctx {
+                                Some(ctx) => {
+                                    ctx.open_storage_trie(acct_hash, account_state.storage_root)?
+                                }
+                                None => self.open_storage_trie(
+                                    acct_hash,
+                                    state_root,
+                                    account_state.storage_root,
+                                )?,
                             }
-                            None => self.open_storage_trie(
-                                acct_hash,
-                                state_root,
-                                account_state.storage_root,
-                            )?,
                         };
                         vacant.insert(TrieLogger::open_trie(trie))
                     }
@@ -13385,6 +16373,36 @@ impl Store {
     ) -> Result<(), StoreError> {
         debug!("Storing initial state from genesis");
 
+        // Capture non-zero genesis storage slot hashes in memory for wipe-safe EthrexDB v6 archive
+        // capture; defer any RocksDB write until after genesis & chain-ID compatibility checks pass.
+        let mut encoded_genesis_slots: Option<Vec<u8>> = None;
+        if !genesis.alloc.is_empty()
+            && let Ok(mut slots_guard) = self.genesis_storage_slots.write()
+        {
+            slots_guard.clear();
+            for (&address, account) in &genesis.alloc {
+                if !account.storage.is_empty() {
+                    let acct_hash = hash_address_fixed(&address);
+                    let mut slot_hashes: Vec<H256> = account
+                        .storage
+                        .iter()
+                        .filter(|(_, val)| !val.is_zero())
+                        .map(|(k, _)| H256::from(hash_key_fixed(&H256::from(k.to_big_endian()))))
+                        .collect();
+                    if !slot_hashes.is_empty() {
+                        slot_hashes.sort_unstable();
+                        slot_hashes.dedup();
+                        slots_guard.insert(acct_hash, slot_hashes);
+                    }
+                }
+            }
+            if self.backend.is_inline_merkle_v2() && !slots_guard.is_empty() {
+                encoded_genesis_slots = Some(crate::v6_archive::encode_genesis_storage_slots(
+                    &slots_guard,
+                ));
+            }
+        }
+
         // Obtain genesis block
         let genesis_block = genesis.get_block();
         let genesis_block_number = genesis_block.header.number;
@@ -13480,6 +16498,25 @@ impl Store {
         // of the genesis file is still authoritative and must be applied.
         self.set_chain_config(&genesis.config).await?;
 
+        // Persist non-zero genesis storage slot hashes once compatibility checks have passed so
+        // alternate reopen paths (`load_initial_state`, `--skip-genesis-validation`) retain them.
+        if let Some(encoded) = encoded_genesis_slots {
+            let needs_write = self
+                .backend
+                .begin_read()?
+                .get(MISC_VALUES, crate::v6_archive::V6_GENESIS_STORAGE_SLOTS_KEY)?
+                .is_none();
+            if needs_write {
+                let mut tx = self.backend.begin_write()?;
+                tx.put(
+                    MISC_VALUES,
+                    crate::v6_archive::V6_GENESIS_STORAGE_SLOTS_KEY,
+                    &encoded,
+                )?;
+                tx.commit()?;
+            }
+        }
+
         // The cache can't be empty. Clamp the head to the durable block: after a
         // crash, `LatestBlockNumber` can be ahead of `flushed_upto` (FCU writes the
         // head synchronously while block bodies are buffered), so loading the raw
@@ -13522,6 +16559,16 @@ impl Store {
             )
             .await?;
         debug_assert_eq!(genesis_state_root, genesis_block.header.state_root);
+
+        if !self.backend.is_inline_merkle_v2() {
+            let mut tx = self.backend.begin_write()?;
+            tx.put(
+                MISC_VALUES,
+                crate::archive_support::DISK_EDGE_BLOCK_KEY,
+                &genesis_block_number.to_be_bytes(),
+            )?;
+            tx.commit()?;
+        }
 
         // Store genesis block
         info!(hash = %genesis_hash, "Storing genesis block");
@@ -13817,21 +16864,50 @@ impl Store {
         safe: Option<BlockNumber>,
         finalized: Option<BlockNumber>,
     ) -> Result<(), StoreError> {
+        self.forkchoice_update_from_sync_locked_with_ckpt_interval(
+            guard,
+            new_canonical_blocks,
+            head_number,
+            head_hash,
+            safe,
+            finalized,
+            1,
+        )
+        .await
+    }
+
+    /// Like [`Self::forkchoice_update_from_sync_locked`], allowing FullSync bulk chunks to
+    /// coalesce durable EthrexDB v2 checkpoints across `checkpoint_min_progress` eligible blocks
+    /// while preserving immediate canonical publication and ring/buffer safety bounds.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn forkchoice_update_from_sync_locked_with_ckpt_interval(
+        &self,
+        guard: tokio::sync::OwnedMutexGuard<()>,
+        new_canonical_blocks: Vec<(BlockNumber, BlockHash)>,
+        head_number: BlockNumber,
+        head_hash: BlockHash,
+        safe: Option<BlockNumber>,
+        finalized: Option<BlockNumber>,
+        checkpoint_min_progress: u64,
+    ) -> Result<(), StoreError> {
         let new_head = self
             .get_block_header_by_hash(head_hash)?
             .ok_or_else(|| StoreError::MissingLatestBlockNumber)?;
-        self.forkchoice_update_commit_owned(
+        self.forkchoice_update_commit_entries_with_staged_pivot(
             guard,
-            new_canonical_blocks,
+            CanonicalUpdateEntries::Pairs(new_canonical_blocks),
             head_number,
             head_hash,
             new_head,
             safe,
             finalized,
             None,
+            ExpectedCanonicalAnchor::Unchecked,
             false,
             None,
             None,
+            None,
+            checkpoint_min_progress.max(1),
         )
         .await
     }
@@ -14168,6 +17244,7 @@ impl Store {
             retire_stashed_accepted,
             on_commit_finished,
             None,
+            1,
         )
         .await
     }
@@ -14188,6 +17265,7 @@ impl Store {
         retire_stashed_accepted: Option<BlockHash>,
         on_commit_finished: Option<Box<dyn FnOnce(bool) + Send + 'static>>,
         staged_pivot: Option<Box<dyn crate::api::StagedInlineMerkleV2Pivot>>,
+        checkpoint_min_progress: u64,
     ) -> Result<(), StoreError> {
         if self.fcu_state_indeterminate.load(Ordering::Acquire) {
             return Err(StoreError::Custom(
@@ -14240,8 +17318,22 @@ impl Store {
             }
             drop(guard);
             // Also retries a checkpoint that failed after an earlier update of this head.
-            self.fcu_commit_ctx.checkpoint_worker.notify();
+            self.fcu_commit_ctx
+                .checkpoint_worker
+                .notify_once_sealing(checkpoint_min_progress);
             return Ok(());
+        }
+
+        // Pre-check archive eligibility under `fcu_lock` BEFORE entering the blocking activation
+        // task so production SnapSync can never swap EthrexDB ahead of a non-empty or
+        // differently anchored archive.
+        if staged_pivot.is_some()
+            && let Err(err) = self.ensure_archive_eligible_for_pivot()
+        {
+            if let Some(cb) = on_commit_finished {
+                cb(false);
+            }
+            return Err(err);
         }
 
         // Move `guard`, any off-line `staged_pivot` activation, the DB write, confirmed-failure
@@ -14261,6 +17353,27 @@ impl Store {
                 .is_some()
                 .then(|| ctx.checkpoint_worker.pause_and_quiesce());
             if let Some(staged) = staged_pivot {
+                // Serialize eligibility check and pivot swap against any concurrent EthrexDB v6
+                // checkpoint writer, then release `_ckpt_guard` before acquiring `_persist_gate`
+                // so lock ordering stays strictly acyclic (`fcu_lock -> v6_archive_ckpt_lock ->
+                // {persist_gate, deep_reorg_marker_lock, v2_branch_lock}`).
+                let _ckpt_guard = ctx
+                    .v6_archive_ckpt_lock
+                    .lock()
+                    .map_err(|_| StoreError::LockError)?;
+                if let Err(err) = Self::ensure_archive_eligible_for_pivot_ref(
+                    ctx.archive.as_ref(),
+                    &ctx.v6_archive_ckpt_indeterminate,
+                    &ctx.v6_archive_pivot_pending,
+                ) {
+                    drop(_ckpt_guard);
+                    drop(checkpoint_pause);
+                    drop(ctx);
+                    if let Some(cb) = on_commit_finished {
+                        cb(false);
+                    }
+                    return Err(err);
+                }
                 let _gen_guard = FkvTableGenGuard::enter(&ctx.fkv_table_gen);
                 let activated = ctx
                     .backend
@@ -14276,6 +17389,7 @@ impl Store {
                         ctx.fcu_state_indeterminate.store(true, Ordering::SeqCst);
                     }
                     drop(_gen_guard);
+                    drop(_ckpt_guard);
                     drop(checkpoint_pause);
                     drop(ctx);
                     if !activation_indeterminate
@@ -14291,6 +17405,25 @@ impl Store {
                 activated_pivot = true;
             }
             let commit_result: Result<(), StoreError> = (|| {
+                // Follow the global acyclic lock hierarchy:
+                // `fcu_lock -> v6_archive_ckpt_lock -> v2_branch_lock -> persist_gate ->
+                // commit_outcome_lock -> stashed_accepted_blocks -> fcu_commit_gen`.
+                //
+                // Acquiring `v2_branch_lock` before `persist_gate` matches block execution
+                // (`v2_branch_lock -> persist_gate`), acquiring `persist_gate` before
+                // `commit_outcome_lock` matches the persist worker (`persist_gate ->
+                // commit_outcome_lock`), and acquiring `v2_branch_lock` before entering an odd
+                // `fcu_commit_gen` keeps concurrent canonical lookups deadlock-free.
+                let _v2_branch_guard = ctx.backend.lock_v2_branch_mutation()?;
+                // Restrict persist-gate + stash write locking strictly to Snap pivot publication
+                // (`retire_stashed_accepted.is_some()`): serializes `flushed_upto` advancement
+                // against block flushing and serializes provisional head publication + durable
+                // deletion + in-memory retirement against delayed `stash_accepted_block` writers.
+                let _persist_gate = retire_stashed_accepted.map(|_| {
+                    ctx.persist_gate
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                });
                 // Serialize final trie-determinacy check, canonical DB commit, and head
                 // publication against trie `write_tx.commit()` + `mark_indeterminate()` so no
                 // concurrent ambiguous trie commit can slip between check and FCU publication.
@@ -14306,15 +17439,6 @@ impl Store {
                     commit_indeterminate = true;
                     return Err(err);
                 }
-                // Restrict persist-gate + stash write locking strictly to Snap pivot publication
-                // (`retire_stashed_accepted.is_some()`): serializes `flushed_upto` advancement
-                // against block flushing and serializes provisional head publication + durable
-                // deletion + in-memory retirement against delayed `stash_accepted_block` writers.
-                let _persist_gate = retire_stashed_accepted.map(|_| {
-                    ctx.persist_gate
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                });
                 let mut stash_guard = retire_stashed_accepted
                     .map(|_| {
                         ctx.stashed_accepted_blocks
@@ -14332,10 +17456,6 @@ impl Store {
                 )?;
                 let mut commit_attempted = false;
                 let mut prev_durable_latest = previous_head.number;
-                // Acquire `v2_branch_lock` strictly BEFORE entering an odd `fcu_commit_gen` so
-                // concurrent block execution holding `v2_branch_lock` and performing an uncached
-                // canonical lookup (`read_canonical_under_fcu_gen`) can never form a lock cycle.
-                let _v2_branch_guard = ctx.backend.lock_v2_branch_mutation()?;
                 // Bracket `txn.commit()`, ambiguous-commit snapshot reconciliation, and in-memory
                 // canonical cache publication with an odd `fcu_commit_gen` so concurrent DB
                 // canonical reads wait for reconciliation to complete and fail closed if
@@ -14514,7 +17634,6 @@ impl Store {
                     ctx.bump_fcu_epoch();
                 }
                 drop(commit_gen_guard);
-                drop(_v2_branch_guard);
                 // Release `_trie_outcome_guard` immediately after protected canonical publication
                 // and strictly BEFORE locking `persist_tx` or sending `SafeCommit` to the bounded
                 // persistence channel, preventing a lock/channel deadlock with a persist worker
@@ -14532,6 +17651,7 @@ impl Store {
                 }
                 drop(stash_guard);
                 drop(_persist_gate);
+                drop(_v2_branch_guard);
                 if retire_stashed_accepted.is_some() {
                     // Wake flat-KV generation inside the cancellation-safe commit task so
                     // dropping/cancelling the awaiting Snap future right after publication
@@ -14541,7 +17661,8 @@ impl Store {
                         .send(FKVGeneratorControlMessage::Continue);
                 }
                 ctx.notify_sync_status_changed();
-                ctx.checkpoint_worker.notify();
+                ctx.checkpoint_worker
+                    .notify_once_sealing(checkpoint_min_progress);
 
                 // Refresh the canonical safe-commit root now that the canonical tables reflect the
                 // new head. Because the canonical DB transaction above has ALREADY durably
@@ -14910,6 +18031,7 @@ impl Store {
             Some(chain.head_hash),
             on_commit_finished,
             staged_pivot,
+            1,
         )
         .await
     }
@@ -17968,10 +21090,9 @@ impl Store {
     /// for block execution and prewarming, which keep their own caches).
     pub fn unshared_state_view(&self, state_root: H256) -> Result<Option<StateView>, StoreError> {
         match self.pin_state_inner(state_root, false, ReadViewMode::Normal, None)? {
-            PinStateOutcome::Ready(pinned) => Ok(Some(StateView {
-                store: self.clone(),
-                pinned: Arc::from(pinned),
-            })),
+            PinStateOutcome::Ready(pinned) => {
+                Ok(Some(StateView::live(self.clone(), Arc::from(pinned))))
+            }
             _ => Ok(None),
         }
     }
@@ -17981,10 +21102,9 @@ impl Store {
     /// preventing speculative warm-start setup from polluting RocksDB's shared block cache.
     pub fn state_view_no_cache(&self, state_root: H256) -> Result<Option<StateView>, StoreError> {
         match self.pin_state_inner(state_root, false, ReadViewMode::NoCache, None)? {
-            PinStateOutcome::Ready(pinned) => Ok(Some(StateView {
-                store: self.clone(),
-                pinned: Arc::from(pinned),
-            })),
+            PinStateOutcome::Ready(pinned) => {
+                Ok(Some(StateView::live(self.clone(), Arc::from(pinned))))
+            }
             _ => Ok(None),
         }
     }
@@ -18002,10 +21122,9 @@ impl Store {
             return Ok(TryStateViewOutcome::Cancelled);
         }
         match self.pin_state_inner(state_root, false, ReadViewMode::NoCache, Some(should_stop))? {
-            PinStateOutcome::Ready(pinned) => Ok(TryStateViewOutcome::Ready(Box::new(StateView {
-                store: self.clone(),
-                pinned: Arc::from(pinned),
-            }))),
+            PinStateOutcome::Ready(pinned) => Ok(TryStateViewOutcome::Ready(Box::new(
+                StateView::live(self.clone(), Arc::from(pinned)),
+            ))),
             PinStateOutcome::Unavailable => Ok(TryStateViewOutcome::Unavailable),
             PinStateOutcome::Pending => Ok(TryStateViewOutcome::Pending),
             PinStateOutcome::Contended => Ok(TryStateViewOutcome::Contended),
@@ -18030,10 +21149,9 @@ impl Store {
             ReadViewMode::Speculative,
             Some(should_stop),
         )? {
-            PinStateOutcome::Ready(pinned) => Ok(TryStateViewOutcome::Ready(Box::new(StateView {
-                store: self.clone(),
-                pinned: Arc::from(pinned),
-            }))),
+            PinStateOutcome::Ready(pinned) => Ok(TryStateViewOutcome::Ready(Box::new(
+                StateView::live(self.clone(), Arc::from(pinned)),
+            ))),
             PinStateOutcome::Unavailable => Ok(TryStateViewOutcome::Unavailable),
             PinStateOutcome::Pending => Ok(TryStateViewOutcome::Pending),
             PinStateOutcome::Contended => Ok(TryStateViewOutcome::Contended),
@@ -18068,10 +21186,9 @@ impl Store {
     /// an unreachable child layer on top of an isolated `EmptyReadView`.
     pub fn extendable_state_view(&self, state_root: H256) -> Result<Option<StateView>, StoreError> {
         match self.pin_state_inner(state_root, true, ReadViewMode::Normal, None)? {
-            PinStateOutcome::Ready(pinned) => Ok(Some(StateView {
-                store: self.clone(),
-                pinned: Arc::from(pinned),
-            })),
+            PinStateOutcome::Ready(pinned) => {
+                Ok(Some(StateView::live(self.clone(), Arc::from(pinned))))
+            }
             _ => Ok(None),
         }
     }
@@ -18093,7 +21210,9 @@ impl Store {
     /// Returns `true` iff `view`'s flat-KV generation is still valid (no storage flat-KV
     /// invalidation or rebuild occurred since `view` was pinned).
     pub fn is_state_view_fkv_valid(&self, view: &StateView) -> bool {
-        self.pinned_storage_flat_reads_valid(&view.pinned)
+        view.pinned
+            .as_deref()
+            .is_some_and(|pinned| self.pinned_storage_flat_reads_valid(pinned))
     }
 
     /// Returns `true` iff an already-pinned extendable `view` (e.g. from `MempoolPrewarmer`)
@@ -18118,7 +21237,7 @@ impl Store {
         {
             return Ok(false);
         }
-        if !self.pinned_storage_flat_reads_valid(&view.pinned) {
+        if !self.is_state_view_fkv_valid(view) {
             return Ok(false);
         }
         self.can_extend_state_root(state_root)
@@ -18131,10 +21250,7 @@ impl Store {
     ) -> Result<Option<StateView>, StoreError> {
         Ok(self
             .open_pinned_state(state_root, or_unshared)?
-            .map(|pinned| StateView {
-                store: self.clone(),
-                pinned,
-            }))
+            .map(|pinned| StateView::live(self.clone(), pinned)))
     }
 
     /// Opens or reuses a pinned state for `state_root` without cloning [`Store`].
@@ -18766,7 +21882,7 @@ impl Store {
     }
 
     /// Takes back what executing the blocks of `records` recorded since they were read: puts
-    /// their receipts back as they were, row by row, and marks the ones that were stashed as
+    /// their receipts back as they were, row by row and in the tables they were in, and marks the ones that were stashed as
     /// `ACCEPTED` as stashed again, in one write. Call it after [`Self::abort_reorg`], which
     /// drops the state the replay gave these blocks: with it goes the reason to count them
     /// as executed.
@@ -18790,17 +21906,38 @@ impl Store {
             self.mark_block_stashed_accepted(hash);
         }
 
+        let _receipts_guard = self.packed_receipts_cache.lock_write();
         let read = self.backend.begin_read()?;
         let mut tx = self.backend.begin_write()?;
+        // Flushing a whole group of blocks at once packs their receipts in one row, which these
+        // blocks leave, and the others of the group with it, for rows of their own.
+        let mut packed_since = Vec::new();
+        for hash in &hashes {
+            let packed = |read: &dyn StorageReadView| {
+                crate::packed_history::read_packed_entry(read, RECEIPTS_V4, *hash, None, None)
+            };
+            if packed(read.as_ref())?.is_some()
+                && packed(records.before.as_ref())?.is_none()
+                && let Some(number) = read.get(BLOCK_NUMBERS, &hash.encode_to_vec())?
+            {
+                packed_since.push((decode_block_number(number)?, *hash));
+            }
+        }
+        let unpacked = crate::packed_history::unpack_receipts_chunks_excluding_batch(
+            tx.as_mut(),
+            read.as_ref(),
+            &packed_since,
+        )?;
         for hash in &hashes {
             let mut replayed = receipt_rows(read.as_ref(), hash)?;
-            for (key, receipt) in receipt_rows(records.before.as_ref(), hash)? {
-                if replayed.remove(&key).as_ref() != Some(&receipt) {
-                    tx.put(RECEIPTS_V2, &key, &receipt)?;
+            for (row, receipts) in receipt_rows(records.before.as_ref(), hash)? {
+                if replayed.remove(&row).as_ref() != Some(&receipts) {
+                    let (table, key) = &row;
+                    tx.put(table, key, &receipts)?;
                 }
             }
-            for key in replayed.keys() {
-                tx.delete(RECEIPTS_V2, key)?;
+            for (table, key) in replayed.keys() {
+                tx.delete(table, key)?;
             }
         }
         for hash in stashed() {
@@ -18808,7 +21945,11 @@ impl Store {
         }
         // The in-memory backend copies a table it writes while a view of it is open.
         drop(read);
-        tx.commit()
+        let committed = tx.commit();
+        for chunk_index in unpacked {
+            self.packed_receipts_cache.invalidate(chunk_index);
+        }
+        committed
     }
 
     /// Clears any durable and in-memory `ACCEPTED` stash marker for `block_hash` (used when
@@ -19345,8 +22486,61 @@ impl Store {
     /// `journal_pruning_paused` field). Called by `Blockchain::enter_reorg` /
     /// `ReorgGuard::drop` to bracket a deep-reorg apply pass.
     pub fn set_journal_pruning_paused(&self, paused: bool) {
+        let _settled = self
+            .replay_prune_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.journal_pruning_paused
             .store(paused, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Deletes `STATE_HISTORY` reverse-journal entries at or below `cutoff_inclusive` (clamped
+    /// to any active deep-reorg pivot) and compacts `STATE_HISTORY`. Returns whether any
+    /// entries were pruned.
+    pub fn prune_state_history_below(
+        &self,
+        cutoff_inclusive: BlockNumber,
+    ) -> Result<bool, StoreError> {
+        if self
+            .journal_pruning_paused
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Ok(false);
+        }
+        let read = self.backend.begin_read()?;
+        let pinned_from = DeepReorgMarker::read(read.as_ref())?.map(|m| m.pivot_number);
+        let prune_upto = pinned_from.map_or(cutoff_inclusive, |pivot| cutoff_inclusive.min(pivot));
+        let Some(lowest) = read.first_key(STATE_HISTORY)? else {
+            return Ok(false);
+        };
+        let lowest = state_history_key_number(&lowest)?;
+        if lowest > prune_upto {
+            return Ok(false);
+        }
+        let highest = match read.last_key(STATE_HISTORY)? {
+            Some(key) => state_history_key_number(&key)?,
+            None => prune_upto,
+        };
+        let last_pruned = prune_upto.min(highest);
+        let mut txn = self.backend.begin_write()?;
+        txn.delete_range(
+            STATE_HISTORY,
+            &lowest.to_be_bytes(),
+            &last_pruned.saturating_add(1).to_be_bytes(),
+        )?;
+        txn.commit()?;
+        info!(
+            first = lowest,
+            last = last_pruned,
+            "Pruned STATE_HISTORY entries; compacting the table"
+        );
+        let started = std::time::Instant::now();
+        self.backend.compact_table(STATE_HISTORY)?;
+        info!(
+            seconds = format!("{:.1}", started.elapsed().as_secs_f64()),
+            "Compacted STATE_HISTORY"
+        );
+        Ok(true)
     }
 
     /// Removes any installed overlay from the layer cache. Called by the
@@ -19522,11 +22716,15 @@ impl Store {
             && let Err(err) =
                 self.complete_pivot_installation(pivot_num, pivot_hash, pivot_state_root)
         {
-            tracing::warn!(
-                pivot = pivot_num,
-                error = %err,
-                "Deferred complete_pivot_installation failed after WAL sync retry (canonical WAL confirmed; startup/checkpoint reconciliation will clean up)"
-            );
+            // Restore the deferred pivot coordinates and keep `pending_canonical_wal_sync` set so
+            // recovery flags/staging cannot be retired while archive pivot installation failed and
+            // the archive checkpoint fence remains active.
+            *self
+                .pending_pivot_manifest
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some((pivot_num, pivot_hash, pivot_state_root));
+            return Err(err);
         }
         on_wal_synced();
         self.pending_canonical_wal_sync
@@ -19546,6 +22744,24 @@ impl Store {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match self.backend.sync_wal() {
             Ok(()) => {
+                // If a prior failure recorded a deferred pivot manifest, complete pivot
+                // installation BEFORE clearing `pending_canonical_wal_sync` so no retry path can
+                // acknowledge WAL recovery while archive pivot installation remains incomplete.
+                if deferred_manifest.is_none()
+                    && let Some((pivot_num, pivot_hash, pivot_state_root)) =
+                        self.take_pending_pivot_manifest()
+                    && let Err(err) =
+                        self.complete_pivot_installation(pivot_num, pivot_hash, pivot_state_root)
+                {
+                    *self
+                        .pending_pivot_manifest
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        Some((pivot_num, pivot_hash, pivot_state_root));
+                    self.pending_canonical_wal_sync
+                        .store(true, Ordering::Release);
+                    return Err(err);
+                }
                 self.pending_canonical_wal_sync
                     .store(false, Ordering::Release);
                 Ok(())
@@ -19648,6 +22864,9 @@ impl Store {
     /// L6 Ribbon-filtered SSTs and BlobDB files). Intended for offline tooling such as
     /// PGO training DB seeding.
     pub fn compact_all_cfs(&self) -> Result<(), StoreError> {
+        if self.backend.is_inline_merkle_v2() {
+            self.drain_persist_worker_sync()?;
+        }
         self.backend.compact_all_cfs()
     }
 
@@ -19685,6 +22904,7 @@ impl Store {
     /// [`Self::hold_inline_merkle_v2_parent`].
     pub fn create_checkpoint(&self, path: impl AsRef<Path>) -> Result<(), StoreError> {
         let _checkpoint_pause = self.fcu_commit_ctx.checkpoint_worker.pause_and_quiesce();
+        self.check_archive_checkpoints_determinate()?;
         if self.backend.is_inline_merkle_v2() {
             self.drain_persist_worker_sync()?;
         }
@@ -20163,6 +23383,9 @@ impl Store {
     /// Used to gate journal-backed deep reorgs: entries journaled while generation is still
     /// in progress omit past-frontier flat-KV pre-images.
     pub fn flatkeyvalue_fully_generated(&self) -> Result<bool, StoreError> {
+        if self.backend.is_inline_merkle_v2() {
+            return Ok(true);
+        }
         let tx = self.backend.begin_read()?;
         let marker = tx.get(MISC_VALUES, "last_written".as_bytes())?;
         Ok(Self::flatkeyvalue_generation_complete(marker.as_deref()))
@@ -20249,6 +23472,8 @@ impl Store {
             &self.block_data_buffer,
             &self.recent_headers,
             &self.recent_body_hashes,
+            &self.packed_bodies_cache,
+            &self.packed_receipts_cache,
         )
     }
 
@@ -20407,10 +23632,17 @@ impl Store {
                     // crash; require durable body presence above genesis so startup state
                     // regeneration never selects a header-only unreplayable head.
                     if marker.is_some() && head > 0 {
-                        let hash_key = header.hash().encode_to_vec();
-                        let has_body =
-                            self.backend
-                                .get_pinned_with(BODIES, &hash_key, &mut |_| {})?;
+                        let read = self.backend.begin_read()?;
+                        let pruned_through =
+                            crate::packed_history::read_replay_pruned_through(read.as_ref())?
+                                .unwrap_or(0);
+                        let has_body = head <= pruned_through
+                            || crate::packed_history::has_block_body_on_disk(
+                                read.as_ref(),
+                                header.hash(),
+                                Some(head),
+                                Some(&self.packed_bodies_cache),
+                            )?;
                         if !has_body {
                             warn!(
                                 "durable head {head}: canonical header has no on-disk body \
@@ -20966,10 +24198,196 @@ fn write_block_data(
         tx.merge(
             TRANSACTION_LOCATIONS,
             transaction.hash(&NativeCrypto).as_bytes(),
-            &encode_tx_location_operand(number, hash, index as u64),
+            &crate::packed_history::encode_tx_location_operand(number, index as u64),
         )?;
     }
     Ok(())
+}
+
+/// Pre-encoded rows of one buffered block for parallel sorted flushing.
+struct EncodedBufferedBlock {
+    number: BlockNumber,
+    hash: BlockHash,
+    hash_key: Vec<u8>,
+    header: Vec<u8>,
+    body: Vec<u8>,
+    tx_locations: Vec<(H256, Vec<u8>)>,
+    receipts: Option<Vec<u8>>,
+    replays_only: bool,
+}
+
+impl EncodedBufferedBlock {
+    fn of(
+        block: &crate::block_data_buffer::BufferedBlock,
+        retention: crate::chain_history::ChainHistoryRetention,
+    ) -> Result<Self, StoreError> {
+        let hash = block.header().hash();
+        let replays_only = retention.replays_only(block.number);
+        let tx_locations = if replays_only {
+            Vec::new()
+        } else {
+            block
+                .body()
+                .transactions
+                .iter()
+                .enumerate()
+                .map(|(index, transaction)| {
+                    (
+                        transaction.hash(&NativeCrypto),
+                        crate::packed_history::encode_tx_location_operand(
+                            block.number,
+                            index as u64,
+                        ),
+                    )
+                })
+                .collect()
+        };
+        Ok(Self {
+            number: block.number,
+            hash,
+            hash_key: hash.encode_to_vec(),
+            header: block.header().encode_to_vec(),
+            body: block.body().encode_to_vec(),
+            tx_locations,
+            receipts: crate::packed_history::encode_block_receipts(&block.receipts)?,
+            replays_only,
+        })
+    }
+
+    fn write_replay_row(&self, tx: &mut dyn StorageWriteBatch) -> Result<(), StoreError> {
+        tx.put(
+            FULLSYNC_REPLAY,
+            &crate::chain_history::replay_key(self.number, self.hash),
+            &crate::chain_history::encode_replay_row(&self.body, self.receipts.as_deref())?,
+        )
+    }
+
+    fn write_receipts(&self, tx: &mut dyn StorageWriteBatch) -> Result<(), StoreError> {
+        match &self.receipts {
+            Some(packed) => tx.put(RECEIPTS_V3, self.hash.as_bytes(), packed),
+            None => Ok(()),
+        }
+    }
+
+    fn write(&self, tx: &mut dyn StorageWriteBatch) -> Result<(), StoreError> {
+        tx.put(HEADERS, &self.hash_key, &self.header)?;
+        tx.delete(MISC_VALUES, &stashed_accepted_key(self.hash))?;
+        if self.replays_only {
+            tx.put(BLOCK_NUMBERS, &self.hash_key, &self.number.to_le_bytes())?;
+            return self.write_replay_row(tx);
+        }
+        tx.put(BODIES, &self.hash_key, &self.body)?;
+        tx.put(BLOCK_NUMBERS, &self.hash_key, &self.number.to_le_bytes())?;
+        for (tx_hash, operand) in &self.tx_locations {
+            tx.merge(TRANSACTION_LOCATIONS, tx_hash.as_bytes(), operand)?;
+        }
+        self.write_receipts(tx)
+    }
+
+    fn write_sorted(
+        blocks: &[Self],
+        packed_body_chunks: &rustc_hash::FxHashSet<u64>,
+        packed_receipt_chunks: &rustc_hash::FxHashSet<u64>,
+        tx: &mut dyn StorageWriteBatch,
+    ) -> Result<(), StoreError> {
+        let mut by_hash: Vec<&Self> = blocks.iter().collect();
+        by_hash.sort_by_key(|block| block.hash);
+        for block in &by_hash {
+            tx.put(HEADERS, &block.hash_key, &block.header)?;
+            tx.delete(MISC_VALUES, &stashed_accepted_key(block.hash))?;
+        }
+        let body_packed = |number: BlockNumber| {
+            packed_body_chunks.contains(&crate::packed_history::packed_chunk_place(number).0)
+        };
+        let receipts_packed = |number: BlockNumber| {
+            packed_receipt_chunks.contains(&crate::packed_history::packed_chunk_place(number).0)
+        };
+        for block in &by_hash {
+            if !block.replays_only && !body_packed(block.number) {
+                tx.put(BODIES, &block.hash_key, &block.body)?;
+            }
+        }
+        if !packed_body_chunks.is_empty() {
+            crate::packed_history::stage_chunks(
+                tx,
+                BODIES_V2,
+                blocks
+                    .iter()
+                    .filter(|block| !block.replays_only && body_packed(block.number))
+                    .map(|block| (block.number, block.hash, block.body.as_slice()))
+                    .collect(),
+            )?;
+        }
+        for block in &by_hash {
+            tx.put(BLOCK_NUMBERS, &block.hash_key, &block.number.to_le_bytes())?;
+        }
+        let mut locations: Vec<(&H256, &[u8])> = blocks
+            .iter()
+            .flat_map(|block| {
+                block
+                    .tx_locations
+                    .iter()
+                    .map(|(tx_hash, operand)| (tx_hash, operand.as_slice()))
+            })
+            .collect();
+        locations.sort_by(|a, b| a.0.cmp(b.0));
+        for (tx_hash, operand) in locations {
+            tx.merge(TRANSACTION_LOCATIONS, tx_hash.as_bytes(), operand)?;
+        }
+        for block in &by_hash {
+            if !block.replays_only && !receipts_packed(block.number) {
+                block.write_receipts(tx)?;
+            }
+        }
+        if !packed_receipt_chunks.is_empty() {
+            crate::packed_history::stage_chunks(
+                tx,
+                RECEIPTS_V4,
+                blocks
+                    .iter()
+                    .filter(|block| !block.replays_only && receipts_packed(block.number))
+                    .map(|block| {
+                        let receipts: &[u8] = block.receipts.as_deref().unwrap_or(&[]);
+                        (block.number, block.hash, receipts)
+                    })
+                    .collect(),
+            )?;
+        }
+        let mut replayed: Vec<&Self> = blocks.iter().filter(|block| block.replays_only).collect();
+        replayed.sort_by_key(|block| (block.number, block.hash));
+        for block in replayed {
+            block.write_replay_row(tx)?;
+        }
+        Ok(())
+    }
+}
+
+const FLUSH_ENCODE_CHUNK: usize = 256;
+const FLUSH_PARALLEL_ENCODE_MIN_BLOCKS: usize = 4;
+
+/// Wrapper around [`flush_block_data`] that defers flushing only when `defer_for_packed_group` is
+/// explicitly enabled on an inline-Merkle v2 speculative batch without a synchronous ack or durable
+/// stash clear.
+fn flush_block_data_or_defer(
+    defer_for_packed_group: bool,
+    backend: &dyn StorageBackend,
+    buffer: &Arc<RwLock<BlockDataBuffer>>,
+    recent_headers: &RecentHeaders,
+    recent_body_hashes: &RecentBodyHashes,
+    packed_bodies_cache: &crate::packed_history::PackedChunkCache,
+    packed_receipts_cache: &crate::packed_history::PackedChunkCache,
+) -> Result<(), StoreError> {
+    if defer_for_packed_group {
+        return Ok(());
+    }
+    flush_block_data(
+        backend,
+        buffer,
+        recent_headers,
+        recent_body_hashes,
+        packed_bodies_cache,
+        packed_receipts_cache,
+    )
 }
 
 /// Write all unflushed blocks to disk in one tx, advance `flushed_upto`, then
@@ -20984,8 +24402,10 @@ fn flush_block_data(
     buffer: &Arc<RwLock<BlockDataBuffer>>,
     recent_headers: &RecentHeaders,
     recent_body_hashes: &RecentBodyHashes,
+    packed_bodies_cache: &crate::packed_history::PackedChunkCache,
+    packed_receipts_cache: &crate::packed_history::PackedChunkCache,
 ) -> Result<(), StoreError> {
-    let (to_flush, hashes, codes, mut max_number) = {
+    let (to_flush, hashes, codes, mut max_number, retention_lock) = {
         let guard = buffer.read().map_err(|_| StoreError::LockError)?;
         let to_flush = guard.flushable();
         if to_flush.is_empty() {
@@ -20994,26 +24414,95 @@ fn flush_block_data(
         let hashes: Vec<BlockHash> = to_flush.iter().map(|b| b.header().hash()).collect();
         let codes = guard.codes_for(&hashes);
         let max_number = guard.flushed_upto();
-        (to_flush, hashes, codes, max_number)
+        (to_flush, hashes, codes, max_number, guard.retention_lock())
     };
     let flushed_code_hashes: Vec<H256> = codes.iter().map(|(h, _)| *h).collect();
     #[cfg(any(test, feature = "testing"))]
     let prev_flushed = max_number;
 
+    // Hold the shared retention lock across reading the persisted retention policy and
+    // committing this flush so concurrent `resolve_post_merge_retention` observes all rows
+    // written under the previous policy before updating it.
+    let _retention_settled = retention_lock
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _bodies_write_guard = packed_bodies_cache.lock_write();
+    let _receipts_write_guard = packed_receipts_cache.lock_write();
+    let retention =
+        crate::packed_history::read_chain_history_retention(backend.begin_read()?.as_ref())?;
+
     let mut tx = backend.begin_write()?;
-    for b in &to_flush {
-        let hash = b.header().hash();
-        write_block_data(tx.as_mut(), b.number, hash, b.header(), b.body())?;
-        // Clear any durable `ACCEPTED` stash marker once the executed block flushes to disk.
-        tx.delete(MISC_VALUES, &stashed_accepted_key(hash))?;
-        for (index, receipt) in b.receipts.iter().enumerate() {
-            tx.put(
-                RECEIPTS_V2,
-                &receipt_key(&hash, index as u64),
-                &receipt.encode_storage(),
+    let mut packed_read: Option<Arc<dyn StorageReadView>> = None;
+    let mut packed_bodies_staged = rustc_hash::FxHashSet::default();
+    let mut packed_receipts_staged = rustc_hash::FxHashSet::default();
+
+    let chunk_aligned_at = to_flush
+        .iter()
+        .position(|block| block.number.is_multiple_of(PACKED_CHUNK_BLOCKS))
+        .unwrap_or(to_flush.len())
+        .min(FLUSH_ENCODE_CHUNK);
+    let (head, rest) = to_flush.split_at(chunk_aligned_at);
+    let pieces = std::iter::once(head)
+        .filter(|h| !h.is_empty())
+        .chain(rest.chunks(FLUSH_ENCODE_CHUNK));
+
+    for chunk in pieces {
+        let parallel = chunk.len() >= FLUSH_PARALLEL_ENCODE_MIN_BLOCKS;
+        let encoded: Vec<EncodedBufferedBlock> = if parallel {
+            chunk
+                .par_iter()
+                .map(|b| EncodedBufferedBlock::of(b, retention))
+                .collect::<Result<Vec<_>, StoreError>>()?
+        } else {
+            chunk
+                .iter()
+                .map(|b| EncodedBufferedBlock::of(b, retention))
+                .collect::<Result<Vec<_>, StoreError>>()?
+        };
+        if parallel {
+            let numbers = || {
+                encoded
+                    .iter()
+                    .filter(|block| !block.replays_only)
+                    .map(|block| block.number)
+            };
+            let (packed_body_chunks, packed_receipt_chunks) =
+                if crate::packed_history::complete_chunks(numbers()).is_empty() {
+                    Default::default()
+                } else {
+                    let read = match &packed_read {
+                        Some(read) => read,
+                        None => packed_read.insert(backend.begin_read()?),
+                    };
+                    (
+                        crate::packed_history::packable_chunks(
+                            read.as_ref(),
+                            BODIES_V2,
+                            numbers(),
+                            &mut packed_bodies_staged,
+                        )?,
+                        crate::packed_history::packable_chunks(
+                            read.as_ref(),
+                            RECEIPTS_V4,
+                            numbers(),
+                            &mut packed_receipts_staged,
+                        )?,
+                    )
+                };
+            EncodedBufferedBlock::write_sorted(
+                &encoded,
+                &packed_body_chunks,
+                &packed_receipt_chunks,
+                tx.as_mut(),
             )?;
+        } else {
+            for block in &encoded {
+                block.write(tx.as_mut())?;
+            }
         }
-        max_number = max_number.max(b.number);
+        for b in chunk {
+            max_number = max_number.max(b.number);
+        }
     }
     for (code_hash, code) in codes {
         let buf = encode_code(&code);
@@ -21037,6 +24526,15 @@ fn flush_block_data(
     crash_point!(BlockDataBeforeWrite, Some(max_number), detail);
     tx.commit()?;
     crash_point!(BlockDataAfterWrite, Some(max_number), detail);
+    for chunk_index in packed_bodies_staged {
+        packed_bodies_cache.invalidate(chunk_index);
+    }
+    for chunk_index in packed_receipts_staged {
+        packed_receipts_cache.invalidate(chunk_index);
+    }
+    drop(_receipts_write_guard);
+    drop(_bodies_write_guard);
+    drop(_retention_settled);
 
     for b in &to_flush {
         recent_headers.insert(Arc::new(b.header().clone()));
@@ -21600,6 +25098,11 @@ impl TrieReadContext {
     /// The state root this context reads.
     pub fn state_root(&self) -> H256 {
         self.state_root
+    }
+
+    /// Borrow the pinned [`StorageReadView`] snapshot bound to this context.
+    pub fn read_view(&self) -> &dyn StorageReadView {
+        self.read_view.as_ref()
     }
 
     /// Read an account state directly from this context's pinned exact-root snapshot without
@@ -22423,7 +25926,8 @@ fn account_proof_from_tries(
 /// read can neither prune it nor show newer state through it.
 pub struct StateView {
     store: Store,
-    pinned: Arc<PinnedState>,
+    pinned: Option<Arc<PinnedState>>,
+    archived: Option<(H256, Box<dyn crate::archive::HistoricalStateView>)>,
 }
 
 /// What a [`StateView`] reads through. Holds no [`Store`], so the store can keep the
@@ -22700,7 +26204,7 @@ impl BatchTrieWalker {
     }
 }
 
-struct PinnedState {
+pub(crate) struct PinnedState {
     /// Unique to this pin for the life of the process, unlike its address, which a later
     /// pin may reuse once this one is freed.
     id: u64,
@@ -22731,14 +26235,55 @@ struct PinnedState {
 }
 
 impl StateView {
+    pub(crate) fn live(store: Store, pinned: Arc<PinnedState>) -> Self {
+        Self {
+            store,
+            pinned: Some(pinned),
+            archived: None,
+        }
+    }
+
+    pub(crate) fn archived(
+        store: Store,
+        state_root: H256,
+        view: Box<dyn crate::archive::HistoricalStateView>,
+    ) -> Self {
+        Self {
+            store,
+            pinned: None,
+            archived: Some((state_root, view)),
+        }
+    }
+
+    #[inline]
+    fn pinned(&self) -> &PinnedState {
+        self.pinned
+            .as_deref()
+            .expect("live-only StateView method called on an archived view")
+    }
+
+    /// Whether this view reads an archived block's state rather than live state.
+    pub fn is_historical(&self) -> bool {
+        self.archived.is_some()
+    }
+
+    /// Consumes this view and returns its archived reader, or `None` for live state.
+    pub fn into_historical(self) -> Option<Box<dyn crate::archive::HistoricalStateView>> {
+        self.archived.map(|(_, view)| view)
+    }
+
     /// The state root this view reads.
     pub fn state_root(&self) -> H256 {
-        self.pinned.state_root
+        if let Some((root, _)) = &self.archived {
+            return *root;
+        }
+        self.pinned().state_root
     }
 
     /// [`Store::get_account_proof_sync`] at this view's state, read from the snapshot this
     /// view pins: on EthrexDB through its proof of the pinned state, and on other backends by
-    /// walking the account and storage tries of [`Self::trie_read_context`]. The state is
+    /// walking the account and storage tries of [`Self::trie_read_context`]. An archived state is
+    /// proved from the archive's tries, or gives `None` when it keeps none. The state is
     /// therefore neither opened again nor lost to a commit or checkpoint that lands after the
     /// view was opened. Every trie node it walks may be a database read, so call it off the
     /// async executor.
@@ -22747,12 +26292,32 @@ impl StateView {
         address: Address,
         storage_keys: &[H256],
     ) -> Result<Option<AccountProof>, StoreError> {
+        if let Some((state_root, view)) = &self.archived {
+            let Some(state_trie_db) = view.account_trie_db() else {
+                return Ok(None);
+            };
+            return account_proof_from_tries(
+                &Trie::open(state_trie_db, *state_root),
+                |hashed_address, storage_root| {
+                    let storage_trie_db =
+                        view.storage_trie_db(hashed_address).ok_or_else(|| {
+                            StoreError::Custom(format!(
+                                "archived storage trie of {hashed_address:#x} is unavailable"
+                            ))
+                        })?;
+                    Ok(Trie::open(storage_trie_db, storage_root))
+                },
+                address,
+                storage_keys,
+            )
+            .map(Some);
+        }
         if self.store.backend.is_inline_merkle_v2() {
             let hashed_slots: Vec<H256> = storage_keys
                 .iter()
                 .map(|key| H256::from_slice(&hash_key(key)))
                 .collect();
-            if let Some(v2_proof) = self.pinned.read_view.inline_merkle_v2_hashed_proof(
+            if let Some(v2_proof) = self.pinned().read_view.inline_merkle_v2_hashed_proof(
                 self.state_root(),
                 hash_address_fixed(&address),
                 &hashed_slots,
@@ -22784,7 +26349,7 @@ impl StateView {
     /// the exact same parent snapshot even if a competing canonical flush advances disk state
     /// mid-block.
     pub fn trie_read_context(&self) -> TrieReadContext {
-        let pinned = &self.pinned;
+        let pinned = self.pinned();
         TrieReadContext {
             store: self.store.clone(),
             state_root: pinned.state_root,
@@ -22804,12 +26369,27 @@ impl StateView {
     /// with the same id read through one database snapshot and one set of cached reads.
     /// `None` for a view opened for its caller alone.
     pub fn shared_state_id(&self) -> Option<u64> {
-        self.pinned.reads.as_ref().map(|_| self.pinned.id)
+        let pinned = self.pinned.as_deref()?;
+        pinned.reads.as_ref().map(|_| pinned.id)
+    }
+
+    /// The account at `address` for a read of its balance, nonce and code hash, or `None` if
+    /// it does not exist in this state. An archived block's account may carry
+    /// [`UNCOMPUTED_STORAGE_ROOT`](crate::archive::UNCOMPUTED_STORAGE_ROOT) where
+    /// [`Self::account_state`] would compute the exact storage root at a cost.
+    pub fn account_info(&self, address: Address) -> Result<Option<AccountState>, StoreError> {
+        if let Some((_, view)) = &self.archived {
+            return view.account_info(address);
+        }
+        self.account_state(address)
     }
 
     /// The account at `address`, or `None` if it does not exist in this state.
     pub fn account_state(&self, address: Address) -> Result<Option<AccountState>, StoreError> {
-        self.store.account_state_with_pinned(&self.pinned, address)
+        if let Some((_, view)) = &self.archived {
+            return view.account_state(address);
+        }
+        self.store.account_state_with_pinned(self.pinned(), address)
     }
 
     /// Batched account lookup served entirely from this pinned snapshot and trie cache,
@@ -22825,7 +26405,17 @@ impl StateView {
         ),
         StoreError,
     > {
-        let pinned = &self.pinned;
+        if let Some((_, view)) = &self.archived {
+            let mut out = Vec::with_capacity(addresses.len());
+            for &address in addresses {
+                out.push(view.account_state(address)?);
+            }
+            return Ok((
+                out,
+                ethrex_common::utils::backend_read_metrics::BatchReadCounts::ZERO,
+            ));
+        }
+        let pinned = self.pinned();
         self.store.get_account_states_batch_with_view(
             pinned.state_root,
             addresses,
@@ -22840,17 +26430,20 @@ impl StateView {
     /// Returns `true` iff this pinned view's backend supports the Ira Shared Physical Read Arena.
     #[inline]
     pub fn supports_ira_read_arena(&self) -> bool {
+        let Some(pinned) = self.pinned.as_deref() else {
+            return false;
+        };
         self.store.is_inline_merkle_v2()
-            && self.pinned.flat_bound
-            && self.pinned.storage_flat_trusted
-            && self.pinned.read_view.supports_ira_read_arena()
+            && pinned.flat_bound
+            && pinned.storage_flat_trusted
+            && pinned.read_view.supports_ira_read_arena()
     }
 
     /// Returns `true` iff adaptive admission recommends activating the Ira Shared Read Arena
     /// for speculative pre-BAL block warming (e.g. cold `O_DIRECT` NVMe with active misses).
     #[inline]
     pub fn ira_arena_recommended(&self) -> bool {
-        self.supports_ira_read_arena() && self.pinned.read_view.ira_arena_recommended()
+        self.supports_ira_read_arena() && self.pinned().read_view.ira_arena_recommended()
     }
 
     /// Prepares the primary immutable wave of the Ira Shared Read Arena (single coalesced
@@ -22863,7 +26456,7 @@ impl StateView {
     ) -> Result<ethrex_common::utils::backend_read_metrics::BatchReadCounts, StoreError> {
         use ethrex_common::utils::backend_read_metrics::BatchReadCounts;
         if !self.supports_ira_read_arena()
-            || self.pinned.state_root == EMPTY_TRIE_HASH
+            || self.pinned().state_root == EMPTY_TRIE_HASH
             || (addresses.is_empty() && slots.is_empty())
         {
             return Ok(BatchReadCounts::ZERO);
@@ -22879,7 +26472,7 @@ impl StateView {
         let total = hashed_accounts.len().saturating_add(hashed_slots.len());
         let start = std::time::Instant::now();
         let installed =
-            self.pinned
+            self.pinned()
                 .read_view
                 .prepare_ira_primary(&hashed_accounts, &hashed_slots, cancel)?;
         if installed {
@@ -22896,10 +26489,10 @@ impl StateView {
         bal: &ethrex_common::types::block_access_list::BlockAccessList,
         cancel: &AtomicBool,
     ) -> Result<bool, StoreError> {
-        if !self.supports_ira_read_arena() || self.pinned.state_root == EMPTY_TRIE_HASH {
+        if !self.supports_ira_read_arena() || self.pinned().state_root == EMPTY_TRIE_HASH {
             return Ok(false);
         }
-        self.pinned.read_view.prepare_ira_from_bal(bal, cancel)
+        self.pinned().read_view.prepare_ira_from_bal(bal, cancel)
     }
 
     /// Coalesced mixed account + storage batch read through the Ira Shared Read Arena
@@ -22925,7 +26518,7 @@ impl StateView {
         if !self.supports_ira_read_arena() {
             return Ok(None);
         }
-        if self.pinned.state_root == EMPTY_TRIE_HASH {
+        if self.pinned().state_root == EMPTY_TRIE_HASH {
             return Ok(Some((
                 vec![None; addresses.len()],
                 vec![None; slots.len()],
@@ -22945,7 +26538,7 @@ impl StateView {
         }
         let total = hashed_accounts.len().saturating_add(hashed_slots.len());
         let io_start = measure_io.then(std::time::Instant::now);
-        let Some(res) = self.pinned.read_view.multi_get_flat_mixed_typed(
+        let Some(res) = self.pinned().read_view.multi_get_flat_mixed_typed(
             &hashed_accounts,
             &hashed_slots,
             cancel,
@@ -22961,13 +26554,17 @@ impl StateView {
 
     /// Cancels in-flight Ira Read Arena preparation and drops prepared pins immediately.
     pub fn cancel_ira_arena(&self) {
-        self.pinned.read_view.cancel_ira_arena();
+        if let Some(pinned) = self.pinned.as_deref() {
+            pinned.read_view.cancel_ira_arena();
+        }
     }
 
     /// Returns `true` iff this pinned view's Ira Read Arena has been terminally cancelled.
     #[inline]
     pub fn is_ira_arena_cancelled(&self) -> bool {
-        self.pinned.read_view.is_ira_arena_cancelled()
+        self.pinned
+            .as_deref()
+            .is_some_and(|pinned| pinned.read_view.is_ira_arena_cancelled())
     }
 
     /// Speculative single-account lookup against this pinned state view using serial point reads
@@ -22978,7 +26575,10 @@ impl StateView {
         address: Address,
     ) -> Result<Option<AccountState>, StoreError> {
         self.store.injected_account_read_failure(address)?;
-        let pinned = &self.pinned;
+        if let Some((_, view)) = &self.archived {
+            return view.account_state(address);
+        }
+        let pinned = self.pinned();
         if pinned.state_root == EMPTY_TRIE_HASH {
             return Ok(None);
         }
@@ -23049,7 +26649,7 @@ impl StateView {
         should_stop: &dyn Fn() -> bool,
     ) -> Result<VerifiedAccountLookup, StoreError> {
         self.store.injected_account_read_failure(address)?;
-        let pinned = &self.pinned;
+        let pinned = self.pinned();
         if pinned.state_root == EMPTY_TRIE_HASH {
             return Ok(VerifiedAccountLookup::Absent);
         }
@@ -23190,7 +26790,7 @@ impl StateView {
         slot: H256,
         should_stop: &dyn Fn() -> bool,
     ) -> Result<VerifiedSlotLookup, StoreError> {
-        let pinned = &self.pinned;
+        let pinned = self.pinned();
         if pinned.state_root == EMPTY_TRIE_HASH || storage_root == EMPTY_TRIE_HASH {
             return Ok(VerifiedSlotLookup::Absent);
         }
@@ -23314,7 +26914,7 @@ impl StateView {
     /// this pinned state's root directly (`flat_bound`, no deep-reorg overlay, and disk state
     /// equals `state_root`), ensuring raw disk trie prefetch never warms obsolete ancestor state.
     pub fn disk_trie_root_if_compatible(&self) -> Result<Option<H256>, StoreError> {
-        let pinned = &self.pinned;
+        let pinned = self.pinned();
         if !pinned.flat_bound || pinned.cache.overlay_serves(pinned.state_root) {
             return Ok(None);
         }
@@ -23332,7 +26932,7 @@ impl StateView {
         cancel: Option<&Arc<std::sync::atomic::AtomicBool>>,
         deadline: Option<std::time::Instant>,
     ) -> Result<TrieWarmOutcome, StoreError> {
-        let pinned = &self.pinned;
+        let pinned = self.pinned();
         if !pinned.flat_bound || pinned.cache.overlay_serves(pinned.state_root) {
             return Ok(TrieWarmOutcome::default());
         }
@@ -23378,7 +26978,7 @@ impl StateView {
                 backend_errors: 1,
             };
         }
-        let state_root = self.pinned.state_root;
+        let state_root = self.pinned().state_root;
         if addresses.is_empty() {
             return VerifiedBatchOutcome::Completed {
                 items: Vec::new(),
@@ -23463,7 +27063,7 @@ impl StateView {
                 filled_disk_nodes: 0,
             };
         }
-        let state_root = self.pinned.state_root;
+        let state_root = self.pinned().state_root;
         if queries.is_empty() {
             return VerifiedBatchOutcome::Completed {
                 items: Vec::new(),
@@ -23583,7 +27183,7 @@ impl StateView {
         make_error: impl Fn(String) -> T,
     ) -> VerifiedBatchOutcome<T> {
         const MAX_STEPS: usize = 65;
-        let pinned = &self.pinned;
+        let pinned = self.pinned();
         // Scope disk-node memoization strictly to this immutable pinned snapshot id.
         node_cache.bind_pin(pinned.id);
         let mut results: Vec<Option<T>> = (0..total_queries).map(|_| None).collect();
@@ -24032,7 +27632,15 @@ impl StateView {
     /// compute the roots of states built on this one. It reads through this view's
     /// snapshot, and nothing it holds is ever written to the database.
     pub fn open_working_state_trie(&self) -> Result<Trie, StoreError> {
-        let pinned = &self.pinned;
+        if let Some((root, view)) = &self.archived {
+            let db = view.account_trie_db().ok_or_else(|| {
+                StoreError::Custom(
+                    "archived state keeps no trie nodes for working state trie".to_string(),
+                )
+            })?;
+            return Ok(Trie::open(db, *root));
+        }
+        let pinned = self.pinned();
         self.store.open_state_trie_pinned(
             pinned.state_root,
             pinned.read_view.clone(),
@@ -24049,7 +27657,15 @@ impl StateView {
         hashed_address: H256,
         storage_root: H256,
     ) -> Result<Trie, StoreError> {
-        let pinned = &self.pinned;
+        if let Some((_, view)) = &self.archived {
+            let db = view.storage_trie_db(hashed_address).ok_or_else(|| {
+                StoreError::Custom(
+                    "archived state keeps no trie nodes for working storage trie".to_string(),
+                )
+            })?;
+            return Ok(Trie::open(db, storage_root));
+        }
+        let pinned = self.pinned();
         let storage_last_written = if pinned.storage_flat_trusted {
             pinned.last_written.clone()
         } else {
@@ -24075,7 +27691,10 @@ impl StateView {
         storage_root: H256,
         storage_key: H256,
     ) -> Result<Option<U256>, StoreError> {
-        let pinned = &self.pinned;
+        if let Some((_, view)) = &self.archived {
+            return view.storage_at(address, storage_key);
+        }
+        let pinned = self.pinned();
         if pinned.state_root == EMPTY_TRIE_HASH || storage_root == EMPTY_TRIE_HASH {
             return Ok(None);
         }
@@ -24190,7 +27809,14 @@ impl StateView {
         ),
         StoreError,
     > {
-        let pinned = &self.pinned;
+        if let Some((_, view)) = &self.archived {
+            let values = view.storage_at_hashed_batch(slots)?;
+            return Ok((
+                values,
+                ethrex_common::utils::backend_read_metrics::BatchReadCounts::ZERO,
+            ));
+        }
+        let pinned = self.pinned();
         self.store.get_storage_values_batch_with_view(
             pinned.state_root,
             slots,
@@ -24209,8 +27835,11 @@ impl StateView {
         address: Address,
         storage_key: H256,
     ) -> Result<Option<U256>, StoreError> {
+        if let Some((_, view)) = &self.archived {
+            return view.storage_at(address, storage_key);
+        }
         self.store
-            .storage_at_with_pinned(&self.pinned, address, storage_key)
+            .storage_at_with_pinned(self.pinned(), address, storage_key)
     }
 }
 
@@ -24637,6 +28266,10 @@ fn commit_trie_if_due(
     parent_state_root: H256,
     commit_depth: Option<usize>,
     is_batch: bool,
+    archive: Option<&dyn crate::archive::ArchiveBackend>,
+    skip_history_upto: BlockNumber,
+    replay_prune: Option<(&std::sync::atomic::AtomicBool, &Mutex<()>)>,
+    block_data_buffer: Option<&Arc<RwLock<BlockDataBuffer>>>,
 ) -> Result<(), StoreError> {
     if backend.is_inline_merkle_v2() {
         return Ok(());
@@ -24646,16 +28279,33 @@ fn commit_trie_if_due(
         .map_err(|_| StoreError::LockError)?
         .clone();
     // Phase 2 + 3: flush and prune the committable backlog.
-    let commitable = match commit_depth {
-        Some(depth) => trie.get_commitable_by_depth(parent_state_root, depth),
-        None => trie.get_commitable(parent_state_root),
+    let commitable = match (commit_depth, archive) {
+        (Some(depth), Some(_)) => trie.get_commitable_by_depth_batched(
+            parent_state_root,
+            depth,
+            crate::archive_support::ARCHIVE_COMMIT_BATCH_LAYERS,
+            crate::archive_support::ARCHIVE_COMMIT_BATCH_MAX_KEYS,
+        ),
+        (Some(depth), None) => trie.get_commitable_by_depth(parent_state_root, depth),
+        (None, _) => trie.get_commitable(parent_state_root),
     };
     let Some(root) = commitable else {
         // Nothing to commit to disk, move on.
         return Ok(());
     };
-    commit_to_disk_with_fkv_trust(
-        backend, fkv_ctl, trie_cache, commits, fkv_trust, &trie, root, is_batch,
+    commit_to_disk_inner(
+        backend,
+        fkv_ctl,
+        trie_cache,
+        commits,
+        fkv_trust,
+        &trie,
+        root,
+        is_batch,
+        archive,
+        skip_history_upto,
+        replay_prune,
+        block_data_buffer,
     )
 }
 
@@ -24684,6 +28334,26 @@ fn commit_to_disk_with_fkv_trust(
     trie: &Arc<TrieLayerCache>,
     root: H256,
     is_batch: bool,
+) -> Result<(), StoreError> {
+    commit_to_disk_inner(
+        backend, fkv_ctl, trie_cache, commits, fkv_trust, trie, root, is_batch, None, 0, None, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn commit_to_disk_inner(
+    backend: &dyn StorageBackend,
+    fkv_ctl: &SyncSender<FKVGeneratorControlMessage>,
+    trie_cache: &Arc<RwLock<Arc<TrieLayerCache>>>,
+    commits: &TrieCommits,
+    fkv_trust: Option<FkvTrustRefs<'_>>,
+    trie: &Arc<TrieLayerCache>,
+    root: H256,
+    is_batch: bool,
+    archive: Option<&dyn crate::archive::ArchiveBackend>,
+    skip_history_upto: BlockNumber,
+    replay_prune: Option<(&std::sync::atomic::AtomicBool, &Mutex<()>)>,
+    block_data_buffer: Option<&Arc<RwLock<BlockDataBuffer>>>,
 ) -> Result<(), StoreError> {
     // Fail closed if a prior `write_tx.commit()` returned an ambiguous error: retrying with
     // unpopped layers could read already-landed post-state as pre-state and corrupt reverse
@@ -24940,11 +28610,63 @@ fn commit_to_disk_with_fkv_trust(
     let skip_journal_upto = if is_batch || overlay_for_reconciliation.is_some() {
         None
     } else {
-        journal_skip_ceiling(read_view.as_ref())
+        let ceiling = journal_skip_ceiling(read_view.as_ref());
+        let bulk_ceiling = if skip_history_upto > 0 {
+            let pruning_paused = replay_prune
+                .is_some_and(|(paused, _)| paused.load(std::sync::atomic::Ordering::Acquire));
+            let first_layer = committed_layers.first().map(|layer| layer.block_number);
+            if first_layer.is_none_or(|first| first > skip_history_upto) {
+                None
+            } else {
+                match read_view.first_key(STATE_HISTORY) {
+                    Ok(None) => Some(skip_history_upto),
+                    Ok(Some(lowest_key)) => match (
+                        state_history_key_number(&lowest_key),
+                        read_view.last_key(STATE_HISTORY),
+                    ) {
+                        (Ok(lowest), Ok(Some(highest_key)))
+                            if !pruning_paused
+                                && state_history_key_number(&highest_key)
+                                    .is_ok_and(|highest| highest <= skip_history_upto) =>
+                        {
+                            if let Ok(highest) = state_history_key_number(&highest_key)
+                                && write_tx
+                                    .delete_range(
+                                        STATE_HISTORY,
+                                        &lowest.to_be_bytes(),
+                                        &highest.saturating_add(1).to_be_bytes(),
+                                    )
+                                    .is_ok()
+                            {
+                                Some(skip_history_upto)
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    },
+                    Err(_) => None,
+                }
+            }
+        } else {
+            None
+        };
+        match (ceiling, bulk_ceiling) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
     };
     let journals_layer = |block_number: BlockNumber| {
         reorg_heights.is_some()
             || (!is_batch && skip_journal_upto.is_none_or(|upto| block_number > upto))
+    };
+    let archive_needs_trie = archive.is_some_and(|a| a.needs_trie_diffs());
+    let disk_edge_before = if archive.is_some() {
+        crate::archive_support::read_disk_edge_block(read_view.as_ref())?
+    } else {
+        None
     };
 
     // Resolve each committed layer's TRUE canonical transition identity `(journal_block_number,
@@ -24960,6 +28682,22 @@ fn commit_to_disk_with_fkv_trust(
         parent_state_root: H256,
         intervening_root_preserving: Vec<(BlockNumber, BlockHash)>,
     }
+    // Read a canonical block header from `read_view` first, falling back to `block_data_buffer`
+    // for blocks that FCU already canonicalized while their `PersistMessage::Block` is still
+    // queued behind this worker's current commit.
+    let read_header_opt = |h_hash: BlockHash| -> Result<Option<BlockHeader>, StoreError> {
+        if let Some(bytes) = read_view.get(HEADERS, &encode_h256_rlp(&h_hash))? {
+            return Ok(Some(BlockHeader::decode(&bytes)?));
+        }
+        if let Some(buf) = block_data_buffer
+            && let Ok(guard) = buf.read()
+            && let Some(hdr) = guard.get_header(&h_hash)
+        {
+            return Ok(Some(hdr));
+        }
+        Ok(None)
+    };
+
     let latest_canon = read_view
         .get(
             CHAIN_DATA,
@@ -24986,10 +28724,7 @@ fn commit_to_disk_with_fkv_trust(
             .transpose()?;
         match head_hash {
             Some(hash) => {
-                let head_header = read_view
-                    .get(HEADERS, &encode_h256_rlp(&hash))?
-                    .map(|bytes| BlockHeader::decode(&bytes).map_err(StoreError::from))
-                    .transpose()?;
+                let head_header = read_header_opt(hash)?;
                 match head_header {
                     Some(hdr) => {
                         #[cfg(not(test))]
@@ -25063,15 +28798,7 @@ fn commit_to_disk_with_fkv_trust(
                     "journal baseline search missing canonical hash at height {h} (latest={latest_canon})"
                 )));
             };
-            let Some(hdr_sr) = read_view
-                .get(HEADERS, &encode_h256_rlp(&h_hash))?
-                .map(|bytes| {
-                    BlockHeader::decode(&bytes)
-                        .map(|hdr| hdr.state_root)
-                        .map_err(StoreError::from)
-                })
-                .transpose()?
-            else {
+            let Some(hdr_sr) = read_header_opt(h_hash)?.map(|hdr| hdr.state_root) else {
                 return Err(StoreError::Custom(format!(
                     "journal baseline search missing header at height {h} ({h_hash:#x})"
                 )));
@@ -25132,14 +28859,7 @@ fn commit_to_disk_with_fkv_trust(
                             "deep-reorg reconciliation missing canonical hash at height {h} (pivot={t})"
                         )));
                     };
-                    let Some(hdr_state_root) = read_view
-                        .get(HEADERS, &encode_h256_rlp(&h_hash))?
-                        .map(|bytes| {
-                            BlockHeader::decode(&bytes)
-                                .map(|hdr| hdr.state_root)
-                                .map_err(StoreError::from)
-                        })
-                        .transpose()?
+                    let Some(hdr_state_root) = read_header_opt(h_hash)?.map(|hdr| hdr.state_root)
                     else {
                         return Err(StoreError::Custom(format!(
                             "deep-reorg reconciliation missing header at height {h} ({h_hash:#x})"
@@ -25180,15 +28900,7 @@ fn commit_to_disk_with_fkv_trust(
                             "journal identity resolution missing canonical hash at height {h} (start={start_h}, latest={latest_canon})"
                         )));
                     };
-                    let Some(hdr_sr) = read_view
-                        .get(HEADERS, &encode_h256_rlp(&h_hash))?
-                        .map(|bytes| {
-                            BlockHeader::decode(&bytes)
-                                .map(|hdr| hdr.state_root)
-                                .map_err(StoreError::from)
-                        })
-                        .transpose()?
-                    else {
+                    let Some(hdr_sr) = read_header_opt(h_hash)?.map(|hdr| hdr.state_root) else {
                         return Err(StoreError::Custom(format!(
                             "journal identity resolution missing header at height {h} ({h_hash:#x})"
                         )));
@@ -25227,9 +28939,10 @@ fn commit_to_disk_with_fkv_trust(
 
     // Skipped layers come first (layers are oldest-first), and a journaled layer after them
     // must see their staged writes as its pre-images, so they still feed the overlay below.
-    let track_overlay = resolved_identities
-        .iter()
-        .any(|id| journals_layer(id.block_number));
+    let track_overlay = archive.is_some()
+        || resolved_identities
+            .iter()
+            .any(|id| journals_layer(id.block_number));
 
     // Intra-batch overlay of values already staged in THIS write batch, so each block's
     // reverse diff records the value as of the *previous* committed block's write, not
@@ -25256,17 +28969,16 @@ fn commit_to_disk_with_fkv_trust(
     // Track the final `ACCOUNT_TRIE_NODES[&[]]` row written in this batch so `committing.finish`
     // can publish the verified post-commit `disk_state_root` atomically off the critical path.
     let mut last_account_root_row: Option<Option<&[u8]>> = None;
+    let mut archive_layers: Vec<crate::archive::ArchiveCommitLayer> = if archive.is_some() {
+        Vec::with_capacity(committed_layers.len())
+    } else {
+        Vec::new()
+    };
     let mut result = Ok(());
     'layers: for (layer, resolved_id) in committed_layers.iter().zip(resolved_identities.iter()) {
-        // Reverse-diff accumulators for this block's journal entry, one per CF. Each entry
-        // stores the on-disk key as-is (storage CFs carry their nibble-encoded account-hash
-        // prefix), so a future rollback applies diffs directly without interpretation. For
-        // the legacy batch-store path (`is_batch == true`) and for layers at or below
-        // `skip_journal_upto` no journal entry is written. Every other per-block commit
-        // journals — including full sync through the unified pipeline, whose
-        // interrupted-batch recovery at startup relies on the newest entry naming the
-        // block whose state is on disk.
         let journal_layer = journals_layer(resolved_id.block_number);
+        let capture_flat = journal_layer || archive.is_some();
+        let capture_trie = journal_layer || archive_needs_trie;
         let mut journal_account_trie: FlatDiff = Vec::new();
         let mut journal_storage_trie: FlatDiff = Vec::new();
         let mut journal_account_flat: FlatDiff = Vec::new();
@@ -25303,11 +29015,14 @@ fn commit_to_disk_with_fkv_trust(
         // instead of O(N) synchronous QD1 `read_view.get` calls.
         let mut prefetched_preimages: [rustc_hash::FxHashMap<&[u8], Option<Vec<u8>>>; 4] =
             Default::default();
-        if journal_layer {
+        if capture_flat || capture_trie {
             let mut batch_keys: [Vec<&[u8]>; 4] = Default::default();
             for (key, _) in layer.nodes.iter().chain(extra.iter()) {
                 let (is_leaf, is_account) = classify_trie_key(key.len());
-                if is_leaf && key.as_slice() > last_written.as_slice() {
+                if is_leaf && (!capture_flat || key.as_slice() > last_written.as_slice()) {
+                    continue;
+                }
+                if !is_leaf && !capture_trie {
                     continue;
                 }
                 if overlay.contains_key(key)
@@ -25378,7 +29093,7 @@ fn commit_to_disk_with_fkv_trust(
 
                 let staged_acct = staged_storage_by_acct.remove(&prefix).unwrap_or_default();
 
-                if !journal_layer
+                if !capture_flat
                     && pivot_overlay.is_none()
                     && last_written.as_slice() >= prefix_end.as_slice()
                 {
@@ -25434,7 +29149,10 @@ fn commit_to_disk_with_fkv_trust(
                         break;
                     }
                     scanned_steps += 1;
-                    if journal_layer && scanned_steps > MAX_JOURNALED_WIPE_SCAN_STEPS {
+                    if journal_layer
+                        && archive.is_none()
+                        && scanned_steps > MAX_JOURNALED_WIPE_SCAN_STEPS
+                    {
                         exceeded_journal_wipe_cap = true;
                         break;
                     }
@@ -25445,7 +29163,10 @@ fn commit_to_disk_with_fkv_trust(
                     if staged_acct.contains_key(&key_vec) || overlay.contains_key(&key_vec) {
                         continue;
                     }
-                    if journal_layer && keys_to_delete.len() >= MAX_JOURNALED_WIPE_SLOTS {
+                    if journal_layer
+                        && archive.is_none()
+                        && keys_to_delete.len() >= MAX_JOURNALED_WIPE_SLOTS
+                    {
                         exceeded_journal_wipe_cap = true;
                         break;
                     }
@@ -25462,6 +29183,7 @@ fn commit_to_disk_with_fkv_trust(
                 // within `MAX_JOURNALED_WIPE_SLOTS` before emitting per-slot journal entries.
                 if !exceeded_journal_wipe_cap
                     && journal_layer
+                    && archive.is_none()
                     && let Some(ov_slots) = overlay_storage_by_acct.get(&prefix)
                     && keys_to_delete.len().saturating_add(ov_slots.len())
                         > MAX_JOURNALED_WIPE_SLOTS
@@ -25509,7 +29231,7 @@ fn commit_to_disk_with_fkv_trust(
                         }
                     }
                     for (key, prev) in keys_to_delete {
-                        if journal_layer && wiped_journaled.insert(key.clone()) {
+                        if capture_flat && wiped_journaled.insert(key.clone()) {
                             journal_storage_flat.push((key.clone(), prev));
                         }
                         if track_overlay {
@@ -25522,7 +29244,7 @@ fn commit_to_disk_with_fkv_trust(
                         if result.is_err() {
                             break 'layers;
                         }
-                        if journal_layer && wiped_journaled.insert(key.clone()) {
+                        if capture_flat && wiped_journaled.insert(key.clone()) {
                             journal_storage_flat.push((key.clone(), prev));
                         }
                         if track_overlay {
@@ -25532,7 +29254,7 @@ fn commit_to_disk_with_fkv_trust(
                 }
                 // 3) Deep-reorg reconciliation: preserve pivot pre-images (O(1) pre-indexed)
                 //    for any slot under this wiped account that the old chain deleted on disk.
-                if journal_layer && let Some(ov_slots) = overlay_storage_by_acct.get(&prefix) {
+                if capture_flat && let Some(ov_slots) = overlay_storage_by_acct.get(&prefix) {
                     for (key, pivot_val) in ov_slots {
                         if key.as_slice() <= last_written.as_slice()
                             && pivot_val.is_some()
@@ -25566,7 +29288,8 @@ fn commit_to_disk_with_fkv_trust(
             // over disk, so multi-layer commits record each block's true pre-state and the
             // reconciliation layer records the pivot's. Skipped for layers that don't journal
             // or keys already journaled by the storage-wipe sweep above.
-            let prev_value = if journal_layer && !wiped_journaled.contains(key) {
+            let should_capture_key = if is_leaf { capture_flat } else { capture_trie };
+            let prev_value = if should_capture_key && !wiped_journaled.contains(key) {
                 match overlay.get(key) {
                     Some(v) => Some(v.clone()),
                     None => match pivot_overlay
@@ -25690,6 +29413,50 @@ fn commit_to_disk_with_fkv_trust(
             }
         }
 
+        if archive.is_some() {
+            for &(ih, ihash) in &resolved_id.intervening_root_preserving {
+                archive_layers.push(crate::archive::ArchiveCommitLayer {
+                    block_number: ih,
+                    block_hash: ihash,
+                    parent_state_root: resolved_id.parent_state_root,
+                    account_trie_diff: Vec::new(),
+                    storage_trie_diff: Vec::new(),
+                    account_flat_diff: Vec::new(),
+                    storage_flat_diff: Vec::new(),
+                });
+            }
+            if journal_layer {
+                archive_layers.push(crate::archive::ArchiveCommitLayer {
+                    block_number: resolved_id.block_number,
+                    block_hash: resolved_id.block_hash,
+                    parent_state_root: resolved_id.parent_state_root,
+                    account_trie_diff: if archive_needs_trie {
+                        journal_account_trie.clone()
+                    } else {
+                        Vec::new()
+                    },
+                    storage_trie_diff: if archive_needs_trie {
+                        journal_storage_trie.clone()
+                    } else {
+                        Vec::new()
+                    },
+                    account_flat_diff: journal_account_flat.clone(),
+                    storage_flat_diff: journal_storage_flat.clone(),
+                });
+            } else {
+                archive_layers.push(crate::archive::ArchiveCommitLayer {
+                    block_number: resolved_id.block_number,
+                    block_hash: resolved_id.block_hash,
+                    parent_state_root: resolved_id.parent_state_root,
+                    account_trie_diff: journal_account_trie,
+                    storage_trie_diff: journal_storage_trie,
+                    account_flat_diff: journal_account_flat,
+                    storage_flat_diff: journal_storage_flat,
+                });
+                continue;
+            }
+        }
+
         // Stage this block's journal entry into the same write batch as the trie/flat-KV
         // overwrites. `put` is buffered until `commit`, so all CFs and every block's entry
         // land atomically (or none do on commit failure). Each entry is keyed and identified
@@ -25711,6 +29478,23 @@ fn commit_to_disk_with_fkv_trust(
             if result.is_err() {
                 break 'layers;
             }
+        }
+    }
+
+    if result.is_ok()
+        && let Some(last_id) = resolved_identities.last()
+    {
+        result = write_tx.put(
+            MISC_VALUES,
+            crate::archive_support::DISK_EDGE_BLOCK_KEY,
+            &last_id.block_number.to_be_bytes(),
+        );
+        if result.is_ok() {
+            result = write_tx.put(
+                MISC_VALUES,
+                crate::archive_support::DISK_EDGE_BLOCK_HASH_KEY,
+                last_id.block_hash.as_bytes(),
+            );
         }
     }
 
@@ -25775,35 +29559,115 @@ fn commit_to_disk_with_fkv_trust(
             };
             (top, detail)
         };
-        crash_point!(TrieBeforeWrite, top, detail);
-        // Serialize `write_tx.commit()` + `mark_indeterminate()` against FCU commits' final
-        // trie-determinacy check so no concurrent FCU can commit/publish after an ambiguous
-        // trie commit fails.
-        let _outcome_guard = commits.lock_commit_outcome_write();
-        result = write_tx.commit();
+        let mut wal_synced = false;
+        if let Some(archive) = archive {
+            let irreversible_upto = skip_journal_upto
+                .filter(|_| matches!(read_view.first_key(STATE_HISTORY), Ok(None)))
+                .filter(|_| {
+                    let ok = backend
+                        .sync_wal()
+                        .inspect_err(|err| {
+                            warn!("could not sync the database log before an archive commit: {err}")
+                        })
+                        .is_ok();
+                    wal_synced = ok;
+                    ok
+                });
+            let layer_refs: Vec<crate::archive::ArchiveCommitLayerRef<'_>> =
+                archive_layers.iter().map(Into::into).collect();
+            result = archive.on_before_commit_borrowed(
+                reorg_heights,
+                &layer_refs,
+                disk_edge_before,
+                irreversible_upto,
+            );
+        }
         if result.is_ok() {
-            drop(_outcome_guard);
-            crash_point!(TrieAfterWrite, top, detail);
-            if deleted_deep_reorg_marker && let Some(trust) = fkv_trust {
-                trust
-                    .deep_reorg_marker_active
-                    .store(false, Ordering::SeqCst);
+            // If `FULLSYNC_REPLAY` pruning will run, sync WAL BEFORE taking
+            // `commits.lock_commit_outcome_write()` so WAL fsync does not block FCU readers
+            // while maintaining strict global lock order (`trie_commits` -> `replay_prune_lock`).
+            if !wal_synced
+                && overlay_for_reconciliation.is_none()
+                && let Some((pruning_paused, _)) = replay_prune
+                && !pruning_paused.load(std::sync::atomic::Ordering::Acquire)
+                && matches!(
+                    backend.begin_read().and_then(|r| {
+                        crate::packed_history::plan_replay_prune(
+                            r.as_ref(),
+                            skip_journal_upto,
+                            None,
+                            None,
+                        )
+                    }),
+                    Ok(Some(_))
+                )
+            {
+                wal_synced = backend
+                    .sync_wal()
+                    .inspect_err(|err| {
+                        warn!("could not sync the database log before deleting replay rows: {err}")
+                    })
+                    .is_ok();
             }
-        } else {
-            // An ambiguous commit error may have durably landed on disk; permanently fence
-            // subsequent trie commits until restart so a retry never overwrites reverse journals
-            // using post-state as pre-state.
-            commits.mark_indeterminate();
-            drop(_outcome_guard);
-            if deleted_deep_reorg_marker && let Some(trust) = fkv_trust {
-                let still_present = backend
-                    .begin_read()
-                    .ok()
-                    .and_then(|r| r.get(MISC_VALUES, DEEP_REORG_MARKER_KEY).ok())
-                    .is_none_or(|v| v.is_some());
-                trust
-                    .deep_reorg_marker_active
-                    .store(still_present, Ordering::SeqCst);
+            crash_point!(TrieBeforeWrite, top, detail);
+            // Serialize `write_tx.commit()` + `mark_indeterminate()` against FCU commits' final
+            // trie-determinacy check so no concurrent FCU can commit/publish after an ambiguous
+            // trie commit fails.
+            let _outcome_guard = commits.lock_commit_outcome_write();
+            let mut replay_prune_guard = None;
+            if overlay_for_reconciliation.is_none()
+                && let Some((pruning_paused, prune_lock)) = replay_prune
+                && wal_synced
+            {
+                match crate::packed_history::stage_replay_prune(
+                    backend,
+                    write_tx.as_mut(),
+                    skip_journal_upto,
+                    None,
+                    None,
+                    pruning_paused,
+                    prune_lock,
+                    true,
+                ) {
+                    Ok(staged) => replay_prune_guard = staged,
+                    Err(err) => result = Err(err),
+                }
+            }
+            let mut commit_attempted = false;
+            if result.is_ok() {
+                commit_attempted = true;
+                result = write_tx.commit();
+            }
+            drop(replay_prune_guard);
+            if result.is_ok() {
+                drop(_outcome_guard);
+                crash_point!(TrieAfterWrite, top, detail);
+                if deleted_deep_reorg_marker && let Some(trust) = fkv_trust {
+                    trust
+                        .deep_reorg_marker_active
+                        .store(false, Ordering::SeqCst);
+                }
+                if let Some(archive) = archive {
+                    result = archive.on_after_commit(reorg_heights);
+                }
+            } else {
+                // An ambiguous commit error may have durably landed on disk; permanently fence
+                // subsequent trie commits until restart so a retry never overwrites reverse journals
+                // using post-state as pre-state.
+                if commit_attempted {
+                    commits.mark_indeterminate();
+                }
+                drop(_outcome_guard);
+                if deleted_deep_reorg_marker && let Some(trust) = fkv_trust {
+                    let still_present = backend
+                        .begin_read()
+                        .ok()
+                        .and_then(|r| r.get(MISC_VALUES, DEEP_REORG_MARKER_KEY).ok())
+                        .is_none_or(|v| v.is_some());
+                    trust
+                        .deep_reorg_marker_active
+                        .store(still_present, Ordering::SeqCst);
+                }
             }
         }
     }
@@ -26072,11 +29936,17 @@ fn flatkeyvalue_generator(
             // Acquire a fresh read view per iteration so updates performed while the
             // generator is paused are visible after a Continue signal.
             let read_tx = backend.begin_read()?;
-            // A missing root row means there is no state to generate from yet, not an empty one.
-            let root = read_tx
-                .get(ACCOUNT_TRIE_NODES, &[])?
-                .ok_or(StoreError::MissingLatestBlockNumber)?;
-            let state_root = root_of_row(Some(&root))?;
+            // A missing root row is a valid empty genesis only when disk holds block 0;
+            // anything else means there is no state to generate from yet.
+            let state_root = match read_tx.get(ACCOUNT_TRIE_NODES, &[])? {
+                Some(root) => root_of_row(Some(&root))?,
+                None if crate::archive_support::read_disk_edge_block(read_tx.as_ref())?
+                    == Some(0) =>
+                {
+                    EMPTY_TRIE_HASH
+                }
+                None => return Err(StoreError::MissingLatestBlockNumber),
+            };
 
             let last_written = read_tx
                 .get(MISC_VALUES, "last_written".as_bytes())?
@@ -26361,8 +30231,13 @@ pub fn hash_address(address: &Address) -> Vec<u8> {
     keccak_hash(address.to_fixed_bytes()).to_vec()
 }
 
-fn hash_address_fixed(address: &Address) -> H256 {
+pub(crate) fn hash_address_fixed(address: &Address) -> H256 {
     keccak(address.to_fixed_bytes())
+}
+
+/// Alias for [`detected_memory_limit_bytes`] kept for archive cache sizing callers.
+pub fn memory_limit_bytes() -> Option<u64> {
+    detected_memory_limit_bytes().map(|n| n as u64)
 }
 
 pub fn hash_key(key: &H256) -> Vec<u8> {
@@ -26371,6 +30246,84 @@ pub fn hash_key(key: &H256) -> Vec<u8> {
 
 pub fn hash_key_fixed(key: &H256) -> [u8; 32] {
     keccak_hash(key.to_fixed_bytes())
+}
+
+fn trie_leaf_paths(trie: &Trie, shard: Option<u8>) -> Result<Vec<Nibbles>, StoreError> {
+    let mut paths = Vec::new();
+    walk_trie_leaves(trie, shard, |path, _| paths.push(path))?;
+    Ok(paths)
+}
+
+/// Calls `on_leaf` with the path and value of every leaf of `trie` (optionally restricted to
+/// paths starting with nibble `shard`), verifying the stored root node matches the trie root and
+/// failing closed if any reachable node cannot be loaded.
+fn walk_trie_leaves(
+    trie: &Trie,
+    shard: Option<u8>,
+    mut on_leaf: impl FnMut(Nibbles, &[u8]),
+) -> Result<(), StoreError> {
+    let root_hash = trie.hash_no_commit(&NativeCrypto);
+    if root_hash == EMPTY_TRIE_HASH {
+        return Ok(());
+    }
+    let root = trie.root_node()?.ok_or_else(|| {
+        StoreError::Custom(format!(
+            "trie root {root_hash:#x} is missing while listing leaves"
+        ))
+    })?;
+    let stored_root = root.compute_hash(&NativeCrypto).finalize(&NativeCrypto);
+    if stored_root != root_hash {
+        return Err(StoreError::Custom(format!(
+            "trie root {root_hash:#x} does not match the stored root node {stored_root:#x} \
+             while listing leaves"
+        )));
+    }
+    let db = trie.db();
+    let missing = |path: &Nibbles| {
+        StoreError::Custom(format!(
+            "trie node at path {:?} is missing while listing leaves",
+            path.as_ref()
+        ))
+    };
+    let mut stack = vec![(Nibbles::default(), root)];
+    while let Some((path, node)) = stack.pop() {
+        match node.as_ref() {
+            ethrex_trie::Node::Branch(branch) => {
+                for (choice, child) in branch.choices.iter().enumerate() {
+                    if !child.is_valid()
+                        || (path.is_empty() && shard.is_some_and(|s| usize::from(s) != choice))
+                    {
+                        continue;
+                    }
+                    let child_path = path.append_new(choice as u8);
+                    let child_node = child
+                        .get_node_checked(db, child_path.clone())?
+                        .ok_or_else(|| missing(&child_path))?;
+                    stack.push((child_path, child_node));
+                }
+            }
+            ethrex_trie::Node::Extension(extension) => {
+                if path.is_empty()
+                    && shard.is_some_and(|s| extension.prefix.as_ref().first() != Some(&s))
+                {
+                    continue;
+                }
+                let child_path = path.concat(&extension.prefix);
+                let child_node = extension
+                    .child
+                    .get_node_checked(db, child_path.clone())?
+                    .ok_or_else(|| missing(&child_path))?;
+                stack.push((child_path, child_node));
+            }
+            ethrex_trie::Node::Leaf(leaf) => {
+                let leaf_path = path.concat(&leaf.partial);
+                if shard.is_none_or(|s| leaf_path.as_ref().first() == Some(&s)) {
+                    on_leaf(leaf_path, leaf.value.as_slice());
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn chain_data_key(index: ChainDataIndex) -> Vec<u8> {
@@ -26397,20 +30350,34 @@ pub fn receipt_key(block_hash: &BlockHash, index: u64) -> Vec<u8> {
     key
 }
 
-/// Encoded receipts by their key in [`RECEIPTS_V2`].
-type ReceiptRows = BTreeMap<Box<[u8]>, Box<[u8]>>;
+/// Encoded receipts by the table and the key they are stored under.
+type ReceiptRows = BTreeMap<(&'static str, Box<[u8]>), Box<[u8]>>;
 
-/// The receipts `read` holds of `block_hash`, whichever their indices.
+/// The rows `read` holds of the receipts of `block_hash` alone, whichever the layout they are
+/// stored in: one per receipt in [`RECEIPTS_V2`], one for all of them in [`RECEIPTS_V3`], or one
+/// with the block's body in [`FULLSYNC_REPLAY`]. A [`RECEIPTS_V4`] row holds other blocks' too.
 fn receipt_rows(
     read: &dyn StorageReadView,
     block_hash: &BlockHash,
 ) -> Result<ReceiptRows, StoreError> {
-    read.prefix_iterator(RECEIPTS_V2, block_hash.as_bytes())?
-        .take_while(|row| {
-            row.as_ref()
-                .map_or(true, |(key, _)| key.starts_with(block_hash.as_bytes()))
-        })
-        .collect()
+    let mut rows = ReceiptRows::new();
+    for row in read.prefix_iterator(RECEIPTS_V2, block_hash.as_bytes())? {
+        let (key, receipt) = row?;
+        if !key.starts_with(block_hash.as_bytes()) {
+            break;
+        }
+        rows.insert((RECEIPTS_V2, key), receipt);
+    }
+    if let Some(receipts) = read.get(RECEIPTS_V3, block_hash.as_bytes())? {
+        rows.insert((RECEIPTS_V3, block_hash.as_bytes().into()), receipts.into());
+    }
+    if let Some(number) = read.get(BLOCK_NUMBERS, &block_hash.encode_to_vec())? {
+        let key = crate::chain_history::replay_key(decode_block_number(number)?, *block_hash);
+        if let Some(row) = read.get(FULLSYNC_REPLAY, &key)? {
+            rows.insert((FULLSYNC_REPLAY, key.as_slice().into()), row.into());
+        }
+    }
+    Ok(rows)
 }
 
 pub fn encode_code(code: &Code) -> Vec<u8> {
@@ -28131,39 +32098,70 @@ pub struct CanonicalHeaderRun {
 }
 
 /// The receipts stored for block `block_hash` from `start_index` on, at most `max_count` of
-/// them, read with one prefix iteration that seeks straight to the first.
+/// them, reading packed (`RECEIPTS_V4`/`RECEIPTS_V3`/`FULLSYNC_REPLAY`) tables first and
+/// falling back to legacy `RECEIPTS_V2`.
 fn read_receipts_from_index(
     backend: &dyn StorageBackend,
     block_hash: &BlockHash,
     start_index: u64,
     max_count: Option<usize>,
+    receipts_cache: Option<&crate::packed_history::PackedChunkCache>,
 ) -> Result<Vec<Receipt>, StoreError> {
+    let txn = backend.begin_history_read()?;
+    if let Some(receipts) = crate::packed_history::read_block_receipts_from_disk(
+        txn.as_ref(),
+        *block_hash,
+        None,
+        start_index,
+        max_count,
+        receipts_cache,
+    )? {
+        return Ok(receipts);
+    }
+    drop(txn);
     let mut receipts = Vec::new();
-    visit_receipts_from_index(backend, block_hash, start_index, |receipt| {
-        receipts.push(receipt);
-        if let Some(max) = max_count
-            && receipts.len() >= max
-        {
-            std::ops::ControlFlow::Break(())
-        } else {
-            std::ops::ControlFlow::Continue(())
-        }
-    })?;
+    visit_receipts_from_index(
+        backend,
+        block_hash,
+        start_index,
+        receipts_cache,
+        |receipt| {
+            receipts.push(receipt);
+            if let Some(max) = max_count
+                && receipts.len() >= max
+            {
+                std::ops::ControlFlow::Break(())
+            } else {
+                std::ops::ControlFlow::Continue(())
+            }
+        },
+    )?;
     Ok(receipts)
 }
 
-/// Prefix-iterates receipts for `block_hash` from `start_index`, stopping early when `visit`
-/// returns `ControlFlow::Break(())`.
+/// Visits receipts for `block_hash` from `start_index`, stopping early when `visit`
+/// returns `ControlFlow::Break(())`. Checks packed tables before legacy `RECEIPTS_V2`.
 fn visit_receipts_from_index<F>(
     backend: &dyn StorageBackend,
     block_hash: &BlockHash,
     start_index: u64,
+    receipts_cache: Option<&crate::packed_history::PackedChunkCache>,
     mut visit: F,
 ) -> Result<(), StoreError>
 where
     F: FnMut(Receipt) -> std::ops::ControlFlow<()>,
 {
     let txn = backend.begin_history_read()?;
+    if crate::packed_history::visit_packed_receipts_from_disk(
+        txn.as_ref(),
+        *block_hash,
+        None,
+        start_index,
+        receipts_cache,
+        &mut visit,
+    )? {
+        return Ok(());
+    }
     let prefix = block_hash.as_bytes().to_vec();
     // Seek directly to block_hash || start_index to avoid O(start_index) scan.
     // Keys are big-endian u64, so lexicographic order matches numeric order.
@@ -28241,13 +32239,10 @@ fn canonical_transaction_location(
     backend: &dyn StorageBackend,
     transaction_hash: H256,
     buffered_locations: &[(BlockNumber, BlockHash, Index)],
+    bodies_cache: Option<&crate::packed_history::PackedChunkCache>,
 ) -> Result<Option<(BlockNumber, BlockHash, Index)>, StoreError> {
     let tx = backend.begin_history_read()?;
-    let mut locations = buffered_locations.to_vec();
-    if let Some(bytes) = tx.get(TRANSACTION_LOCATIONS, transaction_hash.as_bytes())? {
-        locations.extend(<Vec<(BlockNumber, BlockHash, Index)>>::decode(&bytes)?);
-    }
-    for (block_number, block_hash, index) in locations {
+    for &(block_number, block_hash, index) in buffered_locations {
         let canonical_hash = tx
             .get(
                 CANONICAL_BLOCK_HASHES,
@@ -28257,6 +32252,39 @@ fn canonical_transaction_location(
             .transpose()?;
         if canonical_hash == Some(block_hash) {
             return Ok(Some((block_number, block_hash, index)));
+        }
+    }
+    if let Some(bytes) = tx.get(TRANSACTION_LOCATIONS, transaction_hash.as_bytes())? {
+        for loc in crate::packed_history::decode_tx_locations(&bytes)? {
+            let Some(canonical_hash) = tx
+                .get(
+                    CANONICAL_BLOCK_HASHES,
+                    loc.block_number.to_le_bytes().as_slice(),
+                )?
+                .map(|bytes| H256::decode(bytes.as_slice()))
+                .transpose()?
+            else {
+                continue;
+            };
+            match loc.block_hash {
+                Some(block_hash) => {
+                    if canonical_hash == block_hash {
+                        return Ok(Some((loc.block_number, canonical_hash, loc.index)));
+                    }
+                }
+                None => {
+                    if crate::packed_history::block_holds_transaction_at(
+                        tx.as_ref(),
+                        canonical_hash,
+                        loc.block_number,
+                        loc.index,
+                        transaction_hash,
+                        bodies_cache,
+                    )? {
+                        return Ok(Some((loc.block_number, canonical_hash, loc.index)));
+                    }
+                }
+            }
         }
     }
     Ok(None)
@@ -31954,6 +35982,66 @@ mod execution_record_tests {
         }
     }
 
+    /// Flushing a whole group of blocks packs their receipts in one row. Restoring the ones a
+    /// replay executed SHALL take theirs back out of it, and SHALL leave the receipts of the
+    /// others in the group readable as they are.
+    #[tokio::test]
+    async fn restored_receipts_leave_the_row_their_group_was_packed_in() {
+        let setup = Setup::new();
+        let store = &setup.store;
+        let blocks: Vec<Block> = (PACKED_CHUNK_BLOCKS..2 * PACKED_CHUNK_BLOCKS)
+            .map(|number| {
+                let header = BlockHeader {
+                    number,
+                    ..Default::default()
+                };
+                Block::new(header, setup.block.body.clone())
+            })
+            .collect();
+        let (replayed, others) = blocks.split_at(40);
+        for block in &blocks {
+            store.stash_accepted_block(block.clone()).await.unwrap();
+        }
+        // One of them had a receipt before the replay.
+        let held = replayed[3].hash();
+        store.add_receipt(held, 0, receipt(7)).await.unwrap();
+        let records = store
+            .execution_records(replayed.iter().map(Block::hash))
+            .unwrap();
+
+        let receipts = |block: &Block| vec![receipt(block.header.number)];
+        mutate_block_buffer(&store.block_data_buffer, |b| {
+            for block in &blocks {
+                b.insert(block.clone(), receipts(block), vec![]);
+            }
+        })
+        .unwrap();
+        store.flush_block_data_for_test().unwrap();
+        let packed = |rows: &Rows| rows.keys().any(|(table, _)| *table == RECEIPTS_V4);
+        assert!(packed(&setup.rows()), "the group is flushed in one row");
+        for block in &blocks {
+            let stored = store.get_receipts_for_block(&block.hash()).await.unwrap();
+            assert_eq!(stored, receipts(block));
+        }
+
+        store.restore_execution_records(&records).unwrap();
+
+        assert!(!packed(&setup.rows()));
+        for block in replayed {
+            let expected = if block.hash() == held {
+                vec![receipt(7)]
+            } else {
+                vec![]
+            };
+            let stored = store.get_receipts_for_block(&block.hash()).await.unwrap();
+            assert_eq!(stored, expected, "block {}", block.header.number);
+        }
+        for block in others {
+            let stored = store.get_receipts_for_block(&block.hash()).await.unwrap();
+            assert_eq!(stored, receipts(block), "block {}", block.header.number);
+        }
+    }
+
     /// A block executed before the replay whose flush is still pending is recorded nowhere but
     /// in the buffer, and the replay adds nothing to it: restoring SHALL leave it there, or
     /// its flush on disk.
@@ -31975,13 +36063,13 @@ mod execution_record_tests {
             let rows = setup.rows();
             assert!(rows.contains_key(&(HEADERS, hash.encode_to_vec().into())));
             assert!(rows.contains_key(&(BODIES, hash.encode_to_vec().into())));
-            for index in 0..3 {
-                assert_eq!(
-                    rows.get(&(RECEIPTS_V2, receipt_key(&hash, index).into())),
-                    Some(&receipt(100 + index).encode_storage().into()),
-                    "{index}, replay flushes: {replay_flushes}"
-                );
-            }
+            let receipts: Vec<Receipt> = (0..3).map(|index| receipt(100 + index)).collect();
+            let encoded = crate::packed_history::encode_block_receipts(&receipts).unwrap();
+            assert_eq!(
+                rows.get(&(RECEIPTS_V3, hash.as_bytes().into())),
+                encoded.map(Into::into).as_ref(),
+                "replay flushes: {replay_flushes}"
+            );
         }
     }
 
@@ -32185,6 +36273,7 @@ mod backfill_write_tests {
             succeeded: true,
             cumulative_gas_used: 21_000,
             logs: vec![],
+            post_state_root: None,
             payer: None,
             frame_receipts: None,
         }
@@ -33190,6 +37279,93 @@ mod cgroup_memory_limit_tests {
             cgroup_limit_up_to_root(root, "/", "memory.limit_in_bytes"),
             Some(512 * 1024 * 1024)
         );
+    }
+
+    const GIB: usize = 1024 * 1024 * 1024;
+
+    /// The throttle point (`MemoryHigh=`) is where the process starts paying, so a
+    /// `memory.high` below `memory.max` is the limit, whether it sits on the process's
+    /// own cgroup or on an ancestor.
+    #[test]
+    fn memory_high_tighter_than_memory_max_wins() {
+        let (max, high, slice_high) = (
+            (46 * GIB).to_string(),
+            (43 * GIB).to_string(),
+            (40 * GIB).to_string(),
+        );
+
+        let same_level = tempfile::tempdir().expect("tempdir");
+        let root = same_level.path();
+        cgroup_tree(
+            root,
+            "system.slice/ethrex.service",
+            "memory.max",
+            &[("system.slice/ethrex.service", &max)],
+        );
+        cgroup_tree(
+            root,
+            "system.slice/ethrex.service",
+            "memory.high",
+            &[("system.slice/ethrex.service", &high)],
+        );
+        assert_eq!(
+            cgroup_v2_memory_limit_bytes(root, "/system.slice/ethrex.service"),
+            Some(43 * GIB)
+        );
+
+        let on_ancestor = tempfile::tempdir().expect("tempdir");
+        let root = on_ancestor.path();
+        cgroup_tree(
+            root,
+            "system.slice/ethrex.service",
+            "memory.max",
+            &[("system.slice/ethrex.service", &max)],
+        );
+        cgroup_tree(
+            root,
+            "system.slice/ethrex.service",
+            "memory.high",
+            &[
+                ("system.slice", &slice_high),
+                ("system.slice/ethrex.service", "max"),
+            ],
+        );
+        assert_eq!(
+            cgroup_v2_memory_limit_bytes(root, "/system.slice/ethrex.service"),
+            Some(40 * GIB)
+        );
+    }
+
+    /// `memory.max` still wins when it is tighter than `memory.high` or when
+    /// `memory.high` is unset (`max`), and `memory.high` alone still applies when
+    /// `memory.max` is unset.
+    #[test]
+    fn memory_max_and_memory_high_fall_back_to_each_other() {
+        let (low, high) = ((16 * GIB).to_string(), (32 * GIB).to_string());
+
+        let max_tighter = tempfile::tempdir().expect("tempdir");
+        let root = max_tighter.path();
+        cgroup_tree(root, "svc", "memory.max", &[("svc", &low)]);
+        cgroup_tree(root, "svc", "memory.high", &[("svc", &high)]);
+        assert_eq!(cgroup_v2_memory_limit_bytes(root, "/svc"), Some(16 * GIB));
+
+        let high_only = tempfile::tempdir().expect("tempdir");
+        let root = high_only.path();
+        cgroup_tree(root, "svc", "memory.max", &[("svc", "max")]);
+        cgroup_tree(root, "svc", "memory.high", &[("svc", &high)]);
+        assert_eq!(cgroup_v2_memory_limit_bytes(root, "/svc"), Some(32 * GIB));
+
+        let max_only = tempfile::tempdir().expect("tempdir");
+        let root = max_only.path();
+        cgroup_tree(root, "svc", "memory.max", &[("svc", &low)]);
+        cgroup_tree(root, "svc", "memory.high", &[("svc", "max")]);
+        assert_eq!(cgroup_v2_memory_limit_bytes(root, "/svc"), Some(16 * GIB));
+
+        let neither = tempfile::tempdir().expect("tempdir");
+        let root = neither.path();
+        cgroup_tree(root, "svc", "memory.max", &[("svc", "max")]);
+        cgroup_tree(root, "svc", "memory.high", &[("svc", "max")]);
+        assert_eq!(cgroup_v2_memory_limit_bytes(root, "/svc"), None);
     }
 }
 
@@ -34714,6 +38890,10 @@ mod trie_commit_tests {
             child_root,
             Some(1),
             false,
+            None,
+            0,
+            None,
+            None,
         )
         .unwrap();
 
@@ -36814,10 +40994,7 @@ mod head_state_tests {
             .expect("the parent state is still held");
         let mut pin = store.pin_state(root).unwrap().unwrap();
         pin.reads = Some(HeadStateReads::default());
-        let remembering = StateView {
-            store: store.clone(),
-            pinned: Arc::new(pin),
-        };
+        let remembering = StateView::live(store.clone(), Arc::new(pin));
 
         let before_cases = [
             (a, 1, Some(10)),
@@ -36850,7 +41027,7 @@ mod head_state_tests {
             for (address, key, expected) in cases {
                 let account = view.account_state(address).unwrap();
                 let fast = view.storage_at(address, slot(key)).unwrap();
-                let pinned = &view.pinned;
+                let pinned = view.pinned();
                 let generic = view
                     .store
                     .storage_at_with(
@@ -36944,31 +41121,40 @@ mod head_state_tests {
 
         let first = store.state_view(root).unwrap().unwrap();
         let second = store.state_view(root).unwrap().unwrap();
-        assert!(Arc::ptr_eq(&first.pinned, &second.pinned));
+        assert!(Arc::ptr_eq(
+            first.pinned.as_ref().unwrap(),
+            second.pinned.as_ref().unwrap()
+        ));
         assert_eq!(first.account_state(address).unwrap().unwrap().nonce, 1);
         assert_eq!(first.account_state(absent).unwrap(), None);
         assert_eq!(first.storage_at(address, slot).unwrap(), None);
-        let reads = second.pinned.reads.as_ref().unwrap();
+        let reads = second.pinned().reads.as_ref().unwrap();
         assert!(!reads.is_recent());
         assert_eq!(reads.account(&address).unwrap().unwrap().nonce, 1);
         assert_eq!(reads.account(&absent), Some(None));
         assert_eq!(reads.slot(&(address, slot)), Some(None));
         assert_eq!(second.account_state(absent).unwrap(), None);
 
-        let old = Arc::downgrade(&first.pinned);
+        let old = Arc::downgrade(first.pinned.as_ref().unwrap());
         drop(second);
         let newer_root = write_account_nonce(&store, root, address, 2);
         set_head(&store, 2, newer_root);
         assert!(pinned(&store).is_none());
         let again = store.state_view(root).unwrap().unwrap();
-        assert!(Arc::ptr_eq(&again.pinned, &first.pinned));
-        assert!(again.pinned.reads.as_ref().unwrap().is_recent());
+        assert!(Arc::ptr_eq(
+            again.pinned.as_ref().unwrap(),
+            first.pinned.as_ref().unwrap()
+        ));
+        assert!(again.pinned().reads.as_ref().unwrap().is_recent());
         assert_eq!(again.account_state(address).unwrap().unwrap().nonce, 1);
 
         let newer = store.state_view(newer_root).unwrap().unwrap();
         assert_eq!(newer.account_state(address).unwrap().unwrap().nonce, 2);
-        assert!(Arc::ptr_eq(&newer.pinned, &pinned(&store).unwrap()));
-        assert!(!newer.pinned.reads.as_ref().unwrap().is_recent());
+        assert!(Arc::ptr_eq(
+            newer.pinned.as_ref().unwrap(),
+            &pinned(&store).unwrap()
+        ));
+        assert!(!newer.pinned().reads.as_ref().unwrap().is_recent());
         assert_ne!(newer.shared_state_id(), again.shared_state_id());
         assert_eq!(again.account_state(address).unwrap().unwrap().nonce, 1);
 
@@ -36992,14 +41178,17 @@ mod head_state_tests {
         let fork_a = write_account_nonce(&store, parent, address, 2);
         set_head(&store, 2, fork_a);
         let a = store.state_view(fork_a).unwrap().unwrap();
-        assert!(a.pinned.reads.is_some());
+        assert!(a.pinned().reads.is_some());
 
         // The sibling's state is also held, so both can be opened.
         let fork_b = write_account_nonce(&store, parent, other, 1);
         set_head(&store, 2, fork_b);
         assert!(pinned(&store).is_none());
         let b = store.state_view(fork_b).unwrap().unwrap();
-        assert!(Arc::ptr_eq(&b.pinned, &pinned(&store).unwrap()));
+        assert!(Arc::ptr_eq(
+            b.pinned.as_ref().unwrap(),
+            &pinned(&store).unwrap()
+        ));
         assert_ne!(a.shared_state_id(), b.shared_state_id());
         for _ in 0..2 {
             assert_eq!(b.account_state(other).unwrap().unwrap().nonce, 1);
@@ -37007,11 +41196,14 @@ mod head_state_tests {
             assert_eq!(a.account_state(address).unwrap().unwrap().nonce, 2);
         }
         let a_again = store.state_view(fork_a).unwrap().unwrap();
-        assert!(Arc::ptr_eq(&a_again.pinned, &a.pinned));
+        assert!(Arc::ptr_eq(
+            a_again.pinned.as_ref().unwrap(),
+            a.pinned.as_ref().unwrap()
+        ));
 
         // A root that is not a recent head's is never pinned.
         if let Some(view) = store.state_view(parent).unwrap() {
-            assert!(view.pinned.reads.is_none());
+            assert!(view.pinned().reads.is_none());
             assert_eq!(view.shared_state_id(), None);
         }
         assert!(store.shared_state_view(parent).unwrap().is_none());
@@ -37042,7 +41234,7 @@ mod head_state_tests {
             .collect();
         for (index, view) in views.iter().enumerate() {
             let is_head = index == RECENT_PINNED_STATES - 1;
-            assert_eq!(view.pinned.reads.as_ref().unwrap().is_recent(), !is_head);
+            assert_eq!(view.pinned().reads.as_ref().unwrap().is_recent(), !is_head);
             assert_eq!(
                 view.account_state(address).unwrap().unwrap().nonce,
                 index as u64 + 1
@@ -37057,7 +41249,7 @@ mod head_state_tests {
         }
         assert_eq!(pinned_count(&store), RECENT_PINNED_STATES);
 
-        let oldest = Arc::downgrade(&views[0].pinned);
+        let oldest = Arc::downgrade(views[0].pinned.as_ref().unwrap());
         views.remove(0);
         let fifth = write_account_nonce(&store, root, address, RECENT_PINNED_STATES as u64 + 1);
         set_head(&store, RECENT_PINNED_STATES as u64 + 1, fifth);
@@ -37091,8 +41283,11 @@ mod head_state_tests {
         assert_eq!(pinned_count(&store), 0);
         let first = store.state_view(root).unwrap().unwrap();
         let second = store.shared_state_view(root).unwrap().unwrap();
-        assert!(Arc::ptr_eq(&first.pinned, &second.pinned));
-        assert!(first.pinned.reads.as_ref().unwrap().is_recent());
+        assert!(Arc::ptr_eq(
+            first.pinned.as_ref().unwrap(),
+            second.pinned.as_ref().unwrap()
+        ));
+        assert!(first.pinned().reads.as_ref().unwrap().is_recent());
         assert_eq!(second.account_state(address).unwrap().unwrap().nonce, 1);
     }
 
@@ -37135,7 +41330,7 @@ mod head_state_tests {
             (count(&reads.accounts), count(&reads.slots))
         }
         fn fill(view: &StateView, seed: u64) {
-            let reads = view.pinned.reads.as_ref().unwrap();
+            let reads = view.pinned().reads.as_ref().unwrap();
             for i in 0..(HEAD_STATE_MAX_ACCOUNTS as u64 * 2) {
                 reads.remember_account(Address::from_low_u64_be(seed << 32 | i), None);
             }
@@ -37163,7 +41358,7 @@ mod head_state_tests {
         );
         let total = || {
             views.iter().fold((0, 0), |(accounts, slots), view| {
-                let (a, s) = held(view.pinned.reads.as_ref().unwrap());
+                let (a, s) = held(view.pinned().reads.as_ref().unwrap());
                 (accounts + a, slots + s)
             })
         };
@@ -37180,7 +41375,7 @@ mod head_state_tests {
             "{accounts} {slots}"
         );
         for view in &views[..RECENT_PINNED_STATES - 1] {
-            let reads = view.pinned.reads.as_ref().unwrap();
+            let reads = view.pinned().reads.as_ref().unwrap();
             assert!(reads.is_recent());
             let (accounts, slots) = held(reads);
             assert!(accounts <= RECENT_STATE_MAX_ACCOUNTS, "{accounts}");
@@ -37214,7 +41409,7 @@ mod head_state_tests {
         set_head(&store, 10, root);
         let view = store.state_view(root).unwrap().unwrap();
         let current = pinned(&store).unwrap();
-        assert!(Arc::ptr_eq(&view.pinned, &current));
+        assert!(Arc::ptr_eq(view.pinned.as_ref().unwrap(), &current));
         assert_ne!(current.id, late_id);
         assert_eq!(view.shared_state_id(), Some(current.id));
         store
@@ -37256,7 +41451,7 @@ mod head_state_tests {
         let root = write_account_nonce(&store, EMPTY_TRIE_HASH, Address::from_low_u64_be(1), 1);
         set_head(&store, 1, root);
         let view = store.state_view(root).unwrap().unwrap();
-        assert!(view.pinned.reads.is_none());
+        assert!(view.pinned().reads.is_none());
         assert!(pinned(&store).is_none());
     }
 
@@ -37266,11 +41461,27 @@ mod head_state_tests {
         let store = Store::new("", EngineType::InMemory).unwrap();
         let root = write_account_nonce(&store, EMPTY_TRIE_HASH, Address::from_low_u64_be(1), 1);
         set_head(&store, 1, root);
-        let state = Arc::downgrade(&store.state_view(root).unwrap().unwrap().pinned);
+        let state = Arc::downgrade(
+            store
+                .state_view(root)
+                .unwrap()
+                .unwrap()
+                .pinned
+                .as_ref()
+                .unwrap(),
+        );
         assert!(pinned(&store).is_some());
         let next = write_account_nonce(&store, root, Address::from_low_u64_be(1), 2);
         set_head(&store, 2, next);
-        let next_state = Arc::downgrade(&store.state_view(next).unwrap().unwrap().pinned);
+        let next_state = Arc::downgrade(
+            store
+                .state_view(next)
+                .unwrap()
+                .unwrap()
+                .pinned
+                .as_ref()
+                .unwrap(),
+        );
         assert_eq!(pinned_count(&store), 2);
         store.shutdown().await.unwrap();
         assert_eq!(pinned_count(&store), 0);
@@ -45176,6 +49387,7 @@ mod durable_head_tests {
             succeeded: true,
             cumulative_gas_used: 42_000,
             logs: vec![log_a.clone(), log_b.clone()],
+            post_state_root: None,
             payer: Some(Address::from_low_u64_be(0x99)),
             frame_receipts: Some(vec![
                 FrameReceipt {
@@ -45195,6 +49407,7 @@ mod durable_head_tests {
             succeeded: false,
             cumulative_gas_used: 63_000,
             logs: vec![log_a.clone()],
+            post_state_root: None,
             payer: Some(Address::from_low_u64_be(0x77)),
             frame_receipts: Some(vec![
                 FrameReceipt {
@@ -45241,7 +49454,7 @@ mod durable_head_tests {
         store_a
             .flush_block_data_for_test()
             .expect("flush_block_data");
-        // Verify the block was evicted from the in-memory buffer so reads hit `RECEIPTS_V2`.
+        // Verify the block was evicted from the in-memory buffer so reads hit `RECEIPTS_V3`.
         assert!(
             store_a
                 .block_data_buffer
@@ -45273,22 +49486,24 @@ mod durable_head_tests {
             .await
             .expect("fcu b");
 
-        // 1. Raw `RECEIPTS_V2` bytes on disk must match `encode_storage()` bit-for-bit.
-        let view_a = store_a.backend.begin_read().expect("begin_read a");
-        let view_b = store_b.backend.begin_read().expect("begin_read b");
-        for (idx, expected_receipt) in receipts.iter().enumerate() {
-            let key = receipt_key(&block_hash, idx as u64);
-            let raw_a = view_a
-                .get(RECEIPTS_V2, &key)
-                .expect("get raw a")
-                .expect("receipt present in store a");
-            let raw_b = view_b
-                .get(RECEIPTS_V2, &key)
-                .expect("get raw b")
-                .expect("receipt present in store b");
-            assert_eq!(raw_a, expected_receipt.encode_storage());
-            assert_eq!(raw_a, raw_b);
-        }
+        // 1. The block's `RECEIPTS_V3` row holds each receipt's `encode_storage()` bit-for-bit,
+        // one after another behind its length.
+        let raw = |store: &Store| {
+            let view = store.backend.begin_read().expect("begin_read");
+            view.get(RECEIPTS_V3, block_hash.as_bytes())
+                .expect("get raw")
+                .expect("receipts present")
+        };
+        let raw_a = raw(&store_a);
+        assert_eq!(raw_a, raw(&store_b));
+        let stored: Vec<u8> = receipts
+            .iter()
+            .flat_map(|receipt| {
+                let encoded = receipt.encode_storage();
+                [&(encoded.len() as u32).to_be_bytes()[..], &encoded].concat()
+            })
+            .collect();
+        assert!(raw_a.ends_with(&stored));
 
         // 2. `get_receipt` round-trips every receipt identically to synchronous writes.
         for (idx, expected) in receipts.iter().enumerate() {
@@ -45483,9 +49698,86 @@ mod durable_head_tests {
         assert!(store_clone.confirm_canonical_wal_sync().is_ok());
         assert!(!store.is_canonical_wal_sync_pending());
         assert!(!store.is_snap_sync_active());
+        assert_eq!(store.take_pending_pivot_manifest(), None);
+    }
+
+    #[tokio::test]
+    async fn seed_checkpoint_ancestors_succeeds_at_height_above_256_without_parent_of_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path(), EngineType::InMemory).unwrap();
+
+        // Build a 257-block contiguous chain `44..=300` where block 43 is intentionally absent
+        // from the store, matching a checkpoint installed at height >= 256.
+        let mut parent_hash = H256::from_low_u64_be(0x43);
+        let mut headers = Vec::with_capacity(257);
+        for number in 44..=300u64 {
+            let header = BlockHeader {
+                parent_hash,
+                number,
+                ..Default::default()
+            };
+            parent_hash = header.hash();
+            headers.push(header);
+        }
+        let head = headers.pop().unwrap();
+        let head_hash = head.hash();
+        let ancestors = headers;
+        assert_eq!(ancestors.len(), 256);
+
+        store
+            .add_block_header(head_hash, head.clone())
+            .await
+            .unwrap();
+        store.latest_block_header.update(head.clone());
+        store
+            .put_disk_edge_for_test(head.number, head_hash)
+            .unwrap();
+
+        // Without head marked canonical, seeding ancestors must fail closed.
+        let err = store
+            .seed_checkpoint_ancestors(&ancestors, &[])
+            .await
+            .expect_err("non-canonical head must be rejected");
+        assert!(err.to_string().contains("is not canonical"), "{err}");
+
+        // Mark checkpoint head 300 canonical without any canonical entry at block 43.
+        {
+            let mut txn = store.backend.begin_write().unwrap();
+            txn.put(
+                CANONICAL_BLOCK_HASHES,
+                &head.number.to_le_bytes(),
+                &encode_h256_rlp_stack(head_hash),
+            )
+            .unwrap();
+            txn.commit().unwrap();
+            store
+                .canonical
+                .committed(std::iter::once((head.number, head_hash)), 1..=0);
+        }
+
+        // A broken parent link inside the ancestor window must be rejected before mutating state.
+        let mut broken = ancestors.clone();
+        broken[100].parent_hash = H256::repeat_byte(0xff);
+        assert!(store.seed_checkpoint_ancestors(&broken, &[]).await.is_err());
+        assert_eq!(store.get_canonical_block_hash_sync(44).unwrap(), None);
+
+        // Valid 256-ancestor window must succeed and make every ancestor height canonical.
+        store
+            .seed_checkpoint_ancestors(&ancestors, &[])
+            .await
+            .expect("seed 256 ancestors above height 256");
+        assert_eq!(store.get_canonical_block_hash_sync(43).unwrap(), None);
+        for header in &ancestors {
+            assert_eq!(
+                store.get_canonical_block_hash_sync(header.number).unwrap(),
+                Some(header.hash()),
+                "ancestor height {} must be canonical",
+                header.number
+            );
+        }
         assert_eq!(
-            store.take_pending_pivot_manifest(),
-            Some((42, H256::from_low_u64_be(1), H256::from_low_u64_be(2)))
+            store.get_canonical_block_hash_sync(300).unwrap(),
+            Some(head_hash)
         );
     }
 }

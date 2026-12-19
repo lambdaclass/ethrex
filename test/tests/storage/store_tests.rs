@@ -345,6 +345,7 @@ async fn test_store_block_receipt(store: Store) {
     let receipt = Receipt {
         tx_type: TxType::EIP2930,
         succeeded: true,
+        post_state_root: None,
         cumulative_gas_used: 1747,
         logs: vec![],
         payer: None,

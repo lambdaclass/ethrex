@@ -17,7 +17,7 @@ use crate::{
         error::PeerConnectionError,
         eth::{
             block_access_lists::{BlockAccessLists, GetBlockAccessLists},
-            blocks::{BlockBodies, BlockHeaders},
+            blocks::{BlockBodies, BlockHeaders, payload_pruned_sync},
             cells::{
                 CellsResponseError, GET_CELLS_SOFT_LIMIT_HASHES, GetCells, MAX_CELLS_SERVED,
                 MAX_FULL_BLOB_EXPANSIONS_PER_GET_CELLS, cells_per_hash,
@@ -3581,6 +3581,13 @@ pub(crate) fn fetch_receipts_bounded_sync(
         if exceeded_budget {
             break;
         }
+        // A block whose receipts are no longer kept reads as one without any: stop the response
+        // before it instead of sending an empty list that a peer would mistake for a zero-tx block.
+        if block_receipts.is_empty()
+            && payload_pruned_sync(storage, *hash).map_err(BlockingRunError::Work)?
+        {
+            break;
+        }
         let block_list_len = list_length(block_payload_bytes);
         let candidate_outer_payload = outer_receipts_payload_bytes.saturating_add(block_list_len);
         let candidate_response_len =
@@ -3659,6 +3666,12 @@ pub(crate) fn fetch_receipts_70_bounded_sync(
         if cancelled {
             return Err(BlockingRunError::Cancelled);
         }
+        // A block whose receipts are no longer kept reads as one without any: stop before it.
+        if block_receipt_list.is_empty()
+            && payload_pruned_sync(storage, *hash).map_err(BlockingRunError::Work)?
+        {
+            break;
+        }
 
         // For an empty block (0 receipts visited) when we already have earlier blocks, also
         // verify that adding its 1-byte empty-list marker (`0xc0`) stays within the budget.
@@ -3687,6 +3700,48 @@ pub(crate) fn fetch_receipts_70_bounded_sync(
     }
 
     Ok(Receipts70::new(id, last_block_incomplete, all_receipts))
+}
+
+#[cfg(feature = "test-utils")]
+pub fn fetch_receipts_for_test(
+    id: u64,
+    block_hashes: &[H256],
+    storage: &ethrex_storage::Store,
+    include_bloom: bool,
+) -> Result<Vec<Vec<Receipt>>, StoreError> {
+    let cancel = CancellationToken::new();
+    match fetch_receipts_bounded_sync(id, block_hashes, storage, include_bloom, &cancel) {
+        Ok(receipts) => Ok(receipts),
+        Err(BlockingRunError::Work(err)) => Err(err),
+        Err(BlockingRunError::Cancelled) => Err(StoreError::Custom("cancelled".to_string())),
+        Err(BlockingRunError::TaskPanic(err)) => {
+            Err(StoreError::Custom(format!("task panic: {err}")))
+        }
+    }
+}
+
+#[cfg(feature = "test-utils")]
+pub fn fetch_receipts_70_for_test(
+    id: u64,
+    first_block_receipt_index: u64,
+    block_hashes: &[H256],
+    storage: &ethrex_storage::Store,
+) -> Result<Receipts70, StoreError> {
+    let cancel = CancellationToken::new();
+    match fetch_receipts_70_bounded_sync(
+        id,
+        first_block_receipt_index,
+        block_hashes,
+        storage,
+        &cancel,
+    ) {
+        Ok(receipts) => Ok(receipts),
+        Err(BlockingRunError::Work(err)) => Err(err),
+        Err(BlockingRunError::Cancelled) => Err(StoreError::Custom("cancelled".to_string())),
+        Err(BlockingRunError::TaskPanic(err)) => {
+            Err(StoreError::Custom(format!("task panic: {err}")))
+        }
+    }
 }
 
 /// Build a `BlockAccessLists` (eth/71, EIP-8159) response for a `GetBlockAccessLists` request.
@@ -7701,5 +7756,160 @@ mod bal_serving_tests {
 
         assert!(resp.bals.len() < BAL_MAX_REQUEST_HASHES);
         assert!(encoded_len(&resp.bals) < BAL_RESPONSE_SOFT_CAP_BYTES + one);
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::unwrap_used,
+    clippy::expect_used
+)]
+mod pruned_history_serving_tests {
+    use super::{tx_announcement_tests::session, *};
+    use crate::rlpx::eth::blocks::GetBlockBodies;
+    use ethrex_common::types::{
+        Block, BlockBody, BlockHeader, EIP1559Transaction, Transaction, TxType,
+    };
+
+    /// Earliest block whose body and receipts the node keeps.
+    const EARLIEST: u64 = 4;
+    /// A block from it on without transactions.
+    const EMPTY: u64 = 5;
+
+    /// Stores blocks 0..=6, the ones between genesis and [`EARLIEST`] by their headers alone,
+    /// and returns their hashes by number.
+    async fn store_pruned_chain(store: &Store) -> Vec<H256> {
+        let mut hashes = Vec::new();
+        for number in 0..=6u64 {
+            let header = BlockHeader {
+                number,
+                ..Default::default()
+            };
+            let hash = header.hash();
+            hashes.push(hash);
+            if number > 0 && number < EARLIEST {
+                store
+                    .add_block_headers(vec![header])
+                    .await
+                    .expect("store header");
+                continue;
+            }
+            let transactions = if number == 0 || number == EMPTY {
+                Vec::new()
+            } else {
+                vec![Transaction::EIP1559Transaction(EIP1559Transaction {
+                    nonce: number,
+                    ..Default::default()
+                })]
+            };
+            let receipts: Vec<Receipt> = transactions
+                .iter()
+                .map(|_| Receipt::new(TxType::EIP1559, true, 21_000 + number, vec![]))
+                .collect();
+            let body = BlockBody {
+                transactions,
+                ..Default::default()
+            };
+            store
+                .add_block(Block::new(header, body))
+                .await
+                .expect("store block");
+            store
+                .add_receipts(hash, receipts)
+                .await
+                .expect("store receipts");
+        }
+        store
+            .update_earliest_block_number(EARLIEST)
+            .await
+            .expect("earliest block");
+        hashes
+    }
+
+    /// How many receipts each list of the node's answer to a request for `hashes` holds, over
+    /// `eth_version`.
+    async fn served_receipts(eth_version: u8, hashes: &[usize]) -> Vec<usize> {
+        let (mut state, mut outbound) = session(eth_version);
+        let chain = store_pruned_chain(&state.storage).await;
+        let block_hashes: Vec<H256> = hashes.iter().map(|number| chain[*number]).collect();
+        let request = match eth_version {
+            68 => Message::GetReceipts68(GetReceipts68::new(1, block_hashes)),
+            69 => Message::GetReceipts69(GetReceipts68::new(1, block_hashes)),
+            _ => Message::GetReceipts70(GetReceipts70 {
+                id: 1,
+                first_block_receipt_index: 0,
+                block_hashes,
+            }),
+        };
+        handle_incoming_message(&mut state, request)
+            .await
+            .expect("request handled");
+        match outbound.try_recv().expect("an answer").message {
+            Message::Receipts68(answer) => answer.receipts.iter().map(Vec::len).collect(),
+            Message::Receipts69(answer) => answer.receipts.iter().map(Vec::len).collect(),
+            Message::Receipts70(answer) => {
+                assert!(!answer.last_block_incomplete);
+                answer.receipts.iter().map(Vec::len).collect()
+            }
+            other => panic!("unexpected answer {other}"),
+        }
+    }
+
+    /// An answer SHALL stop before a block whose receipts the node no longer keeps, instead of
+    /// giving it the empty list of a block without transactions; blocks kept, the ones without
+    /// transactions and genesis included, SHALL be answered as they are.
+    #[tokio::test]
+    async fn receipts_of_a_pruned_block_are_never_served_as_empty() {
+        for eth_version in [68, 69, 70] {
+            for (asked, served) in [
+                (&[4, 5, 6][..], &[1, 0, 1][..]),
+                (&[0, 4], &[0, 1]),
+                (&[3], &[]),
+                (&[1, 4, 6], &[]),
+                (&[6, 4, 3, 4], &[1, 1]),
+            ] {
+                assert_eq!(
+                    served_receipts(eth_version, asked).await,
+                    served,
+                    "eth/{eth_version}, blocks {asked:?}"
+                );
+            }
+        }
+    }
+
+    /// Bodies SHALL stop at a block the node no longer keeps, so none is taken for an earlier
+    /// block's, and SHALL leave out a block it never knew (in both async and bounded-sync paths).
+    #[tokio::test]
+    async fn bodies_stop_at_a_pruned_block() {
+        let (state, _outbound) = session(68);
+        let chain = store_pruned_chain(&state.storage).await;
+        let unknown = H256::repeat_byte(0xee);
+        let cancel = CancellationToken::new();
+        for (asked, served) in [
+            (vec![chain[4], chain[5], chain[6]], vec![4, 5, 6]),
+            (vec![chain[0], chain[6]], vec![0, 6]),
+            (vec![chain[6], chain[3], chain[4]], vec![6]),
+            (vec![chain[6], unknown, chain[4]], vec![6, 4]),
+        ] {
+            let mut expected = Vec::new();
+            for number in served {
+                expected.push(
+                    state
+                        .storage
+                        .get_block_body_by_hash(chain[number])
+                        .await
+                        .expect("read")
+                        .expect("kept"),
+                );
+            }
+            let req = GetBlockBodies::new(1, asked);
+            assert_eq!(req.fetch_blocks(&state.storage).await, expected);
+            assert_eq!(
+                req.fetch_blocks_sync(&state.storage, &cancel),
+                Some(expected)
+            );
+        }
     }
 }

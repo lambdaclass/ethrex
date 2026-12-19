@@ -8,8 +8,8 @@ use crate::errors::InvalidBlockError;
 use crate::types::block_access_list::BlockAccessList;
 use crate::types::requests::{EncodedRequests, Requests, compute_requests_hash};
 use crate::types::{
-    Block, BlockBody, BlockHeader, ChainConfig, EIP4844Transaction, Receipt, Transaction,
-    Withdrawal, compute_receipts_root_and_logs_bloom, validate_block_header,
+    Block, BlockBody, BlockHeader, ChainConfig, EIP4844Transaction, Fork, Receipt, Transaction,
+    TxType, Withdrawal, compute_receipts_root_and_logs_bloom, validate_block_header,
     validate_cancun_header_fields, validate_prague_header_fields,
     validate_pre_cancun_header_fields,
 };
@@ -385,6 +385,34 @@ fn validate_block_pre_execution_inner(
         verify_blob_gas_usage(block, chain_config)?;
     } else {
         validate_pre_cancun_header_fields(&block.header)?;
+    }
+
+    // Typed transactions exist from the fork that introduced each type: access lists
+    // (EIP-2930) from Berlin, fee markets (EIP-1559) from London, and blob, set-code
+    // and frame transactions only after the Merge, where execution already rejects
+    // them before their forks.
+    let fork = chain_config.fork_for_header(&block.header);
+    if fork < Fork::Paris {
+        for tx in &block.body.transactions {
+            let active = match tx.tx_type() {
+                TxType::Legacy => true,
+                TxType::EIP2930 => fork >= Fork::Berlin,
+                TxType::EIP1559 => fork >= Fork::London,
+                _ => false,
+            };
+            if !active {
+                return Err(InvalidBlockError::TransactionTypeBeforeFork(
+                    tx.tx_type() as u8
+                ));
+            }
+            // A signature that commits to a chain id exists from the chain's EIP-155
+            // block on; before, `v` is 27 or 28.
+            if !chain_config.is_eip155_activated(block.header.number) && tx.chain_id().is_some() {
+                return Err(InvalidBlockError::InvalidTransaction(
+                    "replay-protected signature before EIP-155".to_string(),
+                ));
+            }
+        }
     }
 
     // A transaction's chain id is bound into its signature (EIP-155 / the typed-tx

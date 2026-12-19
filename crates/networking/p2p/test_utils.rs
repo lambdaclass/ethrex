@@ -23,6 +23,14 @@ pub async fn serve_p2p_requests(context: crate::network::P2PContext) {
     crate::network::serve_p2p_requests(context).await
 }
 
+/// Shim over the crate-private `network::serve_p2p_requests_on`.
+pub async fn serve_p2p_requests_on(
+    context: crate::network::P2PContext,
+    listener: tokio::net::TcpListener,
+) {
+    crate::network::serve_p2p_requests_on(context, listener).await
+}
+
 /// Shim over the crate-private `network::local_node_record`.
 pub fn local_node_record(
     node: &Node,

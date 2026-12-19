@@ -509,7 +509,6 @@ pub async fn start_network(
 
 pub(crate) async fn serve_p2p_requests(context: P2PContext) {
     let tcp_addr = context.network_config.bind_tcp_addr();
-    let external_tcp_addr = context.local_node.tcp_addr();
     let listener = match listener(tcp_addr) {
         Ok(result) => result,
         Err(e) => {
@@ -517,6 +516,14 @@ pub(crate) async fn serve_p2p_requests(context: P2PContext) {
             return;
         }
     };
+    serve_p2p_requests_on(context, listener).await;
+}
+
+pub(crate) async fn serve_p2p_requests_on(context: P2PContext, listener: TcpListener) {
+    let tcp_addr = listener
+        .local_addr()
+        .unwrap_or_else(|_| context.network_config.bind_tcp_addr());
+    let external_tcp_addr = context.local_node.tcp_addr();
     loop {
         let (stream, peer_addr) = match listener.accept().await {
             Ok(result) => result,

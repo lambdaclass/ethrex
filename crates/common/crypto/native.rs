@@ -40,6 +40,29 @@ macro_rules! impl_native_crypto {
                 crate::keccak::keccak_hash_batch(inputs, outputs);
             }
 
+            /// Recovers eight secp256k1 signatures side by side on x86_64 CPUs with AVX-512 IFMA,
+            /// falling back to scalar recovery on other architectures or under Miri.
+            #[cfg(all(target_arch = "x86_64", feature = "std", not(miri)))]
+            fn recover_signers_batch(
+                &self,
+                sigs: &[[u8; 65]],
+                msgs: &[[u8; 32]],
+                out: &mut [Result<ethereum_types::Address, CryptoError>],
+            ) {
+                if crate::secp256k1_avx512::is_available() {
+                    crate::secp256k1_avx512::recover_signers_batch_avx512(
+                        &NativeCrypto,
+                        sigs,
+                        msgs,
+                        out,
+                    );
+                } else {
+                    for ((sig, msg), out) in sigs.iter().zip(msgs).zip(out.iter_mut()) {
+                        *out = self.recover_signer(sig, msg);
+                    }
+                }
+            }
+
             #[cfg(feature = "aws-lc-rs")]
             fn secp256r1_verify(&self, msg: &[u8; 32], sig: &[u8; 64], pk: &[u8; 64]) -> bool {
                 crate::p256_awslc::secp256r1_verify(msg, sig, pk)

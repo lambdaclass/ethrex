@@ -344,6 +344,7 @@ mod tests {
             // Derived on decode from the per-frame statuses, so a SKIPPED frame
             // makes this false.
             succeeded: false,
+            post_state_root: None,
             cumulative_gas_used: 123_456,
             logs: vec![],
             payer: Some(payer),

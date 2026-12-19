@@ -1354,7 +1354,14 @@ impl<'a> VM<'a> {
         // target access into `accessed_accounts` for the BAL pure-access checklist.
         // `is_account_alive` == exists && non-empty; a nonexistent target reads as an
         // empty account, so `!is_empty()` is exactly `is_account_alive`.
-        let target_alive = !self.get_account_mut(new_address)?.is_empty();
+        // Before the Merge the parent frame must not touch the new address: a creation
+        // that fails leaves no account behind, empty or not.
+        let pre_merge = self.env.config.fork < Fork::Paris;
+        let target_alive = if pre_merge {
+            !self.db.get_account(new_address)?.is_empty()
+        } else {
+            !self.get_account_mut(new_address)?.is_empty()
+        };
 
         // EIP-8037 (Amsterdam+): charge the NEW_ACCOUNT state gas only when the
         // target leaf does not yet exist (`new_account_charged = !target_alive`).
@@ -1370,7 +1377,12 @@ impl<'a> VM<'a> {
         }
 
         // Reserve gas for subcall (EELS `max_message_call_gas` after `charge_state_gas`).
-        let gas_limit = gas_cost::max_message_call_gas(&self.current_call_frame)?;
+        // Before EIP-150 a creation gets all the gas left.
+        let gas_limit = if self.env.config.fork < Fork::Tangerine {
+            u64::try_from(self.current_call_frame.gas_remaining).unwrap_or(0)
+        } else {
+            gas_cost::max_message_call_gas(&self.current_call_frame)?
+        };
         self.current_call_frame.increase_consumed_gas(gas_limit)?;
 
         // Log CREATE in tracer (success path) with the reserved child gas.
@@ -1389,8 +1401,12 @@ impl<'a> VM<'a> {
         self.increment_account_nonce(deployer)?;
 
         // Deployment will fail (consuming all gas) if the contract already exists.
-        let new_account = self.get_account_mut(new_address)?;
-        if new_account.create_would_collide() {
+        let collides = if pre_merge {
+            self.db.get_account(new_address)?.create_would_collide()
+        } else {
+            self.get_account_mut(new_address)?.create_would_collide()
+        };
+        if collides {
             // Per EELS: on collision, regular gas stays consumed (not returned).
             // The NEW_ACCOUNT state gas is refunded only if it was charged (target
             // not alive) — EELS `if new_account_charged: credit_state_gas_refund`.
@@ -1441,7 +1457,10 @@ impl<'a> VM<'a> {
         self.add_callframe(new_call_frame);
 
         // Changes that revert in case the Create fails.
-        self.increment_account_nonce(new_address)?; // 0 -> 1
+        // EIP-161 (Spurious Dragon) starts a contract's nonce at 1.
+        if self.env.config.fork >= Fork::SpuriousDragon {
+            self.increment_account_nonce(new_address)?; // 0 -> 1
+        }
         self.transfer(deployer, new_address, value)?;
 
         self.substate.push_backup();
@@ -1626,7 +1645,8 @@ impl<'a> VM<'a> {
                 new_account_charged,
                 callcode_target,
             )?;
-        } else if bytecode.as_ref().is_none_or(Code::is_empty)
+        } else if self.env.config.fork >= Fork::Paris
+            && bytecode.as_ref().is_none_or(Code::is_empty)
             && ((!should_transfer_value && value.is_zero())
                 || (should_transfer_value && code_address == to && callcode_target.is_none()))
             && !self.tracer.active
@@ -1703,6 +1723,8 @@ impl<'a> VM<'a> {
             // Transfer value from caller to callee.
             if has_value_transfer {
                 self.transfer(msg_sender, to, value)?;
+            } else if self.env.config.fork < Fork::Paris {
+                self.touch_account(to)?;
             }
 
             self.substate.push_backup();
@@ -1902,14 +1924,19 @@ impl<'a> VM<'a> {
             // recording a journal checkpoint so any partial sender debit rolls back cleanly if
             // the transfer or a later fallible settlement step fails.
             let has_value_transfer = should_transfer_value && !value.is_zero();
-            if has_value_transfer && ctx_result.is_success() {
+            let pre_merge = guard.vm.env.config.fork < Fork::Paris;
+            if (has_value_transfer || pre_merge) && ctx_result.is_success() {
                 guard.transfer_checkpoint = Some(
                     guard
                         .vm
                         .state_journal
                         .checkpoint(guard.vm.db.bal_recorder.as_ref().map(|r| r.checkpoint())),
                 );
-                guard.vm.transfer(msg_sender, to, value)?;
+                if has_value_transfer {
+                    guard.vm.transfer(msg_sender, to, value)?;
+                } else {
+                    guard.vm.touch_account(to)?;
+                }
                 // Re-verify memory borrow/base pointer and return-buffer host capacity
                 // AFTER `transfer` (which may invoke a DB callback) so `store_data` in
                 // the final commit phase after `tracer.exit_context` has zero intervening
@@ -1927,6 +1954,12 @@ impl<'a> VM<'a> {
                         .memory
                         .check_host_capacity(ret_end_u64)?;
                 }
+            }
+            if pre_merge
+                && guard.vm.env.config.fork >= Fork::SpuriousDragon
+                && to == crate::precompiles::RIPEMD_160.address
+            {
+                guard.vm.ripemd_touched = true;
             }
 
             // EIP-8037: a failed precompile call transfers no value, so no account is

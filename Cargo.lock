@@ -3712,6 +3712,7 @@ dependencies = [
  "bytes",
  "clap",
  "directories 5.0.1",
+ "ethrex-archive",
  "ethrex-blockchain",
  "ethrex-common",
  "ethrex-config",
@@ -3759,6 +3760,39 @@ dependencies = [
  "tui-logger",
  "url",
  "vergen-git2",
+]
+
+[[package]]
+name = "ethrex-archive"
+version = "33.0.0"
+dependencies = [
+ "bytes",
+ "clap",
+ "ethrex",
+ "ethrex-blockchain",
+ "ethrex-common",
+ "ethrex-crypto",
+ "ethrex-p2p",
+ "ethrex-rlp",
+ "ethrex-rpc",
+ "ethrex-storage",
+ "ethrex-trie",
+ "ethrex-vm",
+ "hex",
+ "libssz-merkle",
+ "prometheus",
+ "proptest",
+ "rayon",
+ "rocksdb",
+ "secp256k1 0.30.0",
+ "serde_json",
+ "sha3",
+ "snap",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-util",
+ "tracing",
 ]
 
 [[package]]
@@ -4535,7 +4569,7 @@ dependencies = [
 [[package]]
 name = "ethrexdb"
 version = "0.5.0"
-source = "git+https://github.com/lambdaclass/ethrexdb.git?rev=16fadb3c8d875b80984b015278b0b99d6e00079d#16fadb3c8d875b80984b015278b0b99d6e00079d"
+source = "git+https://github.com/lambdaclass/ethrexdb.git?rev=22a10129393e7beddb01f1cd96871dc37805ea1c#22a10129393e7beddb01f1cd96871dc37805ea1c"
 dependencies = [
  "arc-swap",
  "bytes",
@@ -6529,6 +6563,7 @@ dependencies = [
  "libz-sys",
  "lz4-sys",
  "pkg-config",
+ "zstd-sys",
 ]
 
 [[package]]
@@ -15322,4 +15357,14 @@ dependencies = [
  "crc32fast",
  "log",
  "simd-adler32",
+]
+
+[[package]]
+name = "zstd-sys"
+version = "2.2.0+zstd.1.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c3f4089cda6dda4dc43c43dd9f8964140064fd2f752f3da46c3a483c3c175160"
+dependencies = [
+ "cc",
+ "pkg-config",
 ]

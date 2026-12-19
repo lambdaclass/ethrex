@@ -15,8 +15,9 @@ use tracing::debug;
 
 use crate::{
     RpcApiContext, RpcErr, RpcHandler,
-    debug::execution_witness_by_hash::execute_from_a_validated_ancestor, response::RpcOutput,
-    rpc::RawRpcHandler, types::block_identifier::BlockIdentifier,
+    debug::execution_witness_by_hash::execute_from_a_validated_ancestor,
+    eth::block::ensure_history_retained, response::RpcOutput, rpc::RawRpcHandler,
+    types::block_identifier::BlockIdentifier,
 };
 
 /// Witness builds that may run at once. Each re-executes a block and replays its reads
@@ -208,6 +209,10 @@ impl ExecutionWitnessRequest {
                 .map(RpcOutput::Raw);
         }
 
+        // A multi-block range starting at genesis (0..=N, N >= 1) must still check retention at
+        // block 1 because block 0 is exempt from EIP-4444 history pruning.
+        ensure_history_retained(&context.storage, from_block_number.max(1)).await?;
+
         // A range replays each block on the state the previous one left, storing that state as
         // it goes (see `Blockchain::generate_witness_for_blocks`), off the async workers. Its
         // blocks are read there too, once a permit is held, so requests waiting for one hold
@@ -337,7 +342,7 @@ async fn read_or_build_witness(
     let hash = publisher.block_hash();
     let storage = context.storage.clone();
     // Store reads, the header's included, run off the async workers.
-    let (validated, persisted) = tokio::task::spawn_blocking(move || {
+    let (resolved_number, validated, persisted) = tokio::task::spawn_blocking(move || {
         let (number, validated) = match number {
             Some(number) => (number, true),
             None => {
@@ -354,7 +359,7 @@ async fn read_or_build_witness(
         } else {
             None
         };
-        Ok::<_, RpcErr>((validated, persisted))
+        Ok::<_, RpcErr>((number, validated, persisted))
     })
     .await
     .map_err(|e| RpcErr::Internal(format!("Execution witness read failed: {e}")))??;
@@ -362,6 +367,7 @@ async fn read_or_build_witness(
         publisher.publish(json.clone());
         return Ok(json);
     }
+    ensure_history_retained(&context.storage, resolved_number).await?;
 
     let mut permit = build_permit().await?;
     if !validated {

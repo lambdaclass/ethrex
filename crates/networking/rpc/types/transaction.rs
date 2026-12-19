@@ -84,7 +84,14 @@ impl RpcTransaction {
         block_hash: Option<BlockHash>,
         transaction_index: Option<usize>,
     ) -> Result<Self, RpcErr> {
-        let from = tx.sender(&NativeCrypto)?;
+        let from = if block_hash.is_some() {
+            // A transaction already in a block passed that block's signature rules; one from
+            // Frontier may carry a high `s` that later rules reject.
+            tx.sender(&NativeCrypto)
+                .or_else(|_| tx.sender_allowing_high_s(&NativeCrypto))?
+        } else {
+            tx.sender(&NativeCrypto)?
+        };
         let hash = tx.hash(&NativeCrypto);
         let transaction_index = transaction_index.map(|n| n as u64);
         Ok(RpcTransaction {

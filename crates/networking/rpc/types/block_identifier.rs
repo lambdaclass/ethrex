@@ -181,11 +181,33 @@ impl BlockIdentifier {
         Ok(BlockIdentifier::Number(block_number))
     }
 
+    /// [`Self::resolve_block_number`] for a read of the block's state. `earliest` names the
+    /// oldest block whose state the node serves, the archive's oldest when it keeps one,
+    /// rather than the oldest block whose body it keeps: a node that executed every block but
+    /// keeps bodies only from the first proof-of-stake block on serves state from genesis.
+    pub async fn resolve_state_block_number(
+        &self,
+        storage: &Store,
+    ) -> Result<Option<BlockNumber>, StoreError> {
+        match self.oldest_archived_state(storage)? {
+            Some(oldest) => Ok(Some(oldest)),
+            None => self.resolve_block_number(storage).await,
+        }
+    }
+
+    /// The archive's oldest block when `self` is `earliest` and the node keeps one.
+    fn oldest_archived_state(&self, storage: &Store) -> Result<Option<BlockNumber>, StoreError> {
+        if *self != BlockIdentifier::Tag(BlockTag::Earliest) {
+            return Ok(None);
+        }
+        Ok(storage.archive_state_bounds()?.map(|(oldest, _)| oldest))
+    }
+
     pub async fn resolve_block_header(
         &self,
         storage: &Store,
     ) -> Result<Option<BlockHeader>, StoreError> {
-        match self.resolve_block_number(storage).await? {
+        match self.resolve_state_block_number(storage).await? {
             Some(block_number) => storage.get_block_header(block_number),
             _ => Ok(None),
         }
@@ -225,7 +247,8 @@ impl BlockIdentifierOrHash {
     /// [`Self::resolve_block_header_arc`], read on the calling thread, which may wait for the
     /// database or for a forkchoice update being committed. The number a tag stands for and the
     /// header at that number are read as of one forkchoice update, so a reorg between the two
-    /// cannot give a block the tag never stood for.
+    /// cannot give a block the tag never stood for. `earliest` names the oldest block whose state
+    /// the node serves (see [`BlockIdentifier::resolve_state_block_number`]).
     pub fn resolve_block_header_sync(
         &self,
         storage: &Store,
@@ -239,9 +262,16 @@ impl BlockIdentifierOrHash {
                 storage.get_block_header(*number)?
             }
             BlockIdentifierOrHash::Identifier(tag) => {
-                storage.read_canonical_sync(|| match tag.resolve_block_number_sync(storage)? {
-                    Some(number) => storage.get_block_header(number),
-                    None => Ok(None),
+                let archived = tag.oldest_archived_state(storage)?;
+                storage.read_canonical_sync(|| {
+                    let number = match archived {
+                        Some(oldest) => Some(oldest),
+                        None => tag.resolve_block_number_sync(storage)?,
+                    };
+                    match number {
+                        Some(number) => storage.get_block_header(number),
+                        None => Ok(None),
+                    }
                 })?
             }
         };

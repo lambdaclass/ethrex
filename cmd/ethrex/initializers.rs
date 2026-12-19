@@ -8,7 +8,7 @@ use crate::{
 };
 use ethrex_blockchain::{Blockchain, BlockchainOptions, BlockchainType};
 use ethrex_common::fd_limit::raise_fd_limit;
-use ethrex_common::types::{BlockNumber, Genesis};
+use ethrex_common::types::{BlockHash, BlockNumber, Genesis};
 use ethrex_config::networks::Network;
 use ethrex_rpc::WebSocketConfig;
 
@@ -22,14 +22,14 @@ use ethrex_p2p::{
     network::{NetworkError, P2PContext},
     peer_handler::PeerHandler,
     peer_table::{PeerTable, PeerTableServer},
-    sync::{BackfillConfig, HistoryChain, SyncMode},
+    sync::{BackfillConfig, HistoryChain, HistoryFiles, SyncMode},
     sync_manager::SyncManager,
     types::{LocalNode, NetworkConfig, Node, NodeError, NodeRecord, SharedLocalNode},
     utils::public_key_from_signing_key,
 };
 use ethrex_storage::{
-    DB_COMMIT_THRESHOLD, EngineType, Store, StoreConfig, error::StoreError, has_valid_db,
-    read_chain_id_from_db,
+    DB_COMMIT_THRESHOLD, EngineType, RecordedChainHistory, Store, StoreConfig,
+    check_first_pos_block, error::StoreError, has_valid_db, read_chain_id_from_db,
 };
 use local_ip_address::{local_ip, local_ipv6};
 use rand::rngs::OsRng;
@@ -161,7 +161,8 @@ pub fn init_metrics(opts: &Options, network: &Network, tracker: TaskTracker) {
 
 /// Interval between RocksDB observability samples. 60 seconds keeps Grafana panels
 /// responsive while reducing periodic RocksDB sample frequency by 4x compared to 15s.
-const DB_METRICS_SAMPLE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+pub(crate) const DB_METRICS_SAMPLE_INTERVAL: std::time::Duration =
+    std::time::Duration::from_secs(60);
 
 /// Periodically computes the total on-disk size of `datadir` off the async runtime
 /// and publishes it to `METRICS_PROCESS` (`datadir_size_bytes`).
@@ -493,6 +494,7 @@ pub async fn init_rpc_api(
         tracker,
         log_filter_handler,
         None,
+        None,
     )
     .await?
     .0
@@ -511,6 +513,7 @@ async fn init_rpc_api_with_prebound(
     tracker: TaskTracker,
     log_filter_handler: Option<reload::Handle<EnvFilter, Registry>>,
     prebound: Option<ethrex_rpc::PreboundRpcListeners>,
+    history: Option<HistoryFiles>,
 ) -> eyre::Result<(ethrex_rpc::AuthRpcShutdownHandle, SocketAddr)> {
     if !is_memory_datadir(datadir) {
         init_datadir(datadir);
@@ -524,23 +527,27 @@ async fn init_rpc_api_with_prebound(
 
     // Historical-chain backfill is opt-in via `--history.chain`; it is
     // meaningless in dev mode (single-node chain, full state from genesis), so
-    // force it off there like syncmode.
-    if !opts.dev && opts.history_chain == HistoryChain::Off && opts.history_transactions != 0 {
+    // force it off there like syncmode. A full sync keeping post-Merge history
+    // executes every block from genesis and has nothing to backfill either.
+    let backfill_mode = if opts.dev
+        || (opts.syncmode == SyncMode::Full && store.recorded_chain_history()?.is_some())
+    {
+        HistoryChain::Off
+    } else {
+        opts.history_chain.clone()
+    };
+    if !opts.dev && backfill_mode == HistoryChain::Off && opts.history_transactions != 0 {
         warn!(
-            "--history.transactions has no effect with --history.chain off: no backfill runs, so there is nothing to bound"
+            "--history.transactions has no effect without a backfill: none runs with --history.chain off, nor with --syncmode full on a database that keeps block payloads only from the first proof-of-stake block on, so there is nothing to bound"
         );
     }
     let backfill_config = BackfillConfig {
-        mode: if opts.dev {
-            HistoryChain::Off
-        } else {
-            opts.history_chain.clone()
-        },
+        mode: backfill_mode,
         tx_index_horizon: opts.history_transactions,
     };
 
     // Create SyncManager
-    let syncer = SyncManager::new_with_snap_version(
+    let syncer = SyncManager::new_with_snap_version_and_history(
         peer_handler.clone(),
         syncmode,
         opts.snap_version,
@@ -550,6 +557,7 @@ async fn init_rpc_api_with_prebound(
         datadir.to_path_buf(),
         backfill_config,
         tracker.clone(),
+        history,
     )
     .await;
 
@@ -1758,6 +1766,30 @@ async fn set_sync_block(store: &Store) {
     }
 }
 
+/// The local history files `--history.era-dir` names, for full sync to execute blocks from;
+/// `None` without the flag.
+#[cfg_attr(not(feature = "archive"), expect(unused_variables))]
+fn open_history_files(opts: &Options, network: &Network) -> eyre::Result<Option<HistoryFiles>> {
+    let Some(dir) = &opts.history_era_dir else {
+        return Ok(None);
+    };
+    // `--dev` always runs full sync, whatever `--syncmode` says.
+    if !opts.dev && opts.syncmode != SyncMode::Full {
+        return Err(eyre::eyre!(
+            "--history.era-dir requires --syncmode full: snap sync downloads the state at a \
+             recent block and does not execute the blocks before it"
+        ));
+    }
+    #[cfg(feature = "archive")]
+    return crate::archive::open_history_files(dir, opts.history_accumulators.as_deref(), network)
+        .map(Some);
+    #[cfg(not(feature = "archive"))]
+    Err(eyre::eyre!(
+        "--history.era-dir is not available in this binary: reading era1 files needs ethrex \
+         built with the `archive` feature"
+    ))
+}
+
 #[allow(clippy::type_complexity)]
 pub async fn init_l1(
     opts: Options,
@@ -1774,6 +1806,8 @@ pub async fn init_l1(
     P2PContext,
 )> {
     let network = get_network(&opts);
+    // Refused before the database is touched when the files cannot be used.
+    let history = open_history_files(&opts, &network)?;
     // Validate genesis ONCE up front and derive `datadir` strictly from that validated genesis so
     // a transient read/decode failure on a custom `--network <path>` can never collapse
     // `datadir_suffix()` to `None`.
@@ -1879,10 +1913,36 @@ pub async fn init_l1(
         opts.dev,
         &opts.self_heal_config,
     )?;
+    let archive_present_on_disk = !is_memory_datadir(&datadir) && datadir.join("archive").exists();
+    let archive_protected = opts.archive || archive_present_on_disk;
     let requested_backend = storage_policy.backend;
     let requested_epoch = storage_policy.data_epoch.clone();
-    let auto_reset_on_mismatch = storage_policy.auto_reset_on_mismatch;
-    let auto_reset_on_corrupt = storage_policy.auto_reset_on_corrupt;
+    let auto_reset_on_mismatch = if archive_protected {
+        if storage_policy.auto_reset_on_mismatch {
+            warn!(
+                datadir = %datadir.display(),
+                archive_flag = opts.archive,
+                archive_dir_exists = archive_present_on_disk,
+                "Disabling automatic mismatch reset because archive storage is attached or present on disk"
+            );
+        }
+        false
+    } else {
+        storage_policy.auto_reset_on_mismatch
+    };
+    let auto_reset_on_corrupt = if archive_protected {
+        if storage_policy.auto_reset_on_corrupt {
+            warn!(
+                datadir = %datadir.display(),
+                archive_flag = opts.archive,
+                archive_dir_exists = archive_present_on_disk,
+                "Disabling automatic corruption reset because archive storage is attached or present on disk"
+            );
+        }
+        false
+    } else {
+        storage_policy.auto_reset_on_corrupt
+    };
     let max_boot_failures = storage_policy.max_boot_failures;
     let expected_identity = crate::labs_self_heal::ExpectedDbIdentity {
         chain_id: genesis.config.chain_id,
@@ -2104,10 +2164,17 @@ pub async fn init_l1(
         return Err(StoreError::IncompatibleChainConfig.into());
     }
 
+    // Kept for the archive metrics collector below.
+    #[cfg(feature = "archive")]
+    let archive = crate::archive::open_archive(&opts, &datadir, requested_backend)?;
     // An explicit size skips memory detection entirely; the default path runs
     // it once and logs the derivation.
     let store_config = StoreConfig {
         code_cache_size: opts.code_cache_size,
+        #[cfg(feature = "archive")]
+        archive: archive
+            .clone()
+            .map(|archive| archive as Arc<dyn ethrex_storage::ArchiveBackend>),
         ethrexdb: opts.ethrexdb_config.clone(),
         ..opts
             .rocksdb_block_cache_size
@@ -2182,6 +2249,16 @@ pub async fn init_l1(
         }
         Err(error) => return Err(eyre::eyre!("Failed to create Store: {error}")),
     };
+
+    if let Some((pivot_number, pivot_hash, pivot_state_root)) = store.pending_backfill_join()? {
+        return Err(eyre::eyre!(
+            "The database at {} has an interrupted archive backfill join targeting pivot block \
+             {pivot_number} ({pivot_hash:#x}, state_root {pivot_state_root:#x}). Refusing live \
+             node startup so partial history cannot be exposed; re-run `ethrex archive \
+             backfill-join` to resume and complete the join cleanly.",
+            datadir.display()
+        ));
+    }
 
     // Validate cross-DB genesis compatibility BEFORE stamping validated metadata or evaluating
     // the crash-loop circuit breaker so a protected genesis mismatch can NEVER poison metadata
@@ -2335,6 +2412,13 @@ pub async fn init_l1(
         return Err(report);
     }
 
+    apply_chain_history_retention(&store, &opts).await?;
+
+    #[cfg(feature = "archive")]
+    if store.has_archive() {
+        crate::archive::wait_for_flat_key_values(&store, opts.syncmode != SyncMode::Full).await?;
+    }
+
     let reconcile_started = std::time::Instant::now();
     if let Err(err) =
         regenerate_head_state_with_recovery_status(&store, &blockchain, snap_recovery_in_progress)
@@ -2350,6 +2434,12 @@ pub async fn init_l1(
             crate::labs_self_heal::restore_boot_failure_state(lock, &prior_boot_state);
         }
         return Err(err);
+    }
+    if !opts.dev
+        && let Some(RecordedChainHistory::PostMerge { first_pos_block }) =
+            store.recorded_chain_history()?
+    {
+        check_recorded_first_pos_block(&store, first_pos_block)?;
     }
     let reconcile_duration_ms = reconcile_started.elapsed().as_millis() as u64;
     let canonical_head = store.get_latest_block_number().unwrap_or(0);
@@ -2479,6 +2569,7 @@ pub async fn init_l1(
         tracker.clone(),
         log_filter_handler,
         prebound_rpc,
+        history,
     )
     .await?;
 
@@ -2486,6 +2577,15 @@ pub async fn init_l1(
         init_metrics(&opts, &network, tracker.clone());
         spawn_rocksdb_metrics_collector(store.clone(), &tracker, cancel_token.clone());
         spawn_datadir_size_collector(datadir.clone(), &tracker, cancel_token.clone());
+        #[cfg(feature = "archive")]
+        if let Some(archive) = &archive {
+            crate::archive::spawn_archive_metrics_collector(
+                archive.clone(),
+                store.clone(),
+                &tracker,
+                cancel_token.clone(),
+            );
+        }
     }
 
     if opts.dev {
@@ -3083,9 +3183,9 @@ async fn regenerate_head_state_inner(
         );
     }
 
-    match store.highest_state_history_block_number() {
-        Ok(Some(journaled))
-            if journaled > head_block_number && !rewound_on_purpose && deep_reorg.is_none() =>
+    match newest_committed_block(store) {
+        Ok(Some((committed, _)))
+            if committed > head_block_number && !rewound_on_purpose && deep_reorg.is_none() =>
         {
             match adopt_committed_head_above(store, head_block_number).await {
                 Ok(true) => return Ok(()),
@@ -3098,7 +3198,7 @@ async fn regenerate_head_state_inner(
             }
         }
         Ok(_) => {}
-        Err(err) => warn!("Could not read the trie-commit journal: {err}"),
+        Err(err) => warn!("Could not read the newest committed block: {err}"),
     }
 
     let mut current_last_header = last_header;
@@ -3236,29 +3336,27 @@ async fn regenerate_head_state_inner(
 /// Returns whether a head was adopted; `false` leaves the database untouched and
 /// the caller reports it as unrecoverable.
 async fn adopt_committed_head_above(store: &Store, head_number: BlockNumber) -> eyre::Result<bool> {
-    let Some(committed) = store.highest_state_history_block_number()? else {
-        debug!("Interrupted-batch recovery: STATE_HISTORY is empty");
+    let Some((committed, committed_hash)) = newest_committed_block(store)? else {
+        debug!(
+            "Interrupted-batch recovery: no commit recorded (no disk edge, empty STATE_HISTORY)"
+        );
         return Ok(false);
     };
     if committed <= head_number {
         debug!(
-            "Interrupted-batch recovery: newest journaled block {committed} is not above head {head_number}"
+            "Interrupted-batch recovery: newest committed block {committed} is not above head {head_number}"
         );
         return Ok(false);
     }
-    let Some(committed_hash) = store.get_state_history_block_hash(committed)? else {
-        debug!("Interrupted-batch recovery: journal entry {committed} vanished while reading it");
-        return Ok(false);
-    };
     let Some(committed_header) = store.get_block_header_by_hash(committed_hash)? else {
         debug!(
-            "Interrupted-batch recovery: header {committed_hash:?} of journaled block {committed} is not on disk"
+            "Interrupted-batch recovery: header {committed_hash:?} of committed block {committed} is not on disk"
         );
         return Ok(false);
     };
     if !store.has_state_root(committed_header.state_root)? {
         debug!(
-            "Interrupted-batch recovery: state root of journaled block {committed} is not on disk"
+            "Interrupted-batch recovery: state root of committed block {committed} is not on disk"
         );
         return Ok(false);
     }
@@ -3319,6 +3417,137 @@ async fn adopt_committed_head_above(store: &Store, head_number: BlockNumber) -> 
          {head_number} to {committed}, whose state is the one on disk"
     );
     Ok(true)
+}
+
+async fn apply_chain_history_retention(store: &Store, opts: &Options) -> eyre::Result<()> {
+    if opts.dev {
+        return Ok(());
+    }
+    let recorded = store.recorded_chain_history()?;
+    match (&opts.history_chain, recorded) {
+        (HistoryChain::PostMerge, None) if opts.syncmode == SyncMode::Full => {
+            if holds_blocks_above_genesis(store)? {
+                return Err(eyre::eyre!(
+                    "--history.chain postmerge with --syncmode full can only set up a new database: \
+                     this one already holds blocks above genesis, synced with every payload kept or \
+                     with snap sync, and it would no longer hold what it claims to. Drop the flag to \
+                     keep using it, or start from an empty datadir."
+                ));
+            }
+            store.request_post_merge_retention().await?;
+            info!(
+                "Keeping block bodies, receipts and transaction indices from the first proof-of-stake block on; every block is executed from genesis"
+            );
+        }
+        (asked, Some(RecordedChainHistory::PostMerge { first_pos_block }))
+            if match asked {
+                HistoryChain::All => first_pos_block > 1,
+                HistoryChain::Block(floor) => (*floor).max(1) < first_pos_block,
+                HistoryChain::Off | HistoryChain::PostMerge => false,
+            } =>
+        {
+            return Err(eyre::eyre!(
+                "--history.chain asks for block payloads this database does not keep: it keeps \
+                 them only from block {first_pos_block}, the first proof-of-stake block, on. Drop \
+                 the flag to keep using it, or start from an empty datadir."
+            ));
+        }
+        (HistoryChain::All, Some(RecordedChainHistory::PostMergePending)) => {
+            store.drop_pending_post_merge_retention().await?;
+            info!("Keeping every block's payload, as --history.chain all asks");
+        }
+        (HistoryChain::Block(floor), Some(RecordedChainHistory::PostMergePending)) => {
+            return Err(eyre::eyre!(
+                "--history.chain {floor} asks for block payloads from block {floor} on, but \
+                 this database keeps them only from the first proof-of-stake block on, which \
+                 full sync has not found yet and may come after block {floor}. Use \
+                 --history.chain all to keep every block's payload, drop the flag to keep \
+                 using the database as it is, or start from an empty datadir."
+            ));
+        }
+        (_, Some(RecordedChainHistory::PostMerge { first_pos_block })) => {
+            check_recorded_first_pos_block(store, first_pos_block)?;
+            info!(
+                first_pos_block,
+                "The database keeps block payloads from the first proof-of-stake block on"
+            );
+        }
+        (_, Some(RecordedChainHistory::PostMergePending)) => info!(
+            "The database keeps block payloads from the first proof-of-stake block on, once full sync finds it"
+        ),
+        (_, Some(RecordedChainHistory::PostMergeDeclined { first_pos_block })) => info!(
+            first_pos_block,
+            "The database keeps every block's payload: it held blocks from before the first proof-of-stake block when the chain reached it"
+        ),
+        (_, None) => {}
+    }
+    Ok(())
+}
+
+pub async fn recover_head_state(
+    store: &Store,
+    blockchain: &Arc<Blockchain>,
+    opts: &Options,
+) -> eyre::Result<()> {
+    regenerate_head_state(store, blockchain).await?;
+    if !opts.dev
+        && let Some(RecordedChainHistory::PostMerge { first_pos_block }) =
+            store.recorded_chain_history()?
+    {
+        check_recorded_first_pos_block(store, first_pos_block)?;
+    }
+    Ok(())
+}
+
+fn holds_blocks_above_genesis(store: &Store) -> eyre::Result<bool> {
+    Ok(store.get_latest_block_number()? > 0
+        || newest_committed_block(store)?.is_some_and(|(number, _)| number > 0)
+        || store.holds_payload_above_genesis()?)
+}
+
+fn check_recorded_first_pos_block(store: &Store, first_pos_block: BlockNumber) -> eyre::Result<()> {
+    if first_pos_block <= 1 {
+        return Ok(());
+    }
+    let header = |number| {
+        store
+            .get_block_header(number)?
+            .ok_or_else(|| eyre::eyre!("the header of canonical block {number} is missing"))
+    };
+    let head = store.get_latest_block_number()?;
+    if head < first_pos_block {
+        if header(head)?.difficulty.is_zero() {
+            return Err(eyre::eyre!(
+                "the database recorded block {first_pos_block} as its first proof-of-stake \
+                 block, and keeps block payloads only from it on, but its head, block {head}, \
+                 is already proof-of-stake. Start from an empty datadir."
+            ));
+        }
+        return Ok(());
+    }
+    check_first_pos_block(&header(first_pos_block - 1)?, &header(first_pos_block)?).map_err(
+        |reason| {
+            eyre::eyre!(
+                "the database recorded block {first_pos_block} as its first proof-of-stake \
+                 block, and kept block payloads only from it on, but its chain does not turn \
+                 there: {reason}. Start from an empty datadir."
+            )
+        },
+    )
+}
+
+fn newest_committed_block(store: &Store) -> Result<Option<(BlockNumber, BlockHash)>, StoreError> {
+    let journaled = match store.highest_state_history_block_number()? {
+        Some(number) => store
+            .get_state_history_block_hash(number)?
+            .map(|hash| (number, hash)),
+        None => None,
+    };
+    let edge = store.disk_edge_block_and_hash()?;
+    Ok(journaled
+        .into_iter()
+        .chain(edge)
+        .max_by_key(|(number, _)| *number))
 }
 
 #[cfg(test)]

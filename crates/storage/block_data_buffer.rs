@@ -96,6 +96,11 @@ pub struct BlockDataBuffer {
     unflushed: VecDeque<BlockHash>,
     /// Highest block number whose data is durably on disk.
     flushed_upto: BlockNumber,
+    /// Settles which retention a flush writes its blocks under: a flush holds it shared from
+    /// reading the database's chain history retention until its write lands, and naming the
+    /// retention's first proof-of-stake block holds it alone (see
+    /// [`Self::retention_lock`]).
+    retention: Arc<std::sync::RwLock<()>>,
 }
 
 impl Default for BlockDataBuffer {
@@ -113,6 +118,7 @@ impl BlockDataBuffer {
             codes: SeededHashMap::default(),
             unflushed: VecDeque::new(),
             flushed_upto: 0,
+            retention: Arc::new(std::sync::RwLock::new(())),
         }
     }
 
@@ -253,6 +259,21 @@ impl BlockDataBuffer {
     /// re-anchoring so a subsequent flush never rewrites a stale pre-rewind height back to disk).
     pub fn reset_flushed_upto(&mut self, n: BlockNumber) {
         self.flushed_upto = n;
+    }
+
+    /// The lock that keeps the retention a flush read in force until its write lands. A flush
+    /// reads the retention, encodes its blocks for it and commits them; a retention recorded
+    /// in between would leave blocks written for the old one, such as payloads kept for good
+    /// below the first proof-of-stake block, that nothing deletes later. Flushes hold it
+    /// shared, so they do not wait on one another; recording a retention holds it alone.
+    /// Held apart from the buffer's own lock, which a flush takes again to evict.
+    pub fn retention_lock(&self) -> Arc<std::sync::RwLock<()>> {
+        self.retention.clone()
+    }
+
+    /// Number of buffered blocks currently waiting to be flushed to disk.
+    pub fn unflushed_len(&self) -> usize {
+        self.unflushed.len()
     }
 
     /// All unflushed blocks, ascending by number (deterministic flush order).

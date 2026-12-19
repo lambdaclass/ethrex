@@ -4,7 +4,7 @@ set -euo pipefail
 # Planted-bug mutation gate ("tests that test the tests").
 #
 # Runs 9 passing controls in an isolated temporary workspace first (verifying exact
-# executed test names, counts, and anchored TLC state counts!), then injects 31
+# executed test names, counts, and anchored TLC state counts!), then injects 34
 # controlled regressions inside fresh isolated temporary copies (NEVER modifying
 # the real working tree, symlinking `.git`, or touching an inherited caller
 # `CARGO_TARGET_DIR` root) and asserts that every mutant is KILLED by the exact
@@ -28,7 +28,7 @@ set -euo pipefail
 #     Control 9: guest_stateless_and_consensus_math arithmetic oracle + witness attacks +
 #                blob base fee past 256 bits (exact 3 named tests passed)
 #
-#   Mutants (31 total: 28 Rust + 3 TLC):
+#   Mutants (34 total: 31 Rust + 3 TLC):
 #     Mutant 1a (drift_guard ordering): Swap `set_latest_valid_ancestor` /
 #         `add_bad_block` inside `classify_execution`'s `InvalidBlock` arm.
 #     Mutant 1b (drift_guard control-flow): Wrap `pending_trie_roots.clear` inside
@@ -1308,6 +1308,110 @@ assert_cargo_killed \
         -- --exact fork_choice::fork_choice_soundness_tests::branch_replay_rejects_a_finalized_block_stored_on_another_branch_during_the_replay
 
 # ---------------------------------------------------------------------------
+# Mutant 5a: EthrexDB checkpoint seals its superblock without the archive pre-commit
+# ---------------------------------------------------------------------------
+M5A="$TMP_ROOT/m5a"
+setup_isolated_repo "$M5A"
+materialize_crate_file "$M5A" "storage/backend/ethrexdb_hybrid.rs"
+
+python3 - "$M5A/crates/storage/backend/ethrexdb_hybrid.rs" <<'PY'
+import sys
+p = sys.argv[1]
+src = open(p).read()
+old = """        let token = archive
+            .map(|hook| hook.before_superblock_seal(&seal))
+            .transpose()?;"""
+new = """        let token = archive.map(|_| crate::api::ArchiveSealToken::default());"""
+assert src.count(old) == 1, f"expected unique before_superblock_seal call in ethrexdb_hybrid.rs, found {src.count(old)}"
+open(p, "w").write(src.replace(old, new, 1))
+PY
+
+touch "$PLANTED_TARGET_DIR/.mutated-ethrex-storage"
+assert_cargo_killed \
+    "Mutant 5a (EthrexDB checkpoint seals its superblock without the archive pre-commit)" \
+    "archive_protocol_ordering_and_safety_anchors" \
+    "DRIFT DETECTED (MISSING ANCHOR)" \
+    "before_superblock_seal" \
+    cargo test --locked --manifest-path "$M5A/soundness/Cargo.toml" \
+        -p ethrex-soundness-drift-guard --test drift_guard \
+        -- --exact archive_protocol_ordering_and_safety_anchors
+
+# ---------------------------------------------------------------------------
+# Mutant 5b: Missing prefix boundary check in packed_history::delete_legacy_receipts_v2
+# ---------------------------------------------------------------------------
+M5B="$TMP_ROOT/m5b"
+setup_isolated_repo "$M5B"
+rm -rf \
+    "$PLANTED_TARGET_DIR/debug/.fingerprint/ethrex-storage-"* \
+    "$PLANTED_TARGET_DIR/debug/.fingerprint/ethrex-archive-"* \
+    "$PLANTED_TARGET_DIR/debug/deps/libethrex_storage"* \
+    "$PLANTED_TARGET_DIR/debug/deps/libethrex_archive"*
+materialize_crate_file "$M5B" "storage/packed_history.rs"
+
+python3 - "$M5B/crates/storage/packed_history.rs" <<'PY'
+import sys
+p = sys.argv[1]
+src = open(p).read()
+old = """    for result in read.prefix_iterator(RECEIPTS_V2, prefix)? {
+        let (key, _) = result?;
+        if !key.starts_with(prefix) {
+            break;
+        }
+        tx.delete(RECEIPTS_V2, &key)?;
+    }"""
+new = """    for result in read.prefix_iterator(RECEIPTS_V2, prefix)? {
+        let (key, _) = result?;
+        tx.delete(RECEIPTS_V2, &key)?;
+    }"""
+assert src.count(old) == 1, f"expected unique delete_legacy_receipts_v2 prefix guard, found {src.count(old)}"
+open(p, "w").write(src.replace(old, new, 1))
+PY
+
+touch "$PLANTED_TARGET_DIR/.mutated-ethrex-storage"
+assert_cargo_killed \
+    "Mutant 5b (Missing prefix guard in packed_history::delete_legacy_receipts_v2)" \
+    "archive_packed_history_vs_legacy_and_mutations_equiv" \
+    "adjacent higher-hash legacy RECEIPTS_V2 sibling MUST NOT be deleted" \
+    "" \
+    cargo test --locked --manifest-path "$M5B/soundness/Cargo.toml" \
+        -p ethrex-soundness-archive-equiv --test archive_equiv \
+        -- --exact archive_packed_history_vs_legacy_and_mutations_equiv
+
+# ---------------------------------------------------------------------------
+# Mutant 5c: Missing pruned-block stop guard in RLPx fetch_receipts_bounded_sync
+# ---------------------------------------------------------------------------
+M5C="$TMP_ROOT/m5c"
+setup_isolated_repo "$M5C"
+rm -rf \
+    "$PLANTED_TARGET_DIR/debug/.fingerprint/ethrex-p2p-"* \
+    "$PLANTED_TARGET_DIR/debug/deps/libethrex_p2p"*
+materialize_crate_file "$M5C" "networking/p2p/rlpx/connection/server.rs"
+
+python3 - "$M5C/crates/networking/p2p/rlpx/connection/server.rs" <<'PY'
+import sys
+p = sys.argv[1]
+src = open(p).read()
+old = """        if block_receipts.is_empty()
+            && payload_pruned_sync(storage, *hash).map_err(BlockingRunError::Work)?
+        {
+            break;
+        }"""
+new = """        let _ = payload_pruned_sync(storage, *hash);"""
+assert src.count(old) == 1, f"expected unique payload_pruned_sync guard in fetch_receipts_bounded_sync, found {src.count(old)}"
+open(p, "w").write(src.replace(old, new, 1))
+PY
+
+touch "$PLANTED_TARGET_DIR/.mutated-ethrex-p2p"
+assert_cargo_killed \
+    "Mutant 5c (Missing pruned-block stop guard in RLPx fetch_receipts_bounded_sync)" \
+    "archive_post_merge_retention_and_rlpx_pruned_boundary_equiv" \
+    "eth/68 receipts must stop before pruned block 2" \
+    "" \
+    cargo test --locked --manifest-path "$M5C/soundness/Cargo.toml" \
+        -p ethrex-soundness-archive-equiv --test archive_equiv \
+        -- --exact archive_post_merge_retention_and_rlpx_pruned_boundary_equiv
+
+# ---------------------------------------------------------------------------
 # Mutant 7: System-call Environment without the header slot number (EIP-7843). Only the
 # slot_number field changes; the other fields of the Environment keep their values.
 # ---------------------------------------------------------------------------
@@ -1524,7 +1628,7 @@ assert_cargo_killed \
         -- --exact "$BLOB_BASE_FEE_TEST"
 
 if [[ "$TLC_MUTANTS_RUN" == "1" ]]; then
-    echo "=== ALL 31 PLANTED MUTANTS KILLED (incl. closure control-flow, precedence, epoch-only + saturation-only fills, split overlays, recovery head + watermark rewrite, real upstream bugs P0.C6/P0.C7/P0.C8/P0.C9/P0.C10, EIP-6110 deposit word bounds, replayed-chain finality, system-call SLOTNUM, gas limit bounds, access list item count, guest witness headers, EIP-7918 reserve price, blob base fee past 256 bits, TLC safety & isolated fairness)! Working tree untouched. ==="
+    echo "=== ALL 34 PLANTED MUTANTS KILLED (incl. EIP-6110 deposit word bounds, replayed-chain finality, system-call SLOTNUM, gas limit bounds, access list item count, guest witness headers, EIP-7918 reserve price, blob base fee past 256 bits, archive 3-DB ordering, packed-history prefix isolation, RLPx pruned stop, closure control-flow, precedence, epoch/saturation fills, split overlays, recovery head + watermark rewrite, real upstream bugs, TLC safety & isolated fairness)! Working tree untouched. ==="
 else
-    echo "=== 28/28 RUST PLANTED MUTANTS KILLED (3 TLC mutants skipped; set REQUIRE_TLC=1 to require TLC). Working tree untouched. ==="
+    echo "=== 31/31 RUST PLANTED MUTANTS KILLED (3 TLC mutants skipped; set REQUIRE_TLC=1 to require TLC). Working tree untouched. ==="
 fi

@@ -30,6 +30,8 @@ pub use backfill::{
 #[cfg(feature = "test-utils")]
 pub use full::{first_resume_point_in_batch, is_resume_point};
 
+pub use full::HistoryFiles;
+
 /// Re-exported for the sync manager's pre-cycle heal wait and for integration tests.
 pub use full::sync_head_executed;
 pub(crate) use full::sync_head_executed_verified;
@@ -38,7 +40,7 @@ use crate::metrics::METRICS;
 use crate::peer_handler::{BlockRequestOrder, HeaderFetchOutcome, PeerHandler, PeerHandlerError};
 use crate::snap::constants::{EXECUTE_BATCH_SIZE_DEFAULT, MIN_FULL_BLOCKS};
 use crate::utils::delete_leaves_folder_cancellable;
-use ethrex_blockchain::{Blockchain, error::ChainError};
+use ethrex_blockchain::{Blockchain, error::ChainError, history::HistoryError};
 use ethrex_common::{
     H256,
     types::{BlockHeader, BlockNumber},
@@ -286,6 +288,7 @@ pub struct Syncer {
     /// used during the syncing process
     datadir: PathBuf,
     diagnostics: Arc<tokio::sync::RwLock<SyncDiagnostics>>,
+    history: Option<HistoryFiles>,
 }
 
 impl Syncer {
@@ -300,6 +303,31 @@ impl Syncer {
         datadir: PathBuf,
         diagnostics: Arc<tokio::sync::RwLock<SyncDiagnostics>>,
     ) -> Self {
+        Self::new_with_history(
+            peers,
+            snap_enabled,
+            snap_permitted,
+            snap_version,
+            cancel_token,
+            blockchain,
+            datadir,
+            diagnostics,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_history(
+        peers: PeerHandler,
+        snap_enabled: Arc<AtomicBool>,
+        snap_permitted: bool,
+        snap_version: SnapVersion,
+        cancel_token: CancellationToken,
+        blockchain: Arc<Blockchain>,
+        datadir: PathBuf,
+        diagnostics: Arc<tokio::sync::RwLock<SyncDiagnostics>>,
+        history: Option<HistoryFiles>,
+    ) -> Self {
         Self {
             snap_enabled,
             snap_permitted,
@@ -310,6 +338,7 @@ impl Syncer {
             blockchain,
             datadir,
             diagnostics,
+            history,
         }
     }
 
@@ -473,6 +502,9 @@ impl Syncer {
                         break;
                     };
                     let sync_head_number = probed_header.number;
+                    crate::metrics::METRICS
+                        .sync_head_block
+                        .store(sync_head_number, Ordering::Relaxed);
                     probe = Some(probed_header);
                     if sync_head_number >= *MIN_FULL_BLOCKS {
                         break;
@@ -539,7 +571,7 @@ impl Syncer {
                         .store(false, Ordering::Release);
                     self.blockchain.set_state_sync_active(false);
                     self.blockchain.set_state_sync_needs_trie_nodes(false);
-                    return full::sync_cycle_full_with_target(
+                    return full::sync_cycle_full_with_target_and_history(
                         &mut self.peers,
                         self.blockchain.clone(),
                         self.cancel_token.clone(),
@@ -548,6 +580,7 @@ impl Syncer {
                         &self.diagnostics,
                         target,
                         false,
+                        self.history.as_ref(),
                     )
                     .await;
                 }
@@ -566,7 +599,7 @@ impl Syncer {
             self.run_snap_cycle(sync_head, store, target, None, false, probe)
                 .await
         } else {
-            let result = full::sync_cycle_full_with_target(
+            let result = full::sync_cycle_full_with_target_and_history(
                 &mut self.peers,
                 self.blockchain.clone(),
                 self.cancel_token.clone(),
@@ -575,6 +608,7 @@ impl Syncer {
                 &self.diagnostics,
                 target.clone(),
                 self.snap_permitted,
+                self.history.as_ref(),
             )
             .await;
             if !matches!(result, Err(SyncError::StateUnrecoverable)) {
@@ -1937,6 +1971,36 @@ pub enum SyncError {
     PeerTableError(#[from] ActorError),
     #[error("Missing fullsync batch")]
     MissingFullsyncBatch,
+    #[error("Local history files: {0}")]
+    History(#[from] HistoryError),
+    #[error(
+        "The local history files do not belong to the node's chain: at block {number} they lead to {in_files:?}, the chain to {in_chain:?}"
+    )]
+    HistoryMismatch {
+        number: BlockNumber,
+        in_files: H256,
+        in_chain: H256,
+    },
+    /// Nothing says the blocks of the local history files are the sync head's history: they
+    /// carry no trusted roots, and no peer served the headers from the sync head down to them.
+    #[error(
+        "The local history files hold blocks {first} to {last}, but no peer served the headers that lead from the sync head to them, so none was executed; with trusted accumulator roots they execute without those headers once the sync head's height is known"
+    )]
+    HistoryUnauthenticated {
+        first: BlockNumber,
+        last: BlockNumber,
+    },
+    /// The local history files carry trusted roots, but could run past the sync head: they do
+    /// not hold it, and neither a peer nor the consensus client told its height.
+    #[error(
+        "The local history files hold blocks {first} to {last} but not the sync head, whose height neither a peer nor the consensus client told, so none was executed"
+    )]
+    HistoryUnbounded {
+        first: BlockNumber,
+        last: BlockNumber,
+    },
+    #[error("Cannot locate the first proof-of-stake block: {0}")]
+    MergeBoundary(String),
     #[error("Snap error: {0}")]
     Snap(#[from] crate::snap::SnapError),
     /// The state root produced by BAL replay differs from the block header's state root.
@@ -1996,7 +2060,9 @@ impl SyncError {
             | SyncError::NoLatestCanonical
             | SyncError::MissingFullsyncBatch
             | SyncError::Snap(_)
-            | SyncError::FileSystem(_) => false,
+            | SyncError::FileSystem(_)
+            | SyncError::History(_)
+            | SyncError::HistoryMismatch { .. } => false,
             // A peer switch may resolve this (the BAL was wrong).
             SyncError::StateRootMismatch(_, _) => true,
             // Not raised by a sync cycle, which is what consults this. Recoverable all
@@ -2035,7 +2101,10 @@ impl SyncError {
             | SyncError::InvalidRangeReceived
             | SyncError::BlockNumber(_)
             | SyncError::NoBlocks
-            | SyncError::NoBlockHeaders => true,
+            | SyncError::NoBlockHeaders
+            | SyncError::HistoryUnauthenticated { .. }
+            | SyncError::HistoryUnbounded { .. }
+            | SyncError::MergeBoundary(_) => true,
             // `sync_cycle` escalates this to snap sync before it can reach the
             // classifier, so reaching here means the escalation itself failed to run.
             // Retry rather than exit: killing the process does not restore the missing

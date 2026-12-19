@@ -53,6 +53,39 @@ impl RpcHandler for CapabilitiesRequest {
             (disabled(), disabled(), disabled(), disabled())
         };
 
+        // With an archive, state is kept from its oldest block on and never deleted (proofs
+        // only when it keeps trie nodes), once the node can read its head's state: live, or
+        // from the archive when the disk has moved past the canonical head. Without an archive,
+        // or for proofs from an archive that keeps none, the live window below applies.
+        let archived = match storage.archive_state_bounds()? {
+            Some((oldest, proofs)) => {
+                let readable = holds_state(storage, &head)?
+                    || storage.has_historical_state_at(head_number, head.state_root)?;
+                let state = if readable {
+                    json!({
+                        "disabled": false,
+                        "oldestBlock": format!("{oldest:#x}"),
+                        "deleteStrategy": {"type": "archive"},
+                    })
+                } else {
+                    json!({"disabled": true})
+                };
+                Some((state, proofs))
+            }
+            None => None,
+        };
+        if let Some((state, true)) = &archived {
+            return Ok(json!({
+                "head": {"number": format!("{head_number:#x}"), "hash": head_hash},
+                "state": state,
+                "tx": tx,
+                "logs": logs,
+                "receipts": receipts,
+                "blocks": blocks,
+                "stateproofs": state,
+            }));
+        }
+
         // A block count: forkchoice keeps the state of the blocks down to `head - retention`
         // (on EthrexDB, durable checkpoints leave that many blocks unsealed).
         let retention = storage.reorg_retention()?;
@@ -62,13 +95,17 @@ impl RpcHandler for CapabilitiesRequest {
         })
         .await
         .map_err(|error| RpcErr::Internal(error.to_string()))??;
-        let state = match oldest_state {
+        let window = match oldest_state {
             Some(oldest) => json!({
                 "disabled": false,
                 "oldestBlock": format!("{oldest:#x}"),
                 "deleteStrategy": {"type": "window", "retentionBlocks": format!("{retention:#x}")},
             }),
             None => json!({"disabled": true}),
+        };
+        let state = match archived {
+            Some((state, _)) => state,
+            None => window.clone(),
         };
 
         Ok(json!({
@@ -78,7 +115,7 @@ impl RpcHandler for CapabilitiesRequest {
             "logs": logs,
             "receipts": receipts,
             "blocks": blocks,
-            "stateproofs": state,
+            "stateproofs": window,
         }))
     }
 }
@@ -210,6 +247,7 @@ mod tests {
         Receipt {
             tx_type: TxType::Legacy,
             succeeded: true,
+            post_state_root: None,
             cumulative_gas_used: 21_000,
             logs: vec![],
             payer: None,

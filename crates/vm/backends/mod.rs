@@ -198,6 +198,22 @@ impl Evm {
         )
     }
 
+    /// [`Self::execute_block`] for a block from before Byzantium, whose receipts carry
+    /// the state root after each transaction; see [`LEVM::execute_block_with_state_roots`].
+    pub fn execute_block_with_state_roots(
+        &mut self,
+        block: &Block,
+        state_root_after: &mut levm::StateRootAfter<'_>,
+    ) -> Result<(BlockExecutionResult, Option<BlockAccessList>), EvmError> {
+        LEVM::execute_block_with_state_roots(
+            block,
+            &mut self.db,
+            self.vm_type,
+            self.crypto.as_ref(),
+            state_root_after,
+        )
+    }
+
     #[instrument(
         level = "trace",
         name = "Block execution",
@@ -391,7 +407,7 @@ impl Evm {
         block_header: &BlockHeader,
     ) -> Result<(), EvmError> {
         let chain_config = self.db.store.get_chain_config()?;
-        let fork = chain_config.fork(block_header.timestamp);
+        let fork = chain_config.fork_for_header(block_header);
 
         // EIP-8141: the expiry verifier predeploy must exist from Hegota
         // activation onward. Idempotent install for the
@@ -421,7 +437,7 @@ impl Evm {
             .db
             .store
             .get_chain_config()?
-            .fork(block_header.timestamp);
+            .fork_for_header(block_header);
         if fork < Fork::Prague {
             return Ok(ParentHashWrite::NotDue);
         }
@@ -437,7 +453,7 @@ impl Evm {
             .db
             .store
             .get_chain_config()?
-            .fork(block_header.timestamp);
+            .fork_for_header(block_header);
         if fork >= Fork::Prague {
             LEVM::process_block_hash_history(
                 block_header,
