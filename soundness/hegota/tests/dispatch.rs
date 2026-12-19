@@ -477,7 +477,7 @@ fn check_sequence(sequence: &[Step], late_payment: bool, sponsor_pays: bool) -> 
         let failed = batch.clone().any(|i| sequence[i].body != Body::Writes);
         let mut slot_set_in_batch = slot_set;
         let mut skipping = false;
-        for i in batch.clone() {
+        for i in batch {
             let receipt = receipts[i];
             if skipping {
                 assert_eq!(receipt, (2, 0, 0, 0), "SM-001 a skipped frame ran");

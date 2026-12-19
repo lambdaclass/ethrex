@@ -117,7 +117,7 @@ fn calldata_floor_discounts_only_protocol_verifier_proofs() {
     // A claim that does not decode has no proof bytes.
     full.push(Frame {
         data: Bytes::from(vec![64u8, 64, 0x01, 0x02]),
-        ..secp.clone()
+        ..secp
     });
     for frame in &full {
         assert_eq!(
