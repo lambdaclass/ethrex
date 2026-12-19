@@ -6,9 +6,10 @@
 
 | EIP | Specification changes followed | ethrex behavior |
 |---|---|---|
-| EIP-8141 | [EIPs#12932](https://github.com/ethereum/EIPs/pull/12932), [EIPs#12954](https://github.com/ethereum/EIPs/pull/12954), [EIPs#12958](https://github.com/ethereum/EIPs/pull/12958), [EIPs#12946](https://github.com/ethereum/EIPs/pull/12946), [EIPs#12951](https://github.com/ethereum/EIPs/pull/12951), [EIPs#12776](https://github.com/ethereum/EIPs/pull/12776), [EIPs#12975](https://github.com/ethereum/EIPs/pull/12975); EELS [#4209](https://github.com/ethereum/execution-specs/pull/4209), [#4199](https://github.com/ethereum/execution-specs/pull/4199), [#4200](https://github.com/ethereum/execution-specs/pull/4200) | Variable-length claims, the 40-byte SHAKE256 signature hash, the 160-bit leanSPHINCS verifier, the new `HASCLAIM`, `SELFDESTRUCT` reverting in frames, delegation to the default code with keyed accounts and the set-key operation. Where EELS#4209 lags EIPs#12958 and EIPs#12932, ethrex follows the EIPs. |
+| EIP-8141 | [EIPs#12932](https://github.com/ethereum/EIPs/pull/12932), [EIPs#12954](https://github.com/ethereum/EIPs/pull/12954), [EIPs#12958](https://github.com/ethereum/EIPs/pull/12958), [EIPs#12946](https://github.com/ethereum/EIPs/pull/12946), [EIPs#12951](https://github.com/ethereum/EIPs/pull/12951), [EIPs#12776](https://github.com/ethereum/EIPs/pull/12776), [EIPs#12975](https://github.com/ethereum/EIPs/pull/12975), [EIPs#12966](https://github.com/ethereum/EIPs/pull/12966), [EIPs#12919](https://github.com/ethereum/EIPs/pull/12919); EELS [#4209](https://github.com/ethereum/execution-specs/pull/4209), [#4199](https://github.com/ethereum/execution-specs/pull/4199), [#4200](https://github.com/ethereum/execution-specs/pull/4200) | Variable-length claims, the 40-byte SHAKE256 signature hash, the 160-bit leanSPHINCS verifier, the new `HASCLAIM`, `SELFDESTRUCT` reverting in frames, delegation to the default code with keyed accounts and the set-key operation, `FRAME_TX_INTRINSIC_COST` of 9,000 and the 48-gas floor of protocol verifier proofs. Where EELS#4209 lags EIPs#12958 and EIPs#12932, ethrex follows the EIPs. |
 | EIP-7851 | [EIPs#12947](https://github.com/ethereum/EIPs/pull/12947) | `SETSELFDELEGATE` while the account is being created. |
-| EIP-8151 | [EIPs#12854](https://github.com/ethereum/EIPs/pull/12854), [EIPs#12967](https://github.com/ethereum/EIPs/pull/12967); EELS [#4154](https://github.com/ethereum/execution-specs/pull/4154) | `ecrecover` base cost 2,800 gas; one pending-transaction limit per recovered address. `TSTORE` vouching is unchanged. |
+| EIP-8151 | [EIPs#12854](https://github.com/ethereum/EIPs/pull/12854), [EIPs#12967](https://github.com/ethereum/EIPs/pull/12967); EELS [#4154](https://github.com/ethereum/execution-specs/pull/4154) | `ecrecover` base cost 2,800 gas; one pending-transaction limit per recovered address. A transient storage value no longer vouches: EIP-8565 replaces it. |
+| EIP-8565 | [EIPs#12965](https://github.com/ethereum/EIPs/pull/12965) | New: `VOUCH` (`0xa5`, 100 gas) and the vouch storage `ecrecover` reads. |
 | EIP-8483 | [EIPs#12962](https://github.com/ethereum/EIPs/pull/12962), [EIPs#12978](https://github.com/ethereum/EIPs/pull/12978); EELS [#4183](https://github.com/ethereum/execution-specs/pull/4183), [#4214](https://github.com/ethereum/execution-specs/pull/4214) | Registration queues and the leanXMSS verifier at their CREATE2 addresses; `BAL_SYSTEM_ITEMS` added to the block access list cap. |
 | EIP-8163 | EELS [#4211](https://github.com/ethereum/execution-specs/pull/4211) | `EXTENSION` (`0xae`) is reserved and halts as `INVALID`. ethrex assigns it no instruction. |
 
@@ -38,6 +39,26 @@ tx_hash     = keccak256(0x06 || rlp([sig_hash, witness_hash]))
 ```
 
 `elided_tx` replaces each proof frame's proof with its length, keeping its claim. `witness_hash` is unchanged from devnet-0. `FrameTransaction::compute_sig_hash_40`, `compute_sig_hash` and `compute_tx_hash` return an error instead of hashing a transaction with a malformed claim, and so does `Transaction::try_hash`. Decoding rejects such a transaction, so only one built in memory has it; `Transaction::hash` answers the hash of its encoding for it and never caches that hash. `FrameTransaction::replace_proof` replaces a proof and drops the cached hash and encoding, which commit to it.
+
+### Intrinsic cost and calldata floor
+
+| Constant | Value |
+|---|---:|
+| `FRAME_TX_INTRINSIC_COST` | 9,000 |
+| `FLOOR_GAS_PER_BYTE` | 64 |
+| `PROOF_FLOOR_GAS_PER_BYTE` | 48 |
+
+`FRAME_TX_INTRINSIC_COST` is EIP-2780's 12,000 less the 3,000 of one ECDSA recovery, which a frame transaction pays in the frames that verify its signatures. It is part of both `frame_tx_intrinsic_gas` and the calldata floor:
+
+```text
+calldata_floor_gas = FRAME_TX_INTRINSIC_COST + sum(frame_floor_gas(frame) for frame in tx.frames)
+frame_floor_gas    = 64 * (len(rlp(frame)) - proof_bytes) + 48 * proof_bytes
+proof_bytes        = len(frame.data) - claim_length(frame.data)   for a PROOF frame whose target is
+                                                                  SECP256K1_VERIFIER or LEANSPHINCS_VERIFIER
+                   = 0                                            otherwise
+```
+
+Only the proof after the claim is discounted. The claim, the RLP headers and the other fields of the frame, every proof frame of a contract verifier or of the sender, and every frame of another mode stay at 64 gas per byte. A proof frame whose claim is malformed, which static validation rejects, has no proof bytes. A secp256k1 proof frame floors 1,040 gas below the full rate and a leanSPHINCS one 108,352 (`Frame::floor_gas`, `FrameTransaction::calldata_floor_total`).
 
 ### Protocol verifiers
 
@@ -84,7 +105,23 @@ A payer that runs the default code, one without code or a keyed account, is not 
 
 `ecrecover` costs 2,800 gas from Hegota (3,000 before). A successful recovery adds the code check: 2,800 + 3,000 + 100 = 5,900 gas for a cold signer, 3,000 for a warm one. An unpaid check halts the call without recording the signer in the block access list. EIP-7702 authority recovery keeps its 3,000-gas component (`PER_AUTH_BASE_COST_AMSTERDAM = 7,816`).
 
+A signer whose code the check rejects is returned only when it vouches for the call, as EIP-8565 defines below. A value in its transient storage, under any key, does not vouch.
+
 Every pending frame transaction whose validation prefix recovers an address counts once against that address's limit, `FRAME_TX_MAX_PENDING_PER_SIGNER = 16`, whatever digest it recovered. A replacement or revalidation that would exceed the limit keeps the earlier dependencies and evicts the transaction.
+
+## EIP-8565: VOUCH
+
+`VOUCH` (`0xa5`, 100 gas, Hegota on) pops `key`, then `value`, and sets the vouch storage of the executing account at `key` to `value`; zero clears it. It halts on fewer than two stack items, out of gas and in a static call, so it halts in a `VERIFY` frame, and it is not in the pure context of a proof frame's verifier. The executing account is the one `SSTORE` and `TSTORE` write: through `DELEGATECALL` or `CALLCODE` the caller, in init code the account being created, through a delegation the delegating account. It costs less than the 2,300-gas call stipend, warms nothing, earns no refund and records nothing in the block access list. No instruction reads the vouch storage, and `TSTORE` and `TLOAD` do not touch it.
+
+`ecrecover` returns a signer its EIP-8151 code check rejects while the signer's vouch storage holds a non-zero value under
+
+```text
+key = keccak256(hash || v || r || s)      the 128 bytes recovery read, zero-padded, bytes after them ignored
+```
+
+The lookup costs no gas, warms nothing and records nothing.
+
+The vouch storage lives on the transaction's `Substate`, beside transient storage: a map of the non-zero values and an undo journal whose length each substate checkpoint keeps. A call or creation that reverts or halts, a frame that fails and an atomic batch that is unrolled restore it, a cleared vouch included. Unlike transient storage it is not discarded between the frames of a frame transaction, so a vouch made in one frame serves `ecrecover` in a later one. It is discarded with the transaction: the block's substate pool clears it, and a system call starts with a new `Substate`. A vouch adds no mempool dependency.
 
 ## EIP-8483 and the Block Access List Cap
 
@@ -98,13 +135,9 @@ Each address is the EIP-7997 `CREATE2` deployment of its runtime. The two queues
 
 From Hegota both block access list validators accept `gas_limit / 2,000 + BAL_SYSTEM_ITEMS` items, `BAL_SYSTEM_ITEMS = 12,000`, so the items of full registration dequeues, which pay no block gas, always fit. Before Hegota the cap stays `gas_limit / 2,000`.
 
-## Constants Kept from Devnet-0
-
-`FRAME_TX_INTRINSIC_COST` stays 12,000 ([EIPs#12966](https://github.com/ethereum/EIPs/pull/12966) is not adopted). There is no 48/50 gas-per-byte signature floor, the RPC hash width is unchanged, and `VOUCH` is not implemented.
-
 ## Soundness Harness
 
-`soundness/hegota` (`ethrex-soundness-hegota`) checks 48 invariants of this page on the production LEVM, each one test registered in `soundness/invariants.toml`. Every test runs under the tail-call dispatcher the node ships and under the portable dispatcher; the mempool limit test runs only with the tail-call profile, which builds `ethrex-blockchain`.
+`soundness/hegota` (`ethrex-soundness-hegota`) checks 52 invariants of this page on the production LEVM, each one test registered in `soundness/invariants.toml`. Every test runs under the tail-call dispatcher the node ships and under the portable dispatcher; the mempool limit test runs only with the tail-call profile, which builds `ethrex-blockchain`.
 
 ```sh
 make -C soundness hegota            # both dispatcher profiles
@@ -114,13 +147,13 @@ make -C soundness hegota-planted    # the kill matrix
 Expected output:
 
 ```text
-hegota (tco): 48 invariant tests passed
-hegota (portable): 47 invariant tests passed
+hegota (tco): 52 invariant tests passed
+hegota (portable): 51 invariant tests passed
 ...
-Hegotá kill matrix: 45/45 KILLED
+Hegotá kill matrix: 49/49 KILLED
 ```
 
-`soundness/planted/check_hegota.sh` applies each of the 45 patches in `soundness/planted/hegota/` to a disposable worktree of `HEAD`, compiles the invariant test the patch names, and requires it to fail with the patch's `Expect:` text. It reads `soundness/invariants.toml` and the patches from that worktree, and refuses to run unless the mutations the invariants declare and the patch files are the same set, with every patch header matching its invariant. A kill needs the exit status of a failed test run, exactly that test failing, and the `Expect:` text in the test's own panic output. A patch that does not apply, does not compile or fails any other way is an error, not a kill. It first and last checks that every registered test passes on the unmodified worktree. `check_hegota.sh --self-test` runs the registry and verdict checks on synthetic inputs.
+`soundness/planted/check_hegota.sh` applies each of the 49 patches in `soundness/planted/hegota/` to a disposable worktree of `HEAD`, compiles the invariant test the patch names, and requires it to fail with the patch's `Expect:` text. It reads `soundness/invariants.toml` and the patches from that worktree, and refuses to run unless the mutations the invariants declare and the patch files are the same set, with every patch header matching its invariant. A kill needs the exit status of a failed test run, exactly that test failing, and the `Expect:` text in the test's own panic output. A patch that does not apply, does not compile or fails any other way is an error, not a kill. It first and last checks that every registered test passes on the unmodified worktree. `check_hegota.sh --self-test` runs the registry and verdict checks on synthetic inputs.
 
 ## Known Limitations
 
@@ -134,12 +167,13 @@ Hegotá kill matrix: 45/45 KILLED
 
 | Area | File |
 |---|---|
-| Claims, hashes, constants | `crates/common/types/transaction.rs` |
+| Claims, hashes, constants, calldata floor | `crates/common/types/transaction.rs` |
 | SHAKE256 | `crates/common/crypto/shake.rs` |
 | leanSPHINCS sizes and vectors | `crates/common/crypto/leansphincs.rs`, `crates/common/crypto/testdata/leansphincs_verify.txt` |
 | Protocol verifiers | `crates/vm/levm/src/protocol_verifiers.rs` |
 | `HASCLAIM`, `TXPARAM`, default code | `crates/vm/levm/src/opcode_handlers/frame_tx.rs` |
-| Frame execution, construction, `ecrecover` code check | `crates/vm/levm/src/vm.rs`, `crates/vm/levm/src/execution_handlers.rs`, `crates/vm/levm/src/opcode_handlers/system.rs` |
+| `VOUCH` | `crates/vm/levm/src/opcode_handlers/stack_memory_storage_flow.rs` |
+| Frame execution, construction, `ecrecover` code check, vouch storage | `crates/vm/levm/src/vm.rs`, `crates/vm/levm/src/execution_handlers.rs`, `crates/vm/levm/src/opcode_handlers/system.rs` |
 | Mempool dependencies | `crates/vm/levm/src/validation_observer.rs`, `crates/blockchain/mempool.rs`, `crates/blockchain/blockchain.rs` |
 | EIP-8483 contracts | `crates/vm/system_contracts.rs`, `fixtures/genesis/l1-hegota.json` |
 | Block access list cap | `crates/common/validation.rs` (`max_bal_items`), `crates/common/constants.rs` |
