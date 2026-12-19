@@ -348,16 +348,16 @@ fn the_floor_leaves_out_the_per_frame_cost() {
 #[test]
 fn max_gas_adds_the_state_budgets_to_a_binding_floor() {
     // 1,000 zero bytes in a frame with only a state budget: the 1,016-byte frame
-    // floors at 77,024, under the standard limit of 516,475, but `max_gas` adds the
+    // floors at 74,024, under the standard limit of 513,475, but `max_gas` adds the
     // state budget to the floor as well.
     let tx = tx_with_frames(vec![Frame {
         state_gas_limit: 500_000,
         ..frame_with_data(vec![0x00; 1_000])
     }]);
     assert_eq!(tx.content_bytes(), 1_016);
-    assert_eq!(tx.calldata_floor_total(), 77_024);
-    assert_eq!(tx.standard_gas_limit(), 516_475);
-    assert_eq!(tx.max_gas(), 577_024);
+    assert_eq!(tx.calldata_floor_total(), 74_024);
+    assert_eq!(tx.standard_gas_limit(), 513_475);
+    assert_eq!(tx.max_gas(), 574_024);
 }
 
 #[test]
@@ -366,9 +366,9 @@ fn the_fee_budget_covers_max_gas_over_a_binding_floor() {
         state_gas_limit: 500_000,
         ..frame_with_data(vec![0x00; 1_000])
     }]);
-    assert_eq!(exact.max_gas(), 577_024);
+    assert_eq!(exact.max_gas(), 574_024);
     let base_fee = U256::from(7u64);
-    let required = U256::from(577_024u64) * base_fee;
+    let required = U256::from(574_024u64) * base_fee;
 
     exact.max_fee = required;
     exact.max_priority_fee_per_gas = U256::zero();
@@ -386,11 +386,11 @@ fn the_fee_budget_covers_max_gas_over_a_binding_floor() {
 fn the_transaction_cap_bounds_the_floor_at_its_byte_boundary() {
     // EIP-7825 caps the execution reservation, which the floor binds here: one
     // frame of zero bytes costs 4 gas per byte on the standard side and 64 at the
-    // floor. 261,956 encoded bytes floor at 16,777,184, under 2**24; one more byte
-    // floors at 16,777,248, over it.
+    // floor. 262,003 encoded bytes floor at 16,777,192, under 2**24; one more byte
+    // floors at 16,777,256, over it.
     let max_bytes =
         (FRAME_TX_MAX_GAS_LIMIT - FRAME_TX_INTRINSIC_COST) / FRAME_TX_FLOOR_GAS_PER_BYTE;
-    assert_eq!(max_bytes, 261_956);
+    assert_eq!(max_bytes, 262_003);
 
     let tx_of_content_bytes = |content_bytes: u64| {
         let data_len = (0..content_bytes as usize)
@@ -405,7 +405,7 @@ fn the_transaction_cap_bounds_the_floor_at_its_byte_boundary() {
     };
 
     let at_cap = tx_of_content_bytes(max_bytes);
-    assert_eq!(at_cap.calldata_floor_total(), 16_777_184);
+    assert_eq!(at_cap.calldata_floor_total(), 16_777_192);
     assert_eq!(
         at_cap.execution_reservation(),
         at_cap.calldata_floor_total()
@@ -413,7 +413,7 @@ fn the_transaction_cap_bounds_the_floor_at_its_byte_boundary() {
     assert!(at_cap.validate_static_constraints().is_ok());
 
     let over_cap = tx_of_content_bytes(max_bytes + 1);
-    assert_eq!(over_cap.calldata_floor_total(), 16_777_248);
+    assert_eq!(over_cap.calldata_floor_total(), 16_777_256);
     let err = over_cap
         .validate_static_constraints()
         .expect_err("the floor exceeds TX_MAX_GAS_LIMIT");
