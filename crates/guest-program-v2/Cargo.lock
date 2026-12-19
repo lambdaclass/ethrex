@@ -1700,6 +1700,7 @@ dependencies = [
  "hex-literal",
  "k256 0.13.4",
  "kzg-rs",
+ "lean_sphincs",
  "malachite",
  "num-bigint 0.4.8",
  "p256 0.13.2",
@@ -2420,6 +2421,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "keccak256"
+version = "0.1.0"
+source = "git+https://github.com/leanEthereum/leanVM?rev=9e2be15fa108cebd2b374f20e7e5955af6cacdbf#9e2be15fa108cebd2b374f20e7e5955af6cacdbf"
+
+[[package]]
 name = "konst"
 version = "0.2.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2453,6 +2459,14 @@ name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
+
+[[package]]
+name = "lean_sphincs"
+version = "0.1.0"
+source = "git+https://github.com/leanEthereum/leanVM?rev=9e2be15fa108cebd2b374f20e7e5955af6cacdbf#9e2be15fa108cebd2b374f20e7e5955af6cacdbf"
+dependencies = [
+ "keccak256",
+]
 
 [[package]]
 name = "libc"
