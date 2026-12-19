@@ -1,6 +1,8 @@
 use ethereum_types::U256;
 use ethrex_rlp::constants::{RLP_EMPTY_LIST, RLP_NULL};
-use ethrex_rlp::decode::RLPDecode;
+use ethrex_rlp::decode::{RLPDecode, decode_rlp_item, get_item_with_prefix};
+use ethrex_rlp::error::RLPDecodeError;
+use ethrex_rlp::structs::Decoder;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 
@@ -297,4 +299,189 @@ fn test_decode_list_as_string() {
     let decoded: Result<u16, _> = RLPDecode::decode(&rlp);
     // It should fail because a list is not a string
     assert!(decoded.is_err());
+}
+
+// --- get_item_with_prefix ---
+
+/// Splits `data` with `get_item_with_prefix` and checks the result against `decode_rlp_item`:
+/// either both fail with the same error, or both end the item at the same byte and the item and
+/// the rest are the two halves of `data`, borrowed from it.
+fn split_item(data: &[u8]) -> Result<(&[u8], &[u8]), RLPDecodeError> {
+    let split = get_item_with_prefix(data);
+    match (&split, decode_rlp_item(data)) {
+        (Ok((item, rest)), Ok((_, payload, rest_after_payload))) => {
+            assert!(std::ptr::eq(*item, &data[..item.len()]));
+            assert!(std::ptr::eq(*rest, &data[item.len()..]));
+            assert!(std::ptr::eq(*rest, rest_after_payload));
+            assert!(item.ends_with(payload));
+        }
+        (Err(error), Err(expected)) => assert_eq!(*error, expected),
+        (split, decoded) => panic!("{data:02x?} splits as {split:?} and decodes as {decoded:?}"),
+    }
+    split
+}
+
+/// `header` followed by `payload_len` bytes, each of them a valid item of its own.
+fn item_with_header(header: &[u8], payload_len: usize) -> Vec<u8> {
+    let mut item = header.to_vec();
+    item.resize(header.len() + payload_len, 0x01);
+    item
+}
+
+/// The canonical encoding of a list whose items, already encoded, are `payload`.
+fn list_of(payload: &[u8]) -> Vec<u8> {
+    let length = u8::try_from(payload.len()).unwrap();
+    let mut list = match length {
+        0..=55 => vec![RLP_EMPTY_LIST + length],
+        _ => vec![0xf8, length],
+    };
+    list.extend_from_slice(payload);
+    list
+}
+
+/// Canonical items at every boundary between two header forms.
+fn canonical_items() -> Vec<Vec<u8>> {
+    vec![
+        vec![0x00],
+        vec![0x7f],
+        vec![RLP_NULL],
+        vec![0x81, 0x80],
+        vec![0x81, 0xff],
+        item_with_header(&[0xb7], 55),
+        item_with_header(&[0xb8, 56], 56),
+        item_with_header(&[0xb8, 255], 255),
+        item_with_header(&[0xb9, 0x01, 0x00], 256),
+        vec![RLP_EMPTY_LIST],
+        vec![0xc1, RLP_EMPTY_LIST],
+        vec![0xc4, 0xc3, 0xc2, 0x01, 0x02],
+        item_with_header(&[0xf7], 55),
+        item_with_header(&[0xf8, 56], 56),
+        item_with_header(&[0xf8, 255], 255),
+        item_with_header(&[0xf9, 0x01, 0x00], 256),
+    ]
+}
+
+/// Items whose header is not the only valid encoding of their payload.
+fn non_canonical_items() -> Vec<Vec<u8>> {
+    vec![
+        // A single byte below 0x80 is its own encoding.
+        vec![0x81, 0x00],
+        vec![0x81, 0x7f],
+        // Payloads shorter than 56 bytes have a one-byte header.
+        item_with_header(&[0xb8, 1], 1),
+        item_with_header(&[0xb8, 55], 55),
+        item_with_header(&[0xf8, 1], 1),
+        item_with_header(&[0xf8, 55], 55),
+        // A length has no leading zeros.
+        vec![0xb8, 0x00],
+        vec![0xf8, 0x00],
+        item_with_header(&[0xb9, 0x00, 56], 56),
+        item_with_header(&[0xf9, 0x00, 56], 56),
+    ]
+}
+
+#[test]
+fn get_item_with_prefix_splits_canonical_items() {
+    for item in canonical_items() {
+        assert_eq!(split_item(&item), Ok((item.as_slice(), [].as_slice())));
+
+        let rest = [0x01, RLP_EMPTY_LIST, 0x81];
+        let data = [item.as_slice(), &rest].concat();
+        assert_eq!(split_item(&data), Ok((item.as_slice(), rest.as_slice())));
+    }
+}
+
+#[test]
+fn get_item_with_prefix_rejects_non_canonical_items() {
+    for item in non_canonical_items() {
+        assert_eq!(
+            split_item(&item),
+            Err(RLPDecodeError::MalformedData),
+            "{item:02x?}"
+        );
+    }
+}
+
+#[test]
+fn get_item_with_prefix_rejects_truncated_items() {
+    for item in canonical_items() {
+        for length in 0..item.len() {
+            assert_eq!(
+                split_item(&item[..length]),
+                Err(RLPDecodeError::InvalidLength),
+                "{length} bytes of {item:02x?}"
+            );
+        }
+    }
+    // Lengths that no input can hold.
+    for prefix in [0xbf, 0xff] {
+        assert_eq!(
+            split_item(&item_with_header(&[prefix, 0xff, 0xff, 0xff, 0xff], 4)),
+            Err(RLPDecodeError::InvalidLength)
+        );
+    }
+}
+
+#[test]
+fn get_item_with_prefix_agrees_with_decode_rlp_item_on_every_short_input() {
+    for first in 0..=u8::MAX {
+        let _ = split_item(&[first]);
+        for second in 0..=u8::MAX {
+            let _ = split_item(&[first, second]);
+            let _ = split_item(&[first, second, 0x80]);
+        }
+    }
+}
+
+/// Only the header of the item itself is checked. The items inside a list are checked when they
+/// are split or decoded in turn.
+#[test]
+fn get_item_with_prefix_does_not_look_inside_lists() {
+    let list = list_of(&[0x81, 0x01]);
+    let (item, rest) = split_item(&list).unwrap();
+    assert_eq!((item, rest), (list.as_slice(), [].as_slice()));
+
+    let (_, payload, _) = decode_rlp_item(item).unwrap();
+    assert_eq!(split_item(payload), Err(RLPDecodeError::MalformedData));
+}
+
+#[test]
+fn decoder_returns_encoded_canonical_items() {
+    for item in canonical_items() {
+        // A 256-byte payload does not fit in the one-byte length `list_of` writes.
+        if item.len() > 250 {
+            continue;
+        }
+        let mut data = list_of(&[item.as_slice(), &[0x05]].concat());
+        data.push(0x2a);
+
+        let (owned, decoder) = Decoder::new(&data).unwrap().get_encoded_item().unwrap();
+        assert_eq!(owned, item);
+        assert_eq!(decoder.get_payload_len(), 1);
+
+        let (borrowed, decoder) = Decoder::new(&data).unwrap().get_encoded_item_ref().unwrap();
+        assert_eq!(borrowed, item);
+        let (last, decoder) = decoder.get_encoded_item_ref().unwrap();
+        assert_eq!(last, [0x05]);
+        assert_eq!(decoder.finish(), Ok([0x2a].as_slice()));
+    }
+}
+
+#[test]
+fn decoder_rejects_encoded_non_canonical_items() {
+    for item in non_canonical_items() {
+        let data = list_of(&item);
+        let decoder = Decoder::new(&data).unwrap();
+        assert_eq!(
+            decoder.get_encoded_item().unwrap_err(),
+            RLPDecodeError::MalformedData,
+            "{item:02x?}"
+        );
+        let decoder = Decoder::new(&data).unwrap();
+        assert_eq!(
+            decoder.get_encoded_item_ref().unwrap_err(),
+            RLPDecodeError::MalformedData,
+            "{item:02x?}"
+        );
+    }
 }
