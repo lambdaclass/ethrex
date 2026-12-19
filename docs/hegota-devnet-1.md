@@ -97,7 +97,7 @@ A keyed account, `0xef0101 || DEFAULT_ACCOUNT`, stores `verifier[20] || k[1] || 
 - **Set-key** (`SET_KEY_SELECTOR || verifier[20] || key[32..=64]`, a `SENDER` frame at the sender): requires proofs of both the current and new keys, writes `0xef0101 || DEFAULT_ACCOUNT` if the sender is not yet keyed, then stores the key with one `SSTORE` per word. It neither reads nor clears the third word when storing a two-word key.
 - **Set-delegate** (`SET_DELEGATE_SELECTOR || delegate[20]`): rejects the zero address and `DEFAULT_ACCOUNT`, requires a proof of the sender's key, and preserves the key storage.
 
-Both charge for the sender's creation if it does not exist, `SETSELFDELEGATE_WRITE_GAS`, and state gas for the 23 indicator bytes only when the sender has no code.
+Set-delegate always writes the indicator and charges `SETSELFDELEGATE_WRITE_GAS`, plus state gas for sender creation if the sender is empty and for the 23 indicator bytes if the sender has no code. Set-key writes the indicator and pays these charges only when the sender is not yet keyed. Rotating an already-keyed sender's key skips the indicator write and its charges, including `SETSELFDELEGATE_WRITE_GAS`, and pays only the `SSTORE`s for the key words.
 
 The public mempool permits a keyed payer's key reads in the validation prefix. It records those key slots, along with the sender slots read by the prefix, as the pending transaction's storage dependencies. The pool indexes pending transactions by these slots (`Mempool::frame_txs_reading`) and removes a transaction from the index when it is replaced or evicted. Every post-block revalidation re-simulates every pending frame transaction and refreshes its dependencies. A block that rotates the payer's key evicts transactions proving the old key.
 
@@ -117,7 +117,7 @@ The mempool permits `SETSELFDELEGATE` only in the deploy frame, by the sender, w
 
 `ecrecover` returns a signer whose code fails the check only if that signer vouches for the call, as EIP-8565 defines below. A value in the signer's transient storage, under any key, does not vouch.
 
-Every pending frame transaction whose validation prefix recovers an address counts once against that address's limit, `FRAME_TX_MAX_PENDING_PER_SIGNER = 16`, regardless of the digest recovered. A replacement or revalidation that would exceed the limit retains the earlier dependencies and evicts the transaction.
+Every pending frame transaction whose validation prefix recovers an address counts once against that address's limit, `FRAME_TX_MAX_PENDING_PER_SIGNER = 16`, regardless of the digest recovered. A replacement that would exceed the limit is rejected, leaving the existing pooled transaction intact. A post-block revalidation that would exceed the limit retains the transaction's earlier dependencies and evicts the transaction.
 
 ## EIP-8565: VOUCH
 
@@ -145,7 +145,7 @@ Unlike transient storage, vouch storage persists between frames of a frame trans
 | Builder registration queue | `0xB02e5E352e1aBbD14eBB6968110CAc90270b8483` | 504 B | `0xdbdd…8b26` |
 | leanXMSS verifier | `0x0435CdB9d078c10dD7bf49838f916C1A260c8483` | 908 B | `0x3433…72ac` |
 
-Each address is the EIP-7997 `CREATE2` deployment of its runtime. The two queues are system contracts called by the block and reported by `eth_config`; the verifier is an ordinary contract called by the queues. `fixtures/genesis/l1-hegota.json` allocates all three.
+Each address is the EIP-7997 `CREATE2` deployment of its runtime. The two queues are system contracts called by the block and reported by `eth_config`; the verifier is an ordinary contract called by the queues. `fixtures/genesis/l1-hegota.json` allocates all three. Both registration queues start with empty initial storage in genesis, replacing devnet-0's non-zero slot-0 sentinel.
 
 From Hegota, both block access list validators accept up to `gas_limit / 2,000 + BAL_SYSTEM_ITEMS` items, with `BAL_SYSTEM_ITEMS = 12,000`. This allowance ensures that items from full registration dequeues, which pay no block gas, always fit. Before Hegota, the cap remains `gas_limit / 2,000`.
 
@@ -169,9 +169,9 @@ Hegotá kill matrix: 49/49 KILLED
 
 `soundness/planted/check_hegota.sh` applies each of the 49 patches in `soundness/planted/hegota/` to a disposable worktree of `HEAD`, compiles the test named by the patch, and requires it to fail with the patch's `Expect:` text. It reads `soundness/invariants.toml` and the patches from that worktree. It refuses to run if an invariant ID is declared twice, the declared mutations and patch files differ, or a patch header does not match its invariant.
 
-A kill requires a failed-test exit status, exactly the named test failing, and the `Expect:` text in a panic message from that test's own thread. Output outside that message does not count. A patch that fails to apply, fails to compile or fails in any other way is an error, not a kill. The script checks that every registered test passes on the unmodified worktree before and after the mutations.
+A kill requires a failed-test exit status, exactly the named test failing, and the `Expect:` text in a single panic message from that test's own thread within that test's stdout block. Multiple panics matching the test's name are an error. Output outside that message does not count. A patch that fails to apply, fails to compile or fails in any other way is an error, not a kill. The script checks that every registered test passes on the unmodified worktree before and after the mutations.
 
-`check_hegota.sh --self-test` runs 17 registry and verdict checks on synthetic inputs.
+`check_hegota.sh --self-test` runs 18 registry and verdict checks on synthetic inputs.
 
 ## Known Limitations
 
