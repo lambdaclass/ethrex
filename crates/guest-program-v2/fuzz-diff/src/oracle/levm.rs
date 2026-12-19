@@ -1005,8 +1005,9 @@ pub fn instructions(fork: Fork) -> BTreeSet<u8> {
 /// requires this to be exactly what LEVM's latest fork enables beyond the covered ones, so an
 /// instruction LEVM adds fails it until the generator runs it or it is listed here, and an
 /// entry LEVM drops fails it too.
-pub const NOT_FUZZED: [(u8, &str); 7] = [
+pub const NOT_FUZZED: [(u8, &str); 8] = [
     (0xa5, HEGOTA_VOUCH),
+    (0xa7, HEGOTA_SELF_DELEGATE),
     (0xaa, HEGOTA_FRAMES),
     (0xb0, HEGOTA_FRAMES),
     (0xb1, HEGOTA_FRAMES),
@@ -1016,11 +1017,14 @@ pub const NOT_FUZZED: [(u8, &str); 7] = [
 ];
 
 const HEGOTA_FRAMES: &str = "EIP-8141 frame transaction instruction (APPROVE, TXPARAM, \
-    FRAMEDATALOAD, FRAMEDATACOPY, FRAMEPARAM, SIGPARAM): Hegota, after Amsterdam, where the \
+    FRAMEDATALOAD, FRAMEDATACOPY, FRAMEPARAM, HASCLAIM): Hegota, after Amsterdam, where the \
     guest's EVM and the pinned spec (tests-zkevm@v21.0.7) stop";
 
 const HEGOTA_VOUCH: &str = "EIP-8565 VOUCH: Hegota, after Amsterdam, where the guest's EVM and \
     the pinned spec (tests-zkevm@v21.0.7) stop";
+
+const HEGOTA_SELF_DELEGATE: &str = "EIP-7851 SETSELFDELEGATE: Hegota, after Amsterdam, where the \
+    guest's EVM and the pinned spec (tests-zkevm@v21.0.7) stop";
 
 #[cfg(test)]
 mod tests {
