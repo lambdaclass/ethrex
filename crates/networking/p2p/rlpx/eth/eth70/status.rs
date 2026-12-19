@@ -1,6 +1,6 @@
 use crate::rlpx::{
     error::PeerConnectionError,
-    eth::status::StatusMessage,
+    eth::status::{StatusMessage, announced_earliest_block, check_block_range},
     message::RLPxMessage,
     utils::{snappy_compress, snappy_decompress},
 };
@@ -63,6 +63,7 @@ impl RLPxMessage for StatusMessage70 {
         let (latest_block_hash, decoder): (BlockHash, _) = decoder.decode_field("latestHash")?;
         // Implementations must ignore any additional list elements
         let _padding = decoder.finish_unchecked();
+        check_block_range(earliest_block, latest_block, &latest_block_hash)?;
 
         Ok(Self {
             eth_version: eth_version as u8,
@@ -106,7 +107,7 @@ impl StatusMessage70 {
             network_id,
             genesis,
             fork_id,
-            earliest_block: storage.get_earliest_block_number().await?,
+            earliest_block: announced_earliest_block(storage, latest_block).await?,
             latest_block,
             latest_block_hash,
         })

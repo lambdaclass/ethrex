@@ -1,5 +1,8 @@
 use ethrex_common::H512;
-use ethrex_rlp::error::{RLPDecodeError, RLPEncodeError};
+use ethrex_rlp::{
+    error::{RLPDecodeError, RLPEncodeError},
+    structs::Decoder,
+};
 use secp256k1::ecdh::shared_secret_point;
 use secp256k1::{PublicKey, SecretKey};
 use sha2::{Digest, Sha256};
@@ -102,6 +105,15 @@ const MAX_SNAPPY_DECOMPRESSED_LEN: usize = 0xFF_FFFF;
 
 pub fn snappy_decompress(msg_data: &[u8]) -> Result<Vec<u8>, RLPDecodeError> {
     snappy_decompress_bounded(msg_data, MAX_SNAPPY_DECOMPRESSED_LEN)
+}
+
+/// Finishes decoding a message whose list has a fixed set of fields: an item left in the
+/// list, or any byte after it, makes the message malformed.
+pub fn finish_exact(decoder: Decoder<'_>) -> Result<(), RLPDecodeError> {
+    if !decoder.finish()?.is_empty() {
+        return Err(RLPDecodeError::MalformedData);
+    }
+    Ok(())
 }
 
 /// Like [`snappy_decompress`] but rejects a declared decompressed length above `max_len` before

@@ -1,6 +1,6 @@
 use crate::rlpx::{
     message::RLPxMessage,
-    utils::{snappy_compress, snappy_decompress},
+    utils::{finish_exact, snappy_compress, snappy_decompress},
 };
 use bytes::{BufMut, Bytes};
 use ethrex_common::types::{Receipt, TxType};
@@ -116,7 +116,9 @@ impl RLPxMessage for Receipts68 {
         let decompressed_data = snappy_decompress(msg_data)?;
         let decoder = Decoder::new(&decompressed_data)?;
         let (id, decoder): (u64, _) = decoder.decode_field("request-id")?;
-        let (wire_receipts, _): (Vec<Vec<ReceiptItem68>>, _) = decoder.decode_field("receipts")?;
+        let (wire_receipts, decoder): (Vec<Vec<ReceiptItem68>>, _) =
+            decoder.decode_field("receipts")?;
+        finish_exact(decoder)?;
         let receipts = wire_receipts
             .into_iter()
             .map(|block| block.into_iter().map(|item| item.0).collect())
