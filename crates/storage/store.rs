@@ -13149,6 +13149,77 @@ impl Store {
             .complete_pivot_installation(block_number, block_hash, state_root)
     }
 
+    /// Cryptographically anchors an empty archive store at the current durable EthrexDB v6 head
+    /// `(block_number, block_hash, state_root)`.
+    ///
+    /// Flushes any pending durable delta runs first so the on-disk state matches the canonical
+    /// head, extracts the verified native Merkle level-3 snapshot for sparse archives, and
+    /// delegates to [`ArchiveBackend::initialize_at_verified_pivot`], which rejects non-empty
+    /// archives and verifies `computed_root == state_root`.
+    pub fn anchor_archive_at_current_head(
+        &self,
+        archive: &dyn crate::ArchiveBackend,
+    ) -> Result<(BlockNumber, H256, H256), StoreError> {
+        if !self.is_inline_merkle_v2() {
+            return Err(StoreError::Custom(
+                "anchor_archive_at_current_head requires the EthrexDB v6 storage backend"
+                    .to_string(),
+            ));
+        }
+        self.backend.flush_for_shutdown()?;
+        let (block_number, block_hash, state_root) =
+            self.backend.inline_merkle_v2_head_block().ok_or_else(|| {
+                StoreError::Custom(
+                    "EthrexDB v6 backend has no durable head block to anchor archive pivot"
+                        .to_string(),
+                )
+            })?;
+        if block_number == 0 {
+            return Err(StoreError::Custom(
+                "database durable head is genesis (block 0); attach an archive directly without anchor-pivot"
+                    .to_string(),
+            ));
+        }
+        if let Some((edge_num, edge_hash)) = self.disk_edge_block_and_hash()?
+            && (edge_num != block_number || edge_hash != block_hash)
+        {
+            return Err(StoreError::Custom(format!(
+                "durable disk edge ({edge_num}, {edge_hash:#x}) disagrees with EthrexDB v6 head \
+                 ({block_number}, {block_hash:#x}); recover the database before anchor-pivot"
+            )));
+        }
+        let header = self.get_block_header_by_hash(block_hash)?.ok_or_else(|| {
+            StoreError::Custom(format!(
+                "missing header for EthrexDB v6 head block {block_number} ({block_hash:#x})"
+            ))
+        })?;
+        if header.number != block_number || header.state_root != state_root {
+            return Err(StoreError::Custom(format!(
+                "header for {block_hash:#x} (number={}, state_root={:#x}) disagrees with EthrexDB \
+                 v6 head (number={block_number}, state_root={state_root:#x})",
+                header.number, header.state_root
+            )));
+        }
+        let pivot_snap = if archive.supports_proofs() {
+            let snap = self.backend.begin_snapshot_read_at_block_hash(block_hash)?;
+            Some(Self::capture_v6_native_merkle_snapshot(
+                block_number,
+                block_hash,
+                state_root,
+                snap.as_ref(),
+            )?)
+        } else {
+            None
+        };
+        archive.initialize_at_verified_pivot(
+            block_number,
+            block_hash,
+            state_root,
+            pivot_snap.as_ref(),
+        )?;
+        Ok((block_number, block_hash, state_root))
+    }
+
     /// Visit every durable flat account in an inline-Merkle v2 backend.
     pub fn visit_inline_merkle_v2_accounts(
         &self,

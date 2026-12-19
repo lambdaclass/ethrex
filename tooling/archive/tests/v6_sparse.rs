@@ -4138,3 +4138,168 @@ async fn v6_sparse_consume_merge_parent_tail_wrong_commitment_and_resume() {
     );
     merged_store.shutdown().await.expect("shutdown merged");
 }
+
+/// Rotating an archive at an arbitrary durable EthrexDB v6 head via
+/// `anchor_archive_at_current_head`, continuing execution in a fresh archive, and later
+/// rejoining the archived prefix via `prepend_verified_backfill` must preserve full-trie
+/// verification across `0..=10` and reject anchoring into a non-empty archive.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v6_sparse_anchor_pivot_rotate_and_rejoin() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let seg1_backup = dir.path().join("archive_seg1");
+    let sender = addr_for(8);
+    let eoa = Address::from_low_u64_be(0x7777);
+    let mut genesis = load_genesis();
+    genesis.alloc.insert(
+        sender,
+        GenesisAccount {
+            balance: U256::from(10u128.pow(20)),
+            nonce: 0,
+            code: Bytes::new(),
+            storage: BTreeMap::new(),
+        },
+    );
+
+    // 1. Execute blocks 0..=5 with the initial archive (`0..=5`).
+    let (store, archive1) = new_v6_sparse_node(dir.path(), genesis.clone(), 4, true).await;
+    let bc = Blockchain::new(
+        store.clone(),
+        ethrex_blockchain::BlockchainOptions::default(),
+    );
+    let mut parent = genesis.get_block().header;
+    let mut headers = vec![parent.clone()];
+    let mut nonce = 0u64;
+    for n in 1..=5u64 {
+        let tx = sign_legacy_tx(
+            nonce,
+            TxKind::Call(eoa),
+            U256::from(n * 100),
+            Bytes::new(),
+            21_000,
+            8,
+        );
+        nonce += 1;
+        let blk = build_executed_block(&store, &parent, vec![tx], Address::zero());
+        let hash = blk.hash();
+        bc.add_block_pipeline(blk.clone(), None).expect("add");
+        store
+            .forkchoice_update(vec![], n, hash, None, None)
+            .await
+            .expect("fcu");
+        headers.push(blk.header.clone());
+        parent = blk.header;
+    }
+    store.commit_through_head().await.expect("seal 5");
+    assert_eq!(archive1.oldest_archived_block().unwrap(), Some(0));
+    assert_eq!(archive1.highest_archived_block().unwrap(), Some(5));
+    // Anchoring into a non-empty archive must fail closed.
+    assert!(
+        store
+            .anchor_archive_at_current_head(archive1.as_ref())
+            .is_err()
+    );
+    store.shutdown().await.expect("shutdown before rotate");
+    drop(bc);
+    drop(store);
+    drop(archive1);
+
+    // 2. Back up Segment 1 (`0..=5`) and anchor a fresh archive at block 5.
+    std::fs::rename(dir.path().join("archive"), &seg1_backup).expect("move seg1");
+    let mut store_no_arch = Store::new_with_config(
+        dir.path().join("db"),
+        EngineType::EthrexDbHybrid,
+        StoreConfig::default(),
+    )
+    .expect("open without archive");
+    store_no_arch
+        .set_chain_config(&genesis.config)
+        .await
+        .expect("cfg");
+    store_no_arch.load_initial_state().await.expect("load");
+    let fresh_archive = RocksDbArchiveStore::open_with_options(
+        dir.path().join("archive"),
+        ArchiveMode::Sparse,
+        16 * 1024 * 1024,
+        Some(4),
+    )
+    .expect("open fresh archive");
+    let (piv_num, piv_hash, piv_root) = store_no_arch
+        .anchor_archive_at_current_head(&fresh_archive)
+        .expect("anchor_archive_at_current_head");
+    assert_eq!(piv_num, 5);
+    assert_eq!(piv_hash, headers[5].hash());
+    assert_eq!(piv_root, headers[5].state_root);
+    assert_eq!(fresh_archive.oldest_archived_block().unwrap(), Some(5));
+    assert_eq!(fresh_archive.highest_archived_block().unwrap(), None);
+    drop(fresh_archive);
+    store_no_arch
+        .shutdown()
+        .await
+        .expect("shutdown after anchor");
+    drop(store_no_arch);
+
+    // 3. Reopen normally with the rotated archive and execute blocks 6..=10.
+    let (store2, archive2) = new_v6_sparse_node(dir.path(), genesis.clone(), 4, false).await;
+    let bc2 = Blockchain::new(
+        store2.clone(),
+        ethrex_blockchain::BlockchainOptions::default(),
+    );
+    for n in 6..=10u64 {
+        let tx = sign_legacy_tx(
+            nonce,
+            TxKind::Call(eoa),
+            U256::from(n * 100),
+            Bytes::new(),
+            21_000,
+            8,
+        );
+        nonce += 1;
+        let blk = build_executed_block(&store2, &parent, vec![tx], Address::zero());
+        let hash = blk.hash();
+        bc2.add_block_pipeline(blk.clone(), None)
+            .expect("add 6..=10");
+        store2
+            .forkchoice_update(vec![], n, hash, None, None)
+            .await
+            .expect("fcu 6..=10");
+        headers.push(blk.header.clone());
+        parent = blk.header;
+    }
+    store2.commit_through_head().await.expect("seal 10");
+    assert_eq!(archive2.oldest_archived_block().unwrap(), Some(5));
+    assert_eq!(archive2.highest_archived_block().unwrap(), Some(10));
+    assert!(
+        store2
+            .state_view_at(3, headers[3].state_root)
+            .unwrap()
+            .is_none(),
+        "pre-pivot block 3 must not be served before rejoin"
+    );
+
+    // 4. Rejoin Segment 1 (`0..=5`) onto Segment 2 (`5..=10`) and verify full-trie `0..=10`.
+    let seg1_archive = RocksDbArchiveStore::open_existing(&seg1_backup).expect("open seg1");
+    let joined = archive2
+        .prepend_verified_backfill(&seg1_archive, piv_root, piv_hash, piv_root)
+        .expect("rejoin seg1 onto seg2");
+    assert!(joined > 0);
+    assert_eq!(archive2.oldest_archived_block().unwrap(), Some(0));
+    assert_eq!(archive2.highest_archived_block().unwrap(), Some(10));
+
+    let vreport = ethrex_archive::verify::verify_archive(
+        &store2,
+        &ethrex_archive::verify::VerifyOptions {
+            from: 0,
+            to: 10,
+            sample: 0,
+            full_trie: true,
+        },
+    )
+    .await
+    .expect("verify_archive 0..=10");
+    assert!(
+        vreport.is_ok(),
+        "expected clean full-trie verify across rotated+rejoined 0..=10, got {:?}",
+        vreport.failures
+    );
+    store2.shutdown().await.expect("shutdown2");
+}

@@ -283,6 +283,11 @@ pub enum ArchiveSubcommand {
     /// SnapSynced EthrexDB archive node so it serves every block from genesis onward.
     #[command(name = "backfill-join")]
     BackfillJoin(BackfillJoinCommand),
+    /// Cryptographically anchor a fresh empty archive directory at the current durable EthrexDB v6
+    /// head so the node can continue archiving from that block onward (and later prepend earlier
+    /// archive segments with `backfill-join`).
+    #[command(name = "anchor-pivot")]
+    AnchorPivot(AnchorPivotCommand),
 }
 
 impl ArchiveCommand {
@@ -296,6 +301,7 @@ impl ArchiveCommand {
             ArchiveSubcommand::MergeEras(command) => command.run().await,
             ArchiveSubcommand::ImportParallel(command) => command.run().await,
             ArchiveSubcommand::BackfillJoin(command) => command.run().await,
+            ArchiveSubcommand::AnchorPivot(command) => command.run().await,
         }
     }
 }
@@ -1920,6 +1926,74 @@ impl BackfillJoinCommand {
         }
         .await;
         with_shutdown(&target_store, body).await
+    }
+}
+
+/// `ethrex archive anchor-pivot`.
+#[derive(Parser)]
+pub struct AnchorPivotCommand {
+    /// Network, data directory, archive mode/stride and logging options.
+    #[command(flatten)]
+    pub opts: Options,
+}
+
+impl AnchorPivotCommand {
+    pub async fn run(self) -> eyre::Result<()> {
+        let (_filter, _guard) = init_tracing(&self.opts);
+        let opts = &self.opts;
+        let network = get_network(opts);
+        let datadir = compute_effective_datadir(&opts.datadir, &network, opts.dev);
+        if is_memory_datadir(&datadir) || !has_valid_db(&datadir) {
+            return Err(eyre::eyre!("no database at {}", datadir.display()));
+        }
+        let (backend_override, requested_backend) = resolve_archive_backend(opts)?;
+        if requested_backend != "ethrexdb" {
+            return Err(eyre::eyre!(
+                "anchor-pivot requires --storage-backend ethrexdb (got {requested_backend})"
+            ));
+        }
+        check_backend_archive_mode(requested_backend, opts.archive_mode)?;
+        let archive_dir = archive_path(opts, &datadir)?;
+        if archive_dir.exists()
+            && std::fs::read_dir(&archive_dir)
+                .map_err(|e| eyre::eyre!("failed to inspect {}: {e}", archive_dir.display()))?
+                .next()
+                .is_some()
+        {
+            return Err(eyre::eyre!(
+                "refusing to anchor into non-empty archive directory {}; move or back it up first",
+                archive_dir.display()
+            ));
+        }
+        raise_fd_limit()?;
+        let store_config = opts
+            .rocksdb_block_cache_size
+            .map(StoreConfig::with_rocksdb_block_cache_size)
+            .unwrap_or_default();
+        let mut store = open_store_with_backend(&datadir, backend_override, store_config)
+            .map_err(|error| eyre::eyre!("Failed to open the database: {error}"))?;
+        store
+            .set_chain_config(&network.get_genesis()?.config)
+            .await?;
+        store.load_initial_state().await?;
+
+        let archive = open_archive_store(opts, &archive_dir)?;
+        let body = async {
+            let (block_number, block_hash, state_root) =
+                store.anchor_archive_at_current_head(&archive)?;
+            println!(
+                "anchored {} archive at {} to block {} ({:#x}, state {:#x})",
+                archive.mode(),
+                archive_dir.display(),
+                block_number,
+                block_hash,
+                state_root
+            );
+            Ok(())
+        }
+        .await;
+        drop(archive);
+        with_shutdown(&store, body).await
     }
 }
 
