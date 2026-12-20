@@ -141,24 +141,21 @@ fn bench_decode_scalars(c: &mut Criterion) {
 fn bench_decode_bytes(c: &mut Criterion) {
     let mut group = c.benchmark_group("decode_bytes");
 
+    // Byte strings, decoded into `Bytes`. A `Vec<u8>` decodes from a list of integers, which
+    // `decode_lists` measures.
     fn impl_bench<const N: usize, const L: usize>(b: &mut Bencher) {
         b.iter_batched_ref(
             || {
                 let mut data = Vec::with_capacity(N);
                 for _ in 0..N {
-                    data.push(
-                        rand::rng()
-                            .random_iter::<u8>()
-                            .take(L)
-                            .collect::<Vec<_>>()
-                            .encode_to_vec(),
-                    );
+                    let bytes = rand::rng().random_iter::<u8>().take(L).collect::<Vec<_>>();
+                    data.push(bytes.as_slice().encode_to_vec());
                 }
                 data
             },
             |data| {
                 for data in data.iter() {
-                    black_box(Vec::<u8>::decode(data).unwrap());
+                    black_box(Bytes::decode(data).unwrap());
                 }
             },
             BatchSize::SmallInput,
@@ -166,15 +163,15 @@ fn bench_decode_bytes(c: &mut Criterion) {
     }
 
     group.bench_function(
-        BenchmarkId::new("[u8]", "len=5/1000"),
+        BenchmarkId::new("Bytes", "len=5/1000"),
         impl_bench::<1000, 5>,
     );
     group.bench_function(
-        BenchmarkId::new("[u8]", "len=60/1000"),
+        BenchmarkId::new("Bytes", "len=60/1000"),
         impl_bench::<1000, 60>,
     );
     group.bench_function(
-        BenchmarkId::new("[u8]", "len=500/1000"),
+        BenchmarkId::new("Bytes", "len=500/1000"),
         impl_bench::<1000, 500>,
     );
 
@@ -273,6 +270,7 @@ fn bench_decode_lists(c: &mut Criterion) {
         );
     }
 
+    // `Vec<u8>`: a list of `u8` integers, not a byte string (see `decode_bytes`).
     group.bench_function(
         BenchmarkId::new("u8", "len=10/1000"),
         impl_bench_for::<u8, 1000, 10>,

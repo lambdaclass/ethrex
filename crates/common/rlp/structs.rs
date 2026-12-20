@@ -85,7 +85,11 @@ impl<'a> Decoder<'a> {
         })
     }
 
-    /// Returns Some(field) if there's some field to decode, otherwise returns None
+    /// Returns `Some(field)` if the next field decodes as `T`, otherwise `None` and the decoder
+    /// unchanged. `None` therefore means either the end of the list or a field that does not
+    /// decode: [`finish`](Self::finish) rejects the second case, as the unread field is still in
+    /// the payload, but [`finish_unchecked`](Self::finish_unchecked) drops it. Use
+    /// [`decode_trailing_field`](Self::decode_trailing_field) to fail on a malformed field.
     pub fn decode_optional_field<T: RLPDecode>(self) -> (Option<T>, Self) {
         match <T as RLPDecode>::decode_unfinished(self.payload) {
             Ok((field, rest)) => {
@@ -99,8 +103,29 @@ impl<'a> Decoder<'a> {
         }
     }
 
-    /// Finishes encoding the struct and returns the remaining bytes after the item.
-    /// If the item's payload is not empty, returns an error.
+    /// Decodes the next field if the list has one left, or returns `None` at the end of the list.
+    ///
+    /// Meant for fields that only later versions of a list carry, at its end. Unlike
+    /// [`decode_optional_field`](Self::decode_optional_field), only an absent field is `None`:
+    /// a field that is present but does not decode as `T` fails with the error of
+    /// [`RLPDecode::decode_unfinished`].
+    pub fn decode_trailing_field<T: RLPDecode>(self) -> Result<(Option<T>, Self), RLPDecodeError> {
+        if self.payload.is_empty() {
+            return Ok((None, self));
+        }
+        let (field, rest) = <T as RLPDecode>::decode_unfinished(self.payload)?;
+        let updated_self = Self {
+            payload: rest,
+            ..self
+        };
+        Ok((Some(field), updated_self))
+    }
+
+    /// Ends decoding of the list and returns the bytes that follow it in the input.
+    ///
+    /// Every field must have been read: bytes left unread in the list's payload fail with
+    /// [`RLPDecodeError::MalformedData`], so a list with more fields than the decoder read is
+    /// rejected.
     pub const fn finish(self) -> Result<&'a [u8], RLPDecodeError> {
         if self.payload.is_empty() {
             Ok(self.remaining)
@@ -114,8 +139,13 @@ impl<'a> Decoder<'a> {
         self.payload.is_empty()
     }
 
-    /// Same as [`finish`](Self::finish), but discards the item's remaining payload
-    /// instead of failing.
+    /// Ends decoding of the list and returns the bytes that follow it in the input, like
+    /// [`finish`](Self::finish), but discards the bytes left unread in the list's payload
+    /// without decoding or checking them.
+    ///
+    /// Only for lists that later versions may extend with fields a reader must ignore, such as
+    /// devp2p messages (EIP-8). The extra fields do not change the decoded value, so the value
+    /// has more than one accepted encoding.
     pub const fn finish_unchecked(self) -> &'a [u8] {
         self.remaining
     }

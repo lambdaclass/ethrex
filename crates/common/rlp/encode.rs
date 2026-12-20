@@ -25,36 +25,60 @@ const fn impl_length_integers(bits: u32, lsb: u8) -> usize {
     1 + sig_len as usize * is_multibyte_mask
 }
 
-/// Computes the length needed for a given payload length
+/// Computes the length needed for a given payload length.
+///
+/// Saturates at `usize::MAX` instead of wrapping: no encoding that long fits in memory.
 #[inline]
-#[allow(clippy::arithmetic_side_effects, clippy::as_conversions)]
 pub const fn list_length(payload_len: usize) -> usize {
-    if payload_len < 56 {
-        // short prefix
-        1 + payload_len
-    } else {
-        // encode payload_len as big endian without leading zeros
-        let be_len = payload_len.ilog2() / 8 + 1;
-        // prefix + payload_len encoding size + payload bytes
-        1 + be_len as usize + payload_len
-    }
+    payload_len.saturating_add(header_length(payload_len))
 }
 
-/// Computes the length needed for a given byte-string and first byte
+/// Computes the length needed for a given byte-string and first byte.
+///
+/// Saturates at `usize::MAX` instead of wrapping: no encoding that long fits in memory.
 #[inline]
-#[allow(clippy::arithmetic_side_effects, clippy::as_conversions)]
 pub const fn bytes_length(bytes_len: usize, first_byte: u8) -> usize {
     if bytes_len == 1 && first_byte <= 0x7f {
         return 1;
     }
+    bytes_len.saturating_add(header_length(bytes_len))
+}
 
-    if bytes_len < 56 {
-        return 1 + bytes_len; // prefix (0x80 + len) + payload
+/// Length of the header of a string or a list whose payload is `payload_len` bytes: the prefix
+/// alone below 56 bytes, else the prefix and the payload length in big-endian without leading
+/// zeros.
+#[inline(always)]
+const fn header_length(payload_len: usize) -> usize {
+    if payload_len < 56 {
+        return 1;
     }
+    // At most 7, so the conversion is lossless.
+    #[allow(clippy::as_conversions)]
+    let extra_length_bytes = (payload_len.ilog2() / 8) as usize;
+    // The prefix, one length byte and the extra ones.
+    extra_length_bytes.saturating_add(2)
+}
 
-    // long (>=56 bytes)
-    let be_len = bytes_len.ilog2() / 8 + 1;
-    1 + be_len as usize + bytes_len // prefix + len(len) + payload
+/// Sum of the encoded lengths of `items`, the payload length of the list they make.
+///
+/// Saturates at `usize::MAX` instead of wrapping: no encoding that long fits in memory.
+#[inline]
+fn items_length<T: RLPEncode>(items: &[T]) -> usize {
+    // Plain additions, since a saturating sum measurably slows the encoding of long lists of
+    // integers, next to the OR of every length, which no length exceeds. The sum cannot have
+    // wrapped when `items.len()` times that bound fits in a `usize`; otherwise it is taken
+    // again, saturating.
+    let (sum, bound) = items.iter().fold((0usize, 0usize), |(sum, bound), item| {
+        let length = item.length();
+        (sum.wrapping_add(length), bound | length)
+    });
+    if bound.checked_mul(items.len()).is_some() {
+        sum
+    } else {
+        items
+            .iter()
+            .fold(0, |total, item| total.saturating_add(item.length()))
+    }
 }
 
 /// Size of the scratch buffer `ByteCounter::chunk_mut` hands out.
@@ -82,9 +106,10 @@ impl ByteCounter {
 // SAFETY: `BufMut` is unsafe to implement because callers write through the slice
 // `chunk_mut()` returns (possibly via raw pointers) and then `advance_mut` over those
 // bytes, trusting that the chunk is valid writable memory of the length it reports.
-// `chunk_mut` returns `self.scratch`, a real, writable 64-byte buffer owned by the
-// counter (an empty slice only once `remaining_mut()` is 0, as the trait documents),
-// so writes through it are in bounds; it never panics. `advance_mut` only adds to
+// `chunk_mut` returns the first `min(remaining_mut(), 64)` bytes of `self.scratch`, a
+// real, writable 64-byte buffer owned by the counter, so the chunk is never longer than
+// `remaining_mut()`, as the trait requires, and writes through it are in bounds; it
+// never panics. `advance_mut` only adds to
 // `count`, saturating, which is how the trait says an advance past `remaining_mut()`
 // must behave, and never reads the scratch bytes, so it does not rely on the caller
 // having initialized them. The overridden `put`, `put_slice` and `put_bytes` (and the
@@ -99,32 +124,27 @@ unsafe impl BufMut for ByteCounter {
         self.count = self.count.saturating_add(cnt);
     }
 
+    // `len` is at most `BYTE_COUNTER_SCRATCH`, the length of `scratch`.
     #[allow(clippy::indexing_slicing)]
     fn chunk_mut(&mut self) -> &mut bytes::buf::UninitSlice {
-        let len = if self.remaining_mut() == 0 {
-            0
-        } else {
-            BYTE_COUNTER_SCRATCH
-        };
+        // `BufMut` requires the chunk to be no longer than `remaining_mut()`.
+        let len = self.remaining_mut().min(BYTE_COUNTER_SCRATCH);
         bytes::buf::UninitSlice::uninit(&mut self.scratch[..len])
     }
 
-    #[allow(clippy::arithmetic_side_effects)]
     fn put<T: bytes::buf::Buf>(&mut self, src: T)
     where
         Self: Sized,
     {
-        self.count += src.remaining();
+        self.count = self.count.saturating_add(src.remaining());
     }
 
-    #[allow(clippy::arithmetic_side_effects)]
     fn put_bytes(&mut self, _val: u8, cnt: usize) {
-        self.count += cnt;
+        self.count = self.count.saturating_add(cnt);
     }
 
-    #[allow(clippy::arithmetic_side_effects)]
     fn put_slice(&mut self, src: &[u8]) {
-        self.count += src.len()
+        self.count = self.count.saturating_add(src.len());
     }
 }
 
@@ -404,7 +424,7 @@ impl<T: RLPEncode> RLPEncode for Vec<T> {
         if self.is_empty() {
             buf.put_u8(0xc0);
         } else {
-            let payload_len: usize = self.iter().map(|item| item.length()).sum();
+            let payload_len = items_length(self);
 
             encode_length(payload_len, buf);
 
@@ -415,19 +435,13 @@ impl<T: RLPEncode> RLPEncode for Vec<T> {
     }
 
     #[inline]
-    #[allow(clippy::arithmetic_side_effects)]
     fn length(&self) -> usize {
         if self.is_empty() {
             // 0xc0 (1 byte)
             return 1;
         }
 
-        let mut payload_len = 0usize;
-        for item in self {
-            payload_len += item.length();
-        }
-
-        list_length(payload_len)
+        list_length(items_length(self))
     }
 }
 
@@ -458,9 +472,8 @@ impl<S: RLPEncode, T: RLPEncode> RLPEncode for (S, T) {
     }
 
     #[inline]
-    #[allow(clippy::arithmetic_side_effects)]
     fn length(&self) -> usize {
-        let payload_len = self.0.length() + self.1.length();
+        let payload_len = self.0.length().saturating_add(self.1.length());
         list_length(payload_len)
     }
 }
@@ -475,9 +488,12 @@ impl<S: RLPEncode, T: RLPEncode, U: RLPEncode> RLPEncode for (S, T, U) {
     }
 
     #[inline]
-    #[allow(clippy::arithmetic_side_effects)]
     fn length(&self) -> usize {
-        let payload_len = self.0.length() + self.1.length() + self.2.length();
+        let payload_len = self
+            .0
+            .length()
+            .saturating_add(self.1.length())
+            .saturating_add(self.2.length());
         list_length(payload_len)
     }
 }
@@ -493,9 +509,13 @@ impl<S: RLPEncode, T: RLPEncode, U: RLPEncode, V: RLPEncode> RLPEncode for (S, T
     }
 
     #[inline]
-    #[allow(clippy::arithmetic_side_effects)]
     fn length(&self) -> usize {
-        let payload_len = self.0.length() + self.1.length() + self.2.length() + self.3.length();
+        let payload_len = self
+            .0
+            .length()
+            .saturating_add(self.1.length())
+            .saturating_add(self.2.length())
+            .saturating_add(self.3.length());
         list_length(payload_len)
     }
 }
@@ -514,10 +534,14 @@ impl<S: RLPEncode, T: RLPEncode, U: RLPEncode, V: RLPEncode, W: RLPEncode> RLPEn
     }
 
     #[inline]
-    #[allow(clippy::arithmetic_side_effects)]
     fn length(&self) -> usize {
-        let payload_len =
-            self.0.length() + self.1.length() + self.2.length() + self.3.length() + self.4.length();
+        let payload_len = self
+            .0
+            .length()
+            .saturating_add(self.1.length())
+            .saturating_add(self.2.length())
+            .saturating_add(self.3.length())
+            .saturating_add(self.4.length());
         list_length(payload_len)
     }
 }
@@ -752,5 +776,26 @@ mod byte_counter_tests {
         counter.count = usize::MAX;
         assert_eq!(counter.remaining_mut(), 0);
         assert_eq!(counter.chunk_mut().len(), 0);
+    }
+
+    /// `BufMut` requires `chunk_mut()` to be no longer than `remaining_mut()`: the chunk is
+    /// the whole scratch buffer while that much room is left, and the room left after that.
+    #[test]
+    fn byte_counter_chunk_fits_the_remaining_room() {
+        let mut counter = ByteCounter::new();
+        for remaining in [0, 1, 63, 64, 100]
+            .into_iter()
+            .chain(0..=2 * BYTE_COUNTER_SCRATCH)
+        {
+            counter.count = usize::MAX.checked_sub(remaining).unwrap();
+            assert_eq!(counter.remaining_mut(), remaining);
+            let chunk_len = counter.chunk_mut().len();
+            assert_eq!(
+                chunk_len,
+                remaining.min(BYTE_COUNTER_SCRATCH),
+                "{remaining}"
+            );
+            assert!(chunk_len <= counter.remaining_mut());
+        }
     }
 }
