@@ -404,10 +404,8 @@ mod tests {
     use std::sync::Arc;
     use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
-    async fn context_with_syncer() -> (
-        crate::test_utils::TestContext,
-        Arc<tokio::sync::Mutex<H256>>,
-    ) {
+    async fn context_with_syncer() -> (crate::test_utils::TestContext, Arc<arc_swap::ArcSwap<H256>>)
+    {
         let storage = setup_store().await;
         let peer_handler = dummy_peer_handler(storage.clone()).await;
         let forkchoice_head = peer_handler.latest_fcu_head.clone();
@@ -430,12 +428,12 @@ mod tests {
         (context, forkchoice_head)
     }
 
-    /// The snap-sync pivot reads the forkchoice head under a lock; `eth_syncing` must
-    /// answer while it is held instead of failing to read the head.
+    /// The snap-sync pivot reads the forkchoice head lock-free via `ArcSwap`; `eth_syncing`
+    /// must answer concurrently while a reader guard is held without blocking or failing.
     #[tokio::test]
     async fn syncing_answers_while_the_forkchoice_head_lock_is_held() {
         let (context, forkchoice_head) = context_with_syncer().await;
-        let _held = forkchoice_head.lock().await;
+        let _held = forkchoice_head.load();
         let status = Syncing.handle_typed(context.clone()).await;
         assert!(status.is_ok(), "{status:?}");
     }
@@ -461,7 +459,9 @@ mod tests {
         let (syncing, _) = context_with_syncer().await;
         let storage = setup_store().await;
         let peer_handler = dummy_peer_handler(storage.clone()).await;
-        *peer_handler.latest_fcu_head.lock().await = storage.get_latest_block_header().hash();
+        peer_handler
+            .latest_fcu_head
+            .store(Arc::new(storage.get_latest_block_header().hash()));
         let mut synced = context_without_p2p(storage.clone());
         let syncer = SyncManager::new(
             peer_handler,
@@ -531,7 +531,7 @@ mod tests {
         let storage = setup_store().await;
         let peer_handler = dummy_peer_handler(storage.clone()).await;
         let head = storage.get_latest_block_header();
-        *peer_handler.latest_fcu_head.lock().await = head.hash();
+        peer_handler.latest_fcu_head.store(Arc::new(head.hash()));
         let mut context = context_without_p2p(storage.clone());
         let syncer = SyncManager::new(
             peer_handler,
@@ -565,7 +565,7 @@ mod tests {
     /// (zero) or a node's that synced once and then followed the chain (an old block).
     async fn context_with_target(storage: &Store, target: H256) -> crate::test_utils::TestContext {
         let peer_handler = dummy_peer_handler(storage.clone()).await;
-        *peer_handler.latest_fcu_head.lock().await = target;
+        peer_handler.latest_fcu_head.store(Arc::new(target));
         let mut context = context_without_p2p(storage.clone());
         let syncer = SyncManager::new(
             peer_handler,

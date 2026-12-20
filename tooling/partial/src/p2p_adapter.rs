@@ -342,7 +342,9 @@ impl Peers for P2pPeers {
         {
             debug!(%err, "could not update the fork choice for the handshake");
         }
-        *self.peer_handler.latest_fcu_head.lock().await = anchor.hash();
+        self.peer_handler
+            .latest_fcu_head
+            .store(Arc::new(anchor.hash()));
     }
 
     async fn census(&self) -> Census {
