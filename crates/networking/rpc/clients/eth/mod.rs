@@ -658,10 +658,9 @@ impl EthClient {
         self.send_request_parsed(request).await
     }
 
-    pub async fn get_blob_base_fee(&self, block: BlockIdentifier) -> Result<u64, EthClientError> {
-        let params = Some(vec![block.into()]);
-        let request = RpcRequest::new("eth_blobBaseFee", params);
+    pub async fn get_blob_base_fee(&self, _block: BlockIdentifier) -> Result<u64, EthClientError> {
 
+        let request = RpcRequest::new("eth_blobBaseFee", None);
         match self.send_request(request).await? {
             RpcResponse::Success(result) => Ok(u64::from_str_radix(
                 serde_json::from_value::<String>(result.result)
