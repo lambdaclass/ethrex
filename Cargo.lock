@@ -4399,6 +4399,7 @@ name = "ethrex-test"
 version = "33.0.0"
 dependencies = [
  "aes-gcm",
+ "alloy-rlp",
  "anyhow",
  "ark-bls12-381",
  "ark-bn254",

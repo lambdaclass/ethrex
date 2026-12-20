@@ -80,6 +80,8 @@ ark-bls12-381 = { version = "0.5.0", default-features = false, features = ["curv
 substrate-bn = "=0.6.0"
 # Not RustCrypto, which ethrex links for SHA2-256 and RIPEMD-160.
 bitcoin_hashes = "0.14.1"
+# An independent RLP codec for the differential RLP tests.
+alloy-rlp = "0.3.15"
 
 [[test]]
 name = "ethrex_tests"

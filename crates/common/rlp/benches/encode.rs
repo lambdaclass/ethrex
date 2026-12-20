@@ -139,6 +139,8 @@ fn bench_encode_scalars(c: &mut Criterion) {
 fn bench_encode_bytes_strings(c: &mut Criterion) {
     let mut group = c.benchmark_group("encode_bytes_strings");
 
+    // Encodes each `Vec<u8>` as a byte string through `[u8]`. `Vec<u8>` itself encodes as a
+    // list of integers, which `encode_collections` measures.
     fn impl_bench_bytes<const N: usize, const L: usize>(b: &mut Bencher) {
         b.iter_batched_ref(
             || {
@@ -148,7 +150,7 @@ fn bench_encode_bytes_strings(c: &mut Criterion) {
             },
             |data| {
                 for item in data.iter() {
-                    black_box(item.encode_to_vec());
+                    black_box(item.as_slice().encode_to_vec());
                 }
             },
             BatchSize::SmallInput,
@@ -172,15 +174,15 @@ fn bench_encode_bytes_strings(c: &mut Criterion) {
     }
 
     group.bench_function(
-        BenchmarkId::new("[u8]", "len=5/1000"),
+        BenchmarkId::new("&[u8]", "len=5/1000"),
         impl_bench_bytes::<1000, 5>,
     );
     group.bench_function(
-        BenchmarkId::new("[u8]", "len=60/1000"),
+        BenchmarkId::new("&[u8]", "len=60/1000"),
         impl_bench_bytes::<1000, 60>,
     );
     group.bench_function(
-        BenchmarkId::new("[u8]", "len=500/1000"),
+        BenchmarkId::new("&[u8]", "len=500/1000"),
         impl_bench_bytes::<1000, 500>,
     );
 
@@ -243,6 +245,7 @@ fn bench_encode_collections(c: &mut Criterion) {
         );
     }
 
+    // A list of `u8` integers, not a byte string (see `encode_bytes_strings`).
     group.bench_function(
         BenchmarkId::new("Vec<u8>", "len=10/1000"),
         impl_bench_for::<u8, 1000, 10>,
