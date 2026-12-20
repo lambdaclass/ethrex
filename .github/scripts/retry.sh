@@ -6,17 +6,20 @@
 retry() {
   local retries=5
   local delay=10
+  local i status
   for i in $(seq 1 $retries); do
     if "$@"; then
       return 0
+    else
+      status=$?
     fi
     if [ $i -lt $retries ]; then
-      echo "Attempt $i/$retries failed. Retrying in ${delay}s..."
+      echo "Attempt $i/$retries failed. Retrying in ${delay}s..." >&2
       sleep $delay
       delay=$((delay * 2))
     else
-      echo "All $retries attempts failed."
+      echo "All $retries attempts failed." >&2
     fi
   done
-  return 1
+  return "$status"
 }
