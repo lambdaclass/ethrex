@@ -286,7 +286,6 @@ impl Receipt {
         }
         // A frame transaction's receipt received from a peer was stored without its
         // logs, which are its frames' logs (see `decode_storage`).
-        let mut frame_receipts = frame_receipts;
         while !frame_receipts.is_empty() {
             let (is_list, frame_receipt, rest) = decode_rlp_item(frame_receipts)?;
             if !is_list {
