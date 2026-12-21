@@ -4,7 +4,9 @@ flamegraph-hoodi start-lighthouse start-ethrex backup-db start-mainnet-metrics-d
 start-sepolia-metrics-docker start-holesky-metrics-docker start-hoodi-metrics-docker \
 start-metrics-docker tail-syncing-logs tail-metrics-logs copy_flamegraph import-with-metrics \
 multisync-up multisync-down multisync-clean multisync-logs multisync-status \
-multisync-restart multisync-monitor multisync-run multisync-loop multisync-loop-auto
+multisync-restart multisync-monitor multisync-run multisync-loop multisync-loop-auto \
+archive-multisync-run archive-multisync-loop archive-multisync-validate \
+archive-multisync-history archive-multisync-selftest
 
 ETHREX_DIR ?= "../.."
 
@@ -357,3 +359,60 @@ multisync-loop-auto: ## Continuous loop with auto-update: pull latest, build, an
 		--image-tag "$(MULTISYNC_LOCAL_IMAGE)" \
 		--ethrex-dir "$(ETHREX_DIR)" \
 		$(if $(MULTISYNC_WATCHED_PHASES),--watched-phases "$(MULTISYNC_WATCHED_PHASES)")
+
+# ==============================================================================
+# Archive Snapshot Sync Continuous Loop & End-to-End Validator
+# ==============================================================================
+# Usage examples:
+#   make archive-multisync-selftest
+#   make archive-multisync-validate SNAPSHOT_MANIFEST_URL=https://snapshots.ethrex.io/mainnet/v1/manifest.json
+#   make archive-multisync-run ETHREX_BIN=/path/to/ethrex SNAPSHOT_MANIFEST_URL=... ARCHIVE_DATADIR=... JWT_SECRET=...
+#   make archive-multisync-loop ETHREX_BIN=/path/to/ethrex SNAPSHOT_MANIFEST_URL=... ARCHIVE_DATADIR=... JWT_SECRET=...
+
+ETHREX_BIN ?= ethrex
+ARCHIVE_NETWORK ?= mainnet
+ARCHIVE_DATADIR ?= ./archive_multisync_data/el
+SNAPSHOT_MANIFEST_URL ?=
+SNAPSHOT_MANIFEST_SHA256 ?=
+JWT_SECRET ?= ./jwt.hex
+ARCHIVE_TIP_SOAK_SECONDS ?= 1800
+ARCHIVE_HTTP_PORT ?= 8545
+ARCHIVE_AUTHRPC_PORT ?= 8551
+ARCHIVE_REFERENCE_RPC ?=
+ARCHIVE_OFFLINE_VERIFY_SAMPLE ?= 0
+
+ARCHIVE_MULTISYNC_COMMON_ARGS = \
+	--ethrex-bin "$(ETHREX_BIN)" \
+	--network "$(ARCHIVE_NETWORK)" \
+	--datadir "$(ARCHIVE_DATADIR)" \
+	--manifest-url "$(SNAPSHOT_MANIFEST_URL)" \
+	--jwt-secret "$(JWT_SECRET)" \
+	--http-port "$(ARCHIVE_HTTP_PORT)" \
+	--authrpc-port "$(ARCHIVE_AUTHRPC_PORT)" \
+	--tip-soak-seconds "$(ARCHIVE_TIP_SOAK_SECONDS)" \
+	--offline-verify-sample "$(ARCHIVE_OFFLINE_VERIFY_SAMPLE)" \
+	$(if $(SNAPSHOT_MANIFEST_SHA256),--manifest-sha256 "$(SNAPSHOT_MANIFEST_SHA256)") \
+	$(if $(ARCHIVE_REFERENCE_RPC),--reference-rpc "$(ARCHIVE_REFERENCE_RPC)")
+
+archive-multisync-selftest: ## Run built-in pure-Python Keccak-256, RLP, MPT, and planner self-tests.
+	python3 archive_snapshot_multisync.py --self-test
+
+archive-multisync-validate: ## Run the end-to-end archive validation gate against an already-running node.
+	python3 archive_snapshot_multisync.py --validate-only \
+		--network "$(ARCHIVE_NETWORK)" \
+		--manifest-url "$(SNAPSHOT_MANIFEST_URL)" \
+		--http-port "$(ARCHIVE_HTTP_PORT)" \
+		$(if $(ARCHIVE_REFERENCE_RPC),--reference-rpc "$(ARCHIVE_REFERENCE_RPC)")
+
+archive-multisync-run: ## Run a single archive snapshot-sync from zero + 30m tip soak + end-to-end validation.
+	python3 archive_snapshot_multisync.py $(ARCHIVE_MULTISYNC_COMMON_ARGS) --once
+
+archive-multisync-loop: ## Continuous loop: wipe -> archive snapshot-sync -> 30m tip soak -> end-to-end validation -> repeat.
+	python3 archive_snapshot_multisync.py $(ARCHIVE_MULTISYNC_COMMON_ARGS)
+
+archive-multisync-history: ## View archive snapshot multisync run history.
+	@if [ -f archive_multisync_logs/run_history.log ]; then \
+		cat archive_multisync_logs/run_history.log; \
+	else \
+		echo "No archive multisync run history found yet."; \
+	fi
