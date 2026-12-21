@@ -384,6 +384,13 @@ impl MempoolInner {
             .is_some_and(|tx| tx.payload_hash() == payload_hash)
     }
 
+    /// [`Self::holds_variant`], for a variant peers may be told of: never one the pool
+    /// holds as a private transaction, which no P2P path propagates, even when the same
+    /// bytes were pooled publicly before.
+    fn holds_public_variant(&self, hash: &H256, payload_hash: H256) -> bool {
+        self.holds_variant(hash, payload_hash) && !self.private_pool.contains(hash)
+    }
+
     /// Whether `tx_hash` is a pooled EIP-4844 transaction: the one type whose blob
     /// cells eth/72 retrieves and serves apart from its body (EIP-8070). An EIP-8141
     /// frame transaction with blobs travels whole, so its cells are neither served
@@ -1509,30 +1516,32 @@ impl Mempool {
     }
 
     /// Which of `variants`, each a `(transaction hash, payload hash)` pair, the pool
-    /// still holds, read under one lock. A broadcast checks them right before each
-    /// message it sends, so that a variant evicted or replaced since it took them from
-    /// the pool is not propagated again (EIP-8141 §Replacement and Eviction).
+    /// still holds for peers, read under one lock. A broadcast checks them right before
+    /// each message it sends, so that a variant evicted or replaced since it took them
+    /// from the pool is not propagated again (EIP-8141 §Replacement and Eviction), nor
+    /// one the pool holds again only as a private transaction.
     pub fn holds_variants(&self, variants: &[(H256, H256)]) -> Result<Vec<bool>, StoreError> {
         let inner = self.read()?;
         Ok(variants
             .iter()
-            .map(|(tx_hash, payload_hash)| inner.holds_variant(tx_hash, *payload_hash))
+            .map(|(tx_hash, payload_hash)| inner.holds_public_variant(tx_hash, *payload_hash))
             .collect())
     }
 
     /// Reads the announcement size, full-bundle status, and eth/72 cell availability mask
     /// for a pooled blob transaction under a single read lock without cloning the bundle.
     /// The bundle is read only while the pool holds the variant with payload hash
-    /// `payload_hash` under `tx_hash`: a variant replaced by another one with the same
-    /// transaction hash has none, so it is never announced with the sidecar of the one
-    /// that replaced it.
+    /// `payload_hash` under `tx_hash` for peers: a variant replaced by another one with
+    /// the same transaction hash has none, so it is never announced with the sidecar of
+    /// the one that replaced it, and neither has one the pool holds as a private
+    /// transaction.
     pub fn blob_announcement_info(
         &self,
         tx_hash: H256,
         payload_hash: H256,
     ) -> Result<Option<BlobAnnouncementInfo>, StoreError> {
         let inner = self.read()?;
-        if !inner.holds_variant(&tx_hash, payload_hash) {
+        if !inner.holds_public_variant(&tx_hash, payload_hash) {
             return Ok(None);
         }
         let Some(bundle) = inner.blobs_bundle_pool.get(&tx_hash) else {

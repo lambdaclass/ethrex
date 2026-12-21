@@ -1148,6 +1148,114 @@ mod tests {
         }
     }
 
+    /// A transaction evicted from the public pool and pooled again, with the same bytes,
+    /// as a private transaction is never announced from a snapshot taken while it was
+    /// public: no P2P path propagates a private transaction.
+    #[tokio::test]
+    async fn a_transaction_pooled_again_as_private_is_not_announced_from_an_older_snapshot() {
+        use ethrex_common::{
+            Address,
+            types::{BlobsBundle, EIP1559Transaction, EIP4844Transaction},
+        };
+        use ethrex_crypto::NativeCrypto;
+
+        fn entry(tx: &Transaction) -> BroadcastTxEntry<'_> {
+            BroadcastTxEntry {
+                view: BroadcastTxView::from_tx(tx),
+                estimated_bytes: estimated_tx_bytes(tx),
+                is_privileged: false,
+            }
+        }
+
+        for eth_version in [68, 72] {
+            let mut bc = broadcaster();
+            let mempool = &bc.blockchain.mempool;
+            let pool = |sender: Address, tx: &Transaction, broadcast: bool| {
+                let hash = tx.hash(&NativeCrypto);
+                let mtx = MempoolTransaction::new(tx.clone(), sender);
+                match (tx.is_blob_carrying(), broadcast) {
+                    (true, true) => mempool.add_blob_transaction(
+                        hash,
+                        sender,
+                        mtx,
+                        BlobsBundle::default(),
+                        None,
+                        None,
+                    ),
+                    (true, false) => mempool.add_blob_transaction_no_broadcast(
+                        hash,
+                        sender,
+                        mtx,
+                        BlobsBundle::default(),
+                        None,
+                        None,
+                    ),
+                    (false, true) => mempool.add_transaction(hash, sender, mtx, None, None),
+                    (false, false) => {
+                        mempool.add_transaction_no_broadcast(hash, sender, mtx, None, None)
+                    }
+                }
+                .expect("pooled");
+                hash
+            };
+            let (regular_sender, blob_sender) = (
+                Address::from_low_u64_be(0x5d),
+                Address::from_low_u64_be(0x5f),
+            );
+            let regular = Transaction::EIP1559Transaction(EIP1559Transaction {
+                nonce: 3,
+                ..Default::default()
+            });
+            let blob = Transaction::EIP4844Transaction(EIP4844Transaction {
+                nonce: 4,
+                blob_versioned_hashes: vec![H256::repeat_byte(1)],
+                ..Default::default()
+            });
+
+            // Pooled for peers and taken from the pool for a broadcast...
+            let regular_hash = pool(regular_sender, &regular, true);
+            let blob_hash = pool(blob_sender, &blob, true);
+            let snapshot = [entry(&regular), entry(&blob)];
+            // ...then evicted and pooled again, the same bytes, as private transactions.
+            mempool.remove_transaction(&regular_hash).unwrap();
+            mempool.remove_transaction(&blob_hash).unwrap();
+            pool(regular_sender, &regular, false);
+            pool(blob_sender, &blob, false);
+            assert!(mempool.is_private(regular_hash).unwrap());
+            assert!(mempool.is_private(blob_hash).unwrap());
+
+            assert!(
+                mempool
+                    .blob_announcement_info(blob_hash, snapshot[1].view.hash)
+                    .unwrap()
+                    .is_none(),
+                "eth/{eth_version}: a private blob transaction's sidecar was read to announce it"
+            );
+            let all: Vec<&BroadcastTxEntry<'_>> = snapshot.iter().collect();
+            assert!(
+                bc.held_entries(&all).unwrap().is_empty(),
+                "eth/{eth_version}: a full-body batch keeps a private transaction"
+            );
+            let peer_id = H256::from_low_u64_be(0x77);
+            let mut connection = PeerConnection::unestablished();
+            bc.send_tx_hashes_internal(
+                &all,
+                Some(Capability::eth(eth_version)),
+                &mut connection,
+                peer_id,
+                None,
+            )
+            .await
+            .expect("announced");
+            for entry in &snapshot {
+                assert!(
+                    !bc.known_txs.contains_key(&entry.view.hash),
+                    "eth/{eth_version}: a private transaction was announced"
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn stale_remove_peer_for_connection_does_not_erase_reconnect_marks() {
         let mut broadcaster = broadcaster();
