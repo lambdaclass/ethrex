@@ -477,8 +477,12 @@ fn sorted_rewards(
                 .saturating_sub(cumulative_gas_used);
             cumulative_gas_used = receipt.cumulative_gas_used;
             let reward = match transaction {
+                // What its gas price pays over the base fee, zero for one the base fee
+                // leaves invalid.
                 Transaction::LegacyTransaction(_) | Transaction::EIP2930Transaction(_) => {
-                    U256::zero()
+                    transaction
+                        .gas_price()
+                        .saturating_sub(U256::from(base_fee_per_gas))
                 }
                 Transaction::EIP1559Transaction(t) => t
                     .max_priority_fee_per_gas
@@ -765,7 +769,7 @@ fn calculate_percentiles_for_block(
         .map(|(t, gas_used): (Transaction, u64)| {
             let tip = match t {
                 Transaction::LegacyTransaction(_) | Transaction::EIP2930Transaction(_) => {
-                    U256::zero()
+                    t.gas_price().saturating_sub(U256::from(base_fee_per_gas))
                 }
                 Transaction::EIP1559Transaction(t) => t
                     .max_priority_fee_per_gas
@@ -965,6 +969,66 @@ mod tests {
             "a reward counts for the gas its transaction used, not once"
         );
         assert_eq!(percentiles_of(&[], &[0.0, 100.0]), [U256::zero(); 2]);
+    }
+
+    /// A legacy or EIP-2930 transaction's reward is what its gas price pays over the base
+    /// fee, as for the other types the priority fee it pays, and zero when its gas price
+    /// does not cover the base fee.
+    #[test]
+    fn a_legacy_or_access_list_transaction_reward_is_its_gas_price_over_the_base_fee() {
+        use ethrex_common::types::{EIP1559Transaction, EIP2930Transaction, LegacyTransaction};
+        let base_fee = 10;
+        let block = vec![
+            Transaction::LegacyTransaction(LegacyTransaction {
+                gas_price: U256::from(25),
+                ..Default::default()
+            }),
+            Transaction::EIP2930Transaction(EIP2930Transaction {
+                gas_price: U256::from(13),
+                ..Default::default()
+            }),
+            Transaction::LegacyTransaction(LegacyTransaction {
+                gas_price: U256::from(7),
+                ..Default::default()
+            }),
+            Transaction::EIP1559Transaction(EIP1559Transaction {
+                max_fee_per_gas: 20,
+                max_priority_fee_per_gas: 4,
+                ..Default::default()
+            }),
+        ];
+        let receipts = receipts_using(&block, &[21_000, 30_000, 40_000, 50_000]);
+        let sorted = sorted_rewards(&block, &receipts, base_fee, U256::zero());
+        assert_eq!(
+            sorted,
+            [
+                (U256::zero(), 40_000),
+                (U256::from(3), 30_000),
+                (U256::from(4), 50_000),
+                (U256::from(15), 21_000),
+            ]
+        );
+        // Of 141,000 gas: 40,000 at zero, 70,000 by three, 120,000 by four, all by 15.
+        let percentiles = [0.0, 28.0, 30.0, 85.0, 86.0, 100.0];
+        let expected = [0, 0, 3, 4, 15, 15].map(U256::from);
+        assert_eq!(percentiles_of(&sorted, &percentiles), expected);
+        let header = BlockHeader {
+            base_fee_per_gas: Some(base_fee),
+            ..Default::default()
+        };
+        let body = ethrex_common::types::BlockBody {
+            transactions: block,
+            ..Default::default()
+        };
+        assert_eq!(
+            calculate_percentiles_for_block(
+                Block::new(header, body),
+                &receipts,
+                U256::zero(),
+                &percentiles
+            ),
+            expected
+        );
     }
 
     /// Stores the receipts of canonical blocks `numbers`, each transaction using 21,000
