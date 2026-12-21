@@ -180,6 +180,10 @@ fn peek_code_ref_split<'db>(
 /// bytecode, releasing `&mut db` so the caller keeps only a disjoint borrow of `db.codes`.
 #[cold]
 #[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "out-of-line disjoint-borrow helper for CALL-family handlers"
+)]
 fn resolve_call_delegation_split(
     db: &mut GeneralizedDatabase,
     current_call_frame: &CallFrame,
