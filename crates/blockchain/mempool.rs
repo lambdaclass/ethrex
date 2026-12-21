@@ -945,7 +945,8 @@ impl Mempool {
 
     /// Notes the execution and blob base fees of the current head, at which eviction
     /// ranks frame transactions by the priority fee their budget pays. The pool is
-    /// written only when they changed.
+    /// written only when they changed. Admission notes them itself, with each insertion
+    /// (see [`Self::admit_transaction`]).
     pub fn set_head_base_fees(
         &self,
         base_fee_per_gas: U256,
@@ -956,6 +957,12 @@ impl Mempool {
             self.write()?.head_base_fees = fees;
         }
         Ok(())
+    }
+
+    /// The execution and blob base fees eviction ranks frame transactions at.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn head_base_fees(&self) -> Result<(U256, U256), StoreError> {
+        Ok(self.read()?.head_base_fees)
     }
 
     /// Create a mempool with blob sampling enabled and eager-provider mode on.
@@ -1058,6 +1065,7 @@ impl Mempool {
             frame_dependencies,
             sender_admission,
             true,
+            None,
         )
     }
 
@@ -1081,6 +1089,7 @@ impl Mempool {
             frame_dependencies,
             sender_admission,
             false,
+            None,
         )
     }
 
@@ -1106,6 +1115,38 @@ impl Mempool {
             frame_dependencies,
             sender_admission,
             true,
+            None,
+        )
+    }
+
+    /// Admission's insertion of a validated transaction, with its blobs bundle when it
+    /// carries blobs, queued for P2P broadcast when `broadcast` is set: as
+    /// [`Self::add_transaction`] and its variants, after noting `head_base_fees`, the
+    /// execution and blob base fees of the head current at the insertion, under the
+    /// write lock that inserts it and evicts. A concurrent insertion that read an older
+    /// head's fees cannot note them after it, and eviction ranks frame transactions at
+    /// the fees the last insertion noted.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn admit_transaction(
+        &self,
+        hash: H256,
+        sender: Address,
+        transaction: MempoolTransaction,
+        blobs_bundle: Option<BlobsBundle>,
+        frame_dependencies: Option<Vec<StorageDependency>>,
+        sender_admission: Option<SenderAdmission>,
+        broadcast: bool,
+        head_base_fees: (U256, U256),
+    ) -> Result<(), MempoolError> {
+        self.add_transaction_inner(
+            hash,
+            sender,
+            transaction,
+            blobs_bundle,
+            frame_dependencies,
+            sender_admission,
+            broadcast,
+            Some(head_base_fees),
         )
     }
 
@@ -1127,6 +1168,7 @@ impl Mempool {
             frame_dependencies,
             sender_admission,
             false,
+            None,
         )
     }
 
@@ -1140,8 +1182,12 @@ impl Mempool {
         frame_dependencies: Option<Vec<StorageDependency>>,
         sender_admission: Option<SenderAdmission>,
         broadcast: bool,
+        head_base_fees: Option<(U256, U256)>,
     ) -> Result<(), MempoolError> {
         let mut inner = self.write()?;
+        if let Some(head_base_fees) = head_base_fees {
+            inner.head_base_fees = head_base_fees;
+        }
         let is_frame = matches!(transaction.tx_type(), TxType::Frame);
         let is_blob = transaction.transaction().is_blob_carrying();
 

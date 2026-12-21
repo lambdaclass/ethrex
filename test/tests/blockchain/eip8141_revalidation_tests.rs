@@ -887,6 +887,57 @@ async fn no_head_is_published_between_the_head_check_and_the_insertion() {
     assert!(pending(&pool, hash));
 }
 
+/// A transaction of any type, not only a frame one, notes for eviction the fees of the
+/// head it holds from the read of those fees through its insertion: a fork choice
+/// publishing another head in between waits until the transaction is pooled, so the
+/// pool never notes the fees of a head no longer current after the new head's, and the
+/// next insertion notes the new head's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_regular_insertion_notes_the_fees_of_the_head_it_holds() {
+    let (store, chain_id) = setup_store().await;
+    let pool = Blockchain::new(store.clone(), BlockchainOptions::default());
+    let genesis = store.get_block_header(0).unwrap().unwrap();
+    let block = block_calling(
+        &store,
+        &genesis,
+        chain_id,
+        0,
+        Address::repeat_byte(0xEE),
+        Bytes::new(),
+    )
+    .await;
+    let base_fee = |header: &BlockHeader| U256::from(header.base_fee_per_gas.unwrap());
+    assert_ne!(base_fee(&genesis), base_fee(&block.header));
+
+    let runtime = tokio::runtime::Handle::current();
+    let fork_choice = std::cell::RefCell::new(None);
+    let head_at_insertion = std::cell::Cell::new(None);
+    let transfer = admin_call(chain_id, 0, Address::repeat_byte(0xDD), Bytes::new()).await;
+    pool.add_transaction_to_pool_before_insertion_for_testing(transfer, &|| {
+        fork_choice.replace(Some(fork_choice_waiting_on_the_hold(
+            &store,
+            &runtime,
+            block.header.hash(),
+        )));
+        head_at_insertion.set(Some(store.get_latest_block_header().hash()));
+    })
+    .expect("pooled at the head whose fees it read");
+    assert_eq!(head_at_insertion.get(), Some(genesis.hash()));
+    assert_eq!(pool.mempool.head_base_fees().unwrap().0, base_fee(&genesis));
+
+    published(fork_choice.take().expect("the fork choice started"));
+    assert_eq!(store.get_latest_block_header().hash(), block.header.hash());
+    pool.add_transaction_to_pool(
+        admin_call(chain_id, 1, Address::repeat_byte(0xDD), Bytes::new()).await,
+    )
+    .await
+    .expect("the admin's next nonce");
+    assert_eq!(
+        pool.mempool.head_base_fees().unwrap().0,
+        base_fee(&block.header)
+    );
+}
+
 #[tokio::test]
 async fn a_verify_frame_calling_ecrecover_is_rejected() {
     let (store, chain_id) = setup_store().await;

@@ -11362,34 +11362,32 @@ impl Blockchain {
         // per-sender gate inputs, re-checked atomically inside `add_blob_transaction`,
         // which also re-checks duplicate hashes and inserts the blobs bundle + tx
         // under a single write lock so concurrent submissions cannot strip the sidecar.
-        let (frame_dependencies, sender_admission, _locks) =
-            match self.validate_for_insertion(&transaction, sender, &|| {}, &|| {}) {
+        let (frame_dependencies, sender_admission, locks) =
+            match self.validate_for_insertion(&transaction, sender, &|| {}) {
                 Ok(validated) => validated,
                 Err(err) => return self.failed_validation_outcome(hash, err, broadcast),
             };
 
         let signer_promotion = transaction.prepare_global_signer_cache_promotion(&NativeCrypto);
         let mempool_tx = MempoolTransaction::new(transaction, sender);
-        self.note_head_base_fees()?;
-        if broadcast {
-            self.mempool.add_blob_transaction(
+        {
+            // See `insert_validated_regular_tx`: no new head is published from the read
+            // of the head's fees through the insertion that notes them.
+            let _head = locks
+                .is_none()
+                .then(|| self.storage.hold_latest_block_header());
+            self.mempool.admit_transaction(
                 hash,
                 sender,
                 mempool_tx,
-                blobs_bundle,
+                Some(blobs_bundle),
                 frame_dependencies,
                 sender_admission,
-            )?;
-        } else {
-            self.mempool.add_blob_transaction_no_broadcast(
-                hash,
-                sender,
-                mempool_tx,
-                blobs_bundle,
-                frame_dependencies,
-                sender_admission,
+                broadcast,
+                self.head_base_fees(),
             )?;
         }
+        drop(locks);
         // Promote strictly after locked mempool admission succeeds so rejected transactions never
         // displace active mempool entries from `GLOBAL_SIGNER_CACHE`'s protected tier.
         if let Some(promotion) = signer_promotion {
@@ -11514,14 +11512,12 @@ impl Blockchain {
         Ok(Some((hash, sender)))
     }
 
-    /// Notes the canonical head's execution and blob base fees in the pool, which its
-    /// eviction ranks frame transactions at (EIP-8141 §Replacement and Eviction), right
-    /// before a transaction is inserted. Eviction runs only on insertion, so it ranks them
+    /// The canonical head's execution and blob base fees, which the pool's eviction ranks
+    /// frame transactions at (EIP-8141 §Replacement and Eviction). Each insertion notes
+    /// them in the pool, under the lock it inserts and evicts under, so eviction ranks
     /// at the head that is current, from the node's start on and as soon as a new head is
-    /// published, ahead of that head's revalidation. A frame transaction is inserted under
-    /// the store's hold on the head (see [`Self::validate_for_insertion`]), so the head
-    /// noted is the one it was validated against.
-    fn note_head_base_fees(&self) -> Result<(), StoreError> {
+    /// published, ahead of that head's revalidation.
+    fn head_base_fees(&self) -> (U256, U256) {
         let head = self.storage.get_latest_block_header();
         let blob_base_fee = self
             .storage
@@ -11534,12 +11530,20 @@ impl Blockchain {
                 )
             })
             .unwrap_or_default();
-        self.mempool.set_head_base_fees(
+        (
             U256::from(head.base_fee_per_gas.unwrap_or_default()),
             blob_base_fee,
         )
     }
 
+    /// Inserts a validated transaction, under `locks` for a frame transaction (see
+    /// [`Self::validate_for_insertion`]). The store's hold on the head is kept from the
+    /// read of the head's fees through the insertion that notes them, which a frame
+    /// transaction's locks keep already and any other transaction takes here: a head
+    /// published in between would leave the pool noting the fees of a head no longer
+    /// current, after the new head's own were noted. `before_insertion` runs under the
+    /// hold, right before the insertion.
+    #[allow(clippy::too_many_arguments)]
     fn insert_validated_regular_tx(
         &self,
         hash: H256,
@@ -11548,27 +11552,30 @@ impl Blockchain {
         broadcast: bool,
         frame_dependencies: Option<Vec<StorageDependency>>,
         sender_admission: Option<SenderAdmission>,
+        locks: Option<FrameTxInsertionLocks<'_>>,
+        before_insertion: &dyn Fn(),
     ) -> Result<H256, MempoolError> {
         let signer_promotion = transaction.prepare_global_signer_cache_promotion(&NativeCrypto);
         let mempool_tx = MempoolTransaction::new(transaction, sender);
-        self.note_head_base_fees()?;
-        if broadcast {
-            self.mempool.add_transaction(
+        {
+            // The publication mutex is not re-entrant: a frame transaction's locks hold it.
+            let _head = locks
+                .is_none()
+                .then(|| self.storage.hold_latest_block_header());
+            let head_base_fees = self.head_base_fees();
+            before_insertion();
+            self.mempool.admit_transaction(
                 hash,
                 sender,
                 mempool_tx,
+                None,
                 frame_dependencies,
                 sender_admission,
-            )?;
-        } else {
-            self.mempool.add_transaction_no_broadcast(
-                hash,
-                sender,
-                mempool_tx,
-                frame_dependencies,
-                sender_admission,
+                broadcast,
+                head_base_fees,
             )?;
         }
+        drop(locks);
         // Promote strictly after locked mempool admission succeeds so rejected transactions never
         // displace active mempool entries from `GLOBAL_SIGNER_CACHE`'s protected tier.
         if let Some(promotion) = signer_promotion {
@@ -11594,8 +11601,8 @@ impl Blockchain {
         // removal, and the insert are one atomic scope (#6938). For a frame tx
         // the removal happens only after the locked frame checks, so a rejected
         // replacement leaves the original pending tx intact.
-        let (frame_dependencies, sender_admission, _locks) =
-            self.validate_for_insertion(&transaction, sender, &|| {}, &|| {})?;
+        let (frame_dependencies, sender_admission, locks) =
+            self.validate_for_insertion(&transaction, sender, &|| {})?;
 
         self.insert_validated_regular_tx(
             hash,
@@ -11604,6 +11611,8 @@ impl Blockchain {
             broadcast,
             frame_dependencies,
             sender_admission,
+            locks,
+            &|| {},
         )
     }
 
@@ -11627,9 +11636,10 @@ impl Blockchain {
         self.add_transaction_to_pool_with(transaction, true, after_validation, &|| {})
     }
 
-    /// [`Self::add_transaction_to_pool_sync`], running `before_insertion` after a frame
-    /// transaction's last check of the head, right before it is inserted, which lets a
-    /// test try to publish another head in between.
+    /// [`Self::add_transaction_to_pool_sync`], running `before_insertion` under the
+    /// store's hold on the head, after a frame transaction's last check of it and after
+    /// the read of its fees, right before the transaction is inserted, which lets a test
+    /// try to publish another head in between.
     #[cfg(any(test, feature = "testing"))]
     pub fn add_transaction_to_pool_before_insertion_for_testing(
         &self,
@@ -11650,8 +11660,8 @@ impl Blockchain {
         else {
             return Ok(transaction.hash(&NativeCrypto));
         };
-        let (frame_dependencies, sender_admission, _locks) =
-            self.validate_for_insertion(&transaction, sender, after_validation, before_insertion)?;
+        let (frame_dependencies, sender_admission, locks) =
+            self.validate_for_insertion(&transaction, sender, after_validation)?;
 
         self.insert_validated_regular_tx(
             hash,
@@ -11660,6 +11670,8 @@ impl Blockchain {
             broadcast,
             frame_dependencies,
             sender_admission,
+            locks,
+            before_insertion,
         )
     }
 
@@ -12333,17 +12345,16 @@ impl Blockchain {
     /// against the old head would enter the pool, displacing whatever it replaces, once
     /// the new head is current. Nothing under the hold reads the store or waits on
     /// anything but the pool's own lock. Every other type is validated once and
-    /// inserted without the locks.
+    /// inserted without the eviction lock, under the hold on the head alone (see
+    /// [`Self::insert_validated_regular_tx`]).
     ///
-    /// `after_validation` runs after each validation, and `before_insertion` after a
-    /// frame transaction's last check, under its locks; tests use them to move the head
-    /// in between.
+    /// `after_validation` runs after each validation; tests use it to move the head in
+    /// between.
     fn validate_for_insertion(
         &self,
         transaction: &Transaction,
         sender: Address,
         after_validation: &dyn Fn(),
-        before_insertion: &dyn Fn(),
     ) -> Result<ValidatedForInsertion<'_>, MempoolError> {
         if !matches!(transaction, Transaction::FrameTransaction(_)) {
             let (frame_dependencies, sender_admission, _) =
@@ -12366,7 +12377,6 @@ impl Blockchain {
                 && head_hash
                     .is_none_or(|hash| self.storage.get_latest_block_header().hash() == hash)
             {
-                before_insertion();
                 let locks = FrameTxInsertionLocks {
                     _evict: evict,
                     _head: head,
