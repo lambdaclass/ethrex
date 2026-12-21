@@ -95,10 +95,19 @@ impl RLPxMessage for Transactions {
         // This is done like this because the blanket Vec<T> implementation
         // gets confused since a legacy transaction is actually a list,
         // or so it seems.
-        while let Ok((tx, updated_decoder)) = decoder.decode_field::<Transaction>("p2p transaction")
-        {
+        //
+        // Every element must decode: one that does not makes the whole message
+        // malformed, never the end of the list, so that a peer sending it is
+        // disconnected (EIP-8141 §Peer Handling counts malformed encoding as a
+        // provably invalid payload) rather than having its valid prefix admitted.
+        while !decoder.is_done() {
+            let (tx, updated_decoder) = decoder.decode_field::<Transaction>("p2p transaction")?;
             decoder = updated_decoder;
             transactions.push(tx);
+        }
+        // Nothing may follow the list.
+        if !decoder.finish()?.is_empty() {
+            return Err(RLPDecodeError::MalformedData);
         }
         Ok(Self::new(transactions))
     }
@@ -1042,6 +1051,7 @@ mod tests {
         NewPooledTransactionHashes72, PooledTransactions72,
     };
     use ethrex_common::types::EIP1559Transaction;
+    use ethrex_rlp::encode::RLPEncode;
 
     /// A compressed announcement with `types`, `sizes` and `hashes` as given, so the field
     /// lengths can disagree, plus an empty `cell_mask` when `eth72` is set. Each hash is
@@ -1075,6 +1085,84 @@ mod tests {
         } else {
             NewPooledTransactionHashes::decode(msg).map(|a| a.transaction_hashes.len())
         }
+    }
+
+    /// A compressed `Transactions` message listing `elements`, each already RLP, and
+    /// followed by `trailing` bytes.
+    fn raw_transactions(elements: &[Vec<u8>], trailing: &[u8]) -> Vec<u8> {
+        let mut encoded = vec![];
+        elements
+            .iter()
+            .fold(Encoder::new(&mut encoded), |encoder, element| {
+                encoder.encode_raw(element)
+            })
+            .finish();
+        encoded.extend_from_slice(trailing);
+        snappy_compress(encoded).unwrap()
+    }
+
+    /// A type-6 element whose payload is a list holding one empty string: no frame
+    /// transaction decodes from it.
+    const MALFORMED_FRAME_TX: [u8; 4] = [0x83, 0x06, 0xc1, 0x80];
+
+    fn listed_transactions() -> Vec<Vec<u8>> {
+        [
+            Transaction::EIP1559Transaction(EIP1559Transaction::default()),
+            Transaction::FrameTransaction(frame_tx_variant(
+                ethrex_common::Address::repeat_byte(0x5e),
+                &[0xab; 65],
+            )),
+        ]
+        .iter()
+        .map(|tx| tx.encode_to_vec())
+        .collect()
+    }
+
+    #[test]
+    fn a_transactions_message_decodes_every_element() {
+        let decoded = Transactions::decode(&raw_transactions(&listed_transactions(), &[]))
+            .expect("well-formed transactions");
+        assert_eq!(decoded.transactions.len(), 2);
+        assert!(matches!(
+            decoded.transactions[1],
+            Transaction::FrameTransaction(_)
+        ));
+    }
+
+    #[test]
+    fn a_transactions_message_with_a_malformed_element_is_malformed() {
+        let valid = listed_transactions();
+        let malformed = MALFORMED_FRAME_TX.to_vec();
+        let cases = [
+            ("first", vec![malformed.clone(), valid[0].clone()]),
+            ("later", vec![valid[0].clone(), valid[1].clone(), malformed]),
+        ];
+        for (position, elements) in cases {
+            let message = raw_transactions(&elements, &[]);
+            let decoded = Transactions::decode(&message);
+            assert!(
+                decoded.is_err(),
+                "a malformed {position} element was not an error: {decoded:?}"
+            );
+            // The connection decodes it as a malformed message too.
+            let version = crate::rlpx::message::EthCapVersion::V68;
+            let decoded = crate::rlpx::message::Message::decode(
+                version.eth_capability_offset() + Transactions::CODE,
+                &message,
+                version,
+                None,
+            );
+            assert!(
+                decoded.is_err(),
+                "the connection decoded a malformed {position} element"
+            );
+        }
+    }
+
+    #[test]
+    fn a_transactions_message_with_bytes_after_its_list_is_malformed() {
+        let decoded = Transactions::decode(&raw_transactions(&listed_transactions(), &[0x80]));
+        assert!(decoded.is_err(), "trailing bytes were ignored: {decoded:?}");
     }
 
     #[test]
