@@ -2875,17 +2875,21 @@ fn validate_replacement(
 
     // Blob replacements use a stricter bump (default 100%) because blob
     // sidecars are expensive to re-propagate; all other tx types use the
-    // base bump (default 10%). An EIP-8141 frame transaction takes the base
-    // bump with or without blobs (§Replacement and Eviction: an increment of
-    // 10% by default on `max_fee` and `max_priority_fee_per_gas`), and has
-    // to reach it exactly rather than to a threshold rounded down.
-    let is_frame = matches!(new_tx, Transaction::FrameTransaction(_));
-    let bump = if new_is_blob && !is_frame {
+    // base bump (default 10%). An EIP-8141 frame transaction replacing another
+    // takes the base bump with or without blobs (§Replacement and Eviction: an
+    // increment of 10% by default on `max_fee` and `max_priority_fee_per_gas`),
+    // and has to reach it exactly rather than to a threshold rounded down. A
+    // replacement across types keeps the rule of its blob category, so a
+    // blob-carrying frame transaction displaces an EIP-4844 one only at the
+    // blob bump.
+    let frame_replaces_frame = matches!(new_tx, Transaction::FrameTransaction(_))
+        && matches!(old_tx, Transaction::FrameTransaction(_));
+    let bump = if new_is_blob && !frame_replaces_frame {
         blob_price_bump_percent
     } else {
         price_bump_percent
     };
-    let is_bumped = if is_frame {
+    let is_bumped = if frame_replaces_frame {
         is_bumped_exactly
     } else {
         is_bumped_u256
@@ -2906,7 +2910,7 @@ fn validate_replacement(
     // Blob fee dimension (both sides are blob txs here, per the gate). An
     // EIP-8141 frame tx has none: its `max_fee` budget, compared above as the
     // fee cap, pays for its blob gas too.
-    let bumped_blob = if new_is_blob && !is_frame {
+    let bumped_blob = if new_is_blob && !matches!(new_tx, Transaction::FrameTransaction(_)) {
         is_bumped_u256(
             old_tx.max_fee_per_blob_gas().unwrap_or_default(),
             new_tx.max_fee_per_blob_gas().unwrap_or_default(),
@@ -4854,6 +4858,14 @@ mod tests {
             validate_replacement(&frame_tx_with_fees(1_000, 100, 1), &short, 10, 100),
             Err(MempoolError::UnderpricedReplacement)
         ));
+        // Displacing an EIP-4844 transaction, it still takes the blob increment.
+        let eip4844_tx = eip4844(0, 1_000, 100, 50);
+        assert!(matches!(
+            validate_replacement(&eip4844_tx, &frame_tx_with_fees(1_100, 110, 1), 10, 100),
+            Err(MempoolError::UnderpricedReplacement)
+        ));
+        validate_replacement(&eip4844_tx, &frame_tx_with_fees(2_000, 200, 1), 10, 100)
+            .expect("a blob-carrying frame transaction displaces an EIP-4844 one at 100%");
         // A configured increment other than 10% applies to it as well.
         assert!(matches!(
             validate_replacement(
