@@ -473,6 +473,9 @@ fn eth72_announces_and_serves_a_frame_tx_with_blobs_whole() {
     let sender = Address::from_low_u64_be(3);
     let mtx = MempoolTransaction::new(tx.clone(), sender);
     let hash = mtx.hash(&ethrex_crypto::NativeCrypto);
+    // Peers know it by its payload hash, taken from the transaction, not the wrapper.
+    let payload_hash = mtx.payload_hash();
+    assert_ne!(payload_hash, hash);
     bc.mempool
         .add_blobs_bundle(hash, bundle.clone())
         .expect("add bundle");
@@ -481,7 +484,7 @@ fn eth72_announces_and_serves_a_frame_tx_with_blobs_whole() {
         .expect("add to mempool");
 
     let announcement = NewPooledTransactionHashes72::new(vec![tx], &bc).expect("announce");
-    assert_eq!(announcement.transaction_hashes, vec![hash]);
+    assert_eq!(announcement.transaction_hashes, vec![payload_hash]);
     assert_eq!(
         announcement.transaction_types.as_ref(),
         &[TxType::Frame as u8]
@@ -491,7 +494,7 @@ fn eth72_announces_and_serves_a_frame_tx_with_blobs_whole() {
         "cell_mask covers type-3 txs only"
     );
 
-    let served = GetPooledTransactions::new(1, vec![hash])
+    let served = GetPooledTransactions::new(1, vec![payload_hash])
         .handle(&bc, true)
         .expect("serve the request");
     let delivered = PooledTransactions72::decode(&encode(&PooledTransactions72::new(

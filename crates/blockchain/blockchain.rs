@@ -11193,6 +11193,7 @@ impl Blockchain {
         let fork = self.current_fork()?;
 
         let hash = admission_hash(&transaction)?;
+        check_static_before_duplicate(&transaction)?;
         if self.mempool.contains_tx(hash)? {
             if !broadcast {
                 warn!(%hash, "tx already public; --mempool.private cannot retroactively un-broadcast");
@@ -11372,6 +11373,7 @@ impl Blockchain {
             });
         }
         let hash = admission_hash(transaction)?;
+        check_static_before_duplicate(transaction)?;
         if self.mempool.contains_tx(hash)? {
             if !broadcast {
                 warn!(%hash, "tx already public; --mempool.private cannot retroactively un-broadcast");
@@ -11475,16 +11477,12 @@ impl Blockchain {
         self.mempool.remove_transaction(hash)
     }
 
-    /// Remove all transactions in the executed block from the pool (if we have them), and note
-    /// them as included so peers that announced them are not expected to still serve them.
+    /// Remove all transactions in the executed block from the pool (if we have them), by
+    /// transaction hash, and note them as included, by payload hash, so peers that announced
+    /// them are not expected to still serve them.
     pub fn remove_block_transactions_from_pool(&self, block: &Block) -> Result<(), StoreError> {
-        let hashes: Vec<H256> = block
-            .body
-            .transactions
-            .iter()
-            .map(|tx| tx.hash(&NativeCrypto))
-            .collect();
-        self.mempool.remove_included_transactions(hashes)
+        self.mempool
+            .remove_included_transactions(included_hashes(&block.body.transactions))
     }
 
     /// Advances the FCU mempool-maintenance generation immediately upon a canonical head
@@ -11689,12 +11687,7 @@ impl Blockchain {
             return Ok(None);
         };
         // Hashed before taking the eviction lock, which an FCU waits on.
-        let hashes: Vec<H256> = block
-            .body
-            .transactions
-            .iter()
-            .map(|tx| tx.hash(&NativeCrypto))
-            .collect();
+        let included = included_hashes(&block.body.transactions);
         let _evict = self
             .fcu_maintenance
             .eviction_lock
@@ -11703,7 +11696,7 @@ impl Blockchain {
         if self.current_fcu_generation() != generation {
             return Ok(None);
         }
-        self.mempool.remove_included_transactions(hashes)?;
+        self.mempool.remove_included_transactions(included)?;
         Ok(Some(block))
     }
 
@@ -12793,20 +12786,29 @@ impl Blockchain {
         self.state_sync_active.load(Ordering::Relaxed) || self.snap_syncing.load(Ordering::Relaxed)
     }
 
-    /// Look up a broadcast-eligible P2P transaction by hash under a single mempool read lock,
-    /// returning `Ok(None)` when the transaction is absent, private, privileged, or missing its
-    /// blobs bundle.
+    /// Look up a broadcast-eligible P2P transaction by its payload hash (see
+    /// [`Transaction::payload_hash`]), the hash peers request it by, under a single mempool
+    /// read lock, returning `Ok(None)` when no pooled transaction has that payload hash or it
+    /// is private, privileged, or missing its blobs bundle.
     pub fn find_p2p_transaction_by_hash(
         &self,
-        hash: &H256,
+        payload_hash: &H256,
     ) -> Result<Option<P2PTransaction>, StoreError> {
-        self.mempool.get_p2p_transaction_by_hash(*hash)
+        self.mempool.get_p2p_transaction_by_hash(*payload_hash)
     }
 
-    pub fn get_p2p_transaction_by_hash(&self, hash: &H256) -> Result<P2PTransaction, StoreError> {
-        self.find_p2p_transaction_by_hash(hash)?.ok_or_else(|| {
-            StoreError::Custom(format!("Hash {hash} not found or not servable over P2P",))
-        })
+    /// [`Self::find_p2p_transaction_by_hash`], failing when nothing is served for
+    /// `payload_hash`.
+    pub fn get_p2p_transaction_by_hash(
+        &self,
+        payload_hash: &H256,
+    ) -> Result<P2PTransaction, StoreError> {
+        self.find_p2p_transaction_by_hash(payload_hash)?
+            .ok_or_else(|| {
+                StoreError::Custom(format!(
+                    "Hash {payload_hash} not found or not servable over P2P",
+                ))
+            })
     }
 
     pub fn new_evm<D: VmDatabase + 'static>(&self, vm_db: D) -> Result<Evm, EvmError> {
@@ -17987,6 +17989,30 @@ fn admission_hash(transaction: &Transaction) -> Result<H256, MempoolError> {
     transaction
         .try_hash(&NativeCrypto)
         .map_err(|err| MempoolError::InvalidFrameTransaction(err.to_string()))
+}
+
+/// EIP-8141 acceptance, step 2: the static constraints of an arriving frame
+/// transaction are checked before it is dropped as a duplicate of a validated pooled
+/// transaction with the same transaction hash. A variant that only shares the hash,
+/// such as one carrying a proof frame that sets `ELIDED_FLAG`, is rejected as the
+/// invalid transaction it is, never reported as one already pooled. Every other type
+/// has no such constraints at this step.
+fn check_static_before_duplicate(transaction: &Transaction) -> Result<(), MempoolError> {
+    if let Transaction::FrameTransaction(frame_tx) = transaction {
+        frame_tx
+            .validate_static_constraints()
+            .map_err(MempoolError::InvalidFrameTransaction)?;
+    }
+    Ok(())
+}
+
+/// The `(transaction hash, payload hash)` of each of a block's transactions, which the
+/// pool removes them by and notes them as included by.
+fn included_hashes(transactions: &[Transaction]) -> Vec<(H256, H256)> {
+    transactions
+        .iter()
+        .map(|tx| (tx.hash(&NativeCrypto), tx.payload_hash(&NativeCrypto)))
+        .collect()
 }
 
 /// `kind`, or `CanonicalPaymaster` when the custom paymaster's `code` is the
@@ -26713,6 +26739,80 @@ mod fcu_pool_maintenance_tests {
         }
         assert_eq!(pooled(&blockchain, &hashes), 0);
         assert_eq!(blockchain.mempool.settled_txs(&hashes).unwrap(), hashes);
+    }
+
+    /// A frame transaction of the pooling sender whose proof frame carries `proof`:
+    /// variants with proofs of the same length share their transaction hash and differ
+    /// in their payload hash.
+    fn frame_variant(proof: &[u8]) -> Transaction {
+        use ethrex_common::types::{
+            APPROVE_EXECUTION_AND_PAYMENT, FRAME_TX_SECP256K1_VERIFIER, Frame, FrameMode,
+            FrameTransaction,
+        };
+        let sender = Address::repeat_byte(0x5e);
+        let mut data = vec![32u8, 32];
+        data.extend_from_slice(H256::from(sender).as_bytes());
+        data.extend_from_slice(&[0u8; 32]);
+        data.extend_from_slice(proof);
+        Transaction::FrameTransaction(FrameTransaction {
+            chain_id: 1,
+            sender,
+            frames: vec![
+                Frame {
+                    mode: u8::from(FrameMode::Proof),
+                    target: Some(FRAME_TX_SECP256K1_VERIFIER),
+                    gas_limit: 3_100,
+                    data: Bytes::from(data),
+                    ..Default::default()
+                },
+                Frame {
+                    mode: u8::from(FrameMode::Verify),
+                    flags: APPROVE_EXECUTION_AND_PAYMENT,
+                    gas_limit: 50_000,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        })
+    }
+
+    /// A head block holding another variant of a pooled frame transaction SHALL remove
+    /// the pooled one by the transaction hash they share, and note the payload hashes of
+    /// both as included.
+    #[tokio::test]
+    async fn an_included_frame_variant_removes_the_pooled_one_and_settles_both() {
+        let pooled_tx = frame_variant(&[1; 65]);
+        let included = frame_variant(&[2; 65]);
+        let (blockchain, block, hashes) =
+            blockchain_with_pooled_block(vec![included.clone()]).await;
+        // The pool holds the other variant under the same transaction hash.
+        let tx_hash = hashes[0];
+        assert_eq!(pooled_tx.hash(&NativeCrypto), tx_hash);
+        blockchain.mempool.remove_transaction(&tx_hash).unwrap();
+        let sender = Address::repeat_byte(0x5e);
+        blockchain
+            .mempool
+            .add_transaction(
+                tx_hash,
+                sender,
+                MempoolTransaction::new(pooled_tx.clone(), sender),
+                None,
+                None,
+            )
+            .unwrap();
+
+        blockchain
+            .remove_block_transactions_from_pool(&block)
+            .unwrap();
+        assert!(!blockchain.mempool.contains_tx(tx_hash).unwrap());
+        let payload_hashes = [
+            pooled_tx.payload_hash(&NativeCrypto),
+            included.payload_hash(&NativeCrypto),
+        ];
+        assert_eq!(
+            blockchain.mempool.settled_txs(&payload_hashes).unwrap(),
+            payload_hashes
+        );
     }
 
     /// A pass whose head a newer forkchoice update replaced SHALL remove nothing, and one

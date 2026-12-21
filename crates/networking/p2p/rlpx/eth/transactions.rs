@@ -18,7 +18,8 @@ use bytes::Bytes;
 use ethrex_blockchain::Blockchain;
 use ethrex_blockchain::error::MempoolError;
 use ethrex_common::types::{
-    Fork, P2PTransaction, wrapped_blob_carrying_canonical_len_from_sidecar_fields,
+    Fork, MempoolTransaction, P2PTransaction,
+    wrapped_blob_carrying_canonical_len_from_sidecar_fields,
 };
 use ethrex_common::{H256, types::Transaction};
 use ethrex_crypto::NativeCrypto;
@@ -118,7 +119,13 @@ pub struct NewPooledTransactionHashes {
 #[derive(Debug, Clone, Copy)]
 pub struct BroadcastTxView<'a> {
     pub tx: &'a Transaction,
+    /// The hash the transaction is announced and tracked by, its payload hash (see
+    /// [`Transaction::payload_hash`]).
     pub hash: H256,
+    /// The transaction hash, which keys the pool's own records of the transaction (its
+    /// blobs bundle, its place in the broadcast queue). It differs from `hash` only for
+    /// an EIP-8141 frame transaction.
+    pub tx_hash: H256,
     pub tx_type: u8,
     /// Precomputed canonical length for ordinary (non-blob) transactions; `None` for blob
     /// transactions whose wrapped size depends on the live mempool bundle.
@@ -126,16 +133,26 @@ pub struct BroadcastTxView<'a> {
 }
 
 impl<'a> BroadcastTxView<'a> {
-    #[allow(clippy::as_conversions)]
     pub fn from_tx(tx: &'a Transaction) -> Self {
+        Self::with_payload_hash(tx, tx.payload_hash(&NativeCrypto))
+    }
+
+    /// [`Self::from_tx`] for a pooled transaction, whose payload hash is computed once,
+    /// when it is pooled.
+    pub fn from_mempool_tx(tx: &'a MempoolTransaction) -> Self {
+        Self::with_payload_hash(tx.transaction(), tx.payload_hash())
+    }
+
+    #[allow(clippy::as_conversions)]
+    fn with_payload_hash(tx: &'a Transaction, payload_hash: H256) -> Self {
         let tx_type = tx.tx_type() as u8;
-        let hash = tx.hash(&NativeCrypto);
         // A blob-carrying tx (EIP-4844, or an EIP-8141 frame tx with blobs) is announced
         // at its wrapped size, which depends on the live mempool bundle.
         let ordinary_canonical_len = (!tx.is_blob_carrying()).then(|| tx.encode_canonical_len());
         Self {
             tx,
-            hash,
+            hash: payload_hash,
+            tx_hash: tx.hash(&NativeCrypto),
             tx_type,
             ordinary_canonical_len,
         }
@@ -212,7 +229,8 @@ impl NewPooledTransactionHashes {
                     // against the delivered one (geth's tx fetcher, and our own
                     // `validate_requested` below, both with an 8-byte tolerance) will
                     // disconnect us for the mismatch.
-                    let Some(info) = blockchain.mempool.blob_announcement_info(view.hash)? else {
+                    let Some(info) = blockchain.mempool.blob_announcement_info(view.tx_hash)?
+                    else {
                         continue;
                     };
                     // A tx ingested over eth/72 may hold an elided bundle (commitments
@@ -507,8 +525,11 @@ impl PooledTransactions {
         }
     }
 
-    /// Validates that the received TXs match the request, returning each one's hash with its
-    /// size as delivered.
+    /// Validates that the received TXs match the request, returning each one's payload hash
+    /// with its size as delivered. A delivered transaction answers a request only if its
+    /// payload hash (see [`P2PTransaction::payload_hash`]) is the requested hash: a variant
+    /// of an EIP-8141 frame transaction that shares only its transaction hash with the
+    /// requested one does not.
     #[allow(clippy::as_conversions, clippy::indexing_slicing)]
     pub fn validate_requested(
         &self,
@@ -523,8 +544,8 @@ impl PooledTransactions {
         for tx in &self.pooled_transactions {
             // Reject duplicates before any per-tx work (blob validation, hash lookup) so a peer
             // echoing the same tx N times can't force N rounds of that work — fail fast.
-            let tx_hash = tx.compute_hash();
-            if delivered.contains_key(&tx_hash) {
+            let payload_hash = tx.payload_hash();
+            if delivered.contains_key(&payload_hash) {
                 return Err(MempoolError::DuplicatePooledTx);
             }
             if let Some((blob_versioned_hashes, blobs_bundle)) = tx.blob_parts() {
@@ -533,7 +554,7 @@ impl PooledTransactions {
             let Some(pos) = requested
                 .transaction_hashes
                 .iter()
-                .position(|&hash| hash == tx_hash)
+                .position(|&hash| hash == payload_hash)
             else {
                 return Err(MempoolError::RequestedPooledTxNotFound);
             };
@@ -553,15 +574,15 @@ impl PooledTransactions {
             if tx_size.abs_diff(expected_size) > POOLED_TX_SIZE_TOLERANCE {
                 return Err(MempoolError::InvalidPooledTxSize);
             }
-            delivered.insert(tx_hash, tx_size);
+            delivered.insert(payload_hash, tx_size);
         }
         Ok(delivered)
     }
 
     /// Saves every incoming pooled transaction to the mempool.
     ///
-    /// Returns the hashes of any blob transactions that could not be verified because the
-    /// local KZG verification queue was full, so the caller can keep/retry their alternate
+    /// Returns the payload hashes of any blob transactions that could not be verified because
+    /// the local KZG verification queue was full, so the caller can keep/retry their alternate
     /// announcers instead of discarding them.
     pub async fn handle(
         self,
@@ -584,7 +605,7 @@ impl PooledTransactions {
                         );
                         continue;
                     }
-                    let tx_hash = tx.hash(&ethrex_crypto::NativeCrypto);
+                    let payload_hash = tx.payload_hash(&NativeCrypto);
                     if let Err(e) = blockchain
                         .add_blob_transaction_to_pool(tx, blobs_bundle)
                         .await
@@ -593,7 +614,7 @@ impl PooledTransactions {
                             return Err(e);
                         }
                         if matches!(e, MempoolError::KzgVerificationOverloaded) {
-                            overloaded.push(tx_hash);
+                            overloaded.push(payload_hash);
                         }
                         debug!(
                             peer=%node,
@@ -648,16 +669,17 @@ impl PooledTransactions {
 #[derive(Debug)]
 pub struct PooledHandleAbort {
     pub error: TxAdmissionError,
-    /// Hashes of delivered transactions in this response that were not processed before
-    /// aborting, so the caller can retry them on alternate announcers before disconnecting.
+    /// Payload hashes of delivered transactions in this response that were not processed
+    /// before aborting, so the caller can retry them on alternate announcers before
+    /// disconnecting.
     pub unprocessed: Vec<H256>,
 }
 
 /// Outcome of bounded pooled-transaction admission for both pre-72 and eth/72 responses.
 #[derive(Debug, Default)]
 pub struct PooledHandleOutcome {
-    /// Hashes skipped because either the KZG verification queue or the regular P2P tx
-    /// admission queue was overloaded (callers keep and retry alternate announcers).
+    /// Payload hashes skipped because either the KZG verification queue or the regular P2P
+    /// tx admission queue was overloaded (callers keep and retry alternate announcers).
     pub overloaded: Vec<H256>,
     /// Set if cancellation or a worker panic interrupted admission mid-response.
     pub aborted: Option<PooledHandleAbort>,
@@ -722,7 +744,7 @@ pub(crate) async fn handle_pooled_transactions_bounded(
                         pooled_transactions
                             .iter()
                             .filter(|tx| tx.blob_parts().is_none())
-                            .map(|tx| tx.compute_hash()),
+                            .map(|tx| tx.payload_hash()),
                     );
                 }
                 pooled_transactions.retain(|tx| tx.blob_parts().is_some());
@@ -733,7 +755,7 @@ pub(crate) async fn handle_pooled_transactions_bounded(
                 let unprocessed = if is_requested {
                     pooled_transactions
                         .iter()
-                        .map(|tx| tx.compute_hash())
+                        .map(|tx| tx.payload_hash())
                         .collect()
                 } else {
                     Vec::new()
@@ -751,7 +773,7 @@ pub(crate) async fn handle_pooled_transactions_bounded(
     while iter.peek().is_some() {
         if cancel.is_cancelled() {
             let unprocessed = if is_requested {
-                iter.map(|tx| tx.compute_hash()).collect()
+                iter.map(|tx| tx.payload_hash()).collect()
             } else {
                 Vec::new()
             };
@@ -780,7 +802,7 @@ pub(crate) async fn handle_pooled_transactions_bounded(
                 );
                 continue;
             }
-            let tx_hash = is_requested.then(|| tx.hash(&NativeCrypto));
+            let payload_hash = is_requested.then(|| tx.payload_hash(&NativeCrypto));
             if let Err(e) = blockchain
                 .add_blob_transaction_to_pool(tx, blobs_bundle)
                 .await
@@ -789,7 +811,7 @@ pub(crate) async fn handle_pooled_transactions_bounded(
                     return Err(e);
                 }
                 if matches!(e, MempoolError::KzgVerificationOverloaded)
-                    && let Some(hash) = tx_hash
+                    && let Some(hash) = payload_hash
                 {
                     outcome.overloaded.push(hash);
                 }
@@ -834,7 +856,10 @@ pub(crate) async fn handle_pooled_transactions_bounded(
                     .take(MAX_TXS_PER_ADMISSION_QUANTUM)
                     .collect();
                 let chunk_hashes: Vec<H256> = if is_requested {
-                    chunk.iter().map(|tx| tx.hash(&NativeCrypto)).collect()
+                    chunk
+                        .iter()
+                        .map(|tx| tx.payload_hash(&NativeCrypto))
+                        .collect()
                 } else {
                     Vec::new()
                 };
@@ -867,8 +892,8 @@ pub(crate) async fn handle_pooled_transactions_bounded(
                         let unprocessed = if is_requested {
                             let done = processed.load(Ordering::Acquire);
                             let mut rest = chunk_hashes[done..].to_vec();
-                            rest.extend(remaining.map(|tx| tx.hash(&NativeCrypto)));
-                            rest.extend(iter.map(|tx| tx.compute_hash()));
+                            rest.extend(remaining.map(|tx| tx.payload_hash(&NativeCrypto)));
+                            rest.extend(iter.map(|tx| tx.payload_hash()));
                             rest
                         } else {
                             Vec::new()
@@ -883,8 +908,8 @@ pub(crate) async fn handle_pooled_transactions_bounded(
                         let unprocessed = if is_requested {
                             let done = processed.load(Ordering::Acquire);
                             let mut rest = chunk_hashes[done..].to_vec();
-                            rest.extend(remaining.map(|tx| tx.hash(&NativeCrypto)));
-                            rest.extend(iter.map(|tx| tx.compute_hash()));
+                            rest.extend(remaining.map(|tx| tx.payload_hash(&NativeCrypto)));
+                            rest.extend(iter.map(|tx| tx.payload_hash()));
                             rest
                         } else {
                             Vec::new()
@@ -936,10 +961,54 @@ impl RLPxMessage for PooledTransactions {
     }
 }
 
+/// A frame transaction of `sender` whose leading proof frame carries `proof`: variants
+/// built with proofs of the same length share their transaction hash and differ in their
+/// payload hash. Never valid (the proof proves nothing), which the request, delivery and
+/// relay paths that track transactions by hash do not need.
+#[cfg(test)]
+pub(crate) fn frame_tx_variant(
+    sender: ethrex_common::Address,
+    proof: &[u8],
+) -> ethrex_common::types::FrameTransaction {
+    use ethrex_common::types::{
+        APPROVE_EXECUTION_AND_PAYMENT, FRAME_TX_SECP256K1_VERIFIER, Frame, FrameMode,
+        FrameTransaction,
+    };
+    let mut data = vec![32u8, 32];
+    data.extend_from_slice(H256::from(sender).as_bytes());
+    data.extend_from_slice(&[0u8; 32]);
+    data.extend_from_slice(proof);
+    FrameTransaction {
+        chain_id: 1,
+        sender,
+        frames: vec![
+            Frame {
+                mode: u8::from(FrameMode::Proof),
+                flags: 0,
+                target: Some(FRAME_TX_SECP256K1_VERIFIER),
+                gas_limit: 3_100,
+                data: Bytes::from(data),
+                ..Default::default()
+            },
+            Frame {
+                mode: u8::from(FrameMode::Verify),
+                flags: APPROVE_EXECUTION_AND_PAYMENT,
+                gas_limit: 50_000,
+                ..Default::default()
+            },
+        ],
+        max_fee: ethrex_common::U256::from(1_000_000u64),
+        max_priority_fee_per_gas: ethrex_common::U256::from(1_000u64),
+        ..Default::default()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rlpx::eth::eth72::transactions::NewPooledTransactionHashes72;
+    use crate::rlpx::eth::eth72::transactions::{
+        NewPooledTransactionHashes72, PooledTransactions72,
+    };
     use ethrex_common::types::EIP1559Transaction;
 
     /// A compressed announcement with `types`, `sizes` and `hashes` as given, so the field
@@ -1043,7 +1112,7 @@ mod tests {
                 .collect::<Vec<_>>()
                 .into(),
             txs.iter().map(|t| t.encode_canonical_len()).collect(),
-            txs.iter().map(|t| t.compute_hash()).collect(),
+            txs.iter().map(|t| t.payload_hash()).collect(),
         )
     }
 
@@ -1053,7 +1122,7 @@ mod tests {
         let announced = announcement_for(&txs);
         let delivered: HashMap<H256, usize> = txs
             .iter()
-            .map(|tx| (tx.compute_hash(), tx.encode_canonical_len()))
+            .map(|tx| (tx.payload_hash(), tx.encode_canonical_len()))
             .collect();
         let response = PooledTransactions::new(0, txs);
         assert_eq!(
@@ -1112,7 +1181,7 @@ mod tests {
             data: Bytes::from(vec![0xab; 1200]),
             ..Default::default()
         });
-        let big_hash = big_tx.compute_hash();
+        let big_hash = big_tx.payload_hash();
         let cancel = CancellationToken::new();
 
         // Unsolicited (`is_requested = false`) must NOT consume the reserved pooled headroom
@@ -1202,7 +1271,7 @@ mod tests {
         let returned_hashes: Vec<H256> = response
             .pooled_transactions
             .iter()
-            .map(P2PTransaction::compute_hash)
+            .map(P2PTransaction::payload_hash)
             .collect();
         assert_eq!(returned_hashes, real_hashes[..MAX_POOLED_TX_LOOKUPS]);
 
@@ -1213,5 +1282,255 @@ mod tests {
             .handle_cancellable(&blockchain, false, &cancel)
             .expect("handle_cancellable");
         assert!(cancelled.is_none());
+    }
+
+    /// Two variants of one frame transaction, as P2P transactions: their transaction
+    /// hash, shared, and each one's payload hash.
+    fn frame_variants() -> (P2PTransaction, P2PTransaction, H256) {
+        let sender = ethrex_common::Address::from_low_u64_be(0x5e);
+        let valid = super::frame_tx_variant(sender, &[1; 65]);
+        let other = super::frame_tx_variant(sender, &[2; 65]);
+        let tx_hash = Transaction::FrameTransaction(valid.clone()).hash(&NativeCrypto);
+        assert_eq!(
+            Transaction::FrameTransaction(other.clone()).hash(&NativeCrypto),
+            tx_hash
+        );
+        let (valid, other) = (
+            P2PTransaction::FrameTransaction(valid),
+            P2PTransaction::FrameTransaction(other),
+        );
+        assert_ne!(valid.payload_hash(), other.payload_hash());
+        assert_ne!(valid.payload_hash(), tx_hash);
+        (valid, other, tx_hash)
+    }
+
+    #[test]
+    fn a_delivery_answers_a_request_only_by_its_payload_hash() {
+        let (valid, other, tx_hash) = frame_variants();
+        let types = Bytes::from(vec![valid.tx_type() as u8]);
+        let sizes = vec![valid.encode_canonical_len()];
+        let request = |hash: H256| {
+            (
+                NewPooledTransactionHashes::from_raw(types.clone(), sizes.clone(), vec![hash]),
+                NewPooledTransactionHashes72::from_raw(
+                    types.clone(),
+                    sizes.clone(),
+                    vec![hash],
+                    None,
+                ),
+            )
+        };
+        let deliver = |requested: &(NewPooledTransactionHashes, NewPooledTransactionHashes72),
+                       tx: &P2PTransaction| {
+            let eth68 = PooledTransactions::new(1, vec![tx.clone()])
+                .validate_requested(&requested.0, Fork::Hegota);
+            let eth72 = PooledTransactions72::new(1, vec![tx.clone()])
+                .validate_requested(&requested.1, Fork::Hegota);
+            [eth68, eth72]
+        };
+
+        // The requested variant answers the request for its payload hash, keyed by it.
+        let by_payload_hash = request(valid.payload_hash());
+        for delivered in deliver(&by_payload_hash, &valid) {
+            let delivered = delivered.expect("the requested variant answers");
+            assert_eq!(
+                delivered.into_keys().collect::<Vec<_>>(),
+                vec![valid.payload_hash()]
+            );
+        }
+        // A variant that shares only the transaction hash does not.
+        for delivered in deliver(&by_payload_hash, &other) {
+            assert!(
+                matches!(delivered, Err(MempoolError::RequestedPooledTxNotFound)),
+                "another variant answered the request: {delivered:?}"
+            );
+        }
+        // Nor does any variant answer a request for the transaction hash.
+        for tx in [&valid, &other] {
+            for delivered in deliver(&request(tx_hash), tx) {
+                assert!(
+                    matches!(delivered, Err(MempoolError::RequestedPooledTxNotFound)),
+                    "a variant answered a request for its transaction hash: {delivered:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_pool_serves_a_frame_tx_for_its_payload_hash_only() {
+        use ethrex_common::types::MempoolTransaction;
+        use ethrex_storage::{EngineType, Store};
+
+        let (valid, other, tx_hash) = frame_variants();
+        let blockchain = Blockchain::default_with_store(
+            Store::new("memory", EngineType::InMemory).expect("store"),
+        );
+        let tx = TryInto::<Transaction>::try_into(valid.clone()).expect("a pooled transaction");
+        let sender = tx.sender(&NativeCrypto).expect("explicit sender");
+        blockchain
+            .mempool
+            .add_transaction(
+                tx_hash,
+                sender,
+                MempoolTransaction::new(tx, sender),
+                None,
+                None,
+            )
+            .expect("pooled");
+
+        let response = GetPooledTransactions::new(
+            1,
+            vec![tx_hash, other.payload_hash(), valid.payload_hash()],
+        )
+        .handle(&blockchain, false)
+        .expect("served");
+        assert_eq!(
+            response
+                .pooled_transactions
+                .iter()
+                .map(P2PTransaction::payload_hash)
+                .collect::<Vec<_>>(),
+            vec![valid.payload_hash()]
+        );
+    }
+
+    #[test]
+    fn announcements_name_frame_txs_by_their_payload_hash() {
+        use ethrex_common::types::{BlobsBundle, MempoolTransaction};
+        use ethrex_storage::{EngineType, Store};
+
+        let blockchain = Blockchain::default_with_store(
+            Store::new("memory", EngineType::InMemory).expect("store"),
+        );
+        let plain = Transaction::FrameTransaction(super::frame_tx_variant(
+            ethrex_common::Address::from_low_u64_be(0x61),
+            &[1; 65],
+        ));
+        // A frame transaction with blobs: its bundle is kept under its transaction hash.
+        let bundle = BlobsBundle {
+            blobs: vec![[0x11; ethrex_common::types::BYTES_PER_BLOB]],
+            commitments: vec![[0x22; 48]],
+            proofs: vec![[0x33; 48]],
+            version: 0,
+        };
+        let with_blobs = Transaction::FrameTransaction(ethrex_common::types::FrameTransaction {
+            blob_versioned_hashes: vec![ethrex_common::types::kzg_commitment_to_versioned_hash(
+                &bundle.commitments[0],
+            )],
+            ..super::frame_tx_variant(ethrex_common::Address::from_low_u64_be(0x62), &[1; 65])
+        });
+        let mut pooled = Vec::new();
+        for (tx, bundle) in [(plain, None), (with_blobs, Some(bundle))] {
+            let sender = tx.sender(&NativeCrypto).expect("explicit sender");
+            let hash = tx.hash(&NativeCrypto);
+            let mempool_tx = MempoolTransaction::new(tx, sender);
+            pooled.push(mempool_tx.clone());
+            match bundle {
+                Some(bundle) => blockchain
+                    .mempool
+                    .add_blob_transaction(hash, sender, mempool_tx, bundle, None, None),
+                None => blockchain
+                    .mempool
+                    .add_transaction(hash, sender, mempool_tx, None, None),
+            }
+            .expect("pooled");
+        }
+
+        let views: Vec<BroadcastTxView<'_>> = pooled
+            .iter()
+            .map(BroadcastTxView::from_mempool_tx)
+            .collect();
+        let payload_hashes: Vec<H256> = pooled
+            .iter()
+            .map(|tx| tx.transaction().payload_hash(&NativeCrypto))
+            .collect();
+        for (view, tx) in views.iter().zip(&pooled) {
+            assert_eq!(view.hash, tx.payload_hash());
+            assert_eq!(view.tx_hash, tx.transaction().hash(&NativeCrypto));
+            assert_ne!(view.hash, view.tx_hash);
+        }
+        let eth68 =
+            NewPooledTransactionHashes::from_tx_views(views.iter().copied(), &blockchain).unwrap();
+        let eth72 = NewPooledTransactionHashes72::from_tx_views(views.iter().copied(), &blockchain)
+            .unwrap();
+        // Both are announced, the one with blobs at its wrapped size, by payload hash.
+        assert_eq!(eth68.transaction_hashes, payload_hashes);
+        assert_eq!(eth72.transaction_hashes, payload_hashes);
+        let wrapped = blockchain
+            .get_p2p_transaction_by_hash(&payload_hashes[1])
+            .expect("served with its bundle");
+        assert_eq!(eth68.transaction_sizes[1], wrapped.encode_canonical_len());
+    }
+
+    #[tokio::test]
+    async fn frame_txs_left_unadmitted_are_reported_by_payload_hash() {
+        use crate::rlpx::tx_admission::TxAdmissionConfig;
+        use ethrex_storage::{EngineType, Store};
+        use std::net::{IpAddr, Ipv4Addr};
+
+        let blockchain = Arc::new(Blockchain::default_with_store(
+            Store::new("memory", EngineType::InMemory).expect("store"),
+        ));
+        let peer_key = secp256k1::SecretKey::from_slice(&[9; 32]).expect("peer key");
+        let node = Node::new(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            30303,
+            30303,
+            crate::utils::public_key_from_signing_key(&peer_key),
+        );
+        let delivered: Vec<P2PTransaction> = [0x61u64, 0x62]
+            .into_iter()
+            .map(|sender| {
+                P2PTransaction::FrameTransaction(super::frame_tx_variant(
+                    ethrex_common::Address::from_low_u64_be(sender),
+                    &[1; 65],
+                ))
+            })
+            .collect();
+        let payload_hashes: Vec<H256> =
+            delivered.iter().map(P2PTransaction::payload_hash).collect();
+
+        // A saturated admission queue leaves them overloaded, to be retried.
+        let limiter = TxAdmissionLimiter::new(TxAdmissionConfig {
+            active_permits: 1,
+            max_pending_batches: 1,
+            max_detached_batches: 1,
+            max_pending_bytes: 1024 * 1024,
+            max_detached_bytes: 1024 * 1024,
+            max_detached_batches_per_peer: 1,
+            max_detached_bytes_per_peer: 1024 * 1024,
+        });
+        let _held = limiter.try_reserve_pooled(128).expect("saturate the queue");
+        let outcome = handle_pooled_transactions_bounded(
+            delivered.clone(),
+            &node,
+            &blockchain,
+            false,
+            true,
+            &limiter,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("handled");
+        assert_eq!(outcome.overloaded, payload_hashes);
+
+        // A cancelled admission leaves them unprocessed.
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let outcome = handle_pooled_transactions_bounded(
+            delivered,
+            &node,
+            &blockchain,
+            false,
+            true,
+            &TxAdmissionLimiter::for_cpus(6),
+            &cancel,
+        )
+        .await
+        .expect("handled");
+        assert_eq!(
+            outcome.aborted.expect("aborted").unprocessed,
+            payload_hashes
+        );
     }
 }

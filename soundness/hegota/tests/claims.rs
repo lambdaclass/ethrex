@@ -8,13 +8,26 @@ use ethrex_common::{
         FrameMode, FrameTransaction, LEANSPHINCS_VERIFIER_GAS, ProofClaimError, ProofParts,
         Transaction, claim_length,
     },
+    utils::keccak,
 };
 use ethrex_rlp::{decode::RLPDecode, encode::RLPEncode};
 use ethrex_soundness_hegota::*;
 
-/// The EIP's transaction hash vectors, the mixed-signature vector last.
+/// The EIP's transaction hash vectors (`assets/eip-8141/transaction-hash-vectors.json`).
 const VECTORS: &str =
     include_str!("../../../crates/common/types/testdata/eip8141_transaction_hash_vectors.json");
+
+fn vectors() -> Vec<serde_json::Value> {
+    serde_json::from_str(VECTORS).expect("vectors")
+}
+
+fn decode_vector(vector: &serde_json::Value) -> FrameTransaction {
+    let raw = hex(&vector["rawTransaction"]);
+    let Ok(Transaction::FrameTransaction(tx)) = Transaction::decode_canonical(&raw) else {
+        panic!("{}: not a frame transaction", vector["name"]);
+    };
+    tx
+}
 
 /// The contract the reader frames run.
 const READER: Address = Address::repeat_byte(0xB4);
@@ -129,14 +142,29 @@ fn claim_header_bounds_and_nonzero_key() {
 
 #[test]
 fn shake320_matches_elided_rlp_vectors() {
-    let vectors: Vec<serde_json::Value> = serde_json::from_str(VECTORS).expect("vectors");
-    assert_eq!(vectors.len(), 12);
+    let vectors = vectors();
+    assert_eq!(vectors.len(), 13);
     for vector in &vectors {
         let name = vector["name"].as_str().expect("a name");
         let raw = hex(&vector["rawTransaction"]);
-        let Ok(Transaction::FrameTransaction(tx)) = Transaction::decode_canonical(&raw) else {
-            panic!("CLM-002 {name}: not a frame transaction");
-        };
+        let tx = decode_vector(vector);
+        if name != "mixed-stripped" {
+            assert_eq!(
+                tx.payload_hash(&ethrex_crypto::NativeCrypto)
+                    .as_bytes()
+                    .to_vec(),
+                hex(&vector["payloadHash"]),
+                "CLM-002 {name}: payload hash"
+            );
+        }
+        assert_eq!(
+            tx.payload_hash(&ethrex_crypto::NativeCrypto),
+            keccak(&raw),
+            "CLM-002 {name}: the payload hash is the hash of the typed encoding"
+        );
+        if name == "elided-flag-set" {
+            continue;
+        }
         let wide = tx.compute_sig_hash_40().expect("well-formed claims");
         assert_eq!(
             wide.as_bytes().to_vec(),
@@ -151,14 +179,34 @@ fn shake320_matches_elided_rlp_vectors() {
         assert_eq!(
             tx.compute_tx_hash().expect("hash").as_bytes().to_vec(),
             hex(&vector["txHash"]),
-            "CLM-002 {name}: identifying hash"
+            "CLM-002 {name}: transaction hash"
         );
-        if vector.get("signingPreimage").is_some() {
-            assert_eq!(
-                tx.signing_preimage().expect("preimage"),
-                hex(&vector["signingPreimage"]),
-                "CLM-002 {name}: elided preimage"
-            );
+        assert_eq!(
+            tx.compute_tx_hash(),
+            tx.compute_sig_hash(),
+            "CLM-002 {name}: the transaction hash is the signature hash"
+        );
+        assert_eq!(
+            tx.signing_preimage().expect("preimage"),
+            hex(&vector["signingPreimage"]),
+            "CLM-002 {name}: elided preimage"
+        );
+        if let Some(claims) = vector.get("resolvedClaims") {
+            let expected: Vec<Vec<u8>> =
+                claims.as_array().expect("claims").iter().map(hex).collect();
+            let resolved: Vec<Vec<u8>> = tx
+                .frames
+                .iter()
+                .filter(|frame| frame.is_proof())
+                .map(|frame| {
+                    frame
+                        .proof_parts()
+                        .expect("a claim")
+                        .resolve(&wide)
+                        .to_vec()
+                })
+                .collect();
+            assert_eq!(resolved, expected, "CLM-002 {name}: resolved claims");
         }
     }
 }
@@ -359,7 +407,7 @@ fn hasclaim_preserves_verifier_high_bits() {
 }
 
 #[test]
-fn proof_replacement_preserves_signing_changes_identity() {
+fn proof_replacement_keeps_the_transaction_hash_changes_the_payload_hash() {
     let base = |first: &[u8], second: &[u8]| {
         let key = [0x22u8; 32];
         frame_tx(
@@ -382,48 +430,44 @@ fn proof_replacement_preserves_signing_changes_identity() {
         )
     };
     let a = base(&[1u8; 8], &[3u8; 8]);
+    let native = &ethrex_crypto::NativeCrypto;
     // The same proof lengths, other bytes, in either proof.
     for other in [base(&[2u8; 8], &[3u8; 8]), base(&[1u8; 8], &[4u8; 8])] {
         assert_eq!(a.compute_sig_hash_40(), other.compute_sig_hash_40());
-        assert_ne!(
+        assert_eq!(
             a.compute_tx_hash().expect("hash"),
             other.compute_tx_hash().expect("hash"),
-            "CLM-006 replacing a proof kept the identifying hash"
+            "CLM-006 replacing a proof changed the transaction hash"
+        );
+        assert_ne!(
+            a.payload_hash(native),
+            other.payload_hash(native),
+            "CLM-006 replacing a proof kept the payload hash"
         );
     }
-    // Another proof length is another signature hash.
+    // The transaction hash is the 32-byte signature hash, through `replace_proof` too.
+    assert_eq!(
+        a.compute_tx_hash(),
+        a.compute_sig_hash(),
+        "CLM-006 the transaction hash is not the signature hash"
+    );
+    let mut replaced = a.clone();
+    replaced
+        .replace_proof(1, &[9u8; 8])
+        .expect("a proof frame with a claim");
+    assert_eq!(
+        Transaction::FrameTransaction(replaced.clone()).hash(native),
+        Transaction::FrameTransaction(a.clone()).hash(native),
+        "CLM-006 replace_proof changed the transaction hash"
+    );
+    assert_ne!(replaced.payload_hash(native), a.payload_hash(native));
+    // Another proof length is another signature hash, and so another transaction.
+    let longer = base(&[1u8; 9], &[3u8; 8]);
+    assert_ne!(a.compute_sig_hash_40(), longer.compute_sig_hash_40());
     assert_ne!(
-        a.compute_sig_hash_40(),
-        base(&[1u8; 9], &[3u8; 8]).compute_sig_hash_40()
-    );
-    // No proof frame, one empty proof and two empty proofs are three witnesses.
-    let none = frame_tx(SENDER, vec![verify(None, 3)]);
-    let one = frame_tx(
-        SENDER,
-        vec![
-            proof_frame(
-                Address::repeat_byte(0x7E),
-                &claim(&[1u8; 32], &[0u8; 32]),
-                &[],
-                50_000,
-            ),
-            verify(None, 3),
-        ],
-    );
-    let mut two = one.clone();
-    two.frames.insert(0, two.frames[0].clone());
-    let empty = ethrex_common::utils::keccak([]);
-    assert_eq!(none.witness_hash(), Ok(empty));
-    assert_eq!(
-        one.witness_hash(),
-        Ok(ethrex_common::utils::keccak(empty.as_bytes()))
-    );
-    assert_eq!(
-        two.witness_hash(),
-        Ok(ethrex_common::utils::keccak(
-            [empty.as_bytes(), empty.as_bytes()].concat()
-        )),
-        "CLM-006 a duplicate proof was not counted"
+        a.compute_tx_hash().expect("hash"),
+        longer.compute_tx_hash().expect("hash"),
+        "CLM-006 a proof of another length kept the transaction hash"
     );
 }
 

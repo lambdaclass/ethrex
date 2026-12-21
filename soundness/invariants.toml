@@ -18,7 +18,7 @@ diagnostic = "CLM-001"
 [[invariant]]
 id = "CLM-002"
 spec = "EIP-8141 §Signature hash"
-statement = "The 40-byte signature hash is SHAKE256(0x06 || rlp(elided_tx), 40) with FIPS 202 padding, its first 32 bytes are the signature hash, and both match the reference vectors."
+statement = "The 40-byte signature hash is SHAKE256(0x06 || rlp(elided_tx), 40) with FIPS 202 padding, its first 32 bytes are the signature hash and the transaction hash, and every hash, preimage and payload hash matches the 13 reference vectors."
 package = "ethrex-soundness-hegota"
 test = "claims::shake320_matches_elided_rlp_vectors"
 profiles = ["tco", "portable"]
@@ -57,10 +57,10 @@ diagnostic = "CLM-005"
 
 [[invariant]]
 id = "CLM-006"
-spec = "EIP-8141 §Transaction hash"
-statement = "Replacing a proof keeps the signature hash and changes the identifying hash, which commits to the digest of every proof, duplicates included."
+spec = "EIP-8141 §Transaction hash, §Networking"
+statement = "The transaction hash is the 32-byte signature hash: replacing a proof with one of the same length keeps it and changes the payload hash, keccak256(0x06 || payload); a proof of another length changes it."
 package = "ethrex-soundness-hegota"
-test = "claims::proof_replacement_preserves_signing_changes_identity"
+test = "claims::proof_replacement_keeps_the_transaction_hash_changes_the_payload_hash"
 profiles = ["tco", "portable"]
 mutation = "planted/hegota/CLM-006.patch"
 diagnostic = "CLM-006"

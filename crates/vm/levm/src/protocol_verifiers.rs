@@ -196,43 +196,69 @@ fn leansphincs_verifier(input: &[u8]) -> Result<bool, VMError> {
 mod tests {
     use super::*;
     use ethrex_common::types::{
-        FRAME_TX_PROTOCOL_VERIFIERS, Frame, FrameTransaction, Transaction, is_protocol_verifier,
+        FRAME_TX_PROTOCOL_VERIFIERS, FrameTransaction, Transaction, is_protocol_verifier,
     };
     use ethrex_crypto::NativeCrypto;
 
-    /// The EIP-8141 transaction hash vectors, with the mixed signature vector last.
-    const VECTORS: &str =
-        include_str!("../../../common/types/testdata/eip8141_transaction_hash_vectors.json");
+    /// Known-answer claims and signatures for the two protocol verifiers, taken from
+    /// the mixed signature vector proposed in EIPs#12932 (`mixed-signatures`): a
+    /// transaction with a secp256k1 proof frame and a leanSPHINCS proof frame, both
+    /// with a zero message, and the claims they prove, each message resolved to the
+    /// signature hash its proof signs. That hash follows the signature hash rule the
+    /// proofs were made under, which elided a proof to `[claim, len(proof)]`, so it is
+    /// not this transaction's signature hash today and the transaction's own claims
+    /// do not hold. The verifiers are checked on the given claims and the proofs
+    /// alone: a verifier checks a claim against its proof, whatever rule gave the
+    /// claim its message.
+    const MIXED_SIGNATURES: &str =
+        include_str!("../../../common/types/testdata/eip8141_mixed_signatures.json");
 
-    /// The hex string value of `field` in the vector named `name`.
-    fn vector_field(name: &str, field: &str) -> Vec<u8> {
-        let vector = VECTORS
-            .split(&format!("\"name\": \"{name}\""))
-            .nth(1)
-            .unwrap();
-        let value = vector.split(&format!("\"{field}\": \"0x")).nth(1).unwrap();
-        let hex = value.split('"').next().unwrap();
+    fn hex_bytes(hex: &str) -> Vec<u8> {
+        let hex = hex.strip_prefix("0x").unwrap();
         (0..hex.len())
             .step_by(2)
             .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
             .collect()
     }
 
-    /// The mixed signature vector: a secp256k1 proof frame over the 32-byte
-    /// signature hash and a leanSPHINCS proof frame over the 40-byte one.
+    /// The hex strings of `field` of the mixed signature vector, in order: one for
+    /// a string field, every element for an array.
+    fn vector_field(field: &str) -> Vec<Vec<u8>> {
+        let value = MIXED_SIGNATURES
+            .split(&format!("\"{field}\": "))
+            .nth(1)
+            .unwrap();
+        let value = if value.starts_with('[') {
+            value.split(']').next().unwrap()
+        } else {
+            value.split(',').next().unwrap()
+        };
+        value
+            .split('"')
+            .filter(|item| item.starts_with("0x"))
+            .map(hex_bytes)
+            .collect()
+    }
+
+    /// The mixed signature vector's transaction: the secp256k1 proof frame first,
+    /// the leanSPHINCS one second.
     fn mixed_signatures() -> FrameTransaction {
-        let raw = vector_field("mixed-signatures", "rawTransaction");
+        let raw = vector_field("rawTransaction").remove(0);
         match Transaction::decode_canonical(&raw).unwrap() {
             Transaction::FrameTransaction(tx) => tx,
             _ => unreachable!("not a frame transaction"),
         }
     }
 
-    /// The input the verifier of `frame` receives: its resolved claim, then its proof.
-    fn verifier_input(tx: &FrameTransaction, frame: &Frame) -> Vec<u8> {
-        let sig_hash = tx.compute_sig_hash_40().unwrap();
-        let parts = frame.proof_parts().unwrap();
-        [&parts.resolve(&sig_hash)[..], parts.proof].concat()
+    /// The input the verifier of proof frame `index` receives: its resolved claim,
+    /// then its proof.
+    fn verifier_input(tx: &FrameTransaction, index: usize) -> Vec<u8> {
+        let claim = vector_field("resolvedClaims").remove(index);
+        let parts = tx.frames.get(index).unwrap().proof_parts().unwrap();
+        // The claim's lengths and key are the frame's; only its message is resolved.
+        assert_eq!(claim.get(..2), parts.claim.get(..2));
+        assert!(claim.get(2..).unwrap().starts_with(parts.key));
+        [claim.as_slice(), parts.proof].concat()
     }
 
     #[test]
@@ -279,9 +305,8 @@ mod tests {
     #[test]
     fn secp256k1_verifier_accepts_the_mixed_vector_and_nothing_near_it() {
         let tx = mixed_signatures();
-        let frame = &tx.frames[0];
-        assert_eq!(frame.target, Some(FRAME_TX_SECP256K1_VERIFIER));
-        let input = verifier_input(&tx, frame);
+        assert_eq!(tx.frames[0].target, Some(FRAME_TX_SECP256K1_VERIFIER));
+        let input = verifier_input(&tx, 0);
         assert_eq!(input.len(), SECP256K1_VERIFIER_INPUT_LENGTH);
         assert_eq!(
             verify_protocol_claim(&FRAME_TX_SECP256K1_VERIFIER, &input, &NativeCrypto),
@@ -322,14 +347,19 @@ mod tests {
     #[test]
     fn leansphincs_verifier_takes_the_unpadded_40_byte_message() {
         let tx = mixed_signatures();
-        let frame = &tx.frames[1];
-        assert_eq!(frame.target, Some(FRAME_TX_LEANSPHINCS_VERIFIER));
-        let input = verifier_input(&tx, frame);
+        assert_eq!(tx.frames[1].target, Some(FRAME_TX_LEANSPHINCS_VERIFIER));
+        let input = verifier_input(&tx, 1);
         assert_eq!(input.len(), LEANSPHINCS_VERIFIER_INPUT_LENGTH);
         assert_eq!(input[..2], LEANSPHINCS_CLAIM_HEADER);
-        // The message is the 40-byte signature hash itself, not padded.
-        let sig_hash = tx.compute_sig_hash_40().unwrap();
-        assert_eq!(&input[42..82], &sig_hash.as_bytes()[..]);
+        // The frame's zero message stands for the 40-byte signature hash, which the
+        // proof signs as it is, not padded: the 40 bytes after the key are that hash
+        // and are all the message there is. The secp256k1 claim's 32-byte message is
+        // the same hash cut to 32 bytes.
+        let lean_frame = tx.frames.get(1).unwrap();
+        assert_eq!(lean_frame.proof_parts().unwrap().msg, [0u8; 40].as_slice());
+        let secp_claim = vector_field("resolvedClaims").remove(0);
+        assert_eq!(secp_claim.len(), 66);
+        assert_eq!(input.get(42..74), secp_claim.get(34..66));
         let holds = verify_protocol_claim(&FRAME_TX_LEANSPHINCS_VERIFIER, &input, &NativeCrypto);
         // The default build links the verifier, and the claim holds. A build
         // without it fails rather than call the valid proof invalid.
@@ -367,7 +397,7 @@ mod tests {
     #[test]
     fn leansphincs_verifier_rejects_degenerate_and_mutated_proofs() {
         let tx = mixed_signatures();
-        let input = verifier_input(&tx, &tx.frames[1]);
+        let input = verifier_input(&tx, 1);
         assert_eq!(
             verify_protocol_claim(&FRAME_TX_LEANSPHINCS_VERIFIER, &input, &NativeCrypto),
             Ok(true)

@@ -2146,6 +2146,27 @@ where
     stream.next().await
 }
 
+/// The hashes the network tracks `transactions` by, their payload hashes (see
+/// `Transaction::payload_hash`): never the transaction hash an EIP-8141 frame transaction
+/// shares with the variants that differ from it only in proofs of the same length.
+fn tracked_hashes(transactions: &[ethrex_common::types::Transaction]) -> Vec<H256> {
+    transactions
+        .iter()
+        .map(|tx| tx.payload_hash(&NativeCrypto))
+        .collect()
+}
+
+/// The payload hashes of `received`, transactions a peer sent unsolicited, that the pool did
+/// not admit: the broadcaster forgets them for that peer. A pooled EIP-8141 frame transaction
+/// admits only its own payload hash, never that of another variant sharing its transaction
+/// hash.
+fn unadmitted(mempool: &ethrex_blockchain::mempool::Mempool, received: Vec<H256>) -> Vec<H256> {
+    received
+        .into_iter()
+        .filter(|hash| !mempool.contains_p2p_tx(*hash).unwrap_or(false))
+        .collect()
+}
+
 /// Whether an answer to `GetPooledTransactions` delivered too little of what was asked. devp2p
 /// lets a peer skip transactions it no longer holds and stop at its own response limit
 /// (go-ethereum stops past 2 MiB, we stop just before it, and one blob transaction can take up
@@ -2419,11 +2440,7 @@ async fn handle_incoming_message(
                     }
                 };
 
-                let tx_hashes: Vec<_> = txs
-                    .transactions
-                    .iter()
-                    .map(|tx| tx.hash(&NativeCrypto))
-                    .collect();
+                let tx_hashes = tracked_hashes(&txs.transactions);
 
                 // Tell the broadcaster right away that the peer knows these, before
                 // any of them can reach the pool: it only tracks hashes to avoid
@@ -2503,10 +2520,7 @@ async fn handle_incoming_message(
                     // Always forget unadmitted hashes (normal exit, pre-dispatch cancel, or
                     // worker panic), scoped to `connection_id` so late cleanup cannot erase
                     // marks recorded by a subsequent reconnect of the same peer_id.
-                    let not_admitted: Vec<H256> = tx_hashes
-                        .into_iter()
-                        .filter(|hash| !blockchain.mempool.contains_tx(*hash).unwrap_or(false))
-                        .collect();
+                    let not_admitted = unadmitted(&blockchain.mempool, tx_hashes);
                     if !not_admitted.is_empty()
                         && let Err(e) = tx_broadcaster.forget_txs_for_connection(
                             not_admitted,
@@ -3046,7 +3060,7 @@ async fn handle_incoming_message(
                                 .filter(|&(&ty, hash)| {
                                     ty == 3
                                         && requested_hashes.contains(hash)
-                                        && mempool.contains_tx(*hash).unwrap_or(false)
+                                        && mempool.contains_p2p_tx(*hash).unwrap_or(false)
                                 })
                                 .map(|(_, &hash)| hash)
                                 .collect();
@@ -3056,7 +3070,7 @@ async fn handle_incoming_message(
                         }
                         if *role == BlobFetchRole::Sampler {
                             for &tx_hash in requested_hashes.iter() {
-                                if !mempool.contains_tx(tx_hash).unwrap_or(false) {
+                                if !mempool.contains_p2p_tx(tx_hash).unwrap_or(false) {
                                     continue;
                                 }
                                 // Providers were recorded at announce time (provider-gated);
@@ -4023,7 +4037,7 @@ fn record_blob_providers(
         };
         // retrigger: threshold just reached and tx body already known.
         if count == ethrex_blockchain::mempool::MIN_PROVIDERS_BEFORE_SAMPLING
-            && mempool.contains_tx(hash).unwrap_or(false)
+            && mempool.contains_p2p_tx(hash).unwrap_or(false)
         {
             let custody = match mempool.get_custody_columns() {
                 Ok(c) => c,
@@ -4615,7 +4629,7 @@ mod tx_announcement_tests {
             .collect::<Vec<_>>()
             .into();
         let sizes = txs.iter().map(|tx| tx.encode_canonical_len()).collect();
-        let hashes = txs.iter().map(|tx| tx.compute_hash()).collect();
+        let hashes = txs.iter().map(|tx| tx.payload_hash()).collect();
         if eth_version >= 72 {
             Message::NewPooledTransactionHashes72(NewPooledTransactionHashes72::from_raw(
                 types, sizes, hashes, None,
@@ -4710,7 +4724,7 @@ mod tx_announcement_tests {
             let (id, first) = &requests[0];
             let delivered: Vec<P2PTransaction> = announced
                 .iter()
-                .filter(|tx| first.contains(&tx.compute_hash()))
+                .filter(|tx| first.contains(&tx.payload_hash()))
                 .cloned()
                 .collect();
             handle_incoming_message(&mut state, answer(eth_version, *id, delivered))
@@ -4813,7 +4827,7 @@ mod tx_announcement_tests {
                 .unwrap();
             // Another peer announced the same transactions meanwhile and is their fallback.
             let other_peer = H256::from_low_u64_be(0xfa11);
-            let hashes: Vec<H256> = announced.iter().map(|tx| tx.compute_hash()).collect();
+            let hashes: Vec<H256> = announced.iter().map(|tx| tx.payload_hash()).collect();
             state
                 .blockchain
                 .mempool
@@ -4992,12 +5006,187 @@ mod tx_announcement_tests {
         }
     }
 
+    /// Two variants of one frame transaction, as peers send them: they share their
+    /// transaction hash and differ in their payload hash.
+    fn frame_variants() -> (P2PTransaction, P2PTransaction) {
+        use crate::rlpx::eth::transactions::frame_tx_variant;
+        let sender = ethrex_common::Address::from_low_u64_be(0x5e);
+        let valid = P2PTransaction::FrameTransaction(frame_tx_variant(sender, &[1; 65]));
+        let other = P2PTransaction::FrameTransaction(frame_tx_variant(sender, &[2; 65]));
+        let tx_hash = |tx: &P2PTransaction| {
+            TryInto::<ethrex_common::types::Transaction>::try_into(tx.clone())
+                .expect("a transaction")
+                .hash(&NativeCrypto)
+        };
+        assert_eq!(tx_hash(&valid), tx_hash(&other));
+        assert_ne!(valid.payload_hash(), other.payload_hash());
+        (valid, other)
+    }
+
+    #[tokio::test]
+    async fn a_variant_sharing_only_the_transaction_hash_does_not_answer_a_request() {
+        for eth_version in [68, 72] {
+            let (valid, other) = frame_variants();
+
+            // The announced variant is requested by its payload hash, and answers it.
+            let (mut state, mut outbound) = session(eth_version);
+            handle_incoming_message(
+                &mut state,
+                announcement(eth_version, std::slice::from_ref(&valid)),
+            )
+            .await
+            .unwrap();
+            let requests = flush_requests(&mut state, &mut outbound).await;
+            assert_eq!(requests.len(), 1, "eth/{eth_version}");
+            assert_eq!(
+                requests[0].1,
+                vec![valid.payload_hash()],
+                "eth/{eth_version}"
+            );
+            handle_incoming_message(&mut state, answer(eth_version, requests[0].0, vec![valid]))
+                .await
+                .expect("the requested variant answers the request");
+            assert_eq!(state.short_tx_answer_strikes, 0, "eth/{eth_version}");
+            assert_eq!(tracked(&state), 0, "eth/{eth_version}");
+
+            // A variant that shares only its transaction hash is no answer: the peer
+            // is disconnected and nothing is pooled.
+            let (valid, _) = frame_variants();
+            let (mut state, mut outbound) = session(eth_version);
+            handle_incoming_message(&mut state, announcement(eth_version, &[valid]))
+                .await
+                .unwrap();
+            let (id, _) = flush_requests(&mut state, &mut outbound).await[0];
+            let result =
+                handle_incoming_message(&mut state, answer(eth_version, id, vec![other])).await;
+            assert!(
+                matches!(
+                    result,
+                    Err(PeerConnectionError::DisconnectSent(
+                        DisconnectReason::SubprotocolError
+                    ))
+                ),
+                "eth/{eth_version}: got {result:?}"
+            );
+            assert_eq!(state.blockchain.mempool.status().unwrap(), 0);
+            assert_eq!(tracked(&state), 0, "eth/{eth_version}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_delivery_failing_its_sidecar_leaves_its_payload_hash_requestable() {
+        use crate::rlpx::eth::transactions::frame_tx_variant;
+        use ethrex_common::types::{
+            BYTES_PER_BLOB, FrameTransaction, kzg_commitment_to_versioned_hash,
+        };
+        for eth_version in [68, 72] {
+            let (mut state, mut outbound) = session(eth_version);
+            // A frame transaction with one blob, delivered with a sidecar whose
+            // commitment is not the one its versioned hash names.
+            let tx = FrameTransaction {
+                blob_versioned_hashes: vec![kzg_commitment_to_versioned_hash(&[0x22; 48])],
+                ..frame_tx_variant(ethrex_common::Address::from_low_u64_be(0x5e), &[1; 65])
+            };
+            let mismatched = BlobsBundle {
+                blobs: vec![[0x11; BYTES_PER_BLOB]],
+                commitments: vec![[0x44; 48]],
+                proofs: vec![[0x33; 48]],
+                version: 0,
+            };
+            let delivered = P2PTransaction::with_blobs_bundle(
+                ethrex_common::types::Transaction::FrameTransaction(tx),
+                mismatched,
+            )
+            .expect("a blob-carrying frame transaction wraps");
+            let payload_hash = delivered.payload_hash();
+            handle_incoming_message(
+                &mut state,
+                announcement(eth_version, std::slice::from_ref(&delivered)),
+            )
+            .await
+            .unwrap();
+            let (id, requested) = flush_requests(&mut state, &mut outbound).await[0].clone();
+            assert_eq!(requested, vec![payload_hash], "eth/{eth_version}");
+            let result = handle_incoming_message(
+                &mut state,
+                answer(eth_version, id, vec![delivered.clone()]),
+            )
+            .await;
+            assert!(
+                matches!(
+                    result,
+                    Err(PeerConnectionError::DisconnectSent(
+                        DisconnectReason::SubprotocolError
+                    ))
+                ),
+                "eth/{eth_version}: got {result:?}"
+            );
+            // The delivery did not complete the request: its payload is neither pooled
+            // nor settled, and another announcer's announcement of it is requested.
+            let mempool = &state.blockchain.mempool;
+            assert!(!mempool.contains_p2p_tx(payload_hash).unwrap());
+            assert!(
+                mempool.settled_txs(&[payload_hash]).unwrap().is_empty(),
+                "eth/{eth_version}"
+            );
+            let other_peer = H256::from_low_u64_be(0x0a17);
+            assert_eq!(
+                mempool
+                    .reserve_unknown_hashes(
+                        &[payload_hash],
+                        &[delivered.tx_type() as u8],
+                        &[delivered.encode_canonical_len()],
+                        other_peer,
+                    )
+                    .unwrap(),
+                vec![payload_hash],
+                "eth/{eth_version}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unsolicited_variant_is_unadmitted_whatever_shares_its_transaction_hash() {
+        let (state, _outbound) = session(68);
+        let (valid, other) = frame_variants();
+        let pooled = TryInto::<ethrex_common::types::Transaction>::try_into(valid.clone())
+            .expect("a transaction");
+        let tx_hash = pooled.hash(&NativeCrypto);
+        let sender = pooled.sender(&NativeCrypto).expect("explicit sender");
+        state
+            .blockchain
+            .mempool
+            .add_transaction(
+                tx_hash,
+                sender,
+                ethrex_common::types::MempoolTransaction::new(pooled, sender),
+                None,
+                None,
+            )
+            .expect("pooled");
+        assert_eq!(
+            unadmitted(
+                &state.blockchain.mempool,
+                vec![valid.payload_hash(), other.payload_hash()]
+            ),
+            vec![other.payload_hash()]
+        );
+        // The sender is marked as knowing each by its payload hash.
+        let payload_hashes = vec![valid.payload_hash(), other.payload_hash()];
+        let received: Vec<ethrex_common::types::Transaction> = [valid, other]
+            .into_iter()
+            .map(|tx| TryInto::try_into(tx).expect("a transaction"))
+            .collect();
+        assert_eq!(tracked_hashes(&received), payload_hashes);
+        assert!(!payload_hashes.contains(&tx_hash));
+    }
+
     #[tokio::test]
     async fn transactions_included_meanwhile_are_not_held_against_the_peer() {
         for eth_version in [68, 72] {
             let (mut state, mut outbound) = session(eth_version);
             let announced = txs(0, 4);
-            let hashes: Vec<H256> = announced.iter().map(|tx| tx.compute_hash()).collect();
+            let hashes: Vec<H256> = announced.iter().map(|tx| tx.payload_hash()).collect();
             handle_incoming_message(&mut state, announcement(eth_version, &announced))
                 .await
                 .unwrap();
@@ -5065,7 +5254,7 @@ mod tx_announcement_tests {
     async fn non_short_partial_answer_retries_undelivered_hashes_without_strike() {
         let (mut state, mut outbound) = session(68);
         let announced = txs(0, 4);
-        let hashes: Vec<H256> = announced.iter().map(|tx| tx.compute_hash()).collect();
+        let hashes: Vec<H256> = announced.iter().map(|tx| tx.payload_hash()).collect();
         handle_incoming_message(&mut state, announcement(68, &announced))
             .await
             .unwrap();
@@ -5127,10 +5316,10 @@ mod tx_announcement_tests {
         let fillers = txs(0, 7);
         let mut types: Vec<u8> = fillers.iter().map(|tx| tx.tx_type() as u8).collect();
         let mut sizes: Vec<usize> = fillers.iter().map(|tx| tx.encode_canonical_len()).collect();
-        let mut hashes: Vec<H256> = fillers.iter().map(|tx| tx.compute_hash()).collect();
+        let mut hashes: Vec<H256> = fillers.iter().map(|tx| tx.payload_hash()).collect();
         types.push(3);
         sizes.push(MAX_POOLED_RESPONSE_BYTES);
-        hashes.push(blob_tx.compute_hash());
+        hashes.push(blob_tx.payload_hash());
         let announcement = Message::NewPooledTransactionHashes72(
             NewPooledTransactionHashes72::from_raw(types.into(), sizes, hashes, None),
         );
@@ -5677,7 +5866,7 @@ mod tx_announcement_tests {
             // Requested PooledTransactions{,72} under saturation returns regular txs as
             // overloaded -> alternates are retried rather than forgotten.
             let announced = txs(10, 2);
-            let hashes: Vec<H256> = announced.iter().map(|tx| tx.compute_hash()).collect();
+            let hashes: Vec<H256> = announced.iter().map(|tx| tx.payload_hash()).collect();
             handle_incoming_message(&mut state, announcement(eth_version, &announced))
                 .await
                 .unwrap();
@@ -6158,7 +6347,7 @@ mod tx_announcement_tests {
                     expected_len,
                     "eth/72 responder must not truncate any request chunk"
                 );
-                served_hashes.extend(reply.pooled_transactions.iter().map(|tx| tx.compute_hash()));
+                served_hashes.extend(reply.pooled_transactions.iter().map(|tx| tx.payload_hash()));
             }
         }
         assert!(req_count >= 2);

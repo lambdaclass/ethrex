@@ -291,19 +291,33 @@ fn owned_blob_tuples(refs: &[Option<(&Blob, &Commitment, &[Proof])>]) -> Vec<Opt
 #[derive(Debug, Default)]
 struct MempoolInner {
     broadcast_pool: SeededHashSet<H256>,
+    /// The validated transactions, by transaction hash: what JSON-RPC looks them up
+    /// by, block inclusion removes them by, and the duplicate check of EIP-8141
+    /// acceptance (step 2) tests. Every map below that names a pooled transaction
+    /// by hash uses this key too, except `by_payload_hash`, `in_flight_txs`,
+    /// `alternates` and `recently_included`, which hold the hashes peers use.
     transaction_pool: SeededHashMap<H256, MempoolTransaction>,
+    /// The transaction hash of every pooled transaction, by its payload hash (see
+    /// [`Transaction::payload_hash`]): the hash peers announce, request and are
+    /// served a transaction by, and the pool index those requests are checked
+    /// against. The two differ only for an EIP-8141 frame transaction, whose
+    /// variants that differ only in proofs of the same length share a transaction
+    /// hash but not a payload hash. Written with every insertion into
+    /// `transaction_pool` and cleared with every removal from it, so it holds
+    /// exactly the pooled transactions.
+    by_payload_hash: SeededHashMap<H256, H256>,
     blobs_bundle_pool: SeededHashMap<H256, BlobsBundle>,
-    /// Transaction hashes that have been requested via GetPooledTransactions
-    /// but whose responses haven't arrived yet, each with the peer it is
-    /// requested from. Used to avoid sending duplicate requests when multiple
-    /// peers announce the same transaction.
+    /// Payload hashes that have been requested via GetPooledTransactions but whose
+    /// responses haven't arrived yet, each with the peer it is requested from.
+    /// Used to avoid sending duplicate requests when multiple peers announce the
+    /// same transaction.
     in_flight_txs: SeededHashMap<H256, H256>,
     /// Hashes of transactions admitted with `--mempool.private` set: they
     /// MUST NOT be propagated to peers via any P2P path (broadcast,
     /// new-peer pooled-hash dump, or `GetPooledTransactions` responses).
     /// Cleared on transaction removal alongside `broadcast_pool`.
     private_pool: SeededHashSet<H256>,
-    /// For each announced hash, the queue of *alternate* announcers that also
+    /// For each announced (payload) hash, the queue of *alternate* announcers that also
     /// advertised it while the hash was already in-flight from someone else.
     /// Each entry carries the announcer's own announced type and size so the
     /// retry can validate the response against the alternate's metadata (which
@@ -336,8 +350,9 @@ struct MempoolInner {
     /// against `MAX_ANNOUNCED_HASHES_PER_PEER`. Every insertion into those maps
     /// charges the peer and every removal releases it; peers at zero are dropped.
     announced_per_peer: SeededHashMap<H256, usize>,
-    /// Transactions of recent head blocks, each with when its block was noted; entries older
-    /// than `RECENTLY_INCLUDED_TTL` are dropped as the next block is noted.
+    /// Payload hashes of the transactions of recent head blocks, and of the pooled
+    /// transactions those blocks removed, each with when its block was noted; entries
+    /// older than `RECENTLY_INCLUDED_TTL` are dropped as the next block is noted.
     recently_included: SeededHashMap<H256, Instant>,
     /// Last announced cell_mask per peer (peer_id -> mask).
     /// Used to check which peers can serve a given column set.
@@ -489,6 +504,11 @@ impl MempoolInner {
         let Some(tx) = self.transaction_pool.remove(hash) else {
             return Ok(());
         };
+        if let Entry::Occupied(entry) = self.by_payload_hash.entry(tx.payload_hash())
+            && entry.get() == hash
+        {
+            entry.remove();
+        }
         // "Blob" means carrying a sidecar: an EIP-4844 tx or an EIP-8141 frame tx
         // with blobs, whose bundle is stored the same way.
         if tx.transaction().is_blob_carrying() {
@@ -1410,9 +1430,18 @@ impl Mempool {
             inner.txs_order.push_back(hash);
         }
         let tx_nonce = transaction.nonce();
+        let payload_hash = transaction.payload_hash();
         let announced = broadcast.then(|| transaction.clone());
         inner.txs_by_sender_nonce.insert((sender, tx_nonce), hash);
-        inner.transaction_pool.insert(hash, transaction);
+        // An entry under the same transaction hash is replaced only by a raw insert
+        // of a transaction that is not a frame transaction, whose payload hash is its
+        // transaction hash; still, never leave a stale payload hash behind.
+        if let Some(replaced) = inner.transaction_pool.insert(hash, transaction)
+            && replaced.payload_hash() != payload_hash
+        {
+            inner.by_payload_hash.remove(&replaced.payload_hash());
+        }
+        inner.by_payload_hash.insert(payload_hash, hash);
         // Private txs are held for local block building only: they never enter
         // the broadcast pool, so no P2P path can pick them up.
         if broadcast {
@@ -1420,7 +1449,7 @@ impl Mempool {
         } else {
             inner.private_pool.insert(hash);
         }
-        inner.remove_alternates(&hash);
+        inner.remove_alternates(&payload_hash);
 
         // Track per-sender pending frame tx for EIP-8141 admission gating.
         // Storing the nonce alongside the hash keeps the conflict check O(1).
@@ -1930,20 +1959,29 @@ impl Mempool {
         Ok(())
     }
 
-    /// Removes all included block transactions and records them in `recently_included` under a
-    /// single mempool write lock instead of acquiring the lock once per transaction.
-    pub fn remove_included_transactions(&self, hashes: Vec<H256>) -> Result<(), StoreError> {
+    /// Removes the transactions of a new head block, given as `(transaction hash, payload
+    /// hash)` pairs, by transaction hash, and notes them as included in `recently_included`
+    /// by payload hash, all under a single mempool write lock. A pooled transaction removed
+    /// this way may be another variant of the one the block holds, an EIP-8141 frame
+    /// transaction with other proofs of the same length: its own payload hash is noted too,
+    /// since peers announced it by that one and will not serve it any longer.
+    pub fn remove_included_transactions(
+        &self,
+        included: Vec<(H256, H256)>,
+    ) -> Result<(), StoreError> {
         let mut inner = self.write()?;
-        for hash in &hashes {
-            inner.remove_transaction_with_lock(hash)?;
-        }
         let now = Instant::now();
         inner
             .recently_included
             .retain(|_, noted| now.saturating_duration_since(*noted) < RECENTLY_INCLUDED_TTL);
-        inner
-            .recently_included
-            .extend(hashes.into_iter().map(|hash| (hash, now)));
+        for (tx_hash, payload_hash) in included {
+            if let Some(pooled) = inner.transaction_pool.get(&tx_hash) {
+                let pooled_payload_hash = pooled.payload_hash();
+                inner.recently_included.insert(pooled_payload_hash, now);
+            }
+            inner.remove_transaction_with_lock(&tx_hash)?;
+            inner.recently_included.insert(payload_hash, now);
+        }
         Ok(())
     }
 
@@ -2091,7 +2129,9 @@ impl Mempool {
         let mut unknown = Vec::new();
         let now = Instant::now();
         for (i, hash) in hashes.iter().enumerate() {
-            if !seen.insert(*hash) || inner.transaction_pool.contains_key(hash) {
+            // Announced hashes are payload hashes: a pooled variant that shares only its
+            // transaction hash with an announced one does not make that one known.
+            if !seen.insert(*hash) || inner.by_payload_hash.contains_key(hash) {
                 continue;
             }
             // Already requested from this announcer: it cannot also be its own fallback.
@@ -2245,8 +2285,8 @@ impl Mempool {
         Ok(())
     }
 
-    /// Notes `hashes`, the transactions of a new head block, as included, and forgets those
-    /// noted more than `RECENTLY_INCLUDED_TTL` ago.
+    /// Notes `hashes`, the payload hashes of the transactions of a new head block, as
+    /// included, and forgets those noted more than `RECENTLY_INCLUDED_TTL` ago.
     pub fn note_included_txs(
         &self,
         hashes: impl IntoIterator<Item = H256>,
@@ -2262,14 +2302,14 @@ impl Mempool {
         Ok(())
     }
 
-    /// The transactions of `hashes` no longer wanted from peers, in their order: those in the
-    /// pool and those a recent head block included (see `note_included_txs`).
+    /// The payload hashes of `hashes` no longer wanted from peers, in their order: those of
+    /// pooled transactions and those a recent head block included (see `note_included_txs`).
     pub fn settled_txs(&self, hashes: &[H256]) -> Result<Vec<H256>, StoreError> {
         let inner = self.read()?;
         Ok(hashes
             .iter()
             .filter(|hash| {
-                inner.transaction_pool.contains_key(*hash)
+                inner.by_payload_hash.contains_key(*hash)
                     || inner.recently_included.contains_key(*hash)
             })
             .copied()
@@ -2300,16 +2340,23 @@ impl Mempool {
         Ok(tx)
     }
 
-    /// Look up a broadcast-eligible P2P transaction by hash under a single read lock.
+    /// Look up a broadcast-eligible P2P transaction by its payload hash (see
+    /// [`Transaction::payload_hash`]), the hash peers request it by, under a single read
+    /// lock. A pooled EIP-8141 frame transaction is never served for another variant's
+    /// payload hash, even one that shares its transaction hash.
     ///
-    /// Returns `Ok(None)` when the hash is absent, private (`--mempool.private`),
-    /// privileged, or a blob transaction missing its sidecar bundle. Avoids repeated
-    /// lock acquisitions and heap error formatting on normal misses.
+    /// Returns `Ok(None)` when no pooled transaction has that payload hash, or it is
+    /// private (`--mempool.private`), privileged, or a blob transaction missing its
+    /// sidecar bundle. Avoids repeated lock acquisitions and heap error formatting on
+    /// normal misses.
     pub fn get_p2p_transaction_by_hash(
         &self,
-        hash: H256,
+        payload_hash: H256,
     ) -> Result<Option<P2PTransaction>, StoreError> {
         let inner = self.read()?;
+        let Some(&hash) = inner.by_payload_hash.get(&payload_hash) else {
+            return Ok(None);
+        };
         if inner.private_pool.contains(&hash) {
             return Ok(None);
         }
@@ -2580,8 +2627,21 @@ impl Mempool {
         Ok(inner.transaction_pool.get(&hash).cloned())
     }
 
+    /// Whether the pool holds a validated transaction with transaction hash `tx_hash`:
+    /// what JSON-RPC, block inclusion and the duplicate check of EIP-8141 acceptance
+    /// (step 2) ask. Peers deciding whether to request, validate or relay a transaction
+    /// ask [`Self::contains_p2p_tx`] instead.
     pub fn contains_tx(&self, tx_hash: H256) -> Result<bool, MempoolError> {
         let contains = self.read()?.transaction_pool.contains_key(&tx_hash);
+        Ok(contains)
+    }
+
+    /// Whether the pool holds the transaction whose payload hash is `payload_hash` (see
+    /// [`Transaction::payload_hash`]): what the network asks before requesting,
+    /// validating or relaying a transaction. A pooled EIP-8141 frame transaction does not
+    /// answer for another variant that shares only its transaction hash.
+    pub fn contains_p2p_tx(&self, payload_hash: H256) -> Result<bool, MempoolError> {
+        let contains = self.read()?.by_payload_hash.contains_key(&payload_hash);
         Ok(contains)
     }
 
@@ -5175,5 +5235,220 @@ mod tests {
             }
             assert_eq!(present_contenders, 1);
         }
+    }
+
+    /// A frame transaction of `sender` whose leading proof frame carries `proof`.
+    /// Variants built with proofs of the same length share their transaction hash,
+    /// which is their signature hash, and differ in their payload hash.
+    fn frame_variant(sender: Address, nonce: u64, max_fee: u64, proof: &[u8]) -> Transaction {
+        use ethrex_common::types::{
+            APPROVE_EXECUTION_AND_PAYMENT, FRAME_TX_SECP256K1_VERIFIER, Frame, FrameMode,
+            FrameTransaction,
+        };
+        let mut data = vec![32u8, 32];
+        data.extend_from_slice(H256::from(sender).as_bytes());
+        data.extend_from_slice(&[0u8; 32]);
+        data.extend_from_slice(proof);
+        Transaction::FrameTransaction(FrameTransaction {
+            chain_id: 1,
+            nonce,
+            sender,
+            frames: vec![
+                Frame {
+                    mode: u8::from(FrameMode::Proof),
+                    flags: 0,
+                    target: Some(FRAME_TX_SECP256K1_VERIFIER),
+                    gas_limit: 3_100,
+                    state_gas_limit: 0,
+                    value: U256::zero(),
+                    data: Bytes::from(data),
+                },
+                Frame {
+                    mode: u8::from(FrameMode::Verify),
+                    flags: APPROVE_EXECUTION_AND_PAYMENT,
+                    target: None,
+                    gas_limit: 50_000,
+                    state_gas_limit: 0,
+                    value: U256::zero(),
+                    data: Bytes::new(),
+                },
+            ],
+            max_fee: U256::from(max_fee),
+            max_priority_fee_per_gas: U256::from(max_fee / 1_000),
+            ..Default::default()
+        })
+    }
+
+    /// Pools `tx` under its transaction hash, as admission does.
+    fn pool_variant(pool: &Mempool, tx: &Transaction) -> Result<(), MempoolError> {
+        let sender = tx.sender(&NativeCrypto).unwrap();
+        pool.add_transaction(
+            tx.hash(&NativeCrypto),
+            sender,
+            MempoolTransaction::new(tx.clone(), sender),
+            None,
+            None,
+        )
+    }
+
+    /// `by_payload_hash` holds exactly the pooled transactions, each under its own
+    /// payload hash: no orphan entry and no pooled transaction left out.
+    fn assert_payload_index_matches_pool(pool: &Mempool) {
+        let inner = pool.read().unwrap();
+        assert_eq!(
+            inner.by_payload_hash.len(),
+            inner.transaction_pool.len(),
+            "an orphan or missing payload hash"
+        );
+        for (tx_hash, tx) in &inner.transaction_pool {
+            assert_eq!(inner.by_payload_hash.get(&tx.payload_hash()), Some(tx_hash));
+        }
+    }
+
+    #[test]
+    fn frame_variants_are_told_apart_by_payload_hash_only() {
+        let pool = Mempool::new(64);
+        let sender = Address::from_low_u64_be(0x5e);
+        let valid = frame_variant(sender, 0, 1_000_000, &[1; 65]);
+        let other = frame_variant(sender, 0, 1_000_000, &[2; 65]);
+        let tx_hash = valid.hash(&NativeCrypto);
+        assert_eq!(other.hash(&NativeCrypto), tx_hash);
+        let (valid_payload, other_payload) = (
+            valid.payload_hash(&NativeCrypto),
+            other.payload_hash(&NativeCrypto),
+        );
+        assert_ne!(valid_payload, other_payload);
+        assert_ne!(valid_payload, tx_hash);
+
+        pool_variant(&pool, &valid).unwrap();
+        assert_payload_index_matches_pool(&pool);
+        // JSON-RPC and the duplicate check see the transaction hash ...
+        assert!(pool.contains_tx(tx_hash).unwrap());
+        assert_eq!(
+            pool.get_transaction_by_hash(tx_hash).unwrap(),
+            Some(valid.clone())
+        );
+        // ... and peers the payload hash of the pooled variant, and only that.
+        assert!(pool.contains_p2p_tx(valid_payload).unwrap());
+        assert!(!pool.contains_p2p_tx(other_payload).unwrap());
+        assert!(!pool.contains_p2p_tx(tx_hash).unwrap());
+        let served = pool.get_p2p_transaction_by_hash(valid_payload).unwrap();
+        assert_eq!(served.map(|tx| tx.payload_hash()), Some(valid_payload));
+        assert!(
+            pool.get_p2p_transaction_by_hash(other_payload)
+                .unwrap()
+                .is_none()
+        );
+        assert!(pool.get_p2p_transaction_by_hash(tx_hash).unwrap().is_none());
+
+        // The other variant arrives once the first is pooled: it is dropped, and
+        // neither replaces the pooled one nor enters the payload index.
+        pool_variant(&pool, &other).unwrap();
+        assert_payload_index_matches_pool(&pool);
+        assert_eq!(pool.get_transaction_by_hash(tx_hash).unwrap(), Some(valid));
+        assert!(pool.contains_p2p_tx(valid_payload).unwrap());
+        assert!(!pool.contains_p2p_tx(other_payload).unwrap());
+
+        // An announcement of the other variant is still requested; one of the pooled
+        // variant is not.
+        let announcer = H256::from_low_u64_be(7);
+        assert_eq!(
+            reserve_all(&pool, &[valid_payload, other_payload], announcer),
+            [other_payload]
+        );
+        assert_eq!(
+            pool.settled_txs(&[valid_payload, other_payload, tx_hash])
+                .unwrap(),
+            [valid_payload]
+        );
+
+        pool.remove_transaction(&tx_hash).unwrap();
+        assert_payload_index_matches_pool(&pool);
+        assert!(!pool.contains_p2p_tx(valid_payload).unwrap());
+        assert!(
+            pool.get_p2p_transaction_by_hash(valid_payload)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn pooling_a_frame_tx_releases_the_announcers_of_its_payload_hash() {
+        let pool = Mempool::new(64);
+        let tx = frame_variant(Address::from_low_u64_be(0x5e), 0, 1_000_000, &[1; 65]);
+        let payload_hash = tx.payload_hash(&NativeCrypto);
+        let fallback = H256::from_low_u64_be(2);
+        reserve_all(&pool, &[payload_hash], H256::from_low_u64_be(1));
+        reserve_all(&pool, &[payload_hash], fallback);
+        assert_eq!(pool.announced_hashes_tracked_for(fallback).unwrap(), 1);
+
+        pool_variant(&pool, &tx).unwrap();
+        assert_eq!(pool.announced_hashes_tracked_for(fallback).unwrap(), 0);
+        assert!(pool.pop_alternate(payload_hash).unwrap().is_none());
+    }
+
+    #[test]
+    fn the_payload_index_follows_replacement_and_eviction() {
+        let pool = Mempool::new(2);
+        let sender = Address::from_low_u64_be(0x5e);
+        let first = frame_variant(sender, 0, 1_000_000, &[1; 65]);
+        pool_variant(&pool, &first).unwrap();
+        // A same-nonce fee bump replaces it, payload hash and all.
+        let bumped = frame_variant(sender, 0, 2_000_000, &[1; 65]);
+        pool_variant(&pool, &bumped).unwrap();
+        assert_payload_index_matches_pool(&pool);
+        assert!(
+            !pool
+                .contains_p2p_tx(first.payload_hash(&NativeCrypto))
+                .unwrap()
+        );
+        assert!(
+            pool.contains_p2p_tx(bumped.payload_hash(&NativeCrypto))
+                .unwrap()
+        );
+
+        // Filling the pool past its size evicts a transaction, whose payload hash
+        // goes with it.
+        let mut pooled = vec![bumped];
+        for sender in [0x61, 0x62].map(Address::from_low_u64_be) {
+            let tx = frame_variant(sender, 0, 1_000_000, &[3; 65]);
+            pool_variant(&pool, &tx).unwrap();
+            pooled.push(tx);
+        }
+        assert_payload_index_matches_pool(&pool);
+        assert_eq!(pool.status().unwrap(), 2);
+        for tx in &pooled {
+            assert_eq!(
+                pool.contains_p2p_tx(tx.payload_hash(&NativeCrypto))
+                    .unwrap(),
+                pool.contains_tx(tx.hash(&NativeCrypto)).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn an_included_variant_settles_both_payload_hashes() {
+        let pool = Mempool::new(64);
+        let sender = Address::from_low_u64_be(0x5e);
+        let pooled = frame_variant(sender, 0, 1_000_000, &[1; 65]);
+        let included = frame_variant(sender, 0, 1_000_000, &[2; 65]);
+        pool_variant(&pool, &pooled).unwrap();
+        let tx_hash = included.hash(&NativeCrypto);
+        let (pooled_payload, included_payload) = (
+            pooled.payload_hash(&NativeCrypto),
+            included.payload_hash(&NativeCrypto),
+        );
+
+        // A block includes the other variant: the pooled one goes by transaction
+        // hash, and peers are not expected to serve either payload any longer.
+        pool.remove_included_transactions(vec![(tx_hash, included_payload)])
+            .unwrap();
+        assert!(!pool.contains_tx(tx_hash).unwrap());
+        assert_payload_index_matches_pool(&pool);
+        assert_eq!(
+            pool.settled_txs(&[pooled_payload, included_payload, tx_hash])
+                .unwrap(),
+            [pooled_payload, included_payload]
+        );
     }
 }

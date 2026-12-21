@@ -144,7 +144,8 @@ impl NewPooledTransactionHashes72 {
                     // See `NewPooledTransactionHashes::from_tx_views`: a blob tx whose
                     // bundle is no longer in the pool cannot be served, so it must not be
                     // announced. Eth/72 accepts stored elided bundles as well as full ones.
-                    let Some(info) = blockchain.mempool.blob_announcement_info(view.hash)? else {
+                    let Some(info) = blockchain.mempool.blob_announcement_info(view.tx_hash)?
+                    else {
                         continue;
                     };
                     let Some(transaction_size) =
@@ -379,8 +380,10 @@ impl PooledTransactions72 {
     /// Validates that received txs match the request.
     /// Size check is skipped for blob txs since announced size reflects full blobs
     /// while eth/72 uses elided encoding.
-    /// Validates that the received TXs match the request, returning each one's hash with its
-    /// size as delivered (blob transactions without their blobs).
+    /// Validates that the received TXs match the request, returning each one's payload hash
+    /// with its size as delivered (blob transactions without their blobs). A delivered
+    /// transaction answers a request only if its payload hash (see
+    /// [`P2PTransaction::payload_hash`]) is the requested hash.
     #[allow(clippy::as_conversions, clippy::indexing_slicing)]
     pub fn validate_requested(
         &self,
@@ -392,14 +395,14 @@ impl PooledTransactions72 {
         // (mirrors the eth/71 path in `PooledTransactions::validate_requested`).
         let mut delivered = HashMap::with_capacity(self.pooled_transactions.len());
         for tx in &self.pooled_transactions {
-            let tx_hash = tx.compute_hash();
-            if delivered.contains_key(&tx_hash) {
+            let payload_hash = tx.payload_hash();
+            if delivered.contains_key(&payload_hash) {
                 return Err(MempoolError::DuplicatePooledTx);
             }
             let Some(pos) = requested
                 .transaction_hashes
                 .iter()
-                .position(|&hash| hash == tx_hash)
+                .position(|&hash| hash == payload_hash)
             else {
                 return Err(MempoolError::RequestedPooledTxNotFound);
             };
@@ -420,14 +423,14 @@ impl PooledTransactions72 {
                     return Err(MempoolError::InvalidPooledTxSize);
                 }
             }
-            delivered.insert(tx_hash, tx_size);
+            delivered.insert(payload_hash, tx_size);
         }
         Ok(delivered)
     }
 
     /// Stores transactions; blob txs are stored with commitments+proofs, blobs elided.
     ///
-    /// Returns the hashes of any blob transactions skipped because the local KZG
+    /// Returns the payload hashes of any blob transactions skipped because the local KZG
     /// verification queue was full.
     pub async fn handle(
         self,
@@ -452,7 +455,7 @@ impl PooledTransactions72 {
                         );
                         continue;
                     }
-                    let tx_hash = tx.hash(&ethrex_crypto::NativeCrypto);
+                    let payload_hash = tx.payload_hash(&ethrex_crypto::NativeCrypto);
                     if let Err(e) = blockchain
                         .add_blob_transaction_to_pool(tx, blobs_bundle)
                         .await
@@ -461,7 +464,7 @@ impl PooledTransactions72 {
                             return Err(e);
                         }
                         if matches!(e, MempoolError::KzgVerificationOverloaded) {
-                            overloaded.push(tx_hash);
+                            overloaded.push(payload_hash);
                         }
                         debug!(
                             peer=%node,

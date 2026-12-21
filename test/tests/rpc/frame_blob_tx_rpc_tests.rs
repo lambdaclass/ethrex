@@ -13,6 +13,7 @@ use ethrex_common::{
         FRAME_TX_MAX_VERIFY_STATE_GAS, Frame, FrameMode, FrameTransaction, Genesis, GenesisAccount,
         Transaction, TxType, kzg_commitment_to_versioned_hash,
     },
+    utils::keccak,
 };
 use ethrex_crypto::NativeCrypto;
 use ethrex_rlp::structs::Encoder;
@@ -137,7 +138,8 @@ async fn send_a_frame_tx_in_its_blob_network_wrapper() {
     .handle(ctx.clone())
     .await
     .expect("the frame tx must enter the pool");
-    let tx_hash = Transaction::FrameTransaction(tx).hash(&NativeCrypto);
+    let plain = Transaction::FrameTransaction(tx);
+    let tx_hash = plain.hash(&NativeCrypto);
     assert_eq!(
         returned_hash,
         json!(format!("{tx_hash:#x}")),
@@ -159,9 +161,20 @@ async fn send_a_frame_tx_in_its_blob_network_wrapper() {
         "engine_getBlobsV2 serves the frame tx's blob and cell proofs"
     );
 
+    // Peers ask for it by the payload hash of the plain transaction, never by its
+    // transaction hash or by a hash of the wrapper.
+    let payload_hash = plain.payload_hash(&NativeCrypto);
+    assert_eq!(payload_hash, keccak(plain.encode_canonical_to_vec()));
+    assert!(
+        ctx.blockchain
+            .find_p2p_transaction_by_hash(&tx_hash)
+            .unwrap()
+            .is_none(),
+        "the pool served the frame tx for its transaction hash"
+    );
     let served_to_peers = ctx
         .blockchain
-        .get_p2p_transaction_by_hash(&tx_hash)
+        .get_p2p_transaction_by_hash(&payload_hash)
         .expect("the pool serves the frame tx to peers");
     assert_eq!(
         served_to_peers.encode_canonical_to_vec(),

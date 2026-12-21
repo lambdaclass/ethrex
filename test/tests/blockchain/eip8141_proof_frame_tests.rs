@@ -235,7 +235,18 @@ async fn proof_frame_transaction_goes_from_the_pool_into_a_block_that_imports() 
         .await
         .expect("the transaction enters the pool on its claim");
     assert_eq!(tx_hash, tx.hash(&NativeCrypto));
-    assert!(blockchain.get_p2p_transaction_by_hash(&tx_hash).is_ok());
+    // Peers ask for it by its payload hash; its transaction hash serves nothing.
+    assert!(
+        blockchain
+            .get_p2p_transaction_by_hash(&tx.payload_hash(&NativeCrypto))
+            .is_ok()
+    );
+    assert!(
+        blockchain
+            .find_p2p_transaction_by_hash(&tx_hash)
+            .unwrap()
+            .is_none()
+    );
 
     // The block includes the transaction, proof and all, and nothing else.
     let built = build_block(&store, &blockchain);

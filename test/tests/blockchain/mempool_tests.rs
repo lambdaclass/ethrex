@@ -787,6 +787,166 @@ async fn mempool_accepts_frame_tx_with_a_claim_that_holds() {
     assert!(result.is_ok(), "got {result:?}");
 }
 
+/// [`minimal_valid_frame_tx`] behind a secp256k1 proof frame whose proof is a
+/// signature of its signature hash by `signing_key`, a claim that holds.
+fn signed_proof_frame_tx(signing_key: &k256::ecdsa::SigningKey) -> FrameTransaction {
+    let uncompressed = signing_key.verifying_key().to_encoded_point(false);
+    let public_key_hash = ethrex_crypto::keccak::keccak_hash(&uncompressed.as_bytes()[1..]);
+    let signer = Address::from_slice(&public_key_hash[12..]);
+    let mut frame_tx = minimal_valid_frame_tx();
+    frame_tx
+        .frames
+        .insert(0, secp256k1_proof_frame(signer, [0u8; 65]));
+    reserve_calldata_floor(&mut frame_tx);
+    // The proof is elided from the signature hash, so it is signed last.
+    let sig_hash = frame_tx.compute_sig_hash().unwrap();
+    let (signature, recovery_id) = signing_key
+        .sign_prehash_recoverable(sig_hash.as_bytes())
+        .unwrap();
+    let mut proof = [0u8; 65];
+    proof[0] = recovery_id.to_byte();
+    proof[1..].copy_from_slice(&signature.to_bytes());
+    frame_tx.replace_proof(0, &proof).unwrap();
+    frame_tx
+}
+
+/// A valid frame transaction and a variant of it with another proof of the same length,
+/// which does not hold: both have one transaction hash, each its own payload hash.
+fn valid_and_invalid_variants() -> (Transaction, Transaction) {
+    let signing_key = k256::ecdsa::SigningKey::from_bytes(&[0x42; 32].into()).unwrap();
+    let valid = signed_proof_frame_tx(&signing_key);
+    let mut invalid = valid.clone();
+    invalid.replace_proof(0, &[0xAB; 65]).unwrap();
+    let (valid, invalid) = (
+        Transaction::FrameTransaction(valid),
+        Transaction::FrameTransaction(invalid),
+    );
+    assert_eq!(valid.hash(&NativeCrypto), invalid.hash(&NativeCrypto));
+    assert_ne!(
+        valid.payload_hash(&NativeCrypto),
+        invalid.payload_hash(&NativeCrypto)
+    );
+    (valid, invalid)
+}
+
+#[tokio::test]
+async fn a_pooled_frame_tx_drops_a_same_hash_variant_without_validating_it() {
+    let blockchain = Blockchain::default_with_store(setup_hegota_store().await);
+    let (valid, invalid) = valid_and_invalid_variants();
+    let sender = Address::from_low_u64_be(FRAME_TX_SELF_SENDER);
+    // Validated on its own, the other variant's claim does not hold.
+    assert!(matches!(
+        blockchain.validate_transaction(&invalid, sender).await,
+        Err(MempoolError::InvalidFrameProof)
+    ));
+
+    let tx_hash = blockchain
+        .add_transaction_to_pool(valid.clone())
+        .await
+        .expect("the valid variant is admitted");
+    // Once a validated transaction holds the transaction hash, the other variant is
+    // dropped as its duplicate, before its proof is verified, and replaces nothing.
+    let dropped = blockchain
+        .add_transaction_to_pool(invalid.clone())
+        .await
+        .expect("a duplicate is dropped, not rejected");
+    assert_eq!(dropped, tx_hash);
+    assert_eq!(
+        blockchain.mempool.get_transaction_by_hash(tx_hash).unwrap(),
+        Some(valid.clone())
+    );
+    // Peers are served the pooled variant by its payload hash and nothing else.
+    let mempool = &blockchain.mempool;
+    assert!(mempool.contains_tx(tx_hash).unwrap());
+    assert!(
+        mempool
+            .contains_p2p_tx(valid.payload_hash(&NativeCrypto))
+            .unwrap()
+    );
+    assert!(
+        !mempool
+            .contains_p2p_tx(invalid.payload_hash(&NativeCrypto))
+            .unwrap()
+    );
+    assert!(
+        blockchain
+            .find_p2p_transaction_by_hash(&invalid.payload_hash(&NativeCrypto))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        blockchain
+            .find_p2p_transaction_by_hash(&tx_hash)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn an_invalid_variant_neither_blocks_nor_poisons_the_valid_one() {
+    let blockchain = Blockchain::default_with_store(setup_hegota_store().await);
+    let (valid, invalid) = valid_and_invalid_variants();
+    let tx_hash = valid.hash(&NativeCrypto);
+
+    // The variant whose claim does not hold arrives first and is rejected: nothing
+    // awaiting or failing validation counts as a pooled duplicate.
+    assert!(matches!(
+        blockchain.add_transaction_to_pool(invalid.clone()).await,
+        Err(MempoolError::InvalidFrameProof)
+    ));
+    assert!(!blockchain.mempool.contains_tx(tx_hash).unwrap());
+    // Rejecting it does not reject the valid variant.
+    assert_eq!(
+        blockchain
+            .add_transaction_to_pool(valid.clone())
+            .await
+            .expect("the valid variant is admitted"),
+        tx_hash
+    );
+    assert_eq!(
+        blockchain.mempool.get_transaction_by_hash(tx_hash).unwrap(),
+        Some(valid.clone())
+    );
+    let served = blockchain
+        .get_p2p_transaction_by_hash(&valid.payload_hash(&NativeCrypto))
+        .expect("served to peers by its payload hash");
+    assert_eq!(served.payload_hash(), valid.payload_hash(&NativeCrypto));
+}
+
+#[tokio::test]
+async fn a_statically_invalid_variant_is_rejected_not_dropped_as_a_duplicate() {
+    let blockchain = Blockchain::default_with_store(setup_hegota_store().await);
+    let (valid, _) = valid_and_invalid_variants();
+    let Transaction::FrameTransaction(frame_tx) = &valid else {
+        unreachable!("a frame transaction")
+    };
+    // Its proof frame already elided: the same transaction hash, and statically
+    // invalid, since `ELIDED_FLAG` is valid with no mode.
+    let mut stripped = frame_tx.clone();
+    stripped.frames[0] = frame_tx.frames[0].elide().unwrap();
+    let stripped = Transaction::FrameTransaction(stripped);
+    let tx_hash = valid.hash(&NativeCrypto);
+    assert_eq!(stripped.hash(&NativeCrypto), tx_hash);
+
+    let is_flags_error = |result: &Result<H256, MempoolError>| {
+        matches!(result, Err(MempoolError::InvalidFrameTransaction(reason))
+            if reason.contains("invalid flags for its mode"))
+    };
+    let alone = blockchain.add_transaction_to_pool(stripped.clone()).await;
+    assert!(is_flags_error(&alone), "got {alone:?}");
+    blockchain
+        .add_transaction_to_pool(valid.clone())
+        .await
+        .expect("the valid variant is admitted");
+    // With the valid variant pooled it is still rejected, never reported as pooled.
+    let beside = blockchain.add_transaction_to_pool(stripped).await;
+    assert!(is_flags_error(&beside), "got {beside:?}");
+    assert_eq!(
+        blockchain.mempool.get_transaction_by_hash(tx_hash).unwrap(),
+        Some(valid)
+    );
+}
+
 #[tokio::test]
 async fn mempool_rejects_frame_tx_violating_static_constraints() {
     let store = setup_hegota_store().await;
@@ -3585,7 +3745,8 @@ mod p2p_serve_tests {
             nonce: 7,
             sender: Address::from_low_u64_be(0xABCD),
             frames: vec![
-                // A proof frame travels in the transaction like any other frame.
+                // A proof frame travels in the transaction like any other frame:
+                // a claim of a 32-byte key and message, then a 65-byte proof.
                 Frame {
                     mode: FrameMode::Proof as u8,
                     flags: 0x00,
@@ -3593,7 +3754,7 @@ mod p2p_serve_tests {
                     gas_limit: 3_100,
                     state_gas_limit: 0,
                     value: U256::zero(),
-                    data: bytes::Bytes::from(vec![0x01u8; 64 + 65]),
+                    data: bytes::Bytes::from([&[32u8, 32][..], &[0x01u8; 64 + 65]].concat()),
                 },
                 Frame {
                     mode: FrameMode::Sender as u8,
@@ -3635,11 +3796,22 @@ mod p2p_serve_tests {
             )
             .expect("failed to add frame tx to mempool");
 
+        // Peers ask for it by its payload hash, never by its transaction hash.
+        let payload_hash =
+            Transaction::FrameTransaction(make_frame_tx()).payload_hash(&NativeCrypto);
+        assert_ne!(payload_hash, hash);
         let served = blockchain
-            .get_p2p_transaction_by_hash(&hash)
+            .get_p2p_transaction_by_hash(&payload_hash)
             .expect("frame tx should be served over P2P");
         assert!(matches!(served, P2PTransaction::FrameTransaction(_)));
-        assert_eq!(served.compute_hash(), hash);
+        assert_eq!(served.payload_hash(), payload_hash);
+        assert!(
+            blockchain
+                .find_p2p_transaction_by_hash(&hash)
+                .unwrap()
+                .is_none(),
+            "a frame tx was served for its transaction hash"
+        );
     }
 }
 

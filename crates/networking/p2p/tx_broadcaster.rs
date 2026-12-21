@@ -151,7 +151,10 @@ impl Default for BroadcastRecord {
 pub struct TxBroadcaster {
     peer_table: PeerTable,
     blockchain: Arc<Blockchain>,
-    // tx_hash -> broadcast record (which peers know it and when it was last sent)
+    // payload hash -> broadcast record (which peers know it and when it was last sent).
+    // Keyed by the payload hash peers announce and request (see
+    // `Transaction::payload_hash`), never by the transaction hash, which EIP-8141
+    // frame transaction variants differing only in same-length proofs share.
     known_txs: HashMap<H256, BroadcastRecord>,
     // Assign each peer_id (H256) a u32 index used by PeerMask entries
     peer_indexer: HashMap<H256, u32>,
@@ -242,10 +245,8 @@ pub async fn send_tx_hashes(
     if txs.is_empty() || negotiated_eth.is_none() {
         return Ok(Vec::new());
     }
-    let views: Vec<BroadcastTxView<'_>> = txs
-        .iter()
-        .map(|tx| BroadcastTxView::from_tx(tx.transaction()))
-        .collect();
+    let views: Vec<BroadcastTxView<'_>> =
+        txs.iter().map(BroadcastTxView::from_mempool_tx).collect();
     send_tx_hash_views(&views, negotiated_eth, connection, peer_id, blockchain).await
 }
 
@@ -571,7 +572,7 @@ impl TxBroadcaster {
             .map(|mempool_tx| {
                 let tx = mempool_tx.transaction();
                 BroadcastTxEntry {
-                    view: BroadcastTxView::from_tx(tx),
+                    view: BroadcastTxView::from_mempool_tx(mempool_tx),
                     estimated_bytes: estimated_tx_bytes(tx),
                     is_privileged: tx.is_privileged(),
                 }
@@ -677,7 +678,9 @@ impl TxBroadcaster {
             )
             .await?;
         }
-        let broadcasted_hashes: Vec<H256> = entries.iter().map(|entry| entry.view.hash).collect();
+        // The pool queues transactions for broadcast by transaction hash.
+        let broadcasted_hashes: Vec<H256> =
+            entries.iter().map(|entry| entry.view.tx_hash).collect();
         self.blockchain
             .mempool
             .remove_broadcasted_txs(&broadcasted_hashes)?;
@@ -1058,6 +1061,52 @@ mod tests {
             overflow.len(),
             6,
             "remaining 6 ordinary txs must overflow to hash announcements instead of dropping"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_broadcast_frame_tx_leaves_the_broadcast_queue() {
+        use ethrex_crypto::NativeCrypto;
+
+        let mut broadcaster = broadcaster();
+        let tx = Transaction::FrameTransaction(crate::rlpx::eth::transactions::frame_tx_variant(
+            ethrex_common::Address::from_low_u64_be(0x5e),
+            &[1; 65],
+        ));
+        // Its transaction hash, which the pool queues it by, is not the payload hash
+        // it is announced by.
+        assert_ne!(tx.hash(&NativeCrypto), tx.payload_hash(&NativeCrypto));
+        let sender = tx.sender(&NativeCrypto).expect("explicit sender");
+        broadcaster
+            .blockchain
+            .mempool
+            .add_transaction(
+                tx.hash(&NativeCrypto),
+                sender,
+                MempoolTransaction::new(tx, sender),
+                None,
+                None,
+            )
+            .expect("pooled");
+        assert_eq!(
+            broadcaster
+                .blockchain
+                .mempool
+                .get_txs_for_broadcast()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        broadcaster.do_broadcast_txs().await.expect("broadcast");
+        assert!(
+            broadcaster
+                .blockchain
+                .mempool
+                .get_txs_for_broadcast()
+                .unwrap()
+                .is_empty(),
+            "a broadcast frame transaction stayed queued"
         );
     }
 }

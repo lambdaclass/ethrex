@@ -16,8 +16,9 @@ use ethrex_common::{
     types::{
         APPROVE_EXECUTION_AND_PAYMENT, BYTES_PER_BLOB, BlobsBundle, BlobsBundleError,
         DEFAULT_BUILDER_GAS_CEIL, ELASTICITY_MULTIPLIER, FIELD_ELEMENTS_PER_BLOB,
-        FRAME_TX_MAX_VERIFY_STATE_GAS, Frame, FrameMode, FrameTransaction, Genesis, GenesisAccount,
-        Transaction, kzg_commitment_to_versioned_hash,
+        FRAME_TX_MAX_VERIFY_STATE_GAS, FRAME_TX_SECP256K1_VERIFIER, Frame, FrameMode,
+        FrameTransaction, Genesis, GenesisAccount, MempoolTransaction, Transaction,
+        kzg_commitment_to_versioned_hash,
     },
 };
 use ethrex_crypto::NativeCrypto;
@@ -195,6 +196,60 @@ async fn the_pool_rejects_a_frame_tx_whose_sidecar_elides_its_blobs() {
                 BlobsBundleError::BlobBundleEmptyError
             ))
         ),
+        "got {result:?}"
+    );
+}
+
+/// EIP-8141 acceptance checks the static constraints before it drops a duplicate of a
+/// pooled transaction, on the blob path too: a variant of a pooled frame transaction
+/// with blobs whose proof frame is already elided shares its transaction hash, and is
+/// rejected for `ELIDED_FLAG` before its sidecar is looked at.
+#[tokio::test]
+async fn a_statically_invalid_blob_frame_variant_is_rejected_not_dropped_as_a_duplicate() {
+    let (store, chain_id) = setup_store().await;
+    let blockchain = Blockchain::default_with_store(store);
+    let (mut tx, bundle) = frame_tx_with_one_blob(chain_id);
+    // A leading proof frame gives it a proof to elide.
+    let mut data = vec![32u8, 32];
+    data.extend_from_slice(H256::from(SENDER).as_bytes());
+    data.extend_from_slice(&[0u8; 32]);
+    data.extend_from_slice(&[0u8; 65]);
+    tx.frames.insert(
+        0,
+        Frame {
+            mode: FrameMode::Proof as u8,
+            flags: 0,
+            target: Some(FRAME_TX_SECP256K1_VERIFIER),
+            gas_limit: 3_100,
+            state_gas_limit: 0,
+            value: U256::zero(),
+            data: Bytes::from(data),
+        },
+    );
+    let pooled = Transaction::FrameTransaction(tx.clone());
+    let tx_hash = pooled.hash(&NativeCrypto);
+    blockchain
+        .mempool
+        .add_blob_transaction(
+            tx_hash,
+            SENDER,
+            MempoolTransaction::new(pooled, SENDER),
+            bundle.clone(),
+            None,
+            None,
+        )
+        .expect("pooled");
+
+    let mut stripped = tx.clone();
+    stripped.frames[0] = tx.frames[0].elide().expect("a well-formed claim");
+    let stripped = Transaction::FrameTransaction(stripped);
+    assert_eq!(stripped.hash(&NativeCrypto), tx_hash);
+    let result = blockchain
+        .add_blob_transaction_to_pool(stripped, bundle)
+        .await;
+    assert!(
+        matches!(&result, Err(MempoolError::InvalidFrameTransaction(reason))
+            if reason.contains("invalid flags for its mode")),
         "got {result:?}"
     );
 }

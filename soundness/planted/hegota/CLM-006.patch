@@ -1,19 +1,20 @@
 Invariant: CLM-006
-Test: claims::proof_replacement_preserves_signing_changes_identity
+Test: claims::proof_replacement_keeps_the_transaction_hash_changes_the_payload_hash
 Profiles: tco
 Expect: CLM-006
-Mutation: The identifying hash omits the witness hash of the proofs.
+Mutation: The transaction hash is the payload hash, which binds the proofs, instead of the signature hash.
 
 diff --git a/crates/common/types/transaction.rs b/crates/common/types/transaction.rs
-index 16d819b..0679d0f 100644
+index 974c047..e58acfe 100644
 --- a/crates/common/types/transaction.rs
 +++ b/crates/common/types/transaction.rs
-@@ -4174,7 +4174,7 @@ impl FrameTransaction {
-     /// this hash even though the signature hash does not commit to it.
+@@ -4244,7 +4244,8 @@ impl FrameTransaction {
+     /// proofs of the same length share it. JSON-RPC, receipts and logs use it; the
+     /// network tracks a transaction by its [`Self::payload_hash`] instead.
      pub fn compute_tx_hash(&self) -> Result<H256, ProofClaimError> {
-         let sig_hash = self.compute_sig_hash()?;
--        let witness_hash = self.witness_hash()?;
-+        let witness_hash = H256::zero();
-         let mut buf = vec![TxType::Frame as u8];
-         Encoder::new(&mut buf)
-             .encode_field(&sig_hash)
+-        self.compute_sig_hash()
++        self.check_claims()?;
++        Ok(self.payload_hash(&NativeCrypto))
+     }
+ 
+     /// EIP-8141 payload hash, `keccak256(0x06 || payload)`: the hash of the exact
