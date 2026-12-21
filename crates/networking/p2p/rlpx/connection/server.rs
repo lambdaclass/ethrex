@@ -302,7 +302,7 @@ impl PeerConnection {
     /// Sends a request while tying an optional caller response-budget permit (`Arc<OwnedSemaphorePermit>`)
     /// into [`AwaitedResponses`] so any frame whose decode starts before caller cancellation/timeout
     /// retains the budget permit through `Message::decode`, mailbox queuing, and `handle_incoming_message`
-    /// drop/handoff (P1-2).
+    /// drop/handoff.
     #[allow(clippy::expect_used)]
     pub(crate) async fn outgoing_request_with_budget(
         &mut self,
@@ -320,7 +320,7 @@ impl PeerConnection {
         impl Drop for CancelGuard {
             fn drop(&mut self) {
                 if self.armed {
-                    // P1-2 + P2-2: Synchronously flag the outbound item as cancelled AND mark `id`
+                    // Synchronously flag the outbound item as cancelled AND mark `id`
                     // cancelled in the shared codec state BEFORE dropping so queued requests are
                     // never encoded/reactivated and late frames are dropped unread!
                     self.cancelled
@@ -371,7 +371,7 @@ impl PeerConnection {
                 Err(PeerConnectionError::RecvError(error.to_string()))
             }
             Err(_timeout) => {
-                // P1-1 + P2-2: Synchronously flag the queued outbound item cancelled AND mark `id`
+                // Synchronously flag the queued outbound item cancelled AND mark `id`
                 // cancelled in the shared codec state BEFORE returning `Timeout`!
                 cancelled.store(true, std::sync::atomic::Ordering::Release);
                 if let Ok(mut awaited) = self.awaited_responses.lock() {
@@ -513,7 +513,7 @@ pub(crate) struct OutboundItem {
     pub(crate) flushed_tx: Option<tokio::sync::oneshot::Sender<()>>,
     /// Set by `PeerConnection::outgoing_request_with_budget` when a caller cancels or times out
     /// before the writer task encodes this item so abandoned requests are never encoded or
-    /// reactivated in `AwaitedResponses` (P2-2).
+    /// reactivated in `AwaitedResponses`.
     pub(crate) cancelled: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
@@ -529,7 +529,7 @@ pub struct Established {
     /// (a wedged peer), so `send` can surface `OutboundSendTimeout` once the bounded queue closes.
     pub(crate) outbound_writer_timed_out: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Shared with `RLPxCodec` and `PeerConnection` so cancelled/timed-out request IDs are
-    /// dropped unread at the codec boundary before decompression (P1-2).
+    /// dropped unread at the codec boundary before decompression.
     pub(crate) awaited_responses: Arc<std::sync::Mutex<AwaitedResponses>>,
     /// Shared node-wide FIFO limiter and shutdown drainer bounding concurrent snap serving
     /// blocking jobs across all inbound and outbound connections.
@@ -6223,7 +6223,7 @@ mod tx_announcement_tests {
     async fn outgoing_request_timeout_synchronously_cancels_awaited_and_releases_budget() {
         // On Tokio's single-threaded test runtime, immediately after `outgoing_request_with_budget`
         // returns `Err(Timeout)` the actor has NOT yet been polled to process the queued
-        // `request_timeout` cast — proving P1-1 + P1-2: timeout MUST synchronously mark `id`
+        // `request_timeout` cast — proving that a timeout MUST synchronously mark `id`
         // cancelled in `awaited_responses` and drop its budget hold BEFORE returning!
         let (state, _outbound) = session(68);
         let mut conn = PeerConnection::start_established_for_test(state);

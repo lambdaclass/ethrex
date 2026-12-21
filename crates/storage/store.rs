@@ -625,7 +625,7 @@ const FLAT_KEYS_PER_SHARD: usize = 16;
 /// (foreground lane) and trie-node warming (speculative lane).
 const SHARD_READ_THREADS_MAX: usize = 32;
 
-/// Fast-CPU threshold at or below which hosts (e.g. 6-core SIGMA nodes) use tighter I/O thread
+/// Fast-CPU threshold at or below which hosts (e.g. 6-core nodes) use tighter I/O thread
 /// caps to avoid scheduler/futex oversubscription against execution and merkle workers.
 const CONSTRAINED_CPU_THRESHOLD: usize = 6;
 
@@ -637,7 +637,7 @@ const CONSTRAINED_SHARD_READ_THREADS_MAX: usize = 10;
 ///   of `18`) to curb 6-core context-switch and futex contention while keeping 8 foreground
 ///   workers alongside `speculative_worker_limit(10) = 2` so cold NVMe batches stay saturated.
 /// - On `> 6`-CPU hosts, keeps the `SHARDS_IN_FLIGHT_PER_BATCH` (16)..`32` range so 8–16+ CPU
-///   hosts (e.g. UTILITY) are unchanged.
+///   hosts are unchanged.
 fn shard_read_threads(fast_cpus: usize) -> usize {
     if fast_cpus <= CONSTRAINED_CPU_THRESHOLD {
         fast_cpus
@@ -2103,10 +2103,10 @@ pub fn detected_memory_limit_bytes() -> Option<usize> {
 ///   (8–28 GiB, covering 8, 16, and 24 GiB hosts): 1.5 GiB of slots and 0.5 GiB of
 ///   accounts (2 GiB total).
 /// - [`FLAT_STATE_CACHE_MID_MEMORY_MIN_BYTES`]..=[`CONSTRAINED_MEMORY_MAX_BYTES`]
-///   (28–32 GiB constrained hosts, e.g. 32 GiB SIGMA): 2.25 GiB of slots and 0.75 GiB of
+///   (28–32 GiB constrained hosts): 2.25 GiB of slots and 0.75 GiB of
 ///   accounts (3 GiB total), reclaiming 1 GiB for the Linux OS page cache.
 /// - Strictly above [`CONSTRAINED_MEMORY_MAX_BYTES`] (> 32 GiB unconstrained hosts, e.g.
-///   64+ GiB UTILITY): 3 GiB of slots and 1 GiB of accounts (4 GiB total).
+///   64+ GiB ones): 3 GiB of slots and 1 GiB of accounts (4 GiB total).
 pub fn flat_state_cache_budget_for(memory_limit: Option<usize>) -> FlatStateCacheBudget {
     match memory_limit {
         Some(limit) if limit > CONSTRAINED_MEMORY_MAX_BYTES => FlatStateCacheBudget {
@@ -2162,10 +2162,10 @@ pub enum V2StartupReconcileOutcome {
 /// Flat-state cache budget when running on EthrexDB Format v6:
 /// - `< 28 GiB` ([`FLAT_STATE_CACHE_MID_MEMORY_MIN_BYTES`]) or unknown (`None`): conservative
 ///   `384 MiB` slots + `128 MiB` accounts (`512 MiB` total).
-/// - `28 GiB..=32 GiB` (32 GiB SIGMA): `768 MiB` slots + `256 MiB` accounts (`1 GiB` total),
+/// - `28 GiB..=32 GiB` (32 GiB hosts): `768 MiB` slots + `256 MiB` accounts (`1 GiB` total),
 ///   paired with the 4 GiB EthrexDB page cache, 512 MiB bytecode cache, `.lidx`, and `.sflt`.
 /// - `32 GiB < mem < 48 GiB`: `1.5 GiB` slots + `512 MiB` accounts (`2 GiB` total).
-/// - `>= 48 GiB` (64 GiB UTILITY k3s pods, 96 GiB hosts, and 128+ GiB bare-metal hosts):
+/// - `>= 48 GiB` (64 GiB k3s pods, 96 GiB hosts, and 128+ GiB bare-metal hosts):
 ///   `6 GiB` slots + `2 GiB` accounts (`8 GiB` total), paired with the 16–24 GiB EthrexDB page
 ///   cache (keeping total `ethrex` steady RSS `<= ~32 GiB` on 64 GiB pods with `24+ GiB` headroom
 ///   for Prysm + OS page cache while doubling the 15 ns zero-syscall hot-slot working set!).
@@ -9425,7 +9425,7 @@ impl Store {
     /// cleanly (valid bytecode + exact JUMPDEST bitmap authentication), satisfies
     /// `keccak256(bytecode) == code_hash`, and that any persisted `ACCOUNT_CODE_METADATA` row
     /// matches the exact bytecode length — without polluting the bytecode LRU cache.
-    /// Used at Snap Sync reconciliation / activation boundaries (P1-1).
+    /// Used at Snap Sync reconciliation / activation boundaries.
     pub fn verify_account_code_integrity(&self, code_hash: H256) -> Result<bool, StoreError> {
         if code_hash == *ethrex_common::constants::EMPTY_KECCAK_HASH {
             return Ok(true);
@@ -10087,7 +10087,7 @@ impl Store {
             } else if is_ethrexdb
                 && memory_limit.is_none_or(|limit| limit <= CONSTRAINED_MEMORY_MAX_BYTES)
             {
-                // On 32 GiB SIGMA with EthrexDB (which uses mmap'd CodeSlab), cap the in-memory
+                // On a 32 GiB host with EthrexDB (which uses mmap'd CodeSlab), cap the in-memory
                 // bytecode cache at 512 MiB so total RSS stays comfortably around 8-10 GiB.
                 512 * 1024 * 1024
             } else {
@@ -27578,12 +27578,12 @@ mod account_code_tests {
         // On a 32 GiB constrained host, the 3 GiB flat state cache plus the constrained
         // 8.5 GiB block cache and 1.25 GiB bytecode cache total 12.75 GiB (leaving >= 19 GiB
         // for Prysm, execution/memtables, and Linux OS page cache).
-        let sigma_total_caches = rocksdb_block_cache_size_beside_flat_state_for(Some(32 * GIB))
-            as u64
-            + code_cache_size_for(Some(32 * GIB))
-            + (mid.slot_bytes + mid.account_bytes) as u64;
-        assert_eq!(sigma_total_caches, (12 * GIB + 3 * GIB / 4) as u64);
-        assert!(sigma_total_caches < (32 * GIB / 2) as u64);
+        let constrained_total_caches =
+            rocksdb_block_cache_size_beside_flat_state_for(Some(32 * GIB)) as u64
+                + code_cache_size_for(Some(32 * GIB))
+                + (mid.slot_bytes + mid.account_bytes) as u64;
+        assert_eq!(constrained_total_caches, (12 * GIB + 3 * GIB / 4) as u64);
+        assert!(constrained_total_caches < (32 * GIB / 2) as u64);
     }
 
     #[test]
@@ -27593,7 +27593,7 @@ mod account_code_tests {
             slot_bytes: 384 * MIB,
             account_bytes: 128 * MIB,
         };
-        let sigma = FlatStateCacheBudget {
+        let constrained = FlatStateCacheBudget {
             slot_bytes: 768 * MIB,
             account_bytes: 256 * MIB,
         };
@@ -27609,8 +27609,8 @@ mod account_code_tests {
             (None, small),
             (Some(16 * GIB), small),
             (Some(28 * GIB - 1), small),
-            (Some(28 * GIB), sigma),
-            (Some(32 * GIB), sigma),
+            (Some(28 * GIB), constrained),
+            (Some(32 * GIB), constrained),
             (Some(32 * GIB + 1), mid),
             (Some(48 * GIB - 1), mid),
             (Some(48 * GIB), full),
@@ -29053,7 +29053,7 @@ mod state_history_tests {
         );
     }
 
-    /// Adversarial regression for the multi-layer reconciliation finding: with an
+    /// Adversarial regression for the multi-layer reconciliation bug: with an
     /// overlay installed, a commit targeting a root SEVERAL layers above the pivot
     /// must commit ONLY the bottom layer (the pivot tip `T`) per pass. Before the
     /// fix this swept every layer at once: the `debug_assert!(len == 1)` panicked in
@@ -31440,7 +31440,7 @@ mod trie_commit_tests {
             Some(trie_db_root)
         );
 
-        // P2 #3: `pin_state_inner` MUST reject cached layers with a missing, corrupt/mismatched,
+        // `pin_state_inner` MUST reject cached layers with a missing, corrupt/mismatched,
         // or oversized root row even though `cache.contains(state_root)` is true.
         let r_missing = H256::repeat_byte(0x91);
         let r_corrupt = H256::repeat_byte(0x92);
@@ -31484,7 +31484,7 @@ mod trie_commit_tests {
             "expected oversized error, got: {oversized_err}"
         );
 
-        // P2 #8: While a direct write (`odd && committing.is_none()`) is active, speculative
+        // While a direct write (`odd && committing.is_none()`) is active, speculative
         // readers immediately return `Contended` with 0 snapshots, and blocking readers sleep on
         // `writer_done` without opening snapshots until the direct write finishes.
         snapshots.store(0, AtomicOrdering::SeqCst);
@@ -31517,7 +31517,7 @@ mod trie_commit_tests {
         assert_eq!(snapshots.load(AtomicOrdering::SeqCst), 1);
     }
 
-    /// P1 #1: Overlapping direct `ACCOUNT_TRIE_NODES` writes and a direct write racing a layer
+    /// Overlapping direct `ACCOUNT_TRIE_NODES` writes and a direct write racing a layer
     /// commit SHALL be strictly serialized by `writer_lock`: generation parity is ALWAYS odd
     /// while any writer is active (never even with two active writers), and a layer commit's
     /// `finish(Some(root_a))` can NEVER overwrite a newer direct writer's disk state `root_b`.
@@ -31614,7 +31614,7 @@ mod trie_commit_tests {
         assert!(!store.can_extend_state_root(base).unwrap());
     }
 
-    /// P2 #4: `Store::from_backend_for_test` disables `disk_state_root` memoization because the
+    /// `Store::from_backend_for_test` disables `disk_state_root` memoization because the
     /// caller retains raw backend access or may wrap the same backend in independent `Store`
     /// handles.
     #[test]
@@ -38266,7 +38266,7 @@ mod canonical_cache_tests {
         assert!(store2.peek_account_code(code_a.hash).is_none());
     }
 
-    /// Regression test for Round-3 P1 #3: a legacy DB upgraded from an older ethrex build has
+    /// Regression test: a legacy DB upgraded from an older ethrex build has
     /// `last_written = [0xff]` WITHOUT `fkv_wipe_clean_version = 1` (and could contain stale
     /// pre-wipe `STORAGE_FLATKEYVALUE` rows). Opening it MUST report
     /// `storage_flat_reads_wipe_safe() == false` so cold-vs-warm reads never trust stale rows,
@@ -39304,7 +39304,7 @@ mod canonical_cache_tests {
         );
     }
 
-    /// Regression test for Round-3 P1 #1: during deep-reorg reconciliation at pivot `T`, when
+    /// Regression test: during deep-reorg reconciliation at pivot `T`, when
     /// `pivot_overlay` contains a pre-wipe `STORAGE_FLATKEYVALUE` row (`slot_old = 555`) and the
     /// new chain wipes `addr` and writes `slot_new = 999`, `commit_to_disk` MUST NOT resurrect
     /// `slot_old = 555` onto disk AND MUST record `slot_old -> Some(555)` in the rollback journal
@@ -39582,7 +39582,7 @@ mod canonical_cache_tests {
         );
     }
 
-    /// Regression test for Round-4 P1 #3: `verified_storage_slot_no_cache` MUST verify
+    /// Regression test: `verified_storage_slot_no_cache` MUST verify
     /// `keccak(rlp) == expected_hash` on both the storage root node and every hashed child
     /// node, returning `Err` (never `Present` or `Absent`) when a decodable stale trie row
     /// sits at the path.
@@ -39681,7 +39681,7 @@ mod canonical_cache_tests {
         );
     }
 
-    /// Regression test for Round-4 P1 #2: when deep-reorg reconciliation unwinds to a block
+    /// Regression test: when deep-reorg reconciliation unwinds to a block
     /// `T <= FKV_COMPLETE_AT_HEIGHT_KEY` (crossing blocks that may have had incomplete flat-KV
     /// journaling), `commit_to_disk_with_fkv_trust` MUST atomically invalidate flat-KV trust on
     /// disk AND in memory so un-journaled old-chain flat rows are never exposed after clearing
@@ -39924,7 +39924,7 @@ mod canonical_cache_tests {
         );
     }
 
-    /// Regression test for Round-5 P1 #3: `verified_account_state_no_cache` cryptographically
+    /// Regression test: `verified_account_state_no_cache` cryptographically
     /// verifies `keccak(rlp) == expected_hash` on the state trie root and every hashed child node
     /// so a stale or corrupted account flat row or state trie node can NEVER supply an
     /// unauthenticated `AccountState` or `storage_root` to warm-start.

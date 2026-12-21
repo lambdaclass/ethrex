@@ -186,7 +186,8 @@ const STREAM_WARMING_LOCAL_FLUSH_QUANTUM: usize = 4;
 const STREAM_POST_WARM_LOCAL_FLUSH_QUANTUM: usize = 8;
 const STREAM_POST_WARM_SHARDED_FLUSH_QUANTUM: usize = COLLECT_STORAGE_BATCH_SIZE;
 // Bounded FIFO message batch popped per shard claim while routing is still open, so a large
-// burst on one shard cannot monopolize SIGMA's 1-worker warming budget or starve peer shards.
+// burst on one shard cannot monopolize a 6-core host's 1-worker warming budget or starve peer
+// shards.
 /// Minimum initial per-shard pure `ACCOUNT_TRIE` write/prefetch duration (excluding trie open
 /// and `ACCOUNT_FLATKEYVALUE` lookups) that counts as cold-store `ACCOUNT_TRIE` latency.
 const ACCOUNT_TRIE_COLD_SINGLE_THRESHOLD: std::time::Duration =
@@ -590,7 +591,7 @@ pub fn kzg_verify_limiter() -> &'static KzgVerifyLimiter {
     static LIMITER: OnceLock<KzgVerifyLimiter> = OnceLock::new();
     LIMITER.get_or_init(|| {
         let fast_cpus = ethrex_common::utils::effective_fast_cpus();
-        // On low-core (`<= 8`-CPU, e.g. 6-core SIGMA) hosts, cap concurrent background C-KZG FFI
+        // On low-core (`<= 8`-CPU, e.g. 6-core) hosts, cap concurrent background C-KZG FFI
         // verifications to `fast_cpus / 4` (1 on 6c, 2 on 8c) so P2P/mempool high-blob bursts
         // never consume 50% of host CPUs concurrently with `engine_newPayload`.
         let active_permits = if fast_cpus <= 8 {
@@ -6714,7 +6715,7 @@ impl Blockchain {
 
         // Host-sized runnable worker budget across execution warming, post-warm overlap,
         // and post-execution drain: keeps 16 logical nibble shards while never oversubscribing
-        // low-core hosts (e.g. 6-thread SIGMA) or deadlocking on small pools (down to 1 thread).
+        // low-core hosts (e.g. 6-thread ones) or deadlocking on small pools (down to 1 thread).
         let fast_cpus = ethrex_common::utils::effective_fast_cpus();
         let pool_threads = merkle_pool.current_num_threads();
         #[cfg(test)]
@@ -14073,7 +14074,7 @@ enum SchedulerPhase {
 
 /// Host-sized runnable worker concurrency limits for the 16 logical merkle shards across the
 /// three block-import phases. Keeps Core 0 execution and demand/warmer I/O uncontended on
-/// low-core hosts (e.g. 6-thread SIGMA) while still overlapping `STORAGE_TRIE_NODES` reads during
+/// low-core hosts (e.g. 6-thread ones) while still overlapping `STORAGE_TRIE_NODES` reads during
 /// warming, and bounds drain to `min(fast_cpus, pool_threads, 16)` so low-core hosts never
 /// unleash 16 concurrent threads at drain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -14196,8 +14197,8 @@ impl Wave1DoneSignal for WarmingSignal {
 fn pick_shard(candidates: u16, preferred: u8, rr_cursor: u8, use_affinity: bool) -> u8 {
     debug_assert_ne!(candidates, 0);
     // Only prefer a worker's home shard when all 16 shards can run simultaneously (`budget == 16`),
-    // where starvation is impossible. Under any tighter budget (e.g. SIGMA's 2-worker warming or
-    // 6-worker drain), strict round-robin prevents a busy shard from starving peers.
+    // where starvation is impossible. Under any tighter budget (e.g. a 6-core host's 2-worker
+    // warming or 6-worker drain), strict round-robin prevents a busy shard from starving peers.
     if use_affinity && preferred < 16 && (candidates & (1u16 << preferred)) != 0 {
         return preferred;
     }
@@ -18604,7 +18605,7 @@ mod tests {
         .expect("imported block witness must support stateless validation");
     }
 
-    /// P0 Block Production (`build_payload` / `P1-11` non-publishing `StateBranch`) + Witness
+    /// Block Production (`build_payload` / non-publishing `StateBranch`) + Witness
     /// Generation + Stateless Proving Parity on EthrexDB Format v6:
     /// 1. Competing `build_payload` candidates on the same parent leave ZERO leaked state
     ///    mutations in EthrexDB when discarded.
@@ -18912,7 +18913,7 @@ mod tests {
         .expect("2-block batch witness on EthrexDB v6 must pass stateless validation");
 
         // --- 4. Verify state-changing `eth_simulateV1` computes exact Format v6 state_root
-        // natively via `preview_account_updates_state_root` without mutating EthrexDB (P1-11) ---
+        // natively via `preview_account_updates_state_root` without mutating EthrexDB ---
         let head_before_sim = store.inline_merkle_v2_head_block();
         let mut sim_calldata = vec![0u8; 64];
         sim_calldata[31] = 0x00;
@@ -22015,7 +22016,7 @@ mod tests {
         });
 
         assert_eq!(state_root, canonical.state_trie_hash);
-        // Verify P1 #1 (local): `addr_tombstone`'s emitted storage nodes MUST include the flat-KV
+        // Verify (local): `addr_tombstone`'s emitted storage nodes MUST include the flat-KV
         // leaf removal tombstone for `h_b` even though `h_a = 0` emptied the trie before `h_c = 1`.
         let tombstone_nodes = all_storage_nodes
             .get(&h_tombstone)
@@ -22027,7 +22028,7 @@ mod tests {
                 .any(|(nib, val)| *nib == expected_b_nibbles && val.is_empty()),
             "expected leaf removal tombstone for h_b in local storage diff"
         );
-        // Verify P1 #1 (post-wipe sharded dedup): every zero-written slot in `addr_post_wipe`
+        // Verify (post-wipe sharded dedup): every zero-written slot in `addr_post_wipe`
         // MUST emit a flat-KV tombstone even though the 64-write threshold flush ran after a wipe
         // (`storage_root == EMPTY_TRIE_HASH`) and deduplicated 32 inserts + 32 zeros to 32 zeros.
         let post_wipe_nodes = all_storage_nodes
@@ -22632,7 +22633,7 @@ mod tests {
                 },
             ),
             (
-                "sigma_6t",
+                "6t",
                 6usize,
                 MerkleWorkerBudgets {
                     exec_warming: 2,
@@ -22641,7 +22642,7 @@ mod tests {
                 },
             ),
             (
-                "utility_16t",
+                "16t",
                 16usize,
                 MerkleWorkerBudgets {
                     exec_warming: 8,
@@ -23865,9 +23866,9 @@ mod tests {
     }
 
     /// Verifies that a single large `ProcessAccount` (`> STREAM_ROUTING_SLOT_QUANTUM` slots)
-    /// yields across bounded slot-routing chunks without monopolizing SIGMA's warming worker,
-    /// while preserving exact per-shard FIFO ordering with a subsequent wipe + rewrite on the
-    /// same account.
+    /// yields across bounded slot-routing chunks without monopolizing a 6-core host's warming
+    /// worker, while preserving exact per-shard FIFO ordering with a subsequent wipe + rewrite on
+    /// the same account.
     #[tokio::test]
     async fn phase1b_large_account_slot_routing_yields_and_preserves_fifo() {
         let store = Store::new("store.db", EngineType::InMemory).expect("store");
@@ -24543,8 +24544,8 @@ mod tests {
         assert!(!cancel_out.completed);
         assert!(!shard_cancel.completed);
 
-        // Also run the same sequence end-to-end through `handle_merkleization_inner` on a 6t
-        // SIGMA pool and verify bit-identical state root & storage diffs vs canonical!
+        // Also run the same sequence end-to-end through `handle_merkleization_inner` on a
+        // 6-thread pool and verify bit-identical state root & storage diffs vs canonical!
         let genesis_header = BlockHeader {
             state_root: *EMPTY_TRIE_HASH,
             ..BlockHeader::default()
@@ -25160,7 +25161,7 @@ mod tests {
             assert_eq!(counters.state_trie_fallbacks.load(Ordering::Acquire), 2);
         }
 
-        // 4. Mismatched attached `FlatStateView` provenance (P2 #3): a `CachingDatabase` backed
+        // 4. Mismatched attached `FlatStateView` provenance: a `CachingDatabase` backed
         //    by pinned `parent_header.state_root` with an attached `FlatStateView` from
         //    `other_header` MUST degrade to `Unverified` and reject 100% of hints!
         {
@@ -25499,7 +25500,7 @@ mod tests {
             .expect("header lookup")
             .expect("genesis header");
 
-        // P1 #2 check: `open_trie_read_context(EMPTY_TRIE_HASH)` and `compute_sharded_storage_root`
+        // Check: `open_trie_read_context(EMPTY_TRIE_HASH)` and `compute_sharded_storage_root`
         // with empty parent/storage roots must succeed even when disk holds a non-empty genesis,
         // AND reads against that empty context must NEVER fall through to populated flat-KV rows.
         let empty_ctx = store
@@ -30008,7 +30009,7 @@ mod fcu_pool_maintenance_tests {
         drop(cell);
     }
 
-    /// P2 #6: If baseline affinity restoration fails after a job, the persistent coordinator MUST
+    /// If baseline affinity restoration fails after a job, the persistent coordinator MUST
     /// retire before signaling completion so the next job immediately receives `Err(job)` (with
     /// ownership preserved for a fresh baseline-affinity fallback thread) and never runs on a
     /// narrowed mask.
