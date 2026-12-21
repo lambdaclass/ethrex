@@ -7711,6 +7711,15 @@ impl Store {
         self.latest_block_header.get()
     }
 
+    /// Keeps the head [`Self::get_latest_block_header`] returns from changing while the
+    /// returned guard lives: publishing a new head waits for the guard, reading the head
+    /// never does. For a caller that checks the head and must finish what it decided on
+    /// before another head is published. Hold it briefly and wait on nothing under it: a
+    /// forkchoice commit publishing a head waits for it while holding its own locks.
+    pub fn hold_latest_block_header(&self) -> MutexGuard<'_, ()> {
+        self.latest_block_header.hold()
+    }
+
     /// Fallible variant of [`Self::get_latest_block_header`] that fails closed if a prior
     /// ambiguous forkchoice commit left the durable canonical head indeterminate.
     pub fn try_get_latest_block_header(&self) -> Result<Arc<BlockHeader>, StoreError> {
@@ -24892,6 +24901,10 @@ struct LatestBlockHeader {
     head_state_lock: Mutex<()>,
     /// Held by the one caller pinning a recent head's state.
     head_state_refresh: Mutex<()>,
+    /// Held while `header` is replaced, and by a caller that must see no new head
+    /// published until it is done (see [`Store::hold_latest_block_header`]). Reading the
+    /// header never takes it.
+    publication: Mutex<()>,
 }
 
 /// The state roots of the last [`RECENT_PINNED_STATES`] heads and the states pinned for
@@ -24946,11 +24959,22 @@ impl LatestBlockHeaderCache {
         self.current.number.load(Ordering::Acquire)
     }
 
+    /// Keeps [`Self::update`] from replacing the head while the returned guard lives.
+    pub fn hold(&self) -> MutexGuard<'_, ()> {
+        self.current
+            .publication
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     pub fn update(&self, header: BlockHeader) {
         let number = header.number;
         let state_root = header.state_root;
-        self.current.header.store(Arc::new(header));
-        self.current.number.store(number, Ordering::Release);
+        {
+            let _publication = self.hold();
+            self.current.header.store(Arc::new(header));
+            self.current.number.store(number, Ordering::Release);
+        }
         // Clear `state_root_on_disk` and bump `state_root_gen` under `head_state_lock` so a
         // concurrent `has_state_root_memoized` check started before the update cannot
         // repopulate a stale entry; also forget any synced answer that depended on the old head.

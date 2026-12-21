@@ -3534,13 +3534,21 @@ type ValidatedTx = (
     Option<BlockHash>,
 );
 
-/// What validation establishes for a transaction's insertion, with the eviction lock a
-/// frame transaction is inserted under (see `Blockchain::validate_for_insertion`).
+/// What validation establishes for a transaction's insertion, with the locks a frame
+/// transaction is inserted under (see `Blockchain::validate_for_insertion`).
 type ValidatedForInsertion<'a> = (
     Option<Vec<StorageDependency>>,
     Option<SenderAdmission>,
-    Option<std::sync::MutexGuard<'a, ()>>,
+    Option<FrameTxInsertionLocks<'a>>,
 );
+
+/// The locks a frame transaction is inserted under, taken in this order: the eviction
+/// lock, and the store's hold on the canonical head, which no new head is published
+/// past until the transaction is pooled (see `Blockchain::validate_for_insertion`).
+struct FrameTxInsertionLocks<'a> {
+    _evict: std::sync::MutexGuard<'a, ()>,
+    _head: std::sync::MutexGuard<'a, ()>,
+}
 
 /// How many times admission validates a frame transaction against a head that keeps
 /// changing before it refuses it (see `Blockchain::validate_for_insertion`).
@@ -11354,8 +11362,8 @@ impl Blockchain {
         // per-sender gate inputs, re-checked atomically inside `add_blob_transaction`,
         // which also re-checks duplicate hashes and inserts the blobs bundle + tx
         // under a single write lock so concurrent submissions cannot strip the sidecar.
-        let (frame_dependencies, sender_admission, _head) =
-            match self.validate_for_insertion(&transaction, sender, &|| {}) {
+        let (frame_dependencies, sender_admission, _locks) =
+            match self.validate_for_insertion(&transaction, sender, &|| {}, &|| {}) {
                 Ok(validated) => validated,
                 Err(err) => return self.failed_validation_outcome(hash, err, broadcast),
             };
@@ -11558,8 +11566,8 @@ impl Blockchain {
         // removal, and the insert are one atomic scope (#6938). For a frame tx
         // the removal happens only after the locked frame checks, so a rejected
         // replacement leaves the original pending tx intact.
-        let (frame_dependencies, sender_admission, _head) =
-            self.validate_for_insertion(&transaction, sender, &|| {})?;
+        let (frame_dependencies, sender_admission, _locks) =
+            self.validate_for_insertion(&transaction, sender, &|| {}, &|| {})?;
 
         self.insert_validated_regular_tx(
             hash,
@@ -11576,7 +11584,7 @@ impl Blockchain {
         transaction: Transaction,
         broadcast: bool,
     ) -> Result<H256, MempoolError> {
-        self.add_transaction_to_pool_with(transaction, broadcast, &|| {})
+        self.add_transaction_to_pool_with(transaction, broadcast, &|| {}, &|| {})
     }
 
     /// [`Self::add_transaction_to_pool_sync`], running `after_validation` after each
@@ -11588,7 +11596,19 @@ impl Blockchain {
         transaction: Transaction,
         after_validation: &dyn Fn(),
     ) -> Result<H256, MempoolError> {
-        self.add_transaction_to_pool_with(transaction, true, after_validation)
+        self.add_transaction_to_pool_with(transaction, true, after_validation, &|| {})
+    }
+
+    /// [`Self::add_transaction_to_pool_sync`], running `before_insertion` after a frame
+    /// transaction's last check of the head, right before it is inserted, which lets a
+    /// test try to publish another head in between.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn add_transaction_to_pool_before_insertion_for_testing(
+        &self,
+        transaction: Transaction,
+        before_insertion: &dyn Fn(),
+    ) -> Result<H256, MempoolError> {
+        self.add_transaction_to_pool_with(transaction, true, &|| {}, before_insertion)
     }
 
     fn add_transaction_to_pool_with(
@@ -11596,13 +11616,14 @@ impl Blockchain {
         transaction: Transaction,
         broadcast: bool,
         after_validation: &dyn Fn(),
+        before_insertion: &dyn Fn(),
     ) -> Result<H256, MempoolError> {
         let Some((hash, sender)) = self.prepare_regular_tx_admission(&transaction, broadcast)?
         else {
             return Ok(transaction.hash(&NativeCrypto));
         };
-        let (frame_dependencies, sender_admission, _head) =
-            self.validate_for_insertion(&transaction, sender, after_validation)?;
+        let (frame_dependencies, sender_admission, _locks) =
+            self.validate_for_insertion(&transaction, sender, after_validation, before_insertion)?;
 
         self.insert_validated_regular_tx(
             hash,
@@ -12295,15 +12316,24 @@ impl Blockchain {
     /// `FrameTxHeadChanged`, which says nothing about the transaction. Insertion under
     /// the lock either precedes the next head's change of the generation, and then
     /// that head's revalidation finds it pooled, or follows it, which the check
-    /// refuses. Every other type is validated once and inserted without the lock.
+    /// refuses. The canonical head is checked under the store's hold on it, kept with
+    /// the eviction lock until the transaction is inserted: a fork choice advances the
+    /// generation before it publishes its head, so without the hold the head could be
+    /// published between the check and the insertion, and a transaction validated
+    /// against the old head would enter the pool, displacing whatever it replaces, once
+    /// the new head is current. Nothing under the hold reads the store or waits on
+    /// anything but the pool's own lock. Every other type is validated once and
+    /// inserted without the locks.
     ///
-    /// `after_validation` runs after each validation; tests use it to move the head
+    /// `after_validation` runs after each validation, and `before_insertion` after a
+    /// frame transaction's last check, under its locks; tests use them to move the head
     /// in between.
     fn validate_for_insertion(
         &self,
         transaction: &Transaction,
         sender: Address,
         after_validation: &dyn Fn(),
+        before_insertion: &dyn Fn(),
     ) -> Result<ValidatedForInsertion<'_>, MempoolError> {
         if !matches!(transaction, Transaction::FrameTransaction(_)) {
             let (frame_dependencies, sender_admission, _) =
@@ -12321,11 +12351,17 @@ impl Blockchain {
                 .eviction_lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let head = self.storage.hold_latest_block_header();
             if self.current_fcu_generation() == generation
                 && head_hash
                     .is_none_or(|hash| self.storage.get_latest_block_header().hash() == hash)
             {
-                return Ok((frame_dependencies, sender_admission, Some(evict)));
+                before_insertion();
+                let locks = FrameTxInsertionLocks {
+                    _evict: evict,
+                    _head: head,
+                };
+                return Ok((frame_dependencies, sender_admission, Some(locks)));
             }
         }
         Err(MempoolError::FrameTxHeadChanged)

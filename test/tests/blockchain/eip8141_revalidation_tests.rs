@@ -662,6 +662,79 @@ async fn a_frame_transaction_is_validated_again_when_the_canonical_head_moves() 
     assert!(pending(&pool, hash));
 }
 
+/// No new head is published between the last check of the head a frame transaction
+/// was validated against and its insertion: a fork choice publishing a head meanwhile
+/// waits until the transaction is pooled, so it never enters the pool, displacing what
+/// it replaces, once a head it was not validated against is current.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_head_is_published_between_the_head_check_and_the_insertion() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let (store, chain_id) = setup_store().await;
+    let pool = Blockchain::new(store.clone(), BlockchainOptions::default());
+    let genesis = store.get_block_header(0).unwrap().unwrap();
+    let block = block_calling(
+        &store,
+        &genesis,
+        chain_id,
+        0,
+        Address::repeat_byte(0xEE),
+        Bytes::new(),
+    )
+    .await;
+    assert_eq!(
+        store.get_latest_block_number().unwrap(),
+        0,
+        "the block is already the head"
+    );
+
+    let runtime = tokio::runtime::Handle::current();
+    let fork_choice = std::cell::RefCell::new(None);
+    let head_at_insertion = std::cell::Cell::new(None);
+    let hash = pool
+        .add_transaction_to_pool_before_insertion_for_testing(
+            plain(chain_id, PLAIN_WALLET),
+            &|| {
+                let (fork_choice_store, runtime) = (store.clone(), runtime.clone());
+                let new_head = block.header.hash();
+                let started = Arc::new(AtomicBool::new(false));
+                let fork_choice_started = started.clone();
+                fork_choice.replace(Some(std::thread::spawn(move || {
+                    fork_choice_started.store(true, Ordering::SeqCst);
+                    runtime.block_on(apply_fork_choice(
+                        &fork_choice_store,
+                        new_head,
+                        H256::zero(),
+                        H256::zero(),
+                        None,
+                    ))
+                })));
+                while !started.load(Ordering::SeqCst) {
+                    std::thread::yield_now();
+                }
+                // Time for the fork choice to commit and publish its head, were it not held.
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                head_at_insertion.set(Some(store.get_latest_block_header().hash()));
+            },
+        )
+        .expect("pooled at the head it was validated against");
+    assert_eq!(
+        head_at_insertion.get(),
+        Some(genesis.hash()),
+        "a new head was published between the head check and the insertion"
+    );
+    fork_choice
+        .take()
+        .expect("the fork choice started")
+        .join()
+        .expect("the fork choice thread")
+        .expect("the head moves to the block once the transaction is pooled");
+    assert_eq!(store.get_latest_block_header().hash(), block.header.hash());
+    assert!(pending(&pool, hash));
+}
+
 #[tokio::test]
 async fn a_verify_frame_calling_ecrecover_is_rejected() {
     let (store, chain_id) = setup_store().await;
