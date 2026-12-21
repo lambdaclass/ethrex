@@ -43,7 +43,7 @@ help:
 	@echo "  vopr              Run TigerBeetle-style multi-node deterministic VOPR integration tests & 5/5 planted-bug gate"
 	@echo "  vopr-sim          Run spawned 0.9.2 --cfg spawned_sim deterministic L2<->L1 actor simulation tests"
 	@echo "  vopr-soak         Run 200-seed release ethrex-vopr soak + planted-bug + determinism verification"
-	@echo "  planted           Run isolated planted-bug mutation checks proving tests kill 21 injected regressions (incl. 3 TLC mutants; set REQUIRE_TLC=1)"
+	@echo "  planted           Run isolated planted-bug mutation checks proving tests kill 22 injected regressions (incl. 3 TLC mutants; set REQUIRE_TLC=1)"
 	@echo "  clippy            Run clippy -D warnings across all soundness targets"
 	@echo "  unsafe-inventory  Verify .github/unsafe-inventory.txt matches crates/"
 	@echo "  miri              Run repo Miri suite (.github/scripts/miri.sh)"
