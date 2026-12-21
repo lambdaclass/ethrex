@@ -21,7 +21,10 @@ use ethrex_rlp::{
 };
 use ethrex_trie::Trie;
 #[cfg(feature = "rayon")]
-use rayon::iter::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator};
+use rayon::{
+    iter::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator},
+    slice::{ParallelSlice, ParallelSliceMut},
+};
 use rkyv::{Archive, Deserialize as RDeserialize, Serialize as RSerialize};
 use serde::{Deserialize, Serialize};
 
@@ -377,34 +380,63 @@ pub fn compute_transactions_root(transactions: &[Transaction], crypto: &dyn Cryp
     if transactions.is_empty() {
         return *crate::constants::EMPTY_TRIE_HASH;
     }
+    const LEAF_CHUNK: usize = 16;
     let trie = ethrex_trie::OrderedTrie::new(transactions.len());
     #[cfg(feature = "rayon")]
     if transactions.len() >= 16 {
-        let leaf_hashes: Vec<ethrex_trie::NodeHash> = transactions
-            .par_iter()
+        let mut leaf_hashes = vec![ethrex_trie::NodeHash::default(); transactions.len()];
+        transactions
+            .par_chunks(LEAF_CHUNK)
+            .zip(leaf_hashes.par_chunks_mut(LEAF_CHUNK))
             .enumerate()
-            .map_init(
-                || (Vec::with_capacity(512), Vec::with_capacity(512)),
-                |(rlp_buf, leaf_buf), (idx, tx)| {
-                    rlp_buf.clear();
-                    tx.encode_canonical(rlp_buf);
-                    trie.leaf_hash_into(idx, rlp_buf.as_slice(), leaf_buf, crypto)
+            .for_each_init(
+                || (Vec::with_capacity(512), Vec::with_capacity(8192)),
+                |(rlp_buf, leaf_buf), (chunk_idx, (tx_chunk, hash_chunk))| {
+                    let base = chunk_idx * LEAF_CHUNK;
+                    let mut ranges = [(0usize, 0usize); LEAF_CHUNK];
+                    leaf_buf.clear();
+                    for (j, tx) in tx_chunk.iter().enumerate() {
+                        rlp_buf.clear();
+                        tx.encode_canonical(rlp_buf);
+                        let start = leaf_buf.len();
+                        trie.append_leaf_into(base + j, rlp_buf.as_slice(), leaf_buf);
+                        ranges[j] = (start, leaf_buf.len());
+                    }
+                    ethrex_trie::OrderedTrie::hash_encoded_leaves(
+                        leaf_buf,
+                        &ranges[..tx_chunk.len()],
+                        hash_chunk,
+                        crypto,
+                    );
                 },
-            )
-            .collect();
+            );
         return trie.root(&leaf_hashes, crypto);
     }
     let mut rlp_buf = Vec::with_capacity(512);
-    let mut leaf_buf = Vec::with_capacity(512);
-    let leaf_hashes: Vec<ethrex_trie::NodeHash> = transactions
-        .iter()
+    let mut leaf_buf = Vec::with_capacity(4096);
+    let mut leaf_hashes = vec![ethrex_trie::NodeHash::default(); transactions.len()];
+    let mut ranges = [(0usize, 0usize); LEAF_CHUNK];
+    for (chunk_idx, (tx_chunk, hash_chunk)) in transactions
+        .chunks(LEAF_CHUNK)
+        .zip(leaf_hashes.chunks_mut(LEAF_CHUNK))
         .enumerate()
-        .map(|(idx, tx)| {
+    {
+        let base = chunk_idx * LEAF_CHUNK;
+        leaf_buf.clear();
+        for (j, tx) in tx_chunk.iter().enumerate() {
             rlp_buf.clear();
             tx.encode_canonical(&mut rlp_buf);
-            trie.leaf_hash_into(idx, rlp_buf.as_slice(), &mut leaf_buf, crypto)
-        })
-        .collect();
+            let start = leaf_buf.len();
+            trie.append_leaf_into(base + j, rlp_buf.as_slice(), &mut leaf_buf);
+            ranges[j] = (start, leaf_buf.len());
+        }
+        ethrex_trie::OrderedTrie::hash_encoded_leaves(
+            &leaf_buf,
+            &ranges[..tx_chunk.len()],
+            hash_chunk,
+            crypto,
+        );
+    }
     trie.root(&leaf_hashes, crypto)
 }
 
@@ -797,6 +829,20 @@ pub struct HashedReceiptChunk {
     bloom: Bloom,
 }
 
+impl HashedReceiptChunk {
+    /// Combines two disjointly-hashed halves of the same [`ReceiptsOrderedLayout`] chunk.
+    pub fn merge(mut self, other: Self) -> Self {
+        assert_eq!(
+            self.layout_len, other.layout_len,
+            "HashedReceiptChunk layout mismatch: {} vs {}",
+            self.layout_len, other.layout_len
+        );
+        self.entries.extend(other.entries);
+        self.bloom |= other.bloom;
+        self
+    }
+}
+
 /// Shared, immutable precomputed trie layout for hashing ordered receipts concurrently across a
 /// background streaming worker and a non-blocking work-stealing Core-0 finisher.
 pub struct ReceiptsOrderedLayout {
@@ -1157,6 +1203,45 @@ pub fn fake_exponential(
 
     if numerator.is_zero() {
         return Ok(factor);
+    }
+
+    // Fast path using native u128 arithmetic (avoids software U256::div_mod on every
+    // Taylor iteration). Falls back to exact U256 math on any intermediate u128 overflow.
+    if factor <= U256::from(u128::MAX) && numerator <= U256::from(u128::MAX) {
+        let factor_u128 = factor.as_u128();
+        let numerator_u128 = numerator.as_u128();
+        let denom_u128 = u128::from(denominator);
+        if let Some(mut numerator_accum) = factor_u128.checked_mul(denom_u128) {
+            let mut output: u128 = 0;
+            let mut denominator_by_i: u128 = denom_u128;
+            let mut overflowed = false;
+            #[expect(
+                clippy::arithmetic_side_effects,
+                reason = "denominator is non-zero and denominator_by_i strictly grows via checked_add"
+            )]
+            {
+                while numerator_accum != 0 {
+                    let Some(next_out) = output.checked_add(numerator_accum) else {
+                        overflowed = true;
+                        break;
+                    };
+                    output = next_out;
+                    let Some(prod) = numerator_accum.checked_mul(numerator_u128) else {
+                        overflowed = true;
+                        break;
+                    };
+                    numerator_accum = prod / denominator_by_i;
+                    let Some(next_denom) = denominator_by_i.checked_add(denom_u128) else {
+                        overflowed = true;
+                        break;
+                    };
+                    denominator_by_i = next_denom;
+                }
+                if !overflowed {
+                    return Ok(U256::from(output / denom_u128));
+                }
+            }
+        }
     }
 
     let mut output: U256 = U256::zero();
@@ -1947,6 +2032,63 @@ mod test {
         );
         // With u64 this overflows
         assert!(thing.is_ok());
+    }
+
+    #[test]
+    fn test_fake_exponential_u128_fast_path_matches_u256_reference() {
+        fn ref_u256(
+            factor: U256,
+            numerator: U256,
+            denominator: u64,
+        ) -> Result<U256, FakeExponentialError> {
+            if denominator == 0 {
+                return Err(FakeExponentialError::DenominatorIsZero);
+            }
+            if numerator.is_zero() {
+                return Ok(factor);
+            }
+            let mut output = U256::zero();
+            let d = U256::from(denominator);
+            let mut acc = factor
+                .checked_mul(d)
+                .ok_or(FakeExponentialError::CheckedMul)?;
+            let mut d_i = d;
+            while !acc.is_zero() {
+                output = output
+                    .checked_add(acc)
+                    .ok_or(FakeExponentialError::CheckedAdd)?;
+                acc = acc
+                    .checked_mul(numerator)
+                    .ok_or(FakeExponentialError::CheckedMul)?
+                    / d_i;
+                d_i += d;
+            }
+            output
+                .checked_div(d)
+                .ok_or(FakeExponentialError::CheckedDiv)
+        }
+
+        let cases = [
+            (U256::from(1u64), U256::from(0u64), 3_338_477u64),
+            (U256::from(1u64), U256::from(131_072u64), 3_338_477u64),
+            (U256::from(1u64), U256::from(15_000_000u64), 5_007_716u64),
+            (U256::from(1u64), U256::from(100_000_000u64), 11_684_671u64),
+            (U256::from(1u64), U256::from(400_000_000u64), 3_338_477u64),
+            (
+                U256::from(57_532_635u64),
+                U256::from(3_145_728u64),
+                3_338_477u64,
+            ),
+            (U256::from(u128::MAX), U256::from(1u64), 3_338_477u64),
+            (U256::from(1u64), U256::from(1u64), 0u64),
+        ];
+        for (factor, numerator, denom) in cases {
+            assert_eq!(
+                fake_exponential(factor, numerator, denom),
+                ref_u256(factor, numerator, denom),
+                "mismatch for factor={factor} numerator={numerator} denom={denom}"
+            );
+        }
     }
 
     #[test]

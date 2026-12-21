@@ -65,15 +65,45 @@ pub fn parse_ira_arena_enabled_value(val: Option<&str>) -> bool {
     val.is_none_or(|v| !matches!(v.trim(), "0" | "false" | "FALSE" | "off" | "OFF"))
 }
 
-/// Returns whether the Ira Shared Read Arena is enabled at runtime (`ETHREX_IRA_ARENA`, default true).
+/// Process-wide typed default for the Ira Shared Read Arena (`0 = unset`, `1 = false`, `2 = true`).
+/// Populated from `ethrex.toml` `[storage.ethrexdb].ira_arena` at startup; explicit
+/// `ETHREX_IRA_ARENA` environment variables always take precedence.
+static IRA_ARENA_CONFIG_DEFAULT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Sets the process-wide default for the Ira Shared Read Arena from typed configuration
+/// (`ethrex.toml`). An explicit `ETHREX_IRA_ARENA` environment variable still takes precedence.
+pub fn set_ira_arena_default(enabled: bool) {
+    IRA_ARENA_CONFIG_DEFAULT.store(if enabled { 2 } else { 1 }, Ordering::Relaxed);
+}
+
+/// Resolves whether the Ira Shared Read Arena is enabled given an optional env override and
+/// optional typed config default (env > config > true).
+#[inline]
+pub fn resolve_ira_arena_enabled(env_val: Option<&str>, config_default: Option<bool>) -> bool {
+    if env_val.is_some() {
+        return parse_ira_arena_enabled_value(env_val);
+    }
+    config_default.unwrap_or(true)
+}
+
+/// Returns whether the Ira Shared Read Arena is enabled at runtime (`ETHREX_IRA_ARENA`, then
+/// `ethrex.toml` `[storage.ethrexdb].ira_arena`, default `true`).
 /// Set `ETHREX_IRA_ARENA=0` (or `false` / `off`) to disable the Ira arena completely.
 #[inline]
 pub fn ira_arena_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        let env_val = std::env::var("ETHREX_IRA_ARENA").ok();
-        parse_ira_arena_enabled_value(env_val.as_deref())
-    })
+    static ENV_OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
+    if let Some(env_enabled) = *ENV_OVERRIDE.get_or_init(|| {
+        std::env::var("ETHREX_IRA_ARENA")
+            .ok()
+            .map(|v| parse_ira_arena_enabled_value(Some(v.as_str())))
+    }) {
+        return env_enabled;
+    }
+    match IRA_ARENA_CONFIG_DEFAULT.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => true,
+    }
 }
 
 /// Returns whether per-block Ira Read Arena telemetry logging is enabled (`ETHREX_IRA_TELEMETRY=1`).

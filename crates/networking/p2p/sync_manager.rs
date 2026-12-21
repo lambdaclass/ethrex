@@ -21,8 +21,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::{
     peer_handler::{MAX_BLOCK_BODIES_TO_REQUEST, PeerHandler},
+    peer_table::{PeerTableServerProtocol, SnapSlotReserveCheck},
     sync::{
-        BackfillConfig, HistoryChain, SyncDiagnostics, SyncMode, Syncer,
+        BackfillConfig, HistoryChain, SnapVersion, SyncDiagnostics, SyncMode, Syncer,
         reconcile_history_bounds_when_synced, run_history_backfill, sync_head_executed_verified,
     },
     utils::current_unix_time,
@@ -71,6 +72,8 @@ pub struct SyncManager {
     recovery_status_unknown: Arc<AtomicBool>,
     /// Configured operator Snap permission (`matches!(sync_mode, SyncMode::Snap)`).
     snap_permitted: bool,
+    /// Configured snap protocol version for state sync (`--snap-version`).
+    snap_version: SnapVersion,
     blockchain: Arc<Blockchain>,
     syncer: Arc<Mutex<Syncer>>,
     /// Active sync target, readable without a lock:
@@ -106,6 +109,9 @@ pub struct SyncManager {
     runtime: tokio::runtime::Handle,
     /// Peers to fetch missing side-chain block bodies from ([`Self::fetch_block_bodies`]).
     peers: PeerHandler,
+    /// Node-wide shutdown token so background body fetches stop immediately on SIGTERM instead
+    /// of initiating late `store.add_block_body` writes after Auth-RPC teardown.
+    cancel_token: CancellationToken,
     /// Set while a [`Self::fetch_block_bodies`] fetch runs, so at most one does.
     body_fetch_in_flight: Arc<AtomicBool>,
     /// How many [`Self::fetch_block_bodies`] fetches have started.
@@ -113,10 +119,40 @@ pub struct SyncManager {
 }
 
 impl SyncManager {
-    #[allow(clippy::arithmetic_side_effects, clippy::too_many_arguments)]
+    /// A sync manager whose snap syncs pick the snap protocol version on their own
+    /// ([`SnapVersion::Auto`]).
+    #[allow(clippy::too_many_arguments)]
     pub async fn new(
         peer_handler: PeerHandler,
         sync_mode: &SyncMode,
+        cancel_token: CancellationToken,
+        blockchain: Arc<Blockchain>,
+        store: Store,
+        datadir: PathBuf,
+        backfill_config: BackfillConfig,
+        tracker: TaskTracker,
+    ) -> Self {
+        Self::new_with_snap_version(
+            peer_handler,
+            sync_mode,
+            SnapVersion::Auto,
+            cancel_token,
+            blockchain,
+            store,
+            datadir,
+            backfill_config,
+            tracker,
+        )
+        .await
+    }
+
+    /// Like [`Self::new`], with the snap protocol version state syncs use fixed by the
+    /// operator.
+    #[allow(clippy::arithmetic_side_effects, clippy::too_many_arguments)]
+    pub async fn new_with_snap_version(
+        peer_handler: PeerHandler,
+        sync_mode: &SyncMode,
+        snap_version: SnapVersion,
         cancel_token: CancellationToken,
         blockchain: Arc<Blockchain>,
         store: Store,
@@ -161,11 +197,13 @@ impl SyncManager {
         let body_peers = peer_handler.clone();
         let backfill_cancel = cancel_token.clone();
         let recovery_cancel = cancel_token.clone();
+        let body_fetch_cancel = cancel_token.clone();
         let backfill_blockchain = blockchain.clone();
 
         let snap_active = snap_enabled.load(Ordering::Relaxed);
         let needs_trie_nodes = state_sync_needs_trie_nodes(
             snap_active,
+            snap_version,
             &store.get_chain_config(),
             current_unix_time(),
         );
@@ -187,56 +225,82 @@ impl SyncManager {
         // For post-merge networks (terminal_total_difficulty_passed), any stored
         // block > 0 means the node has previously synced. For pre-merge networks,
         // use merge_netsplit_block as threshold to avoid false positives in hive tests.
-        if snap_enabled.load(Ordering::Relaxed) && !snap_recovery_in_progress {
-            let latest_block = store.get_latest_block_number().unwrap_or(0);
-            let chain_config = store.get_chain_config();
-            let is_synced = if chain_config.terminal_total_difficulty_passed {
-                latest_block > 0
-            } else if let Some(merge_block) = chain_config.merge_netsplit_block {
-                latest_block > merge_block
-            } else {
-                false
-            };
-            if is_synced {
-                // Clear any stale snap checkpoint BEFORE disabling snap mode; if cleanup fails,
-                // keep snap mode enabled so the sync loop never strands FullSync against a
-                // persisted snap checkpoint.
-                let cleanup_ok = if has_checkpoint {
-                    match store.clear_snap_state().await {
-                        Ok(()) => true,
-                        Err(e) => {
-                            warn!(
-                                "Failed to clear stale snap state on startup; keeping snap mode enabled until cleanup succeeds: {e}"
-                            );
-                            false
-                        }
-                    }
-                } else {
-                    true
-                };
-                if cleanup_ok {
-                    info!("Node has synced state (block {latest_block}), switching to full sync");
-                    snap_enabled.store(false, Ordering::Relaxed);
-                    blockchain.set_state_sync_active(false);
-                    blockchain.set_state_sync_needs_trie_nodes(false);
-                }
-                // P2-1: Startup GC of any superseded flat staging directory left behind by a
-                // crash right after canonical pivot activation completed.
-                if store.is_inline_merkle_v2() {
-                    let flat_staging_dir =
-                        datadir.join(crate::sync::flat_staging::FLAT_STAGING_DIR_NAME);
-                    if flat_staging_dir.exists()
-                        && let Err(e) =
-                            crate::snap::async_fs::remove_dir_all(&flat_staging_dir).await
-                    {
+        let latest_block = store.get_latest_block_number().unwrap_or(0);
+        let chain_config = store.get_chain_config();
+        let is_synced = if chain_config.terminal_total_difficulty_passed {
+            latest_block > 0
+        } else if let Some(merge_block) = chain_config.merge_netsplit_block {
+            latest_block > merge_block
+        } else {
+            false
+        };
+        let mut checkpoint_cleared_or_absent = !has_checkpoint;
+        if snap_enabled.load(Ordering::Relaxed) && !snap_recovery_in_progress && is_synced {
+            // Clear any stale snap checkpoint BEFORE disabling snap mode; if cleanup fails,
+            // keep snap mode enabled so the sync loop never strands FullSync against a
+            // persisted snap checkpoint.
+            let cleanup_ok = if has_checkpoint {
+                match store.clear_snap_state().await {
+                    Ok(()) => true,
+                    Err(e) => {
                         warn!(
-                            path = %flat_staging_dir.display(),
-                            error = %e,
-                            "Failed to remove superseded snap/1 flat staging directory on startup"
+                            "Failed to clear stale snap state on startup; keeping snap mode enabled until cleanup succeeds: {e}"
                         );
+                        false
                     }
                 }
+            } else {
+                true
+            };
+            if cleanup_ok {
+                checkpoint_cleared_or_absent = true;
+                info!("Node has synced state (block {latest_block}), switching to full sync");
+                snap_enabled.store(false, Ordering::Relaxed);
+                blockchain.set_state_sync_active(false);
+                blockchain.set_state_sync_needs_trie_nodes(false);
             }
+        }
+        // Bind the 25% snap-peer slot reserve directly to `blockchain.is_state_sync_active()` so
+        // it tracks the exact same live predicate as RLPx `Hello` snap capability advertisement
+        // with zero mode-transition drift on Full-mode EthrexDB nodes or Snap->Full handoffs.
+        let bc_for_reserve = blockchain.clone();
+        let _ = peer_handler
+            .peer_table
+            .bind_snap_slot_reserve_check(SnapSlotReserveCheck(Arc::new(move || {
+                bc_for_reserve.is_state_sync_active()
+            })));
+        // P1-2 + P2-1: Startup GC of any superseded live `snap1_flat_staging` directory left
+        // behind by a crash right after canonical pivot activation completed (before
+        // `destroy_async` renamed it), independent of whether the operator restarted in
+        // `--syncmode snap` or `--syncmode full`.
+        if store.is_inline_merkle_v2()
+            && !snap_recovery_in_progress
+            && is_synced
+            && checkpoint_cleared_or_absent
+        {
+            let flat_staging_dir = datadir.join(crate::sync::flat_staging::FLAT_STAGING_DIR_NAME);
+            if let Err(e) = crate::sync::flat_staging::retire_and_delete_staging_dir_async(
+                flat_staging_dir.clone(),
+                cancel_token.clone(),
+            )
+            .await
+            {
+                warn!(
+                    path = %flat_staging_dir.display(),
+                    error = %e,
+                    "Failed to retire superseded snap/1 flat staging directory on startup"
+                );
+            }
+        }
+        // Unconditionally sweep any crash-leftover `snap1_flat_staging.deleting.<pid>.<nanos>.<seq>`
+        // trash directories on startup for persistent datadirs in a bounded, shutdown-cancellable
+        // background task so a mid-delete crash can never leak disk space even when restarting in
+        // `--syncmode full`, while never sweeping in-memory test datadirs.
+        if !store.uses_cow_snapshots() && !datadir.as_os_str().is_empty() {
+            crate::sync::flat_staging::spawn_sweep_stale_deleting_staging_dirs(
+                datadir.clone(),
+                cancel_token.clone(),
+            );
         }
 
         let diagnostics = Arc::new(tokio::sync::RwLock::new(SyncDiagnostics::default()));
@@ -256,6 +320,7 @@ impl SyncManager {
             peer_handler,
             snap_enabled.clone(),
             snap_permitted,
+            snap_version,
             cancel_token,
             blockchain,
             datadir,
@@ -289,6 +354,7 @@ impl SyncManager {
             ));
         }
         let sync_manager = Self {
+            snap_version,
             snap_enabled,
             recovery_status_unknown: Arc::new(AtomicBool::new(recovery_status_unknown)),
             snap_permitted,
@@ -304,6 +370,7 @@ impl SyncManager {
             diagnostics,
             runtime: tokio::runtime::Handle::current(),
             peers: body_peers,
+            cancel_token: body_fetch_cancel,
             body_fetch_in_flight: Arc::new(AtomicBool::new(false)),
             body_fetches_started: Arc::default(),
         };
@@ -371,6 +438,7 @@ impl SyncManager {
                                 bg_reorg_rejected_rev,
                                 bg_retry_requested,
                                 bg_diagnostics,
+                                recovery_cancel,
                             );
                         }
                         return;
@@ -414,13 +482,36 @@ impl SyncManager {
     /// these bodies, and by the time the fetch ends a later forkchoice update may have
     /// chosen another head. The next update that still needs them fetches them again.
     pub fn fetch_block_bodies(self: &Arc<Self>, hashes: Vec<H256>, head: H256) {
+        self.fetch_block_bodies_with_guard(hashes, head, ());
+    }
+
+    /// Variant of [`Self::fetch_block_bodies`] holding a caller-supplied completion `guard`
+    /// (such as an Auth-RPC shutdown drain token) until peer fetching and any in-flight
+    /// `store.add_block_body` writes finish, and aborting promptly when `cancel_token` fires.
+    pub fn fetch_block_bodies_with_guard<G: Send + 'static>(
+        self: &Arc<Self>,
+        hashes: Vec<H256>,
+        head: H256,
+        guard: G,
+    ) {
+        if self.cancel_token.is_cancelled() {
+            return;
+        }
         if self.body_fetch_in_flight.swap(true, Ordering::AcqRel) {
             return;
         }
         self.body_fetches_started.fetch_add(1, Ordering::Relaxed);
         let manager = Arc::clone(self);
         self.runtime.spawn(async move {
-            match fetch_and_store_bodies(&manager.peers, &manager.store, &hashes).await {
+            let _guard = guard;
+            match fetch_and_store_bodies(
+                &manager.peers,
+                &manager.store,
+                &hashes,
+                &manager.cancel_token,
+            )
+            .await
+            {
                 Ok(true) => info!(
                     bodies = hashes.len(),
                     %head,
@@ -539,6 +630,11 @@ impl SyncManager {
         } else {
             SyncMode::Full
         }
+    }
+
+    /// The snap protocol version state sync is configured to use.
+    pub fn snap_version(&self) -> SnapVersion {
+        self.snap_version
     }
 
     /// Disables snapsync mode unless committed Snap state recovery is actively in progress
@@ -722,6 +818,7 @@ impl SyncManager {
             self.reorg_rejected_rev.clone(),
             self.retry_requested.clone(),
             self.diagnostics.clone(),
+            self.cancel_token.clone(),
         );
     }
 
@@ -781,6 +878,7 @@ async fn resolve_unknown_recovery_status(
             blockchain.set_state_sync_active(use_snap);
             blockchain.set_state_sync_needs_trie_nodes(state_sync_needs_trie_nodes(
                 use_snap,
+                syncer.snap_version(),
                 &chain_config,
                 current_unix_time(),
             ));
@@ -807,11 +905,18 @@ fn spawn_sync_loop(
     reorg_rejected_rev: Arc<AtomicU64>,
     retry_requested: Arc<AtomicBool>,
     diagnostics: Arc<tokio::sync::RwLock<SyncDiagnostics>>,
+    cancel_token: CancellationToken,
 ) {
+    if cancel_token.is_cancelled() {
+        return;
+    }
     runtime.spawn(async move {
         // Wake-after-release loop: if a replacement target arrives just before we drop
         // the `syncer` guard, re-acquire it so no target is ever stranded.
         loop {
+            if cancel_token.is_cancelled() {
+                return;
+            }
             // If we can't get hold of the syncer, then it means that there is an active sync in process
             let Ok(mut syncer) = syncer.try_lock() else {
                 return;
@@ -837,6 +942,83 @@ fn spawn_sync_loop(
                     .await
                 {
                     return;
+                }
+                // P1 #1 + P1 #2: Finalize any pending canonical pivot WAL sync BEFORE checking
+                // sync-target eligibility (`sync_head.is_zero()` / `fcu_epoch` / `snap_enabled`)
+                // so a zeroed or cleared target can never strand `is_snap_sync_active()` gating
+                // fork-choice admission. Uses `Store::finalize_pending_canonical_wal` inside ONE
+                // serialized, cancellation-safe blocking closure.
+                if store.is_canonical_wal_sync_pending() {
+                    let store_for_wal = store.clone();
+                    let snap_recovery = syncer.snap_recovery_flag();
+                    let snap_enabled_cb = snap_enabled.clone();
+                    let blockchain_cb = blockchain.clone();
+                    let finalize_res = tokio::task::spawn_blocking(move || {
+                        store_for_wal.finalize_pending_canonical_wal(None, || {
+                            snap_recovery.store(false, Ordering::Release);
+                            snap_enabled_cb.store(false, Ordering::Release);
+                            store_for_wal.set_snap_sync_active(false);
+                            blockchain_cb.set_state_sync_active(false);
+                            blockchain_cb.set_state_sync_needs_trie_nodes(false);
+                        })
+                    })
+                    .await;
+                    match finalize_res {
+                        Ok(Ok(finalized)) => {
+                            committed_recovery_backoff = Duration::from_millis(500);
+                            if finalized {
+                                let datadir = syncer.datadir().to_path_buf();
+                                let cancel = syncer.cancel_token().clone();
+                                if store.is_inline_merkle_v2() {
+                                    let staging_dir = datadir.join(
+                                        crate::sync::flat_staging::FLAT_STAGING_DIR_NAME,
+                                    );
+                                    if let Err(err) =
+                                        crate::sync::flat_staging::retire_and_delete_staging_dir_async(
+                                            staging_dir,
+                                            cancel.clone(),
+                                        )
+                                        .await
+                                    {
+                                        warn!(
+                                            error = %err,
+                                            "Failed to retire flat staging after deferred canonical WAL confirmation"
+                                        );
+                                    }
+                                }
+                                let cleanup_guard =
+                                    crate::sync::snap_cycle_barrier(&datadir).read_owned().await;
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    let _guard = cleanup_guard;
+                                    crate::utils::delete_leaves_folder_cancellable(
+                                        &datadir, &cancel,
+                                    );
+                                })
+                                .await;
+                            }
+                        }
+                        Ok(Err(err)) => {
+                            warn!(
+                                error = %err,
+                                "Deferred canonical WAL sync retry failed; backing off independently of sync target"
+                            );
+                            let delay = committed_recovery_backoff;
+                            committed_recovery_backoff =
+                                (committed_recovery_backoff * 2).min(Duration::from_secs(5));
+                            tokio::select! {
+                                _ = syncer.cancel_token().cancelled() => return,
+                                _ = tokio::time::sleep(delay) => {}
+                            }
+                            continue;
+                        }
+                        Err(err) => {
+                            warn!(
+                                error = %err,
+                                "Deferred canonical WAL sync task panicked/cancelled; retrying"
+                            );
+                            continue;
+                        }
+                    }
                 }
                 let SyncTargetState {
                     rev: target_rev,
@@ -878,13 +1060,14 @@ fn spawn_sync_loop(
                 // for a peer-download sync cycle — EXCEPT during committed Snap recovery
                 // (where FCU publication is gated on Snap completion, so returning early on
                 // a locally reachable target would leave recovery stalled).
-                let committed_recovery_active = store
-                    .is_snap_recovery_in_progress()
-                    .unwrap_or_else(|_| store.is_snap_sync_active());
+                let committed_recovery_active = store.is_canonical_wal_sync_pending()
+                    || store
+                        .is_snap_recovery_in_progress()
+                        .unwrap_or_else(|_| store.is_snap_sync_active());
                 if !heal_wait_done && !committed_recovery_active && was_recently_at_tip(&store).await
                 {
                     heal_wait_done = true;
-                    if wait_for_newpayload_heal(&store, &fcu_head).await {
+                    if wait_for_newpayload_heal(&store, &fcu_head, &cancel_token).await {
                         break;
                     }
                     // The wait expired: re-read the latest head (it may have advanced
@@ -930,9 +1113,10 @@ fn spawn_sync_loop(
                 // Fail closed on transient recovery-marker read errors by consulting the
                 // in-memory `snap_recovery_latched` latch (`store.is_snap_sync_active()`),
                 // so checkpointless committed recovery keeps retrying with bounded backoff.
-                let committed_recovery = store
-                    .is_snap_recovery_in_progress()
-                    .unwrap_or_else(|_| store.is_snap_sync_active());
+                let committed_recovery = store.is_canonical_wal_sync_pending()
+                    || store
+                        .is_snap_recovery_in_progress()
+                        .unwrap_or_else(|_| store.is_snap_sync_active());
                 let snap_mode_or_recovery =
                     snap_enabled.load(Ordering::Acquire) || committed_recovery;
                 // Only retry Snap checkpoints / committed recovery automatically when the active
@@ -957,17 +1141,21 @@ fn spawn_sync_loop(
                     && latest_is_explicit_fcu
                     && !latest_head.is_zero()
                     && store.fcu_epoch() == latest_epoch;
+                let retry_pending_wal = store.is_canonical_wal_sync_pending();
                 if !has_snap_checkpoint
                     && !has_replacement_target
                     && !retry_same_target
                     && !retry_committed_recovery
+                    && !retry_pending_wal
                 {
                     break;
                 }
                 let checkpoint_advanced = cur_checkpoint != prev_checkpoint;
                 if has_replacement_target || checkpoint_advanced {
                     committed_recovery_backoff = Duration::from_millis(500);
-                } else if (has_snap_checkpoint || retry_committed_recovery) && !retry_same_target {
+                } else if (has_snap_checkpoint || retry_committed_recovery || retry_pending_wal)
+                    && !retry_same_target
+                {
                     // Target revision and checkpoint are both unchanged (no progress made, e.g.
                     // missing ancestor with no peer available or checkpointless committed
                     // recovery after transient peer failure). Back off while waking immediately
@@ -986,6 +1174,9 @@ fn spawn_sync_loop(
                 }
             }
             drop(syncer);
+            if cancel_token.is_cancelled() {
+                return;
+            }
             // Re-check after releasing the lock so a replacement target or late matching
             // payload hint published just before `drop(syncer)` cannot be stranded.
             let SyncTargetState {
@@ -998,16 +1189,18 @@ fn spawn_sync_loop(
                 let r = reorg_rejected_rev.load(Ordering::Acquire);
                 r != u64::MAX && r == post_rev
             };
-            let post_retry = retry_requested.load(Ordering::Acquire)
+            let post_retry = (retry_requested.load(Ordering::Acquire)
+                || store.is_canonical_wal_sync_pending())
                 && !post_rejected
                 && !post_head.is_zero()
                 && store.fcu_epoch() == post_epoch
                 && !crate::sync::sync_head_executed_verified(&store, post_head)
                     .unwrap_or(false);
-            if post_rejected
-                || (post_rev == last_seen_rev && !post_retry)
-                || post_head.is_zero()
-                || store.fcu_epoch() != post_epoch
+            if !store.is_canonical_wal_sync_pending()
+                && (post_rejected
+                    || (post_rev == last_seen_rev && !post_retry)
+                    || post_head.is_zero()
+                    || store.fcu_epoch() != post_epoch)
             {
                 return;
             }
@@ -1039,9 +1232,16 @@ async fn was_recently_at_tip(store: &Store) -> bool {
 /// sync cycle would be wasted work. Re-reads the head on every poll so newer FCUs arriving
 /// during the wait are accounted for.
 #[allow(clippy::arithmetic_side_effects)]
-async fn wait_for_newpayload_heal(store: &Store, fcu_head: &ArcSwap<SyncTargetState>) -> bool {
+async fn wait_for_newpayload_heal(
+    store: &Store,
+    fcu_head: &ArcSwap<SyncTargetState>,
+    cancel_token: &CancellationToken,
+) -> bool {
     let deadline = tokio::time::Instant::now() + NEWPAYLOAD_HEAL_WAIT;
     while tokio::time::Instant::now() < deadline {
+        if cancel_token.is_cancelled() {
+            return true;
+        }
         let SyncTargetState {
             epoch: target_epoch,
             head,
@@ -1067,7 +1267,11 @@ async fn wait_for_newpayload_heal(store: &Store, fcu_head: &ArcSwap<SyncTargetSt
                 return false;
             }
         }
-        sleep(NEWPAYLOAD_HEAL_POLL).await;
+        tokio::select! {
+            biased;
+            () = cancel_token.cancelled() => return true,
+            () = sleep(NEWPAYLOAD_HEAL_POLL) => {}
+        }
     }
     false
 }
@@ -1084,12 +1288,23 @@ async fn wait_for_newpayload_heal(store: &Store, fcu_head: &ArcSwap<SyncTargetSt
 /// snap/2 path permanently: withholding snap/2 means never negotiating it, which means never
 /// finding a snap/2 peer, which means always falling back to snap/1 and never clearing the
 /// flag.
+///
+/// An operator pin overrides the fork check: [`SnapVersion::V1`] always syncs with snap/1,
+/// so it needs trie nodes after the fork too, and [`SnapVersion::V2`] never does.
 pub(crate) fn state_sync_needs_trie_nodes(
     snap_enabled: bool,
+    snap_version: SnapVersion,
     chain_config: &ChainConfig,
     now: u64,
 ) -> bool {
-    snap_enabled && !chain_config.is_amsterdam_activated(now)
+    if !snap_enabled {
+        return false;
+    }
+    match snap_version {
+        SnapVersion::Auto => !chain_config.is_amsterdam_activated(now),
+        SnapVersion::V1 => true,
+        SnapVersion::V2 => false,
+    }
 }
 
 /// Fetches the bodies of `hashes` from peers, each checked against its stored header,
@@ -1100,9 +1315,16 @@ async fn fetch_and_store_bodies(
     peers: &PeerHandler,
     store: &Store,
     hashes: &[H256],
+    cancel_token: &CancellationToken,
 ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+    if cancel_token.is_cancelled() {
+        return Ok(false);
+    }
     let mut headers = Vec::with_capacity(hashes.len());
     for hash in hashes {
+        if cancel_token.is_cancelled() {
+            return Ok(false);
+        }
         match store.get_block_header_by_hash(*hash)? {
             Some(header) => headers.push(header),
             None => return Ok(false),
@@ -1111,9 +1333,17 @@ async fn fetch_and_store_bodies(
     let mut peers = peers.clone();
     let mut remaining = headers.as_slice();
     while !remaining.is_empty() {
+        if cancel_token.is_cancelled() {
+            return Ok(false);
+        }
         let chunk = &remaining[..remaining.len().min(MAX_BLOCK_BODIES_TO_REQUEST)];
         // Bodies come back validated against their headers, as a leading run.
-        let Some(bodies) = peers.request_block_bodies(chunk).await? else {
+        let bodies_opt = tokio::select! {
+            biased;
+            () = cancel_token.cancelled() => return Ok(false),
+            res = peers.request_block_bodies(chunk) => res?,
+        };
+        let Some(bodies) = bodies_opt else {
             return Ok(false);
         };
         if bodies.is_empty() {
@@ -1121,6 +1351,9 @@ async fn fetch_and_store_bodies(
         }
         let served = bodies.len();
         for (header, body) in chunk.iter().zip(bodies) {
+            if cancel_token.is_cancelled() {
+                return Ok(false);
+            }
             store.add_block_body(header.hash(), body).await?;
         }
         remaining = &remaining[served..];
@@ -1144,6 +1377,7 @@ mod trie_node_dependency_tests {
         for amsterdam_time in [None, Some(2_000)] {
             assert!(state_sync_needs_trie_nodes(
                 true,
+                SnapVersion::Auto,
                 &config_with_amsterdam_at(amsterdam_time),
                 1_000
             ));
@@ -1154,9 +1388,58 @@ mod trie_node_dependency_tests {
     fn a_snap_sync_after_the_fork_does_not_need_trie_nodes() {
         assert!(!state_sync_needs_trie_nodes(
             true,
+            SnapVersion::Auto,
             &config_with_amsterdam_at(Some(1_000)),
             1_000
         ));
+    }
+
+    /// Pinning the snap version decides the answer on both sides of the fork, and a
+    /// node that is not snap syncing never needs trie nodes, whatever the pin.
+    #[test]
+    fn the_snap_version_pin_overrides_the_fork_check() {
+        let before_fork = config_with_amsterdam_at(Some(2_000));
+        let after_fork = config_with_amsterdam_at(Some(1_000));
+        for (snap_version, before, after) in [
+            (SnapVersion::Auto, true, false),
+            (SnapVersion::V1, true, true),
+            (SnapVersion::V2, false, false),
+        ] {
+            assert_eq!(
+                state_sync_needs_trie_nodes(true, snap_version, &before_fork, 1_000),
+                before,
+                "{snap_version} before the fork"
+            );
+            assert_eq!(
+                state_sync_needs_trie_nodes(true, snap_version, &after_fork, 1_000),
+                after,
+                "{snap_version} after the fork"
+            );
+            for config in [&before_fork, &after_fork] {
+                assert!(
+                    !state_sync_needs_trie_nodes(false, snap_version, config, 1_000),
+                    "{snap_version} without snap sync"
+                );
+            }
+        }
+    }
+    #[tokio::test]
+    async fn wait_for_newpayload_heal_exits_immediately_on_cancel() {
+        let store = Store::new("", ethrex_storage::EngineType::InMemory).unwrap();
+        let fcu_head = ArcSwap::from_pointee(SyncTargetState {
+            rev: 1,
+            epoch: store.fcu_epoch(),
+            head: H256::repeat_byte(0x42),
+            is_explicit_fcu: true,
+        });
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let started = tokio::time::Instant::now();
+        assert!(wait_for_newpayload_heal(&store, &fcu_head, &cancel).await);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "cancelled heal wait must exit promptly instead of sleeping NEWPAYLOAD_HEAL_WAIT"
+        );
     }
 }
 

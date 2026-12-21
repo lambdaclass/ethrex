@@ -64,6 +64,8 @@ pub struct FlatHealingTimings {
     pub state_leafs_healed: u64,
     pub storage_leafs_healed: u64,
     pub storage_accounts_reused: u64,
+    #[cfg(test)]
+    pub peak_storage_pending_nodes: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -176,25 +178,28 @@ pub async fn heal_flat_state_wrap(
                     H256::zero(),
                     H256::repeat_byte(0xff),
                     None,
-                    |acct| {
-                        idx.invalidate_key(acct);
-                        st.delete_slot_range_cached(
-                            &mut stor_cache,
-                            acct,
-                            H256::zero(),
-                            H256::repeat_byte(0xff),
-                            None,
-                        )
+                    |deleted_batch| {
+                        for &acct in deleted_batch {
+                            idx.invalidate_key(acct);
+                            st.delete_slot_range_cached(
+                                &mut stor_cache,
+                                acct,
+                                H256::zero(),
+                                H256::repeat_byte(0xff),
+                                None,
+                            )?;
+                        }
+                        stor_cache.clear();
+                        Ok(())
                     },
                 )?;
                 Ok(idx)
             })
             .await?;
         *hash_index = returned_idx;
-        storage_accounts.accounts_with_storage_root.clear();
-        storage_accounts.healed_accounts.clear();
-        storage_accounts.incomplete_bulk_accounts.clear();
-        storage_accounts.verified_storage_roots.clear();
+        storage_accounts
+            .clear_all_for_empty_state()
+            .map_err(|e| SyncError::FileSystem(format!("clear empty state tracking: {e}")))?;
         timings.healing_ms = timings
             .healing_ms
             .saturating_add(duration_ms(pass_start.elapsed()));
@@ -361,14 +366,14 @@ async fn handle_state_response(
             *hash_index = returned_idx;
 
             for del in out.deleted_accounts {
-                storage_accounts.remove_deleted_account(del);
+                storage_accounts.remove_deleted_account_with_cleared(del, true);
             }
             for (account_hash, account) in out.upserted_accounts {
                 if account.code_hash != *EMPTY_KECCAK_HASH {
                     code_hash_collector.add(account.code_hash);
                 }
                 if account.storage_root == *EMPTY_TRIE_HASH {
-                    storage_accounts.mark_empty_storage(account_hash);
+                    storage_accounts.mark_empty_storage_with_cleared(account_hash, true);
                 } else if storage_accounts.is_verified_for_root(account_hash, account.storage_root)
                 {
                     storage_accounts.record_reused_storage();
@@ -630,30 +635,42 @@ fn apply_healed_state_node_cached(
                     lo,
                     hi,
                     Some(account_hash),
-                    |del| {
-                        hash_index.invalidate_key(del);
-                        deleted_accounts.push(del);
-                        staging.delete_slot_range_cached(
-                            stor_cache,
-                            del,
-                            H256::zero(),
-                            H256::repeat_byte(0xff),
-                            None,
-                        )
+                    |deleted_batch| {
+                        for &del in deleted_batch {
+                            hash_index.invalidate_key(del);
+                            deleted_accounts.push(del);
+                            staging.delete_slot_range_cached(
+                                stor_cache,
+                                del,
+                                H256::zero(),
+                                H256::repeat_byte(0xff),
+                                None,
+                            )?;
+                        }
+                        stor_cache.clear();
+                        Ok(())
                     },
                 )?;
             }
 
-            staging.upsert_account(account_hash, account)?;
+            staging.upsert_account_releasing_caches(
+                acct_cache,
+                stor_cache,
+                account_hash,
+                account,
+            )?;
             hash_index.invalidate_key(account_hash);
             if account.storage_root == *EMPTY_TRIE_HASH {
-                staging.delete_slot_range_cached(
+                acct_cache.clear();
+                let res = staging.delete_slot_range_cached(
                     stor_cache,
                     account_hash,
                     H256::zero(),
                     H256::repeat_byte(0xff),
                     None,
-                )?;
+                );
+                stor_cache.clear();
+                res?;
             }
             upserted_accounts.push((account_hash, account));
             *write_elapsed = write_elapsed.saturating_add(w0.elapsed());
@@ -675,16 +692,20 @@ fn apply_healed_state_node_cached(
                         path_lo,
                         left_hi,
                         None,
-                        |del| {
-                            hash_index.invalidate_key(del);
-                            deleted_accounts.push(del);
-                            staging.delete_slot_range_cached(
-                                stor_cache,
-                                del,
-                                H256::zero(),
-                                H256::repeat_byte(0xff),
-                                None,
-                            )
+                        |deleted_batch| {
+                            for &del in deleted_batch {
+                                hash_index.invalidate_key(del);
+                                deleted_accounts.push(del);
+                                staging.delete_slot_range_cached(
+                                    stor_cache,
+                                    del,
+                                    H256::zero(),
+                                    H256::repeat_byte(0xff),
+                                    None,
+                                )?;
+                            }
+                            stor_cache.clear();
+                            Ok(())
                         },
                     )?;
                 }
@@ -696,16 +717,20 @@ fn apply_healed_state_node_cached(
                         right_lo,
                         path_hi,
                         None,
-                        |del| {
-                            hash_index.invalidate_key(del);
-                            deleted_accounts.push(del);
-                            staging.delete_slot_range_cached(
-                                stor_cache,
-                                del,
-                                H256::zero(),
-                                H256::repeat_byte(0xff),
-                                None,
-                            )
+                        |deleted_batch| {
+                            for &del in deleted_batch {
+                                hash_index.invalidate_key(del);
+                                deleted_accounts.push(del);
+                                staging.delete_slot_range_cached(
+                                    stor_cache,
+                                    del,
+                                    H256::zero(),
+                                    H256::repeat_byte(0xff),
+                                    None,
+                                )?;
+                            }
+                            stor_cache.clear();
+                            Ok(())
                         },
                     )?;
                 }
@@ -742,18 +767,26 @@ fn apply_healed_state_node_cached(
                     };
                 }
                 let scan_t0 = Instant::now();
-                let child_hashes =
-                    staging.inspect_account_branch_cached(acct_cache, path, &actions, |del| {
-                        hash_index.invalidate_key(del);
-                        deleted_accounts.push(del);
-                        staging.delete_slot_range_cached(
-                            stor_cache,
-                            del,
-                            H256::zero(),
-                            H256::repeat_byte(0xff),
-                            None,
-                        )
-                    })?;
+                let child_hashes = staging.inspect_account_branch_cached(
+                    acct_cache,
+                    path,
+                    &actions,
+                    |deleted_batch| {
+                        for &del in deleted_batch {
+                            hash_index.invalidate_key(del);
+                            deleted_accounts.push(del);
+                            staging.delete_slot_range_cached(
+                                stor_cache,
+                                del,
+                                H256::zero(),
+                                H256::repeat_byte(0xff),
+                                None,
+                            )?;
+                        }
+                        stor_cache.clear();
+                        Ok(())
+                    },
+                )?;
                 *verify_elapsed = verify_elapsed.saturating_add(scan_t0.elapsed());
 
                 for (index, (choice, child_hash)) in
@@ -808,17 +841,27 @@ fn apply_healed_state_node_cached(
                         }
                         let w0 = Instant::now();
                         let (lo, hi) = nibble_prefix_range(&child_path);
-                        staging.delete_account_range_cached(acct_cache, lo, hi, None, |del| {
-                            hash_index.invalidate_key(del);
-                            deleted_accounts.push(del);
-                            staging.delete_slot_range_cached(
-                                stor_cache,
-                                del,
-                                H256::zero(),
-                                H256::repeat_byte(0xff),
-                                None,
-                            )
-                        })?;
+                        staging.delete_account_range_cached(
+                            acct_cache,
+                            lo,
+                            hi,
+                            None,
+                            |deleted_batch| {
+                                for &del in deleted_batch {
+                                    hash_index.invalidate_key(del);
+                                    deleted_accounts.push(del);
+                                    staging.delete_slot_range_cached(
+                                        stor_cache,
+                                        del,
+                                        H256::zero(),
+                                        H256::repeat_byte(0xff),
+                                        None,
+                                    )?;
+                                }
+                                stor_cache.clear();
+                                Ok(())
+                            },
+                        )?;
                         *write_elapsed = write_elapsed.saturating_add(w0.elapsed());
                         continue;
                     }
@@ -918,25 +961,36 @@ const STORAGE_HEAL_WAVE_SIZE: usize = 512;
 const STORAGE_HEAL_MIN_WAVE_TARGET: usize = 128;
 
 /// Maximum wall-clock time spent preparing indices in one wave once at least one contract
-/// is ready to dispatch, ensuring network healing begins promptly even on huge contracts.
-const STORAGE_HEAL_PREP_BUDGET: Duration = Duration::from_secs(4);
+/// is ready to dispatch, ensuring network healing begins promptly and mega-contracts defer
+/// quickly to the parallel 16-nibble heavy index builder instead of burning single-threaded CPU.
+const STORAGE_HEAL_PREP_BUDGET: Duration = Duration::from_millis(1_500);
 
-/// Tighter top-up budget when a prefetched wave already has some ready contracts (`1..63`)
+/// Tighter top-up budget when a prefetched wave already has some ready contracts (`1..127`)
 /// and we want to top it up toward [`STORAGE_HEAL_MIN_WAVE_TARGET`] without stalling on a
 /// single mega-contract.
-const STORAGE_HEAL_TOPUP_BUDGET: Duration = Duration::from_millis(1_500);
+const STORAGE_HEAL_TOPUP_BUDGET: Duration = Duration::from_millis(1_000);
+
+/// Maximum concurrent in-flight `GetTrieNodes` requests during flat storage healing so large
+/// peer pools (`80..150` snap peers) stay saturated across waves.
+const STORAGE_HEAL_MAX_IN_FLIGHT: usize = 128;
 
 /// Target minimum parallel peer fan-out for storage healing `GetTrieNodes` requests so a
-/// 64–256 contract wave distributes across many peers instead of stalling behind one peer.
-const STORAGE_HEAL_MIN_PEER_FANOUT: usize = 32;
+/// 64–512 contract wave distributes across many peers instead of stalling behind a few peers.
+const STORAGE_HEAL_MIN_PEER_FANOUT: usize = 64;
 
 /// Minimum nodes per `GetTrieNodes` request when fanning out across peers, avoiding excessive
 /// 1-node round-trips on tiny queues or single-peer test setups.
 const STORAGE_HEAL_MIN_BATCH_NODES: usize = 4;
 
-fn storage_heal_batch_cap(queue_len: usize, inflight_len: usize, peer_cap: usize) -> usize {
+fn storage_heal_batch_cap(
+    queue_len: usize,
+    inflight_len: usize,
+    peer_cap: usize,
+    snap_peers: usize,
+) -> usize {
     let max_cap = peer_cap.clamp(1, STORAGE_BATCH_SIZE);
-    let remaining_fanout = STORAGE_HEAL_MIN_PEER_FANOUT.saturating_sub(inflight_len);
+    let target_fanout = STORAGE_HEAL_MIN_PEER_FANOUT.min(snap_peers.max(1));
+    let remaining_fanout = target_fanout.saturating_sub(inflight_len);
     if remaining_fanout > 1 {
         let min_batch = STORAGE_HEAL_MIN_BATCH_NODES.min(max_cap);
         queue_len
@@ -951,31 +1005,95 @@ fn storage_heal_batch_cap(queue_len: usize, inflight_len: usize, peer_cap: usize
 /// before `compact_storage_shard_locked` compacts it back down to `<= MAX_HEALING_RUNS_PER_SHARD`).
 const PEAK_HEALING_RUNS_PER_SHARD: usize = MAX_HEALING_RUNS_PER_SHARD + 1;
 
-/// Hard ceiling on total open segment reader FDs held across storage prep caches plus one
-/// concurrent wave cache (`17 * PEAK_HEALING_RUNS_PER_SHARD = 1,105` on high-`ulimit` hosts,
-/// further clamped to `soft_nofile / 4` on low-`ulimit` hosts).
+/// Hard ceiling on total open segment reader FDs held across ALL concurrent flat storage healing
+/// reader caches (background prefetch + foreground parallel shard apply + heavy parallel nibble
+/// hashing: `17 * PEAK_HEALING_RUNS_PER_SHARD = 1,105` on high-`ulimit` hosts, further clamped to
+/// `soft_nofile / 4` on low-`ulimit` hosts).
 const MAX_STORAGE_PREP_CACHE_FDS: usize = (SHARD_COUNT + 1) * PEAK_HEALING_RUNS_PER_SHARD;
 
 /// Yield cadence on Tokio async loops over large candidate cohorts so `PeerTable` / RPC stay responsive.
 const ASYNC_YIELD_CADENCE: usize = 4_096;
 
 fn process_soft_nofile_limit() -> usize {
-    #[cfg(target_os = "linux")]
-    if let Ok(contents) = std::fs::read_to_string("/proc/self/limits") {
-        for line in contents.lines() {
-            if let Some(rest) = line.strip_prefix("Max open files")
-                && let Some(token) = rest.split_whitespace().next()
-            {
-                if token == "unlimited" {
-                    return usize::MAX;
-                }
-                if let Ok(val) = token.parse::<usize>() {
-                    return val;
-                }
-            }
-        }
+    super::flat_staging::process_nofile_soft_limit()
+        .and_then(|v| usize::try_from(v).ok())
+        .unwrap_or(1024)
+}
+
+/// Compute the strict aggregate reader-cache FD ceiling (`min(soft_nofile / 4,
+/// MAX_STORAGE_PREP_CACHE_FDS, live_available_fd_headroom_including_cached)`).
+pub(crate) fn healing_reader_cache_fd_budget(staging: &SnapFlatStaging) -> usize {
+    let soft_budget = (process_soft_nofile_limit() / 4).min(MAX_STORAGE_PREP_CACHE_FDS);
+    soft_budget.min(staging.live_available_fd_headroom_including_cached())
+}
+
+/// Compute the unified aggregate reader-cache slot budget shared across ALL concurrent flat
+/// storage healing activities (background wave prefetch, foreground parallel shard apply, and
+/// parallel heavy-contract nibble hashing). Preserves `0` when even a single worst-case
+/// `PEAK_HEALING_RUNS_PER_SHARD` cache exceeds the quarter-limit FD ceiling so callers compact
+/// the shard to `<= healing_reader_cache_fd_budget` runs (or fail explicitly) instead of
+/// silently exceeding the FD ceiling.
+pub(crate) fn healing_reader_cache_total_slots(staging: &SnapFlatStaging) -> usize {
+    let peak_runs = staging.max_shard_runs().max(PEAK_HEALING_RUNS_PER_SHARD);
+    healing_reader_cache_fd_budget(staging)
+        .checked_div(peak_runs)
+        .unwrap_or(0)
+}
+
+/// Partition `total_cache_slots` between concurrent background wave prefetch and foreground wave
+/// shard application so `prefetch_slots + foreground_slots <= total_cache_slots` ALWAYS holds
+/// (preserving `(0, 0)` when `total_cache_slots == 0`).
+#[inline]
+fn partition_healing_cache_slots(
+    total_cache_slots: usize,
+    want_prefetch_slots: usize,
+) -> (usize, usize) {
+    if total_cache_slots == 0 {
+        return (0, 0);
     }
-    1024
+    if want_prefetch_slots == 0 || total_cache_slots < 2 {
+        return (0, total_cache_slots.clamp(1, SHARD_COUNT));
+    }
+    let prefetch_slots = want_prefetch_slots
+        .min(total_cache_slots / 2)
+        .min(SHARD_COUNT);
+    let foreground_slots = total_cache_slots
+        .saturating_sub(prefetch_slots)
+        .clamp(1, SHARD_COUNT);
+    (prefetch_slots, foreground_slots)
+}
+
+/// Enforce the strict quarter-limit reader-cache FD ceiling before opening a single shard reader
+/// cache in tight-FD (`total_cache_slots == 0`) mode: compacts the shard to `<= fd_budget` runs,
+/// or returns an explicit error if even 1 run cannot fit.
+fn ensure_shard_fits_reader_cache_fd_budget(
+    st: &SnapFlatStaging,
+    shard: usize,
+) -> Result<(), SyncError> {
+    let fd_budget = healing_reader_cache_fd_budget(st);
+    let shard_runs = st.storage_shard_run_count(shard)?;
+    if shard_runs <= fd_budget {
+        return Ok(());
+    }
+    if fd_budget == 0 {
+        return Err(SyncError::Store(ethrex_storage::error::StoreError::Custom(
+            format!(
+                "insufficient reader-cache FD budget for storage healing \
+                 (shard={shard}, shard_runs={shard_runs}, fd_budget=0)"
+            ),
+        )));
+    }
+    st.compact_storage_shard_to_run_limit(shard, fd_budget)?;
+    let post_runs = st.storage_shard_run_count(shard)?;
+    if post_runs > fd_budget {
+        return Err(SyncError::Store(ethrex_storage::error::StoreError::Custom(
+            format!(
+                "storage shard {shard} still exceeds reader-cache FD budget after compaction \
+                 (shard_runs={post_runs}, fd_budget={fd_budget})"
+            ),
+        )));
+    }
+    Ok(())
 }
 
 /// Compute FD-safe parallel shard concurrency (`1..=min(available_parallelism, SHARD_COUNT)`)
@@ -986,27 +1104,36 @@ pub(crate) fn compute_storage_prep_concurrency(staging: &SnapFlatStaging) -> usi
     let cpus = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
-    let peak_runs = staging.max_shard_runs().max(PEAK_HEALING_RUNS_PER_SHARD);
-    let soft_nofile = process_soft_nofile_limit();
-    let fd_budget = (soft_nofile / 4).min(MAX_STORAGE_PREP_CACHE_FDS);
-    let fd_safe_shards = fd_budget
-        .saturating_sub(peak_runs)
-        .checked_div(peak_runs)
-        .unwrap_or(1)
+    let fd_safe_shards = healing_reader_cache_total_slots(staging)
+        .saturating_sub(1)
         .max(1);
     cpus.min(SHARD_COUNT).min(fd_safe_shards).max(1)
 }
 
 /// Re-verify live FD headroom before launching concurrent wave-N+1 prefetch alongside wave N.
-/// Returns `false` (disabling concurrent prefetch and dropping prep caches before wave N runs)
-/// whenever `(prefetch_shards + 1) * peak_runs` would exceed `min(soft_nofile / 4, MAX_STORAGE_PREP_CACHE_FDS)`.
-fn can_pipeline_storage_prefetch(staging: &SnapFlatStaging, prefetch_shards: usize) -> bool {
-    if prefetch_shards == 0 {
+/// Returns `false` whenever `total_slots == 0`, `(prefetch_shards + foreground_slots) > total_slots`,
+/// or the foreground wave lacks `foreground_slots * peak_runs` immediately free descriptors.
+fn can_pipeline_storage_prefetch_with_foreground(
+    staging: &SnapFlatStaging,
+    prefetch_shards: usize,
+    foreground_slots: usize,
+) -> bool {
+    if prefetch_shards == 0 || foreground_slots == 0 {
         return false;
     }
     let peak_runs = staging.max_shard_runs().max(PEAK_HEALING_RUNS_PER_SHARD);
-    let fd_budget = (process_soft_nofile_limit() / 4).min(MAX_STORAGE_PREP_CACHE_FDS);
-    prefetch_shards.saturating_add(1).saturating_mul(peak_runs) <= fd_budget
+    let total_slots = healing_reader_cache_total_slots(staging);
+    if total_slots == 0 {
+        return false;
+    }
+    let free_headroom = staging.live_available_fd_headroom();
+    let needed_fg_fds = foreground_slots.saturating_mul(peak_runs);
+    prefetch_shards.saturating_add(foreground_slots) <= total_slots
+        && needed_fg_fds <= free_headroom
+}
+
+fn can_pipeline_storage_prefetch(staging: &SnapFlatStaging, prefetch_shards: usize) -> bool {
+    can_pipeline_storage_prefetch_with_foreground(staging, prefetch_shards, 1)
 }
 
 /// Outcome of classifying `storage_accounts.healed_accounts` after State Healing.
@@ -1200,18 +1327,37 @@ pub async fn partition_healed_storage_for_bulk_redownload(
     let mut processed = 0usize;
 
     if storage_accounts.healed_accounts.len() <= MAX_HEALED_BULK_WAVE {
-        // Normal fast path (`<= 128k` candidates, `<= ~40 MiB` collections): partition all 16
-        // shards in parallel chunks bounded by `compute_storage_prep_concurrency`.
-        let mut per_shard: Vec<Vec<PartitionCandidateMeta>> = vec![Vec::new(); SHARD_COUNT];
+        // Normal fast path (`<= 128k` candidates, `<= ~40 MiB` collections): bucket by shard and
+        // run ONE sorted shard-batched merge-lookup per shard (zero random 16 KiB point reads, P2-4).
+        let mut per_shard_keys: Vec<Vec<H256>> = vec![Vec::new(); SHARD_COUNT];
         for (idx, &acct) in storage_accounts.healed_accounts.iter().enumerate() {
             if idx > 0 && idx.is_multiple_of(ASYNC_YIELD_CADENCE) {
                 tokio::task::yield_now().await;
             }
-            let verified_root = storage_accounts.verified_storage_roots.get(&acct).copied();
-            let is_incomplete_bulk = storage_accounts.incomplete_bulk_accounts.contains(&acct);
-            let is_exhausted = bulk_exhausted.contains(&acct);
-            if let Some(bucket) = per_shard.get_mut(shard_for_account(acct)) {
-                bucket.push((acct, verified_root, is_incomplete_bulk, is_exhausted));
+            if let Some(bucket) = per_shard_keys.get_mut(shard_for_account(acct)) {
+                bucket.push(acct);
+            }
+        }
+        let mut per_shard: Vec<Vec<PartitionCandidateMeta>> = vec![Vec::new(); SHARD_COUNT];
+        for (s, mut keys) in per_shard_keys.into_iter().enumerate() {
+            if keys.is_empty() {
+                continue;
+            }
+            keys.sort_unstable();
+            let verified_roots = storage_accounts
+                .verified_storage_roots
+                .try_lookup_sorted_shard_keys(s, &keys)
+                .map_err(|e| {
+                    SyncError::FileSystem(format!("verified roots shard {s} lookup: {e}"))
+                })?;
+            if let Some(bucket) = per_shard.get_mut(s) {
+                bucket.reserve(keys.len());
+                for (acct, verified_root) in keys.into_iter().zip(verified_roots) {
+                    let is_incomplete_bulk =
+                        storage_accounts.incomplete_bulk_accounts.contains(&acct);
+                    let is_exhausted = bulk_exhausted.contains(&acct);
+                    bucket.push((acct, verified_root, is_incomplete_bulk, is_exhausted));
+                }
             }
         }
 
@@ -1281,8 +1427,15 @@ pub async fn partition_healed_storage_for_bulk_redownload(
             timed_out |= shard_timed_out;
             for acct in empty_or_missing {
                 storage_accounts.healed_accounts.remove(&acct);
-                storage_accounts.incomplete_bulk_accounts.remove(&acct);
-                storage_accounts.verified_storage_roots.remove(&acct);
+                let had_verified = storage_accounts
+                    .verified_storage_roots
+                    .try_remove(&acct)
+                    .map_err(|e| SyncError::FileSystem(format!("verified roots remove: {e}")))?
+                    .is_some();
+                storage_accounts.retire_terminal_account_flags(&acct);
+                if had_verified {
+                    storage_accounts.mark_persisted_storage(acct);
+                }
                 pruned_empty_or_missing = pruned_empty_or_missing.saturating_add(1);
                 processed = processed.saturating_add(1);
                 if processed.is_multiple_of(ASYNC_YIELD_CADENCE) {
@@ -1291,7 +1444,7 @@ pub async fn partition_healed_storage_for_bulk_redownload(
             }
             for acct in reused {
                 storage_accounts.healed_accounts.remove(&acct);
-                storage_accounts.incomplete_bulk_accounts.remove(&acct);
+                storage_accounts.retire_terminal_account_flags(&acct);
                 storage_accounts.record_reused_storage();
                 timings.storage_accounts_reused = timings.storage_accounts_reused.saturating_add(1);
                 reused_verified = reused_verified.saturating_add(1);
@@ -1323,7 +1476,7 @@ pub async fn partition_healed_storage_for_bulk_redownload(
             }
             let target_byte =
                 u8::try_from(start_sub.saturating_add(sub_offset) % SUB_BUCKETS).unwrap_or(0);
-            let mut sub_candidates: Vec<PartitionCandidateMeta> = Vec::new();
+            let mut sub_keys: Vec<H256> = Vec::new();
             let mut sub_truncated = false;
             for (idx, &acct) in storage_accounts.healed_accounts.iter().enumerate() {
                 if idx > 0 && idx.is_multiple_of(ASYNC_YIELD_CADENCE) {
@@ -1332,11 +1485,25 @@ pub async fn partition_healed_storage_for_bulk_redownload(
                 if acct.as_bytes().first().copied() != Some(target_byte) {
                     continue;
                 }
-                if sub_candidates.len() >= MAX_SUBBUCKET_CANDIDATES {
+                if sub_keys.len() >= MAX_SUBBUCKET_CANDIDATES {
                     sub_truncated = true;
                     break;
                 }
-                let verified_root = storage_accounts.verified_storage_roots.get(&acct).copied();
+                sub_keys.push(acct);
+            }
+            sub_keys.sort_unstable();
+            let target_shard = usize::from(target_byte >> 4);
+            let verified_roots = storage_accounts
+                .verified_storage_roots
+                .try_lookup_sorted_shard_keys(target_shard, &sub_keys)
+                .map_err(|e| {
+                    SyncError::FileSystem(format!(
+                        "verified roots shard {target_shard} lookup: {e}"
+                    ))
+                })?;
+            let mut sub_candidates: Vec<PartitionCandidateMeta> =
+                Vec::with_capacity(sub_keys.len());
+            for (acct, verified_root) in sub_keys.into_iter().zip(verified_roots) {
                 let is_incomplete_bulk = storage_accounts.incomplete_bulk_accounts.contains(&acct);
                 let is_exhausted = bulk_exhausted.contains(&acct);
                 sub_candidates.push((acct, verified_root, is_incomplete_bulk, is_exhausted));
@@ -1348,8 +1515,15 @@ pub async fn partition_healed_storage_for_bulk_redownload(
                 .await?;
             for acct in empty_or_missing {
                 storage_accounts.healed_accounts.remove(&acct);
-                storage_accounts.incomplete_bulk_accounts.remove(&acct);
-                storage_accounts.verified_storage_roots.remove(&acct);
+                let had_verified = storage_accounts
+                    .verified_storage_roots
+                    .try_remove(&acct)
+                    .map_err(|e| SyncError::FileSystem(format!("verified roots remove: {e}")))?
+                    .is_some();
+                storage_accounts.retire_terminal_account_flags(&acct);
+                if had_verified {
+                    storage_accounts.mark_persisted_storage(acct);
+                }
                 pruned_empty_or_missing = pruned_empty_or_missing.saturating_add(1);
                 processed = processed.saturating_add(1);
                 if processed.is_multiple_of(ASYNC_YIELD_CADENCE) {
@@ -1358,7 +1532,7 @@ pub async fn partition_healed_storage_for_bulk_redownload(
             }
             for acct in reused {
                 storage_accounts.healed_accounts.remove(&acct);
-                storage_accounts.incomplete_bulk_accounts.remove(&acct);
+                storage_accounts.retire_terminal_account_flags(&acct);
                 storage_accounts.record_reused_storage();
                 timings.storage_accounts_reused = timings.storage_accounts_reused.saturating_add(1);
                 reused_verified = reused_verified.saturating_add(1);
@@ -1398,12 +1572,53 @@ pub async fn partition_healed_storage_for_bulk_redownload(
     })
 }
 
-/// Evict a single contract from slow `GetTrieNodes` healing and escalate it to fast bulk
-/// `GetStorageRanges` (2M+ slots/s) once its pending node fanout OR healed leaf count exceeds
+/// Evict an incomplete/unfetched contract from slow `GetTrieNodes` healing and escalate it to fast
+/// bulk `GetStorageRanges` (2M+ slots/s) once its pending node fanout OR healed leaf count exceeds
 /// these thresholds (e.g., partially downloaded mega-contracts left behind by a prior pivot
 /// switch or restart).
 pub const HEAVY_STORAGE_HEAL_PENDING_THRESHOLD: usize = 512;
 pub const HEAVY_STORAGE_HEAL_LEAF_THRESHOLD: u64 = 2_048;
+
+/// Much higher escalation ceiling for `delta_heal_eligible` contracts that ALREADY hold a complete
+/// verified storage base on disk: a 100M-slot Mainnet contract (USDT/USDC/WETH) mutates 500–1,500
+/// internal trie branch nodes in a single 20-minute pivot window (<0.002% of its trie). Delta-
+/// healing ~1,000 nodes takes <2s, whereas escalating it to bulk `GetStorageRanges` discards 100M
+/// slots and forces a 7-minute 230M-slot re-download that triggers a pivot-rotation loop!
+pub const HEAVY_DELTA_STORAGE_HEAL_PENDING_THRESHOLD: usize = 65_536;
+pub const HEAVY_DELTA_STORAGE_HEAL_LEAF_THRESHOLD: u64 = 131_072;
+
+/// Return `(pending_node_limit, leaf_limit)` for heavy-contract escalation from `GetTrieNodes` to
+/// bulk `GetStorageRanges`. Contracts with a complete verified storage base (`is_delta_base`) use
+/// the higher delta-healing thresholds so routine multi-hundred-node pivot mutations never discard
+/// and re-download 100M+ local slots; incomplete/partial contracts keep the tight `(512, 2_048)`
+/// limits.
+#[inline]
+pub(crate) const fn heavy_storage_heal_limits(is_delta_base: bool) -> (usize, u64) {
+    if is_delta_base {
+        (
+            HEAVY_DELTA_STORAGE_HEAL_PENDING_THRESHOLD,
+            HEAVY_DELTA_STORAGE_HEAL_LEAF_THRESHOLD,
+        )
+    } else {
+        (
+            HEAVY_STORAGE_HEAL_PENDING_THRESHOLD,
+            HEAVY_STORAGE_HEAL_LEAF_THRESHOLD,
+        )
+    }
+}
+
+#[inline]
+pub(crate) fn should_escalate_heavy_storage_contract(
+    storage_accounts: &AccountStorageRoots,
+    acct: &H256,
+    pending_nodes: usize,
+    account_leafs: u64,
+) -> bool {
+    let is_delta_base = storage_accounts.is_delta_heal_eligible(acct)
+        && !storage_accounts.incomplete_bulk_accounts.contains(acct);
+    let (pending_limit, leaf_limit) = heavy_storage_heal_limits(is_delta_base);
+    pending_nodes > pending_limit || account_leafs > leaf_limit
+}
 
 /// Flush escalated heavy contracts back to bulk `GetStorageRanges` early once this many accumulate.
 const HEAVY_ESCALATION_EARLY_RETURN_BATCH: usize = 64;
@@ -1422,9 +1637,10 @@ pub enum FlatStorageHealOutcome {
     EscalatedHeavy(Vec<H256>),
 }
 
-/// Clear stale partial staged storage slots for heavy-escalated contracts in bounded parallel
-/// shard chunks (`<= 4` concurrent shards, peak `<= 256` FDs) before bulk `GetStorageRanges`
-/// redownload so completed multi-interval downloads match the pivot `storage_root` exactly.
+/// Clear stale partial staged storage slots for heavy-escalated contracts in FD-bounded parallel
+/// shard waves (width computed dynamically by [`compute_storage_prep_concurrency`]) before bulk
+/// `GetStorageRanges` redownload so completed multi-interval downloads match the pivot
+/// `storage_root` exactly.
 pub async fn clear_escalated_storage_accounts(
     staging: &Arc<SnapFlatStaging>,
     accounts: Vec<H256>,
@@ -1468,7 +1684,11 @@ pub async fn clear_escalated_storage_accounts(
 
 enum StoragePrepAction {
     RemoveMissingOrEmpty(H256),
-    VerifiedMatch(H256, H256),
+    /// Already matched an existing verified storage root during shard-batched pre-check (no extra
+    /// point lookup required on the main thread, P2-2).
+    VerifiedReuse(H256),
+    /// Local flat storage trie was freshly hashed and matched `storage_root`.
+    VerifiedComputed(H256, H256),
     NeedsHeal {
         account_hash: H256,
         storage_root: H256,
@@ -1486,6 +1706,63 @@ struct StoragePrepBatchOutput {
     stor_caches: Vec<StorageShardReaderCache>,
     stale: bool,
     prep_budget_hit: bool,
+    /// First shard slot rejected by byte-budget admission during this batch, prioritized on the
+    /// next wave so rejected mega-contracts never starve behind earlier shards.
+    rejected_slot: Option<usize>,
+}
+
+/// RAII guard for per-contract pre-build index memory reservation (`WORST_CASE_SINGLE_STORAGE_INDEX_BYTES`),
+/// guaranteeing concurrent in-flight index construction + retained indexes strictly obey the
+/// aggregate byte ceiling across all exit paths (errors, staleness, verified-skip, or retention).
+struct BuildBytesReservation<'a> {
+    ready_bytes: &'a AtomicUsize,
+    reserved: usize,
+}
+
+impl<'a> BuildBytesReservation<'a> {
+    fn try_acquire(
+        ready_bytes: &'a AtomicUsize,
+        has_ready: &AtomicBool,
+        remaining_index_bytes: usize,
+    ) -> Option<Self> {
+        let reserve = WORST_CASE_SINGLE_STORAGE_INDEX_BYTES;
+        let acquired = ready_bytes
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                let allow_first =
+                    cur == 0 && !has_ready.load(Ordering::Acquire) && remaining_index_bytes > 0;
+                (allow_first || cur.saturating_add(reserve) <= remaining_index_bytes)
+                    .then_some(cur.saturating_add(reserve))
+            })
+            .is_ok();
+        acquired.then(|| Self {
+            ready_bytes,
+            reserved: reserve,
+        })
+    }
+
+    /// Convert the pre-build reservation into the exact retained `actual_bytes`, releasing any
+    /// unused slack (or atomically charging any excess if `actual_bytes > reserved`).
+    fn commit(mut self, actual_bytes: usize) {
+        if actual_bytes <= self.reserved {
+            let slack = self.reserved.saturating_sub(actual_bytes);
+            if slack > 0 {
+                self.ready_bytes.fetch_sub(slack, Ordering::AcqRel);
+            }
+        } else {
+            let extra = actual_bytes.saturating_sub(self.reserved);
+            self.ready_bytes.fetch_add(extra, Ordering::AcqRel);
+        }
+        self.reserved = 0;
+    }
+}
+
+impl Drop for BuildBytesReservation<'_> {
+    fn drop(&mut self) {
+        if self.reserved > 0 {
+            self.ready_bytes.fetch_sub(self.reserved, Ordering::AcqRel);
+            self.reserved = 0;
+        }
+    }
 }
 
 struct GroupAccountResolveOutput {
@@ -1541,21 +1818,71 @@ fn pop_storage_prep_slot_batches(
     slot_batches
 }
 
+/// Maximum aggregate lifetime estimated memory (bytes) held across all retained foreground and
+/// prefetched `FlatStorageHashIndex` structures during storage healing (`256 MiB`: `160 MiB`
+/// foreground + `96 MiB` background prefetch, with worst-case dense depth-4 index size ~28.6 MiB
+/// including fixed 16.5 KiB dirty bitsets). Pre-build atomic reservations (`32 MiB`/builder)
+/// guarantee retained + in-flight construction stay strictly within the 256 MiB combined ceiling.
+const MAX_STORAGE_HEAL_FG_INDEX_BYTES: usize = 160 * 1024 * 1024;
+const MAX_STORAGE_HEAL_PREFETCH_INDEX_BYTES: usize = 96 * 1024 * 1024;
+const WORST_CASE_SINGLE_STORAGE_INDEX_BYTES: usize = 32 * 1024 * 1024;
+
+/// Compute `(outer_wave_width, heavy_nibble_budget)` for storage-healing index prep.
+///
+/// During `use_parallel_heavy` (draining mega-contracts such as USDT/USDC that previously exceeded
+/// the short prep budget), serialize the outer shard loop to `outer_wave_width = 1` so EVERY heavy
+/// contract gets the full `min(cpus, avail_cache_slots, 16)` parallel nibble fan-out inside
+/// `build_storage_hash_index_parallel`, rather than dividing `cpus / active_shards` down to `1`
+/// and stranding a single 50M-slot contract on 1 CPU core for 2+ minutes!
+///
+/// During regular prep, cap `outer_wave_width` by `remaining_budget_bytes / 32 MiB` so concurrent
+/// in-flight index construction can never overshoot the aggregate byte ceiling even if every
+/// active worker constructs a full 65,536-bucket dense index simultaneously.
+#[inline]
+fn storage_prep_wave_plan(
+    use_parallel_heavy: bool,
+    tight_fd_mode: bool,
+    wave_width: usize,
+    cpus: usize,
+    avail_cache_slots: usize,
+    remaining_budget_bytes: usize,
+) -> (usize, usize) {
+    if use_parallel_heavy && !tight_fd_mode {
+        let nibble_budget = cpus.min(avail_cache_slots).clamp(1, 16);
+        (1, nibble_budget)
+    } else {
+        // Reserve one full slot of slack (`saturating_sub(1)`) when > 1 slot fits so tiny
+        // retained contracts from active workers don't collide against zero-slack pre-build
+        // reservations and prematurely abort the wave.
+        let budget_width = remaining_budget_bytes
+            .checked_div(WORST_CASE_SINGLE_STORAGE_INDEX_BYTES)
+            .unwrap_or(1)
+            .saturating_sub(1)
+            .max(1);
+        (wave_width.min(budget_width).max(1), 1)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_storage_prep_batch_blocking(
     st: &SnapFlatStaging,
     slot_batches: Vec<Vec<(H256, H256)>>,
     mut caches_in: Vec<StorageShardReaderCache>,
     remaining_slots: usize,
+    remaining_index_bytes: usize,
+    slot_rotation: usize,
     staleness_timestamp: u64,
     prep_deadline: Option<Instant>,
     has_ready: Arc<AtomicBool>,
     ready_counter: Option<Arc<AtomicUsize>>,
     cancel_flag: Option<Arc<AtomicBool>>,
+    max_cache_slots: usize,
 ) -> Result<StoragePrepBatchOutput, SyncError> {
     let slot_count = slot_batches.len();
     caches_in.resize_with(slot_count, StorageShardReaderCache::new);
     let ready_total = ready_counter.unwrap_or_else(|| Arc::new(AtomicUsize::new(0)));
+    let ready_bytes = AtomicUsize::new(0);
+    let rejected_slot = AtomicUsize::new(usize::MAX);
     let stale_flag = AtomicBool::new(false);
     let budget_flag = AtomicBool::new(false);
 
@@ -1566,105 +1893,236 @@ fn run_storage_prep_batch_blocking(
         Vec<(H256, H256)>,
         StorageShardReaderCache,
     );
-    let slot_res: Vec<Result<SlotPrepRes, SyncError>> = slot_batches
-        .into_par_iter()
-        .zip(caches_in.into_par_iter())
+    let use_parallel_heavy = prep_deadline.is_none() && cancel_flag.is_none();
+    let total_cache_slots = healing_reader_cache_total_slots(st).min(max_cache_slots);
+    let tight_fd_mode = total_cache_slots == 0;
+    let wave_width = if tight_fd_mode {
+        1
+    } else {
+        compute_storage_prep_concurrency(st)
+            .min(total_cache_slots)
+            .max(1)
+    };
+    let non_empty_slots = slot_batches.iter().filter(|b| !b.is_empty()).count();
+    let retain_caches = !use_parallel_heavy
+        && !tight_fd_mode
+        && non_empty_slots <= wave_width
+        && can_pipeline_storage_prefetch(st, non_empty_slots);
+    type PairedPrepSlot = (usize, Vec<(H256, H256)>, StorageShardReaderCache);
+    let mut paired_slots: Vec<PairedPrepSlot> = slot_batches
+        .into_iter()
+        .zip(caches_in)
         .enumerate()
-        .map(
-            |(slot, (cands, mut stor_cache))| -> Result<SlotPrepRes, SyncError> {
-                if cands.is_empty() {
-                    return Ok((slot, Vec::new(), Vec::new(), Vec::new(), stor_cache));
+        .map(|(slot, (cands, mut cache))| {
+            if !retain_caches || cands.is_empty() {
+                // Drop any previously retained cached FDs before running headroom-bounded waves or
+                // parallel heavy nibble hashing so no hidden slot holds FDs outside the budget.
+                cache.clear();
+            }
+            (slot, cands, cache)
+        })
+        .collect();
+    if !paired_slots.is_empty() {
+        let rot = slot_rotation.checked_rem(paired_slots.len()).unwrap_or(0);
+        paired_slots.rotate_left(rot);
+    }
+    let mut slot_res: Vec<Result<SlotPrepRes, SyncError>> = Vec::with_capacity(slot_count);
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    let peak_runs = st.max_shard_runs().max(PEAK_HEALING_RUNS_PER_SHARD);
+    while !paired_slots.is_empty() {
+        // Stop launching further waves immediately once byte/prep budget or staleness has tripped
+        // (prevents hashing additional mega-contracts only to reject and re-queue them).
+        if budget_flag.load(Ordering::Acquire)
+            || stale_flag.load(Ordering::Acquire)
+            || cancel_flag
+                .as_deref()
+                .is_some_and(|c| c.load(Ordering::Acquire))
+            || ready_total.load(Ordering::Acquire) >= remaining_slots
+            || (has_ready.load(Ordering::Acquire)
+                && ready_bytes.load(Ordering::Acquire) >= remaining_index_bytes)
+        {
+            for (slot, cands, mut stor_cache) in paired_slots.drain(..) {
+                if !retain_caches {
+                    stor_cache.clear();
                 }
-                let mut actions = Vec::new();
-                let mut unprocessed = Vec::new();
-                let mut deferred_heavy = Vec::new();
-                let mut idx_iter = cands.into_iter();
-                while let Some((account_hash, storage_root)) = idx_iter.next() {
-                    let ready_now = ready_total.load(Ordering::Acquire);
-                    if ready_now >= remaining_slots {
-                        unprocessed.push((account_hash, storage_root));
-                        unprocessed.extend(idx_iter);
-                        break;
+                slot_res.push(Ok((slot, Vec::new(), cands, Vec::new(), stor_cache)));
+            }
+            break;
+        }
+        let free_cache_slots = st
+            .live_available_fd_headroom()
+            .checked_div(peak_runs)
+            .unwrap_or(0);
+        let avail_cache_slots = total_cache_slots.min(free_cache_slots);
+        let remaining_budget_now =
+            remaining_index_bytes.saturating_sub(ready_bytes.load(Ordering::Acquire));
+        let (outer_wave_width, heavy_nibble_budget) = storage_prep_wave_plan(
+            use_parallel_heavy,
+            tight_fd_mode,
+            wave_width,
+            cpus,
+            avail_cache_slots,
+            remaining_budget_now,
+        );
+        let take = paired_slots.len().min(outer_wave_width);
+        let chunk: Vec<_> = paired_slots.drain(..take).collect();
+        let chunk_res: Vec<Result<SlotPrepRes, SyncError>> = chunk
+            .into_par_iter()
+            .map(
+                |(slot, cands, mut stor_cache)| -> Result<SlotPrepRes, SyncError> {
+                    if cands.is_empty() {
+                        if !retain_caches {
+                            stor_cache.clear();
+                        }
+                        return Ok((slot, Vec::new(), Vec::new(), Vec::new(), stor_cache));
                     }
-                    if cancel_flag
-                        .as_deref()
-                        .is_some_and(|c| c.load(Ordering::Acquire))
-                    {
-                        budget_flag.store(true, Ordering::Release);
-                        unprocessed.push((account_hash, storage_root));
-                        unprocessed.extend(idx_iter);
-                        break;
-                    }
-                    if let Some(deadline) = prep_deadline
-                        && has_ready.load(Ordering::Acquire)
-                        && Instant::now() >= deadline
-                    {
-                        budget_flag.store(true, Ordering::Release);
-                        unprocessed.push((account_hash, storage_root));
-                        unprocessed.extend(idx_iter);
-                        break;
-                    }
-                    if stale_flag.load(Ordering::Acquire)
-                        || current_unix_time() > staleness_timestamp
-                    {
-                        stale_flag.store(true, Ordering::Release);
-                        unprocessed.push((account_hash, storage_root));
-                        unprocessed.extend(idx_iter);
-                        break;
-                    }
-
-                    let build_deadline = prep_deadline.map(|dl| (dl, has_ready.as_ref()));
-                    match st.build_storage_hash_index_until_cached(
-                        &mut stor_cache,
-                        account_hash,
-                        STORAGE_HASH_CACHE_DEPTH,
-                        staleness_timestamp,
-                        build_deadline,
-                        cancel_flag.as_deref(),
-                    )? {
-                        StorageIndexBuildOutcome::Stale => {
+                    let mut actions = Vec::new();
+                    let mut unprocessed = Vec::new();
+                    let mut deferred_heavy = Vec::new();
+                    let mut idx_iter = cands.into_iter();
+                    while let Some((account_hash, storage_root)) = idx_iter.next() {
+                        let ready_now = ready_total.load(Ordering::Acquire);
+                        if ready_now >= remaining_slots
+                            || budget_flag.load(Ordering::Acquire)
+                            || (has_ready.load(Ordering::Acquire)
+                                && ready_bytes.load(Ordering::Acquire) >= remaining_index_bytes)
+                        {
+                            unprocessed.push((account_hash, storage_root));
+                            unprocessed.extend(idx_iter);
+                            break;
+                        }
+                        if cancel_flag
+                            .as_deref()
+                            .is_some_and(|c| c.load(Ordering::Acquire))
+                        {
+                            budget_flag.store(true, Ordering::Release);
+                            unprocessed.push((account_hash, storage_root));
+                            unprocessed.extend(idx_iter);
+                            break;
+                        }
+                        if let Some(deadline) = prep_deadline
+                            && has_ready.load(Ordering::Acquire)
+                            && Instant::now() >= deadline
+                        {
+                            budget_flag.store(true, Ordering::Release);
+                            unprocessed.push((account_hash, storage_root));
+                            unprocessed.extend(idx_iter);
+                            break;
+                        }
+                        if stale_flag.load(Ordering::Acquire)
+                            || current_unix_time() > staleness_timestamp
+                        {
                             stale_flag.store(true, Ordering::Release);
                             unprocessed.push((account_hash, storage_root));
                             unprocessed.extend(idx_iter);
                             break;
                         }
-                        StorageIndexBuildOutcome::PrepBudgetExceeded => {
+
+                        // Atomically reserve worst-case construction bytes BEFORE building the
+                        // index so concurrent builders + retained indexes can NEVER exceed
+                        // `remaining_index_bytes` even if every worker builds a dense index.
+                        let Some(build_guard) = BuildBytesReservation::try_acquire(
+                            &ready_bytes,
+                            &has_ready,
+                            remaining_index_bytes,
+                        ) else {
                             budget_flag.store(true, Ordering::Release);
-                            deferred_heavy.push((account_hash, storage_root));
+                            let _ = rejected_slot.compare_exchange(
+                                usize::MAX,
+                                slot,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            );
+                            unprocessed.push((account_hash, storage_root));
                             unprocessed.extend(idx_iter);
                             break;
-                        }
-                        StorageIndexBuildOutcome::Ready(local_root, idx) => {
-                            if local_root == storage_root {
-                                actions.push(StoragePrepAction::VerifiedMatch(
-                                    account_hash,
-                                    storage_root,
-                                ));
-                                continue;
+                        };
+
+                        let build_outcome = if use_parallel_heavy && heavy_nibble_budget >= 2 {
+                            stor_cache.clear();
+                            st.build_storage_hash_index_parallel(
+                                account_hash,
+                                STORAGE_HASH_CACHE_DEPTH,
+                                staleness_timestamp,
+                                heavy_nibble_budget,
+                            )?
+                        } else {
+                            if tight_fd_mode {
+                                stor_cache.clear();
+                                ensure_shard_fits_reader_cache_fd_budget(
+                                    st,
+                                    shard_for_account(account_hash),
+                                )?;
                             }
-                            let reserved = ready_total
-                                .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                                    (cur < remaining_slots).then_some(cur.saturating_add(1))
-                                })
-                                .is_ok();
-                            if !reserved {
+                            let build_deadline = prep_deadline.map(|dl| (dl, has_ready.as_ref()));
+                            st.build_storage_hash_index_until_cached(
+                                &mut stor_cache,
+                                account_hash,
+                                STORAGE_HASH_CACHE_DEPTH,
+                                staleness_timestamp,
+                                build_deadline,
+                                cancel_flag.as_deref(),
+                            )?
+                        };
+                        match build_outcome {
+                            StorageIndexBuildOutcome::Stale => {
+                                drop(build_guard);
+                                stale_flag.store(true, Ordering::Release);
                                 unprocessed.push((account_hash, storage_root));
                                 unprocessed.extend(idx_iter);
                                 break;
                             }
-                            has_ready.store(true, Ordering::Release);
-                            actions.push(StoragePrepAction::NeedsHeal {
-                                account_hash,
-                                storage_root,
-                                hash_index: idx,
-                            });
+                            StorageIndexBuildOutcome::PrepBudgetExceeded => {
+                                drop(build_guard);
+                                budget_flag.store(true, Ordering::Release);
+                                deferred_heavy.push((account_hash, storage_root));
+                                unprocessed.extend(idx_iter);
+                                break;
+                            }
+                            StorageIndexBuildOutcome::Ready(local_root, idx) => {
+                                if local_root == storage_root {
+                                    drop(idx);
+                                    drop(build_guard);
+                                    actions.push(StoragePrepAction::VerifiedComputed(
+                                        account_hash,
+                                        storage_root,
+                                    ));
+                                    continue;
+                                }
+                                let reserved = ready_total
+                                    .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                                        (cur < remaining_slots).then_some(cur.saturating_add(1))
+                                    })
+                                    .is_ok();
+                                if !reserved {
+                                    drop(idx);
+                                    drop(build_guard);
+                                    unprocessed.push((account_hash, storage_root));
+                                    unprocessed.extend(idx_iter);
+                                    break;
+                                }
+                                let idx_bytes = idx.approx_memory_bytes();
+                                build_guard.commit(idx_bytes);
+                                has_ready.store(true, Ordering::Release);
+                                actions.push(StoragePrepAction::NeedsHeal {
+                                    account_hash,
+                                    storage_root,
+                                    hash_index: idx,
+                                });
+                            }
                         }
                     }
-                }
-                Ok((slot, actions, unprocessed, deferred_heavy, stor_cache))
-            },
-        )
-        .collect();
+                    if !retain_caches {
+                        stor_cache.clear();
+                    }
+                    Ok((slot, actions, unprocessed, deferred_heavy, stor_cache))
+                },
+            )
+            .collect();
+        slot_res.extend(chunk_res);
+    }
 
     let mut all_actions = Vec::new();
     let mut all_unprocessed: Vec<(usize, Vec<(H256, H256)>)> = Vec::new();
@@ -1686,6 +2144,7 @@ fn run_storage_prep_batch_blocking(
         }
     }
 
+    let first_rejected = rejected_slot.load(Ordering::Acquire);
     Ok(StoragePrepBatchOutput {
         actions: all_actions,
         unprocessed: all_unprocessed,
@@ -1693,6 +2152,7 @@ fn run_storage_prep_batch_blocking(
         stor_caches,
         stale: stale_flag.load(Ordering::Acquire),
         prep_budget_hit: budget_flag.load(Ordering::Acquire),
+        rejected_slot: (first_rejected != usize::MAX).then_some(first_rejected),
     })
 }
 
@@ -1729,21 +2189,18 @@ fn apply_storage_prep_output(
         match action {
             StoragePrepAction::RemoveMissingOrEmpty(account_hash) => {
                 storage_accounts.healed_accounts.remove(&account_hash);
-                storage_accounts
-                    .incomplete_bulk_accounts
-                    .remove(&account_hash);
+                storage_accounts.retire_terminal_account_flags(&account_hash);
                 storage_accounts
                     .verified_storage_roots
                     .remove(&account_hash);
             }
-            StoragePrepAction::VerifiedMatch(account_hash, storage_root) => {
-                if storage_accounts.is_verified_for_root(account_hash, storage_root) {
-                    storage_accounts.record_reused_storage();
-                    timings.storage_accounts_reused =
-                        timings.storage_accounts_reused.saturating_add(1);
-                } else {
-                    storage_accounts.record_verified_storage_root(account_hash, storage_root);
-                }
+            StoragePrepAction::VerifiedReuse(account_hash) => {
+                storage_accounts.record_reused_storage();
+                timings.storage_accounts_reused = timings.storage_accounts_reused.saturating_add(1);
+                storage_accounts.healed_accounts.remove(&account_hash);
+            }
+            StoragePrepAction::VerifiedComputed(account_hash, storage_root) => {
+                storage_accounts.record_verified_storage_root(account_hash, storage_root);
                 storage_accounts.healed_accounts.remove(&account_hash);
             }
             StoragePrepAction::NeedsHeal {
@@ -1793,6 +2250,10 @@ pub async fn heal_flat_storage(
     METRICS.current_step.set(CurrentStepValue::HealingStorage);
 
     if storage_accounts.healed_accounts.is_empty() {
+        storage_accounts
+            .verified_storage_roots
+            .check_healthy()
+            .map_err(|e| SyncError::FileSystem(format!("verified storage roots I/O error: {e}")))?;
         timings.healing_ms = timings
             .healing_ms
             .saturating_add(duration_ms(pass_start.elapsed()));
@@ -1815,6 +2276,7 @@ pub async fn heal_flat_storage(
     let mut draining_deferred_heavy = false;
     let mut group_stor_caches: Vec<StorageShardReaderCache> = Vec::new();
     let mut prefetched_next_wave: Option<StoragePrepBatchOutput> = None;
+    let mut wave_rotation: usize = 0;
 
     while storage_accounts.healed_accounts.len() > escalated_set.len() {
         if current_unix_time() > staleness_timestamp {
@@ -1834,6 +2296,9 @@ pub async fn heal_flat_storage(
 
         // First consume any next-wave batch pre-built concurrently during the previous wave!
         if let Some(prep_out) = prefetched_next_wave.take() {
+            if let Some(slot) = prep_out.rejected_slot {
+                wave_rotation = slot;
+            }
             let (stale, _budget_hit) = apply_storage_prep_output(
                 prep_out,
                 &mut resolved_group,
@@ -1940,10 +2405,11 @@ pub async fn heal_flat_storage(
                             raw_group.push(Vec::new());
                             continue;
                         };
-                        // Drain up to `RESOLVE_BATCH_PER_SHARD` in ascending order (pop from descending vec).
+                        // Drain up to `RESOLVE_BATCH_PER_SHARD` in strictly ascending order (pop
+                        // from descending vec) and batch-lookup verified roots once per shard (P2-4).
                         let cap = shard_vec.len().min(RESOLVE_BATCH_PER_SHARD);
-                        let mut cands = Vec::with_capacity(cap);
-                        while cands.len() < RESOLVE_BATCH_PER_SHARD {
+                        let mut cand_keys = Vec::with_capacity(cap);
+                        while cand_keys.len() < RESOLVE_BATCH_PER_SHARD {
                             let Some(account_hash) = shard_vec.pop() else {
                                 break;
                             };
@@ -1953,12 +2419,21 @@ pub async fn heal_flat_storage(
                             {
                                 continue;
                             }
-                            let verified_root = storage_accounts
-                                .verified_storage_roots
-                                .get(&account_hash)
-                                .copied();
-                            cands.push((account_hash, verified_root));
+                            cand_keys.push(account_hash);
                         }
+                        let cands = if cand_keys.is_empty() {
+                            Vec::new()
+                        } else {
+                            let verified_roots = storage_accounts
+                                .verified_storage_roots
+                                .try_lookup_sorted_shard_keys(shard, &cand_keys)
+                                .map_err(|e| {
+                                    SyncError::FileSystem(format!(
+                                        "verified roots shard {shard} lookup: {e}"
+                                    ))
+                                })?;
+                            cand_keys.into_iter().zip(verified_roots).collect()
+                        };
                         raw_group.push(cands);
                     }
 
@@ -1975,8 +2450,17 @@ pub async fn heal_flat_storage(
                                     Vec<(H256, H256)>,
                                     StorageShardReaderCache,
                                 );
-                                let slot_results: Vec<Result<SlotResolveRes, SyncError>> =
-                                    raw_group
+                                let group_len = raw_group.len();
+                                let wave_width = compute_storage_prep_concurrency(st);
+                                let retain_caches = group_len <= wave_width
+                                    && can_pipeline_storage_prefetch(st, group_len);
+                                let mut pending_group = raw_group;
+                                let mut slot_results: Vec<Result<SlotResolveRes, SyncError>> =
+                                    Vec::with_capacity(group_len);
+                                while !pending_group.is_empty() {
+                                    let take = pending_group.len().min(wave_width);
+                                    let chunk: Vec<_> = pending_group.drain(..take).collect();
+                                    let chunk_res: Vec<Result<SlotResolveRes, SyncError>> = chunk
                                         .into_par_iter()
                                         .map(|cands| -> Result<SlotResolveRes, SyncError> {
                                             if cands.is_empty() {
@@ -2019,9 +2503,8 @@ pub async fn heal_flat_storage(
                                                     }
                                                     if verified_root == Some(account.storage_root) {
                                                         actions.push(
-                                                            StoragePrepAction::VerifiedMatch(
+                                                            StoragePrepAction::VerifiedReuse(
                                                                 account_hash,
-                                                                account.storage_root,
                                                             ),
                                                         );
                                                         continue;
@@ -2066,11 +2549,16 @@ pub async fn heal_flat_storage(
                                                     );
                                                 }
                                             }
+                                            if !retain_caches {
+                                                stor_cache.clear();
+                                            }
                                             // Reverse so `.pop()` visits in strictly ascending key order!
                                             to_index.reverse();
                                             Ok((actions, to_index, stor_cache))
                                         })
                                         .collect();
+                                    slot_results.extend(chunk_res);
+                                }
 
                                 let mut all_actions = Vec::new();
                                 let mut resolved = Vec::with_capacity(slot_results.len());
@@ -2095,23 +2583,20 @@ pub async fn heal_flat_storage(
                         match action {
                             StoragePrepAction::RemoveMissingOrEmpty(account_hash) => {
                                 storage_accounts.healed_accounts.remove(&account_hash);
-                                storage_accounts
-                                    .incomplete_bulk_accounts
-                                    .remove(&account_hash);
+                                storage_accounts.retire_terminal_account_flags(&account_hash);
                                 storage_accounts
                                     .verified_storage_roots
                                     .remove(&account_hash);
                             }
-                            StoragePrepAction::VerifiedMatch(account_hash, storage_root) => {
-                                if storage_accounts.is_verified_for_root(account_hash, storage_root)
-                                {
-                                    storage_accounts.record_reused_storage();
-                                    timings.storage_accounts_reused =
-                                        timings.storage_accounts_reused.saturating_add(1);
-                                } else {
-                                    storage_accounts
-                                        .record_verified_storage_root(account_hash, storage_root);
-                                }
+                            StoragePrepAction::VerifiedReuse(account_hash) => {
+                                storage_accounts.record_reused_storage();
+                                timings.storage_accounts_reused =
+                                    timings.storage_accounts_reused.saturating_add(1);
+                                storage_accounts.healed_accounts.remove(&account_hash);
+                            }
+                            StoragePrepAction::VerifiedComputed(account_hash, storage_root) => {
+                                storage_accounts
+                                    .record_verified_storage_root(account_hash, storage_root);
                                 storage_accounts.healed_accounts.remove(&account_hash);
                             }
                             StoragePrepAction::NeedsHeal { .. } => {}
@@ -2130,6 +2615,15 @@ pub async fn heal_flat_storage(
                 }
 
                 let remaining_slots = STORAGE_HEAL_WAVE_SIZE.saturating_sub(target_roots.len());
+                let fg_used_bytes: usize = hash_indices
+                    .values()
+                    .map(FlatStorageHashIndex::approx_memory_bytes)
+                    .fold(0usize, usize::saturating_add);
+                let remaining_fg_index_bytes =
+                    MAX_STORAGE_HEAL_FG_INDEX_BYTES.saturating_sub(fg_used_bytes);
+                if !target_roots.is_empty() && remaining_fg_index_bytes == 0 {
+                    break;
+                }
                 let slot_batches = if draining_deferred_heavy {
                     // Drain deferred heavy contracts at 1 per active shard with no prep deadline
                     // so every selected heavy contract finishes in a single uninterrupted pass
@@ -2168,6 +2662,9 @@ pub async fn heal_flat_storage(
                     .then(|| verify_t0.checked_add(prep_budget))
                     .flatten();
                 let caches_in = std::mem::take(&mut group_stor_caches);
+                let total_prep_slots = healing_reader_cache_total_slots(staging);
+                let prep_rotation = wave_rotation;
+                wave_rotation = wave_rotation.wrapping_add(1);
                 let prep_out = staging
                     .spawn_blocking_guarded(move |st| {
                         run_storage_prep_batch_blocking(
@@ -2175,15 +2672,21 @@ pub async fn heal_flat_storage(
                             slot_batches,
                             caches_in,
                             remaining_slots,
+                            remaining_fg_index_bytes,
+                            prep_rotation,
                             staleness_timestamp,
                             prep_deadline,
                             has_ready,
                             None,
                             None,
+                            total_prep_slots,
                         )
                     })
                     .await?;
 
+                if let Some(slot) = prep_out.rejected_slot {
+                    wave_rotation = slot;
+                }
                 let (stale, budget_hit) = apply_storage_prep_output(
                     prep_out,
                     &mut resolved_group,
@@ -2239,26 +2742,69 @@ pub async fn heal_flat_storage(
         // Pipeline next wave's index preparation concurrently while this wave awaits `GetTrieNodes`
         // network replies! Candidates popped here are strictly disjoint from `target_roots`,
         // `SnapFlatStaging` keeps concurrent overlay flushes linearizable and protects reader open
-        // FDs under `storage_shards[shard].read()`, and `compute_storage_prep_concurrency` reserves
-        // one shard's run FDs for this wave so peak FDs remain strictly bounded.
+        // FDs under `storage_shards[shard].read()`, and `partition_healing_cache_slots` shares ONE
+        // aggregate reader-cache FD budget between background prefetch and foreground wave apply.
         let mut active_prefetch = None;
+        let total_cache_slots = healing_reader_cache_total_slots(staging);
         let active_prefetch_shards = resolved_group.iter().filter(|v| !v.is_empty()).count();
-        if !draining_deferred_heavy
+        let (prefetch_slot_cap, mut foreground_cache_slots) = if !draining_deferred_heavy
             && current_unix_time() <= staleness_timestamp
-            && can_pipeline_storage_prefetch(staging, active_prefetch_shards)
+            && active_prefetch_shards > 0
         {
-            let prefetch_batches = pop_storage_prep_slot_batches(
+            partition_healing_cache_slots(total_cache_slots, active_prefetch_shards)
+        } else {
+            (0, total_cache_slots.min(SHARD_COUNT))
+        };
+        if prefetch_slot_cap > 0
+            && can_pipeline_storage_prefetch_with_foreground(
+                staging,
+                prefetch_slot_cap,
+                foreground_cache_slots,
+            )
+        {
+            let mut prefetch_batches = pop_storage_prep_slot_batches(
                 &mut resolved_group,
                 STORAGE_HEAL_WAVE_SIZE,
                 storage_accounts,
                 &target_roots,
                 &escalated_set,
             );
-            let non_empty_batches = prefetch_batches.iter().filter(|b| !b.is_empty()).count();
-            if non_empty_batches > 0 && can_pipeline_storage_prefetch(staging, non_empty_batches) {
+            // Enforce `prefetch_slot_cap` strictly by returning any excess non-empty slots back
+            // to `resolved_group` before spawning background prefetch.
+            let mut kept_non_empty = 0usize;
+            let total_slots = prefetch_batches.len();
+            for offset in 0..total_slots {
+                let slot = wave_rotation
+                    .saturating_add(offset)
+                    .checked_rem(total_slots)
+                    .unwrap_or(0);
+                if let Some(batch) = prefetch_batches.get_mut(slot)
+                    && !batch.is_empty()
+                {
+                    if kept_non_empty < prefetch_slot_cap {
+                        kept_non_empty = kept_non_empty.saturating_add(1);
+                    } else if let Some(dest) = resolved_group.get_mut(slot) {
+                        for pair in std::mem::take(batch).into_iter().rev() {
+                            dest.push(pair);
+                        }
+                    }
+                }
+            }
+            let non_empty_batches = kept_non_empty;
+            let actual_fg_slots = total_cache_slots
+                .saturating_sub(non_empty_batches)
+                .clamp(1, SHARD_COUNT);
+            if non_empty_batches > 0
+                && can_pipeline_storage_prefetch_with_foreground(
+                    staging,
+                    non_empty_batches,
+                    actual_fg_slots,
+                )
+            {
+                foreground_cache_slots = actual_fg_slots;
                 let mut caches_in = std::mem::take(&mut group_stor_caches);
                 caches_in.resize_with(prefetch_batches.len(), StorageShardReaderCache::new);
-                // Drop open FDs for any drained slot BEFORE launching concurrent wave + prefetch.
+                // Drop open FDs for any drained/excluded slot BEFORE launching concurrent wave + prefetch.
                 for (cache, batch) in caches_in.iter_mut().zip(prefetch_batches.iter()) {
                     if batch.is_empty() {
                         *cache = StorageShardReaderCache::new();
@@ -2271,6 +2817,8 @@ pub async fn heal_flat_storage(
                 let has_ready_worker = Arc::clone(&has_ready_prefetch);
                 let ready_count_worker = Arc::clone(&ready_count_prefetch);
                 let prep_deadline = Instant::now().checked_add(STORAGE_HEAL_PREP_BUDGET);
+                let prefetch_rotation = wave_rotation;
+                wave_rotation = wave_rotation.wrapping_add(1);
                 let handle = staging
                     .spawn_blocking_guarded_handle(move |st| {
                         run_storage_prep_batch_blocking(
@@ -2278,11 +2826,14 @@ pub async fn heal_flat_storage(
                             prefetch_batches,
                             caches_in,
                             STORAGE_HEAL_WAVE_SIZE,
+                            MAX_STORAGE_HEAL_PREFETCH_INDEX_BYTES,
+                            prefetch_rotation,
                             staleness_timestamp,
                             prep_deadline,
                             has_ready_worker,
                             Some(ready_count_worker),
                             Some(cancel_worker),
+                            non_empty_batches,
                         )
                     })
                     .await;
@@ -2300,9 +2851,11 @@ pub async fn heal_flat_storage(
                     }
                 }
                 group_stor_caches.clear();
+                foreground_cache_slots = total_cache_slots.min(SHARD_COUNT);
             }
         } else {
             group_stor_caches.clear();
+            foreground_cache_slots = total_cache_slots.min(SHARD_COUNT);
         }
 
         let wave_res = heal_flat_storage_wave(
@@ -2320,18 +2873,15 @@ pub async fn heal_flat_storage(
             &mut pending_per_account,
             &mut escalated_this_pass,
             &mut escalated_set,
+            foreground_cache_slots,
         )
         .await;
 
-        // Always cooperatively cancel (when ready or exiting) and deterministically drain the
-        // background prefetch task BEFORE returning or advancing so zero blocking tasks can leak!
-        if let Some((cancel_guard, ready_count_prefetch, handle)) = active_prefetch.take() {
-            let stop_now = !matches!(wave_res, Ok(true))
-                || escalated_this_pass.len() >= HEAVY_ESCALATION_EARLY_RETURN_BATCH
-                || ready_count_prefetch.load(Ordering::Acquire) >= STORAGE_HEAL_MIN_WAVE_TARGET;
-            if stop_now {
-                cancel_guard.0.store(true, Ordering::Release);
-            }
+        // Always cooperatively cancel once the foreground wave finishes and deterministically
+        // drain the background prefetch task BEFORE returning or advancing so zero blocking tasks
+        // leak and foreground healing never stalls behind an unfinished prefetch mega-contract!
+        if let Some((cancel_guard, _ready_count_prefetch, handle)) = active_prefetch.take() {
+            cancel_guard.0.store(true, Ordering::Release);
             let await_t0 = Instant::now();
             let join_res = handle.await;
             drop(cancel_guard);
@@ -2392,6 +2942,10 @@ pub async fn heal_flat_storage(
     if !any_mismatched {
         debug!("Flat storage healing had zero mismatched contracts");
     }
+    storage_accounts
+        .verified_storage_roots
+        .check_healthy()
+        .map_err(|e| SyncError::FileSystem(format!("verified storage roots I/O error: {e}")))?;
     timings.healing_ms = timings
         .healing_ms
         .saturating_add(duration_ms(pass_start.elapsed()));
@@ -2399,11 +2953,11 @@ pub async fn heal_flat_storage(
 }
 
 struct StorageBatchApplyOutput {
-    valid: bool,
+    batch_valid: Vec<bool>,
     touched_indices: HashMap<H256, FlatStorageHashIndex>,
     /// Per processed request: `(account_hash, child_reqs_count)` for `pending_per_account`.
     processed_deltas: Vec<(H256, usize)>,
-    /// Per-account leaf counts applied in this response (for heavy-healer escalation).
+    /// Per-account leaf counts applied across this drained response batch (for heavy escalation).
     applied_per_account: HashMap<H256, u64>,
     child_reqs: Vec<StorageHealRequest>,
     applied_total: u64,
@@ -2427,9 +2981,11 @@ async fn heal_flat_storage_wave(
     pending_per_account: &mut HashMap<H256, usize>,
     escalated_accounts: &mut Vec<H256>,
     escalated_set: &mut HashSet<H256>,
+    foreground_cache_slots: usize,
 ) -> Result<bool, SyncError> {
     let mut inflight: HashMap<u64, InflightStorageReq> = HashMap::new();
     let mut requests_joinset: JoinSet<()> = JoinSet::new();
+    let mut task_req_ids: HashMap<tokio::task::Id, u64> = HashMap::new();
     let (task_sender, mut task_receiver) = tokio::sync::mpsc::channel::<(
         Result<TrieNodes, RequestStorageTrieNodesError>,
         Duration,
@@ -2438,6 +2994,26 @@ async fn heal_flat_storage_wave(
     let mut leafs_per_account: HashMap<H256, u64> = HashMap::with_capacity(target_roots.len());
     let mut evicted_accounts: HashSet<H256> = HashSet::new();
     let mut last_update = Instant::now();
+    async fn count_selectable_snap1_peers(peers: &PeerHandler) -> Option<usize> {
+        let peer_list = peers.peer_table.get_peers_data().await.ok()?;
+        let now = Instant::now();
+        let eligible = peer_list
+            .into_iter()
+            .filter(|peer| {
+                peer.connection.is_some()
+                    && SNAP1_ONLY_CAPABILITIES
+                        .iter()
+                        .any(|cap| peer.negotiated_capabilities.contains(cap))
+                    && peers
+                        .snap_scheduler
+                        .stats_for(peer.node.node_id())
+                        .is_none_or(|s| !s.is_banned(now) && !s.is_in_cooldown(now))
+            })
+            .count();
+        Some(eligible.max(1))
+    }
+    let mut cached_snap_peers = count_selectable_snap1_peers(peers).await.unwrap_or(1);
+    let mut last_peer_count_poll = Instant::now();
     let mut leafs_healed = 0u64;
     let mut roots_healed = 0u64;
     let mut logged_no_peers = 0u32;
@@ -2479,11 +3055,16 @@ async fn heal_flat_storage_wave(
             return Ok(false);
         }
 
-        // Fill up to `MAX_IN_FLIGHT_REQUESTS` concurrent peers BEFORE waiting on `task_receiver`
+        if last_peer_count_poll.elapsed() >= Duration::from_secs(1) {
+            if let Some(eligible) = count_selectable_snap1_peers(peers).await {
+                cached_snap_peers = eligible;
+            }
+            last_peer_count_poll = Instant::now();
+        }
+
+        // Fill up to `STORAGE_HEAL_MAX_IN_FLIGHT` concurrent peers BEFORE waiting on `task_receiver`
         // (checking staleness before and after peer selection, and never sleeping when `!inflight.is_empty()`).
-        while u32::try_from(inflight.len()).is_ok_and(|n| n < MAX_IN_FLIGHT_REQUESTS)
-            && !download_queue.is_empty()
-        {
+        while inflight.len() < STORAGE_HEAL_MAX_IN_FLIGHT && !download_queue.is_empty() {
             if current_unix_time() > staleness_timestamp {
                 break;
             }
@@ -2511,6 +3092,7 @@ async fn heal_flat_storage_wave(
                 download_queue.len(),
                 inflight.len(),
                 tuning.storage_batch_size,
+                cached_snap_peers,
             );
             let mut chunk = Vec::with_capacity(batch_cap.min(download_queue.len()));
             while chunk.len() < batch_cap {
@@ -2540,7 +3122,7 @@ async fn heal_flat_storage_wave(
                 bytes: tuning.response_bytes,
             };
             let tx = task_sender.clone();
-            requests_joinset.spawn(async move {
+            let abort_handle = requests_joinset.spawn(async move {
                 let _sched_guard = sched_guard;
                 let t0 = Instant::now();
                 let resp =
@@ -2549,9 +3131,40 @@ async fn heal_flat_storage_wave(
                 let rtt = t0.elapsed();
                 let _ = tx.send((resp, rtt)).await;
             });
+            task_req_ids.insert(abort_handle.id(), req_id);
         }
 
-        let _ = requests_joinset.try_join_next();
+        // Reap ALL immediately completed request tasks so batched response draining can never
+        // accumulate finished task handles in `JoinSet`, and requeue any abnormally terminated
+        // task whose `req_id` never produced a response.
+        while let Some(join_res) = requests_joinset.try_join_next_with_id() {
+            match join_res {
+                Ok((task_id, ())) => {
+                    task_req_ids.remove(&task_id);
+                }
+                Err(err) => {
+                    let task_id = err.id();
+                    if let Some(req_id) = task_req_ids.remove(&task_id)
+                        && let Some(req_entry) = inflight.remove(&req_id)
+                    {
+                        if !err.is_cancelled() {
+                            tracing::warn!(
+                                %err,
+                                req_id,
+                                "Flat storage healing request task terminated abnormally; requeuing batch"
+                            );
+                        }
+                        download_queue.extend(
+                            req_entry
+                                .requests
+                                .into_iter()
+                                .filter(|r| !evicted_accounts.contains(&r.account_hash))
+                                .map(DepthOrderedStorageReq),
+                        );
+                    }
+                }
+            }
+        }
 
         let resp_msg = match task_receiver.try_recv() {
             Ok(msg) => Some(msg),
@@ -2571,312 +3184,549 @@ async fn heal_flat_storage_wave(
             Err(TryRecvError::Disconnected) => None,
         };
 
-        let Some((trie_nodes_result, rtt)) = resp_msg else {
+        let Some(first_msg) = resp_msg else {
             continue;
         };
-        timings.wait_peer_ms = timings.wait_peer_ms.saturating_add(duration_ms(rtt));
 
-        match trie_nodes_result {
-            Ok(trie_nodes) => {
-                let Some(req_entry) = inflight.remove(&trie_nodes.id) else {
-                    continue;
-                };
-                let received = trie_nodes.nodes.len();
-                if received == 0 || received > req_entry.requests.len() {
-                    peers.snap_scheduler.record_timeout_or_empty(
-                        req_entry.peer_id,
+        // Drain up to 16 immediately-ready responses together so RLP decode, Keccak verification,
+        // subtrie scans, and overlay writes run in parallel across disjoint shards instead of
+        // serializing one response per blocking hop.
+        const MAX_DRAINED_STORAGE_HEAL_RESPS: usize = 16;
+        let mut drained = Vec::with_capacity(MAX_DRAINED_STORAGE_HEAL_RESPS);
+        drained.push(first_msg);
+        while drained.len() < MAX_DRAINED_STORAGE_HEAL_RESPS {
+            match task_receiver.try_recv() {
+                Ok(msg) => drained.push(msg),
+                Err(_) => break,
+            }
+        }
+
+        struct ReadyStorageResp {
+            req_entry: InflightStorageReq,
+            raw_nodes: Vec<Bytes>,
+            verified_bytes: u64,
+            rtt: Duration,
+        }
+
+        let mut ready_resps: Vec<ReadyStorageResp> = Vec::with_capacity(drained.len());
+        for (trie_nodes_result, rtt) in drained {
+            timings.wait_peer_ms = timings.wait_peer_ms.saturating_add(duration_ms(rtt));
+            match trie_nodes_result {
+                Ok(trie_nodes) => {
+                    let Some(req_entry) = inflight.remove(&trie_nodes.id) else {
+                        continue;
+                    };
+                    let received = trie_nodes.nodes.len();
+                    if received == 0 || received > req_entry.requests.len() {
+                        peers.snap_scheduler.record_timeout_or_empty(
+                            req_entry.peer_id,
+                            rtt,
+                            Instant::now(),
+                        );
+                        peers.peer_table.record_failure(req_entry.peer_id)?;
+                        download_queue.extend(
+                            req_entry
+                                .requests
+                                .into_iter()
+                                .filter(|r| !evicted_accounts.contains(&r.account_hash))
+                                .map(DepthOrderedStorageReq),
+                        );
+                        continue;
+                    }
+                    let verified_bytes =
+                        u64::try_from(trie_nodes.nodes.length()).unwrap_or(u64::MAX);
+                    ready_resps.push(ReadyStorageResp {
+                        req_entry,
+                        raw_nodes: trie_nodes.nodes,
+                        verified_bytes,
                         rtt,
-                        Instant::now(),
-                    );
-                    peers.peer_table.record_failure(req_entry.peer_id)?;
-                    download_queue.extend(
-                        req_entry
-                            .requests
-                            .into_iter()
-                            .filter(|r| !evicted_accounts.contains(&r.account_hash))
-                            .map(DepthOrderedStorageReq),
-                    );
-                    continue;
+                    });
                 }
-
-                let verified_bytes = u64::try_from(trie_nodes.nodes.length()).unwrap_or(u64::MAX);
-                let reqs_all = req_entry.requests;
-                let mut touched_indices: HashMap<H256, FlatStorageHashIndex> = HashMap::new();
-                for req in reqs_all.iter().take(received) {
-                    if !evicted_accounts.contains(&req.account_hash)
-                        && !touched_indices.contains_key(&req.account_hash)
-                        && let Some(idx) = hash_indices.remove(&req.account_hash)
-                    {
-                        touched_indices.insert(req.account_hash, idx);
-                    }
-                }
-                let raw_nodes = trie_nodes.nodes;
-                let reqs_for_worker: Vec<StorageHealRequest> =
-                    reqs_all.iter().take(received).cloned().collect();
-
-                // Offload RLP decode, Keccak hash verification, subtrie scans, and a single
-                // batched per-shard overlay write to guarded `spawn_blocking` so Tokio workers
-                // stay responsive, `StorageShardReaderCache` never invalidates mid-response, and
-                // cancellation cannot race a subsequent sync cycle (P1-1).
-                let out = staging
-                    .spawn_blocking_guarded(
-                        move |st| -> Result<StorageBatchApplyOutput, SyncError> {
-                            let verify_t0 = Instant::now();
-                            let mut decoded: Vec<(StorageHealRequest, Node)> =
-                                Vec::with_capacity(received);
-                            let mut valid = true;
-                            for (req, raw) in reqs_for_worker.into_iter().zip(raw_nodes.iter()) {
-                                match Node::decode(raw) {
-                                    Ok(node)
-                                        if node
-                                            .compute_hash(&NativeCrypto)
-                                            .finalize(&NativeCrypto)
-                                            == req.hash =>
-                                    {
-                                        decoded.push((req, node));
-                                    }
-                                    _ => {
-                                        valid = false;
-                                        break;
-                                    }
-                                }
-                            }
-                            let mut verify_elapsed = verify_t0.elapsed();
-                            if !valid {
-                                return Ok(StorageBatchApplyOutput {
-                                    valid: false,
-                                    touched_indices,
-                                    processed_deltas: Vec::new(),
-                                    applied_per_account: HashMap::new(),
-                                    child_reqs: Vec::new(),
-                                    applied_total: 0,
-                                    verify_elapsed,
-                                    write_elapsed: Duration::ZERO,
-                                });
-                            }
-
-                            // Sort by `(account_hash, storage_path)` for sequential `StorageShardReaderCache` reuse.
-                            decoded.sort_by(|a, b| {
-                                a.0.account_hash
-                                    .cmp(&b.0.account_hash)
-                                    .then_with(|| a.0.storage_path.cmp(&b.0.storage_path))
-                            });
-
-                            let mut stor_cache = StorageShardReaderCache::new();
-                            let mut write_batch = StorageHealWriteBatch::default();
-                            let mut processed_deltas = Vec::with_capacity(decoded.len());
-                            let mut applied_per_account: HashMap<H256, u64> = HashMap::new();
-                            let mut all_child_reqs = Vec::new();
-                            let mut applied_total = 0u64;
-                            let mut write_elapsed = Duration::ZERO;
-                            let mut prev_key: Option<(H256, Nibbles)> = None;
-
-                            for (req, node) in decoded {
-                                let acct = req.account_hash;
-                                if prev_key
-                                    .as_ref()
-                                    .is_some_and(|(pa, pp)| *pa == acct && *pp == req.storage_path)
-                                {
-                                    processed_deltas.push((acct, 0));
-                                    continue;
-                                }
-                                prev_key = Some((acct, req.storage_path.clone()));
-
-                                let before_len = all_child_reqs.len();
-                                if let Some(idx) = touched_indices.get_mut(&acct) {
-                                    let node_leafs = apply_healed_storage_node_cached(
-                                        acct,
-                                        &req.acc_path,
-                                        &req.storage_path,
-                                        &node,
-                                        st,
-                                        idx,
-                                        &mut stor_cache,
-                                        &mut write_batch,
-                                        &mut all_child_reqs,
-                                        &mut verify_elapsed,
-                                    )?;
-                                    applied_total = applied_total.saturating_add(node_leafs);
-                                    if node_leafs > 0 {
-                                        let entry = applied_per_account.entry(acct).or_insert(0);
-                                        *entry = entry.saturating_add(node_leafs);
-                                    }
-                                }
-                                let added = all_child_reqs.len().saturating_sub(before_len);
-                                processed_deltas.push((acct, added));
-                            }
-
-                            let w0 = Instant::now();
-                            st.apply_storage_heal_write_batch(&mut write_batch)?;
-                            write_elapsed = write_elapsed.saturating_add(w0.elapsed());
-
-                            Ok(StorageBatchApplyOutput {
-                                valid: true,
-                                touched_indices,
-                                processed_deltas,
-                                applied_per_account,
-                                child_reqs: all_child_reqs,
-                                applied_total,
-                                verify_elapsed,
-                                write_elapsed,
-                            })
-                        },
-                    )
-                    .await?;
-
-                for (acct, idx) in out.touched_indices {
-                    if !evicted_accounts.contains(&acct) {
-                        hash_indices.insert(acct, idx);
-                    }
-                }
-
-                timings.verify_cpu_ms = timings
-                    .verify_cpu_ms
-                    .saturating_add(duration_ms(out.verify_elapsed));
-                SNAP_TELEMETRY.record_verify_cpu(out.verify_elapsed);
-
-                if !out.valid {
-                    peers
-                        .snap_scheduler
-                        .record_invalid_proof(req_entry.peer_id, Instant::now());
-                    peers
-                        .peer_table
-                        .record_critical_failure(req_entry.peer_id)?;
-                    download_queue.extend(
-                        reqs_all
-                            .into_iter()
-                            .filter(|r| !evicted_accounts.contains(&r.account_hash))
-                            .map(DepthOrderedStorageReq),
-                    );
-                    continue;
-                }
-
-                peers.snap_scheduler.record_success(
-                    req_entry.peer_id,
-                    verified_bytes,
-                    rtt,
-                    Instant::now(),
-                );
-                SNAP_TELEMETRY.record_verified_network_bytes(verified_bytes);
-                peers.peer_table.record_success(req_entry.peer_id)?;
-                if reqs_all.len() > received {
-                    download_queue.extend(
-                        reqs_all
-                            .into_iter()
-                            .skip(received)
-                            .filter(|r| !evicted_accounts.contains(&r.account_hash))
-                            .map(DepthOrderedStorageReq),
-                    );
-                }
-
-                for (acct, node_leafs) in out.applied_per_account {
-                    if !evicted_accounts.contains(&acct) {
-                        let entry = leafs_per_account.entry(acct).or_insert(0);
-                        *entry = entry.saturating_add(node_leafs);
-                    }
-                }
-
-                let mut newly_evicted = false;
-                let mut touched_accounts: Vec<H256> = Vec::new();
-                for (acct, added) in out.processed_deltas {
-                    if evicted_accounts.contains(&acct) {
-                        continue;
-                    }
-                    if let Some(rem) = pending_per_account.get_mut(&acct) {
-                        *rem = rem.saturating_sub(1).saturating_add(added);
-                        if *rem == 0 {
-                            pending_per_account.remove(&acct);
-                            leafs_per_account.remove(&acct);
-                            hash_indices.remove(&acct);
-                            if let Some(root) = target_roots.remove(&acct) {
-                                storage_accounts.healed_accounts.remove(&acct);
-                                storage_accounts.record_verified_storage_root(acct, root);
-                                roots_healed = roots_healed.saturating_add(1);
-                            }
-                        } else {
-                            touched_accounts.push(acct);
-                        }
-                    }
-                }
-
-                for acct in touched_accounts {
-                    if evicted_accounts.contains(&acct)
-                        || no_escalate.contains(&acct)
-                        || escalated_set.contains(&acct)
-                        || !target_roots.contains_key(&acct)
-                    {
-                        continue;
-                    }
-                    let pending_nodes = pending_per_account.get(&acct).copied().unwrap_or(0);
-                    let account_leafs = leafs_per_account.get(&acct).copied().unwrap_or(0);
-                    if pending_nodes > HEAVY_STORAGE_HEAL_PENDING_THRESHOLD
-                        || account_leafs > HEAVY_STORAGE_HEAL_LEAF_THRESHOLD
-                    {
-                        evicted_accounts.insert(acct);
-                        escalated_set.insert(acct);
-                        escalated_accounts.push(acct);
-                        target_roots.remove(&acct);
-                        hash_indices.remove(&acct);
-                        pending_per_account.remove(&acct);
-                        leafs_per_account.remove(&acct);
-                        storage_accounts.healed_accounts.insert(acct);
-                        storage_accounts.incomplete_bulk_accounts.insert(acct);
-                        storage_accounts.verified_storage_roots.remove(&acct);
-                        newly_evicted = true;
-                        info!(
-                            account = %acct,
-                            pending_nodes,
-                            account_leafs,
-                            remaining_wave_contracts = target_roots.len(),
-                            "Escalating heavy storage-healing contract from GetTrieNodes to bulk GetStorageRanges"
+                Err(RequestStorageTrieNodesError {
+                    request_id,
+                    source: _err,
+                }) => {
+                    if let Some(req_entry) = inflight.remove(&request_id) {
+                        peers.snap_scheduler.record_timeout_or_empty(
+                            req_entry.peer_id,
+                            rtt,
+                            Instant::now(),
+                        );
+                        peers.peer_table.record_failure(req_entry.peer_id)?;
+                        download_queue.extend(
+                            req_entry
+                                .requests
+                                .into_iter()
+                                .filter(|r| !evicted_accounts.contains(&r.account_hash))
+                                .map(DepthOrderedStorageReq),
                         );
                     }
                 }
-
-                if newly_evicted {
-                    download_queue.retain(|DepthOrderedStorageReq(r)| {
-                        !evicted_accounts.contains(&r.account_hash)
-                    });
-                }
-
-                for child in out.child_reqs {
-                    if !evicted_accounts.contains(&child.account_hash) {
-                        download_queue.push(DepthOrderedStorageReq(child));
-                    }
-                }
-
-                leafs_healed = leafs_healed.saturating_add(out.applied_total);
-                *global_leafs_healed = global_leafs_healed.saturating_add(out.applied_total);
-                timings.storage_leafs_healed = timings
-                    .storage_leafs_healed
-                    .saturating_add(out.applied_total);
-                timings.disk_write_ms = timings
-                    .disk_write_ms
-                    .saturating_add(duration_ms(out.write_elapsed));
-                SNAP_TELEMETRY.record_disk_write(out.write_elapsed);
-                SNAP_TELEMETRY.record_persisted_slots(out.applied_total);
             }
-            Err(RequestStorageTrieNodesError {
-                request_id,
-                source: _err,
-            }) => {
-                if let Some(req_entry) = inflight.remove(&request_id) {
-                    peers.snap_scheduler.record_timeout_or_empty(
-                        req_entry.peer_id,
-                        rtt,
-                        Instant::now(),
+        }
+
+        if ready_resps.is_empty() {
+            continue;
+        }
+
+        let mut touched_indices: HashMap<H256, FlatStorageHashIndex> = HashMap::new();
+        let mut worker_inputs: Vec<(Vec<StorageHealRequest>, Vec<Bytes>)> =
+            Vec::with_capacity(ready_resps.len());
+        let mut resp_meta: Vec<(H256, Vec<StorageHealRequest>, usize, u64, Duration)> =
+            Vec::with_capacity(ready_resps.len());
+        for resp in ready_resps {
+            let received = resp.raw_nodes.len();
+            for req in resp.req_entry.requests.iter().take(received) {
+                if !evicted_accounts.contains(&req.account_hash)
+                    && !touched_indices.contains_key(&req.account_hash)
+                    && let Some(idx) = hash_indices.remove(&req.account_hash)
+                {
+                    touched_indices.insert(req.account_hash, idx);
+                }
+            }
+            let reqs_for_worker: Vec<StorageHealRequest> = resp
+                .req_entry
+                .requests
+                .iter()
+                .take(received)
+                .cloned()
+                .collect();
+            worker_inputs.push((reqs_for_worker, resp.raw_nodes));
+            resp_meta.push((
+                resp.req_entry.peer_id,
+                resp.req_entry.requests,
+                received,
+                resp.verified_bytes,
+                resp.rtt,
+            ));
+        }
+
+        // Offload parallel RLP decode, Keccak hash verification, per-shard subtrie scans, and
+        // batched overlay writes to guarded `spawn_blocking` so Tokio workers stay responsive,
+        // `StorageShardReaderCache` stays warm per shard, and cancellation cannot race a
+        // subsequent sync cycle (P1-1).
+        let out = staging
+            .spawn_blocking_guarded(
+                move |st| -> Result<StorageBatchApplyOutput, SyncError> {
+                    let verify_t0 = Instant::now();
+                    let decoded_batches: Vec<(bool, Vec<(StorageHealRequest, Node)>)> =
+                        if worker_inputs.len() >= 2 {
+                            worker_inputs
+                                .into_par_iter()
+                                .map(|(reqs_for_worker, raw_nodes)| {
+                                    let mut decoded = Vec::with_capacity(raw_nodes.len());
+                                    let mut valid = true;
+                                    for (req, raw) in
+                                        reqs_for_worker.into_iter().zip(raw_nodes.iter())
+                                    {
+                                        match Node::decode(raw) {
+                                            Ok(node)
+                                                if node
+                                                    .compute_hash(&NativeCrypto)
+                                                    .finalize(&NativeCrypto)
+                                                    == req.hash =>
+                                            {
+                                                decoded.push((req, node));
+                                            }
+                                            _ => {
+                                                valid = false;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if valid {
+                                        (true, decoded)
+                                    } else {
+                                        (false, Vec::new())
+                                    }
+                                })
+                                .collect()
+                        } else {
+                            worker_inputs
+                                .into_iter()
+                                .map(|(reqs_for_worker, raw_nodes)| {
+                                    let mut decoded = Vec::with_capacity(raw_nodes.len());
+                                    let mut valid = true;
+                                    for (req, raw) in
+                                        reqs_for_worker.into_iter().zip(raw_nodes.iter())
+                                    {
+                                        match Node::decode(raw) {
+                                            Ok(node)
+                                                if node
+                                                    .compute_hash(&NativeCrypto)
+                                                    .finalize(&NativeCrypto)
+                                                    == req.hash =>
+                                            {
+                                                decoded.push((req, node));
+                                            }
+                                            _ => {
+                                                valid = false;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if valid {
+                                        (true, decoded)
+                                    } else {
+                                        (false, Vec::new())
+                                    }
+                                })
+                                .collect()
+                        };
+                    let mut verify_elapsed = verify_t0.elapsed();
+
+                    let mut batch_valid = Vec::with_capacity(decoded_batches.len());
+                    let mut per_shard_nodes: [Vec<(StorageHealRequest, Node)>; SHARD_COUNT] =
+                        Default::default();
+                    let mut any_valid = false;
+                    for (valid, nodes) in decoded_batches {
+                        batch_valid.push(valid);
+                        if valid {
+                            any_valid = true;
+                            for item in nodes {
+                                let shard = shard_for_account(item.0.account_hash);
+                                if let Some(bucket) = per_shard_nodes.get_mut(shard) {
+                                    bucket.push(item);
+                                }
+                            }
+                        }
+                    }
+
+                    if !any_valid {
+                        return Ok(StorageBatchApplyOutput {
+                            batch_valid,
+                            touched_indices,
+                            processed_deltas: Vec::new(),
+                            applied_per_account: HashMap::new(),
+                            child_reqs: Vec::new(),
+                            applied_total: 0,
+                            verify_elapsed,
+                            write_elapsed: Duration::ZERO,
+                        });
+                    }
+
+                    let mut per_shard_indices: [HashMap<H256, FlatStorageHashIndex>; SHARD_COUNT] =
+                        Default::default();
+                    for (acct, idx) in touched_indices {
+                        let shard = shard_for_account(acct);
+                        if let Some(map) = per_shard_indices.get_mut(shard) {
+                            map.insert(acct, idx);
+                        }
+                    }
+
+                    type ShardWork = (
+                        Vec<(StorageHealRequest, Node)>,
+                        HashMap<H256, FlatStorageHashIndex>,
                     );
-                    peers.peer_table.record_failure(req_entry.peer_id)?;
-                    download_queue.extend(
-                        req_entry
-                            .requests
-                            .into_iter()
-                            .filter(|r| !evicted_accounts.contains(&r.account_hash))
-                            .map(DepthOrderedStorageReq),
+                    let mut active_shards: Vec<ShardWork> = Vec::new();
+                    let mut returned_indices: HashMap<H256, FlatStorageHashIndex> = HashMap::new();
+                    for (nodes, idxs) in per_shard_nodes.into_iter().zip(per_shard_indices) {
+                        if nodes.is_empty() {
+                            returned_indices.extend(idxs);
+                        } else {
+                            active_shards.push((nodes, idxs));
+                        }
+                    }
+
+                    // Enforce the shared aggregate reader-cache FD budget (already partitioned
+                    // against any concurrent `active_prefetch` wave!) AND live FD headroom so
+                    // foreground parallel apply never exceeds `MAX_STORAGE_PREP_CACHE_FDS` or `EMFILE`.
+                    let peak_runs = st.max_shard_runs().max(PEAK_HEALING_RUNS_PER_SHARD);
+                    let total_budget_slots = healing_reader_cache_total_slots(st);
+                    let live_free_slots = st
+                        .live_available_fd_headroom()
+                        .checked_div(peak_runs)
+                        .unwrap_or(0);
+                    let allowed_slots = foreground_cache_slots
+                        .min(total_budget_slots)
+                        .min(live_free_slots);
+                    let tight_fd_mode = allowed_slots == 0;
+                    let fd_wave_width = allowed_slots.clamp(1, SHARD_COUNT);
+
+                    type ShardApplyRes = (
+                        HashMap<H256, FlatStorageHashIndex>,
+                        Vec<(H256, usize)>,
+                        HashMap<H256, u64>,
+                        Vec<StorageHealRequest>,
+                        u64,
+                        Duration,
+                        Duration,
                     );
+                    let mut processed_deltas = Vec::new();
+                    let mut applied_per_account: HashMap<H256, u64> = HashMap::new();
+                    let mut all_child_reqs = Vec::new();
+                    let mut applied_total = 0u64;
+                    let mut write_elapsed = Duration::ZERO;
+
+                    while !active_shards.is_empty() {
+                        let take = active_shards.len().min(fd_wave_width);
+                        let chunk: Vec<ShardWork> = active_shards.drain(..take).collect();
+                        let apply_one_shard =
+                            |(mut decoded, mut shard_indices): ShardWork| -> Result<ShardApplyRes, SyncError> {
+                                if tight_fd_mode
+                                    && let Some((first_req, _)) = decoded.first()
+                                {
+                                    ensure_shard_fits_reader_cache_fd_budget(
+                                        st,
+                                        shard_for_account(first_req.account_hash),
+                                    )?;
+                                }
+                                decoded.sort_by(|a, b| {
+                                    a.0.account_hash
+                                        .cmp(&b.0.account_hash)
+                                        .then_with(|| a.0.storage_path.cmp(&b.0.storage_path))
+                                });
+                                let mut stor_cache = StorageShardReaderCache::new();
+                                let mut write_batch = StorageHealWriteBatch::default();
+                                let mut deltas = Vec::with_capacity(decoded.len());
+                                let mut applied_map: HashMap<H256, u64> = HashMap::new();
+                                let mut children = Vec::new();
+                                let mut total = 0u64;
+                                let mut v_elapsed = Duration::ZERO;
+                                let mut prev_key: Option<(H256, Nibbles)> = None;
+
+                                for (req, node) in decoded {
+                                    let acct = req.account_hash;
+                                    if prev_key.as_ref().is_some_and(|(pa, pp)| {
+                                        *pa == acct && *pp == req.storage_path
+                                    }) {
+                                        deltas.push((acct, 0));
+                                        continue;
+                                    }
+                                    prev_key = Some((acct, req.storage_path.clone()));
+
+                                    let before_len = children.len();
+                                    if let Some(idx) = shard_indices.get_mut(&acct) {
+                                        let node_leafs = apply_healed_storage_node_cached(
+                                            acct,
+                                            &req.acc_path,
+                                            &req.storage_path,
+                                            &node,
+                                            st,
+                                            idx,
+                                            &mut stor_cache,
+                                            &mut write_batch,
+                                            &mut children,
+                                            &mut v_elapsed,
+                                        )?;
+                                        total = total.saturating_add(node_leafs);
+                                        if node_leafs > 0 {
+                                            let entry = applied_map.entry(acct).or_insert(0);
+                                            *entry = entry.saturating_add(node_leafs);
+                                        }
+                                    }
+                                    let added = children.len().saturating_sub(before_len);
+                                    deltas.push((acct, added));
+                                }
+
+                                // Release cached storage readers BEFORE flushing the final write
+                                // batch so tight `RLIMIT_NOFILE` never starves overlay flushes.
+                                drop(stor_cache);
+                                let w0 = Instant::now();
+                                st.apply_storage_heal_write_batch(&mut write_batch)?;
+                                let w_elapsed = w0.elapsed();
+
+                                Ok((
+                                    shard_indices,
+                                    deltas,
+                                    applied_map,
+                                    children,
+                                    total,
+                                    v_elapsed,
+                                    w_elapsed,
+                                ))
+                            };
+
+                        let chunk_res: Vec<Result<ShardApplyRes, SyncError>> = if chunk.len() >= 2 {
+                            chunk.into_par_iter().map(apply_one_shard).collect()
+                        } else {
+                            chunk.into_iter().map(apply_one_shard).collect()
+                        };
+
+                        for res in chunk_res {
+                            let (idxs, deltas, applied_map, children, total, v_el, w_el) = res?;
+                            returned_indices.extend(idxs);
+                            processed_deltas.extend(deltas);
+                            for (acct, cnt) in applied_map {
+                                let entry = applied_per_account.entry(acct).or_insert(0);
+                                *entry = entry.saturating_add(cnt);
+                            }
+                            all_child_reqs.extend(children);
+                            applied_total = applied_total.saturating_add(total);
+                            verify_elapsed = verify_elapsed.saturating_add(v_el);
+                            write_elapsed = write_elapsed.saturating_add(w_el);
+                        }
+                    }
+
+                    Ok(StorageBatchApplyOutput {
+                        batch_valid,
+                        touched_indices: returned_indices,
+                        processed_deltas,
+                        applied_per_account,
+                        child_reqs: all_child_reqs,
+                        applied_total,
+                        verify_elapsed,
+                        write_elapsed,
+                    })
+                },
+            )
+            .await?;
+
+        for (acct, idx) in out.touched_indices {
+            if !evicted_accounts.contains(&acct) {
+                hash_indices.insert(acct, idx);
+            }
+        }
+
+        timings.verify_cpu_ms = timings
+            .verify_cpu_ms
+            .saturating_add(duration_ms(out.verify_elapsed));
+        SNAP_TELEMETRY.record_verify_cpu(out.verify_elapsed);
+
+        let mut any_valid = false;
+        for (valid, (peer_id, reqs_all, received, verified_bytes, rtt)) in
+            out.batch_valid.into_iter().zip(resp_meta)
+        {
+            if !valid {
+                peers
+                    .snap_scheduler
+                    .record_invalid_proof(peer_id, Instant::now());
+                peers.peer_table.record_critical_failure(peer_id)?;
+                download_queue.extend(
+                    reqs_all
+                        .into_iter()
+                        .filter(|r| !evicted_accounts.contains(&r.account_hash))
+                        .map(DepthOrderedStorageReq),
+                );
+                continue;
+            }
+            any_valid = true;
+            peers
+                .snap_scheduler
+                .record_success(peer_id, verified_bytes, rtt, Instant::now());
+            SNAP_TELEMETRY.record_verified_network_bytes(verified_bytes);
+            peers.peer_table.record_success(peer_id)?;
+            if reqs_all.len() > received {
+                download_queue.extend(
+                    reqs_all
+                        .into_iter()
+                        .skip(received)
+                        .filter(|r| !evicted_accounts.contains(&r.account_hash))
+                        .map(DepthOrderedStorageReq),
+                );
+            }
+        }
+        if !any_valid {
+            continue;
+        }
+
+        for (acct, node_leafs) in out.applied_per_account {
+            if node_leafs > 0 {
+                // P1-1: Any partial healing write persisted to staging must mark
+                // `FLAG_PERSISTED_STORAGE` so an interrupted mid-bulk heal can never
+                // falsely qualify for clean-empty promotion on a subsequent pivot.
+                storage_accounts.mark_persisted_storage(acct);
+            }
+            if !evicted_accounts.contains(&acct) {
+                let entry = leafs_per_account.entry(acct).or_insert(0);
+                *entry = entry.saturating_add(node_leafs);
+            }
+        }
+
+        let mut newly_evicted = false;
+        let mut touched_accounts: Vec<H256> = Vec::new();
+        for (acct, added) in out.processed_deltas {
+            if evicted_accounts.contains(&acct) {
+                continue;
+            }
+            if let Some(rem) = pending_per_account.get_mut(&acct) {
+                *rem = rem.saturating_sub(1).saturating_add(added);
+                if *rem == 0 {
+                    pending_per_account.remove(&acct);
+                    leafs_per_account.remove(&acct);
+                    hash_indices.remove(&acct);
+                    if let Some(root) = target_roots.remove(&acct) {
+                        storage_accounts.healed_accounts.remove(&acct);
+                        storage_accounts.record_verified_storage_root(acct, root);
+                        roots_healed = roots_healed.saturating_add(1);
+                    }
+                } else {
+                    touched_accounts.push(acct);
                 }
             }
         }
+
+        for acct in touched_accounts {
+            if evicted_accounts.contains(&acct)
+                || no_escalate.contains(&acct)
+                || escalated_set.contains(&acct)
+                || !target_roots.contains_key(&acct)
+            {
+                continue;
+            }
+            let pending_nodes = pending_per_account.get(&acct).copied().unwrap_or(0);
+            let account_leafs = leafs_per_account.get(&acct).copied().unwrap_or(0);
+            #[cfg(test)]
+            {
+                timings.peak_storage_pending_nodes =
+                    timings.peak_storage_pending_nodes.max(pending_nodes);
+            }
+            if should_escalate_heavy_storage_contract(
+                storage_accounts,
+                &acct,
+                pending_nodes,
+                account_leafs,
+            ) {
+                evicted_accounts.insert(acct);
+                escalated_set.insert(acct);
+                escalated_accounts.push(acct);
+                target_roots.remove(&acct);
+                hash_indices.remove(&acct);
+                pending_per_account.remove(&acct);
+                leafs_per_account.remove(&acct);
+                storage_accounts.healed_accounts.insert(acct);
+                storage_accounts.incomplete_bulk_accounts.insert(acct);
+                if storage_accounts
+                    .verified_storage_roots
+                    .try_remove(&acct)
+                    .map_err(|e| SyncError::FileSystem(format!("verified roots remove: {e}")))?
+                    .is_some()
+                {
+                    storage_accounts.mark_persisted_storage(acct);
+                }
+                storage_accounts.clear_delta_heal_eligible(&acct);
+                newly_evicted = true;
+                info!(
+                    account = %acct,
+                    pending_nodes,
+                    account_leafs,
+                    remaining_wave_contracts = target_roots.len(),
+                    "Escalating heavy storage-healing contract from GetTrieNodes to bulk GetStorageRanges"
+                );
+            }
+        }
+
+        if newly_evicted {
+            download_queue
+                .retain(|DepthOrderedStorageReq(r)| !evicted_accounts.contains(&r.account_hash));
+        }
+
+        for child in out.child_reqs {
+            if !evicted_accounts.contains(&child.account_hash) {
+                download_queue.push(DepthOrderedStorageReq(child));
+            }
+        }
+
+        leafs_healed = leafs_healed.saturating_add(out.applied_total);
+        *global_leafs_healed = global_leafs_healed.saturating_add(out.applied_total);
+        timings.storage_leafs_healed = timings
+            .storage_leafs_healed
+            .saturating_add(out.applied_total);
+        timings.disk_write_ms = timings
+            .disk_write_ms
+            .saturating_add(duration_ms(out.write_elapsed));
+        SNAP_TELEMETRY.record_disk_write(out.write_elapsed);
+        SNAP_TELEMETRY.record_persisted_slots(out.applied_total);
     }
 }
 
@@ -2928,6 +3778,9 @@ fn apply_healed_storage_node(
         pending_reqs,
         &mut verify_elapsed,
     )?;
+    // Release cached storage readers BEFORE flushing the final write batch so tight
+    // `RLIMIT_NOFILE` never starves overlay flushes.
+    drop(stor_cache);
     let w0 = Instant::now();
     staging.apply_storage_heal_write_batch(&mut write_batch)?;
     timings.verify_cpu_ms += verify_elapsed.as_millis() as u64;
@@ -3270,17 +4123,19 @@ mod tests {
 
     #[test]
     fn storage_heal_batch_cap_fans_out_across_peers_instead_of_single_peer_stall() {
-        // A 64-contract wave spreads across peers (min 4 nodes each), not 1 peer (64 nodes).
-        assert_eq!(storage_heal_batch_cap(64, 0, 300), 4);
-        // A 256-contract wave spreads evenly across 32 fanout peers (8 nodes each).
-        assert_eq!(storage_heal_batch_cap(256, 0, 300), 8);
-        assert_eq!(storage_heal_batch_cap(240, 1, 300), 8);
-        // Once all 32 fanout peers are already in flight, use full peer batch cap.
-        assert_eq!(storage_heal_batch_cap(256, 32, 300), 300);
+        // A 64-contract wave spreads across a large peer pool (min 4 nodes each), not 1 peer.
+        assert_eq!(storage_heal_batch_cap(64, 0, 300, 100), 4);
+        // A 512-contract wave spreads evenly across 64 fanout peers (8 nodes each).
+        assert_eq!(storage_heal_batch_cap(512, 0, 300, 100), 8);
+        assert_eq!(storage_heal_batch_cap(496, 2, 300, 100), 8);
+        // On a 1-peer setup, pack full batches instead of tripping per-peer rate limits with tiny chunks.
+        assert_eq!(storage_heal_batch_cap(256, 0, 300, 1), 300);
+        // Once all 64 fanout peers are already in flight, use full peer batch cap.
+        assert_eq!(storage_heal_batch_cap(256, 64, 300, 100), 300);
         // Very large queues saturate peer batch cap immediately.
-        assert_eq!(storage_heal_batch_cap(10_000, 0, 300), 300);
+        assert_eq!(storage_heal_batch_cap(20_000, 0, 300, 100), 300);
         // Tiny peer caps are always respected.
-        assert_eq!(storage_heal_batch_cap(64, 0, 2), 2);
+        assert_eq!(storage_heal_batch_cap(64, 0, 2, 100), 2);
     }
 
     #[test]
@@ -3297,6 +4152,7 @@ mod tests {
             stor_caches: vec![StorageShardReaderCache::new()],
             stale: false,
             prep_budget_hit: true,
+            rejected_slot: None,
         };
 
         let mut resolved_group = vec![Vec::new()];
@@ -3329,5 +4185,76 @@ mod tests {
         assert!(resolved_group[0].is_empty());
         // Mid-build aborted heavy contract was moved to `deferred_heavy_group[0]`, NOT re-popped first.
         assert_eq!(deferred_heavy_group[0], vec![(heavy_c, root)]);
+    }
+
+    #[test]
+    fn partition_healing_cache_slots_strictly_respects_aggregate_budget() {
+        // Zero total slots MUST preserve `(0, 0)` (never round up to 1!).
+        for want in 0..=20 {
+            assert_eq!(partition_healing_cache_slots(0, want), (0, 0));
+        }
+        for total in 1..=32 {
+            for want in 0..=20 {
+                let (prefetch, fg) = partition_healing_cache_slots(total, want);
+                assert!((1..=SHARD_COUNT).contains(&fg));
+                assert!(prefetch <= want && prefetch <= SHARD_COUNT);
+                assert!(
+                    prefetch.saturating_add(fg) <= total,
+                    "total={total} want={want} -> prefetch={prefetch} fg={fg} exceeded total"
+                );
+            }
+        }
+        // High-ulimit 17-slot budget splits 8 prefetch + 9 foreground = 17.
+        assert_eq!(partition_healing_cache_slots(17, 16), (8, 9));
+        // Without prefetch, foreground gets up to all 16 shards.
+        assert_eq!(partition_healing_cache_slots(17, 0), (0, 16));
+        // Minimal 1-slot budget disables prefetch and reserves 1 foreground cache.
+        assert_eq!(partition_healing_cache_slots(1, 8), (0, 1));
+    }
+
+    #[test]
+    fn storage_prep_wave_plan_gives_full_parallel_nibbles_to_heavy_contracts() {
+        // Heavy drain mode (`use_parallel_heavy = true`) MUST serialize outer shards to 1 so
+        // every mega-contract gets the full parallel nibble fan-out instead of dividing by
+        // active shards down to 1!
+        assert_eq!(
+            storage_prep_wave_plan(true, false, 16, 16, 17, MAX_STORAGE_HEAL_FG_INDEX_BYTES),
+            (1, 16)
+        );
+        assert_eq!(
+            storage_prep_wave_plan(true, false, 16, 32, 12, MAX_STORAGE_HEAL_FG_INDEX_BYTES),
+            (1, 12)
+        );
+        assert_eq!(
+            storage_prep_wave_plan(true, false, 10, 16, 16, MAX_STORAGE_HEAL_FG_INDEX_BYTES),
+            (1, 16)
+        );
+        // Tight FD mode keeps single-threaded nibble scan and outer width 1.
+        assert_eq!(
+            storage_prep_wave_plan(true, true, 1, 16, 0, MAX_STORAGE_HEAL_FG_INDEX_BYTES),
+            (1, 1)
+        );
+        // Regular (non-heavy) prep caps outer concurrency by `(remaining_budget / 32 MiB) - 1`
+        // (min 1) so concurrent dense-index builds cannot overshoot the aggregate ceiling while
+        // leaving 32 MiB slack for tiny retained contracts.
+        assert_eq!(
+            storage_prep_wave_plan(false, false, 16, 16, 17, MAX_STORAGE_HEAL_FG_INDEX_BYTES),
+            (4, 1)
+        );
+        assert_eq!(
+            storage_prep_wave_plan(
+                false,
+                false,
+                16,
+                16,
+                17,
+                MAX_STORAGE_HEAL_PREFETCH_INDEX_BYTES
+            ),
+            (2, 1)
+        );
+        assert_eq!(
+            storage_prep_wave_plan(false, false, 8, 16, 8, 10 * 1024 * 1024),
+            (1, 1)
+        );
     }
 }

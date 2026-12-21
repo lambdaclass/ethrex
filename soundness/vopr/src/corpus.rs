@@ -39,7 +39,7 @@ use secp256k1::{SECP256K1, SecretKey};
 use crate::rng::VoprRng;
 
 /// Distinct classes of invalid block mutations delivered by the Chaos CL.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum InvalidMutation {
     CorruptStateRoot,
     CorruptReceiptsRoot,

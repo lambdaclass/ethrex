@@ -13,7 +13,7 @@ use crate::{
     peer_table::{PeerTable, PeerTableServerProtocol as _},
     rlpx::{
         Message,
-        connection::handshake,
+        connection::{codec::AwaitedResponses, handshake},
         error::PeerConnectionError,
         eth::{
             block_access_lists::{BlockAccessLists, GetBlockAccessLists},
@@ -164,12 +164,14 @@ pub trait PeerConnectionServerProtocol: Send + Sync {
         &self,
         message: Message,
         permit: OwnedSemaphorePermit,
+        response_budget: Option<Arc<OwnedSemaphorePermit>>,
     ) -> Result<(), ActorError>;
     fn outgoing_message(&self, message: Message) -> Result<(), ActorError>;
     fn outgoing_request(
         &self,
         message: Message,
         sender: Arc<oneshot::Sender<Message>>,
+        cancelled: Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<(), ActorError>;
     fn request_timeout(&self, id: u64) -> Result<(), ActorError>;
     fn send_ping(&self) -> Result<(), ActorError>;
@@ -198,6 +200,7 @@ impl spawned_concurrency::message::Message for L2Message {
 #[derive(Clone, Debug)]
 pub struct PeerConnection {
     handle: ActorRef<PeerConnectionServer>,
+    awaited_responses: Arc<std::sync::Mutex<AwaitedResponses>>,
 }
 
 /// Identifies one RLPx connection. A node can have more than one connection at a time
@@ -225,6 +228,7 @@ impl PeerConnection {
         stream: TcpStream,
         admission_permit: tokio::sync::OwnedSemaphorePermit,
     ) -> PeerConnection {
+        let awaited_responses = Arc::new(std::sync::Mutex::new(AwaitedResponses::default()));
         let state = ConnectionState::Receiver(Receiver {
             context,
             peer_addr,
@@ -232,10 +236,12 @@ impl PeerConnection {
         });
         let connection = PeerConnectionServer {
             state,
+            awaited_responses: Arc::clone(&awaited_responses),
             _admission_permit: Some(admission_permit),
         };
         Self {
             handle: connection.start(),
+            awaited_responses,
         }
     }
 
@@ -248,16 +254,19 @@ impl PeerConnection {
         node: &Node,
         permit: Option<tokio::sync::OwnedSemaphorePermit>,
     ) -> PeerConnection {
+        let awaited_responses = Arc::new(std::sync::Mutex::new(AwaitedResponses::default()));
         let state = ConnectionState::Initiator(Initiator {
             context,
             node: node.clone(),
         });
         let connection = PeerConnectionServer {
             state,
+            awaited_responses: Arc::clone(&awaited_responses),
             _admission_permit: permit,
         };
         Self {
             handle: connection.start(),
+            awaited_responses,
         }
     }
 
@@ -286,14 +295,39 @@ impl PeerConnection {
         message: Message,
         timeout: Duration,
     ) -> Result<Message, PeerConnectionError> {
+        self.outgoing_request_with_budget(message, timeout, None)
+            .await
+    }
+
+    /// Sends a request while tying an optional caller response-budget permit (`Arc<OwnedSemaphorePermit>`)
+    /// into [`AwaitedResponses`] so any frame whose decode starts before caller cancellation/timeout
+    /// retains the budget permit through `Message::decode`, mailbox queuing, and `handle_incoming_message`
+    /// drop/handoff (P1-2).
+    #[allow(clippy::expect_used)]
+    pub(crate) async fn outgoing_request_with_budget(
+        &mut self,
+        message: Message,
+        timeout: Duration,
+        response_budget: Option<Arc<OwnedSemaphorePermit>>,
+    ) -> Result<Message, PeerConnectionError> {
         struct CancelGuard {
             handle: ActorRef<PeerConnectionServer>,
+            awaited_responses: Arc<std::sync::Mutex<AwaitedResponses>>,
+            cancelled: Arc<std::sync::atomic::AtomicBool>,
             id: u64,
             armed: bool,
         }
         impl Drop for CancelGuard {
             fn drop(&mut self) {
                 if self.armed {
+                    // P1-2 + P2-2: Synchronously flag the outbound item as cancelled AND mark `id`
+                    // cancelled in the shared codec state BEFORE dropping so queued requests are
+                    // never encoded/reactivated and late frames are dropped unread!
+                    self.cancelled
+                        .store(true, std::sync::atomic::Ordering::Release);
+                    if let Ok(mut awaited) = self.awaited_responses.lock() {
+                        awaited.cancel(self.id);
+                    }
                     let _ = self.handle.request_timeout(self.id);
                 }
             }
@@ -302,17 +336,25 @@ impl PeerConnection {
         let id = message
             .request_id()
             .expect("Cannot wait on request without id");
-        let (oneshot_tx, oneshot_rx) = oneshot::channel::<Message>();
-
-        self.handle
-            .outgoing_request(message, Arc::new(oneshot_tx))
-            .map_err(|err| PeerConnectionError::InternalError(err.to_string()))?;
-
+        let expected_kind = message.expected_response_kind();
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        if let Some(budget) = response_budget
+            && let Ok(mut awaited) = self.awaited_responses.lock()
+        {
+            awaited.register_budget(id, expected_kind, budget);
+        }
         let mut cancel_guard = CancelGuard {
             handle: self.handle.clone(),
+            awaited_responses: Arc::clone(&self.awaited_responses),
+            cancelled: Arc::clone(&cancelled),
             id,
             armed: true,
         };
+        let (oneshot_tx, oneshot_rx) = oneshot::channel::<Message>();
+
+        self.handle
+            .outgoing_request(message, Arc::new(oneshot_tx), Arc::clone(&cancelled))
+            .map_err(|err| PeerConnectionError::InternalError(err.to_string()))?;
 
         // Wait for the response or timeout. This blocks the calling task (and not the ConnectionServer task)
         match tokio::time::timeout(timeout, oneshot_rx).await {
@@ -321,10 +363,20 @@ impl PeerConnection {
                 Ok(response)
             }
             Ok(Err(error)) => {
+                cancelled.store(true, std::sync::atomic::Ordering::Release);
+                if let Ok(mut awaited) = self.awaited_responses.lock() {
+                    awaited.cancel(id);
+                }
                 cancel_guard.armed = false;
                 Err(PeerConnectionError::RecvError(error.to_string()))
             }
             Err(_timeout) => {
+                // P1-1 + P2-2: Synchronously flag the queued outbound item cancelled AND mark `id`
+                // cancelled in the shared codec state BEFORE returning `Timeout`!
+                cancelled.store(true, std::sync::atomic::Ordering::Release);
+                if let Ok(mut awaited) = self.awaited_responses.lock() {
+                    awaited.cancel(id);
+                }
                 cancel_guard.armed = false;
                 // Notify timeout on request id
                 self.handle
@@ -342,12 +394,15 @@ impl PeerConnection {
     /// A handle whose actor never completes a handshake. Enough for the peer
     /// table to register and rank the peer, never for sending it anything.
     pub(crate) fn unestablished() -> PeerConnection {
+        let awaited_responses = Arc::new(std::sync::Mutex::new(AwaitedResponses::default()));
         let connection = PeerConnectionServer {
             state: ConnectionState::HandshakeFailed,
+            awaited_responses: Arc::clone(&awaited_responses),
             _admission_permit: None,
         };
         Self {
             handle: connection.start(),
+            awaited_responses,
         }
     }
 
@@ -355,12 +410,15 @@ impl PeerConnection {
     /// TCP handshake) so tests can exercise actor handlers, on-demand flush timers, and
     /// disconnect teardown directly.
     pub(crate) fn start_established_for_test(state: Established) -> PeerConnection {
+        let awaited_responses = Arc::clone(&state.awaited_responses);
         let connection = PeerConnectionServer {
             state: ConnectionState::Established(Box::new(state)),
+            awaited_responses: Arc::clone(&awaited_responses),
             _admission_permit: None,
         };
         Self {
             handle: connection.start(),
+            awaited_responses,
         }
     }
 
@@ -369,7 +427,7 @@ impl PeerConnection {
         message: Message,
         permit: OwnedSemaphorePermit,
     ) -> Result<(), ActorError> {
-        self.handle.incoming_message(message, permit)
+        self.handle.incoming_message(message, permit, None)
     }
 
     pub(crate) fn flush_pending_tx_requests_for_test(
@@ -453,6 +511,10 @@ pub(crate) struct OutboundItem {
     /// orderly teardown so the actor waits briefly for the wire write before cancelling
     /// `connection_closed`.
     pub(crate) flushed_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    /// Set by `PeerConnection::outgoing_request_with_budget` when a caller cancels or times out
+    /// before the writer task encodes this item so abandoned requests are never encoded or
+    /// reactivated in `AwaitedResponses` (P2-2).
+    pub(crate) cancelled: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 #[derive(Debug)]
@@ -466,6 +528,9 @@ pub struct Established {
     /// Set by the writer task when it exits because a single send exceeded `OUTBOUND_SEND_TIMEOUT`
     /// (a wedged peer), so `send` can surface `OutboundSendTimeout` once the bounded queue closes.
     pub(crate) outbound_writer_timed_out: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Shared with `RLPxCodec` and `PeerConnection` so cancelled/timed-out request IDs are
+    /// dropped unread at the codec boundary before decompression (P1-2).
+    pub(crate) awaited_responses: Arc<std::sync::Mutex<AwaitedResponses>>,
     /// Shared node-wide FIFO limiter and shutdown drainer bounding concurrent snap serving
     /// blocking jobs across all inbound and outbound connections.
     pub(crate) snap_serving_limiter: SnapServingLimiter,
@@ -699,6 +764,7 @@ pub enum ConnectionState {
 #[derive(Debug)]
 pub struct PeerConnectionServer {
     state: ConnectionState,
+    awaited_responses: Arc<std::sync::Mutex<AwaitedResponses>>,
     /// Inbound connections hold a permit for the actor's lifetime. During snap
     /// bootstrap an outbound dial holds a separate permit only through startup.
     _admission_permit: Option<tokio::sync::OwnedSemaphorePermit>,
@@ -735,7 +801,12 @@ impl PeerConnectionServer {
         // target). On timeout the handshake future is dropped, closing the socket.
         let handshake_result = match tokio::time::timeout(
             HANDSHAKE_TIMEOUT,
-            handshake::perform(state, eth_version.clone(), snap_version.clone()),
+            handshake::perform(
+                state,
+                eth_version.clone(),
+                snap_version.clone(),
+                Arc::clone(&self.awaited_responses),
+            ),
         )
         .await
         {
@@ -878,6 +949,7 @@ impl PeerConnectionServer {
         let peer_connection_server_protocol::IncomingMessage {
             message,
             permit: _permit,
+            response_budget: _response_budget,
         } = msg;
         if let ConnectionState::Established(ref mut established_state) = self.state {
             trace!(
@@ -931,7 +1003,9 @@ impl PeerConnectionServer {
                 debug!("Could not obtain sender channel: Arc has multiple references");
                 return;
             };
-            let result = handle_outgoing_request(established_state, msg.message, sender).await;
+            let result =
+                handle_outgoing_request(established_state, msg.message, sender, msg.cancelled)
+                    .await;
             Self::process_cast_error(&self.state, result, ctx);
         } else {
             debug!("Connection not yet established");
@@ -945,6 +1019,9 @@ impl PeerConnectionServer {
         _ctx: &Context<Self>,
     ) {
         if let ConnectionState::Established(ref mut established_state) = self.state {
+            if let Ok(mut awaited) = established_state.awaited_responses.lock() {
+                awaited.cancel(msg.id);
+            }
             // Discard the request from current requests
             if let Some((msg_type, _)) = established_state.current_requests.remove(&msg.id) {
                 debug!(
@@ -1296,6 +1373,7 @@ where
 
     let mut connection = PeerConnection {
         handle: ctx.actor_ref(),
+        awaited_responses: Arc::clone(&state.awaited_responses),
     };
 
     let negotiated_capabilities: Vec<Capability> = state
@@ -1390,6 +1468,7 @@ where
         stream,
         Some(peer_socket),
         incoming_permits,
+        Arc::clone(&state.awaited_responses),
         connection_closed,
         move || listener.stop(),
     );
@@ -1741,8 +1820,23 @@ async fn send_with_ack(
     message: Message,
     flushed_tx: Option<tokio::sync::oneshot::Sender<()>>,
 ) -> Result<(), PeerConnectionError> {
+    send_with_options(state, message, flushed_tx, None).await
+}
+
+async fn send_with_options(
+    state: &mut Established,
+    message: Message,
+    flushed_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    cancelled: Option<Arc<std::sync::atomic::AtomicBool>>,
+) -> Result<(), PeerConnectionError> {
     if state.connection_closed.is_cancelled() {
         return Err(PeerConnectionError::Disconnected);
+    }
+    if cancelled
+        .as_ref()
+        .is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire))
+    {
+        return Ok(());
     }
     #[cfg(feature = "metrics")]
     {
@@ -1756,6 +1850,7 @@ async fn send_with_ack(
     match state.outbound_tx.try_send(OutboundItem {
         message,
         flushed_tx,
+        cancelled,
     }) {
         Ok(()) => Ok(()),
         Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
@@ -1797,6 +1892,7 @@ fn build_bounded_incoming_stream<S, F>(
     stream: S,
     peer_socket: Option<Arc<TcpStream>>,
     incoming_permits: Arc<Semaphore>,
+    awaited_responses: Arc<std::sync::Mutex<AwaitedResponses>>,
     connection_closed: CancellationToken,
     on_close: F,
 ) -> impl Stream<Item = peer_connection_server_protocol::IncomingMessage> + Send + 'static
@@ -1809,10 +1905,16 @@ where
             stream,
             peer_socket,
             incoming_permits,
+            awaited_responses,
             connection_closed,
             on_close,
         ),
-        |(mut stream, peer_socket, permits, closed, on_close)| async move {
+        |(mut stream, peer_socket, permits, awaited, closed, on_close)| async move {
+            let release_budgets = |awaited: &Arc<std::sync::Mutex<AwaitedResponses>>| {
+                if let Ok(mut guard) = awaited.lock() {
+                    guard.clear_budgets();
+                }
+            };
             // Acquire one of the `MAX_BUFFERED_INCOMING_MESSAGES` permits BEFORE polling
             // `stream.next()` so a saturated connection never decodes or buffers an extra
             // frame beyond the limit, while still watching `peer_socket` for `READ_CLOSED`
@@ -1823,10 +1925,16 @@ where
                     if sock_poll_backoff {
                         tokio::select! {
                             biased;
-                            _ = closed.cancelled() => return None,
+                            _ = closed.cancelled() => {
+                                release_budgets(&awaited);
+                                return None;
+                            }
                             acquired = Arc::clone(&permits).acquire_owned() => match acquired {
                                 Ok(p) => break p,
-                                Err(_) => return None,
+                                Err(_) => {
+                                    release_budgets(&awaited);
+                                    return None;
+                                }
                             },
                             _ = tokio::time::sleep(Duration::from_millis(25)) => {
                                 sock_poll_backoff = false;
@@ -1836,10 +1944,16 @@ where
                     }
                     tokio::select! {
                         biased;
-                        _ = closed.cancelled() => return None,
+                        _ = closed.cancelled() => {
+                            release_budgets(&awaited);
+                            return None;
+                        }
                         acquired = Arc::clone(&permits).acquire_owned() => match acquired {
                             Ok(p) => break p,
-                            Err(_) => return None,
+                            Err(_) => {
+                                release_budgets(&awaited);
+                                return None;
+                            }
                         },
                         ready = sock.ready(
                             tokio::io::Interest::READABLE | tokio::io::Interest::ERROR,
@@ -1847,6 +1961,7 @@ where
                             match ready {
                                 Ok(r) if r.is_read_closed() || r.is_error() => {
                                     debug!("Peer socket closed while inbound mailbox was full; cancelling connection");
+                                    release_budgets(&awaited);
                                     closed.cancel();
                                     on_close();
                                     return None;
@@ -1858,6 +1973,7 @@ where
                                     sock_poll_backoff = true;
                                 }
                                 Err(_) => {
+                                    release_budgets(&awaited);
                                     closed.cancel();
                                     on_close();
                                     return None;
@@ -1868,34 +1984,54 @@ where
                 } else {
                     tokio::select! {
                         biased;
-                        _ = closed.cancelled() => return None,
+                        _ = closed.cancelled() => {
+                            release_budgets(&awaited);
+                            return None;
+                        }
                         acquired = Arc::clone(&permits).acquire_owned() => match acquired {
                             Ok(p) => break p,
-                            Err(_) => return None,
+                            Err(_) => {
+                                release_budgets(&awaited);
+                                return None;
+                            }
                         },
                     }
                 }
             };
             let next_item = tokio::select! {
                 biased;
-                _ = closed.cancelled() => return None,
+                _ = closed.cancelled() => {
+                    release_budgets(&awaited);
+                    return None;
+                }
                 item = stream.next() => item,
             };
             match next_item {
-                Some(Ok(msg)) => Some((
-                    peer_connection_server_protocol::IncomingMessage {
-                        message: msg,
-                        permit,
-                    },
-                    (stream, peer_socket, permits, closed, on_close),
-                )),
+                Some(Ok(msg)) => {
+                    let response_budget = msg.request_id().and_then(|id| {
+                        awaited
+                            .lock()
+                            .ok()
+                            .and_then(|mut guard| guard.take_decoded_budget(id))
+                    });
+                    Some((
+                        peer_connection_server_protocol::IncomingMessage {
+                            message: msg,
+                            permit,
+                            response_budget,
+                        },
+                        (stream, peer_socket, permits, awaited, closed, on_close),
+                    ))
+                }
                 Some(Err(e)) => {
                     debug!(error=?e, "Error receiving RLPx message; closing connection");
+                    release_budgets(&awaited);
                     closed.cancel();
                     on_close();
                     None
                 }
                 None => {
+                    release_budgets(&awaited);
                     closed.cancel();
                     on_close();
                     None
@@ -1949,7 +2085,14 @@ where
             let OutboundItem {
                 message,
                 flushed_tx,
+                cancelled,
             } = item;
+            if cancelled
+                .as_ref()
+                .is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire))
+            {
+                continue;
+            }
             let send_result = tokio::select! {
                 biased;
                 _ = connection_closed.cancelled() => {
@@ -3673,7 +3816,11 @@ async fn handle_outgoing_request(
     state: &mut Established,
     message: Message,
     sender: oneshot::Sender<Message>,
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<(), PeerConnectionError> {
+    if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+        return Ok(());
+    }
     // Insert the request in the request map if it supports a request id.
     message.request_id().and_then(|id| {
         state
@@ -3685,7 +3832,7 @@ async fn handle_outgoing_request(
         %message,
         "Sending request"
     );
-    send(state, message).await?;
+    send_with_options(state, message, None, Some(cancelled)).await?;
     Ok(())
 }
 
@@ -4403,6 +4550,7 @@ mod tx_announcement_tests {
             signer,
             outbound_tx,
             outbound_writer_timed_out: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            awaited_responses: Arc::new(std::sync::Mutex::new(AwaitedResponses::default())),
             snap_serving_limiter: SnapServingLimiter::new(2),
             eth_serving_limiter: BlockingServingLimiter::new(2),
             cells_serving_limiter: BlockingServingLimiter::new(1),
@@ -5127,6 +5275,7 @@ mod tx_announcement_tests {
             fake_stream,
             Some(Arc::clone(&server)),
             permits,
+            Arc::new(std::sync::Mutex::new(AwaitedResponses::default())),
             closed.clone(),
             move || on_close_flag.store(true, std::sync::atomic::Ordering::SeqCst),
         ));
@@ -5181,6 +5330,7 @@ mod tx_announcement_tests {
                 nodes: vec![],
             }),
             flushed_tx: None,
+            cancelled: None,
         });
 
         tokio::time::timeout(Duration::from_secs(2), async {
@@ -5263,6 +5413,7 @@ mod tx_announcement_tests {
                 nodes: vec![],
             }),
             flushed_tx: None,
+            cancelled: None,
         })
         .expect("enqueue reply");
         tokio::time::timeout(Duration::from_secs(2), flush_entered.notified())
@@ -5338,6 +5489,7 @@ mod tx_announcement_tests {
             source,
             None,
             Arc::clone(&permits),
+            Arc::new(std::sync::Mutex::new(AwaitedResponses::default())),
             closed.clone(),
             || {},
         ));
@@ -5376,6 +5528,115 @@ mod tx_announcement_tests {
             MAX_BUFFERED_INCOMING_MESSAGES + 1
         );
         closed.cancel();
+    }
+
+    #[tokio::test]
+    async fn outgoing_request_timeout_synchronously_cancels_awaited_and_releases_budget() {
+        // On Tokio's single-threaded test runtime, immediately after `outgoing_request_with_budget`
+        // returns `Err(Timeout)` the actor has NOT yet been polled to process the queued
+        // `request_timeout` cast — proving P1-1 + P1-2: timeout MUST synchronously mark `id`
+        // cancelled in `awaited_responses` and drop its budget hold BEFORE returning!
+        let (state, _outbound) = session(68);
+        let mut conn = PeerConnection::start_established_for_test(state);
+        let sem = Arc::new(Semaphore::new(8));
+        let budget = Arc::new(Arc::clone(&sem).try_acquire_many_owned(4).expect("acquire"));
+        assert_eq!(sem.available_permits(), 4);
+
+        let req = Message::GetStorageRanges(crate::rlpx::snap::GetStorageRanges {
+            id: 4242,
+            root_hash: H256::zero(),
+            account_hashes: vec![H256::repeat_byte(1)],
+            starting_hash: H256::zero(),
+            limit_hash: H256::repeat_byte(0xff),
+            response_bytes: 64 * 1024,
+        });
+        let res = conn
+            .outgoing_request_with_budget(req, Duration::from_millis(15), Some(Arc::clone(&budget)))
+            .await;
+        assert!(
+            matches!(res, Err(PeerConnectionError::Timeout)),
+            "expected Timeout, got {res:?}"
+        );
+        // Dropping the caller's own Arc must immediately return all permits (without yielding to
+        // the actor!) because `awaited_responses` already dropped its clone synchronously!
+        drop(budget);
+        assert_eq!(
+            sem.available_permits(),
+            8,
+            "timeout must synchronously release awaited_responses budget clone"
+        );
+        // Late `insert(4242)` from an async outbound encoder must remain suppressed because
+        // `4242` is already synchronously recorded in `cancelled_ids`.
+        conn.awaited_responses
+            .lock()
+            .expect("lock awaited")
+            .insert(4242);
+        let extra = Arc::new(Arc::clone(&sem).try_acquire_many_owned(2).expect("acquire"));
+        conn.awaited_responses
+            .lock()
+            .expect("lock awaited")
+            .register_budget(
+                4242,
+                Some(crate::rlpx::message::ExpectedResponseKind::StorageRanges),
+                Arc::clone(&extra),
+            );
+        drop(extra);
+        assert_eq!(
+            sem.available_permits(),
+            8,
+            "cancelled id must not retain newly registered budget"
+        );
+    }
+
+    #[tokio::test]
+    async fn abandoned_cancelled_outbound_item_is_skipped_without_encoding() {
+        let written = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let written_sink = Arc::clone(&written);
+        let sink = Box::pin(futures::sink::unfold(
+            written_sink,
+            |acc, msg: Message| async move {
+                acc.lock().expect("lock").push(format!("{msg}"));
+                Ok::<_, std::io::Error>(acc)
+            },
+        ));
+        let closed = CancellationToken::new();
+        let (tx, _timed_out) = spawn_outbound_writer(sink, closed.clone());
+
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        tx.try_send(OutboundItem {
+            message: Message::GetStorageRanges(crate::rlpx::snap::GetStorageRanges {
+                id: 9191,
+                root_hash: H256::zero(),
+                account_hashes: vec![H256::repeat_byte(1)],
+                starting_hash: H256::zero(),
+                limit_hash: H256::repeat_byte(0xff),
+                response_bytes: 64 * 1024,
+            }),
+            flushed_tx: None,
+            cancelled: Some(cancelled),
+        })
+        .expect("enqueue cancelled request");
+
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        tx.try_send(OutboundItem {
+            message: Message::Ping(PingMessage {}),
+            flushed_tx: Some(ack_tx),
+            cancelled: None,
+        })
+        .expect("enqueue live ping");
+        tokio::time::timeout(Duration::from_secs(2), ack_rx)
+            .await
+            .expect("ping flushed")
+            .expect("ack received");
+        closed.cancel();
+
+        let frames = written.lock().expect("lock");
+        assert_eq!(
+            frames.len(),
+            1,
+            "cancelled outbound request must be skipped without encoding or sending"
+        );
+        assert!(frames[0].contains("Ping"));
     }
 
     #[tokio::test]

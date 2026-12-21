@@ -1,0 +1,75 @@
+{
+  "schema_version": 1,
+  "description": "Clean convergence regression: competing build_payload + reorg + 2-frame partial-WAL reboot (50% keeps 1/2 frames) + stateless witness parity",
+  "seed": 35350590691584,
+  "original_steps": 7,
+  "original_action_count": 7,
+  "original_fault_count": 2,
+  "minimized_action_count": 7,
+  "minimized_fault_count": 2,
+  "planted_bug": null,
+  "expected_violation": null,
+  "expected_run_digest": "0x6dd4c1a2df448361fd3a39948ee696b15a36e38937bdb088b2a4527e028bdc36",
+  "expected_final_height": 6,
+  "config": {
+    "seed": 35350590691584,
+    "honest_nodes": 3,
+    "byzantine_peers": 1,
+    "max_reorg_depth": 6,
+    "payload_cadence": 1,
+    "reorg_prob_pct": 25,
+    "invalid_block_prob_pct": 20,
+    "missed_slot_prob_pct": 10,
+    "partition_prob_pct": 15,
+    "reorder_delay_prob_pct": 20,
+    "crash_prob_pct": 20,
+    "volatile_drop_all_prob_pct": 50,
+    "byzantine_attack_prob_pct": 25,
+    "l2_l1_reorg_prob_pct": 25,
+    "l2_gas_spike_prob_pct": 20,
+    "l2_stale_rpc_prob_pct": 25,
+    "l2_tx_drop_prob_pct": 20
+  },
+  "actions": [
+    {
+      "ExtendCanonical": {
+        "count": 2,
+        "slot_skip_seconds": 0
+      }
+    },
+    {
+      "BuildCompetingPayloadsAndProve": {
+        "builder_node": 0
+      }
+    },
+    {
+      "FlushStorage": {
+        "node_id": 0
+      }
+    },
+    {
+      "Reorg": {
+        "depth": 2,
+        "extra_blocks": 1
+      }
+    },
+    {
+      "ExtendCanonical": {
+        "count": 1,
+        "slot_skip_seconds": 0
+      }
+    },
+    {
+      "PowerCutReboot": {
+        "node_id": 0,
+        "drop_all_unsynced": false,
+        "keep_prefix_pct": 50
+      }
+    },
+    {
+      "BuildCompetingPayloadsAndProve": {
+        "builder_node": 0
+      }
+    }
+  ]
+}

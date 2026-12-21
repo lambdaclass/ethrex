@@ -183,11 +183,12 @@ pub(crate) enum ReadLane {
 #[cfg(feature = "rocksdb-io-uring")]
 fn run_batched_read<R: Send>(
     keys: usize,
+    use_async_io: bool,
     lane: ReadLane,
     batched: impl FnOnce() -> R + Send + Copy,
     point_reads: impl FnOnce() -> R,
 ) -> R {
-    match batched_read_route(keys) {
+    match batched_read_route_for(keys, use_async_io) {
         BatchedReadRoute::Inline => {
             #[cfg(test)]
             batched_reads::record_read_route(batched_reads::ObservedRoute::Inline(lane));
@@ -225,6 +226,19 @@ enum BatchedReadRoute {
 }
 
 #[cfg(feature = "rocksdb-io-uring")]
+fn batched_read_route_for(keys: usize, use_async_io: bool) -> BatchedReadRoute {
+    // Archival sidecar under EthrexDB (`use_async_io == false`) MUST NOT call RocksDB's
+    // `batched_multi_get_cf_opt`: `librocksdb-sys`'s `PosixRandomAccessFile::MultiRead`
+    // lazily allocates a per-thread `io_uring` ring even when `ReadOptions::async_io` is
+    // false. Route through snapshot-consistent `PointReads` (`get_pinned_cf_opt`) instead so
+    // archival metadata reads open zero RocksDB `io_uring` rings and never spawn `rocksdb-read`.
+    if !use_async_io {
+        return BatchedReadRoute::PointReads;
+    }
+    batched_read_route(keys)
+}
+
+#[cfg(feature = "rocksdb-io-uring")]
 fn batched_read_route(keys: usize) -> BatchedReadRoute {
     #[cfg(test)]
     if batched_reads::point_reads_forced() {
@@ -254,12 +268,13 @@ fn batched_read_route(keys: usize) -> BatchedReadRoute {
 #[cfg(feature = "rocksdb-io-uring")]
 fn deliver_batched_read(
     keys: usize,
+    use_async_io: bool,
     f: &mut dyn FnMut(usize, PinnedSliceResult<'_>),
     pinned: impl FnOnce(&mut dyn FnMut(usize, PinnedSliceResult<'_>)),
     owned: impl FnOnce() -> Vec<Result<Option<Vec<u8>>, StoreError>> + Send + Copy,
     point_reads: impl FnOnce(&mut dyn FnMut(usize, PinnedSliceResult<'_>)),
 ) {
-    match batched_read_route(keys) {
+    match batched_read_route_for(keys, use_async_io) {
         BatchedReadRoute::Inline => {
             #[cfg(test)]
             batched_reads::record_read_route(batched_reads::ObservedRoute::Inline(
@@ -300,6 +315,7 @@ fn deliver_batched_read(
 #[cfg(not(feature = "rocksdb-io-uring"))]
 fn deliver_batched_read(
     _keys: usize,
+    _use_async_io: bool,
     f: &mut dyn FnMut(usize, PinnedSliceResult<'_>),
     pinned: impl FnOnce(&mut dyn FnMut(usize, PinnedSliceResult<'_>)),
     _owned: impl FnOnce() -> Vec<Result<Option<Vec<u8>>, StoreError>>,
@@ -323,6 +339,7 @@ fn deliver_batched_read(
 #[cfg(not(feature = "rocksdb-io-uring"))]
 fn run_batched_read<R>(
     _keys: usize,
+    _use_async_io: bool,
     lane: ReadLane,
     batched: impl FnOnce() -> R,
     point_reads: impl FnOnce() -> R,
@@ -350,6 +367,7 @@ enum SpeculativeReadOutcome<R> {
 #[cfg(feature = "rocksdb-io-uring")]
 fn run_speculative_batched_read<R: Send>(
     keys: usize,
+    use_async_io: bool,
     should_stop: &(dyn Fn() -> bool + Sync),
     batched: impl FnOnce() -> R + Send + Copy,
     point_reads: impl FnOnce() -> Option<R>,
@@ -357,7 +375,7 @@ fn run_speculative_batched_read<R: Send>(
     if should_stop() {
         return SpeculativeReadOutcome::Cancelled;
     }
-    match batched_read_route(keys) {
+    match batched_read_route_for(keys, use_async_io) {
         BatchedReadRoute::Inline => {
             #[cfg(test)]
             batched_reads::record_read_route(batched_reads::ObservedRoute::Inline(
@@ -402,6 +420,7 @@ fn run_speculative_batched_read<R: Send>(
 #[cfg(not(feature = "rocksdb-io-uring"))]
 fn run_speculative_batched_read<R>(
     _keys: usize,
+    _use_async_io: bool,
     should_stop: &(dyn Fn() -> bool + Sync),
     batched: impl FnOnce() -> R,
     point_reads: impl FnOnce() -> Option<R>,
@@ -423,6 +442,16 @@ fn run_speculative_batched_read<R>(
     batched_reads::record_read_route(batched_reads::ObservedRoute::Inline(ReadLane::Speculative));
     let _ = point_reads;
     SpeculativeReadOutcome::Completed(batched())
+}
+
+/// Set once any primary `RocksDBBackend` opens (`batched_async_io = true`), so persistent
+/// `shard-read-*` workers skip opening unused RocksDB `io_uring` rings on EthrexDB nodes
+/// (which only open RocksDB as an archival `PointReads` sidecar or read-only metadata probe).
+static ROCKSDB_BATCHED_READS_NEEDED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn is_rocksdb_batched_reads_needed() -> bool {
+    ROCKSDB_BATCHED_READS_NEEDED.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// Lets the calling thread run RocksDB batched reads itself instead of handing them to the
@@ -1420,6 +1449,12 @@ mod db_handle {
         pinned_point_read_calls: std::sync::atomic::AtomicUsize,
         #[cfg(test)]
         native_multi_get_calls: std::sync::atomic::AtomicUsize,
+        /// Optional exclusive datadir lock guard retained on writable RocksDB instances.
+        /// Declared LAST so `RocksDBHandle::drop` finishes `cancel_all_background_work(true)` and
+        /// closes the underlying `DB` BEFORE Rust drops this field and releases `LOCK_EX`.
+        /// Because `RocksDBBackend`, `RocksDBReadTx`, and escaping tries all hold
+        /// `Arc<RocksDBHandle>`, `LOCK_EX` cannot be released until the final handle drops.
+        exclusive_datadir_lock: std::sync::OnceLock<Arc<dyn std::any::Any + Send + Sync>>,
     }
 
     // SAFETY: `db` uniquely owns a heap-allocated `DBWithThreadMode<MultiThreaded>` (which is
@@ -1445,7 +1480,15 @@ mod db_handle {
                 pinned_point_read_calls: std::sync::atomic::AtomicUsize::new(0),
                 #[cfg(test)]
                 native_multi_get_calls: std::sync::atomic::AtomicUsize::new(0),
+                exclusive_datadir_lock: std::sync::OnceLock::new(),
             }
+        }
+
+        pub(super) fn set_exclusive_datadir_lock(
+            &self,
+            lock: Arc<dyn std::any::Any + Send + Sync>,
+        ) {
+            let _ = self.exclusive_datadir_lock.set(lock);
         }
 
         /// Returns and resets `(copying_point_reads, pinned_point_reads, native_multi_gets)`.
@@ -2014,6 +2057,7 @@ fn warm_multi_get_impl(
     cf: &Arc<BoundColumnFamily<'_>>,
     keys: &[&[u8]],
     batched_read_opts: &ReadOptions,
+    use_async_io: bool,
     point_reads: (&ReadOptions, bool),
     should_stop: &(dyn Fn() -> bool + Sync),
     attempted_counter: Option<&std::sync::atomic::AtomicUsize>,
@@ -2038,6 +2082,7 @@ fn warm_multi_get_impl(
         }
         KeyOrder::SortedUnique => run_batched_read(
             keys.len(),
+            use_async_io,
             ReadLane::Speculative,
             || {
                 if should_stop() {
@@ -2084,6 +2129,7 @@ fn warm_multi_get_impl(
         ),
         KeyOrder::NeedsSortOrDedup => run_batched_read(
             keys.len(),
+            use_async_io,
             ReadLane::Speculative,
             || {
                 if should_stop() {
@@ -2147,6 +2193,8 @@ fn warm_sst_probe_batch_impl(
     db: &RocksDBHandle,
     cf: &Arc<BoundColumnFamily<'_>>,
     keys: &[&[u8]],
+    batched_read_opts: &ReadOptions,
+    use_async_io: bool,
     should_stop: &(dyn Fn() -> bool + Sync),
 ) -> (usize, usize, bool) {
     if should_stop() {
@@ -2163,6 +2211,7 @@ fn warm_sst_probe_batch_impl(
         },
         KeyOrder::SortedUnique => match run_speculative_batched_read(
             keys.len(),
+            use_async_io,
             should_stop,
             || {
                 if should_stop() {
@@ -2171,7 +2220,7 @@ fn warm_sst_probe_batch_impl(
                 let mut hits = 0usize;
                 let mut all_ok = true;
                 for res in
-                    db.batched_multi_get_cf_opt(cf, keys.iter().copied(), true, batched_read_opts())
+                    db.batched_multi_get_cf_opt(cf, keys.iter().copied(), true, batched_read_opts)
                 {
                     match res {
                         Ok(Some(_)) => hits += 1,
@@ -2210,6 +2259,7 @@ fn warm_sst_probe_batch_impl(
         },
         KeyOrder::NeedsSortOrDedup => match run_speculative_batched_read(
             keys.len(),
+            use_async_io,
             should_stop,
             || {
                 if should_stop() {
@@ -2223,7 +2273,7 @@ fn warm_sst_probe_batch_impl(
                         cf,
                         sorted.unique_keys_iter(),
                         true,
-                        batched_read_opts(),
+                        batched_read_opts,
                     )
                     .into_iter()
                     .enumerate()
@@ -2304,6 +2354,7 @@ fn speculative_multi_get_impl(
     table: &'static str,
     keys: &[&[u8]],
     batched_read_opts: &ReadOptions,
+    use_async_io: bool,
     point_read_opts: &ReadOptions,
     fill_cache: bool,
     max_value_bytes: Option<usize>,
@@ -2349,6 +2400,7 @@ fn speculative_multi_get_impl(
         }
         KeyOrder::SortedUnique => match run_speculative_batched_read(
             keys.len(),
+            use_async_io,
             should_stop,
             || {
                 if should_stop() {
@@ -2390,6 +2442,7 @@ fn speculative_multi_get_impl(
         },
         KeyOrder::NeedsSortOrDedup => match run_speculative_batched_read(
             keys.len(),
+            use_async_io,
             should_stop,
             || {
                 if should_stop() {
@@ -2446,18 +2499,21 @@ fn speculative_multi_get_impl(
 }
 
 /// Runs a foreground copying `multi_get` over `keys` (assumed strictly sorted and unique).
+#[allow(clippy::too_many_arguments)]
 fn multi_get_sorted_unique(
     db: &RocksDBHandle,
     cf: &Arc<BoundColumnFamily<'_>>,
     table: &'static str,
     keys: &[&[u8]],
     batched_read_opts: &ReadOptions,
+    use_async_io: bool,
     point_read_opts: &ReadOptions,
     snapshot_for_point_reads: bool,
 ) -> Vec<Result<Option<Vec<u8>>, StoreError>> {
     let error = |e: rocksdb::Error| StoreError::Custom(format!("multi_get {table}: {e}"));
     run_batched_read(
         keys.len(),
+        use_async_io,
         ReadLane::Foreground,
         || {
             db.batched_multi_get_cf_opt(cf, keys.iter().copied(), true, batched_read_opts)
@@ -2491,18 +2547,21 @@ fn multi_get_sorted_unique(
 /// Runs a foreground copying `multi_get` over unsorted or duplicate-containing `keys`.
 /// Sorting and deduplication run inside the admitted read worker so callers waiting on the
 /// read pool hold no scratch buffers.
+#[allow(clippy::too_many_arguments)]
 fn multi_get_unsorted_or_dup(
     db: &RocksDBHandle,
     cf: &Arc<BoundColumnFamily<'_>>,
     table: &'static str,
     keys: &[&[u8]],
     batched_read_opts: &ReadOptions,
+    use_async_io: bool,
     point_read_opts: &ReadOptions,
     snapshot_for_point_reads: bool,
 ) -> Vec<Result<Option<Vec<u8>>, StoreError>> {
     let error = |e: rocksdb::Error| StoreError::Custom(format!("multi_get {table}: {e}"));
     run_batched_read(
         keys.len(),
+        use_async_io,
         ReadLane::Foreground,
         || {
             let sorted = SortedBatchKeys::from_keys(keys);
@@ -2546,6 +2605,7 @@ fn multi_get_pinned_sorted_unique(
     table: &'static str,
     keys: &[&[u8]],
     batched_read_opts: &ReadOptions,
+    use_async_io: bool,
     point_read_opts: &ReadOptions,
     snapshot_for_point_reads: bool,
     f: &mut dyn FnMut(usize, PinnedSliceResult<'_>),
@@ -2553,6 +2613,7 @@ fn multi_get_pinned_sorted_unique(
     let error = |e: rocksdb::Error| StoreError::Custom(format!("multi_get {table}: {e}"));
     deliver_batched_read(
         keys.len(),
+        use_async_io,
         f,
         |f| {
             for (idx, res) in db
@@ -2601,6 +2662,7 @@ fn multi_get_pinned_unsorted_or_dup(
     table: &'static str,
     keys: &[&[u8]],
     batched_read_opts: &ReadOptions,
+    use_async_io: bool,
     point_read_opts: &ReadOptions,
     snapshot_for_point_reads: bool,
     f: &mut dyn FnMut(usize, PinnedSliceResult<'_>),
@@ -2608,6 +2670,7 @@ fn multi_get_pinned_unsorted_or_dup(
     let error = |e: rocksdb::Error| StoreError::Custom(format!("multi_get {table}: {e}"));
     deliver_batched_read(
         keys.len(),
+        use_async_io,
         f,
         |f| {
             let sorted = SortedBatchKeys::from_keys(keys);
@@ -2682,6 +2745,10 @@ pub struct RocksDBBackend {
     /// Range deletes committed per table since that table was last flushed by
     /// [`MAX_RANGE_DELETES_BEFORE_FLUSH`].
     range_deletes: Arc<RangeDeleteCounts>,
+    /// Whether batched `MultiGet` reads use RocksDB `async_io` (`io_uring`). Disabled on
+    /// `EthrexDbHybridBackend`'s archival metadata sidecar so RocksDB never allocates per-thread
+    /// `io_uring` rings or spawns the `rocksdb-read` ring pool alongside EthrexDB.
+    batched_async_io: bool,
 }
 
 struct RocksDBBlockCaches {
@@ -2946,10 +3013,20 @@ fn parse_hyper_clock_entry_charge(raw: Option<&str>, block_cache_size: usize) ->
 
 impl RocksDBBackend {
     pub fn open(path: impl AsRef<Path>, block_cache_size: usize) -> Result<Self, StoreError> {
-        Self::open_inner(path, block_cache_size, false)
+        Self::open_inner(path, block_cache_size, false, false)
     }
 
-    #[cfg(feature = "ethrexdb")]
+    /// Opens RocksDB as the archival metadata sidecar for `EthrexDbHybridBackend` (headers,
+    /// bodies, receipts, block numbers — no live state/trie), capping background compaction
+    /// threads and write bandwidth so `rocksdb:low` compactions never steal foreground CPU
+    /// or L3 cache from live block execution.
+    pub(crate) fn open_archival_sidecar(
+        path: impl AsRef<Path>,
+        block_cache_size: usize,
+    ) -> Result<Self, StoreError> {
+        Self::open_inner(path, block_cache_size, false, true)
+    }
+
     pub(crate) fn sync_wal(&self) -> Result<(), StoreError> {
         self.db
             .flush_wal(true)
@@ -2961,7 +3038,7 @@ impl RocksDBBackend {
         path: impl AsRef<Path>,
         block_cache_size: usize,
     ) -> Result<Self, StoreError> {
-        Self::open_inner(path, block_cache_size, true)
+        Self::open_inner(path, block_cache_size, true, false)
     }
 
     pub(crate) fn validate_block_cache_size(block_cache_size: usize) -> Result<(), StoreError> {
@@ -2982,6 +3059,7 @@ impl RocksDBBackend {
         path: impl AsRef<Path>,
         block_cache_size: usize,
         force_statistics: bool,
+        archival_sidecar: bool,
     ) -> Result<Self, StoreError> {
         Self::validate_block_cache_size(block_cache_size)?;
         let memory_limit = detected_memory_limit_bytes();
@@ -2995,9 +3073,18 @@ impl RocksDBBackend {
         opts.set_max_open_files(-1);
         opts.set_max_file_opening_threads(cpus.clamp(4, 16) as i32);
 
-        // Scale background compaction/flush threads with available fast CPUs so low-core and
-        // hybrid P/E-core hosts (e.g. Intel i7 NUCs) do not stall block execution behind 8 jobs.
-        opts.set_max_background_jobs((cpus / 2).clamp(2, 8) as i32);
+        if archival_sidecar {
+            // Archival metadata sidecar under EthrexDB: cap background jobs to 2 (1 flush +
+            // 1 compaction max) and pace background flush/compaction writes to 32 MiB/s (~80x
+            // live mainnet header/body/receipt archival rate) so LZ4 compactions do not steal
+            // 6c/16c execution cores during block import.
+            opts.set_max_background_jobs(2);
+            opts.set_ratelimiter(32 * 1024 * 1024, 100_000, 10);
+        } else {
+            // Scale background compaction/flush threads with available fast CPUs so low-core and
+            // hybrid P/E-core hosts (e.g. Intel i7 NUCs) do not stall block execution behind 8 jobs.
+            opts.set_max_background_jobs((cpus / 2).clamp(2, 8) as i32);
+        }
 
         // Lower CPU (`nice +19`) priority on RocksDB's `LOW` background compaction thread pool
         // once the DB opens successfully, so multi-second compactions yield CPU quanta to
@@ -3438,9 +3525,14 @@ impl RocksDBBackend {
             env.lower_thread_pool_cpu_priority();
         }
 
+        let batched_async_io = !archival_sidecar;
+        if batched_async_io {
+            ROCKSDB_BATCHED_READS_NEEDED.store(true, std::sync::atomic::Ordering::Release);
+        }
         let db = Arc::new(RocksDBHandle::new(db));
         let read_view: Arc<dyn StorageReadView> = Arc::new(RocksDBReadTx {
             db: Arc::clone(&db),
+            batched_async_io,
         });
 
         // Opening replays the WAL into fresh SST files, so every memtable starts empty
@@ -3456,7 +3548,15 @@ impl RocksDBBackend {
             db_opts: stats_enabled.then(|| std::sync::Mutex::new(opts)),
             block_caches: Some(block_caches),
             range_deletes: Arc::new(range_deletes),
+            batched_async_io,
         })
+    }
+
+    /// Attaches a lifetime-scoped exclusive datadir lock guard directly to the underlying
+    /// `RocksDBHandle` so `LOCK_EX` stays held until the last `Arc<RocksDBHandle>` (including
+    /// escaping `RocksDBReadTx` / `BackendTrieDB` handles) finishes closing RocksDB.
+    pub(crate) fn set_exclusive_datadir_lock(&self, lock: Arc<dyn std::any::Any + Send + Sync>) {
+        self.db.set_exclusive_datadir_lock(lock);
     }
 
     /// Opens an existing database read-only, for offline inspection.
@@ -3467,7 +3567,9 @@ impl RocksDBBackend {
     /// is there rather than what this binary's [`TABLES`] expects. The view is the
     /// database as of the open: writes a running node makes afterwards are not seen.
     pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self, StoreError> {
-        let opts = Options::default();
+        let mut opts = Options::default();
+        // Pin opened SST file descriptors so concurrent compactions cannot unlink files underneath us.
+        opts.set_max_open_files(-1);
         let existing_cfs = DBWithThreadMode::<MultiThreaded>::list_cf(&opts, path.as_ref())
             .map_err(|e| StoreError::Custom(format!("Failed to list RocksDB CFs: {e}")))?;
         let cf_descriptors = existing_cfs.iter().map(|cf_name| {
@@ -3492,6 +3594,7 @@ impl RocksDBBackend {
         let db = Arc::new(RocksDBHandle::new(db));
         let read_view: Arc<dyn StorageReadView> = Arc::new(RocksDBReadTx {
             db: Arc::clone(&db),
+            batched_async_io: true,
         });
         Ok(Self {
             db,
@@ -3499,6 +3602,7 @@ impl RocksDBBackend {
             db_opts: None,
             block_caches: None,
             range_deletes: Arc::new(Default::default()),
+            batched_async_io: true,
         })
     }
 
@@ -3862,10 +3966,17 @@ impl StorageBackend for RocksDBBackend {
         let Some(cf) = self.db.cf_handle_fast(table) else {
             return Ok((0, 0, false));
         };
+        let batched_opts = if self.batched_async_io {
+            batched_read_opts()
+        } else {
+            &DEFAULT_READ_OPTS
+        };
         Ok(warm_sst_probe_batch_impl(
             &self.db,
             cf.as_cf(),
             keys,
+            batched_opts,
+            self.batched_async_io,
             should_stop,
         ))
     }
@@ -3893,20 +4004,20 @@ impl StorageBackend for RocksDBBackend {
         read_opts_no_cache.set_snapshot(&snapshot);
         read_opts_no_cache.fill_cache(false);
         #[cfg(feature = "rocksdb-io-uring")]
-        let read_opts_batched = {
+        let read_opts_batched = self.batched_async_io.then(|| {
             let mut opts = ReadOptions::default();
             opts.set_snapshot(&snapshot);
             opts.set_async_io(true);
-            Some(opts)
-        };
+            opts
+        });
         #[cfg(feature = "rocksdb-io-uring")]
-        let read_opts_batched_no_cache = {
+        let read_opts_batched_no_cache = self.batched_async_io.then(|| {
             let mut opts = ReadOptions::default();
             opts.set_snapshot(&snapshot);
             opts.fill_cache(false);
             opts.set_async_io(true);
-            Some(opts)
-        };
+            opts
+        });
         Ok(Arc::new(RocksDBSnapshotReadTx {
             db,
             snapshot,
@@ -4033,6 +4144,29 @@ impl StorageBackend for RocksDBBackend {
             .map_err(|e| StoreError::Custom(format!("RocksDB flush_wal failed: {e}")))
     }
 
+    fn sync_wal(&self) -> Result<(), StoreError> {
+        Self::sync_wal(self)
+    }
+
+    fn flush_cancellable(&self, cancel: &std::sync::atomic::AtomicBool) -> Result<(), StoreError> {
+        for table in TABLES {
+            if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                return Ok(());
+            }
+            if let Some(cf) = self.db.cf_handle_fast(table) {
+                self.db.flush_cf(cf.as_cf()).map_err(|e| {
+                    StoreError::Custom(format!("RocksDB flush_cf({table}) failed: {e}"))
+                })?;
+            }
+        }
+        if cancel.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(());
+        }
+        self.db
+            .flush_wal(true)
+            .map_err(|e| StoreError::Custom(format!("RocksDB flush_wal failed: {e}")))
+    }
+
     fn compact_all_cfs(&self) -> Result<(), StoreError> {
         self.flush()?;
         for table in TABLES {
@@ -4047,6 +4181,27 @@ impl StorageBackend for RocksDBBackend {
 /// Read-only view for RocksDB
 pub struct RocksDBReadTx {
     db: Arc<RocksDBHandle>,
+    batched_async_io: bool,
+}
+
+impl RocksDBReadTx {
+    #[inline]
+    fn batched_read_opts(&self) -> &'static ReadOptions {
+        if self.batched_async_io {
+            batched_read_opts()
+        } else {
+            &DEFAULT_READ_OPTS
+        }
+    }
+
+    #[inline]
+    fn batched_read_opts_no_cache(&self) -> &'static ReadOptions {
+        if self.batched_async_io {
+            batched_read_opts_no_cache()
+        } else {
+            &DEFAULT_READ_OPTS_NO_CACHE
+        }
+    }
 }
 
 impl StorageReadView for RocksDBReadTx {
@@ -4124,7 +4279,8 @@ impl StorageReadView for RocksDBReadTx {
             &self.db,
             cf.as_cf(),
             keys,
-            batched_read_opts(),
+            self.batched_read_opts(),
+            self.batched_async_io,
             (&DEFAULT_READ_OPTS, true),
             should_stop,
             attempted_counter,
@@ -4163,9 +4319,12 @@ impl StorageReadView for RocksDBReadTx {
             );
         };
         let (batched_opts, point_opts) = if fill_cache {
-            (batched_read_opts(), &*DEFAULT_READ_OPTS)
+            (self.batched_read_opts(), &*DEFAULT_READ_OPTS)
         } else {
-            (batched_read_opts_no_cache(), &*DEFAULT_READ_OPTS_NO_CACHE)
+            (
+                self.batched_read_opts_no_cache(),
+                &*DEFAULT_READ_OPTS_NO_CACHE,
+            )
         };
         speculative_multi_get_impl(
             &self.db,
@@ -4173,6 +4332,7 @@ impl StorageReadView for RocksDBReadTx {
             table,
             keys,
             batched_opts,
+            self.batched_async_io,
             point_opts,
             fill_cache,
             max_value_bytes,
@@ -4210,7 +4370,8 @@ impl StorageReadView for RocksDBReadTx {
                 cf,
                 table,
                 keys,
-                batched_read_opts(),
+                self.batched_read_opts(),
+                self.batched_async_io,
                 &DEFAULT_READ_OPTS,
                 true,
             ),
@@ -4219,7 +4380,8 @@ impl StorageReadView for RocksDBReadTx {
                 cf,
                 table,
                 keys,
-                batched_read_opts(),
+                self.batched_read_opts(),
+                self.batched_async_io,
                 &DEFAULT_READ_OPTS,
                 true,
             ),
@@ -4265,7 +4427,8 @@ impl StorageReadView for RocksDBReadTx {
                     cf,
                     table,
                     keys,
-                    batched_read_opts(),
+                    self.batched_read_opts(),
+                    self.batched_async_io,
                     &DEFAULT_READ_OPTS,
                     true,
                     f,
@@ -4277,7 +4440,8 @@ impl StorageReadView for RocksDBReadTx {
                     cf,
                     table,
                     keys,
-                    batched_read_opts(),
+                    self.batched_read_opts(),
+                    self.batched_async_io,
                     &DEFAULT_READ_OPTS,
                     true,
                     f,
@@ -4496,6 +4660,18 @@ impl RocksDBSnapshotReadTx {
     }
 
     #[inline]
+    fn uses_batched_async_io(&self) -> bool {
+        #[cfg(feature = "rocksdb-io-uring")]
+        {
+            self.read_opts_batched.is_some()
+        }
+        #[cfg(not(feature = "rocksdb-io-uring"))]
+        {
+            false
+        }
+    }
+
+    #[inline]
     fn batched_read_opts(&self) -> &ReadOptions {
         #[cfg(feature = "rocksdb-io-uring")]
         if let Some(opts) = self.read_opts_batched.as_ref() {
@@ -4604,6 +4780,7 @@ impl StorageReadView for RocksDBSnapshotReadTx {
             cf.as_cf(),
             keys,
             self.batched_read_opts(),
+            self.uses_batched_async_io(),
             (&self.read_opts, false),
             should_stop,
             attempted_counter,
@@ -4668,6 +4845,7 @@ impl StorageReadView for RocksDBSnapshotReadTx {
             table,
             keys,
             batched_opts,
+            self.uses_batched_async_io(),
             point_opts,
             fill_cache,
             max_value_bytes,
@@ -4709,6 +4887,7 @@ impl StorageReadView for RocksDBSnapshotReadTx {
                 table,
                 keys,
                 self.batched_read_opts(),
+                self.uses_batched_async_io(),
                 &self.read_opts,
                 false,
             ),
@@ -4718,6 +4897,7 @@ impl StorageReadView for RocksDBSnapshotReadTx {
                 table,
                 keys,
                 self.batched_read_opts(),
+                self.uses_batched_async_io(),
                 &self.read_opts,
                 false,
             ),
@@ -4767,6 +4947,7 @@ impl StorageReadView for RocksDBSnapshotReadTx {
                     table,
                     keys,
                     self.batched_read_opts(),
+                    self.uses_batched_async_io(),
                     &self.read_opts,
                     false,
                     f,
@@ -4779,6 +4960,7 @@ impl StorageReadView for RocksDBSnapshotReadTx {
                     table,
                     keys,
                     self.batched_read_opts(),
+                    self.uses_batched_async_io(),
                     &self.read_opts,
                     false,
                     f,
@@ -5874,6 +6056,106 @@ pub(crate) mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(feature = "ethrexdb")]
+    #[test]
+    fn archival_sidecar_batched_reads_open_zero_io_uring_rings() {
+        let _ring_guard = RING_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+
+        // Write 8 distinct 24 KiB incompressible values into non-blob `HEADERS` (> 16 KiB SST
+        // block size) and reopen cold so every key requires a real SST block read if MultiRead
+        // were invoked.
+        let keys: Vec<[u8; 8]> = (0u64..8).map(|i| i.to_be_bytes()).collect();
+        let expected_vals: Vec<Vec<u8>> = (0u64..8)
+            .map(|i| {
+                let mut state = (i + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0xa076_1d64_78bd_642f;
+                let mut buf = Vec::with_capacity(24 * 1024);
+                while buf.len() < 24 * 1024 {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    buf.extend_from_slice(&state.to_le_bytes());
+                }
+                buf
+            })
+            .collect();
+        {
+            let backend =
+                RocksDBBackend::open_archival_sidecar(dir.path(), 8 * 1024 * 1024).unwrap();
+            let mut tx = backend.begin_write().unwrap();
+            for (key, val) in keys.iter().zip(&expected_vals) {
+                tx.put_batch(HEADERS, vec![(key.to_vec(), val.clone())])
+                    .unwrap();
+            }
+            tx.commit().unwrap();
+            backend.flush().unwrap();
+        }
+
+        let backend = RocksDBBackend::open_archival_sidecar(dir.path(), 8 * 1024 * 1024).unwrap();
+        let key_refs: Vec<&[u8]> = keys.iter().map(|k| k.as_slice()).collect();
+        let views = [
+            backend.begin_read().unwrap(),
+            backend.begin_snapshot_read().unwrap(),
+        ];
+
+        #[cfg(feature = "rocksdb-io-uring")]
+        let expected_route = batched_reads::ObservedRoute::PointReads(ReadLane::Foreground);
+        #[cfg(not(feature = "rocksdb-io-uring"))]
+        let expected_route = batched_reads::ObservedRoute::Inline(ReadLane::Foreground);
+
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let _observe = batched_reads::ObserveRouteGuard::enter();
+                    #[cfg(all(target_os = "linux", feature = "rocksdb-io-uring"))]
+                    let rings_before = io_uring_rings();
+
+                    for view in &views {
+                        let _ = batched_reads::take_observed_route();
+                        let values: Vec<Option<Vec<u8>>> = view
+                            .multi_get(HEADERS, &key_refs)
+                            .into_iter()
+                            .map(Result::unwrap)
+                            .collect();
+                        assert_eq!(values.len(), keys.len());
+                        for (i, val) in values.iter().enumerate() {
+                            assert_eq!(val.as_deref(), Some(expected_vals[i].as_slice()));
+                        }
+                        assert_eq!(
+                            batched_reads::take_observed_route(),
+                            Some(expected_route),
+                            "archival sidecar multi_get must use PointReads under rocksdb-io-uring"
+                        );
+
+                        let _ = batched_reads::take_observed_route();
+                        let mut seen = vec![false; keys.len()];
+                        view.multi_get_pinned_with(HEADERS, &key_refs, &mut |idx, res| {
+                            let val = res.unwrap().unwrap();
+                            assert_eq!(val, expected_vals[idx].as_slice());
+                            seen[idx] = true;
+                        });
+                        assert!(seen.into_iter().all(|v| v));
+                        assert_eq!(
+                            batched_reads::take_observed_route(),
+                            Some(expected_route),
+                            "archival sidecar multi_get_pinned_with must use PointReads under rocksdb-io-uring"
+                        );
+                    }
+
+                    // Measure ring count WHILE this worker thread is still alive (before thread
+                    // exit runs `DeletePosixIOUring`), proving zero per-thread rings were opened.
+                    #[cfg(all(target_os = "linux", feature = "rocksdb-io-uring"))]
+                    assert_eq!(
+                        io_uring_rings(),
+                        rings_before,
+                        "archival sidecar cold batched reads must open zero RocksDB io_uring rings"
+                    );
+                })
+                .join()
+                .unwrap();
+        });
     }
 
     /// Serializes the tests that count `io_uring` rings, which are process-wide, with the tests

@@ -40,6 +40,16 @@ const FOLLOW_DISTANCE: u64 = 8;
 /// full-sync batch is cancelled because an authoritative FCU advanced `fcu_epoch`.
 const FULL_SYNC_SUPERSEDED_MSG: &str = "full sync batch superseded";
 
+/// Peers asked for the same header before an ancestry walk gives up on it. The walk starts at
+/// the head the consensus client announced moments ago, which a random peer may not have yet.
+/// One more peer, asked after the store is checked again, covers a head still propagating.
+/// Callers that run the walk again multiply this bound, so a header nobody serves costs at most
+/// one extra request per walk.
+const MAX_ANCESTRY_PEER_ATTEMPTS: usize = 2;
+
+/// Wait between two peers asked for the same ancestry header, so the head can propagate.
+const ANCESTRY_PEER_RETRY_DELAY: Duration = Duration::from_millis(250);
+
 /// Render a duration in seconds as a compact human string, e.g. "13d 4h".
 fn humanize_secs(secs: u64) -> String {
     if secs < 60 {
@@ -169,6 +179,9 @@ pub(crate) fn sync_head_executed_verified(
     store: &Store,
     sync_head: H256,
 ) -> Result<bool, SyncError> {
+    if store.is_canonical_wal_sync_pending() {
+        return Ok(false);
+    }
     let Some(header) = store.get_block_header_by_hash(sync_head)? else {
         return Ok(false);
     };
@@ -399,6 +412,10 @@ impl SyncTargetGuard {
         self
     }
 
+    pub(crate) fn cancel_token(&self) -> &CancellationToken {
+        &self.cancel_token
+    }
+
     /// Rebinds this guard to a newly adopted target `(new_rev, new_head)` at the same `fcu_epoch`,
     /// allocating fresh per-target verification/ancestry/unrecoverable state so stale cached
     /// proofs from the previous target can never leak across a retarget or Snap->Full handoff.
@@ -414,6 +431,10 @@ impl SyncTargetGuard {
 
     pub(crate) fn is_cancelled(&self) -> bool {
         self.cancel_token.is_cancelled()
+    }
+
+    pub(crate) fn has_shared_target(&self) -> bool {
+        self.latest_target.is_some()
     }
 
     pub(crate) fn current_rev(&self) -> u64 {
@@ -524,7 +545,8 @@ impl SyncTargetGuard {
             if self.cancel_token.is_cancelled() {
                 return Ok(None);
             }
-            let TargetAncestryOutcome::Approved(approved_rev) = self
+            let rev_before_walk = self.current_rev();
+            let approved_rev = match self
                 .resolve_eligibility_outside_lock_detailed(
                     store,
                     peers.as_deref_mut(),
@@ -533,8 +555,20 @@ impl SyncTargetGuard {
                     true,
                 )
                 .await?
-            else {
-                return Ok(None);
+            {
+                TargetAncestryOutcome::Approved(approved_rev) => approved_rev,
+                TargetAncestryOutcome::CompetingBranch(_) => return Ok(None),
+                TargetAncestryOutcome::Inconclusive => {
+                    // A newer target that arrived during the walk ended it; walk again from
+                    // that target instead of giving up on a chain it may still extend.
+                    if attempt + 1 < MAX_REVALIDATE_ATTEMPTS
+                        && self.current_rev() != rev_before_walk
+                        && self.may_retry_ancestry(store)
+                    {
+                        continue;
+                    }
+                    return Ok(None);
+                }
             };
             let fcu_guard = store.lock_fcu().await;
             if self.cancel_token.is_cancelled() {
@@ -569,11 +603,14 @@ impl SyncTargetGuard {
         pivot_hash: H256,
         pivot_number: u64,
     ) -> Result<SnapPivotLockOutcome, SyncError> {
-        const MAX_REVALIDATE_ATTEMPTS: usize = 4;
+        const MAX_REVALIDATE_ATTEMPTS: usize = 8;
+        const INCONCLUSIVE_RETRY_BASE_DELAY_MS: u64 = 250;
+        let mut epoch_rx: Option<ethrex_storage::store::FcuEpochSubscription> = None;
         for attempt in 0..MAX_REVALIDATE_ATTEMPTS {
-            if self.cancel_token.is_cancelled() {
+            if self.cancel_token.is_cancelled() || store.fcu_epoch() != self.target_fcu_epoch {
                 return Ok(SnapPivotLockOutcome::Inconclusive);
             }
+            let rev_before = self.current_rev();
             let outcome = self
                 .resolve_eligibility_outside_lock_detailed(
                     store,
@@ -585,7 +622,13 @@ impl SyncTargetGuard {
                 .await?;
             match outcome {
                 TargetAncestryOutcome::Approved(approved_rev) => {
-                    let fcu_guard = store.lock_fcu().await;
+                    let fcu_guard = tokio::select! {
+                        biased;
+                        _ = self.cancel_token.cancelled() => {
+                            return Ok(SnapPivotLockOutcome::Inconclusive);
+                        }
+                        guard = store.lock_fcu() => guard,
+                    };
                     if self.cancel_token.is_cancelled() {
                         return Ok(SnapPivotLockOutcome::Inconclusive);
                     }
@@ -595,19 +638,84 @@ impl SyncTargetGuard {
                     drop(fcu_guard);
                 }
                 TargetAncestryOutcome::CompetingBranch(rejected_rev) => {
-                    // Revalidate the observed revision under `Store::lock_fcu` so a stale
-                    // negative result can never clear checkpoints after an FCU switched back.
-                    let fcu_guard = store.lock_fcu().await;
+                    // Revalidate the observed revision and explicit-FCU ownership under
+                    // `Store::lock_fcu` so neither a stale negative result nor a non-explicit
+                    // download hint can ever clear Snap checkpoints.
+                    let fcu_guard = tokio::select! {
+                        biased;
+                        _ = self.cancel_token.cancelled() => {
+                            return Ok(SnapPivotLockOutcome::Inconclusive);
+                        }
+                        guard = store.lock_fcu() => guard,
+                    };
                     if self.cancel_token.is_cancelled() {
                         return Ok(SnapPivotLockOutcome::Inconclusive);
                     }
                     if self.revalidate_under_fcu_lock(store, &fcu_guard, rejected_rev) {
-                        return Ok(SnapPivotLockOutcome::CompetingBranch(fcu_guard));
+                        if self.is_explicit_fcu_under_fcu_lock(&fcu_guard) {
+                            return Ok(SnapPivotLockOutcome::CompetingBranch(fcu_guard));
+                        }
+                        return Ok(SnapPivotLockOutcome::Inconclusive);
                     }
                     drop(fcu_guard);
                 }
                 TargetAncestryOutcome::Inconclusive => {
-                    return Ok(SnapPivotLockOutcome::Inconclusive);
+                    // Distinguish hard termination (cancellation, FCU epoch change, cleared
+                    // target, or offline peerless lookup with unchanged target revision) from
+                    // transient Mainnet conditions (a 12s slot tick advancing `cur_rev` mid-walk,
+                    // or a single random P2P peer not yet having a newly arrived head block).
+                    // Never discard a freshly built & verified Snap DB on a single transient miss.
+                    let (cur_rev, cur_head) = self.current_rev_and_head();
+                    let shared_epoch_mismatch = self
+                        .latest_target
+                        .as_ref()
+                        .is_some_and(|latest| latest.load().epoch != self.target_fcu_epoch);
+                    if self.cancel_token.is_cancelled()
+                        || store.fcu_epoch() != self.target_fcu_epoch
+                        || shared_epoch_mismatch
+                        || cur_head.is_zero()
+                        || attempt + 1 >= MAX_REVALIDATE_ATTEMPTS
+                    {
+                        return Ok(SnapPivotLockOutcome::Inconclusive);
+                    }
+                    if cur_rev != rev_before {
+                        // Normal same-epoch 12s slot tick arrived mid-walk: retry immediately
+                        // against the new target revision without sleeping.
+                        continue;
+                    }
+                    if peers.is_none() {
+                        // Offline lookup without P2P peers and unchanged target revision cannot
+                        // resolve on retry; return immediately without delaying callers/tests.
+                        return Ok(SnapPivotLockOutcome::Inconclusive);
+                    }
+                    let delay = Duration::from_millis(
+                        INCONCLUSIVE_RETRY_BASE_DELAY_MS
+                            .saturating_mul(u64::try_from(attempt + 1).unwrap_or(1)),
+                    );
+                    let rx = epoch_rx.get_or_insert_with(|| store.subscribe_fcu_epoch());
+                    // Subscribe-then-recheck so an epoch bump racing subscription creation is
+                    // never missed while waiting on `rx.changed()`.
+                    if store.fcu_epoch() != self.target_fcu_epoch {
+                        return Ok(SnapPivotLockOutcome::Inconclusive);
+                    }
+                    let sleep_fut = tokio::time::sleep(delay);
+                    tokio::pin!(sleep_fut);
+                    loop {
+                        tokio::select! {
+                            biased;
+                            _ = self.cancel_token.cancelled() => {
+                                return Ok(SnapPivotLockOutcome::Inconclusive);
+                            }
+                            changed = rx.changed() => {
+                                if changed.is_err() || store.fcu_epoch() != self.target_fcu_epoch {
+                                    return Ok(SnapPivotLockOutcome::Inconclusive);
+                                }
+                            }
+                            () = &mut sleep_fut => {
+                                break;
+                            }
+                        }
+                    }
                 }
             }
             if attempt + 1 >= MAX_REVALIDATE_ATTEMPTS || store.fcu_epoch() != self.target_fcu_epoch
@@ -616,6 +724,21 @@ impl SyncTargetGuard {
             }
         }
         Ok(SnapPivotLockOutcome::Inconclusive)
+    }
+
+    /// Whether an inconclusive ancestry walk may run again: the cycle is not cancelled, no
+    /// authoritative FCU advanced `fcu_epoch`, and the target is still a live head of that epoch.
+    pub(crate) fn may_retry_ancestry(&self, store: &Store) -> bool {
+        if self.cancel_token.is_cancelled() || store.fcu_epoch() != self.target_fcu_epoch {
+            return false;
+        }
+        match self.latest_target {
+            Some(ref latest) => {
+                let cur = **latest.load();
+                !cur.head.is_zero() && cur.epoch == self.target_fcu_epoch
+            }
+            None => !self.target_head.is_zero(),
+        }
     }
 
     /// Strictly O(1) check under `Store::lock_fcu` for whether the active sync target has been
@@ -656,6 +779,28 @@ impl SyncTargetGuard {
         };
         let cur = **latest.load();
         cur.rev == approved_rev && !cur.head.is_zero() && cur.epoch == self.target_fcu_epoch
+    }
+
+    /// Strictly O(1) check under `Store::lock_fcu` for whether revalidation against `expected_rev`
+    /// failed solely because a newer explicit FCU revision arrived at the SAME `fcu_epoch`
+    /// (e.g., a normal 12-second Mainnet slot tick while headers were being persisted).
+    pub(crate) fn is_same_epoch_rev_advance_under_fcu_lock(
+        &self,
+        store: &Store,
+        _fcu_guard: &tokio::sync::OwnedMutexGuard<()>,
+        expected_rev: u64,
+    ) -> bool {
+        if self.cancel_token.is_cancelled() || store.fcu_epoch() != self.target_fcu_epoch {
+            return false;
+        }
+        let Some(ref latest) = self.latest_target else {
+            return false;
+        };
+        let cur = **latest.load();
+        cur.is_explicit_fcu
+            && !cur.head.is_zero()
+            && cur.epoch == self.target_fcu_epoch
+            && cur.rev != expected_rev
     }
 
     /// Like [`Self::revalidate_under_fcu_lock`], also requiring that the active target head is
@@ -840,6 +985,7 @@ impl SyncTargetGuard {
         let mut epoch_rx: Option<ethrex_storage::store::FcuEpochSubscription> = None;
         let mut lowest_height: Option<u64> = expected_number;
         let mut lowest_hash: H256 = cursor;
+        let mut cursor_peer_misses: usize = 0;
         const MAX_ANCESTRY_STEPS: usize = 65_536;
         const MAX_ANCESTRY_P2P_BATCHES: usize = 32;
 
@@ -932,6 +1078,32 @@ impl SyncTargetGuard {
                         }
                         p2p_cache.remove(&cursor)
                     }
+                    _ if cursor_peer_misses + 1 < MAX_ANCESTRY_PEER_ATTEMPTS => {
+                        // One peer lacking the header proves nothing: ask another after a short
+                        // wait. The miss does not use up a batch, and the next pass looks in the
+                        // store first, where the head may arrive through `engine_newPayload`.
+                        cursor_peer_misses += 1;
+                        p2p_batches -= 1;
+                        tokio::select! {
+                            biased;
+                            _ = self.cancel_token.cancelled() => {}
+                            _ = rx.changed() => {}
+                            _ = tokio::time::sleep(ANCESTRY_PEER_RETRY_DELAY) => {}
+                        }
+                        if self.cancel_token.is_cancelled()
+                            || store.fcu_epoch() != self.target_fcu_epoch
+                            || target_rev_changed()
+                        {
+                            persist_walked_cache(
+                                &mut walked_chain,
+                                cached_max_height,
+                                lowest_height,
+                                lowest_hash,
+                            );
+                            return Ok(TargetAncestryOutcome::Inconclusive);
+                        }
+                        continue;
+                    }
                     _ => None,
                 }
             } else {
@@ -950,6 +1122,7 @@ impl SyncTargetGuard {
                 );
                 return Ok(TargetAncestryOutcome::Inconclusive);
             };
+            cursor_peer_misses = 0;
 
             if let Some(expected) = expected_number
                 && header.number != expected

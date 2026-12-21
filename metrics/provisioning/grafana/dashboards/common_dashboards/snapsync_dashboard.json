@@ -76,6 +76,15 @@
                 },
                 "8": {
                   "text": "Bytecodes"
+                },
+                "9": {
+                  "text": "snap/2 State Download"
+                },
+                "10": {
+                  "text": "snap/2 Catch-up"
+                },
+                "11": {
+                  "text": "snap/2 Trie Reconstruction"
                 }
               },
               "type": "value"

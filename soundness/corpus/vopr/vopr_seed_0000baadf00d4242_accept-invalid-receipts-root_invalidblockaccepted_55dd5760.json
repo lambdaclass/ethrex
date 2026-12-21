@@ -1,0 +1,45 @@
+{
+  "schema_version": 1,
+  "description": "CLI minimized VOPR failure seed=0xbaadf00d4242 (24 -> 1 actions, 18 -> 1 faults): [tick 1] node 0 ACCEPTED invalid block (CorruptReceiptsRoot, 0xe3caa2a6304b0a70946fbd3b42136b33eeaa35d4b9c14b27eb74393e444af8dc)",
+  "seed": 205256219509314,
+  "original_steps": 24,
+  "original_action_count": 24,
+  "original_fault_count": 18,
+  "minimized_action_count": 1,
+  "minimized_fault_count": 1,
+  "planted_bug": "AcceptInvalidReceiptsRoot",
+  "expected_violation": {
+    "kind_tag": "InvalidBlockAccepted",
+    "reason": "",
+    "node_id": 0,
+    "mutation": "CorruptReceiptsRoot"
+  },
+  "expected_run_digest": null,
+  "expected_final_height": null,
+  "config": {
+    "seed": 205256219509314,
+    "honest_nodes": 4,
+    "byzantine_peers": 1,
+    "max_reorg_depth": 10,
+    "payload_cadence": 3,
+    "reorg_prob_pct": 19,
+    "invalid_block_prob_pct": 26,
+    "missed_slot_prob_pct": 22,
+    "partition_prob_pct": 23,
+    "reorder_delay_prob_pct": 25,
+    "crash_prob_pct": 18,
+    "volatile_drop_all_prob_pct": 65,
+    "byzantine_attack_prob_pct": 48,
+    "l2_l1_reorg_prob_pct": 30,
+    "l2_gas_spike_prob_pct": 22,
+    "l2_stale_rpc_prob_pct": 25,
+    "l2_tx_drop_prob_pct": 19
+  },
+  "actions": [
+    {
+      "DeliverInvalidBlock": {
+        "mutation": "CorruptReceiptsRoot"
+      }
+    }
+  ]
+}

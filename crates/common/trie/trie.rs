@@ -250,6 +250,12 @@ impl Trie {
         self.db.as_ref()
     }
 
+    /// The database the trie reads its nodes from, giving up the trie and anything it holds in
+    /// memory.
+    pub fn into_db(self) -> Box<dyn TrieDB> {
+        self.db
+    }
+
     /// Drops the backing [`TrieDB`] synchronously on the caller's thread and returns only the
     /// owned in-memory trie structures (`root`, `pending_removal`, `dirty`) for bounded deferred
     /// deallocation.
@@ -1447,7 +1453,7 @@ impl Trie {
                     if partial_path.skip_prefix(&extension_node.prefix)
                         && extension_node.child.is_valid()
                     {
-                        let child_path = partial_path.concat(&extension_node.prefix);
+                        let child_path = current_path.concat(&extension_node.prefix);
                         let child_node = extension_node
                             .child
                             .get_node_checked(db, child_path.clone())?

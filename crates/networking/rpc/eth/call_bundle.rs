@@ -390,16 +390,16 @@ impl RpcHandler for CallBundleRequest {
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
-        Ok(serde_json::to_value(self.handle_typed(context).await?)?)
+        Ok(serde_json::to_value(self.handle_typed(&context).await?)?)
     }
 }
 
 impl TypedRpcHandler for CallBundleRequest {
     type Output = CallBundleResponse;
 
-    async fn handle_typed(&self, context: RpcApiContext) -> Result<CallBundleResponse, RpcErr> {
+    async fn handle_typed(&self, context: &RpcApiContext) -> Result<CallBundleResponse, RpcErr> {
         self.execute(
-            context,
+            context.clone(),
             || (self.txs.clone(), self.state_overrides.clone()),
             Ok,
         )
@@ -414,7 +414,7 @@ impl CallBundleRequest {
     /// bytes it is answered with.
     pub(crate) async fn call_owned(
         req: &crate::utils::RpcRequest,
-        context: RpcApiContext,
+        context: &RpcApiContext,
     ) -> Result<crate::response::RpcOutput, RpcErr> {
         let mut request = Self::parse(&req.params)?;
         crate::rpc::record_rpc_call(
@@ -424,7 +424,7 @@ impl CallBundleRequest {
                 let state_overrides = request.state_overrides.take();
                 request
                     .execute(
-                        context,
+                        context.clone(),
                         move || (raw_txs, state_overrides),
                         |response| crate::response::RpcOutput::serialize(&response),
                     )
@@ -1242,10 +1242,10 @@ mod tests {
                 "jsonrpc": "2.0", "id": 1, "method": "eth_callBundle", "params": [bundle],
             }))
             .unwrap();
-            let owned = CallBundleRequest::call_owned(&request, context.clone()).await;
+            let owned = CallBundleRequest::call_owned(&request, &context).await;
             let typed = CallBundleRequest::parse(&request.params)
                 .unwrap()
-                .handle_typed(context.clone())
+                .handle_typed(&context)
                 .await;
             match (owned, typed) {
                 (Ok(RpcOutput::Raw(owned)), Ok(typed)) => assert_eq!(

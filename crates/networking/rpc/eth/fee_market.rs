@@ -18,7 +18,7 @@ use tracing::debug;
 
 use crate::{
     cache::{FeeHistoryBlockEntry, RpcResultCache, map_each_in_order},
-    eth::block::{get_block_body, pruned_history, run_build},
+    eth::block::{get_block_body, pruned_history, run_scan},
     response::RpcOutput,
     rpc::{RawRpcHandler, RpcApiContext, RpcHandler},
     types::block_identifier::BlockIdentifier,
@@ -111,8 +111,8 @@ impl RpcHandler for FeeHistoryRequest {
 }
 
 impl RawRpcHandler for FeeHistoryRequest {
-    async fn handle_raw(&self, context: RpcApiContext) -> Result<RpcOutput, RpcErr> {
-        self.fee_history(&context, |response| RpcOutput::serialize(&response))
+    async fn handle_raw(&self, context: &RpcApiContext) -> Result<RpcOutput, RpcErr> {
+        self.fee_history(context, |response| RpcOutput::serialize(&response))
             .await
     }
 }
@@ -123,7 +123,7 @@ impl FeeHistoryRequest {
     /// Each block's fields are kept by its hash (see [`crate::cache`]), its rewards' sorted
     /// fees too once asked for. A short history all of whose blocks are kept is answered in
     /// place. Any other history of more than one block, or with rewards, is read, computed
-    /// and finished on a blocking thread once a build permit is free, so its header and
+    /// and finished on a blocking thread once a scan permit is free, so its header and
     /// body reads, its sorts and its serialization stay off the async workers; there the
     /// entries missing are built, in parallel when many are, and kept.
     async fn fee_history<T: Send + 'static>(
@@ -170,7 +170,7 @@ impl FeeHistoryRequest {
                 gas_ceil: context.gas_ceil,
             };
             let missing_body =
-                match run_build(context, inline, move || Ok(fill.run()?.map(finish))).await? {
+                match run_scan(context, inline, move || Ok(fill.run()?.map(finish))).await? {
                     Ok(output) => return output,
                     Err(block_number) => block_number,
                 };
@@ -754,7 +754,7 @@ mod tests {
                 newest_block: BlockIdentifier::Number(5),
                 reward_percentiles: reward_percentiles.clone(),
             };
-            let RpcOutput::Raw(raw) = request.handle_raw(context.clone()).await.unwrap() else {
+            let RpcOutput::Raw(raw) = request.handle_raw(&context).await.unwrap() else {
                 panic!("expected a serialized result");
             };
             let value = request.handle(context.clone()).await.unwrap();
@@ -917,7 +917,7 @@ mod tests {
             newest_block: BlockIdentifier::Number(newest),
             reward_percentiles: reward_percentiles.to_vec(),
         };
-        match request.handle_raw(context.clone()).await? {
+        match request.handle_raw(context).await? {
             RpcOutput::Raw(raw) => Ok(raw.to_vec()),
             RpcOutput::Value(_) => panic!("expected a serialized result"),
         }

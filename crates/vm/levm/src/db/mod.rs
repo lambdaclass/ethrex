@@ -891,6 +891,12 @@ pub struct CachingDatabase {
     cold_accounts: ColdKeyFilter,
     /// Lock-free filter of storage slots published as cold misses (`resident: false`).
     cold_storage: ColdKeyFilter,
+    /// Set (`Release`) if any `!DIRECT_FLAT` path copies a flat-state hit into the per-block
+    /// `accounts` / `storage` shards. While `false`, every entry in a per-block shard is also
+    /// recorded in `cold_accounts` / `cold_storage`, so `DIRECT_FLAT` misses skip acquiring the
+    /// per-block shard `RwLock` whenever the corresponding lock-free Bloom filter misses.
+    has_flat_copied_accounts: AtomicBool,
+    has_flat_copied_storage: AtomicBool,
     /// Latched `true` (Release) if `inner` ever returned an uncertified account (`root_hint = None`),
     /// so `DirectFlatView` flat hits consult the shard before trusting `hit.state.storage_root`.
     /// Stays `false` on the production `StoreVmDatabase` path (zero shard locks on flat hits).
@@ -1247,6 +1253,8 @@ impl CachingDatabase {
             storage: std::array::from_fn(|_| RwLock::new(StorageCache::default())),
             cold_accounts: ColdKeyFilter::new(),
             cold_storage: ColdKeyFilter::new(),
+            has_flat_copied_accounts: AtomicBool::new(false),
+            has_flat_copied_storage: AtomicBool::new(false),
             has_unverified_roots: AtomicBool::new(false),
             code: RwLock::new(CodeCache::default()),
             code_metadata: RwLock::new(SeededHashMap::default()),
@@ -1293,6 +1301,8 @@ impl CachingDatabase {
             storage: storage.map(RwLock::new),
             cold_accounts: ColdKeyFilter::new(),
             cold_storage: ColdKeyFilter::new(),
+            has_flat_copied_accounts: AtomicBool::new(false),
+            has_flat_copied_storage: AtomicBool::new(false),
             has_unverified_roots: AtomicBool::new(false),
             code: RwLock::new(code),
             code_metadata: RwLock::new(code_metadata),
@@ -1325,6 +1335,8 @@ impl CachingDatabase {
             storage,
             cold_accounts: _,
             cold_storage: _,
+            has_flat_copied_accounts: _,
+            has_flat_copied_storage: _,
             has_unverified_roots: _,
             code,
             code_metadata,
@@ -1360,13 +1372,17 @@ impl CachingDatabase {
         &self,
         addr: &Address,
     ) -> Result<RwLockReadGuard<'_, AccountCache>, DatabaseError> {
-        #[expect(
-            clippy::indexing_slicing,
-            reason = "account_shard_idx masked to CACHE_SHARDS"
-        )]
-        self.accounts[account_shard_idx(addr)]
-            .read()
-            .map_err(poison_error_to_db_error)
+        self.read_account_shard_by_hash(account_key_hash(addr))
+    }
+
+    #[inline]
+    fn read_account_shard_by_hash(
+        &self,
+        hash: u64,
+    ) -> Result<RwLockReadGuard<'_, AccountCache>, DatabaseError> {
+        let idx = usize::try_from(hash & CACHE_SHARD_MASK).unwrap_or(0);
+        #[expect(clippy::indexing_slicing, reason = "idx masked to CACHE_SHARDS")]
+        self.accounts[idx].read().map_err(poison_error_to_db_error)
     }
 
     #[inline]
@@ -1374,13 +1390,17 @@ impl CachingDatabase {
         &self,
         addr: &Address,
     ) -> Result<RwLockWriteGuard<'_, AccountCache>, DatabaseError> {
-        #[expect(
-            clippy::indexing_slicing,
-            reason = "account_shard_idx masked to CACHE_SHARDS"
-        )]
-        self.accounts[account_shard_idx(addr)]
-            .write()
-            .map_err(poison_error_to_db_error)
+        self.write_account_shard_by_hash(account_key_hash(addr))
+    }
+
+    #[inline]
+    fn write_account_shard_by_hash(
+        &self,
+        hash: u64,
+    ) -> Result<RwLockWriteGuard<'_, AccountCache>, DatabaseError> {
+        let idx = usize::try_from(hash & CACHE_SHARD_MASK).unwrap_or(0);
+        #[expect(clippy::indexing_slicing, reason = "idx masked to CACHE_SHARDS")]
+        self.accounts[idx].write().map_err(poison_error_to_db_error)
     }
 
     #[inline]
@@ -1389,13 +1409,17 @@ impl CachingDatabase {
         addr: &Address,
         key: &H256,
     ) -> Result<RwLockReadGuard<'_, StorageCache>, DatabaseError> {
-        #[expect(
-            clippy::indexing_slicing,
-            reason = "storage_shard_idx masked to CACHE_SHARDS"
-        )]
-        self.storage[storage_shard_idx(addr, key)]
-            .read()
-            .map_err(poison_error_to_db_error)
+        self.read_storage_shard_by_hash(storage_key_hash(addr, key))
+    }
+
+    #[inline]
+    fn read_storage_shard_by_hash(
+        &self,
+        hash: u64,
+    ) -> Result<RwLockReadGuard<'_, StorageCache>, DatabaseError> {
+        let idx = usize::try_from(hash & CACHE_SHARD_MASK).unwrap_or(0);
+        #[expect(clippy::indexing_slicing, reason = "idx masked to CACHE_SHARDS")]
+        self.storage[idx].read().map_err(poison_error_to_db_error)
     }
 
     #[inline]
@@ -1404,13 +1428,28 @@ impl CachingDatabase {
         addr: &Address,
         key: &H256,
     ) -> Result<RwLockWriteGuard<'_, StorageCache>, DatabaseError> {
-        #[expect(
-            clippy::indexing_slicing,
-            reason = "storage_shard_idx masked to CACHE_SHARDS"
-        )]
-        self.storage[storage_shard_idx(addr, key)]
-            .write()
-            .map_err(poison_error_to_db_error)
+        self.write_storage_shard_by_hash(storage_key_hash(addr, key))
+    }
+
+    #[inline]
+    fn write_storage_shard_by_hash(
+        &self,
+        hash: u64,
+    ) -> Result<RwLockWriteGuard<'_, StorageCache>, DatabaseError> {
+        let idx = usize::try_from(hash & CACHE_SHARD_MASK).unwrap_or(0);
+        #[expect(clippy::indexing_slicing, reason = "idx masked to CACHE_SHARDS")]
+        self.storage[idx].write().map_err(poison_error_to_db_error)
+    }
+
+    #[inline]
+    fn account_shard_may_contain(&self, hash: u64) -> bool {
+        self.has_flat_copied_accounts.load(Ordering::Acquire)
+            || self.cold_accounts.may_contain(hash)
+    }
+
+    #[inline]
+    fn storage_shard_may_contain(&self, hash: u64) -> bool {
+        self.has_flat_copied_storage.load(Ordering::Acquire) || self.cold_storage.may_contain(hash)
     }
 
     /// Total [`Code::size`] of the bytecode this cache holds.
@@ -1441,10 +1480,12 @@ impl CachingDatabase {
     /// [`Self::touched_keys_where`].
     fn flat_account<const DIRECT_FLAT: bool>(&self, address: Address) -> Option<AccountState> {
         let hit = self.flat.get()?.account(address)?;
-        if !DIRECT_FLAT && let Ok(mut shard) = self.write_account_shard(&address) {
-            shard
-                .entry(address)
-                .or_insert(AccountCacheEntry::from_flat(hit));
+        if !DIRECT_FLAT
+            && let Ok(mut shard) = self.write_account_shard(&address)
+            && let std::collections::hash_map::Entry::Vacant(vac) = shard.entry(address)
+        {
+            vac.insert(AccountCacheEntry::from_flat(hit));
+            self.has_flat_copied_accounts.store(true, Ordering::Release);
         }
         Some(hit.state)
     }
@@ -1452,10 +1493,12 @@ impl CachingDatabase {
     /// The slot value held by the attached [`FlatStateLayer`], kept like [`Self::flat_account`].
     fn flat_storage<const DIRECT_FLAT: bool>(&self, address: Address, key: H256) -> Option<U256> {
         let value = self.flat.get()?.storage(address, key)?;
-        if !DIRECT_FLAT && let Ok(mut shard) = self.write_storage_shard(&address, &key) {
-            shard
-                .entry((address, key))
-                .or_insert(CacheEntry::from_flat(value));
+        if !DIRECT_FLAT
+            && let Ok(mut shard) = self.write_storage_shard(&address, &key)
+            && let std::collections::hash_map::Entry::Vacant(vac) = shard.entry((address, key))
+        {
+            vac.insert(CacheEntry::from_flat(value));
+            self.has_flat_copied_storage.store(true, Ordering::Release);
         }
         Some(value)
     }
@@ -1685,9 +1728,9 @@ impl CachingDatabase {
             let mut any_hash = false;
             for (&addr, (state, root_hint)) in addresses.iter().zip(states.iter_mut()) {
                 if let Some(hashed) = flat.fill_account_with_hash(addr, *state)
-                    && let Some((_, ref mut hint_hashed)) = *root_hint
+                    && let Some((_, ref mut hint_hashed @ None)) = *root_hint
                 {
-                    hint_hashed.get_or_insert(hashed);
+                    *hint_hashed = Some(hashed);
                     #[expect(
                         clippy::indexing_slicing,
                         reason = "account_shard_idx masked to CACHE_SHARDS"
@@ -1775,31 +1818,46 @@ impl CachingDatabase {
         &self,
         address: Address,
     ) -> Result<AccountStateWithHint, DatabaseError> {
-        if DIRECT_FLAT {
+        let acct_hash = if DIRECT_FLAT {
             if let Some(flat) = self.flat.get()
                 && let Some(hit) = flat.account(address)
             {
                 return Ok((hit.state, self.flat_hit_root_hint(address, hit)));
             }
-            if let Some(entry) = self.read_account_shard(&address)?.get(&address).copied() {
+            let h = account_key_hash(&address);
+            if self.account_shard_may_contain(h)
+                && let Some(entry) = self.read_account_shard_by_hash(h)?.get(&address).copied()
+            {
                 return Ok((entry.state, entry.root_hint));
             }
+            h
         } else {
+            let h = account_key_hash(&address);
             // Check sharded delta cache, then the flat layer, which keeps its hit there.
-            let cached = self.read_account_shard(&address)?.get(&address).copied();
+            let cached = self.read_account_shard_by_hash(h)?.get(&address).copied();
             if let Some(entry) = cached {
                 return Ok((entry.state, entry.root_hint));
             }
             if let Some(hit) = self.flat.get().and_then(|flat| flat.account(address)) {
-                if let Ok(mut shard) = self.write_account_shard(&address) {
-                    let entry = shard
-                        .entry(address)
-                        .or_insert(AccountCacheEntry::from_flat(hit));
-                    return Ok((entry.state, entry.root_hint));
+                if let Ok(mut shard) = self.write_account_shard_by_hash(h) {
+                    let res = match shard.entry(address) {
+                        std::collections::hash_map::Entry::Occupied(occ) => {
+                            let entry = occ.get();
+                            (entry.state, entry.root_hint)
+                        }
+                        std::collections::hash_map::Entry::Vacant(vac) => {
+                            let entry = vac.insert(AccountCacheEntry::from_flat(hit));
+                            let res = (entry.state, entry.root_hint);
+                            self.has_flat_copied_accounts.store(true, Ordering::Release);
+                            res
+                        }
+                    };
+                    return Ok(res);
                 }
                 return Ok((hit.state, self.flat_hit_root_hint(address, hit)));
             }
-        }
+            h
+        };
 
         // Cache miss: query underlying database, preserving its optional storage-root hint
         // verbatim so synthetic/overlay layers never have a sentinel root turned into a hint.
@@ -1810,11 +1868,11 @@ impl CachingDatabase {
         // so neither a copying reader nor a direct reader can observe an inconsistent state
         // between shard, filter, and root-hint provenance.
         {
-            let mut shard = self.write_account_shard(&address)?;
+            let mut shard = self.write_account_shard_by_hash(acct_hash)?;
             shard
                 .entry(address)
                 .or_insert(AccountCacheEntry::from_below(state, root_hint));
-            self.cold_accounts.insert(account_key_hash(&address));
+            self.cold_accounts.insert(acct_hash);
             if root_hint.is_none() {
                 self.has_unverified_roots.store(true, Ordering::Release);
             }
@@ -1826,10 +1884,12 @@ impl CachingDatabase {
         // never promote an uncertified root into a trusted hint.
         if !self.inner.has_synthetic_accounts()
             && let Some(hashed_address) = self.fill_flat_account(address, state)
-            && let Some((_, ref mut hint_hashed)) = root_hint
+            && let Some((_, ref mut hint_hashed @ None)) = root_hint
         {
-            hint_hashed.get_or_insert(hashed_address);
-            if let Some(entry) = self.write_account_shard(&address)?.get_mut(&address)
+            *hint_hashed = Some(hashed_address);
+            if let Some(entry) = self
+                .write_account_shard_by_hash(acct_hash)?
+                .get_mut(&address)
                 && let Some((_, ref mut shard_hashed)) = entry.root_hint
             {
                 shard_hashed.get_or_insert(hashed_address);
@@ -1861,23 +1921,27 @@ impl CachingDatabase {
         key: H256,
         known_root: Option<(H256, Option<H256>)>,
     ) -> Result<U256, DatabaseError> {
-        if DIRECT_FLAT {
+        let slot_hash = if DIRECT_FLAT {
             if let Some(flat) = self.flat.get()
                 && let Some(value) = flat.storage(address, key)
             {
                 return Ok(value);
             }
-            if let Some(entry) = self
-                .read_storage_shard(&address, &key)?
-                .get(&(address, key))
-                .copied()
+            let h = storage_key_hash(&address, &key);
+            if self.storage_shard_may_contain(h)
+                && let Some(entry) = self
+                    .read_storage_shard_by_hash(h)?
+                    .get(&(address, key))
+                    .copied()
             {
                 return Ok(entry.value);
             }
+            h
         } else {
+            let h = storage_key_hash(&address, &key);
             // Check sharded delta cache, then the flat layer, which keeps its hit there.
             let cached = self
-                .read_storage_shard(&address, &key)?
+                .read_storage_shard_by_hash(h)?
                 .get(&(address, key))
                 .copied();
             if let Some(entry) = cached {
@@ -1886,7 +1950,8 @@ impl CachingDatabase {
             if let Some(value) = self.flat_storage::<false>(address, key) {
                 return Ok(value);
             }
-        }
+            h
+        };
 
         // Cache miss: query underlying database
         let value = match known_root {
@@ -1902,11 +1967,11 @@ impl CachingDatabase {
         // Publish non-resident provenance and set the cold Bloom filter atomically under the
         // shard write lock BEFORE offering the fill to the flat layer.
         {
-            let mut shard = self.write_storage_shard(&address, &key)?;
+            let mut shard = self.write_storage_shard_by_hash(slot_hash)?;
             shard
                 .entry((address, key))
                 .or_insert(CacheEntry::from_below(value));
-            self.cold_storage.insert(storage_key_hash(&address, &key));
+            self.cold_storage.insert(slot_hash);
         }
         self.fill_flat_storage(address, key, value);
 
@@ -1923,8 +1988,12 @@ impl CachingDatabase {
             {
                 return Some(hit.state);
             }
+            let h = account_key_hash(&address);
+            if !self.account_shard_may_contain(h) {
+                return None;
+            }
             return self
-                .read_account_shard(&address)
+                .read_account_shard_by_hash(h)
                 .ok()?
                 .get(&address)
                 .map(|entry| entry.state);
@@ -1951,8 +2020,12 @@ impl CachingDatabase {
             {
                 return Some(value);
             }
+            let h = storage_key_hash(&address, &key);
+            if !self.storage_shard_may_contain(h) {
+                return None;
+            }
             return self
-                .read_storage_shard(&address, &key)
+                .read_storage_shard_by_hash(h)
                 .ok()?
                 .get(&(address, key))
                 .map(|entry| entry.value);
@@ -1979,11 +2052,12 @@ impl CachingDatabase {
                 // `resident: false` to the shard and before filling flat. If the filter does not
                 // match, no cold fill for `address` can have preceded this flat hit, so we skip
                 // acquiring the per-block shard lock completely.
-                if !self.cold_accounts.may_contain(account_key_hash(&address)) {
+                let h = account_key_hash(&address);
+                if !self.cold_accounts.may_contain(h) {
                     return Some((hit.state, true));
                 }
                 if let Some(entry) = self
-                    .read_account_shard(&address)
+                    .read_account_shard_by_hash(h)
                     .ok()?
                     .get(&address)
                     .copied()
@@ -1993,8 +2067,12 @@ impl CachingDatabase {
                 return Some((hit.state, true));
             }
             pause_after_residency_shard_miss();
+            let h = account_key_hash(&address);
+            if !self.account_shard_may_contain(h) {
+                return None;
+            }
             return self
-                .read_account_shard(&address)
+                .read_account_shard_by_hash(h)
                 .ok()?
                 .get(&address)
                 .map(|entry| (entry.state, entry.resident));
@@ -2021,10 +2099,19 @@ impl CachingDatabase {
         // `resident: false` after our read lock missed and before our flat lookup hit,
         // `or_insert` keeps and returns that `resident: false` entry.
         if let Ok(mut shard) = self.write_account_shard(&address) {
-            let entry = shard
-                .entry(address)
-                .or_insert(AccountCacheEntry::from_flat(hit));
-            return Some((entry.state, entry.resident));
+            let res = match shard.entry(address) {
+                std::collections::hash_map::Entry::Occupied(occ) => {
+                    let entry = occ.get();
+                    (entry.state, entry.resident)
+                }
+                std::collections::hash_map::Entry::Vacant(vac) => {
+                    let entry = vac.insert(AccountCacheEntry::from_flat(hit));
+                    let res = (entry.state, entry.resident);
+                    self.has_flat_copied_accounts.store(true, Ordering::Release);
+                    res
+                }
+            };
+            return Some(res);
         }
         Some((hit.state, true))
     }
@@ -2037,14 +2124,12 @@ impl CachingDatabase {
         if DIRECT_FLAT {
             if let Some(value) = self.flat.get().and_then(|flat| flat.storage(address, key)) {
                 pause_after_residency_shard_miss();
-                if !self
-                    .cold_storage
-                    .may_contain(storage_key_hash(&address, &key))
-                {
+                let h = storage_key_hash(&address, &key);
+                if !self.cold_storage.may_contain(h) {
                     return Some((value, true));
                 }
                 if let Some(entry) = self
-                    .read_storage_shard(&address, &key)
+                    .read_storage_shard_by_hash(h)
                     .ok()?
                     .get(&(address, key))
                     .copied()
@@ -2054,8 +2139,12 @@ impl CachingDatabase {
                 return Some((value, true));
             }
             pause_after_residency_shard_miss();
+            let h = storage_key_hash(&address, &key);
+            if !self.storage_shard_may_contain(h) {
+                return None;
+            }
             return self
-                .read_storage_shard(&address, &key)
+                .read_storage_shard_by_hash(h)
                 .ok()?
                 .get(&(address, key))
                 .map(|entry| (entry.value, entry.resident));
@@ -2077,10 +2166,19 @@ impl CachingDatabase {
                 .map(|entry| (entry.value, entry.resident));
         };
         if let Ok(mut shard) = self.write_storage_shard(&address, &key) {
-            let entry = shard
-                .entry((address, key))
-                .or_insert(CacheEntry::from_flat(value));
-            return Some((entry.value, entry.resident));
+            let res = match shard.entry((address, key)) {
+                std::collections::hash_map::Entry::Occupied(occ) => {
+                    let entry = occ.get();
+                    (entry.value, entry.resident)
+                }
+                std::collections::hash_map::Entry::Vacant(vac) => {
+                    let entry = vac.insert(CacheEntry::from_flat(value));
+                    let res = (entry.value, entry.resident);
+                    self.has_flat_copied_storage.store(true, Ordering::Release);
+                    res
+                }
+            };
+            return Some(res);
         }
         Some((value, true))
     }
@@ -2095,8 +2193,12 @@ impl CachingDatabase {
             {
                 return Some((hit.state, self.flat_hit_root_hint(address, hit)));
             }
+            let h = account_key_hash(&address);
+            if !self.account_shard_may_contain(h) {
+                return None;
+            }
             return self
-                .read_account_shard(&address)
+                .read_account_shard_by_hash(h)
                 .ok()?
                 .get(&address)
                 .map(|entry| (entry.state, entry.root_hint));
@@ -2111,10 +2213,19 @@ impl CachingDatabase {
         }
         if let Some(hit) = self.flat.get().and_then(|flat| flat.account(address)) {
             if let Ok(mut shard) = self.write_account_shard(&address) {
-                let entry = shard
-                    .entry(address)
-                    .or_insert(AccountCacheEntry::from_flat(hit));
-                return Some((entry.state, entry.root_hint));
+                let res = match shard.entry(address) {
+                    std::collections::hash_map::Entry::Occupied(occ) => {
+                        let entry = occ.get();
+                        (entry.state, entry.root_hint)
+                    }
+                    std::collections::hash_map::Entry::Vacant(vac) => {
+                        let entry = vac.insert(AccountCacheEntry::from_flat(hit));
+                        let res = (entry.state, entry.root_hint);
+                        self.has_flat_copied_accounts.store(true, Ordering::Release);
+                        res
+                    }
+                };
+                return Some(res);
             }
             return Some((hit.state, self.flat_hit_root_hint(address, hit)));
         }
@@ -4978,5 +5089,60 @@ mod rooted_read_tests {
         assert!(c2 <= 200_000);
         assert_eq!(mock4.code_loads.load(Ordering::Relaxed), 2);
         Ok(())
+    }
+
+    #[test]
+    fn direct_flat_gating_respects_cold_bloom_and_flat_copied_entries() {
+        // 1. Fresh DIRECT_FLAT cache: cold miss populates `cold_storage` + shard; subsequent
+        //    read after flat eviction still hits the shard without re-reading `inner`.
+        let store = Arc::new(CountingStore::default());
+        let flat = Arc::new(FillingFlat::new());
+        let cache = Arc::new(CachingDatabase::new(store.clone(), false));
+        assert!(cache.attach_flat_state(flat.clone()));
+        let direct = cache.direct_flat_view();
+
+        let v1 = direct.get_storage_value(address(1), key(10)).unwrap();
+        assert_eq!(store.plain_slot_reads.load(Ordering::Relaxed), 1);
+        assert!(!cache.has_flat_copied_storage.load(Ordering::Acquire));
+
+        // Evict flat completely: `cold_storage` Bloom is set, so `direct` still probes the
+        // shard and avoids hitting `store` a second time.
+        flat.slots.lock().unwrap().clear();
+        let v2 = direct.get_storage_value(address(1), key(10)).unwrap();
+        assert_eq!(v1, v2);
+        assert_eq!(store.plain_slot_reads.load(Ordering::Relaxed), 1);
+
+        // 2. Shared cache where `!DIRECT_FLAT` (e.g. mempool prewarmer) copied a flat hit
+        //    into the shard: `has_flat_copied_*` flips true so `direct` still finds the entry
+        //    even if `flat` subsequently evicts it.
+        let store2 = Arc::new(CountingStore::default());
+        let flat2 = Arc::new(FillingFlat::new());
+        let warm_val = U256::from(0xCAFE_BABEu64);
+        flat2
+            .slots
+            .lock()
+            .unwrap()
+            .insert((address(2), key(20)), warm_val);
+        let cache2 = Arc::new(CachingDatabase::new(store2.clone(), false));
+        assert!(cache2.attach_flat_state(flat2.clone()));
+        let direct2 = cache2.direct_flat_view();
+
+        assert_eq!(
+            cache2.get_storage_value(address(2), key(20)).unwrap(),
+            warm_val
+        );
+        assert!(cache2.has_flat_copied_storage.load(Ordering::Acquire));
+        assert_eq!(store2.plain_slot_reads.load(Ordering::Relaxed), 0);
+
+        flat2.slots.lock().unwrap().clear();
+        assert_eq!(
+            direct2.get_storage_value(address(2), key(20)).unwrap(),
+            warm_val
+        );
+        assert_eq!(
+            direct2.cached_storage_value(address(2), key(20)),
+            Some(warm_val)
+        );
+        assert_eq!(store2.plain_slot_reads.load(Ordering::Relaxed), 0);
     }
 }

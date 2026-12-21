@@ -114,6 +114,48 @@ pub trait StagedInlineMerkleV2Pivot: Send {
     fn into_any(self: Box<Self>) -> Box<dyn std::any::Any + Send>;
 }
 
+/// Incremental, thread-safe (`Send + Sync`) Format v6 sharded bulk-load staging session.
+///
+/// Allows Snap Sync to stream completed byte-shards into the off-line staging `PageStore` and
+/// verify each shard immediately from hot OS page cache concurrently with Bulk Storage, rebuild
+/// only shards mutated by Healing, and finalize via
+/// [`StorageBackend::finish_inline_merkle_v2_sharded_bulk_session`] without re-reading the full
+/// database. Dropping without finalizing automatically deletes the temporary staging file.
+///
+/// **Verification & durability boundary:** Each shard's flat and Merkle pages are cryptographically
+/// verified from disk immediately after construction via [`Self::build_and_verify_shard`].
+/// Finalization stitches the 256 verified shard summaries, verifies the top-level fanout pages and
+/// exact expected state root fail-closed, and calls `sync_all()` before runtime open and atomic
+/// swap. Post-verification silent bitrot in previously verified leaf pages prior to activation is
+/// outside the bulk-load verification boundary and is caught on runtime page CRC32C reads.
+pub trait ShardedBulkLoadSession: Send + Sync {
+    /// Maximum recommended parallel burst worker count for finalizing remaining shards (`8` on
+    /// `<= 40 GiB` hosts, up to `32` on `> 40 GiB` hosts).
+    fn max_workers(&self) -> usize;
+
+    /// Number of shards currently built and verified on disk.
+    fn completed_shards(&self) -> usize;
+
+    /// Returns `true` if `shard_idx` currently has a completed on-disk-verified build.
+    fn is_shard_completed(&self, shard_idx: usize) -> bool;
+
+    /// Current physical byte size of the temporary staging file backing this session, or `None` if
+    /// metadata could not be queried (callers treat `None` conservatively as bloat-exceeded).
+    fn staging_file_bytes(&self) -> Option<u64>;
+
+    /// Build `shard_idx` directly into the staged `PageStore` and immediately verify all written
+    /// flat and Merkle pages from disk while hot in the OS page cache. Thread-safe across distinct
+    /// `shard_idx`; calling again for an already-completed shard atomically replaces it upon
+    /// verified success.
+    fn build_and_verify_shard(
+        &self,
+        shard_idx: usize,
+        source: &dyn ShardedFlatStateSource,
+    ) -> Result<(), StoreError>;
+
+    fn into_any(self: Box<Self>) -> Box<dyn std::any::Any + Send + Sync>;
+}
+
 /// Sharded bounded-memory flat-state provider for parallel Format v6 inline-Merkle bulk ingestion.
 ///
 /// Implementations must be `Sync` because
@@ -170,6 +212,26 @@ pub trait InlineMerkleV2Session: Send {
             self.push_updates(&updates);
         }
     }
+
+    /// Ingest a [`ethrex_common::types::CompactAccountUpdateBatch`] into the session's dirty map
+    /// without dispatching speculative waves yet, allowing callers to coalesce multiple queued
+    /// batches before a single [`Self::flush_buffered_wave`] dispatch.
+    fn push_compact_batch_buffered(
+        &mut self,
+        batch: &ethrex_common::types::CompactAccountUpdateBatch,
+    ) {
+        self.push_compact_batch(batch);
+    }
+
+    /// Dispatch any speculative prefetch/merkle waves buffered by
+    /// [`Self::push_compact_batch_buffered`].
+    fn flush_buffered_wave(&mut self) {}
+
+    /// Pure-memory post-ingestion preparation (materializing the final update payload and dropping
+    /// ingestion-only caches) that may run BEFORE the execution/validation commit gate without
+    /// publishing or mutating any database state. Callers must not invoke `push_*` or
+    /// `flush_buffered_wave` afterward.
+    fn prepare_finish(&mut self) {}
 
     /// Finalize the block post-exec and publish atomically, returning
     /// `(new_state_root, updated_storage_roots, dirty_state_buckets)`.
@@ -481,6 +543,31 @@ pub trait StorageBackend: Debug + Send + Sync {
         ))
     }
 
+    /// Open an incremental, thread-safe Format v6 sharded bulk-load session (`V6ShardedBulkSession`)
+    /// backed by a private temporary staging file.
+    fn open_inline_merkle_v2_sharded_bulk_session(
+        &self,
+        _shard_ranges: &[(u8, u8)],
+    ) -> Result<Box<dyn ShardedBulkLoadSession>, StoreError> {
+        Err(StoreError::Custom(
+            "open_inline_merkle_v2_sharded_bulk_session not supported by backend".to_string(),
+        ))
+    }
+
+    /// Finalize an incremental [`ShardedBulkLoadSession`] into an off-line verified
+    /// [`StagedInlineMerkleV2Pivot`] ready for [`Self::activate_staged_inline_merkle_v2_pivot`].
+    fn finish_inline_merkle_v2_sharded_bulk_session(
+        &self,
+        _session: Box<dyn ShardedBulkLoadSession>,
+        _block_number: u64,
+        _block_hash: ethrex_common::H256,
+        _expected_state_root: Option<ethrex_common::H256>,
+    ) -> Result<Box<dyn StagedInlineMerkleV2Pivot>, StoreError> {
+        Err(StoreError::Custom(
+            "finish_inline_merkle_v2_sharded_bulk_session not supported by backend".to_string(),
+        ))
+    }
+
     /// Atomically activate a previously staged inline-Merkle v2 pivot handle into the live
     /// database, recording the durable pivot-installation manifest and `.prev` backup when
     /// `keep_manifest` is `true`.
@@ -618,6 +705,12 @@ pub trait StorageBackend: Debug + Send + Sync {
     /// commit land partway through, such as checking that a state root is held
     /// and then reading that state. Backends whose `begin_read` already reads a
     /// snapshot keep this default.
+    ///
+    /// Note: content-addressed immutable bytecode and bytecode-length lookups
+    /// (`ACCOUNT_CODES` / `ACCOUNT_CODE_METADATA`) served from an append-only `CodeSlab`
+    /// are keyed strictly by `keccak256(bytecode)` and therefore resolve identically
+    /// regardless of snapshot epoch, while account/storage state and sidecar tables remain
+    /// strictly snapshot-isolated.
     fn begin_snapshot_read(&self) -> Result<Arc<dyn StorageReadView>, StoreError> {
         self.begin_read()
     }
@@ -654,10 +747,36 @@ pub trait StorageBackend: Debug + Send + Sync {
         Ok(())
     }
 
-    /// Durably flushes buffered metadata/WAL writes on graceful shutdown while
-    /// preserving the backend's configured shallow-reorg rollback window (never
-    /// force-committing the non-finalized state tip when doing so would destroy
-    /// post-restart reorg capability).
+    /// Fsyncs the write-ahead log (WAL) without materializing memtables to SSTs.
+    /// Fast (`~1 ms`) durability barrier used after canonical pivot commits and post-publication
+    /// metadata updates so power loss can never lose committed RocksDB writes even when SST
+    /// materialization runs asynchronously. Defaults to a no-op for in-memory backends.
+    fn sync_wal(&self) -> Result<(), StoreError> {
+        Ok(())
+    }
+
+    /// Returns a restricted, lock-retaining read-only handle to the underlying `ethrexdb` database
+    /// when opened read-only via `EthrexDbHybridBackend::open_read_only`, enabling private CoW
+    /// `ReadOnlyStateBranch` forks (`7.5 ns`) with real inline Merkle roots and `eth_getProof`
+    /// witnesses without exposing raw database persistence APIs.
+    #[cfg(feature = "ethrexdb")]
+    fn read_only_ethrexdb(&self) -> Option<crate::backend::read_only::ReadOnlyEthrexDb> {
+        None
+    }
+
+    /// Cooperative cancellable variant of [`Self::flush`] used by background post-snap
+    /// maintenance so graceful shutdown or `Store::drop` can interrupt multi-CF memtable flushes
+    /// between column families without delaying shutdown. Defaults to checking `cancel` before
+    /// delegating to [`Self::flush`].
+    fn flush_cancellable(&self, cancel: &std::sync::atomic::AtomicBool) -> Result<(), StoreError> {
+        if cancel.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(());
+        }
+        self.flush()
+    }
+
+    /// Durably flushes buffered metadata/WAL and canonical state on graceful
+    /// shutdown so restarts minimize recovery work. Defaults to [`Self::flush`].
     fn flush_for_shutdown(&self) -> Result<(), StoreError> {
         self.flush()
     }
@@ -694,6 +813,36 @@ pub trait StorageBackend: Debug + Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Rehydrate the backend's page cache from persisted hot-page hints (EthrexDB only),
+    /// bounded by `max_bytes`, checking `cancel` and invoking `on_batch_yield()` before each
+    /// I/O wave (returning `false` to stop immediately when foreground traffic arrives).
+    /// Returns `Ok(Some((pages_admitted, pages_already_cached, stopped_early)))`, or `Ok(None)`
+    /// for backends that do not support hot-page cache rehydration.
+    fn warm_hot_pages_cancellable(
+        &self,
+        _max_bytes: usize,
+        _cancel: &std::sync::atomic::AtomicBool,
+        _on_batch_yield: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<(usize, usize, bool)>, StoreError> {
+        Ok(None)
+    }
+
+    /// Atomically persist the backend's hot-page cache hints for periodic `SIGKILL`-resilient
+    /// checkpointing (EthrexDB only).
+    ///
+    /// Cancellation and cooperative deadlines are checked before backend work and between bounded
+    /// shard-snapshot chunks, CRC chunks, and `64 KiB` write chunks (outside cache locks), as well
+    /// as immediately before `sync_data()` and atomic rename. Note that OS `sync_data()`/`fsync()`
+    /// syscalls cannot be interrupted once entered; callers should gate admission with headroom
+    /// before any latency-critical window.
+    fn save_hot_pages_cancellable(
+        &self,
+        _cancel: &std::sync::atomic::AtomicBool,
+        _on_chunk_yield: &mut dyn FnMut() -> bool,
+    ) -> Result<SaveHotPagesOutcome, StoreError> {
+        Ok(SaveHotPagesOutcome::Unsupported)
+    }
+
     /// Best-effort non-blocking, cancellable SST filter warmup batch on a live (non-snapshot)
     /// view. Returns `(hits, attempted, completed)`.
     fn warm_sst_probe_batch_until(
@@ -708,6 +857,33 @@ pub trait StorageBackend: Debug + Send + Sync {
         let read_view = self.begin_read()?;
         Ok(read_view.warm_multi_get_until(table, keys, should_stop, None))
     }
+
+    /// Opaque per-instance ownership token identifying this live backend instance (used to bind
+    /// snap-sync reconciliation tokens and staged pivot handles strictly to the originating store).
+    fn backend_instance_token(&self) -> Option<std::sync::Arc<()>> {
+        None
+    }
+
+    /// Deeply verify every persisted `CodeSlab` record directly from disk (bypassing the SIEVE RAM
+    /// cache: header CRC32C, record CRC32C, cryptographic `keccak256(payload) == code_hash`, and
+    /// 1-to-1 index alignment). No-op on backends without a `CodeSlab`.
+    fn scrub_code_slab_on_disk(&self) -> Result<(), StoreError> {
+        Ok(())
+    }
+}
+
+/// Outcome of a cooperative periodic hot-page cache hint checkpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveHotPagesOutcome {
+    /// Atomically persisted `n` hot-page hints (`0` when the cache has no resident pages or is
+    /// disabled, leaving any existing hints file untouched).
+    Saved(usize),
+    /// Cancelled cooperatively because foreground traffic, shutdown, or an authoritative save
+    /// preempted the background checkpoint; any existing hints file is untouched and any temp
+    /// file has been cleaned up.
+    Cancelled,
+    /// Backend does not support hot-page cache hint persistence.
+    Unsupported,
 }
 
 /// Best-effort SST filter/index warmup probe key for one live L1..L6 table file.
@@ -770,6 +946,12 @@ pub trait StorageReadView: Send + Sync {
 
     /// Returns `true` iff this read view implements native zero-RLP typed flat-KV reads.
     fn supports_typed_flat_reads(&self) -> bool {
+        false
+    }
+
+    /// Returns `true` iff this read view belongs to an inline-Merkle v2 (EthrexDB v6) backend
+    /// that maintains its own rollback ring and never writes `STATE_HISTORY` journal rows.
+    fn is_inline_merkle_v2(&self) -> bool {
         false
     }
 

@@ -3,6 +3,7 @@
 # Introduction
 
 - [Overview](./landing.md)
+- [Live Mainnet Metrics](./live_metrics.md)
 - [Getting started](./getting-started/README.md)
   - [Hardware requirements](./getting-started/hardware_requirements.md)
   - [Installation](./getting-started/installation/README.md)
@@ -17,6 +18,7 @@
   - [Connecting to a consensus client](./l1/running/consensus_client.md)
   - [Node startup](./l1/running/startup.md)
   - [Configuration](./l1/running/configuration.md)
+  - [Local fork mode (`ethrex fork`)](./l1/running/fork.md)
   - [Monitoring and metrics](./l1/running/monitoring.md)
 - [Architecture](./l1/architecture/README.md)
   - [System Overview](./l1/architecture/overview.md)

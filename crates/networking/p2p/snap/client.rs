@@ -79,6 +79,10 @@ pub(crate) struct VerifiedHedgeOutcome<T> {
     pub result: Result<T, VerifyFailure>,
     pub verified_bytes: u64,
     pub rtt: Duration,
+    /// Response decode budget reservation tied to whichever request (primary or hedge) produced
+    /// `Ok(T)`, ensuring the winning response never outlives its own semaphore reservation while
+    /// allowing the losing request's reservation to release as soon as its transport drains.
+    pub winning_budget: Option<std::sync::Arc<tokio::sync::OwnedSemaphorePermit>>,
 }
 
 /// Classification of a verified/unverified snap worker response for scheduler feedback.
@@ -119,6 +123,133 @@ fn record_immediate_failure(
     }
 }
 
+/// Process-wide verification concurrency cap across all snap range workers (accounts, bulk
+/// storage, and early storage). Combined with `SNAP_VERIFY_MEM_BUDGET` below, this bounds
+/// simultaneous `verify_range` stateless trie reconstructions to `<= 32` tasks AND `<= 384 MiB`
+/// of decoded verification scratch regardless of peer response size (P1-1 + P1-2).
+static SNAP_VERIFY_CONCURRENCY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(32);
+
+/// 64 KiB accounting quantum for `SNAP_VERIFY_MEM_BUDGET`.
+const SNAP_VERIFY_MEM_UNIT_BYTES: usize = 64 * 1024;
+/// 384 MiB total process-wide verification scratch budget (`6,144 × 64 KiB`).
+const SNAP_VERIFY_MEM_TOTAL_UNITS: usize = 6_144;
+/// Max permits any single verification call can request (`2,048 × 64 KiB = 128 MiB`), strictly
+/// `< SNAP_VERIFY_MEM_TOTAL_UNITS` so `acquire_many` can never deadlock.
+const SNAP_VERIFY_MEM_MAX_PER_CALL_UNITS: usize = 2_048;
+
+static SNAP_VERIFY_MEM_BUDGET: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(SNAP_VERIFY_MEM_TOTAL_UNITS);
+
+/// Conservative worst-case verification scratch bytes per leaf/account/slot (covers `hashed_keys`,
+/// RLP `encoded_values`, stateless `Trie` leaf + internal branch (`16 × NodeRef` + `Arc<Node>` +
+/// cached `NodeHash`) + extension nodes, and filtered output `Vec`/`Arc`, P1-3).
+const SNAP_VERIFY_BYTES_PER_ENTRY: usize = 2_048;
+
+/// Hard acceptance bounds on decoded `StorageRanges` / `AccountRange` responses enforced BEFORE
+/// allocating `verify_range` key/value/trie scratch (aligned with `rlpx/snap/codec.rs` streaming
+/// decode limits, `MAX_ACCOUNT_RANGE_REQUEST_BYTES = 1 MiB`, and
+/// `MAX_STORAGE_RANGE_REQUEST_BYTES = 1 MiB` so honest fast peers — including Geth with its 10%
+/// finish-account slack and 33 B minimum per-slot charge — never hit the ceiling or get banned).
+pub(crate) const MAX_ACCEPTED_STORAGE_SLOTS_PER_RESP: usize = 36_864;
+pub(crate) const MAX_ACCEPTED_STORAGE_LISTS_PER_RESP: usize = 1_024;
+pub(crate) const MAX_ACCEPTED_STORAGE_PROOF_ELEMENTS: usize = 2_048;
+pub(crate) const MAX_ACCEPTED_STORAGE_PROOF_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_ACCEPTED_ACCOUNTS_PER_RESP: usize = 32_768;
+pub(crate) const MAX_ACCEPTED_ACCOUNT_PROOF_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_ACCEPTED_PROOF_ELEMENTS: usize = 4_096;
+
+/// Soft byte cap for outgoing `GetAccountRange` requests (`1 MiB`), ensuring even compact slim
+/// EOA ranges (~41 B/acct) yield <= ~26,000 accounts (well below `MAX_ACCEPTED_ACCOUNTS_PER_RESP`
+/// and `CODEC_MAX_ACCOUNTS_PER_RESP`, P1-4).
+pub(crate) const MAX_ACCOUNT_RANGE_REQUEST_BYTES: u64 = 1_048_576;
+
+/// Soft byte cap for outgoing `GetStorageRanges` requests (`1 MiB`, well within Geth/Reth's
+/// `2 MiB` server `softResponseLimit`), ensuring even Geth's worst-case 10% finish-account slack
+/// (`ceil(1,153,433 / 33) = 34,953` slots `< CODEC_MAX_STORAGE_SLOTS_PER_RESP = 36,864`) and
+/// bounding per-message size-class decode consumption to `~6.75 MiB` (budgeted at `7.50 MiB` per
+/// primary or on-demand hedge -> `200` primary workers + up to `24` simultaneous hedges in
+/// `1,680 MiB`).
+pub(crate) const MAX_STORAGE_RANGE_REQUEST_BYTES: u64 = 1_048_576;
+
+/// Validate decoded response size bounds and compute weighted `SNAP_VERIFY_MEM_BUDGET` permits
+/// (in 64 KiB units) from conservative worst-case trie-verification allocation bounds.
+///
+/// Rejects responses exceeding local resource bounds with `VerifyFailure::TimeoutOrEmpty` (NOT
+/// `InvalidProof`) so an honest peer overshooting a soft byte limit is retried cleanly without
+/// incurring a critical invalid-proof ban (P1-3 + P1-4).
+pub(crate) fn estimate_snap_verify_permits(msg: &RLPxMessage) -> Result<u32, VerifyFailure> {
+    let est_bytes = match msg {
+        RLPxMessage::StorageRanges(r) => {
+            if r.slots.len() > MAX_ACCEPTED_STORAGE_LISTS_PER_RESP
+                || r.proof.len() > MAX_ACCEPTED_STORAGE_PROOF_ELEMENTS
+            {
+                return Err(VerifyFailure::TimeoutOrEmpty);
+            }
+            let total_slots = r
+                .slots
+                .iter()
+                .map(Vec::len)
+                .fold(0usize, usize::saturating_add);
+            let proof_bytes = r
+                .proof
+                .iter()
+                .map(bytes::Bytes::len)
+                .fold(0usize, usize::saturating_add);
+            if total_slots > MAX_ACCEPTED_STORAGE_SLOTS_PER_RESP
+                || proof_bytes > MAX_ACCEPTED_STORAGE_PROOF_BYTES
+            {
+                return Err(VerifyFailure::TimeoutOrEmpty);
+            }
+            total_slots
+                .saturating_mul(SNAP_VERIFY_BYTES_PER_ENTRY)
+                .saturating_add(r.slots.len().saturating_mul(64))
+                .saturating_add(proof_bytes.saturating_mul(4))
+                .saturating_add(r.proof.len().saturating_mul(256))
+        }
+        RLPxMessage::AccountRange(r) => {
+            if r.proof.len() > MAX_ACCEPTED_PROOF_ELEMENTS {
+                return Err(VerifyFailure::TimeoutOrEmpty);
+            }
+            let total_accounts = r.accounts.len();
+            let proof_bytes = r
+                .proof
+                .iter()
+                .map(bytes::Bytes::len)
+                .fold(0usize, usize::saturating_add);
+            if total_accounts > MAX_ACCEPTED_ACCOUNTS_PER_RESP
+                || proof_bytes > MAX_ACCEPTED_ACCOUNT_PROOF_BYTES
+            {
+                return Err(VerifyFailure::TimeoutOrEmpty);
+            }
+            total_accounts
+                .saturating_mul(SNAP_VERIFY_BYTES_PER_ENTRY)
+                .saturating_add(proof_bytes.saturating_mul(4))
+                .saturating_add(r.proof.len().saturating_mul(256))
+        }
+        _ => SNAP_VERIFY_MEM_UNIT_BYTES,
+    };
+    let units = est_bytes.div_ceil(SNAP_VERIFY_MEM_UNIT_BYTES).max(1);
+    if units > SNAP_VERIFY_MEM_MAX_PER_CALL_UNITS {
+        return Err(VerifyFailure::TimeoutOrEmpty);
+    }
+    Ok(u32::try_from(units).unwrap_or(1))
+}
+
+pub(crate) async fn run_bounded_verify<T, V>(
+    msg: RLPxMessage,
+    verify_response: &V,
+) -> Result<(T, u64), VerifyFailure>
+where
+    V: Fn(RLPxMessage) -> Result<(T, u64), VerifyFailure>,
+{
+    let mem_permits = estimate_snap_verify_permits(&msg)?;
+    // Acquire weighted memory permits before concurrency permits so a task waiting on memory
+    // never holds a concurrency slot idle; fixed global order makes deadlock impossible.
+    let _mem_permit = SNAP_VERIFY_MEM_BUDGET.acquire_many(mem_permits).await;
+    let _concurrency_permit = SNAP_VERIFY_CONCURRENCY.acquire().await;
+    verify_response(msg)
+}
+
 /// Sends a snap wire request to the selected primary peer with its adaptive timeout and
 /// byte budget. If the request lingers past `primary_tuning.hedge_after`, speculatively
 /// dispatches a duplicate request to a strictly higher-ranked peer (bounded globally by
@@ -133,6 +264,8 @@ pub(crate) async fn send_hedged_snap_request<T, F, V>(
     primary_permit: RequestPermit,
     primary_guard: SnapInFlightGuard,
     primary_tuning: PeerRequestTuning,
+    response_budget: Option<std::sync::Arc<tokio::sync::OwnedSemaphorePermit>>,
+    hedge_budget: Option<(std::sync::Arc<tokio::sync::Semaphore>, u32)>,
     build_request: F,
     verify_response: V,
 ) -> VerifiedHedgeOutcome<T>
@@ -142,7 +275,11 @@ where
 {
     let primary_start = Instant::now();
     let primary_req = build_request(rand::random(), primary_tuning.response_bytes);
-    let primary_fut = primary_conn.outgoing_request(primary_req, primary_tuning.timeout);
+    let primary_fut = primary_conn.outgoing_request_with_budget(
+        primary_req,
+        primary_tuning.timeout,
+        response_budget.clone(),
+    );
     tokio::pin!(primary_fut);
 
     // Fast path: most healthy requests finish before the P95-based hedge threshold.
@@ -155,18 +292,20 @@ where
         drop(primary_guard);
         let rtt = primary_start.elapsed();
         return match response {
-            Ok(msg) => match verify_response(msg) {
+            Ok(msg) => match run_bounded_verify(msg, &verify_response).await {
                 Ok((val, verified_bytes)) => VerifiedHedgeOutcome {
                     peer_id: primary_peer_id,
                     result: Ok(val),
                     verified_bytes,
                     rtt,
+                    winning_budget: response_budget,
                 },
                 Err(failure) => VerifiedHedgeOutcome {
                     peer_id: primary_peer_id,
                     result: Err(failure),
                     verified_bytes: 0,
                     rtt,
+                    winning_budget: None,
                 },
             },
             Err(_) => VerifiedHedgeOutcome {
@@ -174,13 +313,54 @@ where
                 result: Err(VerifyFailure::TimeoutOrEmpty),
                 verified_bytes: 0,
                 rtt,
+                winning_budget: None,
             },
         };
     }
 
-    // Straggler path: try to hedge onto a strictly higher-ranked peer.
+    // Straggler path: acquire an on-demand hedge decode budget permit (if configured) BEFORE
+    // selecting a hedge peer so full-budget bursts skip hedging cleanly without exceeding the
+    // caller's worst-case decoded RAM cap, then try to hedge onto a strictly higher-ranked peer.
+    let hedge_budget_hold = match hedge_budget {
+        Some((sem, permits)) => match sem.try_acquire_many_owned(permits) {
+            Ok(permit) => Some(std::sync::Arc::new(permit)),
+            Err(_) => {
+                let response = primary_fut.await;
+                drop(primary_permit);
+                drop(primary_guard);
+                let rtt = primary_start.elapsed();
+                return match response {
+                    Ok(msg) => match run_bounded_verify(msg, &verify_response).await {
+                        Ok((val, verified_bytes)) => VerifiedHedgeOutcome {
+                            peer_id: primary_peer_id,
+                            result: Ok(val),
+                            verified_bytes,
+                            rtt,
+                            winning_budget: response_budget,
+                        },
+                        Err(failure) => VerifiedHedgeOutcome {
+                            peer_id: primary_peer_id,
+                            result: Err(failure),
+                            verified_bytes: 0,
+                            rtt,
+                            winning_budget: None,
+                        },
+                    },
+                    Err(_) => VerifiedHedgeOutcome {
+                        peer_id: primary_peer_id,
+                        result: Err(VerifyFailure::TimeoutOrEmpty),
+                        verified_bytes: 0,
+                        rtt,
+                        winning_budget: None,
+                    },
+                };
+            }
+        },
+        None => response_budget.clone(),
+    };
+
     let hedge_selection = peers
-        .select_snap_hedge_peer(capabilities, primary_peer_id)
+        .select_snap_hedge_peer(capabilities, primary_peer_id, primary_tuning.response_bytes)
         .await
         .ok()
         .flatten();
@@ -194,23 +374,26 @@ where
         _hedge_cap_guard,
     )) = hedge_selection
     else {
+        drop(hedge_budget_hold);
         let response = primary_fut.await;
         drop(primary_permit);
         drop(primary_guard);
         let rtt = primary_start.elapsed();
         return match response {
-            Ok(msg) => match verify_response(msg) {
+            Ok(msg) => match run_bounded_verify(msg, &verify_response).await {
                 Ok((val, verified_bytes)) => VerifiedHedgeOutcome {
                     peer_id: primary_peer_id,
                     result: Ok(val),
                     verified_bytes,
                     rtt,
+                    winning_budget: response_budget,
                 },
                 Err(failure) => VerifiedHedgeOutcome {
                     peer_id: primary_peer_id,
                     result: Err(failure),
                     verified_bytes: 0,
                     rtt,
+                    winning_budget: None,
                 },
             },
             Err(_) => VerifiedHedgeOutcome {
@@ -218,14 +401,24 @@ where
                 result: Err(VerifyFailure::TimeoutOrEmpty),
                 verified_bytes: 0,
                 rtt,
+                winning_budget: None,
             },
         };
     };
 
     SNAP_TELEMETRY.record_hedge_triggered();
     let hedge_start = Instant::now();
-    let hedge_req = build_request(rand::random(), hedge_tuning.response_bytes);
-    let hedge_fut = hedge_conn.outgoing_request(hedge_req, hedge_tuning.timeout);
+    // Cap hedged response bytes to the primary reservation so concurrent hedges can never
+    // exceed the caller's in-flight response byte budget (P1-4).
+    let hedge_response_bytes = hedge_tuning
+        .response_bytes
+        .min(primary_tuning.response_bytes);
+    let hedge_req = build_request(rand::random(), hedge_response_bytes);
+    let hedge_fut = hedge_conn.outgoing_request_with_budget(
+        hedge_req,
+        hedge_tuning.timeout,
+        hedge_budget_hold.clone(),
+    );
     tokio::pin!(hedge_fut);
 
     enum FirstFinished {
@@ -244,7 +437,7 @@ where
             drop(primary_permit);
             drop(primary_guard);
             let primary_verified = match primary_res {
-                Ok(msg) => verify_response(msg),
+                Ok(msg) => run_bounded_verify(msg, &verify_response).await,
                 Err(_) => Err(VerifyFailure::TimeoutOrEmpty),
             };
             match primary_verified {
@@ -256,17 +449,21 @@ where
                         result: Ok(val),
                         verified_bytes,
                         rtt: primary_rtt,
+                        winning_budget: response_budget,
                     }
                 }
                 Err(failure) => {
-                    // Primary failed or sent invalid data; penalize it immediately and await hedge.
+                    // Primary failed or sent invalid data; penalize it immediately, release its
+                    // local budget reservation (mailbox frames retain their own Arc clone until
+                    // drained), and await hedge.
+                    drop(response_budget);
                     record_immediate_failure(peers, primary_peer_id, failure, primary_rtt);
                     let hedge_res = hedge_fut.await;
                     let hedge_rtt = hedge_start.elapsed();
                     drop(hedge_permit);
                     drop(hedge_guard);
                     let hedge_outcome = match hedge_res {
-                        Ok(msg) => verify_response(msg),
+                        Ok(msg) => run_bounded_verify(msg, &verify_response).await,
                         Err(_) => Err(VerifyFailure::TimeoutOrEmpty),
                     };
                     match hedge_outcome {
@@ -277,6 +474,7 @@ where
                                 result: Ok(val),
                                 verified_bytes,
                                 rtt: hedge_rtt,
+                                winning_budget: hedge_budget_hold,
                             }
                         }
                         Err(VerifyFailure::TimeoutOrEmpty)
@@ -299,6 +497,7 @@ where
                                 result: Err(failure),
                                 verified_bytes: 0,
                                 rtt: primary_rtt,
+                                winning_budget: None,
                             }
                         }
                         Err(h_failure) => VerifiedHedgeOutcome {
@@ -306,6 +505,7 @@ where
                             result: Err(h_failure),
                             verified_bytes: 0,
                             rtt: hedge_rtt,
+                            winning_budget: None,
                         },
                     }
                 }
@@ -316,7 +516,7 @@ where
             drop(hedge_permit);
             drop(hedge_guard);
             let hedge_verified = match hedge_res {
-                Ok(msg) => verify_response(msg),
+                Ok(msg) => run_bounded_verify(msg, &verify_response).await,
                 Err(_) => Err(VerifyFailure::TimeoutOrEmpty),
             };
             match hedge_verified {
@@ -335,17 +535,21 @@ where
                         result: Ok(val),
                         verified_bytes,
                         rtt: hedge_rtt,
+                        winning_budget: hedge_budget_hold,
                     }
                 }
                 Err(h_failure) => {
-                    // Hedge failed or sent invalid data; quarantine/penalize hedge and keep primary!
+                    // Hedge failed or sent invalid data; release its local budget reservation
+                    // immediately (mailbox frames retain their own Arc clone until drained),
+                    // quarantine/penalize hedge, and keep primary!
+                    drop(hedge_budget_hold);
                     record_immediate_failure(peers, hedge_peer_id, h_failure, hedge_rtt);
                     let primary_res = primary_fut.await;
                     let primary_rtt = primary_start.elapsed();
                     drop(primary_permit);
                     drop(primary_guard);
                     let primary_outcome = match primary_res {
-                        Ok(msg) => verify_response(msg),
+                        Ok(msg) => run_bounded_verify(msg, &verify_response).await,
                         Err(_) => Err(VerifyFailure::TimeoutOrEmpty),
                     };
                     match primary_outcome {
@@ -354,6 +558,7 @@ where
                             result: Ok(val),
                             verified_bytes,
                             rtt: primary_rtt,
+                            winning_budget: response_budget,
                         },
                         Err(VerifyFailure::TimeoutOrEmpty)
                             if matches!(
@@ -373,6 +578,7 @@ where
                                 result: Err(h_failure),
                                 verified_bytes: 0,
                                 rtt: hedge_rtt,
+                                winning_budget: None,
                             }
                         }
                         Err(p_failure) => VerifiedHedgeOutcome {
@@ -380,6 +586,7 @@ where
                             result: Err(p_failure),
                             verified_bytes: 0,
                             rtt: primary_rtt,
+                            winning_budget: None,
                         },
                     }
                 }
@@ -863,7 +1070,7 @@ pub(crate) async fn download_account_ranges(
     block_sync_state: &mut SnapBlockSyncState,
     diagnostics: &std::sync::Arc<tokio::sync::RwLock<crate::sync::SyncDiagnostics>>,
     metadata: Option<(&mut AccountStorageRoots, &mut CodeHashCollector)>,
-    history: &mut Option<tokio::sync::oneshot::Receiver<Vec<H256>>>,
+    history: &mut Option<tokio::sync::oneshot::Receiver<crate::sync::AnchoredHistoryResult>>,
 ) -> Result<bool, SnapError> {
     download_account_ranges_inner(
         peers,
@@ -873,7 +1080,7 @@ pub(crate) async fn download_account_ranges(
         pivot_header,
         block_sync_state,
         diagnostics,
-        metadata,
+        metadata.map(|(storage, codes)| (Some(storage), codes)),
         history,
     )
     .await
@@ -882,6 +1089,10 @@ pub(crate) async fn download_account_ranges(
 /// Download verified account ranges directly into 16-shard [`ParallelFlatAccountWriters`]
 /// (zero RocksDB SST files) while optionally feeding verified storage accounts immediately
 /// into an [`EarlyFlatStoragePipeline`].
+///
+/// Passing `None` for the `AccountStorageRoots` slot skips populating the 29M-entry in-memory
+/// `accounts_with_storage_root` `BTreeMap` (~3.1 GiB RSS), letting the downstream sliding-window
+/// bulk storage feeder stream contract accounts directly from on-disk flat staging shards.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn download_account_ranges_to_flat_staging(
     peers: &mut PeerHandler,
@@ -891,8 +1102,8 @@ pub(crate) async fn download_account_ranges_to_flat_staging(
     pivot_header: &mut BlockHeader,
     block_sync_state: &mut SnapBlockSyncState,
     diagnostics: &std::sync::Arc<tokio::sync::RwLock<crate::sync::SyncDiagnostics>>,
-    metadata: Option<(&mut AccountStorageRoots, &mut CodeHashCollector)>,
-    history: &mut Option<tokio::sync::oneshot::Receiver<Vec<H256>>>,
+    metadata: Option<(Option<&mut AccountStorageRoots>, &mut CodeHashCollector)>,
+    history: &mut Option<tokio::sync::oneshot::Receiver<crate::sync::AnchoredHistoryResult>>,
 ) -> Result<bool, SnapError> {
     download_account_ranges_inner(
         peers,
@@ -925,8 +1136,8 @@ async fn download_account_ranges_inner(
     pivot_header: &mut BlockHeader,
     block_sync_state: &mut SnapBlockSyncState,
     diagnostics: &std::sync::Arc<tokio::sync::RwLock<crate::sync::SyncDiagnostics>>,
-    mut metadata: Option<(&mut AccountStorageRoots, &mut CodeHashCollector)>,
-    history: &mut Option<tokio::sync::oneshot::Receiver<Vec<H256>>>,
+    mut metadata: Option<(Option<&mut AccountStorageRoots>, &mut CodeHashCollector)>,
+    history: &mut Option<tokio::sync::oneshot::Receiver<crate::sync::AnchoredHistoryResult>>,
 ) -> Result<bool, SnapError> {
     let mut single_pivot = true;
     let (start, limit) = range.into_inner();
@@ -968,15 +1179,32 @@ async fn download_account_ranges_inner(
         async_fs::ensure_dir_exists(dir).await?;
     }
 
-    // channel to send the tasks to the peers
+    // Supervised worker result returned through `worker_set: JoinSet<AccountTaskResult>` (P2-4).
     struct AccountTaskResult {
         accounts: Vec<AccountRangeUnit>,
         peer_id: H256,
         outcome: WorkerOutcome,
         chunk_left: Option<(H256, H256)>,
         pivot_epoch: u64,
+        _budget_permit: Option<std::sync::Arc<tokio::sync::OwnedSemaphorePermit>>,
     }
-    let (task_sender, mut task_receiver) = tokio::sync::mpsc::channel::<AccountTaskResult>(1000);
+    // P1-2: Every `AccountRange::decode` pre-counts elements and calls `reserve_exact` once (zero
+    // reallocations!). Peak memory INCLUDING the live `1.5 MiB` decompressed buffer during decode
+    // is `1.5 + 4.25 + 1.125 = 6.875 MiB <= 8.0 MiB` per message. Reserving `128 × 64 KiB = 8 MiB`
+    // per primary worker and acquiring another `128 × 64 KiB = 8 MiB` on demand ONLY when a hedge
+    // fires against `8,192 × 64 KiB = 512 MiB` unlocks 48 concurrent account workers (`384 MiB`
+    // primaries + up to 16 simultaneous hedges = `512 MiB` exact ceiling) with ZERO extra RAM!
+    const MAX_INFLIGHT_ACCOUNT_WORKERS: usize = 48;
+    const ACCOUNT_RESPONSE_BUDGET_PERMITS: usize = 8_192; // 512 MiB in 64 KiB units
+    const ACCOUNT_WORKER_PRIMARY_PERMITS: u32 = 128; // 8 MiB exact single-response peak
+    const MAX_ABNORMAL_ACCOUNT_WORKER_FAILURES: usize = 16;
+    let response_budget =
+        std::sync::Arc::new(tokio::sync::Semaphore::new(ACCOUNT_RESPONSE_BUDGET_PERMITS));
+    let mut worker_set = tokio::task::JoinSet::<AccountTaskResult>::new();
+    let mut inflight_ranges: std::collections::HashMap<tokio::task::Id, (H256, H256)> =
+        std::collections::HashMap::new();
+    let mut abnormal_worker_failures = 0usize;
+    let mut budget_busy = false;
 
     debug!("Starting to download account ranges from peers");
 
@@ -997,11 +1225,12 @@ async fn download_account_ranges_inner(
     loop {
         if let Some(rx) = history.as_mut() {
             match rx.try_recv() {
-                Ok(hashes) => {
-                    block_sync_state.block_hashes = hashes;
+                Ok(hist) => {
+                    block_sync_state.install_anchored_history(hist);
                     *history = None;
                 }
                 Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                    worker_set.abort_all();
                     while let Some(result) = write_set.join_next().await {
                         result??;
                     }
@@ -1095,23 +1324,83 @@ async fn download_account_ranges_inner(
             }
         }
 
-        let waiting_on_peers = tasks_queue_not_started.is_empty() || peers_busy;
+        let blocked_on_dispatch = tasks_queue_not_started.is_empty()
+            || worker_set.len() >= MAX_INFLIGHT_ACCOUNT_WORKERS
+            || budget_busy;
+        let waiting_on_peers = blocked_on_dispatch || peers_busy;
         let wait_start = waiting_on_peers.then(Instant::now);
-        let next = next_response(
-            &mut task_receiver,
-            tasks_queue_not_started.is_empty(),
-            peers_busy,
-        )
-        .await;
+        let joined = if blocked_on_dispatch {
+            if worker_set.is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                budget_busy = false;
+                None
+            } else if budget_busy {
+                let res =
+                    tokio::time::timeout(Duration::from_millis(50), worker_set.join_next_with_id())
+                        .await
+                        .ok()
+                        .flatten();
+                if res.is_none() {
+                    budget_busy = false;
+                }
+                res
+            } else {
+                worker_set.join_next_with_id().await
+            }
+        } else if peers_busy {
+            if worker_set.is_empty() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                None
+            } else {
+                tokio::select! {
+                    res = worker_set.join_next_with_id() => res,
+                    _ = tokio::time::sleep(Duration::from_millis(50)) => None,
+                }
+            }
+        } else {
+            worker_set.try_join_next_with_id()
+        };
         if let Some(started) = wait_start {
             SNAP_TELEMETRY.record_wait_peer(started.elapsed());
         }
+        let next = match joined {
+            Some(Ok((task_id, res))) => {
+                inflight_ranges.remove(&task_id);
+                budget_busy = false;
+                Some(res)
+            }
+            Some(Err(join_err)) => {
+                let task_id = join_err.id();
+                budget_busy = false;
+                if let Some(range) = inflight_ranges.remove(&task_id) {
+                    abnormal_worker_failures = abnormal_worker_failures.saturating_add(1);
+                    warn!(
+                        error = %join_err,
+                        abnormal_worker_failures,
+                        "Account range worker terminated abnormally; requeuing range"
+                    );
+                    if abnormal_worker_failures >= MAX_ABNORMAL_ACCOUNT_WORKER_FAILURES {
+                        worker_set.abort_all();
+                        while let Some(result) = write_set.join_next().await {
+                            result??;
+                        }
+                        return Err(SnapError::ValidationError(format!(
+                            "account range workers failed abnormally {abnormal_worker_failures} times: {join_err}"
+                        )));
+                    }
+                    tasks_queue_not_started.push_back(range);
+                }
+                None
+            }
+            None => None,
+        };
         if let Some(AccountTaskResult {
             accounts,
             peer_id,
             outcome,
             chunk_left: chunk_start_end,
             pivot_epoch: task_pivot_epoch,
+            _budget_permit,
         }) = next
         {
             if let Some((chunk_start, chunk_end)) = chunk_start_end {
@@ -1149,9 +1438,11 @@ async fn download_account_ranges_inner(
                         codes.add(unit.account.code_hash);
                     }
                     if unit.account.storage_root != *EMPTY_TRIE_HASH {
-                        storage
-                            .accounts_with_storage_root
-                            .insert(unit.hash, (Some(unit.account.storage_root), Vec::new()));
+                        if let Some(storage) = storage.as_deref_mut() {
+                            storage
+                                .accounts_with_storage_root
+                                .insert(unit.hash, (Some(unit.account.storage_root), Vec::new()));
+                        }
                         if flat_sink.is_some_and(|(_, early)| early.is_some()) {
                             early_batch.push((unit.hash, unit.account.storage_root));
                         }
@@ -1185,7 +1476,7 @@ async fn download_account_ranges_inner(
         if block_is_stale(pivot_header) {
             debug!("Pivot became stale during account range download, updating pivot");
             if let Some(rx) = history.take() {
-                let Ok(hashes) = rx.await else {
+                let Ok(hist) = rx.await else {
                     while let Some(result) = write_set.join_next().await {
                         result??;
                     }
@@ -1193,7 +1484,7 @@ async fn download_account_ranges_inner(
                         "snap header download failed".into(),
                     ));
                 };
-                block_sync_state.block_hashes = hashes;
+                block_sync_state.install_anchored_history(hist);
             }
             single_pivot = false;
             *pivot_header = update_pivot(
@@ -1210,7 +1501,14 @@ async fn download_account_ranges_inner(
             }
         }
 
-        let Some((peer_id, connection, permit, tuning, sched_guard)) = peers
+        if tasks_queue_not_started.is_empty()
+            || worker_set.len() >= MAX_INFLIGHT_ACCOUNT_WORKERS
+            || budget_busy
+        {
+            continue;
+        }
+
+        let Some((peer_id, connection, permit, mut tuning, sched_guard)) = peers
             .select_snap_peer(&SUPPORTED_SNAP_CAPABILITIES)
             .await
             .inspect_err(|err| warn!(%err, "Error requesting a peer for account range"))
@@ -1223,41 +1521,60 @@ async fn download_account_ranges_inner(
             continue;
         };
         peers_busy = false;
+        // P1-4: Align outgoing `GetAccountRange.response_bytes` to <= 1 MiB so even compact slim
+        // EOA ranges fit comfortably inside `MAX_ACCEPTED_ACCOUNTS_PER_RESP = 32,768`.
+        tuning.response_bytes = tuning.response_bytes.min(MAX_ACCOUNT_RANGE_REQUEST_BYTES);
+
+        // Charge the exact codec-enforced worst-case primary decoded footprint (8 MiB); hedges
+        // acquire an additional 8 MiB on demand from the same shared `response_budget`.
+        let Ok(budget_permit) = std::sync::Arc::clone(&response_budget)
+            .try_acquire_many_owned(ACCOUNT_WORKER_PRIMARY_PERMITS)
+        else {
+            budget_busy = true;
+            continue;
+        };
 
         let Some((chunk_start, chunk_end)) = tasks_queue_not_started.pop_front() else {
             continue;
         };
 
-        let tx = task_sender.clone();
         let worker_peers = peers.clone();
         let state_root = pivot_header.state_root;
         let dispatch_epoch = flat_sink
             .and_then(|(_, early)| early)
             .map_or(0, |early| early.current_epoch());
 
-        tokio::spawn(async move {
-            let (accounts, final_peer_id, outcome, chunk_left) = request_account_range_worker(
-                worker_peers,
-                peer_id,
-                connection,
-                permit,
-                sched_guard,
-                tuning,
-                chunk_start,
-                chunk_end,
-                state_root,
-            )
-            .await;
-            let _ = tx
-                .send(AccountTaskResult {
-                    accounts,
-                    peer_id: final_peer_id,
-                    outcome,
-                    chunk_left,
-                    pivot_epoch: dispatch_epoch,
-                })
+        let worker_budget = std::sync::Arc::new(budget_permit);
+        let worker_hedge_budget = (
+            std::sync::Arc::clone(&response_budget),
+            ACCOUNT_WORKER_PRIMARY_PERMITS,
+        );
+        let abort_handle = worker_set.spawn(async move {
+            let (accounts, final_peer_id, outcome, chunk_left, winning_budget) =
+                request_account_range_worker(
+                    worker_peers,
+                    peer_id,
+                    connection,
+                    permit,
+                    sched_guard,
+                    tuning,
+                    chunk_start,
+                    chunk_end,
+                    state_root,
+                    worker_budget,
+                    worker_hedge_budget,
+                )
                 .await;
+            AccountTaskResult {
+                accounts,
+                peer_id: final_peer_id,
+                outcome,
+                chunk_left,
+                pivot_epoch: dispatch_epoch,
+                _budget_permit: winning_budget,
+            }
         });
+        inflight_ranges.insert(abort_handle.id(), (chunk_start, chunk_end));
     }
 
     while let Some(result) = write_set.join_next().await {
@@ -1410,6 +1727,8 @@ pub async fn request_bytecodes(
                 permit,
                 sched_guard,
                 tuning,
+                None,
+                None,
                 |request_id, response_bytes| {
                     RLPxMessage::GetByteCodes(GetByteCodes {
                         id: request_id,
@@ -1505,127 +1824,352 @@ pub async fn request_bytecodes(
     Ok(Some(all_bytecodes))
 }
 
-/// Best-effort, cancellable bytecode fetcher for speculative background downloads.
+/// Abort-on-drop wrapper for helper tasks owned by a streaming downloader so external task
+/// cancellation never leaves orphan background tasks running.
+struct AbortOnDrop<T> {
+    handle: Option<tokio::task::JoinHandle<T>>,
+}
+
+impl<T> AbortOnDrop<T> {
+    fn new(handle: tokio::task::JoinHandle<T>) -> Self {
+        Self {
+            handle: Some(handle),
+        }
+    }
+
+    /// Awaits the inner handle through a mutable reference so that if this future is dropped
+    /// mid-await, `Drop` still owns the `JoinHandle` and aborts the task immediately (zero
+    /// detached-task window).
+    async fn join(&mut self) -> Option<Result<T, tokio::task::JoinError>> {
+        let handle = self.handle.as_mut()?;
+        let res = handle.await;
+        self.handle = None;
+        Some(res)
+    }
+}
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
+    }
+}
+
+/// Continuously streams speculative background bytecode chunks from `chunk_rx` across spare snap
+/// peer slots while reserving `storage_peer_reserve` eligible peer slots for primary sync traffic
+/// (`AccountRange` / `BulkStorage`).
 ///
-/// Unlike `request_bytecodes`, this bounds empty/failed retries per chunk (`max_failures_per_chunk`)
-/// and exits immediately on `cancel`, so obsolete or abandoned-fork contract hashes can NEVER
-/// stall final pivot activation. Returns all cryptographically verified `(code_hash, bytecode)`
-/// pairs downloaded before completion or cancellation.
-pub(crate) async fn request_bytecodes_speculative(
+/// Key properties:
+/// - **Zero per-batch tail barriers**: chunks stream continuously without draining every 4,096
+///   hashes, eliminating the ~2–4 minute post-storage bytecode tail.
+/// - **Single-pass off-runtime verification**: `Code::from_bytecode` (`keccak256` + `JUMPDEST`)
+///   runs once on `spawn_blocking` inside each worker instead of hashing twice or blocking Tokio.
+/// - **Pipelined bounded persistence**: a dedicated writer task batches up to 1,024 codes / 8 MiB
+///   (or flushes after 250 ms idle), inserts verified hashes into `verified_codes` strictly AFTER
+///   `store.write_account_code_batch` succeeds, and drains cleanly before returning on `cancel`.
+/// - **Bounded retries**: chunks failing `max_failures_per_chunk` times are dropped cleanly so
+///   obsolete/abandoned-fork hashes never stall sync; final reconciliation verifies 100% of
+///   required healed-state bytecodes before activation.
+pub(crate) async fn request_bytecodes_speculative_streaming(
     peers: &mut PeerHandler,
-    all_bytecode_hashes: &[H256],
+    store: &Store,
+    mut chunk_rx: tokio::sync::mpsc::Receiver<Vec<H256>>,
     max_failures_per_chunk: u8,
+    storage_peer_reserve: usize,
     cancel: &CancellationToken,
-) -> Result<Vec<(H256, Bytes)>, SnapError> {
-    if all_bytecode_hashes.is_empty() || cancel.is_cancelled() {
-        return Ok(Vec::new());
+    verified_codes: &std::sync::Arc<crate::sync::flat_staging::VerifiedCodeSet>,
+) -> Result<u64, crate::sync::SyncError> {
+    use ethrex_common::types::Code;
+
+    if cancel.is_cancelled() {
+        return Ok(0);
     }
 
     struct SpecTaskResult {
-        matched: Vec<(usize, Bytes)>,
-        missing_indices: Vec<usize>,
+        matched: Vec<(H256, Code)>,
+        missing_hashes: Vec<H256>,
         peer_id: H256,
         outcome: WorkerOutcome,
         failures: u8,
     }
 
-    // P1-10: Partition wire requests to 100 hashes (matching `request_bytecodes`), NOT the
-    // 50,000-hash disk batch size, with bounded concurrency and tracked worker JoinSet so
-    // cancellation immediately drops in-flight peer permits (P2-4).
-    const SPECULATIVE_WIRE_BATCH_SIZE: usize = 100;
-    const MAX_SPEC_INFLIGHT: usize = 96;
+    const MAX_BG_SPEC_INFLIGHT: usize = 32;
+    const MAX_SPEC_RETRY_QUEUE: usize = 256;
+    const BG_PERSIST_CHANNEL_CAP: usize = 8;
+    const BG_PERSIST_BATCH_CODES: usize = 1_024;
+    const BG_PERSIST_BATCH_BYTES: usize = 8 * 1024 * 1024;
+    const BG_PERSIST_IDLE_FLUSH: Duration = Duration::from_millis(250);
+    const BG_BYTECODE_MAX_RESPONSE_BYTES: u64 = 1_048_576;
 
-    let mut tasks_queue_not_started: VecDeque<(Vec<usize>, u8)> = (0..all_bytecode_hashes.len())
-        .step_by(SPECULATIVE_WIRE_BATCH_SIZE)
-        .map(|start| {
-            let end = start
-                .saturating_add(SPECULATIVE_WIRE_BATCH_SIZE)
-                .min(all_bytecode_hashes.len());
-            ((start..end).collect(), 0)
-        })
-        .collect();
+    // Dedicated pipelined DB writer task: accumulates verified `(H256, Code)` entries and
+    // persists them in bounded batches while network workers keep fetching.
+    let (persist_tx, mut persist_rx) =
+        tokio::sync::mpsc::channel::<Vec<(H256, Code)>>(BG_PERSIST_CHANNEL_CAP);
+    let writer_store = store.clone();
+    let writer_verified = std::sync::Arc::clone(verified_codes);
+    let mut persist_guard = AbortOnDrop::new(tokio::spawn(async move {
+        let mut buf: Vec<(H256, Code)> = Vec::with_capacity(BG_PERSIST_BATCH_CODES);
+        let mut buf_bytes = 0usize;
+        let mut total_written = 0u64;
 
-    let mut verified: Vec<(H256, Bytes)> = Vec::with_capacity(all_bytecode_hashes.len());
-    let (task_sender, mut task_receiver) = tokio::sync::mpsc::channel::<SpecTaskResult>(64);
-    let mut workers: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
-    let mut inflight = 0usize;
+        async fn flush_bg_codes(
+            store: &Store,
+            verified_codes: &crate::sync::flat_staging::VerifiedCodeSet,
+            buf: &mut Vec<(H256, Code)>,
+            buf_bytes: &mut usize,
+            total_written: &mut u64,
+        ) -> Result<(), crate::sync::SyncError> {
+            if buf.is_empty() {
+                return Ok(());
+            }
+            let batch = std::mem::take(buf);
+            *buf_bytes = 0;
+            let count = u64::try_from(batch.len()).unwrap_or(u64::MAX);
+            let hashes: Vec<H256> = batch.iter().map(|(h, _)| *h).collect();
+            let write_start = Instant::now();
+            store.write_account_code_batch(batch).await?;
+            SNAP_TELEMETRY.record_disk_write(write_start.elapsed());
+            // P1-1: Verify persistent code integrity before adding to `verified_codes` so a
+            // pre-existing corrupt entry deduplicated by `CodeSlab::put_batch` can never bypass
+            // final reconciliation.
+            let verify_store = store.clone();
+            let verified_hashes = tokio::task::spawn_blocking(move || {
+                let mut ok_hashes = Vec::with_capacity(hashes.len());
+                for hash in hashes {
+                    if verify_store.verify_account_code_integrity(hash)? {
+                        ok_hashes.push(hash);
+                    }
+                }
+                Ok::<_, ethrex_storage::error::StoreError>(ok_hashes)
+            })
+            .await
+            .map_err(crate::sync::SyncError::JoinHandle)?
+            .map_err(crate::sync::SyncError::Store)?;
+            for hash in verified_hashes {
+                verified_codes.insert(hash);
+            }
+            METRICS
+                .downloaded_bytecodes
+                .fetch_add(count, Ordering::Relaxed);
+            *total_written = total_written.saturating_add(count);
+            Ok(())
+        }
+
+        loop {
+            let next = if buf.is_empty() {
+                persist_rx.recv().await
+            } else {
+                match tokio::time::timeout(BG_PERSIST_IDLE_FLUSH, persist_rx.recv()).await {
+                    Ok(msg) => msg,
+                    Err(_) => {
+                        flush_bg_codes(
+                            &writer_store,
+                            &writer_verified,
+                            &mut buf,
+                            &mut buf_bytes,
+                            &mut total_written,
+                        )
+                        .await?;
+                        continue;
+                    }
+                }
+            };
+            let Some(codes) = next else {
+                break;
+            };
+            for (hash, code) in codes {
+                buf_bytes = buf_bytes.saturating_add(code.len());
+                buf.push((hash, code));
+                if buf.len() >= BG_PERSIST_BATCH_CODES || buf_bytes >= BG_PERSIST_BATCH_BYTES {
+                    flush_bg_codes(
+                        &writer_store,
+                        &writer_verified,
+                        &mut buf,
+                        &mut buf_bytes,
+                        &mut total_written,
+                    )
+                    .await?;
+                }
+            }
+        }
+        flush_bg_codes(
+            &writer_store,
+            &writer_verified,
+            &mut buf,
+            &mut buf_bytes,
+            &mut total_written,
+        )
+        .await?;
+        Ok::<u64, crate::sync::SyncError>(total_written)
+    }));
+
+    let mut ready_queue: VecDeque<(Vec<H256>, u8)> = VecDeque::new();
+    let mut input_closed = false;
+    let mut workers: tokio::task::JoinSet<SpecTaskResult> = tokio::task::JoinSet::new();
     let mut peers_busy = false;
-    let mut downloaded_count = 0u64;
 
     loop {
-        if cancel.is_cancelled() {
-            break;
-        }
-        if tasks_queue_not_started.is_empty() && inflight == 0 {
+        if cancel.is_cancelled() || persist_tx.is_closed() {
             break;
         }
 
-        let wait_resp = tasks_queue_not_started.is_empty() || inflight >= MAX_SPEC_INFLIGHT;
-        let maybe_res = if wait_resp {
-            tokio::select! {
-                _ = cancel.cancelled() => break,
-                res = task_receiver.recv() => res,
+        // Top up `ready_queue` non-blockingly from `chunk_rx` whenever we have room so there are
+        // zero per-batch drain barriers between chunks.
+        while !input_closed && ready_queue.len() < MAX_BG_SPEC_INFLIGHT {
+            match chunk_rx.try_recv() {
+                Ok(chunk) if !chunk.is_empty() => ready_queue.push_back((chunk, 0)),
+                Ok(_) => {}
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                    input_closed = true;
+                    break;
+                }
             }
-        } else if peers_busy {
+        }
+
+        if ready_queue.is_empty() && workers.is_empty() {
+            if input_closed {
+                break;
+            }
+            // Idle wait for the next chunk from producer/healing hints (0% CPU when caught up),
+            // also waking immediately if the writer task closes on a store error.
             tokio::select! {
+                biased;
                 _ = cancel.cancelled() => break,
-                res = tokio::time::timeout(Duration::from_millis(10), task_receiver.recv()) => {
-                    res.ok().flatten()
+                _ = persist_tx.closed() => break,
+                maybe_chunk = chunk_rx.recv() => {
+                    match maybe_chunk {
+                        Some(chunk) if !chunk.is_empty() => ready_queue.push_back((chunk, 0)),
+                        Some(_) => {}
+                        None => break,
+                    }
+                }
+            }
+            continue;
+        }
+
+        let writer_backpressured = persist_tx.capacity() == 0;
+        let can_spawn = !ready_queue.is_empty()
+            && workers.len() < MAX_BG_SPEC_INFLIGHT
+            && !writer_backpressured
+            && !peers_busy;
+
+        let maybe_res = if !can_spawn {
+            if !workers.is_empty() {
+                if peers_busy || writer_backpressured {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => break,
+                        res = tokio::time::timeout(Duration::from_millis(25), workers.join_next()) => {
+                            match res {
+                                Ok(joined) => joined,
+                                Err(_) => {
+                                    peers_busy = false;
+                                    None
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    // Waiting for either a worker completion OR a fresh incoming chunk if queue is empty.
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => break,
+                        joined = workers.join_next() => joined,
+                        maybe_chunk = chunk_rx.recv(), if !input_closed && ready_queue.is_empty() => {
+                            match maybe_chunk {
+                                Some(chunk) if !chunk.is_empty() => ready_queue.push_back((chunk, 0)),
+                                Some(_) => {}
+                                None => input_closed = true,
+                            }
+                            None
+                        }
+                    }
+                }
+            } else {
+                // `workers.is_empty()` with work in `ready_queue`, paused on `peers_busy` or writer backpressure.
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    _ = tokio::time::sleep(Duration::from_millis(25)) => {
+                        peers_busy = false;
+                        None
+                    }
                 }
             }
         } else {
-            task_receiver.try_recv().ok()
+            workers.try_join_next()
         };
 
-        let _ = workers.try_join_next();
-
-        if let Some(SpecTaskResult {
+        if let Some(Ok(SpecTaskResult {
             matched,
-            missing_indices,
+            missing_hashes,
             peer_id,
             outcome,
             failures,
-        }) = maybe_res
+        })) = maybe_res
         {
-            inflight = inflight.saturating_sub(1);
-            record_worker_feedback(peers, peer_id, outcome)?;
-            if matched.is_empty() {
-                let next_failures = failures.saturating_add(1);
-                if !missing_indices.is_empty() && next_failures < max_failures_per_chunk {
-                    tasks_queue_not_started.push_back((missing_indices, next_failures));
-                } else if !missing_indices.is_empty() {
+            peers_busy = false;
+            let _ = record_worker_feedback(peers, peer_id, outcome);
+
+            let made_progress = !matched.is_empty();
+            if made_progress {
+                let sent = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        break;
+                    }
+                    res = persist_tx.send(matched) => res.is_ok(),
+                };
+                if !sent {
+                    break;
+                }
+            }
+
+            if !missing_hashes.is_empty() {
+                // Legitimate byte-limited partial replies strictly shrink `missing_hashes` and
+                // must not burn the retry budget; only zero-progress replies increment `failures`.
+                let next_failures = if made_progress {
+                    0
+                } else {
+                    failures.saturating_add(1)
+                };
+                if next_failures < max_failures_per_chunk {
+                    if ready_queue.len() >= MAX_SPEC_RETRY_QUEUE {
+                        let _ = ready_queue.pop_front();
+                    }
+                    ready_queue.push_back((missing_hashes, next_failures));
+                } else {
                     debug!(
-                        remaining = missing_indices.len(),
+                        remaining = missing_hashes.len(),
                         failures = next_failures,
                         "Dropping speculative bytecode chunk after bounded retries"
                     );
                 }
-            } else {
-                downloaded_count = downloaded_count
-                    .saturating_add(u64::try_from(matched.len()).unwrap_or(u64::MAX));
-                for (idx, bytecode) in matched {
-                    if let Some(&hash) = all_bytecode_hashes.get(idx) {
-                        verified.push((hash, bytecode));
-                    }
-                }
-                if !missing_indices.is_empty() {
-                    let next_failures = failures.saturating_add(1);
-                    if next_failures < max_failures_per_chunk {
-                        tasks_queue_not_started.push_back((missing_indices, next_failures));
-                    }
-                }
             }
+        } else if let Some(Err(join_err)) = maybe_res {
+            peers_busy = false;
+            warn!(%join_err, "Speculative bytecode worker terminated abnormally");
         }
 
-        if cancel.is_cancelled()
-            || tasks_queue_not_started.is_empty()
-            || inflight >= MAX_SPEC_INFLIGHT
+        if cancel.is_cancelled() || persist_tx.is_closed() {
+            break;
+        }
+        if ready_queue.is_empty()
+            || workers.len() >= MAX_BG_SPEC_INFLIGHT
+            || persist_tx.capacity() == 0
         {
             continue;
         }
 
         let Some((peer_id, mut connection, permit, tuning, sched_guard)) = peers
-            .select_snap_peer(&SUPPORTED_SNAP_CAPABILITIES)
+            .select_snap_peer_with_reservation(
+                &SUPPORTED_SNAP_CAPABILITIES,
+                crate::snap::peer_scheduler::SnapSlotReservation::ReserveAtLeast(
+                    storage_peer_reserve,
+                ),
+            )
             .await
             .inspect_err(|err| warn!(%err, "Error requesting a peer for speculative bytecodes"))
             .unwrap_or(None)
@@ -1635,22 +2179,18 @@ pub(crate) async fn request_bytecodes_speculative(
         };
         peers_busy = false;
 
-        let Some((indices_to_request, failures)) = tasks_queue_not_started.pop_front() else {
+        let Some((hashes_to_request, failures)) = ready_queue.pop_front() else {
+            drop(permit);
+            drop(sched_guard);
             continue;
         };
 
-        let tx = task_sender.clone();
-        let hashes_to_request: Vec<H256> = indices_to_request
-            .iter()
-            .filter_map(|&idx| all_bytecode_hashes.get(idx).copied())
-            .collect();
-        inflight = inflight.saturating_add(1);
         workers.spawn(async move {
             let req_start = Instant::now();
             let request = RLPxMessage::GetByteCodes(GetByteCodes {
                 id: rand::random(),
                 hashes: hashes_to_request.clone(),
-                bytes: tuning.response_bytes,
+                bytes: tuning.response_bytes.min(BG_BYTECODE_MAX_RESPONSE_BYTES),
             });
             let response = connection.outgoing_request(request, tuning.timeout).await;
             drop(permit);
@@ -1660,90 +2200,109 @@ pub(crate) async fn request_bytecodes_speculative(
             // Speculative background bytecode requests may include obsolete/abandoned-fork
             // code hashes that honest peers legitimately omit or reply empty for; NEVER cool
             // down honest peers in the shared scheduler for unavailable speculative hashes.
-            let (matched, missing_indices, outcome) = match response {
+            let (matched, missing_hashes, outcome) = match response {
                 Ok(RLPxMessage::ByteCodes(ByteCodes { id: _, codes })) if !codes.is_empty() => {
-                    let verify_start = Instant::now();
-                    let mut matched = Vec::with_capacity(codes.len());
-                    let mut missing = Vec::new();
-                    let mut verified_bytes = 0u64;
-                    let mut cursor = 0usize;
-                    let mut invalid_hash = false;
-                    for code in codes {
-                        let code_hash = ethrex_common::utils::keccak(&code);
-                        let mut found = false;
-                        while let (Some(&expected_hash), Some(&req_idx)) = (
-                            hashes_to_request.get(cursor),
-                            indices_to_request.get(cursor),
-                        ) {
-                            if expected_hash == code_hash {
-                                verified_bytes = verified_bytes
-                                    .saturating_add(u64::try_from(code.len()).unwrap_or(u64::MAX));
-                                matched.push((req_idx, code));
+                    let hashes_for_verify = hashes_to_request.clone();
+                    let verify_res = tokio::task::spawn_blocking(move || {
+                        let verify_start = Instant::now();
+                        let mut matched = Vec::with_capacity(codes.len());
+                        let mut missing = Vec::new();
+                        let mut verified_bytes = 0u64;
+                        let mut cursor = 0usize;
+                        let mut invalid_hash = false;
+                        for raw in codes {
+                            // Single-pass keccak256 + eager JUMPDEST bitmap construction off the
+                            // Tokio executor so the writer persists without blocking Tokio.
+                            let raw_len = raw.len();
+                            let code = Code::from_bytecode(raw, &ethrex_crypto::NativeCrypto);
+                            let _ = code.jumpdests();
+                            let code_hash = code.hash;
+                            let mut found = false;
+                            while let Some(&expected_hash) = hashes_for_verify.get(cursor) {
+                                if expected_hash == code_hash {
+                                    verified_bytes = verified_bytes
+                                        .saturating_add(u64::try_from(raw_len).unwrap_or(u64::MAX));
+                                    matched.push((code_hash, code));
+                                    cursor = cursor.saturating_add(1);
+                                    found = true;
+                                    break;
+                                }
+                                missing.push(expected_hash);
                                 cursor = cursor.saturating_add(1);
-                                found = true;
+                            }
+                            if !found {
+                                invalid_hash = true;
                                 break;
                             }
-                            missing.push(req_idx);
-                            cursor = cursor.saturating_add(1);
                         }
-                        if !found {
-                            invalid_hash = true;
-                            break;
+                        SNAP_TELEMETRY.record_verify_cpu(verify_start.elapsed());
+                        (invalid_hash, matched, missing, cursor, verified_bytes)
+                    })
+                    .await;
+
+                    match verify_res {
+                        Ok((true, _, _, _, _)) => {
+                            (Vec::new(), hashes_to_request, WorkerOutcome::InvalidProof)
                         }
-                    }
-                    SNAP_TELEMETRY.record_verify_cpu(verify_start.elapsed());
-                    if invalid_hash {
-                        (Vec::new(), indices_to_request, WorkerOutcome::InvalidProof)
-                    } else {
-                        if let Some(rest) = indices_to_request.get(cursor..) {
-                            missing.extend_from_slice(rest);
-                        }
-                        let outcome = if matched.is_empty() {
-                            WorkerOutcome::StaleRootMismatch
-                        } else {
-                            WorkerOutcome::Verified {
-                                verified_bytes,
-                                rtt,
+                        Ok((false, matched, mut missing, cursor, verified_bytes)) => {
+                            if let Some(rest) = hashes_to_request.get(cursor..) {
+                                missing.extend_from_slice(rest);
                             }
-                        };
-                        (matched, missing, outcome)
+                            let outcome = if matched.is_empty() {
+                                WorkerOutcome::StaleRootMismatch
+                            } else {
+                                WorkerOutcome::Verified {
+                                    verified_bytes,
+                                    rtt,
+                                }
+                            };
+                            (matched, missing, outcome)
+                        }
+                        Err(_) => (
+                            Vec::new(),
+                            hashes_to_request,
+                            WorkerOutcome::TimeoutOrEmpty { rtt },
+                        ),
                     }
                 }
                 Ok(RLPxMessage::ByteCodes(ByteCodes { .. })) => {
                     // Honest peer has none of these speculative hashes; do not cool it down.
                     (
                         Vec::new(),
-                        indices_to_request,
+                        hashes_to_request,
                         WorkerOutcome::StaleRootMismatch,
                     )
                 }
                 _ => (
                     Vec::new(),
-                    indices_to_request,
+                    hashes_to_request,
                     WorkerOutcome::TimeoutOrEmpty { rtt },
                 ),
             };
 
-            let _ = tx
-                .send(SpecTaskResult {
-                    matched,
-                    missing_indices,
-                    peer_id,
-                    outcome,
-                    failures,
-                })
-                .await;
+            SpecTaskResult {
+                matched,
+                missing_hashes,
+                peer_id,
+                outcome,
+                failures,
+            }
         });
     }
 
-    // P2-4: Abort any remaining in-flight workers on cancellation so peer permits release immediately.
+    // Immediately abort & join all network workers on exit/cancellation so peer permits drop now.
     workers.abort_all();
     while workers.join_next().await.is_some() {}
 
-    METRICS
-        .downloaded_bytecodes
-        .fetch_add(downloaded_count, Ordering::Relaxed);
-    Ok(verified)
+    // Close the persistence channel and wait for the writer task to flush any already-verified
+    // in-flight batch cleanly while retaining `persist_guard` ownership across the `.await` so
+    // external cancellation still aborts the writer task immediately.
+    drop(persist_tx);
+    match persist_guard.join().await {
+        Some(Ok(res)) => res,
+        Some(Err(join_err)) => Err(crate::sync::SyncError::from(join_err)),
+        None => Ok(0),
+    }
 }
 
 async fn flush_streaming_code_batch(
@@ -1764,6 +2323,28 @@ async fn flush_streaming_code_batch(
     let write_start = Instant::now();
     store.write_account_code_batch(batch).await?;
     SNAP_TELEMETRY.record_disk_write(write_start.elapsed());
+    // P1-1 + P1-3: Verify every bounded write batch incrementally off the Tokio executor BEFORE
+    // marking hashes persisted (eliminating any unbounded global reconciliation Vec while
+    // failing closed on corrupt/unrepaired legacy RocksDB entries).
+    let verify_store = store.clone();
+    let hashes_to_verify = flushed_hashes.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), crate::sync::SyncError> {
+        for hash in hashes_to_verify {
+            if !verify_store
+                .verify_account_code_integrity(hash)
+                .map_err(crate::sync::SyncError::Store)?
+            {
+                return Err(crate::sync::SyncError::Store(
+                    ethrex_storage::error::StoreError::Custom(format!(
+                        "reconciled bytecode {:x} failed persistent integrity verification after write",
+                        hash
+                    )),
+                ));
+            }
+        }
+        Ok(())
+    })
+    .await??;
     for hash in flushed_hashes {
         in_flight_or_queued.remove(&hash);
         if persisted_this_run.len() >= PERSISTED_CACHE_CAP {
@@ -1846,7 +2427,7 @@ pub(crate) async fn request_bytecodes_streaming(
     .await
 }
 
-async fn request_bytecodes_streaming_with_limits(
+pub(crate) async fn request_bytecodes_streaming_with_limits(
     peers: &mut PeerHandler,
     store: &Store,
     first_batch: Vec<H256>,
@@ -2044,6 +2625,8 @@ async fn request_bytecodes_streaming_with_limits(
                     permit,
                     sched_guard,
                     tuning,
+                    None,
+                    None,
                     |request_id, response_bytes| {
                         RLPxMessage::GetByteCodes(GetByteCodes {
                             id: request_id,
@@ -3350,11 +3933,14 @@ async fn request_account_range_worker(
     chunk_start: H256,
     chunk_end: H256,
     state_root: H256,
+    response_budget: std::sync::Arc<tokio::sync::OwnedSemaphorePermit>,
+    hedge_budget: (std::sync::Arc<tokio::sync::Semaphore>, u32),
 ) -> (
     Vec<AccountRangeUnit>,
     H256,
     WorkerOutcome,
     Option<(H256, H256)>,
+    Option<std::sync::Arc<tokio::sync::OwnedSemaphorePermit>>,
 ) {
     debug!("Requesting account range from peer {peer_id}, chunk: {chunk_start:?} - {chunk_end:?}");
     let verified = send_hedged_snap_request(
@@ -3365,6 +3951,8 @@ async fn request_account_range_worker(
         permit,
         sched_guard,
         tuning,
+        Some(response_budget),
+        Some(hedge_budget),
         |request_id, response_bytes| {
             RLPxMessage::GetAccountRange(GetAccountRange {
                 id: request_id,
@@ -3479,7 +4067,13 @@ async fn request_account_range_worker(
         }
     };
 
-    (accounts_out, verified.peer_id, outcome, chunk_left)
+    (
+        accounts_out,
+        verified.peer_id,
+        outcome,
+        chunk_left,
+        verified.winning_budget,
+    )
 }
 
 #[allow(clippy::arithmetic_side_effects, clippy::too_many_arguments)]
@@ -3510,6 +4104,9 @@ async fn request_storage_ranges_worker(
         }
     };
 
+    let mut tuning = tuning;
+    tuning.response_bytes = tuning.response_bytes.min(MAX_STORAGE_RANGE_REQUEST_BYTES);
+
     tracing::trace!(peer_id = %peer_id, msg_type = "GetStorageRanges", "Sending storage range request");
 
     let verified = send_hedged_snap_request(
@@ -3520,6 +4117,8 @@ async fn request_storage_ranges_worker(
         permit,
         sched_guard,
         tuning,
+        None,
+        None,
         |request_id, response_bytes| {
             RLPxMessage::GetStorageRanges(GetStorageRanges {
                 id: request_id,
@@ -3527,7 +4126,7 @@ async fn request_storage_ranges_worker(
                 account_hashes: chunk_account_hashes.clone(),
                 starting_hash: start_hash,
                 limit_hash,
-                response_bytes,
+                response_bytes: response_bytes.min(MAX_STORAGE_RANGE_REQUEST_BYTES),
             })
         },
         |msg| {

@@ -34,14 +34,14 @@ impl RpcHandler for GasPrice {
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
-        self.handle_typed(context).await.map(Value::String)
+        self.handle_typed(&context).await.map(Value::String)
     }
 }
 
 impl TypedRpcHandler for GasPrice {
     type Output = String;
 
-    async fn handle_typed(&self, context: RpcApiContext) -> Result<String, RpcErr> {
+    async fn handle_typed(&self, context: &RpcApiContext) -> Result<String, RpcErr> {
         // The canonical head, from memory: the same header the latest number resolves to.
         let latest_header = context.storage.try_get_latest_block_header()?;
         let Some(base_fee) = latest_header.base_fee_per_gas else {

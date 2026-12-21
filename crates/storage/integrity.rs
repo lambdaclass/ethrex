@@ -446,7 +446,14 @@ pub fn check_view(
     let counters = Counters::default();
 
     let started = Instant::now();
-    let head = check_head(view, opts, &sink, &counters, &mut report.notes)?;
+    let head = check_head(
+        view,
+        opts,
+        view.is_inline_merkle_v2(),
+        &sink,
+        &counters,
+        &mut report.notes,
+    )?;
     if opts.chain {
         check_chain(view, opts, &head, &sink, &counters, &mut report.notes)?;
     }
@@ -796,6 +803,7 @@ fn canonical_header(
 fn check_head(
     view: &dyn StorageReadView,
     opts: &IntegrityOptions,
+    is_inline_merkle_v2: bool,
     sink: &Sink,
     counters: &Counters,
     notes: &mut Vec<String>,
@@ -972,23 +980,47 @@ fn check_head(
     // A full-sync batch interrupted before its forkchoice update leaves the state of a
     // journaled block above the head on disk; the node adopts it on start when its
     // headers chain back to the head. Otherwise it falls back to the walk below.
-    let journal = check_journal(
-        view,
-        opts,
-        chain_from,
-        durable,
-        &head_header,
-        disk_state_root,
-        sink,
-        counters,
-        &reported_corrupt_pointers,
-    )?;
+    // EthrexDB v6 (`is_inline_merkle_v2`) never writes `STATE_HISTORY` journal rows.
+    let journal = if is_inline_merkle_v2 {
+        JournalVerdict::default()
+    } else {
+        check_journal(
+            view,
+            opts,
+            chain_from,
+            durable,
+            &head_header,
+            disk_state_root,
+            sink,
+            counters,
+            &reported_corrupt_pointers,
+        )?
+    };
 
     // A deep reorg made canonical before its reconciliation commit leaves the old
     // chain's state on disk; the node unwinds it to the pivot with the journal on start
     // and re-executes from there (see `crate::reorg_marker`).
+    // EthrexDB v6 (`is_inline_merkle_v2`) never writes legacy deep-reorg markers or
+    // `STATE_HISTORY` journals; an unexpected marker on v2 fails closed without touching
+    // `STATE_HISTORY`.
     if let Some(marker) = DeepReorgMarker::read(view)? {
         let pivot = marker.pivot_number;
+        if is_inline_merkle_v2 {
+            sink.report(
+                ProblemKind::HeadStateUnavailable,
+                Location::Block { number: pivot },
+                Some(head_header.state_root),
+                Some(disk_state_root),
+                format!(
+                    "unexpected legacy deep-reorg marker present on inline-Merkle v2 database (pivot {pivot})"
+                ),
+            );
+            summary.expected_state_root = head_header.state_root;
+            if !opts.chain {
+                notes.push("canonical chain scan skipped".into());
+            }
+            return Ok(summary);
+        }
         let verdict = crate::reorg_marker::verify(view, &marker)?.and_then(|_| {
             if pivot > durable {
                 Err(format!("pivot {pivot} is above the durable head {durable}"))
@@ -1058,7 +1090,11 @@ fn check_head(
             CanonicalHeader::Valid(h) => header = *h,
             CanonicalHeader::Missing => break None,
             CanonicalHeader::Corrupt { hash, detail } => {
-                let already_reported_in_journal = journal_entry_matches_hash(view, number, hash)?;
+                let already_reported_in_journal = if is_inline_merkle_v2 {
+                    false
+                } else {
+                    journal_entry_matches_hash(view, number, hash)?
+                };
                 if !chain_will_scan(number)
                     && !reported_corrupt_pointers.contains(&Some((number, hash)))
                     && !already_reported_in_journal

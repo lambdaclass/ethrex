@@ -207,13 +207,74 @@ impl DownloadCursor {
 
     /// Open a set of slot ranges for a contract whose storage needs more than
     /// one request.
+    ///
+    /// The ranges must be sorted and must not overlap, and every slot below
+    /// the first one or between two of them must already be served:
+    /// [`Self::is_storage_fetched`] answers from the first range whose `last`
+    /// reaches a slot, and reports anything outside every range as fetched.
     pub fn open_storage_ranges(&mut self, account_hash: H256, ranges: Vec<HashRange>) {
+        debug_assert!(
+            ranges
+                .windows(2)
+                .all(|pair| matches!(pair, [low, high] if low.last < high.next)),
+            "slot ranges must be sorted and disjoint"
+        );
         if ranges.is_empty() {
             self.complete_storage(account_hash);
             return;
         }
         self.storage_completed.remove(&account_hash);
         self.storage_ranges.insert(account_hash, ranges);
+    }
+
+    /// Record that the slots up to and including `served_through` of the
+    /// contract's range ending at `range_last` are in.
+    ///
+    /// Unlike [`Self::advance_storage`], this names the range by its end, so
+    /// ranges served concurrently and out of order each move only their own
+    /// frontier. Nothing happens if that range is already gone, and a range
+    /// never moves backwards. Draining the last range completes the storage.
+    #[allow(clippy::indexing_slicing)]
+    pub fn advance_storage_range(
+        &mut self,
+        account_hash: H256,
+        range_last: H256,
+        served_through: H256,
+    ) {
+        let Some(ranges) = self.storage_ranges.get_mut(&account_hash) else {
+            return;
+        };
+        let Some(index) = ranges.iter().position(|range| range.last == range_last) else {
+            return;
+        };
+        let range = &mut ranges[index];
+        if served_through < range.next {
+            return;
+        }
+        match next_hash(served_through.min(range.last)) {
+            Some(next) => range.next = next,
+            // Served through the top of the slot space.
+            None => {
+                ranges.remove(index);
+            }
+        }
+        ranges.retain(|range| !range.is_drained());
+        if ranges.is_empty() {
+            self.complete_storage(account_hash);
+        }
+    }
+
+    /// Record that the contract's range ending at `range_last` is served in
+    /// full, however far its last slot reached. Draining the last range
+    /// completes the storage.
+    pub fn complete_storage_range(&mut self, account_hash: H256, range_last: H256) {
+        let Some(ranges) = self.storage_ranges.get_mut(&account_hash) else {
+            return;
+        };
+        ranges.retain(|range| range.last != range_last);
+        if ranges.is_empty() {
+            self.complete_storage(account_hash);
+        }
     }
 
     /// Record that a contract's slots up to and including `served_through` are

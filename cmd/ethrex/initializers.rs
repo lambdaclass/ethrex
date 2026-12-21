@@ -124,6 +124,10 @@ pub fn init_tracing(
 
     tracing::subscriber::set_global_default(subscriber).expect("setting default subscriber failed");
 
+    // Emit once-per-process deprecation warnings for any legacy `ETHREX_*` / `ETHREXDB_*` env vars
+    // that have been migrated to `ethrex.toml` (or scheduled for Wave A removal).
+    crate::config::emit_deprecated_env_warnings_once();
+
     (filter_handle, guard)
 }
 
@@ -202,7 +206,17 @@ pub(crate) fn spawn_rocksdb_metrics_collector(
             // keep that off the async runtime like the rest of the storage layer.
             let stats = {
                 let store = store.clone();
-                match tokio::task::spawn_blocking(move || store.rocksdb_stats()).await {
+                let cancelled = cancel_token.clone();
+                match tokio::task::spawn_blocking(move || {
+                    ethrex_common::utils::new_payload_priority_fence()
+                        .wait_until_idle_or_cancelled(|| cancelled.is_cancelled());
+                    if cancelled.is_cancelled() {
+                        return None;
+                    }
+                    store.rocksdb_stats()
+                })
+                .await
+                {
                     Ok(stats) => stats,
                     Err(e) => {
                         warn!("RocksDB metrics sample panicked: {e}");
@@ -210,6 +224,9 @@ pub(crate) fn spawn_rocksdb_metrics_collector(
                     }
                 }
             };
+            if cancel_token.is_cancelled() {
+                return;
+            }
             if let Some(stats) = stats {
                 let mut total_live_sst = 0u64;
                 for cf in &stats.cfs {
@@ -465,7 +482,7 @@ pub async fn init_rpc_api(
     tracker: TaskTracker,
     log_filter_handler: Option<reload::Handle<EnvFilter, Registry>>,
 ) -> eyre::Result<CancellationToken> {
-    init_rpc_api_with_prebound(
+    Ok(init_rpc_api_with_prebound(
         opts,
         datadir,
         peer_handler,
@@ -477,7 +494,9 @@ pub async fn init_rpc_api(
         log_filter_handler,
         None,
     )
-    .await
+    .await?
+    .0
+    .done_token())
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -492,7 +511,7 @@ async fn init_rpc_api_with_prebound(
     tracker: TaskTracker,
     log_filter_handler: Option<reload::Handle<EnvFilter, Registry>>,
     prebound: Option<ethrex_rpc::PreboundRpcListeners>,
-) -> eyre::Result<CancellationToken> {
+) -> eyre::Result<(ethrex_rpc::AuthRpcShutdownHandle, SocketAddr)> {
     if !is_memory_datadir(datadir) {
         init_datadir(datadir);
     }
@@ -521,9 +540,10 @@ async fn init_rpc_api_with_prebound(
     };
 
     // Create SyncManager
-    let syncer = SyncManager::new(
+    let syncer = SyncManager::new_with_snap_version(
         peer_handler.clone(),
         syncmode,
+        opts.snap_version,
         cancel_token.clone(),
         blockchain.clone(),
         store.clone(),
@@ -615,14 +635,15 @@ async fn init_rpc_api_with_prebound(
         }
     };
 
-    let authrpc_done = bound.authrpc_done();
+    let authrpc_shutdown = bound.authrpc_shutdown_handle();
+    let bound_authrpc_addr = bound.authrpc_local_addr()?;
 
     // Defensive wiring: axum's serve loop retries accept errors internally and only returns
     // after graceful shutdown, so today this error arm is unreachable for the RPC server. It
     // exists so any future serve error (an axum behavior change, a refactor) aborts the node
     // instead of being silently dropped — a node without its Engine API cannot sync.
     spawn_fatal(&tracker, cancel_token, "RPC server", bound.serve());
-    Ok(authrpc_done)
+    Ok((authrpc_shutdown, bound_authrpc_addr))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -965,14 +986,29 @@ pub fn get_log_query_limits(opts: &Options) -> ethrex_rpc::LogQueryLimits {
     )
 }
 
-/// Two configured listener addresses conflict when they are equal, or when they share a
-/// port and one side is a same-family wildcard: Linux fails the second bind with
-/// EADDRINUSE, but on macOS/BSD `SO_REUSEADDR` lets the specific bind succeed and silently
-/// shadow the wildcard listener for that address.
+/// Normalizes IPv4-mapped IPv6 addresses (`[::ffff:a.b.c.d]:P`) to their canonical IPv4 form
+/// (`a.b.c.d:P`) so overlap checks catch cross-family mapped collisions (`127.0.0.1:P` vs
+/// `[::ffff:127.0.0.1]:P`, `[::]:P` vs `[::ffff:127.0.0.1]:P`) before destructive datadir prep.
+fn normalize_socket_addr_for_conflict(addr: SocketAddr) -> SocketAddr {
+    match addr.ip() {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => SocketAddr::new(IpAddr::V4(v4), addr.port()),
+            None => addr,
+        },
+        IpAddr::V4(_) => addr,
+    }
+}
+
+/// Two configured listener addresses conflict when they are equal (including IPv4-mapped IPv6
+/// equivalence), or when they share a port and one side is a same-family wildcard: Linux fails the
+/// second bind with EADDRINUSE, but on macOS/BSD `SO_REUSEADDR` lets the specific bind succeed and
+/// silently shadow the wildcard listener for that address.
 fn rpc_addrs_conflict(a: SocketAddr, b: SocketAddr) -> bool {
     if a.port() == 0 || b.port() == 0 {
         return false;
     }
+    let a = normalize_socket_addr_for_conflict(a);
+    let b = normalize_socket_addr_for_conflict(b);
     a == b
         || (a.port() == b.port()
             && a.is_ipv4() == b.is_ipv4()
@@ -1005,7 +1041,7 @@ pub(crate) fn validate_rpc_addrs(
         if !rpc_addrs_conflict(a, b) {
             continue;
         }
-        if a == b {
+        if normalize_socket_addr_for_conflict(a) == normalize_socket_addr_for_conflict(b) {
             eyre::bail!(
                 "{a} is requested by both the {role_a} and the {role_b}; change {} or {}.",
                 role_a.flags(),
@@ -1047,13 +1083,18 @@ fn validate_dual_stack_rpc_conflicts(
                 ws.map(|w| (authrpc, w)),
             ];
             for ((role_a, a), (role_b, b)) in pairs.into_iter().flatten() {
-                if a.port() == 0 || a.port() != b.port() || a.is_ipv4() == b.is_ipv4() {
+                let norm_a = normalize_socket_addr_for_conflict(a);
+                let norm_b = normalize_socket_addr_for_conflict(b);
+                if norm_a.port() == 0
+                    || norm_a.port() != norm_b.port()
+                    || norm_a.is_ipv4() == norm_b.is_ipv4()
+                {
                     continue;
                 }
                 let (wildcard_role, wildcard_addr, other_role, other_addr) =
-                    if a.is_ipv6() && a.ip().is_unspecified() && b.is_ipv4() {
+                    if norm_a.is_ipv6() && norm_a.ip().is_unspecified() && norm_b.is_ipv4() {
                         (role_a, a, role_b, b)
-                    } else if b.is_ipv6() && b.ip().is_unspecified() && a.is_ipv4() {
+                    } else if norm_b.is_ipv6() && norm_b.ip().is_unspecified() && norm_a.is_ipv4() {
                         (role_b, b, role_a, a)
                     } else {
                         continue;
@@ -1069,6 +1110,68 @@ fn validate_dual_stack_rpc_conflicts(
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (http, authrpc, ws);
+    }
+    Ok(())
+}
+
+/// Validates that the enabled P2P TCP listener (`--p2p.port`) does not conflict with any enabled
+/// RPC TCP listener (`--http.port`, `--authrpc.port`, `--ws.port`), including exact equality,
+/// same-family wildcard overlap, IPv4-mapped IPv6 equivalence, and Linux dual-stack `[::]:P`
+/// overlap (`net.ipv6.bindv6only=0`).
+fn validate_rpc_and_p2p_tcp_conflicts(
+    http: SocketAddr,
+    authrpc: SocketAddr,
+    ws: Option<SocketAddr>,
+    p2p_tcp: Option<SocketAddr>,
+) -> eyre::Result<()> {
+    let Some(p2p) = p2p_tcp else {
+        return Ok(());
+    };
+    if p2p.port() == 0 {
+        return Ok(());
+    }
+    use ethrex_rpc::RpcRole;
+    let ws = ws.filter(|w| *w != http);
+    let rpc_endpoints = [
+        Some((RpcRole::Http, http)),
+        Some((RpcRole::AuthRpc, authrpc)),
+        ws.map(|w| (RpcRole::Ws, w)),
+    ];
+    for (role, rpc_addr) in rpc_endpoints.into_iter().flatten() {
+        if rpc_addrs_conflict(rpc_addr, p2p) {
+            eyre::bail!(
+                "{p2p} (P2P TCP) conflicts with {rpc_addr} ({role}); change {} or --p2p.port.",
+                role.flags(),
+            );
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let bind_v6_only = fs::read_to_string("/proc/sys/net/ipv6/bindv6only")
+            .ok()
+            .is_some_and(|v| v.trim() == "1");
+        if !bind_v6_only {
+            let norm_p2p = normalize_socket_addr_for_conflict(p2p);
+            for (role, rpc_addr) in rpc_endpoints.into_iter().flatten() {
+                let norm_rpc = normalize_socket_addr_for_conflict(rpc_addr);
+                if norm_rpc.port() == 0
+                    || norm_rpc.port() != norm_p2p.port()
+                    || norm_rpc.is_ipv4() == norm_p2p.is_ipv4()
+                {
+                    continue;
+                }
+                let overlaps = (norm_rpc.is_ipv6()
+                    && norm_rpc.ip().is_unspecified()
+                    && norm_p2p.is_ipv4())
+                    || (norm_p2p.is_ipv6() && norm_p2p.ip().is_unspecified() && norm_rpc.is_ipv4());
+                if overlaps {
+                    eyre::bail!(
+                        "{p2p} (P2P TCP) conflicts with dual-stack {rpc_addr} ({role}) while net.ipv6.bindv6only=0; change {} or --p2p.port.",
+                        role.flags(),
+                    );
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -1340,13 +1443,14 @@ fn is_directory_form_path_str(raw: &str) -> bool {
 /// `--authrpc.jwtsecret`, `node.key`, and `--ipcpath` (checking equality, ancestor/descendant
 /// nesting, AND existing hard-link `(dev, ino)` identity) before any destructive wipe or
 /// EthrexDB open. Shared by L1 startup AND offline `import` / `import-bench` commands.
-pub(crate) fn validate_external_code_slab_collisions(
+pub(crate) fn validate_external_code_slab_collisions_with_config(
     datadir: &Path,
     jwt_secret_path: &str,
     ipc_path: Option<&Path>,
+    ethrexdb_cfg: &ethrex_storage::EthrexDbConfig,
 ) -> eyre::Result<()> {
     let external_slab_paths: Vec<PathBuf> =
-        ethrex_storage::configured_external_code_slab_paths(datadir)?
+        ethrex_storage::configured_external_code_slab_paths_with_config(datadir, ethrexdb_cfg)?
             .into_iter()
             .map(|p| normalize_path_for_collision_check(&p))
             .collect();
@@ -1631,7 +1735,7 @@ pub async fn init_l1(
     PathBuf,
     Option<crate::labs_self_heal::DatadirLock>,
     CancellationToken,
-    CancellationToken,
+    ethrex_rpc::AuthRpcShutdownHandle,
     PeerTable,
     SharedLocalNode,
     Store,
@@ -1733,15 +1837,16 @@ pub async fn init_l1(
             "Address family mismatch between --p2p.addr ({p2p_ip}) and --nat.extip ({nat_ip})"
         ));
     }
-    ethrex_storage::validate_ethrexdb_io_env()?;
+    ethrex_storage::validate_ethrexdb_io_config(&opts.ethrexdb_config)?;
 
-    let storage_policy = crate::labs_self_heal::resolve_l1_storage_policy(
+    let storage_policy = crate::labs_self_heal::resolve_l1_storage_policy_with_config(
         &datadir,
         is_memory_datadir(&datadir),
         opts.storage_backend
             .map(crate::cli::StorageBackendArg::as_str),
         &opts.syncmode,
         opts.dev,
+        &opts.self_heal_config,
     )?;
     let requested_backend = storage_policy.backend;
     let requested_epoch = storage_policy.data_epoch.clone();
@@ -1775,7 +1880,10 @@ pub async fn init_l1(
     }
 
     if requested_backend == "ethrexdb" && !is_memory_datadir(&datadir) {
-        ethrex_storage::probe_ethrexdb_io_capabilities(&datadir)?;
+        ethrex_storage::probe_ethrexdb_io_capabilities_with_config(
+            &datadir,
+            &opts.ethrexdb_config,
+        )?;
     }
 
     // Reject `--ipcpath` colliding with any reserved storage/identity artifact OR nested inside a
@@ -1791,58 +1899,18 @@ pub async fn init_l1(
     // `--authrpc.jwtsecret`, `node.key`, and `--ipcpath` ONLY when EthrexDB is selected so
     // RocksDB startup is unaffected by unused `ETHREXDB_CODE_SLAB_PATH`.
     if requested_backend == "ethrexdb" && !is_memory_datadir(&datadir) {
-        validate_external_code_slab_collisions(
+        validate_external_code_slab_collisions_with_config(
             &datadir,
             &opts.authrpc_jwtsecret,
             opts.ipc_path.as_deref(),
+            &opts.ethrexdb_config,
         )?;
     }
 
-    // Reserve and retain all RPC TCP and IPC listeners BEFORE destructive datadir preparation so
-    // occupied ports (from unrelated processes), dual-stack conflicts, or invalid/unwritable IPC
-    // socket paths always abort startup before any database state is modified.
-    let prebound_rpc = {
-        let http = ethrex_rpc::bind_listener(ethrex_rpc::RpcRole::Http, http_socket).await?;
-        let authrpc =
-            ethrex_rpc::bind_listener(ethrex_rpc::RpcRole::AuthRpc, authrpc_socket).await?;
-        let ws = match ws_socket {
-            Some(ws_addr) if ws_addr != http_socket => {
-                Some(ethrex_rpc::bind_listener(ethrex_rpc::RpcRole::Ws, ws_addr).await?)
-            }
-            _ => None,
-        };
-        let ipc = opts
-            .ipc_path
-            .as_deref()
-            .map(ethrex_rpc::IpcListener::bind)
-            .transpose()?;
-        let bound_http_addr = http.local_addr()?;
-        let bound_authrpc_addr = authrpc.local_addr()?;
-        let bound_ws_addr = match (&ws, ws_socket) {
-            (Some(ws_listener), _) => Some(ws_listener.local_addr()?),
-            (None, Some(_)) => Some(bound_http_addr),
-            (None, None) => None,
-        };
-        ethrex_rpc::PreboundRpcListeners {
-            http_addr: bound_http_addr,
-            authrpc_addr: bound_authrpc_addr,
-            ws_addr: bound_ws_addr,
-            http,
-            authrpc,
-            ws,
-            ipc,
-        }
-    };
-    let bound_authrpc_addr = prebound_rpc.authrpc_addr;
-
-    // Re-validate identity files AFTER IPC socket binding so a `--ipcpath` colliding with a
-    // previously nonexistent `--authrpc.jwtsecret` or `node.key` fails closed BEFORE any wipe.
-    validate_existing_identity_files(&datadir, &opts.authrpc_jwtsecret)?;
-
     // Resolve local P2P endpoints ONCE before destructive preparation for EVERY startup mode
     // (including `--p2p.disabled` / `--dev` on network-isolated hosts where loopback fallback is
-    // used when networking is disabled), and probe UDP/TCP bindability while `prebound_rpc` is
-    // ALREADY bound and held.
+    // used when networking is disabled) and validate P2P TCP against every configured RPC endpoint
+    // before any probes or destructive transitions.
     let (p2p_bind_addr, p2p_external_addr) = {
         let local_v4 = local_ip().ok();
         let local_v6 = local_ipv6().ok();
@@ -1868,6 +1936,90 @@ pub async fn init_l1(
             )
         }
     };
+    let p2p_tcp_addr =
+        (!opts.dev && !opts.p2p_disabled).then(|| SocketAddr::new(p2p_bind_addr, p2p_port));
+    validate_rpc_and_p2p_tcp_conflicts(http_socket, authrpc_socket, ws_socket, p2p_tcp_addr)?;
+
+    // Helper that binds and retains real listening RPC TCP + IPC listeners strictly BEFORE any
+    // destructive datadir transition/wipe so occupied ports, dual-stack/P2P conflicts, or invalid
+    // IPC socket paths always abort startup with zero data loss.
+    let bind_prebound_rpc = || async {
+        let http = ethrex_rpc::bind_listener(ethrex_rpc::RpcRole::Http, http_socket).await?;
+        let authrpc =
+            ethrex_rpc::bind_listener(ethrex_rpc::RpcRole::AuthRpc, authrpc_socket).await?;
+        let ws = match ws_socket {
+            Some(ws_addr) if ws_addr != http_socket => {
+                Some(ethrex_rpc::bind_listener(ethrex_rpc::RpcRole::Ws, ws_addr).await?)
+            }
+            _ => None,
+        };
+        let ipc = opts
+            .ipc_path
+            .as_deref()
+            .map(ethrex_rpc::IpcListener::bind)
+            .transpose()?;
+        let bound_http_addr = http.local_addr()?;
+        let bound_authrpc_addr = authrpc.local_addr()?;
+        let bound_ws_addr = match (&ws, ws_socket) {
+            (Some(ws_listener), _) => Some(ws_listener.local_addr()?),
+            (None, Some(_)) => Some(bound_http_addr),
+            (None, None) => None,
+        };
+        validate_rpc_addrs(bound_http_addr, Some(bound_authrpc_addr), bound_ws_addr)?;
+        validate_dual_stack_rpc_conflicts(bound_http_addr, bound_authrpc_addr, bound_ws_addr)?;
+        validate_rpc_and_p2p_tcp_conflicts(
+            bound_http_addr,
+            bound_authrpc_addr,
+            bound_ws_addr,
+            p2p_tcp_addr,
+        )?;
+        // Also probe P2P TCP while the real RPC listeners are held so ephemeral `:0` assignments
+        // or OS-level collisions with P2P always fail closed before any destructive wipe.
+        if let Some(p2p_addr) = p2p_tcp_addr {
+            let tcp_probe = tokio::net::TcpListener::bind(p2p_addr).await.map_err(|e| {
+                eyre::eyre!("Failed to bind P2P TCP port {p2p_addr} (--p2p.port): {e}")
+            })?;
+            drop(tcp_probe);
+        }
+        // Re-validate identity files AFTER IPC socket binding so a `--ipcpath` colliding with a
+        // previously nonexistent `--authrpc.jwtsecret` or `node.key` fails closed BEFORE any wipe.
+        validate_existing_identity_files(&datadir, &opts.authrpc_jwtsecret)?;
+        Ok::<_, eyre::Report>(ethrex_rpc::PreboundRpcListeners {
+            http_addr: bound_http_addr,
+            authrpc_addr: bound_authrpc_addr,
+            ws_addr: bound_ws_addr,
+            http,
+            authrpc,
+            ws,
+            ipc,
+        })
+    };
+
+    // Only enter `TCP_LISTEN` early when `prepare_datadir_for_backend_and_epoch_checked` could
+    // perform a destructive transition/wipe. On normal matching rolling restarts, run a fast
+    // non-listening availability probe (immediately catching occupied ports) and defer entering
+    // `TCP_LISTEN` until `init_rpc_api_with_prebound` runs AFTER DB open, `.lidx`/`.sflt` sidecar
+    // loading, execution warmup, and head reconciliation — so consensus-client `engine_newPayload`
+    // calls never hang in a stagnant kernel TCP accept queue during startup.
+    let needs_early_prebind = datadir_lock.is_some()
+        && crate::labs_self_heal::prepare_datadir_may_wipe(
+            &datadir,
+            requested_backend,
+            requested_epoch.as_deref(),
+        )?;
+    let mut prebound_rpc = if needs_early_prebind {
+        Some(bind_prebound_rpc().await?)
+    } else {
+        ethrex_rpc::probe_listener_available(ethrex_rpc::RpcRole::Http, http_socket)?;
+        ethrex_rpc::probe_listener_available(ethrex_rpc::RpcRole::AuthRpc, authrpc_socket)?;
+        if let Some(ws_addr) = ws_socket
+            && ws_addr != http_socket
+        {
+            ethrex_rpc::probe_listener_available(ethrex_rpc::RpcRole::Ws, ws_addr)?;
+        }
+        None
+    };
+
     if !opts.dev && !opts.p2p_disabled {
         let udp_probe = tokio::net::UdpSocket::bind((p2p_bind_addr, discovery_port))
             .await
@@ -1917,6 +2069,7 @@ pub async fn init_l1(
     // it once and logs the derivation.
     let store_config = StoreConfig {
         code_cache_size: opts.code_cache_size,
+        ethrexdb: opts.ethrexdb_config.clone(),
         ..opts
             .rocksdb_block_cache_size
             .map(StoreConfig::with_rocksdb_block_cache_size)
@@ -1945,18 +2098,23 @@ pub async fn init_l1(
             }
         }
     };
-    let mut store_result = open_l1_store(genesis.clone(), store_config).await;
-    if let Err(ref err) = store_result
-        && crate::labs_self_heal::maybe_reset_on_corrupt_open_error_with_identity(
+    let mut store_result = open_l1_store(genesis.clone(), store_config.clone()).await;
+    if let Err(ref err) = store_result {
+        // Pre-bind RPC listeners before any destructive corrupt-open reset so port/IPC conflicts
+        // still fail closed without wiping the datadir.
+        if auto_reset_on_corrupt && prebound_rpc.is_none() {
+            prebound_rpc = Some(bind_prebound_rpc().await?);
+        }
+        if crate::labs_self_heal::maybe_reset_on_corrupt_open_error_with_identity(
             err,
             datadir_lock.as_ref(),
             auto_reset_on_corrupt,
             requested_backend,
             requested_epoch.as_deref(),
             &expected_identity,
-        )?
-    {
-        store_result = open_l1_store(genesis.clone(), store_config).await;
+        )? {
+            store_result = open_l1_store(genesis.clone(), store_config.clone()).await;
+        }
     }
     let mut store = match store_result {
         Ok(store) => store,
@@ -2045,6 +2203,11 @@ pub async fn init_l1(
                 datadir.display(),
                 expected_identity.genesis_hash
             ));
+        }
+        // Pre-bind RPC listeners before executing a destructive crash-loop reset so port/IPC
+        // conflicts fail closed without wiping the datadir.
+        if prebound_rpc.is_none() {
+            prebound_rpc = Some(bind_prebound_rpc().await?);
         }
         drop(store);
         crate::labs_self_heal::execute_crash_loop_reset_with_identity(
@@ -2248,10 +2411,18 @@ pub async fn init_l1(
     let mut canonical_rx = store.canonical_commit_changes();
     let initial_commit_epoch = *canonical_rx.borrow();
 
+    // Deferred normal-restart RPC/IPC listener bind: enters `TCP_LISTEN` only AFTER storage open,
+    // `.lidx`/`.sflt` sidecars, execution warmup, head recovery, and P2P context creation finish,
+    // while still running full actual-port (`:0`-safe) RPC/P2P conflict validation, P2P TCP
+    // probing while RPC listeners are held, and post-IPC identity-file re-validation.
+    if prebound_rpc.is_none() {
+        prebound_rpc = Some(bind_prebound_rpc().await?);
+    }
+
     // Track Auth-RPC shutdown completion independently of public HTTP/WS servers so
     // `server_shutdown` waits for Auth-RPC connection/classifier drain without being
     // delayed by a stalled public HTTP client before flushing the database.
-    let authrpc_done = init_rpc_api_with_prebound(
+    let (authrpc_done, bound_authrpc_addr) = init_rpc_api_with_prebound(
         &opts,
         &datadir,
         peer_handler.clone(),
@@ -2261,7 +2432,7 @@ pub async fn init_l1(
         cancel_token.clone(),
         tracker.clone(),
         log_filter_handler,
-        Some(prebound_rpc),
+        prebound_rpc,
     )
     .await?;
 
@@ -2347,6 +2518,220 @@ pub async fn init_l1(
         blockchain,
         p2p_context,
     ))
+}
+
+/// Strictly read-only subset of `validate_existing_identity_files` + `--ipcpath` reserved-artifact
+/// collision checks for `ethrex doctor` (never creates files or probes directory writability via
+/// temp files).
+pub(crate) fn validate_reserved_identity_and_ipc_paths_readonly(
+    datadir: &Path,
+    jwt_secret_path: &str,
+    ipc_path: Option<&Path>,
+) -> eyre::Result<()> {
+    if is_directory_form_path_str(jwt_secret_path) {
+        eyre::bail!(
+            "Invalid --authrpc.jwtsecret '{jwt_secret_path}': must specify a file path, not a directory"
+        );
+    }
+    if !is_memory_datadir(datadir) {
+        let key_path = datadir.join("node.key");
+        let norm_key = normalize_path_for_collision_check(&key_path);
+        let norm_jwt = normalize_path_for_collision_check(Path::new(jwt_secret_path));
+        if norm_key == norm_jwt {
+            eyre::bail!(
+                "--authrpc.jwtsecret ({jwt_secret_path}) cannot point to the node identity key path {}",
+                key_path.display()
+            );
+        }
+        reject_datadir_artifact_collision(
+            "--authrpc.jwtsecret",
+            Path::new(jwt_secret_path),
+            datadir,
+            true,
+        )?;
+        if let Some(ipc) = ipc_path {
+            reject_datadir_artifact_collision("--ipcpath", ipc, datadir, false)?;
+        }
+        match fs::symlink_metadata(&key_path) {
+            Ok(sym_meta) if sym_meta.file_type().is_symlink() => {
+                let first_hop = fs::read_link(&key_path).map_err(|e| {
+                    eyre::eyre!(
+                        "Failed to read node identity key symlink {}: {e}",
+                        key_path.display()
+                    )
+                })?;
+                let hop_path = if first_hop.is_absolute() {
+                    first_hop
+                } else {
+                    datadir.join(first_hop)
+                };
+                reject_datadir_artifact_collision("node.key symlink", &hop_path, datadir, false)?;
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                eyre::bail!(
+                    "Failed to inspect node identity key path {}: {e}",
+                    key_path.display()
+                );
+            }
+        }
+        match fs::read(&key_path) {
+            Ok(bytes) => {
+                SecretKey::from_slice(&bytes).map_err(|e| {
+                    eyre::eyre!(
+                        "Invalid existing node identity key at {}: {e}",
+                        key_path.display()
+                    )
+                })?;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if fs::symlink_metadata(&key_path).is_ok() {
+                    eyre::bail!(
+                        "Existing node identity key path {} is a dangling symlink",
+                        key_path.display()
+                    );
+                }
+            }
+            Err(err) => {
+                eyre::bail!(
+                    "Failed to read existing node identity key at {}: {err}",
+                    key_path.display()
+                );
+            }
+        }
+    }
+    match fs::read_to_string(jwt_secret_path) {
+        Ok(contents) => {
+            let trimmed = contents
+                .strip_prefix("0x")
+                .unwrap_or(&contents)
+                .trim_end_matches('\n');
+            let secret = hex::decode(trimmed).map_err(|e| {
+                eyre::eyre!("Invalid hex in existing JWT secret file {jwt_secret_path}: {e}")
+            })?;
+            if secret.len() != crate::decode::JWT_SECRET_LEN {
+                eyre::bail!(
+                    "Invalid existing JWT secret file {jwt_secret_path}: must be {} bytes ({} hex characters), got {} bytes",
+                    crate::decode::JWT_SECRET_LEN,
+                    crate::decode::JWT_SECRET_LEN * 2,
+                    secret.len()
+                );
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if fs::symlink_metadata(jwt_secret_path).is_ok() {
+                eyre::bail!(
+                    "Existing JWT secret file path {jwt_secret_path} is a dangling symlink"
+                );
+            }
+        }
+        Err(err) => {
+            eyre::bail!("Failed to read existing JWT secret file {jwt_secret_path}: {err}");
+        }
+    }
+    Ok(())
+}
+
+/// Pure in-memory validation of L1 RPC, WebSocket, and P2P listener/NAT options shared with
+/// `ethrex doctor` (never binds sockets or touches the filesystem).
+pub(crate) fn validate_l1_network_addrs(opts: &Options) -> eyre::Result<()> {
+    let http_socket = parse_socket_addr(&opts.http_addr, &opts.http_port)?;
+    let authrpc_socket = parse_socket_addr(&opts.authrpc_addr, &opts.authrpc_port)?;
+    let ws_socket = if opts.ws_enabled {
+        let ws_addr = opts.ws_addr.as_deref().unwrap_or(&opts.http_addr);
+        let ws_port = opts.ws_port.as_deref().unwrap_or(&opts.http_port);
+        Some(parse_socket_addr(ws_addr, ws_port)?)
+    } else {
+        None
+    };
+    validate_rpc_addrs(http_socket, Some(authrpc_socket), ws_socket)?;
+    validate_dual_stack_rpc_conflicts(http_socket, authrpc_socket, ws_socket)?;
+    let p2p_port: u16 = opts
+        .p2p_port
+        .parse()
+        .map_err(|e| eyre::eyre!("Invalid --p2p.port '{}': {e}", opts.p2p_port))?;
+    let _discovery_port: u16 = opts
+        .discovery_port
+        .parse()
+        .map_err(|e| eyre::eyre!("Invalid --discovery.port '{}': {e}", opts.discovery_port))?;
+    let parsed_p2p_ip = if let Some(ref addr) = opts.p2p_addr {
+        Some(
+            addr.parse::<IpAddr>()
+                .map_err(|e| eyre::eyre!("Invalid --p2p.addr '{addr}': {e}"))?,
+        )
+    } else {
+        None
+    };
+    let parsed_nat_ip = if let Some(ref extip) = opts.nat_extip {
+        Some(
+            extip
+                .parse::<IpAddr>()
+                .map_err(|e| eyre::eyre!("Invalid --nat.extip '{extip}': {e}"))?,
+        )
+    } else {
+        None
+    };
+    if let (Some(p2p_ip), Some(nat_ip)) = (parsed_p2p_ip, parsed_nat_ip)
+        && p2p_ip.is_ipv4() != nat_ip.is_ipv4()
+    {
+        return Err(eyre::eyre!(
+            "Address family mismatch between --p2p.addr ({p2p_ip}) and --nat.extip ({nat_ip})"
+        ));
+    }
+    if !opts.dev && !opts.p2p_disabled {
+        let local_v4 = local_ip().ok();
+        let local_v6 = local_ipv6().ok();
+        if opts.p2p_addr.is_some()
+            || opts.nat_extip.is_some()
+            || local_v4.is_some()
+            || local_v6.is_some()
+        {
+            let (p2p_bind_addr, _) = resolve_p2p_endpoints(
+                opts.p2p_addr.as_deref(),
+                opts.nat_extip.as_deref(),
+                local_v4,
+                local_v6,
+            );
+            validate_rpc_and_p2p_tcp_conflicts(
+                http_socket,
+                authrpc_socket,
+                ws_socket,
+                Some(SocketAddr::new(p2p_bind_addr, p2p_port)),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Strictly read-only check for whether `base_datadir` contains a legacy unsuffixed database with
+/// a matching chain ID that startup would migrate into `network_datadir` (used by `ethrex doctor`).
+/// Uses `inspect_rocksdb_identity_components_read_only` so it never opens RocksDB read-write or
+/// creates temporary probe files.
+pub(crate) fn has_legacy_unsuffixed_db(
+    base_datadir: &Path,
+    network_datadir: &Path,
+    expected_chain_id: Option<u64>,
+) -> bool {
+    if base_datadir == network_datadir {
+        return false;
+    }
+    let Some(expected_cid) = expected_chain_id else {
+        return false;
+    };
+    if has_valid_db(network_datadir) || !has_valid_db(base_datadir) {
+        return false;
+    }
+    for suffix in Network::all_datadir_suffixes() {
+        let subdir = base_datadir.join(suffix);
+        if subdir.exists() && subdir.is_dir() {
+            return false;
+        }
+    }
+    ethrex_storage::inspect_rocksdb_identity_components_read_only(base_datadir)
+        .ok()
+        .and_then(|(cid_res, _)| cid_res.ok().flatten())
+        == Some(expected_cid)
 }
 
 /// Migrates data from a pre-suffix datadir layout to the new network-specific
@@ -2702,9 +3087,8 @@ async fn regenerate_head_state_inner(
     info!("Regenerating state from block {last_state_number} to {head_block_number}");
 
     // Re-apply blocks from the last known state root to the head block.
-    // On Format v2 inline-Merkle storage, bound unsealed replay depth by the configured rollback
-    // window (`ETHREXDB_RING_CAPACITY`) so restarting with a smaller ring capacity than the prior
-    // checkpoint lag can still replay all already-canonical blocks without exhausting the ring.
+    // On Format v2 inline-Merkle storage, bound unsealed replay depth by the rollback window so
+    // restarting can still replay all already-canonical blocks without exhausting the ring.
     let v2_max_unsealed = if store.is_inline_merkle_v2() {
         store
             .inline_merkle_v2_rollback_window()
@@ -3033,7 +3417,7 @@ mod interrupted_batch_recovery_tests {
 mod tests {
     use super::{
         resolve_p2p_endpoints, validate_dual_stack_rpc_conflicts, validate_existing_identity_files,
-        validate_rpc_addrs,
+        validate_rpc_addrs, validate_rpc_and_p2p_tcp_conflicts,
     };
     use std::net::{IpAddr, SocketAddr};
 
@@ -3217,6 +3601,61 @@ mod tests {
             .expect("127.0.0.1:0 + 127.0.0.1:0 must be allowed");
         validate_dual_stack_rpc_conflicts(addr("[::]:0"), addr("127.0.0.1:0"), None)
             .expect("[::]:0 + 127.0.0.1:0 must be allowed");
+        assert!(
+            validate_rpc_addrs(
+                addr("127.0.0.1:8551"),
+                Some(addr("[::ffff:127.0.0.1]:8551")),
+                None
+            )
+            .is_err(),
+            "IPv4-mapped IPv6 [::ffff:127.0.0.1]:8551 must conflict with 127.0.0.1:8551"
+        );
+        assert!(
+            validate_rpc_addrs(
+                addr("127.0.0.1:8551"),
+                Some(addr("[::ffff:0.0.0.0]:8551")),
+                None
+            )
+            .is_err(),
+            "IPv4-mapped IPv6 wildcard [::ffff:0.0.0.0]:8551 must conflict with 127.0.0.1:8551"
+        );
+        assert!(
+            validate_rpc_and_p2p_tcp_conflicts(
+                addr("127.0.0.1:8545"),
+                addr("127.0.0.1:8551"),
+                None,
+                Some(addr("127.0.0.1:8551")),
+            )
+            .is_err(),
+            "P2P TCP 127.0.0.1:8551 must conflict with Auth-RPC 127.0.0.1:8551"
+        );
+        assert!(
+            validate_rpc_and_p2p_tcp_conflicts(
+                addr("127.0.0.1:8545"),
+                addr("127.0.0.1:8551"),
+                None,
+                Some(addr("[::ffff:127.0.0.1]:8551")),
+            )
+            .is_err(),
+            "IPv4-mapped P2P TCP [::ffff:127.0.0.1]:8551 must conflict with Auth-RPC 127.0.0.1:8551"
+        );
+        assert!(
+            validate_rpc_and_p2p_tcp_conflicts(
+                addr("127.0.0.1:8545"),
+                addr("0.0.0.0:8551"),
+                None,
+                Some(addr("127.0.0.1:8551")),
+            )
+            .is_err(),
+            "P2P TCP 127.0.0.1:8551 must conflict with wildcard Auth-RPC 0.0.0.0:8551"
+        );
+        validate_rpc_and_p2p_tcp_conflicts(
+            addr("127.0.0.1:8545"),
+            addr("127.0.0.1:8551"),
+            None,
+            Some(addr("0.0.0.0:30303")),
+        )
+        .expect("distinct P2P TCP port 30303 must be allowed");
 
         // P1-2: Unresolved parent traversal `..` through a missing intermediate directory MUST
         // be rejected so `<datadir>/missing/../node.key` cannot bypass collision checks.
