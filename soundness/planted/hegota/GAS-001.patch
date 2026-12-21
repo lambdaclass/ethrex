@@ -1,0 +1,18 @@
+Invariant: GAS-001
+Test: constraints::max_gas_is_capped_at_the_total_gas_limit
+Profiles: tco
+Expect: GAS-001
+Mutation: max_gas is bounded by 2^64 - 1 instead of TX_MAX_TOTAL_GAS_LIMIT.
+
+diff --git a/crates/common/types/transaction.rs b/crates/common/types/transaction.rs
+--- a/crates/common/types/transaction.rs
++++ b/crates/common/types/transaction.rs
+@@ -4602,7 +4602,7 @@ impl FrameTransaction {
+             ));
+         }
+         let max_gas = max_execution_gas.saturating_add(total(|frame| frame.state_gas_limit));
+-        if max_gas > u128::from(FRAME_TX_MAX_TOTAL_GAS_LIMIT) {
++        if max_gas > u128::from(u64::MAX) {
+             return Err(format!(
+                 "total gas {max_gas} exceeds TX_MAX_TOTAL_GAS_LIMIT ({FRAME_TX_MAX_TOTAL_GAS_LIMIT})"
+             ));

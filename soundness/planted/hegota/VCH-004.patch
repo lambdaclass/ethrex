@@ -1,0 +1,19 @@
+Invariant: VCH-004
+Test: recovery::the_vouch_operation_requires_a_proof_of_the_senders_key
+Profiles: tco
+Expect: VCH-004
+Mutation: The vouch operation writes without a proof of the sender's key.
+
+diff --git a/crates/vm/levm/src/opcode_handlers/frame_tx.rs b/crates/vm/levm/src/opcode_handlers/frame_tx.rs
+--- a/crates/vm/levm/src/opcode_handlers/frame_tx.rs
++++ b/crates/vm/levm/src/opcode_handlers/frame_tx.rs
+@@ -710,9 +710,6 @@ fn execute_default_vouch(vm: &mut VM<'_>, frame: &Frame, sender: Address) -> Res
+         return Err(InternalError::Slicing.into());
+     };
+     let (key, value) = (U256::from_big_endian(key), U256::from_big_endian(value));
+-    if proves_account_key(vm, sender)? != Some(true) {
+-        return Ok(false);
+-    }
+     vm.current_call_frame
+         .increase_consumed_gas(gas_cost::VOUCH)?;
+     vm.substate.set_vouch(sender, key, value);

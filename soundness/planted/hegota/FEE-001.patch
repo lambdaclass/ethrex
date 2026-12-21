@@ -1,0 +1,19 @@
+Invariant: FEE-001
+Test: constraints::fee_fields_are_below_two_to_the_128
+Profiles: tco
+Expect: FEE-001
+Mutation: max_priority_fee_per_gas is not bounded below 2^128.
+
+diff --git a/crates/common/types/transaction.rs b/crates/common/types/transaction.rs
+--- a/crates/common/types/transaction.rs
++++ b/crates/common/types/transaction.rs
+@@ -4624,9 +4624,6 @@ impl FrameTransaction {
+         if self.max_fee > fee_bound {
+             return Err("max_fee must be below 2**128".to_string());
+         }
+-        if self.max_priority_fee_per_gas > fee_bound {
+-            return Err("max_priority_fee_per_gas must be below 2**128".to_string());
+-        }
+         if self.blob_versioned_hashes.len() > FRAME_TX_MAX_BLOB_COUNT {
+             return Err(format!(
+                 "Blob count must be at most {FRAME_TX_MAX_BLOB_COUNT} (got {})",

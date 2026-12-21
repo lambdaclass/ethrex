@@ -197,6 +197,61 @@ fn an_eip7702_delegation_to_the_default_account_is_an_ordinary_delegation() {
 }
 
 #[test]
+fn operations_are_selected_by_the_first_data_byte() {
+    // A keyed account's SENDER frames at itself: the first byte of the data selects
+    // the operation, 0x00 set-delegate, 0x01 set-key and 0x02 vouch, and each of
+    // them reverts on data of another length before reading the key. Any other
+    // first byte, an ABI selector among them, and empty data run empty code, which
+    // pays only the sender's warm access and changes nothing.
+    let (secret, sender) = secp_key(0x74);
+    let abi_selector: Vec<u8> = [0xca, 0x5e, 0xb5, 0xe1]
+        .into_iter()
+        .chain(WALLET.as_bytes().iter().copied())
+        .collect();
+    let cases: [(&str, Vec<u8>, u8); 7] = [
+        (
+            "the set-delegate selector alone",
+            vec![SET_DELEGATE_SELECTOR],
+            0,
+        ),
+        ("the set-key selector alone", vec![SET_KEY_SELECTOR], 0),
+        ("the vouch selector alone", vec![VOUCH_SELECTOR], 0),
+        (
+            "the first byte past the selectors",
+            [&[VOUCH_SELECTOR + 1][..], &[0u8; 64]].concat(),
+            1,
+        ),
+        ("a first byte of 0xff", vec![0xff; 65], 1),
+        ("an ABI selector", abi_selector, 1),
+        ("empty data", Vec::new(), 1),
+    ];
+    let mut frames = vec![secp_proof(sender), verify(None, 3)];
+    frames.extend(
+        cases
+            .iter()
+            .map(|(_, data, _)| sender_frame(None, Bytes::from(data.clone()))),
+    );
+    let mut tx = frame_tx(sender, frames);
+    sign(
+        &mut tx,
+        &Signers {
+            secp: vec![secret],
+            lean: vec![],
+        },
+    );
+    let mut db = state(&[(sender, keyed_by_own_secp_key(sender))]);
+    let report = run(&mut db, &tx).expect("valid transaction");
+    for (index, (case, _, status)) in cases.iter().enumerate() {
+        assert_eq!(
+            receipt(&report, index + 2),
+            (*status, WARM, 0),
+            "KEY-010 {case}"
+        );
+    }
+    assert_eq!(code(&db, sender), ecdsa_disabled_indicator(DEFAULT_ACCOUNT));
+}
+
+#[test]
 fn proof_frame_never_runs_default_code() {
     // A verifier cannot be an account delegated to the default code.
     for indicator in [

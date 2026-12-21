@@ -114,6 +114,16 @@ mutation = "planted/hegota/CLM-011.patch"
 diagnostic = "CLM-011"
 
 [[invariant]]
+id = "CLM-012"
+spec = "EIP-8141 §Protocol Verifiers; §Test Cases"
+statement = "The mixed signature vector runs end to end with its sender keyed to the vector's leanSPHINCS key: each proof frame is charged the warm verifier access plus its verifier's cost, the VERIFY frame approves through the default code, and one flipped signature bit makes the transaction invalid."
+package = "ethrex-soundness-hegota"
+test = "claims::the_mixed_signature_vector_executes_both_protocol_verifiers"
+profiles = ["tco", "portable"]
+mutation = "planted/hegota/CLM-012.patch"
+diagnostic = "CLM-012"
+
+[[invariant]]
 id = "FLR-001"
 spec = "EIP-8141 §Gas accounting, frame_floor_gas; EIPs#12966; EIPs#12919"
 statement = "calldata_floor_gas is FRAME_TX_INTRINSIC_COST (9,000) plus every frame's encoded bytes at FLOOR_GAS_PER_BYTE (64), except the proof after the claim of a PROOF frame whose target is SECP256K1_VERIFIER or LEANSPHINCS_VERIFIER, at PROOF_FLOOR_GAS_PER_BYTE (48); a floor-bound transaction is charged exactly that floor."
@@ -122,6 +132,26 @@ test = "floor::calldata_floor_discounts_only_protocol_verifier_proofs"
 profiles = ["tco", "portable"]
 mutation = "planted/hegota/FLR-001.patch"
 diagnostic = "FLR-001"
+
+[[invariant]]
+id = "GAS-001"
+spec = "EIP-8141 §Constraints; EIP-8037"
+statement = "max_gas, the intrinsic cost plus the execution budgets or the calldata floor if higher, plus the state budgets, is at most TX_MAX_TOTAL_GAS_LIMIT (2^32 - 1): a transaction at the cap executes, and one gas above it, a state budget of 2^64 - 1 and state budgets summing past 2^64 fail the static constraints and are rejected for the gas cap."
+package = "ethrex-soundness-hegota"
+test = "constraints::max_gas_is_capped_at_the_total_gas_limit"
+profiles = ["tco", "portable"]
+mutation = "planted/hegota/GAS-001.patch"
+diagnostic = "GAS-001"
+
+[[invariant]]
+id = "FEE-001"
+spec = "EIP-8141 §Constraints"
+statement = "max_fee and max_priority_fee_per_gas are each below 2^128: fields of 2^128 - 1 execute, while either field, or both, at 2^128 or more fail the static constraints as a format error."
+package = "ethrex-soundness-hegota"
+test = "constraints::fee_fields_are_below_two_to_the_128"
+profiles = ["tco", "portable"]
+mutation = "planted/hegota/FEE-001.patch"
+diagnostic = "FEE-001"
 
 [[invariant]]
 id = "NON-001"
@@ -152,6 +182,16 @@ test = "rollback::payment_nonce_ceiling_never_wraps"
 profiles = ["tco", "portable"]
 mutation = "planted/hegota/NON-003.patch"
 diagnostic = "NON-003"
+
+[[invariant]]
+id = "APR-001"
+spec = "EIP-8141 §APPROVE"
+statement = "APPROVE in a static context halts exceptionally unless the executing frame is a VERIFY frame: a STATICCALL in a DEFAULT or SENDER frame, to the approving account or another one, consumes the gas it forwarded and approves nothing, while APPROVE outside a static call and in a VERIFY frame, also from a STATICCALL to its resolved target, still approves."
+package = "ethrex-soundness-hegota"
+test = "approve::approve_halts_in_a_static_context_outside_verify_frames"
+profiles = ["tco", "portable"]
+mutation = "planted/hegota/APR-001.patch"
+diagnostic = "APR-001"
 
 [[invariant]]
 id = "RBK-001"
@@ -210,6 +250,16 @@ test = "rollback::invalid_late_verify_restores_entire_transaction"
 profiles = ["tco", "portable"]
 mutation = "planted/hegota/RBK-006.patch"
 diagnostic = "RBK-006"
+
+[[invariant]]
+id = "RBK-007"
+spec = "EIP-8141 §Behavior; EIP-2929"
+statement = "An atomic batch unrolled by a revert, an invalid instruction or running out of gas restores the warm and cold status, the storage and the logs of its frames alike, keeps the block access list's reads, and differs only in the failing frame's gas."
+package = "ethrex-soundness-hegota"
+test = "rollback::an_atomic_batch_unrolled_by_a_halt_restores_warmth_like_a_revert"
+profiles = ["tco", "portable"]
+mutation = "planted/hegota/RBK-007.patch"
+diagnostic = "RBK-007"
 
 [[invariant]]
 id = "KEY-001"
@@ -288,6 +338,26 @@ statement = "A verifier whose code is a delegation indicator, to DEFAULT_ACCOUNT
 package = "ethrex-soundness-hegota"
 test = "default_account::proof_frame_never_runs_default_code"
 profiles = ["tco", "portable"]
+
+[[invariant]]
+id = "KEY-009"
+spec = "EIP-8141 §Delegation to the default code"
+statement = "Only 0xef0101 || DEFAULT_ACCOUNT runs the default code: an EIP-7702 delegation 0xef0100 || DEFAULT_ACCOUNT is an ordinary delegation to an account without code, whose frames pay for, warm and record DEFAULT_ACCOUNT and run its empty code, so a VERIFY frame there approves nothing even with a valid secp256k1 claim of the sender."
+package = "ethrex-soundness-hegota"
+test = "default_account::an_eip7702_delegation_to_the_default_account_is_an_ordinary_delegation"
+profiles = ["tco", "portable"]
+mutation = "planted/hegota/KEY-009.patch"
+diagnostic = "KEY-009"
+
+[[invariant]]
+id = "KEY-010"
+spec = "EIP-8141 §Default code"
+statement = "A SENDER frame at the sender running the default code selects its operation by the first byte of its data, 0x00 set-delegate, 0x01 set-key and 0x02 vouch, each reverting on data of another length; any other first byte, an ABI selector among them, and empty data run empty code."
+package = "ethrex-soundness-hegota"
+test = "default_account::operations_are_selected_by_the_first_data_byte"
+profiles = ["tco", "portable"]
+mutation = "planted/hegota/KEY-010.patch"
+diagnostic = "KEY-010"
 
 [[invariant]]
 id = "DEL-001"
@@ -508,6 +578,26 @@ test = "recovery::vouch_storage_lasts_the_transaction_and_rolls_back"
 profiles = ["tco", "portable"]
 mutation = "planted/hegota/VCH-002.patch"
 diagnostic = "VCH-002"
+
+[[invariant]]
+id = "VCH-003"
+spec = "EIP-8141 §Vouch operation; EIP-8565"
+statement = "The vouch operation reverts on data other than 65 bytes before reading the key, then charges the sender's key reads and VOUCH_GAS, halting one gas short of it, and sets the sender's vouch storage at the key to the value, a zero value clearing it with no refund, with no state gas and no storage access beyond the key."
+package = "ethrex-soundness-hegota"
+test = "recovery::the_vouch_operation_writes_the_senders_vouch_storage"
+profiles = ["tco", "portable"]
+mutation = "planted/hegota/VCH-003.patch"
+diagnostic = "VCH-003"
+
+[[invariant]]
+id = "VCH-004"
+spec = "EIP-8141 §Vouch operation"
+statement = "The vouch operation writes nothing unless the transaction proves the sender's key, read from its key slots when the sender is a keyed account."
+package = "ethrex-soundness-hegota"
+test = "recovery::the_vouch_operation_requires_a_proof_of_the_senders_key"
+profiles = ["tco", "portable"]
+mutation = "planted/hegota/VCH-004.patch"
+diagnostic = "VCH-004"
 
 [[invariant]]
 id = "PQ-001"

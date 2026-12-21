@@ -1,0 +1,18 @@
+Invariant: KEY-010
+Test: default_account::operations_are_selected_by_the_first_data_byte
+Profiles: tco
+Expect: KEY-010
+Mutation: Every first data byte from VOUCH_SELECTOR up selects the vouch operation.
+
+diff --git a/crates/vm/levm/src/vm.rs b/crates/vm/levm/src/vm.rs
+--- a/crates/vm/levm/src/vm.rs
++++ b/crates/vm/levm/src/vm.rs
+@@ -3976,7 +3976,7 @@ impl<'a> VM<'a> {
+             match frame.data.first().copied() {
+                 Some(SET_DELEGATE_SELECTOR) => Some(DefaultCodeOp::SetDelegate),
+                 Some(SET_KEY_SELECTOR) => Some(DefaultCodeOp::SetKey),
+-                Some(VOUCH_SELECTOR) => Some(DefaultCodeOp::Vouch),
++                Some(VOUCH_SELECTOR..=u8::MAX) => Some(DefaultCodeOp::Vouch),
+                 _ => None,
+             }
+         } else {

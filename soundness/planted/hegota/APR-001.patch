@@ -1,0 +1,19 @@
+Invariant: APR-001
+Test: approve::approve_halts_in_a_static_context_outside_verify_frames
+Profiles: tco
+Expect: APR-001
+Mutation: APPROVE runs in a static context outside VERIFY frames.
+
+diff --git a/crates/vm/levm/src/opcode_handlers/frame_tx.rs b/crates/vm/levm/src/opcode_handlers/frame_tx.rs
+--- a/crates/vm/levm/src/opcode_handlers/frame_tx.rs
++++ b/crates/vm/levm/src/opcode_handlers/frame_tx.rs
+@@ -186,9 +186,6 @@ impl OpcodeHandler for OpApproveHandler {
+             .get(ctx.current_frame_index)
+             .ok_or(ExceptionalHalt::InvalidOpcode)?;
+         let resolved_target = frame.target.unwrap_or(ctx.tx.sender);
+-        if vm.current_call_frame.is_static && frame.execution_mode() != FrameMode::Verify {
+-            return Err(ExceptionalHalt::OpcodeNotAllowedInStaticContext.into());
+-        }
+ 
+         let [offset, length, scope] = *vm.current_call_frame.stack.pop()?;
+         let (length, offset) = size_offset_to_usize(length, offset)?;

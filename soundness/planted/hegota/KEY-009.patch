@@ -1,0 +1,21 @@
+Invariant: KEY-009
+Test: default_account::an_eip7702_delegation_to_the_default_account_is_an_ordinary_delegation
+Profiles: tco
+Expect: KEY-009
+Mutation: Any delegation indicator naming DEFAULT_ACCOUNT, 0xef0100 included, runs the default code.
+
+diff --git a/crates/vm/levm/src/vm.rs b/crates/vm/levm/src/vm.rs
+--- a/crates/vm/levm/src/vm.rs
++++ b/crates/vm/levm/src/vm.rs
+@@ -3946,9 +3946,8 @@ impl<'a> VM<'a> {
+             && !is_active_precompile
+             && (self.db.get_account(target)?.info.code_hash
+                 == *ethrex_common::constants::EMPTY_KECCAK_HASH
+-                || ethrex_common::types::is_keyed_account_code(
+-                    self.db.get_account_code(target)?.code(),
+-                ));
++                || self.db.get_account_code(target)?.code().get(3..)
++                    == Some(ethrex_common::types::DEFAULT_ACCOUNT.as_bytes()));
+ 
+         // As with an ordinary CALL, a frame whose caller cannot cover its value
+         // fails, having paid only the access charge.

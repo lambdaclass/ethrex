@@ -1,0 +1,18 @@
+Invariant: VCH-003
+Test: recovery::the_vouch_operation_writes_the_senders_vouch_storage
+Profiles: tco
+Expect: VCH-003
+Mutation: The vouch operation does not charge VOUCH_GAS.
+
+diff --git a/crates/vm/levm/src/opcode_handlers/frame_tx.rs b/crates/vm/levm/src/opcode_handlers/frame_tx.rs
+--- a/crates/vm/levm/src/opcode_handlers/frame_tx.rs
++++ b/crates/vm/levm/src/opcode_handlers/frame_tx.rs
+@@ -713,8 +713,6 @@ fn execute_default_vouch(vm: &mut VM<'_>, frame: &Frame, sender: Address) -> Res
+     if proves_account_key(vm, sender)? != Some(true) {
+         return Ok(false);
+     }
+-    vm.current_call_frame
+-        .increase_consumed_gas(gas_cost::VOUCH)?;
+     vm.substate.set_vouch(sender, key, value);
+     Ok(true)
+ }

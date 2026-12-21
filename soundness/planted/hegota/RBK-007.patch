@@ -1,0 +1,18 @@
+Invariant: RBK-007
+Test: rollback::an_atomic_batch_unrolled_by_a_halt_restores_warmth_like_a_revert
+Profiles: tco
+Expect: RBK-007
+Mutation: Unrolling an atomic batch keeps the substate of its frames, their warmth included.
+
+diff --git a/crates/vm/levm/src/vm.rs b/crates/vm/levm/src/vm.rs
+--- a/crates/vm/levm/src/vm.rs
++++ b/crates/vm/levm/src/vm.rs
+@@ -3694,7 +3694,7 @@ impl<'a> VM<'a> {
+                 // Unroll the batch: its state, substate, BAL changes and frame
+                 // context changes go, and its executed frames keep their status and
+                 // execution gas with empty logs and zero state gas.
+-                self.revert_substate_backup();
++                self.substate.commit_backup();
+                 self.state_journal
+                     .rollback(batch.journal_checkpoint, self.db)?;
+                 self.tracer.rollback(batch.tracer_checkpoint);

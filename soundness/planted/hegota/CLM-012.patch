@@ -1,0 +1,21 @@
+Invariant: CLM-012
+Test: claims::the_mixed_signature_vector_executes_both_protocol_verifiers
+Profiles: tco
+Expect: CLM-012
+Mutation: The leanSPHINCS verifier checks the signature over the message with its last eight bytes zeroed.
+
+diff --git a/crates/vm/levm/src/protocol_verifiers.rs b/crates/vm/levm/src/protocol_verifiers.rs
+--- a/crates/vm/levm/src/protocol_verifiers.rs
++++ b/crates/vm/levm/src/protocol_verifiers.rs
+@@ -178,8 +178,10 @@ fn leansphincs_verifier(input: &[u8]) -> Result<bool, VMError> {
+         ) else {
+             return Ok(false);
+         };
++        let mut padded = *msg;
++        padded[32..].fill(0);
+         Ok(ethrex_crypto::leansphincs::leansphincs_verify(
+-            pk, msg, signature,
++            pk, &padded, signature,
+         ))
+     }
+     #[cfg(not(feature = "leansphincs"))]

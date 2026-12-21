@@ -530,8 +530,8 @@ fn halting_and_reverting_frames_differ_only_in_gas() {
 
 #[test]
 fn an_atomic_batch_unrolled_by_a_halt_restores_warmth_like_a_revert() {
-    // EIP-8141 #12776: the first frame of an atomic batch warms an account and a
-    // slot, clears a slot and logs; the batch's last frame then fails. Whether it
+    // EIP-8141: the first frame of an atomic batch warms an account and a slot,
+    // clears a slot and logs; the batch's last frame then fails. Whether it
     // reverts, halts on an invalid instruction or runs out of gas, the batch is
     // unrolled alike: a later frame finds the account and the slot cold again and
     // the cleared slot restored, the transaction keeps no log, and only the
