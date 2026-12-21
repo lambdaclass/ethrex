@@ -8127,8 +8127,8 @@ pub struct WarmedTxs {
     /// cross-sender forwarding between warmer workers.
     #[cfg(feature = "rayon")]
     spec_index: Arc<SpeculativeSlotIndex>,
-    /// Lock-free per-block conflict circuit breaker (Codex `6.3` anti-DoS guardrail) shared
-    /// across Core 0, Wave 1, Wave 2, and `SpeculativeSlotIndex`.
+    /// Lock-free per-block conflict circuit breaker (an anti-DoS guardrail) shared across
+    /// Core 0, Wave 1, Wave 2, and `SpeculativeSlotIndex`.
     #[cfg(feature = "rayon")]
     circuit_breaker: ConflictCircuitBreaker,
     /// ABA-free weak identity of the parent `store` the warmer ran against, so `holds()` and
