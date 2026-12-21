@@ -111,10 +111,13 @@ use std::{
     fmt,
     marker::PhantomData,
     net::SocketAddr,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpSocket};
 use tokio::sync::{
     Mutex as TokioMutex, OwnedSemaphorePermit, Semaphore,
     mpsc::{UnboundedSender, error::SendError, unbounded_channel},
@@ -641,25 +644,56 @@ type BlockWorkerMessage = (
     Duration,
 );
 
-/// Coordinates detached `engine_newPayload` classifier task admission and shutdown drain.
+/// Coordinates detached `engine_newPayload` classifier tasks, synchronous `block_executor` jobs,
+/// and Auth-RPC shutdown drain.
 ///
 /// Once [`Self::close_and_drain`] sets `closed = true`, no late connection handler (even
-/// one still alive after the HTTP drain deadline) can reserve a new token and enqueue a
-/// block or write to the store. If any classifier task is still pending when
+/// one still alive after the HTTP drain deadline) can reserve a new token, enqueue a block onto
+/// `block_executor`, or start a new store write. If any classifier task is still pending when
 /// the drain deadline expires (e.g. on the shared-runtime fallback), `force_cancel` aborts
 /// it. A task that holds an admitted store write (the ACCEPTED payload stash, or a
-/// classifier already past its cancellation check) ignores `force_cancel`, so the drain
-/// keeps waiting for it, bounded, before returning: the node flushes and closes the store
-/// once Auth-RPC reports it is done.
+/// classifier already past its cancellation check) ignores `force_cancel`, and any block already
+/// queued on the synchronous `block_executor` OS thread continues independently of classifier
+/// cancellation — so `close_and_drain` waits (bounded) for BOTH `tasks` and `executor_jobs`,
+/// and records whether every writer drained cleanly before returning so node shutdown only runs
+/// `store.shutdown()` when Auth-RPC writers are quiescent.
 #[derive(Clone, Default)]
 pub(crate) struct AuthRpcClassifierGate {
     closed: Arc<Mutex<bool>>,
     tasks: TaskTracker,
+    executor_jobs: TaskTracker,
     force_cancel: CancellationToken,
+    drained_cleanly: Arc<AtomicBool>,
     /// Fired when the drain starts waiting for admitted writes, so a test can hold a write
     /// across every earlier deadline and observe which way shutdown goes.
     #[cfg(test)]
     admitted_write_wait_hook: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+}
+
+/// Shutdown completion and clean-drain status handle for the Auth-RPC server.
+#[derive(Clone, Debug)]
+pub struct AuthRpcShutdownHandle {
+    done: CancellationToken,
+    clean_drain: Arc<AtomicBool>,
+}
+
+impl AuthRpcShutdownHandle {
+    /// Future that resolves once Auth-RPC teardown finishes.
+    pub async fn wait(&self) {
+        self.done.cancelled().await;
+    }
+
+    /// Returns the raw completion cancellation token (for callers needing only teardown signaling).
+    pub fn done_token(&self) -> CancellationToken {
+        self.done.clone()
+    }
+
+    /// Returns `true` iff Auth-RPC completed teardown AND every HTTP handler, detached
+    /// `engine_newPayload` classifier, admitted store write, and synchronous `block_executor`
+    /// job drained cleanly before teardown finished.
+    pub fn drained_cleanly(&self) -> bool {
+        self.done.is_cancelled() && self.clean_drain.load(Ordering::Acquire)
+    }
 }
 
 /// Deadlines for [`AuthRpcClassifierGate::close_and_drain`].
@@ -703,54 +737,95 @@ impl AuthRpcClassifierGate {
         Some((self.tasks.token(), self.force_cancel.clone()))
     }
 
-    async fn close_and_drain(&self, timeouts: ClassifierDrainTimeouts) {
+    /// Reserves a tracked synchronous `block_executor` job token before enqueueing a block onto
+    /// the executor OS thread. Returns `None` once Auth-RPC has closed admission for shutdown.
+    pub(crate) fn try_reserve_executor_job(&self) -> Option<TaskTrackerToken> {
+        let closed = self.closed.lock().unwrap_or_else(|e| e.into_inner());
+        if *closed {
+            return None;
+        }
+        Some(self.executor_jobs.token())
+    }
+
+    pub(crate) fn drained_cleanly_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.drained_cleanly)
+    }
+
+    pub(crate) fn mark_clean_drain(&self, clean: bool) {
+        self.drained_cleanly.store(clean, Ordering::Release);
+    }
+
+    async fn close_and_drain(&self, timeouts: ClassifierDrainTimeouts) -> bool {
         {
             let mut closed = self.closed.lock().unwrap_or_else(|e| e.into_inner());
             *closed = true;
             self.tasks.close();
+            self.executor_jobs.close();
         }
-        if timeout(timeouts.drain, self.tasks.wait()).await.is_ok() {
-            return;
-        }
-        warn!(
-            remaining = self.tasks.len(),
-            timeout_secs = timeouts.drain.as_secs(),
-            "Auth-RPC classifier tasks did not finish before deadline; cancelling remaining tasks"
-        );
-        self.force_cancel.cancel();
-        if timeout(timeouts.cancel_grace, self.tasks.wait())
-            .await
-            .is_ok()
-        {
-            return;
-        }
-        // What is left holds an admitted store write that ignores cancellation. Returning
-        // now would let the node run its final store flush while that write is still in
-        // flight, and lose it if the process exits first. Keep waiting, bounded.
-        error!(
-            remaining = self.tasks.len(),
-            timeout_secs = timeouts.admitted_writes.as_secs(),
-            "Auth-RPC shutdown is waiting for admitted store writes before the final database flush"
-        );
-        #[cfg(test)]
-        if let Some(hook) = self
-            .admitted_write_wait_hook
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
-            let _ = hook.send(());
-        }
-        if timeout(timeouts.admitted_writes, self.tasks.wait())
-            .await
-            .is_err()
-        {
-            error!(
+        let mut tasks_drained = timeout(timeouts.drain, self.tasks.wait()).await.is_ok();
+        let write_deadline = if tasks_drained {
+            tokio::time::Instant::now() + timeouts.admitted_writes
+        } else {
+            warn!(
                 remaining = self.tasks.len(),
-                timeout_secs = timeouts.admitted_writes.as_secs(),
-                "Auth-RPC admitted store writes did not finish before deadline; the final database flush will race them and they may be lost"
+                timeout_secs = timeouts.drain.as_secs(),
+                "Auth-RPC classifier tasks did not finish before deadline; cancelling remaining tasks"
+            );
+            self.force_cancel.cancel();
+            if timeout(timeouts.cancel_grace, self.tasks.wait())
+                .await
+                .is_ok()
+            {
+                tasks_drained = true;
+                tokio::time::Instant::now() + timeouts.admitted_writes
+            } else {
+                // What is left holds an admitted store write that ignores cancellation. Returning
+                // now would let the node run its final store flush while that write is still in
+                // flight, and lose it if the process exits first. Keep waiting, bounded.
+                error!(
+                    remaining = self.tasks.len(),
+                    timeout_secs = timeouts.admitted_writes.as_secs(),
+                    "Auth-RPC shutdown is waiting for admitted store writes before the final database flush"
+                );
+                #[cfg(test)]
+                if let Some(hook) = self
+                    .admitted_write_wait_hook
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                {
+                    let _ = hook.send(());
+                }
+                let deadline = tokio::time::Instant::now() + timeouts.admitted_writes;
+                if tokio::time::timeout_at(deadline, self.tasks.wait())
+                    .await
+                    .is_ok()
+                {
+                    tasks_drained = true;
+                } else {
+                    error!(
+                        remaining = self.tasks.len(),
+                        timeout_secs = timeouts.admitted_writes.as_secs(),
+                        "Auth-RPC admitted store writes did not finish before deadline; marking Auth-RPC drain incomplete"
+                    );
+                }
+                deadline
+            }
+        };
+
+        // Wait for any synchronous `block_executor` job that was already admitted before shutdown
+        // (even if its detached classifier future was force-cancelled above), sharing the bounded
+        // admitted-write deadline so `store.shutdown()` cannot race live block execution.
+        let executor_drained = tokio::time::timeout_at(write_deadline, self.executor_jobs.wait())
+            .await
+            .is_ok();
+        if !executor_drained {
+            error!(
+                remaining = self.executor_jobs.len(),
+                "Auth-RPC block_executor jobs did not finish before shutdown drain deadline; marking Auth-RPC drain incomplete"
             );
         }
+        tasks_drained && executor_drained
     }
 }
 
@@ -760,7 +835,7 @@ impl AuthRpcClassifierGate {
 /// of missing it.
 #[derive(Clone)]
 pub struct BlockWorkerChannel {
-    sender: UnboundedSender<BlockWorkerMessage>,
+    sender: UnboundedSender<(TaskTrackerToken, BlockWorkerMessage)>,
     in_flight: Arc<InFlightPayloads>,
     classifier_gate: AuthRpcClassifierGate,
     /// Drain handle for the off-executor block log worker so production Auth-RPC shutdown
@@ -782,7 +857,7 @@ pub struct BlockWorkerChannel {
 impl BlockWorkerChannel {
     #[cfg(any(test, feature = "test-utils"))]
     pub(crate) fn closed_for_test() -> Self {
-        let (sender, rx) = unbounded_channel::<BlockWorkerMessage>();
+        let (sender, rx) = unbounded_channel::<(TaskTrackerToken, BlockWorkerMessage)>();
         drop(rx);
         Self {
             sender,
@@ -799,8 +874,15 @@ impl BlockWorkerChannel {
         &self.log_drain
     }
 
-    /// Fails only once the block executor has stopped. The unsent message is dropped.
+    /// Fails once Auth-RPC shutdown has closed admission or the block executor has stopped.
+    /// The unsent message is dropped.
     pub(crate) fn send(&self, message: BlockWorkerMessage) -> Result<(), SendError<()>> {
+        // Reserve an executor-job token BEFORE enqueueing so `AuthRpcClassifierGate::close_and_drain`
+        // waits for `block_executor` to finish executing & cleaning up every admitted block even
+        // if its detached classifier future is force-cancelled on shutdown.
+        let Some(exec_token) = self.classifier_gate.try_reserve_executor_job() else {
+            return Err(SendError(()));
+        };
         // Coordinate enqueue, pending count, and ingress prewarm cancellation under `prewarm_gate`
         // so `block_executor` can never observe an empty queue and trigger a new prewarm pass
         // between cancellation and enqueue, nor can this cancel a pass triggered after `message`
@@ -809,7 +891,7 @@ impl BlockWorkerChannel {
         if let Some(cancel) = &self.prewarm_cancel {
             cancel.cancel_current();
         }
-        match self.sender.send(message) {
+        match self.sender.send((exec_token, message)) {
             Ok(()) => {
                 *pending = pending.saturating_add(1);
                 Ok(())
@@ -826,6 +908,13 @@ impl BlockWorkerChannel {
     /// storage. Returns `None` once Auth-RPC has closed admission for shutdown.
     pub(crate) fn try_reserve_classifier(&self) -> Option<(TaskTrackerToken, CancellationToken)> {
         self.classifier_gate.try_reserve()
+    }
+
+    /// Reserves a tracked synchronous `block_executor` job or admitted Auth-RPC store write
+    /// before enqueueing/spawning work. Returns `None` once Auth-RPC has closed admission for
+    /// shutdown.
+    pub(crate) fn try_reserve_executor_job(&self) -> Option<TaskTrackerToken> {
+        self.classifier_gate.try_reserve_executor_job()
     }
 
     pub(crate) fn classifier_gate(&self) -> &AuthRpcClassifierGate {
@@ -1084,11 +1173,11 @@ pub(crate) trait TypedRpcHandler: RpcHandler {
     type Output: Serialize;
 
     /// Computes the method's result.
-    async fn handle_typed(&self, context: RpcApiContext) -> Result<Self::Output, RpcErr>;
+    async fn handle_typed(&self, context: &RpcApiContext) -> Result<Self::Output, RpcErr>;
 
     /// [`RpcHandler::call`] with the result serialized directly. The handler future is
     /// boxed for the same reason as there.
-    async fn call_direct(req: &RpcRequest, context: RpcApiContext) -> Result<RpcOutput, RpcErr> {
+    async fn call_direct(req: &RpcRequest, context: &RpcApiContext) -> Result<RpcOutput, RpcErr> {
         let request = Self::parse(&req.params)?;
         record_rpc_call(
             req,
@@ -1101,7 +1190,7 @@ pub(crate) trait TypedRpcHandler: RpcHandler {
     /// polling methods answered from memory.
     async fn call_direct_unboxed(
         req: &RpcRequest,
-        context: RpcApiContext,
+        context: &RpcApiContext,
     ) -> Result<RpcOutput, RpcErr> {
         let request = Self::parse(&req.params)?;
         record_rpc_call(req, async move {
@@ -1116,10 +1205,10 @@ pub(crate) trait TypedRpcHandler: RpcHandler {
 /// with the same result.
 pub(crate) trait RawRpcHandler: RpcHandler {
     /// Computes the method's result, serialized.
-    async fn handle_raw(&self, context: RpcApiContext) -> Result<RpcOutput, RpcErr>;
+    async fn handle_raw(&self, context: &RpcApiContext) -> Result<RpcOutput, RpcErr>;
 
     /// [`RpcHandler::call`] with the serialized result. Boxed like [`TypedRpcHandler::call_direct`].
-    async fn call_raw(req: &RpcRequest, context: RpcApiContext) -> Result<RpcOutput, RpcErr> {
+    async fn call_raw(req: &RpcRequest, context: &RpcApiContext) -> Result<RpcOutput, RpcErr> {
         let request = Self::parse(&req.params)?;
         record_rpc_call(
             req,
@@ -1135,7 +1224,7 @@ pub(crate) trait RawRpcHandler: RpcHandler {
     /// dispatcher's own future does not grow.
     async fn call_raw_unboxed(
         req: &RpcRequest,
-        context: RpcApiContext,
+        context: &RpcApiContext,
     ) -> Result<RpcOutput, RpcErr> {
         let request = Self::parse(&req.params)?;
         record_rpc_call(req, async move { request.handle_raw(context).await }).await
@@ -1268,7 +1357,8 @@ fn start_block_executor_inner(
     if ethrex_blockchain::BLOCK_METRICS_ENABLED {
         let _ = &*ethrex_metrics::blocks::METRICS_BLOCKS;
     }
-    let (block_worker_channel, mut block_receiver) = unbounded_channel::<BlockWorkerMessage>();
+    let (block_worker_channel, mut block_receiver) =
+        unbounded_channel::<(TaskTrackerToken, BlockWorkerMessage)>();
     let prewarmer = ethrex_blockchain::prewarm::MempoolPrewarmer::spawn(blockchain.clone());
     let prewarm_cancel = prewarmer.as_ref().map(|h| h.cancel_handle());
     let prewarm_gate = Arc::new(std::sync::Mutex::new(0usize));
@@ -1299,15 +1389,18 @@ fn start_block_executor_inner(
                     }
                 }
                 let Some((
-                    notify,
-                    sized_block,
-                    bal,
-                    make_witness,
-                    parent_header,
-                    cancel_recovery,
-                    enqueued_at,
-                    ingress_at,
-                    pre_enqueue_trie_wait,
+                    exec_token,
+                    (
+                        notify,
+                        sized_block,
+                        bal,
+                        make_witness,
+                        parent_header,
+                        cancel_recovery,
+                        enqueued_at,
+                        ingress_at,
+                        pre_enqueue_trie_wait,
+                    ),
                 )) = block_receiver.blocking_recv()
                 else {
                     break;
@@ -1391,6 +1484,9 @@ fn start_block_executor_inner(
                 if let Some(cleanup) = post_valid_cleanup {
                     cleanup.finish();
                 }
+                // Release the tracked executor-job token strictly AFTER block execution and
+                // deferred post-VALID cleanup finish touching storage.
+                drop(exec_token);
                 // One pass per cleanly imported block, only when synced and
                 // idle (no queued blocks): warm the child of the new head.
                 // Coordinated under `prewarm_gate_exec` with `BlockWorkerChannel::send` so
@@ -1712,6 +1808,7 @@ async fn bind_api_inner(
     } else {
         post(handle_http_request)
     };
+    let shared_context = Arc::new(service_context.clone());
     let http_router = Router::new()
         .route("/debug/pprof/allocs", axum::routing::get(handle_get_heap))
         .route(
@@ -1720,7 +1817,7 @@ async fn bind_api_inner(
         )
         .route("/", root)
         .layer(cors.clone())
-        .with_state(service_context.clone());
+        .with_state(Arc::clone(&shared_context));
 
     // Consensus-liveness channel: the sender lives in the Auth-RPC handler state (so it
     // drops when the servers stop); the receiver is handed to `serve` to spawn the monitor.
@@ -1733,9 +1830,9 @@ async fn bind_api_inner(
         AUTHRPC_BODY_READ_TIMEOUT,
     );
 
-    // Bind everything up front (or reuse pre-bound listeners reserved before datadir transitions).
-    // The first failure aborts with an actionable error naming the role, address, and flag; no
-    // listener is announced unless it actually bound.
+    // Bind everything up front (or reuse pre-bound listeners reserved before destructive datadir
+    // transitions). The first failure aborts with an actionable error naming the role, address,
+    // and flag; no listener is announced unless it actually bound.
     let (http_listener, authrpc_listener, prebound_ws) = match prebound_tcp {
         Some((http_l, auth_l, ws_l)) => (http_l, auth_l, ws_l),
         None => {
@@ -1756,7 +1853,7 @@ async fn bind_api_inner(
             let ws_router = Router::new()
                 .route("/", axum::routing::any(ws_upgrade_handler))
                 .layer(cors)
-                .with_state(service_context.clone());
+                .with_state(Arc::clone(&shared_context));
             let ws_listener = match prebound_ws {
                 Some(listener) => listener,
                 None => bind_listener(RpcRole::Ws, ws_config.addr).await?,
@@ -2188,11 +2285,27 @@ pub struct BoundRpc {
 }
 
 impl BoundRpc {
+    /// Returns the actual bound local socket address of the Auth-RPC listener (useful when bound
+    /// to an ephemeral `:0` port).
+    pub fn authrpc_local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.authrpc.0.local_addr()
+    }
+
     /// Returns a token cancelled once the Auth-RPC server has finished draining
     /// connections, handlers, detached payload classifiers, and dedicated runtime
     /// teardown — independent of public HTTP/WS connections.
     pub fn authrpc_done(&self) -> CancellationToken {
         self.authrpc_done.clone()
+    }
+
+    /// Returns a shutdown handle reporting both Auth-RPC teardown completion and whether all
+    /// HTTP handlers, detached classifiers, admitted store writes, and `block_executor` jobs
+    /// drained cleanly before teardown finished.
+    pub fn authrpc_shutdown_handle(&self) -> AuthRpcShutdownHandle {
+        AuthRpcShutdownHandle {
+            done: self.authrpc_done.clone(),
+            clean_drain: self.authrpc_classifier_gate.drained_cleanly_flag(),
+        }
     }
 
     /// Serves every bound listener until graceful shutdown, returning the first serve
@@ -2352,24 +2465,30 @@ async fn serve_axum_with_bounded_drain(
     shutdown: CancellationToken,
     drain_timeout: Duration,
     label: &str,
-) -> Result<(), std::io::Error> {
+) -> (Result<(), std::io::Error>, bool) {
     let force_cancel = CancellationToken::new();
     let active_requests = TaskTracker::new();
+    let layer_shutdown = shutdown.clone();
     let layer_cancel = force_cancel.clone();
     let layer_requests = active_requests.clone();
-    // Wrap the router so that if graceful draining hits `drain_timeout`, cancelling
-    // `force_cancel` immediately aborts every active request handler (including on the
-    // shared-runtime fallback) and prevents any late keep-alive request from reaching
-    // `next.run(req)` or writing to the store after shutdown returns.
+    // Wrap the router so that:
+    // 1. Once graceful `shutdown` begins, brand-new requests racing on an existing keep-alive or
+    //    HTTP/2 connection are rejected immediately with `503 Service Unavailable` instead of
+    //    starting fresh block execution during teardown, while requests ALREADY inside
+    //    `next.run(req)` continue to finish cleanly up to `drain_timeout`.
+    // 2. If graceful draining hits `drain_timeout`, cancelling `force_cancel` immediately aborts
+    //    every remaining active request handler (including on the shared-runtime fallback) and
+    //    prevents any handler from writing to the store after shutdown returns.
     let router = router.layer(middleware::from_fn(move |req: Request, next: Next| {
+        let shutdown = layer_shutdown.clone();
         let cancel = layer_cancel.clone();
         let requests = layer_requests.clone();
         async move {
-            // Acquire the request token *before* checking `cancel` so shutdown's
+            // Acquire the request token *before* checking `shutdown`/`cancel` so shutdown's
             // `cancel() -> close() -> wait()` ordering guarantees no handler can enter
             // `next.run(req)` after `active_requests.wait()` returns.
             let _req_token = requests.token();
-            if cancel.is_cancelled() {
+            if shutdown.is_cancelled() || cancel.is_cancelled() {
                 return StatusCode::SERVICE_UNAVAILABLE.into_response();
             }
             tokio::select! {
@@ -2405,16 +2524,16 @@ async fn serve_axum_with_bounded_drain(
     };
     force_cancel.cancel();
     active_requests.close();
-    if timeout(AUTHRPC_HANDLER_CANCEL_GRACE, active_requests.wait())
+    let handlers_drained = timeout(AUTHRPC_HANDLER_CANCEL_GRACE, active_requests.wait())
         .await
-        .is_err()
-    {
+        .is_ok();
+    if !handlers_drained {
         warn!(
             remaining = active_requests.len(),
             "{label} still had active request handlers after cancel grace period"
         );
     }
-    serve_res
+    (serve_res, handlers_drained)
 }
 
 #[cfg(test)]
@@ -2451,14 +2570,17 @@ async fn serve_authrpc_fallback_with_ready(
     if let Some(blockchain) = on_ready {
         blockchain.notify_rpc_ready();
     }
-    let fallback_shutdown = CancellationToken::new();
+    // Derive from `cancel_token` so root shutdown (`SIGTERM` / fatal subsystem) propagates
+    // synchronously into Auth-RPC request admission without waiting for a main-runtime task hop,
+    // while `_signal_forwarder` still forwards standalone `ctrl_c()` into this child token only.
+    let fallback_shutdown = cancel_token.child_token();
     let _shutdown_guard = fallback_shutdown.clone().drop_guard();
     let signal_shutdown = fallback_shutdown.clone();
     let _signal_forwarder = AbortOnDrop(tokio::spawn(async move {
         shutdown_signal(cancel_token).await;
         signal_shutdown.cancel();
     }));
-    let res = serve_axum_with_bounded_drain(
+    let (res, handlers_drained) = serve_axum_with_bounded_drain(
         listener,
         authrpc_router,
         fallback_shutdown,
@@ -2466,9 +2588,10 @@ async fn serve_authrpc_fallback_with_ready(
         "Auth-RPC fallback server",
     )
     .await;
-    classifier_gate
+    let writers_drained = classifier_gate
         .close_and_drain(classifier_drain_timeouts)
         .await;
+    classifier_gate.mark_clean_drain(handlers_drained && writers_drained);
     res
 }
 
@@ -2552,7 +2675,11 @@ async fn serve_authrpc_isolated_with_timeouts_and_ready(
     let std_listener = authrpc_listener.into_std()?;
     std_listener.set_nonblocking(true)?;
 
-    let authrpc_shutdown = CancellationToken::new();
+    // Derive from `cancel_token` so root shutdown (`SIGTERM` / fatal subsystem) propagates
+    // synchronously into the isolated Auth-RPC middleware even if the main Tokio runtime is
+    // saturated, while `_signal_forwarder` still forwards standalone `ctrl_c()` into this child
+    // token without cancelling the caller's `cancel_token`.
+    let authrpc_shutdown = cancel_token.child_token();
     let _shutdown_guard = authrpc_shutdown.clone().drop_guard();
 
     let payload = Arc::new(Mutex::new(Some((std_listener, authrpc_router))));
@@ -2603,12 +2730,13 @@ async fn serve_authrpc_isolated_with_timeouts_and_ready(
                 return;
             };
 
-            let serve_result = rt.block_on(async move {
+            let drain_classifiers = thread_classifiers.clone();
+            let (serve_result, drained_cleanly) = rt.block_on(async move {
                 let listener = match TcpListener::from_std(std_listener) {
                     Ok(listener) => listener,
                     Err(err) => {
                         let _ = startup_tx.send(AuthRpcStartup::Fatal(err));
-                        return Ok(());
+                        return (Ok(()), false);
                     }
                 };
                 let _ = startup_tx.send(AuthRpcStartup::Ready);
@@ -2616,7 +2744,7 @@ async fn serve_authrpc_isolated_with_timeouts_and_ready(
                 // Bound connection draining inside the dedicated runtime so a stalled
                 // client (or a dropped outer serving future) cannot keep this OS thread
                 // alive indefinitely.
-                let serve_res = serve_axum_with_bounded_drain(
+                let (serve_res, handlers_drained) = serve_axum_with_bounded_drain(
                     listener,
                     authrpc_router,
                     thread_shutdown,
@@ -2624,19 +2752,21 @@ async fn serve_authrpc_isolated_with_timeouts_and_ready(
                     "Dedicated Auth-RPC server",
                 )
                 .await;
-                // Atomically close new classifier admission and drain all in-flight
-                // `engine_newPayload` classifier tasks before tearing down the runtime so
-                // bad-block recording and sync triggers complete cleanly.
-                thread_classifiers
+                // Atomically close new classifier/executor admission and drain all in-flight
+                // `engine_newPayload` classifier tasks, admitted store writes, and synchronous
+                // `block_executor` jobs before tearing down the runtime so bad-block recording,
+                // sync triggers, and block storage writes complete cleanly.
+                let writers_drained = drain_classifiers
                     .close_and_drain(classifier_drain_timeouts)
                     .await;
-                serve_res
+                (serve_res, handlers_drained && writers_drained)
             });
             // Shut down the dedicated runtime on this non-Tokio OS thread *before*
             // signalling completion (dropping a Tokio runtime on another runtime's worker
             // thread panics, and signalling after shutdown avoids needing `spawn_blocking`
             // to join the OS thread under thread exhaustion).
             rt.shutdown_timeout(runtime_shutdown_timeout);
+            thread_classifiers.mark_clean_drain(drained_cleanly);
             let _ = result_tx.send(serve_result);
         });
 
@@ -2849,6 +2979,34 @@ impl From<RpcStartupError> for RpcErr {
     }
 }
 
+/// Fast, non-listening startup preflight check verifying that `addr` is not already occupied by
+/// an active listening socket (while permitting fast rolling restarts over lingering `TIME_WAIT`
+/// sockets on Unix via `SO_REUSEADDR`) and immediately releasing the socket without ever calling
+/// `listen()`.
+///
+/// Using this on non-destructive steady-state restarts keeps Auth-RPC completely out of
+/// `TCP_LISTEN` during DB open, `.lidx`/`.sflt` sidecar loading, and head reconciliation so
+/// consensus clients immediately receive `ECONNREFUSED` instead of queuing `engine_newPayload`
+/// in the kernel TCP backlog for seconds before `accept()` begins.
+pub fn probe_listener_available(role: RpcRole, addr: SocketAddr) -> Result<(), RpcStartupError> {
+    let map_err = |source| RpcStartupError {
+        role,
+        addr,
+        source,
+        hint: format!("Change {} to a free port.", role.flags()),
+    };
+    let socket = match addr {
+        SocketAddr::V4(_) => TcpSocket::new_v4(),
+        SocketAddr::V6(_) => TcpSocket::new_v6(),
+    }
+    .map_err(map_err)?;
+    #[cfg(unix)]
+    socket.set_reuseaddr(true).map_err(map_err)?;
+    socket.bind(addr).map_err(map_err)?;
+    drop(socket);
+    Ok(())
+}
+
 /// Binds a TCP listener for the given role, mapping any failure to an actionable
 /// [`RpcStartupError`] that names the role, the address, and the flag to change.
 pub async fn bind_listener(
@@ -2882,13 +3040,13 @@ pub fn limit_websocket_messages(ws: WebSocketUpgrade) -> WebSocketUpgrade {
 /// [`WebSocketUpgrade`] with a 4xx status (`400` for missing/invalid upgrade headers).
 async fn ws_upgrade_handler(
     ws: WebSocketUpgrade,
-    State(ctx): State<RpcApiContext>,
+    State(ctx): State<Arc<RpcApiContext>>,
 ) -> axum::response::Response {
     limit_websocket_messages(ws).on_upgrade(|socket| async move {
-        let route_context = ctx.clone();
-        serve_websocket(socket, ctx, move |req| {
-            let context = route_context.clone();
-            async move { dispatch_public_request(&req, context).await }
+        let route_context = Arc::clone(&ctx);
+        serve_websocket(socket, (*ctx).clone(), move |req| {
+            let context = Arc::clone(&route_context);
+            async move { dispatch_public_request(&req, &context).await }
         })
         .await;
     })
@@ -2985,7 +3143,7 @@ pub(crate) const PUBLIC_BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// UTF-8 in place, parsed, and dropped before any method runs: the parsed requests own
 /// what they need.
 pub(crate) async fn handle_http_request(
-    State(service_context): State<RpcApiContext>,
+    State(service_context): State<Arc<RpcApiContext>>,
     request: Request,
 ) -> Response {
     let body = match timeout(PUBLIC_BODY_READ_TIMEOUT, Bytes::from_request(request, &())).await {
@@ -3035,10 +3193,10 @@ pub(crate) async fn serve_public_body(
         return serde_json::to_vec(&err).unwrap_or_default().into();
     }
     match wrapper {
-        RpcRequestWrapper::Single(request) => serve_public_request(&request, context.clone()).await,
+        RpcRequestWrapper::Single(request) => serve_public_request(&request, context).await,
         RpcRequestWrapper::Multiple(requests) => {
             serve_batch(requests, |request| async move {
-                serve_public_request(&request, context.clone()).await
+                serve_public_request(&request, context).await
             })
             .await
         }
@@ -3048,7 +3206,7 @@ pub(crate) async fn serve_public_body(
 /// The response to one request on a public endpoint.
 pub(crate) async fn serve_public_request(
     request: &RpcRequest,
-    context: RpcApiContext,
+    context: &RpcApiContext,
 ) -> ResponseBytes {
     let result = dispatch_public_request(request, context).await;
     response_parts(&request.id, result)
@@ -4106,23 +4264,24 @@ fn public_namespace(req: &RpcRequest, context: &RpcApiContext) -> Result<RpcName
 /// serialized once, straight into the response.
 pub(crate) async fn dispatch_public_request(
     req: &RpcRequest,
-    context: RpcApiContext,
+    context: &RpcApiContext,
 ) -> Result<RpcOutput, RpcErr> {
-    let namespace = public_namespace(req, &context)?;
+    let namespace = public_namespace(req, context)?;
     // Pause speculative warm-start during state-heavy public HTTP/WS execution & state reads
     // so public traffic cannot overlap refill or contend on flat/code/trie caches.
-    let _fg_guard = (runs_evm(&req.method)
-        || matches!(
-            req.method.as_str(),
-            "eth_getProof"
-                | "eth_getStorageAt"
-                | "eth_getStorageValues"
-                | "eth_getBalance"
-                | "eth_getCode"
-                | "eth_getTransactionCount"
-                | "debug_getRawBlock"
-                | "debug_getRawReceipts"
-        ))
+    let _fg_guard = (context.blockchain.has_warm_start_worker()
+        && (runs_evm(&req.method)
+            || matches!(
+                req.method.as_str(),
+                "eth_getProof"
+                    | "eth_getStorageAt"
+                    | "eth_getStorageValues"
+                    | "eth_getBalance"
+                    | "eth_getCode"
+                    | "eth_getTransactionCount"
+                    | "debug_getRawBlock"
+                    | "debug_getRawReceipts"
+            )))
     .then(|| context.blockchain.enter_foreground_activity());
     match req.method.as_str() {
         "eth_chainId" => ChainId::call_direct_unboxed(req, context).await,
@@ -4132,9 +4291,11 @@ pub(crate) async fn dispatch_public_request(
         "eth_maxPriorityFeePerGas" => {
             eth::max_priority_fee::MaxPriorityFee::call_direct(req, context).await
         }
-        "eth_getBalance" => GetBalanceRequest::call_direct(req, context).await,
-        "eth_getTransactionCount" => GetTransactionCountRequest::call_direct(req, context).await,
-        "eth_call" => CallRequest::call_direct(req, context).await,
+        "eth_getBalance" => GetBalanceRequest::call_direct_unboxed(req, context).await,
+        "eth_getTransactionCount" => {
+            GetTransactionCountRequest::call_direct_unboxed(req, context).await
+        }
+        "eth_call" => CallRequest::call_owned(req, context).await,
         "eth_callBundle" => CallBundleRequest::call_owned(req, context).await,
         "eth_simulateV1" => EthSimulateRequest::call_owned(req, context).await,
         "eth_getBlockByNumber" => GetBlockByNumberRequest::call_raw_unboxed(req, context).await,
@@ -4151,8 +4312,8 @@ pub(crate) async fn dispatch_public_request(
         "debug_executionWitnessByBlockHash" => {
             ExecutionWitnessByBlockHashRequest::call_raw_unboxed(req, context).await
         }
-        "eth_getCode" => GetCodeRequest::call_direct(req, context).await,
-        "eth_getStorageAt" => GetStorageAtRequest::call_direct(req, context).await,
+        "eth_getCode" => GetCodeRequest::call_raw_unboxed(req, context).await,
+        "eth_getStorageAt" => GetStorageAtRequest::call_raw_unboxed(req, context).await,
         "eth_getStorageValues" => GetStorageValuesRequest::call_direct(req, context).await,
         "eth_getProof" => GetProofRequest::call_raw(req, context).await,
         "eth_getTransactionByHash" => {
@@ -4183,7 +4344,7 @@ pub(crate) async fn dispatch_public_request(
         "eth_feeHistory" => FeeHistoryRequest::call_raw(req, context).await,
         "eth_getLogs" => LogsFilter::call_raw(req, context).await,
         "eth_sendRawTransaction" => SendRawTransactionRequest::call_direct(req, context).await,
-        _ => map_public_namespace(namespace, req, context)
+        _ => map_public_namespace(namespace, req, context.clone())
             .await
             .map(RpcOutput::Value),
     }
@@ -4225,14 +4386,15 @@ async fn dispatch_authrpc_request_with_ingress(
     context: RpcApiContext,
     ingress_at: Option<std::time::Instant>,
 ) -> Result<RpcOutput, RpcErr> {
-    let _fg_guard = (req.method.starts_with("engine_newPayload")
-        || req.method.starts_with("engine_forkchoiceUpdated"))
+    let _fg_guard = (context.blockchain.has_warm_start_worker()
+        && (req.method.starts_with("engine_newPayload")
+            || req.method.starts_with("engine_forkchoiceUpdated")))
     .then(|| context.blockchain.enter_foreground_activity());
     match req.method.as_str() {
-        "engine_forkchoiceUpdatedV1" => ForkChoiceUpdatedV1::call_direct(req, context).await,
-        "engine_forkchoiceUpdatedV2" => ForkChoiceUpdatedV2::call_direct(req, context).await,
-        "engine_forkchoiceUpdatedV3" => ForkChoiceUpdatedV3::call_direct(req, context).await,
-        "engine_forkchoiceUpdatedV4" => ForkChoiceUpdatedV4::call_direct(req, context).await,
+        "engine_forkchoiceUpdatedV1" => ForkChoiceUpdatedV1::call_direct(req, &context).await,
+        "engine_forkchoiceUpdatedV2" => ForkChoiceUpdatedV2::call_direct(req, &context).await,
+        "engine_forkchoiceUpdatedV3" => ForkChoiceUpdatedV3::call_direct(req, &context).await,
+        "engine_forkchoiceUpdatedV4" => ForkChoiceUpdatedV4::call_direct(req, &context).await,
         _ => map_authrpc_requests_with_ingress(req, context, ingress_at)
             .await
             .map(RpcOutput::Value),
@@ -6050,7 +6212,7 @@ mod tests {
         ];
         for (method, params) in requests {
             let request = request(method, &params, 1);
-            let direct = dispatch_public_request(&request, context.clone()).await;
+            let direct = dispatch_public_request(&request, &context).await;
             let value = map_http_requests(&request, context.clone()).await;
             match (direct, value) {
                 (Ok(RpcOutput::Raw(raw)), Ok(value)) => assert_eq!(
@@ -6266,7 +6428,7 @@ mod tests {
         let mut answered = 0;
         for (method, params) in requests {
             let request = request(method, &params, 1);
-            let direct = dispatch_public_request(&request, context.clone()).await;
+            let direct = dispatch_public_request(&request, &context).await;
             let value = map_http_requests(&request, context.clone()).await;
             match (direct, value) {
                 (Ok(RpcOutput::Raw(raw)), Ok(value)) => {
@@ -6301,14 +6463,13 @@ mod tests {
         let context = default_context_with_storage(storage).await.into_detached();
         let body =
             r#"{"jsonrpc":"2.0","id":3,"method":"eth_getBlockByNumber","params":["latest",true]}"#;
-        let expected =
-            serve_public_request(&serde_json::from_str(body).unwrap(), context.clone()).await;
+        let expected = serve_public_request(&serde_json::from_str(body).unwrap(), &context).await;
         assert!(matches!(expected, ResponseBytes::Spliced { .. }));
         let expected = expected.into_vec();
         let router = Router::new()
             .route("/", post(handle_http_request))
             .layer(CorsLayer::permissive())
-            .with_state(context);
+            .with_state(Arc::new(context));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let stop = CancellationToken::new();
@@ -6373,8 +6534,7 @@ mod tests {
                 expected.push(b',');
             }
             let response =
-                serve_public_request(&serde_json::from_str(request).unwrap(), context.clone())
-                    .await;
+                serve_public_request(&serde_json::from_str(request).unwrap(), &context).await;
             expected.extend_from_slice(&response.into_vec());
         }
         expected.push(b']');
@@ -6389,7 +6549,7 @@ mod tests {
         let router = Router::new()
             .route("/", post(handle_http_request))
             .layer(CorsLayer::permissive())
-            .with_state(context);
+            .with_state(Arc::new(context));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let stop = CancellationToken::new();
@@ -6904,7 +7064,7 @@ mod tests {
         params: &str,
     ) -> Result<bytes::Bytes, String> {
         let request = request(method, params, 1);
-        let direct = dispatch_public_request(&request, context.clone()).await;
+        let direct = dispatch_public_request(&request, context).await;
         let value = map_http_requests(&request, context.clone()).await;
         match (direct, value) {
             (Ok(RpcOutput::Raw(raw)), Ok(value)) => {
@@ -7419,6 +7579,340 @@ mod tests {
         assert!(
             classifier_finished.load(Ordering::Acquire),
             "tracked classifier task did not complete before Auth-RPC shutdown"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn probe_listener_available_detects_occupied_allows_time_wait_and_never_listens() {
+        // 1. Occupied listening port MUST fail immediately at probe time.
+        let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let occupied_addr = occupied.local_addr().unwrap();
+        let err = probe_listener_available(RpcRole::AuthRpc, occupied_addr)
+            .expect_err("probe_listener_available must fail on already-listening port");
+        assert_eq!(err.role, RpcRole::AuthRpc);
+        assert_eq!(err.addr, occupied_addr);
+        drop(occupied);
+
+        // 2. Probing a free port succeeds and leaves the port completely closed (immediate
+        //    `ConnectionRefused`, never `TCP_LISTEN`), so deferred `bind_listener` succeeds cleanly.
+        let probe_port = {
+            let tmp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            tmp.local_addr().unwrap()
+        };
+        probe_listener_available(RpcRole::AuthRpc, probe_port)
+            .expect("probe on free port succeeds");
+        let connect_err =
+            std::net::TcpStream::connect_timeout(&probe_port, Duration::from_millis(200))
+                .expect_err("probed port must remain closed until bind_listener runs");
+        assert_eq!(connect_err.kind(), std::io::ErrorKind::ConnectionRefused);
+
+        // 3. Fast rolling restart over a real `TIME_WAIT` socket created by a previous
+        //    `bind_listener` server: probing succeeds AND subsequent `bind_listener` succeeds.
+        let tw_srv = bind_listener(RpcRole::AuthRpc, SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let tw_addr = tw_srv.local_addr().unwrap();
+        let tw_cli = tokio::net::TcpStream::connect(tw_addr).await.unwrap();
+        let (tw_acc, _) = tw_srv.accept().await.unwrap();
+        drop(tw_acc); // Server-side active close creates TIME_WAIT on `tw_addr`.
+        drop(tw_cli);
+        drop(tw_srv);
+
+        probe_listener_available(RpcRole::AuthRpc, tw_addr)
+            .expect("probe must succeed over lingering TIME_WAIT from prior server");
+        let rebound = bind_listener(RpcRole::AuthRpc, tw_addr)
+            .await
+            .expect("bind_listener must rebind cleanly over TIME_WAIT on rolling restart");
+        assert_eq!(rebound.local_addr().unwrap(), tw_addr);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn serve_authrpc_isolated_drains_inflight_and_rejects_new_on_shutdown() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let inflight_entered = Arc::new(AtomicBool::new(false));
+        let late_hits = Arc::new(AtomicUsize::new(0));
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+        let entered_clone = Arc::clone(&inflight_entered);
+        let late_clone = Arc::clone(&late_hits);
+
+        let router = Router::new()
+            .route("/ping", axum::routing::get(|| async { "ok" }))
+            .route(
+                "/inflight",
+                axum::routing::post(move || {
+                    let entered = Arc::clone(&entered_clone);
+                    let rx_slot = Arc::clone(&release_rx);
+                    async move {
+                        entered.store(true, Ordering::Release);
+                        let rx = rx_slot.lock().unwrap().take();
+                        if let Some(rx) = rx {
+                            let _ = rx.await;
+                        }
+                        "inflight-ok"
+                    }
+                }),
+            )
+            .route(
+                "/late",
+                axum::routing::post(move || {
+                    let hits = Arc::clone(&late_clone);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        "late-ok"
+                    }
+                }),
+            );
+
+        let cancel = CancellationToken::new();
+        let classifier_gate = AuthRpcClassifierGate::new();
+        let clean_flag = classifier_gate.drained_cleanly_flag();
+        let server_task = tokio::spawn(serve_authrpc_isolated_with_timeouts(
+            listener,
+            router,
+            cancel.clone(),
+            classifier_gate,
+            Duration::from_secs(2),
+            ClassifierDrainTimeouts::with_drain(Duration::from_secs(1)),
+            Duration::from_secs(1),
+        ));
+
+        // Confirm readiness.
+        let mut ready = false;
+        for _ in 0..50 {
+            if let Ok(resp) =
+                tokio::task::spawn_blocking(move || http_get_ping(addr, Duration::from_millis(100)))
+                    .await
+                    .unwrap()
+                && resp.starts_with("HTTP/1.1 200 OK")
+            {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(ready, "Auth-RPC server did not become ready");
+
+        // Open an established HTTP/2 prior-knowledge connection (matching `server.rs` HTTP/2
+        // support) and start an active in-flight `/inflight` request before triggering shutdown.
+        let h2_client = reqwest::Client::builder()
+            .http2_prior_knowledge()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap();
+        let inflight_client = h2_client.clone();
+        let inflight_req = tokio::spawn(async move {
+            inflight_client
+                .post(format!("http://{addr}/inflight"))
+                .send()
+                .await
+        });
+
+        // Also hold an established HTTP/1.1 keep-alive connection open to verify a late request
+        // over HTTP/1.1 cannot execute `/late` after shutdown starts.
+        let mut h1_keepalive =
+            std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(200)).unwrap();
+        h1_keepalive
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        h1_keepalive
+            .write_all(b"GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n")
+            .unwrap();
+        // Drain the complete initial HTTP/1.1 response (headers + 2-byte `"ok"` body) so no
+        // trailing bytes can ever be mistaken for the subsequent post-shutdown response.
+        let mut ping_resp = Vec::new();
+        let mut ping_buf = [0u8; 512];
+        while !ping_resp.ends_with(b"\r\n\r\nok") {
+            let n = h1_keepalive.read(&mut ping_buf).unwrap();
+            assert!(
+                n > 0,
+                "unexpected EOF while reading initial keep-alive ping"
+            );
+            ping_resp.extend_from_slice(&ping_buf[..n]);
+        }
+        assert!(
+            ping_resp.starts_with(b"HTTP/1.1 200 OK"),
+            "initial keep-alive ping failed"
+        );
+
+        for _ in 0..100 {
+            if inflight_entered.load(Ordering::Acquire) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            inflight_entered.load(Ordering::Acquire),
+            "in-flight handler never entered before SIGTERM"
+        );
+
+        // Trigger root shutdown while `/inflight` is active. Because `authrpc_shutdown` is a
+        // child token of `cancel`, the isolated middleware observes shutdown synchronously!
+        cancel.cancel();
+
+        // Immediately send a brand-new `/late` request on the ALREADY-ESTABLISHED HTTP/2
+        // connection AND on the already-established HTTP/1.1 keep-alive connection.
+        // Neither may ever enter the `/late` handler (must get 503 or prompt transport closure,
+        // never a timeout/stall).
+        let late_h2 = h2_client
+            .post(format!("http://{addr}/late"))
+            .timeout(Duration::from_millis(500))
+            .send()
+            .await;
+        match late_h2 {
+            Ok(resp) => {
+                assert_eq!(
+                    resp.status(),
+                    reqwest::StatusCode::SERVICE_UNAVAILABLE,
+                    "established HTTP/2 request after root cancel must get 503"
+                );
+            }
+            Err(err) => {
+                assert!(
+                    !err.is_timeout(),
+                    "established HTTP/2 request after root cancel must not stall/time out: {err}"
+                );
+            }
+        }
+        let _ = h1_keepalive
+            .write_all(b"POST /late HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n");
+        let mut late_h1 = Vec::new();
+        let mut late_h1_buf = [0u8; 512];
+        while !late_h1.windows(2).any(|w| w == b"\r\n") {
+            match h1_keepalive.read(&mut late_h1_buf) {
+                Ok(0) => break,
+                Err(err) => {
+                    assert!(
+                        !matches!(
+                            err.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ),
+                        "established HTTP/1.1 keep-alive request after root cancel must not stall: {err}"
+                    );
+                    break;
+                }
+                Ok(read_n) => late_h1.extend_from_slice(&late_h1_buf[..read_n]),
+            }
+        }
+        if !late_h1.is_empty() {
+            let text = String::from_utf8_lossy(&late_h1);
+            assert!(
+                text.starts_with("HTTP/1.1 503"),
+                "established HTTP/1.1 request after root cancel must get 503 or EOF, got {text:?}"
+            );
+        }
+        assert_eq!(
+            late_hits.load(Ordering::SeqCst),
+            0,
+            "late requests sent after root cancellation must NEVER invoke handler"
+        );
+
+        // Server MUST still be draining while `/inflight` runs, and MUST reject new TCP connects.
+        assert!(
+            !server_task.is_finished(),
+            "Auth-RPC must wait for in-flight engine_newPayload before completing shutdown"
+        );
+        let late_connect = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(100));
+        assert!(
+            late_connect.is_err(),
+            "listener must stop accepting new TCP connections immediately on SIGTERM"
+        );
+
+        // Complete `/inflight` and verify it finishes cleanly with 200 OK and `clean_flag == true`.
+        let _ = release_tx.send(());
+        let resp = inflight_req
+            .await
+            .unwrap()
+            .expect("in-flight HTTP/2 request must succeed during graceful shutdown");
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(resp.text().await.unwrap(), "inflight-ok");
+
+        let res = tokio::time::timeout(Duration::from_secs(2), server_task)
+            .await
+            .expect("Auth-RPC server did not exit promptly after in-flight request drained")
+            .expect("server task panicked");
+        assert!(res.is_ok());
+        assert!(
+            clean_flag.load(Ordering::Acquire),
+            "clean Auth-RPC drain must report drained_cleanly == true"
+        );
+        assert_eq!(late_hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn serve_authrpc_isolated_tracks_executor_jobs_and_reports_incomplete_drain() {
+        let gate = AuthRpcClassifierGate::new();
+        let exec_token = gate
+            .try_reserve_executor_job()
+            .expect("executor job reservation succeeds while gate is open");
+
+        // Closing the gate MUST wait for the tracked executor job and report `false` if it
+        // outlives the admitted-write drain deadline.
+        let gate_bg = gate.clone();
+        let drain_task = tokio::spawn(async move {
+            gate_bg
+                .close_and_drain(ClassifierDrainTimeouts {
+                    drain: Duration::from_millis(20),
+                    cancel_grace: Duration::from_millis(20),
+                    admitted_writes: Duration::from_millis(250),
+                })
+                .await
+        });
+
+        // Wait deterministically until `close_and_drain` has closed admission (avoiding fixed-sleep
+        // flakiness under loaded CI runners).
+        for _ in 0..200 {
+            if gate.try_reserve_executor_job().is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(
+            gate.try_reserve_executor_job().is_none(),
+            "closed gate must reject new executor jobs"
+        );
+        assert!(
+            !drain_task.is_finished(),
+            "close_and_drain must wait for active synchronous block_executor job"
+        );
+
+        // Hold `exec_token` past `admitted_writes` -> must return `false` (incomplete drain).
+        let drained = drain_task.await.unwrap();
+        assert!(
+            !drained,
+            "close_and_drain must report false when block_executor job outlives deadline"
+        );
+        drop(exec_token);
+
+        // Conversely, when an executor job finishes within `admitted_writes`, `close_and_drain`
+        // waits for it and returns `true`.
+        let gate2 = AuthRpcClassifierGate::new();
+        let exec_token2 = gate2.try_reserve_executor_job().unwrap();
+        let gate2_bg = gate2.clone();
+        let drain_task2 = tokio::spawn(async move {
+            gate2_bg
+                .close_and_drain(ClassifierDrainTimeouts {
+                    drain: Duration::from_millis(20),
+                    cancel_grace: Duration::from_millis(20),
+                    admitted_writes: Duration::from_secs(1),
+                })
+                .await
+        });
+        for _ in 0..200 {
+            if gate2.try_reserve_executor_job().is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(!drain_task2.is_finished());
+        drop(exec_token2);
+        assert!(
+            drain_task2.await.unwrap(),
+            "close_and_drain must report true once block_executor job finishes before deadline"
         );
     }
 

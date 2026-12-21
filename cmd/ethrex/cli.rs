@@ -369,6 +369,8 @@ impl CLI {
         };
 
         match &cli.command {
+            #[cfg(feature = "fork")]
+            Some(Subcommand::Fork(_)) => {}
             #[cfg(feature = "partial")]
             Some(Subcommand::PartialStatefulNode(psn_cmd)) => {
                 validate_effective_options(&psn_cmd.opts)?;
@@ -1338,6 +1340,12 @@ pub enum Subcommand {
     #[cfg(feature = "l2")]
     #[command(name = "l2")]
     L2(crate::l2::L2Command),
+    #[cfg(feature = "fork")]
+    #[command(
+        name = "fork",
+        about = "Zero-copy, cryptographically verified Ethereum fork & local simulator (drop-in Anvil replacement)"
+    )]
+    Fork(crate::fork::ForkCommand),
     #[cfg(feature = "partial")]
     #[command(
         name = "partial-stateful-node",
@@ -1356,6 +1364,8 @@ impl Subcommand {
             #[cfg(feature = "l2")]
             Self::L2(_) => None,
             // The partial stateful node initializes tracing from its own flattened options.
+            #[cfg(feature = "fork")]
+            Self::Fork(_) => None,
             #[cfg(feature = "partial")]
             Self::PartialStatefulNode(_) => None,
             _ => {
@@ -1707,6 +1717,8 @@ impl Subcommand {
             Subcommand::Doctor { .. } => unreachable!("handled before tracing/datadir init"),
             #[cfg(feature = "l2")]
             Subcommand::L2(command) => command.run().await?,
+            #[cfg(feature = "fork")]
+            Subcommand::Fork(command) => command.run().await?,
             #[cfg(feature = "partial")]
             Subcommand::PartialStatefulNode(command) => command.run().await?,
         }

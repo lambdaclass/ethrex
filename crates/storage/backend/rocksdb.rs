@@ -1449,6 +1449,12 @@ mod db_handle {
         pinned_point_read_calls: std::sync::atomic::AtomicUsize,
         #[cfg(test)]
         native_multi_get_calls: std::sync::atomic::AtomicUsize,
+        /// Optional exclusive datadir lock guard retained on writable RocksDB instances.
+        /// Declared LAST so `RocksDBHandle::drop` finishes `cancel_all_background_work(true)` and
+        /// closes the underlying `DB` BEFORE Rust drops this field and releases `LOCK_EX`.
+        /// Because `RocksDBBackend`, `RocksDBReadTx`, and escaping tries all hold
+        /// `Arc<RocksDBHandle>`, `LOCK_EX` cannot be released until the final handle drops.
+        exclusive_datadir_lock: std::sync::OnceLock<Arc<dyn std::any::Any + Send + Sync>>,
     }
 
     // SAFETY: `db` uniquely owns a heap-allocated `DBWithThreadMode<MultiThreaded>` (which is
@@ -1474,7 +1480,15 @@ mod db_handle {
                 pinned_point_read_calls: std::sync::atomic::AtomicUsize::new(0),
                 #[cfg(test)]
                 native_multi_get_calls: std::sync::atomic::AtomicUsize::new(0),
+                exclusive_datadir_lock: std::sync::OnceLock::new(),
             }
+        }
+
+        pub(super) fn set_exclusive_datadir_lock(
+            &self,
+            lock: Arc<dyn std::any::Any + Send + Sync>,
+        ) {
+            let _ = self.exclusive_datadir_lock.set(lock);
         }
 
         /// Returns and resets `(copying_point_reads, pinned_point_reads, native_multi_gets)`.
@@ -3538,6 +3552,13 @@ impl RocksDBBackend {
         })
     }
 
+    /// Attaches a lifetime-scoped exclusive datadir lock guard directly to the underlying
+    /// `RocksDBHandle` so `LOCK_EX` stays held until the last `Arc<RocksDBHandle>` (including
+    /// escaping `RocksDBReadTx` / `BackendTrieDB` handles) finishes closing RocksDB.
+    pub(crate) fn set_exclusive_datadir_lock(&self, lock: Arc<dyn std::any::Any + Send + Sync>) {
+        self.db.set_exclusive_datadir_lock(lock);
+    }
+
     /// Opens an existing database read-only, for offline inspection.
     ///
     /// Unlike [`Self::open`] it never writes: no file or column family is created or
@@ -3546,7 +3567,9 @@ impl RocksDBBackend {
     /// is there rather than what this binary's [`TABLES`] expects. The view is the
     /// database as of the open: writes a running node makes afterwards are not seen.
     pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self, StoreError> {
-        let opts = Options::default();
+        let mut opts = Options::default();
+        // Pin opened SST file descriptors so concurrent compactions cannot unlink files underneath us.
+        opts.set_max_open_files(-1);
         let existing_cfs = DBWithThreadMode::<MultiThreaded>::list_cf(&opts, path.as_ref())
             .map_err(|e| StoreError::Custom(format!("Failed to list RocksDB CFs: {e}")))?;
         let cf_descriptors = existing_cfs.iter().map(|cf_name| {

@@ -11,6 +11,8 @@
 #
 # Unknown sections or keys are rejected at startup (`deny_unknown_fields`).
 # Any omitted key keeps its built-in default.
+# Tip: run `ethrex doctor` to inspect active deprecated `ETHREXDB_*` / `ETHREX_AUTO_RESET_*`
+# environment variables and generate a copy-pasteable migration snippet for this file.
 
 [node]
 # Network name ("mainnet", "sepolia", "hoodi", "plataberget") or path to a genesis JSON file.
@@ -61,7 +63,8 @@ max_queued_txs_per_account = 64
 # code_cache_size = 2147483648
 
 [storage.ethrexdb]
-# All `[storage.ethrexdb]` values are optional and overridden by explicit `ETHREXDB_*` / `ETHREX_IRA_ARENA` env vars.
+# All `[storage.ethrexdb]` values are optional. Legacy `ETHREXDB_*` / `ETHREX_IRA_ARENA` env vars
+# still override these values for compatibility but emit a once-per-process deprecation warning.
 # EthrexDB page cache size in bytes (omit for cgroup/RAM auto-sizing; 4 GiB default on 32 GiB SIGMA hosts).
 # cache_bytes = 4294967296
 # `io_uring` worker thread count (1..=128; omit for recommended default).
@@ -90,7 +93,9 @@ max_queued_txs_per_account = 64
 # ira_arena = true
 
 [storage.self_heal]
-# All `[storage.self_heal]` values are optional and overridden by explicit `ETHREX_AUTO_RESET_*` / `ETHREX_MAX_BOOT_FAILURES` / `ETHREX_DATA_EPOCH` env vars.
+# All `[storage.self_heal]` values are optional. Legacy `ETHREX_AUTO_RESET_*` /
+# `ETHREX_MAX_BOOT_FAILURES` / `ETHREX_DATA_EPOCH` env vars still override these values for
+# compatibility but emit a once-per-process deprecation warning.
 # Automatically wipe & resync when the datadir backend or epoch mismatches (omit for policy default).
 # auto_reset_on_mismatch = false
 # Automatically wipe & resync on fatal store corruption at boot (omit for policy default).

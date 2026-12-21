@@ -13,9 +13,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
-#[cfg(target_os = "linux")]
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
@@ -32,9 +30,9 @@ use crate::api::tables::{
 };
 use crate::api::{
     BulkAccountIter, FlatStateSlotOpener, InlineMerkleV2PrefetchHandle, InlineMerkleV2Session,
-    PinnedSliceResult, PrefixResult, RocksDbStats, ShardedFlatStateSource, SpeculativeBatchResult,
-    SstFilterProbe, StagedInlineMerkleV2Pivot, StorageBackend, StorageLockedView, StorageReadView,
-    StorageWriteBatch, V2CommitOutput,
+    PinnedSliceResult, PrefixResult, RocksDbStats, SaveHotPagesOutcome, ShardedBulkLoadSession,
+    ShardedFlatStateSource, SpeculativeBatchResult, SstFilterProbe, StagedInlineMerkleV2Pivot,
+    StorageBackend, StorageLockedView, StorageReadView, StorageWriteBatch, V2CommitOutput,
 };
 use crate::backend::chain_history::{ChainHistoryStore, RocksDbChainHistory};
 use crate::backend::ira_arena::{
@@ -53,8 +51,8 @@ use ethrexdb::{
     Database, EMPTY_TRIE_HASH, EthrexSessionPrefetchHandle, EthrexStateStore, FlatBlockUpdate,
     H256, IoError, KeyTag, LeafDirStats, NibblePath, NodeKey, PageStore, PathUpdate,
     PosixFileStore, ReadSnapshot, SlotHash, StateDiff, StorageFilterStats, TranslatedEthrexKey,
-    U256 as DbU256, V2BlockCommitSession, default_lidx_path, hash_address, hash_slot, keccak256,
-    translate_ethrex_key,
+    U256 as DbU256, V2BlockCommitSession, V6ShardedBulkSession, default_lidx_path, hash_address,
+    hash_slot, keccak256, translate_ethrex_key,
 };
 
 #[cfg(target_os = "linux")]
@@ -2506,6 +2504,7 @@ pub(crate) fn validate_ethrexdb_code_slab_config_readonly(
             ETHREXDB_STATE_FILENAME,
             "ethrexdb.dat.lidx",
             "ethrexdb.dat.sflt",
+            "ethrexdb.dat.hotpages",
             ETHREXDB_CODE_FILENAME,
             "ethrexdb.code.cidx",
             "ethrexdb.code.cidx.tmp",
@@ -2845,6 +2844,7 @@ pub(crate) fn probe_ethrexdb_io_capabilities_with_config(
         ETHREXDB_STATE_FILENAME,
         "ethrexdb.dat.lidx",
         "ethrexdb.dat.sflt",
+        "ethrexdb.dat.hotpages",
         ETHREXDB_CODE_FILENAME,
         "ethrexdb.code.cidx",
         "ethrexdb.code.cidx.tmp",
@@ -3996,7 +3996,9 @@ fn cleanup_stale_staging_files(dir: &Path) {
     for entry in entries.flatten() {
         let name = entry.file_name();
         if let Some(s) = name.to_str()
-            && (crate::is_ethrexdb_staging_or_sidecar_filename(s) || s == "ethrexdb.dat.sflt.tmp")
+            && (crate::is_ethrexdb_staging_or_sidecar_filename(s)
+                || crate::is_ethrexdb_hotpages_temp_filename(s)
+                || s == "ethrexdb.dat.sflt.tmp")
         {
             let _ = std::fs::remove_file(entry.path());
         }
@@ -4065,8 +4067,153 @@ struct PendingPrevStore {
     sealed_rollback_floor: u64,
 }
 
+/// Coordinates periodic background hot-page hint saves against authoritative shutdown publication
+/// and database-generation swaps (pivot activation / rollback).
+///
+/// - `signal_shutdown()`, `begin_swap()`, and `end_swap()` are 100% lock-free (`SeqCst` atomics),
+///   so neither `flush_for_shutdown()` Step 1 nor pivot/rollback `swap_lock` critical sections
+///   ever block on background hot-page I/O or delay canonical database durability.
+/// - `try_enter()` uses non-blocking `try_lock()` and checks `shutdown` + `swap_epoch` while
+///   holding the lock (with a `SeqCst` fence before unlocking on entry), returning `None`
+///   immediately without any blocking lock acquisition when busy, shutting down, or swapping.
+/// - `swap_epoch` uses seqlock parity (even = steady, odd = swap in progress): periodic saves
+///   verify an identical even `swap_epoch` before and after loading `state_store()` and on every
+///   chunk yield so they can never capture a new epoch with an old database handle.
+/// - `wait_until_quiescent()` runs strictly AFTER canonical database durability in
+///   `flush_for_shutdown()` to enforce periodic-save quiescence before authoritative shutdown
+///   hot-page publication.
+struct HotPagesPeriodicGate {
+    shutdown: AtomicBool,
+    swap_epoch: AtomicU64,
+    active: Mutex<usize>,
+    idle: Condvar,
+}
+
+impl HotPagesPeriodicGate {
+    fn new() -> Self {
+        Self {
+            shutdown: AtomicBool::new(false),
+            swap_epoch: AtomicU64::new(0),
+            active: Mutex::new(0),
+            idle: Condvar::new(),
+        }
+    }
+
+    #[inline]
+    fn is_shutting_down(&self) -> bool {
+        self.shutdown.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn swap_epoch(&self) -> u64 {
+        self.swap_epoch.load(Ordering::SeqCst)
+    }
+
+    /// Marks the start of a `state_store` swap (lock-free, odd epoch). Must be paired with
+    /// [`Self::end_swap`] after the swap completes.
+    #[inline]
+    fn begin_swap(&self) -> HotPagesSwapGuard<'_> {
+        let prev = self.swap_epoch.fetch_add(1, Ordering::SeqCst);
+        debug_assert_eq!(prev & 1, 0, "nested state_store swaps must be serialized");
+        HotPagesSwapGuard { gate: self }
+    }
+
+    fn try_enter(&self) -> Option<(HotPagesPeriodicGuard<'_>, u64)> {
+        if self.shutdown.load(Ordering::SeqCst) {
+            return None;
+        }
+        let epoch0 = self.swap_epoch.load(Ordering::SeqCst);
+        if (epoch0 & 1) == 1 {
+            return None;
+        }
+        let mut active = match self.active.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        if *active > 0 || self.shutdown.load(Ordering::SeqCst) {
+            return None;
+        }
+        let epoch1 = self.swap_epoch.load(Ordering::SeqCst);
+        if (epoch1 & 1) == 1 {
+            return None;
+        }
+        *active = 1;
+        // SeqCst fence while STILL holding `active` (strictly non-blocking even on raced shutdown):
+        // paired with `signal_shutdown()` (`SeqCst` store) followed by `wait_until_quiescent()`
+        // (`active.lock()`). If shutdown raced, reset `*active = 0` before dropping the lock.
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if self.shutdown.load(Ordering::SeqCst) || self.swap_epoch.load(Ordering::SeqCst) != epoch1
+        {
+            *active = 0;
+            return None;
+        }
+        drop(active);
+        Some((HotPagesPeriodicGuard { gate: self }, epoch1))
+    }
+
+    #[inline]
+    fn signal_shutdown(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+    }
+
+    fn wait_until_quiescent(&self, timeout: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        while *active > 0 {
+            let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return false;
+            };
+            if rem.is_zero() {
+                return false;
+            }
+            let (next_active, wait_res) = self
+                .idle
+                .wait_timeout(active, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            active = next_active;
+            if wait_res.timed_out() && *active > 0 {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+struct HotPagesSwapGuard<'a> {
+    gate: &'a HotPagesPeriodicGate,
+}
+
+impl Drop for HotPagesSwapGuard<'_> {
+    fn drop(&mut self) {
+        let prev = self.gate.swap_epoch.fetch_add(1, Ordering::SeqCst);
+        debug_assert_eq!(
+            prev & 1,
+            1,
+            "end_swap must transition from odd to even epoch"
+        );
+    }
+}
+
+struct HotPagesPeriodicGuard<'a> {
+    gate: &'a HotPagesPeriodicGate,
+}
+
+impl Drop for HotPagesPeriodicGuard<'_> {
+    fn drop(&mut self) {
+        let mut active = self.gate.active.lock().unwrap_or_else(|e| e.into_inner());
+        *active = active.saturating_sub(1);
+        if *active == 0 {
+            self.gate.idle.notify_all();
+        }
+    }
+}
+
 pub struct EthrexDbHybridBackend<H: ChainHistoryStore = RocksDbChainHistory> {
     dir: PathBuf,
+    /// Opaque per-instance ownership token verified before finalizing a [`EthrexDbShardedBulkSession`]
+    /// or activating a [`StagedEthrexDbPivot`] so cross-backend handoffs fail closed.
+    instance_token: Arc<()>,
     history: Arc<H>,
     state_store: ArcSwap<EthrexStateStore>,
     /// Strict global lock hierarchy (never acquire out of order):
@@ -4114,10 +4261,24 @@ pub struct EthrexDbHybridBackend<H: ChainHistoryStore = RocksDbChainHistory> {
     ira_recommended_override: std::sync::atomic::AtomicU8,
     auto_sflt: Arc<AutoSfltCoordinator>,
     lidx_enabled: bool,
+    /// Immutable flag set strictly `true` by [`Self::open_read_only`] so every mutating,
+    /// staging, bulk-load, pivot-activation, rollback, checkpoint, flush, and sidecar-save entry
+    /// point fails closed unconditionally even if called directly outside `ReadOnlyBackend`.
+    read_only: bool,
+    /// Lock-free cached `S3FifoPageCache::capacity_frames` of the active `state_store`, updated
+    /// on open and on every `state_store` swap so periodic and shutdown hot-page hint saves never
+    /// acquire shard read locks via `db.cache_stats()`.
+    page_cache_capacity_frames: AtomicUsize,
+    hot_pages_periodic: HotPagesPeriodicGate,
+    /// Optional datadir lock guard retained on both writable (`LOCK_EX`) and read-only (`LOCK_SH`)
+    /// backends. Declared LAST so `history` and `state_store` close BEFORE the OS lock is
+    /// released, and propagated to escaping read views, read-only handles, and staging sessions.
+    _datadir_lock: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 impl<H: ChainHistoryStore> Drop for EthrexDbHybridBackend<H> {
     fn drop(&mut self) {
+        self.hot_pages_periodic.signal_shutdown();
         self.auto_sflt.join_after_shutdown();
     }
 }
@@ -4133,21 +4294,25 @@ impl<H: ChainHistoryStore> fmt::Debug for EthrexDbHybridBackend<H> {
     }
 }
 
-/// Cgroup-aware default `ETHREXDB_CACHE_BYTES` budget for `EthrexDbHybridBackend`:
-/// - `<= 32 GiB` (e.g. 32 GiB SIGMA): capped at `4 GiB` (or `mem / 4` on smaller hosts, min `128 MiB`)
-/// - `32 GiB < mem < 48 GiB`: `6 GiB`
-/// - `48 GiB <= mem < 112 GiB` (e.g. 64 GiB UTILITY k3s pods & 96 GiB hosts): `16 GiB`
+/// Cgroup-aware default `ETHREXDB_CACHE_BYTES` budget for `EthrexDbHybridBackend`, reclaiming
+/// `ethrexdb#22`'s exact-4 KiB 128 KiB page-frame slab savings (`-24.6%` jemalloc overhead vs
+/// pre-slab `Arc<AlignedPage>` 5,120 B size class) on `> 32 GiB` hosts while keeping `<= 32 GiB`
+/// `SIGMA` strictly locked at `4 GiB` for OOM safety (`<= 8 GiB` total RSS):
+/// - `<= 32 GiB` (e.g. 32 GiB SIGMA): `(mem / 4).clamp(128 MiB, 4 GiB)` — locked at `4 GiB`
+/// - `32 GiB < mem < 48 GiB`: `7 GiB`
+/// - `48 GiB <= mem < 112 GiB` (e.g. 64 GiB UTILITY k3s pods & 96 GiB hosts): `20 GiB`
+///   (reclaiming the ~3.8 GiB freed by exact-4 KiB slabs on 64 GiB pods)
 /// - `>= 112 GiB` (nominal 128 GiB bare-metal hosts — accounts for Linux `MemTotal` ~117–126 GiB
-///   after BIOS/kernel reservations as well as explicit 128 GiB cgroup limits): `24 GiB`
+///   after BIOS/kernel reservations as well as explicit 128 GiB cgroup limits): `30 GiB`
 /// - Unknown (`None`, non-Linux): `4 GiB`
 pub fn default_ethrexdb_cache_bytes_for(memory_limit: Option<usize>) -> usize {
     const MIB: usize = 1024 * 1024;
     const GIB: usize = 1024 * MIB;
     match memory_limit {
         Some(mem) if mem <= 32 * GIB => (mem / 4).clamp(128 * MIB, 4 * GIB),
-        Some(mem) if mem < 48 * GIB => 6 * GIB,
-        Some(mem) if mem < 112 * GIB => 16 * GIB,
-        Some(_) => 24 * GIB,
+        Some(mem) if mem < 48 * GIB => 7 * GIB,
+        Some(mem) if mem < 112 * GIB => 20 * GIB,
+        Some(_) => 30 * GIB,
         None => 4 * GIB,
     }
 }
@@ -4228,6 +4393,347 @@ fn next_ira_cold_recommended(
 }
 
 impl EthrexDbHybridBackend<RocksDbChainHistory> {
+    /// Opens an existing EthrexDB hybrid datadir strictly read-only (`O_RDONLY` +
+    /// `flock(LOCK_SH | LOCK_NB)` on `ethrexdb.dat` and `ethrexdb.code`, plus
+    /// `RocksDbChainHistory::open_read_only`).
+    ///
+    /// Multiple processes can mount the same datadir concurrently with zero copies while failing
+    /// closed immediately if a live writer holds `LOCK_EX`. Zero bytes are ever written to disk.
+    pub fn open_read_only(
+        path: impl AsRef<Path>,
+        ethrexdb_cfg: &crate::store::EthrexDbConfig,
+    ) -> Result<Self, StoreError> {
+        let dir = path.as_ref().to_path_buf();
+        let datadir_lock: Arc<dyn std::any::Any + Send + Sync> =
+            Arc::new(crate::store::ReadOnlyDatadirLock::try_acquire_shared(&dir)?);
+        let state_path = dir.join(ETHREXDB_STATE_FILENAME);
+        if !path_try_exists(&state_path, "stat ethrexdb state file")? {
+            return Err(StoreError::Custom(format!(
+                "ethrexdb state file missing at {}",
+                state_path.display()
+            )));
+        }
+        let manifest_path = pivot_manifest_path(&dir);
+        if path_try_exists(&manifest_path, "stat pivot installation manifest")? {
+            return Err(StoreError::Custom(format!(
+                "datadir {} has an unresolved snap-sync pivot installation manifest ({}); start and cleanly shut down the node to complete recovery before mounting read-only",
+                dir.display(),
+                manifest_path.display()
+            )));
+        }
+
+        let history = Arc::new(RocksDbChainHistory::open_read_only(&dir)?);
+        let requested_io_mode = EthrexDbIoMode::from_env_and_config(ethrexdb_cfg)?;
+        let (queue_depth, workers) = resolve_uring_params(ethrexdb_cfg.workers);
+
+        let state_cache_bytes = ethrexdb_cfg.cache_bytes.unwrap_or(512 * 1024 * 1024);
+        let cfg = Config::default()
+            .cache_bytes(state_cache_bytes)
+            .pin_upper_branches(true)
+            .ring_capacity(DEFAULT_RING_CAPACITY)
+            .overlay_budget_bytes(1024 * 1024 * 1024)
+            .checkpoint_lag(DEFAULT_RING_CAPACITY.saturating_sub(1))
+            .max_pending_sealed(DEFAULT_MAX_PENDING_SEALED)
+            .async_checkpoint(false)
+            .auto_checkpoint(false)
+            .disable_storage_row_cache()
+            .preallocate_page_frames(false);
+
+        let (page_store, io_mode): (Arc<dyn PageStore>, EthrexDbIoMode) = {
+            #[cfg(target_os = "linux")]
+            {
+                if !matches!(requested_io_mode, EthrexDbIoMode::Posix) {
+                    let direct_io = matches!(requested_io_mode, EthrexDbIoMode::UringDirect);
+                    match retry_on_transient_flock(|| {
+                        IoUringDirectStore::open_read_only_shared_lock(
+                            &state_path,
+                            queue_depth,
+                            workers,
+                            direct_io,
+                        )
+                    }) {
+                        Ok(s) => (
+                            Arc::new(s) as Arc<dyn PageStore>,
+                            if direct_io {
+                                EthrexDbIoMode::UringDirect
+                            } else {
+                                EthrexDbIoMode::AutoUringBuffered
+                            },
+                        ),
+                        Err(IoError::FileLocked) => {
+                            return Err(StoreError::Custom(format!(
+                                "ethrexdb state file {} is exclusively locked by a live writer (LOCK_EX); stop the writer or fork via --fork-url",
+                                state_path.display()
+                            )));
+                        }
+                        Err(_) if requested_io_mode.allows_posix_fallback() => {
+                            let s = retry_on_transient_flock(|| {
+                                PosixFileStore::open_read_only_shared_lock(&state_path)
+                            })
+                            .map_err(|e| {
+                                StoreError::Custom(format!(
+                                    "open {} read-only with LOCK_SH: {e}",
+                                    state_path.display()
+                                ))
+                            })?;
+                            (Arc::new(s) as Arc<dyn PageStore>, EthrexDbIoMode::Posix)
+                        }
+                        Err(e) => {
+                            return Err(StoreError::Custom(format!(
+                                "open {} read-only io_uring with LOCK_SH: {e}",
+                                state_path.display()
+                            )));
+                        }
+                    }
+                } else {
+                    let s = retry_on_transient_flock(|| {
+                        PosixFileStore::open_read_only_shared_lock(&state_path)
+                    })
+                    .map_err(|e| {
+                        StoreError::Custom(format!(
+                            "open {} read-only with LOCK_SH: {e}",
+                            state_path.display()
+                        ))
+                    })?;
+                    (Arc::new(s) as Arc<dyn PageStore>, EthrexDbIoMode::Posix)
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let s = retry_on_transient_flock(|| {
+                    PosixFileStore::open_read_only_shared_lock(&state_path)
+                })
+                .map_err(|e| {
+                    StoreError::Custom(format!(
+                        "open {} read-only with LOCK_SH: {e}",
+                        state_path.display()
+                    ))
+                })?;
+                (Arc::new(s) as Arc<dyn PageStore>, EthrexDbIoMode::Posix)
+            }
+        };
+
+        let db = Arc::new(Database::open_read_only(page_store, cfg).map_err(map_db_err)?);
+        let state_store = Arc::new(EthrexStateStore::new(db));
+
+        let lidx_enabled = auto_lidx_enabled_with_config(ethrexdb_cfg.lidx);
+        if !lidx_enabled {
+            state_store.database().clear_leaf_directory();
+        }
+
+        let sflt_loaded = try_load_bound_storage_filter(
+            state_store.database(),
+            &state_path,
+            ethrexdb_cfg.sflt_path.as_deref(),
+        );
+
+        let managed_code_path = dir.join(ETHREXDB_CODE_FILENAME);
+        let normalize_slab_path = |p: PathBuf| -> Result<PathBuf, StoreError> {
+            if p.is_absolute() {
+                Ok(p)
+            } else {
+                std::env::current_dir()
+                    .map(|cwd| cwd.join(&p))
+                    .map_err(|err| {
+                        StoreError::Custom(format!(
+                            "failed to resolve relative CodeSlab path {}: {err}",
+                            p.display()
+                        ))
+                    })
+            }
+        };
+        let persisted_code_slab: Option<(PathBuf, bool)> = history
+            .begin_read()?
+            .get(MISC_VALUES, CODE_SLAB_PATH_META_KEY)?
+            .map(|raw| -> Result<(PathBuf, bool), StoreError> {
+                let s = String::from_utf8(raw).map_err(|err| {
+                    StoreError::Custom(format!("invalid UTF-8 in persisted CodeSlab path: {err}"))
+                })?;
+                if s == CHECKPOINT_MANAGED_CODE_SLAB_SENTINEL {
+                    Ok((managed_code_path.clone(), true))
+                } else if s == MANAGED_CODE_SLAB_SENTINEL {
+                    Ok((managed_code_path.clone(), false))
+                } else if s.trim().is_empty() {
+                    Err(StoreError::Custom(
+                        "persisted CodeSlab path metadata is empty or whitespace-only".to_string(),
+                    ))
+                } else {
+                    Ok((PathBuf::from(s), false))
+                }
+            })
+            .transpose()?;
+        let code_slab_env = std::env::var("ETHREXDB_CODE_SLAB")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                ethrexdb_cfg
+                    .code_slab
+                    .map(|b| if b { "1" } else { "0" }.to_string())
+            });
+        let env_code_slab_path_raw = std::env::var("ETHREXDB_CODE_SLAB_PATH")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                ethrexdb_cfg
+                    .code_slab_path
+                    .as_deref()
+                    .and_then(|p| p.to_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string)
+            });
+        let env_code_slab_path = env_code_slab_path_raw
+            .filter(|v| !v.trim().is_empty())
+            .map(|v| normalize_slab_path(PathBuf::from(v)))
+            .transpose()?;
+        let parsed_code_slab = parse_code_slab_env(code_slab_env.as_deref())?;
+        let explicit_disable_code_slab = parsed_code_slab == Some(false);
+
+        let is_persisted_code_slab = persisted_code_slab.is_some();
+        let resolved_code_path = if let Some((ref persisted, is_checkpoint_managed)) =
+            persisted_code_slab
+        {
+            if explicit_disable_code_slab {
+                return Err(StoreError::Custom(format!(
+                    "refusing to disable EthrexDB CodeSlab on read-only mount while datadir metadata binds persisted slab {} (would hide persisted bytecodes)",
+                    persisted.display()
+                )));
+            }
+            if !is_checkpoint_managed
+                && let Some(ref requested) = env_code_slab_path
+                && requested != persisted
+            {
+                return Err(StoreError::Custom(format!(
+                    "refusing to switch ETHREXDB_CODE_SLAB_PATH on read-only mount from persisted {} to {} (would hide persisted bytecodes)",
+                    persisted.display(),
+                    requested.display()
+                )));
+            }
+            let meta = std::fs::metadata(persisted).map_err(|err| {
+                StoreError::Custom(format!(
+                    "persisted EthrexDB CodeSlab {} is missing or unreadable on disk ({err}); refusing read-only mount with hidden bytecodes",
+                    persisted.display()
+                ))
+            })?;
+            if meta.len() == 0 {
+                return Err(StoreError::Custom(format!(
+                    "persisted EthrexDB CodeSlab {} is empty/truncated (0 bytes); refusing read-only mount with hidden bytecodes",
+                    persisted.display()
+                )));
+            }
+            Some(persisted.clone())
+        } else {
+            let candidate = env_code_slab_path.unwrap_or_else(|| managed_code_path.clone());
+            let non_empty = match std::fs::metadata(&candidate) {
+                Ok(meta) => meta.len() > 0,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+                Err(err) => {
+                    return Err(StoreError::Custom(format!(
+                        "failed to stat code slab {}: {err}",
+                        candidate.display()
+                    )));
+                }
+            };
+            if explicit_disable_code_slab && non_empty {
+                return Err(StoreError::Custom(format!(
+                    "refusing to disable EthrexDB CodeSlab on read-only mount while non-empty {} exists on disk (would hide persisted bytecodes)",
+                    candidate.display()
+                )));
+            }
+            if non_empty { Some(candidate) } else { None }
+        };
+
+        let mut code_slab_enabled = false;
+        let mut code_slab_path = None;
+        if let Some(slab_path) = resolved_code_path {
+            let stats = state_store
+                .attach_code_slab_read_only(&slab_path, DEFAULT_CODE_SLAB_CACHE_BYTES)
+                .map_err(map_db_err)?;
+            if stats.truncated_tail_bytes > 0 {
+                return Err(StoreError::Custom(format!(
+                    "EthrexDB CodeSlab {} has {} truncated tail bytes (persisted={}); start and cleanly shut down the node to recover before mounting read-only",
+                    slab_path.display(),
+                    stats.truncated_tail_bytes,
+                    is_persisted_code_slab
+                )));
+            }
+            code_slab_enabled = true;
+            code_slab_path = Some(slab_path);
+        }
+
+        let head = state_store.database().head_block();
+        let page_cache_capacity_frames = state_store.database().cache_stats().capacity_frames;
+        let pub_fence = Arc::new(PublicationFence::new());
+        let auto_sflt = Arc::new(AutoSfltCoordinator::new(
+            Arc::clone(&pub_fence),
+            AutoSfltConfig {
+                enabled: false,
+                budget_bytes: 0,
+                trigger_blocks: u64::MAX,
+                max_workers: 0,
+            },
+            sflt_loaded,
+        ));
+
+        info!(
+            path = %state_path.display(),
+            format_major = state_store.database().format_major(),
+            io_backend = io_mode.as_str(),
+            code_slab_attached = code_slab_enabled,
+            head_block = head.number,
+            head_state_root = %head.state_root,
+            "Opened EthrexDbHybridBackend strictly read-only (LOCK_SH)"
+        );
+
+        Ok(Self {
+            dir,
+            instance_token: Arc::new(()),
+            history,
+            state_store: ArcSwap::new(state_store),
+            swap_lock: Mutex::new(()),
+            pub_fence,
+            base_cfg: cfg,
+            io_mode,
+            queue_depth,
+            workers,
+            code_slab_enabled,
+            code_slab_path,
+            commit_seq: Arc::new(AtomicU64::new(head.number)),
+            ckpt_lock: Mutex::new(()),
+            v2_branch_lock: Mutex::new(()),
+            in_flight_ckpt_floor: AtomicU64::new(0),
+            sealed_rollback_floor: AtomicU64::new(0),
+            in_flight_ckpt_target: Mutex::new(None),
+            pending_prev_store: Mutex::new(None),
+            ira_pins: Arc::new(IraPinMetrics::default()),
+            ira_cold_recommended: Arc::new(std::sync::atomic::AtomicBool::new(matches!(
+                io_mode,
+                EthrexDbIoMode::UringDirect
+            ))),
+            ira_prev_cache_misses: Arc::new(AtomicU64::new(0)),
+            ira_buffered_slow_point_reads: Arc::new(AtomicU64::new(0)),
+            ira_buffered_prep_us: Arc::new(AtomicU64::new(0)),
+            ira_enabled_override: std::sync::atomic::AtomicU8::new(0),
+            ira_recommended_override: std::sync::atomic::AtomicU8::new(0),
+            auto_sflt,
+            lidx_enabled,
+            read_only: true,
+            page_cache_capacity_frames: AtomicUsize::new(page_cache_capacity_frames),
+            hot_pages_periodic: HotPagesPeriodicGate::new(),
+            _datadir_lock: Some(datadir_lock),
+        })
+    }
+
+    /// Attaches a lifetime-scoped exclusive datadir lock guard to this writable backend and its
+    /// underlying chain-history sidecar so `LOCK_EX` stays held until the backend, its sidecar,
+    /// and all escaping handles have closed.
+    pub(crate) fn set_exclusive_datadir_lock(
+        &mut self,
+        lock: Arc<dyn std::any::Any + Send + Sync>,
+    ) {
+        self.history.set_exclusive_datadir_lock(Arc::clone(&lock));
+        self._datadir_lock = Some(lock);
+    }
+
     pub fn open(path: impl AsRef<Path>, block_cache_size: usize) -> Result<Self, StoreError> {
         Self::open_with_config(
             path,
@@ -4649,8 +5155,11 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             sflt_loaded,
         ));
 
+        let page_cache_capacity_frames = state_store.database().cache_stats().capacity_frames;
+
         Ok(Self {
             dir,
+            instance_token: Arc::new(()),
             history,
             state_store: ArcSwap::new(state_store),
             swap_lock: Mutex::new(()),
@@ -4680,6 +5189,10 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             ira_recommended_override: std::sync::atomic::AtomicU8::new(0),
             auto_sflt,
             lidx_enabled,
+            read_only: false,
+            page_cache_capacity_frames: AtomicUsize::new(page_cache_capacity_frames),
+            hot_pages_periodic: HotPagesPeriodicGate::new(),
+            _datadir_lock: None,
         })
     }
 
@@ -5011,14 +5524,12 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
                     BulkError::Io(IoError::Injected(msg))
                 }
 
-                let max_bulk_workers = match crate::store::detected_memory_limit_bytes() {
-                    Some(limit) if limit <= 40 * 1024 * 1024 * 1024 => 8,
-                    _ => 16,
-                };
-                let bulk_workers = std::thread::available_parallelism()
-                    .map(usize::from)
-                    .unwrap_or(4)
-                    .clamp(1, max_bulk_workers);
+                // Legacy `bulk_load_v6_sharded_parallel` uses EthrexDB's default per-category
+                // scratch budgets (capped at 256 MiB each = 512 MiB aggregate across 16 workers),
+                // so preserve the pre-Phase-6 16-worker cap here. The Phase 6
+                // `V6ShardedBulkSession` path uses explicit 4+4 MiB/worker budgets up to 32
+                // workers (<= 256 MiB total).
+                let bulk_workers = compute_max_bulk_workers().min(16);
                 let bulk_cfg = BulkConfig::default().with_workers(bulk_workers);
                 let shard_ranges = source.shard_ranges();
 
@@ -5135,6 +5646,11 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             .async_checkpoint(false)
             .auto_checkpoint(false);
 
+        // Stitch all 256 per-shard hot-verified Merkle summaries into the top-level fanout,
+        // verify the stitched fanout pages and exact expected state root fail-closed, and fsync
+        // before runtime open (post-verification silent bitrot of previously verified leaf pages
+        // before activation is outside the bulk-load verification boundary and is detected on
+        // runtime page CRC32C reads).
         let expected_db_root = expected_state_root.map(|r| H256(r.0));
         let build_t0 = std::time::Instant::now();
         let (staging_db, stats, computed_root) =
@@ -5310,6 +5826,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
 
         Ok(StagedEthrexDbPivot {
             new_state_store,
+            owner_token: Arc::clone(&self.instance_token),
             staging_path,
             staging_lidx_path,
             staging_guard,
@@ -5322,6 +5839,218 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             verify_ms,
             fsync_ms,
             verify_merkle_after_load,
+            _datadir_lock: self._datadir_lock.clone(),
+        })
+    }
+
+    fn open_inline_merkle_v2_sharded_bulk_session_inner(
+        &self,
+        shard_ranges: &[(u8, u8)],
+    ) -> Result<EthrexDbShardedBulkSession, StoreError> {
+        let nonce = STAGING_NONCE.fetch_add(1, Ordering::Relaxed);
+        let staging_path = self.dir.join(format!(
+            "{ETHREXDB_STATE_FILENAME}.staging.{}.{nonce}",
+            std::process::id()
+        ));
+        let bulk_io_workers = compute_bulk_io_workers(self.workers);
+        let staging_io_mode = self.io_mode.staging_mode();
+        let (staging_store, _) = open_page_store_with_params(
+            &staging_path,
+            PageStoreOpenMode::CreateExclusive,
+            staging_io_mode,
+            self.queue_depth,
+            bulk_io_workers,
+        )
+        .map_err(|e| StoreError::Custom(format!("sharded bulk session staging create: {e}")))?;
+        let staging_guard = StagingFileGuard::new(staging_path.clone());
+
+        let staging_cfg = Config::default()
+            .cache_bytes(32 * 1024 * 1024)
+            .pin_upper_branches(false)
+            .preallocate_page_frames(false)
+            .disable_storage_row_cache()
+            .async_checkpoint(false)
+            .auto_checkpoint(false);
+
+        let max_bulk_workers = compute_max_bulk_workers();
+        let bulk_cfg = BulkConfig::default().with_workers(max_bulk_workers);
+        let is_confirmed_utility = crate::store::detected_memory_limit_bytes()
+            .is_some_and(|limit| limit > 40 * 1024 * 1024 * 1024);
+        // Bound EthrexDB anchor + bucket-account scratch explicitly per worker regardless of host
+        // core count so even a 32-worker final burst stays comfortably below the 5.0–5.2 GiB Snap
+        // Sync VmHWM ceiling alongside staging readers & rewind caches:
+        // - Confirmed > 40 GiB UTILITY with > 16 workers: 4 MiB + 4 MiB = 8 MiB/worker
+        //   (<= 32 MiB for 4 bg workers, <= 256 MiB for 32 burst workers).
+        // - Confirmed > 40 GiB UTILITY with <= 16 workers: 8 MiB + 8 MiB = 16 MiB/worker
+        //   (<= 256 MiB for 16 burst workers).
+        // - <= 40 GiB SIGMA or unknown memory limit: 16 MiB + 16 MiB = 32 MiB/worker
+        //   (<= 64 MiB for 2 bg workers, <= 256 MiB for 8 burst workers).
+        let per_worker_budget = if !is_confirmed_utility {
+            16 * 1024 * 1024
+        } else if max_bulk_workers > 16 {
+            4 * 1024 * 1024
+        } else {
+            8 * 1024 * 1024
+        };
+        let session = V6ShardedBulkSession::create_with_budgets(
+            staging_store,
+            staging_cfg,
+            bulk_cfg,
+            shard_ranges,
+            per_worker_budget,
+            per_worker_budget,
+        )
+        .map_err(map_db_err)?;
+
+        Ok(EthrexDbShardedBulkSession {
+            session,
+            owner_token: Arc::clone(&self.instance_token),
+            owner_dir: self.dir.clone(),
+            staging_path,
+            staging_guard,
+            max_bulk_workers,
+            shard_ranges: shard_ranges.to_vec(),
+            _datadir_lock: self._datadir_lock.clone(),
+        })
+    }
+
+    fn finish_inline_merkle_v2_sharded_bulk_session_inner(
+        &self,
+        session_handle: EthrexDbShardedBulkSession,
+        block_number: u64,
+        block_hash: ethrex_common::H256,
+        expected_state_root: Option<ethrex_common::H256>,
+    ) -> Result<StagedEthrexDbPivot, StoreError> {
+        // Validate instance ownership BEFORE destructuring `session_handle` so an early-return
+        // drop still destroys `session` before `staging_guard` (preserving PageStore close order).
+        if !Arc::ptr_eq(&session_handle.owner_token, &self.instance_token) {
+            let owner_dir = session_handle.owner_dir.display().to_string();
+            drop(session_handle);
+            return Err(StoreError::Custom(format!(
+                "sharded bulk session belongs to backend instance at {owner_dir} but finish was called on {}",
+                self.dir.display()
+            )));
+        }
+        let EthrexDbShardedBulkSession {
+            session,
+            staging_path,
+            staging_guard,
+            ..
+        } = session_handle;
+
+        // Pause any background `.sflt` scan across finalization & runtime open so it cannot
+        // contend with peak snap-sync RSS/I/O.
+        let _sflt_pause = self.auto_sflt.pause_and_join();
+
+        // Stitch all 256 per-shard hot-verified Merkle summaries into the top-level fanout,
+        // verify the stitched fanout pages and exact expected state root fail-closed, and fsync
+        // before runtime open (post-verification silent bitrot of previously verified leaf pages
+        // before activation is outside the bulk-load verification boundary and is detected on
+        // runtime page CRC32C reads).
+        let expected_db_root = expected_state_root.map(|r| H256(r.0));
+        let finish_t0 = std::time::Instant::now();
+        let completed_shards = session.completed_shards();
+        let (staging_db, stats, computed_root) = session
+            .finish(block_number, H256(block_hash.0), expected_db_root)
+            .map_err(|e| match e {
+                ethrexdb::DbError::Bulk(BulkError::StateRootMismatch { expected, actual }) => {
+                    StoreError::StateRootMismatch(Box::new((
+                        ethrex_common::H256::from(expected.0),
+                        ethrex_common::H256::from(actual.0),
+                    )))
+                }
+                other => map_db_err(other),
+            })?;
+        let computed_h256 = ethrex_common::H256::from(computed_root.0);
+        if let Some(expected) = expected_state_root
+            && computed_h256 != expected
+        {
+            let _ = staging_db.shutdown();
+            drop(staging_db);
+            return Err(StoreError::StateRootMismatch(Box::new((
+                expected,
+                computed_h256,
+            ))));
+        }
+        staging_db.shutdown().map_err(map_db_err)?;
+        drop(staging_db);
+        let finish_ms = finish_t0.elapsed().as_secs_f64() * 1000.0;
+
+        let expected_head = BlockId {
+            number: block_number,
+            hash: H256(block_hash.0),
+            state_root: computed_root,
+        };
+        let staging_lidx_path = default_lidx_path(&staging_path);
+        let staging_lidx_guard = StagingFileGuard::new(staging_lidx_path.clone());
+
+        // Flush staging file data durably before opening in runtime mode.
+        let fsync_t0 = std::time::Instant::now();
+        std::fs::File::open(&staging_path)
+            .and_then(|f| f.sync_all())
+            .map_err(|e| StoreError::Custom(format!("fsync sharded staging file: {e}")))?;
+        let fsync_ms = fsync_t0.elapsed().as_secs_f64() * 1000.0;
+
+        // Open and validate the staged database in its intended runtime configuration BEFORE
+        // touching the live destination file.
+        let open_t0 = std::time::Instant::now();
+        let existing_store = self.state_store();
+        existing_store.flush_code_slab().map_err(map_db_err)?;
+        let existing_code_slab = existing_store.code_slab();
+        let new_db = open_existing_database_with_mode(
+            &staging_path,
+            self.base_cfg,
+            self.io_mode,
+            self.queue_depth,
+            self.workers,
+        )?;
+        if new_db.head_block() != expected_head {
+            let actual = new_db.head_block();
+            let _ = new_db.shutdown();
+            return Err(StoreError::Custom(format!(
+                "runtime-opened sharded staging head mismatch: expected {expected_head:?}, got {actual:?}"
+            )));
+        }
+        let lidx_t0 = std::time::Instant::now();
+        attach_or_build_leaf_directory(&new_db, &staging_lidx_path, false, true, self.lidx_enabled);
+        let lidx_ms = lidx_t0.elapsed().as_secs_f64() * 1000.0;
+        let staged_lidx_ready = staging_lidx_path.exists();
+        let open_ms = open_t0.elapsed().as_secs_f64() * 1000.0;
+        let physical_mb = (stats.total_pages.saturating_mul(4096)) / (1024 * 1024);
+        info!(
+            block_number,
+            completed_shards,
+            entries = stats.entries,
+            total_pages = stats.total_pages,
+            physical_mb,
+            finish_ms = format_args!("{finish_ms:.1}"),
+            fsync_ms = format_args!("{fsync_ms:.1}"),
+            lidx_ms = format_args!("{lidx_ms:.1}"),
+            open_ms = format_args!("{open_ms:.1}"),
+            staged_lidx_ready,
+            "EthrexDB v6 streaming sharded bulk-load finish timings"
+        );
+        let new_state_store = Arc::new(EthrexStateStore::with_shared_code_slab(
+            new_db,
+            existing_code_slab,
+        ));
+
+        Ok(StagedEthrexDbPivot {
+            new_state_store,
+            owner_token: Arc::clone(&self.instance_token),
+            staging_path,
+            staging_lidx_path,
+            staging_guard,
+            staging_lidx_guard,
+            staged_lidx_ready,
+            block_number,
+            block_hash,
+            computed_h256,
+            stats,
+            verify_ms: finish_ms,
+            fsync_ms,
+            verify_merkle_after_load: true,
+            _datadir_lock: self._datadir_lock.clone(),
         })
     }
 
@@ -5330,6 +6059,12 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
         mut staged: StagedEthrexDbPivot,
         keep_manifest: bool,
     ) -> Result<ethrex_common::H256, StoreError> {
+        if !Arc::ptr_eq(&staged.owner_token, &self.instance_token) {
+            return Err(StoreError::Custom(format!(
+                "staged ethrexdb pivot does not belong to backend instance at {}",
+                self.dir.display()
+            )));
+        }
         let _swap_guard = self
             .swap_lock
             .lock()
@@ -5580,7 +6315,14 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
                             restored_db,
                             existing_code_slab,
                         ));
-                        let old = self.state_store.swap(restored_store);
+                        let restored_cap = restored_store.database().cache_stats().capacity_frames;
+                        let old = {
+                            let _swap_epoch_guard = self.hot_pages_periodic.begin_swap();
+                            let old = self.state_store.swap(restored_store);
+                            self.page_cache_capacity_frames
+                                .store(restored_cap, Ordering::Release);
+                            old
+                        };
                         let restored_gen = excl_fence.bump_generation()?;
                         sflt_pause.reset_for_new_generation(restored_gen);
                         drop(old);
@@ -5609,7 +6351,18 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
         }
 
         let prev_sealed_floor = self.sealed_rollback_floor.load(Ordering::Acquire);
-        let old_store = self.state_store.swap(staged.new_state_store.clone());
+        let new_cap = staged
+            .new_state_store
+            .database()
+            .cache_stats()
+            .capacity_frames;
+        let old_store = {
+            let _swap_epoch_guard = self.hot_pages_periodic.begin_swap();
+            let old_store = self.state_store.swap(staged.new_state_store.clone());
+            self.page_cache_capacity_frames
+                .store(new_cap, Ordering::Release);
+            old_store
+        };
         let new_gen = excl_fence.bump_generation()?;
         sflt_pause.reset_for_new_generation(new_gen);
         self.commit_seq.store(block_number, Ordering::SeqCst);
@@ -5682,6 +6435,113 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
     }
 }
 
+/// Compute bounded Format v6 bulk-load worker concurrency: up to `32` when available memory is
+/// positively confirmed `> 40 GiB` (UTILITY hosts), and conservatively capped at `8` on `<= 40 GiB`
+/// SIGMA hosts or when memory detection is unavailable.
+fn compute_max_bulk_workers() -> usize {
+    let cap = match crate::store::detected_memory_limit_bytes() {
+        Some(limit) if limit > 40 * 1024 * 1024 * 1024 => 32,
+        _ => 8,
+    };
+    std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(4)
+        .clamp(1, cap)
+}
+
+struct EthrexDbShardedBulkSession {
+    // Field drop order is load-bearing: `session` MUST drop BEFORE `staging_guard` so the
+    // underlying `PageStore` and `StoreLease` are released before unlinking `staging_path`.
+    session: V6ShardedBulkSession,
+    owner_token: Arc<()>,
+    owner_dir: PathBuf,
+    staging_path: PathBuf,
+    staging_guard: StagingFileGuard,
+    max_bulk_workers: usize,
+    shard_ranges: Vec<(u8, u8)>,
+    // Declared LAST so `session` and `staging_guard` finish closing and unlinking BEFORE
+    // releasing `.ethrex_datadir.lock` (`LOCK_EX`).
+    _datadir_lock: Option<Arc<dyn std::any::Any + Send + Sync>>,
+}
+
+impl ShardedBulkLoadSession for EthrexDbShardedBulkSession {
+    fn max_workers(&self) -> usize {
+        self.max_bulk_workers
+    }
+
+    fn completed_shards(&self) -> usize {
+        self.session.completed_shards()
+    }
+
+    fn is_shard_completed(&self, shard_idx: usize) -> bool {
+        self.session.is_shard_completed(shard_idx)
+    }
+
+    fn staging_file_bytes(&self) -> Option<u64> {
+        std::fs::metadata(&self.staging_path).ok().map(|m| m.len())
+    }
+
+    fn build_and_verify_shard(
+        &self,
+        shard_idx: usize,
+        source: &dyn ShardedFlatStateSource,
+    ) -> Result<(), StoreError> {
+        let &(b_lo, b_hi) = self.shard_ranges.get(shard_idx).ok_or_else(|| {
+            StoreError::Custom(format!(
+                "shard_idx {shard_idx} out of bounds for {} shards",
+                self.shard_ranges.len()
+            ))
+        })?;
+        let source_err: Mutex<Option<StoreError>> = Mutex::new(None);
+        let source_err_ref = &source_err;
+        fn record_err(slot: &Mutex<Option<StoreError>>, e: StoreError) -> BulkError {
+            let msg = e.to_string();
+            let mut guard = slot.lock().unwrap_or_else(|p| p.into_inner());
+            if guard.is_none() {
+                *guard = Some(e);
+            }
+            BulkError::Io(IoError::Injected(msg))
+        }
+
+        let (accounts, mut opener) = source.open_shard(shard_idx, b_lo, b_hi)?;
+        let accounts_iter = accounts.map(move |res| match res {
+            Ok((acct_hash, st)) => Ok::<_, BulkError>((
+                AccountHash(H256(acct_hash.0)),
+                AccountState {
+                    nonce: st.nonce,
+                    balance: convert_u256_to_db(st.balance),
+                    code_hash: H256(st.code_hash.0),
+                    storage_root: H256(st.storage_root.0),
+                },
+            )),
+            Err(e) => Err(record_err(source_err_ref, e)),
+        });
+        let open_slots = move |acct: AccountHash| {
+            let h = ethrex_common::H256::from(acct.0.0);
+            match opener.open_slots(h) {
+                Ok(iter) => Ok::<_, BulkError>(iter.map(move |res| match res {
+                    Ok((slot_hash, val)) => {
+                        Ok::<_, BulkError>((SlotHash(H256(slot_hash.0)), convert_u256_to_db(val)))
+                    }
+                    Err(e) => Err(record_err(source_err_ref, e)),
+                })),
+                Err(e) => Err(record_err(source_err_ref, e)),
+            }
+        };
+        let build_res = self
+            .session
+            .build_and_verify_shard(shard_idx, accounts_iter, open_slots);
+        if let Some(err) = source_err.into_inner().unwrap_or_else(|p| p.into_inner()) {
+            return Err(err);
+        }
+        build_res.map_err(map_db_err)
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn std::any::Any + Send + Sync> {
+        self
+    }
+}
+
 /// Private staged Format v6 database handle.
 ///
 /// Field declaration order is significant: `new_state_store` MUST be declared before
@@ -5689,6 +6549,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
 /// the guards unlink it.
 struct StagedEthrexDbPivot {
     new_state_store: Arc<EthrexStateStore>,
+    owner_token: Arc<()>,
     staging_path: PathBuf,
     staging_lidx_path: PathBuf,
     staging_guard: StagingFileGuard,
@@ -5701,6 +6562,9 @@ struct StagedEthrexDbPivot {
     verify_ms: f64,
     fsync_ms: f64,
     verify_merkle_after_load: bool,
+    // Declared LAST so `new_state_store` and staging unlink guards finish BEFORE releasing
+    // `.ethrex_datadir.lock` (`LOCK_EX`).
+    _datadir_lock: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 impl StagedInlineMerkleV2Pivot for StagedEthrexDbPivot {
@@ -5728,6 +6592,9 @@ struct EthrexDbHybridReadView {
     view_cancelled: std::sync::atomic::AtomicBool,
     view_lifecycle: Mutex<bool>,
     ira_arena: std::sync::OnceLock<Arc<IraReadArena>>,
+    // Declared LAST so `history_view`, `state_snap`, `code_slab`, and `ira_arena` drop BEFORE
+    // releasing `.ethrex_datadir.lock`.
+    _datadir_lock: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 impl EthrexDbHybridReadView {
@@ -5846,16 +6713,12 @@ impl Drop for EthrexDbHybridReadView {
     }
 }
 
-fn code_slab_metadata_bytes(slab: &CodeSlab, key: &[u8]) -> Result<Option<[u8; 8]>, StoreError> {
+fn code_slab_metadata_bytes(slab: &CodeSlab, key: &[u8]) -> Option<[u8; 8]> {
     let Ok(h) = <[u8; 32]>::try_from(key) else {
-        return Ok(None);
+        return None;
     };
-    let Some(raw) = slab.get(H256(h)).map_err(map_db_err)? else {
-        return Ok(None);
-    };
-    let len = u64::try_from(raw.len())
-        .map_err(|_| StoreError::Custom("bytecode length overflow".to_string()))?;
-    Ok(Some(len.to_be_bytes()))
+    slab.get_len(H256(h))
+        .map(|len| u64::from(len).to_be_bytes())
 }
 
 impl StorageReadView for EthrexDbHybridReadView {
@@ -5875,7 +6738,7 @@ impl StorageReadView for EthrexDbHybridReadView {
         }
         if table == ACCOUNT_CODE_METADATA
             && let Some(ref slab) = self.code_slab
-            && let Some(meta) = code_slab_metadata_bytes(slab, key)?
+            && let Some(meta) = code_slab_metadata_bytes(slab, key)
         {
             return Ok(Some(meta.to_vec()));
         }
@@ -5911,7 +6774,7 @@ impl StorageReadView for EthrexDbHybridReadView {
         }
         if table == ACCOUNT_CODE_METADATA
             && let Some(ref slab) = self.code_slab
-            && let Some(meta) = code_slab_metadata_bytes(slab, key)?
+            && let Some(meta) = code_slab_metadata_bytes(slab, key)
         {
             f(&meta);
             return Ok(true);
@@ -6312,12 +7175,11 @@ impl StorageReadView for EthrexDbHybridReadView {
             let mut missing_indices: Vec<usize> = Vec::new();
             for (idx, &k) in keys.iter().enumerate() {
                 match code_slab_metadata_bytes(slab, k) {
-                    Ok(Some(meta)) => results.push(Ok(Some(meta.to_vec()))),
-                    Ok(None) => {
+                    Some(meta) => results.push(Ok(Some(meta.to_vec()))),
+                    None => {
                         results.push(Ok(None));
                         missing_indices.push(idx);
                     }
-                    Err(e) => results.push(Err(e)),
                 }
             }
             if !missing_indices.is_empty() {
@@ -6467,9 +7329,8 @@ impl StorageReadView for EthrexDbHybridReadView {
             let mut missing_indices: Vec<usize> = Vec::new();
             for (idx, &k) in keys.iter().enumerate() {
                 match code_slab_metadata_bytes(slab, k) {
-                    Ok(Some(meta)) => f(idx, Ok(Some(&meta))),
-                    Ok(None) => missing_indices.push(idx),
-                    Err(e) => f(idx, Err(e)),
+                    Some(meta) => f(idx, Ok(Some(&meta))),
+                    None => missing_indices.push(idx),
                 }
             }
             if !missing_indices.is_empty() {
@@ -6612,6 +7473,8 @@ impl StorageReadView for EthrexDbHybridReadView {
 
 struct EthrexDbLockedView {
     state_snap: ReadSnapshot,
+    // Declared LAST so `state_snap` drops BEFORE releasing `.ethrex_datadir.lock`.
+    _datadir_lock: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 impl StorageLockedView for EthrexDbLockedView {
@@ -6619,6 +7482,18 @@ impl StorageLockedView for EthrexDbLockedView {
         self.state_snap
             .trie_db_get_with(key, |opt| opt.map(|slice| slice.to_vec()))
             .map_err(map_db_err)
+    }
+}
+
+struct EthrexDbHistoryLockedView {
+    inner: Box<dyn StorageLockedView + 'static>,
+    // Declared LAST so `inner` drops BEFORE releasing `.ethrex_datadir.lock`.
+    _datadir_lock: Option<Arc<dyn std::any::Any + Send + Sync>>,
+}
+
+impl StorageLockedView for EthrexDbHistoryLockedView {
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        self.inner.get(key)
     }
 }
 
@@ -6962,8 +7837,29 @@ impl StorageWriteBatch for EthrexDbHybridWriteBatch {
     }
 }
 
+impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
+    #[inline]
+    fn ensure_writable(&self, op: &str) -> Result<(), StoreError> {
+        if self.read_only || self.state_store().database().is_read_only() {
+            return Err(StoreError::Custom(format!(
+                "cannot {op}: EthrexDbHybridBackend opened read-only"
+            )));
+        }
+        Ok(())
+    }
+}
+
 impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
+    fn read_only_ethrexdb(&self) -> Option<crate::backend::read_only::ReadOnlyEthrexDb> {
+        if !self.read_only {
+            return None;
+        }
+        crate::backend::read_only::ReadOnlyEthrexDb::new(self.state_store().database_arc())
+            .map(|handle| handle.with_lock_guard(self._datadir_lock.clone()))
+    }
+
     fn clear_table(&self, table: &'static str) -> Result<(), StoreError> {
+        self.ensure_writable("clear_table")?;
         if is_ethrexdb_state_table(table) {
             return Ok(());
         }
@@ -6990,6 +7886,7 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
             view_cancelled: std::sync::atomic::AtomicBool::new(false),
             view_lifecycle: Mutex::new(false),
             ira_arena: std::sync::OnceLock::new(),
+            _datadir_lock: self._datadir_lock.clone(),
         }))
     }
 
@@ -7027,7 +7924,7 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         }
         if table == ACCOUNT_CODE_METADATA
             && let Some(slab) = self.state_store().code_slab()
-            && let Some(meta) = code_slab_metadata_bytes(&slab, key)?
+            && let Some(meta) = code_slab_metadata_bytes(&slab, key)
         {
             f(&meta);
             return Ok(true);
@@ -7135,6 +8032,9 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
 
     #[inline]
     fn inline_merkle_v2_can_extend_root(&self, state_root: ethrex_common::H256) -> bool {
+        if self.read_only {
+            return false;
+        }
         let store = self.state_store();
         store.database().is_format_v2() && store.can_extend_state_root(H256(state_root.0))
     }
@@ -7178,6 +8078,9 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         block_hash: ethrex_common::H256,
         state_root: ethrex_common::H256,
     ) -> bool {
+        if self.read_only {
+            return false;
+        }
         let store = self.state_store();
         let db = store.database();
         if !db.is_format_v2() {
@@ -7218,6 +8121,9 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
 
     #[inline]
     fn inline_merkle_v2_rollback_window(&self) -> usize {
+        if self.read_only {
+            return 0;
+        }
         self.base_cfg.checkpoint_lag.unwrap_or(1)
     }
 
@@ -7257,6 +8163,7 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
 
     #[inline]
     fn lock_v2_branch_mutation(&self) -> Result<Option<std::sync::MutexGuard<'_, ()>>, StoreError> {
+        self.ensure_writable("lock_v2_branch_mutation")?;
         self.v2_branch_lock
             .lock()
             .map(Some)
@@ -7362,6 +8269,7 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         block_hash: ethrex_common::H256,
         state_root: ethrex_common::H256,
     ) -> Result<bool, StoreError> {
+        self.ensure_writable("rollback_inline_merkle_v2_if_head")?;
         let _fence = self.pub_fence.acquire_shared()?;
         let store = self.state_store();
         if !store.database().is_format_v2() {
@@ -7382,6 +8290,7 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         block_hash: ethrex_common::H256,
         state_root: ethrex_common::H256,
     ) -> Result<(), StoreError> {
+        self.ensure_writable("rollback_inline_merkle_v2_to_block")?;
         let _fence = self.pub_fence.acquire_shared()?;
         let store = self.state_store();
         if !store.database().is_format_v2() {
@@ -7395,10 +8304,12 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         &self,
         block_hash: ethrex_common::H256,
     ) -> Result<(), StoreError> {
+        self.ensure_writable("checkpoint_inline_merkle_v2_through")?;
         self.flush_or_checkpoint_canonical(Some(block_hash), false)
     }
 
     fn flush_code_slab(&self) -> Result<(), StoreError> {
+        self.ensure_writable("flush_code_slab")?;
         let _fence = self.pub_fence.acquire_shared()?;
         self.state_store().flush_code_slab().map_err(map_db_err)
     }
@@ -7412,6 +8323,7 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         accounts: BulkAccountIter<'_>,
         slot_opener: &dyn FlatStateSlotOpener,
     ) -> Result<ethrex_common::H256, StoreError> {
+        self.ensure_writable("bulk_load_inline_merkle_v2")?;
         self.bulk_load_inline_merkle_v2_inner(
             block_number,
             block_hash,
@@ -7432,6 +8344,7 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         accounts: BulkAccountIter<'_>,
         slot_opener: &dyn FlatStateSlotOpener,
     ) -> Result<ethrex_common::H256, StoreError> {
+        self.ensure_writable("bulk_load_inline_merkle_v2_staged_pivot")?;
         self.bulk_load_inline_merkle_v2_inner(
             block_number,
             block_hash,
@@ -7451,6 +8364,7 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         verify_merkle_after_load: bool,
         source: &dyn ShardedFlatStateSource,
     ) -> Result<ethrex_common::H256, StoreError> {
+        self.ensure_writable("bulk_load_inline_merkle_v2_sharded_staged_pivot")?;
         self.bulk_load_inline_merkle_v2_sharded_inner(
             block_number,
             block_hash,
@@ -7470,6 +8384,7 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         accounts: BulkAccountIter<'_>,
         slot_opener: &dyn FlatStateSlotOpener,
     ) -> Result<Box<dyn StagedInlineMerkleV2Pivot>, StoreError> {
+        self.ensure_writable("stage_inline_merkle_v2_pivot")?;
         let staged = self.stage_inline_merkle_v2_inner(
             block_number,
             block_hash,
@@ -7489,6 +8404,7 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         verify_merkle_after_load: bool,
         source: &dyn ShardedFlatStateSource,
     ) -> Result<Box<dyn StagedInlineMerkleV2Pivot>, StoreError> {
+        self.ensure_writable("stage_inline_merkle_v2_sharded_pivot")?;
         let staged = self.stage_inline_merkle_v2_sharded_inner(
             block_number,
             block_hash,
@@ -7499,11 +8415,46 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         Ok(Box::new(staged))
     }
 
+    fn open_inline_merkle_v2_sharded_bulk_session(
+        &self,
+        shard_ranges: &[(u8, u8)],
+    ) -> Result<Box<dyn ShardedBulkLoadSession>, StoreError> {
+        self.ensure_writable("open_inline_merkle_v2_sharded_bulk_session")?;
+        let session = self.open_inline_merkle_v2_sharded_bulk_session_inner(shard_ranges)?;
+        Ok(Box::new(session))
+    }
+
+    fn finish_inline_merkle_v2_sharded_bulk_session(
+        &self,
+        session: Box<dyn ShardedBulkLoadSession>,
+        block_number: u64,
+        block_hash: ethrex_common::H256,
+        expected_state_root: Option<ethrex_common::H256>,
+    ) -> Result<Box<dyn StagedInlineMerkleV2Pivot>, StoreError> {
+        self.ensure_writable("finish_inline_merkle_v2_sharded_bulk_session")?;
+        let session = session
+            .into_any()
+            .downcast::<EthrexDbShardedBulkSession>()
+            .map_err(|_| {
+                StoreError::Custom(
+                    "invalid EthrexDB sharded bulk-load session handle type".to_string(),
+                )
+            })?;
+        let staged = self.finish_inline_merkle_v2_sharded_bulk_session_inner(
+            *session,
+            block_number,
+            block_hash,
+            expected_state_root,
+        )?;
+        Ok(Box::new(staged))
+    }
+
     fn activate_staged_inline_merkle_v2_pivot(
         &self,
         staged: Box<dyn StagedInlineMerkleV2Pivot>,
         keep_manifest: bool,
     ) -> Result<ethrex_common::H256, StoreError> {
+        self.ensure_writable("activate_staged_inline_merkle_v2_pivot")?;
         let staged = staged
             .into_any()
             .downcast::<StagedEthrexDbPivot>()
@@ -7513,7 +8464,23 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         self.activate_staged_ethrexdb_pivot(*staged, keep_manifest)
     }
 
+    fn backend_instance_token(&self) -> Option<Arc<()>> {
+        Some(Arc::clone(&self.instance_token))
+    }
+
+    fn scrub_code_slab_on_disk(&self) -> Result<(), StoreError> {
+        let existing_store = self.state_store();
+        if !self.read_only {
+            existing_store.flush_code_slab().map_err(map_db_err)?;
+        }
+        if let Some(slab) = existing_store.code_slab() {
+            slab.scrub_all().map_err(map_db_err)?;
+        }
+        Ok(())
+    }
+
     fn rollback_pending_pivot_installation(&self) -> Result<(), StoreError> {
+        self.ensure_writable("rollback_pending_pivot_installation")?;
         let _swap_guard = self
             .swap_lock
             .lock()
@@ -7618,7 +8585,14 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         };
         // Commit the in-memory swap immediately once `prev_path -> live_path` rename succeeded so
         // an `fsync` error below can never leave disk restored while memory holds the abandoned pivot.
-        let old_store = self.state_store.swap(restored_store);
+        let restored_cap = restored_store.database().cache_stats().capacity_frames;
+        let old_store = {
+            let _swap_epoch_guard = self.hot_pages_periodic.begin_swap();
+            let old_store = self.state_store.swap(restored_store);
+            self.page_cache_capacity_frames
+                .store(restored_cap, Ordering::Release);
+            old_store
+        };
         let restored_gen = excl_fence.bump_generation()?;
         sflt_pause.reset_for_new_generation(restored_gen);
         self.commit_seq
@@ -7645,6 +8619,7 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         block_hash: ethrex_common::H256,
         state_root: ethrex_common::H256,
     ) -> Result<(), StoreError> {
+        self.ensure_writable("complete_pivot_installation")?;
         let _swap_guard = self
             .swap_lock
             .lock()
@@ -7759,6 +8734,7 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         expected_generation: Option<u64>,
         updates: &[ethrex_common::types::AccountUpdate],
     ) -> Result<V2CommitOutput, StoreError> {
+        self.ensure_writable("commit_flat_v2_block")?;
         let fence = self.pub_fence.acquire_shared()?;
         if let Some(exp) = expected_generation
             && fence.generation != exp
@@ -7896,6 +8872,7 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         block_hash: ethrex_common::H256,
         expected_generation: Option<u64>,
     ) -> Result<Box<dyn InlineMerkleV2Session + '_>, StoreError> {
+        self.ensure_writable("begin_inline_merkle_v2_session")?;
         let fence_guard = self.pub_fence.acquire_shared()?;
         if let Some(exp) = expected_generation
             && fence_guard.generation != exp
@@ -8038,6 +9015,7 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
             view_cancelled: std::sync::atomic::AtomicBool::new(false),
             view_lifecycle: Mutex::new(false),
             ira_arena: std::sync::OnceLock::new(),
+            _datadir_lock: self._datadir_lock.clone(),
         }))
     }
 
@@ -8086,10 +9064,12 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
             view_cancelled: std::sync::atomic::AtomicBool::new(false),
             view_lifecycle: Mutex::new(false),
             ira_arena: std::sync::OnceLock::new(),
+            _datadir_lock: self._datadir_lock.clone(),
         }))
     }
 
     fn begin_write(&self) -> Result<Box<dyn StorageWriteBatch + 'static>, StoreError> {
+        self.ensure_writable("begin_write")?;
         let store = self.state_store();
         let history_tx = self.history.begin_write()?;
         Ok(Box::new(EthrexDbHybridWriteBatch {
@@ -8116,12 +9096,24 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         if is_ethrexdb_state_table(table_name) {
             let store = self.state_store();
             let state_snap = store.database().begin_read(At::Head).map_err(map_db_err)?;
-            return Ok(Box::new(EthrexDbLockedView { state_snap }));
+            return Ok(Box::new(EthrexDbLockedView {
+                state_snap,
+                _datadir_lock: self._datadir_lock.clone(),
+            }));
         }
-        self.history.begin_locked(table_name)
+        let inner = self.history.begin_locked(table_name)?;
+        if let Some(lock) = &self._datadir_lock {
+            Ok(Box::new(EthrexDbHistoryLockedView {
+                inner,
+                _datadir_lock: Some(Arc::clone(lock)),
+            }))
+        } else {
+            Ok(inner)
+        }
     }
 
     fn create_checkpoint(&self, path: &Path) -> Result<(), StoreError> {
+        self.ensure_writable("create_checkpoint")?;
         // Pause and join any background `.sflt` build BEFORE taking `ckpt_lock` / `pub_fence` so
         // its sidecar save cannot deadlock against `pub_fence(exclusive)`.
         let _sflt_pause = self.auto_sflt.pause_and_join();
@@ -8212,14 +9204,17 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
     }
 
     fn flush(&self) -> Result<(), StoreError> {
+        self.ensure_writable("flush")?;
         self.flush_or_checkpoint_canonical(None, true)
     }
 
     fn sync_wal(&self) -> Result<(), StoreError> {
+        self.ensure_writable("sync_wal")?;
         self.history.sync_wal()
     }
 
     fn flush_cancellable(&self, cancel: &std::sync::atomic::AtomicBool) -> Result<(), StoreError> {
+        self.ensure_writable("flush_cancellable")?;
         // Post-snap background maintenance only needs to flush sidecar CF memtables to SSTs:
         // `complete_pivot_installation` already fsynced EthrexDB + sidecar WAL at the pivot, so
         // avoiding `ckpt_lock` / `pub_fence` / `checkpoint_through` keeps live catchup blocks and
@@ -8228,14 +9223,16 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
     }
 
     fn flush_for_shutdown(&self) -> Result<(), StoreError> {
+        self.ensure_writable("flush_for_shutdown")?;
         // 1. Non-blocking shutdown signal FIRST: permanently close future auto-sflt spawns and
-        //    request cooperative cancellation of any active build WITHOUT delaying the
-        //    authoritative canonical durability flush below.
+        //    periodic hot-page saves, and request cooperative cancellation of any in-flight
+        //    background work WITHOUT delaying the authoritative canonical durability flush below.
+        self.hot_pages_periodic.signal_shutdown();
         self.auto_sflt.signal_shutdown();
         // 2. Authoritative canonical durability flush runs FIRST so a container SIGKILL deadline
-        //    can never lose canonical state while waiting on an optional `.sflt` accelerator.
-        //    On graceful SIGTERM/SIGINT shutdown, seal through the exact canonical tip so restarts
-        //    resume with a 0-block gap (< 3s).
+        //    can never lose canonical state while waiting on an optional `.sflt` or hot-page
+        //    accelerator. On graceful SIGTERM/SIGINT shutdown, seal through the exact canonical
+        //    tip so restarts resume with a 0-block gap (< 3s).
         let started = std::time::Instant::now();
         let res = self.flush_or_checkpoint_canonical(None, true);
         let store = self.state_store();
@@ -8248,6 +9245,44 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         if res.is_ok() && self.auto_sflt.is_enabled() && db.storage_filter_stats().is_some() {
             let live_sflt_path = default_sflt_path(&self.dir.join(ETHREXDB_STATE_FILENAME));
             save_sflt_best_effort(db, &live_sflt_path);
+        }
+        // 5. Best-effort persistence of hot `S3FifoPageCache` page hints so restarts rehydrate
+        //    the hot working set at NVMe speed in seconds instead of a 1–2 hour cold ramp.
+        //    Wait for periodic-save quiescence strictly AFTER canonical durability is persisted so
+        //    an in-flight periodic save can never overlap authoritative shutdown publication.
+        if res.is_ok() {
+            if self
+                .hot_pages_periodic
+                .wait_until_quiescent(std::time::Duration::from_secs(5))
+            {
+                let cap_frames = self.page_cache_capacity_frames.load(Ordering::Acquire);
+                let max_save_pages = (cap_frames / 2).min(2_097_152);
+                if max_save_pages > 0 {
+                    let hints_path =
+                        ethrexdb::default_hot_pages_path(&self.dir.join(ETHREXDB_STATE_FILENAME));
+                    match db.save_hot_page_hints(&hints_path, max_save_pages) {
+                        Ok(saved) if saved > 0 => {
+                            info!(
+                                saved_pages = saved,
+                                path = %hints_path.display(),
+                                "Saved EthrexDB hot-page cache hints on graceful shutdown"
+                            );
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            warn!(
+                                error = %err,
+                                path = %hints_path.display(),
+                                "Failed to save EthrexDB hot-page cache hints on shutdown (non-fatal)"
+                            );
+                        }
+                    }
+                }
+            } else {
+                warn!(
+                    "Periodic EthrexDB hot-page hint save did not quiesce within shutdown budget; skipping authoritative shutdown hint save (canonical state is already durable)"
+                );
+            }
         }
         let head = db.head_block();
         let durable = db.durable_head().block;
@@ -8264,6 +9299,7 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
     }
 
     fn compact_all_cfs(&self) -> Result<(), StoreError> {
+        self.ensure_writable("compact_all_cfs")?;
         self.flush()?;
         self.history.compact_all_cfs()
     }
@@ -8292,6 +9328,107 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         }
         self.history
             .hot_sst_filter_probe_keys(&cold_tables, max_keys, should_stop)
+    }
+
+    fn warm_hot_pages_cancellable(
+        &self,
+        max_bytes: usize,
+        cancel: &std::sync::atomic::AtomicBool,
+        on_batch_yield: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<(usize, usize, bool)>, StoreError> {
+        // Check shutdown, foreground cancellation, and cooperative yield BEFORE loading
+        // `state_store()` or acquiring `S3FifoPageCache` shard read locks in `db.cache_stats()`.
+        if max_bytes < 4096
+            || self.hot_pages_periodic.is_shutting_down()
+            || cancel.load(Ordering::Acquire)
+            || !on_batch_yield()
+        {
+            return Ok(Some((0, 0, true)));
+        }
+        let store = self.state_store();
+        let db = store.database();
+        // Never allow background warming to fill more than half of the live page cache,
+        // preserving >= 50% headroom for incoming foreground blocks across every RAM tier.
+        let cache_stats = db.cache_stats();
+        let target_frames = cache_stats.capacity_frames / 2;
+        let remaining_frames = target_frames.saturating_sub(cache_stats.resident_frames);
+        if remaining_frames == 0 {
+            // Cache already holds >= 50% resident hot pages (`>= max_save_pages` cap).
+            return Ok(Some((0, 0, false)));
+        }
+        // Re-check cancellation/shutdown AFTER `cache_stats()` and BEFORE opening or reading a
+        // large `.hotpages` file (up to 33.5 MiB on 20 GiB UTILITY pods).
+        if self.hot_pages_periodic.is_shutting_down()
+            || cancel.load(Ordering::Acquire)
+            || !on_batch_yield()
+        {
+            return Ok(Some((0, 0, true)));
+        }
+        let effective_max_bytes = max_bytes.min(remaining_frames.saturating_mul(4096));
+        let hints_path = ethrexdb::default_hot_pages_path(&self.dir.join(ETHREXDB_STATE_FILENAME));
+        let stats = db
+            .warm_cache_from_hints_with_yield(&hints_path, effective_max_bytes, cancel, &mut || {
+                !self.hot_pages_periodic.is_shutting_down()
+                    && !cancel.load(Ordering::Acquire)
+                    && on_batch_yield()
+            })
+            .map_err(|e| StoreError::Custom(format!("ethrexdb warm_cache_from_hints: {e}")))?;
+        Ok(Some((
+            stats.pages_admitted,
+            stats.pages_already_cached,
+            stats.stopped_early,
+        )))
+    }
+
+    fn save_hot_pages_cancellable(
+        &self,
+        cancel: &std::sync::atomic::AtomicBool,
+        on_chunk_yield: &mut dyn FnMut() -> bool,
+    ) -> Result<SaveHotPagesOutcome, StoreError> {
+        self.ensure_writable("save_hot_pages_cancellable")?;
+        // Check shutdown, cancellation, and cooperative deadline BEFORE taking any lock or
+        // touching `state_store()` / `S3FifoPageCache`.
+        if self.hot_pages_periodic.is_shutting_down()
+            || cancel.load(Ordering::Acquire)
+            || !on_chunk_yield()
+        {
+            return Ok(SaveHotPagesOutcome::Cancelled);
+        }
+        let Some((_periodic_guard, start_epoch)) = self.hot_pages_periodic.try_enter() else {
+            return Ok(SaveHotPagesOutcome::Cancelled);
+        };
+        if self.hot_pages_periodic.is_shutting_down()
+            || self.hot_pages_periodic.swap_epoch() != start_epoch
+            || cancel.load(Ordering::Acquire)
+            || !on_chunk_yield()
+        {
+            return Ok(SaveHotPagesOutcome::Cancelled);
+        }
+        let store = self.state_store();
+        let cap_frames = self.page_cache_capacity_frames.load(Ordering::Acquire);
+        // Seqlock validation: `start_epoch` is even and unchanged after loading both `store` and
+        // `cap_frames`, guaranteeing neither handle came from across a concurrent `state_store` swap.
+        if self.hot_pages_periodic.swap_epoch() != start_epoch {
+            return Ok(SaveHotPagesOutcome::Cancelled);
+        }
+        let max_save_pages = (cap_frames / 2).min(2_097_152);
+        if max_save_pages == 0 {
+            return Ok(SaveHotPagesOutcome::Saved(0));
+        }
+        let db = store.database();
+        let hints_path = ethrexdb::default_hot_pages_path(&self.dir.join(ETHREXDB_STATE_FILENAME));
+        match db
+            .save_hot_page_hints_with_yield(&hints_path, max_save_pages, cancel, &mut || {
+                !self.hot_pages_periodic.is_shutting_down()
+                    && self.hot_pages_periodic.swap_epoch() == start_epoch
+                    && !cancel.load(Ordering::Acquire)
+                    && on_chunk_yield()
+            })
+            .map_err(|e| StoreError::Custom(format!("ethrexdb save_hot_page_hints: {e}")))?
+        {
+            ethrexdb::SaveHintsOutcome::Saved(saved) => Ok(SaveHotPagesOutcome::Saved(saved)),
+            ethrexdb::SaveHintsOutcome::Cancelled => Ok(SaveHotPagesOutcome::Cancelled),
+        }
     }
 }
 
@@ -9180,27 +10317,27 @@ mod tests {
         assert_eq!(default_ethrexdb_cache_bytes_for(Some(32 * GIB)), 4 * GIB);
         assert_eq!(
             default_ethrexdb_cache_bytes_for(Some(32 * GIB + 1)),
-            6 * GIB
+            7 * GIB
         );
         assert_eq!(
             default_ethrexdb_cache_bytes_for(Some(48 * GIB - 1)),
-            6 * GIB
+            7 * GIB
         );
-        assert_eq!(default_ethrexdb_cache_bytes_for(Some(48 * GIB)), 16 * GIB);
-        assert_eq!(default_ethrexdb_cache_bytes_for(Some(64 * GIB)), 16 * GIB);
+        assert_eq!(default_ethrexdb_cache_bytes_for(Some(48 * GIB)), 20 * GIB);
+        assert_eq!(default_ethrexdb_cache_bytes_for(Some(64 * GIB)), 20 * GIB);
         assert_eq!(
             default_ethrexdb_cache_bytes_for(Some(64 * GIB + 1)),
-            16 * GIB
+            20 * GIB
         );
-        assert_eq!(default_ethrexdb_cache_bytes_for(Some(96 * GIB)), 16 * GIB);
+        assert_eq!(default_ethrexdb_cache_bytes_for(Some(96 * GIB)), 20 * GIB);
         assert_eq!(
             default_ethrexdb_cache_bytes_for(Some(112 * GIB - 1)),
-            16 * GIB
+            20 * GIB
         );
-        assert_eq!(default_ethrexdb_cache_bytes_for(Some(112 * GIB)), 24 * GIB);
-        assert_eq!(default_ethrexdb_cache_bytes_for(Some(123 * GIB)), 24 * GIB);
-        assert_eq!(default_ethrexdb_cache_bytes_for(Some(128 * GIB)), 24 * GIB);
-        assert_eq!(default_ethrexdb_cache_bytes_for(Some(256 * GIB)), 24 * GIB);
+        assert_eq!(default_ethrexdb_cache_bytes_for(Some(112 * GIB)), 30 * GIB);
+        assert_eq!(default_ethrexdb_cache_bytes_for(Some(123 * GIB)), 30 * GIB);
+        assert_eq!(default_ethrexdb_cache_bytes_for(Some(128 * GIB)), 30 * GIB);
+        assert_eq!(default_ethrexdb_cache_bytes_for(Some(256 * GIB)), 30 * GIB);
         assert_eq!(default_ethrexdb_cache_bytes_for(None), 4 * GIB);
 
         let small_16g = crate::store::ethrexdb_flat_state_cache_budget_for(Some(16 * GIB));
@@ -9222,26 +10359,26 @@ mod tests {
         assert_eq!(below_48g.slot_bytes, 1536 * MIB);
         assert_eq!(below_48g.account_bytes, 512 * MIB);
         let util_48g = crate::store::ethrexdb_flat_state_cache_budget_for(Some(48 * GIB));
-        assert_eq!(util_48g.slot_bytes, 3 * GIB);
-        assert_eq!(util_48g.account_bytes, GIB);
+        assert_eq!(util_48g.slot_bytes, 6 * GIB);
+        assert_eq!(util_48g.account_bytes, 2 * GIB);
         let util_64g = crate::store::ethrexdb_flat_state_cache_budget_for(Some(64 * GIB));
-        assert_eq!(util_64g.slot_bytes, 3 * GIB);
-        assert_eq!(util_64g.account_bytes, GIB);
+        assert_eq!(util_64g.slot_bytes, 6 * GIB);
+        assert_eq!(util_64g.account_bytes, 2 * GIB);
         let above_64g = crate::store::ethrexdb_flat_state_cache_budget_for(Some(64 * GIB + 1));
-        assert_eq!(above_64g.slot_bytes, 3 * GIB);
-        assert_eq!(above_64g.account_bytes, GIB);
+        assert_eq!(above_64g.slot_bytes, 6 * GIB);
+        assert_eq!(above_64g.account_bytes, 2 * GIB);
         let mid_96g = crate::store::ethrexdb_flat_state_cache_budget_for(Some(96 * GIB));
-        assert_eq!(mid_96g.slot_bytes, 3 * GIB);
-        assert_eq!(mid_96g.account_bytes, GIB);
+        assert_eq!(mid_96g.slot_bytes, 6 * GIB);
+        assert_eq!(mid_96g.account_bytes, 2 * GIB);
         let below_112g = crate::store::ethrexdb_flat_state_cache_budget_for(Some(112 * GIB - 1));
-        assert_eq!(below_112g.slot_bytes, 3 * GIB);
-        assert_eq!(below_112g.account_bytes, GIB);
+        assert_eq!(below_112g.slot_bytes, 6 * GIB);
+        assert_eq!(below_112g.account_bytes, 2 * GIB);
         let util_112g = crate::store::ethrexdb_flat_state_cache_budget_for(Some(112 * GIB));
-        assert_eq!(util_112g.slot_bytes, 3 * GIB);
-        assert_eq!(util_112g.account_bytes, GIB);
+        assert_eq!(util_112g.slot_bytes, 6 * GIB);
+        assert_eq!(util_112g.account_bytes, 2 * GIB);
         let util_128g = crate::store::ethrexdb_flat_state_cache_budget_for(Some(128 * GIB));
-        assert_eq!(util_128g.slot_bytes, 3 * GIB);
-        assert_eq!(util_128g.account_bytes, GIB);
+        assert_eq!(util_128g.slot_bytes, 6 * GIB);
+        assert_eq!(util_128g.account_bytes, 2 * GIB);
         let unknown_flat = crate::store::ethrexdb_flat_state_cache_budget_for(None);
         assert_eq!(unknown_flat.slot_bytes, 384 * MIB);
         assert_eq!(unknown_flat.account_bytes, 128 * MIB);
@@ -11880,5 +13017,1117 @@ mod tests {
                 Some(expected_len)
             );
         }
+    }
+
+    #[test]
+    fn shutdown_saves_hot_pages_and_reopen_rehydrates_and_cleans_stale_tmp() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_path = dir.path().join(ETHREXDB_STATE_FILENAME);
+        let hints_path = ethrexdb::default_hot_pages_path(&state_path);
+        let stale_tmp = dir
+            .path()
+            .join(".ethrexdb.dat.hotpages.tmp.01234567-89ab-cdef-0123-456789abcdef");
+
+        assert!(crate::is_ethrexdb_hotpages_temp_filename(
+            ".ethrexdb.dat.hotpages.tmp.01234567-89ab-cdef-0123-456789abcdef"
+        ));
+        assert!(crate::is_ethrexdb_artifact_filename(
+            "ethrexdb.dat.hotpages"
+        ));
+        assert!(crate::is_ethrexdb_artifact_filename(
+            ".ethrexdb.dat.hotpages.tmp.01234567-89ab-cdef-0123-456789abcdef"
+        ));
+        assert!(!crate::is_ethrexdb_hotpages_temp_filename(
+            "ethrexdb.dat.hotpages"
+        ));
+
+        {
+            let backend =
+                EthrexDbHybridBackend::open(dir.path(), 32 * 1024 * 1024).expect("open hybrid");
+            let (accts, slot_opener, samples) = sample_bulk_accounts();
+            backend
+                .bulk_load_inline_merkle_v2(
+                    100,
+                    ethrex_common::H256::from([0xBB; 32]),
+                    None,
+                    true,
+                    Box::new(accts.iter().cloned().map(Ok)),
+                    &slot_opener,
+                )
+                .expect("bulk load format v6");
+
+            // Read accounts & storage twice so S3-FIFO promotes hot pages into its main queue.
+            let snap = backend
+                .state_store()
+                .database()
+                .begin_read(At::Head)
+                .expect("begin_read");
+            for _ in 0..2 {
+                for &(_addr, acct_hash, raw_slot, expected_val) in &samples {
+                    let db_acct = AccountHash(H256(acct_hash.0));
+                    let db_slot = hash_slot(&raw_slot.0);
+                    let got = snap
+                        .get_storage_direct(db_acct, db_slot)
+                        .expect("get_storage_direct");
+                    assert_eq!(got, Some(convert_u256_to_db(expected_val).0));
+                }
+            }
+            drop(snap);
+
+            backend
+                .flush_for_shutdown()
+                .expect("flush_for_shutdown persists hot-page hints");
+            assert!(
+                hints_path.exists(),
+                "graceful shutdown must persist ethrexdb.dat.hotpages"
+            );
+        }
+
+        // Plant a crash-orphaned hotpages temp file; reopen must clean it up while keeping the
+        // committed `ethrexdb.dat.hotpages` file intact.
+        std::fs::write(&stale_tmp, b"orphaned").expect("write stale tmp");
+        assert!(stale_tmp.exists());
+
+        {
+            let reopened =
+                EthrexDbHybridBackend::open(dir.path(), 32 * 1024 * 1024).expect("reopen hybrid");
+            assert!(
+                !stale_tmp.exists(),
+                "startup cleanup must remove orphaned .ethrexdb.dat.hotpages.tmp.<uuid> files"
+            );
+            assert!(
+                hints_path.exists(),
+                "committed ethrexdb.dat.hotpages must survive reopen"
+            );
+
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let (admitted, _already, stopped_early) = reopened
+                .warm_hot_pages_cancellable(16 * 1024 * 1024, &cancel, &mut || true)
+                .expect("warm_hot_pages_cancellable")
+                .expect("EthrexDB backend returns Some");
+            assert!(!stopped_early);
+            assert!(
+                admitted > 0,
+                "reopen must rehydrate > 0 hot pages from ethrexdb.dat.hotpages"
+            );
+
+            // Second call immediately sees all hints already cached (0 new admissions).
+            let (admitted2, already2, stopped_early2) = reopened
+                .warm_hot_pages_cancellable(16 * 1024 * 1024, &cancel, &mut || true)
+                .expect("second warm_hot_pages_cancellable")
+                .expect("EthrexDB backend returns Some");
+            assert!(!stopped_early2);
+            assert_eq!(admitted2, 0);
+            assert!(already2 >= admitted);
+        }
+    }
+
+    #[test]
+    fn sharded_bulk_session_builds_rebuilds_dirty_shard_and_activates_exact_state() {
+        use std::collections::BTreeMap;
+
+        struct MemShardedSource {
+            ranges: Vec<(u8, u8)>,
+            accounts: BTreeMap<ethrex_common::H256, ethrex_common::types::AccountState>,
+            slots: BTreeMap<ethrex_common::H256, Vec<(ethrex_common::H256, ethrex_common::U256)>>,
+        }
+
+        struct MemSlotOpener<'a> {
+            slots:
+                &'a BTreeMap<ethrex_common::H256, Vec<(ethrex_common::H256, ethrex_common::U256)>>,
+        }
+
+        impl<'a> crate::api::ShardedFlatStateSlotOpener<'a> for MemSlotOpener<'a> {
+            fn open_slots(
+                &mut self,
+                account_hash: ethrex_common::H256,
+            ) -> Result<crate::api::BulkSlotIter<'a>, StoreError> {
+                let iter = self
+                    .slots
+                    .get(&account_hash)
+                    .map(|v| v.iter().copied())
+                    .into_iter()
+                    .flatten()
+                    .map(Ok);
+                Ok(Box::new(iter))
+            }
+        }
+
+        impl crate::api::ShardedFlatStateSource for MemShardedSource {
+            fn shard_ranges(&self) -> &[(u8, u8)] {
+                &self.ranges
+            }
+
+            fn open_shard<'a>(
+                &'a self,
+                _shard_idx: usize,
+                bucket_lo: u8,
+                bucket_hi: u8,
+            ) -> Result<
+                (
+                    crate::api::BulkAccountIter<'a>,
+                    Box<dyn crate::api::ShardedFlatStateSlotOpener<'a> + 'a>,
+                ),
+                StoreError,
+            > {
+                let mut lo = [0u8; 32];
+                lo[0] = bucket_lo;
+                let mut hi = [0xffu8; 32];
+                hi[0] = bucket_hi;
+                let accounts = Box::new(
+                    self.accounts
+                        .range(ethrex_common::H256(lo)..=ethrex_common::H256(hi))
+                        .map(|(&k, &v)| Ok((k, v))),
+                );
+                let opener = Box::new(MemSlotOpener { slots: &self.slots });
+                Ok((accounts, opener))
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend = Arc::new(
+            EthrexDbHybridBackend::open_with_code_slab_env(
+                dir.path(),
+                16 * 1024 * 1024,
+                Some("1".to_string()),
+                None,
+            )
+            .expect("open hybrid backend"),
+        );
+        let store = crate::Store::from_backend_for_test(backend.clone(), dir.path())
+            .expect("Store from backend");
+
+        let ranges: Vec<(u8, u8)> = (0u8..=255).map(|b| (b, b)).collect();
+        let mut initial_accounts = BTreeMap::new();
+        let mut initial_slots = BTreeMap::new();
+        let mut dirty_acct = ethrex_common::H256::zero();
+        for b in [0x00u8, 0x12, 0x7f, 0xff] {
+            let mut key = [0u8; 32];
+            key[0] = b;
+            key[31] = 1;
+            let acct_hash = ethrex_common::H256(key);
+            if b == 0x12 {
+                dirty_acct = acct_hash;
+            }
+            let slot_key = ethrex_common::H256([b.wrapping_add(1); 32]);
+            let slot_val = ethrex_common::U256::from(u64::from(b) + 100);
+            let mut st_trie = ethrex_trie::Trie::new_temp();
+            st_trie
+                .insert(
+                    slot_key.as_bytes().to_vec(),
+                    ethrex_rlp::encode::RLPEncode::encode_to_vec(&slot_val),
+                )
+                .expect("insert slot");
+            let storage_root = st_trie.hash_no_commit(&ethrex_crypto::NativeCrypto);
+            initial_accounts.insert(
+                acct_hash,
+                ethrex_common::types::AccountState {
+                    nonce: u64::from(b) + 1,
+                    balance: ethrex_common::U256::from(1000u64 + u64::from(b)),
+                    storage_root,
+                    code_hash: *ethrex_common::constants::EMPTY_KECCAK_HASH,
+                },
+            );
+            initial_slots.insert(acct_hash, vec![(slot_key, slot_val)]);
+        }
+
+        let initial_source = MemShardedSource {
+            ranges: ranges.clone(),
+            accounts: initial_accounts.clone(),
+            slots: initial_slots.clone(),
+        };
+
+        let session = store
+            .open_inline_merkle_v2_sharded_bulk_session(&ranges)
+            .expect("open sharded bulk session");
+        for shard_idx in 0..256 {
+            session
+                .build_and_verify_shard(shard_idx, &initial_source)
+                .expect("build initial shard");
+            assert!(session.is_shard_completed(shard_idx));
+        }
+
+        // Mutate shard 0x12 and rebuild ONLY shard 0x12 in-place!
+        let mut updated_accounts = initial_accounts;
+        let mut updated_slots = initial_slots;
+        let new_slot_key = ethrex_common::H256([0x42; 32]);
+        let new_slot_val = ethrex_common::U256::from(999_999u64);
+        let mut st_trie = ethrex_trie::Trie::new_temp();
+        st_trie
+            .insert(
+                new_slot_key.as_bytes().to_vec(),
+                ethrex_rlp::encode::RLPEncode::encode_to_vec(&new_slot_val),
+            )
+            .expect("insert updated slot");
+        let new_storage_root = st_trie.hash_no_commit(&ethrex_crypto::NativeCrypto);
+        updated_accounts.insert(
+            dirty_acct,
+            ethrex_common::types::AccountState {
+                nonce: 77,
+                balance: ethrex_common::U256::from(777_777u64),
+                storage_root: new_storage_root,
+                code_hash: *ethrex_common::constants::EMPTY_KECCAK_HASH,
+            },
+        );
+        updated_slots.insert(dirty_acct, vec![(new_slot_key, new_slot_val)]);
+
+        let mut acct_trie = ethrex_trie::Trie::new_temp();
+        for (&k, acct) in &updated_accounts {
+            acct_trie
+                .insert(
+                    k.as_bytes().to_vec(),
+                    ethrex_rlp::encode::RLPEncode::encode_to_vec(acct),
+                )
+                .expect("insert account");
+        }
+        let expected_root = acct_trie.hash_no_commit(&ethrex_crypto::NativeCrypto);
+
+        let updated_source = MemShardedSource {
+            ranges: ranges.clone(),
+            accounts: updated_accounts.clone(),
+            slots: updated_slots.clone(),
+        };
+        session
+            .build_and_verify_shard(0x12, &updated_source)
+            .expect("rebuild dirty shard 0x12");
+
+        let block_hash = ethrex_common::H256([0xab; 32]);
+        let staged = store
+            .finish_inline_merkle_v2_sharded_bulk_session(
+                session,
+                42,
+                block_hash,
+                Some(expected_root),
+            )
+            .expect("finish sharded session");
+        assert_eq!(staged.computed_root(), expected_root);
+        let activated_root = store
+            .activate_staged_inline_merkle_v2_pivot(staged)
+            .expect("activate staged pivot");
+        assert_eq!(activated_root, expected_root);
+
+        let view = backend.begin_read().expect("begin_read");
+        for (&acct_hash, expected_acct) in &updated_accounts {
+            let got = view
+                .get_flat_account_typed(&acct_hash.0)
+                .expect("typed reads supported")
+                .expect("read account");
+            assert_eq!(got, Some(*expected_acct));
+        }
+        let got_slot = view
+            .get_flat_storage_typed(&dirty_acct.0, &new_slot_key.0)
+            .expect("typed reads supported")
+            .expect("read updated slot");
+        assert_eq!(got_slot, Some(new_slot_val));
+    }
+
+    #[test]
+    fn sharded_bulk_session_drop_unlinks_staging_and_mismatch_fails_closed() {
+        struct EmptySource(Vec<(u8, u8)>);
+        struct EmptySlots;
+        impl<'a> crate::api::ShardedFlatStateSlotOpener<'a> for EmptySlots {
+            fn open_slots(
+                &mut self,
+                _account_hash: ethrex_common::H256,
+            ) -> Result<crate::api::BulkSlotIter<'a>, StoreError> {
+                Ok(Box::new(std::iter::empty()))
+            }
+        }
+        impl crate::api::ShardedFlatStateSource for EmptySource {
+            fn shard_ranges(&self) -> &[(u8, u8)] {
+                &self.0
+            }
+            fn open_shard<'a>(
+                &'a self,
+                _shard_idx: usize,
+                _bucket_lo: u8,
+                _bucket_hi: u8,
+            ) -> Result<
+                (
+                    crate::api::BulkAccountIter<'a>,
+                    Box<dyn crate::api::ShardedFlatStateSlotOpener<'a> + 'a>,
+                ),
+                StoreError,
+            > {
+                Ok((Box::new(std::iter::empty()), Box::new(EmptySlots)))
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend = Arc::new(
+            EthrexDbHybridBackend::open_with_code_slab_env(
+                dir.path(),
+                16 * 1024 * 1024,
+                Some("1".to_string()),
+                None,
+            )
+            .expect("open hybrid backend"),
+        );
+        let store =
+            crate::Store::from_backend_for_test(backend, dir.path()).expect("Store from backend");
+        let ranges: Vec<(u8, u8)> = (0u8..=255).map(|b| (b, b)).collect();
+        let count_staging_files = || -> usize {
+            std::fs::read_dir(dir.path())
+                .expect("read_dir")
+                .filter_map(Result::ok)
+                .filter(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .starts_with("ethrexdb.dat.staging.")
+                })
+                .count()
+        };
+
+        // 1. Dropping an unfinished session MUST unlink its staging file immediately.
+        {
+            let session = store
+                .open_inline_merkle_v2_sharded_bulk_session(&ranges)
+                .expect("open session");
+            assert!(count_staging_files() >= 1);
+            drop(session);
+        }
+        assert_eq!(count_staging_files(), 0);
+
+        // 2. Finishing with a wrong expected_state_root MUST fail closed with StateRootMismatch
+        //    and unlink its staging file.
+        let source = EmptySource(ranges.clone());
+        let session = store
+            .open_inline_merkle_v2_sharded_bulk_session(&ranges)
+            .expect("open session 2");
+        for shard_idx in 0..256 {
+            session
+                .build_and_verify_shard(shard_idx, &source)
+                .expect("build empty shard");
+        }
+        let wrong_root = ethrex_common::H256([0xde; 32]);
+        let res = store.finish_inline_merkle_v2_sharded_bulk_session(
+            session,
+            7,
+            ethrex_common::H256([0x11; 32]),
+            Some(wrong_root),
+        );
+        assert!(
+            matches!(res, Err(StoreError::StateRootMismatch(_))),
+            "expected StateRootMismatch, got {:?}",
+            res.err()
+        );
+        assert_eq!(count_staging_files(), 0);
+    }
+
+    #[test]
+    fn sharded_bulk_session_and_staged_pivot_reject_wrong_owner_backend() {
+        struct EmptySource(Vec<(u8, u8)>);
+        struct EmptySlots;
+        impl<'a> crate::api::ShardedFlatStateSlotOpener<'a> for EmptySlots {
+            fn open_slots(
+                &mut self,
+                _account_hash: ethrex_common::H256,
+            ) -> Result<crate::api::BulkSlotIter<'a>, StoreError> {
+                Ok(Box::new(std::iter::empty()))
+            }
+        }
+        impl crate::api::ShardedFlatStateSource for EmptySource {
+            fn shard_ranges(&self) -> &[(u8, u8)] {
+                &self.0
+            }
+            fn open_shard<'a>(
+                &'a self,
+                _shard_idx: usize,
+                _bucket_lo: u8,
+                _bucket_hi: u8,
+            ) -> Result<
+                (
+                    crate::api::BulkAccountIter<'a>,
+                    Box<dyn crate::api::ShardedFlatStateSlotOpener<'a> + 'a>,
+                ),
+                StoreError,
+            > {
+                Ok((Box::new(std::iter::empty()), Box::new(EmptySlots)))
+            }
+        }
+
+        let dir_a = tempfile::tempdir().expect("tempdir a");
+        let dir_b = tempfile::tempdir().expect("tempdir b");
+        let backend_a = Arc::new(
+            EthrexDbHybridBackend::open_with_code_slab_env(
+                dir_a.path(),
+                16 * 1024 * 1024,
+                Some("1".to_string()),
+                None,
+            )
+            .expect("open backend a"),
+        );
+        let backend_b = Arc::new(
+            EthrexDbHybridBackend::open_with_code_slab_env(
+                dir_b.path(),
+                16 * 1024 * 1024,
+                Some("1".to_string()),
+                None,
+            )
+            .expect("open backend b"),
+        );
+        let head_a_before = backend_a.state_store().database().head_block();
+        let head_b_before = backend_b.state_store().database().head_block();
+        let store_a =
+            crate::Store::from_backend_for_test(backend_a.clone(), dir_a.path()).expect("store a");
+        let store_b =
+            crate::Store::from_backend_for_test(backend_b.clone(), dir_b.path()).expect("store b");
+
+        let ranges: Vec<(u8, u8)> = (0u8..=255).map(|b| (b, b)).collect();
+        let source = EmptySource(ranges.clone());
+
+        // 1. Fully built session opened on store_a MUST be rejected by store_b::finish with the
+        //    explicit ownership error (NOT incomplete-shards!), unlink cleanly, and preserve heads.
+        let session_a = store_a
+            .open_inline_merkle_v2_sharded_bulk_session(&ranges)
+            .expect("open session a");
+        for shard_idx in 0..256 {
+            session_a
+                .build_and_verify_shard(shard_idx, &source)
+                .expect("build empty shard for wrong-owner finish");
+        }
+        let finish_wrong = store_b.finish_inline_merkle_v2_sharded_bulk_session(
+            session_a,
+            1,
+            ethrex_common::H256([0x11; 32]),
+            Some(*ethrex_common::constants::EMPTY_TRIE_HASH),
+        );
+        let finish_err = match finish_wrong {
+            Ok(_) => panic!("wrong-owner finish must fail"),
+            Err(err) => err.to_string(),
+        };
+        assert!(
+            finish_err.contains("belongs to backend instance"),
+            "expected explicit ownership error, got: {finish_err}"
+        );
+        assert_eq!(
+            backend_a.state_store().database().head_block(),
+            head_a_before
+        );
+        assert_eq!(
+            backend_b.state_store().database().head_block(),
+            head_b_before
+        );
+        let left_a = std::fs::read_dir(dir_a.path())
+            .expect("read_dir a")
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("ethrexdb.dat.staging.")
+            })
+            .count();
+        assert_eq!(
+            left_a, 0,
+            "wrong-owner finish must unlink session staging file"
+        );
+
+        // 2. Staged pivot finished on store_a MUST be rejected by store_b::activate AND unlink cleanly.
+        let session_a2 = store_a
+            .open_inline_merkle_v2_sharded_bulk_session(&ranges)
+            .expect("open session a2");
+        for shard_idx in 0..256 {
+            session_a2
+                .build_and_verify_shard(shard_idx, &source)
+                .expect("build empty shard");
+        }
+        let staged_a = store_a
+            .finish_inline_merkle_v2_sharded_bulk_session(
+                session_a2,
+                1,
+                ethrex_common::H256([0x22; 32]),
+                Some(*ethrex_common::constants::EMPTY_TRIE_HASH),
+            )
+            .expect("finish on store_a");
+        let activate_wrong = store_b.activate_staged_inline_merkle_v2_pivot(staged_a);
+        let activate_err = activate_wrong
+            .expect_err("wrong-owner activate must fail")
+            .to_string();
+        assert!(
+            activate_err.contains("does not belong to backend instance"),
+            "expected explicit activation ownership error, got: {activate_err}"
+        );
+        assert_eq!(
+            backend_a.state_store().database().head_block(),
+            head_a_before
+        );
+        assert_eq!(
+            backend_b.state_store().database().head_block(),
+            head_b_before
+        );
+        let left_a2 = std::fs::read_dir(dir_a.path())
+            .expect("read_dir a2")
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("ethrexdb.dat.staging.")
+            })
+            .count();
+        assert_eq!(
+            left_a2, 0,
+            "wrong-owner activation must unlink staged pivot file"
+        );
+    }
+
+    #[tokio::test]
+    async fn scrub_code_slab_on_disk_detects_corrupt_backing_record_despite_valid_ram_cache() {
+        use std::io::{Seek, SeekFrom, Write};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend = Arc::new(
+            EthrexDbHybridBackend::open_with_code_slab_env(
+                dir.path(),
+                16 * 1024 * 1024,
+                Some("1".to_string()),
+                None,
+            )
+            .expect("open hybrid backend with CodeSlab"),
+        );
+        let store =
+            crate::Store::from_backend_for_test(backend.clone(), dir.path()).expect("store");
+        let raw_code = ethrex_common::Bytes::from_static(&[0x60, 0x2a, 0x60, 0x00, 0x52, 0x00]);
+        let code =
+            ethrex_common::types::Code::from_bytecode(raw_code, &ethrex_crypto::NativeCrypto);
+        let code_hash = code.hash;
+        store
+            .write_account_code_batch(vec![(code_hash, code)])
+            .await
+            .expect("write code");
+        store.scrub_code_slab_on_disk().expect("clean scrub passes");
+
+        // Corrupt the final byte of the persisted bytecode record in `ethrexdb.code` WHILE the
+        // valid bytecode remains cached in CodeSlab's SIEVE RAM cache!
+        let code_path = dir.path().join("ethrexdb.code");
+        let mut f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&code_path)
+            .expect("open ethrexdb.code");
+        let len = f.metadata().expect("meta").len();
+        assert!(len > 64);
+        f.seek(SeekFrom::Start(len - 1)).expect("seek last byte");
+        f.write_all(&[0xff]).expect("corrupt last byte");
+        f.sync_all().expect("sync corrupt file");
+        drop(f);
+
+        // Cached read still succeeds, proving the corruption is hidden behind SIEVE cache!
+        assert!(
+            store
+                .verify_account_code_integrity(code_hash)
+                .expect("cached verify"),
+            "SIEVE RAM cache masks on-disk corruption"
+        );
+        // Uncached on-disk scrub MUST detect the corrupted backing record fail-closed!
+        let scrub_err = store
+            .scrub_code_slab_on_disk()
+            .expect_err("scrub_code_slab_on_disk MUST catch corrupt backing record");
+        assert!(
+            scrub_err.to_string().contains("CRC32C")
+                || scrub_err.to_string().contains("keccak256")
+                || scrub_err.to_string().contains("mismatch"),
+            "unexpected scrub error: {scrub_err}"
+        );
+    }
+
+    #[test]
+    fn periodic_save_hot_pages_cancellable_persists_cancels_and_survives_sigkill_reopen() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_path = dir.path().join(ETHREXDB_STATE_FILENAME);
+        let hints_path = ethrexdb::default_hot_pages_path(&state_path);
+
+        let persisted_bytes = {
+            let backend =
+                EthrexDbHybridBackend::open(dir.path(), 32 * 1024 * 1024).expect("open hybrid");
+            let (accts, slot_opener, samples) = sample_bulk_accounts();
+            backend
+                .bulk_load_inline_merkle_v2(
+                    100,
+                    ethrex_common::H256::from([0xCC; 32]),
+                    None,
+                    true,
+                    Box::new(accts.iter().cloned().map(Ok)),
+                    &slot_opener,
+                )
+                .expect("bulk load format v6");
+
+            // Touch accounts & storage twice so S3-FIFO promotes hot pages into main queue.
+            let snap = backend
+                .state_store()
+                .database()
+                .begin_read(At::Head)
+                .expect("begin_read");
+            for _ in 0..2 {
+                for &(_addr, acct_hash, raw_slot, expected_val) in &samples {
+                    let db_acct = AccountHash(H256(acct_hash.0));
+                    let db_slot = hash_slot(&raw_slot.0);
+                    let got = snap
+                        .get_storage_direct(db_acct, db_slot)
+                        .expect("get_storage_direct");
+                    assert_eq!(got, Some(convert_u256_to_db(expected_val).0));
+                }
+            }
+            drop(snap);
+
+            // 1. Pre-cancelled save must return Cancelled and create no file or temp artifact.
+            let cancel = std::sync::atomic::AtomicBool::new(true);
+            assert_eq!(
+                backend
+                    .save_hot_pages_cancellable(&cancel, &mut || true)
+                    .expect("pre-cancelled save"),
+                SaveHotPagesOutcome::Cancelled
+            );
+            assert!(!hints_path.exists());
+
+            // 2. Periodic cancellable save succeeds and writes valid ethrexdb.dat.hotpages.
+            //    Count total yield callbacks so step 3 can cancel strictly AFTER temp-file creation
+            //    (right before `sync_data` / atomic rename).
+            cancel.store(false, Ordering::Release);
+            let mut total_yields = 0usize;
+            let saved = match backend
+                .save_hot_pages_cancellable(&cancel, &mut || {
+                    total_yields += 1;
+                    true
+                })
+                .expect("periodic save")
+            {
+                SaveHotPagesOutcome::Saved(n) => n,
+                other => panic!("expected Saved, got {other:?}"),
+            };
+            assert!(saved > 0, "periodic save must persist > 0 hot pages");
+            assert!(
+                total_yields >= 5,
+                "expected multiple cooperative yield points across scan/CRC/write, got {total_yields}"
+            );
+            let committed = std::fs::read(&hints_path).expect("read committed hotpages");
+            assert!(!committed.is_empty());
+
+            // 3a. Mid-write / pre-`sync_data` cancellation (yield `total_yields - 1`, after
+            //     temp-file creation and payload write, strictly before `sync_data`) AND
+            // 3b. Pre-publication cancellation (yield `total_yields`, after `sync_data`, strictly
+            //     before `hot_pages_save.try_lock()` / atomic rename).
+            //     Both must return Cancelled, preserve the committed hints verbatim, and clean up
+            //     every temp file.
+            for cancel_at in [total_yields - 1, total_yields] {
+                let mut calls = 0usize;
+                assert_eq!(
+                    backend
+                        .save_hot_pages_cancellable(&cancel, &mut || {
+                            calls += 1;
+                            calls < cancel_at
+                        })
+                        .expect("late-yield cancelled save"),
+                    SaveHotPagesOutcome::Cancelled
+                );
+                assert_eq!(calls, cancel_at);
+                assert_eq!(
+                    std::fs::read(&hints_path).expect("read hotpages after late cancel"),
+                    committed,
+                    "cancelled periodic save at yield {cancel_at} must never alter committed hints"
+                );
+                for entry in std::fs::read_dir(dir.path()).expect("read_dir") {
+                    let name = entry.expect("entry").file_name();
+                    let name = name.to_string_lossy();
+                    assert!(
+                        !crate::is_ethrexdb_hotpages_temp_filename(&name),
+                        "cancelled periodic save at yield {cancel_at} leaked temp file {name}"
+                    );
+                }
+            }
+
+            // 4. Simulate SIGKILL mid-temp-write (orphaned truncated temp file left beside valid
+            //    committed hints) and drop WITHOUT calling `flush_for_shutdown()`.
+            let sigkill_tmp = dir
+                .path()
+                .join(".ethrexdb.dat.hotpages.tmp.12345678-1234-1234-1234-123456789abc");
+            std::fs::write(&sigkill_tmp, b"TRUNCATED_SIGKILL_PAYLOAD").expect("write stale tmp");
+            committed
+        };
+
+        assert_eq!(
+            std::fs::read(&hints_path).expect("hints persist after drop"),
+            persisted_bytes
+        );
+
+        let reopened =
+            EthrexDbHybridBackend::open(dir.path(), 32 * 1024 * 1024).expect("reopen after drop");
+        for entry in std::fs::read_dir(dir.path()).expect("read_dir after reopen") {
+            let name = entry.expect("entry").file_name();
+            let name = name.to_string_lossy();
+            assert!(
+                !crate::is_ethrexdb_hotpages_temp_filename(&name),
+                "reopen must clean orphaned SIGKILL temp file {name}"
+            );
+        }
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let (admitted, _already, stopped_early) = reopened
+            .warm_hot_pages_cancellable(16 * 1024 * 1024, &cancel, &mut || true)
+            .expect("warm after periodic save")
+            .expect("EthrexDB backend returns Some");
+        assert!(!stopped_early);
+        assert!(
+            admitted > 0,
+            "reopen after SIGKILL-style drop must rehydrate > 0 pages from periodic hints"
+        );
+    }
+
+    #[test]
+    fn periodic_save_hot_pages_quiesces_after_canonical_durability_on_shutdown() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_path = dir.path().join(ETHREXDB_STATE_FILENAME);
+        let hints_path = ethrexdb::default_hot_pages_path(&state_path);
+        let backend = Arc::new(
+            EthrexDbHybridBackend::open(dir.path(), 32 * 1024 * 1024).expect("open hybrid"),
+        );
+        let (accts, slot_opener, samples) = sample_bulk_accounts();
+        let parent_hash = ethrex_common::H256::from([0xDD; 32]);
+        let parent_root = backend
+            .bulk_load_inline_merkle_v2(
+                100,
+                parent_hash,
+                None,
+                true,
+                Box::new(accts.iter().cloned().map(Ok)),
+                &slot_opener,
+            )
+            .expect("bulk load format v6");
+
+        // Commit an uncheckpointed canonical block 101 (durable_head stays at 100) so we can
+        // deterministically verify canonical durability advances to 101 WHILE the periodic save
+        // is still blocked in-flight!
+        let addr_a = Address::from_slice(&[0x01; 20]);
+        let b101_hash = ethrex_common::H256::from([0xDE; 32]);
+        let upd = make_update(
+            addr_a,
+            Some(AccountInfo {
+                nonce: 41,
+                balance: CommonU256::from(4001),
+                code_hash: ethrex_common::H256::from(ethrexdb::EMPTY_KECCAK_HASH.0),
+            }),
+            &[],
+            false,
+        );
+        let _ = backend
+            .commit_flat_v2_block(100, parent_hash, parent_root, 101, b101_hash, None, &[upd])
+            .expect("commit 101");
+        {
+            let mut rtx = backend.history.begin_write().expect("history tx");
+            rtx.put(
+                CHAIN_DATA,
+                &chain_data_key(ChainDataIndex::LatestBlockNumber),
+                &101u64.to_le_bytes(),
+            )
+            .expect("put latest");
+            rtx.put(
+                CANONICAL_BLOCK_HASHES,
+                &101u64.to_le_bytes(),
+                &b101_hash.encode_to_vec(),
+            )
+            .expect("put canon hash");
+            rtx.put(HEADERS, &b101_hash.encode_to_vec(), &[1u8])
+                .expect("put header marker");
+            rtx.commit().expect("commit rocks canon 101");
+        }
+        assert_eq!(
+            backend.state_store().database().durable_head().block.number,
+            100
+        );
+
+        let snap = backend
+            .state_store()
+            .database()
+            .begin_read(At::Head)
+            .expect("begin_read");
+        for _ in 0..2 {
+            for &(_addr, acct_hash, raw_slot, expected_val) in &samples {
+                let db_acct = AccountHash(H256(acct_hash.0));
+                let db_slot = hash_slot(&raw_slot.0);
+                let got = snap
+                    .get_storage_direct(db_acct, db_slot)
+                    .expect("get_storage_direct");
+                assert_eq!(got, Some(convert_u256_to_db(expected_val).0));
+            }
+        }
+        drop(snap);
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let periodic_exited = Arc::new(AtomicBool::new(false));
+        let bg_backend = Arc::clone(&backend);
+        let bg_exited = Arc::clone(&periodic_exited);
+        let handle = std::thread::spawn(move || {
+            let cancel = AtomicBool::new(false);
+            let mut call_idx = 0usize;
+            let res = bg_backend.save_hot_pages_cancellable(&cancel, &mut || {
+                call_idx += 1;
+                if call_idx == 2 {
+                    // 2nd call runs strictly inside `HotPagesPeriodicGate`.
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                }
+                true
+            });
+            bg_exited.store(true, Ordering::Release);
+            res
+        });
+
+        // Wait until the periodic save is actively inside `HotPagesPeriodicGate`.
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("periodic save entered gate");
+
+        // Concurrent second periodic save must reject immediately without blocking.
+        let cancel2 = AtomicBool::new(false);
+        assert_eq!(
+            backend
+                .save_hot_pages_cancellable(&cancel2, &mut || true)
+                .expect("concurrent periodic save"),
+            SaveHotPagesOutcome::Cancelled
+        );
+
+        // Start `flush_for_shutdown()` on another thread.
+        let shutdown_backend = Arc::clone(&backend);
+        let shutdown_done = Arc::new(AtomicBool::new(false));
+        let shutdown_done_bg = Arc::clone(&shutdown_done);
+        let shutdown_handle = std::thread::spawn(move || {
+            let res = shutdown_backend.flush_for_shutdown();
+            shutdown_done_bg.store(true, Ordering::Release);
+            res
+        });
+
+        // Deterministically wait until canonical durability advances to 101 WHILE the periodic
+        // save is STILL blocked — proving canonical durability NEVER waits on periodic hot-page
+        // I/O, and proving shutdown is parked at Step 5 quiescence before authoritative save!
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while backend.state_store().database().durable_head().block.number < 101 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "canonical durability must advance to 101 while periodic save is blocked"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(backend.hot_pages_periodic.is_shutting_down());
+        assert!(
+            !shutdown_done.load(Ordering::Acquire),
+            "flush_for_shutdown must wait for in-flight periodic save quiescence before authoritative hint save"
+        );
+        assert!(
+            !hints_path.exists(),
+            "authoritative shutdown hint save must not publish before periodic save quiesces"
+        );
+
+        // Release the blocked periodic yield; it observes shutdown and returns Cancelled,
+        // unblocking Step 5 to persist authoritative shutdown hints.
+        release_tx.send(()).expect("release periodic yield");
+        let periodic_res = handle
+            .join()
+            .expect("periodic thread")
+            .expect("periodic result");
+        assert_eq!(periodic_res, SaveHotPagesOutcome::Cancelled);
+        assert!(periodic_exited.load(Ordering::Acquire));
+
+        shutdown_handle
+            .join()
+            .expect("shutdown thread")
+            .expect("flush_for_shutdown");
+        assert!(
+            hints_path.exists(),
+            "authoritative shutdown save persisted hints"
+        );
+
+        // Post-shutdown periodic saves must always return Cancelled immediately.
+        assert_eq!(
+            backend
+                .save_hot_pages_cancellable(&cancel2, &mut || true)
+                .expect("post-shutdown periodic save"),
+            SaveHotPagesOutcome::Cancelled
+        );
+    }
+
+    #[test]
+    fn hot_pages_periodic_gate_timeout_and_swap_epoch_fencing() {
+        let gate = HotPagesPeriodicGate::new();
+        assert_eq!(gate.swap_epoch(), 0);
+        let (guard, epoch0) = gate.try_enter().expect("first entry succeeds");
+        assert_eq!(epoch0, 0);
+        // Non-blocking re-entry rejects while active.
+        assert!(gate.try_enter().is_none());
+        // Quiescence wait times out cleanly while guard is held.
+        assert!(!gate.wait_until_quiescent(std::time::Duration::from_millis(20)));
+        // Swap begins lock-free even while a periodic save is active (odd epoch invalidates it).
+        let swap_guard = gate.begin_swap();
+        assert_eq!(gate.swap_epoch(), 1);
+        assert_ne!(gate.swap_epoch(), epoch0);
+        drop(guard);
+        // While swap is in progress (odd epoch), new entries MUST be rejected so they can never
+        // observe the old database with the new epoch.
+        assert!(gate.try_enter().is_none());
+        // Ending swap transitions to next even epoch (2) and re-allows fresh entries.
+        drop(swap_guard);
+        assert_eq!(gate.swap_epoch(), 2);
+        let (guard2, epoch2) = gate.try_enter().expect("entry succeeds after swap");
+        assert_eq!(epoch2, 2);
+        drop(guard2);
+        assert!(gate.wait_until_quiescent(std::time::Duration::from_millis(20)));
+        // Lock-free shutdown permanently prevents new entries.
+        gate.signal_shutdown();
+        assert!(gate.is_shutting_down());
+        assert!(gate.try_enter().is_none());
+    }
+
+    #[test]
+    fn warm_hot_pages_cancellable_preempts_immediately_on_foreground_cancel_and_shutdown() {
+        const HOT_PAGES_HEADER_LEN: usize = 72;
+        const HOT_PAGES_ENTRY_LEN: usize = 16;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_path = dir.path().join(ETHREXDB_STATE_FILENAME);
+        let hints_path = ethrexdb::default_hot_pages_path(&state_path);
+
+        // Populate enough storage slots across 16 accounts (16 × 600 = 9,600 slots) so the
+        // persisted `.hotpages` file genuinely spans > 128 pages (> 1 `WARM_BATCH_PAGES` batch).
+        let saved_hints = {
+            let backend =
+                EthrexDbHybridBackend::open(dir.path(), 64 * 1024 * 1024).expect("open hybrid");
+            let mut raw_accts = Vec::new();
+            let mut slot_map: HashMap<ethrex_common::H256, Vec<(ethrex_common::H256, CommonU256)>> =
+                HashMap::new();
+            let mut read_targets = Vec::new();
+            for i in 1u8..=16 {
+                let addr = Address::from_slice(&[i; 20]);
+                let acct_hash = ethrex_common::H256::from(hash_address(&addr.0).0.0);
+                let mut acct_slots = Vec::with_capacity(600);
+                for s in 0u32..600 {
+                    let mut raw = [0u8; 32];
+                    raw[0] = i;
+                    raw[28..32].copy_from_slice(&s.to_be_bytes());
+                    let raw_slot = ethrex_common::H256::from(raw);
+                    let slot_hash = ethrex_common::H256::from(hash_slot(&raw_slot.0).0.0);
+                    let val = CommonU256::from((u64::from(i) << 16) + u64::from(s) + 1);
+                    acct_slots.push((slot_hash, val));
+                    read_targets.push((acct_hash, raw_slot));
+                }
+                acct_slots.sort_by_key(|(k, _)| *k);
+                slot_map.insert(acct_hash, acct_slots);
+                raw_accts.push((
+                    acct_hash,
+                    ethrex_common::types::AccountState {
+                        nonce: u64::from(i),
+                        balance: CommonU256::from(u64::from(i) * 1_000_000),
+                        storage_root: ethrex_common::H256::from(EMPTY_TRIE_HASH.0),
+                        code_hash: ethrex_common::H256::from(ethrexdb::EMPTY_KECCAK_HASH.0),
+                    },
+                ));
+            }
+            raw_accts.sort_by_key(|(k, _)| *k);
+            let slot_opener = MapSlotOpener { slots: slot_map };
+            backend
+                .bulk_load_inline_merkle_v2(
+                    100,
+                    ethrex_common::H256::from([0xCD; 32]),
+                    None,
+                    true,
+                    Box::new(raw_accts.iter().cloned().map(Ok)),
+                    &slot_opener,
+                )
+                .expect("bulk load format v6");
+            let snap = backend
+                .state_store()
+                .database()
+                .begin_read(At::Head)
+                .expect("begin_read");
+            for _ in 0..2 {
+                for &(acct_hash, raw_slot) in &read_targets {
+                    let db_acct = AccountHash(H256(acct_hash.0));
+                    let db_slot = hash_slot(&raw_slot.0);
+                    let _ = snap.get_storage_direct(db_acct, db_slot).expect("read");
+                }
+            }
+            drop(snap);
+            backend.flush_for_shutdown().expect("flush_for_shutdown");
+            let file_len = std::fs::metadata(&hints_path).expect("meta").len() as usize;
+            assert!(file_len > HOT_PAGES_HEADER_LEN);
+            assert_eq!((file_len - HOT_PAGES_HEADER_LEN) % HOT_PAGES_ENTRY_LEN, 0);
+            (file_len - HOT_PAGES_HEADER_LEN) / HOT_PAGES_ENTRY_LEN
+        };
+        assert!(
+            saved_hints > 128,
+            "fixture must persist > 128 hint pages to exercise multi-batch preemption, got {saved_hints}"
+        );
+
+        let reopened =
+            EthrexDbHybridBackend::open(dir.path(), 64 * 1024 * 1024).expect("reopen hybrid");
+
+        // 1. Pre-cancelled call must return immediately without admitting any pages or even
+        //    invoking the yield callback.
+        let pre_cancel = std::sync::atomic::AtomicBool::new(true);
+        let mut yield_calls = 0usize;
+        let (admitted, already, stopped_early) = reopened
+            .warm_hot_pages_cancellable(32 * 1024 * 1024, &pre_cancel, &mut || {
+                yield_calls += 1;
+                true
+            })
+            .expect("pre-cancelled warm")
+            .expect("EthrexDB returns Some");
+        assert_eq!((admitted, already, stopped_early), (0, 0, true));
+        assert_eq!(yield_calls, 0);
+
+        // 2. Yield returning `false` on the very first check (before opening the `.hotpages` file)
+        //    must short-circuit immediately with 0 admissions and `stopped_early = true`.
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let mut early_calls = 0usize;
+        let (admitted, already, stopped_early) = reopened
+            .warm_hot_pages_cancellable(32 * 1024 * 1024, &cancel, &mut || {
+                early_calls += 1;
+                false
+            })
+            .expect("yield-cancelled warm")
+            .expect("EthrexDB returns Some");
+        assert_eq!((admitted, already, stopped_early), (0, 0, true));
+        assert_eq!(early_calls, 1);
+
+        // 3. Real mid-stream foreground cancellation AFTER the first batch actually admits pages
+        //    into `S3FifoPageCache` (detected deterministically via `resident_frames` growth) must
+        //    preempt immediately at the next batch boundary with partial admissions.
+        let initial_resident = reopened
+            .state_store()
+            .database()
+            .cache_stats()
+            .resident_frames;
+        let (admitted, _already, stopped_early) = reopened
+            .warm_hot_pages_cancellable(32 * 1024 * 1024, &cancel, &mut || {
+                let cur_resident = reopened
+                    .state_store()
+                    .database()
+                    .cache_stats()
+                    .resident_frames;
+                if cur_resident > initial_resident {
+                    // Flip `cancel` while returning `true` to verify atomic cancel preemption
+                    // independently of the yield-callback boolean return path tested in (2).
+                    cancel.store(true, Ordering::Release);
+                }
+                true
+            })
+            .expect("mid-cancelled warm")
+            .expect("EthrexDB returns Some");
+        assert!(stopped_early, "mid-stream cancel must report stopped_early");
+        assert!(
+            admitted > 0 && admitted < saved_hints,
+            "mid-stream cancel after first admitted batch must admit a strict prefix of {saved_hints} hints, got {admitted}"
+        );
+
+        // 4. Shutdown signal must permanently preempt warm_hot_pages_cancellable with 0 admissions.
+        cancel.store(false, Ordering::Release);
+        reopened.hot_pages_periodic.signal_shutdown();
+        let mut shutdown_calls = 0usize;
+        let (admitted, already, stopped_early) = reopened
+            .warm_hot_pages_cancellable(32 * 1024 * 1024, &cancel, &mut || {
+                shutdown_calls += 1;
+                true
+            })
+            .expect("post-shutdown warm")
+            .expect("EthrexDB returns Some");
+        assert_eq!((admitted, already, stopped_early), (0, 0, true));
+        assert_eq!(shutdown_calls, 0);
     }
 }

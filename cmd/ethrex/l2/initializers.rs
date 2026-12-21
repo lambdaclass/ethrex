@@ -185,6 +185,7 @@ pub fn init_tracing(
         tracing::subscriber::set_global_default(subscriber)
             .expect("setting default subscriber failed");
         tui_logger::init_logger(LevelFilter::max()).expect("Failed to initialize tui_logger");
+        crate::config::emit_deprecated_env_warnings_once();
 
         // Monitor already registers all log levels
         (None, None)

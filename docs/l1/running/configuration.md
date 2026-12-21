@@ -129,17 +129,53 @@ ethrex doctor --datadir /var/lib/ethrex --json
 - **File Descriptor Limits**: soft/hard `RLIMIT_NOFILE` (warns when `< 4096` for Snap Sync).
 - **Datadir & Storage**: directory existence, read-only write-permission probe, free disk space (warns if `< 220 GiB` on Mainnet), and existing `ethrexdb.dat` / `.lidx` / `.sflt` / `ethrexdb.code` artifact presence.
 - **Config Validation**: full fail-closed `ethrex.toml` + effective option validation when `--config` is passed.
+- **Deprecated Env-Var Migration (`env`)**: detects any active legacy `ETHREXDB_*` / `ETHREX_AUTO_RESET_*` / `ETHREX_ROCKSDB_*` environment variables (warning-only, exit code `0`) and prints a copy-pasteable `ethrex.toml` migration snippet when any TOML-migrated variables are set (also exposed under `deprecated_env_vars` in `--json`).
 
 Exit code is `0` when healthy (including warnings-only), and non-zero only on hard errors (such as an invalid `--config` file, an unwritable/non-directory datadir, or an explicitly forced unavailable `io_uring` backend).
 
+## Migrating from `ETHREX_*` / `ETHREXDB_*` Environment Variables to `ethrex.toml`
+
+Starting in Wave C Step 3 (preparing for `v35.0.0`), `ethrex` emits a **once-per-process deprecation warning** at startup whenever a legacy env-only storage or self-healing tuning variable is set, while **preserving 100% existing precedence (`CLI > env > ethrex.toml > default`)** so existing scripts, systemd units, and CI jobs continue to work unchanged.
+
+To generate a copy-pasteable `ethrex.toml` snippet from your current environment without touching the datadir, run:
+
+```sh
+ethrex doctor --datadir /var/lib/ethrex
+# or machine-readable JSON:
+ethrex doctor --datadir /var/lib/ethrex --json
+```
+
+### Deprecated Storage & Self-Healing Environment Variables
+
+| Legacy Environment Variable | `ethrex.toml` Replacement | Notes |
+| --- | --- | --- |
+| `ETHREXDB_CACHE_BYTES` | `[storage.ethrexdb]` `cache_bytes` | Integer bytes (`>= 1`). |
+| `ETHREXDB_WORKERS` | `[storage.ethrexdb]` `workers` | `io_uring` workers (`1..=128`). |
+| `ETHREXDB_IO_BACKEND` | `[storage.ethrexdb]` `io_backend` | `"posix"`, `"uring-buffered"`, or `"uring-direct"` (legacy `"direct"` / `"uring"` -> `"uring-direct"`, `"buffered"` -> `"uring-buffered"`). |
+| `ETHREXDB_DIRECT_IO` | `[storage.ethrexdb]` `direct_io` | Boolean (`true` / `false`); on Linux, `direct_io = true` is equivalent to `io_backend = "uring-direct"`. |
+| `ETHREXDB_CODE_SLAB` | `[storage.ethrexdb]` `code_slab` | Boolean (`true` / `false`). |
+| `ETHREXDB_CODE_SLAB_PATH` | `[storage.ethrexdb]` `code_slab_path` | String path outside the datadir. |
+| `ETHREXDB_LIDX` | `[storage.ethrexdb]` `lidx` | Boolean (`true` / `false`). |
+| `ETHREXDB_AUTO_SFLT` | `[storage.ethrexdb]` `auto_sflt` | Boolean (`true` / `false`). |
+| `ETHREXDB_SFLT_PATH` | `[storage.ethrexdb]` `sflt_path` | String path to custom `.sflt` sidecar. |
+| `ETHREXDB_PIN_BASE_SNAPSHOT` | `[storage.ethrexdb]` `pin_base_snapshot` | Boolean (`true` / `false`). |
+| `ETHREXDB_FLAT_CACHE_MIB` | `[storage.ethrexdb]` `flat_cache_mib` | Integer MiB (`0..=1048576`). |
+| `ETHREXDB_TIGHT_STREAM` | `[storage.ethrexdb]` `tight_stream` | Boolean (`true` / `false`). |
+| `ETHREX_IRA_ARENA` | `[storage.ethrexdb]` `ira_arena` | Boolean (`true` / `false`). |
+| `ETHREX_AUTO_RESET_ON_MISMATCH` | `[storage.self_heal]` `auto_reset_on_mismatch` | Boolean (`true` / `false`). |
+| `ETHREX_AUTO_RESET_ON_CORRUPT` | `[storage.self_heal]` `auto_reset_on_corrupt` | Boolean (`true` / `false`). |
+| `ETHREX_MAX_BOOT_FAILURES` | `[storage.self_heal]` `max_boot_failures` | Integer (`>= 1`). |
+| `ETHREX_DATA_EPOCH` | `[storage.self_heal]` `data_epoch` | Non-empty string tag. |
+| `ETHREX_ROCKSDB_LOW_COMPACTION_PRIORITY`, `ETHREX_ROCKSDB_DIRECT_COMPACTION`, `ETHREX_ROCKSDB_STATISTICS`, `ETHREX_ROCKSDB_BLOCK_CACHE_ENTRY_CHARGE`, `ETHREX_ROCKSDB_RIBBON_FILTER` | *(Wave A removal)* | Legacy RocksDB tuning scheduled for retirement with RocksDB; switching an existing datadir to `[storage] backend = "ethrexdb"` requires a fresh sync or an authorized reset. |
+
 ## Operational Environment Variable Inventory & Migration Status
 
-`ethrex` consolidates operational environment variables into `ethrex.toml` (Wave C). Standard CLI-backed `ETHREX_*` and `ETHREXDB_*` environment variables continue to work as overrides, with strict `CLI > env > ethrex.toml > default` precedence.
+`ethrex` consolidates operational environment variables into `ethrex.toml` (Wave C). Standard CLI-backed `ETHREX_*` and runtime environment variables (`RAYON_NUM_THREADS`, `TOKIO_WORKER_THREADS`) continue to work as overrides with strict `CLI > env > ethrex.toml > default` precedence and do **not** trigger deprecation warnings.
 
 | Category | Environment Variables | Status / Migration Plan |
 | --- | --- | --- |
-| **CLI & runtime (migrated in Wave C Step 1)** | All `ETHREX_*` CLI flags, `RAYON_NUM_THREADS`, `RAYON_RS_NUM_CPUS`, `TOKIO_WORKER_THREADS` | **Available in `ethrex.toml`** (`[node]`, `[mempool]`, `[storage]`, `[sync]`, `[p2p]`, `[rpc]`, `[metrics]`, `[builder]`, `[runtime]`). Existing env vars remain supported as overrides. |
-| **EthrexDB storage tuning (migrated in Wave C Step 2)** | `ETHREXDB_CACHE_BYTES`, `ETHREXDB_WORKERS`, `ETHREXDB_IO_BACKEND`, `ETHREXDB_DIRECT_IO`, `ETHREXDB_CODE_SLAB`, `ETHREXDB_CODE_SLAB_PATH`, `ETHREXDB_LIDX`, `ETHREXDB_AUTO_SFLT`, `ETHREXDB_SFLT_PATH`, `ETHREXDB_PIN_BASE_SNAPSHOT`, `ETHREXDB_FLAT_CACHE_MIB`, `ETHREXDB_TIGHT_STREAM`, `ETHREX_IRA_ARENA` | **Available in `ethrex.toml`** (`[storage.ethrexdb]`). Existing env vars remain 100% backward-compatible as higher-precedence overrides. |
-| **Fleet self-healing (migrated in Wave C Step 2)** | `ETHREX_AUTO_RESET_ON_MISMATCH`, `ETHREX_AUTO_RESET_ON_CORRUPT`, `ETHREX_MAX_BOOT_FAILURES`, `ETHREX_DATA_EPOCH` | **Available in `ethrex.toml`** (`[storage.self_heal]`). Existing env vars remain 100% backward-compatible as higher-precedence overrides. |
-| **Legacy RocksDB tuning (Wave A removal)** | `ETHREX_ROCKSDB_LOW_COMPACTION_PRIORITY`, `ETHREX_ROCKSDB_DIRECT_COMPACTION`, `ETHREX_ROCKSDB_STATISTICS`, `ETHREX_ROCKSDB_BLOCK_CACHE_ENTRY_CHARGE`, `ETHREX_ROCKSDB_RIBBON_FILTER` | Legacy backend tuning; scheduled for retirement alongside RocksDB removal (Wave A) rather than adding new TOML surface. |
-| **System, release, diagnostic, & emergency escape hatches (keep as env)** | `RUST_LOG`, `ETHREX_CHANNEL`, `ETHREX_DISABLE_CPU_AFFINITY`, `ETHREX_GAS_DIAGNOSTICS`, `ETHREX_KECCAK64_STATS`, `ETHREX_IRA_TELEMETRY`, `ETHREXDB_M28_TELEMETRY`, `ETHREX_IMPORT_ALLOW_PARTIAL`, `ETHREX_STRICT_FKV_WIPE_CLEAN`, `ETHREX_VERIFY_V2_FINAL`, `ETHREX_STARTUP_REWIND_TO_DURABLE`, `SYNC_BLOCK_NUM`, `SKIP_START_SNAP_SYNC`, `ETHREX_FAILPOINT_REPORT`, `ETHREX_WATCHER_BRIDGE_ADDRESS`, `ETHREX_TDX_DEV_MODE` | Intentionally kept as environment variables (build/release promotion, one-shot recovery/diagnostics, or test harnesses). |
+| **CLI & runtime (Wave C Step 1)** | All CLI-backed `ETHREX_*` flags, `RAYON_NUM_THREADS`, `RAYON_RS_NUM_CPUS`, `TOKIO_WORKER_THREADS` | **Available in `ethrex.toml`** (`[node]`, `[mempool]`, `[storage]`, `[sync]`, `[p2p]`, `[rpc]`, `[metrics]`, `[builder]`, `[runtime]`). Existing CLI-backed env vars remain first-class overrides (not deprecated). |
+| **EthrexDB storage tuning (Wave C Step 2 & 3)** | `ETHREXDB_CACHE_BYTES`, `ETHREXDB_WORKERS`, `ETHREXDB_IO_BACKEND`, `ETHREXDB_DIRECT_IO`, `ETHREXDB_CODE_SLAB`, `ETHREXDB_CODE_SLAB_PATH`, `ETHREXDB_LIDX`, `ETHREXDB_AUTO_SFLT`, `ETHREXDB_SFLT_PATH`, `ETHREXDB_PIN_BASE_SNAPSHOT`, `ETHREXDB_FLAT_CACHE_MIB`, `ETHREXDB_TIGHT_STREAM`, `ETHREX_IRA_ARENA` | **Deprecated in `v35.0.0` prep** (once-per-process warning + `ethrex doctor` migration snippet). Migrate to `[storage.ethrexdb]` in `ethrex.toml`. Legacy override precedence remains active for backward compatibility. |
+| **Fleet self-healing (Wave C Step 2 & 3)** | `ETHREX_AUTO_RESET_ON_MISMATCH`, `ETHREX_AUTO_RESET_ON_CORRUPT`, `ETHREX_MAX_BOOT_FAILURES`, `ETHREX_DATA_EPOCH` | **Deprecated in `v35.0.0` prep** (once-per-process warning + `ethrex doctor` migration snippet). Migrate to `[storage.self_heal]` in `ethrex.toml`. Legacy override precedence remains active for backward compatibility. |
+| **Legacy RocksDB tuning (Wave A removal)** | `ETHREX_ROCKSDB_LOW_COMPACTION_PRIORITY`, `ETHREX_ROCKSDB_DIRECT_COMPACTION`, `ETHREX_ROCKSDB_STATISTICS`, `ETHREX_ROCKSDB_BLOCK_CACHE_ENTRY_CHARGE`, `ETHREX_ROCKSDB_RIBBON_FILTER` | **Deprecated** (once-per-process warning + `ethrex doctor` notice); scheduled for retirement alongside RocksDB removal (Wave A) rather than adding new TOML surface. |
+| **System, release, diagnostic, & emergency escape hatches (keep as env)** | `RUST_LOG`, `ETHREX_CHANNEL`, `ETHREX_DISABLE_CPU_AFFINITY`, `ETHREX_GAS_DIAGNOSTICS`, `ETHREX_KECCAK64_STATS`, `ETHREX_IRA_TELEMETRY`, `ETHREXDB_M28_TELEMETRY`, `ETHREX_IMPORT_ALLOW_PARTIAL`, `ETHREX_STRICT_FKV_WIPE_CLEAN`, `ETHREX_VERIFY_V2_FINAL`, `ETHREX_STARTUP_REWIND_TO_DURABLE`, `SYNC_BLOCK_NUM`, `SKIP_START_SNAP_SYNC`, `ETHREX_FAILPOINT_REPORT`, `ETHREX_WATCHER_BRIDGE_ADDRESS`, `ETHREX_TDX_DEV_MODE` | Intentionally kept as environment variables (build/release promotion, one-shot recovery/diagnostics, or test harnesses; never trigger deprecation warnings). |

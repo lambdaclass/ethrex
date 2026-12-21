@@ -184,8 +184,8 @@ impl RpcHandler for EthSimulateRequest {
 impl TypedRpcHandler for EthSimulateRequest {
     type Output = Box<RawValue>;
 
-    async fn handle_typed(&self, context: RpcApiContext) -> Result<Box<RawValue>, RpcErr> {
-        self.to_owned_request().simulate_raw(context).await
+    async fn handle_typed(&self, context: &RpcApiContext) -> Result<Box<RawValue>, RpcErr> {
+        self.to_owned_request().simulate_raw(context.clone()).await
     }
 }
 
@@ -196,14 +196,14 @@ impl EthSimulateRequest {
     /// into the bytes the response carries.
     pub(crate) async fn call_owned(
         req: &crate::utils::RpcRequest,
-        context: RpcApiContext,
+        context: &RpcApiContext,
     ) -> Result<crate::response::RpcOutput, RpcErr> {
         let request = Self::parse(&req.params)?;
         crate::rpc::record_rpc_call(
             req,
             Box::pin(async move {
                 request
-                    .simulate(context, |blocks| {
+                    .simulate(context.clone(), |blocks| {
                         crate::response::RpcOutput::serialize(&blocks)
                     })
                     .await
@@ -1213,7 +1213,7 @@ mod integration_tests {
                 "jsonrpc": "2.0", "id": 1, "method": "eth_simulateV1", "params": params,
             }))
             .unwrap();
-            let owned = super::EthSimulateRequest::call_owned(&request, context.clone())
+            let owned = super::EthSimulateRequest::call_owned(&request, &context)
                 .await
                 .unwrap();
             let RpcOutput::Raw(owned) = owned else {
@@ -1221,7 +1221,7 @@ mod integration_tests {
             };
             let typed = super::EthSimulateRequest::parse(&request.params)
                 .unwrap()
-                .handle_typed(context.clone())
+                .handle_typed(&context)
                 .await
                 .unwrap();
             assert_eq!(

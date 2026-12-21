@@ -88,7 +88,7 @@ impl RpcHandler for GetBlockByNumberRequest {
         })
     }
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
-        let block = self.handle_typed(context).await?;
+        let block = self.handle_typed(&context).await?;
         serde_json::to_value(&block).map_err(|error| RpcErr::Internal(error.to_string()))
     }
 }
@@ -96,7 +96,7 @@ impl RpcHandler for GetBlockByNumberRequest {
 impl TypedRpcHandler for GetBlockByNumberRequest {
     type Output = Option<RpcBlock>;
 
-    async fn handle_typed(&self, context: RpcApiContext) -> Result<Option<RpcBlock>, RpcErr> {
+    async fn handle_typed(&self, context: &RpcApiContext) -> Result<Option<RpcBlock>, RpcErr> {
         let storage = &context.storage;
         debug!("Requested block with number: {}", self.block);
         let number = self.block.resolve_block_number(storage).await?;
@@ -116,7 +116,7 @@ impl RawRpcHandler for GetBlockByNumberRequest {
     /// is read on a blocking thread); any other is resolved, read and built in a boxed
     /// future, so a kept block is answered without allocating that future. A canonical hash
     /// found for a block that is not kept is not read again.
-    async fn handle_raw(&self, context: RpcApiContext) -> Result<RpcOutput, RpcErr> {
+    async fn handle_raw(&self, context: &RpcApiContext) -> Result<RpcOutput, RpcErr> {
         debug!("Requested block with number: {}", self.block);
         let in_memory_hash = match self.block.number_in_memory(&context.storage) {
             Some(number) => context.storage.get_canonical_block_hash(number).await?,
@@ -138,7 +138,7 @@ impl RawRpcHandler for GetBlockByNumberRequest {
                     hash
                 }
             };
-            serialized_block(&context, hash, self.hydrated).await
+            serialized_block(context, hash, self.hydrated).await
         })
         .await
     }
@@ -158,7 +158,7 @@ impl RpcHandler for GetBlockByHashRequest {
         })
     }
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
-        let block = self.handle_typed(context).await?;
+        let block = self.handle_typed(&context).await?;
         serde_json::to_value(&block).map_err(|error| RpcErr::Internal(error.to_string()))
     }
 }
@@ -166,7 +166,7 @@ impl RpcHandler for GetBlockByHashRequest {
 impl TypedRpcHandler for GetBlockByHashRequest {
     type Output = Option<RpcBlock>;
 
-    async fn handle_typed(&self, context: RpcApiContext) -> Result<Option<RpcBlock>, RpcErr> {
+    async fn handle_typed(&self, context: &RpcApiContext) -> Result<Option<RpcBlock>, RpcErr> {
         let storage = &context.storage;
         debug!("Requested block with hash: {:#x}", self.block);
         let Some((header, body)) = block_parts(storage, self.block).await? else {
@@ -180,7 +180,7 @@ impl RawRpcHandler for GetBlockByHashRequest {
     /// A block kept serialized is answered from memory before any await; any other is read
     /// and built in a boxed future, so a kept block is answered without allocating that
     /// future.
-    async fn handle_raw(&self, context: RpcApiContext) -> Result<RpcOutput, RpcErr> {
+    async fn handle_raw(&self, context: &RpcApiContext) -> Result<RpcOutput, RpcErr> {
         debug!("Requested block with hash: {:#x}", self.block);
         if let Some(block) = context
             .result_cache
@@ -188,7 +188,7 @@ impl RawRpcHandler for GetBlockByHashRequest {
         {
             return Ok(RpcOutput::Raw(block));
         }
-        Box::pin(serialized_block(&context, self.block, self.hydrated)).await
+        Box::pin(serialized_block(context, self.block, self.hydrated)).await
     }
 }
 
@@ -205,7 +205,7 @@ impl RpcHandler for GetHeaderByNumberRequest {
         })
     }
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
-        let header = self.handle_typed(context).await?;
+        let header = self.handle_typed(&context).await?;
         serde_json::to_value(header).map_err(|error| RpcErr::Internal(error.to_string()))
     }
 }
@@ -213,7 +213,7 @@ impl RpcHandler for GetHeaderByNumberRequest {
 impl TypedRpcHandler for GetHeaderByNumberRequest {
     type Output = Option<RpcHeader>;
 
-    async fn handle_typed(&self, context: RpcApiContext) -> Result<Option<RpcHeader>, RpcErr> {
+    async fn handle_typed(&self, context: &RpcApiContext) -> Result<Option<RpcHeader>, RpcErr> {
         let storage = &context.storage;
         debug!("Requested header with number: {}", self.block);
         // Per the spec, the pending tag returns null instead of aliasing latest.
@@ -246,7 +246,7 @@ impl RpcHandler for GetHeaderByHashRequest {
         })
     }
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
-        let header = self.handle_typed(context).await?;
+        let header = self.handle_typed(&context).await?;
         serde_json::to_value(header).map_err(|error| RpcErr::Internal(error.to_string()))
     }
 }
@@ -254,7 +254,7 @@ impl RpcHandler for GetHeaderByHashRequest {
 impl TypedRpcHandler for GetHeaderByHashRequest {
     type Output = Option<RpcHeader>;
 
-    async fn handle_typed(&self, context: RpcApiContext) -> Result<Option<RpcHeader>, RpcErr> {
+    async fn handle_typed(&self, context: &RpcApiContext) -> Result<Option<RpcHeader>, RpcErr> {
         let storage = &context.storage;
         debug!("Requested header with hash: {:#x}", self.block);
         let Some(header) = storage.get_block_header_by_hash(self.block)? else {
@@ -283,7 +283,7 @@ impl RpcHandler for GetBlockTransactionCountRequest {
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
-        let count = self.handle_typed(context).await?;
+        let count = self.handle_typed(&context).await?;
         Ok(count.map_or(Value::Null, Value::String))
     }
 }
@@ -291,7 +291,7 @@ impl RpcHandler for GetBlockTransactionCountRequest {
 impl TypedRpcHandler for GetBlockTransactionCountRequest {
     type Output = Option<String>;
 
-    async fn handle_typed(&self, context: RpcApiContext) -> Result<Option<String>, RpcErr> {
+    async fn handle_typed(&self, context: &RpcApiContext) -> Result<Option<String>, RpcErr> {
         debug!(
             "Requested transaction count for block with number: {}",
             self.block
@@ -323,7 +323,7 @@ impl RpcHandler for GetUncleCountRequest {
         })
     }
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
-        let count = self.handle_typed(context).await?;
+        let count = self.handle_typed(&context).await?;
         Ok(count.map_or(Value::Null, Value::String))
     }
 }
@@ -331,7 +331,7 @@ impl RpcHandler for GetUncleCountRequest {
 impl TypedRpcHandler for GetUncleCountRequest {
     type Output = Option<String>;
 
-    async fn handle_typed(&self, context: RpcApiContext) -> Result<Option<String>, RpcErr> {
+    async fn handle_typed(&self, context: &RpcApiContext) -> Result<Option<String>, RpcErr> {
         debug!("Requested uncle count for block: {}", self.block);
         // Post-merge every canonical block has an empty ommers list, so this is
         // always `0x0` in practice. It is still derived from the stored body
@@ -366,7 +366,7 @@ impl RpcHandler for GetBlockReceiptsRequest {
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
-        let receipts = self.handle_typed(context).await?;
+        let receipts = self.handle_typed(&context).await?;
         serde_json::to_value(&receipts).map_err(|error| RpcErr::Internal(error.to_string()))
     }
 }
@@ -376,7 +376,7 @@ impl TypedRpcHandler for GetBlockReceiptsRequest {
 
     async fn handle_typed(
         &self,
-        context: RpcApiContext,
+        context: &RpcApiContext,
     ) -> Result<Option<Vec<RpcReceipt>>, RpcErr> {
         let storage = &context.storage;
         debug!("Requested receipts for block: {}", self.block);
@@ -398,7 +398,7 @@ impl RawRpcHandler for GetBlockReceiptsRequest {
     /// (a hash that is not is read on a blocking thread); any others are resolved, read and
     /// built in a boxed future, so kept receipts are answered without allocating that
     /// future. A block hash found for receipts that are not kept is not read again.
-    async fn handle_raw(&self, context: RpcApiContext) -> Result<RpcOutput, RpcErr> {
+    async fn handle_raw(&self, context: &RpcApiContext) -> Result<RpcOutput, RpcErr> {
         debug!("Requested receipts for block: {}", self.block);
         let kept_hash = match &self.block {
             BlockIdentifierOrHash::Hash(hash) => Some(*hash),
@@ -423,7 +423,7 @@ impl RawRpcHandler for GetBlockReceiptsRequest {
             };
             let receipts = context
                 .result_cache
-                .block_receipts(hash, serialize_block_receipts(&context, hash))
+                .block_receipts(hash, serialize_block_receipts(context, hash))
                 .await?;
             Ok(receipts.map_or_else(null_output, |receipts| RpcOutput::Raw(receipts.all())))
         })
@@ -540,7 +540,7 @@ impl RpcHandler for BlockNumberRequest {
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
-        let number = self.handle_typed(context).await?;
+        let number = self.handle_typed(&context).await?;
         Ok(Value::String(format!("{:#x}", number.0)))
     }
 }
@@ -548,7 +548,7 @@ impl RpcHandler for BlockNumberRequest {
 impl TypedRpcHandler for BlockNumberRequest {
     type Output = HexQuantity;
 
-    async fn handle_typed(&self, context: RpcApiContext) -> Result<HexQuantity, RpcErr> {
+    async fn handle_typed(&self, context: &RpcApiContext) -> Result<HexQuantity, RpcErr> {
         debug!("Requested latest block number");
         Ok(HexQuantity(context.storage.get_latest_block_number()?))
     }
@@ -560,21 +560,17 @@ impl RpcHandler for GetBlobBaseFee {
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
-        self.handle_typed(context).await.map(Value::String)
+        self.handle_typed(&context).await.map(Value::String)
     }
 }
 
 impl TypedRpcHandler for GetBlobBaseFee {
     type Output = String;
 
-    async fn handle_typed(&self, context: RpcApiContext) -> Result<String, RpcErr> {
+    async fn handle_typed(&self, context: &RpcApiContext) -> Result<String, RpcErr> {
         debug!("Requested blob gas price");
-        let block_number = context.storage.get_latest_block_number()?;
-        let header = match context.storage.get_block_header(block_number)? {
-            Some(header) => header,
-            _ => return Err(RpcErr::Internal("Could not get block header".to_owned())),
-        };
-        let config = context.storage.get_chain_config();
+        let header = context.storage.try_get_latest_block_header()?;
+        let config = context.storage.chain_config_ref();
         let blob_base_fee = calculate_base_fee_per_blob_gas(
             header.excess_blob_gas.unwrap_or_default(),
             config
@@ -1613,7 +1609,7 @@ mod tests {
             "params": params,
         }))
         .unwrap();
-        match crate::rpc::dispatch_public_request(&request, context.clone()).await? {
+        match crate::rpc::dispatch_public_request(&request, context).await? {
             RpcOutput::Raw(raw) => Ok(raw),
             RpcOutput::Value(value) => panic!("{method} answered with a tree: {value}"),
         }
@@ -1966,8 +1962,7 @@ mod tests {
                                 "jsonrpc": "2.0", "id": 1, "method": method, "params": params,
                             }))
                             .unwrap();
-                        let direct =
-                            crate::rpc::dispatch_public_request(&request, context.clone()).await;
+                        let direct = crate::rpc::dispatch_public_request(&request, &context).await;
                         let value = dispatch(&context, method, params.clone()).await;
                         let label = format!(
                             "body {body_of_block_one} earliest {earliest}: {method} {params}"

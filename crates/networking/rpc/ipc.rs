@@ -192,10 +192,10 @@ pub(crate) async fn serve_ipc_connection(stream: UnixStream, context: RpcApiCont
         buffer: BytesMut::with_capacity(8 * 1024),
         incomplete: false,
     };
-    let route_context = context.clone();
+    let route_context = std::sync::Arc::new(context.clone());
     let route = move |request: RpcRequest| {
-        let context = route_context.clone();
-        async move { dispatch_public_request(&request, context).await }
+        let context = std::sync::Arc::clone(&route_context);
+        async move { dispatch_public_request(&request, &context).await }
     };
     run_connection(&mut transport, &context, &route, |wrapper| {
         spawn_routed(wrapper, route.clone())
@@ -507,11 +507,9 @@ mod tests {
         crate::test_utils::add_legacy_tx_blocks(&storage, 1, 60).await;
         let context = default_context_with_storage(storage).await.into_detached();
         let request = r#"{"jsonrpc":"2.0","id":"big","method":"eth_getBlockByNumber","params":["latest",true]}"#;
-        let expected = crate::rpc::serve_public_request(
-            &serde_json::from_str(request).unwrap(),
-            context.clone(),
-        )
-        .await;
+        let expected =
+            crate::rpc::serve_public_request(&serde_json::from_str(request).unwrap(), &context)
+                .await;
         assert!(matches!(expected, ResponseBytes::Spliced { .. }));
         let expected = expected.into_vec();
         let (client, server) = UnixStream::pair().unwrap();
@@ -540,12 +538,10 @@ mod tests {
         crate::test_utils::add_legacy_tx_blocks(&storage, 1, 60).await;
         let context = default_context_with_storage(storage).await.into_detached();
         let request = r#"{"jsonrpc":"2.0","id":"big","method":"eth_getBlockByNumber","params":["latest",true]}"#;
-        let single = crate::rpc::serve_public_request(
-            &serde_json::from_str(request).unwrap(),
-            context.clone(),
-        )
-        .await
-        .into_vec();
+        let single =
+            crate::rpc::serve_public_request(&serde_json::from_str(request).unwrap(), &context)
+                .await
+                .into_vec();
         // Two slices per result and one after the last, past the 1024 a write takes.
         let count = 600;
         let batch = format!("[{}]", vec![request; count].join(","));

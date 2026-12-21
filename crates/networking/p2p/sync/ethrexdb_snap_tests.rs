@@ -7264,3 +7264,654 @@ async fn three_pivot_p0_single_p1_delete_p2_multi_interval_blocks_clean_empty_an
 
     server_p2_handle.abort();
 }
+
+#[tokio::test]
+async fn streaming_v6_bulk_coordinator_overlaps_rebuilds_dirty_shard_and_verifies_root() {
+    use super::flat_staging::{
+        ACCOUNT_HASH_CACHE_DEPTH, SHARD_COUNT, SnapFlatStaging, StreamingV6BulkCoordinator,
+        partition_accounts_by_shard, shard_for_account,
+    };
+    use crate::sync::snap_cycle_barrier;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store_dir = dir.path().join("ethrexdb_stream_v6");
+    let store = Store::new(&store_dir, EngineType::EthrexDbHybrid).expect("open EthrexDB store");
+    let staging = Arc::new(SnapFlatStaging::open_fresh(dir.path().join("staging")).expect("open"));
+
+    let code_bytes = ethrex_common::Bytes::from_static(&[0x60, 0x2a, 0x60, 0x00, 0x52]);
+    let code = ethrex_common::types::Code::from_bytecode(code_bytes, &ethrex_crypto::NativeCrypto);
+    let code_hash = code.hash;
+    store
+        .write_account_code_batch(vec![(code_hash, code)])
+        .await
+        .expect("write code");
+
+    // Seed contracts across all 16 top-nibble shards (32 byte-shards).
+    let mut accounts = Vec::new();
+    let mut dirty_acct = H256::zero();
+    let mut dirty_slot = H256::zero();
+    for top in 0u8..16 {
+        for sub in [0x0u8, 0x7u8] {
+            let mut key_bytes = [0u8; 32];
+            key_bytes[0] = (top << 4) | sub;
+            key_bytes[31] = 0x55;
+            let acct_hash = H256::from(key_bytes);
+            let slot_hash = keccak(key_bytes);
+            let slot_val = U256::from(u64::from(top) * 100 + u64::from(sub) + 1);
+            if top == 0 && sub == 0 {
+                dirty_acct = acct_hash;
+                dirty_slot = slot_hash;
+            }
+            staging
+                .write_storage_batch(usize::from(top), vec![(acct_hash, slot_hash, slot_val)])
+                .expect("write slot");
+            let mut st_trie = ethrex_trie::Trie::new_temp();
+            st_trie
+                .insert(
+                    slot_hash.as_bytes().to_vec(),
+                    ethrex_rlp::encode::RLPEncode::encode_to_vec(&slot_val),
+                )
+                .expect("insert slot");
+            let storage_root = st_trie.hash_no_commit(&ethrex_crypto::NativeCrypto);
+            accounts.push((
+                acct_hash,
+                AccountState {
+                    nonce: u64::from(top) + 1,
+                    balance: U256::from(10_000 + u64::from(top)),
+                    storage_root,
+                    code_hash,
+                },
+            ));
+        }
+    }
+    for (shard, batch) in partition_accounts_by_shard(accounts)
+        .into_iter()
+        .enumerate()
+    {
+        staging
+            .write_account_batch(shard, batch)
+            .expect("write accounts");
+    }
+
+    let (initial_root, _) = staging
+        .build_account_hash_index(ACCOUNT_HASH_CACHE_DEPTH)
+        .expect("initial root");
+    let cycle_guard = Arc::new(snap_cycle_barrier(dir.path()).read_owned().await);
+    let mut coord = StreamingV6BulkCoordinator::try_open(
+        store.clone(),
+        staging.clone(),
+        initial_root,
+        cycle_guard,
+    )
+    .expect("try_open")
+    .expect("EthrexDB store returns Some");
+
+    // Submit Waves 0..2 (top shards 0..12) concurrently in the background.
+    for top in 0..12 {
+        let base = u8::try_from(top * 16).unwrap();
+        let bytes: Vec<u8> = (0u8..16).map(|off| base + off).collect();
+        let _ = coord.submit_quiescent_top_shard(top, bytes);
+    }
+    if coord.is_background_active() {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while coord.pre_built_count() < 192 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(
+            coord.pre_built_count() > 0,
+            "background workers must pre-build quiescent byte-shards concurrently"
+        );
+    }
+    coord
+        .pause_bg_workers_async()
+        .await
+        .expect("pause bg workers");
+
+    // Mutate `dirty_acct` in byte-shard 0x00 (already pre-built!) as healing would do!
+    let new_slot_val = U256::from(888_888u64);
+    let gen_before = staging.byte_shard_gen(0x00);
+    staging
+        .upsert_slot(dirty_acct, dirty_slot, new_slot_val)
+        .expect("upsert dirty slot");
+    let mut st_trie = ethrex_trie::Trie::new_temp();
+    st_trie
+        .insert(
+            dirty_slot.as_bytes().to_vec(),
+            ethrex_rlp::encode::RLPEncode::encode_to_vec(&new_slot_val),
+        )
+        .expect("insert updated slot");
+    let updated_storage_root = st_trie.hash_no_commit(&ethrex_crypto::NativeCrypto);
+    let updated_acct = AccountState {
+        nonce: 99,
+        balance: U256::from(999_999u64),
+        storage_root: updated_storage_root,
+        code_hash,
+    };
+    staging
+        .upsert_account(dirty_acct, updated_acct)
+        .expect("upsert dirty account");
+    assert!(
+        staging.byte_shard_gen(0x00) > gen_before,
+        "mutation must bump byte_shard_gen[0x00]"
+    );
+
+    let (expected_root, _) = staging
+        .build_account_hash_index(ACCOUNT_HASH_CACHE_DEPTH)
+        .expect("updated root");
+    assert_ne!(expected_root, initial_root);
+
+    // Verify in-place dirty-shard rebuild (reset_session == false, pre_built > 0, dirty_rebuilt == 1):
+    // pre-compute `final_root`, open a coordinator targeting `final_root` while staging still holds
+    // pre-heal state, pre-build top shard 0 (`0x00..=0x0f`), then mutate ONLY byte-shard `0x07`
+    // to reach `final_root` so `0x00..=0x06` + `0x08..=0x0f` remain clean pre-built while `0x07`
+    // is detected via `byte_shard_gen` and rebuilt in-place!
+    let mut key_07 = [0u8; 32];
+    key_07[0] = 0x07;
+    key_07[31] = 0x55;
+    let acct_07 = H256::from(key_07);
+    let old_state_07 = staging
+        .get_account(acct_07)
+        .expect("get 0x07")
+        .expect("exists");
+    let mut state_07 = old_state_07;
+    state_07.nonce += 10;
+    staging
+        .upsert_account(acct_07, state_07)
+        .expect("compute final_root with mutated 0x07");
+    let (final_root, _) = staging
+        .build_account_hash_index(ACCOUNT_HASH_CACHE_DEPTH)
+        .expect("final root");
+    // Revert 0x07 back to pre-heal state before pre-building shard 0 in background.
+    staging
+        .upsert_account(acct_07, old_state_07)
+        .expect("restore pre-heal 0x07");
+
+    let cycle_guard2 = Arc::new(snap_cycle_barrier(dir.path()).read_owned().await);
+    let mut coord_same_pivot = StreamingV6BulkCoordinator::try_open(
+        store.clone(),
+        staging.clone(),
+        final_root,
+        cycle_guard2,
+    )
+    .expect("try_open 2")
+    .expect("Some");
+    let bg_active = coord_same_pivot.is_background_active();
+    let submitted = coord_same_pivot.submit_quiescent_top_shard(0, (0u8..16).collect());
+    assert_eq!(submitted, bg_active);
+    if bg_active {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while coord_same_pivot.pre_built_count() < 16 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            coord_same_pivot.pre_built_count(),
+            16,
+            "all 16 byte-shards of top shard 0 must be pre-built before mutation"
+        );
+    }
+    coord_same_pivot
+        .pause_bg_workers_async()
+        .await
+        .expect("pause bg workers 2");
+
+    // Exercise same-pivot resume (P2-1): resume background workers and submit top shard 1!
+    if bg_active {
+        let resume_guard = Arc::new(snap_cycle_barrier(dir.path()).read_owned().await);
+        coord_same_pivot
+            .resume_bg_workers_async(resume_guard)
+            .await
+            .expect("resume bg workers");
+        assert!(coord_same_pivot.is_background_active());
+        assert!(coord_same_pivot.submit_quiescent_top_shard(1, (16u8..32).collect()));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while coord_same_pivot.pre_built_count() < 32 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(coord_same_pivot.pre_built_count(), 32);
+        coord_same_pivot
+            .pause_bg_workers_async()
+            .await
+            .expect("pause resumed bg workers");
+    }
+
+    // Now apply the healing mutation to byte-shard 0x07 (keeping 0x00..0x06, 0x08..0x1f clean!).
+    let gen_07_before = staging.byte_shard_gen(0x07);
+    staging
+        .upsert_account(acct_07, state_07)
+        .expect("apply heal mutation to 0x07");
+    assert!(staging.byte_shard_gen(0x07) > gen_07_before);
+
+    // Abort the first coordinator cleanly first so no stray staging files exist.
+    coord.abort_async().await;
+
+    let (staged, stats) = tokio::task::spawn_blocking(move || {
+        coord_same_pivot.finish_with_stats(100, keccak(b"stream-v6-block-100"), final_root, None)
+    })
+    .await
+    .expect("join finish")
+    .expect("finish streaming v6");
+    if bg_active {
+        assert!(
+            !stats.reset_session,
+            "single dirty shard must rebuild in-place"
+        );
+        assert_eq!(stats.pre_built_shards, 31);
+        assert_eq!(stats.dirty_rebuilt_shards, 1);
+        assert_eq!(stats.burst_shards, 256 - 31);
+    }
+    assert_eq!(staged.computed_root(), final_root);
+    let activated = store
+        .activate_staged_inline_merkle_v2_pivot(staged)
+        .expect("activate");
+    assert_eq!(activated, final_root);
+    assert_eq!(shard_for_account(dirty_acct), 0);
+    assert_eq!(SHARD_COUNT, 16);
+
+    // Cryptographically verify full on-disk EthrexDB v6 state + read back mutated accounts!
+    assert_eq!(
+        store.verify_inline_merkle_v2().expect("verify v2"),
+        Some(final_root)
+    );
+    let state_trie = store.open_state_trie(final_root).expect("open_state_trie");
+    let got_dirty: AccountState = ethrex_rlp::decode::RLPDecode::decode(
+        &state_trie
+            .get(dirty_acct.as_bytes())
+            .expect("get dirty")
+            .expect("dirty present"),
+    )
+    .expect("decode dirty");
+    assert_eq!(got_dirty, updated_acct);
+    let got_07: AccountState = ethrex_rlp::decode::RLPDecode::decode(
+        &state_trie
+            .get(acct_07.as_bytes())
+            .expect("get 0x07")
+            .expect("0x07 present"),
+    )
+    .expect("decode 0x07");
+    assert_eq!(got_07, state_07);
+}
+
+#[tokio::test]
+async fn streaming_v6_bulk_coordinator_abort_cleans_staging_and_rejects_missing_code() {
+    use super::flat_staging::{
+        ACCOUNT_HASH_CACHE_DEPTH, SnapFlatStaging, StreamingV6BulkCoordinator,
+    };
+    use crate::sync::snap_cycle_barrier;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store_dir = dir.path().join("ethrexdb_stream_abort");
+    let store = Store::new(&store_dir, EngineType::EthrexDbHybrid).expect("open EthrexDB store");
+    let staging = Arc::new(SnapFlatStaging::open_fresh(dir.path().join("staging")).expect("open"));
+
+    let missing_code_hash = keccak(b"missing-contract-bytecode");
+    let mut key = [0u8; 32];
+    key[0] = 0x01;
+    let acct_hash = H256::from(key);
+    staging
+        .write_account_batch(
+            0,
+            vec![(
+                acct_hash,
+                AccountState {
+                    nonce: 1,
+                    balance: U256::from(123u64),
+                    storage_root: *EMPTY_TRIE_HASH,
+                    code_hash: missing_code_hash,
+                },
+            )],
+        )
+        .expect("write acct");
+    let (root, _) = staging
+        .build_account_hash_index(ACCOUNT_HASH_CACHE_DEPTH)
+        .expect("root");
+
+    let count_staging_files = || -> usize {
+        std::fs::read_dir(&store_dir)
+            .expect("read_dir")
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("ethrexdb.dat.staging.")
+            })
+            .count()
+    };
+
+    // 1. Open and abort cleanly: zero leaked `ethrexdb.dat.staging.*` files.
+    let g1 = Arc::new(snap_cycle_barrier(dir.path()).read_owned().await);
+    let coord1 = StreamingV6BulkCoordinator::try_open(store.clone(), staging.clone(), root, g1)
+        .expect("try_open 1")
+        .expect("Some");
+    assert!(count_staging_files() >= 1);
+    coord1.abort_async().await;
+    assert_eq!(count_staging_files(), 0);
+
+    // 2. Pre-build shard 0x01 in background (where verify_codes=false), then finish without a
+    //    verified `ReconciledFlatBytecodes` token: MUST fail closed on missing bytecode!
+    let g2 = Arc::new(snap_cycle_barrier(dir.path()).read_owned().await);
+    let mut coord2 = StreamingV6BulkCoordinator::try_open(store.clone(), staging.clone(), root, g2)
+        .expect("try_open 2")
+        .expect("Some");
+    let _ = coord2.submit_quiescent_top_shard(0, (0u8..16).collect());
+    if coord2.is_background_active() {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while coord2.pre_built_count() < 16 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+    coord2
+        .pause_bg_workers_async()
+        .await
+        .expect("pause bg workers");
+    let res = tokio::task::spawn_blocking(move || {
+        coord2.finish(101, keccak(b"missing-code-block"), root, None)
+    })
+    .await
+    .expect("join finish 2");
+    let err_msg = match res {
+        Ok(_) => panic!("finish MUST reject missing bytecode even for background pre-built shards"),
+        Err(err) => err.to_string(),
+    };
+    assert!(
+        err_msg.contains("missing or corrupt bytecode"),
+        "expected missing/corrupt bytecode error, got: {err_msg}"
+    );
+    assert_eq!(count_staging_files(), 0);
+}
+
+#[tokio::test]
+async fn streaming_v6_bulk_coordinator_drop_and_cancel_hold_cycle_barrier_until_workers_exit() {
+    use super::flat_staging::{
+        ACCOUNT_HASH_CACHE_DEPTH, SnapFlatStaging, StreamingV6BulkCoordinator,
+    };
+    use crate::sync::{snap_cycle_barrier, wait_for_snap_cycle_barrier};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store_dir = dir.path().join("ethrexdb_stream_cancel");
+    let store = Store::new(&store_dir, EngineType::EthrexDbHybrid).expect("open EthrexDB store");
+    let staging = Arc::new(SnapFlatStaging::open_fresh(dir.path().join("staging")).expect("open"));
+    let (root, _) = staging
+        .build_account_hash_index(ACCOUNT_HASH_CACHE_DEPTH)
+        .expect("empty root");
+
+    // Open coordinator with cycle_guard: while workers are alive, `wait_for_snap_cycle_barrier`
+    // MUST remain blocked; after dropping on Tokio runtime thread (non-blocking Drop!), workers
+    // exit cleanly, staging file unlinks, and `wait_for_snap_cycle_barrier` completes!
+    let guard = Arc::new(snap_cycle_barrier(dir.path()).read_owned().await);
+    let mut coord =
+        StreamingV6BulkCoordinator::try_open(store.clone(), staging.clone(), root, guard)
+            .expect("try_open")
+            .expect("Some");
+    if coord.is_background_active() {
+        assert!(coord.submit_quiescent_top_shard(0, (0u8..16).collect()));
+    }
+
+    let barrier_dir = dir.path().to_path_buf();
+    let waiter = tokio::spawn(async move {
+        wait_for_snap_cycle_barrier(&barrier_dir).await;
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(
+        !waiter.is_finished(),
+        "next cycle MUST stay blocked while StreamingV6BulkCoordinator is alive"
+    );
+
+    // Drop coordinator directly on Tokio executor thread (exercises non-blocking Drop + worker-owned
+    // cycle_guard release!).
+    drop(coord);
+    tokio::time::timeout(std::time::Duration::from_secs(10), waiter)
+        .await
+        .expect("wait_for_snap_cycle_barrier must unblock after worker exit")
+        .expect("waiter task ok");
+
+    let left = std::fs::read_dir(&store_dir)
+        .expect("read_dir")
+        .filter_map(Result::ok)
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("ethrexdb.dat.staging.")
+        })
+        .count();
+    assert_eq!(left, 0, "dropped coordinator must unlink staging file");
+}
+
+#[tokio::test]
+async fn streaming_v6_bulk_coordinator_cancel_during_pause_holds_cycle_barrier_until_worker_exits()
+{
+    use super::flat_staging::{
+        ACCOUNT_HASH_CACHE_DEPTH, SnapFlatStaging, StreamingV6BulkCoordinator,
+    };
+    use crate::sync::{snap_cycle_barrier, wait_for_snap_cycle_barrier};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store_dir = dir.path().join("ethrexdb_stream_cancel_pause");
+    let store = Store::new(&store_dir, EngineType::EthrexDbHybrid).expect("open EthrexDB store");
+    let staging = Arc::new(SnapFlatStaging::open_fresh(dir.path().join("staging")).expect("open"));
+    let (root, _) = staging
+        .build_account_hash_index(ACCOUNT_HASH_CACHE_DEPTH)
+        .expect("empty root");
+
+    let guard = Arc::new(snap_cycle_barrier(dir.path()).read_owned().await);
+    let mut coord =
+        StreamingV6BulkCoordinator::try_open(store.clone(), staging.clone(), root, guard)
+            .expect("try_open")
+            .expect("Some");
+    if !coord.is_background_active() {
+        return;
+    }
+
+    // Hold `account_io_locks[0]` on a helper OS thread so the background worker deterministically
+    // blocks inside `flush_and_compact_shard_for_ingest(0)` across cancellation of
+    // `pause_bg_workers_async` without holding a `std::sync::MutexGuard` across `.await`!
+    let release_io_lock = staging.hold_account_io_lock_for_test(0);
+    let dequeued = coord.compaction_dequeued_notify();
+    let notified = dequeued.notified();
+    assert!(coord.submit_quiescent_top_shard(0, (0u8..16).collect()));
+    tokio::time::timeout(std::time::Duration::from_secs(5), notified)
+        .await
+        .expect("worker must dequeue compaction before pause cancellation");
+
+    // Start `pause_bg_workers_async` (which moves `handles` into `spawn_blocking`) and CANCEL it
+    // mid-await, then drop `coord`!
+    let pause_res = tokio::time::timeout(
+        std::time::Duration::from_millis(50),
+        coord.pause_bg_workers_async(),
+    )
+    .await;
+    assert!(
+        pause_res.is_err(),
+        "pause_bg_workers_async must still be waiting while worker is blocked in compaction"
+    );
+    drop(coord);
+
+    // P0-1 regression check: EVEN AFTER cancelling `pause_bg_workers_async` AND dropping `coord`,
+    // `wait_for_snap_cycle_barrier` MUST remain blocked while the worker holds `account_io_locks[0]`!
+    let barrier_dir = dir.path().to_path_buf();
+    let waiter = tokio::spawn(async move {
+        wait_for_snap_cycle_barrier(&barrier_dir).await;
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    assert!(
+        !waiter.is_finished(),
+        "next sync cycle MUST remain blocked until the cancelled background worker exits compaction"
+    );
+
+    // Release the compaction lock -> worker exits, releases its cycle_guard, staging unlinks,
+    // and the next cycle barrier unblocks immediately!
+    drop(release_io_lock);
+    tokio::time::timeout(std::time::Duration::from_secs(10), waiter)
+        .await
+        .expect("cycle barrier must unblock once worker exits compaction")
+        .expect("waiter ok");
+
+    // Wait briefly for the detached Drop cleanup closure to finish unlinking `.staging.*`.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let left = std::fs::read_dir(&store_dir)
+            .expect("read_dir")
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("ethrexdb.dat.staging.")
+            })
+            .count();
+        if left == 0 || std::time::Instant::now() >= deadline {
+            assert_eq!(left, 0, "cancelled pause + Drop must unlink staging file");
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+/// Regression test for Pass #4 P1-1: corrupting an `ethrexdb.code` backing record AFTER a
+/// legitimate `ReconciledFlatBytecodes` token has been issued (while valid bytes remain cached
+/// in CodeSlab's SIEVE RAM cache) MUST be caught fail-closed by `StreamingV6BulkCoordinator::finish`.
+#[tokio::test]
+async fn streaming_v6_finish_rejects_code_slab_corruption_after_reconciliation_token() {
+    use super::flat_staging::{
+        ACCOUNT_HASH_CACHE_DEPTH, ReconciledFlatBytecodes, SnapFlatStaging,
+        StreamingV6BulkCoordinator, V6_SHARD_COUNT, VerifiedCodeSet, update_shard_code_commitment,
+    };
+    use crate::sync::snap_cycle_barrier;
+    use sha2::{Digest, Sha256};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store_dir = dir.path().join("ethrexdb_post_token_corrupt");
+    let mut store_cfg = ethrex_storage::StoreConfig::with_rocksdb_block_cache_size(4 * 1024 * 1024);
+    store_cfg.ethrexdb.code_slab = Some(true);
+    let store = Store::new_with_config(&store_dir, EngineType::EthrexDbHybrid, store_cfg)
+        .expect("open EthrexDB store with CodeSlab");
+    let staging = Arc::new(SnapFlatStaging::open_fresh(dir.path().join("staging")).expect("open"));
+
+    let code_bytes = Bytes::from_static(b"post-reconciliation-corrupt-test-bytecode-0x6000");
+    let code_hash = keccak(&code_bytes);
+    store
+        .add_account_code(ethrex_common::types::Code::from_bytecode(
+            code_bytes,
+            &ethrex_crypto::NativeCrypto,
+        ))
+        .await
+        .expect("persist bytecode");
+
+    let mut key = [0u8; 32];
+    key[0] = 0x05;
+    let acct_hash = H256::from(key);
+    staging
+        .write_account_batch(
+            0,
+            vec![(
+                acct_hash,
+                AccountState {
+                    nonce: 1,
+                    balance: U256::from(555u64),
+                    storage_root: *EMPTY_TRIE_HASH,
+                    code_hash,
+                },
+            )],
+        )
+        .expect("write acct");
+    let (root, _) = staging
+        .build_account_hash_index(ACCOUNT_HASH_CACHE_DEPTH)
+        .expect("root");
+
+    let guard = Arc::new(snap_cycle_barrier(dir.path()).read_owned().await);
+    let mut coord =
+        StreamingV6BulkCoordinator::try_open(store.clone(), staging.clone(), root, guard)
+            .expect("try_open")
+            .expect("Some");
+    if coord.is_background_active() {
+        assert!(coord.submit_quiescent_top_shard(0, (0u8..16).collect()));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while coord.pre_built_count() < 16 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+    coord
+        .pause_bg_workers_async()
+        .await
+        .expect("pause bg workers");
+
+    // Issue a legitimate, owner-bound, commitment-matched `ReconciledFlatBytecodes` token BEFORE
+    // corrupting the backing `ethrexdb.code` file.
+    let mut commitments = vec![[0u8; 32]; V6_SHARD_COUNT].into_boxed_slice();
+    let empty_digest: [u8; 32] = Sha256::new().finalize().into();
+    commitments.fill(empty_digest);
+    let mut h5 = Sha256::new();
+    update_shard_code_commitment(&mut h5, acct_hash, code_hash);
+    commitments[0x05] = h5.finalize().into();
+    let verified = Arc::new(VerifiedCodeSet::new());
+    verified.insert(code_hash);
+    let gens = staging.all_byte_shard_gens();
+    assert!(
+        store
+            .verify_account_code_integrity(code_hash)
+            .expect("cached verify before corruption")
+    );
+    store
+        .scrub_code_slab_on_disk()
+        .expect("scrub passes before corruption");
+    let token = ReconciledFlatBytecodes::from_verified_reconciliation(
+        1,
+        verified,
+        staging.instance_id(),
+        store.backend_instance_token(),
+        commitments,
+        Some(gens),
+    );
+
+    // Now corrupt a byte inside the backing `ethrexdb.code` payload AFTER token issuance while
+    // SIEVE RAM cache still serves the valid code!
+    let code_path = store_dir.join("ethrexdb.code");
+    let mut raw = std::fs::read(&code_path).expect("read ethrexdb.code");
+    let last_idx = raw.len().saturating_sub(1);
+    raw[last_idx] ^= 0xff;
+    std::fs::write(&code_path, &raw).expect("corrupt ethrexdb.code");
+    assert!(
+        store
+            .verify_account_code_integrity(code_hash)
+            .expect("cached verify"),
+        "SIEVE RAM cache still reports valid code before uncached scrub"
+    );
+
+    let res = tokio::task::spawn_blocking(move || {
+        coord.finish(102, keccak(b"post-token-corrupt-block"), root, Some(token))
+    })
+    .await
+    .expect("join finish");
+    let err = match res {
+        Ok(_) => panic!(
+            "finish MUST run uncached CodeSlab::scrub_all() after burst and reject post-token corruption"
+        ),
+        Err(err) => err,
+    };
+    assert!(
+        !err.is_recoverable(),
+        "persistent CodeSlab corruption MUST be classified non-recoverable, got: {err:?}"
+    );
+
+    // Also verify cold-cache burst corruption (Pass #6 P1): reopen store with an empty SIEVE RAM
+    // cache and run burst-only `finish(..., None)` — cold-cache CRC32C/integrity read failure MUST
+    // ALSO be classified non-recoverable (`!err.is_recoverable()`)!
+    drop(store);
+    let mut cold_cfg = ethrex_storage::StoreConfig::with_rocksdb_block_cache_size(4 * 1024 * 1024);
+    cold_cfg.ethrexdb.code_slab = Some(true);
+    let cold_store = Store::new_with_config(&store_dir, EngineType::EthrexDbHybrid, cold_cfg)
+        .expect("reopen cold EthrexDB store");
+    let cold_staging = staging.clone();
+    let cold_res = tokio::task::spawn_blocking(move || {
+        let burst = StreamingV6BulkCoordinator::open_burst_only(cold_store, cold_staging, root)?;
+        burst.finish(103, keccak(b"cold-cache-corrupt-block"), root, None)
+    })
+    .await
+    .expect("join cold finish");
+    let cold_err = match cold_res {
+        Ok(_) => panic!("cold-cache corrupt CodeSlab record MUST fail closed"),
+        Err(err) => err,
+    };
+    assert!(
+        !cold_err.is_recoverable(),
+        "cold-cache CodeSlab corruption MUST be classified non-recoverable, got: {cold_err:?}"
+    );
+}

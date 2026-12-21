@@ -64,7 +64,7 @@ pub static malloc_conf: MallocConf = MallocConf(
 async fn server_shutdown(
     datadir: &Path,
     cancel_token: &CancellationToken,
-    authrpc_done: &CancellationToken,
+    authrpc_shutdown: &ethrex_rpc::AuthRpcShutdownHandle,
     peer_table: PeerTable,
     shared_local_node: SharedLocalNode,
     store: &Store,
@@ -74,25 +74,29 @@ async fn server_shutdown(
 ) {
     info!("Server shut down started...");
     let shutdown_started = std::time::Instant::now();
-    // Close warm-start, payload-builder, and snap-serving admission and cancel all active
-    // work immediately (before Auth-RPC teardown) so blocking jobs unwind in parallel.
+    // Close warm-start admission and stop accepting new Engine API connections/requests
+    // synchronously on SIGTERM BEFORE awaiting payload-builder async mutexes, so in-flight
+    // `engine_newPayload` calls drain cleanly while background work unwinds in parallel.
     blockchain.begin_warm_start_shutdown();
-    blockchain.begin_payload_build_shutdown().await;
-    p2p_context.begin_snap_serving_shutdown();
-    // Stop feeding new blocks before draining, so the persist queue can't grow.
     cancel_token.cancel();
+    p2p_context.begin_snap_serving_shutdown();
+    blockchain.begin_payload_build_shutdown().await;
     // Wait for Auth-RPC (bounded connection drain, handler cancellation, detached
-    // `engine_newPayload` classifier drain, and runtime teardown) to finish before
-    // flushing and closing the database, without waiting behind stalled public HTTP/WS
-    // connections.
-    if tokio::time::timeout(
+    // `engine_newPayload` classifier + admitted store-write drain, synchronous `block_executor`
+    // drain, and runtime teardown) to finish before flushing and closing the database, without
+    // waiting behind stalled public HTTP/WS connections.
+    let authrpc_finished = tokio::time::timeout(
         ethrex_rpc::AUTHRPC_MAX_SHUTDOWN_TIMEOUT,
-        authrpc_done.cancelled(),
+        authrpc_shutdown.wait(),
     )
     .await
-    .is_err()
-    {
-        tracing::warn!("Auth-RPC server did not finish shutting down before deadline; continuing");
+    .is_ok();
+    let authrpc_drained = authrpc_finished && authrpc_shutdown.drained_cleanly();
+    if !authrpc_drained {
+        tracing::error!(
+            authrpc_finished,
+            "Auth-RPC handlers/executors did not finish within shutdown drain budget; skipping database flush to avoid overlapping live storage access"
+        );
     }
     // No block is imported any more: stop the witness builds before the store shuts down, so
     // none writes to it afterwards. A build already running finishes first.
@@ -109,8 +113,8 @@ async fn server_shutdown(
     // re-executed on the next start (see `Store::shutdown`).
     // Wait in parallel for all payload-builder workers and runtime-independent blocking
     // closures, plus all admitted blocking snap serving jobs, to exit before flushing
-    // storage. Enforce both drain results at the flush boundary so `store.shutdown()`
-    // never overlaps live blocking storage readers/builders.
+    // storage. Enforce Auth-RPC, payload-builder, and snap-serving drain results at the
+    // flush boundary so `store.shutdown()` does not overlap those drained subsystems.
     let (payload_drained, snap_drained, warm_start_drained) = tokio::join!(
         blockchain.cancel_and_drain_payload_builds(Duration::from_secs(5)),
         p2p_context.drain_snap_serving(Duration::from_secs(5)),
@@ -131,7 +135,7 @@ async fn server_shutdown(
             "Active read-only warm-start DB reads did not finish within shutdown drain budget; proceeding with database durability flush"
         );
     }
-    let store_shutdown_ok = if payload_drained && snap_drained {
+    let store_shutdown_ok = if authrpc_drained && payload_drained && snap_drained {
         info!("Flushing database to disk...");
         match store.shutdown().await {
             Ok(()) => true,
@@ -151,6 +155,7 @@ async fn server_shutdown(
     info!(
         version = %get_client_version(),
         backend = if store.is_inline_merkle_v2() { "ethrexdb" } else { "rocksdb" },
+        authrpc_drained,
         payload_drained,
         snap_drained,
         warm_start_drained,
@@ -420,11 +425,16 @@ async fn async_main(
     );
     tokio::spawn(periodically_check_version_update());
 
+    // Install SIGTERM handling BEFORE `init_l1` so an overlapping rollout termination arriving
+    // while RPC/P2P are still initializing is queued for graceful `server_shutdown()` instead of
+    // killing the process with the default signal disposition.
+    let mut signal_terminate = signal(SignalKind::terminate())?;
+
     let (
         datadir,
         _datadir_lock,
         cancel_token,
-        authrpc_done,
+        authrpc_shutdown,
         peer_table,
         shared_local_node,
         store,
@@ -432,20 +442,18 @@ async fn async_main(
         p2p_context,
     ) = init_l1(opts, Some(log_filter_handler)).await?;
 
-    let mut signal_terminate = signal(SignalKind::terminate())?;
-
     log_global_allocator();
 
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {
-            server_shutdown(&datadir, &cancel_token, &authrpc_done, peer_table, shared_local_node, &store, &blockchain, &p2p_context, true).await;
+            server_shutdown(&datadir, &cancel_token, &authrpc_shutdown, peer_table, shared_local_node, &store, &blockchain, &p2p_context, true).await;
         }
         _ = signal_terminate.recv() => {
-            server_shutdown(&datadir, &cancel_token, &authrpc_done, peer_table, shared_local_node, &store, &blockchain, &p2p_context, true).await;
+            server_shutdown(&datadir, &cancel_token, &authrpc_shutdown, peer_table, shared_local_node, &store, &blockchain, &p2p_context, true).await;
         }
         // A fatal subsystem (e.g. the RPC server) cancels the token to abort the node.
         _ = cancel_token.cancelled() => {
-            server_shutdown(&datadir, &cancel_token, &authrpc_done, peer_table, shared_local_node, &store, &blockchain, &p2p_context, false).await;
+            server_shutdown(&datadir, &cancel_token, &authrpc_shutdown, peer_table, shared_local_node, &store, &blockchain, &p2p_context, false).await;
         }
     }
 

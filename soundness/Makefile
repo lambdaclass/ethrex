@@ -59,14 +59,15 @@ drift-guard:
 	log=$$(mktemp "$${TMPDIR:-/tmp}/ethrex-drift-guard.XXXXXX"); \
 	trap 'rm -f "$$log"' EXIT; \
 	cargo test --locked --manifest-path "$(MANIFEST)" -p ethrex-soundness-drift-guard --test drift_guard | tee "$$log"; \
-	grep -Fq "test result: ok. 6 passed; 0 failed; 0 ignored;" "$$log" || { echo "ERROR: drift-guard did not run all 6 expected tests!" >&2; exit 1; }; \
+	grep -Fq "test result: ok. 7 passed; 0 failed; 0 ignored;" "$$log" || { echo "ERROR: drift-guard did not run all 7 expected tests!" >&2; exit 1; }; \
 	for t in \
 		compile_time_exhaustive_enum_and_struct_surface_lock \
 		protocol_constants_and_fingerprint_lock \
 		protocol_ordering_anchors_new_payload_persistence_and_reorg \
 		sanitizer_and_tla_parser_self_tests \
 		bidirectional_tla_spec_and_rust_registry_lock \
-		unsafe_inventory_exists_and_passes_verification; do \
+		unsafe_inventory_exists_and_passes_verification \
+		ef_eest_hive_skip_inventory_lock; do \
 		grep -Fq "test $$t ... ok" "$$log" || { echo "ERROR: required drift_guard test did not pass: $$t" >&2; exit 1; }; \
 	done
 
@@ -224,6 +225,14 @@ backend-equiv:
 		mutated_invalid_multitx_blocks_differential_parity_vs_revm; do \
 		grep -Fxq "test $$t ... ok" "$$log" || { echo "ERROR: required revm_multitx_diff test did not pass: $$t" >&2; exit 1; }; \
 	done; \
+	$(ETHREXDB_PATH_SANITIZE) env -u ETHREX_STORAGE_BACKEND ETHREXDB_CODE_SLAB=1 ETHREXDB_LIDX=1 cargo test --locked --manifest-path "$(MANIFEST)" -p ethrex-soundness-backend-equiv --test consensus_metamorphic_invalid_matrix -- --test-threads=1 | tee "$$log"; \
+	grep -Fq "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;" "$$log" || { echo "ERROR: consensus_metamorphic_invalid_matrix did not run all 3 expected tests!" >&2; exit 1; }; \
+	for t in \
+		p0c2_full_feature_optimization_independence_ethrexdb_vs_cold_serial \
+		p0c2_consensus_invalid_block_mutation_matrix_and_recovery \
+		p0c2_non_canonical_rlp_and_eip2718_decoder_rejection_matrix; do \
+		grep -Fxq "test $$t ... ok" "$$log" || { echo "ERROR: required consensus_metamorphic_invalid_matrix test did not pass: $$t" >&2; exit 1; }; \
+	done; \
 	env -u SKIP_START_SNAP_SYNC -u SNAP_LIMIT -u SECONDS_PER_BLOCK -u EXECUTE_BATCH_SIZE cargo test --locked --manifest-path "$(MANIFEST)" -p ethrex-soundness-backend-equiv --test control_plane_fault_injection -- --test-threads=1 | tee "$$log"; \
 	grep -Fq "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;" "$$log" || { echo "ERROR: control_plane_fault_injection did not run all 3 expected tests!" >&2; exit 1; }; \
 	for t in \
@@ -260,6 +269,15 @@ backend-equiv:
 		sync::snap_sync::block_sync_state_tests::proactive_pivot_refresh_times_out_cleanly_without_blocking_fresh_pivot \
 		sync::snap_sync::block_sync_state_tests::plan_and_apply_header_contiguity_preserves_verified_flag_across_rev_changes; do \
 		grep -Fxq "test $$t ... ok" "$$log" || { echo "ERROR: required Snap Phase 4 Inconclusive/pivot test did not pass: $$t" >&2; exit 1; }; \
+	done; \
+	$(ETHREXDB_PATH_SANITIZE) env -u ETHREX_STORAGE_BACKEND -u ETHREXDB_TIGHT_STREAM ETHREXDB_CODE_SLAB=1 ETHREXDB_LIDX=1 cargo test --locked --manifest-path "$(MANIFEST)" -p ethrex-soundness-backend-equiv --test precompile_and_dos_soundness --no-run; \
+	$(ETHREXDB_PATH_SANITIZE) env -u ETHREX_STORAGE_BACKEND -u ETHREXDB_TIGHT_STREAM ETHREXDB_CODE_SLAB=1 ETHREXDB_LIDX=1 timeout --kill-after=10s 180s cargo test --locked --manifest-path "$(MANIFEST)" -p ethrex-soundness-backend-equiv --test precompile_and_dos_soundness -- --test-threads=1 | tee "$$log"; \
+	grep -Fq "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;" "$$log" || { echo "ERROR: precompile_and_dos_soundness did not run all 3 expected tests!" >&2; exit 1; }; \
+	for t in \
+		p0c3_all_18_precompiles_differential_vs_revm_and_cache_parity \
+		p0c3_precompile_call_modes_and_eip7702_edge_cases_vs_revm \
+		p1s3_adversarial_36m_gas_bomb_dos_blocks_bounded_and_equiv; do \
+		grep -Fxq "test $$t ... ok" "$$log" || { echo "ERROR: required precompile_and_dos_soundness test did not pass: $$t" >&2; exit 1; }; \
 	done
 
 # NOTE: Every new soundness integration test (including VOPR and future Block-STM

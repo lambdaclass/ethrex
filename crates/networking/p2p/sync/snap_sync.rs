@@ -48,8 +48,8 @@ use crate::sync::flat_healing::{
     partition_healed_storage_for_bulk_redownload,
 };
 use crate::sync::flat_staging::{
-    ACCOUNT_HASH_CACHE_DEPTH, FLAT_STAGING_DIR_NAME, SHARD_COUNT, SnapFlatStaging, VerifiedCodeSet,
-    log_staging_summary,
+    ACCOUNT_HASH_CACHE_DEPTH, FLAT_STAGING_DIR_NAME, ReconciledFlatBytecodes, SHARD_COUNT,
+    SnapFlatStaging, StreamingV6BulkCoordinator, VerifiedCodeSet, log_staging_summary,
 };
 use crate::sync::healing::{heal_state_trie_wrap_with_barrier, heal_storage_trie_with_barrier};
 use crate::sync::snap2::{
@@ -1733,11 +1733,18 @@ async fn run_overlapped_snap_cycle_with_target(
             Some(pending),
         )
     );
+    // P1-2: Prioritize authoritative non-recoverable state-sync errors (such as flat-staging
+    // corruption or durability failures) over concurrent history supersession or recoverable
+    // history errors.
+    let accounts_result = match accounts {
+        Err(err) if !err.is_recoverable() => return Err(err),
+        other => other,
+    };
     if matches!(history, Err(SyncError::TargetSuperseded)) {
         return Ok(false);
     }
     history?;
-    match accounts {
+    match accounts_result {
         Ok(published) => Ok(published),
         Err(SyncError::TargetSuperseded) => Ok(false),
         Err(err) => Err(err),
@@ -3481,8 +3488,20 @@ fn prune_recovery_bookkeeping(
     escalated_on_current_pivot.retain(|acct| is_live(acct));
 }
 
-/// Bounded mid-bulk healing drain shared between post-reconciliation saturation checks (P1-3) and
-/// post-round saturation / 3-retry transfer checks (P1-4). Returns `(drained_any, went_stale)`.
+/// Maximum wall-clock seconds spent in a single saturation-triggered mid-bulk recovery flush so
+/// slow/broken trie-node peers can never monopolize a fresh pivot window and starve
+/// `GetStorageRanges` bulk work (P1-6).
+const MID_BULK_HEAL_MAX_SECONDS: u64 = 60;
+
+/// Cooperative wall-clock deadline passed to `heal_flat_storage` when draining post-rotation
+/// `deferred_delta_heal` contracts on a freshly rotated pivot (`< PROACTIVE_STORAGE_PIVOT_MAX_AGE_SECS`)
+/// before entering bulk storage, clearing `healed_accounts` so all 256 byte-shards unblock for
+/// overlapped EthrexDB v6 builds. Any final escalation clear/compaction finishes cleanly afterwards.
+const POST_ROTATION_DELTA_UNBLOCK_MAX_SECONDS: u64 = 90;
+
+/// Bounded mid-bulk healing drain shared between post-reconciliation saturation / post-rotation
+/// delta-unblock checks (P1-3) and post-round saturation / 3-retry transfer checks (P1-4).
+/// Returns `(drained_any, went_stale)`.
 #[allow(clippy::too_many_arguments)]
 async fn run_mid_bulk_healing_flush(
     pivot_header: &BlockHeader,
@@ -3496,6 +3515,8 @@ async fn run_mid_bulk_healing_flush(
     peers: &mut PeerHandler,
     global_storage_leafs_healed: &mut u64,
     heal_timings: &mut FlatHealingTimings,
+    max_seconds: u64,
+    reason: &'static str,
 ) -> Result<(bool, bool), SyncError> {
     if !storage_accounts.has_pending_healed_accounts() {
         return Ok((false, false));
@@ -3523,19 +3544,18 @@ async fn run_mid_bulk_healing_flush(
             no_escalate.insert(acct);
         }
     }
+    let flush_t0 = Instant::now();
     info!(
+        reason,
         healed_accounts = before_healed,
         has_overflow = storage_accounts.has_healed_overflow(),
         post_heal_deferred = storage_accounts.post_heal_deferred_count,
         pivot = pivot_header.number,
-        "Recovery set saturated during sliding-window bulk storage; running bounded mid-bulk healing drain"
+        max_seconds,
+        "Running bounded mid-bulk storage healing drain before bulk storage"
     );
-    /// Maximum wall-clock seconds spent in a single mid-bulk recovery flush so slow/broken
-    /// trie-node peers can never monopolize a fresh pivot window and starve `GetStorageRanges`
-    /// bulk work (P1-6).
-    const MID_BULK_HEAL_MAX_SECONDS: u64 = 60;
     let mid_bulk_deadline = calculate_staleness_timestamp(pivot_header.timestamp)
-        .min(current_unix_time().saturating_add(MID_BULK_HEAL_MAX_SECONDS));
+        .min(current_unix_time().saturating_add(max_seconds));
     let heal_res = heal_flat_storage(
         pivot_header.state_root,
         staging,
@@ -3656,7 +3676,17 @@ async fn run_mid_bulk_healing_flush(
         escalated_on_current_pivot,
     );
     // P2-4: Recheck pivot freshness after refill/spill disk work before returning.
-    Ok((drained, went_stale || block_is_stale(pivot_header)))
+    let stale_after = went_stale || block_is_stale(pivot_header);
+    info!(
+        reason,
+        before_healed,
+        after_healed = storage_accounts.healed_accounts.len(),
+        drained,
+        went_stale = stale_after,
+        elapsed_ms = u64::try_from(flush_t0.elapsed().as_millis()).unwrap_or(u64::MAX),
+        "Finished bounded mid-bulk storage healing drain"
+    );
+    Ok((drained, stale_after))
 }
 
 /// Direct EthrexDB Snap/1 sync pipeline:
@@ -4107,11 +4137,16 @@ async fn snap1_ethrexdb_direct_sync(
     let mut pivot_refreshed = !single_pivot;
     let mut roots_fresh_for_current_pivot = single_pivot;
     let mut last_round_pivot_went_stale = false;
+    let mut proactive_refresh_attempted = false;
+    let mut pivot_rotated_in_cycle = false;
+    let mut pending_post_rotation_delta_unblock = false;
+    let mut v6_stream: Option<Box<StreamingV6BulkCoordinator>> = None;
     while !disk_cursor.is_exhausted() || !storage_accounts.accounts_with_storage_root.is_empty() {
         let is_stale = block_is_stale(pivot_header) || last_round_pivot_went_stale;
         let proactive_entry_refresh = !is_stale
             && history.is_none()
-            && storage_attempts == 0
+            && !proactive_refresh_attempted
+            && !pivot_rotated_in_cycle
             && pivot_needs_proactive_storage_refresh(pivot_header, current_unix_time());
         if is_stale {
             if let Err(err) = await_pending_history_ready(
@@ -4167,9 +4202,13 @@ async fn snap1_ethrexdb_direct_sync(
                 Ok(new_pivot) => {
                     if new_pivot.state_root != pivot_header.state_root {
                         escalated_on_current_pivot.clear();
+                        if let Some(old_stream) = v6_stream.take() {
+                            (*old_stream).abort_async().await;
+                        }
                     }
                     *pivot_header = new_pivot;
                     pivot_refreshed = true;
+                    pivot_rotated_in_cycle = true;
                     roots_fresh_for_current_pivot = false;
                     // P2-1: Clear the previous pivot's stale-round latch immediately after
                     // installing the new pivot so a subsequent bounded recovery flush does not
@@ -4182,6 +4221,25 @@ async fn snap1_ethrexdb_direct_sync(
                 }
             }
         } else if proactive_entry_refresh {
+            proactive_refresh_attempted = true;
+            // Commit the first durable manifest before attempting a fallible proactive pivot
+            // refresh so a refresh failure can never discard staged accounts and storage (P1-1).
+            if !manifest_saved {
+                if let Err(err) = save_flat_staging_progress(
+                    &staging,
+                    datadir,
+                    genesis_hash,
+                    pivot_header,
+                    &mut storage_accounts,
+                    true,
+                )
+                .await
+                {
+                    let _ = bg_codes.cancel_and_drain().await;
+                    return Err(err);
+                }
+                manifest_saved = true;
+            }
             match try_proactive_pre_storage_pivot_refresh(
                 pivot_header,
                 peers,
@@ -4194,7 +4252,11 @@ async fn snap1_ethrexdb_direct_sync(
             {
                 Ok(true) => {
                     escalated_on_current_pivot.clear();
+                    if let Some(old_stream) = v6_stream.take() {
+                        (*old_stream).abort_async().await;
+                    }
                     pivot_refreshed = true;
+                    pivot_rotated_in_cycle = true;
                     roots_fresh_for_current_pivot = false;
                 }
                 Ok(false) => {}
@@ -4520,13 +4582,25 @@ async fn snap1_ethrexdb_direct_sync(
                         "storage roots spill I/O error during reconcile: {err}"
                     )));
                 }
+                let post_rotation_delta_unblock = should_flush_post_rotation_delta_heal(
+                    skip_pre_bulk_recovery_once,
+                    disk_cursor.is_exhausted(),
+                    deferred_delta_heal,
+                    storage_accounts.has_pending_healed_accounts(),
+                    pivot_header,
+                    current_unix_time(),
+                );
                 if !skip_pre_bulk_recovery_once
-                    && (storage_accounts.healed_accounts.len()
-                        >= crate::sync::storage_ingest::MAX_BULK_HEALED_CAP
+                    && (post_rotation_delta_unblock
+                        || storage_accounts.healed_accounts.len()
+                            >= crate::sync::storage_ingest::MAX_BULK_HEALED_CAP
                         || storage_accounts.post_heal_deferred_count
                             >= crate::sync::storage_ingest::MAX_POST_HEAL_DEFERRED_ACCOUNTS)
                 {
                     pending_mid_bulk_healing_flush = true;
+                    if post_rotation_delta_unblock {
+                        pending_post_rotation_delta_unblock = true;
+                    }
                 }
                 info!(
                     pivot = pivot_header.number,
@@ -4594,11 +4668,20 @@ async fn snap1_ethrexdb_direct_sync(
             if !block_is_stale(pivot_header) {
                 skip_pre_bulk_recovery_once = false;
                 pending_mid_bulk_healing_flush = false;
+                pending_post_rotation_delta_unblock = false;
             }
         } else if pending_mid_bulk_healing_flush
             && storage_accounts.has_pending_healed_accounts()
             && !block_is_stale(pivot_header)
         {
+            let (flush_max_secs, flush_reason) = if pending_post_rotation_delta_unblock {
+                (
+                    POST_ROTATION_DELTA_UNBLOCK_MAX_SECONDS,
+                    "post_rotation_delta_unblock",
+                )
+            } else {
+                (MID_BULK_HEAL_MAX_SECONDS, "recovery_set_saturated")
+            };
             match run_mid_bulk_healing_flush(
                 pivot_header,
                 &staging,
@@ -4611,6 +4694,8 @@ async fn snap1_ethrexdb_direct_sync(
                 peers,
                 &mut global_storage_leafs_healed,
                 &mut heal_timings,
+                flush_max_secs,
+                flush_reason,
             )
             .await
             {
@@ -4622,10 +4707,11 @@ async fn snap1_ethrexdb_direct_sync(
                         skip_pre_bulk_recovery_once = true;
                     }
                     // P1-6: Always yield back to the bulk feeder after spending up to
-                    // `MID_BULK_HEAL_MAX_SECONDS` on a fresh pivot so broken trie-node peers can
+                    // `flush_max_secs` on a fresh pivot so broken trie-node peers can
                     // never monopolize successive pivot windows (re-arms automatically if bulk
                     // hits saturation again).
                     pending_mid_bulk_healing_flush = false;
+                    pending_post_rotation_delta_unblock = false;
                 }
                 Err(err) => {
                     let _ = bg_codes.cancel_and_drain().await;
@@ -4697,6 +4783,63 @@ async fn snap1_ethrexdb_direct_sync(
         } else {
             CleanEmptyScope::None
         };
+        let defer_v6_for_proactive_refresh = history.is_some()
+            && !proactive_refresh_attempted
+            && !pivot_rotated_in_cycle
+            && pivot_needs_proactive_storage_refresh(pivot_header, current_unix_time());
+        if roots_fresh_for_current_pivot
+            && !block_is_stale(pivot_header)
+            && !defer_v6_for_proactive_refresh
+        {
+            if v6_stream
+                .as_ref()
+                .is_some_and(|s| s.pivot_state_root() != pivot_header.state_root)
+                && let Some(old_stream) = v6_stream.take()
+            {
+                (*old_stream).abort_async().await;
+            }
+            if let Some(stream) = v6_stream.as_mut() {
+                if !stream.is_background_active() {
+                    let resume_guard = Arc::new(snap_cycle_barrier(datadir).read_owned().await);
+                    if let Err(err) = stream.resume_bg_workers_async(resume_guard).await {
+                        let _ = bg_codes.cancel_and_drain().await;
+                        return Err(err);
+                    }
+                }
+            } else {
+                let open_store = store.clone();
+                let open_staging = staging.clone();
+                let open_root = pivot_header.state_root;
+                let open_guard = Arc::new(snap_cycle_barrier(datadir).read_owned().await);
+                match tokio::task::spawn_blocking(move || {
+                    StreamingV6BulkCoordinator::try_open(
+                        open_store,
+                        open_staging,
+                        open_root,
+                        open_guard,
+                    )
+                })
+                .await
+                {
+                    Ok(Ok(Some(coord))) => {
+                        v6_stream = Some(Box::new(coord));
+                    }
+                    Ok(Ok(None)) => {}
+                    Ok(Err(err)) => {
+                        warn!(
+                            error = %err,
+                            "Failed to open overlapped EthrexDB v6 bulk session; will use final parallel burst"
+                        );
+                    }
+                    Err(join_err) => {
+                        warn!(
+                            error = %join_err,
+                            "Overlapped EthrexDB v6 bulk session open task failed; will use final parallel burst"
+                        );
+                    }
+                }
+            }
+        }
         let cursor_before = disk_cursor.position();
         match stream_storage_ranges_flat_with_cursor_and_history(
             peers,
@@ -4707,11 +4850,13 @@ async fn snap1_ethrexdb_direct_sync(
             deferral_mode,
             replace_existing,
             initial_clean_empty,
-            Some(PendingHistoryBridge::new(
-                &mut history,
-                block_sync_state,
-                &mut history_gate_tx,
-            )),
+            Some(
+                PendingHistoryBridge::new(&mut history, block_sync_state, &mut history_gate_tx)
+                    .with_break_on_ready_if_proactive(
+                        !proactive_refresh_attempted && !pivot_rotated_in_cycle,
+                    ),
+            ),
+            v6_stream.as_deref_mut(),
         )
         .await
         {
@@ -4772,6 +4917,8 @@ async fn snap1_ethrexdb_direct_sync(
                         peers,
                         &mut global_storage_leafs_healed,
                         &mut heal_timings,
+                        MID_BULK_HEAL_MAX_SECONDS,
+                        "recovery_set_saturated",
                     )
                     .await
                     {
@@ -4785,6 +4932,7 @@ async fn snap1_ethrexdb_direct_sync(
                             // recovery invocation so one saturation event never triggers two
                             // consecutive 60-second healing attempts back-to-back!
                             pending_mid_bulk_healing_flush = false;
+                            pending_post_rotation_delta_unblock = false;
                         }
                         Err(err) => {
                             let _ = bg_codes.cancel_and_drain().await;
@@ -4792,14 +4940,19 @@ async fn snap1_ethrexdb_direct_sync(
                         }
                     }
                 }
+                if round_stats.history_ready_for_proactive_refresh {
+                    storage_attempts = storage_attempts.saturating_sub(1);
+                }
                 let cursor_advanced = disk_cursor.position() != cursor_before;
                 // P1-2: Count durable work (slots, completed/reused accounts, disk cursor
-                // advancement, or recovery-flush drain) as progress — NEVER repeated deferrals!
+                // advancement, recovery-flush drain, or planned proactive history-ready break)
+                // as progress — NEVER repeated deferrals!
                 let made_progress = round_stats.slots_downloaded > 0
                     || round_stats.accounts_completed > 0
                     || round_stats.accounts_reused > 0
                     || cursor_advanced
-                    || flush_drained_healed;
+                    || flush_drained_healed
+                    || round_stats.history_ready_for_proactive_refresh;
                 if made_progress {
                     consecutive_no_progress_rounds = 0;
                 } else {
@@ -4974,6 +5127,9 @@ async fn snap1_ethrexdb_direct_sync(
                     Ok(new_pivot) => {
                         if new_pivot.state_root != pivot_header.state_root {
                             escalated_on_current_pivot.clear();
+                            if let Some(old_stream) = v6_stream.take() {
+                                (*old_stream).abort_async().await;
+                            }
                             // Clear per-pivot bulk exhaustion on pivot advance while retaining
                             // globally exhausted (`total_tries >= 8`) accounts so permanently
                             // unservable contracts do not loop forever across pivots.
@@ -5522,12 +5678,18 @@ async fn snap1_ethrexdb_direct_sync(
         warn!(error = %err, "Failed to clean up speculative code hash spill files (ignored; final reconciliation reads healed state)");
     }
 
-    let (reconciled, verified_codes) =
-        reconcile_required_flat_bytecodes(peers, store, &staging, diagnostics, bg_verified_codes)
-            .await?;
+    let reconciled_codes = Box::pin(reconcile_required_flat_bytecodes(
+        peers,
+        store,
+        &staging,
+        diagnostics,
+        bg_verified_codes,
+    ))
+    .await?;
     debug!(
         speculative = spec_codes,
-        reconciled, "Reconciled exact required bytecodes for final healed flat state"
+        reconciled = reconciled_codes.reconciled(),
+        "Reconciled exact required bytecodes for final healed flat state"
     );
     prepare_pivot_body_and_flush(peers, store, pivot_header, Some(target)).await?;
 
@@ -5565,6 +5727,9 @@ async fn snap1_ethrexdb_direct_sync(
     )
     .await?
     else {
+        if let Some(old_stream) = v6_stream.take() {
+            (*old_stream).abort_async().await;
+        }
         return Ok(false);
     };
 
@@ -5574,17 +5739,25 @@ async fn snap1_ethrexdb_direct_sync(
     let pivot_number = pivot_header.number;
     let pivot_hash = pivot_header.hash();
     let pivot_state_root = pivot_header.state_root;
+    let active_v6_stream = v6_stream.take();
     let ingest_guard = snap_cycle_barrier(datadir).read_owned().await;
     let stage_res = {
         let _rebuild_timer = SNAP_TELEMETRY.time_rebuild();
         tokio::task::spawn_blocking(move || {
             let _guard = ingest_guard;
-            staging_ingest.stage_into_ethrexdb_v6_with_verified_codes(
-                &target_store,
+            let coordinator = match active_v6_stream {
+                Some(stream) => *stream,
+                None => StreamingV6BulkCoordinator::open_burst_only(
+                    target_store,
+                    staging_ingest,
+                    pivot_state_root,
+                )?,
+            };
+            coordinator.finish(
                 pivot_number,
                 pivot_hash,
                 pivot_state_root,
-                Some(verified_codes),
+                Some(reconciled_codes),
             )
         })
         .await?
@@ -5742,10 +5915,13 @@ async fn reconcile_required_flat_bytecodes(
     staging: &Arc<SnapFlatStaging>,
     diagnostics: &Arc<tokio::sync::RwLock<super::SyncDiagnostics>>,
     verified_codes: Arc<VerifiedCodeSet>,
-) -> Result<(u64, Arc<VerifiedCodeSet>), SyncError> {
+) -> Result<ReconciledFlatBytecodes, SyncError> {
+    use sha2::{Digest, Sha256};
+
     const RECONCILE_SCAN_CHUNK: usize = 2_048;
     const LOCAL_PRESENT_CACHE_CAP: usize = 16_384;
     const MAX_CODE_SCAN_PARALLELISM: usize = 8;
+    let gens_before = staging.all_byte_shard_gens();
     let staging_codes = staging.clone();
     let store_codes = store.clone();
     let verified_codes_scan = Arc::clone(&verified_codes);
@@ -5762,79 +5938,115 @@ async fn reconcile_required_flat_bytecodes(
     let _cancel_scan_guard = CancelScanOnDrop(Arc::clone(&cancel_scan));
     let cancel_worker = Arc::clone(&cancel_scan);
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<H256>>(16);
-    let scan_handle = tokio::task::spawn_blocking(move || -> Result<(), SyncError> {
+    let scan_handle = tokio::task::spawn_blocking(move || -> Result<Box<[[u8; 32]]>, SyncError> {
         let _guard = scan_guard;
         staging_codes.flush_all_overlays()?;
-        // Cap parallel scanner shards at 4 so channel backpressure can never monopolize the
-        // global Rayon worker pool while still saturating NVMe reads.
+        type ShardCodeCommitments = [[u8; 32]; 16];
+        let mut commitments =
+            vec![[0u8; 32]; crate::sync::flat_staging::V6_SHARD_COUNT].into_boxed_slice();
         let shard_concurrency =
             compute_storage_prep_concurrency(&staging_codes).clamp(1, MAX_CODE_SCAN_PARALLELISM);
         let shards: Vec<usize> = (0..SHARD_COUNT).collect();
         for shard_chunk in shards.chunks(shard_concurrency) {
             if cancel_worker.load(Ordering::Acquire) {
-                return Ok(());
+                return Ok(commitments);
             }
-            let results: Vec<Result<(), SyncError>> = shard_chunk
+            let results: Vec<Result<(usize, ShardCodeCommitments), SyncError>> = shard_chunk
                 .into_par_iter()
-                .map(|&shard| -> Result<(), SyncError> {
-                    let mut batch = Vec::with_capacity(RECONCILE_SCAN_CHUNK);
-                    let mut batch_seen = rustc_hash::FxHashSet::with_capacity_and_hasher(
-                        RECONCILE_SCAN_CHUNK,
-                        Default::default(),
-                    );
-                    let mut local_present = rustc_hash::FxHashSet::default();
-                    for (scanned, entry) in staging_codes.iter_account_shard_all(shard)?.enumerate()
-                    {
-                        if scanned.is_multiple_of(4_096) && cancel_worker.load(Ordering::Acquire) {
-                            return Ok(());
-                        }
-                        let (_, acct) = entry?;
-                        if acct.code_hash == *EMPTY_KECCAK_HASH
-                            || local_present.contains(&acct.code_hash)
-                            || batch_seen.contains(&acct.code_hash)
+                .map(
+                    |&shard| -> Result<(usize, ShardCodeCommitments), SyncError> {
+                        let mut sub_hashers: [Sha256; 16] = std::array::from_fn(|_| Sha256::new());
+                        let mut batch = Vec::with_capacity(RECONCILE_SCAN_CHUNK);
+                        let mut batch_seen = rustc_hash::FxHashSet::with_capacity_and_hasher(
+                            RECONCILE_SCAN_CHUNK,
+                            Default::default(),
+                        );
+                        let mut local_present = rustc_hash::FxHashSet::default();
+                        for (scanned, entry) in
+                            staging_codes.iter_account_shard_all(shard)?.enumerate()
                         {
-                            continue;
-                        }
-                        if verified_codes_scan.contains(&acct.code_hash) {
-                            if local_present.len() < LOCAL_PRESENT_CACHE_CAP {
-                                local_present.insert(acct.code_hash);
+                            if scanned.is_multiple_of(4_096)
+                                && cancel_worker.load(Ordering::Acquire)
+                            {
+                                return Ok((shard, [[0u8; 32]; 16]));
                             }
-                            continue;
-                        }
-                        if store_codes.verify_account_code_integrity(acct.code_hash)? {
-                            verified_codes_scan.insert(acct.code_hash);
-                            if local_present.len() < LOCAL_PRESENT_CACHE_CAP {
-                                local_present.insert(acct.code_hash);
+                            let (acct_hash, acct) = entry?;
+                            if acct.code_hash == *EMPTY_KECCAK_HASH {
+                                continue;
                             }
-                            continue;
-                        }
-                        // P1-4: Only insert missing code hashes into `batch_seen` so its size is
-                        // strictly bounded by `RECONCILE_SCAN_CHUNK`.
-                        batch_seen.insert(acct.code_hash);
-                        batch.push(acct.code_hash);
-                        if batch.len() >= RECONCILE_SCAN_CHUNK {
-                            let to_send = std::mem::replace(
-                                &mut batch,
-                                Vec::with_capacity(RECONCILE_SCAN_CHUNK),
-                            );
-                            batch_seen.clear();
-                            if tx.blocking_send(to_send).is_err() {
-                                cancel_worker.store(true, Ordering::Release);
-                                return Ok(());
+                            // P1-5: Hash every non-empty `(acct_hash, code_hash)` pair in ascending
+                            // key order BEFORE duplicate-skip filtering so the per-byte-shard
+                            // commitment matches `SnapStagingShardedSource` bit-for-bit.
+                            let sub_idx = usize::from(acct_hash.0[0] & 0x0f);
+                            if let Some(hasher) = sub_hashers.get_mut(sub_idx) {
+                                crate::sync::flat_staging::update_shard_code_commitment(
+                                    hasher,
+                                    acct_hash,
+                                    acct.code_hash,
+                                );
+                            }
+                            if local_present.contains(&acct.code_hash)
+                                || batch_seen.contains(&acct.code_hash)
+                            {
+                                continue;
+                            }
+                            if verified_codes_scan.contains(&acct.code_hash) {
+                                if local_present.len() < LOCAL_PRESENT_CACHE_CAP {
+                                    local_present.insert(acct.code_hash);
+                                }
+                                continue;
+                            }
+                            if store_codes
+                                .verify_account_code_integrity(acct.code_hash)
+                                .map_err(|err| {
+                                    SyncError::FileSystem(format!(
+                                        "bytecode integrity read failed for {:x} during reconciliation: {err}",
+                                        acct.code_hash
+                                    ))
+                                })?
+                            {
+                                verified_codes_scan.insert(acct.code_hash);
+                                if local_present.len() < LOCAL_PRESENT_CACHE_CAP {
+                                    local_present.insert(acct.code_hash);
+                                }
+                                continue;
+                            }
+                            // P1-4: Only insert missing code hashes into `batch_seen` so its size is
+                            // strictly bounded by `RECONCILE_SCAN_CHUNK`.
+                            batch_seen.insert(acct.code_hash);
+                            batch.push(acct.code_hash);
+                            if batch.len() >= RECONCILE_SCAN_CHUNK {
+                                let to_send = std::mem::replace(
+                                    &mut batch,
+                                    Vec::with_capacity(RECONCILE_SCAN_CHUNK),
+                                );
+                                batch_seen.clear();
+                                if tx.blocking_send(to_send).is_err() {
+                                    cancel_worker.store(true, Ordering::Release);
+                                    return Ok((shard, [[0u8; 32]; 16]));
+                                }
                             }
                         }
-                    }
-                    if !batch.is_empty() && !cancel_worker.load(Ordering::Acquire) {
-                        let _ = tx.blocking_send(batch);
-                    }
-                    Ok(())
-                })
+                        if !batch.is_empty() && !cancel_worker.load(Ordering::Acquire) {
+                            let _ = tx.blocking_send(batch);
+                        }
+                        let digests: ShardCodeCommitments =
+                            sub_hashers.map(|hasher| hasher.finalize().into());
+                        Ok((shard, digests))
+                    },
+                )
                 .collect();
             for res in results {
-                res?;
+                let (shard, digests) = res?;
+                let base = shard.saturating_mul(16);
+                for (off, digest) in digests.into_iter().enumerate() {
+                    if let Some(slot) = commitments.get_mut(base.saturating_add(off)) {
+                        *slot = digest;
+                    }
+                }
             }
         }
-        Ok(())
+        Ok(commitments)
     });
 
     let first_batch = rx.recv().await;
@@ -5864,9 +6076,23 @@ async fn reconcile_required_flat_bytecodes(
     } else {
         0
     };
-    scan_handle.await??;
+    let code_commitments = scan_handle.await??;
+
+    // Note: Once reconciliation finishes, `ethrexdb.code` is immutable and the mandatory uncached
+    // on-disk `CodeSlab::scrub_all()` runs unconditionally inside `StreamingV6BulkCoordinator::finish`
+    // concurrently with the final shard burst (or directly when zero burst shards remain) and joins
+    // fail-closed right before `finish_inline_merkle_v2_sharded_bulk_session`.
+    let gens_after = staging.all_byte_shard_gens();
+    let verified_gens = (gens_before == gens_after).then_some(gens_before);
     *METRICS.bytecode_download_end_time.lock().await = Some(SystemTime::now());
-    Ok((total_reconciled, verified_codes))
+    Ok(ReconciledFlatBytecodes::from_verified_reconciliation(
+        total_reconciled,
+        verified_codes,
+        staging.instance_id(),
+        store.backend_instance_token(),
+        code_commitments,
+        verified_gens,
+    ))
 }
 
 /// P0-3 + P1-7: Stream missing required bytecodes directly from the final healed trie in `store`
@@ -8699,16 +8925,47 @@ fn can_start_storage_download(single_pivot: bool, pivot: &BlockHeader) -> bool {
 /// retention window, avoiding immediate mass-stale cohort resets and extra pivot cycles.
 const PROACTIVE_STORAGE_PIVOT_MAX_AGE_SECS: u64 = 420;
 
-fn pivot_needs_proactive_storage_refresh(pivot_header: &BlockHeader, now: u64) -> bool {
+pub(crate) fn pivot_needs_proactive_storage_refresh(pivot_header: &BlockHeader, now: u64) -> bool {
     let half_window = staleness_window() / 2;
     let max_age = PROACTIVE_STORAGE_PIVOT_MAX_AGE_SECS.min(half_window);
     max_age > 0 && now.saturating_sub(pivot_header.timestamp) >= max_age
 }
 
+/// Minimum remaining seconds before pivot staleness required to run the optional bounded
+/// post-rotation `deferred_delta_heal` unblock flush (on Mainnet `staleness_window() = 1536s`,
+/// a freshly rotated pivot starts `~300s` old from `PIVOT_DISTANCE = 25` plus `~120s` state
+/// healing = `~420–450s` old, leaving `~1,100s` > `600s` remaining).
+const POST_ROTATION_DELTA_UNBLOCK_MIN_REMAINING_SECS: u64 = 600;
+
+/// Returns `true` when post-rotation flat state healing produced deferred delta-heal contracts on
+/// a freshly rotated pivot with ample remaining staleness headroom (`>= 600s` on Mainnet, or half
+/// the window on short test windows) while unscanned bulk storage shards remain on disk. Draining
+/// those contracts immediately (bounded by [`POST_ROTATION_DELTA_UNBLOCK_MAX_SECONDS`]) clears
+/// `healed_accounts` before opening `StreamingV6BulkCoordinator`, unblocking all 256 byte-shards
+/// for overlapped background builds instead of masking ~85% of shards until post-storage healing.
+fn should_flush_post_rotation_delta_heal(
+    skip_pre_bulk_recovery_once: bool,
+    disk_cursor_exhausted: bool,
+    deferred_delta_heal: usize,
+    has_pending_healed_accounts: bool,
+    pivot_header: &BlockHeader,
+    now: u64,
+) -> bool {
+    let window = staleness_window();
+    let min_remaining = POST_ROTATION_DELTA_UNBLOCK_MIN_REMAINING_SECS.min(window / 2);
+    let remaining = calculate_staleness_timestamp(pivot_header.timestamp).saturating_sub(now);
+    !skip_pre_bulk_recovery_once
+        && !disk_cursor_exhausted
+        && deferred_delta_heal > 0
+        && has_pending_healed_accounts
+        && !block_is_stale(pivot_header)
+        && remaining >= min_remaining
+}
+
 /// Short independent deadline for best-effort proactive pre-storage pivot discovery so a
 /// sluggish or unadvanced consensus head can never stall bulk storage download or expire the
-/// existing fresh pivot.
-const PROACTIVE_PIVOT_REFRESH_TIMEOUT: Duration = Duration::from_secs(20);
+/// existing fresh pivot, while allowing 2–3 normal 12s Mainnet slot-tick retries during commit.
+const PROACTIVE_PIVOT_REFRESH_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// Best-effort proactive pivot refresh before entering bulk storage download.
 /// Candidate discovery + header fetching runs under [`PROACTIVE_PIVOT_REFRESH_TIMEOUT`] with
@@ -8724,6 +8981,16 @@ async fn try_proactive_pre_storage_pivot_refresh(
     pending_storage_accounts: usize,
     reused_storage_accounts: u64,
 ) -> Result<bool, SyncError> {
+    // Bound best-effort discovery by remaining pivot freshness so a pivot near staleness never
+    // expires during proactive discovery and triggers a spurious sync-cycle retry instead of
+    // handing off cleanly to ordinary stale-pivot rotation.
+    let remaining_fresh_secs =
+        calculate_staleness_timestamp(pivot_header.timestamp).saturating_sub(current_unix_time());
+    if remaining_fresh_secs <= 5 {
+        return Ok(false);
+    }
+    let bounded_timeout = PROACTIVE_PIVOT_REFRESH_TIMEOUT
+        .min(Duration::from_secs(remaining_fresh_secs.saturating_sub(5)));
     try_proactive_pre_storage_pivot_refresh_with_timeout(
         pivot_header,
         peers,
@@ -8731,7 +8998,7 @@ async fn try_proactive_pre_storage_pivot_refresh(
         diagnostics,
         pending_storage_accounts,
         reused_storage_accounts,
-        PROACTIVE_PIVOT_REFRESH_TIMEOUT,
+        bounded_timeout,
     )
     .await
 }
@@ -10478,6 +10745,85 @@ mod block_sync_state_tests {
         assert!(!is_benign_proactive_refresh_error(
             &SyncError::PeerHandler(crate::peer_handler::PeerHandlerError::BlockHeaders),
             &stale_live
+        ));
+    }
+
+    #[test]
+    fn post_rotation_delta_unblock_policy_requires_fresh_pivot_and_remaining_cursor() {
+        let now = current_unix_time();
+        let window = staleness_window();
+        let fresh_pivot = BlockHeader {
+            timestamp: now.saturating_sub(30),
+            ..Default::default()
+        };
+        // A freshly rotated Mainnet pivot (`PIVOT_DISTANCE = 25` -> 300s + ~130s state heal =
+        // 430s old, leaving ~1106s >= 600s remaining) MUST still trigger the unblock flush.
+        let post_heal_rotated_pivot = BlockHeader {
+            timestamp: now.saturating_sub(450.min(window / 3)),
+            ..Default::default()
+        };
+        // A pivot with less than `min(600s, window / 2)` remaining must NOT trigger the flush.
+        let low_headroom_pivot = BlockHeader {
+            timestamp: now.saturating_sub(window.saturating_sub(
+                POST_ROTATION_DELTA_UNBLOCK_MIN_REMAINING_SECS.min(window / 2) / 2,
+            )),
+            ..Default::default()
+        };
+        assert!(should_flush_post_rotation_delta_heal(
+            false,
+            false,
+            1_200,
+            true,
+            &fresh_pivot,
+            now,
+        ));
+        assert!(should_flush_post_rotation_delta_heal(
+            false,
+            false,
+            2_394,
+            true,
+            &post_heal_rotated_pivot,
+            now,
+        ));
+        assert!(!should_flush_post_rotation_delta_heal(
+            true,
+            false,
+            1_200,
+            true,
+            &fresh_pivot,
+            now,
+        ));
+        assert!(!should_flush_post_rotation_delta_heal(
+            false,
+            true,
+            1_200,
+            true,
+            &fresh_pivot,
+            now,
+        ));
+        assert!(!should_flush_post_rotation_delta_heal(
+            false,
+            false,
+            0,
+            true,
+            &fresh_pivot,
+            now,
+        ));
+        assert!(!should_flush_post_rotation_delta_heal(
+            false,
+            false,
+            1_200,
+            false,
+            &fresh_pivot,
+            now,
+        ));
+        assert!(!should_flush_post_rotation_delta_heal(
+            false,
+            false,
+            1_200,
+            true,
+            &low_headroom_pivot,
+            now,
         ));
     }
 

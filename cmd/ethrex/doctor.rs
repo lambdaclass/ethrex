@@ -26,7 +26,8 @@ use crate::{
         compute_effective_datadir_with_genesis,
     },
     config::{
-        RuntimeConfig, default_rayon_threads, default_tokio_threads, resolve_rayon_thread_count,
+        DeprecatedEnvReport, RuntimeConfig, default_rayon_threads, default_tokio_threads,
+        inspect_deprecated_env_vars, resolve_rayon_thread_count,
         resolve_tokio_thread_count_override,
     },
     initializers::{
@@ -126,6 +127,7 @@ pub struct DoctorReport {
     pub cpu_memory: CpuMemorySnapshot,
     pub fd_limits: Option<FdLimits>,
     pub datadir: DatadirSnapshot,
+    pub deprecated_env_vars: DeprecatedEnvReport,
     pub checks: Vec<DoctorCheck>,
 }
 
@@ -202,7 +204,7 @@ pub fn run_doctor(inputs: DoctorInputs) -> eyre::Result<()> {
 
 /// Pure report collection separated from stdout/exit handling for deterministic unit testing.
 pub fn collect_doctor_report(inputs: &DoctorInputs) -> DoctorReport {
-    let mut checks = Vec::with_capacity(5);
+    let mut checks = Vec::with_capacity(6);
     let effective_opts = &inputs.effective_opts;
     let ethrexdb_cfg = &effective_opts.ethrexdb_config;
 
@@ -615,6 +617,12 @@ pub fn collect_doctor_report(inputs: &DoctorInputs) -> DoctorReport {
         };
     checks.push(datadir_check);
 
+    // 6. Deprecated `ETHREX_*` / `ETHREXDB_*` environment variable migration check (f) — strictly
+    // read-only, warning-only (never a hard error so existing scripts keep exit code 0).
+    let deprecated_env_vars = inspect_deprecated_env_vars();
+    let env_check = evaluate_deprecated_env_vars(&deprecated_env_vars);
+    checks.push(env_check);
+
     let hard_errors = checks
         .iter()
         .filter(|c| c.status == CheckStatus::Error)
@@ -631,7 +639,49 @@ pub fn collect_doctor_report(inputs: &DoctorInputs) -> DoctorReport {
         cpu_memory,
         fd_limits,
         datadir: datadir_snapshot,
+        deprecated_env_vars,
         checks,
+    }
+}
+
+fn evaluate_deprecated_env_vars(report: &DeprecatedEnvReport) -> DoctorCheck {
+    if report.active.is_empty() {
+        return DoctorCheck {
+            name: "env",
+            status: CheckStatus::Ok,
+            summary: "no deprecated ETHREX_* / ETHREXDB_* environment variables set".to_string(),
+            details: Vec::new(),
+        };
+    }
+
+    let details = report
+        .active
+        .iter()
+        .map(|entry| match (entry.toml_section, entry.toml_key) {
+            (Some(section), Some(key)) => {
+                format!("{} -> [{section}].{key} ({})", entry.env_var, entry.note)
+            }
+            _ => format!("{} -> {}", entry.env_var, entry.note),
+        })
+        .collect();
+
+    let summary = if report.migration_toml_snippet.is_some() {
+        format!(
+            "{} deprecated environment variable(s) set; migrate to ethrex.toml before v35.0.0",
+            report.active.len()
+        )
+    } else {
+        format!(
+            "{} deprecated legacy RocksDB environment variable(s) set (scheduled for Wave A removal)",
+            report.active.len()
+        )
+    };
+
+    DoctorCheck {
+        name: "env",
+        status: CheckStatus::Warn,
+        summary,
+        details,
     }
 }
 
@@ -1278,6 +1328,16 @@ pub fn format_human_report(report: &DoctorReport) -> String {
         for detail in &check.details {
             let _ = writeln!(out, "        - {detail}");
         }
+    }
+    if let Some(snippet) = &report.deprecated_env_vars.migration_toml_snippet {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "Suggested ethrex.toml migration snippet:");
+        let _ = writeln!(out, "----------------------------------------");
+        let _ = write!(out, "{snippet}");
+        if !snippet.ends_with('\n') {
+            let _ = writeln!(out);
+        }
+        let _ = writeln!(out, "----------------------------------------");
     }
     let overall = if report.hard_errors > 0 {
         "FAIL"
@@ -2085,5 +2145,99 @@ Max open files            1024                 1048576              files     \n
             !rep_rpc.healthy,
             "RPC port collision must be a hard error: {rep_rpc:?}"
         );
+    }
+
+    #[test]
+    fn doctor_reports_deprecated_env_vars_and_valid_migration_snippet_in_human_and_json() {
+        const CHILD_ENV: &str = "ETHREX_TEST_DOCTOR_DEPRECATED_ENV_CHILD";
+        const DATADIR_ENV: &str = "ETHREX_TEST_DOCTOR_DEPRECATED_DATADIR_CHILD";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let base = PathBuf::from(std::env::var_os(DATADIR_ENV).unwrap());
+            let (cli, runtime_config) = crate::cli::CLI::try_parse_from_with_config([
+                "ethrex",
+                "doctor",
+                "--datadir",
+                base.to_str().unwrap(),
+                "--json",
+            ])
+            .unwrap();
+            let Some(crate::cli::Subcommand::Doctor {
+                datadir,
+                json,
+                resolved_config,
+                ..
+            }) = cli.command
+            else {
+                panic!("expected Doctor subcommand");
+            };
+
+            let report = collect_doctor_report(&DoctorInputs {
+                effective_opts: cli.opts,
+                doctor_datadir: datadir,
+                config_status: resolved_config,
+                runtime_config,
+                json,
+            });
+            // Deprecated env vars are warnings ONLY (must NOT make `ethrex doctor` fail!):
+            assert!(
+                report.healthy,
+                "deprecated env vars must stay warning-only: {report:?}"
+            );
+            assert_eq!(report.hard_errors, 0);
+            assert!(report.warnings >= 1);
+
+            let env_check = report.checks.iter().find(|c| c.name == "env").unwrap();
+            assert_eq!(env_check.status, CheckStatus::Warn);
+            assert_eq!(report.deprecated_env_vars.active.len(), 3);
+
+            // Verify `--json` serialization contains both structured entries and valid TOML snippet:
+            let json_str = serde_json::to_string_pretty(&report).unwrap();
+            let parsed: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+            let active = parsed["deprecated_env_vars"]["active"].as_array().unwrap();
+            assert_eq!(active.len(), 3);
+            let snippet = parsed["deprecated_env_vars"]["migration_toml_snippet"]
+                .as_str()
+                .expect("expected migration_toml_snippet in JSON");
+            assert!(snippet.contains("[storage.ethrexdb]"));
+            assert!(snippet.contains("cache_bytes = 4294967296"));
+            assert!(snippet.contains("[storage.self_heal]"));
+            assert!(snippet.contains("auto_reset_on_mismatch = true"));
+
+            // Snippet emitted by `ethrex doctor` MUST parse cleanly as an `ethrex.toml`:
+            let cfg = crate::config::EthrexConfig::from_toml_str(snippet)
+                .unwrap_or_else(|e| panic!("doctor snippet must parse cleanly:\n{snippet}\n{e:#}"));
+            assert_eq!(cfg.storage.ethrexdb.cache_bytes, Some(4_294_967_296));
+            assert_eq!(cfg.storage.self_heal.auto_reset_on_mismatch, Some(true));
+
+            // Human output must also render the `[WARN ] env` check and copy-pasteable snippet:
+            let human = format_human_report(&report);
+            assert!(human.contains("[WARN ] env"));
+            assert!(human.contains("Suggested ethrex.toml migration snippet:"));
+            assert!(human.contains("cache_bytes = 4294967296"));
+            assert!(human.contains("auto_reset_on_mismatch = true"));
+            assert!(human.contains("ETHREX_ROCKSDB_STATISTICS"));
+            return;
+        }
+
+        let dir = TempDir::new().unwrap();
+        let eff = dir.path().join("mainnet");
+        std::fs::create_dir_all(&eff).unwrap();
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.arg("--exact")
+            .arg("doctor::tests::doctor_reports_deprecated_env_vars_and_valid_migration_snippet_in_human_and_json");
+        // Strip any ambient deprecated env vars inherited from the parent shell so the test stays
+        // strictly hermetic.
+        for spec in crate::config::DEPRECATED_ENV_VARS {
+            cmd.env_remove(spec.env_var);
+        }
+        let status = cmd
+            .env(CHILD_ENV, "1")
+            .env(DATADIR_ENV, dir.path())
+            .env("ETHREXDB_CACHE_BYTES", "4294967296")
+            .env("ETHREX_AUTO_RESET_ON_MISMATCH", "1")
+            .env("ETHREX_ROCKSDB_STATISTICS", "1")
+            .status()
+            .expect("spawn child test process");
+        assert!(status.success(), "child test failed with {status}");
     }
 }
