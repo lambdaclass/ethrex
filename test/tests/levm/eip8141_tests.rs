@@ -5494,7 +5494,8 @@ fn wrong_blob_version_byte_reports_the_blob_hash_rule() {
 }
 
 /// EIP-8141 §Fee budget: a `max_fee` below `max_gas` at the base fee is invalid
-/// before any frame executes, however large the priority fee per gas is.
+/// before any frame executes, however large the priority fee per gas is within its
+/// static bound of 2**128.
 #[test]
 fn max_fee_below_the_base_fee_requirement_is_rejected() {
     let mut tx = frame_tx_with_frames(vec![Frame {
@@ -5507,7 +5508,7 @@ fn max_fee_below_the_base_fee_requirement_is_rejected() {
         data: Bytes::new(),
     }]);
     tx.max_fee = U256::from(tx.max_gas() * HARNESS_BASE_FEE - 1);
-    tx.max_priority_fee_per_gas = U256::MAX;
+    tx.max_priority_fee_per_gas = U256::from(u128::MAX);
 
     let (result, _db) = run_frame_tx(&[], tx);
     assert!(

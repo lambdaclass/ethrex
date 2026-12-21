@@ -3355,7 +3355,7 @@ impl<'a> VM<'a> {
     /// EIP-8141 static validity, in the order the execution specs check it: the
     /// nonce bound (EIP-2681), the blob count (EIP-7594) and the blob hash version
     /// (EIP-4844) are reported as those rules, every other frame rule as a format
-    /// error, and the gas cap last, as the EIP-7825 rule.
+    /// error, and the gas caps last, as the EIP-7825 and EIP-8037 rules.
     fn validate_frame_tx_statically(
         frame_tx: &ethrex_common::types::FrameTransaction,
     ) -> Result<(), VMError> {
@@ -3392,9 +3392,17 @@ impl<'a> VM<'a> {
             let tx_hash = frame_tx
                 .compute_tx_hash()
                 .map_err(|err| TxValidationError::InvalidFrameTransactionFormat(err.to_string()))?;
+            // The gas the exceeded cap measures: the execution side when it is over
+            // TX_MAX_GAS_LIMIT, `max_gas` otherwise.
+            let execution_gas = frame_tx.execution_reservation();
+            let tx_gas_limit = if execution_gas > ethrex_common::types::FRAME_TX_MAX_GAS_LIMIT {
+                execution_gas
+            } else {
+                frame_tx.max_gas()
+            };
             return Err(TxValidationError::TxMaxGasLimitExceeded {
                 tx_hash,
-                tx_gas_limit: frame_tx.execution_reservation(),
+                tx_gas_limit,
             }
             .into());
         }

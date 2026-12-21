@@ -3944,10 +3944,9 @@ pub struct FrameTransaction {
     pub sender: Address,
     pub frames: Vec<Frame>,
     /// EIP-8141 `fees.max_fee`: one budget, in wei, for all of the transaction's
-    /// execution, state and blob gas. The fee fields are bounded at 2**256, not
-    /// 2**64: a frame transaction may legitimately name a fee no balance could
-    /// pay, and a node still has to decode it to reject it for the balance rather
-    /// than for the field width.
+    /// execution, state and blob gas. The fee fields decode as 256-bit integers, so
+    /// that a value of 2**128 or more is rejected by the static constraints, which
+    /// bound both below 2**128, rather than by the decoder.
     #[rkyv(with=crate::rkyv_utils::U256Wrapper)]
     pub max_fee: U256,
     #[rkyv(with=crate::rkyv_utils::U256Wrapper)]
@@ -4003,6 +4002,9 @@ pub const PROOF_FLOOR_GAS_PER_BYTE: u64 = 48;
 /// dimension, its intrinsic cost plus the frames' execution budgets, and on its
 /// calldata floor.
 pub const FRAME_TX_MAX_GAS_LIMIT: u64 = 1 << 24;
+/// EIP-8037 `TX_MAX_TOTAL_GAS_LIMIT`: the cap on a frame transaction's `max_gas`,
+/// its execution dimension plus the frames' state budgets.
+pub const FRAME_TX_MAX_TOTAL_GAS_LIMIT: u64 = crate::constants::TX_MAX_TOTAL_GAS_LIMIT_AMSTERDAM;
 /// EIP-8141 `ATOMIC_BATCH_FLAG` (bit 2 of `flags`): the frame is in a batch with
 /// the frame that follows it. Valid on DEFAULT and SENDER frames.
 pub const ATOMIC_BATCH_FLAG: u8 = 0x04;
@@ -4575,30 +4577,46 @@ impl FrameTransaction {
     }
 
     /// Validate the static constraints of EIP-8141, the checks that need no
-    /// state: the reserved nonce keys, the nonce bound, the blob hashes, the frame
-    /// count, each frame's mode, flags, value and gas budgets, the proof and
-    /// expiry verifier frames ([`Self::validate_frame_structure`]), and then the
-    /// EIP-7825 cap on the execution dimension ([`Self::validate_gas_cap`]).
-    /// Returns an error string if the transaction is invalid.
+    /// state: the reserved nonce keys, the nonce and fee bounds, the blob hashes,
+    /// the frame count, each frame's mode, flags and value, the proof and expiry
+    /// verifier frames ([`Self::validate_frame_structure`]), and then the two
+    /// transaction gas caps ([`Self::validate_gas_cap`]). Returns an error string
+    /// if the transaction is invalid.
     pub fn validate_static_constraints(&self) -> Result<(), String> {
         self.validate_frame_structure()?;
         self.validate_gas_cap()
     }
 
-    /// EIP-7825 bounds the execution dimension alone: the intrinsic cost plus the
-    /// frames' execution budgets, with the calldata floor checked against the
-    /// same cap. State gas is bounded only by the block's capacity.
+    /// The transaction gas caps of EIP-8141 §Constraints. `max_execution_gas`, the
+    /// intrinsic cost plus the frames' execution budgets or the calldata floor if
+    /// that is higher, is at most EIP-7825's `TX_MAX_GAS_LIMIT`; `max_gas`, that
+    /// plus the frames' state budgets, is at most EIP-8037's
+    /// `TX_MAX_TOTAL_GAS_LIMIT`. Both are summed in 128 bits, so no budget, however
+    /// large, can wrap a sum back under its cap.
     pub fn validate_gas_cap(&self) -> Result<(), String> {
-        let execution_reservation = self.execution_reservation();
-        if execution_reservation > FRAME_TX_MAX_GAS_LIMIT {
+        let total = |budget: fn(&Frame) -> u64| {
+            self.frames.iter().fold(0u128, |acc, frame| {
+                acc.saturating_add(u128::from(budget(frame)))
+            })
+        };
+        let max_execution_gas = u128::from(self.intrinsic_gas())
+            .saturating_add(total(|frame| frame.gas_limit))
+            .max(u128::from(self.calldata_floor_total()));
+        if max_execution_gas > u128::from(FRAME_TX_MAX_GAS_LIMIT) {
             return Err(format!(
-                "execution gas {execution_reservation} exceeds TX_MAX_GAS_LIMIT ({FRAME_TX_MAX_GAS_LIMIT})"
+                "execution gas {max_execution_gas} exceeds TX_MAX_GAS_LIMIT ({FRAME_TX_MAX_GAS_LIMIT})"
+            ));
+        }
+        let max_gas = max_execution_gas.saturating_add(total(|frame| frame.state_gas_limit));
+        if max_gas > u128::from(FRAME_TX_MAX_TOTAL_GAS_LIMIT) {
+            return Err(format!(
+                "total gas {max_gas} exceeds TX_MAX_TOTAL_GAS_LIMIT ({FRAME_TX_MAX_TOTAL_GAS_LIMIT})"
             ));
         }
         Ok(())
     }
 
-    /// Every static constraint but the gas cap, in the order the execution specs
+    /// Every static constraint but the gas caps, in the order the execution specs
     /// check them.
     pub fn validate_frame_structure(&self) -> Result<(), String> {
         if !self.nonce_keys.is_empty() {
@@ -4606,6 +4624,14 @@ impl FrameTransaction {
         }
         if self.nonce == u64::MAX {
             return Err("nonce must be below 2**64 - 1".to_string());
+        }
+        // Both fee fields are below 2**128.
+        let fee_bound = U256::from(u128::MAX);
+        if self.max_fee > fee_bound {
+            return Err("max_fee must be below 2**128".to_string());
+        }
+        if self.max_priority_fee_per_gas > fee_bound {
+            return Err("max_priority_fee_per_gas must be below 2**128".to_string());
         }
         if self.blob_versioned_hashes.len() > FRAME_TX_MAX_BLOB_COUNT {
             return Err(format!(
@@ -4626,9 +4652,6 @@ impl FrameTransaction {
                 "Frame count must be between 1 and {FRAME_TX_MAX_FRAMES}"
             ));
         }
-        // Tracked as u128 so the running addition itself cannot overflow; the
-        // bound below rejects a total that does not fit in 64 bits.
-        let mut total_frame_gas: u128 = 0;
         let mut expiry_frame_count: usize = 0;
         for (i, frame) in self.frames.iter().enumerate() {
             if FrameMode::from_u8(frame.mode).is_none() {
@@ -4650,12 +4673,6 @@ impl FrameTransaction {
                     "Frame {i}: invalid flags for its mode (flags={:#04x})",
                     frame.flags
                 ));
-            }
-            total_frame_gas = total_frame_gas
-                .saturating_add(u128::from(frame.gas_limit))
-                .saturating_add(u128::from(frame.state_gas_limit));
-            if total_frame_gas > u128::from(u64::MAX) {
-                return Err(format!("Frame {i}: total frame gas overflows"));
             }
             // Only SENDER frames may carry a non-zero value.
             if frame.mode != FrameMode::Sender as u8 && !frame.value.is_zero() {
@@ -7995,9 +8012,8 @@ mod tests {
         }
     }
 
-    /// A transaction whose frames' state budgets add up to `totals`, one frame per
-    /// entry. State gas is not capped per transaction, so only the 64-bit bound on
-    /// the frames' total gas applies to it.
+    /// A transaction with one frame per entry of `limits`, each with that state
+    /// budget and no execution budget.
     fn make_frame_tx_with_state_gas_limits(limits: Vec<u64>) -> FrameTransaction {
         let mut tx = make_frame_tx_with_gas_limits(vec![0; limits.len()]);
         for (frame, limit) in tx.frames.iter_mut().zip(limits) {
@@ -8006,24 +8022,127 @@ mod tests {
         tx
     }
 
-    #[test]
-    fn total_frame_gas_above_u64_max_is_rejected() {
-        let half = u64::MAX / 2 + 1;
-        let tx = make_frame_tx_with_state_gas_limits(vec![half, half]);
-        let err = tx.validate_static_constraints().unwrap_err();
+    /// Set the state budget of the last frame of `tx` so that `max_gas` is
+    /// `TX_MAX_TOTAL_GAS_LIMIT + excess`. The budget's encoding is four bytes long
+    /// both before and after, so the calldata floor, which prices the encoded frame,
+    /// is the one the budget was computed against.
+    fn fill_state_budget_to_the_total_cap(tx: &mut FrameTransaction, excess: u64) {
+        let last = tx.frames.len() - 1;
+        tx.frames[last].state_gas_limit = u64::from(u32::MAX);
+        let others: u64 = tx.frames[..last].iter().map(|f| f.state_gas_limit).sum();
+        let budget = FRAME_TX_MAX_TOTAL_GAS_LIMIT - tx.execution_reservation() - others + excess;
         assert!(
-            err.contains("total frame gas overflows"),
+            budget >= 1 << 24 && budget <= u64::from(u32::MAX),
+            "a four-byte budget"
+        );
+        tx.frames[last].state_gas_limit = budget;
+    }
+
+    #[test]
+    fn max_gas_at_the_total_cap_is_accepted_and_one_above_is_rejected() {
+        // The execution side dominates: one frame's execution budget is far above the
+        // calldata floor.
+        let mut at_cap = make_frame_tx_with_gas_limits(vec![1_000_000]);
+        fill_state_budget_to_the_total_cap(&mut at_cap, 0);
+        assert!(at_cap.intrinsic_gas() + 1_000_000 > at_cap.calldata_floor_total());
+        assert_eq!(at_cap.max_gas(), u64::from(u32::MAX));
+        assert_eq!(at_cap.validate_static_constraints(), Ok(()));
+
+        let mut above = make_frame_tx_with_gas_limits(vec![1_000_000]);
+        fill_state_budget_to_the_total_cap(&mut above, 1);
+        assert_eq!(above.max_gas(), u64::from(u32::MAX) + 1);
+        let err = above.validate_static_constraints().unwrap_err();
+        assert!(
+            err.contains("TX_MAX_TOTAL_GAS_LIMIT"),
             "unexpected error: {err}"
         );
     }
 
     #[test]
-    fn total_frame_gas_equal_to_u64_max_is_accepted() {
-        let a = u64::MAX / 2;
-        let b = u64::MAX - a;
-        let tx = make_frame_tx_with_state_gas_limits(vec![a, b]);
-        tx.validate_static_constraints()
-            .expect("a total of exactly 2**64 - 1 is within the bound");
+    fn the_total_cap_counts_the_state_budgets_over_the_calldata_floor() {
+        // The calldata floor dominates: a frame with 10,000 bytes of data and no
+        // execution budget. `max_gas` is then the floor plus the state budgets, which
+        // the cap bounds as it bounds the execution side.
+        let data_frame = |state_gas_limit: u64| Frame {
+            mode: FrameMode::Sender as u8,
+            flags: 0,
+            target: Some(Address::from_low_u64_be(0x1234)),
+            gas_limit: 0,
+            state_gas_limit,
+            value: U256::zero(),
+            data: Bytes::from(vec![0u8; 10_000]),
+        };
+        let mut at_cap = make_frame_tx_with_gas_limits(vec![]);
+        at_cap.frames = vec![data_frame(0), data_frame(0)];
+        fill_state_budget_to_the_total_cap(&mut at_cap, 0);
+        assert!(at_cap.calldata_floor_total() > at_cap.intrinsic_gas());
+        assert_eq!(at_cap.max_gas(), u64::from(u32::MAX));
+        assert_eq!(at_cap.validate_static_constraints(), Ok(()));
+
+        let mut above = at_cap.clone();
+        above.frames[1].state_gas_limit += 1;
+        let err = above.validate_static_constraints().unwrap_err();
+        assert!(
+            err.contains("TX_MAX_TOTAL_GAS_LIMIT"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn state_budgets_cannot_wrap_the_total_gas_under_its_cap() {
+        // One budget of 2**64 - 1, two that sum past 2**64, and sixty-four of
+        // 2**64 - 1: every one is over the cap, however a 64-bit sum would wrap.
+        for limits in [
+            vec![u64::MAX],
+            vec![u64::MAX / 2 + 1, u64::MAX / 2 + 1],
+            vec![u64::MAX; FRAME_TX_MAX_FRAMES],
+            vec![u64::from(u32::MAX), u64::from(u32::MAX)],
+        ] {
+            let tx = make_frame_tx_with_state_gas_limits(limits.clone());
+            let err = tx.validate_static_constraints().unwrap_err();
+            assert!(
+                err.contains("TX_MAX_TOTAL_GAS_LIMIT"),
+                "{limits:?}: unexpected error: {err}"
+            );
+        }
+        assert_eq!(FRAME_TX_MAX_TOTAL_GAS_LIMIT, 4_294_967_295);
+    }
+
+    #[test]
+    fn fee_fields_below_two_to_the_128_are_accepted() {
+        let mut tx = make_frame_tx_with_gas_limits(vec![21_000]);
+        tx.max_fee = U256::from(u128::MAX);
+        tx.max_priority_fee_per_gas = U256::from(u128::MAX);
+        assert_eq!(tx.validate_static_constraints(), Ok(()));
+    }
+
+    #[test]
+    fn fee_fields_at_two_to_the_128_are_rejected() {
+        let at_bound = U256::from(u128::MAX) + U256::one();
+        let mut tx = make_frame_tx_with_gas_limits(vec![21_000]);
+        tx.max_fee = at_bound;
+        assert_eq!(
+            tx.validate_static_constraints(),
+            Err("max_fee must be below 2**128".to_string())
+        );
+        let mut tx = make_frame_tx_with_gas_limits(vec![21_000]);
+        tx.max_priority_fee_per_gas = at_bound;
+        assert_eq!(
+            tx.validate_static_constraints(),
+            Err("max_priority_fee_per_gas must be below 2**128".to_string())
+        );
+        let mut tx = make_frame_tx_with_gas_limits(vec![21_000]);
+        tx.max_fee = U256::MAX;
+        tx.max_priority_fee_per_gas = U256::MAX;
+        assert!(tx.validate_static_constraints().is_err());
+        // The fields still decode: the bound is a static constraint, not a width.
+        let encoded = Transaction::FrameTransaction(tx.clone()).encode_canonical_to_vec();
+        let Transaction::FrameTransaction(decoded) =
+            Transaction::decode_canonical(&encoded).unwrap()
+        else {
+            panic!("not a frame transaction");
+        };
+        assert_eq!(decoded.max_fee, U256::MAX);
     }
 
     #[test]
@@ -8150,21 +8269,22 @@ mod tests {
 
     #[test]
     fn validate_static_constraints_sums_both_gas_dimensions() {
-        // A state budget drives the total-gas overflow exactly as an execution
-        // budget does, so only a cross-dimension sum catches a total past 2**64 - 1
-        // that neither dimension reaches on its own.
+        // `max_gas` adds the execution side to the state budgets, so a total past
+        // TX_MAX_TOTAL_GAS_LIMIT that neither dimension reaches on its own is caught.
         let cross = frame_tx_with(vec![Frame {
             mode: FrameMode::Default as u8,
             flags: 0,
             target: None,
             gas_limit: 100_000,
-            state_gas_limit: u64::MAX - 50_000,
+            state_gas_limit: FRAME_TX_MAX_TOTAL_GAS_LIMIT - 50_000,
             value: U256::zero(),
             data: Bytes::new(),
         }]);
+        assert!(cross.execution_reservation() < FRAME_TX_MAX_GAS_LIMIT);
+        assert!(cross.total_frame_state_gas() < FRAME_TX_MAX_TOTAL_GAS_LIMIT);
         let err = cross.validate_static_constraints().unwrap_err();
         assert!(
-            err.contains("total frame gas overflows"),
+            err.contains("TX_MAX_TOTAL_GAS_LIMIT"),
             "unexpected error: {err}"
         );
     }
