@@ -7753,6 +7753,334 @@ mod set_delegate_tests {
     }
 }
 
+/// EIP-8141 `APPROVE` at a sender nonce of 2**64 - 1: a payment approval halts the
+/// call frame exceptionally, after the checks that revert, without any approval
+/// effect. Once the nonce is there no payer can be set, so no transaction that
+/// reaches it is valid and the halt shows only in the frame that attempts it; here
+/// `execute_frame` runs the frames one by one.
+#[cfg(test)]
+#[allow(clippy::indexing_slicing, clippy::expect_used, clippy::unwrap_used)]
+mod approve_nonce_ceiling_tests {
+    use super::*;
+    use crate::{EVMConfig, db::Database, errors::DatabaseError};
+    use ethrex_common::types::{
+        Account, AccountState, ChainConfig, CodeMetadata, FRAME_TX_SECP256K1_VERIFIER,
+        FrameTransaction, frame_tx_entry_point,
+    };
+    use std::sync::Arc;
+
+    struct EmptyDb;
+    impl Database for EmptyDb {
+        fn get_account_state(&self, _: Address) -> Result<AccountState, DatabaseError> {
+            Ok(Default::default())
+        }
+        fn get_storage_value(&self, _: Address, _: H256) -> Result<U256, DatabaseError> {
+            Ok(U256::zero())
+        }
+        fn get_block_hash(&self, _: u64) -> Result<H256, DatabaseError> {
+            Ok(H256::zero())
+        }
+        fn get_chain_config(&self) -> Result<ChainConfig, DatabaseError> {
+            Ok(ChainConfig::default())
+        }
+        fn get_account_code(&self, _: H256) -> Result<Code, DatabaseError> {
+            Ok(Default::default())
+        }
+        fn get_code_metadata(&self, _: H256) -> Result<CodeMetadata, DatabaseError> {
+            Ok(CodeMetadata { length: 0 })
+        }
+    }
+
+    const SENDER: Address = Address::repeat_byte(0x5E);
+    const SPONSOR: Address = Address::repeat_byte(0x5B);
+    const BUDGET: u64 = 200_000;
+    const RICH: u64 = 1_000_000_000_000_000_000;
+
+    fn frame(mode: FrameMode, flags: u8, target: Option<Address>, data: &[u8]) -> Frame {
+        Frame {
+            mode: u8::from(mode),
+            flags,
+            target,
+            gas_limit: BUDGET,
+            state_gas_limit: 1_000_000,
+            value: U256::zero(),
+            data: Bytes::copy_from_slice(data),
+        }
+    }
+
+    /// `APPROVE(0, 0, scope)`.
+    fn approve_code(scope: u8) -> Bytes {
+        Bytes::from(vec![0x60, scope, 0x60, 0x00, 0x60, 0x00, 0xAA])
+    }
+
+    /// A proof frame claiming the secp256k1 key of `signer` over the 32-byte
+    /// signature hash. Its proof is never checked here: only its claim is read.
+    fn claim_of(signer: Address) -> Frame {
+        let mut data = vec![32u8, 32];
+        data.extend_from_slice(H256::from(signer).as_bytes());
+        data.extend_from_slice(&[0u8; 32]);
+        data.extend_from_slice(&[0u8; 65]);
+        Frame {
+            gas_limit: 3_100,
+            state_gas_limit: 0,
+            ..frame(
+                FrameMode::Proof,
+                0,
+                Some(FRAME_TX_SECP256K1_VERIFIER),
+                &data,
+            )
+        }
+    }
+
+    struct Outcome {
+        /// `(success, gas_used.execution)` of every frame run.
+        frames: Vec<(bool, u64)>,
+        sender_nonce: u64,
+        sponsor_balance: U256,
+        payer: Option<Address>,
+        sender_approved: bool,
+    }
+
+    /// Run the frames of `[frames]` from `first` on, in order, on `accounts` of
+    /// `(address, code, nonce, balance)`, with execution already approved when
+    /// `sender_approved`.
+    fn run_frames(
+        accounts: &[(Address, Bytes, u64, U256)],
+        frames: Vec<Frame>,
+        first: usize,
+        sender_approved: bool,
+    ) -> Outcome {
+        let tx = FrameTransaction {
+            chain_id: 1,
+            nonce_keys: Vec::new(),
+            nonce: 0,
+            sender: SENDER,
+            frames,
+            max_fee: U256::from(RICH),
+            max_priority_fee_per_gas: U256::one(),
+            blob_versioned_hashes: Vec::new(),
+            inner_hash: Default::default(),
+            cached_canonical: Default::default(),
+        };
+        let mut cache = FxHashMap::default();
+        for (address, code, nonce, balance) in accounts {
+            cache.insert(
+                *address,
+                Account::new(
+                    *balance,
+                    Code::from_bytecode(code.clone(), ethrex_crypto::native_crypto()),
+                    *nonce,
+                    FxHashMap::default(),
+                ),
+            );
+        }
+        let mut db = GeneralizedDatabase::new_with_account_state(Arc::new(EmptyDb), cache);
+        let env = Environment {
+            origin: SENDER,
+            gas_limit: tx.max_gas(),
+            block_gas_limit: 30_000_000,
+            config: EVMConfig::new(Fork::Hegota, EVMConfig::canonical_values(Fork::Hegota)),
+            chain_id: U256::one(),
+            ..Default::default()
+        };
+        let fee_budget = tx
+            .fee_budget(env.base_fee_per_gas, env.base_blob_fee_per_gas)
+            .expect("a fee budget");
+        let transaction = Transaction::FrameTransaction(tx.clone());
+        let (frames, payer, approved) = {
+            let mut vm = VM::new(
+                env,
+                &mut db,
+                &transaction,
+                LevmCallTracer::disabled(),
+                VMType::L1,
+                ethrex_crypto::native_crypto(),
+                None,
+            )
+            .expect("a VM");
+            vm.frame_tx_context = Some(FrameTxContext {
+                sender_approved,
+                payer_address: None,
+                frame_results: Vec::new(),
+                current_frame_index: 0,
+                outstanding_charge_owners: FxHashMap::default(),
+                journal: Vec::new(),
+                sig_hash_40: tx.compute_sig_hash_40().unwrap(),
+                tx: tx.clone(),
+                max_gas: tx.max_gas(),
+                fee_budget,
+            });
+            vm.state_gas_isolated = true;
+            let mut results = Vec::new();
+            for (index, frame) in tx.frames.iter().enumerate().skip(first) {
+                vm.frame_ctx_mut().unwrap().current_frame_index = index;
+                vm.state_gas_reservoir = frame.state_gas_limit;
+                let caller = if frame.execution_mode() == FrameMode::Sender {
+                    SENDER
+                } else {
+                    frame_tx_entry_point()
+                };
+                let (success, gas, _) = vm.execute_frame(frame, caller).expect("no internal error");
+                results.push((success, gas));
+            }
+            let ctx = vm.frame_tx_context.as_ref().unwrap();
+            (results, ctx.payer_address, ctx.sender_approved)
+        };
+        Outcome {
+            frames,
+            sender_nonce: db.get_account(SENDER).unwrap().info.nonce,
+            sponsor_balance: db.get_account(SPONSOR).unwrap().info.balance,
+            payer,
+            sender_approved: approved,
+        }
+    }
+
+    #[test]
+    fn a_payment_after_a_create_raises_the_nonce_to_the_ceiling_halts() {
+        // The sender approves execution on empty data and runs CREATE otherwise, which
+        // raises its nonce by one. The sponsor then approves payment.
+        let sender_code = Bytes::from(vec![
+            0x36, 0x15, 0x60, 0x0A, 0x57, // if CALLDATASIZE == 0 jump to approve
+            0x5F, 0x5F, 0x5F, 0xF0, 0x00, // CREATE(0, 0, 0); STOP
+            0x5B, 0x60, 0x02, 0x5F, 0x5F, 0xAA, // JUMPDEST; APPROVE(0, 0, 2)
+        ]);
+        let frames = || {
+            vec![
+                frame(FrameMode::Verify, 2, None, &[]),
+                frame(FrameMode::Sender, 0, None, &[0x01]),
+                frame(FrameMode::Verify, 1, Some(SPONSOR), &[]),
+            ]
+        };
+        let rich = U256::from(RICH);
+        let at = |nonce: u64| {
+            run_frames(
+                &[
+                    (SENDER, sender_code.clone(), nonce, rich),
+                    (SPONSOR, approve_code(1), 0, rich),
+                ],
+                frames(),
+                0,
+                false,
+            )
+        };
+        // From 2**64 - 2 the CREATE takes the nonce to the ceiling: the payment
+        // halts with the whole budget, and the payer, the escrow and the nonce stay.
+        let outcome = at(u64::MAX - 1);
+        assert!(outcome.frames[0].0 && outcome.frames[1].0);
+        assert_eq!(outcome.frames[2], (false, BUDGET));
+        assert_eq!(outcome.payer, None);
+        assert_eq!(outcome.sponsor_balance, rich);
+        assert_eq!(outcome.sender_nonce, u64::MAX);
+        // One lower, the payment goes through and takes the nonce to the ceiling.
+        let outcome = at(u64::MAX - 2);
+        assert!(outcome.frames[2].0);
+        assert_eq!(outcome.payer, Some(SPONSOR));
+        assert_eq!(outcome.sender_nonce, u64::MAX);
+        assert!(outcome.sponsor_balance < rich);
+    }
+
+    #[test]
+    fn both_payment_scopes_halt_at_the_ceiling_through_the_opcode_and_the_default_code() {
+        let rich = U256::from(RICH);
+        // `APPROVE_EXECUTION_AND_PAYMENT` through the opcode.
+        let outcome = run_frames(
+            &[(SENDER, approve_code(3), u64::MAX, rich)],
+            vec![frame(FrameMode::Verify, 3, None, &[])],
+            0,
+            false,
+        );
+        assert_eq!(outcome.frames, [(false, BUDGET)]);
+        assert_eq!((outcome.payer, outcome.sender_approved), (None, false));
+        assert_eq!(outcome.sender_nonce, u64::MAX);
+        // `APPROVE_PAYMENT` through the opcode, execution approved earlier.
+        let outcome = run_frames(
+            &[
+                (SENDER, Bytes::new(), u64::MAX, rich),
+                (SPONSOR, approve_code(1), 0, rich),
+            ],
+            vec![frame(FrameMode::Verify, 1, Some(SPONSOR), &[])],
+            0,
+            true,
+        );
+        assert_eq!(outcome.frames, [(false, BUDGET)]);
+        assert_eq!(outcome.payer, None);
+        assert_eq!(outcome.sponsor_balance, rich);
+        // `APPROVE_EXECUTION_AND_PAYMENT` through the default code of a sender
+        // without code, whose claim the transaction holds.
+        let outcome = run_frames(
+            &[(SENDER, Bytes::new(), u64::MAX, rich)],
+            vec![claim_of(SENDER), frame(FrameMode::Verify, 3, None, &[])],
+            1,
+            false,
+        );
+        assert_eq!(outcome.frames, [(false, BUDGET)]);
+        assert_eq!((outcome.payer, outcome.sender_approved), (None, false));
+        assert_eq!(outcome.sender_nonce, u64::MAX);
+        // `APPROVE_PAYMENT` through the default code of a sponsor without code.
+        let outcome = run_frames(
+            &[
+                (SENDER, Bytes::new(), u64::MAX, rich),
+                (SPONSOR, Bytes::new(), 0, rich),
+            ],
+            vec![
+                claim_of(SPONSOR),
+                frame(FrameMode::Verify, 1, Some(SPONSOR), &[]),
+            ],
+            1,
+            true,
+        );
+        assert_eq!(outcome.frames, [(false, BUDGET)]);
+        assert_eq!(outcome.payer, None);
+        assert_eq!(outcome.sponsor_balance, rich);
+    }
+
+    #[test]
+    fn approval_refusals_revert_before_the_nonce_ceiling_halts() {
+        let rich = U256::from(RICH);
+        // A payer that cannot cover the escrow reverts, keeping the unspent budget.
+        let outcome = run_frames(
+            &[
+                (SENDER, Bytes::new(), u64::MAX, rich),
+                (SPONSOR, approve_code(1), 0, U256::zero()),
+            ],
+            vec![frame(FrameMode::Verify, 1, Some(SPONSOR), &[])],
+            0,
+            true,
+        );
+        assert!(!outcome.frames[0].0 && outcome.frames[0].1 < BUDGET);
+        // So does a payment before execution is approved.
+        let outcome = run_frames(
+            &[
+                (SENDER, Bytes::new(), u64::MAX, rich),
+                (SPONSOR, approve_code(1), 0, rich),
+            ],
+            vec![frame(FrameMode::Verify, 1, Some(SPONSOR), &[])],
+            0,
+            false,
+        );
+        assert!(!outcome.frames[0].0 && outcome.frames[0].1 < BUDGET);
+        // And a second payment, once a payer is set: the first frame pays one
+        // nonce below the ceiling, the second finds both the payer set and the
+        // nonce at the ceiling, and reverts.
+        let outcome = run_frames(
+            &[
+                (SENDER, Bytes::new(), u64::MAX - 1, rich),
+                (SPONSOR, approve_code(1), 0, rich),
+            ],
+            vec![
+                frame(FrameMode::Verify, 1, Some(SPONSOR), &[]),
+                frame(FrameMode::Verify, 1, Some(SPONSOR), &[]),
+            ],
+            0,
+            true,
+        );
+        assert!(outcome.frames[0].0);
+        assert!(!outcome.frames[1].0 && outcome.frames[1].1 < BUDGET);
+        assert_eq!(outcome.payer, Some(SPONSOR));
+        assert_eq!(outcome.sender_nonce, u64::MAX);
+    }
+}
+
 /// Transaction-entry warmth kept out of the accessed set, the pooled `call_frames` buffer, and
 /// the warm/cold accounting of the CALL family.
 #[cfg(test)]

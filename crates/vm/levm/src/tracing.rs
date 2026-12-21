@@ -351,6 +351,7 @@ fn geth_error_string(err: &VMError) -> String {
             | SelfDelegateWithoutDelegation
             | SelfDelegateToZeroAddress
             | SelfDelegatePendingWithReturnedCode
+            | NonceOverflow
             | Precompile(_) => {
                 return err.to_string();
             }

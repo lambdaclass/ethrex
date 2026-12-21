@@ -558,7 +558,8 @@ fn halt_kind(halt: &ExceptionalHalt, target: Option<&Address>) -> HaltKind {
         | ExceptionalHalt::OutOfBounds
         | ExceptionalHalt::SelfDelegateWithoutDelegation
         | ExceptionalHalt::SelfDelegateToZeroAddress
-        | ExceptionalHalt::SelfDelegatePendingWithReturnedCode => named(),
+        | ExceptionalHalt::SelfDelegatePendingWithReturnedCode
+        | ExceptionalHalt::NonceOverflow => named(),
     }
 }
 

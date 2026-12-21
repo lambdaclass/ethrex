@@ -118,6 +118,10 @@ pub enum ExceptionalHalt {
     /// indicator is pending for the account it creates.
     #[error("Self Delegate Pending With Returned Code")]
     SelfDelegatePendingWithReturnedCode,
+    /// EIP-8141: a payment approval at a sender nonce of 2**64 - 1, which cannot be
+    /// incremented.
+    #[error("Nonce Overflow")]
+    NonceOverflow,
     #[error("Precompile execution error: {0}")]
     Precompile(#[from] PrecompileError),
 }

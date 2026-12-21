@@ -97,9 +97,11 @@ pub fn u256_to_offset(value: U256) -> Option<usize> {
 /// set, that execution is approved (by this scope or earlier), and that the
 /// resolved target covers the transaction's `max_cost`; it then increments the
 /// sender's nonce and collects `max_cost` from the target, which becomes the
-/// payer. When incrementing the nonce creates the sender account, the account
-/// creation is charged from the frame's state gas pool first, and a pool that
-/// cannot cover it is an exceptional halt with no approval effects.
+/// payer. A sender nonce of 2**64 - 1, which cannot be incremented, is an
+/// exceptional halt with no approval effects, checked after every refusal. When
+/// incrementing the nonce creates the sender account, the account creation is
+/// charged from the frame's state gas pool first, and a pool that cannot cover it
+/// is an exceptional halt with no approval effects.
 pub fn attempt_approval(vm: &mut VM<'_>, scope: u8) -> Result<bool, VMError> {
     let ctx = frame_context(vm)?;
     let frame = ctx
@@ -133,10 +135,11 @@ pub fn attempt_approval(vm: &mut VM<'_>, scope: u8) -> Result<bool, VMError> {
         }
         // The payment increments the sender's current nonce, which execution may
         // already have raised past the transaction's (a CREATE of the sender's own
-        // code). A nonce that cannot be incremented refuses the approval before
-        // any of its effects, rather than wrapping or failing midway.
+        // code). A nonce that cannot be incremented halts the call frame
+        // exceptionally before any of the approval's effects, rather than wrapping
+        // or failing midway.
         if vm.db.get_account(sender)?.info.nonce == u64::MAX {
-            return Ok(false);
+            return Err(ExceptionalHalt::NonceOverflow.into());
         }
         // EIP-8037 existence rule: incrementing the nonce of a sender that does not
         // exist creates it, which the frame's state gas pays for.

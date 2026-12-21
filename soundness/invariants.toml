@@ -146,7 +146,7 @@ diagnostic = "NON-002"
 [[invariant]]
 id = "NON-003"
 spec = "EIP-8141 §APPROVE"
-statement = "A payment approval at nonce 2^64 - 1 is refused before any of its effects, so the nonce never wraps."
+statement = "A payment approval at nonce 2^64 - 1 halts exceptionally before any of its effects, so the nonce never wraps and the transaction is invalid."
 package = "ethrex-soundness-hegota"
 test = "rollback::payment_nonce_ceiling_never_wraps"
 profiles = ["tco", "portable"]

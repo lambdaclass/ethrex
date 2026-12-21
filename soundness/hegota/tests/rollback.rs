@@ -114,7 +114,8 @@ fn payment_nonce_ceiling_never_wraps() {
     // The sender's code approves execution on empty data and runs CREATE
     // otherwise, which raises its nonce from 2**64 - 2 to 2**64 - 1 after
     // execution was approved. The sponsor's payment approval then has no nonce to
-    // take: it is refused before any effect, and the transaction is invalid.
+    // take: it halts exceptionally before any effect, and the transaction is
+    // invalid.
     const SENDER: Address = Address::repeat_byte(0x5E);
     let sender_code = Bytes::from(vec![
         0x36, 0x15, 0x60, 0x0A, 0x57, // if CALLDATASIZE == 0 jump to approve

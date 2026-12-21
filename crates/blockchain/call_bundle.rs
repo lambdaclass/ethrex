@@ -200,6 +200,7 @@ fn failure_reason(error: &VMError) -> String {
             | SelfDelegateWithoutDelegation
             | SelfDelegateToZeroAddress
             | SelfDelegatePendingWithReturnedCode
+            | NonceOverflow
             | Precompile(_) => {
                 return error.to_string();
             }
