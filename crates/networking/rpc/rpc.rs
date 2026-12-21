@@ -4728,8 +4728,8 @@ mod tests {
     }
 
     /// The reason must reach the wire under the spec's `-32601`, so a client that
-    /// keys on the code is unaffected while a human (or an agent) reading the
-    /// message learns the method exists.
+    /// keys on the code is unaffected while whoever reads the message learns the
+    /// method exists.
     #[test]
     fn namespace_not_enabled_serializes_as_method_not_found() {
         let meta: RpcErrorMetadata =
