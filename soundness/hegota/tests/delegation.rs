@@ -1,6 +1,8 @@
 //! EIP-7851 `SETSELFDELEGATE` during construction: the construction context, the
 //! pending-delegation journal, the indicator deposit, both execution paths, and
-//! no code change in a public validation prefix (invariants `DEL-*`, `MPL-001`).
+//! no code change in a public validation prefix (invariants `DEL-*`, `MPL-001`);
+//! and EIP-7702's empty code for a delegation to an active precompile, in a frame
+//! and in a message call (`DEL-008`, `DEL-009`).
 
 use bytes::Bytes;
 use ethrex_common::{
@@ -355,4 +357,88 @@ fn a_public_validation_prefix_never_changes_code() {
         Err(FrameValidationError::UnexpectedPrefixFrame { frame_index: 0 }),
         "MPL-001 a deploy frame opened a public validation prefix"
     );
+}
+
+/// The identity precompile, active at Hegota.
+fn identity() -> Address {
+    Address::from_low_u64_be(4)
+}
+
+/// `SSTORE(0, 1)`: what code stored at the precompile would do, had it run.
+const STORE_ONE: [u8; 5] = [0x60, 0x01, 0x5F, 0x55, 0x00];
+
+#[test]
+fn a_frame_through_a_delegation_to_a_precompile_runs_empty_code() {
+    // EIP-7702 §Precompiles: a delegation to an active precompile is followed to
+    // empty code, whatever code the precompile's address holds. A sender delegating
+    // to a precompile holding code that approves both scopes therefore does not
+    // approve, while the same code approves through a delegation to a contract.
+    const WALLET: Address = Address::repeat_byte(0x3A);
+    for indicator in [eip7702_indicator, ecdsa_disabled_indicator] {
+        let tx = frame_tx(SENDER, vec![verify(None, 3)]);
+        let mut db = state(&[
+            (SENDER, Seed::with_code(indicator(WALLET))),
+            (WALLET, Seed::with_code(approve_code(3))),
+        ]);
+        let report = run(&mut db, &tx).expect("a sender approving through its delegate");
+        assert!(report.is_success(), "{:?}", report.result);
+
+        let mut db = state(&[
+            (SENDER, Seed::with_code(indicator(identity()))),
+            (identity(), Seed::with_code(approve_code(3))),
+        ]);
+        let result = run(&mut db, &tx);
+        assert!(
+            is_invalid(&result),
+            "DEL-008 a sender approved through code stored at a precompile: {result:?}"
+        );
+    }
+
+    // A SENDER frame to an account delegating to the precompile runs nothing either.
+    const ACCOUNT: Address = Address::repeat_byte(0xAC);
+    let tx = frame_tx(
+        SENDER,
+        vec![verify(None, 3), sender_frame(Some(ACCOUNT), Bytes::new())],
+    );
+    let mut db = state(&[
+        (SENDER, Seed::with_code(approve_code(3))),
+        (ACCOUNT, Seed::with_code(eip7702_indicator(identity()))),
+        (identity(), Seed::with_code(STORE_ONE.to_vec())),
+    ]);
+    let report = run(&mut db, &tx).expect("valid transaction");
+    assert_eq!(receipt(&report, 1).0, 1, "{:?}", report.result);
+    assert_eq!(
+        slot(&db, ACCOUNT, ethrex_common::H256::zero()),
+        U256::zero(),
+        "DEL-008 a frame ran code stored at a precompile it reached through a delegation"
+    );
+}
+
+#[test]
+fn a_message_call_through_a_delegation_to_a_precompile_runs_empty_code() {
+    // EIP-7702 §Precompiles: CALL, CALLCODE, DELEGATECALL and STATICCALL to an
+    // account delegating to an active precompile run empty code, whatever code the
+    // precompile's address holds; the call itself succeeds.
+    const CALLER: Address = Address::repeat_byte(0xCA);
+    const ACCOUNT: Address = Address::repeat_byte(0xAC);
+    for opcode in [0xF1, 0xF2, 0xF4] {
+        let mut caller = call_code(opcode, ACCOUNT);
+        caller.push(0x00);
+        let mut db = state(&[
+            (ORIGIN, Seed::funded()),
+            (CALLER, Seed::with_code(caller)),
+            (ACCOUNT, Seed::with_code(eip7702_indicator(identity()))),
+            (identity(), Seed::with_code(STORE_ONE.to_vec())),
+        ]);
+        let report = run_plain(&mut db, ORIGIN, TxKind::Call(CALLER), Bytes::new(), false)
+            .expect("valid transaction");
+        assert!(report.is_success(), "{opcode:#x}: {:?}", report.result);
+        for account in [CALLER, ACCOUNT] {
+            assert_eq!(
+                slot(&db, account, ethrex_common::H256::zero()),
+                U256::zero(),
+                "DEL-009 {opcode:#x} ran code stored at a precompile, writing {account:?}"
+            );
+        }
+    }
 }

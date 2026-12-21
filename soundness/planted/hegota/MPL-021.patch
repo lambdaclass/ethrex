@@ -1,0 +1,19 @@
+Invariant: MPL-021
+Test: mempool::a_failed_proof_stands_against_a_variant_pooled_while_validating
+Profiles: tco
+Expect: MPL-021
+Mutation: A validation failure is dropped as a duplicate of a variant pooled meanwhile, a failed proof included.
+
+diff --git a/crates/blockchain/blockchain.rs b/crates/blockchain/blockchain.rs
+--- a/crates/blockchain/blockchain.rs
++++ b/crates/blockchain/blockchain.rs
+@@ -11393,9 +11393,6 @@
+         error: MempoolError,
+         broadcast: bool,
+     ) -> Result<H256, MempoolError> {
+-        if error.proves_frame_tx_invalid() {
+-            return Err(error);
+-        }
+         if self.mempool.contains_tx(hash)? {
+             if !broadcast {
+                 warn!(%hash, "tx already public; --mempool.private cannot retroactively un-broadcast");

@@ -1,0 +1,18 @@
+Invariant: MPL-024
+Test: mempool::pool_pressure_evicts_the_frame_transaction_paying_the_lowest_tip_at_the_head
+Profiles: tco
+Expect: MPL-024
+Mutation: Eviction ranks frame transactions by the tip cap they declare rather than the tip their budget pays.
+
+diff --git a/crates/blockchain/mempool.rs b/crates/blockchain/mempool.rs
+--- a/crates/blockchain/mempool.rs
++++ b/crates/blockchain/mempool.rs
+@@ -725,7 +725,7 @@
+                         *hash,
+                         tip.is_some(),
+                         frame_tx.expiry_deadline().unwrap_or(u64::MAX),
+-                        tip.unwrap_or_default(),
++                        frame_tx.max_priority_fee_per_gas,
+                     ))
+                 }
+                 _ => None,

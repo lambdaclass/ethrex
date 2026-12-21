@@ -430,6 +430,25 @@ mutation = "planted/hegota/DEL-007.patch"
 diagnostic = "DEL-007"
 
 [[invariant]]
+id = "DEL-008"
+spec = "EIP-7702 §Precompiles; EIP-8141 §Frame Execution"
+statement = "A frame that reaches an active precompile through an EIP-7702 or EIP-7851 delegation runs empty code, whatever code the precompile's address holds: a sender delegating to one that holds approving code does not approve, and a SENDER frame through such a delegation writes nothing."
+package = "ethrex-soundness-hegota"
+test = "delegation::a_frame_through_a_delegation_to_a_precompile_runs_empty_code"
+profiles = ["tco", "portable"]
+mutation = "planted/hegota/DEL-008.patch"
+diagnostic = "DEL-008"
+
+[[invariant]]
+id = "DEL-009"
+spec = "EIP-7702 §Precompiles"
+statement = "A CALL, CALLCODE or DELEGATECALL to an account delegating to an active precompile succeeds and runs empty code, whatever code the precompile's address holds."
+package = "ethrex-soundness-hegota"
+test = "delegation::a_message_call_through_a_delegation_to_a_precompile_runs_empty_code"
+profiles = ["tco", "portable"]
+mutation = "planted/hegota/DEL-009.patch"
+diagnostic = "DEL-009"
+[[invariant]]
 id = "MPL-001"
 spec = "EIP-7851 §Mempool; EIP-8141 §Mempool, Structural Rules"
 statement = "A public validation prefix never changes code: SETSELFDELEGATE halts in the sender's VERIFY frame, a static context, leaving the sender's code as it was, and a deploy frame cannot open the prefix."
@@ -599,6 +618,75 @@ profiles = ["tco"]
 mutation = "planted/hegota/MPL-018.patch"
 diagnostic = "MPL-018"
 
+[[invariant]]
+id = "MPL-019"
+spec = "EIP-8141 §Mempool, Peer Handling"
+statement = "A Transactions message with an element that does not decode, a malformed frame transaction first or after valid ones, fails to decode as a whole, which disconnects the peer that sent it, rather than decoding as the elements before it."
+package = "ethrex-soundness-hegota"
+test = "mempool::a_transactions_message_with_a_malformed_frame_transaction_is_malformed"
+profiles = ["tco"]
+mutation = "planted/hegota/MPL-019.patch"
+diagnostic = "MPL-019"
+
+[[invariant]]
+id = "MPL-020"
+spec = "EIP-8141 §Networking"
+statement = "A blob-carrying frame transaction's sidecar is validated before a mempool policy can refuse it: with cell proofs that do not verify it is refused for its sidecar even when its prefix is outside the public mempool, and with a valid sidecar for its prefix alone, no grounds to disconnect."
+package = "ethrex-soundness-hegota"
+test = "mempool::a_blob_frame_transaction_is_refused_for_an_invalid_sidecar_before_any_policy"
+profiles = ["tco"]
+mutation = "planted/hegota/MPL-020.patch"
+diagnostic = "MPL-020"
+
+[[invariant]]
+id = "MPL-021"
+spec = "EIP-8141 §Mempool, Peer Handling"
+statement = "A rejection that proves a frame transaction's payload invalid stands when a variant with its transaction hash was pooled while it was validated, while one that proves nothing drops it as that variant's duplicate."
+package = "ethrex-soundness-hegota"
+test = "mempool::a_failed_proof_stands_against_a_variant_pooled_while_validating"
+profiles = ["tco"]
+mutation = "planted/hegota/MPL-021.patch"
+diagnostic = "MPL-021"
+
+[[invariant]]
+id = "MPL-022"
+spec = "EIP-8141 §Mempool, Replacement and Eviction"
+statement = "On each new head a pending frame transaction whose execution or state budget no longer fits the head's gas limit is evicted, and one whose budget fits stays."
+package = "ethrex-soundness-hegota"
+test = "mempool::revalidation_evicts_a_budget_past_the_heads_gas_limit"
+profiles = ["tco"]
+mutation = "planted/hegota/MPL-022.patch"
+diagnostic = "MPL-022"
+
+[[invariant]]
+id = "MPL-023"
+spec = "EIP-8141 §Mempool, Replacement and Eviction"
+statement = "Regular-pool pressure evicts a frame transaction of the regular subpool only, one for the place it frees, never a blob-carrying one, however near its deadline."
+package = "ethrex-soundness-hegota"
+test = "mempool::regular_pool_pressure_evicts_only_a_regular_frame_transaction"
+profiles = ["tco"]
+mutation = "planted/hegota/MPL-023.patch"
+diagnostic = "MPL-023"
+
+[[invariant]]
+id = "MPL-024"
+spec = "EIP-8141 §Mempool, Replacement and Eviction"
+statement = "Among frame transactions with no deadline, pool pressure evicts the one whose budget pays the lowest tip per gas at the head's base fees, not the one declaring the lowest tip cap."
+package = "ethrex-soundness-hegota"
+test = "mempool::pool_pressure_evicts_the_frame_transaction_paying_the_lowest_tip_at_the_head"
+profiles = ["tco"]
+mutation = "planted/hegota/MPL-024.patch"
+diagnostic = "MPL-024"
+
+[[invariant]]
+id = "MPL-025"
+spec = "EIP-8141 §Mempool, Peer Handling"
+statement = "On the regular path a frame transaction's static constraints and chain ID are checked before a policy refuses it: one with blobs but no sidecar and another network's chain ID is refused for the chain ID, and with the network's own for the missing sidecar, no grounds to disconnect."
+package = "ethrex-soundness-hegota"
+test = "mempool::the_regular_path_checks_a_frame_transaction_before_refusing_it_for_policy"
+profiles = ["tco"]
+mutation = "planted/hegota/MPL-025.patch"
+diagnostic = "MPL-025"
 [[invariant]]
 id = "REC-001"
 spec = "EIP-8151"

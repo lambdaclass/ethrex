@@ -1,0 +1,19 @@
+Invariant: DEL-009
+Test: delegation::a_message_call_through_a_delegation_to_a_precompile_runs_empty_code
+Profiles: tco portable
+Expect: DEL-009
+Mutation: A message call that reaches an active precompile through a delegation runs the code the precompile's address holds.
+
+diff --git a/crates/vm/levm/src/opcode_handlers/system.rs b/crates/vm/levm/src/opcode_handlers/system.rs
+--- a/crates/vm/levm/src/opcode_handlers/system.rs
++++ b/crates/vm/levm/src/opcode_handlers/system.rs
+@@ -208,9 +208,6 @@
+             // The code is read even when it does not run (see `delegate_runs_empty_code`),
+             // as the access the delegation pays for.
+             let code = GeneralizedDatabase::get_code_split(&mut db.codes, db.store.as_ref(), ch)?;
+-            if runs_empty_code {
+-                return Ok(None);
+-            }
+             Ok((!code.is_empty()).then_some(ch))
+         }
+         None => Ok(None),

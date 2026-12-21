@@ -5,26 +5,35 @@
 //! travels in the network wrapper exactly when it carries blobs. Admission checks
 //! the sender's nonce and balance (`MPL-016`), and a rejection is grounds to
 //! disconnect the peer that sent the transaction exactly when it proves the payload
-//! invalid (`MPL-017`, `MPL-018`). It needs `ethrex-blockchain`, so it runs only
+//! invalid (`MPL-017`, `MPL-018`): a malformed one in a `Transactions` message
+//! included (`MPL-019`), the payload is checked before a policy can refuse it on the
+//! regular path (`MPL-025`) and a sidecar before one can on the blob path
+//! (`MPL-020`), and a failed proof stands against a variant pooled meanwhile
+//! (`MPL-021`). On each new head a transaction whose budget no longer fits the head's
+//! gas limit is evicted (`MPL-022`), and pool pressure evicts a frame transaction of
+//! the subpool under pressure (`MPL-023`) paying the lowest tip at the head's base
+//! fees (`MPL-024`). It needs `ethrex-blockchain` and `ethrex-p2p`, so it runs only
 //! with the `mempool` feature.
 
 use bytes::Bytes;
 use ethrex_common::{
     Address, H256, U256,
     types::{
-        APPROVE_EXECUTION, APPROVE_PAYMENT, BYTES_PER_BLOB, BlobsBundle, FrameMode,
-        FrameTransaction, P2PTransaction, Transaction, WrappedFrameTransaction,
+        APPROVE_EXECUTION, APPROVE_PAYMENT, BYTES_PER_BLOB, BlobsBundle, Block, BlockBody,
+        BlockHeader, FIELD_ELEMENTS_PER_BLOB, FRAME_TX_EXPIRY_VERIFIER, FrameMode,
+        FrameTransaction, MempoolTransaction, P2PTransaction, Transaction, WrappedFrameTransaction,
+        kzg_commitment_to_versioned_hash,
     },
 };
 use ethrex_crypto::NativeCrypto;
-use ethrex_rlp::{decode::RLPDecode, encode::RLPEncode};
+use ethrex_rlp::{decode::RLPDecode, encode::RLPEncode, structs::Encoder};
 use ethrex_soundness_hegota::{
     CHAIN_ID, RICH, Signers, approve_code, frame, frame_tx,
     mempool::{
         Mempool, MempoolError, StorageDependency, block_on, hegota_blockchain, pool, pool_reading,
         pre_hegota_blockchain,
     },
-    secp_key, secp_proof, sign,
+    secp_key, secp_proof, self_verify, sign,
 };
 
 /// A sender whose code approves both scopes unconditionally.
@@ -534,6 +543,284 @@ fn a_policy_state_or_fork_rejection_is_no_grounds_to_disconnect() {
         assert!(
             matches!(error, MempoolError::FrameTxPreFork) && !error.proves_frame_tx_invalid(),
             "MPL-018 a fork the node has not reached was taken for an invalid payload: {error:?}"
+        );
+    });
+}
+
+#[test]
+fn a_transactions_message_with_a_malformed_frame_transaction_is_malformed() {
+    use ethrex_soundness_hegota::mempool::{RLPxMessage, Transactions, snappy_compress};
+    let (valid, _) = variants();
+    let valid = valid.encode_to_vec();
+    // A type-6 element whose payload is a list holding one empty string.
+    let malformed = vec![0x83, 0x06, 0xC1, 0x80];
+    let message = |elements: &[&Vec<u8>]| {
+        let mut list = Vec::new();
+        elements
+            .iter()
+            .fold(Encoder::new(&mut list), |encoder, element| {
+                encoder.encode_raw(element)
+            })
+            .finish();
+        snappy_compress(list).expect("a compressed message")
+    };
+    assert!(Transactions::decode(&message(&[&valid])).is_ok());
+    for (position, elements) in [
+        ("first", [&malformed, &valid]),
+        ("later", [&valid, &malformed]),
+    ] {
+        let decoded = Transactions::decode(&message(&elements));
+        assert!(
+            decoded.is_err(),
+            "MPL-019 a Transactions message with a malformed {position} frame transaction decoded: {decoded:?}"
+        );
+    }
+}
+
+/// A blob whose field elements all stay below the BLS modulus.
+fn blob() -> [u8; BYTES_PER_BLOB] {
+    let mut blob = [0u8; BYTES_PER_BLOB];
+    for i in 0..FIELD_ELEMENTS_PER_BLOB {
+        blob[i * 32 + 31] = u8::try_from(i % 251).expect("below 256");
+    }
+    blob
+}
+
+#[test]
+fn a_blob_frame_transaction_is_refused_for_an_invalid_sidecar_before_any_policy() {
+    block_on(async {
+        let blockchain = hegota_blockchain(&[(SENDER, approve_code(3))]).await;
+        let bundle = BlobsBundle::create_from_blobs(&vec![blob()], Some(1)).expect("a sidecar");
+        // A split approval, outside the public mempool's structural rules.
+        let tx = signed(SENDER, |tx| {
+            tx.blob_versioned_hashes =
+                vec![kzg_commitment_to_versioned_hash(&bundle.commitments[0])];
+            tx.frames[1].flags = APPROVE_EXECUTION;
+        });
+        let mut swapped = bundle.clone();
+        swapped.proofs.swap(0, 1);
+        let result = blockchain
+            .add_blob_transaction_to_pool(tx.clone(), swapped)
+            .await;
+        assert!(
+            matches!(result, Err(MempoolError::BlobsBundleError(_))),
+            "MPL-020 an invalid sidecar was refused for the prefix's policy instead: {result:?}"
+        );
+        let error = blockchain
+            .add_blob_transaction_to_pool(tx, bundle)
+            .await
+            .expect_err("outside the public prefix");
+        assert!(
+            matches!(error, MempoolError::FrameTxInvalidPrefixStructure(_))
+                && !error.proves_frame_tx_invalid(),
+            "MPL-020 a valid sidecar outside the public prefix: {error:?}"
+        );
+    });
+}
+
+#[test]
+fn a_failed_proof_stands_against_a_variant_pooled_while_validating() {
+    block_on(async {
+        let blockchain = hegota_blockchain(&[(SENDER, approve_code(3))]).await;
+        let (valid, _) = variants();
+        let hash = valid.hash(&NativeCrypto);
+        pool(&blockchain.mempool, &valid).expect("pooled");
+        let result = blockchain.failed_validation_outcome_for_testing(
+            hash,
+            MempoolError::InvalidFrameProof,
+            true,
+        );
+        assert!(
+            matches!(result, Err(MempoolError::InvalidFrameProof)),
+            "MPL-021 a failed proof was dropped as a duplicate of a variant pooled meanwhile: {result:?}"
+        );
+        assert_eq!(
+            blockchain
+                .failed_validation_outcome_for_testing(hash, MempoolError::NotEnoughBalance, true)
+                .ok(),
+            Some(hash),
+            "MPL-021 a rejection that proves nothing was not dropped as a duplicate"
+        );
+    });
+}
+
+#[test]
+fn revalidation_evicts_a_budget_past_the_heads_gas_limit() {
+    /// A second sender, approving both scopes too.
+    const OTHER: Address = Address::repeat_byte(0x5D);
+    block_on(async {
+        let blockchain =
+            hegota_blockchain(&[(SENDER, approve_code(3)), (OTHER, approve_code(3))]).await;
+        let reserving = |sender, state_gas| {
+            signed(sender, |tx| {
+                tx.frames.push(frame(
+                    FrameMode::Default,
+                    0,
+                    Some(Address::repeat_byte(0xEE)),
+                    Bytes::new(),
+                    0,
+                    state_gas,
+                ));
+            })
+        };
+        let over = blockchain
+            .add_transaction_to_pool(reserving(SENDER, 60_000_000))
+            .await
+            .expect("within the genesis gas limit");
+        let under = blockchain
+            .add_transaction_to_pool(reserving(OTHER, 40_000_000))
+            .await
+            .expect("within the genesis gas limit");
+        // A head whose gas limit lies between the two budgets. Its state is not stored,
+        // so only the checks that need no state run.
+        let head = Block::new(
+            BlockHeader {
+                gas_limit: 50_000_000,
+                state_root: H256::repeat_byte(0x5A),
+                ..Default::default()
+            },
+            BlockBody::default(),
+        );
+        blockchain
+            .revalidate_frame_txs_after_block(&head)
+            .expect("revalidated");
+        let pooled = |hash| {
+            blockchain
+                .mempool
+                .get_mempool_transaction_by_hash(hash)
+                .expect("readable")
+                .is_some()
+        };
+        assert!(
+            !pooled(over),
+            "MPL-022 a budget past the head's gas limit stayed pending"
+        );
+        assert!(
+            pooled(under),
+            "MPL-022 a budget within the head's gas limit was evicted"
+        );
+    });
+}
+
+/// A frame transaction of `sender` that pays for itself, with an expiry deadline
+/// when `deadline` is set and one blob versioned hash when `blob` is set.
+fn pending(sender: Address, deadline: Option<u64>, blob: bool) -> Transaction {
+    let mut frames: Vec<_> = deadline
+        .map(|deadline| {
+            frame(
+                FrameMode::Verify,
+                0,
+                Some(FRAME_TX_EXPIRY_VERIFIER),
+                Bytes::copy_from_slice(&deadline.to_be_bytes()),
+                10_000,
+                0,
+            )
+        })
+        .into_iter()
+        .collect();
+    frames.push(self_verify());
+    let mut tx = frame_tx(sender, frames);
+    if blob {
+        tx.blob_versioned_hashes = vec![H256::repeat_byte(1)];
+    }
+    Transaction::FrameTransaction(tx)
+}
+
+/// Pools `tx` like [`pool`], with an empty sidecar when it carries blobs.
+fn pool_any(mempool: &Mempool, tx: &Transaction) -> H256 {
+    if !tx.is_blob_carrying() {
+        pool(mempool, tx).expect("pooled");
+        return tx.hash(&NativeCrypto);
+    }
+    let sender = tx.sender(&NativeCrypto).expect("an explicit sender");
+    let hash = tx.hash(&NativeCrypto);
+    mempool
+        .add_blob_transaction(
+            hash,
+            sender,
+            MempoolTransaction::new(tx.clone(), sender),
+            BlobsBundle::default(),
+            None,
+            None,
+        )
+        .expect("pooled");
+    hash
+}
+
+#[test]
+fn regular_pool_pressure_evicts_only_a_regular_frame_transaction() {
+    let mempool = Mempool::new(2);
+    let sender = Address::from_low_u64_be;
+    // Nearest its deadline of all, but in the blob subpool.
+    let blob_frame = pool_any(&mempool, &pending(sender(1), Some(1), true));
+    for index in 2..=4 {
+        pool_any(&mempool, &pending(sender(index), None, false));
+    }
+    assert!(
+        mempool.contains_tx(blob_frame).expect("readable"),
+        "MPL-023 regular-pool pressure evicted a blob-carrying frame transaction"
+    );
+    assert_eq!(
+        mempool.status().expect("readable"),
+        3,
+        "MPL-023 regular-pool pressure evicted more than one transaction"
+    );
+}
+
+#[test]
+fn pool_pressure_evicts_the_frame_transaction_paying_the_lowest_tip_at_the_head() {
+    let base_fee = 1_000u64;
+    let mempool = Mempool::new(2);
+    mempool
+        .set_head_base_fees(U256::from(base_fee), U256::zero())
+        .expect("noted");
+    let paying = |sender: Address, tip: u64, tip_cap: u64| {
+        let Transaction::FrameTransaction(mut tx) = pending(sender, None, false) else {
+            unreachable!("a frame transaction")
+        };
+        tx.max_priority_fee_per_gas = U256::from(tip_cap);
+        tx.max_fee = U256::from(tx.max_gas()) * U256::from(base_fee + tip);
+        Transaction::FrameTransaction(tx)
+    };
+    let sender = Address::from_low_u64_be;
+    // Declares a tip of 100 and pays it.
+    let full = pool_any(&mempool, &paying(sender(1), 100, 100));
+    // Declares a tip of 1,000, but its budget pays 50 at the head's base fee.
+    let capped = pool_any(&mempool, &paying(sender(2), 50, 1_000));
+    pool_any(&mempool, &paying(sender(3), 100, 100));
+    assert!(
+        !mempool.contains_tx(capped).expect("readable"),
+        "MPL-024 the frame transaction paying the lowest tip at the head's base fee stayed"
+    );
+    assert!(mempool.contains_tx(full).expect("readable"));
+}
+
+#[test]
+fn the_regular_path_checks_a_frame_transaction_before_refusing_it_for_policy() {
+    block_on(async {
+        let blockchain = hegota_blockchain(&[(SENDER, approve_code(3))]).await;
+        // With blobs but no sidecar, as in a Transactions message.
+        let with_blobs = |chain_id| {
+            signed(SENDER, |tx| {
+                tx.chain_id = chain_id;
+                tx.blob_versioned_hashes = vec![H256::repeat_byte(1)];
+            })
+        };
+        let error = blockchain
+            .add_transaction_to_pool(with_blobs(CHAIN_ID + 1))
+            .await
+            .expect_err("refused");
+        assert!(
+            matches!(error, MempoolError::InvalidChainId(_)),
+            "MPL-025 another network's chain ID was hidden by a policy rejection: {error:?}"
+        );
+        let error = blockchain
+            .add_transaction_to_pool(with_blobs(CHAIN_ID))
+            .await
+            .expect_err("refused");
+        assert!(
+            matches!(error, MempoolError::BlobTxNoBlobsBundle) && !error.proves_frame_tx_invalid(),
+            "MPL-025 a valid transaction without its sidecar: {error:?}"
         );
     });
 }

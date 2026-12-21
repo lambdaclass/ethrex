@@ -1,0 +1,22 @@
+Invariant: MPL-022
+Test: mempool::revalidation_evicts_a_budget_past_the_heads_gas_limit
+Profiles: tco
+Expect: MPL-022
+Mutation: Revalidation leaves a pending frame transaction's budgets unchecked against the new head's gas limit.
+
+diff --git a/crates/blockchain/blockchain.rs b/crates/blockchain/blockchain.rs
+--- a/crates/blockchain/blockchain.rs
++++ b/crates/blockchain/blockchain.rs
+@@ -12103,12 +12103,6 @@
+             // A tx whose execution or state budget no longer fits an empty block at
+             // the new head's gas limit is evicted, as admission at this head would
+             // reject it.
+-            if ethrex_vm::check_2d_gas_allowance(&tx, 0, 0, block.header.gas_limit).is_err() {
+-                if !remove_if_current(&hash, payload_hash)? {
+-                    return Ok(());
+-                }
+-                continue;
+-            }
+ 
+             // Without a head-state view we cannot re-check the state; keep the tx
+             // (don't under-reject on a transient state-read failure). The expiry

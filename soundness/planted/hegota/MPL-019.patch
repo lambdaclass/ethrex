@@ -1,0 +1,26 @@
+Invariant: MPL-019
+Test: mempool::a_transactions_message_with_a_malformed_frame_transaction_is_malformed
+Profiles: tco
+Expect: MPL-019
+Mutation: A Transactions message stops decoding at its first element that does not decode, keeping the elements before it.
+
+diff --git a/crates/networking/p2p/rlpx/eth/transactions.rs b/crates/networking/p2p/rlpx/eth/transactions.rs
+--- a/crates/networking/p2p/rlpx/eth/transactions.rs
++++ b/crates/networking/p2p/rlpx/eth/transactions.rs
+@@ -100,14 +100,10 @@
+         // malformed, never the end of the list, so that a peer sending it is
+         // disconnected (EIP-8141 §Peer Handling counts malformed encoding as a
+         // provably invalid payload) rather than having its valid prefix admitted.
+-        while !decoder.is_done() {
+-            let (tx, updated_decoder) = decoder.decode_field::<Transaction>("p2p transaction")?;
++        while let Ok((tx, updated_decoder)) = decoder.decode_field::<Transaction>("p2p transaction")
++        {
+             decoder = updated_decoder;
+             transactions.push(tx);
+-        }
+-        // Nothing may follow the list.
+-        if !decoder.finish()?.is_empty() {
+-            return Err(RLPDecodeError::MalformedData);
+         }
+         Ok(Self::new(transactions))
+     }

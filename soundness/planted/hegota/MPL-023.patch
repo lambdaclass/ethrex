@@ -1,0 +1,17 @@
+Invariant: MPL-023
+Test: mempool::regular_pool_pressure_evicts_only_a_regular_frame_transaction
+Profiles: tco
+Expect: MPL-023
+Mutation: Regular-pool pressure picks its frame transaction victim from both subpools.
+
+diff --git a/crates/blockchain/mempool.rs b/crates/blockchain/mempool.rs
+--- a/crates/blockchain/mempool.rs
++++ b/crates/blockchain/mempool.rs
+@@ -715,7 +715,6 @@
+         let (base_fee, blob_base_fee) = self.head_base_fees;
+         self.transaction_pool
+             .iter()
+-            .filter(|(hash, _)| self.blobs_bundle_pool.contains_key(*hash) == blob_subpool)
+             .filter_map(|(hash, tx)| match &**tx {
+                 Transaction::FrameTransaction(frame_tx) => {
+                     let tip = frame_tx

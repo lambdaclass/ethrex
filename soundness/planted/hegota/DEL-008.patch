@@ -1,0 +1,18 @@
+Invariant: DEL-008
+Test: delegation::a_frame_through_a_delegation_to_a_precompile_runs_empty_code
+Profiles: tco portable
+Expect: DEL-008
+Mutation: A frame or transaction that reaches an active precompile through a delegation runs the code the precompile's address holds.
+
+diff --git a/crates/vm/levm/src/utils.rs b/crates/vm/levm/src/utils.rs
+--- a/crates/vm/levm/src/utils.rs
++++ b/crates/vm/levm/src/utils.rs
+@@ -829,7 +829,7 @@
+     let auth_code_hash = auth_account.info.code_hash;
+     // The code is read even when it does not run, as the access the delegation pays for.
+     let code = db.get_code(auth_code_hash)?;
+-    if code.is_empty() || runs_empty_code {
++    if code.is_empty() {
+         return Ok(None);
+     }
+     Ok(Some(code.clone()))

@@ -7,11 +7,11 @@ Mutation: Acceptance drops a duplicate of a pooled transaction hash before check
 diff --git a/crates/blockchain/blockchain.rs b/crates/blockchain/blockchain.rs
 --- a/crates/blockchain/blockchain.rs
 +++ b/crates/blockchain/blockchain.rs
-@@ -11370,7 +11370,6 @@
-             });
+@@ -11465,7 +11465,6 @@
+         // Its payload is then checked before any policy below can turn it away.
+         if matches!(transaction, Transaction::FrameTransaction(_)) {
+             check_frame_tx_fork(transaction, self.current_fork()?)?;
+-            check_frame_tx_validity(transaction, self.storage.get_chain_config().chain_id)?;
          }
-         let hash = admission_hash(transaction)?;
--        check_frame_tx_before_duplicate(transaction, self.storage.get_chain_config().chain_id)?;
-         if self.mempool.contains_tx(hash)? {
-             if !broadcast {
-                 warn!(%hash, "tx already public; --mempool.private cannot retroactively un-broadcast");
+         // Blob-carrying transactions, EIP-4844 ones and EIP-8141 frame ones with blobs,
+         // should be submitted via add_blob_transaction along with their blobs bundle.
