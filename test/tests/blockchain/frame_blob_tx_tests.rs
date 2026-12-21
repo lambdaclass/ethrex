@@ -36,10 +36,20 @@ fn workspace_root() -> PathBuf {
 /// `l1-hegota.json` (every fork through Hegota active at genesis) with `SENDER`
 /// funded and running `APPROVE_BOTH_CODE`.
 async fn setup_store() -> (Store, u64) {
+    setup_store_with(|_| {}).await
+}
+
+/// [`setup_store`] with Hegota scheduled after genesis, every earlier fork active.
+async fn setup_store_before_hegota() -> (Store, u64) {
+    setup_store_with(|genesis| genesis.config.hegota_time = Some(u64::MAX)).await
+}
+
+async fn setup_store_with(configure: impl FnOnce(&mut Genesis)) -> (Store, u64) {
     let file = File::open(workspace_root().join("fixtures/genesis/l1-hegota.json"))
         .expect("open l1-hegota genesis");
     let mut genesis: Genesis =
         serde_json::from_reader(BufReader::new(file)).expect("parse l1-hegota genesis");
+    configure(&mut genesis);
     genesis.alloc.insert(
         SENDER,
         GenesisAccount {
@@ -250,6 +260,36 @@ async fn a_statically_invalid_blob_frame_variant_is_rejected_not_dropped_as_a_du
     assert!(
         matches!(&result, Err(MempoolError::InvalidFrameTransaction(reason))
             if reason.contains("invalid flags for its mode")),
+        "got {result:?}"
+    );
+}
+
+/// Before Hegota a frame transaction is rejected for the fork, on the regular and the
+/// blob path alike, before its static constraints are checked.
+#[tokio::test]
+async fn before_hegota_a_statically_invalid_frame_tx_is_rejected_for_the_fork() {
+    let (store, chain_id) = setup_store_before_hegota().await;
+    let blockchain = Blockchain::default_with_store(store);
+    // A nonce of 2**64 - 1 fails the static constraints.
+    let (mut with_blobs, bundle) = frame_tx_with_one_blob(chain_id);
+    with_blobs.nonce = u64::MAX;
+    assert!(with_blobs.validate_static_constraints().is_err());
+    let mut without_blobs = with_blobs.clone();
+    without_blobs.blob_versioned_hashes.clear();
+    assert!(without_blobs.validate_static_constraints().is_err());
+
+    let result = blockchain
+        .add_transaction_to_pool(Transaction::FrameTransaction(without_blobs))
+        .await;
+    assert!(
+        matches!(result, Err(MempoolError::FrameTxPreFork)),
+        "got {result:?}"
+    );
+    let result = blockchain
+        .add_blob_transaction_to_pool(Transaction::FrameTransaction(with_blobs), bundle)
+        .await;
+    assert!(
+        matches!(result, Err(MempoolError::FrameTxPreFork)),
         "got {result:?}"
     );
 }

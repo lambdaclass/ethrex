@@ -11191,6 +11191,7 @@ impl Blockchain {
         broadcast: bool,
     ) -> Result<H256, MempoolError> {
         let fork = self.current_fork()?;
+        check_frame_tx_fork(&transaction, fork)?;
 
         let hash = admission_hash(&transaction)?;
         check_static_before_duplicate(&transaction)?;
@@ -11355,6 +11356,10 @@ impl Blockchain {
         transaction: &Transaction,
         broadcast: bool,
     ) -> Result<Option<(H256, Address)>, MempoolError> {
+        // Only a frame transaction needs the fork, so no other pays the header read.
+        if matches!(transaction, Transaction::FrameTransaction(_)) {
+            check_frame_tx_fork(transaction, self.current_fork()?)?;
+        }
         // Blob-carrying transactions, EIP-4844 ones and EIP-8141 frame ones with blobs,
         // should be submitted via add_blob_transaction along with their blobs bundle.
         if transaction.is_blob_carrying() {
@@ -17989,6 +17994,17 @@ fn admission_hash(transaction: &Transaction) -> Result<H256, MempoolError> {
     transaction
         .try_hash(&NativeCrypto)
         .map_err(|err| MempoolError::InvalidFrameTransaction(err.to_string()))
+}
+
+/// EIP-8141 fork gating, the first admission check of a frame transaction: before
+/// Hegota a frame transaction is rejected for the fork, never for its structure, its
+/// claims or a duplicate, which [`admission_hash`] and
+/// [`check_static_before_duplicate`] check next.
+fn check_frame_tx_fork(transaction: &Transaction, fork: Fork) -> Result<(), MempoolError> {
+    if matches!(transaction, Transaction::FrameTransaction(_)) && fork < Fork::Hegota {
+        return Err(MempoolError::FrameTxPreFork);
+    }
+    Ok(())
 }
 
 /// EIP-8141 acceptance, step 2: the static constraints of an arriving frame

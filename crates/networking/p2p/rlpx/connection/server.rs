@@ -4544,7 +4544,34 @@ mod tx_announcement_tests {
     /// An established, synced session with a peer speaking `eth_version`, and the receiving end
     /// of its outbound queue, to see what the handler sends back.
     fn session(eth_version: u8) -> (Established, mpsc::Receiver<OutboundItem>) {
-        let store = Store::new("memory", EngineType::InMemory).expect("in-memory store");
+        session_on(
+            eth_version,
+            Store::new("memory", EngineType::InMemory).expect("in-memory store"),
+        )
+    }
+
+    /// [`session`] on a chain whose genesis activates Hegota, so a frame transaction's
+    /// admission gets past the fork gate to its sidecar and duplicate checks.
+    async fn hegota_session(eth_version: u8) -> (Established, mpsc::Receiver<OutboundItem>) {
+        let mut store = Store::new("memory", EngineType::InMemory).expect("in-memory store");
+        let genesis = ethrex_common::types::Genesis {
+            config: ethrex_common::types::ChainConfig {
+                chain_id: 1,
+                shanghai_time: Some(0),
+                hegota_time: Some(0),
+                ..Default::default()
+            },
+            gas_limit: 30_000_000,
+            ..Default::default()
+        };
+        store
+            .add_initial_state(genesis)
+            .await
+            .expect("the genesis state");
+        session_on(eth_version, store)
+    }
+
+    fn session_on(eth_version: u8, store: Store) -> (Established, mpsc::Receiver<OutboundItem>) {
         let blockchain = Arc::new(Blockchain::default_with_store(store.clone()));
         blockchain.set_synced();
         let peer_table = PeerTableServer::spawn(H256::zero(), 10, store.clone());
@@ -5077,10 +5104,10 @@ mod tx_announcement_tests {
     async fn a_delivery_failing_its_sidecar_leaves_its_payload_hash_requestable() {
         use crate::rlpx::eth::transactions::frame_tx_variant;
         use ethrex_common::types::{
-            BYTES_PER_BLOB, FrameTransaction, kzg_commitment_to_versioned_hash,
+            BYTES_PER_BLOB, CELLS_PER_EXT_BLOB, FrameTransaction, kzg_commitment_to_versioned_hash,
         };
         for eth_version in [68, 72] {
-            let (mut state, mut outbound) = session(eth_version);
+            let (mut state, mut outbound) = hegota_session(eth_version).await;
             // A frame transaction with one blob, delivered with a sidecar whose
             // commitment is not the one its versioned hash names.
             let tx = FrameTransaction {
@@ -5090,8 +5117,8 @@ mod tx_announcement_tests {
             let mismatched = BlobsBundle {
                 blobs: vec![[0x11; BYTES_PER_BLOB]],
                 commitments: vec![[0x44; 48]],
-                proofs: vec![[0x33; 48]],
-                version: 0,
+                proofs: vec![[0x33; 48]; CELLS_PER_EXT_BLOB],
+                version: 1,
             };
             let delivered = P2PTransaction::with_blobs_bundle(
                 ethrex_common::types::Transaction::FrameTransaction(tx),
