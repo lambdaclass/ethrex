@@ -17,7 +17,7 @@ use ethrex_common::{
         APPROVE_EXECUTION_AND_PAYMENT, BYTES_PER_BLOB, BlobsBundle, BlobsBundleError,
         DEFAULT_BUILDER_GAS_CEIL, ELASTICITY_MULTIPLIER, FIELD_ELEMENTS_PER_BLOB,
         FRAME_TX_MAX_VERIFY_STATE_GAS, FRAME_TX_SECP256K1_VERIFIER, Frame, FrameMode,
-        FrameTransaction, Genesis, GenesisAccount, MempoolTransaction, Transaction,
+        FrameTransaction, Genesis, GenesisAccount, MAX_TX_SIZE, MempoolTransaction, Transaction,
         kzg_commitment_to_versioned_hash,
     },
 };
@@ -211,6 +211,68 @@ async fn the_pool_rejects_a_frame_tx_whose_sidecar_does_not_match_its_versioned_
         ),
         "got {result:?}"
     );
+}
+
+/// EIP-8141 §Peer Handling: the regular path checks a frame transaction's static
+/// constraints and chain ID before it refuses the transaction for policy, so a payload
+/// sent where the pool turns it away, with blobs but no sidecar (as in a
+/// `Transactions` message) or past the size cap, is still found invalid when it is.
+/// A valid one refused for that policy is no grounds to disconnect.
+#[tokio::test]
+async fn the_regular_path_checks_a_frame_tx_payload_before_refusing_it_for_policy() {
+    let (store, chain_id) = setup_store().await;
+    let blockchain = Blockchain::default_with_store(store);
+    let admit = |tx: FrameTransaction| {
+        let blockchain = &blockchain;
+        async move {
+            blockchain
+                .add_transaction_to_pool(Transaction::FrameTransaction(tx))
+                .await
+                .expect_err("refused")
+        }
+    };
+    let (with_blobs, _) = frame_tx_with_one_blob(chain_id);
+    let mut oversized = with_blobs.clone();
+    oversized.blob_versioned_hashes.clear();
+    oversized.frames.push(Frame {
+        mode: FrameMode::Default as u8,
+        flags: 0,
+        target: Some(Address::repeat_byte(0xEE)),
+        gas_limit: 0,
+        state_gas_limit: 0,
+        value: U256::zero(),
+        data: Bytes::from(vec![0u8; MAX_TX_SIZE]),
+    });
+
+    for (form, valid) in [("with blobs", with_blobs), ("oversized", oversized)] {
+        let error = admit(valid.clone()).await;
+        assert!(
+            matches!(
+                error,
+                MempoolError::BlobTxNoBlobsBundle | MempoolError::TxSizeExceeded { .. }
+            ) && !error.proves_frame_tx_invalid(),
+            "{form}: a valid payload was not refused for policy alone: {error:?}"
+        );
+
+        let mut wrong_chain = valid.clone();
+        wrong_chain.chain_id = chain_id + 1;
+        let error = admit(wrong_chain).await;
+        assert!(
+            matches!(error, MempoolError::InvalidChainId(_)),
+            "{form}: another network's chain ID was not found: {error:?}"
+        );
+        assert!(error.proves_frame_tx_invalid());
+
+        let mut invalid = valid;
+        invalid.frames[0].mode = 7;
+        let error = admit(invalid).await;
+        assert!(
+            matches!(error, MempoolError::InvalidFrameTransaction(_)),
+            "{form}: a static constraint violation was not found: {error:?}"
+        );
+        assert!(error.proves_frame_tx_invalid());
+    }
+    assert_eq!(blockchain.mempool.status().unwrap(), 0);
 }
 
 /// eth/72 (EIP-8070) defines blob elision for EIP-4844 transactions only: a frame

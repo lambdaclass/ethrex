@@ -11349,8 +11349,10 @@ impl Blockchain {
         broadcast: bool,
     ) -> Result<Option<(H256, Address)>, MempoolError> {
         // Only a frame transaction needs the fork, so no other pays the header read.
+        // Its payload is then checked before any policy below can turn it away.
         if matches!(transaction, Transaction::FrameTransaction(_)) {
             check_frame_tx_fork(transaction, self.current_fork()?)?;
+            check_frame_tx_validity(transaction, self.storage.get_chain_config().chain_id)?;
         }
         // Blob-carrying transactions, EIP-4844 ones and EIP-8141 frame ones with blobs,
         // should be submitted via add_blob_transaction along with their blobs bundle.
@@ -11370,7 +11372,7 @@ impl Blockchain {
             });
         }
         let hash = admission_hash(transaction)?;
-        check_frame_tx_before_duplicate(transaction, self.storage.get_chain_config().chain_id)?;
+        check_frame_tx_structure(transaction)?;
         if self.mempool.contains_tx(hash)? {
             if !broadcast {
                 warn!(%hash, "tx already public; --mempool.private cannot retroactively un-broadcast");
@@ -17758,9 +17760,9 @@ fn admission_hash(transaction: &Transaction) -> Result<H256, MempoolError> {
 }
 
 /// EIP-8141 fork gating, the first admission check of a frame transaction: before
-/// Hegota a frame transaction is rejected for the fork, never for its structure, its
-/// claims or a duplicate, which [`admission_hash`] and
-/// [`check_frame_tx_before_duplicate`] check next.
+/// Hegota a frame transaction is rejected for the fork, never for its validity, its
+/// structure, its claims or a duplicate, which [`check_frame_tx_validity`],
+/// [`admission_hash`] and [`check_frame_tx_structure`] check next.
 fn check_frame_tx_fork(transaction: &Transaction, fork: Fork) -> Result<(), MempoolError> {
     if matches!(transaction, Transaction::FrameTransaction(_)) && fork < Fork::Hegota {
         return Err(MempoolError::FrameTxPreFork);
@@ -17770,15 +17772,27 @@ fn check_frame_tx_fork(transaction: &Transaction, fork: Fork) -> Result<(), Memp
 
 /// EIP-8141 §Validation Prefix: before reading sender state, and before an arrival
 /// is dropped as a duplicate of a validated pooled transaction with the same
-/// transaction hash, a frame transaction must meet the static constraints, carry
-/// `chain_id` and follow the public mempool's structural rules. A variant that
-/// only shares the hash, such as one carrying a proof frame that sets
-/// `ELIDED_FLAG`, is rejected as the invalid transaction it is, never reported as
-/// one already pooled. Every other type has no such checks at this step.
+/// transaction hash, a frame transaction must be valid
+/// ([`check_frame_tx_validity`]) and follow the public mempool's structural rules
+/// ([`check_frame_tx_structure`]). Every other type has no such checks at this step.
 fn check_frame_tx_before_duplicate(
     transaction: &Transaction,
     chain_id: u64,
 ) -> Result<(), MempoolError> {
+    check_frame_tx_validity(transaction, chain_id)?;
+    check_frame_tx_structure(transaction)
+}
+
+/// EIP-8141 §Peer Handling: the checks whose failure proves a frame transaction's
+/// payload invalid under the rules every peer on the network shares, the static
+/// constraints and the chain ID. Admission runs them right after the fork gate,
+/// before any mempool policy turns the transaction away, so that a payload sent in a
+/// form the pool refuses for policy, with blobs in a `Transactions` message or past
+/// the size cap, is still found invalid. A variant that only shares the hash, such
+/// as one carrying a proof frame that sets `ELIDED_FLAG`, is rejected as the invalid
+/// transaction it is, never reported as one already pooled. Every other type has no
+/// such checks at this step.
+fn check_frame_tx_validity(transaction: &Transaction, chain_id: u64) -> Result<(), MempoolError> {
     if let Transaction::FrameTransaction(frame_tx) = transaction {
         frame_tx
             .validate_static_constraints()
@@ -17786,6 +17800,14 @@ fn check_frame_tx_before_duplicate(
         if frame_tx.chain_id != chain_id {
             return Err(MempoolError::InvalidChainId(chain_id));
         }
+    }
+    Ok(())
+}
+
+/// EIP-8141 §Structural Rules: the shape of validation prefix the public mempool
+/// admits, a policy, never grounds to disconnect the peer that sent the transaction.
+fn check_frame_tx_structure(transaction: &Transaction) -> Result<(), MempoolError> {
+    if let Transaction::FrameTransaction(frame_tx) = transaction {
         frame_tx.validation_prefix().map_err(MempoolError::from)?;
     }
     Ok(())
