@@ -3777,8 +3777,8 @@ impl<'a> VM<'a> {
             self.increase_account_balance(self.env.coinbase, settlement.priority_fee_paid)?;
         }
 
-        // SELFDESTRUCT reverts in a frame transaction, so no account is ever marked
-        // for deletion and there is nothing to delete at its end.
+        // Frame transactions exist only from Hegota, where SENDALL (EIP-4758) marks
+        // no account for deletion, so there is nothing to delete at the end.
         debug_assert!(
             !self.substate.has_selfdestruct(),
             "a frame transaction marked an account for deletion"

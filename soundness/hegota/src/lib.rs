@@ -53,6 +53,12 @@ pub const STORAGE_WRITE: u64 = 10_000;
 pub const SLOT_STATE_GAS: u64 = 64 * CPSB;
 /// The state gas of the 23 bytes of a delegation indicator (EIP-8037).
 pub const INDICATOR_STATE_GAS: u64 = 23 * CPSB;
+/// The state gas of a new account (EIP-8037: 120 bytes).
+pub const NEW_ACCOUNT_STATE_GAS: u64 = 120 * CPSB;
+/// `SENDALL`'s base cost, and the execution cost it adds when it creates the
+/// beneficiary (EIP-4758, EIP-8038 `ACCOUNT_WRITE`).
+pub const SENDALL_BASE: u64 = 5_000;
+pub const ACCOUNT_WRITE: u64 = 9_000;
 /// `SETSELFDELEGATE_WRITE_GAS` (EIP-7851).
 pub const SETSELFDELEGATE_WRITE_GAS: u64 = 9_000;
 

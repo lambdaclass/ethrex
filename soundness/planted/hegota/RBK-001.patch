@@ -1,27 +1,18 @@
 Invariant: RBK-001
-Test: rollback::selfdestruct_reverts_before_static_stack_and_gas
+Test: rollback::sendall_deletes_no_account_created_in_the_transaction
 Profiles: tco portable
 Expect: RBK-001
-Mutation: SELFDESTRUCT checks the static context before reverting in a frame transaction.
+Mutation: SENDALL still marks an account created in the transaction for deletion from Hegota.
 
 diff --git a/crates/vm/levm/src/opcode_handlers/system.rs b/crates/vm/levm/src/opcode_handlers/system.rs
-index e814fd8..d300c04 100644
 --- a/crates/vm/levm/src/opcode_handlers/system.rs
 +++ b/crates/vm/levm/src/opcode_handlers/system.rs
-@@ -1123,13 +1123,13 @@ impl OpcodeHandler for OpSelfDestructHandler {
-         // the current call frame with empty return data before it reads the stack,
-         // checks the static context or charges gas. Nothing is accessed,
-         // transferred, deleted or logged, and the caller keeps the unused gas.
-+        if vm.current_call_frame.is_static {
-+            return Err(ExceptionalHalt::OpcodeNotAllowedInStaticContext.into());
-+        }
-         if vm.frame_tx_context.is_some() {
-             vm.current_call_frame.output = ReturnData::default();
-             return Err(VMError::RevertOpcode);
-         }
--        if vm.current_call_frame.is_static {
--            return Err(ExceptionalHalt::OpcodeNotAllowedInStaticContext.into());
--        }
- 
-         let beneficiary = word_to_address(vm.current_call_frame.stack.pop1()?);
-         let to = vm.current_call_frame.to;
+@@ -1183,7 +1183,7 @@
+             // Selfdestruct is executed in the same transaction as the contract was created.
+             // [EIP-4758] (Hegota+): SENDALL marks nothing for deletion, so the account
+             // keeps its nonce, code and storage.
+-            if vm.env.config.fork < Fork::Hegota && vm.substate.is_account_created(&to) {
++            if vm.substate.is_account_created(&to) {
+                 // [EIP-8246] (Amsterdam+): balance is NOT burned; nonce/code/storage are cleared
+                 // at finalization while balance is preserved. Pre-Amsterdam (EIP-6780): Ether is
+                 // burned when to == beneficiary.

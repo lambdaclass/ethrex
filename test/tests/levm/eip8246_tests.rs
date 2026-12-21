@@ -95,20 +95,20 @@ impl Database for TestDb {
 
 // ==================== Constants ====================
 
-const DEFAULT_BALANCE: u64 = 10_000_000_000;
+pub(super) const DEFAULT_BALANCE: u64 = 10_000_000_000;
 const GAS_LIMIT: u64 = 1_000_000;
 
-const SENDER: u64 = 0x1000;
-const FACTORY: u64 = 0x3000;
-const BENEFICIARY: u64 = 0x4000;
+pub(super) const SENDER: u64 = 0x1000;
+pub(super) const FACTORY: u64 = 0x3000;
+pub(super) const BENEFICIARY: u64 = 0x4000;
 
 // ==================== Account builders ====================
 
-fn eoa(balance: U256) -> Account {
+pub(super) fn eoa(balance: U256) -> Account {
     Account::new(balance, Code::default(), 0, FxHashMap::default())
 }
 
-fn contract_funded(balance: U256, code: Bytes, nonce: u64) -> Account {
+pub(super) fn contract_funded(balance: U256, code: Bytes, nonce: u64) -> Account {
     Account::new(
         balance,
         Code::from_bytecode(code, &NativeCrypto),
@@ -120,7 +120,7 @@ fn contract_funded(balance: U256, code: Bytes, nonce: u64) -> Account {
 // ==================== Bytecode helpers ====================
 
 /// PUSH20 beneficiary, SELFDESTRUCT
-fn selfdestruct_bytecode(beneficiary: Address) -> Bytes {
+pub(super) fn selfdestruct_bytecode(beneficiary: Address) -> Bytes {
     let mut code = Vec::new();
     code.push(0x73); // PUSH20
     code.extend_from_slice(beneficiary.as_bytes());
@@ -129,7 +129,7 @@ fn selfdestruct_bytecode(beneficiary: Address) -> Bytes {
 }
 
 /// Init code that immediately SELFDESTRUCTs to the given beneficiary.
-fn selfdestruct_init_code(beneficiary: Address) -> Vec<u8> {
+pub(super) fn selfdestruct_init_code(beneficiary: Address) -> Vec<u8> {
     let mut code = Vec::new();
     code.push(0x73); // PUSH20
     code.extend_from_slice(beneficiary.as_bytes());
@@ -138,7 +138,7 @@ fn selfdestruct_init_code(beneficiary: Address) -> Vec<u8> {
 }
 
 /// Factory bytecode: store init_code, CREATE with value, STOP.
-fn create_with_value_bytecode(init_code: &[u8], value: U256) -> Bytes {
+pub(super) fn create_with_value_bytecode(init_code: &[u8], value: U256) -> Bytes {
     let mut bytecode = Vec::new();
     for (i, byte) in init_code.iter().enumerate() {
         bytecode.extend_from_slice(&[0x60, *byte, 0x60, i as u8, 0x53]); // MSTORE8
@@ -153,7 +153,11 @@ fn create_with_value_bytecode(init_code: &[u8], value: U256) -> Bytes {
 }
 
 /// Factory bytecode: CREATE child, store address, CALL child with value, STOP.
-fn create_then_call_bytecode(init_code: &[u8], create_value: U256, call_value: U256) -> Bytes {
+pub(super) fn create_then_call_bytecode(
+    init_code: &[u8],
+    create_value: U256,
+    call_value: U256,
+) -> Bytes {
     let mut bytecode = Vec::new();
 
     // Store init_code in memory byte by byte
@@ -187,7 +191,7 @@ fn create_then_call_bytecode(init_code: &[u8], create_value: U256, call_value: U
 
 /// Execute a transaction calling `to` on the given fork, returning the `ExecutionReport` and the
 /// modified database so callers can inspect post-execution account state.
-fn execute_call(
+pub(super) fn execute_call(
     fork: Fork,
     accounts: Vec<(Address, Account)>,
     sender: Address,
@@ -259,7 +263,7 @@ fn execute_call(
 
 // ==================== Log assertion helpers ====================
 
-fn assert_transfer_log(log: &Log, from: Address, to: Address, value: U256) {
+pub(super) fn assert_transfer_log(log: &Log, from: Address, to: Address, value: U256) {
     assert_eq!(
         log.address, SYSTEM_ADDRESS,
         "log address must be SYSTEM_ADDRESS"

@@ -195,10 +195,10 @@ diagnostic = "APR-001"
 
 [[invariant]]
 id = "RBK-001"
-spec = "EIP-8141 §SELFDESTRUCT"
-statement = "In a frame transaction SELFDESTRUCT reverts its call frame with empty output before reading the stack, checking the static context or charging gas."
+spec = "EIP-4758; EIP-6780; EIP-8141"
+statement = "From Hegota SENDALL moves the whole balance to the beneficiary and deletes nothing: an account created earlier in the transaction keeps its nonce, code and storage, in a plain and in a frame transaction, so a sponsored frame transaction that deploys its sender and sweeps it never runs twice. Before Hegota EIP-6780 still clears such an account."
 package = "ethrex-soundness-hegota"
-test = "rollback::selfdestruct_reverts_before_static_stack_and_gas"
+test = "rollback::sendall_deletes_no_account_created_in_the_transaction"
 profiles = ["tco", "portable"]
 mutation = "planted/hegota/RBK-001.patch"
 diagnostic = "RBK-001"
@@ -260,6 +260,16 @@ test = "rollback::an_atomic_batch_unrolled_by_a_halt_restores_warmth_like_a_reve
 profiles = ["tco", "portable"]
 mutation = "planted/hegota/RBK-007.patch"
 diagnostic = "RBK-007"
+
+[[invariant]]
+id = "RBK-008"
+spec = "EIP-4758; EIP-8141 (EIPs#13001)"
+statement = "In a frame transaction SENDALL runs as in any other: at the top of a frame it moves the balance with one transfer log and halts successfully, to itself it moves and logs nothing, and to a protocol verifier it creates the verifier's account without running it. In a static context, a contract verifier's pure context included, it halts exceptionally."
+package = "ethrex-soundness-hegota"
+test = "rollback::sendall_runs_in_frames_and_halts_in_static_contexts"
+profiles = ["tco", "portable"]
+mutation = "planted/hegota/RBK-008.patch"
+diagnostic = "RBK-008"
 
 [[invariant]]
 id = "KEY-001"
@@ -401,13 +411,11 @@ diagnostic = "DEL-004"
 
 [[invariant]]
 id = "DEL-005"
-spec = "EIP-7851; EIP-6780"
-statement = "Pending delegations are written before the EIP-6780 deletions, so a deleted account keeps no indicator."
+spec = "EIP-7851; EIP-4758"
+statement = "Pending delegations are written at the end of the top-level frame and SENDALL deletes nothing, so an account created, re-delegated and swept in one transaction keeps the new indicator and its nonce."
 package = "ethrex-soundness-hegota"
-test = "delegation::ordinary_delegation_commits_before_6780_deletion"
+test = "delegation::ordinary_delegation_survives_sendall_of_a_created_account"
 profiles = ["tco", "portable"]
-mutation = "planted/hegota/DEL-005.patch"
-diagnostic = "DEL-005"
 
 [[invariant]]
 id = "DEL-006"
