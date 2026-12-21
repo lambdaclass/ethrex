@@ -4,7 +4,7 @@ set -euo pipefail
 # Planted-bug mutation gate ("tests that test the tests").
 #
 # Runs 9 passing controls in an isolated temporary workspace first (verifying exact
-# executed test names, counts, and anchored TLC state counts!), then injects 34
+# executed test names, counts, and anchored TLC state counts!), then injects 37
 # controlled regressions inside fresh isolated temporary copies (NEVER modifying
 # the real working tree, symlinking `.git`, or touching an inherited caller
 # `CARGO_TARGET_DIR` root) and asserts that every mutant is KILLED by the exact
@@ -28,7 +28,7 @@ set -euo pipefail
 #     Control 9: guest_stateless_and_consensus_math arithmetic oracle + witness attacks +
 #                blob base fee past 256 bits (exact 3 named tests passed)
 #
-#   Mutants (34 total: 31 Rust + 3 TLC):
+#   Mutants (37 total: 34 Rust + 3 TLC):
 #     Mutant 1a (drift_guard ordering): Swap `set_latest_valid_ancestor` /
 #         `add_bad_block` inside `classify_execution`'s `InvalidBlock` arm.
 #     Mutant 1b (drift_guard control-flow): Wrap `pending_trie_roots.clear` inside
@@ -234,12 +234,13 @@ setup_isolated_repo() {
     ln -s "$REPO_ROOT/crates" "$dst/crates"
 }
 
-materialize_crate_file() {
+materialize_repo_file() {
     local dst="$1"
-    local rel_path="$2"
-    rm -f "$dst/crates"
-    local cur_src="$REPO_ROOT/crates"
-    local cur_dst="$dst/crates"
+    local top_dir="$2"
+    local rel_path="$3"
+    rm -f "$dst/$top_dir"
+    local cur_src="$REPO_ROOT/$top_dir"
+    local cur_dst="$dst/$top_dir"
     mkdir -p "$cur_dst"
 
     IFS='/' read -r -a parts <<< "$rel_path"
@@ -270,6 +271,10 @@ materialize_crate_file() {
             ln -s "$item" "$cur_dst/$base"
         fi
     done
+}
+
+materialize_crate_file() {
+    materialize_repo_file "$1" "crates" "$2"
 }
 
 # Runs ethrex-common unit tests of the isolated repo `$1`, in the root workspace and a target
@@ -1412,6 +1417,97 @@ assert_cargo_killed \
         -- --exact archive_post_merge_retention_and_rlpx_pruned_boundary_equiv
 
 # ---------------------------------------------------------------------------
+# Mutant 5d: Skip SHA-256 verification before atomic publish in snapshot_sync.rs
+# ---------------------------------------------------------------------------
+M5D="$TMP_ROOT/m5d"
+setup_isolated_repo "$M5D"
+materialize_repo_file "$M5D" "tooling" "archive/src/snapshot_sync.rs"
+
+python3 - "$M5D/tooling/archive/src/snapshot_sync.rs" <<'PY'
+import sys
+p = sys.argv[1]
+src = open(p).read()
+old = """        if actual_sha != expected_sha_for_thread {"""
+new = """        if false { // planted bug: skip SHA-256 verification before atomic rename"""
+assert src.count(old) == 1, f"expected unique SHA-256 check in snapshot_sync.rs, found {src.count(old)}"
+open(p, "w").write(src.replace(old, new, 1))
+PY
+
+touch "$PLANTED_TARGET_DIR/.mutated-ethrex-archive"
+assert_cargo_killed \
+    "Mutant 5d (Missing SHA-256 verification before atomic publish in snapshot_sync.rs)" \
+    "archive_protocol_ordering_and_safety_anchors" \
+    "DRIFT DETECTED (MISSING ANCHOR)" \
+    "actual_sha != expected_sha_for_thread" \
+    cargo test --locked --manifest-path "$M5D/soundness/Cargo.toml" \
+        -p ethrex-soundness-drift-guard --test drift_guard \
+        -- --exact archive_protocol_ordering_and_safety_anchors
+
+# ---------------------------------------------------------------------------
+# Mutant 5e: Skip bytecode Keccak check in HyperSync witness verifier
+# ---------------------------------------------------------------------------
+M5E="$TMP_ROOT/m5e"
+setup_isolated_repo "$M5E"
+rm -rf \
+    "$PLANTED_TARGET_DIR/debug/.fingerprint/ethrex-archive-"* \
+    "$PLANTED_TARGET_DIR/debug/build/ethrex-archive"* \
+    "$PLANTED_TARGET_DIR/debug/deps/libethrex_archive"*
+materialize_repo_file "$M5E" "tooling" "archive/src/hypersync/witness.rs"
+
+python3 - "$M5E/tooling/archive/src/hypersync/witness.rs" <<'PY'
+import sys
+p = sys.argv[1]
+src = open(p).read()
+old = """            if actual_hash != acct.code_hash {"""
+new = """            if false { // planted bug: accept forged contract bytecode"""
+assert src.count(old) == 1, f"expected unique code_hash check in witness.rs, found {src.count(old)}"
+open(p, "w").write(src.replace(old, new, 1))
+PY
+
+touch "$PLANTED_TARGET_DIR/.mutated-ethrex-archive"
+assert_cargo_killed \
+    "Mutant 5e (Missing bytecode Keccak check in HyperSync witness.rs)" \
+    "hypersync_pillar1_verified_remote_witness_failover_and_hybrid_view" \
+    "corrupt_code MUST be rejected fail-closed" \
+    "" \
+    cargo test --locked --manifest-path "$M5E/Cargo.toml" \
+        -p ethrex-archive --test hypersync \
+        -- --exact hypersync_pillar1_verified_remote_witness_failover_and_hybrid_view
+
+# ---------------------------------------------------------------------------
+# Mutant 5f: Skip full 32-byte tx_hash verification in CompactTxLocator::locate_verified
+# ---------------------------------------------------------------------------
+M5F="$TMP_ROOT/m5f"
+setup_isolated_repo "$M5F"
+rm -rf \
+    "$PLANTED_TARGET_DIR/debug/.fingerprint/ethrex-archive-"* \
+    "$PLANTED_TARGET_DIR/debug/build/ethrex-archive"* \
+    "$PLANTED_TARGET_DIR/debug/deps/libethrex_archive"*
+materialize_repo_file "$M5F" "tooling" "archive/src/hypersync/tx_locator.rs"
+
+python3 - "$M5F/tooling/archive/src/hypersync/tx_locator.rs" <<'PY'
+import sys
+p = sys.argv[1]
+src = open(p).read()
+old = """            if let Some(actual_hash) = fetch_tx_hash(cand.block_number, cand.tx_index)?
+                && actual_hash == tx_hash
+            {"""
+new = """            if fetch_tx_hash(cand.block_number, cand.tx_index)?.is_some() { // planted bug: skip 32-byte hash check"""
+assert src.count(old) == 1, f"expected unique full-hash check in tx_locator.rs, found {src.count(old)}"
+open(p, "w").write(src.replace(old, new, 1))
+PY
+
+touch "$PLANTED_TARGET_DIR/.mutated-ethrex-archive"
+assert_cargo_killed \
+    "Mutant 5f (Missing full 32-byte hash verification in CompactTxLocator::locate_verified)" \
+    "hypersync_pillar3b_compact_tx_locator_and_72bit_collision_defense" \
+    "assertion" \
+    "" \
+    cargo test --locked --manifest-path "$M5F/Cargo.toml" \
+        -p ethrex-archive --test hypersync \
+        -- --exact hypersync_pillar3b_compact_tx_locator_and_72bit_collision_defense
+
+# ---------------------------------------------------------------------------
 # Mutant 7: System-call Environment without the header slot number (EIP-7843). Only the
 # slot_number field changes; the other fields of the Environment keep their values.
 # ---------------------------------------------------------------------------
@@ -1628,7 +1724,7 @@ assert_cargo_killed \
         -- --exact "$BLOB_BASE_FEE_TEST"
 
 if [[ "$TLC_MUTANTS_RUN" == "1" ]]; then
-    echo "=== ALL 34 PLANTED MUTANTS KILLED (incl. EIP-6110 deposit word bounds, replayed-chain finality, system-call SLOTNUM, gas limit bounds, access list item count, guest witness headers, EIP-7918 reserve price, blob base fee past 256 bits, archive 3-DB ordering, packed-history prefix isolation, RLPx pruned stop, closure control-flow, precedence, epoch/saturation fills, split overlays, recovery head + watermark rewrite, real upstream bugs, TLC safety & isolated fairness)! Working tree untouched. ==="
+    echo "=== ALL 37 PLANTED MUTANTS KILLED (incl. EIP-6110 deposit word bounds, replayed-chain finality, system-call SLOTNUM, gas limit bounds, access list item count, guest witness headers, EIP-7918 reserve price, blob base fee past 256 bits, Snapshot Sync SHA-256 gate, HyperSync witness & tx-locator collision defense, archive 3-DB ordering, packed-history prefix isolation, RLPx pruned stop, closure control-flow, precedence, epoch/saturation fills, split overlays, recovery head + watermark rewrite, real upstream bugs, TLC safety & isolated fairness)! Working tree untouched. ==="
 else
-    echo "=== 31/31 RUST PLANTED MUTANTS KILLED (3 TLC mutants skipped; set REQUIRE_TLC=1 to require TLC). Working tree untouched. ==="
+    echo "=== 34/34 RUST PLANTED MUTANTS KILLED (3 TLC mutants skipped; set REQUIRE_TLC=1 to require TLC). Working tree untouched. ==="
 fi
