@@ -288,6 +288,15 @@ pub enum ArchiveSubcommand {
     /// archive segments with `backfill-join`).
     #[command(name = "anchor-pivot")]
     AnchorPivot(AnchorPivotCommand),
+    /// Export a minimal, verified RocksDB bootstrap sidecar (complete canonical headers 0..=D,
+    /// hash mappings, recent tail bodies/receipts, legacy bytecodes, and durable chain metadata)
+    /// bound to an exact durable block D for Snapshot Sync distribution.
+    #[command(name = "export-bootstrap")]
+    ExportBootstrap(ExportBootstrapCommand),
+    /// Synchronize an EthrexDB v6 archive node from a remote HTTP Range / S3 or local snapshot
+    /// manifest using zero-merge immutable segment mounting and streaming SHA-256 verification.
+    #[command(name = "snapshot-sync")]
+    SnapshotSync(SnapshotSyncCommand),
 }
 
 impl ArchiveCommand {
@@ -302,6 +311,8 @@ impl ArchiveCommand {
             ArchiveSubcommand::ImportParallel(command) => command.run().await,
             ArchiveSubcommand::BackfillJoin(command) => command.run().await,
             ArchiveSubcommand::AnchorPivot(command) => command.run().await,
+            ArchiveSubcommand::ExportBootstrap(command) => command.run().await,
+            ArchiveSubcommand::SnapshotSync(command) => command.run().await,
         }
     }
 }
@@ -1997,6 +2008,422 @@ impl AnchorPivotCommand {
     }
 }
 
+/// `ethrex archive export-bootstrap`.
+#[derive(Parser)]
+pub struct ExportBootstrapCommand {
+    /// Destination directory where the compact bootstrap RocksDB sidecar is written (must be empty).
+    #[arg(long = "output", value_name = "DIR")]
+    pub output: PathBuf,
+    /// Exact durable block height `D` to export headers (`0..=D`) and chain metadata for.
+    #[arg(long = "block", value_name = "NUMBER")]
+    pub block: u64,
+    /// Optional expected canonical block hash at `--block` (fail-closed check).
+    #[arg(long = "expected-hash", value_name = "HASH", value_parser = parse_block_hash)]
+    pub expected_hash: Option<H256>,
+    /// Optional expected canonical state root at `--block` (fail-closed check).
+    #[arg(long = "expected-state-root", value_name = "HASH", value_parser = parse_block_hash)]
+    pub expected_state_root: Option<H256>,
+    /// Network, source datadir, and logging options.
+    #[command(flatten)]
+    pub opts: Options,
+}
+
+impl ExportBootstrapCommand {
+    pub async fn run(self) -> eyre::Result<()> {
+        let (_filter, _guard) = init_tracing(&self.opts);
+        let opts = &self.opts;
+        let network = get_network(opts);
+        let genesis = network.get_genesis()?;
+        let genesis_hash = genesis.get_block().hash();
+        let datadir = compute_effective_datadir(&opts.datadir, &network, opts.dev);
+        if is_memory_datadir(&datadir) || !has_valid_db(&datadir) {
+            return Err(eyre::eyre!("no database at {}", datadir.display()));
+        }
+        raise_fd_limit()?;
+        let net_name = network.to_string();
+        let out = self.output.clone();
+        let blk = self.block;
+        let exp_hash = self.expected_hash;
+        let exp_root = self.expected_state_root;
+        let cfg = genesis.config;
+        let meta = tokio::task::spawn_blocking(move || {
+            ethrex_archive::snapshot_sync::export_bootstrap_sidecar(
+                &datadir,
+                &out,
+                &net_name,
+                &cfg,
+                genesis_hash,
+                blk,
+                exp_hash,
+                exp_root,
+            )
+        })
+        .await??;
+        println!(
+            "exported verified bootstrap at {} (blocks {}..={}, hash {:#x}, state {:#x}, \
+             headers={}, bodies={}, receipts={}, legacy_codes={})",
+            self.output.display(),
+            meta.from_block,
+            meta.to_block,
+            meta.block_hash,
+            meta.state_root,
+            meta.headers_exported,
+            meta.bodies_exported,
+            meta.receipts_exported,
+            meta.legacy_codes_exported
+        );
+        Ok(())
+    }
+}
+
+/// `ethrex archive snapshot-sync`.
+#[derive(Parser)]
+pub struct SnapshotSyncCommand {
+    /// Remote HTTP(S) or `file://` URL of the snapshot `manifest.json`.
+    #[arg(long = "manifest-url", value_name = "URL")]
+    pub manifest_url: String,
+    /// Optional pinned SHA-256 hex digest of `manifest.json` (fail-closed).
+    #[arg(long = "manifest-sha256", value_name = "HEX")]
+    pub manifest_sha256: Option<String>,
+    /// Optional target durable block height in the manifest (defaults to latest complete snapshot).
+    #[arg(long = "target-block", value_name = "NUMBER")]
+    pub target_block: Option<u64>,
+    /// Logical starting fork for historical archive segments (e.g. `genesis`, `merge`, `shanghai`,
+    /// `cancun`, `pectra`, `osaka`). Mutually exclusive with `--from-block`.
+    #[arg(long = "from-fork", value_name = "FORK", conflicts_with = "from_block")]
+    pub from_fork: Option<String>,
+    /// Explicit starting block for historical archive segments (defaults to `0`).
+    #[arg(long = "from-block", value_name = "NUMBER")]
+    pub from_block: Option<u64>,
+    /// Restore live state + code + bootstrap only (anchoring a fresh archive at the snapshot tip
+    /// without downloading historical archive segments).
+    #[arg(long = "state-only", default_value_t = false)]
+    pub state_only: bool,
+    /// Optional expected block hash at the restored durable tip (fail-closed).
+    #[arg(long = "expected-hash", value_name = "HASH", value_parser = parse_block_hash)]
+    pub expected_hash: Option<H256>,
+    /// Optional expected state root at the restored durable tip (fail-closed).
+    #[arg(long = "expected-state-root", value_name = "HASH", value_parser = parse_block_hash)]
+    pub expected_state_root: Option<H256>,
+    /// Concurrent HTTP Range workers per artifact (default 8).
+    #[arg(
+        long = "concurrency",
+        value_name = "N",
+        default_value_t = ethrex_archive::snapshot_sync::DEFAULT_DOWNLOAD_CONCURRENCY
+    )]
+    pub concurrency: usize,
+    /// HTTP Range chunk size in MiB (default 16).
+    #[arg(long = "chunk-mib", value_name = "MIB", default_value_t = 16)]
+    pub chunk_mib: u64,
+    /// Network, destination datadir, archive mode/stride and logging options.
+    #[command(flatten)]
+    pub opts: Options,
+}
+
+impl SnapshotSyncCommand {
+    pub async fn run(self) -> eyre::Result<()> {
+        use ethrex_archive::snapshot_sync::{
+            ArtifactSink, DownloadConfig, SnapshotSyncJournal, build_segments_manifest,
+            fetch_manifest, resolve_artifact_url, resolve_from_fork, resolve_snapshot_plan,
+            stream_verified_artifact,
+        };
+
+        let (_filter, _guard) = init_tracing(&self.opts);
+        let started = std::time::Instant::now();
+        let opts = &self.opts;
+        let network = get_network(opts);
+        let genesis = network.get_genesis()?;
+        let datadir = compute_effective_datadir(&opts.datadir, &network, opts.dev);
+        if is_memory_datadir(&datadir) {
+            return Err(eyre::eyre!("snapshot-sync requires a persistent --datadir"));
+        }
+        let (backend_override, requested_backend) = resolve_archive_backend(opts)?;
+        if requested_backend != "ethrexdb" {
+            return Err(eyre::eyre!(
+                "snapshot-sync requires --storage-backend ethrexdb (got {requested_backend})"
+            ));
+        }
+        check_backend_archive_mode(requested_backend, opts.archive_mode)?;
+        raise_fd_limit()?;
+        std::fs::create_dir_all(&datadir)?;
+
+        let client = reqwest::Client::builder()
+            .pool_max_idle_per_host(self.concurrency.clamp(2, 32))
+            .build()?;
+        let manifest =
+            fetch_manifest(&client, &self.manifest_url, self.manifest_sha256.as_deref()).await?;
+
+        let from_block = if let Some(ref fork) = self.from_fork {
+            resolve_from_fork(fork, &genesis.config, &manifest.forks)?
+        } else {
+            self.from_block.unwrap_or(0)
+        };
+        let stride = opts
+            .archive_trie_stride
+            .unwrap_or(ethrex_archive::DEFAULT_TRIE_CHECKPOINT_STRIDE);
+        let plan = resolve_snapshot_plan(
+            &manifest,
+            self.target_block,
+            from_block,
+            opts.archive_mode,
+            stride,
+            !self.state_only,
+        )?;
+        if let Some(exp_h) = self.expected_hash
+            && plan.target_hash != exp_h
+        {
+            return Err(eyre::eyre!(
+                "manifest target block {} hash {:#x} != --expected-hash {exp_h:#x}",
+                plan.target_block,
+                plan.target_hash
+            ));
+        }
+        if let Some(exp_r) = self.expected_state_root
+            && plan.target_state_root != exp_r
+        {
+            return Err(eyre::eyre!(
+                "manifest target block {} state_root {:#x} != --expected-state-root {exp_r:#x}",
+                plan.target_block,
+                plan.target_state_root
+            ));
+        }
+
+        let mut journal = match SnapshotSyncJournal::load_if_present(&datadir)? {
+            Some(j)
+                if j.manifest_url == self.manifest_url
+                    && j.target_block == plan.target_block
+                    && j.target_hash == plan.target_hash
+                    && j.target_state_root == plan.target_state_root =>
+            {
+                j
+            }
+            _ => SnapshotSyncJournal {
+                manifest_url: self.manifest_url.clone(),
+                target_block: plan.target_block,
+                target_hash: plan.target_hash,
+                target_state_root: plan.target_state_root,
+                completed: std::collections::BTreeMap::new(),
+            },
+        };
+
+        let dl_cfg = DownloadConfig {
+            concurrency: self.concurrency,
+            chunk_bytes: self.chunk_mib.max(1) * 1024 * 1024,
+        };
+
+        // 1. Bootstrap RocksDB sidecar (headers 0..=D + canonical maps + tail bodies + metadata).
+        if journal
+            .completed
+            .get(&plan.bootstrap.key)
+            .map(String::as_str)
+            != Some(plan.bootstrap.sha256.as_str())
+            || !datadir.join("CURRENT").is_file()
+        {
+            let url = resolve_artifact_url(&self.manifest_url, &plan.bootstrap.key)?;
+            let bootstrap_stage = datadir.join(".bootstrap_extracted");
+            let dt = stream_verified_artifact(
+                &client,
+                &url,
+                plan.bootstrap.size_bytes,
+                &plan.bootstrap.sha256,
+                ArtifactSink::TarZstdDir(bootstrap_stage.clone()),
+                dl_cfg,
+            )
+            .await?;
+            // Move extracted RocksDB files directly into `datadir`.
+            for entry in std::fs::read_dir(&bootstrap_stage)? {
+                let entry = entry?;
+                let target_file = datadir.join(entry.file_name());
+                if target_file.exists() {
+                    if target_file.is_dir() {
+                        std::fs::remove_dir_all(&target_file)?;
+                    } else {
+                        std::fs::remove_file(&target_file)?;
+                    }
+                }
+                std::fs::rename(entry.path(), &target_file)?;
+            }
+            let _ = std::fs::remove_dir_all(&bootstrap_stage);
+            journal
+                .completed
+                .insert(plan.bootstrap.key.clone(), plan.bootstrap.sha256.clone());
+            journal.save_atomic(&datadir)?;
+            println!(
+                "[bootstrap] verified & installed in {:.1}s",
+                dt.as_secs_f64()
+            );
+        }
+
+        // 2. Live EthrexDB v6 state (`ethrexdb.dat`).
+        let dat_path = datadir.join("ethrexdb.dat");
+        if journal
+            .completed
+            .get(&plan.state_dat.key)
+            .map(String::as_str)
+            != Some(plan.state_dat.sha256.as_str())
+            || !dat_path.is_file()
+        {
+            let url = resolve_artifact_url(&self.manifest_url, &plan.state_dat.key)?;
+            let dt = stream_verified_artifact(
+                &client,
+                &url,
+                plan.state_dat.size_bytes,
+                &plan.state_dat.sha256,
+                ArtifactSink::ZstdSingleFile(dat_path.clone()),
+                dl_cfg,
+            )
+            .await?;
+            journal
+                .completed
+                .insert(plan.state_dat.key.clone(), plan.state_dat.sha256.clone());
+            journal.save_atomic(&datadir)?;
+            println!(
+                "[ethrexdb.dat] verified & installed in {:.1}s",
+                dt.as_secs_f64()
+            );
+        }
+
+        // 3. CodeSlab (`ethrexdb.code` + `ethrexdb.code.cidx`).
+        let code_path = datadir.join("ethrexdb.code");
+        if journal
+            .completed
+            .get(&plan.code_tar.key)
+            .map(String::as_str)
+            != Some(plan.code_tar.sha256.as_str())
+            || !code_path.is_file()
+        {
+            let url = resolve_artifact_url(&self.manifest_url, &plan.code_tar.key)?;
+            let code_stage = datadir.join(".code_extracted");
+            let dt = stream_verified_artifact(
+                &client,
+                &url,
+                plan.code_tar.size_bytes,
+                &plan.code_tar.sha256,
+                ArtifactSink::TarZstdDir(code_stage.clone()),
+                dl_cfg,
+            )
+            .await?;
+            for entry in std::fs::read_dir(&code_stage)? {
+                let entry = entry?;
+                let target_file = datadir.join(entry.file_name());
+                if target_file.exists() {
+                    std::fs::remove_file(&target_file)?;
+                }
+                std::fs::rename(entry.path(), &target_file)?;
+            }
+            let _ = std::fs::remove_dir_all(&code_stage);
+            journal
+                .completed
+                .insert(plan.code_tar.key.clone(), plan.code_tar.sha256.clone());
+            journal.save_atomic(&datadir)?;
+            println!(
+                "[ethrexdb.code] verified & installed in {:.1}s",
+                dt.as_secs_f64()
+            );
+        }
+
+        // 4. Download & extract immutable archive segments in reverse chronological order
+        // (newest first) into `<archive_dir>/segments/<id>/` with ZERO merge.
+        let archive_dir = archive_path(opts, &datadir)?;
+        let segments_root = archive_dir.join("segments");
+        std::fs::create_dir_all(&segments_root)?;
+
+        for seg in plan.archive_segments.iter().rev() {
+            let seg_id = format!("seg-{:08}-{:08}", seg.from_block, seg.to_block);
+            let seg_dir = segments_root.join(&seg_id);
+            if journal.completed.get(&seg.key).map(String::as_str) == Some(seg.sha256.as_str())
+                && seg_dir.join("CURRENT").is_file()
+            {
+                println!("[{seg_id}] already verified on disk, skipping");
+                continue;
+            }
+            let url = resolve_artifact_url(&self.manifest_url, &seg.key)?;
+            let dt = stream_verified_artifact(
+                &client,
+                &url,
+                seg.size_bytes,
+                &seg.sha256,
+                ArtifactSink::TarZstdDir(seg_dir),
+                dl_cfg,
+            )
+            .await?;
+            journal
+                .completed
+                .insert(seg.key.clone(), seg.sha256.clone());
+            journal.save_atomic(&datadir)?;
+            println!(
+                "[{seg_id}] verified & extracted in {:.1}s (blocks {}..={})",
+                dt.as_secs_f64(),
+                seg.from_block,
+                seg.to_block
+            );
+        }
+
+        // 5. Anchor fresh writable tip archive at durable head D (cryptographically checking
+        // `computed_root == state_root`) and atomically publish `archive/segments.json`.
+        let store_config = opts
+            .rocksdb_block_cache_size
+            .map(StoreConfig::with_rocksdb_block_cache_size)
+            .unwrap_or_default();
+        let mut store = open_store_with_backend(&datadir, backend_override, store_config)
+            .map_err(|error| eyre::eyre!("Failed to open restored database: {error}"))?;
+        store.set_chain_config(&genesis.config).await?;
+        store.load_initial_state().await?;
+
+        // Remove any prior segments.json before anchoring the writable tip, then write fresh.
+        let seg_manifest_path = archive_dir.join(ethrex_archive::segments::SEGMENTS_MANIFEST_FILE);
+        if seg_manifest_path.exists() {
+            std::fs::remove_file(&seg_manifest_path)?;
+        }
+        let tip_archive = open_archive_store(opts, &archive_dir)?;
+        let anchor_res = store.anchor_archive_at_current_head(&tip_archive);
+        let schema_ver = tip_archive.schema().version();
+        let eff_stride = tip_archive.trie_stride().unwrap_or(stride);
+        drop(tip_archive);
+        let (anchored_block, anchored_hash, anchored_root) =
+            with_shutdown(&store, anchor_res.map_err(eyre::Error::from)).await?;
+
+        if anchored_block != plan.target_block
+            || anchored_hash != plan.target_hash
+            || anchored_root != plan.target_state_root
+        {
+            return Err(eyre::eyre!(
+                "anchored durable head ({anchored_block}, {anchored_hash:#x}, {anchored_root:#x}) \
+                 disagrees with manifest ({}, {:#x}, {:#x})",
+                plan.target_block,
+                plan.target_hash,
+                plan.target_state_root
+            ));
+        }
+
+        if !plan.archive_segments.is_empty() {
+            let seg_manifest =
+                build_segments_manifest(&plan, opts.archive_mode, schema_ver, eff_stride);
+            seg_manifest.write_atomic(&archive_dir)?;
+        }
+
+        // 6. Fail-closed end-to-end reopen check across mounted segments + tip!
+        let (reopened_store, reopened_archive, _) = open_for_inspection(opts).await?;
+        let lowest = reopened_archive.oldest_archived_block()?;
+        let highest = reopened_archive.highest_archived_block()?;
+        let mounted = reopened_archive.mounted_segments().len();
+        with_shutdown(&reopened_store, Ok(())).await?;
+
+        println!(
+            "snapshot-sync complete in {:.1}s: datadir={}, block={}, hash={:#x}, state={:#x}, \
+             archive_range={:?}..={:?}, mounted_segments={mounted}",
+            started.elapsed().as_secs_f64(),
+            datadir.display(),
+            anchored_block,
+            anchored_hash,
+            anchored_root,
+            lowest,
+            highest
+        );
+        Ok(())
+    }
+}
+
 /// Opens an existing database, with its archive attached when it has one, to read it, and
 /// returns the archive too. Unlike [`open_for_inspection`], accepts a database without a
 /// genesis block, as an era started from a checkpoint holds.
@@ -2165,6 +2592,16 @@ fn print_stats(
             "pivot base       {} ({:#x}, state {:#x})",
             pivot.block_number, pivot.block_hash, pivot.state_root
         );
+    }
+    let mounted = archive.mounted_segments();
+    if !mounted.is_empty() {
+        println!("mounted segments {}", mounted.len());
+        for seg in mounted {
+            println!(
+                "  {:<24} blocks {}..={} (end {:#x})",
+                seg.id, seg.start_block, seg.end_block, seg.end_hash
+            );
+        }
     }
     println!(
         "disk edge block  {}",

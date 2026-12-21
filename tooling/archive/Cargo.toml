@@ -19,6 +19,11 @@ ethrex-storage.workspace = true
 ethrex-crypto.workspace = true
 ethrex-blockchain.workspace = true
 sha3.workspace = true
+sha2.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+reqwest.workspace = true
 
 rocksdb = { workspace = true, features = ["zstd"] }
 # Sorting a bulk commit's entries before they are written as SST files, and reading a

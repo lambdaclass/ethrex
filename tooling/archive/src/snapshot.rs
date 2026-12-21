@@ -1,16 +1,19 @@
-//! A pinned, owned snapshot of the archive database.
+//! A pinned, owned snapshot of the archive database (single-DB or multi-segment).
 
 use std::{mem::ManuallyDrop, sync::Arc};
 
+use ethrex_common::types::BlockNumber;
 use ethrex_storage::error::StoreError;
 use rocksdb::{DB, DBRawIterator, ReadOptions, Snapshot};
 
-use crate::store::{column_family, rocksdb_error};
+use crate::{
+    segments::MountedSegment,
+    store::{ARCHIVE_META, LOWEST_BLOCK_KEY, column_family, decode_be8, rocksdb_error},
+};
 
-/// One version of the archive, pinned when taken: commits, rollbacks and reorgs applied
-/// later are invisible through it. Owns its database handle, so it can live inside a view
-/// that outlives the call that opened it.
-pub struct ArchiveSnapshot {
+/// One pinned RocksDB snapshot owning its `Arc<DB>` handle so it can live inside views that
+/// outlive the call that opened them.
+pub(crate) struct SingleDbSnapshot {
     /// Owning raw pointer from `Box::into_raw`, so `snapshot` can borrow the database for
     /// `'static` while the box keeps it at a stable address; reclaimed only in `Drop`.
     db: *mut Arc<DB>,
@@ -20,11 +23,11 @@ pub struct ArchiveSnapshot {
 
 // SAFETY: `db` uniquely owns a heap-allocated `Arc<DB>` (which is `Send + Sync`), the
 // snapshot only reads through it, and both are released together in `Drop`, snapshot first.
-unsafe impl Send for ArchiveSnapshot {}
-unsafe impl Sync for ArchiveSnapshot {}
+unsafe impl Send for SingleDbSnapshot {}
+unsafe impl Sync for SingleDbSnapshot {}
 
-impl ArchiveSnapshot {
-    pub fn new(db: &Arc<DB>) -> Self {
+impl SingleDbSnapshot {
+    pub(crate) fn new(db: &Arc<DB>) -> Self {
         let db = Box::into_raw(Box::new(db.clone()));
         // SAFETY: `db` stays alive at this stable heap address until `Drop` releases the
         // snapshot first and then reclaims `db` with `Box::from_raw`.
@@ -37,15 +40,12 @@ impl ArchiveSnapshot {
         unsafe { &*self.db }
     }
 
-    /// Reads `key` from column family `cf` as of this snapshot.
-    pub fn get(&self, cf: &str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+    pub(crate) fn get(&self, cf: &str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
         let handle = column_family(self.db(), cf)?;
         self.snapshot.get_cf(handle, key).map_err(rocksdb_error)
     }
 
-    /// Runs `read` with a raw iterator over column family `cf` as of this snapshot. The
-    /// iterator cannot escape `read`, so it never outlives the snapshot.
-    pub fn with_iterator<R>(
+    pub(crate) fn with_iterator<R>(
         &self,
         cf: &str,
         options: ReadOptions,
@@ -59,7 +59,7 @@ impl ArchiveSnapshot {
     }
 }
 
-impl Drop for ArchiveSnapshot {
+impl Drop for SingleDbSnapshot {
     fn drop(&mut self) {
         // SAFETY: the snapshot borrows `db`, so it is released first; `db` was allocated with
         // `Box::into_raw` in `new` and is reclaimed only here.
@@ -70,38 +70,209 @@ impl Drop for ArchiveSnapshot {
     }
 }
 
-/// A raw iterator over one column family of an [`ArchiveSnapshot`], kept across reads: a
-/// reader that seeks many keys creates one iterator instead of one per key. It holds a share
-/// of the snapshot, so it lives as long as whatever keeps it, whichever other shares drop
-/// first.
+struct SegmentSnapshotEntry {
+    start_block: BlockNumber,
+    end_block: BlockNumber,
+    snapshot: Arc<SingleDbSnapshot>,
+}
+
+/// One version of the archive, pinned when taken: commits, rollbacks and reorgs applied
+/// later are invisible through it. Supports both a single monolithic archive DB and N
+/// read-only immutable historical segments mounted beneath the writable tip DB.
+pub struct ArchiveSnapshot {
+    tip: Arc<SingleDbSnapshot>,
+    segments: Arc<[SegmentSnapshotEntry]>,
+    tip_lowest: Option<BlockNumber>,
+}
+
+impl ArchiveSnapshot {
+    pub fn new(db: &Arc<DB>) -> Self {
+        Self {
+            tip: Arc::new(SingleDbSnapshot::new(db)),
+            segments: Arc::from([]),
+            tip_lowest: None,
+        }
+    }
+
+    /// Pins a consistent view across mounted read-only historical segments (in ascending block
+    /// order) and the writable tip archive database.
+    pub fn with_segments(
+        tip_db: &Arc<DB>,
+        segments: &[MountedSegment],
+        tip_lowest: Option<BlockNumber>,
+    ) -> Self {
+        let tip = Arc::new(SingleDbSnapshot::new(tip_db));
+        if segments.is_empty() {
+            return Self {
+                tip,
+                segments: Arc::from([]),
+                tip_lowest,
+            };
+        }
+        let entries: Vec<SegmentSnapshotEntry> = segments
+            .iter()
+            .map(|seg| SegmentSnapshotEntry {
+                start_block: seg.start_block,
+                end_block: seg.end_block,
+                snapshot: Arc::new(SingleDbSnapshot::new(&seg.db)),
+            })
+            .collect();
+        Self {
+            tip,
+            segments: Arc::from(entries),
+            tip_lowest,
+        }
+    }
+
+    /// Whether read-only historical segments are mounted beneath the writable tip DB.
+    #[inline]
+    pub fn has_segments(&self) -> bool {
+        !self.segments.is_empty()
+    }
+
+    /// The lowest archived block covered by this pinned view (across mounted segments + tip).
+    pub fn effective_lowest_block(&self) -> Result<Option<BlockNumber>, StoreError> {
+        if let Some(first) = self.segments.first() {
+            return Ok(Some(first.start_block));
+        }
+        self.tip
+            .get(ARCHIVE_META, LOWEST_BLOCK_KEY)?
+            .map(|bytes| decode_be8(&bytes, "lowest block"))
+            .transpose()
+    }
+
+    /// Reads `key` strictly from the writable tip database.
+    pub fn get_tip(&self, cf: &str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        self.tip.get(cf, key)
+    }
+
+    /// Reads `key` from column family `cf` as of this snapshot (tip first, then immutable
+    /// segments in reverse chronological order).
+    pub fn get(&self, cf: &str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        if let Some(v) = self.tip.get(cf, key)? {
+            return Ok(Some(v));
+        }
+        for seg in self.segments.iter().rev() {
+            if let Some(v) = seg.snapshot.get(cf, key)? {
+                return Ok(Some(v));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Reads a block-keyed record for `block` from column family `cf`, routing directly to the
+    /// segment(s) covering `block` (preferring the newer segment at an interior seam).
+    pub fn get_for_block(
+        &self,
+        cf: &str,
+        block: BlockNumber,
+        key: &[u8],
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        if self.segments.is_empty() {
+            return self.tip.get(cf, key);
+        }
+        if self.tip_lowest.is_none_or(|low| block >= low)
+            && let Some(v) = self.tip.get(cf, key)?
+        {
+            return Ok(Some(v));
+        }
+        for seg in self.segments.iter().rev() {
+            if block >= seg.start_block
+                && block <= seg.end_block
+                && let Some(v) = seg.snapshot.get(cf, key)?
+            {
+                return Ok(Some(v));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Runs `read` with a raw iterator over column family `cf` of the writable tip snapshot.
+    pub fn with_iterator<R>(
+        &self,
+        cf: &str,
+        options: ReadOptions,
+        read: impl FnOnce(&mut DBRawIterator<'_>) -> Result<R, StoreError>,
+    ) -> Result<R, StoreError> {
+        self.tip.with_iterator(cf, options, read)
+    }
+
+    /// Visits every DB snapshot whose block range can contain changes in `(after_block,
+    /// disk_edge_block]`, in **strict ascending chronological order** (oldest relevant immutable
+    /// segment first, writable tip last). Stops early if `visit` returns `Ok(false)`.
+    pub(crate) fn for_each_db_after<F>(
+        &self,
+        after_block: BlockNumber,
+        disk_edge_block: BlockNumber,
+        mut visit: F,
+    ) -> Result<(), StoreError>
+    where
+        F: FnMut(&SingleDbSnapshot) -> Result<bool, StoreError>,
+    {
+        for seg in self.segments.iter() {
+            if seg.end_block <= after_block {
+                continue;
+            }
+            if seg.start_block > disk_edge_block {
+                break;
+            }
+            if !visit(&seg.snapshot)? {
+                return Ok(());
+            }
+        }
+        if self.tip_lowest.is_none_or(|low| low <= disk_edge_block) {
+            let _ = visit(&self.tip)?;
+        }
+        Ok(())
+    }
+
+    /// Visits every DB snapshot (all immutable segments in ascending order, then writable tip).
+    pub(crate) fn for_each_db_in_order<F>(&self, mut visit: F) -> Result<(), StoreError>
+    where
+        F: FnMut(&SingleDbSnapshot, Option<(BlockNumber, BlockNumber)>) -> Result<(), StoreError>,
+    {
+        for seg in self.segments.iter() {
+            visit(&seg.snapshot, Some((seg.start_block, seg.end_block)))?;
+        }
+        visit(&self.tip, None)
+    }
+}
+
+/// A raw iterator over one column family of a single-DB [`ArchiveSnapshot`], kept across reads:
+/// a reader that seeks many keys creates one iterator instead of one per key. It holds a share
+/// of the underlying snapshot, so it lives as long as whatever keeps it, whichever other shares
+/// drop first.
 pub(crate) struct SnapshotIterator {
     /// Reads through the snapshot `snapshot` keeps alive. Released in `Drop`, before
     /// `snapshot`; declared first, so the fields would drop in that order anyway.
     iterator: ManuallyDrop<DBRawIterator<'static>>,
     /// Keeps the snapshot the iterator reads, and the database under it, alive and in place.
-    snapshot: Arc<ArchiveSnapshot>,
+    snapshot: Arc<SingleDbSnapshot>,
 }
 
 impl SnapshotIterator {
-    /// An iterator over column family `cf` of `snapshot`, reading with `options`.
+    /// An iterator over column family `cf` of a single-DB `snapshot`, reading with `options`.
     pub(crate) fn new(
         snapshot: &Arc<ArchiveSnapshot>,
         cf: &str,
         options: ReadOptions,
     ) -> Result<Self, StoreError> {
-        let snapshot = Arc::clone(snapshot);
-        // SAFETY: the `ArchiveSnapshot` lives in the `Arc`'s allocation, which `snapshot`
+        let single = Arc::clone(&snapshot.tip);
+        // SAFETY: the `SingleDbSnapshot` lives in the `Arc`'s allocation, which `single`
         // keeps alive and in place for as long as this value exists. The reference is only
         // used here, to build the iterator, and `Drop` releases the iterator before the share.
-        let archive: &'static ArchiveSnapshot = unsafe { &*Arc::as_ptr(&snapshot) };
+        let archive: &'static SingleDbSnapshot = unsafe { &*Arc::as_ptr(&single) };
         let handle = column_family(archive.db(), cf)?;
         let iterator = ManuallyDrop::new(archive.snapshot.raw_iterator_cf_opt(handle, options));
-        Ok(Self { iterator, snapshot })
+        Ok(Self {
+            iterator,
+            snapshot: single,
+        })
     }
 
-    /// Whether this iterator reads `snapshot`.
+    /// Whether this iterator reads `snapshot` (only valid for single-DB snapshots).
     pub(crate) fn reads(&self, snapshot: &Arc<ArchiveSnapshot>) -> bool {
-        Arc::ptr_eq(&self.snapshot, snapshot)
+        !snapshot.has_segments() && Arc::ptr_eq(&self.snapshot, &snapshot.tip)
     }
 
     /// Runs `read` with the iterator. It cannot escape `read`, so it never outlives this value.

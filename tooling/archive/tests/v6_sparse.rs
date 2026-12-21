@@ -4303,3 +4303,742 @@ async fn v6_sparse_anchor_pivot_rotate_and_rejoin() {
     );
     store2.shutdown().await.expect("shutdown2");
 }
+
+/// Zero-merge multi-segment mounting (`SegmentRouter`) across 3 segments with off-stride seams
+/// (`stride = 4`, seams at blocks `5` and `10`), an empty `SameAsParent` block crossing a seam,
+/// late account creation, and fail-closed adversarial manifest/reconcile checks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v6_sparse_segment_router_off_stride_three_segments_and_fail_closed() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let sender = addr_for(9);
+    let eoa = Address::from_low_u64_be(0x8881);
+    let late_eoa = Address::from_low_u64_be(0x8882);
+    let mut genesis = load_genesis();
+    genesis.alloc.insert(
+        sender,
+        GenesisAccount {
+            balance: U256::from(10u128.pow(20)),
+            nonce: 0,
+            code: Bytes::new(),
+            storage: BTreeMap::new(),
+        },
+    );
+
+    // 1. Execute blocks 0..=5 -> backup as Segment 0 (`0..=5`).
+    let (store, archive0) = new_v6_sparse_node(dir.path(), genesis.clone(), 4, true).await;
+    let bc = Blockchain::new(
+        store.clone(),
+        ethrex_blockchain::BlockchainOptions::default(),
+    );
+    let mut parent = genesis.get_block().header;
+    let mut headers = vec![parent.clone()];
+    let mut nonce = 0u64;
+    let mut expected_eoa_bal = vec![U256::zero()];
+    for n in 1..=5u64 {
+        let tx = sign_legacy_tx(
+            nonce,
+            TxKind::Call(eoa),
+            U256::from(n * 100),
+            Bytes::new(),
+            21_000,
+            9,
+        );
+        nonce += 1;
+        let blk = build_executed_block(&store, &parent, vec![tx], Address::zero());
+        let hash = blk.hash();
+        bc.add_block_pipeline(blk.clone(), None).expect("add 1..=5");
+        store
+            .forkchoice_update(vec![], n, hash, None, None)
+            .await
+            .expect("fcu 1..=5");
+        expected_eoa_bal.push(*expected_eoa_bal.last().unwrap() + U256::from(n * 100));
+        headers.push(blk.header.clone());
+        parent = blk.header;
+    }
+    store.commit_through_head().await.expect("seal 5");
+    store.shutdown().await.expect("shutdown 5");
+    drop(bc);
+    drop(store);
+    drop(archive0);
+
+    let seg0_tmp = dir.path().join("seg0_backup");
+    std::fs::rename(dir.path().join("archive"), &seg0_tmp).expect("move seg0");
+
+    // Anchor fresh archive at off-stride block 5.
+    {
+        let mut s = Store::new_with_config(
+            dir.path().join("db"),
+            EngineType::EthrexDbHybrid,
+            StoreConfig::default(),
+        )
+        .expect("open db for anchor 5");
+        s.set_chain_config(&genesis.config).await.unwrap();
+        s.load_initial_state().await.unwrap();
+        let a = RocksDbArchiveStore::open_with_options(
+            dir.path().join("archive"),
+            ArchiveMode::Sparse,
+            16 * 1024 * 1024,
+            Some(4),
+        )
+        .unwrap();
+        let (bn, bh, sr) = s.anchor_archive_at_current_head(&a).expect("anchor 5");
+        assert_eq!((bn, bh, sr), (5, headers[5].hash(), headers[5].state_root));
+        drop(a);
+        s.shutdown().await.unwrap();
+    }
+
+    // 2. Execute blocks 6..=10 (block 6 is empty -> SameAsParent across seam 5!) -> Segment 1.
+    let (store1, archive1) = new_v6_sparse_node(dir.path(), genesis.clone(), 4, false).await;
+    let bc1 = Blockchain::new(
+        store1.clone(),
+        ethrex_blockchain::BlockchainOptions::default(),
+    );
+    for n in 6..=10u64 {
+        let txs = if n == 6 {
+            vec![]
+        } else {
+            let tx = sign_legacy_tx(
+                nonce,
+                TxKind::Call(eoa),
+                U256::from(n * 100),
+                Bytes::new(),
+                21_000,
+                9,
+            );
+            nonce += 1;
+            vec![tx]
+        };
+        let blk = build_executed_block(&store1, &parent, txs, Address::zero());
+        let hash = blk.hash();
+        bc1.add_block_pipeline(blk.clone(), None)
+            .expect("add 6..=10");
+        store1
+            .forkchoice_update(vec![], n, hash, None, None)
+            .await
+            .expect("fcu 6..=10");
+        let delta = if n == 6 {
+            U256::zero()
+        } else {
+            U256::from(n * 100)
+        };
+        expected_eoa_bal.push(*expected_eoa_bal.last().unwrap() + delta);
+        headers.push(blk.header.clone());
+        parent = blk.header;
+    }
+    store1.commit_through_head().await.expect("seal 10");
+    store1.shutdown().await.expect("shutdown 10");
+    drop(bc1);
+    drop(store1);
+    drop(archive1);
+
+    let seg1_tmp = dir.path().join("seg1_backup");
+    std::fs::rename(dir.path().join("archive"), &seg1_tmp).expect("move seg1");
+
+    // Anchor fresh writable tip archive at off-stride block 10.
+    {
+        let mut s = Store::new_with_config(
+            dir.path().join("db"),
+            EngineType::EthrexDbHybrid,
+            StoreConfig::default(),
+        )
+        .expect("open db for anchor 10");
+        s.set_chain_config(&genesis.config).await.unwrap();
+        s.load_initial_state().await.unwrap();
+        let a = RocksDbArchiveStore::open_with_options(
+            dir.path().join("archive"),
+            ArchiveMode::Sparse,
+            16 * 1024 * 1024,
+            Some(4),
+        )
+        .unwrap();
+        let (bn, bh, sr) = s.anchor_archive_at_current_head(&a).expect("anchor 10");
+        assert_eq!(
+            (bn, bh, sr),
+            (10, headers[10].hash(), headers[10].state_root)
+        );
+        drop(a);
+        s.shutdown().await.unwrap();
+    }
+
+    // 3. Mount Segment 0 (`0..=5`) and Segment 1 (`5..=10`) under writable tip (`10..=14`).
+    let segments_dir = dir.path().join("archive").join("segments");
+    std::fs::create_dir_all(&segments_dir).unwrap();
+    std::fs::rename(&seg0_tmp, segments_dir.join("seg-00000000-00000005")).unwrap();
+    std::fs::rename(&seg1_tmp, segments_dir.join("seg-00000005-00000010")).unwrap();
+
+    let manifest = ethrex_archive::segments::SegmentsManifest {
+        version: ethrex_archive::segments::SEGMENTS_MANIFEST_VERSION,
+        mode: ArchiveMode::Sparse.to_string(),
+        schema_version: ethrex_archive::HistorySchema::CURRENT.version(),
+        trie_stride: 4,
+        segments: vec![
+            ethrex_archive::segments::SegmentDescriptor {
+                id: "seg-00000000-00000005".to_string(),
+                path: "segments/seg-00000000-00000005".to_string(),
+                start_block: 0,
+                end_block: 5,
+                start_hash: None,
+                start_state_root: None,
+                end_hash: headers[5].hash(),
+                end_state_root: headers[5].state_root,
+            },
+            ethrex_archive::segments::SegmentDescriptor {
+                id: "seg-00000005-00000010".to_string(),
+                path: "segments/seg-00000005-00000010".to_string(),
+                start_block: 5,
+                end_block: 10,
+                start_hash: Some(headers[5].hash()),
+                start_state_root: Some(headers[5].state_root),
+                end_hash: headers[10].hash(),
+                end_state_root: headers[10].state_root,
+            },
+        ],
+    };
+    manifest.write_atomic(&dir.path().join("archive")).unwrap();
+
+    // 4. Open with SegmentRouter mounted and execute live blocks 11..=14 (creating `late_eoa` at 12).
+    let (store2, archive2) = new_v6_sparse_node(dir.path(), genesis.clone(), 4, false).await;
+    assert_eq!(archive2.mounted_segments().len(), 2);
+    assert_eq!(archive2.oldest_archived_block().unwrap(), Some(0));
+    let bc2 = Blockchain::new(
+        store2.clone(),
+        ethrex_blockchain::BlockchainOptions::default(),
+    );
+    for n in 11..=14u64 {
+        let to = if n == 12 { late_eoa } else { eoa };
+        let tx = sign_legacy_tx(
+            nonce,
+            TxKind::Call(to),
+            U256::from(n * 100),
+            Bytes::new(),
+            21_000,
+            9,
+        );
+        nonce += 1;
+        let blk = build_executed_block(&store2, &parent, vec![tx], Address::zero());
+        let hash = blk.hash();
+        bc2.add_block_pipeline(blk.clone(), None)
+            .expect("add 11..=14");
+        store2
+            .forkchoice_update(vec![], n, hash, None, None)
+            .await
+            .expect("fcu 11..=14");
+        let delta = if n == 12 {
+            U256::zero()
+        } else {
+            U256::from(n * 100)
+        };
+        expected_eoa_bal.push(*expected_eoa_bal.last().unwrap() + delta);
+        headers.push(blk.header.clone());
+        parent = blk.header;
+    }
+    store2.commit_through_head().await.expect("seal 14");
+    assert_eq!(archive2.oldest_archived_block().unwrap(), Some(0));
+    assert_eq!(archive2.highest_archived_block().unwrap(), Some(14));
+
+    // Verify exact point state & explicit absence across ALL 15 heights `0..=14`.
+    for n in 0..=14usize {
+        let view = store2
+            .state_view_at(n as u64, headers[n].state_root)
+            .expect("state_view_at")
+            .expect("block must be served across mounted segments");
+        let got_eoa = view
+            .account_state(eoa)
+            .expect("eoa")
+            .map_or(U256::zero(), |a| a.balance);
+        assert_eq!(
+            got_eoa, expected_eoa_bal[n],
+            "eoa balance mismatch at block {n}"
+        );
+        let got_late = view.account_state(late_eoa).expect("late_eoa");
+        if n < 12 {
+            assert!(
+                got_late.is_none(),
+                "late_eoa created at block 12 must be absent at block {n}, got {got_late:?}"
+            );
+        } else {
+            assert_eq!(got_late.unwrap().balance, U256::from(1200u64));
+        }
+    }
+
+    // Full-trie cryptographic EIP-1186 verification across ALL blocks 0..=14 (including seams 5 & 10!).
+    let vreport = ethrex_archive::verify::verify_archive(
+        &store2,
+        &ethrex_archive::verify::VerifyOptions {
+            from: 0,
+            to: 14,
+            sample: 0,
+            full_trie: true,
+        },
+    )
+    .await
+    .expect("verify_archive 0..=14");
+    assert!(
+        vreport.is_ok(),
+        "expected clean full-trie verify across 3-segment SegmentRouter 0..=14, got {:?}",
+        vreport.failures
+    );
+
+    // Fail-closed: cannot reconcile disk edge below immutable segment end block 10.
+    assert!(
+        archive2.reconcile_to(9, Some(headers[9].hash())).is_err(),
+        "reconcile below immutable segment boundary must fail closed"
+    );
+
+    store2.shutdown().await.unwrap();
+    drop(bc2);
+    drop(store2);
+    drop(archive2);
+
+    // Fail-closed adversarial manifest mutations on reopen:
+    // A. Tampered end_hash must fail closed.
+    let mut bad_hash = manifest.clone();
+    bad_hash.segments[0].end_hash = H256::repeat_byte(0xde);
+    bad_hash.write_atomic(&dir.path().join("archive")).unwrap();
+    assert!(
+        RocksDbArchiveStore::open_existing(dir.path().join("archive")).is_err(),
+        "tampered seam end_hash must fail closed"
+    );
+
+    // B. Non-contiguous gap between segments must fail closed.
+    let mut bad_gap = manifest.clone();
+    bad_gap.segments[1].start_block = 6;
+    bad_gap.write_atomic(&dir.path().join("archive")).unwrap();
+    assert!(
+        RocksDbArchiveStore::open_existing(dir.path().join("archive")).is_err(),
+        "segment block gap must fail closed"
+    );
+
+    // C. Path traversal in segments.json must fail closed.
+    let bad_path_json = serde_json::json!({
+        "version": 1,
+        "mode": "sparse",
+        "schema_version": ethrex_archive::HistorySchema::CURRENT.version(),
+        "trie_stride": 4,
+        "segments": [{
+            "id": "evil",
+            "path": "../seg0",
+            "start_block": 0,
+            "end_block": 10,
+            "end_hash": headers[10].hash(),
+            "end_state_root": headers[10].state_root
+        }]
+    });
+    std::fs::write(
+        dir.path().join("archive").join("segments.json"),
+        serde_json::to_vec(&bad_path_json).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        RocksDbArchiveStore::open_existing(dir.path().join("archive")).is_err(),
+        "path traversal in segments.json must fail closed"
+    );
+}
+
+/// End-to-end Snapshot Sync test: exports bootstrap sidecar + packages state, code, and 2 archive
+/// segments into a local `file://` snapshot manifest, restores into a fresh datadir via streaming
+/// SHA-256 verification + zero-merge `SegmentRouter`, executes new live blocks on top, and passes
+/// full-trie verification across `0..=12`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v6_sparse_export_bootstrap_and_snapshot_sync_end_to_end() {
+    use ethrex_archive::snapshot_sync::{
+        ArtifactSink, DownloadConfig, SnapshotArchiveSegment, SnapshotBootstrapEntry,
+        SnapshotFileEntry, SnapshotManifest, build_segments_manifest, export_bootstrap_sidecar,
+        fetch_manifest, resolve_artifact_url, resolve_snapshot_plan, stream_verified_artifact,
+    };
+    use sha2::{Digest, Sha256};
+
+    let src_dir = tempfile::TempDir::new().unwrap();
+    let repo_dir = tempfile::TempDir::new().unwrap();
+    let dst_dir = tempfile::TempDir::new().unwrap();
+
+    let sender = addr_for(10);
+    let eoa = Address::from_low_u64_be(0x9991);
+    let mut genesis = load_genesis();
+    genesis.alloc.insert(
+        sender,
+        GenesisAccount {
+            balance: U256::from(10u128.pow(20)),
+            nonce: 0,
+            code: Bytes::new(),
+            storage: BTreeMap::new(),
+        },
+    );
+    let genesis_hash = genesis.get_block().hash();
+
+    // 1. Build source node 0..=5 -> backup Seg 1, rotate at 5, continue 6..=10 -> Seg 2.
+    let (store, archive1) = new_v6_sparse_node(src_dir.path(), genesis.clone(), 4, true).await;
+    let bc = Blockchain::new(
+        store.clone(),
+        ethrex_blockchain::BlockchainOptions::default(),
+    );
+    let mut parent = genesis.get_block().header;
+    let mut headers = vec![parent.clone()];
+    let mut nonce = 0u64;
+    for n in 1..=5u64 {
+        let tx = sign_legacy_tx(
+            nonce,
+            TxKind::Call(eoa),
+            U256::from(n * 50),
+            Bytes::new(),
+            21_000,
+            10,
+        );
+        nonce += 1;
+        let blk = build_executed_block(&store, &parent, vec![tx], Address::zero());
+        let hash = blk.hash();
+        bc.add_block_pipeline(blk.clone(), None).unwrap();
+        store
+            .forkchoice_update(vec![], n, hash, None, None)
+            .await
+            .unwrap();
+        headers.push(blk.header.clone());
+        parent = blk.header;
+    }
+    store.commit_through_head().await.unwrap();
+    store.shutdown().await.unwrap();
+    drop(bc);
+    drop(store);
+    drop(archive1);
+
+    let seg1_src = src_dir.path().join("seg1");
+    std::fs::rename(src_dir.path().join("archive"), &seg1_src).unwrap();
+    {
+        let mut s = Store::new_with_config(
+            src_dir.path().join("db"),
+            EngineType::EthrexDbHybrid,
+            StoreConfig::default(),
+        )
+        .unwrap();
+        s.set_chain_config(&genesis.config).await.unwrap();
+        s.load_initial_state().await.unwrap();
+        let a = RocksDbArchiveStore::open_with_options(
+            src_dir.path().join("archive"),
+            ArchiveMode::Sparse,
+            16 * 1024 * 1024,
+            Some(4),
+        )
+        .unwrap();
+        s.anchor_archive_at_current_head(&a).unwrap();
+        drop(a);
+        s.shutdown().await.unwrap();
+    }
+
+    let (store2, archive2) = new_v6_sparse_node(src_dir.path(), genesis.clone(), 4, false).await;
+    let bc2 = Blockchain::new(
+        store2.clone(),
+        ethrex_blockchain::BlockchainOptions::default(),
+    );
+    for n in 6..=10u64 {
+        let tx = sign_legacy_tx(
+            nonce,
+            TxKind::Call(eoa),
+            U256::from(n * 50),
+            Bytes::new(),
+            21_000,
+            10,
+        );
+        nonce += 1;
+        let blk = build_executed_block(&store2, &parent, vec![tx], Address::zero());
+        let hash = blk.hash();
+        bc2.add_block_pipeline(blk.clone(), None).unwrap();
+        store2
+            .forkchoice_update(vec![], n, hash, None, None)
+            .await
+            .unwrap();
+        headers.push(blk.header.clone());
+        parent = blk.header;
+    }
+    store2.commit_through_head().await.unwrap();
+    store2.shutdown().await.unwrap();
+    drop(bc2);
+    drop(store2);
+    drop(archive2);
+
+    // 2. Export verified bootstrap sidecar at block 10.
+    let bootstrap_dir = src_dir.path().join("bootstrap_10");
+    let bmeta = export_bootstrap_sidecar(
+        &src_dir.path().join("db"),
+        &bootstrap_dir,
+        "mainnet",
+        &genesis.config,
+        genesis_hash,
+        10,
+        Some(headers[10].hash()),
+        Some(headers[10].state_root),
+    )
+    .expect("export bootstrap");
+    assert_eq!(bmeta.headers_exported, 11);
+    assert_eq!(bmeta.block_hash, headers[10].hash());
+
+    // 3. Compress artifacts with system `tar` + `zstd` into `repo_dir`.
+    let pack_dir = |dir: &std::path::Path, out: &std::path::Path| -> (u64, String) {
+        let status = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("tar -C \"$1\" -cf - . | zstd -q -1 -o \"$2\"")
+            .arg("--")
+            .arg(dir)
+            .arg(out)
+            .status()
+            .expect("pack tar.zst");
+        assert!(status.success(), "tar | zstd failed for {}", dir.display());
+        let bytes = std::fs::read(out).unwrap();
+        (bytes.len() as u64, hex::encode(Sha256::digest(&bytes)))
+    };
+    let pack_file = |file: &std::path::Path, out: &std::path::Path| -> (u64, String) {
+        let status = std::process::Command::new("zstd")
+            .args(["-q", "-1", "-o"])
+            .arg(out)
+            .arg(file)
+            .status()
+            .expect("zstd file");
+        assert!(status.success());
+        let bytes = std::fs::read(out).unwrap();
+        (bytes.len() as u64, hex::encode(Sha256::digest(&bytes)))
+    };
+
+    let (boot_sz, boot_sha) = pack_dir(
+        &bootstrap_dir,
+        &repo_dir.path().join("bootstrap-10.tar.zst"),
+    );
+    let (dat_sz, dat_sha) = pack_file(
+        &src_dir.path().join("db").join("ethrexdb.dat"),
+        &repo_dir.path().join("state-10-ethrexdb.dat.zst"),
+    );
+    // Package ethrexdb.code (create empty file if chain had no contract deployments).
+    let code_stage = src_dir.path().join("code_pack");
+    std::fs::create_dir_all(&code_stage).unwrap();
+    for fname in ["ethrexdb.code", "ethrexdb.code.cidx"] {
+        let p = src_dir.path().join("db").join(fname);
+        if p.is_file() {
+            std::fs::copy(&p, code_stage.join(fname)).unwrap();
+        }
+    }
+    let (code_sz, code_sha) = pack_dir(
+        &code_stage,
+        &repo_dir.path().join("state-10-ethrexdb-code.tar.zst"),
+    );
+    let (seg1_sz, seg1_sha) = pack_dir(&seg1_src, &repo_dir.path().join("seg-0-5.tar.zst"));
+    let (seg2_sz, seg2_sha) = pack_dir(
+        &src_dir.path().join("archive"),
+        &repo_dir.path().join("seg-5-10.tar.zst"),
+    );
+
+    let manifest = SnapshotManifest {
+        schema_version: 1,
+        network: "mainnet".to_string(),
+        updated_at: None,
+        forks: BTreeMap::new(),
+        archive_segments: vec![
+            SnapshotArchiveSegment {
+                key: "seg-0-5.tar.zst".to_string(),
+                sha256: seg1_sha,
+                size_bytes: seg1_sz,
+                from_block: 0,
+                to_block: 5,
+                start_hash: None,
+                start_state_root: None,
+                block_hash: headers[5].hash(),
+                state_root: headers[5].state_root,
+                mode: "sparse".to_string(),
+                trie_stride: 4,
+                compression: "zstd".to_string(),
+                published_at: None,
+            },
+            SnapshotArchiveSegment {
+                key: "seg-5-10.tar.zst".to_string(),
+                sha256: seg2_sha,
+                size_bytes: seg2_sz,
+                from_block: 5,
+                to_block: 10,
+                start_hash: Some(headers[5].hash()),
+                start_state_root: Some(headers[5].state_root),
+                block_hash: headers[10].hash(),
+                state_root: headers[10].state_root,
+                mode: "sparse".to_string(),
+                trie_stride: 4,
+                compression: "zstd".to_string(),
+                published_at: None,
+            },
+        ],
+        state_snapshots: vec![
+            SnapshotFileEntry {
+                key: "state-10-ethrexdb.dat.zst".to_string(),
+                sha256: dat_sha,
+                size_bytes: dat_sz,
+                to_block: 10,
+                block_hash: headers[10].hash(),
+                state_root: headers[10].state_root,
+                compression: "zstd".to_string(),
+                published_at: None,
+            },
+            SnapshotFileEntry {
+                key: "state-10-ethrexdb-code.tar.zst".to_string(),
+                sha256: code_sha,
+                size_bytes: code_sz,
+                to_block: 10,
+                block_hash: headers[10].hash(),
+                state_root: headers[10].state_root,
+                compression: "zstd".to_string(),
+                published_at: None,
+            },
+        ],
+        bootstraps: vec![SnapshotBootstrapEntry {
+            key: "bootstrap-10.tar.zst".to_string(),
+            sha256: boot_sha,
+            size_bytes: boot_sz,
+            from_block: 0,
+            to_block: 10,
+            block_hash: headers[10].hash(),
+            state_root: headers[10].state_root,
+            compression: "zstd".to_string(),
+            published_at: None,
+        }],
+        checkpoints: vec![],
+    };
+    let manifest_path = repo_dir.path().join("manifest.json");
+    std::fs::write(
+        &manifest_path,
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    let manifest_url = format!("file://{}", manifest_path.display());
+
+    // 4. Restore into brand-new `dst_dir` using the streaming Snapshot Sync pipeline!
+    let client = reqwest::Client::new();
+    let fetched = fetch_manifest(&client, &manifest_url, None).await.unwrap();
+    let plan = resolve_snapshot_plan(&fetched, None, 0, ArchiveMode::Sparse, 4, true).unwrap();
+    let dst_db = dst_dir.path().join("db");
+    let dst_arch = dst_dir.path().join("archive");
+    std::fs::create_dir_all(&dst_db).unwrap();
+
+    // Bootstrap
+    stream_verified_artifact(
+        &client,
+        &resolve_artifact_url(&manifest_url, &plan.bootstrap.key).unwrap(),
+        plan.bootstrap.size_bytes,
+        &plan.bootstrap.sha256,
+        ArtifactSink::TarZstdDir(dst_db.clone()),
+        DownloadConfig::default(),
+    )
+    .await
+    .unwrap();
+    // ethrexdb.dat
+    stream_verified_artifact(
+        &client,
+        &resolve_artifact_url(&manifest_url, &plan.state_dat.key).unwrap(),
+        plan.state_dat.size_bytes,
+        &plan.state_dat.sha256,
+        ArtifactSink::ZstdSingleFile(dst_db.join("ethrexdb.dat")),
+        DownloadConfig::default(),
+    )
+    .await
+    .unwrap();
+    // Segments
+    let segs_root = dst_arch.join("segments");
+    std::fs::create_dir_all(&segs_root).unwrap();
+    for seg in &plan.archive_segments {
+        let id = format!("seg-{:08}-{:08}", seg.from_block, seg.to_block);
+        stream_verified_artifact(
+            &client,
+            &resolve_artifact_url(&manifest_url, &seg.key).unwrap(),
+            seg.size_bytes,
+            &seg.sha256,
+            ArtifactSink::TarZstdDir(segs_root.join(id)),
+            DownloadConfig::default(),
+        )
+        .await
+        .unwrap();
+    }
+
+    // Fail-closed SHA-256 tamper check: wrong digest must fail!
+    assert!(
+        stream_verified_artifact(
+            &client,
+            &resolve_artifact_url(&manifest_url, &plan.state_dat.key).unwrap(),
+            plan.state_dat.size_bytes,
+            &"0".repeat(64),
+            ArtifactSink::ZstdSingleFile(dst_db.join("bad_tamper.dat")),
+            DownloadConfig::default(),
+        )
+        .await
+        .is_err(),
+        "tampered SHA-256 must fail closed"
+    );
+
+    // Anchor fresh writable tip at 10 + publish segments.json.
+    {
+        let mut s =
+            Store::new_with_config(&dst_db, EngineType::EthrexDbHybrid, StoreConfig::default())
+                .unwrap();
+        s.set_chain_config(&genesis.config).await.unwrap();
+        s.load_initial_state().await.unwrap();
+        let a = RocksDbArchiveStore::open_with_options(
+            &dst_arch,
+            ArchiveMode::Sparse,
+            16 * 1024 * 1024,
+            Some(4),
+        )
+        .unwrap();
+        let (bn, bh, sr) = s.anchor_archive_at_current_head(&a).unwrap();
+        assert_eq!(
+            (bn, bh, sr),
+            (10, headers[10].hash(), headers[10].state_root)
+        );
+        let schema_v = a.schema().version();
+        drop(a);
+        s.shutdown().await.unwrap();
+        build_segments_manifest(&plan, ArchiveMode::Sparse, schema_v, 4)
+            .write_atomic(&dst_arch)
+            .unwrap();
+    }
+
+    // 5. Boot the restored node, execute 2 new live blocks (11, 12), and verify ALL 0..=12!
+    let (rstore, rarchive) = new_v6_sparse_node(dst_dir.path(), genesis.clone(), 4, false).await;
+    assert_eq!(rarchive.mounted_segments().len(), 2);
+    assert_eq!(rarchive.oldest_archived_block().unwrap(), Some(0));
+    let rbc = Blockchain::new(
+        rstore.clone(),
+        ethrex_blockchain::BlockchainOptions::default(),
+    );
+    for n in 11..=12u64 {
+        let tx = sign_legacy_tx(
+            nonce,
+            TxKind::Call(eoa),
+            U256::from(n * 50),
+            Bytes::new(),
+            21_000,
+            10,
+        );
+        nonce += 1;
+        let blk = build_executed_block(&rstore, &parent, vec![tx], Address::zero());
+        let hash = blk.hash();
+        rbc.add_block_pipeline(blk.clone(), None).unwrap();
+        rstore
+            .forkchoice_update(vec![], n, hash, None, None)
+            .await
+            .unwrap();
+        headers.push(blk.header.clone());
+        parent = blk.header;
+    }
+    rstore.commit_through_head().await.unwrap();
+    assert_eq!(rarchive.highest_archived_block().unwrap(), Some(12));
+
+    let vreport = ethrex_archive::verify::verify_archive(
+        &rstore,
+        &ethrex_archive::verify::VerifyOptions {
+            from: 0,
+            to: 12,
+            sample: 0,
+            full_trie: true,
+        },
+    )
+    .await
+    .expect("verify restored snapshot 0..=12");
+    assert!(
+        vreport.is_ok(),
+        "expected clean full-trie verify across restored snapshot + live catch-up 0..=12, got {:?}",
+        vreport.failures
+    );
+    rstore.shutdown().await.unwrap();
+}

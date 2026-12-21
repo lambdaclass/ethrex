@@ -4763,4 +4763,33 @@ fn archive_protocol_ordering_and_safety_anchors() {
             "self.canonicalize_through((last_number, last_hash)).await?",
         ],
     );
+
+    // 6. Multi-segment archive mounting (`open_mounted_segments`) MUST validate clean relative
+    //    paths and reject symlinks strictly BEFORE read-only RocksDB open, and verify no pending
+    //    reorg and exact end-block header hash before returning mounted segments.
+    assert_token_order(
+        "tooling/archive/src/segments.rs",
+        None,
+        "open_mounted_segments",
+        &[
+            "validate_relative_segment_path(&desc.path)?;",
+            "verify_no_symlink_dir(archive_dir, &rel)?;",
+            "DB::open_cf_descriptors_read_only(",
+            "PENDING_REORG_KEY",
+            "end_hdr.block_hash != desc.end_hash",
+        ],
+    );
+
+    // 7. Streaming Snapshot Sync (`stream_verified_artifact`) MUST verify exact wire byte length
+    //    and SHA-256 digest strictly BEFORE atomic `fs::rename(&staging_path, &final_path)`.
+    assert_token_order(
+        "tooling/archive/src/snapshot_sync.rs",
+        None,
+        "stream_verified_artifact",
+        &[
+            "if total_wire != expected_size",
+            "if actual_sha != expected_sha_for_thread",
+            "fs::rename(&staging_path, &final_path)",
+        ],
+    );
 }

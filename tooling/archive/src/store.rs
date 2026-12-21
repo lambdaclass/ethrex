@@ -75,7 +75,7 @@ pub const BLOCK_REVERSE_INDEX: &str = "block_reverse_index";
 /// Archive-wide metadata.
 pub const ARCHIVE_META: &str = "archive_meta";
 
-const HISTORY_COLUMN_FAMILIES: [&str; 4] = [
+pub(crate) const HISTORY_COLUMN_FAMILIES: [&str; 4] = [
     ACCOUNT_FLAT_HISTORY,
     STORAGE_FLAT_HISTORY,
     ACCOUNT_TRIE_HISTORY,
@@ -83,16 +83,16 @@ const HISTORY_COLUMN_FAMILIES: [&str; 4] = [
 ];
 
 /// Lowest block whose state the archive can serve, as `be8`.
-const LOWEST_BLOCK_KEY: &[u8] = b"lowest_block";
+pub(crate) const LOWEST_BLOCK_KEY: &[u8] = b"lowest_block";
 /// Highest archived block, as `be8`.
-const HIGHEST_BLOCK_KEY: &[u8] = b"highest_block";
+pub(crate) const HIGHEST_BLOCK_KEY: &[u8] = b"highest_block";
 /// The [`ArchiveMode`] the archive was created with, as one byte.
-const ARCHIVE_MODE_KEY: &[u8] = b"archive_mode";
+pub(crate) const ARCHIVE_MODE_KEY: &[u8] = b"archive_mode";
 /// The archive's schema version, as `be8`: the [`HistorySchema`] its history keys are laid
 /// out in (see [`ARCHIVE_SCHEMA_VERSION`]).
-const SCHEMA_VERSION_KEY: &[u8] = b"schema_version";
+pub(crate) const SCHEMA_VERSION_KEY: &[u8] = b"schema_version";
 /// A deep reorg staged by `on_before_commit` and not applied yet (see [`PendingReorg`]).
-const PENDING_REORG_KEY: &[u8] = b"pending_reorg";
+pub(crate) const PENDING_REORG_KEY: &[u8] = b"pending_reorg";
 /// Highest block whose changed-keys record was dropped, as `be8`; absent while none was.
 const CHANGES_PRUNED_UPTO_KEY: &[u8] = b"changes_pruned_upto";
 /// Last block of the last flat-changes chunk whose records were merged into one, as `be8`;
@@ -100,7 +100,7 @@ const CHANGES_PRUNED_UPTO_KEY: &[u8] = b"changes_pruned_upto";
 const FLAT_CHANGES_COALESCED_UPTO_KEY: &[u8] = b"flat_changes_coalesced_upto";
 /// Blocks between two checkpoints of an [`ArchiveMode::Sparse`] archive, as `be8`, fixed when
 /// it is created.
-const TRIE_CHECKPOINT_STRIDE_KEY: &[u8] = b"trie_checkpoint_stride";
+pub(crate) const TRIE_CHECKPOINT_STRIDE_KEY: &[u8] = b"trie_checkpoint_stride";
 /// First block of a bulk write that ingested files and has not finished, as `be8` (see
 /// [`crate::bulk`]).
 const PENDING_BULK_INGEST_KEY: &[u8] = b"pending_bulk_ingest";
@@ -109,7 +109,7 @@ const PENDING_BULK_INGEST_KEY: &[u8] = b"pending_bulk_ingest";
 const ROLLBACK_META_KEY: &[u8] = b"pending_rollback_meta";
 /// Verified SnapSync pivot identity `(block_number: be8 || block_hash: 32B || state_root: 32B)`
 /// recorded when a fresh archive starts above genesis awaiting verified historical backfill.
-const PIVOT_BASE_KEY: &[u8] = b"pivot_base";
+pub(crate) const PIVOT_BASE_KEY: &[u8] = b"pivot_base";
 const PENDING_BACKFILL_KEY: &[u8] = b"pending_backfill";
 const PENDING_EARLIEST_FLOOR_KEY: &[u8] = b"pending_earliest_floor";
 
@@ -143,7 +143,7 @@ impl ArchivePivotBase {
         out
     }
 
-    fn decode(bytes: &[u8]) -> Result<Self, StoreError> {
+    pub(crate) fn decode(bytes: &[u8]) -> Result<Self, StoreError> {
         if bytes.len() != 72 {
             return Err(StoreError::Custom(format!(
                 "malformed archive pivot_base metadata ({} bytes, expected 72)",
@@ -420,7 +420,7 @@ impl ArchiveMode {
         }
     }
 
-    fn from_byte(byte: u8) -> Result<Self, StoreError> {
+    pub(crate) fn from_byte(byte: u8) -> Result<Self, StoreError> {
         match byte {
             0 => Ok(ArchiveMode::Full),
             1 => Ok(ArchiveMode::Plain),
@@ -583,7 +583,7 @@ fn sparse_flat_changes_records(
     Ok(records)
 }
 
-fn decode_be8(bytes: &[u8], what: &str) -> Result<u64, StoreError> {
+pub(crate) fn decode_be8(bytes: &[u8], what: &str) -> Result<u64, StoreError> {
     <[u8; 8]>::try_from(bytes)
         .map(u64::from_be_bytes)
         .map_err(|_| StoreError::Custom(format!("archive {what} has length {}", bytes.len())))
@@ -594,7 +594,7 @@ fn decode_be8(bytes: &[u8], what: &str) -> Result<u64, StoreError> {
 /// history settles) at [`ethrex_storage::rocksdb_bottommost_zstd_level`], with the dictionary
 /// [`archive_zstd_dict_kb`] asks for where [`bottommost_zstd_dictionary`] puts one, and the
 /// shared block cache.
-fn column_family_options(cache: &Cache, name: &str, schema: HistorySchema) -> Options {
+pub(crate) fn column_family_options(cache: &Cache, name: &str, schema: HistorySchema) -> Options {
     column_family_options_with(cache, name, schema, archive_zstd_dict_kb())
 }
 
@@ -974,6 +974,9 @@ fn run_history_jobs(
 /// cache never compete with the main database's, and its layout is versioned on its own.
 pub struct RocksDbArchiveStore {
     db: Arc<DB>,
+    /// Immutable read-only historical archive segments mounted beneath `db` (empty for a
+    /// monolithic archive). Ordered ascending by block range and validated fail-closed on open.
+    segments: Vec<crate::segments::MountedSegment>,
     mode: ArchiveMode,
     /// How the archive's history keys are laid out, as its metadata records.
     schema: HistorySchema,
@@ -1312,13 +1315,31 @@ impl RocksDbArchiveStore {
                 "flat changes coalesced upto",
             )?,
         };
+        let pivot_base = db
+            .get_cf(meta, PIVOT_BASE_KEY)
+            .map_err(rocksdb_error)?
+            .map(|bytes| ArchivePivotBase::decode(&bytes))
+            .transpose()?;
+        let segments = crate::segments::open_mounted_segments(
+            path,
+            mode,
+            schema,
+            stride,
+            bounds.lowest,
+            bounds.highest,
+            pivot_base,
+            &cache,
+        )?;
+        let effective_lowest = segments.first().map(|s| s.start_block).or(bounds.lowest);
         info!(
             path = %path.display(),
             %mode,
             layout_version = schema.version(),
             trie_stride = ?(mode == ArchiveMode::Sparse).then_some(stride),
-            lowest = ?bounds.lowest,
+            lowest = ?effective_lowest,
+            tip_lowest = ?bounds.lowest,
             highest = ?bounds.highest,
+            mounted_segments = segments.len(),
             changes_pruned_upto = ?bounds.changes_pruned_upto,
             flat_changes_coalesced_upto = ?bounds.flat_changes_coalesced_upto,
             "opened archive"
@@ -1327,6 +1348,7 @@ impl RocksDbArchiveStore {
         rollback::remove_temporary(path)?;
         let store = Self {
             db: Arc::new(db),
+            segments,
             mode,
             schema,
             bounds: RwLock::new(bounds),
@@ -1412,12 +1434,22 @@ impl RocksDbArchiveStore {
         Ok(())
     }
 
+    /// Mounted read-only historical archive segments beneath the writable tip DB.
+    pub fn mounted_segments(&self) -> &[crate::segments::MountedSegment] {
+        &self.segments
+    }
+
+    /// Pins a consistent snapshot across mounted historical segments and the writable tip DB.
+    pub(crate) fn pinned_snapshot(&self) -> ArchiveSnapshot {
+        let tip_lowest = self.bounds().ok().and_then(|b| b.lowest);
+        ArchiveSnapshot::with_segments(&self.db, &self.segments, tip_lowest)
+    }
+
     /// Size of each column family: bytes in SST files on disk, bytes in memtables not yet
-    /// flushed, and RocksDB's estimate of its key count.
+    /// flushed, and RocksDB's estimate of its key count (summed across mounted segments + tip).
     pub fn column_family_sizes(&self) -> Result<Vec<ColumnFamilySize>, StoreError> {
-        let property = |cf: &ColumnFamily, name: &str| -> Result<u64, StoreError> {
-            Ok(self
-                .db
+        let property = |db: &DB, cf: &ColumnFamily, name: &str| -> Result<u64, StoreError> {
+            Ok(db
                 .property_int_value_cf(cf, name)
                 .map_err(rocksdb_error)?
                 .unwrap_or_default())
@@ -1431,11 +1463,33 @@ impl RocksDbArchiveStore {
             let Ok(cf) = self.cf(name) else {
                 continue;
             };
+            let mut sst_bytes = property(&self.db, cf, "rocksdb.total-sst-files-size")?;
+            let mut memtable_bytes = property(&self.db, cf, "rocksdb.cur-size-all-mem-tables")?;
+            let mut estimated_keys = property(&self.db, cf, "rocksdb.estimate-num-keys")?;
+            for seg in &self.segments {
+                if let Ok(seg_cf) = column_family(&seg.db, name) {
+                    sst_bytes = sst_bytes.saturating_add(property(
+                        &seg.db,
+                        seg_cf,
+                        "rocksdb.total-sst-files-size",
+                    )?);
+                    memtable_bytes = memtable_bytes.saturating_add(property(
+                        &seg.db,
+                        seg_cf,
+                        "rocksdb.cur-size-all-mem-tables",
+                    )?);
+                    estimated_keys = estimated_keys.saturating_add(property(
+                        &seg.db,
+                        seg_cf,
+                        "rocksdb.estimate-num-keys",
+                    )?);
+                }
+            }
             sizes.push(ColumnFamilySize {
                 name,
-                sst_bytes: property(cf, "rocksdb.total-sst-files-size")?,
-                memtable_bytes: property(cf, "rocksdb.cur-size-all-mem-tables")?,
-                estimated_keys: property(cf, "rocksdb.estimate-num-keys")?,
+                sst_bytes,
+                memtable_bytes,
+                estimated_keys,
             });
         }
         Ok(sizes)
@@ -1457,9 +1511,8 @@ impl RocksDbArchiveStore {
     /// report the cache of the column family asked, every archive one shares the cache
     /// `open_inner` creates, and the default column family has a cache of its own.
     pub fn record_db_metrics(&self) -> Result<(), StoreError> {
-        let property = |cf: &ColumnFamily, name: &str| -> Result<u64, StoreError> {
-            Ok(self
-                .db
+        let property = |db: &DB, cf: &ColumnFamily, name: &str| -> Result<u64, StoreError> {
+            Ok(db
                 .property_int_value_cf(cf, name)
                 .map_err(rocksdb_error)?
                 .unwrap_or_default())
@@ -1475,35 +1528,90 @@ impl RocksDbArchiveStore {
             };
             let mut num_files = 0u64;
             for level in 0..NUM_LEVELS {
-                num_files = num_files
-                    .saturating_add(property(cf, &format!("rocksdb.num-files-at-level{level}"))?);
+                num_files = num_files.saturating_add(property(
+                    &self.db,
+                    cf,
+                    &format!("rocksdb.num-files-at-level{level}"),
+                )?);
+            }
+            let mut live_sst_bytes = property(&self.db, cf, "rocksdb.live-sst-files-size")?;
+            let mut total_sst_bytes = property(&self.db, cf, "rocksdb.total-sst-files-size")?;
+            let mut live_data_bytes = property(&self.db, cf, "rocksdb.estimate-live-data-size")?;
+            let mut num_keys = property(&self.db, cf, "rocksdb.estimate-num-keys")?;
+            let pending_compaction_bytes =
+                property(&self.db, cf, "rocksdb.estimate-pending-compaction-bytes")?;
+            let memtable_bytes = property(&self.db, cf, "rocksdb.size-all-mem-tables")?;
+            for seg in &self.segments {
+                if let Ok(seg_cf) = column_family(&seg.db, name) {
+                    live_sst_bytes = live_sst_bytes.saturating_add(property(
+                        &seg.db,
+                        seg_cf,
+                        "rocksdb.live-sst-files-size",
+                    )?);
+                    total_sst_bytes = total_sst_bytes.saturating_add(property(
+                        &seg.db,
+                        seg_cf,
+                        "rocksdb.total-sst-files-size",
+                    )?);
+                    live_data_bytes = live_data_bytes.saturating_add(property(
+                        &seg.db,
+                        seg_cf,
+                        "rocksdb.estimate-live-data-size",
+                    )?);
+                    num_keys = num_keys.saturating_add(property(
+                        &seg.db,
+                        seg_cf,
+                        "rocksdb.estimate-num-keys",
+                    )?);
+                    for level in 0..NUM_LEVELS {
+                        num_files = num_files.saturating_add(property(
+                            &seg.db,
+                            seg_cf,
+                            &format!("rocksdb.num-files-at-level{level}"),
+                        )?);
+                    }
+                }
             }
             column_families.push(ColumnFamilySample {
                 name,
-                live_sst_bytes: property(cf, "rocksdb.live-sst-files-size")?,
-                total_sst_bytes: property(cf, "rocksdb.total-sst-files-size")?,
-                live_data_bytes: property(cf, "rocksdb.estimate-live-data-size")?,
-                num_keys: property(cf, "rocksdb.estimate-num-keys")?,
+                live_sst_bytes,
+                total_sst_bytes,
+                live_data_bytes,
+                num_keys,
                 num_files,
-                pending_compaction_bytes: property(
-                    cf,
-                    "rocksdb.estimate-pending-compaction-bytes",
-                )?,
-                memtable_bytes: property(cf, "rocksdb.size-all-mem-tables")?,
+                pending_compaction_bytes,
+                memtable_bytes,
             });
         }
         let shared_cache = self.cf(ACCOUNT_FLAT_HISTORY)?;
         let bounds = self.bounds()?;
-        let pivot_block = self.pivot_base()?.map(|pivot| pivot.block_number);
+        let effective_lowest = self
+            .segments
+            .first()
+            .map(|s| s.start_block)
+            .or(bounds.lowest);
+        let pivot_block = if self.segments.first().is_some_and(|s| s.start_block == 0) {
+            None
+        } else {
+            self.pivot_base()?.map(|pivot| pivot.block_number)
+        };
         metrics::record_sample(&ArchiveSample {
             mode: self.mode,
-            lowest_block: bounds.lowest,
+            lowest_block: effective_lowest,
             highest_block: bounds.highest,
             pivot_block,
             column_families,
-            block_cache_usage_bytes: property(shared_cache, "rocksdb.block-cache-usage")?,
-            block_cache_capacity_bytes: property(shared_cache, "rocksdb.block-cache-capacity")?,
-            block_cache_pinned_bytes: property(shared_cache, "rocksdb.block-cache-pinned-usage")?,
+            block_cache_usage_bytes: property(&self.db, shared_cache, "rocksdb.block-cache-usage")?,
+            block_cache_capacity_bytes: property(
+                &self.db,
+                shared_cache,
+                "rocksdb.block-cache-capacity",
+            )?,
+            block_cache_pinned_bytes: property(
+                &self.db,
+                shared_cache,
+                "rocksdb.block-cache-pinned-usage",
+            )?,
             running_compactions: self
                 .db
                 .property_int_value("rocksdb.num-running-compactions")
@@ -2548,22 +2656,33 @@ impl RocksDbArchiveStore {
         if block_number >= disk_edge_block {
             return Ok(None);
         }
-        let mut options = ReadOptions::default();
-        // Exclusive: stops before the edge's changes record, past its header record.
-        options.set_iterate_upper_bound(index_key(disk_edge_block, CHANGES_TAG));
-        snapshot.with_iterator(BLOCK_REVERSE_INDEX, options, |iterator| {
-            iterator.seek(index_key(block_number.saturating_add(1), HEADER_TAG));
-            while iterator.valid() {
-                let (Some(key), Some(value)) = (iterator.key(), iterator.value()) else {
-                    break;
-                };
-                if decode_index_key(key)?.1 == HEADER_TAG {
-                    return Ok(Some(BlockHeaderRecord::decode(value)?));
+        let mut found: Option<BlockHeaderRecord> = None;
+        let seek_key = index_key(block_number.saturating_add(1), HEADER_TAG);
+        let upper_bound = index_key(disk_edge_block, CHANGES_TAG);
+        snapshot.for_each_db_after(block_number, disk_edge_block, |db| {
+            let mut options = ReadOptions::default();
+            // Exclusive: stops before the edge's changes record, past its header record.
+            options.set_iterate_upper_bound(upper_bound);
+            let hit = db.with_iterator(BLOCK_REVERSE_INDEX, options, |iterator| {
+                iterator.seek(seek_key);
+                while iterator.valid() {
+                    let (Some(key), Some(value)) = (iterator.key(), iterator.value()) else {
+                        break;
+                    };
+                    if decode_index_key(key)?.1 == HEADER_TAG {
+                        return Ok(Some(BlockHeaderRecord::decode(value)?));
+                    }
+                    iterator.next();
                 }
-                iterator.next();
+                Ok(None)
+            })?;
+            if let Some(header) = hit {
+                found = Some(header);
+                return Ok(false);
             }
-            Ok(None)
-        })
+            Ok(true)
+        })?;
+        Ok(found)
     }
 
     /// Whether the version `snapshot` pinned can serve block `block_number` with state root
@@ -2589,18 +2708,18 @@ impl RocksDbArchiveStore {
         disk_edge_hash: Option<H256>,
         live_snapshot: &dyn StorageReadView,
     ) -> Result<bool, StoreError> {
-        if snapshot.get(ARCHIVE_META, PENDING_REORG_KEY)?.is_some() {
+        if snapshot.get_tip(ARCHIVE_META, PENDING_REORG_KEY)?.is_some() {
             return Ok(false);
         }
         if let Some(edge_hash) = disk_edge_hash {
             let archived_edge = snapshot
-                .get(BLOCK_REVERSE_INDEX, &index_key(disk_edge_block, HEADER_TAG))?
+                .get_tip(BLOCK_REVERSE_INDEX, &index_key(disk_edge_block, HEADER_TAG))?
                 .map(|bytes| BlockHeaderRecord::decode(&bytes))
                 .transpose()?
                 .map(|header| header.block_hash);
             let pivot_edge = if archived_edge.is_none() {
                 snapshot
-                    .get(ARCHIVE_META, PIVOT_BASE_KEY)?
+                    .get_tip(ARCHIVE_META, PIVOT_BASE_KEY)?
                     .map(|bytes| ArchivePivotBase::decode(&bytes))
                     .transpose()?
                     .filter(|pivot| pivot.block_number == disk_edge_block)
@@ -2613,11 +2732,7 @@ impl RocksDbArchiveStore {
                 return Ok(false);
             }
         }
-        let Some(lowest) = snapshot
-            .get(ARCHIVE_META, LOWEST_BLOCK_KEY)?
-            .map(|bytes| decode_be8(&bytes, "lowest block"))
-            .transpose()?
-        else {
+        let Some(lowest) = snapshot.effective_lowest_block()? else {
             return Ok(false);
         };
         if block_number < lowest || block_number > disk_edge_block {
@@ -2633,14 +2748,9 @@ impl RocksDbArchiveStore {
     /// The checkpoint a sparse archive rebuilds the tries of `reader`'s block from, or `None`
     /// when the block is a checkpoint itself (see [`sparse::nearest_checkpoint`]).
     fn sparse_checkpoint(&self, reader: &HistoryReader) -> Result<Option<BlockNumber>, StoreError> {
-        let lowest = reader
-            .archive
-            .get(ARCHIVE_META, LOWEST_BLOCK_KEY)?
-            .map(|bytes| decode_be8(&bytes, "lowest block"))
-            .transpose()?
-            .ok_or_else(|| {
-                StoreError::Custom("the archive serves blocks but has no lowest block".to_string())
-            })?;
+        let lowest = reader.archive.effective_lowest_block()?.ok_or_else(|| {
+            StoreError::Custom("the archive serves blocks but has no lowest block".to_string())
+        })?;
         Ok(sparse::nearest_checkpoint(
             reader.target_block,
             lowest,
@@ -2659,7 +2769,7 @@ impl RocksDbArchiveStore {
         disk_edge_hash: Option<H256>,
         live_snapshot: Arc<dyn StorageReadView>,
     ) -> Result<Option<HistoryReader>, StoreError> {
-        let snapshot = ArchiveSnapshot::new(&self.db);
+        let snapshot = self.pinned_snapshot();
         if !Self::version_holds(
             &snapshot,
             block_number,
@@ -3460,6 +3570,15 @@ impl ArchiveBackend for RocksDbArchiveStore {
             });
             let mut bounds = self.bounds()?;
             if !reached {
+                if let Some(last_seg) = self.segments.last()
+                    && disk_edge_block < last_seg.end_block
+                {
+                    return Err(StoreError::Custom(format!(
+                        "refusing to reconcile archive to disk edge {disk_edge_block} below \
+                         immutable mounted segment {:?} end block {}",
+                        last_seg.id, last_seg.end_block
+                    )));
+                }
                 match bounds.highest {
                     Some(highest) if highest < disk_edge_block => {
                         return Err(StoreError::Custom(format!(
@@ -3555,6 +3674,15 @@ impl ArchiveBackend for RocksDbArchiveStore {
                      refusing to accept or truncate a foreign-fork archive"
                 )));
             }
+        }
+        if let Some(last_seg) = self.segments.last()
+            && disk_edge_block < last_seg.end_block
+        {
+            return Err(StoreError::Custom(format!(
+                "refusing to reconcile archive to disk edge {disk_edge_block} below immutable \
+                 mounted segment {:?} end block {}",
+                last_seg.id, last_seg.end_block
+            )));
         }
         match bounds.highest {
             Some(highest) if highest > disk_edge_block => {
@@ -3778,11 +3906,17 @@ impl ArchiveBackend for RocksDbArchiveStore {
     }
 
     fn oldest_archived_block(&self) -> Result<Option<BlockNumber>, StoreError> {
+        if let Some(first) = self.segments.first() {
+            return Ok(Some(first.start_block));
+        }
         Ok(self.bounds()?.lowest)
     }
 
     fn highest_archived_block(&self) -> Result<Option<BlockNumber>, StoreError> {
-        Ok(self.bounds()?.highest)
+        Ok(self
+            .bounds()?
+            .highest
+            .or_else(|| self.segments.last().map(|s| s.end_block)))
     }
 
     fn supports_proofs(&self) -> bool {
@@ -3805,64 +3939,75 @@ impl ArchiveBackend for RocksDbArchiveStore {
     }
 
     fn known_storage_slot_hashes(&self, hashed_address: H256) -> Result<Vec<H256>, StoreError> {
-        let cf = self.cf(STORAGE_FLAT_HISTORY)?;
-        let mut opts = ReadOptions::default();
-        opts.set_total_order_seek(true);
         let mut slots: Vec<H256> = Vec::new();
-        let mut last_slot: Option<H256> = None;
+        let scan_db = |db: &DB, slots: &mut Vec<H256>| -> Result<(), StoreError> {
+            let cf = column_family(db, STORAGE_FLAT_HISTORY)?;
+            let mut opts = ReadOptions::default();
+            opts.set_total_order_seek(true);
+            let mut last_slot: Option<H256> = None;
 
-        match self.schema {
-            HistorySchema::V2 => {
-                let prefix = hashed_address.as_bytes();
-                let iter = self.db.iterator_cf_opt(
-                    cf,
-                    opts,
-                    rocksdb::IteratorMode::From(prefix, rocksdb::Direction::Forward),
-                );
-                for item in iter {
-                    let (key, _) = item.map_err(|e| StoreError::Custom(e.to_string()))?;
-                    if !key.starts_with(prefix) {
-                        break;
+            match self.schema {
+                HistorySchema::V2 => {
+                    let prefix = hashed_address.as_bytes();
+                    let iter = db.iterator_cf_opt(
+                        cf,
+                        opts,
+                        rocksdb::IteratorMode::From(prefix, rocksdb::Direction::Forward),
+                    );
+                    for item in iter {
+                        let (key, _) = item.map_err(|e| StoreError::Custom(e.to_string()))?;
+                        if !key.starts_with(prefix) {
+                            break;
+                        }
+                        if key.len() != 68 {
+                            continue;
+                        }
+                        let slot = H256::from_slice(&key[32..64]);
+                        if last_slot != Some(slot) {
+                            last_slot = Some(slot);
+                            slots.push(slot);
+                        }
                     }
-                    if key.len() != 68 {
-                        continue;
-                    }
-                    let slot = H256::from_slice(&key[32..64]);
-                    if last_slot != Some(slot) {
-                        last_slot = Some(slot);
-                        slots.push(slot);
+                }
+                HistorySchema::V1 => {
+                    let acct_nibbles = account_leaf_key(hashed_address);
+                    let mut prefix = [0u8; 66];
+                    prefix[..65].copy_from_slice(&acct_nibbles);
+                    prefix[65] = 0x11;
+                    let iter = db.iterator_cf_opt(
+                        cf,
+                        opts,
+                        rocksdb::IteratorMode::From(&prefix, rocksdb::Direction::Forward),
+                    );
+                    for item in iter {
+                        let (key, _) = item.map_err(|e| StoreError::Custom(e.to_string()))?;
+                        if !key.starts_with(&prefix) {
+                            break;
+                        }
+                        if key.len() < 131 {
+                            continue;
+                        }
+                        let mut raw = [0u8; 32];
+                        for (i, byte) in raw.iter_mut().enumerate() {
+                            *byte = (key[66 + i * 2] << 4) | (key[66 + i * 2 + 1] & 0x0f);
+                        }
+                        let slot = H256::from(raw);
+                        if last_slot != Some(slot) {
+                            last_slot = Some(slot);
+                            slots.push(slot);
+                        }
                     }
                 }
             }
-            HistorySchema::V1 => {
-                let acct_nibbles = account_leaf_key(hashed_address);
-                let mut prefix = [0u8; 66];
-                prefix[..65].copy_from_slice(&acct_nibbles);
-                prefix[65] = 0x11;
-                let iter = self.db.iterator_cf_opt(
-                    cf,
-                    opts,
-                    rocksdb::IteratorMode::From(&prefix, rocksdb::Direction::Forward),
-                );
-                for item in iter {
-                    let (key, _) = item.map_err(|e| StoreError::Custom(e.to_string()))?;
-                    if !key.starts_with(&prefix) {
-                        break;
-                    }
-                    if key.len() < 131 {
-                        continue;
-                    }
-                    let mut raw = [0u8; 32];
-                    for (i, byte) in raw.iter_mut().enumerate() {
-                        *byte = (key[66 + i * 2] << 4) | (key[66 + i * 2 + 1] & 0x0f);
-                    }
-                    let slot = H256::from(raw);
-                    if last_slot != Some(slot) {
-                        last_slot = Some(slot);
-                        slots.push(slot);
-                    }
-                }
-            }
+            Ok(())
+        };
+        for seg in &self.segments {
+            scan_db(&seg.db, &mut slots)?;
+        }
+        scan_db(&self.db, &mut slots)?;
+        if !self.segments.is_empty() {
+            slots.sort_unstable();
+            slots.dedup();
         }
         Ok(slots)
     }
@@ -3876,7 +4021,7 @@ impl ArchiveBackend for RocksDbArchiveStore {
         live_snapshot: &dyn StorageReadView,
     ) -> Result<bool, StoreError> {
         Self::version_holds(
-            &ArchiveSnapshot::new(&self.db),
+            &self.pinned_snapshot(),
             block_number,
             state_root,
             disk_edge_block,
@@ -3904,12 +4049,7 @@ impl ArchiveBackend for RocksDbArchiveStore {
         else {
             return Ok(None);
         };
-        let lowest_block = reader
-            .archive
-            .get(ARCHIVE_META, LOWEST_BLOCK_KEY)?
-            .map(|bytes| decode_be8(&bytes, "lowest block"))
-            .transpose()?
-            .unwrap_or(0);
+        let lowest_block = reader.archive.effective_lowest_block()?.unwrap_or(0);
         let tries = match self.mode {
             ArchiveMode::Plain => Tries::None,
             ArchiveMode::Full => Tries::Direct,
@@ -4022,9 +4162,9 @@ impl RocksDbArchiveStore {
         block_hash: H256,
         state_root: H256,
     ) -> Result<(), StoreError> {
-        let snap = ArchiveSnapshot::new(&self.db);
+        let snap = self.pinned_snapshot();
         let manifest_bytes = snap
-            .get(MERKLE_CHECKPOINTS, &block_number.to_be_bytes())?
+            .get_for_block(MERKLE_CHECKPOINTS, block_number, &block_number.to_be_bytes())?
             .ok_or_else(|| {
                 StoreError::Custom(format!(
                     "sparse archive is missing MERKLE_CHECKPOINTS manifest at anchor block {block_number}"

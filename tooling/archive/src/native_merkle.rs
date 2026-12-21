@@ -1007,6 +1007,25 @@ fn next_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
+fn merge_segment_overrides(
+    mut layers: Vec<Vec<(H256, Option<Vec<u8>>)>>,
+) -> Vec<(H256, Option<Vec<u8>>)> {
+    if layers.is_empty() {
+        return Vec::new();
+    }
+    if layers.len() == 1 {
+        return layers.pop().unwrap_or_default();
+    }
+    let mut merged = std::collections::BTreeMap::new();
+    for layer in layers {
+        for (key, val) in layer {
+            // Earliest chronological segment wins (including explicit `None` creation).
+            merged.entry(key).or_insert(val);
+        }
+    }
+    merged.into_iter().collect()
+}
+
 fn scan_account_history_prefix(
     reader: &HistoryReader,
     prefix_nibbles: &[u8],
@@ -1022,98 +1041,118 @@ fn scan_account_history_prefix(
             let mut start = Vec::with_capacity(36);
             start.extend_from_slice(lo.as_bytes());
             start.extend_from_slice(&0u32.to_be_bytes());
-            let mut opts = ReadOptions::default();
-            opts.set_total_order_seek(true);
-            if let Some(upper) = next_bytes(hi.as_bytes()) {
+            let upper_bound = next_bytes(hi.as_bytes()).map(|upper| {
                 let mut ub = Vec::with_capacity(36);
                 ub.extend_from_slice(&upper);
                 ub.extend_from_slice(&0u32.to_be_bytes());
-                opts.set_iterate_upper_bound(ub);
-            }
-            let mut overrides: Vec<(H256, Option<Vec<u8>>)> = Vec::new();
-            let mut seek_buf = [0u8; 36];
-            reader.archive.with_iterator(cf_name, opts, |it| {
-                it.seek(&start);
-                while it.valid() {
-                    let (Some(raw_k), Some(raw_v)) = (it.key(), it.value()) else {
-                        break;
-                    };
-                    if raw_k.len() != 36 {
-                        return Err(StoreError::Custom(format!(
-                            "unexpected V2 account flat history key length {}",
-                            raw_k.len()
-                        )));
-                    }
-                    let acct = H256::from_slice(&raw_k[..32]);
-                    if acct > hi {
-                        break;
-                    }
-                    let block = u64::from(u32::from_be_bytes(
-                        raw_k[32..36].try_into().expect("4 bytes"),
-                    ));
-                    if block <= target {
-                        // Seek directly to `(acct, target + 1)` to skip all <= target rows for
-                        // hot accounts in O(log N) instead of linear scanning.
-                        if let Some(next_blk) =
-                            target.checked_add(1).and_then(|b| u32::try_from(b).ok())
-                        {
-                            seek_buf[..32].copy_from_slice(acct.as_bytes());
-                            seek_buf[32..36].copy_from_slice(&next_blk.to_be_bytes());
-                            it.seek(&seek_buf);
-                            continue;
-                        }
-                    } else if block <= disk_edge {
-                        let val = decode_history_value_for(cf, raw_v)?;
-                        overrides.push((acct, val));
-                    }
-                    // Jump directly to the next account key, skipping all remaining later history
-                    // rows for this account.
-                    let Some(next_acct) = next_bytes(acct.as_bytes()) else {
-                        break;
-                    };
-                    seek_buf[..32].copy_from_slice(&next_acct);
-                    seek_buf[32..36].copy_from_slice(&0u32.to_be_bytes());
-                    it.seek(&seek_buf);
+                ub
+            });
+            let mut layers: Vec<Vec<(H256, Option<Vec<u8>>)>> = Vec::new();
+            reader.archive.for_each_db_after(target, disk_edge, |db| {
+                let mut opts = ReadOptions::default();
+                opts.set_total_order_seek(true);
+                if let Some(ref ub) = upper_bound {
+                    opts.set_iterate_upper_bound(ub.clone());
                 }
-                Ok(())
+                let mut overrides: Vec<(H256, Option<Vec<u8>>)> = Vec::new();
+                let mut seek_buf = [0u8; 36];
+                db.with_iterator(cf_name, opts, |it| {
+                    it.seek(&start);
+                    while it.valid() {
+                        let (Some(raw_k), Some(raw_v)) = (it.key(), it.value()) else {
+                            break;
+                        };
+                        if raw_k.len() != 36 {
+                            return Err(StoreError::Custom(format!(
+                                "unexpected V2 account flat history key length {}",
+                                raw_k.len()
+                            )));
+                        }
+                        let acct = H256::from_slice(&raw_k[..32]);
+                        if acct > hi {
+                            break;
+                        }
+                        let block = u64::from(u32::from_be_bytes(
+                            raw_k[32..36].try_into().expect("4 bytes"),
+                        ));
+                        if block <= target {
+                            // Seek directly to `(acct, target + 1)` to skip all <= target rows for
+                            // hot accounts in O(log N) instead of linear scanning.
+                            if let Some(next_blk) =
+                                target.checked_add(1).and_then(|b| u32::try_from(b).ok())
+                            {
+                                seek_buf[..32].copy_from_slice(acct.as_bytes());
+                                seek_buf[32..36].copy_from_slice(&next_blk.to_be_bytes());
+                                it.seek(&seek_buf);
+                                continue;
+                            }
+                        } else if block <= disk_edge {
+                            let val = decode_history_value_for(cf, raw_v)?;
+                            overrides.push((acct, val));
+                        }
+                        // Jump directly to the next account key, skipping all remaining later history
+                        // rows for this account.
+                        let Some(next_acct) = next_bytes(acct.as_bytes()) else {
+                            break;
+                        };
+                        seek_buf[..32].copy_from_slice(&next_acct);
+                        seek_buf[32..36].copy_from_slice(&0u32.to_be_bytes());
+                        it.seek(&seek_buf);
+                    }
+                    Ok(())
+                })?;
+                if !overrides.is_empty() {
+                    layers.push(overrides);
+                }
+                Ok(true)
             })?;
-            Ok(overrides)
+            Ok(merge_segment_overrides(layers))
         }
         HistorySchema::V1 => {
-            let mut opts = ReadOptions::default();
-            opts.set_total_order_seek(true);
-            if !prefix_nibbles.is_empty()
-                && let Some(upper) = next_bytes(prefix_nibbles)
-            {
-                opts.set_iterate_upper_bound(upper);
-            }
-            let mut overrides: Vec<(H256, Option<Vec<u8>>)> = Vec::new();
-            let mut resolved_key: Option<H256> = None;
-            reader.archive.with_iterator(cf_name, opts, |it| {
-                it.seek(prefix_nibbles);
-                while it.valid() {
-                    let (Some(raw_k), Some(raw_v)) = (it.key(), it.value()) else {
-                        break;
-                    };
-                    let Some((on_disk_key, block)) = decode_history_key(raw_k) else {
-                        return Err(StoreError::Custom(
-                            "malformed V1 account history key".into(),
-                        ));
-                    };
-                    if !on_disk_key.starts_with(prefix_nibbles) {
-                        break;
-                    }
-                    let acct = decode_unpacked_leaf_hash(on_disk_key)?;
-                    if resolved_key != Some(acct) && block > target && block <= disk_edge {
-                        let val = decode_history_value_for(cf, raw_v)?;
-                        overrides.push((acct, val));
-                        resolved_key = Some(acct);
-                    }
-                    it.next();
+            let upper_bound = if !prefix_nibbles.is_empty() {
+                next_bytes(prefix_nibbles)
+            } else {
+                None
+            };
+            let mut layers: Vec<Vec<(H256, Option<Vec<u8>>)>> = Vec::new();
+            reader.archive.for_each_db_after(target, disk_edge, |db| {
+                let mut opts = ReadOptions::default();
+                opts.set_total_order_seek(true);
+                if let Some(ref upper) = upper_bound {
+                    opts.set_iterate_upper_bound(upper.clone());
                 }
-                Ok(())
+                let mut overrides: Vec<(H256, Option<Vec<u8>>)> = Vec::new();
+                let mut resolved_key: Option<H256> = None;
+                db.with_iterator(cf_name, opts, |it| {
+                    it.seek(prefix_nibbles);
+                    while it.valid() {
+                        let (Some(raw_k), Some(raw_v)) = (it.key(), it.value()) else {
+                            break;
+                        };
+                        let Some((on_disk_key, block)) = decode_history_key(raw_k) else {
+                            return Err(StoreError::Custom(
+                                "malformed V1 account history key".into(),
+                            ));
+                        };
+                        if !on_disk_key.starts_with(prefix_nibbles) {
+                            break;
+                        }
+                        let acct = decode_unpacked_leaf_hash(on_disk_key)?;
+                        if resolved_key != Some(acct) && block > target && block <= disk_edge {
+                            let val = decode_history_value_for(cf, raw_v)?;
+                            overrides.push((acct, val));
+                            resolved_key = Some(acct);
+                        }
+                        it.next();
+                    }
+                    Ok(())
+                })?;
+                if !overrides.is_empty() {
+                    layers.push(overrides);
+                }
+                Ok(true)
             })?;
-            Ok(overrides)
+            Ok(merge_segment_overrides(layers))
         }
     }
 }
@@ -1138,63 +1177,73 @@ fn scan_storage_history_prefix(
             let mut end_prefix = Vec::with_capacity(64);
             end_prefix.extend_from_slice(hashed_address.as_bytes());
             end_prefix.extend_from_slice(hi.as_bytes());
-            let mut opts = ReadOptions::default();
-            opts.set_total_order_seek(true);
-            if let Some(upper) = next_bytes(&end_prefix) {
+            let upper_bound = next_bytes(&end_prefix).map(|upper| {
                 let mut ub = Vec::with_capacity(68);
                 ub.extend_from_slice(&upper);
                 ub.extend_from_slice(&0u32.to_be_bytes());
-                opts.set_iterate_upper_bound(ub);
-            }
-            let mut overrides: Vec<(H256, Option<Vec<u8>>)> = Vec::new();
-            let mut seek_buf = [0u8; 68];
-            seek_buf[..32].copy_from_slice(hashed_address.as_bytes());
-            reader.archive.with_iterator(cf_name, opts, |it| {
-                it.seek(&start);
-                while it.valid() {
-                    let (Some(raw_k), Some(raw_v)) = (it.key(), it.value()) else {
-                        break;
-                    };
-                    if raw_k.len() != 68 {
-                        return Err(StoreError::Custom(format!(
-                            "unexpected V2 storage flat history key length {}",
-                            raw_k.len()
-                        )));
-                    }
-                    let acct = H256::from_slice(&raw_k[..32]);
-                    if acct != hashed_address {
-                        break;
-                    }
-                    let slot = H256::from_slice(&raw_k[32..64]);
-                    if slot > hi {
-                        break;
-                    }
-                    let block = u64::from(u32::from_be_bytes(
-                        raw_k[64..68].try_into().expect("4 bytes"),
-                    ));
-                    if block <= target {
-                        if let Some(next_blk) =
-                            target.checked_add(1).and_then(|b| u32::try_from(b).ok())
-                        {
-                            seek_buf[32..64].copy_from_slice(slot.as_bytes());
-                            seek_buf[64..68].copy_from_slice(&next_blk.to_be_bytes());
-                            it.seek(&seek_buf);
-                            continue;
-                        }
-                    } else if block <= disk_edge {
-                        let val = decode_history_value_for(cf, raw_v)?;
-                        overrides.push((slot, val));
-                    }
-                    let Some(next_slot) = next_bytes(slot.as_bytes()) else {
-                        break;
-                    };
-                    seek_buf[32..64].copy_from_slice(&next_slot);
-                    seek_buf[64..68].copy_from_slice(&0u32.to_be_bytes());
-                    it.seek(&seek_buf);
+                ub
+            });
+            let mut layers: Vec<Vec<(H256, Option<Vec<u8>>)>> = Vec::new();
+            reader.archive.for_each_db_after(target, disk_edge, |db| {
+                let mut opts = ReadOptions::default();
+                opts.set_total_order_seek(true);
+                if let Some(ref ub) = upper_bound {
+                    opts.set_iterate_upper_bound(ub.clone());
                 }
-                Ok(())
+                let mut overrides: Vec<(H256, Option<Vec<u8>>)> = Vec::new();
+                let mut seek_buf = [0u8; 68];
+                seek_buf[..32].copy_from_slice(hashed_address.as_bytes());
+                db.with_iterator(cf_name, opts, |it| {
+                    it.seek(&start);
+                    while it.valid() {
+                        let (Some(raw_k), Some(raw_v)) = (it.key(), it.value()) else {
+                            break;
+                        };
+                        if raw_k.len() != 68 {
+                            return Err(StoreError::Custom(format!(
+                                "unexpected V2 storage flat history key length {}",
+                                raw_k.len()
+                            )));
+                        }
+                        let acct = H256::from_slice(&raw_k[..32]);
+                        if acct != hashed_address {
+                            break;
+                        }
+                        let slot = H256::from_slice(&raw_k[32..64]);
+                        if slot > hi {
+                            break;
+                        }
+                        let block = u64::from(u32::from_be_bytes(
+                            raw_k[64..68].try_into().expect("4 bytes"),
+                        ));
+                        if block <= target {
+                            if let Some(next_blk) =
+                                target.checked_add(1).and_then(|b| u32::try_from(b).ok())
+                            {
+                                seek_buf[32..64].copy_from_slice(slot.as_bytes());
+                                seek_buf[64..68].copy_from_slice(&next_blk.to_be_bytes());
+                                it.seek(&seek_buf);
+                                continue;
+                            }
+                        } else if block <= disk_edge {
+                            let val = decode_history_value_for(cf, raw_v)?;
+                            overrides.push((slot, val));
+                        }
+                        let Some(next_slot) = next_bytes(slot.as_bytes()) else {
+                            break;
+                        };
+                        seek_buf[32..64].copy_from_slice(&next_slot);
+                        seek_buf[64..68].copy_from_slice(&0u32.to_be_bytes());
+                        it.seek(&seek_buf);
+                    }
+                    Ok(())
+                })?;
+                if !overrides.is_empty() {
+                    layers.push(overrides);
+                }
+                Ok(true)
             })?;
-            Ok(overrides)
+            Ok(merge_segment_overrides(layers))
         }
         HistorySchema::V1 => {
             let mut start = Vec::with_capacity(66 + prefix_nibbles.len());
@@ -1204,44 +1253,52 @@ fn scan_storage_history_prefix(
             start.push(16);
             start.push(17);
             start.extend_from_slice(prefix_nibbles);
-            let mut opts = ReadOptions::default();
-            opts.set_total_order_seek(true);
-            if let Some(upper) = next_bytes(&start) {
-                opts.set_iterate_upper_bound(upper);
-            }
-            let mut overrides: Vec<(H256, Option<Vec<u8>>)> = Vec::new();
-            let mut resolved_slot: Option<H256> = None;
-            reader.archive.with_iterator(cf_name, opts, |it| {
-                it.seek(&start);
-                while it.valid() {
-                    let (Some(raw_k), Some(raw_v)) = (it.key(), it.value()) else {
-                        break;
-                    };
-                    let Some((on_disk_key, block)) = decode_history_key(raw_k) else {
-                        return Err(StoreError::Custom(
-                            "malformed V1 storage history key".into(),
-                        ));
-                    };
-                    if !on_disk_key.starts_with(&start) {
-                        break;
-                    }
-                    if on_disk_key.len() != 131 {
-                        return Err(StoreError::Custom(format!(
-                            "malformed V1 storage history key length {}",
-                            on_disk_key.len()
-                        )));
-                    }
-                    let slot = decode_unpacked_leaf_hash(&on_disk_key[66..131])?;
-                    if resolved_slot != Some(slot) && block > target && block <= disk_edge {
-                        let val = decode_history_value_for(cf, raw_v)?;
-                        overrides.push((slot, val));
-                        resolved_slot = Some(slot);
-                    }
-                    it.next();
+            let upper_bound = next_bytes(&start);
+            let mut layers: Vec<Vec<(H256, Option<Vec<u8>>)>> = Vec::new();
+            reader.archive.for_each_db_after(target, disk_edge, |db| {
+                let mut opts = ReadOptions::default();
+                opts.set_total_order_seek(true);
+                if let Some(ref upper) = upper_bound {
+                    opts.set_iterate_upper_bound(upper.clone());
                 }
-                Ok(())
+                let mut overrides: Vec<(H256, Option<Vec<u8>>)> = Vec::new();
+                let mut resolved_slot: Option<H256> = None;
+                db.with_iterator(cf_name, opts, |it| {
+                    it.seek(&start);
+                    while it.valid() {
+                        let (Some(raw_k), Some(raw_v)) = (it.key(), it.value()) else {
+                            break;
+                        };
+                        let Some((on_disk_key, block)) = decode_history_key(raw_k) else {
+                            return Err(StoreError::Custom(
+                                "malformed V1 storage history key".into(),
+                            ));
+                        };
+                        if !on_disk_key.starts_with(&start) {
+                            break;
+                        }
+                        if on_disk_key.len() != 131 {
+                            return Err(StoreError::Custom(format!(
+                                "malformed V1 storage history key length {}",
+                                on_disk_key.len()
+                            )));
+                        }
+                        let slot = decode_unpacked_leaf_hash(&on_disk_key[66..131])?;
+                        if resolved_slot != Some(slot) && block > target && block <= disk_edge {
+                            let val = decode_history_value_for(cf, raw_v)?;
+                            overrides.push((slot, val));
+                            resolved_slot = Some(slot);
+                        }
+                        it.next();
+                    }
+                    Ok(())
+                })?;
+                if !overrides.is_empty() {
+                    layers.push(overrides);
+                }
+                Ok(true)
             })?;
-            Ok(overrides)
+            Ok(merge_segment_overrides(layers))
         }
     }
 }
@@ -1304,32 +1361,39 @@ pub fn find_nearest_merkle_checkpoint(
     };
 
     let mut best: Option<MerkleCheckpointManifest> = None;
-    archive.with_iterator(MERKLE_CHECKPOINTS, ReadOptions::default(), |it| {
-        // Check checkpoint <= target_block.
-        it.seek_for_prev(target_block.to_be_bytes());
-        if it.valid()
-            && let (Some(k), Some(val)) = (it.key(), it.value())
-            && let Some(m) = decode_checked(k, val)?
-        {
-            best = Some(m);
-        }
-        // Check checkpoint >= target_block (up to disk_edge_block).
-        it.seek(target_block.to_be_bytes());
-        if it.valid()
-            && let (Some(k), Some(val)) = (it.key(), it.value())
-            && let Some(m) = decode_checked(k, val)?
-        {
-            let take = match &best {
-                None => true,
-                Some(prev) => {
-                    m.block_number.abs_diff(target_block) < prev.block_number.abs_diff(target_block)
-                }
-            };
-            if take {
-                best = Some(m);
+    let consider = |best: &mut Option<MerkleCheckpointManifest>, m: MerkleCheckpointManifest| {
+        let take = match best {
+            None => true,
+            Some(prev) => {
+                let d_new = m.block_number.abs_diff(target_block);
+                let d_old = prev.block_number.abs_diff(target_block);
+                d_new < d_old || (d_new == d_old && m.block_number < prev.block_number)
             }
+        };
+        if take {
+            *best = Some(m);
         }
-        Ok(())
+    };
+    archive.for_each_db_in_order(|db, _| {
+        db.with_iterator(MERKLE_CHECKPOINTS, ReadOptions::default(), |it| {
+            // Check checkpoint <= target_block.
+            it.seek_for_prev(target_block.to_be_bytes());
+            if it.valid()
+                && let (Some(k), Some(val)) = (it.key(), it.value())
+                && let Some(m) = decode_checked(k, val)?
+            {
+                consider(&mut best, m);
+            }
+            // Check checkpoint >= target_block (up to disk_edge_block).
+            it.seek(target_block.to_be_bytes());
+            if it.valid()
+                && let (Some(k), Some(val)) = (it.key(), it.value())
+                && let Some(m) = decode_checked(k, val)?
+            {
+                consider(&mut best, m);
+            }
+            Ok(())
+        })
     })?;
     Ok(best)
 }
@@ -1342,7 +1406,7 @@ pub fn load_checkpoint_state_shard(
     shard: u8,
 ) -> Result<Option<Vec<HistoricalSubtree>>, StoreError> {
     let key = state_shard_key(checkpoint, shard);
-    let Some(bytes) = archive.get(MERKLE_STATE_HISTORY, &key)? else {
+    let Some(bytes) = archive.get_for_block(MERKLE_STATE_HISTORY, checkpoint, &key)? else {
         return Ok(None);
     };
     decode_state_shard(&bytes).map(Some)
@@ -1357,7 +1421,7 @@ pub fn load_block_root_summary(
 ) -> Result<Option<HistoricalRootSummary>, StoreError> {
     let mut cur = block_number;
     loop {
-        let Some(bytes) = archive.get(MERKLE_BLOCK_ROOT, &cur.to_be_bytes())? else {
+        let Some(bytes) = archive.get_for_block(MERKLE_BLOCK_ROOT, cur, &cur.to_be_bytes())? else {
             return Ok(None);
         };
         let summary = HistoricalRootSummary::decode(&bytes)?;
@@ -1387,38 +1451,96 @@ pub fn load_dirty_buckets_between(
         return Ok(mask);
     }
     let expected_blocks = high - low;
-    let mut seen_blocks = 0u64;
-    let mut opts = ReadOptions::default();
-    if let Some(upper) = high.checked_add(1) {
-        opts.set_iterate_upper_bound(upper.to_be_bytes());
-    }
-    archive.with_iterator(MERKLE_DIRTY_PREFIXES, opts, |it| {
-        it.seek((low + 1).to_be_bytes());
-        while it.valid() {
-            let (Some(k), Some(v)) = (it.key(), it.value()) else {
-                break;
-            };
-            if k.len() != 8 {
-                return Err(StoreError::Custom(format!(
-                    "malformed MERKLE_DIRTY_PREFIXES key len {}",
-                    k.len()
-                )));
-            }
-            let block = u64::from_be_bytes(k.try_into().expect("8 bytes"));
-            if block > high {
-                break;
-            }
-            let dirty = DirtyBucketSet::decode(v)?;
-            dirty.merge_into(&mut mask);
-            seen_blocks += 1;
-            it.next();
+    if !archive.has_segments() {
+        let mut seen_blocks = 0u64;
+        let mut opts = ReadOptions::default();
+        if let Some(upper) = high.checked_add(1) {
+            opts.set_iterate_upper_bound(upper.to_be_bytes());
         }
-        Ok(())
+        archive.with_iterator(MERKLE_DIRTY_PREFIXES, opts, |it| {
+            it.seek((low + 1).to_be_bytes());
+            while it.valid() {
+                let (Some(k), Some(v)) = (it.key(), it.value()) else {
+                    break;
+                };
+                if k.len() != 8 {
+                    return Err(StoreError::Custom(format!(
+                        "malformed MERKLE_DIRTY_PREFIXES key len {}",
+                        k.len()
+                    )));
+                }
+                let block = u64::from_be_bytes(k.try_into().expect("8 bytes"));
+                if block > high {
+                    break;
+                }
+                let dirty = DirtyBucketSet::decode(v)?;
+                dirty.merge_into(&mut mask);
+                seen_blocks += 1;
+                it.next();
+            }
+            Ok(())
+        })?;
+        if seen_blocks != expected_blocks {
+            return Err(StoreError::Custom(format!(
+                "incomplete MERKLE_DIRTY_PREFIXES coverage in ({low}, {high}]: expected {expected_blocks} records, found {seen_blocks}"
+            )));
+        }
+        return Ok(mask);
+    }
+
+    let mut per_block: std::collections::BTreeMap<BlockNumber, [u64; 64]> =
+        std::collections::BTreeMap::new();
+    archive.for_each_db_in_order(|db, seg_bounds| {
+        if let Some((seg_start, seg_end)) = seg_bounds
+            && (seg_end <= low || seg_start > high)
+        {
+            return Ok(());
+        }
+        let mut opts = ReadOptions::default();
+        if let Some(upper) = high.checked_add(1) {
+            opts.set_iterate_upper_bound(upper.to_be_bytes());
+        }
+        db.with_iterator(MERKLE_DIRTY_PREFIXES, opts, |it| {
+            it.seek((low + 1).to_be_bytes());
+            while it.valid() {
+                let (Some(k), Some(v)) = (it.key(), it.value()) else {
+                    break;
+                };
+                if k.len() != 8 {
+                    return Err(StoreError::Custom(format!(
+                        "malformed MERKLE_DIRTY_PREFIXES key len {}",
+                        k.len()
+                    )));
+                }
+                let block = u64::from_be_bytes(k.try_into().expect("8 bytes"));
+                if block > high {
+                    break;
+                }
+                let dirty = DirtyBucketSet::decode(v)?;
+                let mut block_mask = [0u64; 64];
+                dirty.merge_into(&mut block_mask);
+                if let Some(existing) = per_block.insert(block, block_mask)
+                    && existing != block_mask
+                {
+                    return Err(StoreError::Custom(format!(
+                        "conflicting MERKLE_DIRTY_PREFIXES records across segments at block {block}"
+                    )));
+                }
+                it.next();
+            }
+            Ok(())
+        })
     })?;
-    if seen_blocks != expected_blocks {
+    if per_block.len() as u64 != expected_blocks {
         return Err(StoreError::Custom(format!(
-            "incomplete MERKLE_DIRTY_PREFIXES coverage in ({low}, {high}]: expected {expected_blocks} records, found {seen_blocks}"
+            "incomplete MERKLE_DIRTY_PREFIXES coverage across segments in ({low}, {high}]: expected {expected_blocks} records, found {}",
+            per_block.len()
         )));
+    }
+    for block_mask in per_block.values() {
+        for (dst, src) in mask.iter_mut().zip(block_mask.iter()) {
+            *dst |= *src;
+        }
     }
     Ok(mask)
 }

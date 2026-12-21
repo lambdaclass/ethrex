@@ -354,11 +354,19 @@ impl HistoryReader {
     /// [`Self::lookup`] without the metrics.
     fn find(&self, cf: HistoryCf, on_disk_key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
         if self.reads_history() {
-            let found = self.archive.with_iterator(
-                history_cf_name(cf),
-                history_read_options(),
-                |iterator| self.first_change_after_target(cf, iterator, on_disk_key),
-            )?;
+            let mut found: Option<Option<Vec<u8>>> = None;
+            let cf_name = history_cf_name(cf);
+            self.archive
+                .for_each_db_after(self.target_block, self.disk_edge_block, |db| {
+                    let hit = db.with_iterator(cf_name, history_read_options(), |iterator| {
+                        self.first_change_after_target(cf, iterator, on_disk_key)
+                    })?;
+                    if let Some(value) = hit {
+                        found = Some(value);
+                        return Ok(false);
+                    }
+                    Ok(true)
+                })?;
             if let Some(value) = found {
                 return Ok(value);
             }
@@ -375,6 +383,9 @@ impl HistoryReader {
     ) -> Result<Option<Vec<u8>>, StoreError> {
         if !self.reads_history() {
             return self.read_live(cf, on_disk_key);
+        }
+        if self.archive.has_segments() {
+            return self.find(cf, on_disk_key);
         }
         let found = match cursors.of(cf).try_lock() {
             Ok(mut cursor) => self.first_change_through(cf, on_disk_key, &mut cursor)?,
@@ -417,34 +428,35 @@ impl HistoryReader {
         keys: &[K],
         encode_key: impl Fn(&K) -> Vec<u8>,
     ) -> Result<Vec<Option<Vec<u8>>>, StoreError> {
-        let mut values: Vec<Option<Vec<u8>>> = Vec::with_capacity(keys.len());
+        let mut values: Vec<Option<Vec<u8>>> = vec![None; keys.len()];
         // The keys without a change after the target block up to the disk edge, by position:
         // the snapshot holds their values. Every key, when no read can find a change (see
         // `reads_history`).
-        let mut misses: Vec<(usize, Vec<u8>)> = Vec::new();
+        let mut misses: Vec<(usize, Vec<u8>)> = keys
+            .iter()
+            .enumerate()
+            .map(|(position, key)| (position, encode_key(key)))
+            .collect();
         if self.reads_history() {
-            self.archive.with_iterator(
-                history_cf_name(cf),
-                history_read_options(),
-                |iterator| {
-                    for key in keys {
-                        let on_disk_key = encode_key(key);
-                        match self.first_change_after_target(cf, iterator, &on_disk_key)? {
-                            Some(value) => values.push(value),
-                            None => {
-                                misses.push((values.len(), on_disk_key));
-                                values.push(None);
+            let cf_name = history_cf_name(cf);
+            self.archive
+                .for_each_db_after(self.target_block, self.disk_edge_block, |db| {
+                    if misses.is_empty() {
+                        return Ok(false);
+                    }
+                    let mut next_misses = Vec::new();
+                    db.with_iterator(cf_name, history_read_options(), |iterator| {
+                        for (position, on_disk_key) in misses.drain(..) {
+                            match self.first_change_after_target(cf, iterator, &on_disk_key)? {
+                                Some(value) => values[position] = value,
+                                None => next_misses.push((position, on_disk_key)),
                             }
                         }
-                    }
-                    Ok(())
-                },
-            )?;
-        } else {
-            for key in keys {
-                misses.push((values.len(), encode_key(key)));
-                values.push(None);
-            }
+                        Ok(())
+                    })?;
+                    misses = next_misses;
+                    Ok(!misses.is_empty())
+                })?;
         }
         self.fill_from_live(cf, &mut values, &misses)?;
         Ok(values)
@@ -468,41 +480,77 @@ impl HistoryReader {
         }
         let backward = block < checkpoint;
         let reads_history = self.reads_history();
-        let mut positions: Vec<usize> = Vec::new();
-        let mut values: Vec<Option<Vec<u8>>> = Vec::new();
-        // The changed keys whose value as of the target block the snapshot holds, by position
-        // in `values`.
-        let mut misses: Vec<(usize, Vec<u8>)> = Vec::new();
-        self.archive
-            .with_iterator(history_cf_name(cf), history_read_options(), |iterator| {
-                for (position, key) in keys.iter().enumerate() {
-                    let on_disk_key = encode_key(key);
+        let cf_name = history_cf_name(cf);
+
+        let encoded: Vec<(usize, Vec<u8>)> = keys
+            .iter()
+            .enumerate()
+            .map(|(position, key)| (position, encode_key(key)))
+            .collect();
+
+        // Find all keys that changed in `(low, high]` across all chronologically ordered segments.
+        let mut remaining_check = encoded;
+        let mut changed: Vec<(usize, Vec<u8>, Option<Option<Vec<u8>>>)> = Vec::new();
+        self.archive.for_each_db_after(low, high, |db| {
+            if remaining_check.is_empty() {
+                return Ok(false);
+            }
+            let mut next_check = Vec::new();
+            db.with_iterator(cf_name, history_read_options(), |iterator| {
+                for (position, on_disk_key) in remaining_check.drain(..) {
                     match self.seek_first_entry_after(cf, iterator, &on_disk_key, low)? {
-                        Some(changed_at) if changed_at <= high => {}
-                        _ => continue,
-                    }
-                    positions.push(position);
-                    if backward {
-                        // The first change after the target block, at or below the disk
-                        // edge: it recorded the value as of the target.
-                        values.push(entry_value(cf, iterator)?);
-                        continue;
-                    }
-                    let at_block = if reads_history {
-                        self.first_change_after_target(cf, iterator, &on_disk_key)?
-                    } else {
-                        None
-                    };
-                    match at_block {
-                        Some(value) => values.push(value),
-                        None => {
-                            misses.push((values.len(), on_disk_key));
-                            values.push(None);
+                        Some(changed_at) if changed_at <= high => {
+                            let val = if backward {
+                                // First change after target block (<= disk_edge): holds target value.
+                                Some(entry_value(cf, iterator)?)
+                            } else {
+                                None
+                            };
+                            changed.push((position, on_disk_key, val));
                         }
+                        _ => next_check.push((position, on_disk_key)),
                     }
                 }
                 Ok(())
             })?;
+            remaining_check = next_check;
+            Ok(!remaining_check.is_empty())
+        })?;
+        // Preserve ascending input-position order regardless of which segment detected the change.
+        changed.sort_unstable_by_key(|(position, _, _)| *position);
+
+        let mut positions: Vec<usize> = Vec::with_capacity(changed.len());
+        let mut values: Vec<Option<Vec<u8>>> = Vec::with_capacity(changed.len());
+        let mut misses: Vec<(usize, Vec<u8>)> = Vec::new();
+        for (position, on_disk_key, maybe_val) in changed {
+            positions.push(position);
+            if let Some(val) = maybe_val {
+                values.push(val);
+            } else {
+                misses.push((values.len(), on_disk_key));
+                values.push(None);
+            }
+        }
+        if !backward && reads_history && !misses.is_empty() {
+            self.archive
+                .for_each_db_after(self.target_block, self.disk_edge_block, |db| {
+                    if misses.is_empty() {
+                        return Ok(false);
+                    }
+                    let mut next_misses = Vec::new();
+                    db.with_iterator(cf_name, history_read_options(), |iterator| {
+                        for (val_idx, on_disk_key) in misses.drain(..) {
+                            match self.first_change_after_target(cf, iterator, &on_disk_key)? {
+                                Some(val) => values[val_idx] = val,
+                                None => next_misses.push((val_idx, on_disk_key)),
+                            }
+                        }
+                        Ok(())
+                    })?;
+                    misses = next_misses;
+                    Ok(!misses.is_empty())
+                })?;
+        }
         self.fill_from_live(cf, &mut values, &misses)?;
         Ok(positions
             .into_iter()
