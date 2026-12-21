@@ -14,7 +14,7 @@ use std::{collections::BTreeMap, fs::File, io::BufReader, path::PathBuf};
 use bytes::Bytes;
 use ethrex_blockchain::{
     Blockchain, BlockchainOptions,
-    error::MempoolError,
+    error::{InvalidForkChoice, MempoolError},
     fork_choice::apply_fork_choice,
     mempool::StorageDependency,
     payload::{BuildPayloadArgs, create_payload},
@@ -793,16 +793,55 @@ async fn a_frame_transaction_is_validated_again_when_the_canonical_head_moves() 
     assert!(pending(&pool, hash));
 }
 
+/// Starts, on a thread of its own, a fork choice to `new_head`, and returns once the
+/// fork choice waits to publish it, on the hold the caller keeps on the latest head,
+/// with the receiver of its outcome.
+fn fork_choice_waiting_on_the_hold(
+    store: &Store,
+    runtime: &tokio::runtime::Handle,
+    new_head: H256,
+) -> std::sync::mpsc::Receiver<Result<BlockHeader, InvalidForkChoice>> {
+    use std::time::{Duration, Instant};
+    let (fork_choice_store, runtime) = (store.clone(), runtime.clone());
+    let (done, outcome) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let result = runtime.block_on(apply_fork_choice(
+            &fork_choice_store,
+            new_head,
+            H256::zero(),
+            H256::zero(),
+            None,
+        ));
+        done.send(result)
+            .expect("the test waits for the fork choice");
+    });
+    // The fork choice commits the block, then waits on the hold to publish it.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while store.head_publications_waiting() == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the fork choice never waited to publish its head"
+        );
+        std::thread::yield_now();
+    }
+    outcome
+}
+
+/// The outcome of the fork choice `outcome` receives, which must finish once the hold on
+/// the latest head is released.
+fn published(outcome: std::sync::mpsc::Receiver<Result<BlockHeader, InvalidForkChoice>>) {
+    outcome
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .expect("the fork choice publishes once the hold is released")
+        .expect("the head moves to the block");
+}
+
 /// No new head is published between the last check of the head a frame transaction
 /// was validated against and its insertion: a fork choice publishing a head meanwhile
 /// waits until the transaction is pooled, so it never enters the pool, displacing what
 /// it replaces, once a head it was not validated against is current.
 #[tokio::test(flavor = "multi_thread")]
 async fn no_head_is_published_between_the_head_check_and_the_insertion() {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    };
     let (store, chain_id) = setup_store().await;
     let pool = Blockchain::new(store.clone(), BlockchainOptions::default());
     let genesis = store.get_block_header(0).unwrap().unwrap();
@@ -828,25 +867,11 @@ async fn no_head_is_published_between_the_head_check_and_the_insertion() {
         .add_transaction_to_pool_before_insertion_for_testing(
             plain(chain_id, PLAIN_WALLET),
             &|| {
-                let (fork_choice_store, runtime) = (store.clone(), runtime.clone());
-                let new_head = block.header.hash();
-                let started = Arc::new(AtomicBool::new(false));
-                let fork_choice_started = started.clone();
-                fork_choice.replace(Some(std::thread::spawn(move || {
-                    fork_choice_started.store(true, Ordering::SeqCst);
-                    runtime.block_on(apply_fork_choice(
-                        &fork_choice_store,
-                        new_head,
-                        H256::zero(),
-                        H256::zero(),
-                        None,
-                    ))
-                })));
-                while !started.load(Ordering::SeqCst) {
-                    std::thread::yield_now();
-                }
-                // Time for the fork choice to commit and publish its head, were it not held.
-                std::thread::sleep(std::time::Duration::from_millis(500));
+                fork_choice.replace(Some(fork_choice_waiting_on_the_hold(
+                    &store,
+                    &runtime,
+                    block.header.hash(),
+                )));
                 head_at_insertion.set(Some(store.get_latest_block_header().hash()));
             },
         )
@@ -856,13 +881,9 @@ async fn no_head_is_published_between_the_head_check_and_the_insertion() {
         Some(genesis.hash()),
         "a new head was published between the head check and the insertion"
     );
-    fork_choice
-        .take()
-        .expect("the fork choice started")
-        .join()
-        .expect("the fork choice thread")
-        .expect("the head moves to the block once the transaction is pooled");
+    published(fork_choice.take().expect("the fork choice started"));
     assert_eq!(store.get_latest_block_header().hash(), block.header.hash());
+    assert_eq!(store.head_publications_waiting(), 0);
     assert!(pending(&pool, hash));
 }
 

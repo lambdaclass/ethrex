@@ -7720,6 +7720,16 @@ impl Store {
         self.latest_block_header.hold()
     }
 
+    /// How many publications of a new head wait for a hold on the latest one
+    /// ([`Self::hold_latest_block_header`]) to be released.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn head_publications_waiting(&self) -> usize {
+        self.latest_block_header
+            .current
+            .publications_waiting
+            .load(Ordering::SeqCst)
+    }
+
     /// Fallible variant of [`Self::get_latest_block_header`] that fails closed if a prior
     /// ambiguous forkchoice commit left the durable canonical head indeterminate.
     pub fn try_get_latest_block_header(&self) -> Result<Arc<BlockHeader>, StoreError> {
@@ -24905,6 +24915,8 @@ struct LatestBlockHeader {
     /// published until it is done (see [`Store::hold_latest_block_header`]). Reading the
     /// header never takes it.
     publication: Mutex<()>,
+    /// How many publications of a head found `publication` held and wait for it.
+    publications_waiting: AtomicUsize,
 }
 
 /// The state roots of the last [`RECENT_PINNED_STATES`] heads and the states pinned for
@@ -24971,7 +24983,20 @@ impl LatestBlockHeaderCache {
         let number = header.number;
         let state_root = header.state_root;
         {
-            let _publication = self.hold();
+            let _publication = match self.current.publication.try_lock() {
+                Ok(publication) => publication,
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    self.current
+                        .publications_waiting
+                        .fetch_add(1, Ordering::SeqCst);
+                    let publication = self.hold();
+                    self.current
+                        .publications_waiting
+                        .fetch_sub(1, Ordering::SeqCst);
+                    publication
+                }
+            };
             self.current.header.store(Arc::new(header));
             self.current.number.store(number, Ordering::Release);
         }
@@ -42100,6 +42125,41 @@ mod durable_head_tests {
         assert_eq!(logs_a.0, receipts.len());
         assert_eq!(logs_a.1.len(), 3);
         assert_eq!(logs_a, logs_b);
+    }
+
+    /// A new head is not published while the latest one is held: its publisher waits on
+    /// the hold, which the count of waiting publications shows, and publishes as soon as
+    /// the hold is released.
+    #[test]
+    fn a_head_publication_waits_for_the_hold_and_finishes_once_it_is_released() {
+        let cache = Arc::new(LatestBlockHeaderCache {
+            current: Arc::default(),
+        });
+        let held = cache.hold();
+        let publisher = {
+            let cache = Arc::clone(&cache);
+            std::thread::spawn(move || {
+                cache.update(BlockHeader {
+                    number: 7,
+                    ..Default::default()
+                })
+            })
+        };
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while cache.current.publications_waiting.load(Ordering::SeqCst) == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the publisher never waited on the hold"
+            );
+            std::thread::yield_now();
+        }
+        assert_eq!(cache.get().number, 0, "a head was published past the hold");
+        assert!(!publisher.is_finished());
+
+        drop(held);
+        publisher.join().expect("the publisher");
+        assert_eq!(cache.get().number, 7);
+        assert_eq!(cache.current.publications_waiting.load(Ordering::SeqCst), 0);
     }
 
     /// A frame receipt received from a peer was stored without logs at the top level,
