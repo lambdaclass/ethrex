@@ -3,8 +3,8 @@ set -euo pipefail
 
 # Planted-bug mutation gate ("tests that test the tests").
 #
-# Runs 4 passing controls in an isolated temporary workspace first (verifying exact
-# executed test names, counts, and anchored TLC state counts!), then injects 21
+# Runs 5 passing controls in an isolated temporary workspace first (verifying exact
+# executed test names, counts, and anchored TLC state counts!), then injects 22
 # controlled regressions inside fresh isolated temporary copies (NEVER modifying
 # the real working tree, symlinking `.git`, or touching an inherited caller
 # `CARGO_TARGET_DIR` root) and asserts that every mutant is KILLED by the exact
@@ -16,8 +16,10 @@ set -euo pipefail
 #     Control 3: parallel_equiv Prague Block N + N+1 (exact 1 named test passed)
 #     Control 4: Real TLC EngineApiAndReorgCoherence.tla (0 errors + anchored
 #                `356156654 states generated, 52214775 distinct states found, 0 states left on queue.`)
+#     Control 5: ethrex-common EIP-6110 deposit offset/size word test (exact 1 named
+#                test passed, root workspace)
 #
-#   Mutants (21 total: 18 Rust + 3 TLC):
+#   Mutants (22 total: 19 Rust + 3 TLC):
 #     Mutant 1a (drift_guard ordering): Swap `set_latest_valid_ancestor` /
 #         `add_bad_block` inside `classify_execution`'s `InvalidBlock` arm.
 #     Mutant 1b (drift_guard control-flow): Wrap `pending_trie_roots.clear` inside
@@ -74,6 +76,9 @@ set -euo pipefail
 #     Mutant 4  (parallel_equiv real production bug): Perturb normalized slot
 #         values by 1 bit inside `crates/blockchain/flat_state_cache.rs` ->
 #         corrupts Block N+1 execution (`World State Root does not match`).
+#     Mutant 5  (EIP-6110 deposit ABI word bounds): Compare only the low 4 bytes of
+#         each deposit offset/size word in `crates/common/types/requests.rs` ->
+#         a set bit in the high 28 bytes is accepted (`field 0: offset word with bit 0 flipped`).
 
 PLANTED_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 SOUNDNESS_DIR="$(cd "$PLANTED_DIR/.." && pwd -P)"
@@ -363,6 +368,22 @@ if [[ "$HAS_TLC" == "1" ]]; then
         "^356156654 states generated, 52214775 distinct states found, 0 states left on queue\\.$" \
         bash "$RUN_TLC" "$CTRL/soundness/tla/EngineApiAndReorgCoherence.tla" "$CTRL/soundness/tla/EngineApiAndReorgCoherence.cfg"
 fi
+
+# ---------------------------------------------------------------------------
+# Control 5: EIP-6110 deposit offset/size word test (root workspace). requests.rs is
+# copied, not linked, so its fresh mtime forces a rebuild: a persistent target dir
+# must never hand this control the Mutant 5 build of ethrex-common.
+# ---------------------------------------------------------------------------
+CTRL5="$TMP_ROOT/control5"
+setup_isolated_repo "$CTRL5"
+materialize_crate_file "$CTRL5" "common/types/requests.rs"
+
+assert_cargo_passes \
+    "Control 5 (ethrex-common EIP-6110 deposit offset/size word test)" 1 \
+    "types::requests::tests::deposit_event_with_any_bit_flipped_in_an_offset_or_size_word_is_rejected" \
+    cargo test --locked --manifest-path "$CTRL5/Cargo.toml" \
+        -p ethrex-common --lib \
+        -- --exact types::requests::tests::deposit_event_with_any_bit_flipped_in_an_offset_or_size_word_is_rejected
 
 # ---------------------------------------------------------------------------
 # Mutant 1a: Protocol-ordering regression in classify_execution InvalidBlock arm
@@ -1086,8 +1107,57 @@ assert_cargo_killed \
         -p ethrex-soundness-parallel-equiv --test parallel_equiv \
         -- --exact prague_optimized_pipeline_matches_naive_serial_across_block_n_and_n_plus_1
 
+# ---------------------------------------------------------------------------
+# Mutant 5: EIP-6110 deposit offset/size words compared on their low 4 bytes only
+# ---------------------------------------------------------------------------
+M5="$TMP_ROOT/m5"
+setup_isolated_repo "$M5"
+materialize_crate_file "$M5" "common/types/requests.rs"
+
+python3 - "$M5/crates/common/types/requests.rs" <<'PY'
+import sys
+p = sys.argv[1]
+src = open(p).read()
+old = """        // An offset or a size is a 32-byte big-endian word, so its high bytes count too.
+        let word = |value: u32| {
+            let mut word = [0u8; WORD];
+            word[U32_TAIL..].copy_from_slice(&value.to_be_bytes());
+            word
+        };
+
+        // Validate Offsets & Sizes
+        for (i, (expected_offset, expected_size)) in OFFSETS.into_iter().zip(SIZES).enumerate() {
+            let offset = fixed_bytes::<WORD>(data, i * WORD)?;
+            let size = fixed_bytes::<WORD>(data, expected_offset as usize)?;
+            if offset != word(expected_offset) || size != word(expected_size) {
+                return None;
+            }
+        }"""
+new = """        // Validate Offsets & Sizes
+        for (i, (expected_offset, expected_size)) in OFFSETS.into_iter().zip(SIZES).enumerate() {
+            let offset = fixed_bytes::<WORD>(data, i * WORD)?;
+            let size = fixed_bytes::<WORD>(data, expected_offset as usize)?;
+            if offset[U32_TAIL..] != expected_offset.to_be_bytes()
+                || size[U32_TAIL..] != expected_size.to_be_bytes()
+            {
+                return None;
+            }
+        }"""
+assert src.count(old) == 1, f"expected unique offset/size word check in requests.rs, found {src.count(old)}"
+open(p, "w").write(src.replace(old, new, 1))
+PY
+
+assert_cargo_killed \
+    "Mutant 5 (EIP-6110 deposit offset/size words compared on their low 4 bytes only)" \
+    "types::requests::tests::deposit_event_with_any_bit_flipped_in_an_offset_or_size_word_is_rejected" \
+    "field 0: offset word with bit 0 flipped" \
+    "crates/common/types/requests.rs" \
+    cargo test --locked --manifest-path "$M5/Cargo.toml" \
+        -p ethrex-common --lib \
+        -- --exact types::requests::tests::deposit_event_with_any_bit_flipped_in_an_offset_or_size_word_is_rejected
+
 if [[ "$TLC_MUTANTS_RUN" == "1" ]]; then
-    echo "=== ALL 21 PLANTED MUTANTS KILLED (incl. closure control-flow, precedence, epoch-only + saturation-only fills, split overlays, recovery head + watermark rewrite, real upstream bugs P0.C6/P0.C7/P0.C8/P0.C9/P0.C10, TLC safety & isolated fairness)! Working tree untouched. ==="
+    echo "=== ALL 22 PLANTED MUTANTS KILLED (incl. closure control-flow, precedence, epoch-only + saturation-only fills, split overlays, recovery head + watermark rewrite, real upstream bugs P0.C6/P0.C7/P0.C8/P0.C9/P0.C10, EIP-6110 deposit word bounds, TLC safety & isolated fairness)! Working tree untouched. ==="
 else
-    echo "=== 18/18 RUST PLANTED MUTANTS KILLED (3 TLC mutants skipped; set REQUIRE_TLC=1 to require TLC). Working tree untouched. ==="
+    echo "=== 19/19 RUST PLANTED MUTANTS KILLED (3 TLC mutants skipped; set REQUIRE_TLC=1 to require TLC). Working tree untouched. ==="
 fi
