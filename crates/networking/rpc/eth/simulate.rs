@@ -11,8 +11,8 @@ use bytes::Bytes;
 use ethrex_blockchain::{
     Blockchain,
     simulate::{
-        MAX_SIMULATE_BLOCKS, SimBlockOverrides, SimulatedBlock, SimulatedCallError,
-        SimulationBlockSpec, SimulationError, SimulationRequest,
+        FRAME_CALL_UNSUPPORTED, MAX_SIMULATE_BLOCKS, SimBlockOverrides, SimulatedBlock,
+        SimulatedCallError, SimulationBlockSpec, SimulationError, SimulationRequest,
     },
 };
 use ethrex_common::types::{ChainConfig, GenericTransaction};
@@ -71,8 +71,27 @@ pub struct BlockStateCall {
     pub block_overrides: Option<BlockOverrideSet>,
     #[serde(default)]
     pub state_overrides: Option<StateOverrideSet>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_calls")]
     pub calls: Vec<GenericTransaction>,
+}
+
+/// A block's call objects. One with `frames` describes an EIP-8141 frame transaction,
+/// which cannot be simulated: its [`GenericTransaction`] would drop the frames and
+/// describe another transaction, so it is refused instead of read.
+fn deserialize_calls<'de, D>(deserializer: D) -> Result<Vec<GenericTransaction>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error;
+    Vec::<serde_json::Map<String, Value>>::deserialize(deserializer)?
+        .into_iter()
+        .map(|call| {
+            if call.contains_key("frames") {
+                return Err(D::Error::custom(FRAME_CALL_UNSUPPORTED));
+            }
+            GenericTransaction::deserialize(Value::Object(call)).map_err(D::Error::custom)
+        })
+        .collect()
 }
 
 /// One simulated block in the response: the `eth_getBlockByHash` shape
@@ -961,6 +980,7 @@ mod tests {
 /// are asserted by JSON path rather than whole-body equality).
 #[cfg(test)]
 mod integration_tests {
+    use super::FRAME_CALL_UNSUPPORTED;
     use crate::rpc::map_http_requests;
     use crate::test_utils::{default_context_with_storage, setup_store};
     use crate::utils::{RpcErr, RpcErrorMetadata, RpcRequest};
@@ -1228,6 +1248,35 @@ mod integration_tests {
                 owned.as_ref(),
                 serde_json::to_vec(&typed).unwrap().as_slice(),
                 "{params}"
+            );
+        }
+    }
+
+    /// A call object describing an EIP-8141 frame transaction, by its type or by its
+    /// frames, is refused as invalid params rather than simulated as another
+    /// transaction type.
+    #[tokio::test]
+    async fn a_frame_transaction_call_is_refused() {
+        let sender = "0xc000000000000000000000000000000000000000";
+        for call in [
+            json!({"type": "0x6", "from": sender}),
+            json!({"from": sender, "frames": [{
+                "mode": "0x0",
+                "flags": "0x0",
+                "target": sender,
+                "executionGas": "0x5208",
+                "data": "0x",
+            }]}),
+        ] {
+            let err = simulate(json!([{"blockStateCalls": [{"calls": [call]}]}, "latest"]))
+                .await
+                .unwrap_err();
+            let metadata = RpcErrorMetadata::from(err);
+            assert_eq!(metadata.code, -32602, "{call}");
+            assert!(
+                metadata.message.contains(FRAME_CALL_UNSUPPORTED),
+                "{call}: {}",
+                metadata.message
             );
         }
     }

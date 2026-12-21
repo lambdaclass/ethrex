@@ -23,10 +23,10 @@ use ethrex_common::{
     types::{
         AccountInfo, AccountUpdate, Block, BlockBody, BlockHeader, ChainConfig, EIP1559Transaction,
         EIP2930Transaction, EIP4844Transaction, EIP7702Transaction, ELASTICITY_MULTIPLIER, Fork,
-        GenericTransaction, LegacyTransaction, Log, Receipt, Transaction, TxKind, Withdrawal,
-        bloom_from_logs, calc_excess_blob_gas, calculate_base_fee_per_gas, compute_receipts_root,
-        compute_transactions_root, compute_withdrawals_root, requests::compute_requests_hash,
-        tx_fields::AuthorizationTuple,
+        GenericTransaction, LegacyTransaction, Log, Receipt, Transaction, TxKind, TxType,
+        Withdrawal, bloom_from_logs, calc_excess_blob_gas, calculate_base_fee_per_gas,
+        compute_receipts_root, compute_transactions_root, compute_withdrawals_root,
+        requests::compute_requests_hash, tx_fields::AuthorizationTuple,
     },
 };
 use ethrex_crypto::NativeCrypto;
@@ -592,6 +592,10 @@ impl BlockGasTally {
     }
 }
 
+/// Why `eth_simulateV1` refuses a call that describes an EIP-8141 frame transaction.
+pub const FRAME_CALL_UNSUPPORTED: &str =
+    "EIP-8141 frame transactions (type 0x6) cannot be simulated";
+
 /// `gas_capped` marks calls whose gas was clamped by the request-wide cap.
 fn build_sim_transaction(
     call: &GenericTransaction,
@@ -602,6 +606,14 @@ fn build_sim_transaction(
     budget_remaining: u64,
     evm: &mut ethrex_vm::Evm,
 ) -> Result<(Transaction, Address, bool), SimulationError> {
+    // A call object describes no EIP-8141 frame transaction, which has frames rather
+    // than a recipient and calldata: building another type in its place would simulate a
+    // different transaction.
+    if call.r#type == TxType::Frame {
+        return Err(SimulationError::InvalidParams(
+            FRAME_CALL_UNSUPPORTED.to_string(),
+        ));
+    }
     if let Some(call_chain_id) = call.chain_id
         && call_chain_id != chain_id
     {
