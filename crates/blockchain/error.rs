@@ -195,6 +195,8 @@ pub enum MempoolError {
     KzgVerificationOverloaded,
     #[error("KZG verification could not run: {0}")]
     KzgVerificationUnavailable(String),
+    #[error("The canonical head kept changing while the frame transaction was validated")]
+    FrameTxHeadChanged,
 }
 
 impl MempoolError {

@@ -513,6 +513,66 @@ async fn revalidation_keeps_a_deadline_at_the_head_and_drops_one_behind_it() {
     );
 }
 
+/// EIP-8141 §Validation Prefix and §Replacement and Eviction: a frame transaction
+/// enters the pool only while the head it was validated against is still the head,
+/// so the revalidation of a newer head cannot miss it. When the head moves while it
+/// is being validated, it is validated again against the new one; when the head
+/// keeps moving, it is refused with an error that is no grounds to disconnect, and
+/// neither enters the pool nor displaces the pending transaction it would replace.
+#[tokio::test]
+async fn a_frame_transaction_enters_the_pool_only_at_the_head_it_was_validated_against() {
+    let (store, chain_id) = setup_store().await;
+    let pool = Blockchain::new(store, BlockchainOptions::default());
+
+    let validations = std::cell::Cell::new(0);
+    let hash = pool
+        .add_transaction_to_pool_moving_the_head_for_testing(plain(chain_id, PLAIN_WALLET), &|| {
+            validations.set(validations.get() + 1);
+            if validations.get() == 1 {
+                pool.invalidate_fcu_pool_maintenance();
+            }
+        })
+        .expect("validated again against the new head");
+    assert_eq!(
+        validations.get(),
+        2,
+        "not validated again after the head moved"
+    );
+    assert!(pending(&pool, hash));
+
+    // Twice the fees: a replacement the pool would take at a head that stood still.
+    let Transaction::FrameTransaction(mut replacement) = self_paying(
+        chain_id,
+        PLAIN_WALLET,
+        vec![verify_frame(PLAIN_WALLET)],
+        20 * GWEI,
+    ) else {
+        unreachable!("a frame transaction")
+    };
+    replacement.max_priority_fee_per_gas = U256::from(2 * GWEI);
+    let replacement = Transaction::FrameTransaction(replacement);
+    let replacement_hash = replacement.hash(&ethrex_crypto::NativeCrypto);
+    let validations = std::cell::Cell::new(0);
+    let error = pool
+        .add_transaction_to_pool_moving_the_head_for_testing(replacement.clone(), &|| {
+            validations.set(validations.get() + 1);
+            pool.invalidate_fcu_pool_maintenance();
+        })
+        .expect_err("the head never stood still");
+    assert!(
+        matches!(error, MempoolError::FrameTxHeadChanged) && !error.proves_frame_tx_invalid(),
+        "{error:?}"
+    );
+    assert_eq!(validations.get(), 3);
+    assert!(
+        pending(&pool, hash) && !pending(&pool, replacement_hash),
+        "a replacement validated against a head that moved displaced the pending transaction"
+    );
+    pool.add_transaction_to_pool_sync(replacement)
+        .expect("the replacement at a head that stands still");
+    assert!(!pending(&pool, hash) && pending(&pool, replacement_hash));
+}
+
 #[tokio::test]
 async fn a_verify_frame_calling_ecrecover_is_rejected() {
     let (store, chain_id) = setup_store().await;
