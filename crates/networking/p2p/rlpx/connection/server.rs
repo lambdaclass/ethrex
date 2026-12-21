@@ -2467,13 +2467,21 @@ async fn handle_incoming_message(
                     txs.transactions.into_iter().partition(|tx| {
                         matches!(tx, ethrex_common::types::Transaction::FrameTransaction(_))
                     });
-                if !frame_txs.is_empty() {
+                // They are admitted in quanta of `MAX_TXS_PER_ADMISSION_QUANTUM`, each under its
+                // own active permit, as a pooled answer's are, so a large batch cannot hold the
+                // admission workers ahead of other peers.
+                let mut remaining_frame_txs = frame_txs.into_iter();
+                while remaining_frame_txs.len() > 0 {
+                    let chunk: Vec<ethrex_common::types::Transaction> = remaining_frame_txs
+                        .by_ref()
+                        .take(MAX_TXS_PER_ADMISSION_QUANTUM)
+                        .collect();
                     let blockchain = state.blockchain.clone();
                     let peer = state.node.to_string();
                     let admitted = state
                         .tx_admission_limiter
                         .run_quantum(&reservation, &state.connection_closed, move |cancel| {
-                            for tx in frame_txs {
+                            for tx in chunk {
                                 if cancel.is_cancelled() {
                                     break;
                                 }
@@ -2487,29 +2495,32 @@ async fn handle_incoming_message(
                             None
                         })
                         .await;
-                    if let Ok(Some(error)) = admitted {
-                        drop(reservation);
-                        let not_admitted = unadmitted(&state.blockchain.mempool, tx_hashes);
-                        if !not_admitted.is_empty()
-                            && let Err(e) = state.tx_broadcaster.forget_txs_for_connection(
-                                not_admitted,
-                                peer_id,
-                                connection_id,
-                            )
-                        {
-                            debug!(peer=%state.node, error=%e, "Failed to forget unadmitted transactions");
-                        }
-                        debug!(
-                            peer=%state.node,
-                            reason=%error,
-                            "Disconnecting peer: invalid frame transaction",
-                        );
-                        send_disconnect_message(state, Some(DisconnectReason::SubprotocolError))
-                            .await;
-                        return Err(PeerConnectionError::DisconnectSent(
-                            DisconnectReason::SubprotocolError,
-                        ));
+                    let error = match admitted {
+                        Ok(None) => continue,
+                        Ok(Some(error)) => error,
+                        // Cancelled: the connection is closing, so no further quantum runs.
+                        Err(_) => break,
+                    };
+                    drop(reservation);
+                    let not_admitted = unadmitted(&state.blockchain.mempool, tx_hashes);
+                    if !not_admitted.is_empty()
+                        && let Err(e) = state.tx_broadcaster.forget_txs_for_connection(
+                            not_admitted,
+                            peer_id,
+                            connection_id,
+                        )
+                    {
+                        debug!(peer=%state.node, error=%e, "Failed to forget unadmitted transactions");
                     }
+                    debug!(
+                        peer=%state.node,
+                        reason=%error,
+                        "Disconnecting peer: invalid frame transaction",
+                    );
+                    send_disconnect_message(state, Some(DisconnectReason::SubprotocolError)).await;
+                    return Err(PeerConnectionError::DisconnectSent(
+                        DisconnectReason::SubprotocolError,
+                    ));
                 }
 
                 // Offload regular tx admission (secp256k1 sender recovery + trie lookup +
@@ -7106,6 +7117,80 @@ mod tx_announcement_tests {
                         0,
                         "eth/{eth_version}, requested {requested}, {case}"
                     );
+                }
+            }
+        }
+    }
+
+    /// The frame transactions of an unsolicited `Transactions` message are admitted
+    /// in quanta of `MAX_TXS_PER_ADMISSION_QUANTUM`, each under its own active
+    /// permit, as a pooled answer's are, and a provably invalid one in a later
+    /// quantum still disconnects the peer, the ones before it admitted.
+    #[tokio::test]
+    async fn unsolicited_frame_transactions_are_admitted_in_quanta() {
+        use crate::rlpx::eth::transactions::Transactions;
+        let count = MAX_TXS_PER_ADMISSION_QUANTUM + 6;
+        let approve = Bytes::from(vec![0x60, 0x03, 0x60, 0x00, 0x60, 0x00, 0xAA, 0x00]);
+        let secrets: Vec<SecretKey> = (1..=count)
+            .map(|i| {
+                let mut key = [0x60; 32];
+                key[31] = u8::try_from(i).expect("fewer than 256 senders");
+                SecretKey::from_slice(&key).expect("a key")
+            })
+            .collect();
+        let alloc: Vec<_> = secrets
+            .iter()
+            .map(|secret| (account_of(secret), U256::MAX, approve.clone(), 0))
+            .collect();
+        // Every transaction valid, then one carrying another chain ID in the second
+        // quantum.
+        for invalid_at in [None, Some(MAX_TXS_PER_ADMISSION_QUANTUM + 2)] {
+            let (mut state, mut outbound) = hegota_session_with(68, 0, 0, &alloc).await;
+            let txs = secrets
+                .iter()
+                .enumerate()
+                .map(|(index, secret)| {
+                    ethrex_common::types::Transaction::FrameTransaction(signed_frame_tx(
+                        secret,
+                        |tx| {
+                            if Some(index) == invalid_at {
+                                tx.chain_id = 2;
+                            }
+                        },
+                    ))
+                })
+                .collect();
+            let quanta_before = state.tx_admission_limiter.quanta_run();
+            let result =
+                handle_incoming_message(&mut state, Message::Transactions(Transactions::new(txs)))
+                    .await;
+            let quanta = state.tx_admission_limiter.quanta_run() - quanta_before;
+            assert_eq!(
+                quanta, 2,
+                "{invalid_at:?}: {count} frame transactions were admitted in {quanta} quanta"
+            );
+            let pooled =
+                usize::try_from(state.blockchain.mempool.status().unwrap()).expect("a pool count");
+            let mut disconnected = false;
+            while let Ok(item) = outbound.try_recv() {
+                disconnected |= matches!(item.message, Message::Disconnect(_));
+            }
+            match invalid_at {
+                None => {
+                    assert!(result.is_ok() && !disconnected, "{result:?}");
+                    assert_eq!(pooled, count);
+                }
+                Some(index) => {
+                    assert!(
+                        matches!(
+                            result,
+                            Err(PeerConnectionError::DisconnectSent(
+                                DisconnectReason::SubprotocolError
+                            ))
+                        ) && disconnected,
+                        "an invalid frame transaction in a later quantum kept the peer: {result:?}"
+                    );
+                    assert_eq!(pooled, index, "the transactions before it are admitted");
                 }
             }
         }

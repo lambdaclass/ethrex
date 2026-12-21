@@ -192,6 +192,9 @@ pub struct TxAdmissionLimiter {
     active_permits: Arc<Semaphore>,
     state: Arc<Mutex<AdmissionState>>,
     drained: Arc<Notify>,
+    /// How many quanta acquired an active permit, so tests can see how a batch was split.
+    #[cfg(test)]
+    quanta_run: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 #[derive(Debug)]
@@ -261,7 +264,15 @@ impl TxAdmissionLimiter {
             active_permits: Arc::new(Semaphore::new(active_permits)),
             state: Arc::new(Mutex::new(AdmissionState::default())),
             drained: Arc::new(Notify::new()),
+            #[cfg(test)]
+            quanta_run: Arc::default(),
         }
+    }
+
+    /// How many quanta have acquired an active permit.
+    #[cfg(test)]
+    pub(crate) fn quanta_run(&self) -> usize {
+        self.quanta_run.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn for_cpus(fast_cpus: usize) -> Self {
@@ -434,6 +445,9 @@ impl TxAdmissionLimiter {
                 acquired.map_err(|_| TxAdmissionError::Cancelled)?
             }
         };
+        #[cfg(test)]
+        self.quanta_run
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.closed || cancel.is_cancelled() {
