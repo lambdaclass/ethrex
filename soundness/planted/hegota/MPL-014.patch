@@ -1,0 +1,18 @@
+Invariant: MPL-014
+Test: prefix::the_senders_verify_frame_calls_only_pure_precompiles
+Profiles: tco
+Expect: MPL-014
+Mutation: The sender's VERIFY frame may STATICCALL any active precompile, ecrecover included.
+
+diff --git a/crates/vm/levm/src/opcode_handlers/system.rs b/crates/vm/levm/src/opcode_handlers/system.rs
+--- a/crates/vm/levm/src/opcode_handlers/system.rs
++++ b/crates/vm/levm/src/opcode_handlers/system.rs
+@@ -843,7 +843,7 @@
+         let address = word_to_address(address);
+         // EIP-8141 mempool validation-trace: the sender's VERIFY frame may call only
+         // a precompile the pure context permits.
+-        if vm.validation_observer.active && !vm.is_pure_context_precompile(address) {
++        if vm.validation_observer.active && !vm.address_is_precompile(&address) {
+             vm.validation_observer
+                 .record_violation(FrameSimViolation::StaticCallOutsidePureContext(address));
+         }

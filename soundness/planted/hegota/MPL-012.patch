@@ -1,0 +1,17 @@
+Invariant: MPL-012
+Test: prefix::the_public_prefix_budgets_count_its_proof_and_expiry_frames
+Profiles: tco
+Expect: MPL-012
+Mutation: The proof frames' execution limits do not count toward MAX_VERIFY_GAS.
+
+diff --git a/crates/common/types/transaction.rs b/crates/common/types/transaction.rs
+--- a/crates/common/types/transaction.rs
++++ b/crates/common/types/transaction.rs
+@@ -4839,6 +4839,7 @@
+         let prefix = self.frames.get(..=verify_index).unwrap_or_default();
+         let verify_gas = prefix
+             .iter()
++            .filter(|frame| !frame.is_proof())
+             .fold(0u64, |acc, frame| acc.saturating_add(frame.gas_limit));
+         if verify_gas > FRAME_TX_MAX_VERIFY_GAS {
+             return Err(FrameValidationError::VerifyGasBudgetExceeded {

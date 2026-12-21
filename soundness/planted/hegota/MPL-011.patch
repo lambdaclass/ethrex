@@ -1,0 +1,18 @@
+Invariant: MPL-011
+Test: prefix::only_a_self_paying_prefix_is_public
+Profiles: tco
+Expect: MPL-011
+Mutation: A proof frame at any explicit verifier, a contract verifier included, opens a public validation prefix.
+
+diff --git a/crates/common/types/transaction.rs b/crates/common/types/transaction.rs
+--- a/crates/common/types/transaction.rs
++++ b/crates/common/types/transaction.rs
+@@ -4789,7 +4789,7 @@
+         // Proof frames, each at an explicit protocol verifier: a null target
+         // resolves to the sender, which is no protocol verifier.
+         while let Some(frame) = self.frames.get(index).filter(|frame| frame.is_proof()) {
+-            if !frame.target.as_ref().is_some_and(is_protocol_verifier) {
++            if frame.target.is_none() {
+                 return Err(FrameValidationError::ProofFrameNotProtocolVerifier {
+                     frame_index: index,
+                 });

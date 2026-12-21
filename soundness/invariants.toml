@@ -520,6 +520,86 @@ mutation = "planted/hegota/MPL-010.patch"
 diagnostic = "MPL-010"
 
 [[invariant]]
+id = "MPL-011"
+spec = "EIP-8141 §Mempool, Structural Rules"
+statement = "The public mempool admits only a validation prefix of zero or more proof frames at protocol verifiers, an optional expiry verifier frame and the sender's VERIFY frame with flags exactly APPROVE_EXECUTION_AND_PAYMENT, explicitly or through a null target, with no VERIFY frame after it: a contract verifier, a deploy frame, a split or batched approval and a sponsor are all outside it."
+package = "ethrex-soundness-hegota"
+test = "prefix::only_a_self_paying_prefix_is_public"
+profiles = ["tco", "portable"]
+mutation = "planted/hegota/MPL-011.patch"
+diagnostic = "MPL-011"
+
+[[invariant]]
+id = "MPL-012"
+spec = "EIP-8141 §Mempool, Structural Rules"
+statement = "The prefix's frames, its proof and expiry verifier frames included, declare at most MAX_VERIFY_GAS of execution gas and MAX_VERIFY_STATE_GAS of state gas between them, while the body's frames do not count."
+package = "ethrex-soundness-hegota"
+test = "prefix::the_public_prefix_budgets_count_its_proof_and_expiry_frames"
+profiles = ["tco", "portable"]
+mutation = "planted/hegota/MPL-012.patch"
+diagnostic = "MPL-012"
+
+[[invariant]]
+id = "MPL-013"
+spec = "EIP-8141 §Mempool, Validation Prefix"
+statement = "The sender's VERIFY frame breaks a trace rule when it executes BALANCE, SELFBALANCE, EXTCODESIZE, EXTCODECOPY, EXTCODEHASH, GASPRICE, BLOCKHASH, COINBASE, TIMESTAMP, NUMBER, PREVRANDAO, GASLIMIT, BASEFEE, BLOBBASEFEE, SLOTNUM, CALL, CALLCODE or DELEGATECALL, and not when it reads its own context, storage or transient storage; the expiry verifier frame before it is not traced."
+package = "ethrex-soundness-hegota"
+test = "prefix::the_senders_verify_frame_reads_no_balance_code_chain_or_block"
+profiles = ["tco", "portable"]
+mutation = "planted/hegota/MPL-013.patch"
+diagnostic = "MPL-013"
+
+[[invariant]]
+id = "MPL-014"
+spec = "EIP-8141 §Mempool, Validation Prefix; §Pure Context"
+statement = "The sender's VERIFY frame may STATICCALL only a precompile the pure context permits, never ecrecover once EIP-8151 makes it read code, a protocol verifier or a contract, and may execute GAS only right before such a call."
+package = "ethrex-soundness-hegota"
+test = "prefix::the_senders_verify_frame_calls_only_pure_precompiles"
+profiles = ["tco", "portable"]
+mutation = "planted/hegota/MPL-014.patch"
+diagnostic = "MPL-014"
+
+[[invariant]]
+id = "MPL-015"
+spec = "EIP-8141 §Mempool, Validation Prefix"
+statement = "The sender's VERIFY frame breaks a trace rule when it reads FRAMEPARAM_EXECUTION_GAS_USED of a frame, and not when it reads a frame's state gas usage or its other parameters."
+package = "ethrex-soundness-hegota"
+test = "prefix::the_senders_verify_frame_reads_no_frame_execution_gas"
+profiles = ["tco", "portable"]
+mutation = "planted/hegota/MPL-015.patch"
+diagnostic = "MPL-015"
+
+[[invariant]]
+id = "MPL-016"
+spec = "EIP-8141 §Mempool, Validation Prefix"
+statement = "Admission requires a frame transaction's nonce to equal the sender's and the sender's balance to cover its max_fee, exactly max_fee included."
+package = "ethrex-soundness-hegota"
+test = "mempool::admission_needs_the_senders_nonce_and_a_balance_covering_max_fee"
+profiles = ["tco"]
+mutation = "planted/hegota/MPL-016.patch"
+diagnostic = "MPL-016"
+
+[[invariant]]
+id = "MPL-017"
+spec = "EIP-8141 §Mempool, Peer Handling"
+statement = "A frame transaction whose proof does not hold, that violates a static constraint or that carries another network's chain ID is rejected with an error that is grounds to disconnect the peer that sent it."
+package = "ethrex-soundness-hegota"
+test = "mempool::a_provably_invalid_frame_transaction_payload_is_grounds_to_disconnect"
+profiles = ["tco"]
+mutation = "planted/hegota/MPL-017.patch"
+diagnostic = "MPL-017"
+
+[[invariant]]
+id = "MPL-018"
+spec = "EIP-8141 §Mempool, Peer Handling"
+statement = "A frame transaction rejected for the public mempool's structural rules, a nonce that is not the sender's, a balance short of max_fee, a sender that does not approve or a fork the node has not reached is rejected with an error that is no grounds to disconnect."
+package = "ethrex-soundness-hegota"
+test = "mempool::a_policy_state_or_fork_rejection_is_no_grounds_to_disconnect"
+profiles = ["tco"]
+mutation = "planted/hegota/MPL-018.patch"
+diagnostic = "MPL-018"
+
+[[invariant]]
 id = "REC-001"
 spec = "EIP-8151"
 statement = "ecrecover costs 2,800 at Hegota: a failed recovery pays 2,800, a cold signer 5,900 and a warm one 3,000; EIP-7702 authority recovery keeps 7,816."

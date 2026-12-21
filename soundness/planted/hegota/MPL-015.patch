@@ -1,0 +1,20 @@
+Invariant: MPL-015
+Test: prefix::the_senders_verify_frame_reads_no_frame_execution_gas
+Profiles: tco
+Expect: MPL-015
+Mutation: The sender's VERIFY frame may read FRAMEPARAM_EXECUTION_GAS_USED.
+
+diff --git a/crates/vm/levm/src/opcode_handlers/frame_tx.rs b/crates/vm/levm/src/opcode_handlers/frame_tx.rs
+--- a/crates/vm/levm/src/opcode_handlers/frame_tx.rs
++++ b/crates/vm/levm/src/opcode_handlers/frame_tx.rs
+@@ -342,10 +342,6 @@
+ 
+         // EIP-8141 mempool validation-trace: the sender's VERIFY frame may not read
+         // a frame's execution gas usage.
+-        if vm.validation_observer.active && param == U256::from(FRAMEPARAM_EXECUTION_GAS_USED) {
+-            vm.validation_observer
+-                .record_violation(FrameSimViolation::ExecutionGasUsedRead);
+-        }
+ 
+         let ctx = frame_context(vm)?;
+         let frame = frame_at(ctx, frame_index)?;

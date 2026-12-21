@@ -1,0 +1,17 @@
+Invariant: MPL-018
+Test: mempool::a_policy_state_or_fork_rejection_is_no_grounds_to_disconnect
+Profiles: tco
+Expect: MPL-018
+Mutation: A sender's VERIFY frame that does not approve is taken as proof of an invalid payload.
+
+diff --git a/crates/blockchain/error.rs b/crates/blockchain/error.rs
+--- a/crates/blockchain/error.rs
++++ b/crates/blockchain/error.rs
+@@ -210,6 +210,7 @@
+             MempoolError::InvalidFrameTransaction(_)
+                 | MempoolError::InvalidChainId(_)
+                 | MempoolError::InvalidFrameProof
++                | MempoolError::FrameTxValidationFailed(_)
+         )
+     }
+ }

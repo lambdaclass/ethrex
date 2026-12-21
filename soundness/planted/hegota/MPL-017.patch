@@ -1,0 +1,17 @@
+Invariant: MPL-017
+Test: mempool::a_provably_invalid_frame_transaction_payload_is_grounds_to_disconnect
+Profiles: tco
+Expect: MPL-017
+Mutation: A proof frame whose claim does not hold is no grounds to disconnect the peer that sent it.
+
+diff --git a/crates/blockchain/error.rs b/crates/blockchain/error.rs
+--- a/crates/blockchain/error.rs
++++ b/crates/blockchain/error.rs
+@@ -209,7 +209,6 @@
+             self,
+             MempoolError::InvalidFrameTransaction(_)
+                 | MempoolError::InvalidChainId(_)
+-                | MempoolError::InvalidFrameProof
+         )
+     }
+ }

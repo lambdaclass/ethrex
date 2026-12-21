@@ -2,21 +2,24 @@
 //! pool and acceptance use and the payload hash peers use (invariants
 //! `MPL-004`–`MPL-010`): the broadcast queue and revalidation act on the variant
 //! they saw, admission gates on the fork first, and a pooled frame transaction
-//! travels in the network wrapper exactly when it carries blobs. It needs
-//! `ethrex-blockchain`, so it runs only with the `mempool` feature.
+//! travels in the network wrapper exactly when it carries blobs. Admission checks
+//! the sender's nonce and balance (`MPL-016`), and a rejection is grounds to
+//! disconnect the peer that sent the transaction exactly when it proves the payload
+//! invalid (`MPL-017`, `MPL-018`). It needs `ethrex-blockchain`, so it runs only
+//! with the `mempool` feature.
 
 use bytes::Bytes;
 use ethrex_common::{
-    Address, H256,
+    Address, H256, U256,
     types::{
-        BYTES_PER_BLOB, BlobsBundle, FrameMode, FrameTransaction, P2PTransaction, Transaction,
-        WrappedFrameTransaction,
+        APPROVE_EXECUTION, APPROVE_PAYMENT, BYTES_PER_BLOB, BlobsBundle, FrameMode,
+        FrameTransaction, P2PTransaction, Transaction, WrappedFrameTransaction,
     },
 };
 use ethrex_crypto::NativeCrypto;
 use ethrex_rlp::{decode::RLPDecode, encode::RLPEncode};
 use ethrex_soundness_hegota::{
-    Signers, approve_code, frame, frame_tx,
+    CHAIN_ID, RICH, Signers, approve_code, frame, frame_tx,
     mempool::{
         Mempool, MempoolError, StorageDependency, block_on, hegota_blockchain, pool, pool_reading,
         pre_hegota_blockchain,
@@ -387,4 +390,150 @@ fn a_pooled_frame_transaction_is_wrapped_exactly_when_it_carries_blobs() {
         Transaction::decode(&in_block.encode_to_vec()).expect("a block body transaction"),
         in_block
     );
+}
+
+/// A frame transaction of `sender` behind a secp256k1 proof frame of its signature
+/// hash, shaped by `shape` and then signed.
+fn signed(sender: Address, shape: impl Fn(&mut FrameTransaction)) -> Transaction {
+    let (secret, signer) = secp_key(0x42);
+    let mut tx = frame_tx(
+        sender,
+        vec![
+            secp_proof(signer),
+            frame(FrameMode::Verify, 3, None, Bytes::new(), 50_000, 0),
+        ],
+    );
+    shape(&mut tx);
+    sign(
+        &mut tx,
+        &Signers {
+            secp: vec![secret],
+            lean: vec![],
+        },
+    );
+    Transaction::FrameTransaction(tx)
+}
+
+/// The balance of every account of [`hegota_blockchain`].
+fn harness_balance() -> U256 {
+    U256::from(RICH) * U256::from(1_000u64)
+}
+
+#[test]
+fn admission_needs_the_senders_nonce_and_a_balance_covering_max_fee() {
+    block_on(async {
+        let blockchain = hegota_blockchain(&[(SENDER, approve_code(3))]).await;
+        let ahead = blockchain
+            .add_transaction_to_pool(signed(SENDER, |tx| tx.nonce = 1))
+            .await;
+        assert!(
+            matches!(
+                ahead,
+                Err(MempoolError::FrameTxNonceNotCurrent {
+                    expected: 0,
+                    actual: 1
+                })
+            ),
+            "MPL-016 a nonce ahead of the sender's was not refused for it: {ahead:?}"
+        );
+        let short = blockchain
+            .add_transaction_to_pool(signed(SENDER, |tx| tx.max_fee = harness_balance() + 1))
+            .await;
+        assert!(
+            matches!(short, Err(MempoolError::NotEnoughBalance)),
+            "MPL-016 a max_fee past the sender's balance was not refused for it: {short:?}"
+        );
+        assert_eq!(blockchain.mempool.status().expect("readable"), 0);
+        blockchain
+            .add_transaction_to_pool(signed(SENDER, |tx| tx.max_fee = harness_balance()))
+            .await
+            .expect("MPL-016 a sender whose balance is exactly max_fee was refused");
+    });
+}
+
+#[test]
+fn a_provably_invalid_frame_transaction_payload_is_grounds_to_disconnect() {
+    block_on(async {
+        let blockchain = hegota_blockchain(&[(SENDER, approve_code(3))]).await;
+        let (valid, invalid) = variants();
+        let Transaction::FrameTransaction(valid) = valid else {
+            unreachable!("a frame transaction")
+        };
+        let mut elided = valid.clone();
+        elided.frames[0] = valid.frames[0].elide().expect("a well-formed claim");
+        let cases = [
+            ("a proof that does not hold", invalid),
+            ("a static constraint", Transaction::FrameTransaction(elided)),
+            (
+                "another network's chain ID",
+                signed(SENDER, |tx| tx.chain_id = CHAIN_ID + 1),
+            ),
+        ];
+        for (case, tx) in cases {
+            let error = blockchain
+                .add_transaction_to_pool(tx)
+                .await
+                .expect_err("rejected");
+            assert!(
+                error.proves_frame_tx_invalid(),
+                "MPL-017 {case} is no grounds to disconnect: {error:?}"
+            );
+        }
+        assert_eq!(blockchain.mempool.status().expect("readable"), 0);
+    });
+}
+
+#[test]
+fn a_policy_state_or_fork_rejection_is_no_grounds_to_disconnect() {
+    /// A sender whose code approves nothing.
+    const SILENT: Address = Address::repeat_byte(0x5F);
+    block_on(async {
+        let blockchain = hegota_blockchain(&[
+            (SENDER, approve_code(3)),
+            (SILENT, Bytes::from_static(&[0x00])),
+        ])
+        .await;
+        let sponsored = signed(SENDER, |tx| {
+            tx.frames[1].flags = APPROVE_EXECUTION;
+            tx.frames.push(frame(
+                FrameMode::Verify,
+                APPROVE_PAYMENT,
+                Some(Address::repeat_byte(0x5B)),
+                Bytes::new(),
+                20_000,
+                0,
+            ));
+        });
+        let cases = [
+            ("a sponsor's payment", sponsored),
+            (
+                "a nonce ahead of the sender's",
+                signed(SENDER, |tx| tx.nonce = 1),
+            ),
+            (
+                "a balance short of max_fee",
+                signed(SENDER, |tx| tx.max_fee = harness_balance() + 1),
+            ),
+            ("a sender that does not approve", signed(SILENT, |_| {})),
+        ];
+        for (case, tx) in cases {
+            let error = blockchain
+                .add_transaction_to_pool(tx)
+                .await
+                .expect_err("rejected");
+            assert!(
+                !error.proves_frame_tx_invalid(),
+                "MPL-018 {case} was taken for an invalid payload: {error:?}"
+            );
+        }
+        let before_the_fork = pre_hegota_blockchain(&[(SENDER, approve_code(3))]).await;
+        let error = before_the_fork
+            .add_transaction_to_pool(signed(SENDER, |_| {}))
+            .await
+            .expect_err("rejected");
+        assert!(
+            matches!(error, MempoolError::FrameTxPreFork) && !error.proves_frame_tx_invalid(),
+            "MPL-018 a fork the node has not reached was taken for an invalid payload: {error:?}"
+        );
+    });
 }

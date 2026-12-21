@@ -1,0 +1,17 @@
+Invariant: MPL-013
+Test: prefix::the_senders_verify_frame_reads_no_balance_code_chain_or_block
+Profiles: tco
+Expect: MPL-013
+Mutation: EXTCODEHASH is not banned in the sender's VERIFY frame.
+
+diff --git a/crates/vm/levm/src/vm.rs b/crates/vm/levm/src/vm.rs
+--- a/crates/vm/levm/src/vm.rs
++++ b/crates/vm/levm/src/vm.rs
+@@ -5548,7 +5548,6 @@
+                 | SELFBALANCE
+                 | EXTCODESIZE
+                 | EXTCODECOPY
+-                | EXTCODEHASH
+                 | GASPRICE
+                 | BLOCKHASH
+                 | COINBASE
