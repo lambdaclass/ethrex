@@ -141,6 +141,20 @@ async fn resolve_floor(
 /// pivot.
 ///
 /// Also used by snap sync to record the true frontier at the end of each cycle.
+async fn block_has_history(
+    store: &Store,
+    number: BlockNumber,
+    require_receipts: bool,
+) -> Result<bool, SyncError> {
+    let Some(body) = store.get_block_body(number).await? else {
+        return Ok(false);
+    };
+    if !require_receipts || body.transactions.is_empty() {
+        return Ok(true);
+    }
+    Ok(store.get_receipt(number, 0).await?.is_some())
+}
+
 #[allow(clippy::arithmetic_side_effects)]
 pub(crate) async fn reconcile_frontier(store: &Store) -> Result<BlockNumber, SyncError> {
     if let Some((pivot_number, pivot_hash, _)) = store.pending_backfill_join()? {
@@ -155,18 +169,23 @@ pub(crate) async fn reconcile_frontier(store: &Store) -> Result<BlockNumber, Syn
     if head == 0 {
         return Ok(0);
     }
-    // A body at block 1 ⇒ full history is present from genesis.
-    if store.get_block_body(1).await?.is_some() {
-        return Ok(0);
-    }
     // No body at head ⇒ not yet synced to the tip; nothing to reconcile against.
-    if store.get_block_body(head).await?.is_none() {
+    let Some(head_body) = store.get_block_body(head).await? else {
         return Ok(head);
+    };
+    // Require receipt presence whenever the head itself holds receipts (every executed
+    // node), so receipt-less tail bodies (e.g. snapshot bootstrap tails or unexecuted
+    // pivots below live head) are never treated as complete history.
+    let require_receipts =
+        head_body.transactions.is_empty() || store.get_receipt(head, 0).await?.is_some();
+    // Complete history at block 1 ⇒ full history is present from genesis.
+    if block_has_history(store, 1, require_receipts).await? {
+        return Ok(0);
     }
     let (mut lo, mut hi) = (1u64, head);
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
-        if store.get_block_body(mid).await?.is_some() {
+        if block_has_history(store, mid, require_receipts).await? {
             hi = mid;
         } else {
             lo = mid + 1;
@@ -1009,6 +1028,62 @@ mod tests {
     async fn reconcile_frontier_finds_the_pivot_on_a_snap_node() {
         let store = store_with_bodies_from(50, 100).await;
         assert_eq!(reconcile_frontier(&store).await.unwrap(), 50);
+    }
+
+    #[tokio::test]
+    async fn reconcile_frontier_treats_non_empty_body_without_receipts_as_incomplete() {
+        let store = Store::new("", EngineType::InMemory).expect("in-memory store");
+        let non_empty_tx_root = ethrex_common::H256::from_low_u64_be(0xdeadbeef);
+        let headers: Vec<BlockHeader> = (0..=20)
+            .map(|number| BlockHeader {
+                number,
+                transactions_root: if number >= 10 {
+                    non_empty_tx_root
+                } else {
+                    *ethrex_common::constants::EMPTY_TRIE_HASH
+                },
+                ..Default::default()
+            })
+            .collect();
+        store.add_block_headers(headers.clone()).await.unwrap();
+        let canonical: Vec<_> = headers.iter().map(|h| (h.number, h.hash())).collect();
+        store
+            .forkchoice_update(canonical, 20, headers[20].hash(), None, None)
+            .await
+            .unwrap();
+        // Blocks 10..=20 have a non-empty transaction body, but only 15..=20 have receipts.
+        let dummy_tx = ethrex_common::types::Transaction::LegacyTransaction(
+            ethrex_common::types::LegacyTransaction::default(),
+        );
+        for number in 10..=20u64 {
+            store
+                .add_block_body(
+                    headers[number as usize].hash(),
+                    BlockBody {
+                        transactions: vec![dummy_tx.clone()],
+                        ommers: vec![],
+                        withdrawals: Some(vec![]),
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        for number in 15..=20u64 {
+            store
+                .add_receipts(
+                    headers[number as usize].hash(),
+                    vec![ethrex_common::types::Receipt::new(
+                        ethrex_common::types::TxType::Legacy,
+                        true,
+                        21_000,
+                        vec![],
+                    )],
+                )
+                .await
+                .unwrap();
+        }
+        // Frontier must land at 15 (first block with BOTH body and receipts), NOT 10.
+        assert_eq!(reconcile_frontier(&store).await.unwrap(), 15);
     }
 
     /// On a full-synced node (bodies from block 1), the frontier is genesis.
