@@ -5266,6 +5266,83 @@ mod tx_announcement_tests {
         }
     }
 
+    /// A pooled response holding a frame transaction with blob versioned hashes
+    /// outside its network wrapper does not decode (EIP-8141 §Networking), so no
+    /// handler counts it as an answer: the request stays pending with its other
+    /// announcer, and the teardown of the connection, which a decode error closes,
+    /// retries the request on that announcer and leaves the hash requestable.
+    #[tokio::test]
+    async fn a_mispaired_pooled_response_answers_nothing_and_its_request_is_retried() {
+        use crate::rlpx::{eth::transactions::frame_tx_variant, message::RLPxMessage};
+        use ethrex_common::types::FrameTransaction;
+        for (eth_version, cap) in [(68, EthCapVersion::V68), (72, EthCapVersion::V72)] {
+            let (mut state, mut outbound) = session(eth_version);
+            let bare = P2PTransaction::FrameTransaction(FrameTransaction {
+                blob_versioned_hashes: vec![H256::repeat_byte(0x01)],
+                ..frame_tx_variant(ethrex_common::Address::from_low_u64_be(0x5e), &[1; 65])
+            });
+            let payload_hash = bare.payload_hash();
+            let (tx_type, size) = (bare.tx_type() as u8, bare.encode_canonical_len());
+            handle_incoming_message(
+                &mut state,
+                announcement(eth_version, std::slice::from_ref(&bare)),
+            )
+            .await
+            .unwrap();
+            let fallback = H256::from_low_u64_be(0xfa11);
+            state
+                .blockchain
+                .mempool
+                .reserve_unknown_hashes(&[payload_hash], &[tx_type], &[size], fallback)
+                .unwrap();
+            let (id, requested) = flush_requests(&mut state, &mut outbound).await[0].clone();
+            assert_eq!(requested, vec![payload_hash], "eth/{eth_version}");
+
+            let mut data = Vec::new();
+            if eth_version >= 72 {
+                PooledTransactions72::new(id, vec![bare]).encode(&mut data)
+            } else {
+                PooledTransactions::new(id, vec![bare]).encode(&mut data)
+            }
+            .expect("encodes");
+            let code = cap.eth_capability_offset() + PooledTransactions::CODE;
+            assert!(
+                Message::decode(code, &data, cap, None).is_err(),
+                "eth/{eth_version}: a mispaired pooled response decoded"
+            );
+
+            // Nothing answered the request: it is pending and its fallback still holds
+            // the hash.
+            assert!(
+                state.requested_pooled_txs.contains_key(&id)
+                    || state.requested_pooled_txs_72.contains_key(&id),
+                "eth/{eth_version}"
+            );
+            let blockchain = state.blockchain.clone();
+            let mempool = &blockchain.mempool;
+            assert_eq!(mempool.announced_hashes_tracked_for(fallback).unwrap(), 1);
+
+            // The teardown retries the request on the fallback (not connected here, so
+            // nothing is sent to it) and frees the hash for whoever announces it next.
+            state.teardown().await;
+            assert!(mempool.pop_alternate(payload_hash).unwrap().is_none());
+            assert_eq!(mempool.announced_hashes_tracked_for(fallback).unwrap(), 0);
+            assert!(mempool.settled_txs(&[payload_hash]).unwrap().is_empty());
+            assert_eq!(
+                mempool
+                    .reserve_unknown_hashes(
+                        &[payload_hash],
+                        &[tx_type],
+                        &[size],
+                        H256::from_low_u64_be(0x0a17),
+                    )
+                    .unwrap(),
+                vec![payload_hash],
+                "eth/{eth_version}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn an_unsolicited_variant_is_unadmitted_whatever_shares_its_transaction_hash() {
         let (state, _outbound) = session(68);
