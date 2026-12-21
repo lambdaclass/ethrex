@@ -8021,9 +8021,11 @@ impl Store {
     }
 
     /// The number of receipts [`Self::get_receipts_for_block_sync`] reads for block
-    /// `block_hash`, and the logs of its successful ones that `matches` accepts by address
-    /// and topics, in order, each with its receipt's index and its index among the logs of
-    /// the block's successful receipts. Read on the calling thread.
+    /// `block_hash`, and the logs that `matches` accepts by address and topics of its
+    /// receipts whose logs count for log queries (see [`Receipt::logs_count_for_queries`]:
+    /// the successful ones and every frame transaction's), in order, each with its
+    /// receipt's index and its index among the logs of those receipts. Read on the calling
+    /// thread.
     ///
     /// No receipt is built: a stored receipt's logs are read in place, and only the
     /// matching ones are copied out, so a block none of whose logs match costs no
@@ -8042,7 +8044,7 @@ impl Store {
         let buffered = self.buffer()?.get_buffered_block(block_hash);
         if let Some(block) = buffered {
             for (tx_index, receipt) in block.receipts.iter().enumerate() {
-                if !receipt.succeeded {
+                if !receipt.logs_count_for_queries() {
                     continue;
                 }
                 for log in &receipt.logs {
@@ -34408,12 +34410,17 @@ mod sync_read_tests {
     }
 
     /// Scanning a block's logs SHALL count the receipts reading them counts and report, of
-    /// the successful ones, the logs the filter accepts with their receipt and block log
+    /// the ones whose logs count for log queries, the successful ones and a frame
+    /// transaction's, the logs the filter accepts with their receipt and block log
     /// indices, as filtering the receipts read whole does: for a block on disk, one still
     /// buffered, an empty block and a block the store does not hold, with failed receipts
-    /// among them, under filters accepting every log, none, or some.
+    /// among them, a frame one one of whose frames failed too, under filters accepting
+    /// every log, none, or some.
     #[tokio::test]
     async fn scanned_block_logs_match_the_filtered_receipts() {
+        use ethrex_common::types::{
+            FRAME_RECEIPT_STATUS_FAILURE, FRAME_RECEIPT_STATUS_SUCCESS, FrameReceipt,
+        };
         let store = Store::new("", EngineType::InMemory).unwrap();
         let log = |address: u64, topics: &[u64]| Log {
             address: Address::from_low_u64_be(address),
@@ -34436,11 +34443,33 @@ mod sync_read_tests {
                     84_000,
                     vec![log(3, &[]), log(1, &[2, 3, 4, 5, 6]), log(2, &[1])],
                 ),
+                Receipt {
+                    tx_type: TxType::Frame,
+                    succeeded: false,
+                    cumulative_gas_used: 126_000,
+                    logs: vec![log(2, &[1, 3])],
+                    payer: Some(Address::from_low_u64_be(9)),
+                    frame_receipts: Some(vec![
+                        FrameReceipt {
+                            status: FRAME_RECEIPT_STATUS_SUCCESS,
+                            gas_used: 21_000,
+                            state_gas_used: 0,
+                            logs: vec![log(2, &[1, 3])],
+                        },
+                        FrameReceipt {
+                            status: FRAME_RECEIPT_STATUS_FAILURE,
+                            gas_used: 21_000,
+                            state_gas_used: 0,
+                            logs: vec![],
+                        },
+                    ]),
+                },
+                Receipt::new(TxType::Legacy, true, 147_000, vec![log(1, &[1])]),
             ]
         };
-        let on_disk = block(1, H256::repeat_byte(1), 0..4);
+        let on_disk = block(1, H256::repeat_byte(1), 0..6);
         let empty = block(2, on_disk.hash(), 0..0);
-        let buffered = block(3, empty.hash(), 10..14);
+        let buffered = block(3, empty.hash(), 10..16);
         store.add_block(on_disk.clone()).await.unwrap();
         store
             .add_receipts(on_disk.hash(), logged_receipts())
@@ -34467,7 +34496,7 @@ mod sync_read_tests {
                 let mut expected = Vec::new();
                 let mut block_log_index = 0;
                 for (tx_index, receipt) in receipts.iter().enumerate() {
-                    if !receipt.succeeded {
+                    if !receipt.logs_count_for_queries() {
                         continue;
                     }
                     for log in &receipt.logs {
@@ -34486,12 +34515,17 @@ mod sync_read_tests {
         }
         for hash in [on_disk.hash(), buffered.hash()] {
             let (receipt_count, logs) = store.scan_block_logs_sync(&hash, |_, _| true).unwrap();
-            assert_eq!(receipt_count, 4);
+            assert_eq!(receipt_count, 6);
             let positions: Vec<(usize, u64)> = logs
                 .iter()
                 .map(|(tx_index, log_index, _)| (*tx_index, *log_index))
                 .collect();
-            assert_eq!(positions, vec![(0, 0), (0, 1), (3, 2), (3, 3), (3, 4)]);
+            // The failed frame transaction keeps its first frame's log, the logs after it
+            // counting on.
+            assert_eq!(
+                positions,
+                vec![(0, 0), (0, 1), (3, 2), (3, 3), (3, 4), (4, 5), (5, 6)]
+            );
         }
         assert_eq!(
             store
@@ -42120,10 +42154,16 @@ mod durable_head_tests {
         let logs_b = store_b
             .scan_block_logs_sync(&block_hash, |_, _| true)
             .expect("scan_block_logs_sync b");
-        // `scan_storage_logs` omits logs of failed receipts (`frame_failed` has `succeeded == false`),
-        // so `frame_ok` (2 logs) + `eip1559` (1 log) = 3 matched logs.
+        // `frame_failed` has `succeeded == false`, but a frame transaction keeps the logs of
+        // its frames that did not fail: `frame_ok` (2 logs) + `frame_failed` (1 log) +
+        // `eip1559` (1 log) = 4 matched logs, the last two counting on from the first two.
         assert_eq!(logs_a.0, receipts.len());
-        assert_eq!(logs_a.1.len(), 3);
+        let positions: Vec<(usize, u64)> = logs_a
+            .1
+            .iter()
+            .map(|(tx_index, log_index, _)| (*tx_index, *log_index))
+            .collect();
+        assert_eq!(positions, [(0, 0), (0, 1), (1, 2), (2, 3)]);
         assert_eq!(logs_a, logs_b);
     }
 

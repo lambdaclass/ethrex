@@ -109,6 +109,15 @@ impl Receipt {
         }
     }
 
+    /// Whether this receipt's logs count for log queries, and for the block-wide index of
+    /// every log after them: a successful transaction's do, and a frame transaction's
+    /// whether or not each frame succeeded, since the logs it holds are those of its
+    /// frames that did not fail (EIP-8141). A failed transaction of any other type keeps
+    /// none.
+    pub fn logs_count_for_queries(&self) -> bool {
+        self.succeeded || self.tx_type == TxType::Frame
+    }
+
     pub fn encode_inner(&self) -> Vec<u8> {
         let tx_type: u8 = self.tx_type as u8;
         if self.tx_type == TxType::Frame {
@@ -223,9 +232,11 @@ impl Receipt {
     /// topics are read into a buffer on the stack, or on the heap past four, and the data
     /// is borrowed from `rlp`.
     ///
-    /// The logs of a failed transaction count for no log query, so for a failed receipt
-    /// this returns `Ok(0)` without calling `on_log` or reading past its status. Any other
-    /// receipt is checked as [`Self::decode_storage`] checks it, and fails where it fails,
+    /// The logs of a failed transaction count for no log query, except a frame
+    /// transaction's (see [`Self::logs_count_for_queries`]), so for a failed receipt of
+    /// another type this returns `Ok(0)` without calling `on_log` or reading past its
+    /// status. Any other receipt is checked as [`Self::decode_storage`] checks it, and
+    /// fails where it fails,
     /// except that the per-frame receipts of a frame transaction are only checked to be a
     /// list when the receipt holds its logs at the top level. One stored without them, as
     /// a frame receipt received from a peer was, has its frames' logs, in frame order,
@@ -250,7 +261,7 @@ impl Receipt {
             return Err(RLPDecodeError::InvalidLength);
         }
         let (succeeded, fields) = bool::decode_unfinished(fields)?;
-        if !succeeded {
+        if !succeeded && tx_type != TxType::Frame {
             return Ok(0);
         }
         let (_cumulative_gas_used, fields) = u64::decode_unfinished(fields)?;
@@ -1511,6 +1522,25 @@ mod test {
         }
     }
 
+    /// A frame transaction one of whose frames failed keeps the logs of its other frames:
+    /// scanning its stored receipt reports them, in frame order, as for a successful one.
+    #[test]
+    fn a_frame_receipt_with_a_failed_frame_scans_its_surviving_logs() {
+        let receipt = a_block_with_frame_receipts()
+            .into_iter()
+            .find(|receipt| receipt.tx_type == TxType::Frame && !receipt.succeeded)
+            .unwrap();
+        let rlp = receipt.encode_storage();
+        let (count, logs) = scan_logs(&rlp).unwrap();
+        assert_eq!(count, 3);
+        let seeds: Vec<(u64, u64)> = logs
+            .iter()
+            .map(|(index, log)| (*index, log.address.to_low_u64_be()))
+            .collect();
+        assert_eq!(seeds, [(0, 5), (1, 6), (2, 7)]);
+        assert_eq!(Receipt::decode_storage(&rlp).unwrap().logs, receipt.logs);
+    }
+
     /// A frame receipt stored as decoded from a peer before its logs were rebuilt holds
     /// none at the top level: reading it back, decoded or scanned in place, gives its
     /// frames' logs, in frame order, with their indices.
@@ -1518,7 +1548,7 @@ mod test {
     fn a_frame_receipt_stored_without_its_logs_reads_back_its_frames_logs() {
         for receipt in a_block_with_frame_receipts()
             .into_iter()
-            .filter(|receipt| receipt.tx_type == TxType::Frame && receipt.succeeded)
+            .filter(|receipt| receipt.tx_type == TxType::Frame)
         {
             let stored = Receipt {
                 logs: Vec::new(),
@@ -1549,10 +1579,10 @@ mod test {
         Ok((count, logs))
     }
 
-    /// What scanning `receipt` stored must report: no log of a failed one, and every log of
-    /// any other, in order.
+    /// What scanning `receipt` stored must report: no log of a failed one but a frame
+    /// transaction's, and every log of any other, in order.
     fn logs_to_scan(receipt: &Receipt) -> ScannedLogs {
-        if !receipt.succeeded {
+        if !receipt.logs_count_for_queries() {
             return (0, Vec::new());
         }
         let logs: Vec<(u64, Log)> = (0..).zip(receipt.logs.iter().cloned()).collect();
@@ -1585,7 +1615,8 @@ mod test {
 
     /// Scanning a stored receipt SHALL report the logs decoding it gives, in order and with
     /// their indices, for every transaction type, no log, one, or many, with 0 to 5 topics,
-    /// with and without data, and none for a failed receipt, whose count is 0.
+    /// with and without data, and none for a failed receipt but a frame transaction's,
+    /// whose count is 0.
     #[test]
     fn scanned_storage_logs_match_the_decoded_receipt() {
         let log_sets: Vec<Vec<Log>> = vec![

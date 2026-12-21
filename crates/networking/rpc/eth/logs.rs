@@ -1668,8 +1668,9 @@ struct MatchingLog<'a> {
 }
 
 /// The logs of a block's `receipts` that match the filter's addresses and topics, in
-/// order, with their block-absolute indices. Only the logs of successful transactions
-/// count, for matching and for the indices, as in [`collect_receipt_logs`].
+/// order, with their block-absolute indices. Only the logs of the receipts whose logs
+/// count for queries (see [`Receipt::logs_count_for_queries`]) count, for matching and
+/// for the indices, as in [`collect_receipt_logs`].
 #[cfg(test)]
 fn matching_logs<'a>(
     receipts: &'a [Receipt],
@@ -1679,7 +1680,7 @@ fn matching_logs<'a>(
     let mut matching = Vec::new();
     let mut block_log_index = 0_u64;
     for (tx_index, receipt) in receipts.iter().enumerate() {
-        if !receipt.succeeded {
+        if !receipt.logs_count_for_queries() {
             continue;
         }
         for log in &receipt.logs {
@@ -1723,7 +1724,9 @@ pub(crate) fn collect_receipt_logs(
             )));
         };
 
-        if receipt.succeeded {
+        // A failed transaction's logs count for nothing, but a frame transaction keeps the
+        // logs of its frames that did not fail (EIP-8141).
+        if receipt.logs_count_for_queries() {
             // Hashed once, and only for a transaction with a matching log.
             let mut tx_hash = None;
             for log in &receipt.logs {
@@ -3371,6 +3374,87 @@ mod tests {
             format!("{direct:?}").contains("retry with the range 1-5"),
             "{direct:?}"
         );
+    }
+
+    /// A frame transaction one of whose frames failed keeps the logs of its other frames:
+    /// they are returned, and count for the block-wide index of every log after them,
+    /// while a failed transaction of another type keeps none. Both over receipts read
+    /// whole and over the matches found in them.
+    #[test]
+    fn a_frame_transaction_with_a_failed_frame_keeps_its_other_frames_logs() {
+        use ethrex_common::types::{
+            FRAME_RECEIPT_STATUS_FAILURE, FRAME_RECEIPT_STATUS_SUCCESS, FrameReceipt,
+            LegacyTransaction, Log, Receipt, Transaction, TxType,
+        };
+
+        let log_from = |address: u64| Log {
+            address: addr(address),
+            topics: vec![topic(1)],
+            data: Default::default(),
+        };
+        let frame = |status, logs| FrameReceipt {
+            status,
+            gas_used: 21_000,
+            state_gas_used: 0,
+            logs,
+        };
+        let receipts = vec![
+            Receipt::new(TxType::Legacy, true, 21_000, vec![log_from(1)]),
+            Receipt {
+                tx_type: TxType::Frame,
+                succeeded: false,
+                cumulative_gas_used: 84_000,
+                logs: vec![log_from(2), log_from(3)],
+                payer: Some(addr(9)),
+                frame_receipts: Some(vec![
+                    frame(FRAME_RECEIPT_STATUS_SUCCESS, vec![log_from(2)]),
+                    frame(FRAME_RECEIPT_STATUS_FAILURE, vec![]),
+                    frame(FRAME_RECEIPT_STATUS_SUCCESS, vec![log_from(3)]),
+                ]),
+            },
+            Receipt::new(TxType::EIP1559, false, 105_000, vec![log_from(4)]),
+            Receipt::new(TxType::Legacy, true, 126_000, vec![log_from(5)]),
+        ];
+        let body = BlockBody {
+            transactions: (0..4)
+                .map(|nonce| {
+                    Transaction::LegacyTransaction(LegacyTransaction {
+                        nonce,
+                        ..Default::default()
+                    })
+                })
+                .collect(),
+            ommers: Default::default(),
+            withdrawals: Default::default(),
+        };
+        // (transaction index, block-wide log index, emitter) of every log returned.
+        let expected = vec![(0, 0, 1), (1, 1, 2), (1, 2, 3), (3, 3, 5)];
+
+        let mut logs = Vec::new();
+        collect_receipt_logs(
+            &BlockHeader::default(),
+            &body,
+            &receipts,
+            &HashSet::new(),
+            &[],
+            &mut logs,
+        )
+        .unwrap();
+        let collected: Vec<(u64, u64, H160)> = logs
+            .iter()
+            .map(|log| (log.transaction_index, log.log_index, log.log.address))
+            .collect();
+        let expected_addresses: Vec<(u64, u64, H160)> = expected
+            .iter()
+            .map(|&(tx, index, address)| (tx, index, addr(address)))
+            .collect();
+        assert_eq!(collected, expected_addresses);
+
+        let matched: Vec<(u64, u64, H160)> = matching_logs(&receipts, &HashSet::new(), &[])
+            .iter()
+            .map(|log| (log.tx_index as u64, log.log_index, log.log.address))
+            .collect();
+        assert_eq!(matched, expected_addresses);
     }
 
     /// Collecting a block's logs SHALL hash only the transactions with a matching log of
