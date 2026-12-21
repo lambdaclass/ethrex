@@ -1099,6 +1099,22 @@ mod tests {
             pool(frame_sender, &replacing);
             pool(blob_sender, &replacing_blob);
             let current = [entry(&replacing), entry(&replacing_blob)];
+            // The sidecar is read only for the variant the pool holds, so the replaced
+            // one is never sized by the sidecar of the one that replaced it.
+            let blob_tx_hash = replaced_blob.hash(&NativeCrypto);
+            assert!(
+                mempool
+                    .blob_announcement_info(blob_tx_hash, stale[2].view.hash)
+                    .unwrap()
+                    .is_none(),
+                "eth/{eth_version}: a replaced variant was read with its replacement's sidecar"
+            );
+            assert!(
+                mempool
+                    .blob_announcement_info(blob_tx_hash, current[1].view.hash)
+                    .unwrap()
+                    .is_some()
+            );
 
             let all: Vec<&BroadcastTxEntry<'_>> = stale.iter().chain(current.iter()).collect();
             assert_eq!(
