@@ -2828,11 +2828,13 @@ impl Transaction {
     /// length. For every other type it is the transaction hash.
     ///
     /// A frame transaction without EIP-8141 hashes, which static validation rejects,
-    /// is tracked by the Keccak-256 hash of its typed encoding, which is also what
+    /// gets the Keccak-256 hash of its typed encoding, which is also what
     /// [`Transaction::hash`] answers for it and is never cached. It is no SHAKE256
-    /// tree-hash prefix, so it names no valid transaction; admission rejects the
-    /// transaction, which is never pooled, so never announced or served.
-    /// [`Transaction::try_payload_hash`] reports why there is no payload hash.
+    /// tree-hash prefix, so it names no valid transaction. Nothing on the network
+    /// path tracks it: a peer that sends one is disconnected before any of it is
+    /// tracked (see [`P2PTransaction::try_payload_hash`]), and it is never pooled
+    /// (see [`MempoolTransaction::new`]). [`Transaction::try_payload_hash`] reports
+    /// why there is no payload hash.
     pub fn payload_hash(&self, crypto: &dyn Crypto) -> H256 {
         match self {
             Transaction::FrameTransaction(tx) => tx.payload_hash(crypto),
@@ -4321,10 +4323,10 @@ impl FrameTransaction {
         Ok(H256(hash))
     }
 
-    /// The hash peers track the transaction by: its payload hash (see
+    /// The hash peers track the transaction by, its payload hash (see
     /// [`Self::try_payload_hash`]), or, for a transaction without EIP-8141 hashes,
-    /// which static validation rejects, the Keccak-256 hash of its typed encoding
-    /// (see [`Transaction::payload_hash`]).
+    /// which static validation rejects, the Keccak-256 hash of its typed encoding,
+    /// which names no transaction (see [`Transaction::payload_hash`]).
     pub fn payload_hash(&self, crypto: &dyn Crypto) -> H256 {
         self.try_payload_hash().unwrap_or_else(|_| {
             let mut typed = vec![TxType::Frame as u8];
