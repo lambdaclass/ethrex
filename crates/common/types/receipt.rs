@@ -395,10 +395,13 @@ impl Receipt {
 
     /// Inverse of [`Receipt::encode_inner_with_bloom`].
     ///
-    /// Parses a receipt from its consensus / trie byte form, i.e. the raw
-    /// `tx_type || rlp(payload)` (typed) or `rlp(payload)` (legacy) produced by
-    /// `encode_inner_with_bloom`. Returns the decoded receipt and the remaining
-    /// bytes after the consumed payload.
+    /// Parses a receipt from the RLP form `encode_inner_with_bloom` produces, the
+    /// eth/68 wire item: the raw `tx_type || rlp(payload)` (typed) or `rlp(payload)`
+    /// (legacy). For every type but an EIP-8141 frame transaction's it is also the
+    /// value the receipt trie holds. A frame transaction's receipt trie value is
+    /// instead `FRAME_TX_TYPE || hash_tree_root(ssz_receipt(...))`, 41 bytes (see
+    /// [`Self::encode_trie_value_into`]), which is not this form and is not decoded.
+    /// Returns the decoded receipt and the remaining bytes after the consumed payload.
     ///
     /// For non-frame receipts the layout is `[succeeded, cumulative_gas_used,
     /// bloom, logs]`; the bloom is dropped because [`Receipt`] does not store it.
@@ -1464,8 +1467,10 @@ mod test {
         assert_eq!(r.encode_storage(), r.encode_inner());
     }
 
+    /// A frame transaction's receipt goes over the wire as the EIP-8141
+    /// `ReceiptPayload` behind its type byte, which is not its receipt trie value.
     #[test]
-    fn frame_receipt_trie_encoding_is_eip8141_payload() {
+    fn frame_receipt_wire_encoding_is_eip8141_payload() {
         let receipt = Receipt {
             tx_type: TxType::Frame,
             succeeded: true,
