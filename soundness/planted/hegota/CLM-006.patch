@@ -5,16 +5,14 @@ Expect: CLM-006
 Mutation: The transaction hash is the payload hash, which binds the proofs, instead of the signature hash.
 
 diff --git a/crates/common/types/transaction.rs b/crates/common/types/transaction.rs
-index 974c047..e58acfe 100644
 --- a/crates/common/types/transaction.rs
 +++ b/crates/common/types/transaction.rs
-@@ -4244,7 +4244,8 @@ impl FrameTransaction {
+@@ -4276,7 +4276,7 @@
      /// proofs of the same length share it. JSON-RPC, receipts and logs use it; the
-     /// network tracks a transaction by its [`Self::payload_hash`] instead.
-     pub fn compute_tx_hash(&self) -> Result<H256, ProofClaimError> {
+     /// network tracks a transaction by its [`Self::try_payload_hash`] instead.
+     pub fn compute_tx_hash(&self) -> Result<H256, FrameHashError> {
 -        self.compute_sig_hash()
-+        self.check_claims()?;
-+        Ok(self.payload_hash(&NativeCrypto))
++        self.try_payload_hash()
      }
  
-     /// EIP-8141 payload hash, `keccak256(0x06 || payload)`: the hash of the exact
+     /// `hash_tree_root(ssz_transaction(tx))` (EIP-8141 §Merkleization): the root of

@@ -111,7 +111,8 @@ pub async fn run_test(test: &Test, test_case: &TestCase) -> Result<(), RunnerErr
     // 2. Set up Block Body and Block Header
 
     let transactions = vec![tx.clone()];
-    let computed_tx_root = compute_transactions_root(&transactions, &ethrex_crypto::NativeCrypto);
+    let computed_tx_root = compute_transactions_root(&transactions, &ethrex_crypto::NativeCrypto)
+        .map_err(|e| RunnerError::Custom(format!("transactions root: {e}")))?;
     let fork = test_case.fork;
     // Withdrawals start at Shanghai (EIP-4895): a pre-Shanghai block has neither
     // withdrawals nor a withdrawals root; from Shanghai on it has an empty list,
@@ -176,7 +177,8 @@ pub async fn run_test(test: &Test, test_case: &TestCase) -> Result<(), RunnerErr
         coinbase: test.env.current_coinbase,
         state_root: test_case.post.hash,
         transactions_root: computed_tx_root,
-        receipts_root: compute_receipts_root(&receipts, &ethrex_crypto::NativeCrypto),
+        receipts_root: compute_receipts_root(&receipts, &ethrex_crypto::NativeCrypto)
+            .map_err(|e| RunnerError::Custom(format!("receipts root: {e}")))?,
         logs_bloom,
         difficulty: U256::zero(),
         number: 1, // In Ethereum state tests, the block being constructed is always the first block after genesis, which has block number 1.

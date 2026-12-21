@@ -8,7 +8,6 @@ use ethrex_common::{
         PROOF_FLOOR_GAS_PER_BYTE,
     },
 };
-use ethrex_rlp::encode::RLPEncode;
 use ethrex_soundness_hegota::*;
 
 const SENDER: Address = Address::repeat_byte(0xF1);
@@ -20,8 +19,8 @@ const CONTRACT_VERIFIER: Address = Address::repeat_byte(0xC7);
 /// and none when `claim_length` fails: lengths missing or outside 32 to 64, data
 /// shorter than the claim, or a zero key.
 fn proof_bytes(frame: &Frame) -> u64 {
-    let protocol = frame.target == Some(FRAME_TX_SECP256K1_VERIFIER)
-        || frame.target == Some(FRAME_TX_LEANSPHINCS_VERIFIER);
+    let protocol = frame.target == FRAME_TX_SECP256K1_VERIFIER
+        || frame.target == FRAME_TX_LEANSPHINCS_VERIFIER;
     if frame.mode != u8::from(FrameMode::Proof) || !protocol {
         return 0;
     }
@@ -40,11 +39,17 @@ fn proof_bytes(frame: &Frame) -> u64 {
     frame.data.len().saturating_sub(claim) as u64
 }
 
-/// EIP-8141 `frame_floor_gas`, from its definition over the frame's encoding.
+/// The bytes `frame_floor_gas` counts for a frame's fields other than `data`, the
+/// sizes of their types in a `BasicFrame`: 1 each for `mode` and `flags`, 20 for
+/// `target`, 8 for each limit and 32 for `value`.
+const FIELD_BYTES: u64 = 70;
+
+/// EIP-8141 `frame_floor_gas`, from its definition:
+/// `64 * (70 + len(data) - proof_bytes) + 48 * proof_bytes`.
 fn frame_floor(frame: &Frame) -> u64 {
-    let encoded = frame.encode_to_vec().len() as u64;
+    let data = frame.data.len() as u64;
     let proof = proof_bytes(frame);
-    64 * (encoded - proof) + 48 * proof
+    64 * (FIELD_BYTES + data - proof) + 48 * proof
 }
 
 /// EIP-8141 `calldata_floor_gas`, from its definition.
@@ -52,9 +57,9 @@ fn floor(tx: &FrameTransaction) -> u64 {
     9_000 + tx.frames.iter().map(frame_floor).sum::<u64>()
 }
 
-/// Every byte of `frame`'s encoding at 64.
+/// The 70 field bytes and every data byte of `frame` at 64.
 fn full_rate(frame: &Frame) -> u64 {
-    64 * frame.encode_to_vec().len() as u64
+    64 * (FIELD_BYTES + frame.data.len() as u64)
 }
 
 #[test]
@@ -70,7 +75,7 @@ fn calldata_floor_discounts_only_protocol_verifier_proofs() {
     );
 
     // The proofs of the two protocol verifiers are floored at 48 per byte; their
-    // claims and every header and field at 64.
+    // claims, the rest of their data and their fields at 64.
     let secp = secp_proof(SENDER);
     let (_, pk) = lean_key(0x91);
     let lean = lean_proof(&pk);
@@ -94,15 +99,15 @@ fn calldata_floor_discounts_only_protocol_verifier_proofs() {
     // data in a frame of another mode at a protocol verifier, stays at 64.
     let mut full = vec![
         Frame {
-            target: Some(CONTRACT_VERIFIER),
+            target: CONTRACT_VERIFIER,
             ..secp.clone()
         },
         Frame {
-            target: Some(CONTRACT_VERIFIER),
+            target: CONTRACT_VERIFIER,
             ..lean.clone()
         },
         Frame {
-            target: None,
+            target: SENDER,
             ..secp.clone()
         },
     ];
@@ -130,7 +135,7 @@ fn calldata_floor_discounts_only_protocol_verifier_proofs() {
     }
 
     // The transaction's floor is the intrinsic cost plus every frame's floor.
-    let mut frames = vec![secp, lean, verify(None, 3)];
+    let mut frames = vec![secp, lean, verify(SENDER, 3)];
     frames.extend(full);
     let tx = frame_tx(SENDER, frames);
     assert_eq!(
@@ -142,7 +147,7 @@ fn calldata_floor_discounts_only_protocol_verifier_proofs() {
     // A leanSPHINCS proof frame: its 6,772-byte signature at 48 makes the floor
     // bind over the standard cost, and the transaction is charged exactly the floor.
     let (lean_secret, pk) = lean_key(0x92);
-    let mut tx = frame_tx(SENDER, vec![lean_proof(&pk), verify(None, 3)]);
+    let mut tx = frame_tx(SENDER, vec![lean_proof(&pk), verify(SENDER, 3)]);
     sign(
         &mut tx,
         &Signers {
@@ -165,8 +170,8 @@ fn calldata_floor_discounts_only_protocol_verifier_proofs() {
         signer,
         vec![
             secp_proof(signer),
-            verify(None, 3),
-            default_frame(Some(Address::repeat_byte(0xD0)), vec![0u8; 2_000]),
+            verify(signer, 3),
+            default_frame(Address::repeat_byte(0xD0), vec![0u8; 2_000]),
         ],
     );
     sign(

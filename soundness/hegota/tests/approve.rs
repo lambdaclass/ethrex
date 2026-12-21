@@ -60,12 +60,12 @@ fn approve_halts_in_a_static_context_outside_verify_frames() {
     let tx = frame_tx(
         SENDER,
         vec![
-            verify(None, 2),
+            verify(SENDER, 2),
             // The state budget pays for the slot the frame sets.
             frame(
                 FrameMode::Default,
                 1,
-                Some(SPONSOR),
+                SPONSOR,
                 Bytes::new(),
                 200_000,
                 200_000,
@@ -113,7 +113,7 @@ fn approve_halts_in_a_static_context_outside_verify_frames() {
     const METER: Address = Address::repeat_byte(0x3E);
     let tx = frame_tx(
         SENDER,
-        vec![verify(None, 3), sender_frame(Some(METER), Bytes::new())],
+        vec![verify(SENDER, 3), sender_frame(METER, Bytes::new())],
     );
     let mut db = state(&[
         (SENDER, Seed::with_code(approve_code(3))),
@@ -141,11 +141,11 @@ fn approve_halts_in_a_static_context_outside_verify_frames() {
     let tx = frame_tx(
         SENDER,
         vec![
-            verify(None, 2),
+            verify(SENDER, 2),
             frame(
                 FrameMode::Sender,
                 1,
-                None,
+                SENDER,
                 Bytes::from_static(&[0x01]),
                 200_000,
                 0,
@@ -161,15 +161,8 @@ fn approve_halts_in_a_static_context_outside_verify_frames() {
     let tx = frame_tx(
         SENDER,
         vec![
-            verify(None, 2),
-            frame(
-                FrameMode::Verify,
-                1,
-                Some(SPONSOR),
-                Bytes::new(),
-                200_000,
-                0,
-            ),
+            verify(SENDER, 2),
+            frame(FrameMode::Verify, 1, SPONSOR, Bytes::new(), 200_000, 0),
         ],
     );
     let mut db = state(&[

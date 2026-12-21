@@ -463,7 +463,8 @@ async fn capture_block_snapshot(
         .unwrap_or_else(|e| panic!("decode body {expected_hash:#x}: {e}"));
     assert_eq!(stored_body, block.body);
 
-    let computed_txs_root = compute_transactions_root(&stored_body.transactions, &NativeCrypto);
+    let computed_txs_root = compute_transactions_root(&stored_body.transactions, &NativeCrypto)
+        .expect("stored transactions have a root");
     assert_eq!(computed_txs_root, stored_header.transactions_root);
 
     let receipts = store
@@ -472,7 +473,8 @@ async fn capture_block_snapshot(
         .unwrap_or_else(|e| panic!("get_receipts_for_block {block_num}: {e}"));
     assert_eq!(receipts.len(), stored_body.transactions.len());
     let (computed_receipts_root, computed_logs_bloom) =
-        compute_receipts_root_and_logs_bloom(&receipts, &NativeCrypto);
+        compute_receipts_root_and_logs_bloom(&receipts, &NativeCrypto)
+            .expect("stored receipts have a root");
     assert_eq!(computed_receipts_root, stored_header.receipts_root);
     assert_eq!(computed_logs_bloom, stored_header.logs_bloom);
     let cumulative_receipt_gas = receipts.last().map_or(0, |r| r.cumulative_gas_used);
@@ -2707,7 +2709,8 @@ fn post_snap_cold_restart_live_blocks_block_stm_guest_and_deep_reorg_equiv() {
                 "Block-STM execute_block_pipeline must stream incremental AccountUpdate batches to merkleizer"
             );
             let (stm_receipts_root, stm_logs_bloom) =
-                compute_receipts_root_and_logs_bloom(&stm_res.receipts, &NativeCrypto);
+                compute_receipts_root_and_logs_bloom(&stm_res.receipts, &NativeCrypto)
+                    .expect("executed receipts have a root");
             assert_eq!(stm_receipts_root, b4.header.receipts_root);
             assert_eq!(stm_logs_bloom, b4.header.logs_bloom);
             assert_eq!(stm_res.block_gas_used, b4.header.gas_used);

@@ -7,10 +7,10 @@ Mutation: APPROVE runs in a static context outside VERIFY frames.
 diff --git a/crates/vm/levm/src/opcode_handlers/frame_tx.rs b/crates/vm/levm/src/opcode_handlers/frame_tx.rs
 --- a/crates/vm/levm/src/opcode_handlers/frame_tx.rs
 +++ b/crates/vm/levm/src/opcode_handlers/frame_tx.rs
-@@ -186,9 +186,6 @@ impl OpcodeHandler for OpApproveHandler {
+@@ -187,9 +187,6 @@
              .get(ctx.current_frame_index)
              .ok_or(ExceptionalHalt::InvalidOpcode)?;
-         let resolved_target = frame.target.unwrap_or(ctx.tx.sender);
+         let target = frame.target;
 -        if vm.current_call_frame.is_static && frame.execution_mode() != FrameMode::Verify {
 -            return Err(ExceptionalHalt::OpcodeNotAllowedInStaticContext.into());
 -        }

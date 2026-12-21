@@ -2,10 +2,10 @@ use crate::types::{BlockChainExpectedException, BlockExpectedException};
 use ethrex_common::Address;
 use serde::{Deserialize, Deserializer};
 
-/// An EIP-8141 address field that may be deliberately empty: a frame targeting
-/// `tx.sender` implicitly, or the signer of an `ARBITRARY` signature entry,
-/// which the protocol assigns no signer. Fixtures write those as `"0x"` rather
-/// than omitting the key, which a plain `Option<Address>` rejects.
+/// An EIP-8141 address field that may be deliberately empty: the empty target of
+/// a frame a fixture expects to fail decoding, or the signer of an `ARBITRARY`
+/// signature entry, which the protocol assigns no signer. Fixtures write those as
+/// `"0x"` rather than omitting the key, which a plain `Option<Address>` rejects.
 pub fn deserialize_empty_as_none_address<'de, D>(
     deserializer: D,
 ) -> Result<Option<Address>, D::Error>

@@ -440,7 +440,8 @@ pub fn validate_receipts_root_and_logs_bloom(
     receipts: &[Receipt],
     crypto: &dyn Crypto,
 ) -> Result<(), InvalidBlockError> {
-    let (receipts_root, logs_bloom) = compute_receipts_root_and_logs_bloom(receipts, crypto);
+    let (receipts_root, logs_bloom) = compute_receipts_root_and_logs_bloom(receipts, crypto)
+        .map_err(InvalidBlockError::ReceiptWithoutTrieValue)?;
 
     if receipts_root != block_header.receipts_root {
         return Err(InvalidBlockError::ReceiptsRootMismatch);

@@ -93,7 +93,7 @@ fn claim_of(secret: &[u8; 32]) -> Frame {
     Frame {
         mode: u8::from(FrameMode::Proof),
         flags: 0,
-        target: Some(FRAME_TX_SECP256K1_VERIFIER),
+        target: FRAME_TX_SECP256K1_VERIFIER,
         gas_limit: 3_100,
         state_gas_limit: 0,
         value: U256::zero(),
@@ -105,7 +105,7 @@ fn frame(mode: FrameMode, flags: u8, gas_limit: u64, state_gas_limit: u64, data:
     Frame {
         mode: u8::from(mode),
         flags,
-        target: Some(KEYED_SENDER),
+        target: KEYED_SENDER,
         gas_limit,
         state_gas_limit,
         value: U256::zero(),

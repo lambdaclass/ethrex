@@ -3142,7 +3142,13 @@ fn check_cluster_invariants(
                     reason: "receipts",
                     detail: format!("get_receipts_for_block_sync: {e}"),
                 })?;
-            let (rec_root, bloom) = compute_receipts_root_and_logs_bloom(&receipts, &NativeCrypto);
+            let (rec_root, bloom) = compute_receipts_root_and_logs_bloom(&receipts, &NativeCrypto)
+                .map_err(|e| InvariantViolation::OracleStateMismatch {
+                    tick,
+                    node_id: node.id,
+                    reason: "receipts",
+                    detail: format!("persisted receipts have no root: {e}"),
+                })?;
             if rec_root != expected.receipts_root || bloom != expected.logs_bloom {
                 return Err(InvariantViolation::OracleStateMismatch {
                     tick,

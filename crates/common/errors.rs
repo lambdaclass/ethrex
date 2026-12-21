@@ -27,6 +27,10 @@ pub enum InvalidBlockError {
     StateRootMismatch,
     #[error("Receipts Root does not match the one in the header after executing")]
     ReceiptsRootMismatch,
+    /// A frame transaction's receipt has no EIP-8141 SSZ root, so the receipts have
+    /// no root to compare with the header's.
+    #[error("Receipt has no trie value: {0}")]
+    ReceiptWithoutTrieValue(crate::types::FrameHashError),
     #[error("Logs bloom does not match the one in the header after executing")]
     LogsBloomMismatch,
     #[error("Invalid Header, validation failed pre-execution: {0}")]

@@ -365,7 +365,9 @@ use ethrex_rlp::{
 #[cfg(all(feature = "zisk", target_os = "zkvm", target_vendor = "zisk"))]
 use super::unsync_cell::OnceCell;
 use crate::types::{
-    AccessList, AuthorizationList, BlobsBundle, constants::VERSIONED_HASH_VERSION_KZG,
+    AccessList, AuthorizationList, BlobsBundle,
+    constants::VERSIONED_HASH_VERSION_KZG,
+    frame_ssz::{self, FrameHashError, SIGNING_PREIMAGE_LENGTH, SSZ_BYTES_PER_CHUNK, SszRoot},
 };
 #[cfg(not(all(feature = "zisk", target_os = "zkvm", target_vendor = "zisk")))]
 use once_cell::sync::OnceCell;
@@ -2373,13 +2375,13 @@ impl Transaction {
                 if let Ok(hash) = tx.compute_tx_hash() {
                     return hash;
                 }
-                // A proof frame without a well-formed claim gives the transaction
-                // no EIP-8141 hash. Decoding rejects such a frame, so only a
-                // transaction built in memory reaches here; it takes the Keccak-256
-                // hash of its encoding, its payload hash, never a SHAKE256 output
-                // like a valid transaction hash. Neither that hash nor the encoding
-                // is cached (see `hash` and `cached_canonical_cell`), and
-                // `try_hash` reports the claim's error instead.
+                // A proof frame without a well-formed claim, or a fee field of
+                // 2**128 or more, gives the transaction no EIP-8141 hash. Decoding
+                // rejects the first and static validation both, so no valid
+                // transaction reaches here. It takes the Keccak-256 hash of its
+                // typed encoding, never a SHAKE256 output like a valid
+                // transaction hash. That hash is not cached (see `hash`), and
+                // `try_hash` reports why there is no EIP-8141 hash instead.
             }
             _ => {}
         }
@@ -2395,8 +2397,7 @@ impl Transaction {
                 return tx.get_privileged_hash().unwrap_or_default();
             }
             // EIP-8141: a frame transaction's hash is not that of its encoding,
-            // except for one built in memory with a malformed claim (see
-            // `compute_hash`).
+            // except for one without EIP-8141 hashes (see `compute_hash`).
             Transaction::FrameTransaction(tx) => {
                 if let Ok(hash) = tx.compute_tx_hash() {
                     return hash;
@@ -2771,11 +2772,11 @@ impl Transaction {
             return self.compute_hash(crypto);
         }
         // A frame transaction without an EIP-8141 hash gets the hash of its encoding,
-        // which is not cached: it is no identity, and must not outlive a repaired claim.
-        // The claims are checked even when a hash is cached, so a claim made malformed
-        // after hashing never answers the identity it had before.
+        // which is not cached: it is no identity, and must not outlive a repaired claim
+        // or fee. Hashability is checked even when a hash is cached, so a transaction
+        // made unhashable after hashing never answers the identity it had before.
         if let Transaction::FrameTransaction(tx) = self
-            && tx.check_claims().is_err()
+            && tx.check_hashable().is_err()
         {
             return self.compute_hash(crypto);
         }
@@ -2805,27 +2806,56 @@ impl Transaction {
         }
     }
 
-    /// The transaction hash, or why a frame transaction has none: a proof frame
-    /// without a well-formed claim gives it no EIP-8141 hash. Decoding rejects
-    /// such a frame, so only a transaction built in memory lacks the hash;
-    /// [`Transaction::hash`] answers the hash of its encoding instead, uncached.
-    pub fn try_hash(&self, crypto: &dyn Crypto) -> Result<H256, ProofClaimError> {
+    /// The transaction hash, or why a frame transaction has none (see
+    /// [`FrameTransaction::check_hashable`]). No valid transaction lacks it;
+    /// [`Transaction::hash`] answers the hash of the encoding instead, uncached.
+    pub fn try_hash(&self, crypto: &dyn Crypto) -> Result<H256, FrameHashError> {
         if let Transaction::FrameTransaction(tx) = self {
-            tx.check_claims()?;
+            tx.check_hashable()?;
         }
         Ok(self.hash(crypto))
     }
 
     /// The hash peers track the transaction by. For an EIP-8141 frame transaction
-    /// it is the payload hash, `keccak256(0x06 || payload)` (see
-    /// [`FrameTransaction::payload_hash`]), which tells apart variants that share a
-    /// transaction hash because they differ only in proofs of the same length. For
-    /// every other type it is the transaction hash.
+    /// it is the payload hash, the first 32 bytes of `hash_tree_root(ssz_transaction(tx))`
+    /// (see [`FrameTransaction::try_payload_hash`]), which tells apart variants that
+    /// share a transaction hash because they differ only in proofs of the same
+    /// length. For every other type it is the transaction hash.
+    ///
+    /// A frame transaction without EIP-8141 hashes, which static validation rejects,
+    /// is tracked by the Keccak-256 hash of its typed encoding, which is also what
+    /// [`Transaction::hash`] answers for it and is never cached. It is no SHAKE256
+    /// tree-hash prefix, so it names no valid transaction; admission rejects the
+    /// transaction, which is never pooled, so never announced or served.
+    /// [`Transaction::try_payload_hash`] reports why there is no payload hash.
     pub fn payload_hash(&self, crypto: &dyn Crypto) -> H256 {
         match self {
             Transaction::FrameTransaction(tx) => tx.payload_hash(crypto),
             _ => self.hash(crypto),
         }
+    }
+
+    /// The payload hash, or why a frame transaction has none (see
+    /// [`Transaction::payload_hash`]).
+    pub fn try_payload_hash(&self, crypto: &dyn Crypto) -> Result<H256, FrameHashError> {
+        match self {
+            Transaction::FrameTransaction(tx) => tx.try_payload_hash(),
+            _ => Ok(self.hash(crypto)),
+        }
+    }
+
+    /// Appends the value the EIP-2718 transaction trie holds for the transaction to
+    /// `buf`: its typed encoding, or for an EIP-8141 frame transaction
+    /// `FRAME_TX_TYPE || hash_tree_root(ssz_transaction(tx))`. Both are computed from
+    /// the transaction's fields, never from a cached encoding. Fails, appending
+    /// nothing, for a frame transaction without EIP-8141 hashes, which has no trie
+    /// value.
+    pub fn encode_trie_value_into(&self, buf: &mut Vec<u8>) -> Result<(), FrameHashError> {
+        match self {
+            Transaction::FrameTransaction(tx) => buf.extend_from_slice(&tx.trie_value()?),
+            _ => self.encode_canonical(buf),
+        }
+        Ok(())
     }
 
     /// Decodes a canonical transaction from `raw` and, when `crypto` opts into transaction
@@ -2897,10 +2927,14 @@ impl Transaction {
                     tx.seed_verified_digest(tx_hash);
                 }
             }
+            // A frame transaction without EIP-8141 hashes, which static validation
+            // rejects, seeds nothing: its stand-in hash is never cached.
             Transaction::FrameTransaction(inner) => {
-                let _ = inner
-                    .inner_hash
-                    .get_or_init(|| tx.compute_verified_hash(crypto));
+                if inner.check_hashable().is_ok() {
+                    let _ = inner
+                        .inner_hash
+                        .get_or_init(|| tx.compute_verified_hash(crypto));
+                }
             }
             Transaction::PrivilegedL2Transaction(_) => {}
         }
@@ -2952,7 +2986,8 @@ impl Transaction {
     /// cryptographic binding between each transaction's cached hash / signer-cache lookup and
     /// its decoded canonical bytes. For every `Ok(_)` entry pushed to `out`, the corresponding
     /// `leaf_out` slot is populated with its ordered-trie leaf hash; slots for `Err(_)` entries
-    /// are left untouched.
+    /// are left untouched. A frame transaction without EIP-8141 hashes, which has no
+    /// trie value, is pushed as an `Err(_)` like an undecodable transaction.
     #[allow(clippy::too_many_arguments)]
     pub fn decode_canonical_chunk_with_ordered_leaves(
         trie_indices: &[usize],
@@ -2969,6 +3004,9 @@ impl Transaction {
         out.reserve(raws.len());
 
         let allow_tx_cache = Self::crypto_allows_tx_cache(crypto);
+        // The trie value of a transaction that is not a standard L1 one, whose leaf
+        // is not its raw bytes.
+        let mut value_buf = Vec::new();
         if !crypto.supports_keccak256_batch() || raws.is_empty() {
             for ((&trie_idx, &raw), leaf_slot) in trie_indices
                 .iter()
@@ -2985,14 +3023,21 @@ impl Transaction {
                                 | Transaction::EIP4844Transaction(_)
                                 | Transaction::EIP7702Transaction(_)
                         );
-                        *leaf_slot = if use_raw {
-                            trie.leaf_hash_into(trie_idx, raw, leaf_buf, crypto)
+                        let leaf = if use_raw {
+                            Ok(trie.leaf_hash_into(trie_idx, raw, leaf_buf, crypto))
                         } else {
-                            tx.with_canonical_bytes(|canonical| {
-                                trie.leaf_hash_into(trie_idx, canonical, leaf_buf, crypto)
+                            value_buf.clear();
+                            tx.encode_trie_value_into(&mut value_buf).map(|()| {
+                                trie.leaf_hash_into(trie_idx, &value_buf, leaf_buf, crypto)
                             })
                         };
-                        out.push(Ok(tx));
+                        match leaf {
+                            Ok(leaf) => {
+                                *leaf_slot = leaf;
+                                out.push(Ok(tx));
+                            }
+                            Err(err) => out.push(Err(frame_trie_value_error(err))),
+                        }
                     }
                     Err(err) => out.push(Err(err)),
                 }
@@ -3071,9 +3116,16 @@ impl Transaction {
                                 }
                             }
                         } else {
-                            tx.with_canonical_bytes(|canonical| {
-                                trie.append_leaf_into(trie_idx, canonical, leaf_buf);
-                            });
+                            // A frame transaction without EIP-8141 hashes has no
+                            // trie value, so the payload holding it has no
+                            // transactions root: it is reported like an undecodable
+                            // transaction, before anything is seeded from it.
+                            value_buf.clear();
+                            if let Err(err) = tx.encode_trie_value_into(&mut value_buf) {
+                                out.push(Err(frame_trie_value_error(err)));
+                                continue;
+                            }
+                            trie.append_leaf_into(trie_idx, &value_buf, leaf_buf);
                             if allow_tx_cache {
                                 match &tx {
                                     Transaction::FeeTokenTransaction(inner) => {
@@ -3565,15 +3617,16 @@ impl From<FrameMode> for u8 {
 /// `mode` is the execution mode (0=DEFAULT, 1=VERIFY, 2=SENDER, 3=PROOF;
 /// 4-255 undefined).
 /// `flags` bits: 0-1 = APPROVE scope restriction, 2 = atomic batch flag (valid
-/// on DEFAULT and SENDER frames only), 3-5 and 7 reserved, 6 = `ELIDED_FLAG`,
-/// which marks the elided form of a proof frame in the signature hash preimage
-/// only. Bits 3-7 are valid with no mode, and a proof frame sets no flags.
+/// on DEFAULT and SENDER frames only), 3-7 reserved. The reserved bits are valid
+/// with no mode, and a proof frame sets no flags.
 #[derive(Clone, Debug, PartialEq, Eq, Default, RSerialize, RDeserialize, Archive)]
 pub struct Frame {
     pub mode: u8,
     pub flags: u8,
-    #[rkyv(with=rkyv::with::Map<crate::rkyv_utils::H160Wrapper>)]
-    pub target: Option<Address>,
+    /// The frame's 20-byte target. Every frame names one: the transaction format
+    /// has no null target.
+    #[rkyv(with=crate::rkyv_utils::H160Wrapper)]
+    pub target: Address,
     /// `limits.execution` -- the frame's execution-gas budget.
     pub gas_limit: u64,
     /// `limits.state` -- the frame's EIP-8037 state-gas budget. The two
@@ -3617,39 +3670,10 @@ impl Frame {
         ProofParts::parse(&self.data)
     }
 
-    /// EIP-8141 `elide`: the frame as the signature hash preimage holds it. A proof
-    /// frame becomes its elided form: `ELIDED_FLAG` is added to its flags and its
-    /// `data`, still one byte string, becomes the encoded claim (both length bytes,
-    /// before message substitution) followed by `uint32be(len(proof))`. As in the
-    /// EIP's reference helper, every other frame, and a proof frame that already
-    /// sets `ELIDED_FLAG`, is returned unchanged before any claim is read, so
-    /// stripping a proof changes neither signature hash nor the transaction hash.
-    /// A proof frame to elide must open with a well-formed claim; otherwise this
-    /// fails rather than hash anything. [`FrameTransaction::signing_preimage`]
-    /// checks the claim of every proof frame, elided or not, as decoding and
-    /// static validation do.
-    pub fn elide(&self) -> Result<Frame, ProofClaimError> {
-        if !self.is_proof() || self.flags & ELIDED_FLAG != 0 {
-            return Ok(self.clone());
-        }
-        let parts = self.proof_parts()?;
-        let proof_length = elided_proof_length(parts.proof.len())?;
-        Ok(Frame {
-            mode: self.mode,
-            flags: self.flags | ELIDED_FLAG,
-            target: self.target,
-            gas_limit: self.gas_limit,
-            state_gas_limit: self.state_gas_limit,
-            value: self.value,
-            data: Bytes::from([parts.claim, &proof_length].concat()),
-        })
-    }
-
     /// An expiry verifier frame is a VERIFY frame targeting EXPIRY_VERIFIER
     /// (EIP-8141).
     pub fn is_expiry_verifier(&self) -> bool {
-        self.execution_mode() == FrameMode::Verify
-            && self.target == Some(frame_tx_expiry_verifier())
+        self.execution_mode() == FrameMode::Verify && self.target == frame_tx_expiry_verifier()
     }
 
     /// The bytes of a proof frame's `data` after its claim, when the frame names a
@@ -3657,11 +3681,7 @@ impl Frame {
     /// frame, and a proof frame whose claim is malformed, which static validation
     /// rejects, has none.
     fn protocol_proof_len(&self) -> usize {
-        if !self.is_proof()
-            || !self
-                .target
-                .is_some_and(|target| is_protocol_verifier(&target))
-        {
+        if !self.is_proof() || !is_protocol_verifier(&self.target) {
             return 0;
         }
         claim_length(&self.data)
@@ -3670,15 +3690,19 @@ impl Frame {
             .unwrap_or(0)
     }
 
-    /// EIP-8141 `frame_floor_gas`: `FLOOR_GAS_PER_BYTE` for every byte of the frame's
-    /// encoding but the proof of a protocol verifier, which is priced at
-    /// `PROOF_FLOOR_GAS_PER_BYTE`. The claim, the list and string headers, the other
-    /// fields and every proof a contract verifier checks stay at the full rate.
+    /// EIP-8141 `frame_floor_gas`: `FLOOR_GAS_PER_BYTE` for the
+    /// `FRAME_FLOOR_FIELD_BYTES` of the frame's other fields and for every byte of
+    /// its `data` but the proof of a protocol verifier, which is priced at
+    /// `PROOF_FLOOR_GAS_PER_BYTE`. The claim and every proof a contract verifier
+    /// checks stay at the full rate. The fields count at the sizes of their SSZ
+    /// types, so the floor does not depend on how their values encode.
     pub fn floor_gas(&self) -> u64 {
-        let encoded_len = self.length() as u64;
-        let proof_len = (self.protocol_proof_len() as u64).min(encoded_len);
-        encoded_len
-            .saturating_sub(proof_len)
+        let data_len = u64::try_from(self.data.len()).unwrap_or(u64::MAX);
+        let proof_len = u64::try_from(self.protocol_proof_len())
+            .unwrap_or(u64::MAX)
+            .min(data_len);
+        FRAME_FLOOR_FIELD_BYTES
+            .saturating_add(data_len.saturating_sub(proof_len))
             .saturating_mul(FRAME_TX_FLOOR_GAS_PER_BYTE)
             .saturating_add(proof_len.saturating_mul(PROOF_FLOOR_GAS_PER_BYTE))
     }
@@ -3686,15 +3710,10 @@ impl Frame {
 
 impl RLPEncode for Frame {
     fn encode(&self, buf: &mut dyn bytes::BufMut) {
-        // target: encode as address or RLP null (empty bytes) for None
-        let target_kind = match self.target {
-            Some(addr) => TxKind::Call(addr),
-            None => TxKind::Create, // RLP_NULL encodes "no target" → sender
-        };
         Encoder::new(buf)
             .encode_field(&(self.mode as u64))
             .encode_field(&(self.flags as u64))
-            .encode_field(&target_kind)
+            .encode_field(&self.target)
             .encode_field(&(self.gas_limit, self.state_gas_limit))
             .encode_field(&self.value)
             .encode_field(&self.data)
@@ -3705,14 +3724,9 @@ impl RLPEncode for Frame {
     /// calldata floor and the list headers that sum frame lengths never encode a
     /// frame's data to measure it.
     fn length(&self) -> usize {
-        // An address target encodes as a 20-byte string, no target as RLP null.
-        let target_len = match self.target {
-            Some(address) => address.length(),
-            None => 1,
-        };
         let payload_len = (self.mode as u64).length()
             + (self.flags as u64).length()
-            + target_len
+            + self.target.length()
             + (self.gas_limit, self.state_gas_limit).length()
             + self.value.length()
             + self.data.length();
@@ -3729,11 +3743,9 @@ impl RLPDecode for Frame {
         let (flags_u64, decoder): (u64, _) = decoder.decode_field("flags")?;
         let flags = u8::try_from(flags_u64)
             .map_err(|_| RLPDecodeError::Custom(format!("Frame flags too large: {flags_u64}")))?;
-        let (target_kind, decoder): (TxKind, _) = decoder.decode_field("target")?;
-        let target = match target_kind {
-            TxKind::Call(addr) => Some(addr),
-            TxKind::Create => None,
-        };
+        // The target is a 20-byte string: an empty one, which names no target, does
+        // not decode.
+        let (target, decoder): (Address, _) = decoder.decode_field("target")?;
         let ((gas_limit, state_gas_limit), decoder): ((u64, u64), _) =
             decoder.decode_field("limits")?;
         let (value, decoder): (U256, _) = decoder.decode_field("value")?;
@@ -3827,7 +3839,7 @@ impl<'a> ProofParts<'a> {
     /// bytes must be present, `k` and `m` must each be 32 to 64, the data must
     /// hold all `2 + k + m` claim bytes and the key must not be all zero. The
     /// proof must also be shorter than `2**32` bytes, the most the signature hash
-    /// can commit to (see [`elided_proof_length`]), so every frame that parses
+    /// can commit to (see [`committed_proof_length`]), so every frame that parses
     /// can be hashed.
     pub fn parse(data: &'a [u8]) -> Result<Self, ProofClaimError> {
         let [k, m, ..] = *data else {
@@ -3857,7 +3869,7 @@ impl<'a> ProofParts<'a> {
         if key.iter().all(|byte| *byte == 0) {
             return Err(ProofClaimError::ZeroKey);
         }
-        elided_proof_length(proof.len())?;
+        committed_proof_length(proof.len())?;
         Ok(ProofParts {
             claim,
             key,
@@ -3888,17 +3900,27 @@ pub fn claim_length(data: &[u8]) -> Result<usize, ProofClaimError> {
     ProofParts::parse(data).map(|parts| parts.claim.len())
 }
 
-/// `uint32be(length)`: the four bytes that stand for a proof of `length` bytes in
-/// an elided proof frame's data (EIP-8141 `elide`). Fails for a length of `2**32`
-/// or more rather than wrap it.
-pub fn elided_proof_length(length: usize) -> Result<[u8; 4], ProofClaimError> {
+/// `uint32be(length)`: the four bytes that stand for a proof of `length` bytes
+/// after the claim in the `data` of the frame's `BasicFrame`, which the signature
+/// hash covers (EIP-8141 `ssz_transaction`). Fails for a length of `2**32` or more
+/// rather than wrap it.
+pub fn committed_proof_length(length: usize) -> Result<[u8; 4], ProofClaimError> {
     u32::try_from(length)
         .map(u32::to_be_bytes)
         .map_err(|_| ProofClaimError::ProofTooLong(length))
 }
 
-/// The 40-byte EIP-8141 signature hash, `shake256(0x06 || rlp(elided_tx), 40)`.
-/// The canonical 32-byte signature hash is its first 32 bytes.
+/// The decoding error a block payload reports for a frame transaction that has no
+/// trie value (see [`Transaction::encode_trie_value_into`]): without one the payload
+/// has no transactions root.
+fn frame_trie_value_error(err: FrameHashError) -> RLPDecodeError {
+    RLPDecodeError::Custom(format!("frame transaction has no tree hash: {err}"))
+}
+
+/// The 40-byte EIP-8141 signature hash, SHAKE256 with a 40-byte output over the
+/// EIP-6493 signing preimage of the transaction's payload root (see
+/// [`FrameTransaction::signing_preimage`]). The canonical 32-byte signature hash is
+/// its first 32 bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SigHash40(pub [u8; SIG_HASH_40_LENGTH]);
 
@@ -3991,9 +4013,14 @@ pub const FRAME_TX_MAX_BLOB_COUNT: usize = 6;
 /// applies and needs no fork parameter.
 const FRAME_TX_TOTAL_COST_FLOOR_PER_TOKEN: u64 = 16;
 /// EIP-8141 `FLOOR_GAS_PER_BYTE`: the floor price of one non-zero calldata byte
-/// (4 tokens), charged on every byte of every encoded frame but the proofs of
-/// protocol verifiers.
+/// (4 tokens), charged on `FRAME_FLOOR_FIELD_BYTES` per frame and every byte of
+/// every frame's `data` but the proofs of protocol verifiers.
 pub const FRAME_TX_FLOOR_GAS_PER_BYTE: u64 = FRAME_TX_TOTAL_COST_FLOOR_PER_TOKEN * 4;
+/// The bytes the calldata floor counts for the fields of a frame other than its
+/// `data` (EIP-8141 `frame_floor_gas`): the sizes of their types in a `BasicFrame`,
+/// 1 each for `mode` and `flags`, 20 for `target`, 8 for each limit and 32 for
+/// `value`.
+pub const FRAME_FLOOR_FIELD_BYTES: u64 = 1 + 1 + 20 + 8 + 8 + 32;
 /// EIP-8141 `PROOF_FLOOR_GAS_PER_BYTE`: the floor price of a byte of the proof of a
 /// proof frame that targets a protocol verifier, which accepts only a valid
 /// signature of one fixed length, so its bytes cannot carry arbitrary data.
@@ -4008,10 +4035,6 @@ pub const FRAME_TX_MAX_TOTAL_GAS_LIMIT: u64 = crate::constants::TX_MAX_TOTAL_GAS
 /// EIP-8141 `ATOMIC_BATCH_FLAG` (bit 2 of `flags`): the frame is in a batch with
 /// the frame that follows it. Valid on DEFAULT and SENDER frames.
 pub const ATOMIC_BATCH_FLAG: u8 = 0x04;
-/// EIP-8141 `ELIDED_FLAG` (bit 6 of `flags`): marks a proof frame whose proof is
-/// elided, in the preimage of the signature hash only. It is valid with no mode,
-/// so a transaction that sets it is invalid.
-pub const ELIDED_FLAG: u8 = 0x40;
 /// EIP-8141: the least number of bytes of a claim's `key` and of its `msg`.
 pub const PROOF_CLAIM_FIELD_MIN_LENGTH: usize = 32;
 /// EIP-8141: the most bytes of a claim's `key` and of its `msg`.
@@ -4022,6 +4045,9 @@ pub const PROOF_CLAIM_MIN_LENGTH: usize = 2 + 2 * PROOF_CLAIM_FIELD_MIN_LENGTH;
 pub const PROOF_CLAIM_MAX_LENGTH: usize = 2 + 2 * PROOF_CLAIM_FIELD_MAX_LENGTH;
 /// Length of the wide EIP-8141 signature hash.
 pub const SIG_HASH_40_LENGTH: usize = 40;
+/// Length of the value the transaction trie holds for a frame transaction and the
+/// receipt trie for its receipt: the type byte and a 40-byte SSZ root.
+pub const FRAME_TX_TRIE_VALUE_LENGTH: usize = 1 + SSZ_BYTES_PER_CHUNK;
 /// EIP-8141 `SECP256K1_VERIFIER`, a claim-only protocol verifier. The address is
 /// a provisional devnet assignment.
 pub const FRAME_TX_SECP256K1_VERIFIER: Address = ethereum_types::H160(hex_literal::hex!(
@@ -4214,70 +4240,113 @@ impl FrameFeeBudget {
 }
 
 impl FrameTransaction {
-    /// EIP-8141 `compute_sig_hash_40`: SHAKE256 with a 40-byte output over
-    /// `0x06 || rlp(elided_tx)`, where every proof frame is replaced by its elided
-    /// form (see [`Frame::elide`]). The claim of a proof frame, the length of its
-    /// proof and every other field of every frame are covered; the proof's bytes
-    /// are not. Fails, rather than hashing anything else, when a proof frame's
-    /// data does not open with a well-formed claim.
-    pub fn compute_sig_hash_40(&self) -> Result<SigHash40, ProofClaimError> {
+    /// The root of the transaction's SSZ `FrameTransactionPayload` (EIP-8141
+    /// §Merkleization): every field, each proof frame holding its claim and the
+    /// length of its proof but not the proof. Fails, rather than hash anything
+    /// else, when a proof frame's data does not open with a well-formed claim or a
+    /// fee field is `2**128` or more.
+    pub fn payload_root(&self) -> Result<SszRoot, FrameHashError> {
+        frame_ssz::frame_tx_payload_root(self)
+    }
+
+    /// The EIP-6493 signing preimage of the transaction:
+    /// `0x81 || payload_root || DOMAIN_FRAME_TX`, the domain right-padded to 40
+    /// bytes.
+    pub fn signing_preimage(&self) -> Result<[u8; SIGNING_PREIMAGE_LENGTH], FrameHashError> {
+        Ok(frame_ssz::signing_preimage(&self.payload_root()?))
+    }
+
+    /// EIP-8141 `compute_sig_hash_40`: SHAKE256 with a 40-byte output over the
+    /// signing preimage. The claim of a proof frame, the length of its proof and
+    /// every other field of every frame are covered; the proof's bytes are not.
+    pub fn compute_sig_hash_40(&self) -> Result<SigHash40, FrameHashError> {
         Ok(SigHash40(ethrex_crypto::shake::shake256::<
             SIG_HASH_40_LENGTH,
         >(&self.signing_preimage()?)))
     }
 
-    /// The bytes the signature hash is taken over, `0x06 || rlp(elided_tx)`. Fails
-    /// when a proof frame, elided or not, does not open with a well-formed claim.
-    pub fn signing_preimage(&self) -> Result<Vec<u8>, ProofClaimError> {
-        self.check_claims()?;
-        let elided_frames = self
-            .frames
-            .iter()
-            .map(Frame::elide)
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut buf = vec![TxType::Frame as u8];
-        Encoder::new(&mut buf)
-            .encode_field(&self.chain_id)
-            .encode_field(&self.nonce_keys)
-            .encode_field(&self.nonce)
-            .encode_field(&self.sender)
-            .encode_field(&elided_frames)
-            .encode_field(&(self.max_fee, self.max_priority_fee_per_gas))
-            .encode_field(&self.blob_versioned_hashes)
-            .finish();
-        Ok(buf)
-    }
-
     /// EIP-8141 `compute_sig_hash`: the first 32 bytes of the 40-byte signature
     /// hash.
-    pub fn compute_sig_hash(&self) -> Result<H256, ProofClaimError> {
+    pub fn compute_sig_hash(&self) -> Result<H256, FrameHashError> {
         Ok(self.compute_sig_hash_40()?.sig_hash())
     }
 
     /// EIP-8141 `compute_tx_hash`: the identifying hash of a frame transaction is
     /// its 32-byte canonical signature hash, so transactions that differ only in
     /// proofs of the same length share it. JSON-RPC, receipts and logs use it; the
-    /// network tracks a transaction by its [`Self::payload_hash`] instead.
-    pub fn compute_tx_hash(&self) -> Result<H256, ProofClaimError> {
+    /// network tracks a transaction by its [`Self::try_payload_hash`] instead.
+    pub fn compute_tx_hash(&self) -> Result<H256, FrameHashError> {
         self.compute_sig_hash()
     }
 
-    /// EIP-8141 payload hash, `keccak256(0x06 || payload)`: the hash of the exact
-    /// typed encoding, proofs included, which the transaction trie stores. Two
-    /// transactions that differ only in a proof have the same transaction hash and
+    /// `hash_tree_root(ssz_transaction(tx))` (EIP-8141 §Merkleization): the root of
+    /// the payload and of the proofs, which commits to every proof byte. The
+    /// transaction trie holds it after the type byte.
+    pub fn tx_ssz_root(&self) -> Result<SszRoot, FrameHashError> {
+        frame_ssz::frame_tx_root(self)
+    }
+
+    /// The value the transaction trie holds for the transaction:
+    /// `FRAME_TX_TYPE || tx_ssz_root`, 41 bytes, in place of its typed encoding.
+    pub fn trie_value(&self) -> Result<[u8; FRAME_TX_TRIE_VALUE_LENGTH], FrameHashError> {
+        let root = self.tx_ssz_root()?;
+        let mut value = [0u8; FRAME_TX_TRIE_VALUE_LENGTH];
+        for (dst, src) in value
+            .iter_mut()
+            .zip(std::iter::once(&(TxType::Frame as u8)).chain(root.iter()))
+        {
+            *dst = *src;
+        }
+        Ok(value)
+    }
+
+    /// EIP-8141 payload hash: the first 32 bytes of [`Self::tx_ssz_root`], which
+    /// identifies the transaction with its proofs. Two transactions that differ
+    /// only in a proof of the same length have the same transaction hash and
     /// different payload hashes, so peers announce, request, relay and track a
     /// frame transaction by this hash. It is computed from the transaction itself,
     /// never from a pooled wrapper or blob sidecar.
-    pub fn payload_hash(&self, crypto: &dyn Crypto) -> H256 {
-        let mut buf = vec![TxType::Frame as u8];
-        self.encode(&mut buf);
-        H256(crypto.keccak256(&buf))
+    pub fn try_payload_hash(&self) -> Result<H256, FrameHashError> {
+        let root = self.tx_ssz_root()?;
+        let mut hash = [0u8; 32];
+        for (dst, src) in hash.iter_mut().zip(root.iter()) {
+            *dst = *src;
+        }
+        Ok(H256(hash))
     }
 
-    /// Whether the transaction has an EIP-8141 hash: every proof frame opens with
-    /// a well-formed claim and has a proof shorter than `2**32` bytes (see
-    /// [`FrameTransaction::compute_tx_hash`]). Decoding and static validation
-    /// reject a transaction without one.
+    /// The hash peers track the transaction by: its payload hash (see
+    /// [`Self::try_payload_hash`]), or, for a transaction without EIP-8141 hashes,
+    /// which static validation rejects, the Keccak-256 hash of its typed encoding
+    /// (see [`Transaction::payload_hash`]).
+    pub fn payload_hash(&self, crypto: &dyn Crypto) -> H256 {
+        self.try_payload_hash().unwrap_or_else(|_| {
+            let mut typed = vec![TxType::Frame as u8];
+            self.encode(&mut typed);
+            H256(crypto.keccak256(&typed))
+        })
+    }
+
+    /// Whether the transaction has EIP-8141 tree hashes: every proof frame opens
+    /// with a well-formed claim and has a proof shorter than `2**32` bytes, and
+    /// both fee fields are below `2**128`, the bound of their SSZ `uint128`. It
+    /// checks without hashing. Decoding rejects a malformed claim and static
+    /// validation both, so no valid transaction lacks the hashes.
+    pub fn check_hashable(&self) -> Result<(), FrameHashError> {
+        self.check_claims()?;
+        let fee_bound = U256::from(u128::MAX);
+        if self.max_fee > fee_bound {
+            return Err(FrameHashError::MaxFeeTooLarge);
+        }
+        if self.max_priority_fee_per_gas > fee_bound {
+            return Err(FrameHashError::MaxPriorityFeeTooLarge);
+        }
+        Ok(())
+    }
+
+    /// Whether every proof frame opens with a well-formed claim and has a proof
+    /// shorter than `2**32` bytes. Decoding rejects a transaction where one does
+    /// not.
     pub fn check_claims(&self) -> Result<(), ProofClaimError> {
         for frame in self.frames.iter().filter(|frame| frame.is_proof()) {
             frame.proof_parts()?;
@@ -4288,11 +4357,9 @@ impl FrameTransaction {
     /// Replace the proof of the proof frame at `frame_index`, keeping its claim.
     /// A proof of the same length keeps the signature hash and the transaction
     /// hash and changes the payload hash; one of another length changes all
-    /// three. A frame that sets `ELIDED_FLAG`, which no valid transaction does,
-    /// is hashed as it is, so replacing its data changes both hashes. The cached
-    /// hash and canonical encoding are dropped either way. Fails, changing
-    /// nothing, unless that frame is a proof frame with a well-formed claim and
-    /// the new proof is shorter than `2**32` bytes.
+    /// three. The cached hash and canonical encoding are dropped either way.
+    /// Fails, changing nothing, unless that frame is a proof frame with a
+    /// well-formed claim and the new proof is shorter than `2**32` bytes.
     pub fn replace_proof(
         &mut self,
         frame_index: usize,
@@ -4303,7 +4370,7 @@ impl FrameTransaction {
             .get_mut(frame_index)
             .filter(|frame| frame.is_proof())
             .ok_or(ProofClaimError::NotAProofFrame)?;
-        elided_proof_length(proof.len())?;
+        committed_proof_length(proof.len())?;
         let data = [frame.proof_parts()?.claim, proof].concat();
         frame.data = Bytes::from(data);
         self.inner_hash = OnceCell::new();
@@ -4326,13 +4393,8 @@ impl FrameTransaction {
             .fold(0u64, |acc, f| acc.saturating_add(f.gas_limit))
     }
 
-    /// The resolved target of `frame`: its explicit target, or the sender.
-    pub fn resolved_target(&self, frame: &Frame) -> Address {
-        frame.target.unwrap_or(self.sender)
-    }
-
     /// EIP-8141 `HASCLAIM` after the query's own resolution: whether some proof
-    /// frame whose resolved target, left-padded to 32 bytes, equals `verifier`
+    /// frame whose target, left-padded to 32 bytes, equals `verifier`
     /// proves `resolved_claim`, its own claim resolved against `sig_hash` byte for
     /// byte. The verifier is compared as a whole word, so one with any of its
     /// upper 12 bytes set matches nothing. The result depends only on the set of
@@ -4344,15 +4406,15 @@ impl FrameTransaction {
         resolved_claim: &[u8],
     ) -> bool {
         self.frames.iter().filter(|f| f.is_proof()).any(|frame| {
-            H256::from(self.resolved_target(frame)) == verifier
+            H256::from(frame.target) == verifier
                 && frame
                     .proof_parts()
                     .is_ok_and(|parts| *parts.resolve(sig_hash) == *resolved_claim)
         })
     }
 
-    /// EIP-8141 `proves_key`: whether a proof frame whose resolved target is
-    /// `verifier` proves `key` over the signature hash, that is, the claim
+    /// EIP-8141 `proves_key`: whether a proof frame whose target is `verifier`
+    /// proves `key` over the signature hash, that is, the claim
     /// `[len(key), m] || key || sig_hash_40[:m]` for `m` of 32 or 40. The verifier
     /// decides which of the two lengths it accepts.
     pub fn proves_key(&self, sig_hash: &SigHash40, verifier: Address, key: &[u8]) -> bool {
@@ -4368,7 +4430,7 @@ impl FrameTransaction {
             .collect();
         self.frames
             .iter()
-            .filter(|f| f.is_proof() && self.resolved_target(f) == verifier)
+            .filter(|f| f.is_proof() && f.target == verifier)
             .any(|frame| {
                 frame.proof_parts().is_ok_and(|parts| {
                     let resolved = parts.resolve(sig_hash);
@@ -4379,7 +4441,7 @@ impl FrameTransaction {
 
     /// Iterate the data priced by its content: each frame's `data`, except that a
     /// proof frame contributes only its claim. Its proof is priced by length alone
-    /// (see [`Self::elided_proof_len`]). The RLP framing and the remaining scalar
+    /// (see [`Self::proof_bytes`]). The RLP framing and the remaining scalar
     /// fields are not included. A proof frame without a well-formed claim, which
     /// static validation rejects, is priced as plain data.
     fn data_fields(&self) -> impl Iterator<Item = &[u8]> {
@@ -4396,7 +4458,7 @@ impl FrameTransaction {
     /// signature hash commits only to their length, so the intrinsic cost prices
     /// them as if all non-zero: the payer's charge then depends only on what the
     /// signature hash covers.
-    fn elided_proof_len(&self) -> u64 {
+    fn proof_bytes(&self) -> u64 {
         self.frames
             .iter()
             .filter(|f| f.is_proof())
@@ -4414,7 +4476,7 @@ impl FrameTransaction {
             .fold(0u64, |acc, byte| {
                 acc.saturating_add(if *byte == 0 { 4 } else { 16 })
             })
-            .saturating_add(self.elided_proof_len().saturating_mul(16))
+            .saturating_add(self.proof_bytes().saturating_mul(16))
     }
 
     /// The length of every frame's RLP encoding as the transaction payload carries
@@ -4436,15 +4498,12 @@ impl FrameTransaction {
             .saturating_add(self.value_transfer_gas())
     }
 
-    /// EIP-2780's `TX_VALUE_COST` per frame that moves value to an explicit target
-    /// other than `tx.sender`.
-    ///
-    /// A frame with no explicit target resolves to the sender, and a frame paying the
-    /// sender moves nothing between accounts, so neither is a transfer to charge for.
+    /// EIP-2780's `TX_VALUE_COST` per frame that moves value to a target other than
+    /// `tx.sender`. A frame paying the sender moves nothing between accounts, so it
+    /// is not a transfer to charge for.
     pub fn value_transfer_gas(&self) -> u64 {
         self.frames.iter().fold(0u64, |acc, frame| {
-            let moves_value =
-                !frame.value.is_zero() && frame.target.is_some_and(|target| target != self.sender);
+            let moves_value = !frame.value.is_zero() && frame.target != self.sender;
             if moves_value {
                 acc.saturating_add(TX_VALUE_COST)
             } else {
@@ -4655,8 +4714,8 @@ impl FrameTransaction {
                 ));
             }
             // A proof frame sets no flags; every other frame may set the approval
-            // scope and the atomic batch flag. Bits 3-7, `ELIDED_FLAG` among them,
-            // are valid with no mode.
+            // scope and the atomic batch flag. Bits 3-7 are reserved, valid with no
+            // mode.
             let valid_flags = if frame.is_proof() {
                 0
             } else {
@@ -4699,12 +4758,10 @@ impl FrameTransaction {
                 }
             }
             // Approval of execution is only allowed when the frame's target is
-            // empty or `tx.sender`.
-            if frame.flags & APPROVE_EXECUTION != 0
-                && frame.target.is_some_and(|target| target != self.sender)
-            {
+            // `tx.sender`.
+            if frame.flags & APPROVE_EXECUTION != 0 && frame.target != self.sender {
                 return Err(format!(
-                    "Frame {i}: APPROVE_EXECUTION requires an empty target or tx.sender"
+                    "Frame {i}: APPROVE_EXECUTION requires the target to be tx.sender"
                 ));
             }
             // The atomic batch flag is only valid on a non-VERIFY frame, requires a
@@ -4775,7 +4832,7 @@ impl FrameTransaction {
     /// Structural Rules): zero or more proof frames, each targeting a protocol
     /// verifier explicitly, then optionally one expiry verifier frame, then one
     /// `VERIFY` frame with `flags == APPROVE_EXECUTION_AND_PAYMENT` whose target is
-    /// `tx.sender`, explicitly or through a null target. No `VERIFY` frame may
+    /// `tx.sender`. No `VERIFY` frame may
     /// follow it, and the prefix, its proof and expiry frames included, declares at
     /// most `MAX_VERIFY_GAS` of execution gas and `MAX_VERIFY_STATE_GAS` of state
     /// gas between its frames. The sender's `VERIFY` frame is the only one that can
@@ -4786,10 +4843,9 @@ impl FrameTransaction {
     /// proof frame here already leads the frame list.
     pub fn validation_prefix(&self) -> Result<ValidationPrefix, FrameValidationError> {
         let mut index = 0;
-        // Proof frames, each at an explicit protocol verifier: a null target
-        // resolves to the sender, which is no protocol verifier.
+        // Proof frames, each at a protocol verifier.
         while let Some(frame) = self.frames.get(index).filter(|frame| frame.is_proof()) {
-            if !frame.target.as_ref().is_some_and(is_protocol_verifier) {
+            if !is_protocol_verifier(&frame.target) {
                 return Err(FrameValidationError::ProofFrameNotProtocolVerifier {
                     frame_index: index,
                 });
@@ -4819,7 +4875,7 @@ impl FrameTransaction {
                 flags: frame.flags,
             });
         }
-        if frame.target.is_some_and(|target| target != self.sender) {
+        if frame.target != self.sender {
             return Err(FrameValidationError::VerifyTargetNotSender { frame_index: index });
         }
         let verify_index = index;
@@ -5170,7 +5226,7 @@ mod canonic_encoding {
                 }
                 // EIP-8141 §Networking: a frame transaction is tracked by its
                 // payload hash, computed from the transaction itself, never from
-                // its blob sidecar wrapper.
+                // its blob sidecar wrapper (see `Transaction::payload_hash`).
                 P2PTransaction::FrameTransaction(t) => t.payload_hash(&NativeCrypto),
                 P2PTransaction::FrameTransactionWithBlobs(t) => t.tx.payload_hash(&NativeCrypto),
             }
@@ -5310,7 +5366,8 @@ mod serde_impl {
         pub mode: u64,
         #[serde(with = "crate::serde_utils::u64::hex_str")]
         pub flags: u64,
-        pub target: Option<Address>,
+        /// The frame's 20-byte target, which every frame names.
+        pub target: Address,
         #[serde(with = "crate::serde_utils::u64::hex_str")]
         pub execution_gas: u64,
         #[serde(default, with = "crate::serde_utils::u64::hex_str")]
@@ -6828,7 +6885,8 @@ mod tests {
         body.transactions.push(Transaction::LegacyTransaction(tx));
         let expected_root =
             hex!("8151d548273f6683169524b66ca9fe338b9ce42bc3540046c828fd939ae23bcb");
-        let result = compute_transactions_root(&body.transactions, &ethrex_crypto::NativeCrypto);
+        let result =
+            compute_transactions_root(&body.transactions, &ethrex_crypto::NativeCrypto).unwrap();
 
         assert_eq!(result, expected_root.into());
     }
@@ -6879,7 +6937,7 @@ mod tests {
         let logs = vec![];
         let receipt = Receipt::new(tx_type, succeeded, cumulative_gas_used, logs);
 
-        let result = compute_receipts_root(&[receipt], &ethrex_crypto::NativeCrypto);
+        let result = compute_receipts_root(&[receipt], &ethrex_crypto::NativeCrypto).unwrap();
         let expected_root =
             hex!("056b23fbba480696b65fe5a59b8f2148a1299103c4f57df839233af2cf4ca2d2");
         assert_eq!(result, expected_root.into());
@@ -7480,7 +7538,7 @@ mod tests {
                 Frame {
                     mode: FrameMode::Verify as u8,
                     flags: 0x03, // APPROVE_PAYMENT_AND_EXECUTION
-                    target: Some(Address::from_low_u64_be(0xABCD)),
+                    target: Address::from_low_u64_be(0xABCD),
                     gas_limit: 100_000,
                     state_gas_limit: 0,
                     value: U256::zero(),
@@ -7489,7 +7547,7 @@ mod tests {
                 Frame {
                     mode: FrameMode::Sender as u8,
                     flags: 0x00,
-                    target: Some(Address::from_low_u64_be(0x1234)),
+                    target: Address::from_low_u64_be(0x1234),
                     gas_limit: 200_000,
                     state_gas_limit: 0,
                     value: U256::zero(),
@@ -7514,7 +7572,7 @@ mod tests {
             Frame {
                 mode: FrameMode::Default as u8,
                 flags: 0x04, // atomic batch
-                target: Some(Address::from_low_u64_be(0xB0B)),
+                target: Address::from_low_u64_be(0xB0B),
                 gas_limit: 21_000,
                 state_gas_limit: 0,
                 value: U256::zero(),
@@ -7523,7 +7581,7 @@ mod tests {
             Frame {
                 mode: FrameMode::Sender as u8,
                 flags: 0x04, // atomic batch
-                target: Some(Address::from_low_u64_be(0xB0B)),
+                target: Address::from_low_u64_be(0xB0B),
                 gas_limit: 21_000,
                 state_gas_limit: 0,
                 value: U256::zero(),
@@ -7532,7 +7590,7 @@ mod tests {
             Frame {
                 mode: FrameMode::Sender as u8,
                 flags: 0x00, // terminator: no flag
-                target: Some(Address::from_low_u64_be(0xCAFE)),
+                target: Address::from_low_u64_be(0xCAFE),
                 gas_limit: 21_000,
                 state_gas_limit: 0,
                 value: U256::zero(),
@@ -7548,7 +7606,7 @@ mod tests {
         tx.frames = vec![Frame {
             mode: FrameMode::Sender as u8,
             flags: 0x04,
-            target: Some(Address::from_low_u64_be(0xCAFE)),
+            target: Address::from_low_u64_be(0xCAFE),
             gas_limit: 21_000,
             state_gas_limit: 0,
             value: U256::zero(),
@@ -7563,7 +7621,7 @@ mod tests {
         let frame = Frame {
             mode: FrameMode::Verify as u8,
             flags: 0x03,
-            target: Some(Address::from_low_u64_be(0x1234)),
+            target: Address::from_low_u64_be(0x1234),
             gas_limit: 50_000,
             state_gas_limit: 0,
             value: U256::zero(),
@@ -7574,20 +7632,57 @@ mod tests {
         assert_eq!(frame, decoded);
     }
 
+    /// Every frame names a 20-byte target: the empty byte string that once stood
+    /// for the sender does not decode, nor does a target of any other length, and a
+    /// frame whose target is the sender carries its address.
     #[test]
-    fn test_frame_null_target_rlp_roundtrip() {
+    fn a_frame_target_decodes_only_as_twenty_bytes() {
         let frame = Frame {
             mode: FrameMode::Default as u8,
             flags: 0x00,
-            target: None,
+            target: Address::from_low_u64_be(0x1234),
             gas_limit: 10_000,
             state_gas_limit: 0,
             value: U256::zero(),
             data: Bytes::from_static(b"deploy"),
         };
         let encoded = frame.encode_to_vec();
-        let decoded = Frame::decode(&encoded).unwrap();
-        assert_eq!(frame, decoded);
+        assert_eq!(Frame::decode(&encoded).unwrap(), frame);
+        // `[mode, flags, target, [execution, state], value, data]` with the target
+        // replaced by `target_rlp`.
+        let with_target = |target_rlp: &[u8]| {
+            let mut buf = Vec::new();
+            Encoder::new(&mut buf)
+                .encode_field(&0u64)
+                .encode_field(&0u64)
+                .encode_raw(target_rlp)
+                .encode_field(&(10_000u64, 0u64))
+                .encode_field(&U256::zero())
+                .encode_field(&Bytes::from_static(b"deploy"))
+                .finish();
+            buf
+        };
+        let mut twenty = vec![0x94];
+        twenty.extend_from_slice(frame.target.as_bytes());
+        assert_eq!(with_target(&twenty), encoded);
+        assert!(Frame::decode(&with_target(&[0x80])).is_err());
+        let mut nineteen = vec![0x93];
+        nineteen.extend_from_slice(&frame.target.as_bytes()[1..]);
+        assert!(Frame::decode(&with_target(&nineteen)).is_err());
+        let mut twenty_one = vec![0x95, 0x00];
+        twenty_one.extend_from_slice(frame.target.as_bytes());
+        assert!(Frame::decode(&with_target(&twenty_one)).is_err());
+        // The empty target does not decode inside a transaction either.
+        let tx = make_test_frame_tx();
+        let raw = tx.encode_to_vec();
+        let target_at = raw
+            .windows(21)
+            .position(|window| window == [&[0x94u8][..], tx.sender.as_bytes()].concat())
+            .unwrap();
+        let mut with_empty = raw[..target_at].to_vec();
+        with_empty.push(0x80);
+        with_empty.extend_from_slice(&raw[target_at + 21..]);
+        assert!(FrameTransaction::decode(&with_empty).is_err());
     }
 
     #[test]
@@ -7597,7 +7692,7 @@ mod tests {
             let frame = Frame {
                 mode: mode_val,
                 flags: if mode_val == 1 { 0x03 } else { 0x00 },
-                target: Some(Address::from_low_u64_be(0x1234)),
+                target: Address::from_low_u64_be(0x1234),
                 gas_limit: 50_000,
                 state_gas_limit: 0,
                 value: U256::zero(),
@@ -7611,7 +7706,7 @@ mod tests {
         let frame = Frame {
             mode: 2,            // SENDER
             flags: 0x01 | 0x04, // scope=1 + atomic_batch
-            target: Some(Address::from_low_u64_be(0x1234)),
+            target: Address::from_low_u64_be(0x1234),
             gas_limit: 50_000,
             state_gas_limit: 0,
             value: U256::zero(),
@@ -7630,7 +7725,7 @@ mod tests {
         let frame = Frame {
             mode: FrameMode::Sender as u8,
             flags: 0x00,
-            target: Some(Address::from_low_u64_be(0xCAFE)),
+            target: Address::from_low_u64_be(0xCAFE),
             gas_limit: 100_000,
             state_gas_limit: 0,
             value: U256::from(1_000_000_000_000_000u64), // 0.001 ETH
@@ -7766,7 +7861,7 @@ mod tests {
             .map(|gl| Frame {
                 mode: FrameMode::Sender as u8,
                 flags: 0x00,
-                target: Some(Address::from_low_u64_be(0x1234)),
+                target: Address::from_low_u64_be(0x1234),
                 gas_limit: gl,
                 state_gas_limit: 0,
                 value: U256::zero(),
@@ -7798,18 +7893,14 @@ mod tests {
     }
 
     /// Set the state budget of the last frame of `tx` so that `max_gas` is
-    /// `TX_MAX_TOTAL_GAS_LIMIT + excess`. The budget's encoding is four bytes long
-    /// both before and after, so the calldata floor, which prices the encoded frame,
-    /// is the one the budget was computed against.
+    /// `TX_MAX_TOTAL_GAS_LIMIT + excess`. The calldata floor counts a budget at the
+    /// size of its type, whatever its value, so it is the one the budget was
+    /// computed against.
     fn fill_state_budget_to_the_total_cap(tx: &mut FrameTransaction, excess: u64) {
         let last = tx.frames.len() - 1;
-        tx.frames[last].state_gas_limit = u64::from(u32::MAX);
+        tx.frames[last].state_gas_limit = 0;
         let others: u64 = tx.frames[..last].iter().map(|f| f.state_gas_limit).sum();
         let budget = FRAME_TX_MAX_TOTAL_GAS_LIMIT - tx.execution_reservation() - others + excess;
-        assert!(
-            budget >= 1 << 24 && budget <= u64::from(u32::MAX),
-            "a four-byte budget"
-        );
         tx.frames[last].state_gas_limit = budget;
     }
 
@@ -7841,7 +7932,7 @@ mod tests {
         let data_frame = |state_gas_limit: u64| Frame {
             mode: FrameMode::Sender as u8,
             flags: 0,
-            target: Some(Address::from_low_u64_be(0x1234)),
+            target: Address::from_low_u64_be(0x1234),
             gas_limit: 0,
             state_gas_limit,
             value: U256::zero(),
@@ -8017,7 +8108,7 @@ mod tests {
         let tx = frame_tx_with(vec![Frame {
             mode: FrameMode::Verify as u8,
             flags: 0,
-            target: Some(frame_tx_expiry_verifier()),
+            target: frame_tx_expiry_verifier(),
             gas_limit: 100_000,
             state_gas_limit: 1,
             value: U256::zero(),
@@ -8033,7 +8124,7 @@ mod tests {
         let ok = frame_tx_with(vec![Frame {
             mode: FrameMode::Verify as u8,
             flags: 0,
-            target: Some(frame_tx_expiry_verifier()),
+            target: frame_tx_expiry_verifier(),
             gas_limit: 100_000,
             state_gas_limit: 0,
             value: U256::zero(),
@@ -8049,7 +8140,7 @@ mod tests {
         let cross = frame_tx_with(vec![Frame {
             mode: FrameMode::Default as u8,
             flags: 0,
-            target: None,
+            target: Address::from_low_u64_be(0xABCD),
             gas_limit: 100_000,
             state_gas_limit: FRAME_TX_MAX_TOTAL_GAS_LIMIT - 50_000,
             value: U256::zero(),
@@ -8075,7 +8166,7 @@ mod tests {
             frames: vec![Frame {
                 mode: FrameMode::Verify as u8,
                 flags: 0x01,
-                target: None,
+                target: Address::from_low_u64_be(0xABCD),
                 gas_limit: 50_000,
                 state_gas_limit: 0,
                 value: U256::from(1u64),
@@ -8098,7 +8189,7 @@ mod tests {
             frames: vec![Frame {
                 mode: FrameMode::Default as u8,
                 flags: 0x00,
-                target: Some(Address::from_low_u64_be(0x1234)),
+                target: Address::from_low_u64_be(0x1234),
                 gas_limit: 50_000,
                 state_gas_limit: 0,
                 value: U256::from(1u64),
@@ -8117,7 +8208,7 @@ mod tests {
             frames: vec![Frame {
                 mode: FrameMode::Sender as u8,
                 flags: 0x00,
-                target: Some(Address::from_low_u64_be(0x1234)),
+                target: Address::from_low_u64_be(0x1234),
                 gas_limit: 50_000,
                 state_gas_limit: 0,
                 value: U256::from(1u64),
@@ -8189,7 +8280,7 @@ mod tests {
         Frame {
             mode: FrameMode::Verify as u8,
             flags: 0x00,
-            target: Some(frame_tx_expiry_verifier()),
+            target: frame_tx_expiry_verifier(),
             gas_limit: 30_000,
             state_gas_limit: 0,
             value: U256::zero(),
@@ -8285,7 +8376,7 @@ mod tests {
         Frame {
             mode: FrameMode::Proof as u8,
             flags: 0,
-            target: Some(FRAME_TX_SECP256K1_VERIFIER),
+            target: FRAME_TX_SECP256K1_VERIFIER,
             gas_limit: 3_100,
             state_gas_limit: 0,
             value: U256::zero(),
@@ -8512,10 +8603,10 @@ mod tests {
             data_length: 2,
         };
         assert_eq!(in_memory.check_claims(), Err(error));
-        assert_eq!(in_memory.compute_sig_hash_40().err(), Some(error));
-        assert_eq!(in_memory.compute_tx_hash(), Err(error));
+        assert_eq!(in_memory.compute_sig_hash_40().err(), Some(error.into()));
+        assert_eq!(in_memory.compute_tx_hash(), Err(error.into()));
         let as_tx = Transaction::FrameTransaction(in_memory);
-        assert_eq!(as_tx.try_hash(&NativeCrypto), Err(error));
+        assert_eq!(as_tx.try_hash(&NativeCrypto), Err(error.into()));
         let fallback = as_tx.hash(&NativeCrypto);
         assert_eq!(fallback, keccak(as_tx.encode_canonical_to_vec()));
         assert_ne!(fallback, tx.compute_tx_hash().unwrap());
@@ -8554,7 +8645,13 @@ mod tests {
         let mut fresh = Vec::new();
         as_tx.encode_canonical(&mut fresh);
         assert_eq!(as_tx.encode_canonical_to_vec(), fresh);
-        assert_eq!(as_tx.payload_hash(&NativeCrypto), keccak(&fresh));
+        let Transaction::FrameTransaction(tx) = &as_tx else {
+            unreachable!("a frame transaction")
+        };
+        assert_eq!(
+            as_tx.payload_hash(&NativeCrypto).as_bytes(),
+            &tx.tx_ssz_root().unwrap()[..32]
+        );
 
         // A proof of another length changes the signature hash, and so the
         // transaction hash.
@@ -8611,7 +8708,7 @@ mod tests {
         let as_tx = Transaction::FrameTransaction(tx);
         let encoding = fresh_encoding(&as_tx);
         assert_eq!(as_tx.hash(&NativeCrypto), keccak(&encoding));
-        assert_eq!(as_tx.try_hash(&NativeCrypto), Err(error));
+        assert_eq!(as_tx.try_hash(&NativeCrypto), Err(error.into()));
         assert_eq!(as_tx.encode_canonical_to_vec(), encoding);
         assert!(as_tx.with_canonical_bytes(|bytes| bytes == encoding.as_slice()));
         let Transaction::FrameTransaction(tx) = &as_tx else {
@@ -8639,7 +8736,7 @@ mod tests {
         tx.frames[0].data = malformed_claim;
         let encoding = fresh_encoding(&as_tx);
         assert_ne!(encoding, valid_encoding);
-        assert_eq!(as_tx.try_hash(&NativeCrypto), Err(error));
+        assert_eq!(as_tx.try_hash(&NativeCrypto), Err(error.into()));
         assert_eq!(as_tx.hash(&NativeCrypto), keccak(&encoding));
         assert_ne!(as_tx.hash(&NativeCrypto), hash);
         assert_eq!(as_tx.encode_canonical_to_vec(), encoding);
@@ -8790,7 +8887,7 @@ mod tests {
     }
 
     #[test]
-    fn the_payload_hash_binds_the_proofs_the_transaction_hash_elides() {
+    fn the_payload_hash_binds_the_proofs_the_transaction_hash_omits() {
         // Two transactions that differ only in a same-length proof share their
         // signature hash and their transaction hash, which is the signature hash,
         // but not their payload hash.
@@ -8799,38 +8896,64 @@ mod tests {
         set_proof(&mut a, &[1u8; 65]);
         set_proof(&mut b, &[2u8; 65]);
         assert_eq!(a.compute_sig_hash(), b.compute_sig_hash());
+        assert_eq!(a.compute_sig_hash_40(), b.compute_sig_hash_40());
         assert_eq!(a.compute_tx_hash(), b.compute_tx_hash());
         assert_eq!(a.compute_tx_hash(), a.compute_sig_hash());
-        assert_ne!(a.payload_hash(&NativeCrypto), b.payload_hash(&NativeCrypto));
-        // The transaction hash is not the hash of the encoding; the payload hash is.
+        assert_ne!(a.try_payload_hash(), b.try_payload_hash());
+        assert_ne!(a.tx_ssz_root(), b.tx_ssz_root());
+        // The payload hash is the first 32 bytes of the transaction's SSZ root, and
+        // neither hash is a Keccak-256 hash of the encoding.
         let tx = Transaction::FrameTransaction(a.clone());
-        assert_eq!(tx.hash(&NativeCrypto), a.compute_tx_hash().unwrap());
-        assert_ne!(tx.hash(&NativeCrypto), keccak(tx.encode_canonical_to_vec()));
+        let root = a.tx_ssz_root().unwrap();
+        assert_eq!(a.try_payload_hash().unwrap().as_bytes(), &root[..32]);
         assert_eq!(
             tx.payload_hash(&NativeCrypto),
-            keccak(tx.encode_canonical_to_vec())
+            a.try_payload_hash().unwrap()
         );
+        assert_eq!(tx.try_payload_hash(&NativeCrypto), a.try_payload_hash());
+        assert_eq!(tx.hash(&NativeCrypto), a.compute_tx_hash().unwrap());
+        let keccak_of_encoding = keccak(tx.encode_canonical_to_vec());
+        assert_ne!(tx.hash(&NativeCrypto), keccak_of_encoding);
+        assert_ne!(tx.payload_hash(&NativeCrypto), keccak_of_encoding);
         // A proof of another length is another transaction.
         set_proof(&mut b, &[2u8; 66]);
         assert_ne!(a.compute_tx_hash(), b.compute_tx_hash());
     }
 
     #[test]
-    fn the_transaction_trie_holds_the_payload_proofs_included() {
-        // Variants that share their transaction hash are different trie leaves: the
-        // trie stores the type byte and the full payload, proofs included.
+    fn the_transaction_trie_holds_the_type_byte_and_the_ssz_root() {
+        // Variants that share their transaction hash are different trie values:
+        // the trie holds `FRAME_TX_TYPE || hash_tree_root(ssz_transaction(tx))`,
+        // which commits to the proofs, in place of the typed encoding.
         let a = make_test_frame_tx_with_proof();
         let mut b = a.clone();
         set_proof(&mut b, &[2u8; 65]);
         assert_eq!(a.compute_tx_hash(), b.compute_tx_hash());
         let root = |tx: &FrameTransaction| {
             compute_transactions_root(&[Transaction::FrameTransaction(tx.clone())], &NativeCrypto)
+                .unwrap()
         };
         assert_ne!(root(&a), root(&b));
-        let mut leaf = Vec::new();
-        Transaction::FrameTransaction(a.clone()).encode_canonical(&mut leaf);
-        assert_eq!(leaf[0], TxType::Frame as u8);
-        assert_eq!(&leaf[1..], a.encode_to_vec().as_slice());
+        let value = a.trie_value().unwrap();
+        assert_eq!(value.len(), 41);
+        assert_eq!(value[0], TxType::Frame as u8);
+        assert_eq!(&value[1..], a.tx_ssz_root().unwrap().as_slice());
+        let as_tx = Transaction::FrameTransaction(a.clone());
+        let mut encoded = Vec::new();
+        assert_eq!(as_tx.encode_trie_value_into(&mut encoded), Ok(()));
+        assert_eq!(encoded, value.to_vec());
+        assert_eq!(
+            root(&a),
+            ethrex_trie::Trie::compute_hash_from_unsorted_iter(
+                [(0usize.encode_to_vec(), value.to_vec())].into_iter(),
+                &NativeCrypto,
+            )
+        );
+        // The wire encoding is unchanged: the type byte and the RLP payload.
+        let mut canonical = Vec::new();
+        as_tx.encode_canonical(&mut canonical);
+        assert_eq!(canonical[0], TxType::Frame as u8);
+        assert_eq!(&canonical[1..], a.encode_to_vec().as_slice());
     }
 
     #[test]
@@ -8869,11 +8992,11 @@ mod tests {
             make_test_frame_tx().content_bytes() + frame_len
         );
         // The floor prices the 65-byte proof of the secp256k1 verifier at
-        // PROOF_FLOOR_GAS_PER_BYTE and every other byte of the frame, the claim
-        // included, at FLOOR_GAS_PER_BYTE.
+        // PROOF_FLOOR_GAS_PER_BYTE, and the frame's other fields, at 70 bytes, and
+        // its 66-byte claim at FLOOR_GAS_PER_BYTE.
         assert_eq!(
             ones.calldata_floor_total(),
-            make_test_frame_tx().calldata_floor_total() + (frame_len - 65) * 64 + 65 * 48
+            make_test_frame_tx().calldata_floor_total() + (70 + 66) * 64 + 65 * 48
         );
         assert_eq!(zeros.calldata_floor_total(), ones.calldata_floor_total());
     }
@@ -8896,7 +9019,7 @@ mod tests {
     /// VERIFY frame's execution limits adding up to exactly `MAX_VERIFY_GAS`.
     fn self_paying_frame_tx() -> FrameTransaction {
         let mut tx = make_test_frame_tx_with_proof();
-        tx.frames[1].target = None;
+        tx.frames[1].target = tx.sender;
         tx.frames[1].gas_limit = FRAME_TX_MAX_VERIFY_GAS - tx.frames[0].gas_limit;
         tx
     }
@@ -8911,10 +9034,6 @@ mod tests {
                 expiry_index: None,
             })
         );
-        // An explicit target equal to the sender is as good as a null one.
-        let mut explicit = tx.clone();
-        explicit.frames[1].target = Some(explicit.sender);
-        assert!(explicit.validation_prefix().is_ok());
         // The proof frame's limit counts toward MAX_VERIFY_GAS.
         let mut over = tx.clone();
         over.frames[1].gas_limit += 1;
@@ -8980,21 +9099,21 @@ mod tests {
             mutate(&mut tx);
             tx.validation_prefix().unwrap_err()
         };
-        // A proof frame with a null target resolves to the sender, a contract
-        // verifier, as does one at any other contract.
+        // A proof frame at the sender is at a contract verifier, as is one at any
+        // other contract.
         assert_eq!(
-            rejected(&|tx| tx.frames[0].target = None),
+            rejected(&|tx| tx.frames[0].target = tx.sender),
             FrameValidationError::ProofFrameNotProtocolVerifier { frame_index: 0 }
         );
         assert_eq!(
-            rejected(&|tx| tx.frames[0].target = Some(Address::from_low_u64_be(0x81a2))),
+            rejected(&|tx| tx.frames[0].target = Address::from_low_u64_be(0x81a2)),
             FrameValidationError::ProofFrameNotProtocolVerifier { frame_index: 0 }
         );
         // A deploy frame, or any frame other than the sender's VERIFY frame.
         let deploy = Frame {
             mode: FrameMode::Default as u8,
             flags: 0,
-            target: Some(Address::from_low_u64_be(0xDE)),
+            target: Address::from_low_u64_be(0xDE),
             gas_limit: 0,
             state_gas_limit: 0,
             value: U256::zero(),
@@ -9022,7 +9141,7 @@ mod tests {
         assert_eq!(
             rejected(&|tx| {
                 tx.frames[1].flags = APPROVE_PAYMENT;
-                tx.frames[1].target = Some(Address::from_low_u64_be(0x5B));
+                tx.frames[1].target = Address::from_low_u64_be(0x5B);
             }),
             FrameValidationError::VerifyFlagsNotExecutionAndPayment {
                 frame_index: 1,
@@ -9032,7 +9151,7 @@ mod tests {
         // A VERIFY frame at a sponsor allowed to approve both scopes is not the
         // sender's (static validity does not reach it through APPROVE_EXECUTION).
         let mut sponsor = tx.clone();
-        sponsor.frames[1].target = Some(Address::from_low_u64_be(0x5B));
+        sponsor.frames[1].target = Address::from_low_u64_be(0x5B);
         assert_eq!(
             sponsor.validation_prefix(),
             Err(FrameValidationError::VerifyTargetNotSender { frame_index: 1 })
@@ -9061,17 +9180,16 @@ mod tests {
 
     /// The EIP-8141 transaction hash vectors (`assets/eip-8141/transaction-hash-vectors.json`
     /// of the EIP): the full typed transaction, the signing preimage, both signature
-    /// hashes, the transaction hash, the payload hash, the elided data of every proof
-    /// frame and the resolved claims where given. Two of them are not valid
-    /// transactions (see [`INVALID_TRANSACTION_HASH_VECTORS`]).
+    /// hashes, the transaction hash, the payload hash, the root of each proof, of
+    /// `proofs` and of the transaction, and the resolved claims where given.
     pub(crate) const TRANSACTION_HASH_VECTORS: &str =
         include_str!("testdata/eip8141_transaction_hash_vectors.json");
 
-    /// The vectors that are not valid transactions, each with the fields it lacks:
-    /// `mixed-stripped`, `mixed` with its first proof frame already elided, has no
-    /// payload hash, and `elided-flag-set`, `mixed` with `ELIDED_FLAG` set on a
-    /// complete proof frame, has only its payload hash.
-    const INVALID_TRANSACTION_HASH_VECTORS: [&str; 2] = ["mixed-stripped", "elided-flag-set"];
+    /// The EIP-8250 transaction hash vectors (`assets/eip-8250/transaction-hash-vectors.json`):
+    /// the same fields over frame transactions that carry nonce keys, which EIP-8141
+    /// reserves and static validation refuses, but which the payload root covers.
+    const EIP8250_TRANSACTION_HASH_VECTORS: &str =
+        include_str!("testdata/eip8250_transaction_hash_vectors.json");
 
     fn vector_bytes(vector: &serde_json::Value, field: &str) -> Vec<u8> {
         let text = vector[field].as_str().unwrap_or_else(|| panic!("{field}"));
@@ -9093,16 +9211,124 @@ mod tests {
         tx
     }
 
+    fn vector_names(vectors: &[serde_json::Value]) -> Vec<&str> {
+        vectors
+            .iter()
+            .map(|vector| vector["name"].as_str().unwrap())
+            .collect()
+    }
+
+    /// Checks every hash and root a transaction hash vector gives against the
+    /// transaction it decodes to, and returns that transaction.
+    fn check_transaction_hash_vector(vector: &serde_json::Value) -> FrameTransaction {
+        let name = vector["name"].as_str().unwrap();
+        let raw = vector_bytes(vector, "rawTransaction");
+        let tx = decode_vector(vector);
+        // The typed encoding, which the network carries, round-trips byte for byte.
+        let as_tx = Transaction::FrameTransaction(tx.clone());
+        assert_eq!(as_tx.encode_canonical_to_vec(), raw, "{name}");
+
+        assert_eq!(
+            tx.signing_preimage().unwrap().to_vec(),
+            vector_bytes(vector, "signingPreimage"),
+            "{name}: signing preimage"
+        );
+        let wide = tx.compute_sig_hash_40().unwrap();
+        assert_eq!(
+            wide.as_bytes().to_vec(),
+            vector_bytes(vector, "wideSigHash"),
+            "{name}: wide signature hash"
+        );
+        let sig_hash = tx.compute_sig_hash().unwrap();
+        assert_eq!(
+            sig_hash.as_bytes().to_vec(),
+            vector_bytes(vector, "sigHash"),
+            "{name}: signature hash"
+        );
+        let tx_hash = tx.compute_tx_hash().unwrap();
+        assert_eq!(
+            tx_hash.as_bytes().to_vec(),
+            vector_bytes(vector, "txHash"),
+            "{name}: transaction hash"
+        );
+        assert_eq!(tx_hash, sig_hash, "{name}: the transaction hash");
+        assert_eq!(as_tx.hash(&NativeCrypto), tx_hash, "{name}: hash");
+        assert_eq!(as_tx.try_hash(&NativeCrypto), Ok(tx_hash), "{name}");
+
+        let payload_hash = vector_bytes(vector, "payloadHash");
+        assert_eq!(
+            tx.try_payload_hash().unwrap().as_bytes().to_vec(),
+            payload_hash,
+            "{name}: payload hash"
+        );
+        assert_eq!(
+            as_tx.payload_hash(&NativeCrypto).as_bytes().to_vec(),
+            payload_hash,
+            "{name}: payload hash of the transaction"
+        );
+        assert_ne!(
+            as_tx.payload_hash(&NativeCrypto),
+            keccak(&raw),
+            "{name}: the payload hash is no hash of the encoding"
+        );
+
+        if vector.get("txRoot").is_some() {
+            let tx_root = vector_bytes(vector, "txRoot");
+            assert_eq!(tx.tx_ssz_root().unwrap().to_vec(), tx_root, "{name}: root");
+            assert_eq!(&tx_root[..32], payload_hash.as_slice(), "{name}: prefix");
+            assert_eq!(
+                tx.trie_value().unwrap().to_vec(),
+                [&[TxType::Frame as u8][..], &tx_root].concat(),
+                "{name}: trie value"
+            );
+            assert_eq!(
+                frame_ssz::frame_tx_proofs_root(&tx).unwrap().to_vec(),
+                vector_bytes(vector, "proofsRoot"),
+                "{name}: proofs root"
+            );
+            let proof_roots: Vec<Vec<u8>> = vector["proofRoots"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|root| hex::decode(root.as_str().unwrap().trim_start_matches("0x")).unwrap())
+                .collect();
+            let computed: Vec<Vec<u8>> = frame_ssz::frame_tx_proof_roots(&tx)
+                .unwrap()
+                .iter()
+                .map(|root| root.to_vec())
+                .collect();
+            assert_eq!(computed, proof_roots, "{name}: proof roots");
+            assert_eq!(
+                proof_roots.len(),
+                tx.frames.iter().filter(|frame| frame.is_proof()).count(),
+                "{name}: one proof root per proof frame"
+            );
+        }
+
+        if let Some(claims) = vector.get("resolvedClaims") {
+            let expected: Vec<Vec<u8>> = claims
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|c| hex::decode(c.as_str().unwrap().trim_start_matches("0x")).unwrap())
+                .collect();
+            let resolved: Vec<Vec<u8>> = tx
+                .frames
+                .iter()
+                .filter(|f| f.is_proof())
+                .map(|f| f.proof_parts().unwrap().resolve(&wide).to_vec())
+                .collect();
+            assert_eq!(resolved, expected, "{name}: resolved claims");
+        }
+        tx
+    }
+
     #[test]
     fn eip8141_transaction_hash_vectors() {
         let vectors: Vec<serde_json::Value> =
             serde_json::from_str(TRANSACTION_HASH_VECTORS).unwrap();
-        let names: Vec<&str> = vectors
-            .iter()
-            .map(|vector| vector["name"].as_str().unwrap())
-            .collect();
         assert_eq!(
-            names,
+            vector_names(&vectors),
             [
                 "no-proofs",
                 "empty-proof",
@@ -9115,119 +9341,141 @@ mod tests {
                 "wide-40",
                 "literal-40",
                 "literal-41",
-                "mixed-stripped",
-                "elided-flag-set",
             ]
         );
         for vector in &vectors {
-            let name = vector["name"].as_str().unwrap();
-            let raw = vector_bytes(vector, "rawTransaction");
-            let tx = decode_vector(vector);
-            // The typed encoding round-trips byte for byte, and its hash is the
-            // payload hash.
-            let as_tx = Transaction::FrameTransaction(tx.clone());
-            assert_eq!(as_tx.encode_canonical_to_vec(), raw, "{name}");
-            assert_eq!(tx.payload_hash(&NativeCrypto), keccak(&raw), "{name}");
+            let tx = check_transaction_hash_vector(vector);
             assert_eq!(
-                as_tx.payload_hash(&NativeCrypto),
-                keccak(&raw),
-                "{name}: payload hash of the transaction"
+                tx.validate_static_constraints(),
+                Ok(()),
+                "{}: a valid transaction",
+                vector["name"]
             );
-            if name != "mixed-stripped" {
-                assert_eq!(
-                    tx.payload_hash(&NativeCrypto).as_bytes().to_vec(),
-                    vector_bytes(vector, "payloadHash"),
-                    "{name}: payload hash"
-                );
-            }
+        }
+    }
 
-            // Both invalid vectors set `ELIDED_FLAG`, which is valid with no mode.
-            let valid = !INVALID_TRANSACTION_HASH_VECTORS.contains(&name);
-            assert_eq!(
-                vector.get("validTransaction").and_then(|v| v.as_bool()),
-                (!valid).then_some(false),
-                "{name}: validity"
-            );
-            let static_validation = tx.validate_static_constraints();
-            if valid {
-                assert_eq!(static_validation, Ok(()), "{name}");
+    #[test]
+    fn eip8250_transaction_hash_vectors() {
+        let vectors: Vec<serde_json::Value> =
+            serde_json::from_str(EIP8250_TRANSACTION_HASH_VECTORS).unwrap();
+        assert_eq!(
+            vector_names(&vectors),
+            [
+                "legacy-domain-no-proofs",
+                "single-key-empty-proof",
+                "mixed",
+                "different-keys",
+                "single-use",
+                "replace-sighash-proof",
+                "replace-explicit-proof",
+            ]
+        );
+        for vector in &vectors {
+            let tx = check_transaction_hash_vector(vector);
+            // The payload root covers nonce keys, which EIP-8141 reserves: a
+            // transaction carrying one fails the static constraints.
+            let expected = if tx.nonce_keys.is_empty() {
+                Ok(())
             } else {
+                Err("nonce_keys must be empty".to_string())
+            };
+            assert_eq!(
+                tx.validate_static_constraints(),
+                expected,
+                "{}",
+                vector["name"]
+            );
+        }
+        // A nonce key is covered by the signature hash.
+        let keyed = decode_vector(vector_named(&vectors, "different-keys"));
+        let mut other_key = keyed.clone();
+        other_key.nonce_keys[0] += U256::one();
+        assert_ne!(keyed.compute_sig_hash_40(), other_key.compute_sig_hash_40());
+    }
+
+    /// A proof replaced by another of the same length keeps the payload root, so the
+    /// signing preimage, both signature hashes and the transaction hash, and changes
+    /// the proof's root, the `proofs` root, the transaction root and so the payload
+    /// hash and the transaction trie value: the vectors that replace one proof of
+    /// `mixed`, and `replace_proof` reproducing them.
+    #[test]
+    fn a_same_length_proof_replacement_keeps_the_signature_hashes_and_changes_the_roots() {
+        for vectors in [TRANSACTION_HASH_VECTORS, EIP8250_TRANSACTION_HASH_VECTORS] {
+            let vectors: Vec<serde_json::Value> = serde_json::from_str(vectors).unwrap();
+            let mixed = decode_vector(vector_named(&vectors, "mixed"));
+            for (name, frame_index) in [("replace-sighash-proof", 0), ("replace-explicit-proof", 1)]
+            {
+                let replaced = decode_vector(vector_named(&vectors, name));
+                assert_eq!(mixed.payload_root(), replaced.payload_root(), "{name}");
                 assert_eq!(
-                    static_validation,
-                    Err("Frame 0: invalid flags for its mode (flags=0x40)".to_string()),
+                    mixed.signing_preimage(),
+                    replaced.signing_preimage(),
                     "{name}"
                 );
-            }
-            if name == "elided-flag-set" {
-                continue;
-            }
-
-            assert_eq!(
-                tx.signing_preimage().unwrap(),
-                vector_bytes(vector, "signingPreimage"),
-                "{name}: signing preimage"
-            );
-            let wide = tx.compute_sig_hash_40().unwrap();
-            assert_eq!(
-                wide.as_bytes().to_vec(),
-                vector_bytes(vector, "wideSigHash"),
-                "{name}: wide signature hash"
-            );
-            let sig_hash = tx.compute_sig_hash().unwrap();
-            assert_eq!(
-                sig_hash.as_bytes().to_vec(),
-                vector_bytes(vector, "sigHash"),
-                "{name}: signature hash"
-            );
-            let tx_hash = tx.compute_tx_hash().unwrap();
-            assert_eq!(
-                tx_hash.as_bytes().to_vec(),
-                vector_bytes(vector, "txHash"),
-                "{name}: transaction hash"
-            );
-            assert_eq!(tx_hash, sig_hash, "{name}: the transaction hash");
-            assert_eq!(as_tx.hash(&NativeCrypto), tx_hash, "{name}: hash");
-            assert_eq!(as_tx.try_hash(&NativeCrypto), Ok(tx_hash), "{name}");
-
-            if let Some(proofs) = vector.get("proofs") {
-                let proof_frames: Vec<&Frame> = tx.frames.iter().filter(|f| f.is_proof()).collect();
-                let proofs = proofs.as_array().unwrap();
-                assert_eq!(proofs.len(), proof_frames.len(), "{name}: proof frames");
-                for (frame, proof) in proof_frames.into_iter().zip(proofs) {
-                    let elided = frame.elide().unwrap();
-                    assert_eq!(
-                        elided.data.to_vec(),
-                        vector_bytes(proof, "elidedData"),
-                        "{name}: elided data"
-                    );
-                    assert_eq!(elided.flags, frame.flags | ELIDED_FLAG, "{name}: flags");
-                    assert_eq!(
-                        Frame {
-                            flags: frame.flags,
-                            data: frame.data.clone(),
-                            ..elided
-                        },
-                        *frame,
-                        "{name}: elide changed another field"
-                    );
-                }
-            }
-            if let Some(claims) = vector.get("resolvedClaims") {
-                let expected: Vec<Vec<u8>> = claims
-                    .as_array()
+                assert_eq!(mixed.compute_sig_hash_40(), replaced.compute_sig_hash_40());
+                assert_eq!(
+                    mixed.compute_tx_hash(),
+                    replaced.compute_tx_hash(),
+                    "{name}"
+                );
+                assert_ne!(
+                    mixed.try_payload_hash(),
+                    replaced.try_payload_hash(),
+                    "{name}"
+                );
+                assert_ne!(mixed.tx_ssz_root(), replaced.tx_ssz_root(), "{name}");
+                assert_ne!(
+                    frame_ssz::frame_tx_proofs_root(&mixed),
+                    frame_ssz::frame_tx_proofs_root(&replaced),
+                    "{name}"
+                );
+                let root = |tx: &FrameTransaction| {
+                    compute_transactions_root(
+                        &[Transaction::FrameTransaction(tx.clone())],
+                        &NativeCrypto,
+                    )
                     .unwrap()
-                    .iter()
-                    .map(|c| hex::decode(c.as_str().unwrap().trim_start_matches("0x")).unwrap())
-                    .collect();
-                let resolved: Vec<Vec<u8>> = tx
-                    .frames
-                    .iter()
-                    .filter(|f| f.is_proof())
-                    .map(|f| f.proof_parts().unwrap().resolve(&wide).to_vec())
-                    .collect();
-                assert_eq!(resolved, expected, "{name}: resolved claims");
+                };
+                assert_ne!(root(&mixed), root(&replaced), "{name}: transactions root");
+                // `replace_proof` turns `mixed` into the vector.
+                let proof = replaced.frames[frame_index].proof_parts().unwrap().proof;
+                let mut rebuilt = mixed.clone();
+                rebuilt.replace_proof(frame_index, proof).unwrap();
+                assert_eq!(rebuilt, replaced, "{name}");
+                assert_eq!(rebuilt.tx_ssz_root(), replaced.tx_ssz_root(), "{name}");
             }
         }
+    }
+
+    /// The payload root, and so the signature hash, depends on the proofs only
+    /// through their lengths: it is the same whatever bytes the proofs hold, the
+    /// transaction root is the fixed container of the payload root and the proofs
+    /// root, and a proof of another length changes the payload root.
+    #[test]
+    fn the_payload_root_commits_to_each_proof_length_not_its_bytes() {
+        let vectors: Vec<serde_json::Value> =
+            serde_json::from_str(TRANSACTION_HASH_VECTORS).unwrap();
+        let mixed = decode_vector(vector_named(&vectors, "mixed"));
+        let mut zeroed = mixed.clone();
+        for index in 0..zeroed.proof_frame_count() {
+            let length = zeroed.frames[index].proof_parts().unwrap().proof.len();
+            zeroed.replace_proof(index, &vec![0u8; length]).unwrap();
+        }
+        assert_ne!(zeroed, mixed);
+        assert_eq!(zeroed.payload_root(), mixed.payload_root());
+        assert_eq!(zeroed.compute_tx_hash(), mixed.compute_tx_hash());
+        assert_eq!(
+            mixed.tx_ssz_root().unwrap(),
+            frame_ssz::hash_nodes(
+                &mixed.payload_root().unwrap(),
+                &frame_ssz::frame_tx_proofs_root(&mixed).unwrap()
+            )
+        );
+        let mut longer = mixed.clone();
+        let length = longer.frames[0].proof_parts().unwrap().proof.len();
+        longer.replace_proof(0, &vec![0u8; length + 1]).unwrap();
+        assert_ne!(longer.payload_root(), mixed.payload_root());
+        assert_ne!(longer.compute_tx_hash(), mixed.compute_tx_hash());
     }
 
     /// The EIP-8141 mixed signature vector (`assets/eip-8141/mixed-signatures.json` of
@@ -9239,34 +9487,10 @@ mod tests {
     fn eip8141_mixed_signatures_vector() {
         let vector: serde_json::Value = serde_json::from_str(MIXED_SIGNATURES_VECTOR).unwrap();
         assert_eq!(vector["name"], "mixed-signatures");
-        let raw = vector_bytes(&vector, "rawTransaction");
-        let tx = decode_vector(&vector);
-        let as_tx = Transaction::FrameTransaction(tx.clone());
-        assert_eq!(as_tx.encode_canonical_to_vec(), raw);
+        let tx = check_transaction_hash_vector(&vector);
         assert_eq!(tx.validate_static_constraints(), Ok(()));
-        assert_eq!(
-            tx.signing_preimage().unwrap(),
-            vector_bytes(&vector, "signingPreimage")
-        );
         let wide = tx.compute_sig_hash_40().unwrap();
-        assert_eq!(
-            wide.as_bytes().to_vec(),
-            vector_bytes(&vector, "wideSigHash")
-        );
         let sig_hash = tx.compute_sig_hash().unwrap();
-        assert_eq!(
-            sig_hash.as_bytes().to_vec(),
-            vector_bytes(&vector, "sigHash")
-        );
-        let tx_hash = tx.compute_tx_hash().unwrap();
-        assert_eq!(tx_hash.as_bytes().to_vec(), vector_bytes(&vector, "txHash"));
-        assert_eq!(tx_hash, sig_hash);
-        assert_eq!(as_tx.hash(&NativeCrypto), tx_hash);
-        assert_eq!(
-            tx.payload_hash(&NativeCrypto).as_bytes().to_vec(),
-            vector_bytes(&vector, "payloadHash")
-        );
-        assert_eq!(tx.payload_hash(&NativeCrypto), keccak(&raw));
 
         // The secp256k1 proof frame claims its signer over the 32-byte signature hash
         // and the leanSPHINCS one its 40-byte public key over the 40-byte one; each
@@ -9277,74 +9501,30 @@ mod tests {
                 .iter()
                 .map(|frame| frame.target)
                 .collect::<Vec<_>>(),
-            [
-                Some(FRAME_TX_SECP256K1_VERIFIER),
-                Some(FRAME_TX_LEANSPHINCS_VERIFIER)
-            ]
+            [FRAME_TX_SECP256K1_VERIFIER, FRAME_TX_LEANSPHINCS_VERIFIER]
         );
-        let expected: Vec<Vec<u8>> = vector["resolvedClaims"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|claim| hex::decode(claim.as_str().unwrap().trim_start_matches("0x")).unwrap())
-            .collect();
         let resolved: Vec<Vec<u8>> = proof_frames
             .iter()
             .map(|frame| frame.proof_parts().unwrap().resolve(&wide).to_vec())
             .collect();
-        assert_eq!(resolved, expected);
         assert!(resolved[0].ends_with(sig_hash.as_bytes()));
         assert!(resolved[1].ends_with(wide.as_bytes()));
-    }
-
-    #[test]
-    fn a_stripped_proof_hashes_as_the_complete_transaction() {
-        let vectors: Vec<serde_json::Value> =
-            serde_json::from_str(TRANSACTION_HASH_VECTORS).unwrap();
-        let stripped_vector = vector_named(&vectors, "mixed-stripped");
-        let complete_name = stripped_vector["completeForm"].as_str().unwrap();
-        assert_eq!(complete_name, "mixed");
-        let stripped = decode_vector(stripped_vector);
-        let complete = decode_vector(vector_named(&vectors, complete_name));
-        // Its first proof frame is already elided, so it is hashed unchanged.
-        assert_eq!(stripped.frames[0].flags, ELIDED_FLAG);
-        assert_eq!(stripped.frames[0].elide().unwrap(), stripped.frames[0]);
-        assert_eq!(
-            stripped.frames[0],
-            complete.frames[0].elide().unwrap(),
-            "the stripped frame is the elided form of the complete one"
-        );
-        assert_eq!(
-            stripped.signing_preimage().unwrap(),
-            complete.signing_preimage().unwrap()
-        );
-        assert_eq!(
-            stripped.compute_sig_hash_40().unwrap(),
-            complete.compute_sig_hash_40().unwrap()
-        );
-        assert_eq!(
-            stripped.compute_tx_hash().unwrap(),
-            complete.compute_tx_hash().unwrap()
-        );
-        // Its payload is another one, and it is no valid transaction.
-        assert_ne!(
-            stripped.payload_hash(&NativeCrypto),
-            complete.payload_hash(&NativeCrypto)
-        );
-        assert!(stripped.validate_static_constraints().is_err());
-        assert_eq!(complete.validate_static_constraints(), Ok(()));
     }
 
     #[test]
     fn the_signature_hash_is_a_shake256_prefix_not_a_keccak() {
         let vectors: Vec<serde_json::Value> =
             serde_json::from_str(TRANSACTION_HASH_VECTORS).unwrap();
-        let raw = vector_bytes(&vectors[0], "rawTransaction");
-        let Transaction::FrameTransaction(tx) = Transaction::decode_canonical(&raw).unwrap() else {
-            panic!("not a frame transaction");
-        };
+        let tx = decode_vector(&vectors[0]);
         let preimage = tx.signing_preimage().unwrap();
-        assert_ne!(tx.compute_sig_hash().unwrap(), keccak(&preimage));
+        assert_eq!(preimage.len(), 81);
+        assert_eq!(preimage[0], 0x81);
+        assert_eq!(&preimage[1..41], tx.payload_root().unwrap().as_slice());
+        assert_eq!(
+            &preimage[41..],
+            [&[6u8, 0, 0, 8][..], &[0; 36]].concat().as_slice()
+        );
+        assert_ne!(tx.compute_sig_hash().unwrap(), keccak(preimage));
         assert_eq!(
             tx.compute_sig_hash_40().unwrap().0,
             ethrex_crypto::shake::shake256::<40>(&preimage)
@@ -9352,93 +9532,47 @@ mod tests {
     }
 
     #[test]
-    fn elide_marks_a_proof_frame_and_keeps_its_claim_and_proof_length() {
-        let frame = make_test_proof_frame();
-        let parts = frame.proof_parts().unwrap();
-        let elided = frame.elide().unwrap();
-        assert_eq!(elided.flags, ELIDED_FLAG);
-        assert_eq!(elided.data, [parts.claim, &[0, 0, 0, 65]].concat());
-        assert_eq!(
-            Frame {
-                flags: 0,
-                data: frame.data.clone(),
-                ..elided
-            },
-            frame
-        );
-        // An elided frame is hashed unchanged, and so is every other frame.
-        assert_eq!(elided.elide().unwrap(), elided);
-        let verify = make_test_frame_tx().frames[0].clone();
-        assert_eq!(verify.elide().unwrap(), verify);
-        let mut empty_proof = frame.clone();
-        empty_proof.data = Bytes::copy_from_slice(parts.claim);
-        assert_eq!(
-            empty_proof.elide().unwrap().data,
-            [parts.claim, &[0, 0, 0, 0]].concat()
-        );
-        // A proof frame without a well-formed claim is not elided. One that already
-        // sets ELIDED_FLAG is returned before its claim is read, as the EIP's
-        // reference helper does, and the signing preimage still rejects it.
-        let truncated = ProofClaimError::Truncated {
-            claim_length: 66,
-            data_length: 2,
-        };
-        let malformed = Frame {
-            data: Bytes::from(vec![32u8, 32]),
-            ..frame.clone()
-        };
-        assert_eq!(malformed.elide(), Err(truncated));
-        let flagged_malformed = Frame {
-            flags: ELIDED_FLAG,
-            ..malformed
-        };
-        assert_eq!(flagged_malformed.elide(), Ok(flagged_malformed.clone()));
-        let mut tx = make_test_frame_tx_with_proof();
-        tx.frames[0] = flagged_malformed;
-        assert_eq!(tx.signing_preimage(), Err(truncated));
-        assert_eq!(tx.compute_tx_hash(), Err(truncated));
-    }
-
-    #[test]
-    fn the_elided_proof_length_is_four_big_endian_bytes_below_2_pow_32() {
-        assert_eq!(elided_proof_length(0), Ok([0, 0, 0, 0]));
-        assert_eq!(elided_proof_length(65), Ok([0, 0, 0, 65]));
-        assert_eq!(elided_proof_length(0x0102_0304), Ok([1, 2, 3, 4]));
+    fn the_committed_proof_length_is_four_big_endian_bytes_below_2_pow_32() {
+        assert_eq!(committed_proof_length(0), Ok([0, 0, 0, 0]));
+        assert_eq!(committed_proof_length(65), Ok([0, 0, 0, 65]));
+        assert_eq!(committed_proof_length(0x0102_0304), Ok([1, 2, 3, 4]));
         #[cfg(target_pointer_width = "64")]
         {
             let max = usize::try_from(u32::MAX).unwrap();
-            assert_eq!(elided_proof_length(max), Ok([0xff; 4]));
+            assert_eq!(committed_proof_length(max), Ok([0xff; 4]));
             assert_eq!(
-                elided_proof_length(max + 1),
+                committed_proof_length(max + 1),
                 Err(ProofClaimError::ProofTooLong(max + 1))
             );
         }
     }
 
+    /// The `data` of a proof frame's `BasicFrame` is its claim and the four bytes of
+    /// its proof length: a proof frame whose proof is exactly those four bytes has
+    /// the same `data` root, but its own committed length makes its frame root
+    /// another, so no payload root stands for two transactions.
     #[test]
-    fn elided_flag_tells_a_preimage_from_the_payload_of_a_four_byte_proof() {
-        // `a` carries a 65-byte proof; `b` the same claim with the four bytes that
-        // stand for that length as its proof. Their elided data are those bytes.
+    fn a_proof_of_its_own_length_bytes_is_another_frame() {
         let a = make_test_frame_tx_with_proof();
         let mut b = a.clone();
         set_proof(&mut b, &[0, 0, 0, 65]);
-        let payload_of_b = Transaction::FrameTransaction(b.clone()).encode_canonical_to_vec();
-        assert_ne!(a.signing_preimage().unwrap(), payload_of_b);
-        // Only the flag tells them apart.
-        let mut unflagged = a.clone();
-        unflagged.frames[0] = Frame {
-            flags: 0,
-            ..a.frames[0].elide().unwrap()
-        };
-        assert_eq!(
-            Transaction::FrameTransaction(unflagged).encode_canonical_to_vec(),
-            payload_of_b
-        );
+        assert_ne!(a.payload_root(), b.payload_root());
         assert_ne!(a.compute_sig_hash(), b.compute_sig_hash());
+        let mut c = a.clone();
+        c.frames[0].mode = FrameMode::Default as u8;
+        c.frames[0].data =
+            Bytes::from([a.frames[0].proof_parts().unwrap().claim, &[0, 0, 0, 65]].concat());
+        // Only the mode tells the elided-looking DEFAULT frame from the proof frame.
+        assert_ne!(
+            frame_ssz::frame_root(&c.frames[0]),
+            frame_ssz::frame_root(&a.frames[0])
+        );
     }
 
+    /// Flag bits 3 and above are reserved: valid with no mode, so a frame of any mode
+    /// that sets one, bit 6 among them, fails the static constraints.
     #[test]
-    fn static_validation_rejects_the_elided_flag_on_every_mode() {
+    fn static_validation_rejects_every_reserved_flag_on_every_mode() {
         let mut tx = make_test_frame_tx_with_proof();
         tx.frames.push(Frame {
             mode: FrameMode::Default as u8,
@@ -9446,13 +9580,181 @@ mod tests {
         });
         assert_eq!(tx.validate_static_constraints(), Ok(()));
         for index in 0..tx.frames.len() {
-            let mut flagged = tx.clone();
-            flagged.frames[index].flags |= ELIDED_FLAG;
-            let error = flagged.validate_static_constraints().unwrap_err();
+            for bit in 3..8 {
+                let mut flagged = tx.clone();
+                flagged.frames[index].flags |= 1 << bit;
+                let error = flagged.validate_static_constraints().unwrap_err();
+                assert!(
+                    error.contains("invalid flags for its mode"),
+                    "frame {index}, bit {bit}: {error}"
+                );
+            }
+        }
+    }
+
+    /// A fee field of `2**128` or more does not fit the SSZ `uint128`: the
+    /// transaction still decodes, static validation rejects it, and it has no
+    /// signature hash, transaction hash, payload hash, tree root or trie value, so
+    /// no list holding it has a transactions root. Its stand-in hash is the
+    /// Keccak-256 hash of its encoding, never cached, and `2**128 - 1` hashes.
+    #[test]
+    fn a_fee_of_2_pow_128_has_no_tree_hash() {
+        let at_bound = U256::from(u128::MAX) + U256::one();
+        for (set, error) in [
+            (
+                (|tx: &mut FrameTransaction, fee| tx.max_fee = fee)
+                    as fn(&mut FrameTransaction, U256),
+                FrameHashError::MaxFeeTooLarge,
+            ),
+            (
+                |tx: &mut FrameTransaction, fee| tx.max_priority_fee_per_gas = fee,
+                FrameHashError::MaxPriorityFeeTooLarge,
+            ),
+        ] {
+            let mut below = make_test_frame_tx_with_proof();
+            set(&mut below, U256::from(u128::MAX));
+            assert!(below.compute_sig_hash_40().is_ok());
+            assert!(below.tx_ssz_root().is_ok());
+            assert_eq!(below.check_hashable(), Ok(()));
+
+            let mut tx = make_test_frame_tx_with_proof();
+            set(&mut tx, at_bound);
+            assert_eq!(tx.check_hashable(), Err(error));
+            assert_eq!(tx.payload_root(), Err(error));
+            assert_eq!(tx.signing_preimage(), Err(error));
+            assert_eq!(tx.compute_sig_hash_40(), Err(error));
+            assert_eq!(tx.compute_tx_hash(), Err(error));
+            assert_eq!(tx.tx_ssz_root(), Err(error));
+            assert_eq!(tx.try_payload_hash(), Err(error));
+            assert_eq!(tx.trie_value(), Err(error));
+            assert!(tx.validate_static_constraints().is_err());
+
+            let raw = Transaction::FrameTransaction(tx.clone()).encode_canonical_to_vec();
+            let decoded = Transaction::decode_canonical_seeded(&raw, &NativeCrypto).unwrap();
+            let Transaction::FrameTransaction(inner) = &decoded else {
+                unreachable!("a frame transaction")
+            };
             assert!(
-                error.contains("invalid flags for its mode"),
-                "frame {index}: {error}"
+                inner.inner_hash.get().is_none(),
+                "a stand-in hash was seeded"
             );
+            assert_eq!(decoded.try_hash(&NativeCrypto), Err(error));
+            assert_eq!(decoded.try_payload_hash(&NativeCrypto), Err(error));
+            assert_eq!(decoded.hash(&NativeCrypto), keccak(&raw));
+            assert_eq!(decoded.payload_hash(&NativeCrypto), keccak(&raw));
+            assert!(
+                inner.inner_hash.get().is_none(),
+                "the stand-in hash was cached"
+            );
+            let mut buf = vec![0xaa];
+            assert_eq!(decoded.encode_trie_value_into(&mut buf), Err(error));
+            assert_eq!(buf, [0xaa], "a partial trie value was written");
+            assert_eq!(
+                compute_transactions_root(std::slice::from_ref(&decoded), &NativeCrypto),
+                Err(error)
+            );
+            // The payload leaf hasher reports it like an undecodable transaction, on
+            // its batched and its scalar path.
+            for crypto in [&NativeCrypto as &dyn Crypto, &ScalarOnlyCrypto] {
+                let trie = ethrex_trie::OrderedTrie::new(1);
+                let mut out = Vec::new();
+                let mut leaves = [ethrex_trie::NodeHash::default()];
+                Transaction::decode_canonical_chunk_with_ordered_leaves(
+                    &[0],
+                    &[raw.as_slice()],
+                    &trie,
+                    crypto,
+                    &mut Vec::new(),
+                    &mut out,
+                    &mut leaves,
+                );
+                assert!(matches!(out.as_slice(), [Err(_)]), "{crypto:?}: {out:?}");
+            }
+        }
+    }
+
+    /// A provider without batched Keccak-256, so the payload leaf hasher takes its
+    /// scalar path on every host; `NativeCrypto` batches on x86-64 only.
+    #[derive(Debug)]
+    struct ScalarOnlyCrypto;
+
+    impl Crypto for ScalarOnlyCrypto {
+        fn supports_keccak256_batch(&self) -> bool {
+            false
+        }
+    }
+
+    /// A transactions root over a mixed list: each ordinary transaction's leaf is its
+    /// typed encoding and each frame transaction's `FRAME_TX_TYPE ||
+    /// hash_tree_root(ssz_transaction(tx))`, on both sides of the parallel
+    /// threshold and through the payload leaf hasher, batched and scalar, which
+    /// agrees with it.
+    #[test]
+    fn a_mixed_transactions_root_holds_frame_transactions_by_their_ssz_root() {
+        let vectors: Vec<serde_json::Value> =
+            serde_json::from_str(TRANSACTION_HASH_VECTORS).unwrap();
+        let frames: Vec<Transaction> = vectors
+            .iter()
+            .map(|vector| Transaction::FrameTransaction(decode_vector(vector)))
+            .collect();
+        let ordinary = |nonce: u64| {
+            Transaction::EIP1559Transaction(EIP1559Transaction {
+                chain_id: 1,
+                nonce,
+                gas_limit: 21_000,
+                ..Default::default()
+            })
+        };
+        for count in [2usize, 15, 16, 17, 40] {
+            let txs: Vec<Transaction> = (0..count)
+                .map(|i| {
+                    if i % 2 == 0 {
+                        ordinary(i as u64)
+                    } else {
+                        frames[i % frames.len()].clone()
+                    }
+                })
+                .collect();
+            let expected = ethrex_trie::Trie::compute_hash_from_unsorted_iter(
+                txs.iter().enumerate().map(|(idx, tx)| {
+                    let value = match tx {
+                        Transaction::FrameTransaction(frame_tx) => {
+                            frame_tx.trie_value().unwrap().to_vec()
+                        }
+                        _ => tx.encode_canonical_to_vec(),
+                    };
+                    (idx.encode_to_vec(), value)
+                }),
+                &NativeCrypto,
+            );
+            assert_eq!(
+                compute_transactions_root(&txs, &NativeCrypto),
+                Ok(expected),
+                "{count} transactions"
+            );
+            let raws: Vec<Vec<u8>> = txs.iter().map(|tx| tx.encode_canonical_to_vec()).collect();
+            let raw_slices: Vec<&[u8]> = raws.iter().map(Vec::as_slice).collect();
+            let indices: Vec<usize> = (0..count).collect();
+            for crypto in [&NativeCrypto as &dyn Crypto, &ScalarOnlyCrypto] {
+                let trie = ethrex_trie::OrderedTrie::new(count);
+                let mut out = Vec::new();
+                let mut leaves = vec![ethrex_trie::NodeHash::default(); count];
+                Transaction::decode_canonical_chunk_with_ordered_leaves(
+                    &indices,
+                    &raw_slices,
+                    &trie,
+                    crypto,
+                    &mut Vec::new(),
+                    &mut out,
+                    &mut leaves,
+                );
+                assert!(out.iter().all(Result::is_ok), "{count} transactions decode");
+                assert_eq!(
+                    trie.root(&leaves, crypto),
+                    expected,
+                    "{crypto:?}: {count} leaves"
+                );
+            }
         }
     }
 

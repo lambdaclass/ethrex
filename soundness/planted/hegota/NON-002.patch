@@ -5,18 +5,17 @@ Expect: NON-002
 Mutation: A payment increments the sender's nonce only while it still equals the transaction's.
 
 diff --git a/crates/vm/levm/src/opcode_handlers/frame_tx.rs b/crates/vm/levm/src/opcode_handlers/frame_tx.rs
-index 73ed26c..da21646 100644
 --- a/crates/vm/levm/src/opcode_handlers/frame_tx.rs
 +++ b/crates/vm/levm/src/opcode_handlers/frame_tx.rs
-@@ -155,7 +155,10 @@ pub fn attempt_approval(vm: &mut VM<'_>, scope: u8) -> Result<bool, VMError> {
+@@ -160,7 +160,10 @@
      }
      if approves_payment {
-         ctx.payer_address = Some(resolved_target);
+         ctx.payer_address = Some(target);
 -        vm.increment_account_nonce(sender)?;
 +        let tx_nonce = ctx.tx.nonce;
 +        if vm.db.get_account(sender)?.info.nonce == tx_nonce {
 +            vm.increment_account_nonce(sender)?;
 +        }
-         vm.decrease_account_balance(resolved_target, max_cost)
+         vm.decrease_account_balance(target, max_cost)
              .map_err(VMError::from)?;
      }

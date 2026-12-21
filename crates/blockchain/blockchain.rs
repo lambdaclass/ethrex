@@ -11259,8 +11259,8 @@ impl Blockchain {
         let fork = self.current_fork()?;
         check_frame_tx_fork(&transaction, fork)?;
 
-        let hash = admission_hash(&transaction)?;
         check_frame_tx_validity(&transaction, self.storage.get_chain_config().chain_id)?;
+        let hash = admission_hash(&transaction)?;
 
         // Only a blob-carrying transaction travels with a sidecar: a frame transaction
         // without blob versioned hashes takes no network wrapper (EIP-8141 §Networking),
@@ -17969,9 +17969,10 @@ fn storage_dependencies(sender: Address, sender_slots: &[H256]) -> Vec<StorageDe
     dependencies
 }
 
-/// The hash a transaction enters the pool under. A frame transaction built in
-/// memory with a malformed claim has no EIP-8141 hash: it is rejected here
-/// instead of being pooled under the hash of its encoding.
+/// The hash a transaction enters the pool under. A frame transaction without
+/// EIP-8141 hashes, one with a malformed claim or a fee field of `2**128` or more,
+/// has no transaction hash: it is rejected here, as provably invalid, instead of
+/// being pooled under the hash of its encoding.
 fn admission_hash(transaction: &Transaction) -> Result<H256, MempoolError> {
     transaction
         .try_hash(&NativeCrypto)
@@ -18007,9 +18008,9 @@ fn check_frame_tx_before_duplicate(
 /// constraints and the chain ID. Admission runs them right after the fork gate,
 /// before any mempool policy turns the transaction away, so that a payload sent in a
 /// form the pool refuses for policy, with blobs in a `Transactions` message or past
-/// the size cap, is still found invalid. A variant that only shares the hash, such
-/// as one carrying a proof frame that sets `ELIDED_FLAG`, is rejected as the invalid
-/// transaction it is, never reported as one already pooled. Every other type has no
+/// the size cap, is still found invalid. A frame transaction without EIP-8141 tree
+/// hashes, whose fee field is 2**128 or more, is rejected here for that constraint,
+/// before the hash it would be pooled under is computed. Every other type has no
 /// such checks at this step.
 fn check_frame_tx_validity(transaction: &Transaction, chain_id: u64) -> Result<(), MempoolError> {
     if let Transaction::FrameTransaction(frame_tx) = transaction {
@@ -26794,7 +26795,7 @@ mod fcu_pool_maintenance_tests {
             frames: vec![
                 Frame {
                     mode: u8::from(FrameMode::Proof),
-                    target: Some(FRAME_TX_SECP256K1_VERIFIER),
+                    target: FRAME_TX_SECP256K1_VERIFIER,
                     gas_limit: 3_100,
                     data: Bytes::from(data),
                     ..Default::default()
@@ -26802,6 +26803,7 @@ mod fcu_pool_maintenance_tests {
                 Frame {
                     mode: u8::from(FrameMode::Verify),
                     flags: APPROVE_EXECUTION_AND_PAYMENT,
+                    target: sender,
                     gas_limit: 50_000,
                     ..Default::default()
                 },

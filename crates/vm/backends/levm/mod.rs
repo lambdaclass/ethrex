@@ -37,7 +37,9 @@ use ethrex_common::types::{AuthorizationTuple, EIP7702Transaction};
 #[cfg(feature = "rayon")]
 use ethrex_common::types::{CompactAccountUpdate, TxType};
 #[cfg(feature = "rayon")]
-use ethrex_common::types::{HashedReceiptChunk, ReceiptsOrderedLayout, bloom_from_logs};
+use ethrex_common::types::{
+    FrameHashError, HashedReceiptChunk, ReceiptsOrderedLayout, bloom_from_logs,
+};
 #[cfg(feature = "rayon")]
 use ethrex_common::utils::u256_from_big_endian_const;
 use ethrex_common::{
@@ -12305,7 +12307,9 @@ struct ReceiptsWorkState {
     closed: bool,
     worker_waiting: bool,
     finish_started: bool,
-    final_result: Option<(H256, Bloom)>,
+    /// The receipts root and logs bloom the worker finalized, or why a receipt has no trie
+    /// value (see `ReceiptsOrderedLayout::finish_chunks`).
+    final_result: Option<Result<(H256, Bloom), FrameHashError>>,
     #[cfg(test)]
     test_done_waiter: bool,
 }
@@ -12321,6 +12325,11 @@ struct ReceiptsWorkQueue {
     #[cfg(test)]
     test_stolen_chunks: AtomicUsize,
 }
+
+/// A block's receipts, with their root and logs bloom when every receipt has a trie
+/// value.
+#[cfg(feature = "rayon")]
+type FinishedReceipts = (Vec<Receipt>, Option<(H256, Bloom)>);
 
 #[cfg(feature = "rayon")]
 struct StreamingReceiptsHasher {
@@ -12448,7 +12457,7 @@ impl StreamingReceiptsHasher {
                 match step {
                     WorkerStep::Done => break,
                     WorkerStep::Finalize(chunks) => {
-                        let (root, bloom) = worker_queue
+                        let root_and_bloom = worker_queue
                             .layout
                             .finish_chunks(chunks.iter().map(Arc::as_ref), &NativeCrypto);
                         drop(chunks);
@@ -12461,7 +12470,7 @@ impl StreamingReceiptsHasher {
                                     .lock()
                                     .unwrap_or_else(PoisonError::into_inner);
                                 if !state.finish_started {
-                                    state.final_result = Some((root, bloom));
+                                    state.final_result = Some(root_and_bloom);
                                 }
                                 #[cfg(test)]
                                 {
@@ -12631,7 +12640,11 @@ impl StreamingReceiptsHasher {
     /// - Work-stealing fallback: otherwise drains any unstarted pending chunks and hashes them
     ///   inline (plus any in-flight chunk if the worker was preempted) so Core 0 never stalls
     ///   waiting for an oversubscribed worker CPU to complete.
-    fn finish(mut self) -> Option<(Vec<Receipt>, H256, Bloom)> {
+    ///
+    /// The root and bloom are `None` when a receipt has no trie value (an EIP-8141 frame
+    /// transaction's receipt without an SSZ root): nothing is precomputed, so the block's
+    /// receipts-root validation computes the root itself and rejects the block.
+    fn finish(mut self) -> Option<FinishedReceipts> {
         self.close_input();
         self.finished = true;
         let num_chunks = self.chunks.len();
@@ -12655,7 +12668,7 @@ impl StreamingReceiptsHasher {
                 Err((stolen, completed))
             }
         };
-        let (root, bloom) = match fast_or_work {
+        let root_and_bloom = match fast_or_work {
             Ok(final_res) => final_res,
             Err((mut stolen, mut completed)) => {
                 let mut rlp_buf = Vec::new();
@@ -12750,7 +12763,7 @@ impl StreamingReceiptsHasher {
                 Err(arc) => receipts.extend(arc.iter().map(|(_, r, _)| r.clone())),
             }
         }
-        Some((receipts, root, bloom))
+        Some((receipts, root_and_bloom.ok()))
     }
 
     /// Waits up to `timeout` for the background worker to finish finalizing `(root, bloom)`,
@@ -12797,7 +12810,8 @@ impl StreamingReceiptsHasher {
                 Err(arc) => receipts.extend(arc.iter().map(|(_, r, _)| r.clone())),
             }
         }
-        Some((receipts, final_res.0, final_res.1))
+        let (root, bloom) = final_res.ok()?;
+        Some((receipts, root, bloom))
     }
 }
 
@@ -16138,11 +16152,11 @@ impl LEVM {
 
         #[cfg(feature = "rayon")]
         let precomputed_receipts_root_and_bloom = if let Some(hasher) = receipts_hasher {
-            let (hashed_receipts, root, bloom) = hasher.finish().ok_or_else(|| {
+            let (hashed_receipts, root_and_bloom) = hasher.finish().ok_or_else(|| {
                 EvmError::Internal("streaming receipts hasher worker failed".to_string())
             })?;
             receipts = hashed_receipts;
-            Some((root, bloom))
+            root_and_bloom
         } else {
             None
         };
@@ -28194,16 +28208,16 @@ mod reuse_tests {
                 logs,
             ));
         }
-        let expected = compute_receipts_root_and_logs_bloom(&receipts, &NativeCrypto);
+        let expected = compute_receipts_root_and_logs_bloom(&receipts, &NativeCrypto).unwrap();
 
         for (idx, r) in receipts.iter().cloned().enumerate() {
             let pre = (idx % 3 == 0).then(|| bloom_from_logs(&r.logs, &NativeCrypto));
             hasher.push(idx, r, pre);
         }
         hasher.close_input();
-        let (out_receipts, root, bloom) = hasher.finish().unwrap();
+        let (out_receipts, root_and_bloom) = hasher.finish().unwrap();
         assert_eq!(out_receipts, receipts);
-        assert_eq!((root, bloom), expected);
+        assert_eq!(root_and_bloom, Some(expected));
     }
 
     #[cfg(feature = "rayon")]
@@ -28248,7 +28262,8 @@ mod reuse_tests {
         // 1. Background finalization fast path: worker completes `finish_chunks` into
         // `state.final_result` after `close_input()` before Core 0 enters `finish()`.
         let receipts_bg = make_receipts(32);
-        let expected_bg = compute_receipts_root_and_logs_bloom(&receipts_bg, &NativeCrypto);
+        let expected_bg =
+            compute_receipts_root_and_logs_bloom(&receipts_bg, &NativeCrypto).unwrap();
         let mut hasher_bg = acquire(receipts_bg.len());
         for (idx, r) in receipts_bg.iter().cloned().enumerate() {
             hasher_bg.push(idx, r, None);
@@ -28269,14 +28284,15 @@ mod reuse_tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        let (out_bg, root_bg, bloom_bg) = hasher_bg.finish().unwrap();
+        let (out_bg, root_and_bloom_bg) = hasher_bg.finish().unwrap();
         assert_eq!(out_bg, receipts_bg);
-        assert_eq!((root_bg, bloom_bg), expected_bg);
+        assert_eq!(root_and_bloom_bg, Some(expected_bg));
 
         // 2. Deterministic work-stealing path: pause the background worker before it pops any
         // chunk so Core 0 is guaranteed to steal all queued chunks and finish without blocking.
         let receipts_steal = make_receipts(40);
-        let expected_steal = compute_receipts_root_and_logs_bloom(&receipts_steal, &NativeCrypto);
+        let expected_steal =
+            compute_receipts_root_and_logs_bloom(&receipts_steal, &NativeCrypto).unwrap();
         let pause_gate = Arc::new((Mutex::new(true), Condvar::new()));
         struct UnpauseOnDrop(Arc<(Mutex<bool>, Condvar)>);
         impl Drop for UnpauseOnDrop {
@@ -28311,13 +28327,13 @@ mod reuse_tests {
         let steal_thread = std::thread::spawn(move || {
             let _ = steal_tx.send(hasher_steal.finish());
         });
-        let (out_steal, root_steal, bloom_steal) = steal_rx
+        let (out_steal, root_and_bloom_steal) = steal_rx
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("StreamingReceiptsHasher::finish() blocked behind paused worker")
             .expect("StreamingReceiptsHasher::finish() returned None");
         steal_thread.join().expect("steal thread panicked");
         assert_eq!(out_steal, receipts_steal);
-        assert_eq!((root_steal, bloom_steal), expected_steal);
+        assert_eq!(root_and_bloom_steal, Some(expected_steal));
         assert_eq!(
             steal_queue.test_stolen_chunks.load(Ordering::Relaxed),
             5,
@@ -28347,7 +28363,7 @@ mod reuse_tests {
                 Receipt::new(TxType::EIP1559, i % 3 != 0, (i as u64 + 1) * 21_000, logs)
             })
             .collect();
-        let expected = compute_receipts_root_and_logs_bloom(&receipts, &NativeCrypto);
+        let expected = compute_receipts_root_and_logs_bloom(&receipts, &NativeCrypto).unwrap();
 
         let pause_gate = Arc::new((Mutex::new(true), Condvar::new()));
         struct UnpauseOnDrop(Arc<(Mutex<bool>, Condvar)>);
@@ -28382,13 +28398,13 @@ mod reuse_tests {
         let handle = std::thread::spawn(move || {
             let _ = tx.send(hasher.finish());
         });
-        let (out_receipts, root, bloom) = rx
+        let (out_receipts, root_and_bloom) = rx
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("parallel multi-chunk steal finish timed out")
             .expect("parallel multi-chunk steal finish returned None");
         handle.join().expect("steal thread panicked");
         assert_eq!(out_receipts, receipts);
-        assert_eq!((root, bloom), expected);
+        assert_eq!(root_and_bloom, Some(expected));
         assert_eq!(queue.test_stolen_chunks.load(Ordering::Relaxed), 4);
         assert!(
             TEST_RECEIPTS_PARALLEL_BURSTS.load(Ordering::Acquire) > bursts_before,
@@ -28422,7 +28438,7 @@ mod reuse_tests {
                 Receipt::new(TxType::EIP1559, true, (i as u64 + 1) * 100_000, logs)
             })
             .collect();
-        let expected = compute_receipts_root_and_logs_bloom(&receipts, &NativeCrypto);
+        let expected = compute_receipts_root_and_logs_bloom(&receipts, &NativeCrypto).unwrap();
         let batch: ReceiptBatch = receipts
             .iter()
             .cloned()
@@ -28474,7 +28490,7 @@ mod reuse_tests {
             );
             assert_eq!(
                 wq.layout.finish_chunks([chunk.as_ref()], &NativeCrypto),
-                expected
+                Ok(expected)
             );
         });
         done_rx
@@ -41571,7 +41587,7 @@ mod cross_sender_speculative_forwarding_tests {
                 Receipt::new(TxType::EIP1559, true, (i as u64 + 1) * 200_000, logs)
             })
             .collect();
-        let expected = compute_receipts_root_and_logs_bloom(&receipts, &NativeCrypto);
+        let expected = compute_receipts_root_and_logs_bloom(&receipts, &NativeCrypto).unwrap();
 
         // Saturate 100% of the global Rayon pool (every worker held until worker 0 finishes
         // `StreamingReceiptsHasher::finish_timeout`), with bounded startup synchronization,
@@ -41710,7 +41726,7 @@ mod cross_sender_speculative_forwarding_tests {
                 Receipt::new(TxType::EIP1559, true, (i as u64 + 1) * 100_000, logs)
             })
             .collect();
-        let expected = compute_receipts_root_and_logs_bloom(&receipts, &NativeCrypto);
+        let expected = compute_receipts_root_and_logs_bloom(&receipts, &NativeCrypto).unwrap();
         let batch: SharedReceiptBatch = Arc::new(
             receipts
                 .iter()
@@ -41742,7 +41758,10 @@ mod cross_sender_speculative_forwarding_tests {
         let chunk = try_hash_batch_with_helper(&wq, &batch, false, &mut rlp_buf, &mut leaf_buf)
             .expect("helper must accept burst when idle")
             .expect("unaborted burst returns Some");
-        assert_eq!(wq.layout.finish_chunks([&chunk], &NativeCrypto), expected);
+        assert_eq!(
+            wq.layout.finish_chunks([&chunk], &NativeCrypto),
+            Ok(expected)
+        );
 
         // When helper is already busy, try_hash_batch_with_helper must return None immediately
         // without blocking (allowing deadlock-free inline fallback).

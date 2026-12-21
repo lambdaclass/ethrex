@@ -30,7 +30,8 @@ fn receipts_with_logs() -> Vec<Receipt> {
 }
 
 fn header_for(receipts: &[Receipt]) -> BlockHeader {
-    let (receipts_root, logs_bloom) = compute_receipts_root_and_logs_bloom(receipts, &NativeCrypto);
+    let (receipts_root, logs_bloom) =
+        compute_receipts_root_and_logs_bloom(receipts, &NativeCrypto).unwrap();
     BlockHeader {
         receipts_root,
         logs_bloom,
@@ -42,8 +43,11 @@ fn header_for(receipts: &[Receipt]) -> BlockHeader {
 fn single_pass_root_matches_standalone() {
     // The dedup must not change the receipts root that the standalone path produces.
     let receipts = receipts_with_logs();
-    let (root, _) = compute_receipts_root_and_logs_bloom(&receipts, &NativeCrypto);
-    assert_eq!(root, compute_receipts_root(&receipts, &NativeCrypto));
+    let (root, _) = compute_receipts_root_and_logs_bloom(&receipts, &NativeCrypto).unwrap();
+    assert_eq!(
+        root,
+        compute_receipts_root(&receipts, &NativeCrypto).unwrap()
+    );
 }
 
 #[test]

@@ -60,7 +60,7 @@ fn probe(input: &[u8], gas: u64, warm: Option<Address>) -> Bytes {
 fn run_probe(code: Bytes, signer: Address) -> (U256, U256, bool) {
     let tx = frame_tx(
         SENDER,
-        vec![verify(None, 3), default_frame(Some(PROBE), Bytes::new())],
+        vec![verify(SENDER, 3), default_frame(PROBE, Bytes::new())],
     );
     let mut db = state(&[
         (SENDER, Seed::with_code(approve_code(3))),
@@ -694,7 +694,7 @@ fn vouch_writes_the_executing_account_for_its_gas() {
     // A VERIFY frame is static and a proof frame's verifier runs in the pure
     // context: VOUCH halts in both, and the transaction is invalid.
     let vouching_approval = [&[0x60, 0x01, 0x60, 0x01, VOUCH][..], &approve_code(3)].concat();
-    let tx = frame_tx(SENDER, vec![verify(None, 3)]);
+    let tx = frame_tx(SENDER, vec![verify(SENDER, 3)]);
     for (code, valid) in [(approve_code(3).to_vec(), true), (vouching_approval, false)] {
         let mut db = state(&[(SENDER, Seed::with_code(code))]);
         assert_eq!(
@@ -708,7 +708,7 @@ fn vouch_writes_the_executing_account_for_its_gas() {
         SENDER,
         vec![
             proof_frame(CONTRACT_VERIFIER, &proving, &[], 50_000),
-            verify(None, 3),
+            verify(SENDER, 3),
         ],
     );
     for (verifier, valid) in [
@@ -787,20 +787,20 @@ fn vouch_storage_lasts_the_transaction_and_rolls_back() {
     let tx = frame_tx(
         SENDER,
         vec![
-            verify(None, 3),
-            default_frame(Some(SETTER), Bytes::new()),
-            default_frame(Some(REVERTER), Bytes::new()),
-            default_frame(Some(HALTER), Bytes::new()),
+            verify(SENDER, 3),
+            default_frame(SETTER, Bytes::new()),
+            default_frame(REVERTER, Bytes::new()),
+            default_frame(HALTER, Bytes::new()),
             frame(
                 FrameMode::Default,
                 ATOMIC_BATCH_FLAG,
-                Some(BATCHED),
+                BATCHED,
                 Bytes::new(),
                 500_000,
                 2_000_000,
             ),
-            default_frame(Some(FAILER), Bytes::new()),
-            default_frame(Some(CHECKER), Bytes::new()),
+            default_frame(FAILER, Bytes::new()),
+            default_frame(CHECKER, Bytes::new()),
         ],
     );
     let clear_and_vouch = |other: &[u8; 128]| {
@@ -898,7 +898,7 @@ fn vouch_storage_lasts_the_transaction_and_rolls_back() {
                 &mut scratch,
                 &frame_tx(
                     SENDER,
-                    vec![verify(None, 3), default_frame(Some(LEFT), Bytes::new())],
+                    vec![verify(SENDER, 3), default_frame(LEFT, Bytes::new())],
                 ),
             ),
         }
@@ -971,34 +971,34 @@ fn the_vouch_operation_writes_the_senders_vouch_storage() {
         sender,
         vec![
             secp_proof(sender),
-            verify(None, 3),
+            verify(sender, 3),
             // 2: vouch for `a`.
-            sender_frame(None, vouch_data(&a, 1)),
+            sender_frame(sender, vouch_data(&a, 1)),
             // 3, 4: vouch for `b` in a batch whose next frame fails.
             frame(
                 FrameMode::Sender,
                 ATOMIC_BATCH_FLAG,
-                None,
+                sender,
                 vouch_data(&b, 1),
                 500_000,
                 0,
             ),
-            default_frame(Some(FAILER), Bytes::new()),
+            default_frame(FAILER, Bytes::new()),
             // 5, 6: vouch for `c`, then clear it.
-            sender_frame(None, vouch_data(&c, 1)),
-            sender_frame(None, vouch_data(&c, 0)),
+            sender_frame(sender, vouch_data(&c, 1)),
+            sender_frame(sender, vouch_data(&c, 0)),
             // 7: one byte short.
-            sender_frame(None, vouch_data(&b, 1).slice(..64)),
+            sender_frame(sender, vouch_data(&b, 1).slice(..64)),
             // 8: one gas short of VOUCH_GAS.
             frame(
                 FrameMode::Sender,
                 0,
-                None,
+                sender,
                 vouch_data(&b, 1),
                 operation - 1,
                 0,
             ),
-            default_frame(Some(CHECKER), Bytes::new()),
+            default_frame(CHECKER, Bytes::new()),
         ],
     );
     sign(
@@ -1094,8 +1094,8 @@ fn the_vouch_operation_writes_the_senders_vouch_storage() {
         other,
         vec![
             secp_proof(other),
-            verify(None, 3),
-            sender_frame(None, vouch_data(&a, 1)),
+            verify(other, 3),
+            sender_frame(other, vouch_data(&a, 1)),
         ],
     );
     sign(
@@ -1138,9 +1138,9 @@ fn the_vouch_operation_requires_a_proof_of_the_senders_key() {
             frames.push(secp_proof(victim));
         }
         frames.extend([
-            verify(None, 3),
-            sender_frame(None, Bytes::from_static(&[0xFF])),
-            sender_frame(None, vouch_data(&signed_input, 1)),
+            verify(SENDER, 3),
+            sender_frame(SENDER, Bytes::from_static(&[0xFF])),
+            sender_frame(SENDER, vouch_data(&signed_input, 1)),
         ]);
         let mut tx = frame_tx(SENDER, frames);
         sign(

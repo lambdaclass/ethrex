@@ -5,8 +5,12 @@ use bytes::Bytes;
 use ethrex_common::{
     Address, H256, U256,
     types::{
-        ELIDED_FLAG, FrameMode, FrameTransaction, LEANSPHINCS_VERIFIER_GAS, ProofClaimError,
-        ProofParts, Transaction, claim_length,
+        FrameMode, FrameTransaction, LEANSPHINCS_VERIFIER_GAS, ProofClaimError, ProofParts,
+        Transaction, claim_length,
+        frame_ssz::{
+            SszRoot, compatible_union_root, frame_root, progressive_byte_list_root,
+            progressive_container_root,
+        },
     },
     utils::keccak,
 };
@@ -17,20 +21,23 @@ use ethrex_soundness_hegota::*;
 const VECTORS: &str =
     include_str!("../../../crates/common/types/testdata/eip8141_transaction_hash_vectors.json");
 
-/// The vectors that are not valid transactions: `mixed-stripped`, `mixed` with its first
-/// proof frame already elided, which has no payload hash, and `elided-flag-set`, `mixed`
-/// with `ELIDED_FLAG` set on a complete proof frame, which has only its payload hash.
-const INVALID_VECTORS: [&str; 2] = ["mixed-stripped", "elided-flag-set"];
+/// The EIP-8250 transaction hash vectors (`assets/eip-8250/transaction-hash-vectors.json`):
+/// frame transactions with nonce keys, which EIP-8141 reserves but the payload root
+/// covers.
+const EIP8250_VECTORS: &str =
+    include_str!("../../../crates/common/types/testdata/eip8250_transaction_hash_vectors.json");
 
 fn vectors() -> Vec<serde_json::Value> {
     serde_json::from_str(VECTORS).expect("vectors")
 }
 
-fn vector<'a>(vectors: &'a [serde_json::Value], name: &str) -> &'a serde_json::Value {
-    vectors
-        .iter()
-        .find(|vector| vector["name"] == name)
-        .unwrap_or_else(|| panic!("no vector {name}"))
+/// Every transaction hash vector: the 11 of EIP-8141, the 7 of EIP-8250 and the
+/// mixed signature vector.
+fn all_vectors() -> Vec<serde_json::Value> {
+    let mut all = vectors();
+    all.extend(serde_json::from_str::<Vec<serde_json::Value>>(EIP8250_VECTORS).expect("vectors"));
+    all.push(serde_json::from_str(MIXED_SIGNATURES).expect("vector"));
+    all
 }
 
 fn decode_vector(vector: &serde_json::Value) -> FrameTransaction {
@@ -67,8 +74,8 @@ fn run_reader(
     FrameTransaction,
 ) {
     let mut frames = proofs;
-    frames.push(verify(None, 3));
-    frames.push(default_frame(Some(READER), Bytes::new()));
+    frames.push(verify(SENDER, 3));
+    frames.push(default_frame(READER, Bytes::new()));
     let mut tx = frame_tx(SENDER, frames);
     sign(&mut tx, signers);
     let mut db = state(&[
@@ -139,7 +146,7 @@ fn claim_header_bounds_and_nonzero_key() {
     assert_eq!(claim_length(&[32]), Err(ProofClaimError::MissingLengths));
 
     // Decoding rejects such a proof frame, so nothing can hash it.
-    let mut tx = frame_tx(SENDER, vec![secp_proof(SENDER), verify(None, 3)]);
+    let mut tx = frame_tx(SENDER, vec![secp_proof(SENDER), verify(SENDER, 3)]);
     let mut data = tx.frames[0].data.to_vec();
     data[0] = 31;
     tx.frames[0].data = Bytes::from(data);
@@ -153,30 +160,29 @@ fn claim_header_bounds_and_nonzero_key() {
 }
 
 #[test]
-fn shake320_matches_elided_rlp_vectors() {
-    let vectors = vectors();
-    assert_eq!(vectors.len(), 13);
+fn shake320_ssz_signature_hash_matches_the_vectors() {
+    let vectors = all_vectors();
+    assert_eq!(vectors.len(), 19, "CLM-002 the vector count");
+    let mut domain = [0u8; 40];
+    domain[..4].copy_from_slice(&[0x06, 0x00, 0x00, 0x08]);
     for vector in &vectors {
         let name = vector["name"].as_str().expect("a name");
         let raw = hex(&vector["rawTransaction"]);
         let tx = decode_vector(vector);
-        if name != "mixed-stripped" {
-            assert_eq!(
-                tx.payload_hash(&ethrex_crypto::NativeCrypto)
-                    .as_bytes()
-                    .to_vec(),
-                hex(&vector["payloadHash"]),
-                "CLM-002 {name}: payload hash"
-            );
-        }
+        // The EIP-6493 signing preimage: the SHAKE256/320 prefix, the payload's SSZ
+        // root and the frame transaction domain, padded to a chunk.
+        let payload_root = tx.payload_root().expect("CLM-002 a payload root");
+        let preimage = tx.signing_preimage().expect("CLM-002 a signing preimage");
         assert_eq!(
-            tx.payload_hash(&ethrex_crypto::NativeCrypto),
-            keccak(&raw),
-            "CLM-002 {name}: the payload hash is the hash of the typed encoding"
+            preimage.to_vec(),
+            [&[0x81u8][..], &payload_root, &domain].concat(),
+            "CLM-002 {name}: the preimage is not 0x81 || payload root || domain"
         );
-        if name == "elided-flag-set" {
-            continue;
-        }
+        assert_eq!(
+            preimage.to_vec(),
+            hex(&vector["signingPreimage"]),
+            "CLM-002 {name}: signing preimage"
+        );
         let wide = tx.compute_sig_hash_40().expect("well-formed claims");
         assert_eq!(
             wide.as_bytes().to_vec(),
@@ -199,9 +205,14 @@ fn shake320_matches_elided_rlp_vectors() {
             "CLM-002 {name}: the transaction hash is the signature hash"
         );
         assert_eq!(
-            tx.signing_preimage().expect("preimage"),
-            hex(&vector["signingPreimage"]),
-            "CLM-002 {name}: elided preimage"
+            tx.try_payload_hash().expect("hash").as_bytes().to_vec(),
+            hex(&vector["payloadHash"]),
+            "CLM-002 {name}: payload hash"
+        );
+        assert_ne!(
+            tx.payload_hash(&ethrex_crypto::NativeCrypto),
+            keccak(&raw),
+            "CLM-002 {name}: the payload hash is the hash of the typed encoding"
         );
         if let Some(claims) = vector.get("resolvedClaims") {
             let expected: Vec<Vec<u8>> =
@@ -236,7 +247,7 @@ fn hasclaim_zero_message_resolves_both_lengths() {
         SENDER,
         [
             proofs.clone(),
-            vec![verify(None, 3), default_frame(Some(READER), Bytes::new())],
+            vec![verify(SENDER, 3), default_frame(READER, Bytes::new())],
         ]
         .concat(),
     );
@@ -437,7 +448,7 @@ fn proof_replacement_keeps_the_transaction_hash_changes_the_payload_hash() {
                     second,
                     50_000,
                 ),
-                verify(None, 3),
+                verify(SENDER, 3),
             ],
         )
     };
@@ -484,104 +495,96 @@ fn proof_replacement_keeps_the_transaction_hash_changes_the_payload_hash() {
 }
 
 #[test]
-fn elided_flag_is_valid_with_no_mode() {
-    let vectors = vectors();
-    assert_eq!(
-        decode_vector(vector(&vectors, "mixed")).validate_static_constraints(),
-        Ok(())
-    );
-    // Both invalid vectors decode, each with `ELIDED_FLAG` on its first proof frame,
-    // and fail the static constraints for it.
-    for name in INVALID_VECTORS {
-        let tx = decode_vector(vector(&vectors, name));
-        assert_eq!(tx.frames[0].flags, ELIDED_FLAG, "{name}");
-        let result = tx.validate_static_constraints();
-        assert!(
-            result
-                .as_ref()
-                .is_err_and(|error| error.contains("invalid flags for its mode")),
-            "CLM-010 {name}, which sets ELIDED_FLAG, passed the static constraints: {result:?}"
-        );
-    }
-    // It is valid with no mode at all.
+fn reserved_flag_bits_are_valid_with_no_mode() {
+    // Bits 3 to 7 of a frame's flags are reserved, valid with no mode: a frame of
+    // any mode that sets one fails the static constraints.
     let (_, signer) = secp_key(0x42);
     let tx = frame_tx(
         SENDER,
         vec![
             secp_proof(signer),
-            verify(None, 3),
-            sender_frame(Some(READER), Bytes::new()),
-            default_frame(Some(READER), Bytes::new()),
+            verify(SENDER, 3),
+            sender_frame(READER, Bytes::new()),
+            default_frame(READER, Bytes::new()),
         ],
     );
     assert_eq!(tx.validate_static_constraints(), Ok(()));
     for index in 0..tx.frames.len() {
-        let mut flagged = tx.clone();
-        flagged.frames[index].flags |= ELIDED_FLAG;
-        let mode = flagged.frames[index].execution_mode();
-        let result = flagged.validate_static_constraints();
-        assert!(
-            result
-                .as_ref()
-                .is_err_and(|error| error.contains("invalid flags for its mode")),
-            "CLM-010 a {mode:?} frame set ELIDED_FLAG and passed: {result:?}"
-        );
-    }
-}
-
-#[test]
-fn an_elided_proof_frame_hashes_unchanged() {
-    let vectors = vectors();
-    let stripped = decode_vector(vector(&vectors, "mixed-stripped"));
-    let complete = decode_vector(vector(&vectors, "mixed"));
-    assert_eq!(
-        stripped.signing_preimage(),
-        complete.signing_preimage(),
-        "CLM-011 stripping a proof changed the signature hash preimage"
-    );
-    assert_eq!(
-        stripped.compute_sig_hash_40(),
-        complete.compute_sig_hash_40(),
-        "CLM-011 stripping a proof changed the signature hash"
-    );
-    assert_eq!(
-        stripped.compute_tx_hash(),
-        complete.compute_tx_hash(),
-        "CLM-011 stripping a proof changed the transaction hash"
-    );
-    // Every proof frame's elided form, as the vectors give it: `ELIDED_FLAG` set, and
-    // the claim followed by the proof's length in four big-endian bytes.
-    for vector in vectors
-        .iter()
-        .filter(|vector| vector.get("proofs").is_some())
-    {
-        let name = vector["name"].as_str().expect("a name");
-        let tx = decode_vector(vector);
-        let proofs = vector["proofs"].as_array().expect("the proofs");
-        let frames: Vec<_> = tx.frames.iter().filter(|frame| frame.is_proof()).collect();
-        assert_eq!(frames.len(), proofs.len(), "{name}");
-        for (frame, proof) in frames.into_iter().zip(proofs) {
-            let elided = frame.elide().expect("a well-formed claim");
-            let parts = frame.proof_parts().expect("a well-formed claim");
-            let length = u32::try_from(parts.proof.len()).expect("a short proof");
-            assert_eq!(
-                elided.data.to_vec(),
-                [parts.claim, &length.to_be_bytes()].concat(),
-                "CLM-011 {name}: elided data"
-            );
-            assert_eq!(elided.data.to_vec(), hex(&proof["elidedData"]), "{name}");
-            assert_eq!(
-                elided.flags,
-                frame.flags | ELIDED_FLAG,
-                "CLM-011 {name}: elided flags"
-            );
-            assert_eq!(
-                elided.elide().as_ref(),
-                Ok(&elided),
-                "CLM-011 {name}: an elided frame was elided again"
+        for bit in 3..8 {
+            let mut flagged = tx.clone();
+            flagged.frames[index].flags |= 1 << bit;
+            let mode = flagged.frames[index].execution_mode();
+            let result = flagged.validate_static_constraints();
+            assert!(
+                result
+                    .as_ref()
+                    .is_err_and(|error| error.contains("invalid flags for its mode")),
+                "CLM-010 a {mode:?} frame set reserved flag bit {bit} and passed: {result:?}"
             );
         }
     }
+}
+
+/// A chunk holding `bytes`, right-padded with zeros.
+fn chunk(bytes: &[u8]) -> SszRoot {
+    let mut chunk = [0u8; 40];
+    chunk[..bytes.len()].copy_from_slice(bytes);
+    chunk
+}
+
+#[test]
+fn a_proof_frame_commits_to_its_claim_and_the_length_of_its_proof() {
+    // EIP-8141 `ssz_transaction`: the `data` of a proof frame's `BasicFrame` is its
+    // claim, both length bytes included, followed by `uint32be(len(proof))`; every
+    // other field is as the frame holds it.
+    for vector in &all_vectors() {
+        let name = vector["name"].as_str().expect("a name");
+        let tx = decode_vector(vector);
+        for frame in tx.frames.iter().filter(|frame| frame.is_proof()) {
+            let parts = frame.proof_parts().expect("a well-formed claim");
+            let length = u32::try_from(parts.proof.len()).expect("a short proof");
+            let data = [parts.claim, &length.to_be_bytes()].concat();
+            let gas_amounts = progressive_container_root(&[
+                chunk(&frame.gas_limit.to_le_bytes()),
+                chunk(&frame.state_gas_limit.to_le_bytes()),
+            ]);
+            let basic_frame = progressive_container_root(&[
+                chunk(&[frame.mode]),
+                chunk(&[frame.flags]),
+                chunk(frame.target.as_bytes()),
+                gas_amounts,
+                chunk(&frame.value.to_little_endian()),
+                progressive_byte_list_root(&data),
+            ]);
+            assert_eq!(
+                frame_root(frame),
+                Ok(compatible_union_root(&basic_frame, 0x01)),
+                "CLM-011 {name}: a proof frame's root is not over its claim and uint32be(len(proof))"
+            );
+        }
+    }
+    // The proof's bytes are not in the payload, only its length: a proof of the same
+    // length keeps the frame root and one of another length changes it.
+    let (_, signer) = secp_key(0x42);
+    let tx = frame_tx(SENDER, vec![secp_proof(signer), verify(SENDER, 3)]);
+    let mut same_length = tx.clone();
+    same_length
+        .replace_proof(0, &[0xEEu8; 65])
+        .expect("a proof frame");
+    assert_eq!(
+        frame_root(&tx.frames[0]),
+        frame_root(&same_length.frames[0]),
+        "CLM-011 a proof of the same length changed the frame root"
+    );
+    let mut longer = tx.clone();
+    longer
+        .replace_proof(0, &[0xEEu8; 66])
+        .expect("a proof frame");
+    assert_ne!(
+        frame_root(&tx.frames[0]),
+        frame_root(&longer.frames[0]),
+        "CLM-011 a proof of another length kept the frame root"
+    );
 }
 
 #[test]
@@ -657,7 +660,7 @@ fn txparam_removed_selectors_halt() {
 fn round_trip_keeps_every_claim_byte() {
     // Decoding and encoding a proof frame keeps both length bytes and the proof.
     let (_, pk) = lean_key(0x51);
-    let tx = frame_tx(SENDER, vec![lean_proof(&pk), verify(None, 3)]);
+    let tx = frame_tx(SENDER, vec![lean_proof(&pk), verify(SENDER, 3)]);
     let frame = &tx.frames[0];
     let encoded = frame.encode_to_vec();
     let decoded = ethrex_common::types::Frame::decode(&encoded).expect("decodes");

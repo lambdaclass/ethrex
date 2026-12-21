@@ -1,5 +1,5 @@
 Invariant: CLM-002
-Test: claims::shake320_matches_elided_rlp_vectors
+Test: claims::shake320_ssz_signature_hash_matches_the_vectors
 Profiles: tco
 Expect: CLM-002
 Mutation: The 40-byte signature hash pads with Keccak's 0x01 instead of SHAKE256's 0x1F.

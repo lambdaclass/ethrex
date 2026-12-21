@@ -6,6 +6,7 @@ pub mod block_access_list;
 pub mod block_execution_witness;
 mod constants;
 mod fork_id;
+pub mod frame_ssz;
 mod genesis;
 pub mod l2;
 pub mod payload;
@@ -32,6 +33,7 @@ pub use block_access_list::{
 };
 pub use constants::*;
 pub use fork_id::*;
+pub use frame_ssz::FrameHashError;
 pub use genesis::*;
 pub use l2::*;
 pub use prover::*;

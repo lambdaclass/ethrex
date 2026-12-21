@@ -1670,7 +1670,7 @@ async fn live_rocksdb_one_block_reorg_survives_shutdown_reopen_and_n_plus_2() {
         );
         assert_eq!(
             compute_transactions_root(&disk_body.transactions, &NativeCrypto),
-            blk.header.transactions_root,
+            Ok(blk.header.transactions_root),
             "reopened on-disk body transactions_root mismatch for block {}",
             blk.header.number
         );
@@ -1679,7 +1679,8 @@ async fn live_rocksdb_one_block_reorg_survives_shutdown_reopen_and_n_plus_2() {
             .unwrap_or_else(|e| panic!("read reopened receipts {}: {e}", blk.header.number));
         assert_eq!(disk_receipts.len(), blk.body.transactions.len());
         let (disk_receipts_root, disk_logs_bloom) =
-            compute_receipts_root_and_logs_bloom(&disk_receipts, &NativeCrypto);
+            compute_receipts_root_and_logs_bloom(&disk_receipts, &NativeCrypto)
+                .expect("reopened on-disk receipts have a root");
         assert_eq!(
             disk_receipts_root, blk.header.receipts_root,
             "reopened on-disk receipts_root mismatch for block {} BEFORE regeneration",

@@ -108,7 +108,7 @@ async fn send_a_frame_tx_in_its_blob_network_wrapper() {
         frames: vec![Frame {
             mode: FrameMode::Verify as u8,
             flags: APPROVE_EXECUTION_AND_PAYMENT,
-            target: Some(SENDER),
+            target: SENDER,
             gas_limit: 10_000,
             state_gas_limit: FRAME_TX_MAX_VERIFY_STATE_GAS,
             value: U256::zero(),
@@ -161,10 +161,18 @@ async fn send_a_frame_tx_in_its_blob_network_wrapper() {
         "engine_getBlobsV2 serves the frame tx's blob and cell proofs"
     );
 
-    // Peers ask for it by the payload hash of the plain transaction, never by its
-    // transaction hash or by a hash of the wrapper.
+    // Peers ask for it by the payload hash of the plain transaction, the first 32
+    // bytes of its SSZ root, never by its transaction hash or by a hash of the
+    // wrapper.
     let payload_hash = plain.payload_hash(&NativeCrypto);
-    assert_eq!(payload_hash, keccak(plain.encode_canonical_to_vec()));
+    let Transaction::FrameTransaction(plain_frame) = &plain else {
+        unreachable!("a frame transaction")
+    };
+    assert_eq!(
+        payload_hash.as_bytes(),
+        &plain_frame.tx_ssz_root().unwrap()[..32]
+    );
+    assert_ne!(payload_hash, keccak(plain.encode_canonical_to_vec()));
     assert!(
         ctx.blockchain
             .find_p2p_transaction_by_hash(&tx_hash)

@@ -298,8 +298,8 @@ fn make_sim_header(
         // state/transactions/receipts roots, bloom and gas_used are filled in
         // after execution.
         state_root: parent.state_root,
-        transactions_root: compute_transactions_root(&[], &NativeCrypto),
-        receipts_root: compute_receipts_root(&[], &NativeCrypto),
+        transactions_root: *EMPTY_TRIE_HASH,
+        receipts_root: *EMPTY_TRIE_HASH,
         difficulty: overrides.difficulty.unwrap_or_default(),
         number,
         gas_limit,
@@ -1015,12 +1015,12 @@ impl Blockchain {
             header.transactions_root = if transactions.is_empty() {
                 *EMPTY_TRIE_HASH
             } else {
-                compute_transactions_root(&transactions, &NativeCrypto)
+                compute_transactions_root(&transactions, &NativeCrypto).map_err(internal)?
             };
             header.receipts_root = if receipts.is_empty() {
                 *EMPTY_TRIE_HASH
             } else {
-                compute_receipts_root(&receipts, &NativeCrypto)
+                compute_receipts_root(&receipts, &NativeCrypto).map_err(internal)?
             };
             header.logs_bloom = if block_logs.is_empty() {
                 Default::default()
@@ -1348,9 +1348,12 @@ mod state_root_tests {
     fn empty_block_roots_match_the_built_ones() {
         assert_eq!(
             compute_transactions_root(&[], &NativeCrypto),
-            *EMPTY_TRIE_HASH
+            Ok(*EMPTY_TRIE_HASH)
         );
-        assert_eq!(compute_receipts_root(&[], &NativeCrypto), *EMPTY_TRIE_HASH);
+        assert_eq!(
+            compute_receipts_root(&[], &NativeCrypto),
+            Ok(*EMPTY_TRIE_HASH)
+        );
         assert_eq!(
             bloom_from_logs(&[], &NativeCrypto),
             ethrex_common::Bloom::default()

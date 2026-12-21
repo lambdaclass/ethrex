@@ -31,16 +31,16 @@ fn created_sender_cannot_replay_sponsored_transaction() {
         sender,
         vec![
             secp_proof(sender),
-            verify(None, 2),
+            verify(sender, 2),
             frame(
                 FrameMode::Verify,
                 1,
-                Some(SPONSOR),
+                SPONSOR,
                 Bytes::new(),
                 100_000,
                 1_000_000,
             ),
-            sender_frame(Some(TARGET), Bytes::new()),
+            sender_frame(TARGET, Bytes::new()),
         ],
     );
     sign(
@@ -78,8 +78,8 @@ fn selfpaid_created_sender_retains_nonce_two() {
     let tx = frame_tx(
         sender,
         vec![
-            default_frame(Some(FACTORY), Bytes::from(initcode)),
-            verify(None, 3),
+            default_frame(FACTORY, Bytes::from(initcode)),
+            verify(sender, 3),
         ],
     );
     let mut db = state(&[(FACTORY, Seed::with_code(create2_factory_code()))]);
@@ -125,12 +125,12 @@ fn payment_nonce_ceiling_never_wraps() {
     let mut tx = frame_tx(
         SENDER,
         vec![
-            verify(None, 2),
-            sender_frame(None, Bytes::from_static(&[0x01])),
+            verify(SENDER, 2),
+            sender_frame(SENDER, Bytes::from_static(&[0x01])),
             frame(
                 FrameMode::Verify,
                 1,
-                Some(SPONSOR),
+                SPONSOR,
                 Bytes::new(),
                 100_000,
                 1_000_000,
@@ -204,8 +204,8 @@ fn selfdestruct_reverts_before_static_stack_and_gas() {
         let tx = frame_tx(
             SENDER,
             vec![
-                verify(None, 3),
-                default_frame(Some(CALLER_CONTRACT), Bytes::new()),
+                verify(SENDER, 3),
+                default_frame(CALLER_CONTRACT, Bytes::new()),
             ],
         );
         let mut db = state(&[
@@ -238,8 +238,8 @@ fn selfdestruct_reverts_before_static_stack_and_gas() {
     let tx = frame_tx(
         SENDER,
         vec![
-            verify(None, 3),
-            default_frame(Some(SELF_DESTRUCTOR), Bytes::new()),
+            verify(SENDER, 3),
+            default_frame(SELF_DESTRUCTOR, Bytes::new()),
         ],
     );
     let mut db = state(&[
@@ -278,11 +278,11 @@ fn exceptional_halt_restores_nested_approval() {
     let tx = frame_tx(
         SENDER,
         vec![
-            verify(None, 2),
+            verify(SENDER, 2),
             frame(
                 FrameMode::Default,
                 1,
-                Some(SPONSOR),
+                SPONSOR,
                 Bytes::from_static(&[0x01]),
                 300_000,
                 1_000_000,
@@ -290,7 +290,7 @@ fn exceptional_halt_restores_nested_approval() {
             frame(
                 FrameMode::Verify,
                 1,
-                Some(SPONSOR),
+                SPONSOR,
                 Bytes::new(),
                 100_000,
                 1_000_000,
@@ -323,19 +323,19 @@ fn failed_batch_tail_is_skipped_without_a_checkpoint() {
     let revert = Bytes::from_static(&[0x5F, 0x5F, 0xFD]);
     let writer = Bytes::from_static(&[0x60, 0x01, 0x5F, 0x55, 0x00]);
     let batched = |target: Address| {
-        let mut f = default_frame(Some(target), Bytes::new());
+        let mut f = default_frame(target, Bytes::new());
         f.flags = ATOMIC_BATCH_FLAG;
         f
     };
     let tx = frame_tx(
         SENDER,
         vec![
-            verify(None, 3),
+            verify(SENDER, 3),
             batched(TARGET),
             batched(WRITER),
-            default_frame(Some(WRITER), Bytes::new()),
+            default_frame(WRITER, Bytes::new()),
             batched(WRITER),
-            default_frame(Some(WRITER), Bytes::new()),
+            default_frame(WRITER, Bytes::new()),
         ],
     );
     let mut db = state(&[
@@ -386,9 +386,9 @@ fn reverted_storage_is_cold_but_bal_read_remains() {
     let tx = frame_tx(
         SENDER,
         vec![
-            verify(None, 3),
-            sender_frame(None, Bytes::from_static(&[0x01])),
-            sender_frame(None, Bytes::from_static(&[0x01, 0x02])),
+            verify(SENDER, 3),
+            sender_frame(SENDER, Bytes::from_static(&[0x01])),
+            sender_frame(SENDER, Bytes::from_static(&[0x01, 0x02])),
         ],
     );
     let mut db = state(&[(
@@ -432,12 +432,12 @@ fn invalid_late_verify_restores_entire_transaction() {
     let tx = frame_tx(
         SENDER,
         vec![
-            verify(None, 2),
-            sender_frame(Some(WRITER), Bytes::new()),
+            verify(SENDER, 2),
+            sender_frame(WRITER, Bytes::new()),
             frame(
                 FrameMode::Verify,
                 1,
-                Some(SPONSOR),
+                SPONSOR,
                 Bytes::new(),
                 100_000,
                 1_000_000,
@@ -479,7 +479,7 @@ fn halting_and_reverting_frames_differ_only_in_gas() {
         code.extend_from_slice(tail);
         let tx = frame_tx(
             SENDER,
-            vec![verify(None, 3), sender_frame(Some(WRITER), Bytes::new())],
+            vec![verify(SENDER, 3), sender_frame(WRITER, Bytes::new())],
         );
         let mut db = state(&[
             (SENDER, Seed::with_code(approve_code(3))),
@@ -565,24 +565,17 @@ fn an_atomic_batch_unrolled_by_a_halt_restores_warmth_like_a_revert() {
         let tx = frame_tx(
             SENDER,
             vec![
-                verify(None, 3),
+                verify(SENDER, 3),
                 frame(
                     FrameMode::Sender,
                     ATOMIC_BATCH_FLAG,
-                    Some(WRITER),
+                    WRITER,
                     Bytes::new(),
                     BATCH_BUDGET,
                     1_000_000,
                 ),
-                frame(
-                    FrameMode::Sender,
-                    0,
-                    Some(FAILER),
-                    Bytes::new(),
-                    failer_budget,
-                    0,
-                ),
-                sender_frame(Some(WRITER), Bytes::from_static(&[0x01])),
+                frame(FrameMode::Sender, 0, FAILER, Bytes::new(), failer_budget, 0),
+                sender_frame(WRITER, Bytes::from_static(&[0x01])),
             ],
         );
         let mut db = state(&[

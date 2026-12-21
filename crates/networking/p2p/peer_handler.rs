@@ -1104,8 +1104,10 @@ impl PeerHandler {
             // than a prefix.
             let mut verified = 0usize;
             for (header, block_receipts) in block_headers[..receipts.len()].iter().zip(&receipts) {
+                // A frame transaction's receipt without an SSZ root gives the
+                // block's receipts no root, which matches no header.
                 let computed = compute_receipts_root(block_receipts, &NativeCrypto);
-                if computed != header.receipts_root {
+                if computed.as_ref().ok() != Some(&header.receipts_root) {
                     debug!(
                         "Receipts root mismatch for block {} (computed {computed:?}, expected {:?}); keeping the {verified} verified before it",
                         header.number, header.receipts_root

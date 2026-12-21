@@ -568,8 +568,9 @@ mod tests {
             ommers_hash: *ethrex_common::constants::DEFAULT_OMMERS_HASH,
             coinbase: ethrex_common::Address::zero(),
             state_root: H256::from_low_u64_be(0x1234),
-            transactions_root: ethrex_common::types::compute_transactions_root(&[], &NativeCrypto),
-            receipts_root: ethrex_common::types::compute_receipts_root(&[], &NativeCrypto),
+            transactions_root: ethrex_common::types::compute_transactions_root(&[], &NativeCrypto)
+                .unwrap(),
+            receipts_root: ethrex_common::types::compute_receipts_root(&[], &NativeCrypto).unwrap(),
             logs_bloom: Default::default(),
             number: 1,
             gas_limit: 30_000_000,
@@ -751,8 +752,9 @@ mod tests {
             ommers_hash: *ethrex_common::constants::DEFAULT_OMMERS_HASH,
             coinbase: ethrex_common::Address::zero(),
             state_root: H256::from_low_u64_be(0xabcd),
-            transactions_root: ethrex_common::types::compute_transactions_root(&[], &NativeCrypto),
-            receipts_root: ethrex_common::types::compute_receipts_root(&[], &NativeCrypto),
+            transactions_root: ethrex_common::types::compute_transactions_root(&[], &NativeCrypto)
+                .unwrap(),
+            receipts_root: ethrex_common::types::compute_receipts_root(&[], &NativeCrypto).unwrap(),
             logs_bloom: Default::default(),
             number: 2,
             gas_limit: 30_000_000,

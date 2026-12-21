@@ -344,7 +344,7 @@ mod tests {
                     Frame {
                         mode: 1,
                         flags: 0,
-                        target: None,
+                        target: Address::repeat_byte(0x12),
                         gas_limit: 50_000,
                         state_gas_limit: 0,
                         value: U256::zero(),
@@ -353,7 +353,7 @@ mod tests {
                     Frame {
                         mode: 2,
                         flags: 1,
-                        target: Some(Address::repeat_byte(0x13)),
+                        target: Address::repeat_byte(0x13),
                         gas_limit: 80_000,
                         state_gas_limit: 25_000,
                         value: U256::from(100),
@@ -439,7 +439,7 @@ mod tests {
             frames: vec![Frame {
                 mode: 2,
                 flags: 0,
-                target: Some(target),
+                target,
                 gas_limit: 0x5208,
                 state_gas_limit: 0x100,
                 value: U256::one(),

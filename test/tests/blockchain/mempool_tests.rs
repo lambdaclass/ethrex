@@ -20,8 +20,8 @@ use ethrex_common::types::{
     BYTES_PER_BLOB, BlobsBundle, Block, BlockBody, BlockHeader, ChainConfig, EIP1559Transaction,
     EIP4844Transaction, EIP7702Transaction, FRAME_TX_EXPIRY_DATA_LENGTH, FRAME_TX_MAX_VERIFY_GAS,
     FRAME_TX_MAX_VERIFY_STATE_GAS, FRAME_TX_SECP256K1_VERIFIER, FeeTokenTransaction, Frame,
-    FrameMode, FrameTransaction, Genesis, GenesisAccount, MAX_TX_SIZE, MempoolTransaction,
-    PrivilegedL2Transaction, Transaction, TxKind, frame_tx_expiry_verifier,
+    FrameHashError, FrameMode, FrameTransaction, Genesis, GenesisAccount, MAX_TX_SIZE,
+    MempoolTransaction, PrivilegedL2Transaction, Transaction, TxKind, frame_tx_expiry_verifier,
     kzg_commitment_to_versioned_hash,
 };
 use ethrex_common::{Address, Bytes, H160, H256, U256};
@@ -679,7 +679,7 @@ fn minimal_valid_frame_tx() -> FrameTransaction {
         frames: vec![Frame {
             mode: FrameMode::Verify as u8,
             flags: APPROVE_EXECUTION_AND_PAYMENT,
-            target: Some(sender),
+            target: sender,
             // Covers the warm entry charge for the sender plus its APPROVE, and
             // keeps max_gas() below the legacy 21000 intrinsic floor: this tx is
             // only admitted once the frame-tx intrinsic gas prices it correctly.
@@ -715,7 +715,7 @@ fn secp256k1_proof_frame(signer: Address, proof: [u8; 65]) -> Frame {
     Frame {
         mode: FrameMode::Proof as u8,
         flags: 0,
-        target: Some(FRAME_TX_SECP256K1_VERIFIER),
+        target: FRAME_TX_SECP256K1_VERIFIER,
         // The verifier's cost plus the access of a warm precompile.
         gas_limit: 3_100,
         state_gas_limit: 0,
@@ -910,37 +910,52 @@ async fn an_invalid_variant_neither_blocks_nor_poisons_the_valid_one() {
     assert_eq!(served.payload_hash(), valid.payload_hash(&NativeCrypto));
 }
 
+/// A frame transaction without EIP-8141 tree hashes, here one whose `max_fee` is
+/// 2**128, which the SSZ `uint128` cannot hold, is rejected for the static
+/// constraints, alone and with a transaction of the same sender and nonce pooled,
+/// before the hash it would be pooled under is computed: it is never pooled under
+/// the Keccak-256 hash that stands in for its transaction hash.
 #[tokio::test]
-async fn a_statically_invalid_variant_is_rejected_not_dropped_as_a_duplicate() {
+async fn a_frame_tx_without_tree_hashes_is_rejected_for_its_static_constraints() {
     let blockchain = Blockchain::default_with_store(setup_hegota_store().await);
     let (valid, _) = valid_and_invalid_variants();
     let Transaction::FrameTransaction(frame_tx) = &valid else {
         unreachable!("a frame transaction")
     };
-    // Its proof frame already elided: the same transaction hash, and statically
-    // invalid, since `ELIDED_FLAG` is valid with no mode.
-    let mut stripped = frame_tx.clone();
-    stripped.frames[0] = frame_tx.frames[0].elide().unwrap();
-    let stripped = Transaction::FrameTransaction(stripped);
+    let mut unhashable = frame_tx.clone();
+    unhashable.max_fee = U256::from(u128::MAX) + U256::one();
+    assert_eq!(
+        unhashable.try_payload_hash(),
+        Err(FrameHashError::MaxFeeTooLarge)
+    );
+    let static_error = unhashable
+        .validate_static_constraints()
+        .expect_err("a fee field of 2**128 fails the static constraints");
+    let unhashable = Transaction::FrameTransaction(unhashable);
     let tx_hash = valid.hash(&NativeCrypto);
-    assert_eq!(stripped.hash(&NativeCrypto), tx_hash);
+    assert_ne!(unhashable.hash(&NativeCrypto), tx_hash);
 
-    let is_flags_error = |result: &Result<H256, MempoolError>| {
+    let is_static_error = |result: &Result<H256, MempoolError>| {
         matches!(result, Err(MempoolError::InvalidFrameTransaction(reason))
-            if reason.contains("invalid flags for its mode"))
+            if *reason == static_error)
     };
-    let alone = blockchain.add_transaction_to_pool(stripped.clone()).await;
-    assert!(is_flags_error(&alone), "got {alone:?}");
+    let alone = blockchain.add_transaction_to_pool(unhashable.clone()).await;
+    assert!(is_static_error(&alone), "got {alone:?}");
     blockchain
         .add_transaction_to_pool(valid.clone())
         .await
-        .expect("the valid variant is admitted");
-    // With the valid variant pooled it is still rejected, never reported as pooled.
-    let beside = blockchain.add_transaction_to_pool(stripped).await;
-    assert!(is_flags_error(&beside), "got {beside:?}");
+        .expect("the valid transaction is admitted");
+    let beside = blockchain.add_transaction_to_pool(unhashable.clone()).await;
+    assert!(is_static_error(&beside), "got {beside:?}");
     assert_eq!(
         blockchain.mempool.get_transaction_by_hash(tx_hash).unwrap(),
         Some(valid)
+    );
+    assert!(
+        !blockchain
+            .mempool
+            .contains_tx(unhashable.hash(&NativeCrypto))
+            .unwrap()
     );
 }
 
@@ -1039,7 +1054,7 @@ async fn mempool_rejects_oversized_frame_data() {
     frame_tx.frames.push(Frame {
         mode: FrameMode::Sender as u8,
         flags: 0x00,
-        target: Some(Address::from_low_u64_be(0xCAFE)),
+        target: Address::from_low_u64_be(0xCAFE),
         gas_limit: 0,
         state_gas_limit: 1_000_000,
         value: U256::zero(),
@@ -1066,7 +1081,7 @@ fn frame_tx_with_total_state_gas(total_state_gas: u64) -> FrameTransaction {
     frame_tx.frames.push(Frame {
         mode: FrameMode::Sender as u8,
         flags: 0x00,
-        target: Some(Address::from_low_u64_be(0xCAFE)),
+        target: Address::from_low_u64_be(0xCAFE),
         gas_limit: 0,
         state_gas_limit: total_state_gas - prefix_state_gas,
         value: U256::zero(),
@@ -1325,7 +1340,7 @@ fn frame_tx_with_expiry(deadline: u64) -> FrameTransaction {
             Frame {
                 mode: FrameMode::Verify as u8,
                 flags: 0x00,
-                target: Some(frame_tx_expiry_verifier()),
+                target: frame_tx_expiry_verifier(),
                 // Covers the cold entry charge for the verifier and the EIP-7623 floor of the 8-byte deadline.
                 gas_limit: 5_000,
                 state_gas_limit: 0,
@@ -1335,7 +1350,7 @@ fn frame_tx_with_expiry(deadline: u64) -> FrameTransaction {
             Frame {
                 mode: FrameMode::Verify as u8,
                 flags: APPROVE_EXECUTION_AND_PAYMENT,
-                target: Some(sender),
+                target: sender,
                 gas_limit: 1_000,
                 state_gas_limit: FRAME_TX_MAX_VERIFY_STATE_GAS,
                 value: U256::zero(),
@@ -2069,7 +2084,7 @@ fn funded_frame_tx(max_fee_per_gas: u64, max_priority_fee_per_gas: u64) -> Frame
         frames: vec![Frame {
             mode: FrameMode::Verify as u8,
             flags: APPROVE_EXECUTION_AND_PAYMENT,
-            target: Some(sender),
+            target: sender,
             gas_limit: 1_000,
             state_gas_limit: FRAME_TX_MAX_VERIFY_STATE_GAS,
             value: U256::zero(),
@@ -2142,7 +2157,7 @@ fn sponsored_by_default_account(
     let verify_frame = |target: Address, scope: u8, state_gas_limit: u64| Frame {
         mode: FrameMode::Verify as u8,
         flags: scope,
-        target: Some(target),
+        target,
         gas_limit: 20_000,
         state_gas_limit,
         value: U256::zero(),
@@ -2255,7 +2270,7 @@ async fn a_delegated_sender_pays_only_through_an_existing_non_delegated_contract
     for (sender, code, admitted) in senders {
         let mut frame_tx = funded_frame_tx(1_000_000_000, 1_000_000_000);
         frame_tx.sender = sender;
-        frame_tx.frames[0].target = None;
+        frame_tx.frames[0].target = sender;
         // The delegate's cold access and the APPROVE.
         frame_tx.frames[0].gas_limit = 30_000;
         frame_tx.max_fee = U256::from(1_000_000_000u64) * U256::from(frame_tx.max_gas());
@@ -2301,7 +2316,7 @@ async fn mempool_rejects_second_frame_tx_same_sender_new_nonce() {
         frames: vec![Frame {
             mode: FrameMode::Verify as u8,
             flags: APPROVE_EXECUTION_AND_PAYMENT,
-            target: Some(sender),
+            target: sender,
             gas_limit: 1_000,
             state_gas_limit: FRAME_TX_MAX_VERIFY_STATE_GAS,
             value: U256::zero(),
@@ -3483,7 +3498,7 @@ mod p2p_serve_tests {
                 Frame {
                     mode: FrameMode::Proof as u8,
                     flags: 0x00,
-                    target: Some(FRAME_TX_SECP256K1_VERIFIER),
+                    target: FRAME_TX_SECP256K1_VERIFIER,
                     gas_limit: 3_100,
                     state_gas_limit: 0,
                     value: U256::zero(),
@@ -3492,7 +3507,7 @@ mod p2p_serve_tests {
                 Frame {
                     mode: FrameMode::Sender as u8,
                     flags: 0x00,
-                    target: Some(Address::from_low_u64_be(0x1234)),
+                    target: Address::from_low_u64_be(0x1234),
                     gas_limit: 100_000,
                     state_gas_limit: 1_000_000,
                     value: U256::zero(),
@@ -3686,13 +3701,13 @@ fn priced_frame_tx(
         Some(deadline) => {
             let mut tx = frame_tx_with_expiry(deadline);
             tx.sender = sender;
-            tx.frames[1].target = Some(sender);
+            tx.frames[1].target = sender;
             tx
         }
         None => {
             let mut tx = minimal_valid_frame_tx();
             tx.sender = sender;
-            tx.frames[0].target = Some(sender);
+            tx.frames[0].target = sender;
             tx
         }
     };

@@ -742,11 +742,26 @@ const FRAME_WALLET: &[u8] = &[
     0x5b, 0x60, 0x00, 0x35, 0xa7, // 0x2f: SETSELFDELEGATE(CALLDATALOAD(0))
 ];
 
+/// The target [`frame`] gives a frame: a stand-in for the sender of the
+/// transaction the frame runs in, which [`run_frames`] and [`run_owner_frames`]
+/// replace with that sender.
+const TX_SENDER: Address = Address::repeat_byte(0xEE);
+
+/// `frames` with every target [`TX_SENDER`] replaced by `sender`.
+fn at_sender(mut frames: Vec<Frame>, sender: Address) -> Vec<Frame> {
+    for frame in &mut frames {
+        if frame.target == TX_SENDER {
+            frame.target = sender;
+        }
+    }
+    frames
+}
+
 fn frame(mode: FrameMode, flags: u8, data: Vec<u8>) -> Frame {
     Frame {
         mode: u8::from(mode),
         flags,
-        target: None,
+        target: TX_SENDER,
         gas_limit: 200_000,
         state_gas_limit: 1_000_000,
         value: U256::zero(),
@@ -769,7 +784,7 @@ fn run_frames(frames: Vec<Frame>) -> GeneralizedDatabase {
         nonce_keys: vec![],
         nonce: 0,
         sender: ACCOUNT,
-        frames: all,
+        frames: at_sender(all, ACCOUNT),
         max_fee: U256::from(10u64).pow(18.into()),
         max_priority_fee_per_gas: U256::one(),
         blob_versioned_hashes: Vec::new(),
@@ -839,7 +854,7 @@ fn a_failed_frame_drops_its_pending_delegation() {
 fn a_failed_atomic_batch_undoes_a_delegation_an_earlier_frame_wrote() {
     let atomic_batch = ATOMIC_BATCH_FLAG;
     let failing = Frame {
-        target: Some(REVERTER),
+        target: REVERTER,
         ..frame(FrameMode::Sender, 0, Vec::new())
     };
     let mut db = run_frames(vec![
@@ -877,7 +892,7 @@ fn secp256k1_proof_frame(signer: Address) -> Frame {
     Frame {
         mode: u8::from(FrameMode::Proof),
         flags: 0,
-        target: Some(FRAME_TX_SECP256K1_VERIFIER),
+        target: FRAME_TX_SECP256K1_VERIFIER,
         gas_limit: SECP256K1_VERIFIER_GAS + 100,
         state_gas_limit: 0,
         value: U256::zero(),
@@ -923,7 +938,7 @@ fn run_owner_frames(
         nonce_keys: vec![],
         nonce: 0,
         sender: owner,
-        frames,
+        frames: at_sender(frames, owner),
         max_fee: U256::from(10u64).pow(17.into()),
         max_priority_fee_per_gas: U256::one(),
         blob_versioned_hashes: Vec::new(),
@@ -1039,7 +1054,7 @@ fn set_delegate_gives_an_account_without_code_its_first_delegation() {
 #[test]
 fn a_failed_atomic_batch_undoes_the_set_delegate_write() {
     let failing = Frame {
-        target: Some(REVERTER),
+        target: REVERTER,
         ..frame(FrameMode::Sender, 0, Vec::new())
     };
     let (result, mut db) = run_owner_frames(
@@ -1179,7 +1194,7 @@ fn set_delegate_pays_for_a_sender_that_does_not_exist_yet() {
     let state_gas = NEW_ACCOUNT_STATE_GAS + AUTH_BASE_STATE_GAS;
     for (state_gas_limit, succeeds) in [(state_gas, true), (state_gas - 1, false)] {
         let pay = Frame {
-            target: Some(sponsor),
+            target: sponsor,
             state_gas_limit: NEW_ACCOUNT_STATE_GAS,
             ..frame(FrameMode::Verify, APPROVE_PAYMENT, Vec::new())
         };
@@ -1248,14 +1263,14 @@ fn other_frames_at_an_account_without_code_call_empty_code() {
         (
             "a default frame",
             Frame {
-                target: Some(owner),
+                target: owner,
                 ..frame(FrameMode::Default, 0, set_delegate_data(DELEGATE))
             },
         ),
         (
             "another account",
             Frame {
-                target: Some(Address::repeat_byte(0x7e)),
+                target: Address::repeat_byte(0x7e),
                 ..frame(FrameMode::Sender, 0, set_delegate_data(DELEGATE))
             },
         ),

@@ -117,6 +117,10 @@ pub fn new_payload_request_to_block(
     let logs_bloom = Bloom::from_slice(&payload.logs_bloom);
 
     let withdrawals_root = compute_withdrawals_root(&withdrawals, crypto);
+    // A frame transaction without EIP-8141 hashes has no trie value, so a payload
+    // holding one has no transactions root and no block.
+    let transactions_root = compute_transactions_root(&transactions, crypto)
+        .map_err(|e| format!("transactions root: {e}"))?;
     let body = BlockBody {
         transactions,
         ommers: vec![],
@@ -128,7 +132,7 @@ pub fn new_payload_request_to_block(
         ommers_hash: *DEFAULT_OMMERS_HASH,
         coinbase: Address::from_slice(&payload.fee_recipient.0),
         state_root: H256::from_slice(&payload.state_root),
-        transactions_root: compute_transactions_root(&body.transactions, crypto),
+        transactions_root,
         receipts_root: H256::from_slice(&payload.receipts_root),
         logs_bloom,
         difficulty: 0.into(),

@@ -17,10 +17,10 @@ diagnostic = "CLM-001"
 
 [[invariant]]
 id = "CLM-002"
-spec = "EIP-8141 §Signature hash"
-statement = "The 40-byte signature hash is SHAKE256(0x06 || rlp(elided_tx), 40) with FIPS 202 padding, its first 32 bytes are the signature hash and the transaction hash, and every hash, preimage and payload hash matches the 13 reference vectors."
+spec = "EIP-8141 §Signature hash, §Merkleization; EIP-6493"
+statement = "The 40-byte signature hash is SHAKE256(0x81 || payload_root || DOMAIN_FRAME_TX, 40) with FIPS 202 padding, payload_root the SHAKE256/320 SSZ root of the transaction's FrameTransactionPayload and the domain 0x06000008 right-padded to 40 bytes; its first 32 bytes are the signature hash and the transaction hash, and every preimage, hash, payload hash and resolved claim matches the 19 reference vectors of EIP-8141 and EIP-8250."
 package = "ethrex-soundness-hegota"
-test = "claims::shake320_matches_elided_rlp_vectors"
+test = "claims::shake320_ssz_signature_hash_matches_the_vectors"
 profiles = ["tco", "portable"]
 mutation = "planted/hegota/CLM-002.patch"
 diagnostic = "CLM-002"
@@ -58,7 +58,7 @@ diagnostic = "CLM-005"
 [[invariant]]
 id = "CLM-006"
 spec = "EIP-8141 §Transaction hash, §Networking"
-statement = "The transaction hash is the 32-byte signature hash: replacing a proof with one of the same length keeps it and changes the payload hash, keccak256(0x06 || payload); a proof of another length changes it."
+statement = "The transaction hash is the 32-byte signature hash: replacing a proof with one of the same length keeps it and changes the payload hash, the first 32 bytes of hash_tree_root(ssz_transaction(tx)); a proof of another length changes it."
 package = "ethrex-soundness-hegota"
 test = "claims::proof_replacement_keeps_the_transaction_hash_changes_the_payload_hash"
 profiles = ["tco", "portable"]
@@ -95,20 +95,20 @@ profiles = ["tco", "portable"]
 
 [[invariant]]
 id = "CLM-010"
-spec = "EIP-8141 §Flags, ELIDED_FLAG"
-statement = "ELIDED_FLAG (0x40) is valid with no mode: a frame of any mode that sets it, the stripped and flagged reference vectors among them, fails the static constraints."
+spec = "EIP-8141 §Flags, §Constraints"
+statement = "Flag bits 3 to 7 are reserved, valid with no mode: a frame of any mode that sets one, 0x40 among them, fails the static constraints."
 package = "ethrex-soundness-hegota"
-test = "claims::elided_flag_is_valid_with_no_mode"
+test = "claims::reserved_flag_bits_are_valid_with_no_mode"
 profiles = ["tco", "portable"]
 mutation = "planted/hegota/CLM-010.patch"
 diagnostic = "CLM-010"
 
 [[invariant]]
 id = "CLM-011"
-spec = "EIP-8141 §Signature hash, elide"
-statement = "elide sets ELIDED_FLAG and replaces a proof frame's data with its claim and uint32be(len(proof)); a frame that already sets ELIDED_FLAG is hashed unchanged, so the stripped vector has the signing preimage and the hashes of its complete form."
+spec = "EIP-8141 §Merkleization, ssz_transaction"
+statement = "The data of a proof frame's BasicFrame is its claim, both length bytes included, followed by uint32be(len(proof)), every other field as the frame holds it, in every reference vector: a proof of the same length keeps the frame's root and one of another length changes it."
 package = "ethrex-soundness-hegota"
-test = "claims::an_elided_proof_frame_hashes_unchanged"
+test = "claims::a_proof_frame_commits_to_its_claim_and_the_length_of_its_proof"
 profiles = ["tco", "portable"]
 mutation = "planted/hegota/CLM-011.patch"
 diagnostic = "CLM-011"
@@ -126,7 +126,7 @@ diagnostic = "CLM-012"
 [[invariant]]
 id = "FLR-001"
 spec = "EIP-8141 §Gas accounting, frame_floor_gas; EIPs#12966; EIPs#12919"
-statement = "calldata_floor_gas is FRAME_TX_INTRINSIC_COST (9,000) plus every frame's encoded bytes at FLOOR_GAS_PER_BYTE (64), except the proof after the claim of a PROOF frame whose target is SECP256K1_VERIFIER or LEANSPHINCS_VERIFIER, at PROOF_FLOOR_GAS_PER_BYTE (48); a floor-bound transaction is charged exactly that floor."
+statement = "calldata_floor_gas is FRAME_TX_INTRINSIC_COST (9,000) plus, for every frame, 70 bytes and every byte of its data at FLOOR_GAS_PER_BYTE (64), except the proof after the claim of a PROOF frame whose target is SECP256K1_VERIFIER or LEANSPHINCS_VERIFIER, at PROOF_FLOOR_GAS_PER_BYTE (48); a floor-bound transaction is charged exactly that floor."
 package = "ethrex-soundness-hegota"
 test = "floor::calldata_floor_discounts_only_protocol_verifier_proofs"
 profiles = ["tco", "portable"]
@@ -481,7 +481,7 @@ diagnostic = "MPL-004"
 [[invariant]]
 id = "MPL-005"
 spec = "EIP-8141 §Validation Prefix; §Networking"
-statement = "A variant with an invalid proof is rejected and does not block the valid one; once the valid one is validated and pooled, a same-hash variant is dropped without being validated, and one that fails the static constraints is rejected rather than dropped."
+statement = "A variant with an invalid proof is rejected and does not block the valid one; once the valid one is validated and pooled, a same-hash variant is dropped without being validated, and a transaction without tree hashes, its max_fee 2**128, is rejected for the static constraints, which come before the hash it would be pooled under."
 package = "ethrex-soundness-hegota"
 test = "mempool::acceptance_drops_a_same_hash_variant_only_after_static_validation"
 profiles = ["tco"]

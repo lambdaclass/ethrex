@@ -153,7 +153,7 @@ fn proof_transaction(chain_id: u64, key: &Key, signer: &Key) -> FrameTransaction
             Frame {
                 mode: u8::from(FrameMode::Proof),
                 flags: 0,
-                target: Some(FRAME_TX_LEANSPHINCS_VERIFIER),
+                target: FRAME_TX_LEANSPHINCS_VERIFIER,
                 // The verifier's cost plus the access of a warm precompile.
                 gas_limit: LEANSPHINCS_VERIFIER_GAS + 100,
                 state_gas_limit: 0,
@@ -163,7 +163,7 @@ fn proof_transaction(chain_id: u64, key: &Key, signer: &Key) -> FrameTransaction
             Frame {
                 mode: u8::from(FrameMode::Verify),
                 flags: 0x03,
-                target: Some(key.account),
+                target: key.account,
                 gas_limit: 50_000,
                 state_gas_limit: 0,
                 value: U256::zero(),
@@ -172,7 +172,7 @@ fn proof_transaction(chain_id: u64, key: &Key, signer: &Key) -> FrameTransaction
             Frame {
                 mode: u8::from(FrameMode::Sender),
                 flags: 0,
-                target: Some(RECIPIENT),
+                target: RECIPIENT,
                 gas_limit: 50_000,
                 state_gas_limit: 0,
                 value: U256::zero(),

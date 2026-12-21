@@ -577,7 +577,7 @@ fn a_vouch_lasts_across_the_frames_of_a_frame_transaction() {
     let frame = |mode: FrameMode, flags: u8, target: Address| Frame {
         mode: u8::from(mode),
         flags,
-        target: Some(target),
+        target,
         gas_limit: 300_000,
         state_gas_limit: 1_000_000,
         value: U256::zero(),

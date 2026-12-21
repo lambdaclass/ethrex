@@ -182,7 +182,8 @@ fn digest_execution_with_stream_flag(
     batches: impl IntoIterator<Item = Vec<AccountUpdate>>,
 ) -> (ExecutionOracleDigest, bool) {
     let (receipts_root, logs_bloom) =
-        compute_receipts_root_and_logs_bloom(&res.receipts, &NativeCrypto);
+        compute_receipts_root_and_logs_bloom(&res.receipts, &NativeCrypto)
+            .expect("executed receipts have a root");
     let had_streamed_receipts = if let Some((streamed_root, streamed_bloom)) =
         res.precomputed_receipts_root_and_bloom
     {
@@ -362,7 +363,8 @@ async fn capture_persisted_snapshot(
         .unwrap_or_else(|| panic!("missing BODIES row for {expected_hash:#x}"));
     let stored_body = BlockBody::decode(&raw_body).unwrap_or_else(|e| panic!("decode body: {e}"));
     assert_eq!(stored_body, block.body);
-    let transactions_root = compute_transactions_root(&stored_body.transactions, &NativeCrypto);
+    let transactions_root = compute_transactions_root(&stored_body.transactions, &NativeCrypto)
+        .expect("stored transactions have a root");
     assert_eq!(transactions_root, stored_header.transactions_root);
 
     let receipts = store
@@ -371,7 +373,8 @@ async fn capture_persisted_snapshot(
         .unwrap_or_else(|e| panic!("read receipts: {e}"));
     assert_eq!(receipts.len(), stored_body.transactions.len());
     let (receipts_root, logs_bloom) =
-        compute_receipts_root_and_logs_bloom(&receipts, &NativeCrypto);
+        compute_receipts_root_and_logs_bloom(&receipts, &NativeCrypto)
+            .expect("stored receipts have a root");
     assert_eq!(receipts_root, stored_header.receipts_root);
     assert_eq!(logs_bloom, stored_header.logs_bloom);
     let cumulative_receipt_gas = receipts.last().map_or(0, |r| r.cumulative_gas_used);

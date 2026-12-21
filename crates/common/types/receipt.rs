@@ -9,7 +9,10 @@ use ethrex_rlp::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::types::TxType;
+use crate::types::{
+    TxType,
+    frame_ssz::{self, FrameHashError, SszRoot},
+};
 pub type Index = u64;
 
 /// Frame receipt status codes (EIP-8141).
@@ -138,7 +141,7 @@ impl Receipt {
     }
 
     /// Full-fidelity INTERNAL storage encoding. NOT a wire/consensus format:
-    /// the receipts trie uses `encode_inner_with_bloom` and P2P uses the
+    /// the receipts trie uses `encode_trie_value_into` and P2P uses the
     /// `RLPEncode` impl (`encode_inner`). For frame receipts this additionally
     /// persists `succeeded` and the aggregated top-level `logs` (needed by
     /// eth_getLogs / eth_getTransactionReceipt), which the consensus layout
@@ -351,6 +354,42 @@ impl Receipt {
             bloom.encode(encode_buf);
             self.logs.encode(encode_buf);
         }
+    }
+
+    /// Appends the value the receipt trie holds for this receipt to `buf`: its
+    /// consensus encoding (see [`Self::encode_inner_with_precomputed_bloom_into`]),
+    /// or for an EIP-8141 frame transaction's receipt
+    /// `FRAME_TX_TYPE || hash_tree_root(ssz_receipt(...))`, 41 bytes (see
+    /// [`Self::frame_receipt_root`]). Fails, appending nothing, for a frame
+    /// transaction's receipt that has no SSZ root.
+    pub fn encode_trie_value_into(
+        &self,
+        bloom: Bloom,
+        buf: &mut Vec<u8>,
+    ) -> Result<(), FrameHashError> {
+        if self.tx_type == TxType::Frame {
+            let root = self.frame_receipt_root()?;
+            buf.reserve(1 + root.len());
+            buf.push(TxType::Frame as u8);
+            buf.extend_from_slice(&root);
+        } else {
+            self.encode_inner_with_precomputed_bloom_into(bloom, buf);
+        }
+        Ok(())
+    }
+
+    /// `hash_tree_root(ssz_receipt(cumulative_gas_used, payer, frame_receipts))`
+    /// (EIP-8141 §Merkleization), over the fields an EIP-8141 frame transaction's
+    /// receipt holds: a missing payer is the zero address and missing frame
+    /// receipts an empty list, as the receipt's encoding has them. Fails when a log
+    /// of a frame receipt has more than `MAX_TOPICS_PER_LOG` topics, which no
+    /// execution emits.
+    pub fn frame_receipt_root(&self) -> Result<SszRoot, FrameHashError> {
+        frame_ssz::frame_tx_receipt_root(
+            self.cumulative_gas_used,
+            &self.payer.unwrap_or_default(),
+            self.frame_receipts.as_deref().unwrap_or_default(),
+        )
     }
 
     /// Inverse of [`Receipt::encode_inner_with_bloom`].

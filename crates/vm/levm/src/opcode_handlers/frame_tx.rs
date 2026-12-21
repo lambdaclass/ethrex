@@ -90,14 +90,14 @@ pub fn u256_to_offset(value: U256) -> Option<usize> {
 }
 
 /// EIP-8141 `attempt_approval`: approve `scope` on behalf of the executing
-/// frame's resolved target, applying its effects on success.
+/// frame's target, applying its effects on success.
 ///
 /// Returns `Ok(false)` when the approval is refused, which reverts the requesting
 /// call frame. The scope must be non-empty and within the frame's allowed scope.
 /// Approving execution requires that execution is not yet approved and that the
-/// resolved target is the sender. Approving payment requires that no payer is
-/// set, that execution is approved (by this scope or earlier), and that the
-/// resolved target covers the transaction's `max_cost`; it then increments the
+/// target is the sender. Approving payment requires that no payer is set, that
+/// execution is approved (by this scope or earlier), and that the target covers
+/// the transaction's `max_cost`; it then increments the
 /// sender's nonce and collects `max_cost` from the target, which becomes the
 /// payer. A sender nonce of 2**64 - 1, which cannot be incremented, is an
 /// exceptional halt with no approval effects, checked after every refusal. When
@@ -112,7 +112,7 @@ pub fn attempt_approval(vm: &mut VM<'_>, scope: u8) -> Result<bool, VMError> {
         .get(ctx.current_frame_index)
         .ok_or(ExceptionalHalt::InvalidOpcode)?;
     let sender = ctx.tx.sender;
-    let resolved_target = frame.target.unwrap_or(sender);
+    let target = frame.target;
     let allowed_scope = frame.scope_restriction();
     let sender_approved = ctx.sender_approved;
     let payer_set = ctx.payer_address.is_some();
@@ -125,14 +125,14 @@ pub fn attempt_approval(vm: &mut VM<'_>, scope: u8) -> Result<bool, VMError> {
     let approves_execution = scope & APPROVE_EXECUTION != 0;
     let approves_payment = scope & APPROVE_PAYMENT != 0;
 
-    if approves_execution && (sender_approved || resolved_target != sender) {
+    if approves_execution && (sender_approved || target != sender) {
         return Ok(false);
     }
     if approves_payment {
         if payer_set || !(sender_approved || approves_execution) {
             return Ok(false);
         }
-        if vm.db.get_account(resolved_target)?.info.balance < max_cost {
+        if vm.db.get_account(target)?.info.balance < max_cost {
             return Ok(false);
         }
         // The payment increments the sender's current nonce, which execution may
@@ -159,9 +159,9 @@ pub fn attempt_approval(vm: &mut VM<'_>, scope: u8) -> Result<bool, VMError> {
         ctx.sender_approved = true;
     }
     if approves_payment {
-        ctx.payer_address = Some(resolved_target);
+        ctx.payer_address = Some(target);
         vm.increment_account_nonce(sender)?;
-        vm.decrease_account_balance(resolved_target, max_cost)
+        vm.decrease_account_balance(target, max_cost)
             .map_err(VMError::from)?;
     }
     Ok(true)
@@ -173,7 +173,7 @@ pub fn attempt_approval(vm: &mut VM<'_>, scope: u8) -> Result<bool, VMError> {
 /// a `VERIFY` frame: it writes the sender's nonce and the payer's balance, which
 /// only a `VERIFY` frame may do while static. Then pops `[offset, length, scope]`,
 /// charges the memory expansion of the return-data region, as RETURN does, and
-/// reverts unless the executing account is the frame's resolved target and the
+/// reverts unless the executing account is the frame's target and the
 /// approval of `scope` is granted. On success it exits the call frame with
 /// `memory[offset..offset+length]` as its output.
 pub struct OpApproveHandler;
@@ -186,7 +186,7 @@ impl OpcodeHandler for OpApproveHandler {
             .frames
             .get(ctx.current_frame_index)
             .ok_or(ExceptionalHalt::InvalidOpcode)?;
-        let resolved_target = frame.target.unwrap_or(ctx.tx.sender);
+        let target = frame.target;
         if vm.current_call_frame.is_static && frame.execution_mode() != FrameMode::Verify {
             return Err(ExceptionalHalt::OpcodeNotAllowedInStaticContext.into());
         }
@@ -200,7 +200,7 @@ impl OpcodeHandler for OpApproveHandler {
                 vm.current_call_frame.memory.len(),
             )?)?;
 
-        if vm.current_call_frame.to != resolved_target {
+        if vm.current_call_frame.to != target {
             return Err(VMError::RevertOpcode);
         }
         // A scope with bits beyond the approval mask is never allowed.
@@ -361,7 +361,7 @@ impl OpcodeHandler for OpFrameParamHandler {
         };
         let param = u64::try_from(param).map_err(|_| ExceptionalHalt::InvalidOpcode)?;
         let value = match param {
-            0x00 => address_to_u256(frame.target.unwrap_or(ctx.tx.sender)),
+            0x00 => address_to_u256(frame.target),
             0x01 => U256::from(frame.gas_limit),
             0x02 => U256::from(frame.mode),
             0x03 => U256::from(frame.flags),
@@ -384,7 +384,7 @@ impl OpcodeHandler for OpFrameParamHandler {
 /// HASCLAIM (0xB4) -- Test whether the transaction proves a claim.
 /// Stack: `[verifier, offset, length]` with `verifier` on top. Pushes 1 if the
 /// memory slice `[offset, offset + length)` is a well-formed claim of exactly
-/// `length` bytes and some proof frame whose resolved target, left-padded,
+/// `length` bytes and some proof frame whose target, left-padded,
 /// equals the whole `verifier` word proves it, both sides resolved against the
 /// 40-byte signature hash: a zero `msg` of 32 or 40 bytes stands for the
 /// signature hash of that length. Pushes 0 otherwise.
@@ -472,7 +472,7 @@ pub enum DefaultCodeOp {
     Vouch,
 }
 
-/// Run `op`, the default code of a frame whose resolved target is `target`. The
+/// Run `op`, the default code of a frame whose target is `target`. The
 /// caller has installed a call frame executing as `target` with the frame's
 /// execution gas left after its entry charges: the storage reads and writes of
 /// the default code are that frame's `SLOAD`s and `SSTORE`s, charged against it.

@@ -7,11 +7,11 @@ Mutation: Blob admission checks a frame transaction against the public mempool's
 diff --git a/crates/blockchain/blockchain.rs b/crates/blockchain/blockchain.rs
 --- a/crates/blockchain/blockchain.rs
 +++ b/crates/blockchain/blockchain.rs
-@@ -11261,6 +11261,7 @@
+@@ -11260,6 +11260,7 @@
+         check_frame_tx_fork(&transaction, fork)?;
  
-         let hash = admission_hash(&transaction)?;
          check_frame_tx_validity(&transaction, self.storage.get_chain_config().chain_id)?;
 +        check_frame_tx_structure(&transaction)?;
+         let hash = admission_hash(&transaction)?;
  
          // Only a blob-carrying transaction travels with a sidecar: a frame transaction
-         // without blob versioned hashes takes no network wrapper (EIP-8141 §Networking),

@@ -741,7 +741,8 @@ pub fn snapshot_post_block(
         "backend-persisted BlockBody (incl. withdrawals/ommers) diverged from expected body for block {}",
         header.number
     );
-    let computed_txs_root = compute_transactions_root(&stored_body.transactions, &NativeCrypto);
+    let computed_txs_root = compute_transactions_root(&stored_body.transactions, &NativeCrypto)
+        .unwrap_or_else(|e| panic!("transactions root of block {}: {e}", header.number));
     assert_eq!(
         computed_txs_root, stored_header.transactions_root,
         "recomputed transactions_root disagreed with stored header for block {}",
@@ -776,7 +777,8 @@ pub fn snapshot_post_block(
         header.number
     );
     let (computed_receipts_root, computed_logs_bloom) =
-        compute_receipts_root_and_logs_bloom(&receipts, &NativeCrypto);
+        compute_receipts_root_and_logs_bloom(&receipts, &NativeCrypto)
+            .unwrap_or_else(|e| panic!("receipts root of block {}: {e}", header.number));
     assert_eq!(
         computed_receipts_root, stored_header.receipts_root,
         "recomputed receipts_root disagreed with stored header for block {}",

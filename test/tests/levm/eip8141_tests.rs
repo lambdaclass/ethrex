@@ -247,7 +247,7 @@ fn verify_frame(target: Address) -> Frame {
     Frame {
         mode: u8::from(FrameMode::Verify),
         flags: 0x03,
-        target: Some(target),
+        target,
         gas_limit: 100_000,
         state_gas_limit: 1_000_000,
         value: U256::zero(),
@@ -336,7 +336,7 @@ fn invalid_frame_tx_leaves_db_cache_clean() {
     let tx = frame_tx_with_frames(vec![Frame {
         mode: u8::from(FrameMode::Default),
         flags: 0,
-        target: Some(target),
+        target,
         gas_limit: 100_000,
         state_gas_limit: 1_000_000,
         value: U256::zero(),
@@ -375,7 +375,7 @@ fn reverting_sender_frame_returns_value() {
         Frame {
             mode: u8::from(FrameMode::Sender),
             flags: 0,
-            target: Some(target),
+            target,
             gas_limit: 100_000,
             state_gas_limit: 1_000_000,
             value,
@@ -446,7 +446,7 @@ fn payer_pays_effective_price_no_burn() {
         Frame {
             mode: u8::from(FrameMode::Sender),
             flags: 0,
-            target: Some(stop_contract),
+            target: stop_contract,
             gas_limit: 30_000,
             state_gas_limit: 1_000_000,
             value: U256::zero(),
@@ -521,7 +521,7 @@ fn frameparam_reads_frame_index_from_stack_top() {
         Frame {
             mode: u8::from(FrameMode::Default),
             flags: 0,
-            target: Some(reader),
+            target: reader,
             // EIP-8037 (active at Hegota): the new-slot SSTORE spills
             // STATE_BYTES_PER_STORAGE_SET * cost_per_state_byte (~98k) into
             // the frame's regular gas, so the budget must cover it.
@@ -606,7 +606,7 @@ fn frameparam_status_of_skipped_frame_is_two() {
         Frame {
             mode: u8::from(FrameMode::Default),
             flags: 0x04,
-            target: Some(logger),
+            target: logger,
             gas_limit: ROLLED_BACK_FRAME_GAS_LIMIT,
             state_gas_limit: 1_000_000,
             value: U256::zero(),
@@ -615,7 +615,7 @@ fn frameparam_status_of_skipped_frame_is_two() {
         Frame {
             mode: u8::from(FrameMode::Default),
             flags: 0x04,
-            target: Some(reverter),
+            target: reverter,
             gas_limit: 60_000,
             state_gas_limit: 1_000_000,
             value: U256::zero(),
@@ -624,7 +624,7 @@ fn frameparam_status_of_skipped_frame_is_two() {
         Frame {
             mode: u8::from(FrameMode::Default),
             flags: 0x04,
-            target: Some(stop_ct),
+            target: stop_ct,
             gas_limit: 30_000,
             state_gas_limit: 1_000_000,
             value: U256::zero(),
@@ -633,7 +633,7 @@ fn frameparam_status_of_skipped_frame_is_two() {
         Frame {
             mode: u8::from(FrameMode::Default),
             flags: 0x00,
-            target: Some(stop_ct),
+            target: stop_ct,
             gas_limit: 30_000,
             state_gas_limit: 1_000_000,
             value: U256::zero(),
@@ -642,7 +642,7 @@ fn frameparam_status_of_skipped_frame_is_two() {
         Frame {
             mode: u8::from(FrameMode::Default),
             flags: 0x00,
-            target: Some(reader),
+            target: reader,
             // EIP-8037 (active at Hegota): the new-slot SSTORE spills
             // STATE_BYTES_PER_STORAGE_SET * cost_per_state_byte (~98k) into
             // the frame's regular gas, so the budget must cover it.
@@ -739,7 +739,7 @@ fn approve_halts_when_frame_scope_is_none() {
     let tx = frame_tx_with_frames(vec![Frame {
         mode: u8::from(FrameMode::Default),
         flags: 0x00,
-        target: Some(FUNDED_SENDER),
+        target: FUNDED_SENDER,
         gas_limit: 100_000,
         state_gas_limit: 1_000_000,
         value: U256::zero(),
@@ -777,7 +777,7 @@ fn atomic_batch_flag_on_a_verify_frame_is_a_format_rejection() {
         Frame {
             mode: u8::from(FrameMode::Verify),
             flags: 0x04,
-            target: Some(reverter),
+            target: reverter,
             gas_limit: 60_000,
             state_gas_limit: 1_000_000,
             value: U256::zero(),
@@ -786,7 +786,7 @@ fn atomic_batch_flag_on_a_verify_frame_is_a_format_rejection() {
         Frame {
             mode: u8::from(FrameMode::Default),
             flags: 0x00,
-            target: Some(stop_ct),
+            target: stop_ct,
             gas_limit: 30_000,
             state_gas_limit: 1_000_000,
             value: U256::zero(),
@@ -851,7 +851,7 @@ fn payment_approval_before_execution_approval_reverts() {
         Frame {
             mode: u8::from(FrameMode::Sender),
             flags: 0,
-            target: Some(stop_ct),
+            target: stop_ct,
             gas_limit: 30_000,
             state_gas_limit: 1_000_000,
             value: U256::zero(),
@@ -899,7 +899,7 @@ fn sender_frame_transfers_value_to_eoa() {
         Frame {
             mode: u8::from(FrameMode::Sender),
             flags: 0,
-            target: Some(eoa),
+            target: eoa,
             gas_limit: 50_000,
             state_gas_limit: 1_000_000,
             value,
@@ -952,7 +952,7 @@ fn sender_frame_to_eoa_emits_transfer_log() {
         Frame {
             mode: u8::from(FrameMode::Sender),
             flags: 0,
-            target: Some(eoa),
+            target: eoa,
             gas_limit: 50_000,
             state_gas_limit: 1_000_000,
             value,
@@ -1012,7 +1012,7 @@ fn sender_frame_reviving_a_dead_target_pays_new_account() {
     let sender_frame = |state_gas_limit: u64| Frame {
         mode: u8::from(FrameMode::Sender),
         flags: 0,
-        target: Some(dead),
+        target: dead,
         gas_limit: 1_000_000,
         state_gas_limit,
         value,
@@ -1102,7 +1102,7 @@ fn frame_tx_happy_path_sstore_and_log() {
         Frame {
             mode: u8::from(FrameMode::Sender),
             flags: 0,
-            target: Some(worker),
+            target: worker,
             // EIP-8037 (active at Hegota): the new-slot SSTORE spills
             // STATE_BYTES_PER_STORAGE_SET * cost_per_state_byte (~98k) into
             // the frame's regular gas, so the budget must cover it.
@@ -1213,7 +1213,7 @@ fn multiple_contract_frames_do_not_duplicate_logs() {
         Frame {
             mode: u8::from(FrameMode::Sender),
             flags: 0,
-            target: Some(worker_a),
+            target: worker_a,
             gas_limit: 100_000,
             state_gas_limit: 1_000_000,
             value: U256::zero(),
@@ -1223,7 +1223,7 @@ fn multiple_contract_frames_do_not_duplicate_logs() {
         Frame {
             mode: u8::from(FrameMode::Sender),
             flags: 0,
-            target: Some(worker_b),
+            target: worker_b,
             gas_limit: 100_000,
             state_gas_limit: 1_000_000,
             value: U256::zero(),
@@ -1335,7 +1335,7 @@ fn frame_sstore_set_reports_eip8037_state_gas() {
         Frame {
             mode: u8::from(FrameMode::Default),
             flags: 0x00,
-            target: Some(writer),
+            target: writer,
             gas_limit: 2_000_000,
             state_gas_limit: frame_state_budget,
             value: U256::zero(),
@@ -1396,7 +1396,7 @@ fn reverted_frame_reports_no_state_gas() {
         Frame {
             mode: u8::from(FrameMode::Default),
             flags: 0x00,
-            target: Some(writer),
+            target: writer,
             gas_limit: 2_000_000,
             state_gas_limit: 1_000_000,
             value: U256::zero(),
@@ -1422,7 +1422,7 @@ fn frame_tx_budget_must_cover_the_blob_fee() {
         let mut tx = frame_tx_with_frames(vec![Frame {
             mode: u8::from(FrameMode::Sender),
             flags: 0x00,
-            target: None,
+            target: FUNDED_SENDER,
             gas_limit: 100_000,
             state_gas_limit: 1_000_000,
             value: U256::zero(),
@@ -1482,7 +1482,7 @@ fn state_gas_reservoir_does_not_leak_across_frames() {
     let mk = |target| Frame {
         mode: u8::from(FrameMode::Default),
         flags: 0x00,
-        target: Some(target),
+        target,
         gas_limit: 2_000_000,
         state_gas_limit: 0,
         value: U256::zero(),
@@ -1589,7 +1589,7 @@ mod frame_tx_opcode_handler_tests {
         let frame = Frame {
             mode: u8::from(FrameMode::Sender),
             flags: 0x00,
-            target: Some(Address::from_low_u64_be(0xCAFE)),
+            target: Address::from_low_u64_be(0xCAFE),
             gas_limit: 100_000,
             state_gas_limit: 1_000_000,
             value: U256::from(1_234_567u64),
@@ -1625,7 +1625,7 @@ mod frame_tx_opcode_handler_tests {
         let frame = Frame {
             mode: u8::from(FrameMode::Verify),
             flags: 0x03,
-            target: Some(Address::from_low_u64_be(0xAA)),
+            target: Address::from_low_u64_be(0xAA),
             gas_limit: 50_000,
             state_gas_limit: 1_000_000,
             value: U256::zero(),
@@ -2236,7 +2236,7 @@ mod validation_observer_tests {
         Frame {
             mode: FrameMode::Verify as u8,
             flags: 0x03,
-            target: None,
+            target: SENDER,
             gas_limit,
             state_gas_limit: 0,
             value: U256::zero(),
@@ -2248,7 +2248,7 @@ mod validation_observer_tests {
         Frame {
             mode: FrameMode::Verify as u8,
             flags: 0,
-            target: Some(FRAME_TX_EXPIRY_VERIFIER),
+            target: FRAME_TX_EXPIRY_VERIFIER,
             gas_limit: 10_000,
             state_gas_limit: 0,
             value: U256::zero(),
@@ -2267,7 +2267,7 @@ mod validation_observer_tests {
         Frame {
             mode: FrameMode::Proof as u8,
             flags: 0,
-            target: Some(FRAME_TX_SECP256K1_VERIFIER),
+            target: FRAME_TX_SECP256K1_VERIFIER,
             gas_limit: 3_100,
             state_gas_limit: 0,
             value: U256::zero(),
@@ -3075,7 +3075,7 @@ mod proof_frame_tests {
         Frame {
             mode: u8::from(FrameMode::Proof),
             flags: 0,
-            target: Some(verifier),
+            target: verifier,
             gas_limit,
             state_gas_limit: 0,
             value: U256::zero(),
@@ -3119,7 +3119,7 @@ mod proof_frame_tests {
         Frame {
             mode: u8::from(FrameMode::Default),
             flags: 0,
-            target: Some(READER),
+            target: READER,
             gas_limit: 200_000,
             state_gas_limit: 1_000_000,
             value: U256::zero(),
@@ -3694,14 +3694,11 @@ mod proof_frame_tests {
                     &[0u8; 6772],
                     gas_limit,
                 ),
-                Frame {
-                    target: None,
-                    ..verify_frame(FUNDED_SENDER)
-                },
+                verify_frame(FUNDED_SENDER),
                 Frame {
                     mode: u8::from(FrameMode::Sender),
                     flags: 0,
-                    target: Some(target),
+                    target,
                     gas_limit: 100_000,
                     state_gas_limit: 1_000_000,
                     value: U256::zero(),
@@ -3799,7 +3796,7 @@ mod default_code_claim_tests {
         Frame {
             mode: u8::from(FrameMode::Proof),
             flags: 0,
-            target: Some(FRAME_TX_SECP256K1_VERIFIER),
+            target: FRAME_TX_SECP256K1_VERIFIER,
             gas_limit: SECP256K1_VERIFIER_GAS + 100,
             state_gas_limit: 0,
             value: U256::zero(),
@@ -3834,7 +3831,6 @@ mod default_code_claim_tests {
         let mut tx = frame_tx_with_frames(vec![
             secp256k1_proof_frame(sender),
             Frame {
-                target: None,
                 data: Bytes::new(),
                 ..verify_frame(sender)
             },
@@ -3885,7 +3881,6 @@ mod default_code_claim_tests {
         let mut tx = frame_tx_with_frames(vec![
             secp256k1_proof_frame(other),
             Frame {
-                target: None,
                 data: Bytes::new(),
                 ..verify_frame(sender)
             },
@@ -3912,12 +3907,11 @@ mod default_code_claim_tests {
         let (_, sender) = key_and_address(0x42);
         let accepting = Address::repeat_byte(0x7E);
         let mut proof = secp256k1_proof_frame(sender);
-        proof.target = Some(accepting);
+        proof.target = accepting;
         proof.gas_limit = 50_000;
         let mut tx = frame_tx_with_frames(vec![
             proof,
             Frame {
-                target: None,
                 data: Bytes::new(),
                 ..verify_frame(sender)
             },
@@ -4006,7 +4000,7 @@ fn storage_refund_from_a_later_frame_reduces_reported_gas() {
     let default_frame = |data: Bytes| Frame {
         mode: u8::from(FrameMode::Default),
         flags: 0,
-        target: Some(target),
+        target,
         gas_limit: 200_000,
         state_gas_limit: 1_000_000,
         value: U256::zero(),
@@ -4080,7 +4074,7 @@ fn max_gas_reserves_the_calldata_floor_instead_of_rejecting() {
     let mut tx = frame_tx_with_frames(vec![Frame {
         mode: u8::from(FrameMode::Verify),
         flags: 0x03,
-        target: Some(FUNDED_SENDER),
+        target: FUNDED_SENDER,
         gas_limit: 1_000,
         state_gas_limit: 0,
         value: U256::zero(),
@@ -4113,7 +4107,7 @@ fn a_floor_bound_frame_transaction_is_charged_the_floor() {
     let tx = frame_tx_with_frames(vec![Frame {
         mode: u8::from(FrameMode::Verify),
         flags: 0x03,
-        target: Some(FUNDED_SENDER),
+        target: FUNDED_SENDER,
         gas_limit: 100_000,
         state_gas_limit: 0,
         value: U256::zero(),
@@ -4145,14 +4139,14 @@ fn a_floor_bound_frame_transaction_is_charged_the_floor() {
     );
 }
 
-/// The intrinsic cost plus `FLOOR_GAS_PER_BYTE` for every byte of every frame as
-/// encoded, computed from the encodings rather than through the transaction.
-fn floor_over_encoded_frames(tx: &FrameTransaction) -> u64 {
+/// The intrinsic cost plus `FLOOR_GAS_PER_BYTE` for the 70 field bytes and every
+/// data byte of every frame, none of them a proof frame, computed from the frames
+/// rather than through the transaction.
+fn floor_over_frames(tx: &FrameTransaction) -> u64 {
     use ethrex_common::types::{FRAME_TX_FLOOR_GAS_PER_BYTE, FRAME_TX_INTRINSIC_COST};
-    use ethrex_rlp::encode::RLPEncode;
 
-    let content_bytes: usize = tx.frames.iter().map(|f| f.encode_to_vec().len()).sum();
-    FRAME_TX_INTRINSIC_COST + FRAME_TX_FLOOR_GAS_PER_BYTE * content_bytes as u64
+    let floor_bytes: usize = tx.frames.iter().map(|f| 70 + f.data.len()).sum();
+    FRAME_TX_INTRINSIC_COST + FRAME_TX_FLOOR_GAS_PER_BYTE * floor_bytes as u64
 }
 
 /// A self-verify frame with a small execution budget and no state budget, so the
@@ -4161,7 +4155,7 @@ fn small_self_verify_frame() -> Frame {
     Frame {
         mode: u8::from(FrameMode::Verify),
         flags: 0x03,
-        target: Some(FUNDED_SENDER),
+        target: FUNDED_SENDER,
         gas_limit: 10_000,
         state_gas_limit: 0,
         value: U256::zero(),
@@ -4169,11 +4163,11 @@ fn small_self_verify_frame() -> Frame {
     }
 }
 
-/// Frames without data still pay for their encoded bytes: forty SENDER frames with
+/// Frames without data still pay for their 70 field bytes: forty SENDER frames with
 /// no data and no gas halt at their entry access, costing the per-frame cost alone
-/// on the standard side, so the floor over their encoding is what is charged.
+/// on the standard side, so the floor over their fields is what is charged.
 #[test]
-fn frames_with_empty_data_settle_at_the_floor_of_their_encoding() {
+fn frames_with_empty_data_settle_at_the_floor_of_their_fields() {
     let callee = Address::from_low_u64_be(0xCA11);
     let mut frames = vec![small_self_verify_frame()];
     frames.extend((0..40).map(|_| Frame {
@@ -4181,12 +4175,12 @@ fn frames_with_empty_data_settle_at_the_floor_of_their_encoding() {
         ..sender_frame(callee, U256::zero(), 0)
     }));
     let tx = frame_tx_with_frames(frames);
-    let floor = floor_over_encoded_frames(&tx);
+    let floor = floor_over_frames(&tx);
     assert_eq!(tx.data_cost(), 0);
     assert_eq!(tx.calldata_floor_total(), floor);
     assert!(
         floor > tx.standard_gas_limit(),
-        "the frames' encoding alone must make the floor bind"
+        "the frames' fields alone must make the floor bind"
     );
 
     let (result, _db) = run_frame_tx(
@@ -4204,7 +4198,7 @@ fn frames_with_empty_data_settle_at_the_floor_of_their_encoding() {
 }
 
 /// `TX_VALUE_COST` prices work on the standard side only: a floor-bound transfer to
-/// another account is charged the floor over its encoded frames, not the floor
+/// another account is charged the floor over its frames, not the floor
 /// plus the value cost.
 #[test]
 fn a_floor_bound_value_transfer_is_charged_the_floor_without_the_value_cost() {
@@ -4220,7 +4214,7 @@ fn a_floor_bound_value_transfer_is_charged_the_floor_without_the_value_cost() {
             ..sender_frame(recipient, U256::one(), 30_000)
         },
     ]);
-    let floor = floor_over_encoded_frames(&tx);
+    let floor = floor_over_frames(&tx);
     assert_eq!(tx.value_transfer_gas(), TX_VALUE_COST);
     assert_eq!(tx.calldata_floor_total(), floor);
     assert!(
@@ -4282,7 +4276,7 @@ fn atomic_batch_revert_drops_the_batch_writes_from_the_bal() {
     let batch_frame = |target: Address| Frame {
         mode: u8::from(FrameMode::Sender),
         flags: 0x04,
-        target: Some(target),
+        target,
         gas_limit: 300_000,
         state_gas_limit: 1_000_000,
         value: U256::zero(),
@@ -4291,7 +4285,7 @@ fn atomic_batch_revert_drops_the_batch_writes_from_the_bal() {
     let plain_frame = |target: Address| Frame {
         mode: u8::from(FrameMode::Sender),
         flags: 0x00,
-        target: Some(target),
+        target,
         gas_limit: 100_000,
         state_gas_limit: 1_000_000,
         value: U256::zero(),
@@ -4300,7 +4294,7 @@ fn atomic_batch_revert_drops_the_batch_writes_from_the_bal() {
     let verify = Frame {
         mode: u8::from(FrameMode::Verify),
         flags: 0x03,
-        target: Some(FUNDED_SENDER),
+        target: FUNDED_SENDER,
         gas_limit: 80_000,
         state_gas_limit: 1_000_000,
         value: U256::zero(),
@@ -4415,7 +4409,7 @@ fn reverted_frame_refiles_its_writes_as_reads_in_the_bal() {
     let verify = Frame {
         mode: u8::from(FrameMode::Verify),
         flags: 0x03,
-        target: Some(FUNDED_SENDER),
+        target: FUNDED_SENDER,
         gas_limit: 80_000,
         state_gas_limit: 1_000_000,
         value: U256::zero(),
@@ -4426,7 +4420,7 @@ fn reverted_frame_refiles_its_writes_as_reads_in_the_bal() {
     let reverting = Frame {
         mode: u8::from(FrameMode::Default),
         flags: 0x00,
-        target: Some(target),
+        target,
         gas_limit: 300_000,
         state_gas_limit: 1_000_000,
         value: U256::zero(),
@@ -4527,7 +4521,7 @@ fn a_reverting_frame_discards_the_approval_it_granted() {
     let tx = frame_tx_with_frames(vec![Frame {
         mode: u8::from(FrameMode::Default),
         flags: 0x03,
-        target: Some(FUNDED_SENDER),
+        target: FUNDED_SENDER,
         gas_limit: 400_000,
         state_gas_limit: 1_000_000,
         value: U256::zero(),
@@ -4591,7 +4585,7 @@ fn nested_approver_frame(data: u8) -> Frame {
     Frame {
         mode: u8::from(FrameMode::Default),
         flags: 0x03,
-        target: Some(FUNDED_SENDER),
+        target: FUNDED_SENDER,
         gas_limit: 400_000,
         state_gas_limit: 1_000_000,
         value: U256::zero(),
@@ -4691,7 +4685,7 @@ fn run_slot_owner_frames(frames: &[(u8, u64)]) -> (ExecutionReport, GeneralizedD
     all.extend(frames.iter().map(|&(data, state_gas_limit)| Frame {
         mode: u8::from(FrameMode::Default),
         flags: 0,
-        target: Some(owner_contract),
+        target: owner_contract,
         gas_limit: 400_000,
         state_gas_limit,
         value: U256::zero(),
@@ -4837,7 +4831,7 @@ fn atomic_batch_unroll_keeps_frame_status_and_gas_but_drops_logs() {
     let batch_frame = |target: Address| Frame {
         mode: u8::from(FrameMode::Sender),
         flags: 0x04,
-        target: Some(target),
+        target,
         gas_limit: BATCH_FRAME_GAS,
         state_gas_limit: 1_000_000,
         value: U256::zero(),
@@ -4853,7 +4847,7 @@ fn atomic_batch_unroll_keeps_frame_status_and_gas_but_drops_logs() {
         Frame {
             mode: u8::from(FrameMode::Sender),
             flags: 0x00,
-            target: Some(terminator),
+            target: terminator,
             gas_limit: 100_000,
             state_gas_limit: 1_000_000,
             value: U256::zero(),
@@ -4922,7 +4916,7 @@ fn static_constraint_failure_reports_the_format_reason() {
     let mut tx = frame_tx_with_frames(vec![Frame {
         mode: 0xFF, // no such mode
         flags: 0,
-        target: Some(Address::from_low_u64_be(0xC0)),
+        target: Address::from_low_u64_be(0xC0),
         gas_limit: 100_000,
         state_gas_limit: 0,
         value: U256::zero(),
@@ -4969,7 +4963,7 @@ fn frame_gas_above_the_transaction_cap_reports_the_gas_cap() {
     let tx = frame_tx_with_frames(vec![Frame {
         mode: u8::from(FrameMode::Default),
         flags: 0,
-        target: Some(Address::from_low_u64_be(0xC0)),
+        target: Address::from_low_u64_be(0xC0),
         gas_limit: ethrex_common::constants::TX_MAX_GAS_LIMIT_AMSTERDAM,
         state_gas_limit: 0,
         value: U256::zero(),
@@ -4998,7 +4992,7 @@ fn frame_gas_exactly_at_the_transaction_cap_is_not_rejected_for_gas() {
     let probe = frame_tx_with_frames(vec![Frame {
         mode: u8::from(FrameMode::Default),
         flags: 0,
-        target: Some(Address::from_low_u64_be(0xC0)),
+        target: Address::from_low_u64_be(0xC0),
         gas_limit: 0,
         state_gas_limit: 0,
         value: U256::zero(),
@@ -5011,7 +5005,7 @@ fn frame_gas_exactly_at_the_transaction_cap_is_not_rejected_for_gas() {
     let tx = frame_tx_with_frames(vec![Frame {
         mode: u8::from(FrameMode::Default),
         flags: 0,
-        target: Some(Address::from_low_u64_be(0xC0)),
+        target: Address::from_low_u64_be(0xC0),
         gas_limit: headroom,
         state_gas_limit: 0,
         value: U256::zero(),
@@ -5036,7 +5030,7 @@ fn nonce_at_the_u64_ceiling_reports_nonce_is_max() {
     let mut tx = frame_tx_with_frames(vec![Frame {
         mode: u8::from(FrameMode::Default),
         flags: 0,
-        target: Some(Address::from_low_u64_be(0xC0)),
+        target: Address::from_low_u64_be(0xC0),
         gas_limit: 100_000,
         state_gas_limit: 0,
         value: U256::zero(),
@@ -5063,7 +5057,7 @@ fn wrong_blob_version_byte_reports_the_blob_hash_rule() {
     let mut tx = frame_tx_with_frames(vec![Frame {
         mode: u8::from(FrameMode::Default),
         flags: 0,
-        target: Some(Address::from_low_u64_be(0xC0)),
+        target: Address::from_low_u64_be(0xC0),
         gas_limit: 100_000,
         state_gas_limit: 0,
         value: U256::zero(),
@@ -5091,7 +5085,7 @@ fn max_fee_below_the_base_fee_requirement_is_rejected() {
     let mut tx = frame_tx_with_frames(vec![Frame {
         mode: u8::from(FrameMode::Default),
         flags: 0,
-        target: Some(Address::from_low_u64_be(0xC0)),
+        target: Address::from_low_u64_be(0xC0),
         gas_limit: 100_000,
         state_gas_limit: 0,
         value: U256::zero(),
@@ -5116,7 +5110,7 @@ fn sender_frame(target: Address, value: U256, gas_limit: u64) -> Frame {
     Frame {
         mode: u8::from(FrameMode::Sender),
         flags: 0,
-        target: Some(target),
+        target,
         gas_limit,
         state_gas_limit: 1_000_000,
         value,
@@ -5406,7 +5400,7 @@ mod database_failure_in_frame {
                 Frame {
                     mode: u8::from(FrameMode::Default),
                     flags: 0,
-                    target: Some(probe),
+                    target: probe,
                     gas_limit: 100_000,
                     state_gas_limit: 0,
                     value: U256::zero(),
@@ -5444,7 +5438,7 @@ fn underfunded_frame_never_reads_the_delegate_of_its_target() {
         Frame {
             mode: u8::from(FrameMode::Default),
             flags: 0,
-            target: Some(delegated),
+            target: delegated,
             gas_limit: budget,
             state_gas_limit: 0,
             value: U256::zero(),

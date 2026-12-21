@@ -7063,22 +7063,33 @@ mod tx_announcement_tests {
     /// EIP-8141 §Peer Handling: a peer that supplies a provably invalid frame
     /// transaction payload, unsolicited or as a requested answer, is disconnected:
     /// a proof frame whose claim does not hold, a violated static constraint, or
-    /// another network's chain ID. Nothing is pooled.
+    /// another network's chain ID. A fee field of 2**128 or more, which the SSZ
+    /// `uint128` cannot hold, is such a constraint: the transaction has no tree
+    /// hash, so it is announced and tracked by the Keccak-256 hash of its encoding,
+    /// and fails closed. Nothing is pooled.
     #[tokio::test]
     async fn a_provably_invalid_frame_transaction_disconnects_its_peer() {
         use crate::rlpx::eth::transactions::frame_tx_variant;
         let secret = SecretKey::from_slice(&[0x31; 32]).expect("a key");
         let sender = account_of(&secret);
-        let cases: [(&str, ethrex_common::types::FrameTransaction); 3] = [
+        let without_tree_hash = |shape: fn(&mut ethrex_common::types::FrameTransaction)| {
+            let mut tx = frame_tx_variant(sender, &[0; 65]);
+            shape(&mut tx);
+            assert!(tx.try_payload_hash().is_err(), "no tree hash");
+            tx
+        };
+        let cases: [(&str, ethrex_common::types::FrameTransaction); 4] = [
             (
                 "a proof that does not hold",
                 frame_tx_variant(sender, &[1; 65]),
             ),
             (
                 "a tip of 2**128",
-                signed_frame_tx(&secret, |tx| {
-                    tx.max_priority_fee_per_gas = U256::from(u128::MAX) + 1;
-                }),
+                without_tree_hash(|tx| tx.max_priority_fee_per_gas = U256::from(u128::MAX) + 1),
+            ),
+            (
+                "a max_fee of 2**128",
+                without_tree_hash(|tx| tx.max_fee = U256::from(u128::MAX) + 1),
             ),
             (
                 "another chain ID",
@@ -7228,13 +7239,13 @@ mod tx_announcement_tests {
         let sponsor_frame = Frame {
             mode: u8::from(FrameMode::Verify),
             flags: APPROVE_PAYMENT,
-            target: Some(ethrex_common::Address::repeat_byte(0x5B)),
+            target: ethrex_common::Address::repeat_byte(0x5B),
             gas_limit: 10_000,
             ..Default::default()
         };
         let expiry_frame = Frame {
             mode: u8::from(FrameMode::Verify),
-            target: Some(FRAME_TX_EXPIRY_VERIFIER),
+            target: FRAME_TX_EXPIRY_VERIFIER,
             gas_limit: 10_000,
             data: Bytes::copy_from_slice(&(HEAD_TIMESTAMP - 1).to_be_bytes()),
             ..Default::default()

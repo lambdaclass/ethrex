@@ -90,7 +90,7 @@ fn native_default_dispatch_never_accesses_delegate() {
     // paying only the sender's warm access and the reads of its two key words, and
     // `DEFAULT_ACCOUNT` is neither read, warmed nor recorded.
     let (secret, sender) = secp_key(0x71);
-    let mut tx = frame_tx(sender, vec![secp_proof(sender), verify(None, 3)]);
+    let mut tx = frame_tx(sender, vec![secp_proof(sender), verify(sender, 3)]);
     sign(
         &mut tx,
         &Signers {
@@ -119,8 +119,8 @@ fn native_default_dispatch_never_accesses_delegate() {
         sender,
         vec![
             secp_proof(sender),
-            verify(None, 3),
-            default_frame(Some(CALLER), Bytes::new()),
+            verify(sender, 3),
+            default_frame(CALLER, Bytes::new()),
         ],
     );
     sign(
@@ -147,7 +147,7 @@ fn an_eip7702_delegation_to_the_default_account_is_an_ordinary_delegation() {
     // which approves nothing, so even a valid secp256k1 claim of the sender, whose
     // ECDSA key is still on, leaves the transaction without a payer.
     let (secret, sender) = secp_key(0x72);
-    let mut tx = frame_tx(sender, vec![secp_proof(sender), verify(None, 3)]);
+    let mut tx = frame_tx(sender, vec![secp_proof(sender), verify(sender, 3)]);
     sign(
         &mut tx,
         &Signers {
@@ -169,8 +169,8 @@ fn an_eip7702_delegation_to_the_default_account_is_an_ordinary_delegation() {
     let tx = frame_tx(
         SENDER,
         vec![
-            verify(None, 3),
-            default_frame(Some(DELEGATING), set_delegate_data(WALLET)),
+            verify(SENDER, 3),
+            default_frame(DELEGATING, set_delegate_data(WALLET)),
         ],
     );
     let mut db = state(&[
@@ -222,11 +222,11 @@ fn operations_are_selected_by_the_first_data_byte() {
         ("an ABI selector", abi_selector, 1),
         ("empty data", Vec::new(), 1),
     ];
-    let mut frames = vec![secp_proof(sender), verify(None, 3)];
+    let mut frames = vec![secp_proof(sender), verify(sender, 3)];
     frames.extend(
         cases
             .iter()
-            .map(|(_, data, _)| sender_frame(None, Bytes::from(data.clone()))),
+            .map(|(_, data, _)| sender_frame(sender, Bytes::from(data.clone()))),
     );
     let mut tx = frame_tx(sender, frames);
     sign(
@@ -261,7 +261,7 @@ fn proof_frame_never_runs_default_code() {
             SENDER,
             vec![
                 proof_frame(VERIFIER, &claim(&[1u8; 32], &[0u8; 32]), &[], 50_000),
-                verify(None, 3),
+                verify(SENDER, 3),
             ],
         );
         let mut db = state(&[
@@ -305,9 +305,9 @@ fn key_rotation_requires_current_and_new_proofs() {
             frames.push(secp_proof(victim));
         }
         frames.extend([
-            verify(None, 3),
-            sender_frame(None, Bytes::from_static(&[0x01])),
-            sender_frame(None, set_key_data(FRAME_TX_LEANSPHINCS_VERIFIER, &pk)),
+            verify(SENDER, 3),
+            sender_frame(SENDER, Bytes::from_static(&[0x01])),
+            sender_frame(SENDER, set_key_data(FRAME_TX_LEANSPHINCS_VERIFIER, &pk)),
         ]);
         let mut tx = frame_tx(SENDER, frames);
         sign(
@@ -369,7 +369,7 @@ fn key_layout_boundary_and_unused_third_word() {
         } else {
             keyed(ACCEPTING_VERIFIER, &key)
         };
-        let tx = frame_tx(SENDER, vec![accepted_claim(&key), verify(None, 3)]);
+        let tx = frame_tx(SENDER, vec![accepted_claim(&key), verify(SENDER, 3)]);
         let mut db = state(&[(SENDER, seed), accepting_verifier()]);
         let report = run(&mut db, &tx)
             .unwrap_or_else(|err| panic!("a {length}-byte stored key was not proven: {err:?}"));
@@ -395,7 +395,7 @@ fn key_layout_boundary_and_unused_third_word() {
         first[20] = bad_length;
         let seed = Seed::with_code(ecdsa_disabled_indicator(DEFAULT_ACCOUNT))
             .slot(key_slot(0), U256::from_big_endian(&first));
-        let mut tx = frame_tx(sender, vec![secp_proof(sender), verify(None, 3)]);
+        let mut tx = frame_tx(sender, vec![secp_proof(sender), verify(sender, 3)]);
         sign(
             &mut tx,
             &Signers {
@@ -416,8 +416,8 @@ fn key_layout_boundary_and_unused_third_word() {
         vec![
             accepted_claim(&old_key),
             lean_proof(&pk),
-            verify(None, 3),
-            sender_frame(None, set_key_data(FRAME_TX_LEANSPHINCS_VERIFIER, &pk)),
+            verify(SENDER, 3),
+            sender_frame(SENDER, set_key_data(FRAME_TX_LEANSPHINCS_VERIFIER, &pk)),
         ],
     );
     sign(
@@ -455,8 +455,8 @@ fn set_key_receipt(seed: u8, sender_code: Bytes) -> (u8, u64, u64) {
         vec![
             secp_proof(sender),
             lean_proof(&pk),
-            verify(None, 3),
-            sender_frame(None, set_key_data(FRAME_TX_LEANSPHINCS_VERIFIER, &pk)),
+            verify(sender, 3),
+            sender_frame(sender, set_key_data(FRAME_TX_LEANSPHINCS_VERIFIER, &pk)),
         ],
     );
     sign(
@@ -495,8 +495,8 @@ fn enabled_indicator_has_no_code_growth_charge() {
         sender,
         vec![
             secp_proof(sender),
-            verify(None, 3),
-            sender_frame(None, set_delegate_data(WALLET)),
+            verify(sender, 3),
+            sender_frame(sender, set_delegate_data(WALLET)),
         ],
     );
     sign(
@@ -526,9 +526,9 @@ fn native_sstore_obeys_stipend_and_read_order() {
     const SENDER: Address = Address::repeat_byte(0x5E);
     let (lean_secret, pk) = lean_key(0x91);
     let run_with_budget = |budget: u64| {
-        let mut set_key = sender_frame(None, set_key_data(FRAME_TX_LEANSPHINCS_VERIFIER, &pk));
+        let mut set_key = sender_frame(SENDER, set_key_data(FRAME_TX_LEANSPHINCS_VERIFIER, &pk));
         set_key.gas_limit = budget;
-        let mut tx = frame_tx(SENDER, vec![lean_proof(&pk), verify(None, 3), set_key]);
+        let mut tx = frame_tx(SENDER, vec![lean_proof(&pk), verify(SENDER, 3), set_key]);
         sign(
             &mut tx,
             &Signers {
@@ -561,14 +561,14 @@ fn failed_key_word_restores_first_and_indicator() {
     let full = WARM + SETSELFDELEGATE_WRITE_GAS + 3 * (COLD_SLOT + STORAGE_WRITE);
     let at_stipend = full - (COLD_SLOT + STORAGE_WRITE) + 2_300;
     for (budget, holds) in [(full, true), (full - 1, false), (at_stipend, false)] {
-        let mut set_key = sender_frame(None, set_key_data(ACCEPTING_VERIFIER, &key));
+        let mut set_key = sender_frame(sender, set_key_data(ACCEPTING_VERIFIER, &key));
         set_key.gas_limit = budget;
         let mut tx = frame_tx(
             sender,
             vec![
                 secp_proof(sender),
                 accepted_claim(&key),
-                verify(None, 3),
+                verify(sender, 3),
                 set_key,
             ],
         );
@@ -612,8 +612,8 @@ fn set_delegate_rejects_default_account() {
             sender,
             vec![
                 secp_proof(sender),
-                verify(None, 3),
-                sender_frame(None, set_delegate_data(delegate)),
+                verify(sender, 3),
+                sender_frame(sender, set_delegate_data(delegate)),
             ],
         );
         sign(
@@ -681,7 +681,7 @@ fn keyed_sender_key_reads_are_tracked_dependencies() {
     // storage and records every key slot as a dependency of the transaction. Once
     // the key is rotated, the same prefix fails.
     let (secret, signer) = secp_key(0x4B);
-    let mut tx = frame_tx(SENDER, vec![secp_proof(signer), self_verify()]);
+    let mut tx = frame_tx(SENDER, vec![secp_proof(signer), self_verify(SENDER)]);
     sign(
         &mut tx,
         &Signers {

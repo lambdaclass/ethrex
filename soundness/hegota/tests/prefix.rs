@@ -26,7 +26,7 @@ fn expiry(deadline: u64) -> Frame {
     frame(
         FrameMode::Verify,
         0,
-        Some(FRAME_TX_EXPIRY_VERIFIER),
+        FRAME_TX_EXPIRY_VERIFIER,
         deadline.to_be_bytes().to_vec(),
         10_000,
         0,
@@ -40,8 +40,8 @@ fn public_tx() -> FrameTransaction {
         SENDER,
         vec![
             secp_proof(signer),
-            self_verify(),
-            sender_frame(None, Bytes::new()),
+            self_verify(SENDER),
+            sender_frame(SENDER, Bytes::new()),
         ],
     )
 }
@@ -61,15 +61,14 @@ fn only_a_self_paying_prefix_is_public() {
         shape(&mut tx);
         tx.validation_prefix()
     };
-    // The sender's VERIFY frame alone, an explicit target, a leanSPHINCS proof and
-    // an expiry verifier frame after the proofs are all public.
+    // The sender's VERIFY frame alone, a leanSPHINCS proof and an expiry verifier
+    // frame after the proofs are all public.
     assert!(
         shaped(&|tx| {
             tx.frames.remove(0);
         })
         .is_ok()
     );
-    assert!(shaped(&|tx| tx.frames[1].target = Some(SENDER)).is_ok());
     assert!(shaped(&|tx| tx.frames.insert(1, lean_proof(&lean_key(0x22).1))).is_ok());
     assert_eq!(
         shaped(&|tx| tx.frames.insert(1, expiry(u64::MAX))),
@@ -79,22 +78,20 @@ fn only_a_self_paying_prefix_is_public() {
         })
     );
 
-    // A proof frame at a contract verifier, or at the sender through a null target.
+    // A proof frame at a contract verifier, or at the sender.
     assert_eq!(
-        shaped(&|tx| tx.frames[0].target = Some(CONTRACT_VERIFIER)),
+        shaped(&|tx| tx.frames[0].target = CONTRACT_VERIFIER),
         Err(FrameValidationError::ProofFrameNotProtocolVerifier { frame_index: 0 }),
         "MPL-011 a proof frame at a contract verifier opened a public prefix"
     );
     assert_eq!(
-        shaped(&|tx| tx.frames[0].target = None),
+        shaped(&|tx| tx.frames[0].target = SENDER),
         Err(FrameValidationError::ProofFrameNotProtocolVerifier { frame_index: 0 }),
         "MPL-011 a proof frame at the sender opened a public prefix"
     );
     // A deploy frame, or a SENDER frame, where the sender's VERIFY frame belongs.
     assert_eq!(
-        shaped(&|tx| tx
-            .frames
-            .insert(1, default_frame(Some(SPONSOR), Bytes::new()))),
+        shaped(&|tx| tx.frames.insert(1, default_frame(SPONSOR, Bytes::new()))),
         Err(FrameValidationError::UnexpectedPrefixFrame { frame_index: 1 }),
         "MPL-011 a deploy frame opened a public prefix"
     );
@@ -120,12 +117,12 @@ fn only_a_self_paying_prefix_is_public() {
         );
     }
     assert_eq!(
-        shaped(&|tx| tx.frames[1].target = Some(SPONSOR)),
+        shaped(&|tx| tx.frames[1].target = SPONSOR),
         Err(FrameValidationError::VerifyTargetNotSender { frame_index: 1 }),
         "MPL-011 a sponsor's VERIFY frame opened a public prefix"
     );
     // No VERIFY frame after the prefix, an expiry verifier frame included.
-    for late in [expiry(u64::MAX), verify(Some(SPONSOR), 1)] {
+    for late in [expiry(u64::MAX), verify(SPONSOR, 1)] {
         assert_eq!(
             shaped(&|tx| tx.frames.push(late.clone())),
             Err(FrameValidationError::VerifyFrameAfterPrefix { frame_index: 3 }),
@@ -191,7 +188,7 @@ fn violation_of(code: &[u8]) -> Option<FrameSimViolation> {
     let (_, signer) = secp_key(0x11);
     let tx = frame_tx(
         SENDER,
-        vec![secp_proof(signer), expiry(u64::MAX), self_verify()],
+        vec![secp_proof(signer), expiry(u64::MAX), self_verify(SENDER)],
     );
     let mut db = state(&[
         (SENDER, Seed::with_code(code)),
@@ -299,7 +296,7 @@ fn the_senders_verify_frame_calls_only_pure_precompiles() {
 /// Like [`violation_of`], for a sender whose whole code is `code`.
 fn violation_of_without_approval(code: &[u8]) -> Option<FrameSimViolation> {
     let (_, signer) = secp_key(0x11);
-    let tx = frame_tx(SENDER, vec![secp_proof(signer), self_verify()]);
+    let tx = frame_tx(SENDER, vec![secp_proof(signer), self_verify(SENDER)]);
     let mut db = state(&[(SENDER, Seed::with_code(code.to_vec()))]);
     simulate_prefix(&mut db, &tx).violation
 }

@@ -145,7 +145,7 @@ fn frame_tx(
             Frame {
                 mode: FrameMode::Verify as u8,
                 flags: APPROVE_EXECUTION_AND_PAYMENT,
-                target: Some(sender),
+                target: sender,
                 gas_limit: 10_000,
                 state_gas_limit: 0,
                 value: U256::zero(),
@@ -154,7 +154,7 @@ fn frame_tx(
             Frame {
                 mode: FrameMode::Sender as u8,
                 flags: 0,
-                target: Some(target),
+                target,
                 gas_limit: 50_000,
                 state_gas_limit,
                 value: U256::zero(),

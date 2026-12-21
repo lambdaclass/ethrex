@@ -565,7 +565,7 @@ impl VerifiedBody {
 pub fn body(header: VerifiedHeader, body: BlockBody) -> Result<VerifiedBody, VerifyError> {
     let block = header.hash();
     let h = header.header();
-    if compute_transactions_root(&body.transactions, &NativeCrypto) != h.transactions_root {
+    if compute_transactions_root(&body.transactions, &NativeCrypto) != Ok(h.transactions_root) {
         return Err(VerifyError::Root {
             block,
             part: BlockPart::Transactions,
@@ -643,7 +643,13 @@ pub fn receipts(
     receipts: Vec<Receipt>,
 ) -> Result<VerifiedReceipts, VerifyError> {
     let block = header.hash();
-    let (root, bloom) = compute_receipts_root_and_logs_bloom(&receipts, &NativeCrypto);
+    // A frame transaction's receipt without an SSZ root gives the receipts no root.
+    let Ok((root, bloom)) = compute_receipts_root_and_logs_bloom(&receipts, &NativeCrypto) else {
+        return Err(VerifyError::Root {
+            block,
+            part: BlockPart::Receipts,
+        });
+    };
     if root != header.header().receipts_root {
         return Err(VerifyError::Root {
             block,

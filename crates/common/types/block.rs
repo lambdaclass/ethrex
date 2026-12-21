@@ -8,7 +8,7 @@ use crate::{
         BLOB_BASE_COST, DEFAULT_OMMERS_HASH, EMPTY_WITHDRAWALS_HASH, GAS_PER_BLOB,
         MIN_BASE_FEE_PER_BLOB_GAS,
     },
-    types::{Receipt, Transaction},
+    types::{FrameHashError, Receipt, Transaction},
 };
 use bytes::Bytes;
 use ethereum_types::Bloom;
@@ -376,9 +376,16 @@ impl BlockBody {
     }
 }
 
-pub fn compute_transactions_root(transactions: &[Transaction], crypto: &dyn Crypto) -> H256 {
+/// The EIP-2718 transactions root: each transaction's trie value (see
+/// [`Transaction::encode_trie_value_into`]) keyed by its RLP-encoded index. Fails for a
+/// list holding a frame transaction without EIP-8141 hashes, which has no trie
+/// value: such a list has no transactions root.
+pub fn compute_transactions_root(
+    transactions: &[Transaction],
+    crypto: &dyn Crypto,
+) -> Result<H256, FrameHashError> {
     if transactions.is_empty() {
-        return *crate::constants::EMPTY_TRIE_HASH;
+        return Ok(*crate::constants::EMPTY_TRIE_HASH);
     }
     const LEAF_CHUNK: usize = 16;
     let trie = ethrex_trie::OrderedTrie::new(transactions.len());
@@ -389,17 +396,17 @@ pub fn compute_transactions_root(transactions: &[Transaction], crypto: &dyn Cryp
             .par_chunks(LEAF_CHUNK)
             .zip(leaf_hashes.par_chunks_mut(LEAF_CHUNK))
             .enumerate()
-            .for_each_init(
+            .try_for_each_init(
                 || (Vec::with_capacity(512), Vec::with_capacity(8192)),
-                |(rlp_buf, leaf_buf), (chunk_idx, (tx_chunk, hash_chunk))| {
+                |(value_buf, leaf_buf), (chunk_idx, (tx_chunk, hash_chunk))| {
                     let base = chunk_idx * LEAF_CHUNK;
                     let mut ranges = [(0usize, 0usize); LEAF_CHUNK];
                     leaf_buf.clear();
                     for (j, tx) in tx_chunk.iter().enumerate() {
-                        rlp_buf.clear();
-                        tx.encode_canonical(rlp_buf);
+                        value_buf.clear();
+                        tx.encode_trie_value_into(value_buf)?;
                         let start = leaf_buf.len();
-                        trie.append_leaf_into(base + j, rlp_buf.as_slice(), leaf_buf);
+                        trie.append_leaf_into(base + j, value_buf.as_slice(), leaf_buf);
                         ranges[j] = (start, leaf_buf.len());
                     }
                     ethrex_trie::OrderedTrie::hash_encoded_leaves(
@@ -408,11 +415,12 @@ pub fn compute_transactions_root(transactions: &[Transaction], crypto: &dyn Cryp
                         hash_chunk,
                         crypto,
                     );
+                    Ok::<(), FrameHashError>(())
                 },
-            );
-        return trie.root(&leaf_hashes, crypto);
+            )?;
+        return Ok(trie.root(&leaf_hashes, crypto));
     }
-    let mut rlp_buf = Vec::with_capacity(512);
+    let mut value_buf = Vec::with_capacity(512);
     let mut leaf_buf = Vec::with_capacity(4096);
     let mut leaf_hashes = vec![ethrex_trie::NodeHash::default(); transactions.len()];
     let mut ranges = [(0usize, 0usize); LEAF_CHUNK];
@@ -424,10 +432,10 @@ pub fn compute_transactions_root(transactions: &[Transaction], crypto: &dyn Cryp
         let base = chunk_idx * LEAF_CHUNK;
         leaf_buf.clear();
         for (j, tx) in tx_chunk.iter().enumerate() {
-            rlp_buf.clear();
-            tx.encode_canonical(&mut rlp_buf);
+            value_buf.clear();
+            tx.encode_trie_value_into(&mut value_buf)?;
             let start = leaf_buf.len();
-            trie.append_leaf_into(base + j, rlp_buf.as_slice(), &mut leaf_buf);
+            trie.append_leaf_into(base + j, value_buf.as_slice(), &mut leaf_buf);
             ranges[j] = (start, leaf_buf.len());
         }
         ethrex_trie::OrderedTrie::hash_encoded_leaves(
@@ -437,71 +445,49 @@ pub fn compute_transactions_root(transactions: &[Transaction], crypto: &dyn Cryp
             crypto,
         );
     }
-    trie.root(&leaf_hashes, crypto)
+    Ok(trie.root(&leaf_hashes, crypto))
 }
 
-pub fn compute_receipts_root(receipts: &[Receipt], crypto: &dyn Crypto) -> H256 {
-    if receipts.is_empty() {
-        return *crate::constants::EMPTY_TRIE_HASH;
-    }
-    let trie = ethrex_trie::OrderedTrie::new(receipts.len());
-    #[cfg(feature = "rayon")]
-    {
-        let total_logs: usize = receipts.iter().map(|r| r.logs.len()).sum();
-        if receipts.len() >= 16 || total_logs >= 256 {
-            let par = receipts.par_iter().enumerate();
-            let leaf_hashes: Vec<ethrex_trie::NodeHash> = if total_logs >= 256 {
-                par.with_max_len(1)
-                    .map_init(
-                        || (Vec::with_capacity(512), Vec::with_capacity(512)),
-                        |(rlp_buf, leaf_buf), (idx, receipt)| {
-                            let bloom = crate::types::bloom_from_logs(&receipt.logs, crypto);
-                            rlp_buf.clear();
-                            receipt.encode_inner_with_precomputed_bloom_into(bloom, rlp_buf);
-                            trie.leaf_hash_into(idx, rlp_buf, leaf_buf, crypto)
-                        },
-                    )
-                    .collect()
-            } else {
-                par.map_init(
-                    || (Vec::with_capacity(512), Vec::with_capacity(512)),
-                    |(rlp_buf, leaf_buf), (idx, receipt)| {
-                        let bloom = crate::types::bloom_from_logs(&receipt.logs, crypto);
-                        rlp_buf.clear();
-                        receipt.encode_inner_with_precomputed_bloom_into(bloom, rlp_buf);
-                        trie.leaf_hash_into(idx, rlp_buf, leaf_buf, crypto)
-                    },
-                )
-                .collect()
-            };
-            return trie.root(&leaf_hashes, crypto);
-        }
-    }
-    let mut rlp_buf = Vec::with_capacity(512);
-    let mut leaf_buf = Vec::with_capacity(512);
-    let leaf_hashes: Vec<ethrex_trie::NodeHash> = receipts
-        .iter()
-        .enumerate()
-        .map(|(idx, receipt)| {
-            let bloom = crate::types::bloom_from_logs(&receipt.logs, crypto);
-            rlp_buf.clear();
-            receipt.encode_inner_with_precomputed_bloom_into(bloom, &mut rlp_buf);
-            trie.leaf_hash_into(idx, &rlp_buf, &mut leaf_buf, crypto)
-        })
-        .collect();
-    trie.root(&leaf_hashes, crypto)
+/// The leaf hash of the receipt at `idx`, its trie value (see
+/// [`Receipt::encode_trie_value_into`]) encoded into `value_buf`, with its bloom.
+fn receipt_leaf(
+    trie: &ethrex_trie::OrderedTrie,
+    idx: usize,
+    receipt: &Receipt,
+    precomputed_bloom: Option<Bloom>,
+    value_buf: &mut Vec<u8>,
+    leaf_buf: &mut Vec<u8>,
+    crypto: &dyn Crypto,
+) -> Result<(ethrex_trie::NodeHash, Bloom), FrameHashError> {
+    let bloom =
+        precomputed_bloom.unwrap_or_else(|| crate::types::bloom_from_logs(&receipt.logs, crypto));
+    value_buf.clear();
+    receipt.encode_trie_value_into(bloom, value_buf)?;
+    Ok((trie.leaf_hash_into(idx, value_buf, leaf_buf, crypto), bloom))
+}
+
+/// The receipts root: each receipt's trie value (see
+/// [`Receipt::encode_trie_value_into`]) keyed by its RLP-encoded index. Fails for a
+/// list holding a frame transaction's receipt without an SSZ root.
+pub fn compute_receipts_root(
+    receipts: &[Receipt],
+    crypto: &dyn Crypto,
+) -> Result<H256, FrameHashError> {
+    compute_receipts_root_and_logs_bloom(receipts, crypto).map(|(root, _)| root)
 }
 
 /// Computes the receipts root and the aggregate header `logs_bloom` in a single pass,
 /// hashing each receipt's bloom only once (it feeds both the receipts trie and the
 /// OR-ed header bloom). Validation paths need both, so this avoids the duplicate
 /// `bloom_from_logs` keccak work — relevant in the zkVM guest where it is cycle-counted.
+/// Fails, like [`compute_receipts_root`], for a list holding a frame transaction's
+/// receipt without an SSZ root.
 pub fn compute_receipts_root_and_logs_bloom(
     receipts: &[Receipt],
     crypto: &dyn Crypto,
-) -> (H256, Bloom) {
+) -> Result<(H256, Bloom), FrameHashError> {
     if receipts.is_empty() {
-        return (*crate::constants::EMPTY_TRIE_HASH, Bloom::zero());
+        return Ok((*crate::constants::EMPTY_TRIE_HASH, Bloom::zero()));
     }
     let trie = ethrex_trie::OrderedTrie::new(receipts.len());
     #[cfg(feature = "rayon")]
@@ -509,31 +495,17 @@ pub fn compute_receipts_root_and_logs_bloom(
         let total_logs: usize = receipts.iter().map(|r| r.logs.len()).sum();
         if receipts.len() >= 16 || total_logs >= 256 {
             let par = receipts.par_iter().enumerate();
+            let leaf = |(value_buf, leaf_buf): &mut (Vec<u8>, Vec<u8>),
+                        (idx, receipt): (usize, &Receipt)| {
+                receipt_leaf(&trie, idx, receipt, None, value_buf, leaf_buf, crypto)
+            };
+            let buffers = || (Vec::with_capacity(512), Vec::with_capacity(512));
             let items: Vec<(ethrex_trie::NodeHash, Bloom)> = if total_logs >= 256 {
                 par.with_max_len(1)
-                    .map_init(
-                        || (Vec::with_capacity(512), Vec::with_capacity(512)),
-                        |(rlp_buf, leaf_buf), (idx, receipt)| {
-                            let bloom = crate::types::bloom_from_logs(&receipt.logs, crypto);
-                            rlp_buf.clear();
-                            receipt.encode_inner_with_precomputed_bloom_into(bloom, rlp_buf);
-                            let leaf_hash = trie.leaf_hash_into(idx, rlp_buf, leaf_buf, crypto);
-                            (leaf_hash, bloom)
-                        },
-                    )
-                    .collect()
+                    .map_init(buffers, leaf)
+                    .collect::<Result<_, _>>()?
             } else {
-                par.map_init(
-                    || (Vec::with_capacity(512), Vec::with_capacity(512)),
-                    |(rlp_buf, leaf_buf), (idx, receipt)| {
-                        let bloom = crate::types::bloom_from_logs(&receipt.logs, crypto);
-                        rlp_buf.clear();
-                        receipt.encode_inner_with_precomputed_bloom_into(bloom, rlp_buf);
-                        let leaf_hash = trie.leaf_hash_into(idx, rlp_buf, leaf_buf, crypto);
-                        (leaf_hash, bloom)
-                    },
-                )
-                .collect()
+                par.map_init(buffers, leaf).collect::<Result<_, _>>()?
             };
             let mut logs_bloom = Bloom::zero();
             let mut leaf_hashes = Vec::with_capacity(items.len());
@@ -541,24 +513,27 @@ pub fn compute_receipts_root_and_logs_bloom(
                 logs_bloom |= bloom;
                 leaf_hashes.push(leaf_hash);
             }
-            return (trie.root(&leaf_hashes, crypto), logs_bloom);
+            return Ok((trie.root(&leaf_hashes, crypto), logs_bloom));
         }
     }
     let mut logs_bloom = Bloom::zero();
-    let mut rlp_buf = Vec::with_capacity(512);
+    let mut value_buf = Vec::with_capacity(512);
     let mut leaf_buf = Vec::with_capacity(512);
-    let leaf_hashes: Vec<ethrex_trie::NodeHash> = receipts
-        .iter()
-        .enumerate()
-        .map(|(idx, receipt)| {
-            let bloom = crate::types::bloom_from_logs(&receipt.logs, crypto);
-            logs_bloom |= bloom;
-            rlp_buf.clear();
-            receipt.encode_inner_with_precomputed_bloom_into(bloom, &mut rlp_buf);
-            trie.leaf_hash_into(idx, &rlp_buf, &mut leaf_buf, crypto)
-        })
-        .collect();
-    (trie.root(&leaf_hashes, crypto), logs_bloom)
+    let mut leaf_hashes = Vec::with_capacity(receipts.len());
+    for (idx, receipt) in receipts.iter().enumerate() {
+        let (leaf_hash, bloom) = receipt_leaf(
+            &trie,
+            idx,
+            receipt,
+            None,
+            &mut value_buf,
+            &mut leaf_buf,
+            crypto,
+        )?;
+        logs_bloom |= bloom;
+        leaf_hashes.push(leaf_hash);
+    }
+    Ok((trie.root(&leaf_hashes, crypto), logs_bloom))
 }
 
 enum ReceiptsTrieState {
@@ -620,13 +595,15 @@ impl ReceiptsTrieBuilder {
 
     /// Inserts `receipt` at `idx` using `precomputed_bloom` if already computed (e.g. by a
     /// parallel warmer thread), otherwise computing `bloom_from_logs(&receipt.logs, crypto)`.
+    /// Fails, inserting nothing, for a frame transaction's receipt without an SSZ root (see
+    /// [`Receipt::encode_trie_value_into`]): the receipts have no root.
     pub fn push(
         &mut self,
         idx: usize,
         receipt: &Receipt,
         precomputed_bloom: Option<Bloom>,
         crypto: &dyn Crypto,
-    ) {
+    ) -> Result<(), FrameHashError> {
         match &mut self.state {
             ReceiptsTrieState::Ordered {
                 trie,
@@ -645,11 +622,16 @@ impl ReceiptsTrieBuilder {
                     !pushed[idx],
                     "duplicate receipt index {idx} pushed to ReceiptsTrieBuilder::with_len"
                 );
-                let bloom = precomputed_bloom
-                    .unwrap_or_else(|| crate::types::bloom_from_logs(&receipt.logs, crypto));
-                rlp_buf.clear();
-                receipt.encode_inner_with_precomputed_bloom_into(bloom, rlp_buf);
-                leaf_hashes[idx] = trie.leaf_hash_into(idx, rlp_buf, leaf_buf, crypto);
+                let (leaf_hash, bloom) = receipt_leaf(
+                    trie,
+                    idx,
+                    receipt,
+                    precomputed_bloom,
+                    rlp_buf,
+                    leaf_buf,
+                    crypto,
+                )?;
+                leaf_hashes[idx] = leaf_hash;
                 pushed[idx] = true;
                 *pushed_count += 1;
                 self.logs_bloom |= bloom;
@@ -660,11 +642,10 @@ impl ReceiptsTrieBuilder {
             } => {
                 let bloom = precomputed_bloom
                     .unwrap_or_else(|| crate::types::bloom_from_logs(&receipt.logs, crypto));
+                let mut value = Vec::new();
+                receipt.encode_trie_value_into(bloom, &mut value)?;
                 self.logs_bloom |= bloom;
-                let _ = trie.insert(
-                    idx.encode_to_vec(),
-                    receipt.encode_inner_with_precomputed_bloom(bloom),
-                );
+                let _ = trie.insert(idx.encode_to_vec(), value);
                 *unhashed_count += 1;
                 if *unhashed_count >= 32 {
                     let _ = trie.hash_no_commit_sequential(crypto);
@@ -672,6 +653,7 @@ impl ReceiptsTrieBuilder {
                 }
             }
         }
+        Ok(())
     }
 
     /// Pre-validates bounds and uniqueness (against both already-pushed entries and intra-batch
@@ -725,12 +707,13 @@ impl ReceiptsTrieBuilder {
 
     /// Pushes a batch of `(idx, receipt, precomputed_bloom)` entries sequentially without
     /// dispatching onto Rayon. When backed by `OrderedTrie`, validates the entire batch before
-    /// mutating builder state so any invalid index panic leaves `self` unchanged.
+    /// mutating builder state so any invalid index panic leaves `self` unchanged. Stops at the
+    /// first receipt without a trie value (see [`Self::push`]).
     pub fn push_batch_sequential(
         &mut self,
         batch: &[(usize, Receipt, Option<Bloom>)],
         crypto: &dyn Crypto,
-    ) {
+    ) -> Result<(), FrameHashError> {
         if let ReceiptsTrieState::Ordered {
             leaf_hashes,
             pushed,
@@ -740,16 +723,22 @@ impl ReceiptsTrieBuilder {
             Self::validate_ordered_batch(batch, leaf_hashes.len(), pushed);
         }
         for (idx, receipt, precomputed_bloom) in batch {
-            self.push(*idx, receipt, *precomputed_bloom, crypto);
+            self.push(*idx, receipt, *precomputed_bloom, crypto)?;
         }
+        Ok(())
     }
 
     /// Pushes a batch of `(idx, receipt, precomputed_bloom)` entries. When backed by
     /// `OrderedTrie`, validates the entire batch before mutating builder state (in both parallel
     /// and sequential paths) so any invalid index panic leaves `self` unchanged; when the batch
     /// carries a heavy log burst (`>= 2` items and `>= 256` total logs under `rayon`), hashes the
-    /// leaves and missing blooms in parallel on the current Rayon thread pool.
-    pub fn push_batch(&mut self, batch: &[(usize, Receipt, Option<Bloom>)], crypto: &dyn Crypto) {
+    /// leaves and missing blooms in parallel on the current Rayon thread pool. Fails, inserting
+    /// nothing from the parallel path, for a batch holding a receipt without a trie value.
+    pub fn push_batch(
+        &mut self,
+        batch: &[(usize, Receipt, Option<Bloom>)],
+        crypto: &dyn Crypto,
+    ) -> Result<(), FrameHashError> {
         #[cfg(feature = "rayon")]
         if batch.len() >= 2
             && let ReceiptsTrieState::Ordered {
@@ -774,27 +763,30 @@ impl ReceiptsTrieBuilder {
                                 Vec::with_capacity(512),
                             )
                         },
-                        |(_core0_guard, rlp_buf, leaf_buf), (idx, receipt, precomputed_bloom)| {
-                            let bloom = precomputed_bloom.unwrap_or_else(|| {
-                                crate::types::bloom_from_logs(&receipt.logs, crypto)
-                            });
-                            rlp_buf.clear();
-                            receipt.encode_inner_with_precomputed_bloom_into(bloom, rlp_buf);
-                            let leaf_hash = trie.leaf_hash_into(*idx, rlp_buf, leaf_buf, crypto);
-                            (*idx, leaf_hash, bloom)
+                        |(_core0_guard, value_buf, leaf_buf), (idx, receipt, precomputed_bloom)| {
+                            let (leaf_hash, bloom) = receipt_leaf(
+                                trie,
+                                *idx,
+                                receipt,
+                                *precomputed_bloom,
+                                value_buf,
+                                leaf_buf,
+                                crypto,
+                            )?;
+                            Ok((*idx, leaf_hash, bloom))
                         },
                     )
-                    .collect();
+                    .collect::<Result<_, FrameHashError>>()?;
                 for (idx, leaf_hash, bloom) in hashed {
                     leaf_hashes[idx] = leaf_hash;
                     pushed[idx] = true;
                     *pushed_count += 1;
                     self.logs_bloom |= bloom;
                 }
-                return;
+                return Ok(());
             }
         }
-        self.push_batch_sequential(batch, crypto);
+        self.push_batch_sequential(batch, crypto)
     }
 
     pub fn finish(self, crypto: &dyn Crypto) -> (H256, Bloom) {
@@ -827,9 +819,31 @@ pub struct HashedReceiptChunk {
     layout_len: usize,
     entries: Vec<(usize, ethrex_trie::NodeHash)>,
     bloom: Bloom,
+    /// Why a receipt of the chunk has no trie value (see
+    /// [`Receipt::encode_trie_value_into`]): the receipts then have no root, which
+    /// [`ReceiptsOrderedLayout::finish_chunks`] reports.
+    error: Option<FrameHashError>,
 }
 
+/// A receipt's index, leaf hash and bloom, or why it has no trie value.
+#[cfg(feature = "rayon")]
+type HashedReceiptLeaf = Result<(usize, ethrex_trie::NodeHash, Bloom), FrameHashError>;
+
 impl HashedReceiptChunk {
+    /// Adds a hashed receipt, or keeps the first reason a receipt has no trie value.
+    #[cfg(feature = "rayon")]
+    fn add(&mut self, leaf: HashedReceiptLeaf) {
+        match leaf {
+            Ok((idx, leaf_hash, bloom)) => {
+                self.bloom |= bloom;
+                self.entries.push((idx, leaf_hash));
+            }
+            Err(error) => {
+                self.error.get_or_insert(error);
+            }
+        }
+    }
+
     /// Combines two disjointly-hashed halves of the same [`ReceiptsOrderedLayout`] chunk.
     pub fn merge(mut self, other: Self) -> Self {
         assert_eq!(
@@ -839,6 +853,7 @@ impl HashedReceiptChunk {
         );
         self.entries.extend(other.entries);
         self.bloom |= other.bloom;
+        self.error = self.error.or(other.error);
         self
     }
 }
@@ -877,18 +892,34 @@ impl ReceiptsOrderedLayout {
                 "receipt index {idx} out of bounds for OrderedTrie of len {}",
                 self.len
             );
-            let bloom = precomputed_bloom
-                .unwrap_or_else(|| crate::types::bloom_from_logs(&receipt.logs, crypto));
-            rlp_buf.clear();
-            receipt.encode_inner_with_precomputed_bloom_into(bloom, rlp_buf);
-            let leaf_hash = self.trie.leaf_hash_into(*idx, rlp_buf, leaf_buf, crypto);
-            chunk_bloom |= bloom;
-            entries.push((*idx, leaf_hash));
+            match receipt_leaf(
+                &self.trie,
+                *idx,
+                receipt,
+                *precomputed_bloom,
+                rlp_buf,
+                leaf_buf,
+                crypto,
+            ) {
+                Ok((leaf_hash, bloom)) => {
+                    chunk_bloom |= bloom;
+                    entries.push((*idx, leaf_hash));
+                }
+                Err(error) => {
+                    return Some(HashedReceiptChunk {
+                        layout_len: self.len,
+                        entries,
+                        bloom: chunk_bloom,
+                        error: Some(error),
+                    });
+                }
+            }
         }
         Some(HashedReceiptChunk {
             layout_len: self.len,
             entries,
             bloom: chunk_bloom,
+            error: None,
         })
     }
 
@@ -906,7 +937,7 @@ impl ReceiptsOrderedLayout {
                 self.len
             );
         }
-        let hashed: Vec<Option<(usize, ethrex_trie::NodeHash, Bloom)>> = batch
+        let hashed: Vec<Option<HashedReceiptLeaf>> = batch
             .par_iter()
             .with_max_len(1)
             .map_init(
@@ -917,31 +948,35 @@ impl ReceiptsOrderedLayout {
                         Vec::with_capacity(512),
                     )
                 },
-                |(_core0_guard, rlp_buf, leaf_buf), (idx, receipt, precomputed_bloom)| {
+                |(_core0_guard, value_buf, leaf_buf), (idx, receipt, precomputed_bloom)| {
                     if aborted.is_some_and(|a| a.load(std::sync::atomic::Ordering::Acquire)) {
                         return None;
                     }
-                    let bloom = precomputed_bloom
-                        .unwrap_or_else(|| crate::types::bloom_from_logs(&receipt.logs, crypto));
-                    rlp_buf.clear();
-                    receipt.encode_inner_with_precomputed_bloom_into(bloom, rlp_buf);
-                    let leaf_hash = self.trie.leaf_hash_into(*idx, rlp_buf, leaf_buf, crypto);
-                    Some((*idx, leaf_hash, bloom))
+                    Some(
+                        receipt_leaf(
+                            &self.trie,
+                            *idx,
+                            receipt,
+                            *precomputed_bloom,
+                            value_buf,
+                            leaf_buf,
+                            crypto,
+                        )
+                        .map(|(leaf_hash, bloom)| (*idx, leaf_hash, bloom)),
+                    )
                 },
             )
             .collect();
-        let mut entries = Vec::with_capacity(hashed.len());
-        let mut chunk_bloom = Bloom::zero();
-        for item in hashed {
-            let (idx, leaf_hash, bloom) = item?;
-            chunk_bloom |= bloom;
-            entries.push((idx, leaf_hash));
-        }
-        Some(HashedReceiptChunk {
+        let mut chunk = HashedReceiptChunk {
             layout_len: self.len,
-            entries,
-            bloom: chunk_bloom,
-        })
+            entries: Vec::with_capacity(hashed.len()),
+            bloom: Bloom::zero(),
+            error: None,
+        };
+        for item in hashed {
+            chunk.add(item?);
+        }
+        Some(chunk)
     }
 
     #[cfg(feature = "rayon")]
@@ -964,7 +999,7 @@ impl ReceiptsOrderedLayout {
                 flat.push((batch_idx, item));
             }
         }
-        let hashed: Vec<Option<(usize, usize, ethrex_trie::NodeHash, Bloom)>> = flat
+        let hashed: Vec<Option<(usize, HashedReceiptLeaf)>> = flat
             .par_iter()
             .with_max_len(1)
             .map_init(
@@ -975,16 +1010,21 @@ impl ReceiptsOrderedLayout {
                         Vec::with_capacity(512),
                     )
                 },
-                |(_core0_guard, rlp_buf, leaf_buf), &(batch_idx, (idx, receipt, precomputed))| {
+                |(_core0_guard, value_buf, leaf_buf), &(batch_idx, (idx, receipt, precomputed))| {
                     if aborted.is_some_and(|a| a.load(std::sync::atomic::Ordering::Acquire)) {
                         return None;
                     }
-                    let bloom = precomputed
-                        .unwrap_or_else(|| crate::types::bloom_from_logs(&receipt.logs, crypto));
-                    rlp_buf.clear();
-                    receipt.encode_inner_with_precomputed_bloom_into(bloom, rlp_buf);
-                    let leaf_hash = self.trie.leaf_hash_into(*idx, rlp_buf, leaf_buf, crypto);
-                    Some((batch_idx, *idx, leaf_hash, bloom))
+                    let leaf = receipt_leaf(
+                        &self.trie,
+                        *idx,
+                        receipt,
+                        *precomputed,
+                        value_buf,
+                        leaf_buf,
+                        crypto,
+                    )
+                    .map(|(leaf_hash, bloom)| (*idx, leaf_hash, bloom));
+                    Some((batch_idx, leaf))
                 },
             )
             .collect();
@@ -994,22 +1034,24 @@ impl ReceiptsOrderedLayout {
                 layout_len: self.len,
                 entries: Vec::with_capacity(b.len()),
                 bloom: Bloom::zero(),
+                error: None,
             })
             .collect();
         for item in hashed {
-            let (batch_idx, idx, leaf_hash, bloom) = item?;
-            let chunk = &mut chunks[batch_idx];
-            chunk.bloom |= bloom;
-            chunk.entries.push((idx, leaf_hash));
+            let (batch_idx, leaf) = item?;
+            chunks[batch_idx].add(leaf);
         }
         Some(chunks)
     }
 
+    /// The receipts root and logs bloom of the hashed chunks, which together cover every
+    /// index of the layout. Fails when a chunk holds a receipt without a trie value (see
+    /// [`Receipt::encode_trie_value_into`]): the receipts have no root.
     pub fn finish_chunks<'a>(
         &self,
         chunks: impl IntoIterator<Item = &'a HashedReceiptChunk>,
         crypto: &dyn Crypto,
-    ) -> (H256, Bloom) {
+    ) -> Result<(H256, Bloom), FrameHashError> {
         let mut leaf_hashes = vec![ethrex_trie::NodeHash::default(); self.len];
         let mut pushed = vec![false; self.len];
         let mut pushed_count = 0usize;
@@ -1020,6 +1062,9 @@ impl ReceiptsOrderedLayout {
                 "HashedReceiptChunk layout length {} does not match ReceiptsOrderedLayout length {}",
                 chunk.layout_len, self.len
             );
+            if let Some(error) = chunk.error {
+                return Err(error);
+            }
             logs_bloom |= chunk.bloom;
             for &(idx, leaf_hash) in &chunk.entries {
                 assert!(
@@ -1041,7 +1086,7 @@ impl ReceiptsOrderedLayout {
             "ReceiptsOrderedLayout finished with {pushed_count}/{} receipts",
             self.len
         );
-        (self.trie.root(&leaf_hashes, crypto), logs_bloom)
+        Ok((self.trie.root(&leaf_hashes, crypto), logs_bloom))
     }
 }
 
@@ -1367,6 +1412,10 @@ pub enum InvalidBlockBodyError {
     WithdrawalsRootNotMatch,
     #[error("Transactions root does not match")]
     TransactionsRootNotMatch,
+    /// A frame transaction of the body has no EIP-8141 hashes, so the body has no
+    /// transactions root.
+    #[error("Transaction has no trie value: {0}")]
+    TransactionWithoutTrieValue(FrameHashError),
     #[error("Ommers is not empty")]
     OmmersIsNotEmpty,
 }
@@ -1437,7 +1486,8 @@ pub fn validate_block_body(
     // Validates that:
     //  - Transactions root and withdrawals root matches with the header
     //  - Ommers is empty -> https://eips.ethereum.org/EIPS/eip-3675
-    let computed_tx_root = compute_transactions_root(&block_body.transactions, crypto);
+    let computed_tx_root = compute_transactions_root(&block_body.transactions, crypto)
+        .map_err(InvalidBlockBodyError::TransactionWithoutTrieValue)?;
 
     if block_header.transactions_root != computed_tx_root {
         return Err(InvalidBlockBodyError::TransactionsRootNotMatch);
@@ -1792,7 +1842,7 @@ mod test {
             })
             .collect();
         let transactions_root =
-            compute_transactions_root(&transactions, &ethrex_crypto::NativeCrypto);
+            compute_transactions_root(&transactions, &ethrex_crypto::NativeCrypto).unwrap();
         let expected_root = H256::from_slice(
             &hex::decode("adf0387d2303fe80aeca23bf6828c979b44d8a8fe4a1ba1d3511bc1567ca80de")
                 .unwrap(),
@@ -1835,8 +1885,10 @@ mod test {
             ..Default::default()
         };
         assert_eq!(
-            compute_transactions_root(&[Transaction::EIP1559Transaction(stale_eip1559)], &crypto),
-            compute_transactions_root(&[Transaction::EIP1559Transaction(fresh_eip1559)], &crypto),
+            compute_transactions_root(&[Transaction::EIP1559Transaction(stale_eip1559)], &crypto)
+                .unwrap(),
+            compute_transactions_root(&[Transaction::EIP1559Transaction(fresh_eip1559)], &crypto)
+                .unwrap(),
             "compute_transactions_root must ignore stale cached_canonical bytes"
         );
 
@@ -1857,7 +1909,7 @@ mod test {
                     }
                 })
                 .collect();
-            let got = compute_transactions_root(&txs, &crypto);
+            let got = compute_transactions_root(&txs, &crypto).unwrap();
             let expected = Trie::compute_hash_from_unsorted_iter(
                 txs.iter()
                     .enumerate()
@@ -2124,7 +2176,7 @@ mod test {
 
         let crypto = NativeCrypto;
         let header = BlockHeader {
-            transactions_root: compute_transactions_root(&[], &crypto),
+            transactions_root: compute_transactions_root(&[], &crypto).unwrap(),
             withdrawals_root: Some(*EMPTY_WITHDRAWALS_HASH),
             ..Default::default()
         };
@@ -2147,7 +2199,7 @@ mod test {
 
         // A withdrawals field without a header root (pre-Shanghai shape) is rejected.
         let pre_shanghai_header = BlockHeader {
-            transactions_root: compute_transactions_root(&[], &crypto),
+            transactions_root: compute_transactions_root(&[], &crypto).unwrap(),
             ..Default::default()
         };
         assert!(matches!(
@@ -2172,7 +2224,7 @@ mod test {
         // header root normalizes to the canonical Some(vec![]), and the
         // normalized body passes validation.
         let header = BlockHeader {
-            transactions_root: compute_transactions_root(&[], &crypto),
+            transactions_root: compute_transactions_root(&[], &crypto).unwrap(),
             withdrawals_root: Some(*EMPTY_WITHDRAWALS_HASH),
             ..Default::default()
         };
@@ -2187,7 +2239,7 @@ mod test {
         // An omitted field under a NON-empty withdrawals root is not the legacy
         // shape: the body stays untouched and validation still rejects it.
         let bad_header = BlockHeader {
-            transactions_root: compute_transactions_root(&[], &crypto),
+            transactions_root: compute_transactions_root(&[], &crypto).unwrap(),
             withdrawals_root: Some(H256::repeat_byte(0xAB)),
             ..Default::default()
         };
@@ -2201,7 +2253,7 @@ mod test {
 
         // Pre-Shanghai shape (no header root, no field) stays untouched.
         let pre_shanghai_header = BlockHeader {
-            transactions_root: compute_transactions_root(&[], &crypto),
+            transactions_root: compute_transactions_root(&[], &crypto).unwrap(),
             ..Default::default()
         };
         let mut pre_shanghai_body = BlockBody {
@@ -2218,6 +2270,318 @@ mod test {
         assert_eq!(canonical.withdrawals, before);
     }
 
+    /// The EIP-8141 receipt vector (`assets/eip-8141/receipt-vectors.json` of the
+    /// EIP): the fields of a frame transaction's receipt and the 40-byte root of its
+    /// SSZ `Receipt`.
+    const RECEIPT_VECTORS: &str = include_str!("testdata/eip8141_receipt_vectors.json");
+
+    fn hex_field(value: &serde_json::Value) -> Vec<u8> {
+        hex::decode(value.as_str().unwrap().trim_start_matches("0x")).unwrap()
+    }
+
+    fn hex_u64(value: &serde_json::Value) -> u64 {
+        u64::from_str_radix(value.as_str().unwrap().trim_start_matches("0x"), 16).unwrap()
+    }
+
+    /// The receipt of the vector, as execution leaves it: the frame receipts and the
+    /// concatenation of their logs.
+    fn vector_receipt(vector: &serde_json::Value) -> Receipt {
+        use crate::types::{FrameReceipt, Log, TxType};
+        let frame_receipts: Vec<FrameReceipt> = vector["frameReceipts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|frame| FrameReceipt {
+                status: u8::try_from(hex_u64(&frame["status"])).unwrap(),
+                gas_used: hex_u64(&frame["gasUsed"]["execution"]),
+                state_gas_used: hex_u64(&frame["gasUsed"]["state"]),
+                logs: frame["logs"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|log| Log {
+                        address: Address::from_slice(&hex_field(&log["address"])),
+                        topics: log["topics"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|topic| H256::from_slice(&hex_field(topic)))
+                            .collect(),
+                        data: Bytes::from(hex_field(&log["data"])),
+                    })
+                    .collect(),
+            })
+            .collect();
+        let logs = frame_receipts
+            .iter()
+            .flat_map(|frame| frame.logs.clone())
+            .collect();
+        let mut receipt = Receipt::new(
+            TxType::Frame,
+            true,
+            hex_u64(&vector["cumulativeGasUsed"]),
+            logs,
+        );
+        receipt.payer = Some(Address::from_slice(&hex_field(&vector["payer"])));
+        receipt.frame_receipts = Some(frame_receipts);
+        receipt
+    }
+
+    #[test]
+    fn eip8141_receipt_vector() {
+        let vectors: Vec<serde_json::Value> = serde_json::from_str(RECEIPT_VECTORS).unwrap();
+        assert_eq!(vectors.len(), 1);
+        let vector = &vectors[0];
+        assert_eq!(vector["name"], "four-frames");
+        let receipt = vector_receipt(vector);
+        let root = receipt.frame_receipt_root().unwrap();
+        assert_eq!(root.to_vec(), hex_field(&vector["receiptRoot"]));
+        let mut value = Vec::new();
+        receipt
+            .encode_trie_value_into(Bloom::zero(), &mut value)
+            .unwrap();
+        assert_eq!(value, [&[0x06u8][..], &root].concat());
+        // The receipt's RLP encodings, which the network and storage carry, are
+        // unchanged: only the trie holds the root.
+        let wire = receipt.encode_inner_with_bloom(&ethrex_crypto::NativeCrypto);
+        assert_eq!(wire[0], 0x06);
+        assert_ne!(wire, value);
+        let (decoded, rest) = Receipt::decode_inner_with_bloom(&wire).unwrap();
+        assert!(rest.is_empty());
+        assert_eq!(decoded.frame_receipt_root(), Ok(root));
+    }
+
+    /// The receipts root of a block mixing ordinary and frame transaction receipts
+    /// holds each ordinary receipt's typed encoding and each frame receipt's
+    /// `FRAME_TX_TYPE || hash_tree_root(ssz_receipt(...))`, and every way of
+    /// computing it agrees: the batch functions, the streaming builder, dynamic or of
+    /// known length, sequential or parallel, and the ordered layout. A frame
+    /// receipt with a five-topic log gives the block no receipts root on any of them.
+    #[test]
+    fn a_mixed_receipts_root_holds_frame_receipts_by_their_ssz_root() {
+        use crate::types::{Log, TxType, bloom_from_logs};
+        let crypto = ethrex_crypto::NativeCrypto;
+        let vectors: Vec<serde_json::Value> = serde_json::from_str(RECEIPT_VECTORS).unwrap();
+        let frame_receipt = vector_receipt(&vectors[0]);
+        let ordinary = |i: u64, logs: usize| {
+            let logs = (0..logs)
+                .map(|j| Log {
+                    address: Address::from_low_u64_be(0x40 + i),
+                    topics: vec![H256::from_low_u64_be(j as u64)],
+                    data: Bytes::from(vec![i as u8; 8]),
+                })
+                .collect();
+            Receipt::new(TxType::EIP1559, true, (i + 1) * 21_000, logs)
+        };
+        for (count, heavy) in [(2usize, false), (17, false), (20, true)] {
+            let receipts: Vec<Receipt> = (0..count)
+                .map(|i| {
+                    if i % 2 == 1 {
+                        let mut receipt = frame_receipt.clone();
+                        receipt.cumulative_gas_used = (i as u64 + 1) * 21_000;
+                        receipt
+                    } else {
+                        ordinary(i as u64, if heavy { 64 } else { 1 })
+                    }
+                })
+                .collect();
+            let mut logs_bloom = Bloom::zero();
+            let expected_root = Trie::compute_hash_from_unsorted_iter(
+                receipts.iter().enumerate().map(|(idx, receipt)| {
+                    let bloom = bloom_from_logs(&receipt.logs, &crypto);
+                    logs_bloom |= bloom;
+                    let value = if receipt.tx_type == TxType::Frame {
+                        [&[0x06u8][..], &receipt.frame_receipt_root().unwrap()].concat()
+                    } else {
+                        receipt.encode_inner_with_bloom(&crypto)
+                    };
+                    (idx.encode_to_vec(), value)
+                }),
+                &crypto,
+            );
+            let expected = (expected_root, logs_bloom);
+            assert_eq!(
+                compute_receipts_root(&receipts, &crypto),
+                Ok(expected_root),
+                "{count}"
+            );
+            assert_eq!(
+                compute_receipts_root_and_logs_bloom(&receipts, &crypto),
+                Ok(expected),
+                "{count}"
+            );
+
+            let batch: Vec<(usize, Receipt, Option<Bloom>)> = receipts
+                .iter()
+                .enumerate()
+                .map(|(i, r)| {
+                    (
+                        i,
+                        r.clone(),
+                        (i % 3 == 0).then(|| bloom_from_logs(&r.logs, &crypto)),
+                    )
+                })
+                .collect();
+            let mut dynamic = ReceiptsTrieBuilder::new();
+            for (idx, receipt, bloom) in &batch {
+                dynamic.push(*idx, receipt, *bloom, &crypto).unwrap();
+            }
+            assert_eq!(dynamic.finish(&crypto), expected, "{count}: dynamic");
+            let mut ordered = ReceiptsTrieBuilder::with_len(count);
+            ordered.push_batch(&batch, &crypto).unwrap();
+            assert_eq!(ordered.finish(&crypto), expected, "{count}: with_len");
+            let mut sequential = ReceiptsTrieBuilder::with_len(count);
+            sequential.push_batch_sequential(&batch, &crypto).unwrap();
+            assert_eq!(sequential.finish(&crypto), expected, "{count}: sequential");
+
+            let layout = ReceiptsOrderedLayout::new(count);
+            let (head, tail) = batch.split_at(count / 2);
+            let chunks = [
+                layout
+                    .hash_batch_sequential(head, &crypto, None, &mut Vec::new(), &mut Vec::new())
+                    .unwrap(),
+                layout
+                    .hash_batch_sequential(tail, &crypto, None, &mut Vec::new(), &mut Vec::new())
+                    .unwrap(),
+            ];
+            assert_eq!(
+                layout.finish_chunks(&chunks, &crypto),
+                Ok(expected),
+                "{count}"
+            );
+            #[cfg(feature = "rayon")]
+            {
+                let parallel = layout.hash_batch_parallel(&batch, &crypto, None).unwrap();
+                assert_eq!(layout.finish_chunks([&parallel], &crypto), Ok(expected));
+                let slices = layout
+                    .hash_batch_slices_parallel(&[head, tail], &crypto, None)
+                    .unwrap();
+                assert_eq!(layout.finish_chunks(&slices, &crypto), Ok(expected));
+            }
+
+            // A frame receipt whose log has five topics has no SSZ root.
+            let mut broken = receipts.clone();
+            let frame_receipts = broken[1].frame_receipts.as_mut().unwrap();
+            frame_receipts[1].logs[0]
+                .topics
+                .push(H256::repeat_byte(0x05));
+            frame_receipts[1].logs[0]
+                .topics
+                .push(H256::repeat_byte(0x06));
+            frame_receipts[1].logs[0]
+                .topics
+                .push(H256::repeat_byte(0x07));
+            let error = crate::types::FrameHashError::TooManyTopics(5);
+            assert_eq!(broken[1].frame_receipt_root(), Err(error));
+            let mut untouched = vec![0xaa];
+            assert_eq!(
+                broken[1].encode_trie_value_into(Bloom::zero(), &mut untouched),
+                Err(error)
+            );
+            assert_eq!(untouched, [0xaa]);
+            assert_eq!(compute_receipts_root(&broken, &crypto), Err(error));
+            assert_eq!(
+                compute_receipts_root_and_logs_bloom(&broken, &crypto),
+                Err(error)
+            );
+            let broken_batch: Vec<(usize, Receipt, Option<Bloom>)> = broken
+                .iter()
+                .enumerate()
+                .map(|(i, r)| (i, r.clone(), None))
+                .collect();
+            assert_eq!(
+                ReceiptsTrieBuilder::new().push(1, &broken[1], None, &crypto),
+                Err(error)
+            );
+            assert_eq!(
+                ReceiptsTrieBuilder::with_len(count).push_batch(&broken_batch, &crypto),
+                Err(error)
+            );
+            assert_eq!(
+                ReceiptsTrieBuilder::with_len(count).push_batch_sequential(&broken_batch, &crypto),
+                Err(error)
+            );
+            let chunk = layout
+                .hash_batch_sequential(
+                    &broken_batch,
+                    &crypto,
+                    None,
+                    &mut Vec::new(),
+                    &mut Vec::new(),
+                )
+                .unwrap();
+            assert_eq!(layout.finish_chunks([&chunk], &crypto), Err(error));
+            #[cfg(feature = "rayon")]
+            {
+                let parallel = layout
+                    .hash_batch_parallel(&broken_batch, &crypto, None)
+                    .unwrap();
+                assert_eq!(layout.finish_chunks([&parallel], &crypto), Err(error));
+                let (head, tail) = broken_batch.split_at(1);
+                let slices = layout
+                    .hash_batch_slices_parallel(&[head, tail], &crypto, None)
+                    .unwrap();
+                assert_eq!(layout.finish_chunks(&slices, &crypto), Err(error));
+            }
+            let mut header = BlockHeader::default();
+            (header.receipts_root, header.logs_bloom) = expected;
+            assert!(
+                crate::validation::validate_receipts_root_and_logs_bloom(
+                    &header, &receipts, &crypto
+                )
+                .is_ok()
+            );
+            assert!(matches!(
+                crate::validation::validate_receipts_root_and_logs_bloom(
+                    &header, &broken, &crypto
+                ),
+                Err(crate::errors::InvalidBlockError::ReceiptWithoutTrieValue(e)) if e == error
+            ));
+        }
+    }
+
+    /// A body holding a frame transaction without EIP-8141 hashes has no
+    /// transactions root, so it matches no header: validation reports why rather
+    /// than compare a root that does not exist.
+    #[test]
+    fn a_body_with_a_frame_transaction_without_a_tree_hash_fails_validation() {
+        use crate::types::{Frame, FrameHashError, FrameTransaction};
+        let crypto = ethrex_crypto::NativeCrypto;
+        let frame_tx = |max_fee: U256| {
+            Transaction::FrameTransaction(FrameTransaction {
+                chain_id: 1,
+                sender: Address::repeat_byte(0x11),
+                frames: vec![Frame {
+                    target: Address::repeat_byte(0x11),
+                    gas_limit: 21_000,
+                    ..Default::default()
+                }],
+                max_fee,
+                ..Default::default()
+            })
+        };
+        let hashable = BlockBody {
+            transactions: vec![frame_tx(U256::from(u128::MAX))],
+            ommers: Vec::new(),
+            withdrawals: None,
+        };
+        let header = BlockHeader {
+            transactions_root: compute_transactions_root(&hashable.transactions, &crypto).unwrap(),
+            ..Default::default()
+        };
+        assert!(validate_block_body(&header, &hashable, &crypto).is_ok());
+        let unhashable = BlockBody {
+            transactions: vec![frame_tx(U256::from(u128::MAX) + U256::one())],
+            ..hashable
+        };
+        assert!(matches!(
+            validate_block_body(&header, &unhashable, &crypto),
+            Err(InvalidBlockBodyError::TransactionWithoutTrieValue(
+                FrameHashError::MaxFeeTooLarge
+            ))
+        ));
+    }
+
     #[test]
     fn receipts_trie_builder_matches_compute_receipts_root_and_logs_bloom() {
         use crate::types::{FrameReceipt, Log, TxType, bloom_from_logs};
@@ -2227,7 +2591,7 @@ mod test {
         let empty_builder = ReceiptsTrieBuilder::new();
         assert_eq!(
             empty_builder.finish(&crypto),
-            compute_receipts_root_and_logs_bloom(&[], &crypto)
+            compute_receipts_root_and_logs_bloom(&[], &crypto).unwrap()
         );
 
         // 75 mixed receipts spanning >2 periodic hash checkpoints (32, 64) and multiple tx types.
@@ -2272,11 +2636,11 @@ mod test {
             receipts.push(receipt);
         }
 
-        let expected = compute_receipts_root_and_logs_bloom(&receipts, &crypto);
+        let expected = compute_receipts_root_and_logs_bloom(&receipts, &crypto).unwrap();
         let mut builder = ReceiptsTrieBuilder::new();
         for (idx, receipt) in receipts.iter().enumerate() {
             let precomputed = (idx % 2 == 0).then(|| bloom_from_logs(&receipt.logs, &crypto));
-            builder.push(idx, receipt, precomputed, &crypto);
+            builder.push(idx, receipt, precomputed, &crypto).unwrap();
         }
         assert_eq!(builder.finish(&crypto), expected);
     }
@@ -2289,7 +2653,7 @@ mod test {
         // Empty with_len(0)
         assert_eq!(
             ReceiptsTrieBuilder::with_len(0).finish(&crypto),
-            compute_receipts_root_and_logs_bloom(&[], &crypto)
+            compute_receipts_root_and_logs_bloom(&[], &crypto).unwrap()
         );
 
         // Mix of light receipts + 4 heavy 120-log tail receipts (total >= 256 logs so
@@ -2315,13 +2679,16 @@ mod test {
             receipts.push(Receipt::new(tx_type, true, (i as u64 + 1) * 50_000, logs));
         }
 
-        let expected = compute_receipts_root_and_logs_bloom(&receipts, &crypto);
-        assert_eq!(compute_receipts_root(&receipts, &crypto), expected.0);
+        let expected = compute_receipts_root_and_logs_bloom(&receipts, &crypto).unwrap();
+        assert_eq!(
+            compute_receipts_root(&receipts, &crypto).unwrap(),
+            expected.0
+        );
 
         // 1. Streaming `with_len` with mixed `push` and `push_batch` (both small and heavy >=256 log batches)
         let mut builder = ReceiptsTrieBuilder::with_len(receipts.len());
         // Single push for tx 0
-        builder.push(0, &receipts[0], None, &crypto);
+        builder.push(0, &receipts[0], None, &crypto).unwrap();
         // Small batch (<256 logs) for txs 1..32
         let small_batch: Vec<_> = (1..32)
             .map(|i| {
@@ -2329,7 +2696,7 @@ mod test {
                 (i, receipts[i].clone(), pre)
             })
             .collect();
-        builder.push_batch(&small_batch, &crypto);
+        builder.push_batch(&small_batch, &crypto).unwrap();
         // Heavy batch (>=256 logs, 480+ logs) for txs 32..40 with mixed Some/None blooms
         let heavy_batch: Vec<_> = (32..40)
             .map(|i| {
@@ -2337,7 +2704,7 @@ mod test {
                 (i, receipts[i].clone(), pre)
             })
             .collect();
-        builder.push_batch(&heavy_batch, &crypto);
+        builder.push_batch(&heavy_batch, &crypto).unwrap();
         assert_eq!(builder.finish(&crypto), expected);
 
         // 2. Dynamic `ReceiptsTrieBuilder::new()` matches identical output with `push_batch`
@@ -2347,7 +2714,7 @@ mod test {
             .enumerate()
             .map(|(i, r)| (i, r.clone(), None))
             .collect();
-        dynamic_builder.push_batch(&all_batch, &crypto);
+        dynamic_builder.push_batch(&all_batch, &crypto).unwrap();
         assert_eq!(dynamic_builder.finish(&crypto), expected);
     }
 
@@ -2368,15 +2735,15 @@ mod test {
         // Out-of-bounds single push panics
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut b = ReceiptsTrieBuilder::with_len(2);
-            b.push(2, &r_light, None, &crypto);
+            b.push(2, &r_light, None, &crypto).unwrap();
         }));
         assert!(res.is_err());
 
         // Duplicate single push panics
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut b = ReceiptsTrieBuilder::with_len(2);
-            b.push(0, &r_light, None, &crypto);
-            b.push(0, &r_light, None, &crypto);
+            b.push(0, &r_light, None, &crypto).unwrap();
+            b.push(0, &r_light, None, &crypto).unwrap();
         }));
         assert!(res.is_err());
 
@@ -2395,14 +2762,14 @@ mod test {
                     r
                 })
                 .collect();
-            let expected = compute_receipts_root_and_logs_bloom(&valid, &crypto);
+            let expected = compute_receipts_root_and_logs_bloom(&valid, &crypto).unwrap();
 
             let mut b = ReceiptsTrieBuilder::with_len(valid.len());
             // Build a 12-item (>8 bitset path) batch whose LAST entry duplicates index 1.
             let mut bad_batch: Vec<_> = (0..11).map(|i| (i, valid[i].clone(), None)).collect();
             bad_batch.push((1, valid[11].clone(), None));
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                b.push_batch(&bad_batch, &crypto);
+                b.push_batch(&bad_batch, &crypto).unwrap();
             }));
             assert!(
                 res.is_err(),
@@ -2415,7 +2782,7 @@ mod test {
                 (valid.len(), valid[1].clone(), None),
             ];
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                b.push_batch(&oob_batch, &crypto);
+                b.push_batch(&oob_batch, &crypto).unwrap();
             }));
             assert!(res.is_err(), "{label}: expected OOB batch panic");
 
@@ -2426,7 +2793,7 @@ mod test {
                 .enumerate()
                 .map(|(i, r)| (i, r.clone(), None))
                 .collect();
-            b.push_batch(&good_batch, &crypto);
+            b.push_batch(&good_batch, &crypto).unwrap();
             assert_eq!(
                 b.finish(&crypto),
                 expected,
@@ -2437,7 +2804,7 @@ mod test {
         // Incomplete finish panics
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut b = ReceiptsTrieBuilder::with_len(2);
-            b.push(0, &r_light, None, &crypto);
+            b.push(0, &r_light, None, &crypto).unwrap();
             let _ = b.finish(&crypto);
         }));
         assert!(res.is_err());
@@ -2515,7 +2882,7 @@ mod test {
         };
         for &count in counts {
             let txs = build_txs(count);
-            let got = compute_transactions_root(&txs, &crypto);
+            let got = compute_transactions_root(&txs, &crypto).unwrap();
             let expected = Trie::compute_hash_from_unsorted_iter(
                 txs.iter()
                     .enumerate()

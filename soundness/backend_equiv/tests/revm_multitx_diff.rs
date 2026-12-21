@@ -1739,7 +1739,8 @@ impl RevmChainOracle {
 
         // 6. Compute receipts root, logs bloom, and full MPT world state directly from `revm` DB.
         let (receipts_root, logs_bloom) =
-            compute_receipts_root_and_logs_bloom(&receipts, &NativeCrypto);
+            compute_receipts_root_and_logs_bloom(&receipts, &NativeCrypto)
+                .expect("executed receipts have a root");
         let (state_root, accounts, storages) = self.compute_mpt_world_state();
 
         Ok(RevmBlockOutcome {
@@ -4761,7 +4762,8 @@ fn fabricate_block_with_txs(
     let mut header = template.clone();
     header.parent_hash = parent_header.hash();
     header.number = parent_header.number + 1;
-    header.transactions_root = compute_transactions_root(&txs, &NativeCrypto);
+    header.transactions_root =
+        compute_transactions_root(&txs, &NativeCrypto).expect("transactions have a root");
     header.hash = Default::default();
     Block {
         header,
@@ -5907,7 +5909,8 @@ async fn mutated_invalid_multitx_blocks_differential_parity_vs_revm() {
                 };
                 blk.body.transactions[0] = mutated;
                 blk.header.transactions_root =
-                    compute_transactions_root(&blk.body.transactions, &NativeCrypto);
+                    compute_transactions_root(&blk.body.transactions, &NativeCrypto)
+                        .expect("transactions have a root");
                 blk.header.hash = Default::default();
                 blk
             },

@@ -1050,7 +1050,7 @@ pub(crate) fn frame_tx_variant(
             Frame {
                 mode: u8::from(FrameMode::Proof),
                 flags: 0,
-                target: Some(FRAME_TX_SECP256K1_VERIFIER),
+                target: FRAME_TX_SECP256K1_VERIFIER,
                 gas_limit: 3_100,
                 data: Bytes::from(data),
                 ..Default::default()
@@ -1058,6 +1058,7 @@ pub(crate) fn frame_tx_variant(
             Frame {
                 mode: u8::from(FrameMode::Verify),
                 flags: APPROVE_EXECUTION_AND_PAYMENT,
+                target: sender,
                 gas_limit: 50_000,
                 ..Default::default()
             },

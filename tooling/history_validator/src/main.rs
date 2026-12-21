@@ -100,7 +100,7 @@ async fn main() {
                     .get_receipts_for_block(&header.hash())
                     .await
                     .unwrap_or_default();
-                if compute_receipts_root(&receipts, &crypto) != header.receipts_root {
+                if compute_receipts_root(&receipts, &crypto) != Ok(header.receipts_root) {
                     counts.bad_receipts.fetch_add(1, Ordering::Relaxed);
                     println!(
                         "BAD RECEIPTS block {n} (stored {} receipts, {} txs)",

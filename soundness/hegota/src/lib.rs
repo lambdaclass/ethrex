@@ -253,12 +253,12 @@ pub fn frame_tx(sender: Address, frames: Vec<Frame>) -> FrameTransaction {
     }
 }
 
-/// A frame of `mode` at `target` (the sender when `None`) with the given flags,
-/// data, execution and state budgets.
+/// A frame of `mode` at `target` with the given flags, data, execution and state
+/// budgets.
 pub fn frame(
     mode: FrameMode,
     flags: u8,
-    target: Option<Address>,
+    target: Address,
     data: impl Into<Bytes>,
     gas: u64,
     state_gas: u64,
@@ -275,7 +275,7 @@ pub fn frame(
 }
 
 /// A `VERIFY` frame at `target` allowing `scope`, with no data.
-pub fn verify(target: Option<Address>, scope: u8) -> Frame {
+pub fn verify(target: Address, scope: u8) -> Frame {
     frame(
         FrameMode::Verify,
         scope,
@@ -286,14 +286,14 @@ pub fn verify(target: Option<Address>, scope: u8) -> Frame {
     )
 }
 
-/// The sender's `VERIFY` frame of a validation prefix the public mempool admits:
-/// approving execution and payment, within `MAX_VERIFY_GAS` and
+/// The `VERIFY` frame of `sender` in a validation prefix the public mempool
+/// admits: approving execution and payment, within `MAX_VERIFY_GAS` and
 /// `MAX_VERIFY_STATE_GAS`.
-pub fn self_verify() -> Frame {
+pub fn self_verify(sender: Address) -> Frame {
     frame(
         FrameMode::Verify,
         APPROVE_EXECUTION_AND_PAYMENT,
-        None,
+        sender,
         Bytes::new(),
         50_000,
         0,
@@ -301,12 +301,12 @@ pub fn self_verify() -> Frame {
 }
 
 /// A `SENDER` frame at `target` with `data`.
-pub fn sender_frame(target: Option<Address>, data: impl Into<Bytes>) -> Frame {
+pub fn sender_frame(target: Address, data: impl Into<Bytes>) -> Frame {
     frame(FrameMode::Sender, 0, target, data, 500_000, 2_000_000)
 }
 
 /// A `DEFAULT` frame at `target` with `data`.
-pub fn default_frame(target: Option<Address>, data: impl Into<Bytes>) -> Frame {
+pub fn default_frame(target: Address, data: impl Into<Bytes>) -> Frame {
     frame(FrameMode::Default, 0, target, data, 500_000, 2_000_000)
 }
 
@@ -324,7 +324,7 @@ pub fn claim(key: &[u8], msg: &[u8]) -> Vec<u8> {
 pub fn proof_frame(verifier: Address, claim: &[u8], proof: &[u8], gas: u64) -> Frame {
     let mut data = claim.to_vec();
     data.extend_from_slice(proof);
-    frame(FrameMode::Proof, 0, Some(verifier), data, gas, 0)
+    frame(FrameMode::Proof, 0, verifier, data, gas, 0)
 }
 
 /// A secp256k1 key and the address it controls.
@@ -387,7 +387,7 @@ pub fn sign(tx: &mut FrameTransaction, signers: &Signers) {
             .to_vec();
         let claim = parts.claim.to_vec();
         let key = parts.key.to_vec();
-        let proof = if frame.target == Some(FRAME_TX_SECP256K1_VERIFIER) {
+        let proof = if frame.target == FRAME_TX_SECP256K1_VERIFIER {
             let Some(secret) = signers.secp.iter().find(|secret| {
                 let public = secp256k1::PublicKey::from_secret_key(secp256k1::SECP256K1, secret)
                     .serialize_uncompressed();
@@ -403,7 +403,7 @@ pub fn sign(tx: &mut FrameTransaction, signers: &Signers) {
             let mut proof = vec![u8::try_from(i32::from(recovery_id)).expect("0 or 1")];
             proof.extend_from_slice(&compact);
             proof
-        } else if frame.target == Some(FRAME_TX_LEANSPHINCS_VERIFIER) {
+        } else if frame.target == FRAME_TX_LEANSPHINCS_VERIFIER {
             let Some(secret) = signers
                 .lean
                 .iter()

@@ -302,7 +302,7 @@ mod tests {
     #[test]
     fn secp256k1_verifier_accepts_the_mixed_vector_and_nothing_near_it() {
         let tx = mixed_signatures();
-        assert_eq!(tx.frames[0].target, Some(FRAME_TX_SECP256K1_VERIFIER));
+        assert_eq!(tx.frames[0].target, FRAME_TX_SECP256K1_VERIFIER);
         let input = verifier_input(&tx, 0);
         assert_eq!(input.len(), SECP256K1_VERIFIER_INPUT_LENGTH);
         assert_eq!(
@@ -344,7 +344,7 @@ mod tests {
     #[test]
     fn leansphincs_verifier_takes_the_unpadded_40_byte_message() {
         let tx = mixed_signatures();
-        assert_eq!(tx.frames[1].target, Some(FRAME_TX_LEANSPHINCS_VERIFIER));
+        assert_eq!(tx.frames[1].target, FRAME_TX_LEANSPHINCS_VERIFIER);
         let input = verifier_input(&tx, 1);
         assert_eq!(input.len(), LEANSPHINCS_VERIFIER_INPUT_LENGTH);
         assert_eq!(input[..2], LEANSPHINCS_CLAIM_HEADER);

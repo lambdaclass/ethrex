@@ -74,8 +74,8 @@ async fn rejects_block_with_mismatched_logs_bloom() {
         coinbase: Address::zero(),
         // No state changes in an empty pre-Shanghai block.
         state_root: parent.state_root,
-        transactions_root: compute_transactions_root(&body.transactions, &NativeCrypto),
-        receipts_root: compute_receipts_root(&receipts, &NativeCrypto),
+        transactions_root: compute_transactions_root(&body.transactions, &NativeCrypto).unwrap(),
+        receipts_root: compute_receipts_root(&receipts, &NativeCrypto).unwrap(),
         // Tampered: the block has no logs, so the correct bloom is zero, but the
         // header advertises a non-zero bloom. Other clients reject this.
         logs_bloom: Bloom::repeat_byte(0xff),

@@ -33,8 +33,8 @@ fn deploy(
     let tx = frame_tx(
         SENDER,
         vec![
-            verify(None, 3),
-            default_frame(Some(FACTORY), Bytes::copy_from_slice(initcode)),
+            verify(SENDER, 3),
+            default_frame(FACTORY, Bytes::copy_from_slice(initcode)),
         ],
     );
     let mut accounts = vec![
@@ -319,7 +319,7 @@ fn a_public_validation_prefix_never_changes_code() {
     // fails its prefix and keeps its code.
     const REDELEGATING: Address = Address::repeat_byte(0xE1);
     const WALLET: Address = Address::repeat_byte(0x3A);
-    let tx = frame_tx(SENDER, vec![self_verify()]);
+    let tx = frame_tx(SENDER, vec![self_verify(SENDER)]);
     let mut db = state(&[
         (
             SENDER,
@@ -345,11 +345,12 @@ fn a_public_validation_prefix_never_changes_code() {
     // A deploy frame, where EIP-7851 made its exception, is outside the public
     // prefix: the sender's VERIFY frame must come first.
     let initcode = library_initcode(0xF4);
+    let deployed = create2_address(FACTORY, U256::zero(), &initcode);
     let deploying = frame_tx(
-        create2_address(FACTORY, U256::zero(), &initcode),
+        deployed,
         vec![
-            default_frame(Some(FACTORY), Bytes::from(initcode)),
-            verify(None, 3),
+            default_frame(FACTORY, Bytes::from(initcode)),
+            verify(deployed, 3),
         ],
     );
     assert_eq!(
@@ -375,7 +376,7 @@ fn a_frame_through_a_delegation_to_a_precompile_runs_empty_code() {
     // approve, while the same code approves through a delegation to a contract.
     const WALLET: Address = Address::repeat_byte(0x3A);
     for indicator in [eip7702_indicator, ecdsa_disabled_indicator] {
-        let tx = frame_tx(SENDER, vec![verify(None, 3)]);
+        let tx = frame_tx(SENDER, vec![verify(SENDER, 3)]);
         let mut db = state(&[
             (SENDER, Seed::with_code(indicator(WALLET))),
             (WALLET, Seed::with_code(approve_code(3))),
@@ -398,7 +399,7 @@ fn a_frame_through_a_delegation_to_a_precompile_runs_empty_code() {
     const ACCOUNT: Address = Address::repeat_byte(0xAC);
     let tx = frame_tx(
         SENDER,
-        vec![verify(None, 3), sender_frame(Some(ACCOUNT), Bytes::new())],
+        vec![verify(SENDER, 3), sender_frame(ACCOUNT, Bytes::new())],
     );
     let mut db = state(&[
         (SENDER, Seed::with_code(approve_code(3))),

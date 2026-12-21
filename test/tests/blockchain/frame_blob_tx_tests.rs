@@ -91,7 +91,7 @@ fn frame_tx_with_one_blob(chain_id: u64) -> (FrameTransaction, BlobsBundle) {
         frames: vec![Frame {
             mode: FrameMode::Verify as u8,
             flags: APPROVE_EXECUTION_AND_PAYMENT,
-            target: Some(SENDER),
+            target: SENDER,
             gas_limit: 10_000,
             state_gas_limit: FRAME_TX_MAX_VERIFY_STATE_GAS,
             value: U256::zero(),
@@ -123,7 +123,7 @@ fn frame_tx_with_one_blob_behind_a_proof(
         Frame {
             mode: FrameMode::Proof as u8,
             flags: 0,
-            target: Some(FRAME_TX_SECP256K1_VERIFIER),
+            target: FRAME_TX_SECP256K1_VERIFIER,
             gas_limit: 3_100,
             state_gas_limit: 0,
             value: U256::zero(),
@@ -237,7 +237,7 @@ async fn the_regular_path_checks_a_frame_tx_payload_before_refusing_it_for_polic
     oversized.frames.push(Frame {
         mode: FrameMode::Default as u8,
         flags: 0,
-        target: Some(Address::repeat_byte(0xEE)),
+        target: Address::repeat_byte(0xEE),
         gas_limit: 0,
         state_gas_limit: 0,
         value: U256::zero(),
@@ -299,16 +299,17 @@ async fn the_pool_rejects_a_frame_tx_whose_sidecar_elides_its_blobs() {
     );
 }
 
-/// EIP-8141 acceptance checks the static constraints before it drops a duplicate of a
-/// pooled transaction, on the blob path too: a variant of a pooled frame transaction
-/// with blobs whose proof frame is already elided shares its transaction hash, and is
-/// rejected for `ELIDED_FLAG` before its sidecar is looked at.
+/// EIP-8141 acceptance checks the static constraints first on the blob path too: a
+/// frame transaction with blobs whose `max_priority_fee_per_gas` is 2**128, which
+/// the SSZ `uint128` cannot hold, has no tree hash, and is rejected for the static
+/// constraints before its sidecar, here one without blobs, is looked at, with a
+/// transaction of the same sender and nonce pooled.
 #[tokio::test]
-async fn a_statically_invalid_blob_frame_variant_is_rejected_not_dropped_as_a_duplicate() {
+async fn a_blob_frame_tx_without_tree_hashes_is_rejected_before_its_sidecar() {
     let (store, chain_id) = setup_store().await;
     let blockchain = Blockchain::default_with_store(store);
     let (mut tx, bundle) = frame_tx_with_one_blob(chain_id);
-    // A leading proof frame gives it a proof to elide.
+    // A leading proof frame, whose claim the transaction without tree hashes keeps.
     let mut data = vec![32u8, 32];
     data.extend_from_slice(H256::from(SENDER).as_bytes());
     data.extend_from_slice(&[0u8; 32]);
@@ -318,7 +319,7 @@ async fn a_statically_invalid_blob_frame_variant_is_rejected_not_dropped_as_a_du
         Frame {
             mode: FrameMode::Proof as u8,
             flags: 0,
-            target: Some(FRAME_TX_SECP256K1_VERIFIER),
+            target: FRAME_TX_SECP256K1_VERIFIER,
             gas_limit: 3_100,
             state_gas_limit: 0,
             value: U256::zero(),
@@ -339,16 +340,22 @@ async fn a_statically_invalid_blob_frame_variant_is_rejected_not_dropped_as_a_du
         )
         .expect("pooled");
 
-    let mut stripped = tx.clone();
-    stripped.frames[0] = tx.frames[0].elide().expect("a well-formed claim");
-    let stripped = Transaction::FrameTransaction(stripped);
-    assert_eq!(stripped.hash(&NativeCrypto), tx_hash);
+    let mut unhashable = tx.clone();
+    unhashable.max_priority_fee_per_gas = U256::from(u128::MAX) + U256::one();
+    assert!(unhashable.try_payload_hash().is_err());
+    let static_error = unhashable
+        .validate_static_constraints()
+        .expect_err("a fee field of 2**128 fails the static constraints");
+    let unhashable = Transaction::FrameTransaction(unhashable);
+    assert_ne!(unhashable.hash(&NativeCrypto), tx_hash);
+    let mut without_blobs = bundle;
+    without_blobs.blobs.clear();
     let result = blockchain
-        .add_blob_transaction_to_pool(stripped, bundle)
+        .add_blob_transaction_to_pool(unhashable, without_blobs)
         .await;
     assert!(
         matches!(&result, Err(MempoolError::InvalidFrameTransaction(reason))
-            if reason.contains("invalid flags for its mode")),
+            if *reason == static_error),
         "got {result:?}"
     );
 }

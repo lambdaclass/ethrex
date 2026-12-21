@@ -17,11 +17,11 @@ fn with_state_budget(state_budget: u64) -> FrameTransaction {
     frame_tx(
         SENDER,
         vec![
-            verify(None, 3),
+            verify(SENDER, 3),
             frame(
                 FrameMode::Sender,
                 0,
-                None,
+                SENDER,
                 Bytes::new(),
                 100_000,
                 state_budget,
@@ -66,9 +66,9 @@ fn max_gas_is_capped_at_the_total_gas_limit() {
             frame_tx(
                 SENDER,
                 vec![
-                    verify(None, 3),
-                    frame(FrameMode::Sender, 0, None, Bytes::new(), 0, u64::MAX),
-                    frame(FrameMode::Sender, 0, None, Bytes::new(), 0, 2),
+                    verify(SENDER, 3),
+                    frame(FrameMode::Sender, 0, SENDER, Bytes::new(), 0, u64::MAX),
+                    frame(FrameMode::Sender, 0, SENDER, Bytes::new(), 0, 2),
                 ],
             ),
         ),
@@ -92,7 +92,7 @@ fn fee_fields_are_below_two_to_the_128() {
     let at_bound = below + U256::one();
     // A payer rich enough for a `max_fee` of 2**128 - 1.
     let rich = Seed::with_code(approve_code(3)).balance(at_bound);
-    let mut tx = frame_tx(SENDER, vec![verify(None, 3)]);
+    let mut tx = frame_tx(SENDER, vec![verify(SENDER, 3)]);
     tx.max_fee = below;
     tx.max_priority_fee_per_gas = below;
     let mut db = state(&[(SENDER, rich.clone())]);
@@ -104,7 +104,7 @@ fn fee_fields_are_below_two_to_the_128() {
         ("max_priority_fee_per_gas", below, at_bound),
         ("both", U256::MAX, U256::MAX),
     ] {
-        let mut tx = frame_tx(SENDER, vec![verify(None, 3)]);
+        let mut tx = frame_tx(SENDER, vec![verify(SENDER, 3)]);
         tx.max_fee = max_fee;
         tx.max_priority_fee_per_gas = max_priority_fee_per_gas;
         assert!(

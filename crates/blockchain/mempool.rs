@@ -4888,16 +4888,10 @@ mod tests {
             ..Default::default()
         };
         let mut frames: Vec<Frame> = deadline
-            .map(|deadline| {
-                verify(
-                    0,
-                    Some(FRAME_TX_EXPIRY_VERIFIER),
-                    deadline.to_be_bytes().to_vec(),
-                )
-            })
+            .map(|deadline| verify(0, FRAME_TX_EXPIRY_VERIFIER, deadline.to_be_bytes().to_vec()))
             .into_iter()
             .collect();
-        frames.push(verify(APPROVE_EXECUTION_AND_PAYMENT, None, Vec::new()));
+        frames.push(verify(APPROVE_EXECUTION_AND_PAYMENT, sender, Vec::new()));
         Transaction::FrameTransaction(ethrex_common::types::FrameTransaction {
             sender,
             frames,
@@ -5342,7 +5336,7 @@ mod tests {
                 Frame {
                     mode: u8::from(FrameMode::Proof),
                     flags: 0,
-                    target: Some(FRAME_TX_SECP256K1_VERIFIER),
+                    target: FRAME_TX_SECP256K1_VERIFIER,
                     gas_limit: 3_100,
                     state_gas_limit: 0,
                     value: U256::zero(),
@@ -5351,7 +5345,7 @@ mod tests {
                 Frame {
                     mode: u8::from(FrameMode::Verify),
                     flags: APPROVE_EXECUTION_AND_PAYMENT,
-                    target: None,
+                    target: sender,
                     gas_limit: 50_000,
                     state_gas_limit: 0,
                     value: U256::zero(),

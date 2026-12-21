@@ -166,7 +166,8 @@ async fn import_over_limit_block(contract: Address, tx_gas_limit: impl Fn(u64) -
     )
     .expect("the block is small enough to pass the minimum-work check");
 
-    block.header.transactions_root = compute_transactions_root(&transactions, &NativeCrypto);
+    block.header.transactions_root =
+        compute_transactions_root(&transactions, &NativeCrypto).unwrap();
     block.header.hash = Default::default();
     block.body.transactions = transactions;
 

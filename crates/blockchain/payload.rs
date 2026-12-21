@@ -14,8 +14,8 @@ use std::{
 use ethrex_common::{
     Address, Bloom, Bytes, H256, U256,
     constants::{
-        DEFAULT_OMMERS_HASH, DEFAULT_REQUESTS_HASH, GAS_PER_BLOB, MAX_RLP_BLOCK_SIZE,
-        TX_MAX_GAS_LIMIT_AMSTERDAM,
+        DEFAULT_OMMERS_HASH, DEFAULT_REQUESTS_HASH, EMPTY_TRIE_HASH, GAS_PER_BLOB,
+        MAX_RLP_BLOCK_SIZE, TX_MAX_GAS_LIMIT_AMSTERDAM,
     },
     types::{
         AccountUpdate, BlobsBundle, Block, BlockBody, BlockHash, BlockHeader, BlockNumber,
@@ -644,8 +644,9 @@ pub fn create_payload(
         ommers_hash: *DEFAULT_OMMERS_HASH,
         coinbase: args.fee_recipient,
         state_root: parent_block.state_root,
-        transactions_root: compute_transactions_root(&[], &NativeCrypto),
-        receipts_root: compute_receipts_root(&[], &NativeCrypto),
+        // Filled in when the payload is finalized, after its transactions run.
+        transactions_root: *EMPTY_TRIE_HASH,
+        receipts_root: *EMPTY_TRIE_HASH,
         logs_bloom: Bloom::default(),
         difficulty: U256::zero(),
         number: parent_block.number.saturating_add(1),
@@ -3603,10 +3604,15 @@ impl Blockchain {
             .ok_or(ChainError::ParentStateNotFound)?;
 
         context.payload.header.state_root = state_root;
+        // Every included transaction passed validation, so each has a trie value; a
+        // frame transaction or receipt without one still stops the payload here
+        // rather than give it a root.
         context.payload.header.transactions_root =
-            compute_transactions_root(&context.payload.body.transactions, &NativeCrypto);
+            compute_transactions_root(&context.payload.body.transactions, &NativeCrypto)
+                .map_err(|e| ChainError::Custom(format!("transactions root: {e}")))?;
         context.payload.header.receipts_root =
-            compute_receipts_root(&context.receipts, &NativeCrypto);
+            compute_receipts_root(&context.receipts, &NativeCrypto)
+                .map_err(|e| ChainError::Custom(format!("receipts root: {e}")))?;
         context.payload.header.requests_hash = context
             .requests
             .as_ref()

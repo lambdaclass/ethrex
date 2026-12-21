@@ -1,19 +1,18 @@
 Invariant: CLM-011
-Test: claims::an_elided_proof_frame_hashes_unchanged
+Test: claims::a_proof_frame_commits_to_its_claim_and_the_length_of_its_proof
 Profiles: tco
 Expect: CLM-011
-Mutation: elide elides a proof frame that is already elided again.
+Mutation: A proof frame's BasicFrame commits to the length of its proof in little-endian bytes.
 
 diff --git a/crates/common/types/transaction.rs b/crates/common/types/transaction.rs
-index 8f59d7f558..56e69b1224 100644
 --- a/crates/common/types/transaction.rs
 +++ b/crates/common/types/transaction.rs
-@@ -3629,7 +3629,7 @@ impl Frame {
-     /// checks the claim of every proof frame, elided or not, as decoding and
-     /// static validation do.
-     pub fn elide(&self) -> Result<Frame, ProofClaimError> {
--        if !self.is_proof() || self.flags & ELIDED_FLAG != 0 {
-+        if !self.is_proof() {
-             return Ok(self.clone());
-         }
-         let parts = self.proof_parts()?;
+@@ -3906,7 +3906,7 @@
+ /// rather than wrap it.
+ pub fn committed_proof_length(length: usize) -> Result<[u8; 4], ProofClaimError> {
+     u32::try_from(length)
+-        .map(u32::to_be_bytes)
++        .map(u32::to_le_bytes)
+         .map_err(|_| ProofClaimError::ProofTooLong(length))
+ }
+ 

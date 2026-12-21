@@ -1422,7 +1422,8 @@ mod test {
             let expected_root = ethrex_common::types::compute_transactions_root(
                 &sequential,
                 &ethrex_crypto::NativeCrypto,
-            );
+            )
+            .unwrap();
             let block = payload.into_block(None, None, None).unwrap();
             assert_eq!(block.body.transactions, sequential, "{count} transactions");
             assert_eq!(
@@ -1447,6 +1448,42 @@ mod test {
         );
         let error = payload.into_block(None, None, None).unwrap_err();
         assert_eq!(error.to_string(), first_error);
+    }
+
+    /// A frame transaction whose `max_fee` is 2**128, which the SSZ `uint128` cannot
+    /// hold, decodes but has no trie value, so a payload holding one, on either side
+    /// of the pool threshold, has no transactions root: building its block fails with
+    /// the reason, as for an undecodable transaction.
+    #[test]
+    fn into_block_fails_for_a_frame_transaction_without_a_tree_hash() {
+        use ethrex_common::types::{Frame, FrameTransaction};
+        let unhashable = Transaction::FrameTransaction(FrameTransaction {
+            chain_id: 1,
+            sender: Address::repeat_byte(0x11),
+            frames: vec![Frame {
+                target: Address::repeat_byte(0x11),
+                gas_limit: 21_000,
+                ..Default::default()
+            }],
+            max_fee: U256::from(u128::MAX) + U256::one(),
+            ..Default::default()
+        });
+        let raw = Bytes::from(unhashable.encode_canonical_to_vec());
+        for count in [
+            1,
+            MIN_TRANSACTIONS_FOR_PAYLOAD_POOL,
+            4 * MIN_TRANSACTIONS_FOR_PAYLOAD_POOL,
+        ] {
+            let mut payload = payload_with_transactions(count);
+            let index = count / 2;
+            payload.transactions[index] = EncodedTransaction(raw.clone());
+            assert!(payload.transactions[index].decode().is_ok(), "it decodes");
+            let error = payload.into_block(None, None, None).unwrap_err();
+            assert!(
+                error.to_string().contains("no tree hash"),
+                "{count} transactions: {error}"
+            );
+        }
     }
 
     /// `into_block` runs on a tokio worker (the engine API handler builds the block
@@ -1618,7 +1655,7 @@ mod test {
                     .map(|t| t.decode().unwrap())
                     .collect();
                 let expected_tx_root =
-                    ethrex_common::types::compute_transactions_root(&serial_txs, crypto);
+                    ethrex_common::types::compute_transactions_root(&serial_txs, crypto).unwrap();
 
                 let (txs, tx_root, w_root) = decode_hex_transactions_and_withdrawals_root(
                     &borrowed.transactions,
@@ -1671,7 +1708,7 @@ mod test {
         assert_eq!(decoded_big.into_transactions(), vec![big_tx.clone()]);
         assert_eq!(
             big_root,
-            ethrex_common::types::compute_transactions_root(&[big_tx], crypto)
+            ethrex_common::types::compute_transactions_root(&[big_tx], crypto).unwrap()
         );
         TX_DECODE_SCRATCH.with(|cell| {
             let slot = cell.borrow();
@@ -1879,7 +1916,7 @@ mod test {
             }
             assert_eq!(
                 tx_root,
-                ethrex_common::types::compute_transactions_root(&expected_txs, crypto),
+                ethrex_common::types::compute_transactions_root(&expected_txs, crypto).unwrap(),
                 "transactions_root mismatch count={count}"
             );
         }

@@ -53,8 +53,9 @@ use ethrex_common::constants::{
     TX_MAX_TOTAL_GAS_LIMIT_AMSTERDAM,
 };
 use ethrex_common::types::{
-    EnvelopeTxType, Fork, GAS_LIMIT_ADJUSTMENT_FACTOR, GAS_LIMIT_MINIMUM, InvalidBlockBodyError,
-    InvalidBlockHeaderError, MAX_BLOB_COUNT, MAX_BLOB_COUNT_ELECTRA, MAX_BLOB_TX_SIZE, TxType,
+    EnvelopeTxType, Fork, FrameHashError, GAS_LIMIT_ADJUSTMENT_FACTOR, GAS_LIMIT_MINIMUM,
+    InvalidBlockBodyError, InvalidBlockHeaderError, MAX_BLOB_COUNT, MAX_BLOB_COUNT_ELECTRA,
+    MAX_BLOB_TX_SIZE, TxType,
 };
 use ethrex_common::{Address, H160, H256, InvalidBlockError};
 use ethrex_levm::constants::{
@@ -209,6 +210,10 @@ fn invalid_block_error_lock(err: &InvalidBlockError) -> &'static str {
         InvalidBlockError::StateRootMismatch => "StateRootMismatch",
         InvalidBlockError::ReceiptsRootMismatch => "ReceiptsRootMismatch",
         InvalidBlockError::LogsBloomMismatch => "LogsBloomMismatch",
+        InvalidBlockError::ReceiptWithoutTrieValue(err) => {
+            assert_exact_type::<FrameHashError>(err);
+            "ReceiptWithoutTrieValue"
+        }
         InvalidBlockError::InvalidHeader(err) => {
             assert_exact_type::<InvalidBlockHeaderError>(err);
             "InvalidHeader"

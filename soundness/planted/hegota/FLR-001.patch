@@ -5,18 +5,13 @@ Expect: FLR-001
 Mutation: The proof floor rate applies to every proof frame, a contract verifier's included.
 
 diff --git a/crates/common/types/transaction.rs b/crates/common/types/transaction.rs
-index 917f7adeba..b8dc2ab44f 100644
 --- a/crates/common/types/transaction.rs
 +++ b/crates/common/types/transaction.rs
-@@ -3593,11 +3593,7 @@ impl Frame {
+@@ -3681,7 +3681,7 @@
      /// frame, and a proof frame whose claim is malformed, which static validation
      /// rejects, has none.
      fn protocol_proof_len(&self) -> usize {
--        if !self.is_proof()
--            || !self
--                .target
--                .is_some_and(|target| is_protocol_verifier(&target))
--        {
+-        if !self.is_proof() || !is_protocol_verifier(&self.target) {
 +        if !self.is_proof() {
              return 0;
          }

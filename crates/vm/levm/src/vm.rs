@@ -1813,7 +1813,7 @@ pub fn validate_protocol_verifier_claims(
         return Ok(false);
     };
     for frame in frame_tx.frames.iter().filter(|frame| frame.is_proof()) {
-        let verifier = frame.target.unwrap_or(frame_tx.sender);
+        let verifier = frame.target;
         let Some(verifier_gas) = crate::protocol_verifiers::protocol_verifier_gas(&verifier) else {
             continue;
         };
@@ -3438,7 +3438,7 @@ impl<'a> VM<'a> {
     /// context on `key || msg || proof`. Returns whether the claim holds.
     fn verify_proof_frame_claim(&mut self, frame: &Frame) -> Result<bool, VMError> {
         let ctx = self.frame_ctx_mut()?;
-        let verifier = frame.target.unwrap_or(ctx.tx.sender);
+        let verifier = frame.target;
         let Some(input) = proof_frame_input(frame, &ctx.sig_hash_40) else {
             return Ok(false);
         };
@@ -3874,7 +3874,7 @@ impl<'a> VM<'a> {
     /// `(success, gas_used.execution, logs)`; the frame's state gas usage is its
     /// budget less the pool left in `state_gas_reservoir`.
     ///
-    /// The frame charges its resolved target's access from its own execution
+    /// The frame charges its target's access from its own execution
     /// budget and checks the value it sends. A target without code or delegated to
     /// the default code (`0xef0101 || DEFAULT_ACCOUNT`) runs the default code: a
     /// `VERIFY` frame approves on the target's key, and a `SENDER` frame at the
@@ -3890,7 +3890,7 @@ impl<'a> VM<'a> {
         caller: Address,
     ) -> Result<(bool, u64, Vec<Log>), VMError> {
         let sender = self.frame_ctx_mut()?.tx.sender;
-        let target = frame.target.unwrap_or(sender);
+        let target = frame.target;
         let budget = frame.gas_limit;
         let mode = frame.execution_mode();
 
@@ -3918,7 +3918,7 @@ impl<'a> VM<'a> {
             }};
         }
 
-        // Charge the resolved target's access: resolving its code is how the frame
+        // Charge the target's access: resolving its code is how the frame
         // is dispatched, so the charge applies whatever the frame goes on to run.
         let target_was_cold = self.substate.add_accessed_address(target);
         let access_cost = if target_was_cold {
@@ -4232,8 +4232,7 @@ impl<'a> VM<'a> {
             self.state_gas_reservoir = frame.state_gas_limit;
 
             let (success, gas_used, state_gas_used, logs) = if frame.is_proof() {
-                let verifier = frame.target.unwrap_or(frame_tx.sender);
-                let holds = ethrex_common::types::is_protocol_verifier(&verifier)
+                let holds = ethrex_common::types::is_protocol_verifier(&frame.target)
                     || self.verify_proof_frame_claim(frame)?;
                 (holds, frame.gas_limit, 0, Vec::new())
             } else {
@@ -7532,7 +7531,7 @@ mod set_delegate_tests {
         let frame = Frame {
             mode: u8::from(FrameMode::Sender),
             flags: 0,
-            target: None,
+            target: sender,
             gas_limit: 100_000,
             state_gas_limit: 100_000,
             value: U256::zero(),
@@ -7666,7 +7665,7 @@ mod approve_nonce_ceiling_tests {
     const BUDGET: u64 = 200_000;
     const RICH: u64 = 1_000_000_000_000_000_000;
 
-    fn frame(mode: FrameMode, flags: u8, target: Option<Address>, data: &[u8]) -> Frame {
+    fn frame(mode: FrameMode, flags: u8, target: Address, data: &[u8]) -> Frame {
         Frame {
             mode: u8::from(mode),
             flags,
@@ -7693,12 +7692,7 @@ mod approve_nonce_ceiling_tests {
         Frame {
             gas_limit: 3_100,
             state_gas_limit: 0,
-            ..frame(
-                FrameMode::Proof,
-                0,
-                Some(FRAME_TX_SECP256K1_VERIFIER),
-                &data,
-            )
+            ..frame(FrameMode::Proof, 0, FRAME_TX_SECP256K1_VERIFIER, &data)
         }
     }
 
@@ -7816,9 +7810,9 @@ mod approve_nonce_ceiling_tests {
         ]);
         let frames = || {
             vec![
-                frame(FrameMode::Verify, 2, None, &[]),
-                frame(FrameMode::Sender, 0, None, &[0x01]),
-                frame(FrameMode::Verify, 1, Some(SPONSOR), &[]),
+                frame(FrameMode::Verify, 2, SENDER, &[]),
+                frame(FrameMode::Sender, 0, SENDER, &[0x01]),
+                frame(FrameMode::Verify, 1, SPONSOR, &[]),
             ]
         };
         let rich = U256::from(RICH);
@@ -7855,7 +7849,7 @@ mod approve_nonce_ceiling_tests {
         // `APPROVE_EXECUTION_AND_PAYMENT` through the opcode.
         let outcome = run_frames(
             &[(SENDER, approve_code(3), u64::MAX, rich)],
-            vec![frame(FrameMode::Verify, 3, None, &[])],
+            vec![frame(FrameMode::Verify, 3, SENDER, &[])],
             0,
             false,
         );
@@ -7868,7 +7862,7 @@ mod approve_nonce_ceiling_tests {
                 (SENDER, Bytes::new(), u64::MAX, rich),
                 (SPONSOR, approve_code(1), 0, rich),
             ],
-            vec![frame(FrameMode::Verify, 1, Some(SPONSOR), &[])],
+            vec![frame(FrameMode::Verify, 1, SPONSOR, &[])],
             0,
             true,
         );
@@ -7879,7 +7873,7 @@ mod approve_nonce_ceiling_tests {
         // without code, whose claim the transaction holds.
         let outcome = run_frames(
             &[(SENDER, Bytes::new(), u64::MAX, rich)],
-            vec![claim_of(SENDER), frame(FrameMode::Verify, 3, None, &[])],
+            vec![claim_of(SENDER), frame(FrameMode::Verify, 3, SENDER, &[])],
             1,
             false,
         );
@@ -7892,10 +7886,7 @@ mod approve_nonce_ceiling_tests {
                 (SENDER, Bytes::new(), u64::MAX, rich),
                 (SPONSOR, Bytes::new(), 0, rich),
             ],
-            vec![
-                claim_of(SPONSOR),
-                frame(FrameMode::Verify, 1, Some(SPONSOR), &[]),
-            ],
+            vec![claim_of(SPONSOR), frame(FrameMode::Verify, 1, SPONSOR, &[])],
             1,
             true,
         );
@@ -7913,7 +7904,7 @@ mod approve_nonce_ceiling_tests {
                 (SENDER, Bytes::new(), u64::MAX, rich),
                 (SPONSOR, approve_code(1), 0, U256::zero()),
             ],
-            vec![frame(FrameMode::Verify, 1, Some(SPONSOR), &[])],
+            vec![frame(FrameMode::Verify, 1, SPONSOR, &[])],
             0,
             true,
         );
@@ -7924,7 +7915,7 @@ mod approve_nonce_ceiling_tests {
                 (SENDER, Bytes::new(), u64::MAX, rich),
                 (SPONSOR, approve_code(1), 0, rich),
             ],
-            vec![frame(FrameMode::Verify, 1, Some(SPONSOR), &[])],
+            vec![frame(FrameMode::Verify, 1, SPONSOR, &[])],
             0,
             false,
         );
@@ -7938,8 +7929,8 @@ mod approve_nonce_ceiling_tests {
                 (SPONSOR, approve_code(1), 0, rich),
             ],
             vec![
-                frame(FrameMode::Verify, 1, Some(SPONSOR), &[]),
-                frame(FrameMode::Verify, 1, Some(SPONSOR), &[]),
+                frame(FrameMode::Verify, 1, SPONSOR, &[]),
+                frame(FrameMode::Verify, 1, SPONSOR, &[]),
             ],
             0,
             true,

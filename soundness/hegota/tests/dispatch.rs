@@ -132,11 +132,11 @@ fn hegota_tco_slow_ops_match_canonical() {
         SENDER,
         vec![
             secp_proof(signer),
-            verify(None, 3),
-            default_frame(Some(PROBE), Bytes::from_static(&[0xAB; 40])),
-            sender_frame(Some(DELEGATED), Bytes::new()),
-            default_frame(Some(DESTRUCTOR), Bytes::new()),
-            default_frame(Some(Address::repeat_byte(0xAE)), Bytes::new()),
+            verify(SENDER, 3),
+            default_frame(PROBE, Bytes::from_static(&[0xAB; 40])),
+            sender_frame(DELEGATED, Bytes::new()),
+            default_frame(DESTRUCTOR, Bytes::new()),
+            default_frame(Address::repeat_byte(0xAE), Bytes::new()),
         ],
     );
     sign(
@@ -189,7 +189,7 @@ fn proof_context_never_executes_compiled_environment_reads() {
             SENDER,
             vec![
                 proof_frame(VERIFIER, &claim(&[1u8; 32], &[0u8; 32]), &[], 60_000),
-                verify(None, 3),
+                verify(SENDER, 3),
             ],
         );
         let seed = [
@@ -210,7 +210,7 @@ fn proof_context_never_executes_compiled_environment_reads() {
         SENDER,
         vec![
             proof_frame(VERIFIER, &claim(&[1u8; 32], &[0u8; 32]), &[], 60_000),
-            verify(None, 3),
+            verify(SENDER, 3),
         ],
     );
     let seed = [
@@ -258,7 +258,7 @@ fn extension_matches_invalid_and_preserves_jumpdest() {
         for opcode in [0xAEu8, 0xFE] {
             let tx = frame_tx(
                 SENDER,
-                vec![verify(None, 3), default_frame(Some(TARGET), Bytes::new())],
+                vec![verify(SENDER, 3), default_frame(TARGET, Bytes::new())],
             );
             let seed = [
                 (SENDER, Seed::with_code(approve_code(3))),
@@ -355,7 +355,7 @@ fn body_frame(step: Step) -> Frame {
     let mut frame = frame(
         step.mode,
         if step.batched { ATOMIC_BATCH_FLAG } else { 0 },
-        Some(body_address(step.body)),
+        body_address(step.body),
         Bytes::new(),
         100_000,
         500_000,
@@ -367,11 +367,11 @@ fn body_frame(step: Step) -> Frame {
 /// Checks one transaction: the two dispatchers agree, and the invariants of
 /// replay protection, single payment and rollback hold.
 fn check_sequence(sequence: &[Step], late_payment: bool, sponsor_pays: bool) -> bool {
-    let mut frames = vec![verify(None, 2)];
+    let mut frames = vec![verify(SENDER, 2)];
     let pay = frame(
         FrameMode::Verify,
         1,
-        Some(SPONSOR),
+        SPONSOR,
         Bytes::new(),
         100_000,
         500_000,
@@ -587,7 +587,7 @@ fn bounded_frame_sequences_keep_replay_payment_rollback_and_dispatch() {
 #[test]
 fn a_report_is_never_produced_for_an_unpaid_transaction() {
     // The smallest unpaid transaction is invalid with the dedicated error.
-    let tx = frame_tx(SENDER, vec![verify(None, 2)]);
+    let tx = frame_tx(SENDER, vec![verify(SENDER, 2)]);
     let mut db = state(&[(SENDER, Seed::with_code(approve_code(2)))]);
     let result: Result<ExecutionReport, VMError> = run(&mut db, &tx);
     assert!(
@@ -617,8 +617,8 @@ fn active_precompile_frame_ignores_a_delegation_indicator() {
         let tx = frame_tx(
             SENDER,
             vec![
-                verify(None, 3),
-                default_frame(Some(identity), Bytes::from_static(b"hegota")),
+                verify(SENDER, 3),
+                default_frame(identity, Bytes::from_static(b"hegota")),
             ],
         );
         let mut db = state_missing(
@@ -663,15 +663,8 @@ fn top_level_frame_pays_for_a_delegate_before_reading_it() {
             let tx = frame_tx(
                 SENDER,
                 vec![
-                    verify(None, 3),
-                    frame(
-                        FrameMode::Default,
-                        0,
-                        Some(DELEGATED),
-                        Bytes::new(),
-                        budget,
-                        0,
-                    ),
+                    verify(SENDER, 3),
+                    frame(FrameMode::Default, 0, DELEGATED, Bytes::new(), budget, 0),
                 ],
             );
             let mut db = state_missing(
@@ -704,15 +697,8 @@ fn top_level_frame_pays_for_a_delegate_before_reading_it() {
         let tx = frame_tx(
             SENDER,
             vec![
-                verify(None, 3),
-                frame(
-                    FrameMode::Default,
-                    0,
-                    Some(DELEGATED),
-                    Bytes::new(),
-                    paid,
-                    0,
-                ),
+                verify(SENDER, 3),
+                frame(FrameMode::Default, 0, DELEGATED, Bytes::new(), paid, 0),
             ],
         );
         let mut db = state(&[

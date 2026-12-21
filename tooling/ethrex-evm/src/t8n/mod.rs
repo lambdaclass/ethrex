@@ -206,8 +206,10 @@ pub fn run(args: T8nArgs) -> Result<(), T8nError> {
         ommers_hash: *DEFAULT_OMMERS_HASH,
         coinbase: env.current_coinbase,
         state_root: parent_header.state_root,
-        transactions_root: compute_transactions_root(&[], &NativeCrypto),
-        receipts_root: compute_receipts_root(&[], &NativeCrypto),
+        transactions_root: compute_transactions_root(&[], &NativeCrypto)
+            .map_err(|e| T8nError::Build(e.to_string()))?,
+        receipts_root: compute_receipts_root(&[], &NativeCrypto)
+            .map_err(|e| T8nError::Build(e.to_string()))?,
         logs_bloom: Bloom::default(),
         difficulty: U256::zero(),
         number: env.current_number,

@@ -264,7 +264,7 @@ fn l2_deposit_batch() -> ProverInputData {
         parent_hash: parent.hash(),
         coinbase: H160::repeat_byte(0xc0),
         state_root: H256::repeat_byte(0x5e),
-        transactions_root: compute_transactions_root(&transactions, &NativeCrypto),
+        transactions_root: compute_transactions_root(&transactions, &NativeCrypto).unwrap(),
         number: 42,
         gas_limit: 30_000_000,
         gas_used: 1_234_567,
@@ -330,7 +330,7 @@ fn assert_hoodi(input: &ProverInputData) {
     assert_eq!(block.body.transactions.len(), HOODI_TX_COUNT);
     assert_eq!(
         compute_transactions_root(&block.body.transactions, &NativeCrypto),
-        block.header.transactions_root,
+        Ok(block.header.transactions_root),
         "decoded transactions do not match the header"
     );
     if let Some(withdrawals) = &block.body.withdrawals {

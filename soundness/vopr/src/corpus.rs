@@ -594,7 +594,8 @@ impl ChainDagBuilder {
             .get_receipts_for_block_sync(&block_hash)
             .map_err(|e| format!("ref_store get_receipts: {e}"))?;
         let (computed_receipts_root, computed_bloom) =
-            compute_receipts_root_and_logs_bloom(&receipts, &NativeCrypto);
+            compute_receipts_root_and_logs_bloom(&receipts, &NativeCrypto)
+                .map_err(|e| format!("oracle receipts have no root: {e}"))?;
         if computed_receipts_root != block.header.receipts_root {
             return Err(format!(
                 "oracle receipts_root mismatch for block {}",
@@ -870,7 +871,9 @@ impl ChainDagBuilder {
             .ref_store
             .get_receipts_for_block_sync(&mp_hash)
             .map_err(|e| format!("ref_store receipts mempool payload: {e}"))?;
-        let (mp_rr, mp_bloom) = compute_receipts_root_and_logs_bloom(&mp_receipts, &NativeCrypto);
+        let (mp_rr, mp_bloom) =
+            compute_receipts_root_and_logs_bloom(&mp_receipts, &NativeCrypto)
+                .map_err(|e| format!("mempool build_payload receipts have no root: {e}"))?;
         if mp_rr != mp_block.header.receipts_root || mp_bloom != mp_block.header.logs_bloom {
             return Err("mempool build_payload receipts/bloom parity mismatch vs ref_chain".into());
         }
@@ -990,7 +993,8 @@ impl ChainDagBuilder {
                 .get_receipts_for_block_sync(&block_hash)
                 .map_err(|e| format!("ref_store receipts competing {idx}: {e}"))?;
             let (computed_rr, computed_bloom) =
-                compute_receipts_root_and_logs_bloom(&receipts, &NativeCrypto);
+                compute_receipts_root_and_logs_bloom(&receipts, &NativeCrypto)
+                    .map_err(|e| format!("receipts have no root: {e}"))?;
             if computed_rr != block.header.receipts_root
                 || computed_bloom != block.header.logs_bloom
             {

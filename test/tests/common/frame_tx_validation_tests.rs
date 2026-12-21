@@ -44,7 +44,7 @@ fn frame_tx_with_blobs(n_blobs: usize) -> FrameTransaction {
         frames: vec![Frame {
             mode: FrameMode::Default as u8,
             flags: 0x00,
-            target: None,
+            target: Default::default(),
             gas_limit: 0,
             state_gas_limit: 1_000_000,
             value: Default::default(),
@@ -126,7 +126,7 @@ fn expiry_verifier_frame() -> Frame {
     Frame {
         mode: FrameMode::Verify as u8,
         flags: 0x00,
-        target: Some(frame_tx_expiry_verifier()),
+        target: frame_tx_expiry_verifier(),
         gas_limit: 1_000,
         state_gas_limit: 0,
         value: U256::zero(),
@@ -144,7 +144,7 @@ fn secp256k1_proof_frame(signer: Address, proof: &[u8]) -> Frame {
     Frame {
         mode: FrameMode::Proof as u8,
         flags: 0,
-        target: Some(FRAME_TX_SECP256K1_VERIFIER),
+        target: FRAME_TX_SECP256K1_VERIFIER,
         // The verifier's cost plus the access of a warm precompile.
         gas_limit: 3_100,
         state_gas_limit: 0,
@@ -163,7 +163,7 @@ fn leansphincs_proof_frame() -> Frame {
     Frame {
         mode: FrameMode::Proof as u8,
         flags: 0,
-        target: Some(FRAME_TX_LEANSPHINCS_VERIFIER),
+        target: FRAME_TX_LEANSPHINCS_VERIFIER,
         gas_limit: 23_600,
         state_gas_limit: 0,
         value: U256::zero(),
@@ -176,7 +176,7 @@ fn self_verify_frame() -> Frame {
     Frame {
         mode: FrameMode::Verify as u8,
         flags: APPROVE_EXECUTION_AND_PAYMENT,
-        target: Some(sender_addr()),
+        target: sender_addr(),
         gas_limit: 10_000,
         state_gas_limit: 100_000,
         value: U256::zero(),
@@ -184,7 +184,7 @@ fn self_verify_frame() -> Frame {
     }
 }
 
-fn verify_frame(flags: u8, target: Option<Address>) -> Frame {
+fn verify_frame(flags: u8, target: Address) -> Frame {
     Frame {
         flags,
         target,
@@ -197,7 +197,7 @@ fn body_frame(mode: FrameMode) -> Frame {
     Frame {
         mode: mode as u8,
         flags: 0x00,
-        target: Some(Address::from_low_u64_be(0x1234)),
+        target: Address::from_low_u64_be(0x1234),
         gas_limit: 1_000_000,
         state_gas_limit: 10_000_000,
         value: U256::zero(),
@@ -243,7 +243,7 @@ fn the_public_prefix_is_protocol_proofs_an_expiry_frame_and_the_senders_verify_f
     // The proof frames and the expiry verifier frame are optional; a null target
     // stands for the sender.
     let bare = base_frame_tx_with_frames(vec![
-        verify_frame(APPROVE_EXECUTION_AND_PAYMENT, None),
+        verify_frame(APPROVE_EXECUTION_AND_PAYMENT, sender_addr()),
         body_frame(FrameMode::Sender),
     ]);
     assert_eq!(
@@ -265,8 +265,8 @@ fn the_public_prefix_has_no_sponsor_deployment_or_contract_verifier() {
     // A sponsored transaction: the sender approves execution, a paymaster payment.
     assert_eq!(
         reject(vec![
-            verify_frame(APPROVE_EXECUTION, None),
-            verify_frame(APPROVE_PAYMENT, Some(Address::from_low_u64_be(0x5B))),
+            verify_frame(APPROVE_EXECUTION, sender_addr()),
+            verify_frame(APPROVE_PAYMENT, Address::from_low_u64_be(0x5B)),
         ]),
         FrameValidationError::VerifyFlagsNotExecutionAndPayment {
             frame_index: 0,
@@ -277,7 +277,7 @@ fn the_public_prefix_has_no_sponsor_deployment_or_contract_verifier() {
     assert_eq!(
         reject(vec![verify_frame(
             APPROVE_PAYMENT,
-            Some(Address::from_low_u64_be(0x5B))
+            Address::from_low_u64_be(0x5B)
         )]),
         FrameValidationError::VerifyFlagsNotExecutionAndPayment {
             frame_index: 0,
@@ -287,7 +287,7 @@ fn the_public_prefix_has_no_sponsor_deployment_or_contract_verifier() {
     // A VERIFY frame of the sender that cannot approve payment, or carries the
     // atomic batch flag besides both scopes.
     assert_eq!(
-        reject(vec![verify_frame(0, None)]),
+        reject(vec![verify_frame(0, sender_addr())]),
         FrameValidationError::VerifyFlagsNotExecutionAndPayment {
             frame_index: 0,
             flags: 0,
@@ -296,7 +296,7 @@ fn the_public_prefix_has_no_sponsor_deployment_or_contract_verifier() {
     assert_eq!(
         reject(vec![verify_frame(
             APPROVE_EXECUTION_AND_PAYMENT | 0x04,
-            None
+            sender_addr()
         )]),
         FrameValidationError::VerifyFlagsNotExecutionAndPayment {
             frame_index: 0,
@@ -307,7 +307,7 @@ fn the_public_prefix_has_no_sponsor_deployment_or_contract_verifier() {
     assert_eq!(
         reject(vec![verify_frame(
             APPROVE_EXECUTION_AND_PAYMENT,
-            Some(Address::from_low_u64_be(0x5B))
+            Address::from_low_u64_be(0x5B)
         )]),
         FrameValidationError::VerifyTargetNotSender { frame_index: 0 }
     );
@@ -316,15 +316,14 @@ fn the_public_prefix_has_no_sponsor_deployment_or_contract_verifier() {
         reject(vec![body_frame(FrameMode::Default), self_verify_frame()]),
         FrameValidationError::UnexpectedPrefixFrame { frame_index: 0 }
     );
-    // A proof frame at a contract verifier, explicit or through a null target,
-    // which stands for the sender.
+    // A proof frame at a contract verifier, another one or the sender.
     let mut contract = secp256k1_proof_frame(sender_addr(), &[0u8; 65]);
-    contract.target = Some(Address::from_low_u64_be(0x7E));
+    contract.target = Address::from_low_u64_be(0x7E);
     assert_eq!(
         reject(vec![contract.clone(), self_verify_frame()]),
         FrameValidationError::ProofFrameNotProtocolVerifier { frame_index: 0 }
     );
-    contract.target = None;
+    contract.target = sender_addr();
     assert_eq!(
         reject(vec![contract, self_verify_frame()]),
         FrameValidationError::ProofFrameNotProtocolVerifier { frame_index: 0 }
@@ -346,7 +345,7 @@ fn no_verify_frame_follows_the_public_prefix() {
     // A paymaster's VERIFY frame, or an expiry verifier frame, after the sender's.
     for (late, name) in [
         (
-            verify_frame(APPROVE_PAYMENT, Some(Address::from_low_u64_be(0x5B))),
+            verify_frame(APPROVE_PAYMENT, Address::from_low_u64_be(0x5B)),
             "a payment approval",
         ),
         (expiry_verifier_frame(), "an expiry verifier frame"),
@@ -413,7 +412,7 @@ fn make_test_frame_tx() -> FrameTransaction {
             Frame {
                 mode: FrameMode::Verify as u8,
                 flags: 0x03, // APPROVE_EXECUTION_AND_PAYMENT
-                target: Some(Address::from_low_u64_be(0xABCD)),
+                target: Address::from_low_u64_be(0xABCD),
                 gas_limit: 100_000,
                 state_gas_limit: 1_000_000,
                 value: U256::zero(),
@@ -422,7 +421,7 @@ fn make_test_frame_tx() -> FrameTransaction {
             Frame {
                 mode: FrameMode::Sender as u8,
                 flags: 0x00,
-                target: Some(Address::from_low_u64_be(0x1234)),
+                target: Address::from_low_u64_be(0x1234),
                 gas_limit: 200_000,
                 state_gas_limit: 1_000_000,
                 value: U256::zero(),
@@ -443,7 +442,7 @@ fn atomic_batch_flag_on_verify_frame_is_invalid() {
         Frame {
             mode: FrameMode::Verify as u8,
             flags: 0x04 | 0x03, // atomic batch + scope bits
-            target: None,
+            target: tx.sender,
             gas_limit: 21_000,
             state_gas_limit: 1_000_000,
             value: U256::zero(),
@@ -452,7 +451,7 @@ fn atomic_batch_flag_on_verify_frame_is_invalid() {
         Frame {
             mode: FrameMode::Sender as u8,
             flags: 0x00,
-            target: Some(Address::from_low_u64_be(0xCAFE)),
+            target: Address::from_low_u64_be(0xCAFE),
             gas_limit: 21_000,
             state_gas_limit: 1_000_000,
             value: U256::zero(),
@@ -475,7 +474,7 @@ fn atomic_batch_followed_by_verify_frame_is_invalid() {
         Frame {
             mode: FrameMode::Sender as u8,
             flags: 0x04, // atomic batch
-            target: Some(Address::from_low_u64_be(0xB0B)),
+            target: Address::from_low_u64_be(0xB0B),
             gas_limit: 21_000,
             state_gas_limit: 1_000_000,
             value: U256::zero(),
@@ -484,7 +483,7 @@ fn atomic_batch_followed_by_verify_frame_is_invalid() {
         Frame {
             mode: FrameMode::Verify as u8,
             flags: 0x03,
-            target: None,
+            target: tx.sender,
             gas_limit: 21_000,
             state_gas_limit: 1_000_000,
             value: U256::zero(),
@@ -500,16 +499,15 @@ fn atomic_batch_followed_by_verify_frame_is_invalid() {
 
 #[test]
 fn static_validation_rejects_approve_execution_with_third_party_target() {
-    // Approval of execution is only allowed when the target is empty or tx.sender.
+    // Approval of execution is only allowed when the target is tx.sender.
     let mut tx = make_test_frame_tx();
-    tx.frames[0].target = Some(Address::from_low_u64_be(0xBEEF));
+    tx.frames[0].target = Address::from_low_u64_be(0xBEEF);
     assert!(
         tx.validate_static_constraints()
             .unwrap_err()
-            .contains("APPROVE_EXECUTION requires an empty target or tx.sender"),
+            .contains("APPROVE_EXECUTION requires the target to be tx.sender"),
     );
-    // An empty target resolves to tx.sender, so it is allowed.
-    tx.frames[0].target = None;
+    tx.frames[0].target = tx.sender;
     assert!(tx.validate_static_constraints().is_ok());
 }
 

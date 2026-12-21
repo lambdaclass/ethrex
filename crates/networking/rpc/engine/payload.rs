@@ -5244,7 +5244,7 @@ mod tests {
             })
             .collect();
         let transactions_root =
-            ethrex_common::types::compute_transactions_root(&transactions, &NativeCrypto);
+            ethrex_common::types::compute_transactions_root(&transactions, &NativeCrypto).unwrap();
         let withdrawals_root =
             ethrex_common::types::compute_withdrawals_root(&withdrawals, &NativeCrypto);
         let header = BlockHeader {
@@ -5635,7 +5635,8 @@ mod tests {
         block.header.transactions_root = ethrex_common::types::compute_transactions_root(
             &block.body.transactions,
             &NativeCrypto,
-        );
+        )
+        .unwrap();
         let ctx = default_context_with_storage(store).await;
         let block_hash = block.hash();
 

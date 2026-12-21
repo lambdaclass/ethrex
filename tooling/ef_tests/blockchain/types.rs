@@ -269,8 +269,9 @@ pub struct AuthorizationListItem {
 }
 pub type AuthorizationList = Vec<AuthorizationListItem>;
 
-/// One entry of an EIP-8141 frame transaction's `frames` list. `target` is
-/// absent for a frame that targets `tx.sender` implicitly.
+/// One entry of an EIP-8141 frame transaction's `frames` list. Every frame names
+/// a 20-byte target; `target` parses an empty one too, which only a fixture whose
+/// block RLP does not decode carries, so that such a fixture still loads.
 #[derive(Debug, PartialEq, Eq, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct FrameItem {
@@ -759,7 +760,9 @@ impl From<Transaction> for FrameTransaction {
                 .map(|f| Frame {
                     mode: f.mode.try_into().unwrap(),
                     flags: f.flags.try_into().unwrap(),
-                    target: f.target,
+                    // The runner converts a block only after its RLP decodes, which
+                    // a frame without a 20-byte target never does.
+                    target: f.target.unwrap_or_default(),
                     gas_limit: f.gas_limit.try_into().unwrap_or(u64::MAX),
                     state_gas_limit: f.state_gas_limit.try_into().unwrap_or(u64::MAX),
                     value: f.value,

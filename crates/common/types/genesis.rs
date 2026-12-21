@@ -14,10 +14,12 @@ use tracing::warn;
 
 use super::{
     AccountState, Block, BlockBody, BlockHeader, BlockNumber, INITIAL_BASE_FEE,
-    compute_receipts_root, compute_transactions_root, compute_withdrawals_root,
+    compute_withdrawals_root,
 };
 use crate::{
-    constants::{DEFAULT_OMMERS_HASH, DEFAULT_REQUESTS_HASH, EMPTY_BLOCK_ACCESS_LIST_HASH},
+    constants::{
+        DEFAULT_OMMERS_HASH, DEFAULT_REQUESTS_HASH, EMPTY_BLOCK_ACCESS_LIST_HASH, EMPTY_TRIE_HASH,
+    },
     rkyv_utils,
 };
 
@@ -776,8 +778,9 @@ impl Genesis {
             ommers_hash: *DEFAULT_OMMERS_HASH,
             coinbase: self.coinbase,
             state_root: self.compute_state_root(),
-            transactions_root: compute_transactions_root(&[], &NativeCrypto),
-            receipts_root: compute_receipts_root(&[], &NativeCrypto),
+            // The genesis block holds no transactions and so no receipts.
+            transactions_root: *EMPTY_TRIE_HASH,
+            receipts_root: *EMPTY_TRIE_HASH,
             logs_bloom: Bloom::zero(),
             difficulty: self.difficulty,
             number: 0,
@@ -1115,11 +1118,11 @@ mod tests {
         );
         assert_eq!(
             header.transactions_root,
-            compute_transactions_root(&[], &NativeCrypto)
+            crate::types::compute_transactions_root(&[], &NativeCrypto).unwrap()
         );
         assert_eq!(
             header.receipts_root,
-            compute_receipts_root(&[], &NativeCrypto)
+            crate::types::compute_receipts_root(&[], &NativeCrypto).unwrap()
         );
         assert_eq!(header.logs_bloom, Bloom::default());
         assert_eq!(header.difficulty, U256::from(1));

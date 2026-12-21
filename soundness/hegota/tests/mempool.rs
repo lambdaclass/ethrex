@@ -48,7 +48,7 @@ fn variants() -> (Transaction, Transaction) {
         SENDER,
         vec![
             secp_proof(signer),
-            frame(FrameMode::Verify, 3, None, Bytes::new(), 50_000, 0),
+            frame(FrameMode::Verify, 3, SENDER, Bytes::new(), 50_000, 0),
         ],
     );
     sign(
@@ -152,19 +152,24 @@ fn acceptance_drops_a_same_hash_variant_only_after_static_validation() {
                 .expect("readable")
         );
 
-        // A variant with its proof frame already elided shares the transaction
-        // hash but fails the static constraints, which come first.
+        // A transaction without tree hashes, its max_fee 2**128, fails the static
+        // constraints, which come before the hash it would be pooled under: it is
+        // rejected for them, with the valid variant pooled, never for its hash.
         let Transaction::FrameTransaction(frame_tx) = &valid else {
             unreachable!("a frame transaction")
         };
-        let mut stripped = frame_tx.clone();
-        stripped.frames[0] = frame_tx.frames[0].elide().expect("a well-formed claim");
-        let stripped = Transaction::FrameTransaction(stripped);
-        assert_eq!(stripped.hash(&NativeCrypto), tx_hash);
-        let result = blockchain.add_transaction_to_pool(stripped).await;
+        let mut unhashable = frame_tx.clone();
+        unhashable.max_fee = U256::from(u128::MAX) + 1;
+        let static_error = unhashable
+            .validate_static_constraints()
+            .expect_err("a fee field of 2**128 fails the static constraints");
+        let result = blockchain
+            .add_transaction_to_pool(Transaction::FrameTransaction(unhashable))
+            .await;
         assert!(
-            matches!(result, Err(MempoolError::InvalidFrameTransaction(_))),
-            "MPL-005 a statically invalid variant was dropped as a duplicate: {result:?}"
+            matches!(&result, Err(MempoolError::InvalidFrameTransaction(reason))
+                if *reason == static_error),
+            "MPL-005 a transaction without tree hashes was not rejected for its static constraints: {result:?}"
         );
         assert_eq!(
             mempool.get_transaction_by_hash(tx_hash).expect("readable"),
@@ -409,7 +414,7 @@ fn signed(sender: Address, shape: impl Fn(&mut FrameTransaction)) -> Transaction
         sender,
         vec![
             secp_proof(signer),
-            frame(FrameMode::Verify, 3, None, Bytes::new(), 50_000, 0),
+            frame(FrameMode::Verify, 3, sender, Bytes::new(), 50_000, 0),
         ],
     );
     shape(&mut tx);
@@ -468,11 +473,20 @@ fn a_provably_invalid_frame_transaction_payload_is_grounds_to_disconnect() {
         let Transaction::FrameTransaction(valid) = valid else {
             unreachable!("a frame transaction")
         };
-        let mut elided = valid.clone();
-        elided.frames[0] = valid.frames[0].elide().expect("a well-formed claim");
+        let mut flagged = valid.clone();
+        flagged.frames[0].flags |= 0x40;
+        let mut unhashable = valid.clone();
+        unhashable.max_priority_fee_per_gas = U256::from(u128::MAX) + 1;
         let cases = [
             ("a proof that does not hold", invalid),
-            ("a static constraint", Transaction::FrameTransaction(elided)),
+            (
+                "a static constraint",
+                Transaction::FrameTransaction(flagged),
+            ),
+            (
+                "a fee field without a tree hash",
+                Transaction::FrameTransaction(unhashable),
+            ),
             (
                 "another network's chain ID",
                 signed(SENDER, |tx| tx.chain_id = CHAIN_ID + 1),
@@ -507,7 +521,7 @@ fn a_policy_state_or_fork_rejection_is_no_grounds_to_disconnect() {
             tx.frames.push(frame(
                 FrameMode::Verify,
                 APPROVE_PAYMENT,
-                Some(Address::repeat_byte(0x5B)),
+                Address::repeat_byte(0x5B),
                 Bytes::new(),
                 20_000,
                 0,
@@ -656,7 +670,7 @@ fn revalidation_evicts_a_budget_past_the_heads_gas_limit() {
                 tx.frames.push(frame(
                     FrameMode::Default,
                     0,
-                    Some(Address::repeat_byte(0xEE)),
+                    Address::repeat_byte(0xEE),
                     Bytes::new(),
                     0,
                     state_gas,
@@ -710,7 +724,7 @@ fn pending(sender: Address, deadline: Option<u64>, blob: bool) -> Transaction {
             frame(
                 FrameMode::Verify,
                 0,
-                Some(FRAME_TX_EXPIRY_VERIFIER),
+                FRAME_TX_EXPIRY_VERIFIER,
                 Bytes::copy_from_slice(&deadline.to_be_bytes()),
                 10_000,
                 0,
@@ -718,7 +732,7 @@ fn pending(sender: Address, deadline: Option<u64>, blob: bool) -> Transaction {
         })
         .into_iter()
         .collect();
-    frames.push(self_verify());
+    frames.push(self_verify(sender));
     let mut tx = frame_tx(sender, frames);
     if blob {
         tx.blob_versioned_hashes = vec![H256::repeat_byte(1)];

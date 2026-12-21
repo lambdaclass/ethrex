@@ -149,7 +149,8 @@ async fn capture_snapshot(
         stored_body, block.body,
         "persisted BlockBody diverged from expected body at height {block_num}"
     );
-    let computed_txs_root = compute_transactions_root(&stored_body.transactions, &NativeCrypto);
+    let computed_txs_root = compute_transactions_root(&stored_body.transactions, &NativeCrypto)
+        .expect("stored transactions have a root");
     assert_eq!(
         computed_txs_root, stored_header.transactions_root,
         "recomputed transactions_root disagreed with persisted header at height {block_num}"
@@ -165,7 +166,8 @@ async fn capture_snapshot(
         "receipt count disagreed with persisted tx count at height {block_num}"
     );
     let (computed_receipts_root, computed_logs_bloom) =
-        compute_receipts_root_and_logs_bloom(&receipts, &NativeCrypto);
+        compute_receipts_root_and_logs_bloom(&receipts, &NativeCrypto)
+            .expect("stored receipts have a root");
     assert_eq!(
         computed_receipts_root, stored_header.receipts_root,
         "recomputed receipts_root disagreed with persisted header at height {block_num}"

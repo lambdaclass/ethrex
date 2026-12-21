@@ -130,7 +130,7 @@ fn verify_frame(sender: Address) -> Frame {
     Frame {
         mode: u8::from(FrameMode::Verify),
         flags: APPROVE_EXECUTION_AND_PAYMENT,
-        target: Some(sender),
+        target: sender,
         gas_limit: 45_000,
         state_gas_limit: 0,
         value: U256::zero(),
@@ -142,7 +142,7 @@ fn expiry_frame(deadline: u64) -> Frame {
     Frame {
         mode: u8::from(FrameMode::Verify),
         flags: 0,
-        target: Some(FRAME_TX_EXPIRY_VERIFIER),
+        target: FRAME_TX_EXPIRY_VERIFIER,
         gas_limit: 10_000,
         state_gas_limit: 0,
         value: U256::zero(),
@@ -352,7 +352,7 @@ fn reserving_state_gas(chain_id: u64, sender: Address, state_gas: u64) -> Transa
     let body = Frame {
         mode: u8::from(FrameMode::Default),
         flags: 0,
-        target: Some(Address::repeat_byte(0xEE)),
+        target: Address::repeat_byte(0xEE),
         gas_limit: 21_000,
         state_gas_limit: state_gas,
         value: U256::zero(),

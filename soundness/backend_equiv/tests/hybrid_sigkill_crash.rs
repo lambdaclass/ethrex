@@ -370,7 +370,8 @@ async fn capture_persisted_snapshot(
         .unwrap_or_else(|| panic!("missing BODIES row for {expected_hash:#x}"));
     let stored_body = BlockBody::decode(&raw_body).unwrap_or_else(|e| panic!("decode body: {e}"));
     assert_eq!(stored_body, block.body);
-    let transactions_root = compute_transactions_root(&stored_body.transactions, &NativeCrypto);
+    let transactions_root = compute_transactions_root(&stored_body.transactions, &NativeCrypto)
+        .expect("stored transactions have a root");
     assert_eq!(transactions_root, stored_header.transactions_root);
 
     let receipts = store
@@ -379,7 +380,8 @@ async fn capture_persisted_snapshot(
         .unwrap_or_else(|e| panic!("read receipts: {e}"));
     assert_eq!(receipts.len(), stored_body.transactions.len());
     let (receipts_root, logs_bloom) =
-        compute_receipts_root_and_logs_bloom(&receipts, &NativeCrypto);
+        compute_receipts_root_and_logs_bloom(&receipts, &NativeCrypto)
+            .expect("stored receipts have a root");
     assert_eq!(receipts_root, stored_header.receipts_root);
     assert_eq!(logs_bloom, stored_header.logs_bloom);
     let cumulative_receipt_gas = receipts.last().map_or(0, |r| r.cumulative_gas_used);
@@ -3384,7 +3386,8 @@ async fn full_block_invalid_rejection_parity_ethrexdb_vs_rocksdb() {
         );
         let mut bad_nonce_hdr = b2.header.clone();
         bad_nonce_hdr.transactions_root =
-            compute_transactions_root(&bad_nonce_body.transactions, &NativeCrypto);
+            compute_transactions_root(&bad_nonce_body.transactions, &NativeCrypto)
+                .expect("transactions have a root");
         let bad_tx_nonce = rebuild_block_with_header(bad_nonce_hdr, bad_nonce_body);
 
         let mut bad_sig_body = b2.body.clone();
@@ -3399,7 +3402,8 @@ async fn full_block_invalid_rejection_parity_ethrexdb_vs_rocksdb() {
         }
         let mut bad_sig_hdr = b2.header.clone();
         bad_sig_hdr.transactions_root =
-            compute_transactions_root(&bad_sig_body.transactions, &NativeCrypto);
+            compute_transactions_root(&bad_sig_body.transactions, &NativeCrypto)
+                .expect("transactions have a root");
         let bad_tx_sig = rebuild_block_with_header(bad_sig_hdr, bad_sig_body);
 
         type InvalidCase<'a> = (&'a str, Block, fn(&ChainError) -> bool);
