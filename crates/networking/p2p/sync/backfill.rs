@@ -6,6 +6,7 @@
 //! reverse-fills bodies + receipts from peers down to that floor, one bounded,
 //! validated batch at a time, persisting progress so it resumes across restarts.
 
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 use ethrex_blockchain::{Blockchain, BlockchainType};
@@ -418,7 +419,13 @@ const _: () = assert!(
 const DEFAULT_BACKFILL_CONCURRENCY: usize = 8;
 /// Hard ceiling on concurrent backfill chunk fetches so head-following sync always
 /// keeps plenty of free peer slots.
-const MAX_BACKFILL_CONCURRENCY: usize = 24;
+const MAX_BACKFILL_CONCURRENCY: usize = 32;
+/// Hard ceiling on buffered out-of-order blocks waiting for the commit frontier
+/// so memory stays strictly bounded even under slow straggler peers.
+const MAX_REORDER_WINDOW_BLOCKS: usize = 2048;
+/// Minimum contiguous blocks accumulated before issuing a RocksDB commit batch
+/// (unless the frontier reaches `floor` or the pipeline drains).
+const MIN_COMMIT_BATCH_BLOCKS: usize = 128;
 /// Default pause between successful waves so backfill yields gently to head sync.
 const DEFAULT_BACKFILL_BATCH_INTERVAL_MS: u64 = 50;
 /// Consecutive non-advancing steps before backfill reports itself stalled.
@@ -443,17 +450,27 @@ fn backfill_batch_interval() -> Duration {
     Duration::from_millis(ms.min(5_000))
 }
 
-/// Collects the longest strictly contiguous top-down prefix across ordered chunk
-/// results, stopping immediately at the first incomplete chunk so a backfill
-/// commit can never advance `earliest_block_number` past a hole.
-fn collect_contiguous_prefix<T>(chunks: Vec<(usize, Vec<T>)>) -> Vec<T> {
+/// Drains the longest strictly contiguous top-down prefix from `reorder_buf`
+/// starting at `*next_commit_hi` (down to `floor`), updating `*next_commit_hi`
+/// only for blocks actually extracted so `earliest_block_number` can never
+/// advance past a hole.
+#[allow(clippy::arithmetic_side_effects)]
+fn drain_contiguous_prefix<T>(
+    reorder_buf: &mut BTreeMap<BlockNumber, T>,
+    next_commit_hi: &mut Option<BlockNumber>,
+    floor: BlockNumber,
+) -> Vec<T> {
     let mut out = Vec::new();
-    for (expected_len, items) in chunks {
-        let got = items.len();
-        out.extend(items);
-        if got < expected_len {
+    while let Some(hi) = *next_commit_hi {
+        if hi < floor {
+            *next_commit_hi = None;
             break;
         }
+        let Some(item) = reorder_buf.remove(&hi) else {
+            break;
+        };
+        out.push(item);
+        *next_commit_hi = hi.checked_sub(1).filter(|&next| next >= floor);
     }
     out
 }
@@ -687,103 +704,202 @@ async fn backfill_step(
         frontier - 1
     };
     let concurrency = backfill_concurrency();
-    let wave_blocks = BACKFILL_CHUNK_SIZE.saturating_mul(concurrency as u64);
-    let batch_lo = batch_hi.saturating_sub(wave_blocks - 1).max(floor);
-    debug_assert!(batch_lo <= batch_hi, "batch range must be non-empty");
-
-    // Partition `[batch_lo..=batch_hi]` top-down into disjoint chunks of at most
-    // `BACKFILL_CHUNK_SIZE` headers and fetch receipts + bodies concurrently across peers.
-    let mut header_chunks: Vec<Vec<BlockHeader>> = Vec::with_capacity(concurrency);
-    let mut cur_hi = batch_hi;
-    while cur_hi >= batch_lo {
-        let chunk_lo = cur_hi.saturating_sub(BACKFILL_CHUNK_SIZE - 1).max(batch_lo);
-        let mut chunk = Vec::with_capacity((cur_hi - chunk_lo + 1) as usize);
-        for number in (chunk_lo..=cur_hi).rev() {
-            let header = store
-                .get_block_header(number)?
-                .ok_or(SyncError::CorruptDB)?;
-            chunk.push(header);
-        }
-        header_chunks.push(chunk);
-        if chunk_lo == 0 || chunk_lo == batch_lo {
-            break;
-        }
-        cur_hi = chunk_lo - 1;
-    }
-
+    let max_window = (concurrency * BACKFILL_CHUNK_SIZE as usize * 4)
+        .clamp(MIN_COMMIT_BATCH_BLOCKS * 2, MAX_REORDER_WINDOW_BLOCKS);
     let head = plan.head;
     let horizon = config.tx_index_horizon;
-    let futs = header_chunks.into_iter().map(|chunk_headers| {
-        let mut peers_r = peers.clone();
-        let mut peers_b = peers.clone();
-        async move {
-            let expected_len = chunk_headers.len();
-            let (receipts_res, bodies_res) = tokio::join!(
-                peers_r.request_receipts(&chunk_headers),
-                peers_b.request_block_bodies(&chunk_headers),
-            );
-            let receipts = match receipts_res {
-                Ok(Some(r)) => r,
-                _ => return (expected_len, Vec::new()),
-            };
-            let bodies = match bodies_res {
-                Ok(Some(b)) => b,
-                _ => return (expected_len, Vec::new()),
-            };
-            let filled = bodies.len().min(receipts.len());
-            let items: Vec<BackfilledBlock> = chunk_headers
-                .into_iter()
-                .zip(bodies)
-                .zip(receipts)
-                .take(filled)
-                .map(|((header, body), block_receipts)| {
-                    let index_transactions =
-                        horizon == 0 || head.saturating_sub(header.number) < horizon;
-                    BackfilledBlock {
-                        header,
-                        body,
-                        receipts: block_receipts,
-                        index_transactions,
-                    }
-                })
-                .collect();
-            (expected_len, items)
+
+    // Continuous sliding-window pipeline: never wait for the slowest straggler peer,
+    // never discard verified blocks from out-of-order chunks, and re-queue only the
+    // missing suffix of any partial peer response at highest priority.
+    let mut next_commit_hi: Option<BlockNumber> = Some(batch_hi);
+    let mut next_dispatch_hi: Option<BlockNumber> = Some(batch_hi);
+    let mut retry_queue: VecDeque<Vec<BlockHeader>> = VecDeque::new();
+    let mut reorder_buf: BTreeMap<BlockNumber, BackfilledBlock> = BTreeMap::new();
+    let mut inflight_blocks: usize = 0;
+    let mut consecutive_empty_chunks: u32 = 0;
+    let mut total_committed_this_step: u64 = 0;
+    let mut last_log_earliest = batch_hi;
+    let mut join_set: tokio::task::JoinSet<(Vec<BlockHeader>, Vec<BackfilledBlock>)> =
+        tokio::task::JoinSet::new();
+
+    loop {
+        if cancel_token.is_cancelled() || !blockchain.is_synced() {
+            join_set.abort_all();
+            return Ok(if total_committed_this_step > 0 {
+                BackfillProgress::Advanced
+            } else {
+                BackfillProgress::Waiting
+            });
         }
-    });
 
-    let wave_results = tokio::select! {
-        biased;
-        _ = cancel_token.cancelled() => return Ok(BackfillProgress::Waiting),
-        res = futures::future::join_all(futs) => res,
-    };
+        while join_set.len() < concurrency {
+            let chunk_headers = if let Some(retry) = retry_queue.pop_front() {
+                retry
+            } else if reorder_buf.len() + inflight_blocks < max_window {
+                let Some(cur_hi) = next_dispatch_hi else {
+                    break;
+                };
+                if cur_hi < floor {
+                    next_dispatch_hi = None;
+                    break;
+                }
+                let chunk_lo = cur_hi.saturating_sub(BACKFILL_CHUNK_SIZE - 1).max(floor);
+                let mut chunk = Vec::with_capacity((cur_hi - chunk_lo + 1) as usize);
+                for number in (chunk_lo..=cur_hi).rev() {
+                    let header = store
+                        .get_block_header(number)?
+                        .ok_or(SyncError::CorruptDB)?;
+                    chunk.push(header);
+                }
+                next_dispatch_hi = chunk_lo.checked_sub(1).filter(|&n| n >= floor);
+                chunk
+            } else {
+                break;
+            };
 
-    // Only commit the strictly contiguous top-down prefix starting from `batch_hi`;
-    // any chunk after the first partial/empty chunk is discarded so no hole can ever
-    // be persisted beneath `new_earliest`.
-    let blocks = collect_contiguous_prefix(wave_results);
-    let filled = blocks.len();
-    if filled == 0 {
-        return Ok(BackfillProgress::Waiting);
+            inflight_blocks += chunk_headers.len();
+            let mut peers_r = peers.clone();
+            let mut peers_b = peers.clone();
+            join_set.spawn(async move {
+                let (receipts_res, bodies_res) = tokio::join!(
+                    peers_r.request_receipts(&chunk_headers),
+                    peers_b.request_block_bodies(&chunk_headers),
+                );
+                let (Ok(Some(receipts)), Ok(Some(bodies))) = (receipts_res, bodies_res) else {
+                    return (chunk_headers, Vec::new());
+                };
+                let filled = bodies.len().min(receipts.len()).min(chunk_headers.len());
+                let remaining = chunk_headers[filled..].to_vec();
+                let items: Vec<BackfilledBlock> = chunk_headers
+                    .into_iter()
+                    .zip(bodies)
+                    .zip(receipts)
+                    .take(filled)
+                    .map(|((header, body), block_receipts)| {
+                        let index_transactions =
+                            horizon == 0 || head.saturating_sub(header.number) < horizon;
+                        BackfilledBlock {
+                            header,
+                            body,
+                            receipts: block_receipts,
+                            index_transactions,
+                        }
+                    })
+                    .collect();
+                (remaining, items)
+            });
+        }
+
+        if join_set.is_empty() {
+            break;
+        }
+
+        let joined = tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => {
+                join_set.abort_all();
+                return Ok(if total_committed_this_step > 0 {
+                    BackfillProgress::Advanced
+                } else {
+                    BackfillProgress::Waiting
+                });
+            }
+            res = join_set.join_next() => res,
+        };
+
+        let Some(task_res) = joined else {
+            break;
+        };
+        let (remaining, items) = match task_res {
+            Ok(pair) => pair,
+            Err(_) => continue,
+        };
+        inflight_blocks = inflight_blocks.saturating_sub(remaining.len() + items.len());
+
+        if items.is_empty() {
+            consecutive_empty_chunks = consecutive_empty_chunks.saturating_add(1);
+        } else {
+            consecutive_empty_chunks = 0;
+            for block in items {
+                reorder_buf.insert(block.header.number, block);
+            }
+        }
+        if !remaining.is_empty() {
+            retry_queue.push_front(remaining);
+        }
+
+        // Drain contiguous prefix ready at the commit frontier; commit once we have
+        // at least `MIN_COMMIT_BATCH_BLOCKS` or reached `floor` (or pipeline draining).
+        let can_commit_now = next_commit_hi.is_some_and(|hi| reorder_buf.contains_key(&hi))
+            && (reorder_buf.len() >= MIN_COMMIT_BATCH_BLOCKS
+                || next_dispatch_hi.is_none()
+                || join_set.is_empty());
+        if can_commit_now {
+            let ready = drain_contiguous_prefix(&mut reorder_buf, &mut next_commit_hi, floor);
+            if !ready.is_empty() {
+                let new_earliest = ready.last().map(|b| b.header.number).unwrap_or(floor);
+                let committed_n = ready.len() as u64;
+                store.add_backfilled_blocks(ready, new_earliest).await?;
+                plan.first_batch = false;
+                total_committed_this_step += committed_n;
+                {
+                    let mut diag = diagnostics.write().await;
+                    diag.backfill_frontier = Some(new_earliest);
+                    diag.backfill_complete = new_earliest <= floor;
+                }
+                if last_log_earliest.saturating_sub(new_earliest) >= 2_000 || new_earliest <= floor
+                {
+                    info!(
+                        new_earliest,
+                        floor,
+                        remaining = new_earliest.saturating_sub(floor),
+                        buffered = reorder_buf.len(),
+                        inflight = join_set.len(),
+                        "History backfill progress"
+                    );
+                    last_log_earliest = new_earliest;
+                } else {
+                    debug!(new_earliest, floor, "History backfill advanced");
+                }
+                if new_earliest <= floor {
+                    join_set.abort_all();
+                    return Ok(BackfillProgress::Complete);
+                }
+            }
+        }
+
+        if consecutive_empty_chunks >= (concurrency as u32).saturating_mul(2).max(8) {
+            join_set.abort_all();
+            return Ok(if total_committed_this_step > 0 {
+                BackfillProgress::Advanced
+            } else {
+                BackfillProgress::Waiting
+            });
+        }
     }
 
-    if cancel_token.is_cancelled() {
-        return Ok(BackfillProgress::Waiting);
-    }
-    // `filled` blocks were stored counting down from `batch_hi`. Once admitted, await the
-    // blocking DB transaction to completion so shutdown drain cannot race with `txn.commit()`.
-    let new_earliest = batch_hi + 1 - filled as u64;
-    store.add_backfilled_blocks(blocks, new_earliest).await?;
-    plan.first_batch = false;
-    {
+    // Flush any trailing contiguous prefix when exiting naturally.
+    let trailing = drain_contiguous_prefix(&mut reorder_buf, &mut next_commit_hi, floor);
+    if !trailing.is_empty() {
+        let new_earliest = trailing.last().map(|b| b.header.number).unwrap_or(floor);
+        let committed_n = trailing.len() as u64;
+        store.add_backfilled_blocks(trailing, new_earliest).await?;
+        plan.first_batch = false;
+        total_committed_this_step += committed_n;
         let mut diag = diagnostics.write().await;
         diag.backfill_frontier = Some(new_earliest);
         diag.backfill_complete = new_earliest <= floor;
+        if new_earliest <= floor {
+            return Ok(BackfillProgress::Complete);
+        }
     }
 
-    debug!(new_earliest, floor, "History backfill advanced");
-    // The `frontier <= floor` check at the top of the next step logs completion and
-    // stops the task; reporting `Advanced` here keeps that in one place.
-    Ok(BackfillProgress::Advanced)
+    if total_committed_this_step > 0 {
+        Ok(BackfillProgress::Advanced)
+    } else {
+        Ok(BackfillProgress::Waiting)
+    }
 }
 
 #[cfg(test)]
@@ -1343,22 +1459,36 @@ mod tests {
     }
 
     #[test]
-    fn collect_contiguous_prefix_stops_at_first_incomplete_chunk_with_zero_holes() {
-        // All chunks full -> entire contiguous wave committed.
-        let full = collect_contiguous_prefix(vec![(3, vec![10, 9, 8]), (3, vec![7, 6, 5])]);
-        assert_eq!(full, vec![10, 9, 8, 7, 6, 5]);
+    fn drain_contiguous_prefix_handles_out_of_order_and_partial_retries_with_zero_holes() {
+        let mut buf: BTreeMap<BlockNumber, u64> = BTreeMap::new();
+        let mut next_hi = Some(10u64);
+        let floor = 5u64;
 
-        // Second chunk partial -> stops immediately after partial prefix; third chunk discarded.
-        let partial = collect_contiguous_prefix(vec![
-            (3, vec![10, 9, 8]),
-            (3, vec![7, 6]),
-            (3, vec![4, 3, 2]),
-        ]);
-        assert_eq!(partial, vec![10, 9, 8, 7, 6]);
+        // Out-of-order chunk arrives for 7..=5 while 10..=8 are still in flight -> zero committed!
+        for n in [7u64, 6, 5] {
+            buf.insert(n, n * 10);
+        }
+        assert!(drain_contiguous_prefix(&mut buf, &mut next_hi, floor).is_empty());
+        assert_eq!(next_hi, Some(10));
+        assert_eq!(buf.len(), 3);
 
-        // First chunk empty -> zero progress rather than creating a hole.
-        let hole_at_head =
-            collect_contiguous_prefix(vec![(3, Vec::<u64>::new()), (3, vec![7, 6, 5])]);
-        assert!(hole_at_head.is_empty());
+        // Partial chunk arrives for 10, 9 (block 8 still missing) -> commits 10, 9 only.
+        buf.insert(10, 100);
+        buf.insert(9, 90);
+        assert_eq!(
+            drain_contiguous_prefix(&mut buf, &mut next_hi, floor),
+            vec![100, 90]
+        );
+        assert_eq!(next_hi, Some(8));
+        assert_eq!(buf.len(), 3);
+
+        // Missing retry block 8 arrives -> immediately bridges into buffered 7, 6, 5 down to floor!
+        buf.insert(8, 80);
+        assert_eq!(
+            drain_contiguous_prefix(&mut buf, &mut next_hi, floor),
+            vec![80, 70, 60, 50]
+        );
+        assert_eq!(next_hi, None);
+        assert!(buf.is_empty());
     }
 }
