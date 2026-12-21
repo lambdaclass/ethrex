@@ -1,0 +1,23 @@
+Invariant: MPL-007
+Test: mempool::a_broadcast_acknowledgement_takes_off_only_the_variant_it_sent
+Profiles: tco
+Expect: MPL-007
+Mutation: A broadcast acknowledgement takes its transaction hash off the broadcast queue whichever variant the pool holds under it.
+
+diff --git a/crates/blockchain/mempool.rs b/crates/blockchain/mempool.rs
+index 1420216483..c5104b1df2 100644
+--- a/crates/blockchain/mempool.rs
++++ b/crates/blockchain/mempool.rs
+@@ -1543,10 +1543,8 @@ impl Mempool {
+     /// while the pass was sending, stays queued and is announced by the next pass.
+     pub fn remove_broadcasted_txs(&self, sent: &[(H256, H256)]) -> Result<(), StoreError> {
+         let mut inner = self.write()?;
+-        for (hash, payload_hash) in sent {
+-            if inner.holds_variant(hash, *payload_hash) {
+-                inner.broadcast_pool.remove(hash);
+-            }
++        for (hash, _payload_hash) in sent {
++            inner.broadcast_pool.remove(hash);
+         }
+         Ok(())
+     }

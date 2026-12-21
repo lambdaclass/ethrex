@@ -767,8 +767,12 @@ pub mod mempool {
     use super::{
         Address, Bytes, CHAIN_ID, H256, NativeCrypto, RICH, Transaction, U256, frame_tx, verify,
     };
-    use ethrex_blockchain::mempool::{FramePaymasterReservation, PayerKind, SignerDependency};
-    pub use ethrex_blockchain::{Blockchain, error::MempoolError, mempool::Mempool};
+    use ethrex_blockchain::mempool::{FramePaymasterReservation, PayerKind};
+    pub use ethrex_blockchain::{
+        Blockchain,
+        error::MempoolError,
+        mempool::{Mempool, SignerDependency, StorageDependency},
+    };
     use ethrex_common::types::{ChainConfig, Genesis, GenesisAccount, MempoolTransaction};
     use ethrex_storage::{EngineType, Store};
     use std::collections::BTreeMap;
@@ -788,11 +792,24 @@ pub mod mempool {
     /// harness transaction can exhaust, for admission through the public
     /// mempool.
     pub async fn hegota_blockchain(accounts: &[(Address, Bytes)]) -> Blockchain {
+        blockchain_with_hegota_at(accounts, 0).await
+    }
+
+    /// [`hegota_blockchain`] with Hegota scheduled after genesis, so its head is
+    /// before the fork.
+    pub async fn pre_hegota_blockchain(accounts: &[(Address, Bytes)]) -> Blockchain {
+        blockchain_with_hegota_at(accounts, u64::MAX).await
+    }
+
+    async fn blockchain_with_hegota_at(
+        accounts: &[(Address, Bytes)],
+        hegota_time: u64,
+    ) -> Blockchain {
         let genesis = Genesis {
             config: ChainConfig {
                 chain_id: CHAIN_ID,
                 shanghai_time: Some(0),
-                hegota_time: Some(0),
+                hegota_time: Some(hegota_time),
                 ..Default::default()
             },
             gas_limit: 100_000_000,
@@ -828,6 +845,36 @@ pub mod mempool {
             sender,
             MempoolTransaction::new(tx.clone(), sender),
             None,
+            None,
+        )
+    }
+
+    /// Pools `tx` like [`pool`], with the reservation admission records for a frame
+    /// transaction whose validation prefix recovers `signers` and is paid by the
+    /// canonical `paymaster`.
+    pub fn pool_reserved(
+        mempool: &Mempool,
+        tx: &Transaction,
+        paymaster: Address,
+        signers: &[Address],
+    ) -> Result<(), MempoolError> {
+        let sender = tx.sender(&NativeCrypto).expect("an explicit sender");
+        let reservation = FramePaymasterReservation {
+            paymaster,
+            reserved_cost: U256::one(),
+            payer_kind: PayerKind::CanonicalPaymaster,
+            paymaster_balance: U256::MAX,
+            signer_dependencies: signers
+                .iter()
+                .map(|&signer| SignerDependency { signer })
+                .collect(),
+            storage_dependencies: Vec::new(),
+        };
+        mempool.add_transaction(
+            tx.hash(&NativeCrypto),
+            sender,
+            MempoolTransaction::new(tx.clone(), sender),
+            Some(reservation),
             None,
         )
     }

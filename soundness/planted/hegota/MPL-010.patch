@@ -1,0 +1,23 @@
+Invariant: MPL-010
+Test: mempool::a_pooled_frame_transaction_is_wrapped_exactly_when_it_carries_blobs
+Profiles: tco
+Expect: MPL-010
+Mutation: A pooled frame transaction with blob versioned hashes decodes without its network wrapper.
+
+diff --git a/crates/common/types/transaction.rs b/crates/common/types/transaction.rs
+index 8f59d7f558..356b502846 100644
+--- a/crates/common/types/transaction.rs
++++ b/crates/common/types/transaction.rs
+@@ -526,12 +526,6 @@ impl RLPDecode for P2PTransaction {
+                         P2PTransaction::FrameTransactionWithBlobs(wrapped)
+                     } else {
+                         let tx = FrameTransaction::decode(tx_encoding)?;
+-                        if !tx.blob_versioned_hashes.is_empty() {
+-                            return Err(RLPDecodeError::Custom(
+-                                "a frame transaction with blobs is sent in the network wrapper"
+-                                    .to_string(),
+-                            ));
+-                        }
+                         P2PTransaction::FrameTransaction(tx)
+                     }
+                 }

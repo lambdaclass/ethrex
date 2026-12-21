@@ -1,0 +1,19 @@
+Invariant: MPL-008
+Test: mempool::revalidation_updates_and_evicts_only_the_variant_it_evaluated
+Profiles: tco
+Expect: MPL-008
+Mutation: An eviction decided for one variant removes whichever variant the pool holds under its transaction hash.
+
+diff --git a/crates/blockchain/mempool.rs b/crates/blockchain/mempool.rs
+index 1420216483..5404992404 100644
+--- a/crates/blockchain/mempool.rs
++++ b/crates/blockchain/mempool.rs
+@@ -2000,7 +2000,7 @@ impl Mempool {
+     /// transaction hash instead (see [`Self::remove_included_transactions`]).
+     pub fn remove_variant(&self, hash: &H256, payload_hash: H256) -> Result<bool, StoreError> {
+         let mut inner = self.write()?;
+-        if !inner.holds_variant(hash, payload_hash) {
++        if !inner.transaction_pool.contains_key(hash) {
+             return Ok(false);
+         }
+         inner.remove_transaction_with_lock(hash)?;

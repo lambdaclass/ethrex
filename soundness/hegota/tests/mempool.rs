@@ -1,18 +1,27 @@
 //! The public mempool: its limit on pending frame transactions per recovered
 //! address (invariant `MPL-003`) and its two hashes of a frame transaction, the
 //! transaction hash its pool and acceptance use and the payload hash peers use
-//! (`MPL-004`–`MPL-006`). It needs `ethrex-blockchain`, so it runs only with the
-//! `mempool` feature.
+//! (`MPL-004`–`MPL-010`): the broadcast queue and revalidation act on the variant
+//! they saw, admission gates on the fork first, and a pooled frame transaction
+//! travels in the network wrapper exactly when it carries blobs. It needs
+//! `ethrex-blockchain`, so it runs only with the `mempool` feature.
 
 use bytes::Bytes;
 use ethrex_common::{
     Address, H256,
-    types::{FRAME_TX_MAX_PENDING_PER_SIGNER, FrameMode, Transaction},
+    types::{
+        BYTES_PER_BLOB, BlobsBundle, FRAME_TX_MAX_PENDING_PER_SIGNER, FrameMode, FrameTransaction,
+        P2PTransaction, Transaction, WrappedFrameTransaction,
+    },
 };
 use ethrex_crypto::NativeCrypto;
+use ethrex_rlp::{decode::RLPDecode, encode::RLPEncode};
 use ethrex_soundness_hegota::{
     Signers, approve_code, claim, frame, frame_tx,
-    mempool::{Mempool, MempoolError, add_recovering, block_on, hegota_blockchain, pool},
+    mempool::{
+        Mempool, MempoolError, SignerDependency, StorageDependency, add_recovering, block_on,
+        hegota_blockchain, pool, pool_reserved, pre_hegota_blockchain,
+    },
     proof_frame, secp_key, secp_proof, sign,
 };
 
@@ -301,5 +310,192 @@ fn peers_are_served_by_payload_hash_never_by_a_shared_transaction_hash() {
             .settled_txs(&[valid_payload, other_payload, tx_hash])
             .expect("readable"),
         vec![valid_payload]
+    );
+}
+
+#[test]
+fn a_broadcast_acknowledgement_takes_off_only_the_variant_it_sent() {
+    let mempool = Mempool::new(10_000);
+    let (sent_variant, admitted) = variants();
+    let tx_hash = sent_variant.hash(&NativeCrypto);
+    let queued = |mempool: &Mempool| -> Vec<H256> {
+        mempool
+            .get_txs_for_broadcast()
+            .expect("readable")
+            .iter()
+            .map(|tx| tx.payload_hash())
+            .collect()
+    };
+    pool(&mempool, &sent_variant).expect("pooled");
+
+    // A broadcast pass snapshots the pooled variant. While it sends, that variant
+    // leaves the pool and the other, with the same transaction hash, is admitted.
+    let sent: Vec<(H256, H256)> = mempool
+        .get_txs_for_broadcast()
+        .expect("readable")
+        .iter()
+        .map(|tx| (tx.transaction().hash(&NativeCrypto), tx.payload_hash()))
+        .collect();
+    assert_eq!(sent, [(tx_hash, sent_variant.payload_hash(&NativeCrypto))]);
+    mempool.remove_transaction(&tx_hash).expect("removal");
+    pool(&mempool, &admitted).expect("pooled");
+
+    mempool.remove_broadcasted_txs(&sent).expect("acknowledged");
+    assert_eq!(
+        queued(&mempool),
+        [admitted.payload_hash(&NativeCrypto)],
+        "MPL-007 acknowledging a sent variant took another off the broadcast queue"
+    );
+    mempool
+        .remove_broadcasted_txs(&[(tx_hash, admitted.payload_hash(&NativeCrypto))])
+        .expect("acknowledged");
+    assert!(queued(&mempool).is_empty());
+}
+
+#[test]
+fn revalidation_updates_and_evicts_only_the_variant_it_evaluated() {
+    let mempool = Mempool::new(10_000);
+    let (evaluated, pooled_now) = variants();
+    let tx_hash = pooled_now.hash(&NativeCrypto);
+    let (stale, current) = (
+        evaluated.payload_hash(&NativeCrypto),
+        pooled_now.payload_hash(&NativeCrypto),
+    );
+    let (old_signer, new_signer) = (Address::repeat_byte(0x01), Address::repeat_byte(0x02));
+    let slot = StorageDependency {
+        address: SENDER,
+        slot: H256::repeat_byte(0x51),
+    };
+    // A revalidation pass evaluated one variant; the other, with dependencies of its
+    // own, has taken its transaction hash since.
+    pool_reserved(&mempool, &pooled_now, SPONSOR, &[old_signer]).expect("pooled");
+
+    assert!(
+        mempool
+            .update_frame_tx_dependencies(
+                &tx_hash,
+                stale,
+                vec![SignerDependency { signer: new_signer }],
+                vec![slot],
+            )
+            .expect("updated")
+    );
+    assert_eq!(
+        mempool
+            .frame_tx_signer_dependencies(&tx_hash)
+            .expect("readable"),
+        Some(vec![SignerDependency { signer: old_signer }]),
+        "MPL-008 a stale evaluation moved another variant's dependencies"
+    );
+    assert!(
+        !mempool.remove_variant(&tx_hash, stale).expect("readable"),
+        "MPL-008 a stale evaluation evicted another variant"
+    );
+    assert_eq!(
+        mempool.get_transaction_by_hash(tx_hash).expect("readable"),
+        Some(pooled_now)
+    );
+
+    // Evaluated for the pooled variant, both apply.
+    mempool
+        .update_frame_tx_dependencies(
+            &tx_hash,
+            current,
+            vec![SignerDependency { signer: new_signer }],
+            vec![slot],
+        )
+        .expect("updated");
+    assert_eq!(
+        mempool
+            .frame_tx_storage_dependencies(&tx_hash)
+            .expect("readable"),
+        Some(vec![slot])
+    );
+    assert!(mempool.remove_variant(&tx_hash, current).expect("removed"));
+    assert!(!mempool.contains_tx(tx_hash).expect("readable"));
+}
+
+#[test]
+fn before_hegota_a_frame_transaction_is_rejected_for_the_fork_first() {
+    block_on(async {
+        let blockchain = pre_hegota_blockchain(&[(SENDER, approve_code(3))]).await;
+        let (valid, _) = variants();
+        let Transaction::FrameTransaction(frame_tx) = &valid else {
+            unreachable!("a frame transaction")
+        };
+        // One that fails the static constraints, and one whose proof frame has no
+        // well-formed claim, so it has no transaction hash.
+        let mut statically_invalid = frame_tx.clone();
+        statically_invalid.nonce = u64::MAX;
+        let mut without_a_hash = frame_tx.clone();
+        without_a_hash.frames[0].data = Bytes::from(vec![32u8, 32]);
+        for (tx, what) in [
+            (valid.clone(), "a valid one"),
+            (
+                Transaction::FrameTransaction(statically_invalid),
+                "one failing the static constraints",
+            ),
+            (
+                Transaction::FrameTransaction(without_a_hash),
+                "one without a transaction hash",
+            ),
+        ] {
+            let result = blockchain.add_transaction_to_pool(tx).await;
+            assert!(
+                matches!(result, Err(MempoolError::FrameTxPreFork)),
+                "MPL-009 {what} was not rejected for the fork before Hegota: {result:?}"
+            );
+        }
+        assert_eq!(blockchain.mempool.status().expect("readable"), 0);
+    });
+}
+
+#[test]
+fn a_pooled_frame_transaction_is_wrapped_exactly_when_it_carries_blobs() {
+    let (valid, _) = variants();
+    let Transaction::FrameTransaction(blobless) = valid else {
+        unreachable!("a frame transaction")
+    };
+    let mut blob_hash = [0x11; 32];
+    blob_hash[0] = 0x01;
+    let with_blobs = FrameTransaction {
+        blob_versioned_hashes: vec![H256(blob_hash)],
+        ..blobless.clone()
+    };
+    let bundle = BlobsBundle {
+        blobs: vec![[0; BYTES_PER_BLOB]],
+        commitments: vec![[0; 48]],
+        proofs: vec![[0; 48]],
+        version: 0,
+    };
+    let decodes = |tx: &P2PTransaction| P2PTransaction::decode(&tx.encode_to_vec()).is_ok();
+
+    assert!(
+        !decodes(&P2PTransaction::FrameTransaction(with_blobs.clone())),
+        "MPL-010 a pooled frame transaction with blobs decoded without its network wrapper"
+    );
+    assert!(
+        !decodes(&P2PTransaction::FrameTransactionWithBlobs(
+            WrappedFrameTransaction {
+                tx: blobless.clone(),
+                wrapper_version: None,
+                blobs_bundle: bundle.clone(),
+            }
+        )),
+        "MPL-010 a pooled frame transaction without blobs decoded in the network wrapper"
+    );
+    assert!(decodes(&P2PTransaction::FrameTransaction(blobless)));
+    assert!(decodes(
+        &P2PTransaction::with_blobs_bundle(
+            Transaction::FrameTransaction(with_blobs.clone()),
+            bundle
+        )
+        .expect("a blob-carrying frame transaction wraps")
+    ));
+    // A block body holds the bare transaction, blobs and all.
+    let in_block = Transaction::FrameTransaction(with_blobs);
+    assert_eq!(
+        Transaction::decode(&in_block.encode_to_vec()).expect("a block body transaction"),
+        in_block
     );
 }

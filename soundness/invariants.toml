@@ -420,6 +420,46 @@ mutation = "planted/hegota/MPL-006.patch"
 diagnostic = "MPL-006"
 
 [[invariant]]
+id = "MPL-007"
+spec = "EIP-8141 §Networking"
+statement = "A broadcast pass acknowledges each transaction by the variant it sent: a variant with the same transaction hash admitted while it was sending stays queued for broadcast."
+package = "ethrex-soundness-hegota"
+test = "mempool::a_broadcast_acknowledgement_takes_off_only_the_variant_it_sent"
+profiles = ["tco"]
+mutation = "planted/hegota/MPL-007.patch"
+diagnostic = "MPL-007"
+
+[[invariant]]
+id = "MPL-008"
+spec = "EIP-8141 §Mempool; §Networking"
+statement = "A revalidation updates the dependencies of, and evicts, only the variant it evaluated: another variant that took the same transaction hash since is left as it is."
+package = "ethrex-soundness-hegota"
+test = "mempool::revalidation_updates_and_evicts_only_the_variant_it_evaluated"
+profiles = ["tco"]
+mutation = "planted/hegota/MPL-008.patch"
+diagnostic = "MPL-008"
+
+[[invariant]]
+id = "MPL-009"
+spec = "EIP-8141 §Acceptance Algorithm"
+statement = "Before Hegota a frame transaction is rejected for the fork, whether it is valid, fails the static constraints or has no transaction hash."
+package = "ethrex-soundness-hegota"
+test = "mempool::before_hegota_a_frame_transaction_is_rejected_for_the_fork_first"
+profiles = ["tco"]
+mutation = "planted/hegota/MPL-009.patch"
+diagnostic = "MPL-009"
+
+[[invariant]]
+id = "MPL-010"
+spec = "EIP-8141 §Networking"
+statement = "A pooled frame transaction travels in the network wrapper exactly when it has blob versioned hashes: the other pairings do not decode as pooled transactions, while a block body holds the bare transaction."
+package = "ethrex-soundness-hegota"
+test = "mempool::a_pooled_frame_transaction_is_wrapped_exactly_when_it_carries_blobs"
+profiles = ["tco"]
+mutation = "planted/hegota/MPL-010.patch"
+diagnostic = "MPL-010"
+
+[[invariant]]
 id = "REC-001"
 spec = "EIP-8151"
 statement = "ecrecover costs 2,800 at Hegota: a failed recovery pays 2,800, a cold signer 5,900 and a warm one 3,000; EIP-7702 authority recovery keeps 7,816."

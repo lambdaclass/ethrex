@@ -1,0 +1,21 @@
+Invariant: MPL-009
+Test: mempool::before_hegota_a_frame_transaction_is_rejected_for_the_fork_first
+Profiles: tco
+Expect: MPL-009
+Mutation: Regular admission checks a frame transaction's hash and static constraints before its fork.
+
+diff --git a/crates/blockchain/blockchain.rs b/crates/blockchain/blockchain.rs
+index 1b1ec1a79e..7c6585e59a 100644
+--- a/crates/blockchain/blockchain.rs
++++ b/crates/blockchain/blockchain.rs
+@@ -11365,10 +11365,6 @@ impl Blockchain {
+         transaction: &Transaction,
+         broadcast: bool,
+     ) -> Result<Option<(H256, Address)>, MempoolError> {
+-        // Only a frame transaction needs the fork, so no other pays the header read.
+-        if matches!(transaction, Transaction::FrameTransaction(_)) {
+-            check_frame_tx_fork(transaction, self.current_fork()?)?;
+-        }
+         // Blob-carrying transactions, EIP-4844 ones and EIP-8141 frame ones with blobs,
+         // should be submitted via add_blob_transaction along with their blobs bundle.
+         if transaction.is_blob_carrying() {
