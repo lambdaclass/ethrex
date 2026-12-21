@@ -374,6 +374,15 @@ mod kzg_verification_outcome_tests {
             );
         }
 
+        // The KZG library failing to allocate says nothing of the sidecar either.
+        let allocation = kzg_verification_outcome(Ok(Err(BlobsBundleError::Kzg(
+            ethrex_crypto::kzg::KzgError::CKzg(c_kzg::Error::CError(
+                c_kzg::CkzgError::C_KZG_MALLOC,
+            )),
+        ))))
+        .expect_err("not verified");
+        assert!(allocation.is_local_kzg_failure(), "{allocation:?}");
+
         let invalid =
             kzg_verification_outcome(Ok(Err(BlobsBundleError::BlobToCommitmentAndProofError)))
                 .expect_err("an invalid sidecar");

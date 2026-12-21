@@ -38,6 +38,8 @@ rustix = { version = "1.1", features = ["fs"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["full"] }
+# To build the C-KZG allocation failure the KZG verification outcome treats as local.
+c-kzg = { version = "2.1.8", default-features = false }
 ethrex-levm.workspace = true
 tempfile.workspace = true
 serde_json.workspace = true
