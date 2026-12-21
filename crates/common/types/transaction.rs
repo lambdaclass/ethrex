@@ -3620,19 +3620,19 @@ impl Frame {
     /// EIP-8141 `elide`: the frame as the signature hash preimage holds it. A proof
     /// frame becomes its elided form: `ELIDED_FLAG` is added to its flags and its
     /// `data`, still one byte string, becomes the encoded claim (both length bytes,
-    /// before message substitution) followed by `uint32be(len(proof))`. A proof
-    /// frame that already sets `ELIDED_FLAG` is left unchanged, so stripping a proof
-    /// changes neither signature hash nor the transaction hash, and so is every
-    /// other frame. Every proof frame, elided or not, must open with a well-formed
-    /// claim, as decoding requires; otherwise this fails rather than hash anything.
+    /// before message substitution) followed by `uint32be(len(proof))`. As in the
+    /// EIP's reference helper, every other frame, and a proof frame that already
+    /// sets `ELIDED_FLAG`, is returned unchanged before any claim is read, so
+    /// stripping a proof changes neither signature hash nor the transaction hash.
+    /// A proof frame to elide must open with a well-formed claim; otherwise this
+    /// fails rather than hash anything. [`FrameTransaction::signing_preimage`]
+    /// checks the claim of every proof frame, elided or not, as decoding and
+    /// static validation do.
     pub fn elide(&self) -> Result<Frame, ProofClaimError> {
-        if !self.is_proof() {
+        if !self.is_proof() || self.flags & ELIDED_FLAG != 0 {
             return Ok(self.clone());
         }
         let parts = self.proof_parts()?;
-        if self.flags & ELIDED_FLAG != 0 {
-            return Ok(self.clone());
-        }
         let proof_length = elided_proof_length(parts.proof.len())?;
         Ok(Frame {
             mode: self.mode,
@@ -4230,8 +4230,10 @@ impl FrameTransaction {
         >(&self.signing_preimage()?)))
     }
 
-    /// The bytes the signature hash is taken over, `0x06 || rlp(elided_tx)`.
+    /// The bytes the signature hash is taken over, `0x06 || rlp(elided_tx)`. Fails
+    /// when a proof frame, elided or not, does not open with a well-formed claim.
     pub fn signing_preimage(&self) -> Result<Vec<u8>, ProofClaimError> {
+        self.check_claims()?;
         let elided_frames = self
             .frames
             .iter()
@@ -9334,21 +9336,27 @@ mod tests {
             empty_proof.elide().unwrap().data,
             [parts.claim, &[0, 0, 0, 0]].concat()
         );
-        // A proof frame without a well-formed claim, elided or not, is not hashed.
-        for flags in [0, ELIDED_FLAG] {
-            let malformed = Frame {
-                flags,
-                data: Bytes::from(vec![32u8, 32]),
-                ..frame.clone()
-            };
-            assert_eq!(
-                malformed.elide(),
-                Err(ProofClaimError::Truncated {
-                    claim_length: 66,
-                    data_length: 2,
-                })
-            );
-        }
+        // A proof frame without a well-formed claim is not elided. One that already
+        // sets ELIDED_FLAG is returned before its claim is read, as the EIP's
+        // reference helper does, and the signing preimage still rejects it.
+        let truncated = ProofClaimError::Truncated {
+            claim_length: 66,
+            data_length: 2,
+        };
+        let malformed = Frame {
+            data: Bytes::from(vec![32u8, 32]),
+            ..frame.clone()
+        };
+        assert_eq!(malformed.elide(), Err(truncated));
+        let flagged_malformed = Frame {
+            flags: ELIDED_FLAG,
+            ..malformed
+        };
+        assert_eq!(flagged_malformed.elide(), Ok(flagged_malformed.clone()));
+        let mut tx = make_test_frame_tx_with_proof();
+        tx.frames[0] = flagged_malformed;
+        assert_eq!(tx.signing_preimage(), Err(truncated));
+        assert_eq!(tx.compute_tx_hash(), Err(truncated));
     }
 
     #[test]

@@ -5,16 +5,15 @@ Expect: CLM-011
 Mutation: elide elides a proof frame that is already elided again.
 
 diff --git a/crates/common/types/transaction.rs b/crates/common/types/transaction.rs
-index 974c047..eacd6e4 100644
+index 8f59d7f558..56e69b1224 100644
 --- a/crates/common/types/transaction.rs
 +++ b/crates/common/types/transaction.rs
-@@ -3613,9 +3613,6 @@ impl Frame {
+@@ -3629,7 +3629,7 @@ impl Frame {
+     /// checks the claim of every proof frame, elided or not, as decoding and
+     /// static validation do.
+     pub fn elide(&self) -> Result<Frame, ProofClaimError> {
+-        if !self.is_proof() || self.flags & ELIDED_FLAG != 0 {
++        if !self.is_proof() {
              return Ok(self.clone());
          }
          let parts = self.proof_parts()?;
--        if self.flags & ELIDED_FLAG != 0 {
--            return Ok(self.clone());
--        }
-         let proof_length = elided_proof_length(parts.proof.len())?;
-         Ok(Frame {
-             mode: self.mode,
