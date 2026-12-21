@@ -1,72 +1,52 @@
 //! EIP-8141 mempool validation-trace observer.
 //!
 //! A lightweight, opt-in observer attached to [`VM`](crate::vm::VM) that enforces
-//! the ERC-7562-style validation-trace rules during *mempool* simulation of a
-//! frame transaction's validation prefix (the verify/pay/deploy frames that must
-//! run before the transaction's payer is established). It is a **local peer
-//! policy**, never a consensus rule: it is active ONLY behind
-//! [`LEVM::simulate_frame_validation_prefix`](crate::vm::VM) (the mempool entry
-//! point) and is constructed with [`ValidationObserver::disabled`] everywhere
-//! else, so normal block execution and block building pay a single `if active`
-//! branch in the dispatch loop and nothing more (mirrors `LevmOpcodeTracer`).
+//! the public mempool's trace rules (EIP-8141 §Mempool, Validation Prefix) while
+//! the mempool simulates the sender's `VERIFY` frame, the frame of the validation
+//! prefix that approves execution and payment. It is a **local peer policy**,
+//! never a consensus rule: the mempool simulation turns it on for that frame
+//! alone, and it is constructed with [`ValidationObserver::disabled`] everywhere
+//! else, so block execution and block building pay a single `if active` branch in
+//! the dispatch loop and nothing more (mirrors `LevmOpcodeTracer`).
 //!
-//! ## Deploy-frame state writes
-//! The deploy frame may install code at the sender: the observer permits
-//! `CREATE`/`CREATE2` and `SSTORE` to the sender's own storage inside it, and
-//! bans every other state write. The EIP's rules also name a `SETDELEGATE`
-//! operation (EIP-7819) for the deploy frame, which the opcode set does not
-//! have, so there is no allowance to model for it. EIP-7851's
-//! `SETSELFDELEGATE` (`0xA7`) is banned in every prefix frame, deploy frame
-//! included, as `SELFDESTRUCT` is (see `VM::check_validation_banned_opcode`).
+//! The proof frames before the sender's `VERIFY` frame target protocol verifiers,
+//! which the mempool verifies natively before reading any state, and the expiry
+//! verifier frame runs canonical code whose only dependency is the block
+//! timestamp, so neither is traced.
 //!
-//! ## Canonical-pay-frame exemption
-//! ERC-7562 exempts the canonical paymaster's pay frame from the storage/call
-//! access restrictions (a canonical paymaster is trusted to touch shared
-//! reservation state). ethrex cannot resolve the canonical paymaster bytecode
-//! (OQ1: not pinned in the draft EIP or any reference implementation), so
-//! [`canonical_paymaster_pay_frame`](ValidationObserver::canonical_paymaster_pay_frame)
-//! is always `None` here and the exemption never fires. The field and the
-//! `current_frame_index == canonical_paymaster_pay_frame` skip are wired up so
-//! the exemption flips on for free once the canonical code hash is pinned.
+//! A `VERIFY` frame runs as a `STATICCALL`, so the static execution rules already
+//! halt every state write in it. On top of them the frame may not read storage
+//! outside the sender, read a balance or another account's code, read the chain or
+//! the block, call anything but a precompile the pure context permits, read the
+//! gas left except right before such a call, or read a completed frame's execution
+//! gas usage. See [`VM::check_validation_banned_opcode`](crate::vm::VM).
 
 use ethrex_common::{Address, H256};
 
-/// An address `ecrecover` recovered during prefix simulation (EIP-8151).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RecoveredSigner {
-    pub address: Address,
-    /// Index of the frame that recovered it.
-    pub frame_index: usize,
-}
-
-/// A validation-trace rule violation detected during prefix simulation.
+/// A validation-trace rule violation detected while simulating the sender's
+/// `VERIFY` frame.
 ///
-/// The first violation observed is recorded; the simulation harness treats any
-/// recorded violation as a failed validation (the transaction is rejected from
-/// the mempool).
+/// The first violation observed is recorded; the simulation treats any recorded
+/// violation as a failed validation (the transaction is rejected from the
+/// mempool).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FrameSimViolation {
-    /// A banned opcode was executed (carries the raw opcode byte). The banned
-    /// set is enforced in the dispatch loop; see
-    /// [`VM::run_execution`](crate::vm::VM::run_execution).
+    /// A banned opcode was executed (carries the raw opcode byte): a balance,
+    /// code, chain or block read, a call other than a `STATICCALL`, or a `GAS`
+    /// that does not immediately precede a permitted `STATICCALL`.
     BannedOpcode(u8),
-    /// A state write (`SSTORE`/`CREATE`/`CREATE2`) occurred outside the deploy
-    /// frame, or an `SSTORE` inside the deploy frame targeted storage other than
-    /// the sender's own account.
-    StateWriteOutsideDeploy,
     /// An `SLOAD` read storage of an account other than the sender.
-    StorageReadNonSender,
-    /// A `CALL`/`CALLCODE`/`DELEGATECALL`/`STATICCALL`/`EXTCODE*` referenced a
-    /// target that does not exist (no code, no balance, no nonce, not a
-    /// precompile) or that is EIP-7702-delegated; carries the offending target.
-    CallToNonexistentOrDelegated(Address),
-    /// A deploy frame finished without leaving non-empty code installed at the
-    /// sender's address.
-    DeployInstalledNoCode,
+    StorageReadOutsideSender,
+    /// A `STATICCALL` to an account other than a precompile the pure context
+    /// permits; carries the callee.
+    StaticCallOutsidePureContext(Address),
+    /// `FRAMEPARAM` read `FRAMEPARAM_EXECUTION_GAS_USED` of a frame.
+    ExecutionGasUsedRead,
 }
 
 /// EIP-8141 validation-trace observer. Inert (`active == false`) in every VM
-/// construction except mempool prefix simulation.
+/// construction and frame except the sender's `VERIFY` frame in mempool
+/// simulation.
 ///
 /// The dispatch-loop and handler hooks read this only behind
 /// `if self.validation_observer.active`, so an inactive observer has zero
@@ -76,52 +56,16 @@ pub enum FrameSimViolation {
 pub struct ValidationObserver {
     /// Whether this observer is active. `false` disables every hook.
     pub active: bool,
-    /// The frame transaction's sender. SLOAD/SSTORE are restricted to this
-    /// address; CALL/EXTCODE targets equal to this address are exempt.
+    /// The frame transaction's sender, the only account whose storage the frame
+    /// may read.
     pub sender: Address,
-    /// Index (into `FrameTransaction.frames`) of the deploy frame, if the
-    /// prefix has one. `SSTORE`/`CREATE`/`CREATE2` are allowed only while this
-    /// frame is executing.
-    pub deploy_frame_index: Option<usize>,
-    /// Index of the currently executing prefix frame. Set by the harness before
-    /// each frame runs.
-    pub current_frame_index: usize,
-    /// Execution mode of the currently executing prefix frame (raw `mode` byte:
-    /// 0 = DEFAULT, 1 = VERIFY, 2 = SENDER). Set by the harness before each
-    /// frame runs.
-    pub current_frame_mode: u8,
-    /// `EXPIRY_VERIFIER`. `TIMESTAMP` is permitted only when
-    /// `current_call_frame.code_address` equals this value, which allows TIMESTAMP
-    /// inside a nested call *into* the verifier while correctly banning it in any
-    /// callee of an expiry frame that routes execution elsewhere (an under-reject the
-    /// per-top-frame boolean could not prevent). Matching the address is matching the
-    /// canonical code: the address belongs to a keyless deployment transaction, so
-    /// that code is the only code it can ever hold.
-    pub expiry_verifier: Address,
-    /// Index of the canonical paymaster's pay frame, if any. Always `None`
-    /// (OQ1, see module docs); the access-restriction skip is wired for the
-    /// future canonical-paymaster case.
-    pub canonical_paymaster_pay_frame: Option<usize>,
-    /// The opcode byte executed on the previous dispatch-loop iteration. Used to
-    /// enforce the `GAS` sequential rule (`GAS` is allowed only immediately
-    /// before a `*CALL`). Reset each iteration.
+    /// The opcode byte executed on the previous dispatch-loop iteration, or 0.
+    /// Used to enforce that `GAS` immediately precedes a permitted `STATICCALL`.
     pub last_opcode: u8,
-    /// Sender storage slots touched (read or written) during the prefix. Recorded
-    /// for the admission-time revalidation affected-set (Phase 3).
+    /// Sender storage slots the frame read, each listed once in the order first
+    /// read, the slots of a keyed sender's key among them: the transaction's
+    /// storage dependencies.
     pub touched_sender_slots: Vec<H256>,
-    /// Set while the default code reads the key of a keyed account from its
-    /// storage (EIP-8141 `account_key`). Those reads are protocol-defined, so a
-    /// keyed payer's key slots are allowed and recorded in `key_slots` rather
-    /// than reported as a read of storage other than the sender's.
-    pub native_key_read: bool,
-    /// The key slots of keyed accounts other than the sender that the default
-    /// code read: the transaction depends on them as it depends on the sender's
-    /// slots.
-    pub key_slots: Vec<(Address, H256)>,
-    /// The addresses `ecrecover` recovered and checked the code of (EIP-8151),
-    /// other than the sender, each with the index of the frame that recovered it.
-    /// The pool limits how many pending transactions depend on one such address.
-    pub recovered_signers: Vec<RecoveredSigner>,
     /// First violation observed, if any.
     pub violation: Option<FrameSimViolation>,
 }
@@ -133,57 +77,19 @@ impl ValidationObserver {
         Self {
             active: false,
             sender: Address::zero(),
-            deploy_frame_index: None,
-            current_frame_index: 0,
-            current_frame_mode: 0,
-            expiry_verifier: Address::zero(),
-            canonical_paymaster_pay_frame: None,
             last_opcode: 0,
             touched_sender_slots: Vec::new(),
-            native_key_read: false,
-            key_slots: Vec::new(),
-            recovered_signers: Vec::new(),
             violation: None,
         }
     }
 
-    /// Returns an active observer for simulating the validation prefix of a
-    /// frame transaction sent by `sender`, whose deploy frame (if any) is at
-    /// `deploy_frame_index`.
-    pub fn new(
-        sender: Address,
-        deploy_frame_index: Option<usize>,
-        expiry_verifier: Address,
-    ) -> Self {
+    /// Returns an observer for simulating the validation prefix of a frame
+    /// transaction sent by `sender`, inactive until the simulation reaches the
+    /// sender's `VERIFY` frame.
+    pub fn new(sender: Address) -> Self {
         Self {
-            active: true,
             sender,
-            deploy_frame_index,
-            current_frame_index: 0,
-            current_frame_mode: 0,
-            expiry_verifier,
-            canonical_paymaster_pay_frame: None,
-            last_opcode: 0,
-            touched_sender_slots: Vec::new(),
-            native_key_read: false,
-            key_slots: Vec::new(),
-            recovered_signers: Vec::new(),
-            violation: None,
-        }
-    }
-
-    /// Records an address `ecrecover` recovered in the current frame, unless it
-    /// is the sender, whose code the transaction already depends on.
-    pub fn record_recovered_signer(&mut self, address: Address) {
-        if address == self.sender {
-            return;
-        }
-        let signer = RecoveredSigner {
-            address,
-            frame_index: self.current_frame_index,
-        };
-        if !self.recovered_signers.contains(&signer) {
-            self.recovered_signers.push(signer);
+            ..Self::disabled()
         }
     }
 
@@ -195,33 +101,13 @@ impl ValidationObserver {
         }
     }
 
-    /// Whether the currently executing frame is the canonical paymaster pay
-    /// frame (always `false` while `canonical_paymaster_pay_frame` is `None`).
-    pub fn in_canonical_pay_frame(&self) -> bool {
-        self.canonical_paymaster_pay_frame == Some(self.current_frame_index)
-    }
-
-    /// EIP-8141 validation-trace `SLOAD` check (mempool simulation only).
-    ///
-    /// `SLOAD` is restricted to the transaction sender's own storage unless the
-    /// executing frame is the canonical paymaster pay frame.
+    /// EIP-8141 validation-trace `SLOAD` check (mempool simulation only): storage
+    /// of the sender only, each slot recorded as a dependency.
     pub(crate) fn check_sload(&mut self, address: Address, slot: H256) {
-        if self.in_canonical_pay_frame() {
-            return;
-        }
-        if address == self.sender {
+        if address != self.sender {
+            self.record_violation(FrameSimViolation::StorageReadOutsideSender);
+        } else if !self.touched_sender_slots.contains(&slot) {
             self.touched_sender_slots.push(slot);
-        } else if self.native_key_read {
-            if !self.key_slots.contains(&(address, slot)) {
-                self.key_slots.push((address, slot));
-            }
-        } else {
-            self.record_violation(FrameSimViolation::StorageReadNonSender);
         }
-    }
-
-    /// Whether the currently executing frame is the deploy frame.
-    pub fn in_deploy_frame(&self) -> bool {
-        self.deploy_frame_index == Some(self.current_frame_index)
     }
 }

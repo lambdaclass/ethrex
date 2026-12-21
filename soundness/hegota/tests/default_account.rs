@@ -3,10 +3,7 @@
 //! vouch operations (invariants `KEY-*`, `VCH-003`).
 
 use bytes::Bytes;
-use ethrex_common::{
-    Address, H256, U256,
-    types::{FrameMode, key_storage_words},
-};
+use ethrex_common::{Address, H256, U256, types::key_storage_words};
 use ethrex_levm::errors::{TxValidationError, VMError};
 use ethrex_soundness_hegota::*;
 
@@ -676,63 +673,54 @@ fn set_delegate_rejects_default_account() {
 }
 
 const SENDER: Address = Address::repeat_byte(0x5E);
-/// A sponsor paying from its default code.
-const SPONSOR: Address = Address::repeat_byte(0x5B);
 
 #[test]
-fn keyed_sponsor_key_reads_are_tracked_dependencies() {
-    // A sponsor whose default code reads its key from storage: the mempool admits
-    // those reads, though storage other than the sender's is off limits, and
-    // records every key slot as a dependency of the transaction.
-    for (length, words) in [(40usize, 2u64), (64, 3)] {
-        let key = vec![0x5Au8; length];
-        let tx = frame_tx(
-            SENDER,
-            vec![
-                accepted_claim(&key),
-                verify(None, 2),
-                frame(
-                    FrameMode::Verify,
-                    1,
-                    Some(SPONSOR),
-                    Bytes::new(),
-                    100_000,
-                    500_000,
-                ),
-            ],
-        );
-        let seed = [
-            (SENDER, Seed::with_code(approve_code(2))),
-            (SPONSOR, keyed(ACCEPTING_VERIFIER, &key)),
-            accepting_verifier(),
-        ];
-        let mut db = state(&seed);
-        let simulation = simulate_prefix(&mut db, &tx);
-        assert_eq!(
-            simulation.violation, None,
-            "MPL-002 a keyed sponsor's key read was refused"
-        );
-        let result = simulation.result.expect("the simulation runs");
-        assert!(
-            !result.any_revert && result.payer_address == Some(SPONSOR),
-            "MPL-002 the keyed sponsor did not pay"
-        );
-        let expected: Vec<(Address, H256)> = (0..words).map(|i| (SPONSOR, key_slot(i))).collect();
-        assert_eq!(
-            simulation.key_slots, expected,
-            "MPL-002 the sponsor's key slots are the transaction's dependencies"
-        );
-        // Once the sponsor rotates its key, the same prefix fails.
-        let rotated = [
-            (SENDER, Seed::with_code(approve_code(2))),
-            (SPONSOR, keyed(ACCEPTING_VERIFIER, &[0x6Bu8; 40])),
-            accepting_verifier(),
-        ];
-        let mut db = state(&rotated);
-        let simulation = simulate_prefix(&mut db, &tx);
-        assert!(
-            simulation.result.expect("the simulation runs").any_revert,
-            "MPL-002 a rotated key still verified"
-        );
-    }
+fn keyed_sender_key_reads_are_tracked_dependencies() {
+    // The default code of a keyed sender's VERIFY frame reads the sender's key from
+    // its key slots: the public mempool admits those reads of the sender's own
+    // storage and records every key slot as a dependency of the transaction. Once
+    // the key is rotated, the same prefix fails.
+    let (secret, signer) = secp_key(0x4B);
+    let mut tx = frame_tx(SENDER, vec![secp_proof(signer), self_verify()]);
+    sign(
+        &mut tx,
+        &Signers {
+            secp: vec![secret],
+            lean: vec![],
+        },
+    );
+    let key = H256::from(signer);
+    let mut db = state(&[(SENDER, keyed(FRAME_TX_SECP256K1_VERIFIER, key.as_bytes()))]);
+    let simulation = simulate_prefix(&mut db, &tx);
+    assert_eq!(
+        simulation.violation, None,
+        "MPL-002 a keyed sender's key read was refused"
+    );
+    let result = simulation.result.expect("the simulation runs");
+    assert!(
+        result.failed_frame.is_none() && result.payer_address == Some(SENDER),
+        "MPL-002 the keyed sender did not pay"
+    );
+    let words = key_words(FRAME_TX_SECP256K1_VERIFIER, key.as_bytes());
+    let expected: Vec<H256> = words.iter().map(|(slot, _)| *slot).collect();
+    assert_eq!(expected.len(), 2);
+    assert_eq!(
+        simulation.sender_slots, expected,
+        "MPL-002 the sender's key slots are the transaction's dependencies"
+    );
+
+    // Once the sender rotates its key, the same prefix fails at its VERIFY frame.
+    let (_, other) = secp_key(0x4C);
+    let mut db = state(&[(
+        SENDER,
+        keyed(FRAME_TX_SECP256K1_VERIFIER, H256::from(other).as_bytes()),
+    )]);
+    assert_eq!(
+        simulate_prefix(&mut db, &tx)
+            .result
+            .expect("the simulation runs")
+            .failed_frame,
+        Some(1),
+        "MPL-002 a rotated key still verified"
+    );
 }

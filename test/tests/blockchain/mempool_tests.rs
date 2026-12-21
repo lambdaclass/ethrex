@@ -7,10 +7,7 @@ use ethrex_blockchain::constants::{
     TX_DATA_NON_ZERO_GAS_EIP2028, TX_DATA_ZERO_GAS_COST, TX_GAS_COST, TX_INIT_CODE_WORD_GAS_COST,
 };
 use ethrex_blockchain::error::MempoolError;
-use ethrex_blockchain::mempool::{
-    FramePaymasterReservation, Mempool, PayerKind, is_canonical_paymaster,
-    transaction_intrinsic_gas,
-};
+use ethrex_blockchain::mempool::{Mempool, StorageDependency, transaction_intrinsic_gas};
 use ethrex_blockchain::{
     Blockchain, BlockchainOptions, DEFAULT_BLOB_PRICE_BUMP_PERCENT, DEFAULT_PRICE_BUMP_PERCENT,
 };
@@ -981,83 +978,50 @@ async fn mempool_accepts_small_frame_tx() {
 }
 
 #[test]
-fn frame_tx_reservation_maps_clear_after_add_and_remove() {
-    // EIP-8141 task 3.2: a frame tx's reservation must be fully accounted on
-    // insert across ALL four tracking maps, and the single removal path must
-    // clean every one of them (no leak, no double-decrement). Drive the
-    // `Mempool` directly so we can assert the map sizes before and after.
+fn frame_tx_tracking_maps_clear_after_add_and_remove() {
+    // A pending frame tx is recorded under its sender and with the sender slots
+    // its validation prefix read, and the single removal path must clean every
+    // tracking map. Drive the `Mempool` directly so we can assert the map sizes
+    // before and after.
     let mempool = Mempool::new(MEMPOOL_MAX_SIZE_TEST);
     let frame_tx = minimal_valid_frame_tx();
     let sender = frame_tx.sender;
-    let paymaster = sender; // self-funded self_verify: payer == sender (OQ2)
     let tx = Transaction::FrameTransaction(frame_tx);
     let hash = tx.hash(&NativeCrypto);
+    let dependency = StorageDependency {
+        address: sender,
+        slot: H256::repeat_byte(0x51),
+    };
 
-    // Every map starts empty.
     assert_eq!(
         mempool.frame_tracking_map_sizes().unwrap(),
-        (0, 0, 0, 0),
+        (0, 0, 0),
         "frame tracking maps must start empty"
     );
 
-    let reservation = FramePaymasterReservation {
-        paymaster,
-        reserved_cost: U256::from(1_000u64),
-        payer_kind: PayerKind::CustomPaymaster,
-        paymaster_balance: U256::from(1_000_000u64),
-        signer_dependencies: Vec::new(),
-        storage_dependencies: Vec::new(),
-    };
     mempool
         .add_transaction(
             hash,
             sender,
             MempoolTransaction::new(tx, sender),
-            Some(reservation),
+            Some(vec![dependency]),
             None,
         )
-        .expect("add frame tx with reservation");
-
-    // After insert all four maps carry exactly one entry.
+        .expect("add frame tx with its dependencies");
     assert_eq!(
         mempool.frame_tracking_map_sizes().unwrap(),
-        (1, 1, 1, 1),
-        "all four frame tracking maps must record the pending frame tx"
+        (1, 1, 1),
+        "every frame tracking map must record the pending frame tx"
     );
-    assert_eq!(
-        mempool.reserved_pending_cost(paymaster).unwrap(),
-        U256::from(1_000u64)
-    );
-    assert_eq!(
-        mempool.noncanonical_paymaster_pending(paymaster).unwrap(),
-        1
-    );
+    assert_eq!(mempool.frame_txs_reading(dependency).unwrap(), [hash]);
 
-    // Removal through the single removal path cleans every map.
     mempool.remove_transaction(&hash).expect("remove frame tx");
     assert_eq!(
         mempool.frame_tracking_map_sizes().unwrap(),
-        (0, 0, 0, 0),
-        "all four frame tracking maps must return to empty after removal"
+        (0, 0, 0),
+        "every frame tracking map must return to empty after removal"
     );
-    assert_eq!(
-        mempool.reserved_pending_cost(paymaster).unwrap(),
-        U256::zero()
-    );
-    assert_eq!(
-        mempool.noncanonical_paymaster_pending(paymaster).unwrap(),
-        0
-    );
-}
-
-#[test]
-fn is_canonical_paymaster_is_false_for_all_codes_oq1_interim() {
-    // OQ1 interim: no canonical paymaster bytecode is pinned, so every paymaster
-    // is treated as non-canonical. This guards the documented interim until the
-    // canonical code hash is resolved upstream.
-    assert!(!is_canonical_paymaster(&[]));
-    assert!(!is_canonical_paymaster(&[0x60, 0x00]));
-    assert!(!is_canonical_paymaster(&[0xAA; 64]));
+    assert_eq!(mempool.frame_txs_reading(dependency).unwrap(), []);
 }
 
 #[tokio::test]
@@ -1205,10 +1169,10 @@ async fn mempool_rejects_frame_tx_exceeding_max_verify_gas() {
     let store = setup_hegota_store().await;
     let blockchain = Blockchain::default_with_store(store);
 
-    // EIP-8141 §Mempool rule #6: the proof frames count against MAX_VERIFY_GAS
+    // EIP-8141 §Mempool: the proof frames count against MAX_VERIFY_GAS
     // (100_000) through their execution limits. Two that declare 60,000 each
-    // exceed it, so the tx must be rejected at admission BEFORE any proof is
-    // verified. The proofs need not be valid: the cap rejects first.
+    // exceed it, so the structural rules reject the tx at admission BEFORE any
+    // proof is verified. The proofs need not be valid: the cap rejects first.
     let mut frame_tx = minimal_valid_frame_tx();
     for _ in 0..2 {
         let mut proof = secp256k1_proof_frame(Address::from_low_u64_be(0xABCD), [0u8; 65]);
@@ -1221,7 +1185,7 @@ async fn mempool_rejects_frame_tx_exceeding_max_verify_gas() {
     let validation = blockchain.validate_transaction(&tx, tx.sender(&NativeCrypto).unwrap());
     assert!(matches!(
         validation.await,
-        Err(MempoolError::FrameTxVerifyGasExceeded)
+        Err(MempoolError::FrameTxVerifyGasBudgetExceeded)
     ));
 }
 
@@ -2060,8 +2024,8 @@ fn blob_eviction_offset_is_per_sender_not_cross_sender() {
 // ---------------------------------------------------------------------------
 
 /// Like `setup_hegota_store` but the sender has a generous balance so it can
-/// cover a frame tx with positive fees. Any frame tx whose `max_cost` is at
-/// most 1 ETH (10^18 wei) will pass the paymaster availability check.
+/// cover a frame tx with positive fees. Any frame tx whose `max_fee` is at
+/// most 1 ETH (10^18 wei) will pass the sender's balance check.
 async fn setup_hegota_store_funded() -> Store {
     let genesis = Genesis {
         config: ChainConfig {
@@ -2136,113 +2100,30 @@ async fn mempool_admits_funded_sponsored_frame_tx() {
 }
 
 #[tokio::test]
-async fn mempool_rejects_underfunded_paymaster() {
-    // The post-simulation availability check (`available < max_cost`, where
-    // `available = paymaster_balance - reserved_pending_cost`) must reject a
-    // frame tx with FrameTxPaymasterUnderfunded.
-    //
-    // Note: since APPROVE collects the tx's `max_cost` during the
-    // validation-prefix simulation, a payer that cannot cover it reverts
-    // *inside* the simulation (FrameTxValidationFailed), never reaching this
-    // check. The availability check is therefore only reachable when the payer
-    // covers a single tx but PRIOR pending reservations for the same paymaster
-    // leave less than its reservation available. A reservation is the tx's
-    // `max_fee`, which bounds `max_cost` at any base fees. We reproduce that by
-    // seeding the paymaster with exactly one `max_fee` (so simulation passes),
-    // then phantom-injecting a pending reservation of `max_fee` against it.
-    //
-    // Setup mirrors mempool_enforces_noncanonical_paymaster_limit; the underfunded
-    // check (`available < max_cost`) is evaluated before the non-canonical
-    // pending-slot limit, so it is the error that fires here.
-    let max_fee_per_gas = 2_000_000_000u64;
-    let max_priority_fee_per_gas = 1_000_000_000u64;
-    let frame_tx = funded_frame_tx(max_fee_per_gas, max_priority_fee_per_gas);
-    let max_cost = frame_tx.max_fee;
+async fn mempool_rejects_a_frame_tx_whose_sender_cannot_cover_its_max_fee() {
+    // EIP-8141 §Validation Prefix: the sender pays, so its balance must cover the
+    // transaction's `max_fee`, which bounds what APPROVE can collect at any base
+    // fees. One wei short is rejected before the prefix is simulated, with an
+    // error that is no grounds to disconnect a peer; exactly `max_fee` is admitted.
+    let frame_tx = funded_frame_tx(2_000_000_000, 1_000_000_000);
+    let max_fee = frame_tx.max_fee;
+    let tx = Transaction::FrameTransaction(frame_tx);
 
-    let paymaster = Address::from_low_u64_be(FRAME_TX_SELF_SENDER);
-    let genesis = Genesis {
-        config: ChainConfig {
-            chain_id: 0,
-            shanghai_time: Some(0),
-            hegota_time: Some(0),
-            ..Default::default()
-        },
-        gas_limit: 100_000_000,
-        alloc: [(
-            paymaster,
-            GenesisAccount {
-                code: approve_code(APPROVE_EXECUTION_AND_PAYMENT),
-                storage: BTreeMap::new(),
-                // Exactly one tx's max cost: simulation's APPROVE (which deducts
-                // max_cost) passes, but any prior reservation makes availability
-                // fall below max_cost.
-                balance: max_cost,
-                nonce: 0,
-            },
-        )]
-        .into_iter()
-        .collect(),
-        ..Default::default()
-    };
-    let mut store =
-        Store::new("hegota-underfunded-test", EngineType::InMemory).expect("Storage setup");
-    store
-        .add_initial_state(genesis)
-        .await
-        .expect("add genesis state");
-    let blockchain = Blockchain::default_with_store(store);
-
-    // Phantom-inject a pending reservation of max_cost against the paymaster from a
-    // DIFFERENT sender (no nonce / sender-pending collision with the real tx). This
-    // drives reserved_pending_cost(paymaster) to max_cost so the real tx sees zero
-    // available balance.
-    let phantom_sender = Address::from_low_u64_be(0xDEAD_BEEF);
-    let phantom_frame_tx = FrameTransaction {
-        chain_id: 0,
-        nonce_keys: vec![],
-        nonce: 99,
-        sender: phantom_sender,
-        frames: vec![Frame {
-            mode: FrameMode::Verify as u8,
-            flags: APPROVE_EXECUTION_AND_PAYMENT,
-            target: Some(phantom_sender),
-            gas_limit: 1_000,
-            state_gas_limit: FRAME_TX_MAX_VERIFY_STATE_GAS,
-            value: U256::zero(),
-            data: Bytes::new(),
-        }],
-        max_fee: U256::zero(),
-        max_priority_fee_per_gas: U256::zero(),
-        blob_versioned_hashes: vec![],
-        ..Default::default()
-    };
-    let phantom_tx = Transaction::FrameTransaction(phantom_frame_tx);
-    let phantom_hash = phantom_tx.hash(&NativeCrypto);
-    blockchain
-        .mempool
-        .add_transaction(
-            phantom_hash,
-            phantom_sender,
-            MempoolTransaction::new(phantom_tx, phantom_sender),
-            Some(FramePaymasterReservation {
-                paymaster,
-                reserved_cost: max_cost,
-                payer_kind: PayerKind::CustomPaymaster,
-                paymaster_balance: max_cost,
-                signer_dependencies: Vec::new(),
-                storage_dependencies: Vec::new(),
-            }),
-            None,
-        )
-        .expect("phantom reservation must be directly inserted");
-
-    let real_tx = Transaction::FrameTransaction(frame_tx);
-    let result = blockchain.add_transaction_to_pool(real_tx).await;
+    let blockchain =
+        Blockchain::default_with_store(setup_hegota_store_with_balance(max_fee - 1).await);
+    let result = blockchain.add_transaction_to_pool(tx.clone()).await;
     assert!(
-        matches!(result, Err(MempoolError::FrameTxPaymasterUnderfunded)),
-        "payer covering one max_cost but with prior reservations exhausting its \
-         balance must yield FrameTxPaymasterUnderfunded; got {result:?}"
+        matches!(&result, Err(MempoolError::NotEnoughBalance)),
+        "a sender one wei short of max_fee must be rejected; got {result:?}"
     );
+    assert!(!result.unwrap_err().proves_frame_tx_invalid());
+    assert_eq!(blockchain.mempool.status().unwrap(), 0);
+
+    let blockchain = Blockchain::default_with_store(setup_hegota_store_with_balance(max_fee).await);
+    blockchain
+        .add_transaction_to_pool(tx)
+        .await
+        .expect("a sender whose balance is exactly max_fee is admitted");
 }
 
 /// A frame transaction of `sender`, whose code approves execution, that the
@@ -2298,181 +2179,25 @@ fn sponsored_by_default_account(
 }
 
 #[tokio::test]
-async fn mempool_admits_frame_txs_sharing_a_default_account_sponsor() {
-    // A sponsor without code approves payment through the default code. It is
-    // not a paymaster, so the one-pending-transaction limit of a non-canonical
-    // paymaster does not apply: two transactions of different senders that it
-    // sponsors are both admitted. Its balance still bounds them: a third, which
-    // the balance left after the first two reservations cannot cover, is not.
+async fn mempool_rejects_a_frame_tx_a_sponsor_pays_for() {
+    // EIP-8141 §Mempool: the public mempool admits only a sender that approves
+    // execution and payment in one VERIFY frame. A sponsor paying through the
+    // default code, behind a proof of its key that holds, is valid in a block but
+    // outside the structural rules, which reject it before any proof is verified
+    // or any state read, with an error that is no grounds to disconnect a peer.
     use k256::ecdsa::SigningKey;
     let sponsor_key = SigningKey::from_bytes(&[0x5B; 32].into()).unwrap();
-    let senders = [0x5E01u64, 0x5E02, 0x5E03].map(Address::from_low_u64_be);
-    let txs = senders.map(|sender| sponsored_by_default_account(sender, &sponsor_key));
-    let max_fee = txs[0].max_fee;
-    assert!(txs.iter().all(|tx| tx.max_fee == max_fee));
-    let sponsor = {
-        let uncompressed = sponsor_key.verifying_key().to_encoded_point(false);
-        Address::from_slice(
-            &ethrex_crypto::keccak::keccak_hash(&uncompressed.as_bytes()[1..])[12..],
-        )
-    };
+    let sender = Address::from_low_u64_be(FRAME_TX_SELF_SENDER);
+    let tx = Transaction::FrameTransaction(sponsored_by_default_account(sender, &sponsor_key));
+    let blockchain = Blockchain::default_with_store(setup_hegota_store_funded().await);
 
-    let mut alloc: BTreeMap<Address, GenesisAccount> = senders
-        .iter()
-        .map(|sender| {
-            (
-                *sender,
-                GenesisAccount {
-                    code: approve_code(APPROVE_EXECUTION),
-                    storage: BTreeMap::new(),
-                    balance: U256::zero(),
-                    nonce: 0,
-                },
-            )
-        })
-        .collect();
-    alloc.insert(
-        sponsor,
-        GenesisAccount {
-            code: Bytes::new(),
-            storage: BTreeMap::new(),
-            // Exactly two reservations.
-            balance: max_fee * 2,
-            nonce: 0,
-        },
-    );
-    let genesis = Genesis {
-        config: ChainConfig {
-            chain_id: 0,
-            shanghai_time: Some(0),
-            hegota_time: Some(0),
-            ..Default::default()
-        },
-        gas_limit: 100_000_000,
-        alloc: alloc.into_iter().collect(),
-        ..Default::default()
-    };
-    let mut store = Store::new("hegota-default-sponsor", EngineType::InMemory).unwrap();
-    store.add_initial_state(genesis).await.unwrap();
-    let blockchain = Blockchain::default_with_store(store);
-
-    let [first, second, third] = txs.map(Transaction::FrameTransaction);
-    blockchain
-        .add_transaction_to_pool(first)
-        .await
-        .expect("the first sponsored transaction is admitted");
-    blockchain
-        .add_transaction_to_pool(second)
-        .await
-        .expect("a default-account sponsor has no one-pending-transaction limit");
-    assert_eq!(
-        blockchain
-            .mempool
-            .noncanonical_paymaster_pending(sponsor)
-            .unwrap(),
-        0,
-        "a default account is not counted as a non-canonical paymaster"
-    );
-    assert_eq!(
-        blockchain.mempool.reserved_pending_cost(sponsor).unwrap(),
-        max_fee * 2
-    );
-    let third = blockchain.add_transaction_to_pool(third).await;
+    let result = blockchain.add_transaction_to_pool(tx).await;
     assert!(
-        matches!(third, Err(MempoolError::FrameTxPaymasterUnderfunded)),
-        "the sponsor's balance bounds what it sponsors; got {third:?}"
+        matches!(&result, Err(MempoolError::FrameTxInvalidPrefixStructure(_))),
+        "a sponsored frame tx must be outside the public mempool; got {result:?}"
     );
-}
-
-#[tokio::test]
-async fn mempool_enforces_noncanonical_paymaster_limit() {
-    // EIP-8141 OQ1: all paymasters are non-canonical; the per-paymaster pending
-    // limit is MAX_PENDING_TXS_USING_NON_CANONICAL_PAYMASTER = 1.
-    //
-    // In the current implementation `validate_prefix_structure` requires all
-    // VERIFY frames to target `tx.sender`, which means every sender is their own
-    // paymaster (there is no shape where an external paymaster address is shared
-    // between two senders). `FrameTxNonCanonicalPaymasterLimit` is therefore
-    // exercised by pre-filling the paymaster's non-canonical slot via a direct
-    // `Mempool::add_transaction` call (bypassing simulation), then submitting a
-    // real frame tx from the SAME sender via `add_transaction_to_pool`.
-    //
-    // Steps:
-    // 1. Directly insert a frame tx from a PHANTOM sender into the mempool,
-    //    carrying a `FramePaymasterReservation` that names FRAME_TX_SELF_SENDER
-    //    as the paymaster. This increments `noncanonical_paymaster_pending[sender]`
-    //    to 1 without going through validation.
-    // 2. Call `add_transaction_to_pool` for a real frame tx from
-    //    FRAME_TX_SELF_SENDER (valid simulation, funded sender, paymaster == self).
-    //    The unlocked pre-filter in `validate_transaction` sees
-    //    `noncanonical_paymaster_pending[sender] == 1 >= 1` and rejects with
-    //    `FrameTxNonCanonicalPaymasterLimit`.
-    let funded_balance = U256::from(10u64).pow(U256::from(18u64));
-    let store = setup_hegota_store_funded().await;
-    let blockchain = Blockchain::default_with_store(store);
-
-    let paymaster = Address::from_low_u64_be(FRAME_TX_SELF_SENDER);
-
-    // Build a phantom frame tx (nonce=99, different sender so no nonce conflict)
-    // and inject it directly to consume the paymaster's non-canonical slot.
-    let phantom_sender = Address::from_low_u64_be(0xDEAD_BEEF);
-    let phantom_frame_tx = FrameTransaction {
-        chain_id: 0,
-        nonce_keys: vec![],
-        nonce: 99,
-        sender: phantom_sender,
-        frames: vec![Frame {
-            mode: FrameMode::Verify as u8,
-            flags: APPROVE_EXECUTION_AND_PAYMENT,
-            target: Some(phantom_sender),
-            gas_limit: 1_000,
-            state_gas_limit: FRAME_TX_MAX_VERIFY_STATE_GAS,
-            value: U256::zero(),
-            data: Bytes::new(),
-        }],
-        max_fee: U256::zero(),
-        max_priority_fee_per_gas: U256::zero(),
-        blob_versioned_hashes: vec![],
-        ..Default::default()
-    };
-    let phantom_tx = Transaction::FrameTransaction(phantom_frame_tx);
-    let phantom_hash = phantom_tx.hash(&NativeCrypto);
-    blockchain
-        .mempool
-        .add_transaction(
-            phantom_hash,
-            phantom_sender,
-            MempoolTransaction::new(phantom_tx, phantom_sender),
-            Some(FramePaymasterReservation {
-                paymaster, // names FRAME_TX_SELF_SENDER as paymaster
-                reserved_cost: U256::from(1u64),
-                payer_kind: PayerKind::CustomPaymaster,
-                paymaster_balance: funded_balance,
-                signer_dependencies: Vec::new(),
-                storage_dependencies: Vec::new(),
-            }),
-            None,
-        )
-        .expect("phantom frame tx must be directly inserted to fill paymaster slot");
-
-    // Verify the non-canonical slot is consumed.
-    assert_eq!(
-        blockchain
-            .mempool
-            .noncanonical_paymaster_pending(paymaster)
-            .unwrap(),
-        1,
-        "paymaster slot must be filled after phantom insertion"
-    );
-
-    // A real frame tx from FRAME_TX_SELF_SENDER (paymaster == self) must now
-    // be rejected because the noncanonical slot is saturated.
-    let real_tx = Transaction::FrameTransaction(funded_frame_tx(1_000_000_000, 1_000_000_000));
-    let result = blockchain.add_transaction_to_pool(real_tx).await;
-    assert!(
-        matches!(result, Err(MempoolError::FrameTxNonCanonicalPaymasterLimit)),
-        "frame tx must be rejected when non-canonical paymaster slot is full; got {result:?}"
-    );
+    assert!(!result.unwrap_err().proves_frame_tx_invalid());
+    assert_eq!(blockchain.mempool.status().unwrap(), 0);
 }
 
 #[tokio::test]
@@ -2673,12 +2398,11 @@ async fn setup_hegota_store_with_balance(balance: U256) -> Store {
 }
 
 #[tokio::test]
-async fn mempool_fee_bump_not_blocked_by_own_stale_reservation() {
-    // Regression: the unlocked availability pre-filter must not count the old
-    // tx's still-live reservation against its own same-nonce fee-bump. Balance
-    // funds the bumped tx alone but not the old and new reservations together;
-    // the bump must still be admitted because the locked re-check releases the
-    // old reservation before re-validating availability.
+async fn mempool_fee_bump_needs_a_balance_for_its_own_max_fee_alone() {
+    // The pool keeps one pending frame tx per sender, so a same-nonce
+    // replacement is checked against the sender's balance alone: a balance that
+    // covers the bumped tx's `max_fee`, but not the old and new ones together,
+    // still admits it.
     let low_fee = 100_000_000u64;
     let high_fee = 200_000_000u64;
     let gas = funded_frame_tx(high_fee, high_fee).max_gas();
@@ -2697,105 +2421,42 @@ async fn mempool_fee_bump_not_blocked_by_own_stale_reservation() {
     let result = blockchain.add_transaction_to_pool(high_tx).await;
     assert!(
         result.is_ok(),
-        "fee-bump must not be falsely rejected by the old tx's own reservation; got {result:?}"
+        "fee-bump must not be rejected for the old tx's max_fee; got {result:?}"
     );
 }
 
 #[tokio::test]
 async fn mempool_fee_bump_rejected_leaves_original_intact() {
-    // Atomicity (review fix 2): when a same-nonce fee-bump fails the locked
-    // paymaster re-check, the old tx must NOT have been removed; the sender is
-    // left with the original pending tx, never with neither.
-    //
-    // Setup: balance covers exactly one high-fee tx. The low-fee tx is admitted
-    // first (reserving low_fee * gas). A COMPETING reservation for the SAME
-    // paymaster is then injected directly (a phantom sender, so no nonce
-    // conflict) to push `reserved_pending_cost` up. The fee-bump's adjusted
-    // re-check only excludes the OLD same-nonce tx's reservation, not the
-    // competing one, so availability fails and the bump is rejected. The
-    // injected reservation is marked canonical so it does not consume a
-    // non-canonical slot, isolating the AVAILABILITY rejection from the limit.
+    // EIP-8141 §Replacement and Eviction: a replacement must pass every admission
+    // check before the old transaction is removed. A bump whose `max_fee` the
+    // sender's balance cannot cover is rejected, and the sender keeps its
+    // original pending tx, never neither.
     let low_fee = 100_000_000u64;
     let high_fee = 200_000_000u64;
     let gas = funded_frame_tx(high_fee, high_fee).max_gas();
-    // Exactly covers one high-fee tx (high_fee * gas).
-    let balance = U256::from(high_fee) * U256::from(gas);
+    // Covers the low-fee tx, one wei short of the high-fee one.
+    let balance = U256::from(high_fee) * U256::from(gas) - 1;
     let store = setup_hegota_store_with_balance(balance).await;
     let blockchain = Blockchain::default_with_store(store);
 
-    let paymaster = Address::from_low_u64_be(FRAME_TX_SELF_SENDER);
-
-    // 1. Admit the low-fee tx normally.
     let low_tx = Transaction::FrameTransaction(funded_frame_tx(low_fee, low_fee));
     let old_hash = blockchain
         .add_transaction_to_pool(low_tx)
         .await
         .expect("low-fee frame tx must be admitted");
 
-    // 2. Inject a competing reservation for the SAME paymaster (canonical, so it
-    //    adds to `reserved_pending_cost` without touching the non-canonical
-    //    slot). reserved_cost = 1 is enough: with the old tx's reservation
-    //    excluded, the adjusted reserved is this 1 wei, and
-    //    `balance - 1 < high_fee * gas` fails.
-    let phantom_sender = Address::from_low_u64_be(0xCAFE_F00D);
-    let phantom_frame_tx = FrameTransaction {
-        chain_id: 0,
-        nonce_keys: vec![],
-        nonce: 7,
-        sender: phantom_sender,
-        frames: vec![Frame {
-            mode: FrameMode::Verify as u8,
-            flags: APPROVE_EXECUTION_AND_PAYMENT,
-            target: Some(phantom_sender),
-            gas_limit: 1_000,
-            state_gas_limit: FRAME_TX_MAX_VERIFY_STATE_GAS,
-            value: U256::zero(),
-            data: Bytes::new(),
-        }],
-        max_fee: U256::zero(),
-        max_priority_fee_per_gas: U256::zero(),
-        blob_versioned_hashes: vec![],
-        ..Default::default()
-    };
-    let phantom_tx = Transaction::FrameTransaction(phantom_frame_tx);
-    let phantom_hash = phantom_tx.hash(&NativeCrypto);
-    blockchain
-        .mempool
-        .add_transaction(
-            phantom_hash,
-            phantom_sender,
-            MempoolTransaction::new(phantom_tx, phantom_sender),
-            Some(FramePaymasterReservation {
-                paymaster,
-                reserved_cost: U256::from(1u64),
-                payer_kind: PayerKind::CanonicalPaymaster,
-                paymaster_balance: balance,
-                signer_dependencies: Vec::new(),
-                storage_dependencies: Vec::new(),
-            }),
-            None,
-        )
-        .expect("phantom reservation must be directly inserted");
-
-    // 3. Submit the same-nonce fee-bump. The adjusted re-check excludes the old
-    //    tx's reservation but NOT the competing one, so availability fails.
     let high_tx = Transaction::FrameTransaction(funded_frame_tx(high_fee, high_fee));
+    let new_hash = high_tx.hash(&NativeCrypto);
     let result = blockchain.add_transaction_to_pool(high_tx).await;
     assert!(
-        matches!(result, Err(MempoolError::FrameTxPaymasterUnderfunded)),
-        "fee-bump that does not fit must be rejected with FrameTxPaymasterUnderfunded; got {result:?}"
+        matches!(result, Err(MempoolError::NotEnoughBalance)),
+        "a fee-bump the sender cannot cover must be rejected; got {result:?}"
     );
-
-    // 4. The original pending tx must still be in the pool (rejection was
-    //    atomic: the old tx was not removed).
-    let old_still_present = blockchain
-        .mempool
-        .contains_tx(old_hash)
-        .expect("contains_tx");
     assert!(
-        old_still_present,
+        blockchain.mempool.contains_tx(old_hash).unwrap(),
         "original pending tx must remain after a rejected fee-bump"
     );
+    assert!(!blockchain.mempool.contains_tx(new_hash).unwrap());
 }
 
 #[tokio::test]
@@ -2872,21 +2533,16 @@ async fn mempool_rejects_frame_tx_with_banned_opcode() {
 
 #[tokio::test]
 async fn mempool_revalidation_evicts_invalid_frame_tx() {
-    // Task 4.3: exercises the revalidation eviction path via the expiry trigger.
+    // Exercises the revalidation eviction path via the expiry trigger.
     //
-    // Setup: use `setup_hegota_store_ts1000` (head.timestamp == 1000) plus a
-    // funded sender balance. The expiry-verifier predeploy is already seeded.
-    // A frame tx with deadline 2000 (future relative to head) plus positive fees
-    // passes admission. After admission the reservation maps are non-empty.
+    // Setup: head.timestamp == 1000 plus a funded sender balance, with the
+    // expiry verifier deployed. A frame tx with deadline 2000 (future relative
+    // to head) plus positive fees passes admission and is tracked.
     //
     // Revalidation: construct a minimal Block whose header.timestamp == 2001
     // (strictly greater than deadline 2000). The expiry-eviction branch in
-    // `revalidate_frame_txs_after_block` fires before any state simulation,
-    // evicting the tx and cleaning every reservation map.
-    //
-    // This exercises the revalidation eviction + reservation-cleanup path via
-    // the expiry trigger. A balance/state-change trigger uses the same removal
-    // path (`remove_transaction_with_lock` -> all four maps cleared).
+    // `revalidate_frame_txs_after_block` fires before any state check, evicting
+    // the tx through the single removal path, which clears every tracking map.
     let funded_balance = U256::from(10u64).pow(U256::from(18u64));
     let genesis = Genesis {
         config: ChainConfig {
@@ -2935,7 +2591,6 @@ async fn mempool_revalidation_evicts_invalid_frame_tx() {
 
     // Build a frame tx with an expiry deadline of 2000 and positive fees.
     let deadline: u64 = 2000;
-    let sender = Address::from_low_u64_be(FRAME_TX_SELF_SENDER);
     let mut expiry_tx = frame_tx_with_expiry(deadline);
     expiry_tx.max_fee = U256::from(1_000_000_000u64) * U256::from(expiry_tx.max_gas());
     expiry_tx.max_priority_fee_per_gas = U256::from(1_000_000_000u64);
@@ -2945,14 +2600,15 @@ async fn mempool_revalidation_evicts_invalid_frame_tx() {
         .await
         .expect("funded expiry frame tx must be admitted");
 
-    // Verify the reservation was recorded (non-zero reserved cost or maps filled).
-    let (sz1, sz2, sz3, sz4) = blockchain
+    // The tx is tracked under its sender.
+    let (by_sender, dependencies, _) = blockchain
         .mempool
         .frame_tracking_map_sizes()
         .expect("frame_tracking_map_sizes");
-    assert!(
-        sz1 > 0 || sz2 > 0 || sz3 > 0 || sz4 > 0,
-        "at least one tracking map must be non-empty after admission"
+    assert_eq!(
+        (by_sender, dependencies),
+        (1, 1),
+        "the admitted frame tx must be tracked"
     );
 
     // Construct a minimal Block with timestamp 2001 (> deadline 2000).
@@ -2985,25 +2641,14 @@ async fn mempool_revalidation_evicts_invalid_frame_tx() {
         "frame tx must be evicted after its expiry deadline passes revalidation"
     );
 
-    // Every reservation map must be empty (reservation cleanup ran).
+    // Every frame tracking map must be empty (the removal path cleaned up).
     assert_eq!(
         blockchain
             .mempool
             .frame_tracking_map_sizes()
             .expect("frame_tracking_map_sizes"),
-        (0, 0, 0, 0),
-        "all four frame tracking maps must be empty after eviction"
-    );
-
-    // The sender's reserved cost must be zero.
-    let reserved = blockchain
-        .mempool
-        .reserved_pending_cost(sender)
-        .expect("reserved_pending_cost");
-    assert_eq!(
-        reserved,
-        U256::zero(),
-        "reserved_pending_cost must be zero after eviction"
+        (0, 0, 0),
+        "every frame tracking map must be empty after eviction"
     );
 }
 
@@ -4401,134 +4046,5 @@ mod ecdsa_disabled_senders {
         assert!(!pooled(retired_transfer), "an ECDSA tx of a retired key");
         assert!(pooled(retired_frame_tx), "a frame tx authenticates by code");
         assert!(pooled(delegated_transfer), "an ECDSA-enabled delegation");
-    }
-}
-
-// --- EIP-8151: pending frame txs per recovered signer --------------------------
-
-mod signer_dependencies {
-    use super::*;
-    use ethrex_blockchain::mempool::SignerDependency;
-    use ethrex_common::types::FRAME_TX_MAX_PENDING_PER_SIGNER;
-
-    const SIGNER: Address = H160::repeat_byte(0x51);
-    const PAYMASTER: Address = H160::repeat_byte(0x9A);
-
-    /// Adds a frame tx of a fresh sender whose prefix recovers `signer`, paid by
-    /// `PAYMASTER`, and returns its hash, or the pool's rejection.
-    fn add(mempool: &Mempool, sender_seed: u64, signer: Address) -> Result<H256, MempoolError> {
-        let sender = Address::from_low_u64_be(0x1_0000 + sender_seed);
-        let tx = Transaction::FrameTransaction(FrameTransaction {
-            sender,
-            ..minimal_valid_frame_tx()
-        });
-        let hash = tx.hash(&NativeCrypto);
-        // A canonical paymaster is not limited to one pending tx, so many txs can
-        // share `PAYMASTER`.
-        let reservation = FramePaymasterReservation {
-            paymaster: PAYMASTER,
-            reserved_cost: U256::one(),
-            payer_kind: PayerKind::CanonicalPaymaster,
-            paymaster_balance: U256::MAX,
-            signer_dependencies: vec![SignerDependency { signer }],
-            storage_dependencies: Vec::new(),
-        };
-        mempool
-            .add_transaction(
-                hash,
-                sender,
-                MempoolTransaction::new(tx, sender),
-                Some(reservation),
-                None,
-            )
-            .map(|()| hash)
-    }
-
-    #[test]
-    fn one_limit_per_recovered_address() {
-        // Every pending transaction depending on an address counts once against
-        // its single limit, whatever digest or frame recovered it.
-        let mempool = Mempool::new(MEMPOOL_MAX_SIZE_TEST);
-        let mut hashes = Vec::new();
-        for seed in 1..=(FRAME_TX_MAX_PENDING_PER_SIGNER as u64) {
-            hashes.push(add(&mempool, seed, SIGNER).expect("within the limit"));
-        }
-        assert_eq!(
-            mempool.signer_pending_txs(SIGNER).unwrap(),
-            FRAME_TX_MAX_PENDING_PER_SIGNER
-        );
-        let next = FRAME_TX_MAX_PENDING_PER_SIGNER as u64 + 1;
-        assert!(matches!(
-            add(&mempool, next, SIGNER),
-            Err(MempoolError::FrameTxSignerDependencyLimit)
-        ));
-        // Another address has its own limit.
-        add(&mempool, next + 1, H160::repeat_byte(0x52)).expect("another signer");
-        // Removing a transaction frees its place.
-        mempool.remove_transaction(&hashes[0]).unwrap();
-        add(&mempool, next + 2, SIGNER).expect("a freed place");
-    }
-
-    #[test]
-    fn an_update_past_the_limit_keeps_the_old_dependencies() {
-        let mempool = Mempool::new(MEMPOOL_MAX_SIZE_TEST);
-        for seed in 1..=(FRAME_TX_MAX_PENDING_PER_SIGNER as u64) {
-            add(&mempool, seed, SIGNER).expect("within the limit");
-        }
-        let other = H160::repeat_byte(0x52);
-        let hash = add(&mempool, 100, other).expect("another signer");
-        let payload_hash = mempool
-            .get_mempool_transaction_by_hash(hash)
-            .unwrap()
-            .expect("pooled")
-            .payload_hash();
-
-        // Moving it onto the full signer fails and changes nothing: the caller evicts.
-        assert!(
-            !mempool
-                .update_frame_tx_dependencies(
-                    &hash,
-                    payload_hash,
-                    vec![SignerDependency { signer: SIGNER }],
-                    Vec::new()
-                )
-                .unwrap()
-        );
-        assert_eq!(
-            mempool.frame_tx_signer_dependencies(&hash).unwrap(),
-            Some(vec![SignerDependency { signer: other }])
-        );
-        assert_eq!(mempool.signer_pending_txs(other).unwrap(), 1);
-        assert_eq!(
-            mempool.signer_pending_txs(SIGNER).unwrap(),
-            FRAME_TX_MAX_PENDING_PER_SIGNER
-        );
-
-        // Onto a free signer it moves, atomically releasing the old one.
-        let third = H160::repeat_byte(0x53);
-        assert!(
-            mempool
-                .update_frame_tx_dependencies(
-                    &hash,
-                    payload_hash,
-                    vec![SignerDependency { signer: third }],
-                    Vec::new()
-                )
-                .unwrap()
-        );
-        assert_eq!(mempool.signer_pending_txs(other).unwrap(), 0);
-        assert_eq!(mempool.signer_pending_txs(third).unwrap(), 1);
-
-        // A transaction no longer pooled is left alone.
-        assert!(
-            mempool
-                .update_frame_tx_dependencies(
-                    &H256::random(),
-                    H256::random(),
-                    Vec::new(),
-                    Vec::new()
-                )
-                .unwrap()
-        );
     }
 }

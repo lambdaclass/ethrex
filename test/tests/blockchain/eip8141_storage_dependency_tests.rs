@@ -1,13 +1,15 @@
 //! EIP-8141 storage dependencies of pending frame transactions, from admission
 //! through replacement and post-block revalidation.
 //!
-//! A keyed account, `0xef0101 || DEFAULT_ACCOUNT`, sponsors a transaction: the
-//! default code of its pay frame reads the account's key from its key slots, so
-//! the pool records those slots as dependencies of the transaction. A block in
-//! which the account rotates its key changes them, and revalidation evicts the
-//! transaction, whose proof is for the old key.
+//! A keyed account, `0xef0101 || DEFAULT_ACCOUNT`, sends a transaction that pays
+//! for itself: the default code of its `VERIFY` frame reads the account's key from
+//! its key slots, so the pool records those slots as dependencies of the
+//! transaction (EIP-8141 §Replacement and Eviction). Only the account's own
+//! transaction can rotate its key, and a block that includes one also moves its
+//! nonce: revalidation evicts the pending transaction, whose proof is for the old
+//! key, and the index forgets it.
 
-use std::{collections::BTreeMap, fs::File, io::BufReader, path::PathBuf};
+use std::{fs::File, io::BufReader, path::PathBuf};
 
 use bytes::Bytes;
 use ethrex_blockchain::{
@@ -18,37 +20,38 @@ use ethrex_blockchain::{
 use ethrex_common::{
     Address, H160, H256, U256,
     types::{
-        APPROVE_EXECUTION, APPROVE_EXECUTION_AND_PAYMENT, APPROVE_PAYMENT, Block, BlockHeader,
-        DEFAULT_ACCOUNT, DEFAULT_BUILDER_GAS_CEIL, ELASTICITY_MULTIPLIER, Frame, FrameMode,
-        FrameTransaction, Genesis, GenesisAccount, SET_KEY_SELECTOR, Transaction, key_slot,
-        key_storage_words,
+        APPROVE_EXECUTION_AND_PAYMENT, Block, BlockHeader, DEFAULT_ACCOUNT,
+        DEFAULT_BUILDER_GAS_CEIL, ELASTICITY_MULTIPLIER, FRAME_TX_SECP256K1_VERIFIER, Frame,
+        FrameMode, FrameTransaction, Genesis, GenesisAccount, SET_KEY_SELECTOR, Transaction,
+        key_slot, key_storage_words,
     },
+    utils::keccak,
 };
 use ethrex_storage::{EngineType, Store};
+use secp256k1::{Message, PublicKey, SECP256K1, SecretKey};
 
 const GWEI: u64 = 1_000_000_000;
-/// A contract verifier that accepts every claim: its code is `STOP`.
-const ACCEPTING_VERIFIER: Address = Address::repeat_byte(0x7E);
-const SENDER: Address = Address::repeat_byte(0x5E);
-const KEYED_SPONSOR: Address = Address::repeat_byte(0x5B);
-const OLD_KEY: [u8; 32] = [0x0A; 32];
-const NEW_KEY: [u8; 32] = [0x0B; 32];
+const KEYED_SENDER: Address = Address::repeat_byte(0x5E);
+const OLD_SECRET: [u8; 32] = [0x0A; 32];
+const NEW_SECRET: [u8; 32] = [0x0B; 32];
 
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..")
 }
 
-/// `PUSH1 scope; PUSH1 0; PUSH1 0; APPROVE; STOP`.
-fn approve_code(scope: u8) -> Bytes {
-    Bytes::from(vec![0x60, scope, 0x60, 0x00, 0x60, 0x00, 0xAA, 0x00])
+/// The secp256k1 key of `secret`: its address, left-padded to 32 bytes.
+fn key_of(secret: &[u8; 32]) -> H256 {
+    let secret = SecretKey::from_slice(secret).unwrap();
+    let public = PublicKey::from_secret_key(SECP256K1, &secret).serialize_uncompressed();
+    H256::from(Address::from_slice(&keccak(&public[1..]).as_bytes()[12..]))
 }
 
-/// The keyed sponsor: its indicator, `OLD_KEY` under the accepting verifier in
-/// its key slots, and a balance for its own transaction and the one it sponsors.
-fn keyed_sponsor() -> GenesisAccount {
+/// The keyed sender: its indicator, the secp256k1 key of `OLD_SECRET` in its key
+/// slots, and a balance for its transactions.
+fn keyed_sender() -> GenesisAccount {
     let mut indicator = vec![0xef, 0x01, 0x01];
     indicator.extend_from_slice(DEFAULT_ACCOUNT.as_bytes());
-    let storage = key_storage_words(ACCEPTING_VERIFIER, &OLD_KEY)
+    let storage = key_storage_words(FRAME_TX_SECP256K1_VERIFIER, key_of(&OLD_SECRET).as_bytes())
         .expect("a 32-byte key")
         .into_iter()
         .enumerate()
@@ -67,138 +70,117 @@ fn keyed_sponsor() -> GenesisAccount {
     }
 }
 
-/// `l1-hegota.json` with the sender, the keyed sponsor and the accepting verifier.
+/// `l1-hegota.json` with the keyed sender.
 async fn setup_store() -> (Store, u64) {
     let file = File::open(workspace_root().join("fixtures/genesis/l1-hegota.json"))
         .expect("open l1-hegota genesis");
     let mut genesis: Genesis =
         serde_json::from_reader(BufReader::new(file)).expect("parse l1-hegota genesis");
-    genesis.alloc.insert(
-        SENDER,
-        GenesisAccount {
-            code: approve_code(APPROVE_EXECUTION),
-            storage: BTreeMap::new(),
-            balance: U256::zero(),
-            nonce: 0,
-        },
-    );
-    genesis.alloc.insert(KEYED_SPONSOR, keyed_sponsor());
-    genesis.alloc.insert(
-        ACCEPTING_VERIFIER,
-        GenesisAccount {
-            code: Bytes::from_static(&[0x00]),
-            storage: BTreeMap::new(),
-            balance: U256::zero(),
-            nonce: 0,
-        },
-    );
+    genesis.alloc.insert(KEYED_SENDER, keyed_sender());
     let chain_id = genesis.config.chain_id;
     let mut store = Store::new("store.db", EngineType::InMemory).expect("in-memory store");
     store.add_initial_state(genesis).await.expect("genesis");
     (store, chain_id)
 }
 
-/// A proof frame at the accepting verifier claiming `key` over the 32-byte
-/// signature hash, with an empty proof.
-fn accepted_claim(key: &[u8]) -> Frame {
-    let mut data = vec![u8::try_from(key.len()).unwrap(), 32];
-    data.extend_from_slice(key);
+/// A proof frame at the secp256k1 verifier claiming that the key of `secret`
+/// signed the signature hash, its proof left empty until [`sign`].
+fn claim_of(secret: &[u8; 32]) -> Frame {
+    let mut data = vec![32u8, 32];
+    data.extend_from_slice(key_of(secret).as_bytes());
     data.extend_from_slice(&[0u8; 32]);
+    data.extend_from_slice(&[0u8; 65]);
     Frame {
         mode: u8::from(FrameMode::Proof),
         flags: 0,
-        target: Some(ACCEPTING_VERIFIER),
-        gas_limit: 5_000,
+        target: Some(FRAME_TX_SECP256K1_VERIFIER),
+        gas_limit: 3_100,
         state_gas_limit: 0,
         value: U256::zero(),
         data: Bytes::from(data),
     }
 }
 
-fn frame(mode: FrameMode, flags: u8, target: Address, gas_limit: u64, data: Bytes) -> Frame {
+fn frame(mode: FrameMode, flags: u8, gas_limit: u64, state_gas_limit: u64, data: Bytes) -> Frame {
     Frame {
         mode: u8::from(mode),
         flags,
-        target: Some(target),
+        target: Some(KEYED_SENDER),
         gas_limit,
-        state_gas_limit: if mode == FrameMode::Verify {
-            0
-        } else {
-            1_000_000
-        },
+        state_gas_limit,
         value: U256::zero(),
         data,
     }
 }
 
-fn frame_tx(chain_id: u64, sender: Address, frames: Vec<Frame>, fee: u64) -> Transaction {
+/// A frame transaction of the keyed sender whose proof frames, the first ones,
+/// claim the keys of `secrets` in order, each signed by its secret.
+fn signed(chain_id: u64, secrets: &[[u8; 32]], body: Vec<Frame>, fee: u64) -> Transaction {
+    let mut frames: Vec<Frame> = secrets.iter().map(claim_of).collect();
+    frames.extend(body);
     let mut tx = FrameTransaction {
         chain_id,
         nonce_keys: vec![],
         nonce: 0,
-        sender,
+        sender: KEYED_SENDER,
         frames,
         max_priority_fee_per_gas: U256::from(fee),
         ..Default::default()
     };
     tx.max_fee = U256::from(10 * fee) * U256::from(tx.max_gas());
+    // The proofs are elided from the signature hash, so they are signed last.
+    let hash = tx.compute_sig_hash().expect("well-formed claims");
+    for (index, secret) in secrets.iter().enumerate() {
+        let (recovery_id, signature) = SECP256K1
+            .sign_ecdsa_recoverable(
+                &Message::from_digest(hash.0),
+                &SecretKey::from_slice(secret).unwrap(),
+            )
+            .serialize_compact();
+        let mut proof = vec![u8::try_from(i32::from(recovery_id)).unwrap()];
+        proof.extend_from_slice(&signature);
+        tx.replace_proof(index, &proof).expect("a proof frame");
+    }
     Transaction::FrameTransaction(tx)
 }
 
-/// The sender's transaction, which the keyed sponsor pays for with `OLD_KEY`.
-fn sponsored(chain_id: u64, fee: u64) -> Transaction {
-    frame_tx(
+/// The keyed sender's transaction, proving its current key, that pays for itself.
+fn self_paying(chain_id: u64, fee: u64) -> Transaction {
+    signed(
         chain_id,
-        SENDER,
-        vec![
-            accepted_claim(&OLD_KEY),
-            frame(
-                FrameMode::Verify,
-                APPROVE_EXECUTION,
-                SENDER,
-                20_000,
-                Bytes::new(),
-            ),
-            frame(
-                FrameMode::Verify,
-                APPROVE_PAYMENT,
-                KEYED_SPONSOR,
-                50_000,
-                Bytes::new(),
-            ),
-        ],
+        &[OLD_SECRET],
+        vec![frame(
+            FrameMode::Verify,
+            APPROVE_EXECUTION_AND_PAYMENT,
+            50_000,
+            0,
+            Bytes::new(),
+        )],
         fee,
     )
 }
 
-/// The keyed sponsor's own transaction, which rotates its key to `NEW_KEY`.
+/// The keyed sender's transaction that rotates its key to the key of `NEW_SECRET`,
+/// proving both keys.
 fn rotation(chain_id: u64) -> Transaction {
     let data = [
         &[SET_KEY_SELECTOR][..],
-        ACCEPTING_VERIFIER.as_bytes(),
-        &NEW_KEY[..],
+        FRAME_TX_SECP256K1_VERIFIER.as_bytes(),
+        key_of(&NEW_SECRET).as_bytes(),
     ]
     .concat();
-    frame_tx(
+    signed(
         chain_id,
-        KEYED_SPONSOR,
+        &[OLD_SECRET, NEW_SECRET],
         vec![
-            accepted_claim(&OLD_KEY),
-            accepted_claim(&NEW_KEY),
             frame(
                 FrameMode::Verify,
                 APPROVE_EXECUTION_AND_PAYMENT,
-                KEYED_SPONSOR,
                 50_000,
+                0,
                 Bytes::new(),
             ),
-            frame(
-                FrameMode::Sender,
-                0,
-                KEYED_SPONSOR,
-                200_000,
-                Bytes::from(data),
-            ),
+            frame(FrameMode::Sender, 0, 200_000, 1_000_000, Bytes::from(data)),
         ],
         GWEI,
     )
@@ -240,7 +222,7 @@ async fn block_with(store: &Store, parent: &BlockHeader, tx: Transaction) -> Blo
 
 fn key_dependency(index: u64) -> StorageDependency {
     StorageDependency {
-        address: KEYED_SPONSOR,
+        address: KEYED_SENDER,
         slot: key_slot(index),
     }
 }
@@ -255,12 +237,12 @@ async fn a_key_rotation_evicts_the_transactions_reading_the_key() {
             .unwrap()
     };
 
-    // Admission records the sponsor's two key slots, and indexes the transaction
+    // Admission records the sender's two key slots, and indexes the transaction
     // under each.
     let first = pool
-        .add_transaction_to_pool(sponsored(chain_id, GWEI))
+        .add_transaction_to_pool(self_paying(chain_id, GWEI))
         .await
-        .expect("a transaction the keyed sponsor pays for");
+        .expect("a keyed sender's transaction");
     assert_eq!(
         pool.mempool.frame_tx_storage_dependencies(&first).unwrap(),
         Some(vec![key_dependency(0), key_dependency(1)])
@@ -269,7 +251,7 @@ async fn a_key_rotation_evicts_the_transactions_reading_the_key() {
 
     // A replacement takes the place of the transaction it replaces in the index.
     let replacement = pool
-        .add_transaction_to_pool(sponsored(chain_id, 2 * GWEI))
+        .add_transaction_to_pool(self_paying(chain_id, 2 * GWEI))
         .await
         .expect("a fee bump");
     assert_ne!(replacement, first);
@@ -282,7 +264,7 @@ async fn a_key_rotation_evicts_the_transactions_reading_the_key() {
         (vec![replacement], vec![replacement])
     );
 
-    // A block in which the sponsor rotates its key changes both slots: the
+    // A block in which the sender rotates its key changes both slots: the
     // replacement no longer validates and is evicted, and the index forgets it.
     let genesis = store.get_block_header(0).unwrap().unwrap();
     let block = block_with(&store, &genesis, rotation(chain_id)).await;

@@ -29,8 +29,8 @@ use rustc_hash::FxHashMap;
 use std::sync::Arc;
 
 pub use ethrex_common::types::{
-    DEFAULT_ACCOUNT, FRAME_TX_LEANSPHINCS_VERIFIER, FRAME_TX_SECP256K1_VERIFIER, KEY_SLOT,
-    SET_DELEGATE_SELECTOR, SET_KEY_SELECTOR, VOUCH_SELECTOR,
+    APPROVE_EXECUTION_AND_PAYMENT, DEFAULT_ACCOUNT, FRAME_TX_LEANSPHINCS_VERIFIER,
+    FRAME_TX_SECP256K1_VERIFIER, KEY_SLOT, SET_DELEGATE_SELECTOR, SET_KEY_SELECTOR, VOUCH_SELECTOR,
 };
 
 /// Chain id of every harness transaction.
@@ -283,6 +283,20 @@ pub fn verify(target: Option<Address>, scope: u8) -> Frame {
         Bytes::new(),
         200_000,
         1_000_000,
+    )
+}
+
+/// The sender's `VERIFY` frame of a validation prefix the public mempool admits:
+/// approving execution and payment, within `MAX_VERIFY_GAS` and
+/// `MAX_VERIFY_STATE_GAS`.
+pub fn self_verify() -> Frame {
+    frame(
+        FrameMode::Verify,
+        APPROVE_EXECUTION_AND_PAYMENT,
+        None,
+        Bytes::new(),
+        50_000,
+        0,
     )
 }
 
@@ -719,20 +733,16 @@ pub fn call_code(opcode: u8, target: Address) -> Vec<u8> {
 /// What the public mempool's simulation of a validation prefix observed.
 pub struct PrefixSimulation {
     pub result: Result<ethrex_levm::vm::PrefixSimResult, VMError>,
-    /// The first trace violation, if any.
+    /// The first trace violation of the sender's `VERIFY` frame, if any.
     pub violation: Option<ethrex_levm::validation_observer::FrameSimViolation>,
-    /// The key slots of keyed accounts other than the sender the default code read.
-    pub key_slots: Vec<(Address, H256)>,
-    /// The addresses `ecrecover` recovered, other than the sender.
-    pub recovered: Vec<Address>,
+    /// The sender slots that frame read, the transaction's storage dependencies.
+    pub sender_slots: Vec<H256>,
 }
 
-/// Simulate the validation prefix of `tx` as the public mempool does, under an
-/// active validation observer.
+/// Simulate the validation prefix of `tx` as the public mempool does, tracing the
+/// sender's `VERIFY` frame.
 pub fn simulate_prefix(db: &mut GeneralizedDatabase, tx: &FrameTransaction) -> PrefixSimulation {
-    let prefix = tx
-        .validation_prefix()
-        .expect("a recognized validation prefix");
+    let prefix = tx.validation_prefix().expect("a public validation prefix");
     let transaction = Transaction::FrameTransaction(tx.clone());
     let mut vm = VM::new(
         environment(tx),
@@ -744,34 +754,24 @@ pub fn simulate_prefix(db: &mut GeneralizedDatabase, tx: &FrameTransaction) -> P
         None,
     )
     .expect("a frame transaction VM");
-    let result = vm.run_frame_validation_prefix(&prefix.frame_indices, prefix.deploy_index, None);
+    let result = vm.run_frame_validation_prefix(&prefix);
     PrefixSimulation {
         result,
         violation: vm.validation_observer.violation.clone(),
-        key_slots: vm.validation_observer.key_slots.clone(),
-        recovered: vm
-            .validation_observer
-            .recovered_signers
-            .iter()
-            .map(|signer| signer.address)
-            .collect(),
+        sender_slots: vm.validation_observer.touched_sender_slots.clone(),
     }
 }
 
-/// The public mempool: its limit on pending frame transactions per recovered
-/// address (EIP-8151), and its two hashes of a frame transaction (EIP-8141
+/// The public mempool and its two hashes of a frame transaction (EIP-8141
 /// §Networking): the pool and the duplicate check of acceptance use the
 /// transaction hash, and peers the payload hash.
 #[cfg(feature = "mempool")]
 pub mod mempool {
-    use super::{
-        Address, Bytes, CHAIN_ID, H256, NativeCrypto, RICH, Transaction, U256, frame_tx, verify,
-    };
-    use ethrex_blockchain::mempool::{FramePaymasterReservation, PayerKind};
+    use super::{Address, Bytes, CHAIN_ID, NativeCrypto, RICH, Transaction, U256};
     pub use ethrex_blockchain::{
         Blockchain,
         error::MempoolError,
-        mempool::{Mempool, SignerDependency, StorageDependency},
+        mempool::{Mempool, StorageDependency},
     };
     use ethrex_common::types::{ChainConfig, Genesis, GenesisAccount, MempoolTransaction};
     use ethrex_storage::{EngineType, Store};
@@ -849,66 +849,20 @@ pub mod mempool {
         )
     }
 
-    /// Pools `tx` like [`pool`], with the reservation admission records for a frame
-    /// transaction whose validation prefix recovers `signers` and is paid by the
-    /// canonical `paymaster`.
-    pub fn pool_reserved(
+    /// Pools `tx` like [`pool`], with the storage dependencies admission records
+    /// for a frame transaction whose validation prefix read `dependencies`.
+    pub fn pool_reading(
         mempool: &Mempool,
         tx: &Transaction,
-        paymaster: Address,
-        signers: &[Address],
+        dependencies: Vec<StorageDependency>,
     ) -> Result<(), MempoolError> {
         let sender = tx.sender(&NativeCrypto).expect("an explicit sender");
-        let reservation = FramePaymasterReservation {
-            paymaster,
-            reserved_cost: U256::one(),
-            payer_kind: PayerKind::CanonicalPaymaster,
-            paymaster_balance: U256::MAX,
-            signer_dependencies: signers
-                .iter()
-                .map(|&signer| SignerDependency { signer })
-                .collect(),
-            storage_dependencies: Vec::new(),
-        };
         mempool.add_transaction(
             tx.hash(&NativeCrypto),
             sender,
             MempoolTransaction::new(tx.clone(), sender),
-            Some(reservation),
+            Some(dependencies),
             None,
         )
-    }
-
-    /// Pools a frame transaction of a fresh sender, numbered `seed`, whose
-    /// validation prefix recovers `signer` and whose paymaster is the canonical
-    /// `paymaster`, and returns its hash or the pool's rejection.
-    pub fn add_recovering(
-        mempool: &Mempool,
-        seed: u64,
-        signer: Address,
-        paymaster: Address,
-    ) -> Result<H256, MempoolError> {
-        let sender = Address::from_low_u64_be(0x1_0000 + seed);
-        let tx = Transaction::FrameTransaction(frame_tx(sender, vec![verify(None, 3)]));
-        let hash = tx.hash(&NativeCrypto);
-        // A canonical paymaster has no one-pending-transaction limit, so only
-        // the recovered address limits these transactions.
-        let reservation = FramePaymasterReservation {
-            paymaster,
-            reserved_cost: U256::one(),
-            payer_kind: PayerKind::CanonicalPaymaster,
-            paymaster_balance: U256::MAX,
-            signer_dependencies: vec![SignerDependency { signer }],
-            storage_dependencies: Vec::new(),
-        };
-        mempool
-            .add_transaction(
-                hash,
-                sender,
-                MempoolTransaction::new(tx, sender),
-                Some(reservation),
-                None,
-            )
-            .map(|()| hash)
     }
 }

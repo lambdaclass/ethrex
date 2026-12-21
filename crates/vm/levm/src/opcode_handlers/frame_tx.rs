@@ -26,6 +26,7 @@ use crate::{
         system::OpStaticCallHandler,
     },
     utils::{size_offset_to_usize, word_to_address},
+    validation_observer::FrameSimViolation,
     vm::{FrameTxContext, VM},
 };
 use bytes::Bytes;
@@ -33,7 +34,7 @@ use ethrex_common::{
     Address, H256, U256,
     types::{
         APPROVE_EXECUTION, APPROVE_EXECUTION_AND_PAYMENT, APPROVE_PAYMENT, DEFAULT_ACCOUNT,
-        FRAME_TX_SECP256K1_VERIFIER, Fork, Frame, FrameMode, KEY_TWO_WORD_MAX_LENGTH,
+        FRAME_TX_SECP256K1_VERIFIER, Frame, FrameMode, KEY_TWO_WORD_MAX_LENGTH,
         PROOF_CLAIM_FIELD_MAX_LENGTH, PROOF_CLAIM_FIELD_MIN_LENGTH, PROOF_CLAIM_MAX_LENGTH,
         PROOF_CLAIM_MIN_LENGTH, ProofParts, SET_DELEGATE_DATA_LENGTH, SET_KEY_DATA_MAX_LENGTH,
         SET_KEY_DATA_MIN_LENGTH, VOUCH_DATA_LENGTH, is_keyed_account_code, key_slot,
@@ -325,6 +326,9 @@ impl OpcodeHandler for OpFrameDataCopyHandler {
     }
 }
 
+/// The `FRAMEPARAM` parameter of a completed frame's `gas_used.execution`.
+pub const FRAMEPARAM_EXECUTION_GAS_USED: u64 = 0x0A;
+
 /// FRAMEPARAM (0xB3) -- Load a frame-scoped parameter.
 /// Stack: `[frameIndex, param]` with `frameIndex` on top. Gas cost: 2.
 pub struct OpFrameParamHandler;
@@ -335,6 +339,13 @@ impl OpcodeHandler for OpFrameParamHandler {
 
         vm.current_call_frame
             .increase_consumed_gas(gas_cost::FRAMEPARAM)?;
+
+        // EIP-8141 mempool validation-trace: the sender's VERIFY frame may not read
+        // a frame's execution gas usage.
+        if vm.validation_observer.active && param == U256::from(FRAMEPARAM_EXECUTION_GAS_USED) {
+            vm.validation_observer
+                .record_violation(FrameSimViolation::ExecutionGasUsedRead);
+        }
 
         let ctx = frame_context(vm)?;
         let frame = frame_at(ctx, frame_index)?;
@@ -360,7 +371,7 @@ impl OpcodeHandler for OpFrameParamHandler {
             0x07 => U256::from(u8::from(frame.is_atomic_batch())),
             0x08 => frame.value,
             0x09 => U256::from(frame.state_gas_limit),
-            0x0A => U256::from(completed_result()?.1),
+            FRAMEPARAM_EXECUTION_GAS_USED => U256::from(completed_result()?.1),
             0x0B => U256::from(completed_result()?.2),
             _ => return Err(ExceptionalHalt::InvalidOpcode.into()),
         };
@@ -435,19 +446,11 @@ impl OpcodeHandler for OpPureStaticCallHandler {
     #[inline(always)]
     fn eval(vm: &mut VM<'_>) -> Result<OpcodeResult, VMError> {
         let [_, callee] = *vm.current_call_frame.stack.peek::<2>()?;
-        let callee = word_to_address(callee);
-        if !vm.address_is_precompile(&callee) || reads_state(vm, callee) {
+        if !vm.is_pure_context_precompile(word_to_address(callee)) {
             return Err(ExceptionalHalt::InvalidOpcode.into());
         }
         OpStaticCallHandler::eval(vm)
     }
-}
-
-/// Whether the precompile at `address` reads state: from Hegota, EIP-8151's
-/// `ecrecover`.
-fn reads_state(vm: &VM<'_>, address: Address) -> bool {
-    vm.env.config.fork >= Fork::Hegota
-        && vm.effective_precompile_address(address) == crate::precompiles::ECRECOVER.address
 }
 
 pub fn address_to_u256(addr: Address) -> U256 {
@@ -532,13 +535,7 @@ fn account_key(vm: &mut VM<'_>, account: Address) -> Result<Option<(Address, Vec
             H256::from(account).as_bytes().to_vec(),
         )));
     }
-    // During mempool simulation the reads of a keyed payer's key are allowed and
-    // recorded as the transaction's dependencies on that key.
-    let observing = vm.validation_observer.active;
-    vm.validation_observer.native_key_read = observing;
-    let stored = read_stored_key(vm);
-    vm.validation_observer.native_key_read = false;
-    stored
+    read_stored_key(vm)
 }
 
 /// The `verifier || k || key` a keyed account stores, read from the executing

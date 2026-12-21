@@ -1,0 +1,399 @@
+//! EIP-8141 §Replacement and Eviction: on each new head the public mempool drops a
+//! frame transaction whose deadline is behind the head's timestamp and revalidates
+//! the others against the head, evicting those that no longer qualify: a sender
+//! whose nonce moved, whose balance no longer covers `max_fee`, or whose `VERIFY`
+//! frame no longer approves on the storage it reads. A transaction the block left
+//! valid stays.
+//!
+//! And §Validation Prefix: a sender's `VERIFY` frame may call only a precompile the
+//! pure context permits, which `ecrecover` is not once EIP-8151 makes it read the
+//! code of the account it recovers.
+
+use std::{collections::BTreeMap, fs::File, io::BufReader, path::PathBuf};
+
+use bytes::Bytes;
+use ethrex_blockchain::{
+    Blockchain, BlockchainOptions,
+    error::MempoolError,
+    mempool::StorageDependency,
+    payload::{BuildPayloadArgs, create_payload},
+};
+use ethrex_common::{
+    Address, H160, H256, U256,
+    types::{
+        APPROVE_EXECUTION_AND_PAYMENT, Block, BlockHeader, DEFAULT_BUILDER_GAS_CEIL,
+        EIP1559Transaction, ELASTICITY_MULTIPLIER, FRAME_TX_EXPIRY_VERIFIER, Frame, FrameMode,
+        FrameTransaction, Genesis, GenesisAccount, Transaction, TxKind,
+    },
+    utils::keccak,
+};
+use ethrex_l2_rpc::signer::{LocalSigner, Signable, Signer};
+use ethrex_storage::{EngineType, Store};
+use secp256k1::{PublicKey, SECP256K1, SecretKey};
+
+const GWEI: u64 = 1_000_000_000;
+const ADMIN_KEY: [u8; 32] = [0xad; 32];
+/// Approves execution and payment unless its slot 0 is non-zero; called with a
+/// 32-byte word, stores it in slot 0.
+const SLOT_WALLET: Address = H160::repeat_byte(0x51);
+/// Approves execution and payment; called with any data, sends its whole balance
+/// to its caller.
+const DRAINING_WALLET: Address = H160::repeat_byte(0x52);
+/// Approves execution and payment.
+const PLAIN_WALLET: Address = H160::repeat_byte(0x53);
+/// Approves execution and payment after a `STATICCALL` to `ecrecover`.
+const RECOVERING_WALLET: Address = H160::repeat_byte(0x54);
+
+fn workspace_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..")
+}
+
+fn admin() -> Address {
+    let secret = SecretKey::from_slice(&ADMIN_KEY).unwrap();
+    let public = PublicKey::from_secret_key(SECP256K1, &secret).serialize_uncompressed();
+    Address::from_slice(&keccak(&public[1..]).as_bytes()[12..])
+}
+
+/// `PUSH1 3; PUSH0; PUSH0; APPROVE; STOP`.
+const APPROVE: [u8; 6] = [0x60, APPROVE_EXECUTION_AND_PAYMENT, 0x5F, 0x5F, 0xAA, 0x00];
+
+fn slot_wallet_code() -> Bytes {
+    let mut code = vec![
+        0x36, 0x15, 0x60, 0x0A, 0x57, // CALLDATASIZE ISZERO JUMPI(verify)
+        0x5F, 0x35, 0x5F, 0x55, 0x00, // SSTORE(0, CALLDATALOAD(0)) STOP
+        0x5B, 0x5F, 0x54, 0x60, 0x16, 0x57, // verify: JUMPI(fail, SLOAD(0))
+    ];
+    code.extend_from_slice(&APPROVE);
+    code.extend_from_slice(&[0x5B, 0x5F, 0x5F, 0xFD]); // fail: REVERT(0, 0)
+    assert_eq!((code[0x0A], code[0x16]), (0x5B, 0x5B));
+    code.into()
+}
+
+fn draining_wallet_code() -> Bytes {
+    let mut code = vec![
+        0x36, 0x15, 0x60, 0x0E, 0x57, // CALLDATASIZE ISZERO JUMPI(verify)
+        // CALL(GAS, CALLER, SELFBALANCE, 0, 0, 0, 0) STOP
+        0x5F, 0x5F, 0x5F, 0x5F, 0x47, 0x33, 0x5A, 0xF1, 0x00, //
+        0x5B, // verify:
+    ];
+    code.extend_from_slice(&APPROVE);
+    assert_eq!(code[0x0E], 0x5B);
+    code.into()
+}
+
+/// `STATICCALL(0x2000, 0x01, 0, 128, 128, 32); POP`, then approves.
+fn recovering_wallet_code() -> Bytes {
+    let mut code = vec![
+        0x60, 0x20, 0x60, 0x80, 0x60, 0x80, 0x5F, 0x60, 0x01, 0x61, 0x20, 0x00, 0xFA, 0x50,
+    ];
+    code.extend_from_slice(&APPROVE);
+    code.into()
+}
+
+fn wallet(code: Bytes) -> GenesisAccount {
+    GenesisAccount {
+        code,
+        storage: BTreeMap::new(),
+        balance: U256::from(10u64).pow(U256::from(18u64)),
+        nonce: 1,
+    }
+}
+
+/// `l1-hegota.json` with the wallets and a funded admin account.
+async fn setup_store() -> (Store, u64) {
+    let file = File::open(workspace_root().join("fixtures/genesis/l1-hegota.json"))
+        .expect("open l1-hegota genesis");
+    let mut genesis: Genesis =
+        serde_json::from_reader(BufReader::new(file)).expect("parse l1-hegota genesis");
+    genesis.alloc.extend([
+        (SLOT_WALLET, wallet(slot_wallet_code())),
+        (DRAINING_WALLET, wallet(draining_wallet_code())),
+        (PLAIN_WALLET, wallet(Bytes::from_static(&APPROVE))),
+        (RECOVERING_WALLET, wallet(recovering_wallet_code())),
+        (
+            admin(),
+            GenesisAccount {
+                code: Bytes::new(),
+                storage: BTreeMap::new(),
+                balance: U256::from(10u64).pow(U256::from(18u64)),
+                nonce: 0,
+            },
+        ),
+    ]);
+    let chain_id = genesis.config.chain_id;
+    let mut store = Store::new("store.db", EngineType::InMemory).expect("in-memory store");
+    store.add_initial_state(genesis).await.expect("genesis");
+    (store, chain_id)
+}
+
+fn verify_frame(sender: Address) -> Frame {
+    Frame {
+        mode: u8::from(FrameMode::Verify),
+        flags: APPROVE_EXECUTION_AND_PAYMENT,
+        target: Some(sender),
+        gas_limit: 45_000,
+        state_gas_limit: 0,
+        value: U256::zero(),
+        data: Bytes::new(),
+    }
+}
+
+fn expiry_frame(deadline: u64) -> Frame {
+    Frame {
+        mode: u8::from(FrameMode::Verify),
+        flags: 0,
+        target: Some(FRAME_TX_EXPIRY_VERIFIER),
+        gas_limit: 10_000,
+        state_gas_limit: 0,
+        value: U256::zero(),
+        data: Bytes::copy_from_slice(&deadline.to_be_bytes()),
+    }
+}
+
+/// A frame transaction of the wallet `sender` that pays for itself, at its
+/// genesis nonce, with a `max_fee` of `fee` for every unit of its `max_gas`.
+fn self_paying(chain_id: u64, sender: Address, frames: Vec<Frame>, fee: u64) -> Transaction {
+    let mut tx = FrameTransaction {
+        chain_id,
+        nonce_keys: vec![],
+        nonce: 1,
+        sender,
+        frames,
+        max_priority_fee_per_gas: U256::from(GWEI),
+        ..Default::default()
+    };
+    tx.max_fee = U256::from(fee) * U256::from(tx.max_gas());
+    Transaction::FrameTransaction(tx)
+}
+
+fn plain(chain_id: u64, sender: Address) -> Transaction {
+    self_paying(chain_id, sender, vec![verify_frame(sender)], 10 * GWEI)
+}
+
+/// Builds on `parent`, from a pool of its own, a block whose only transaction is
+/// `tx`, and imports it. The transactions under test stay in the other pool.
+async fn block_with(store: &Store, parent: &BlockHeader, tx: Transaction) -> Block {
+    let builder = Blockchain::new(store.clone(), BlockchainOptions::default());
+    builder
+        .add_transaction_to_pool(tx)
+        .await
+        .expect("the transaction enters the builder's pool");
+    let args = BuildPayloadArgs {
+        parent: parent.hash(),
+        timestamp: parent.timestamp + 12,
+        fee_recipient: H160::zero(),
+        random: H256::zero(),
+        withdrawals: Some(Vec::new()),
+        beacon_root: Some(H256::zero()),
+        slot_number: Some(parent.number + 1),
+        version: 1,
+        elasticity_multiplier: ELASTICITY_MULTIPLIER,
+        gas_ceil: DEFAULT_BUILDER_GAS_CEIL,
+    };
+    let payload = create_payload(&args, store, Bytes::new()).unwrap();
+    let built = builder.build_payload(payload).unwrap();
+    assert!(
+        built.receipts.iter().all(|receipt| receipt.succeeded),
+        "the block's transaction must succeed: {:?}",
+        built.receipts
+    );
+    assert_eq!(built.payload.body.transactions.len(), 1);
+    builder
+        .add_block(built.payload.clone())
+        .expect("the block imports");
+    built.payload
+}
+
+/// A block whose only transaction is the admin's call of `to` with `data`.
+async fn block_calling(
+    store: &Store,
+    parent: &BlockHeader,
+    chain_id: u64,
+    admin_nonce: u64,
+    to: Address,
+    data: Bytes,
+) -> Block {
+    let signer: Signer = LocalSigner::new(SecretKey::from_slice(&ADMIN_KEY).unwrap()).into();
+    let mut tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+        chain_id,
+        nonce: admin_nonce,
+        max_priority_fee_per_gas: GWEI,
+        max_fee_per_gas: 10 * GWEI,
+        gas_limit: 200_000,
+        to: TxKind::Call(to),
+        data,
+        ..Default::default()
+    });
+    tx.sign_inplace(&signer).await.unwrap();
+    block_with(store, parent, tx).await
+}
+
+fn pending(pool: &Blockchain, hash: H256) -> bool {
+    pool.mempool
+        .get_mempool_transaction_by_hash(hash)
+        .unwrap()
+        .is_some()
+}
+
+#[tokio::test]
+async fn revalidation_evicts_a_sender_whose_read_storage_balance_or_nonce_moved() {
+    let (store, chain_id) = setup_store().await;
+    let pool = Blockchain::new(store.clone(), BlockchainOptions::default());
+    let slot_reader = pool
+        .add_transaction_to_pool(plain(chain_id, SLOT_WALLET))
+        .await
+        .expect("a sender approving on its slot 0");
+    let drained = pool
+        .add_transaction_to_pool(plain(chain_id, DRAINING_WALLET))
+        .await
+        .expect("a funded sender");
+    let untouched = pool
+        .add_transaction_to_pool(plain(chain_id, PLAIN_WALLET))
+        .await
+        .expect("a sender no block below touches");
+    // The validation prefix of the first read its sender's slot 0.
+    let slot_zero = StorageDependency {
+        address: SLOT_WALLET,
+        slot: H256::zero(),
+    };
+    assert_eq!(
+        pool.mempool
+            .frame_tx_storage_dependencies(&slot_reader)
+            .unwrap(),
+        Some(vec![slot_zero])
+    );
+    assert_eq!(
+        pool.mempool.frame_txs_reading(slot_zero).unwrap(),
+        [slot_reader]
+    );
+
+    // A block that writes the slot the prefix read: its VERIFY frame no longer
+    // approves.
+    let genesis = store.get_block_header(0).unwrap().unwrap();
+    let block = block_calling(
+        &store,
+        &genesis,
+        chain_id,
+        0,
+        SLOT_WALLET,
+        Bytes::copy_from_slice(H256::from_low_u64_be(1).as_bytes()),
+    )
+    .await;
+    pool.revalidate_frame_txs_after_block(&block).unwrap();
+    assert!(
+        !pending(&pool, slot_reader),
+        "a sender whose read slot changed stayed pending"
+    );
+    assert!(
+        pool.mempool
+            .frame_txs_reading(slot_zero)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(pending(&pool, drained) && pending(&pool, untouched));
+
+    // A block that empties a sender's balance, its nonce unchanged.
+    let block = block_calling(
+        &store,
+        &block.header,
+        chain_id,
+        1,
+        DRAINING_WALLET,
+        Bytes::from_static(&[0x01]),
+    )
+    .await;
+    pool.revalidate_frame_txs_after_block(&block).unwrap();
+    assert!(
+        !pending(&pool, drained),
+        "a sender that can no longer cover max_fee stayed pending"
+    );
+    assert!(pending(&pool, untouched));
+
+    // A block that includes another transaction of a sender at the same nonce,
+    // which moves its nonce past the pending one's.
+    let sibling = self_paying(
+        chain_id,
+        PLAIN_WALLET,
+        vec![verify_frame(PLAIN_WALLET)],
+        20 * GWEI,
+    );
+    assert_ne!(sibling.hash(&ethrex_crypto::NativeCrypto), untouched);
+    let block = block_with(&store, &block.header, sibling).await;
+    pool.revalidate_frame_txs_after_block(&block).unwrap();
+    assert!(
+        !pending(&pool, untouched),
+        "a sender whose nonce moved stayed pending"
+    );
+    assert_eq!(pool.mempool.status().unwrap(), 0);
+}
+
+#[tokio::test]
+async fn revalidation_keeps_a_deadline_at_the_head_and_drops_one_behind_it() {
+    let (store, chain_id) = setup_store().await;
+    let pool = Blockchain::new(store.clone(), BlockchainOptions::default());
+    let genesis = store.get_block_header(0).unwrap().unwrap();
+    // Due at the first block's timestamp.
+    let deadline = genesis.timestamp + 12;
+    let hash = pool
+        .add_transaction_to_pool(self_paying(
+            chain_id,
+            PLAIN_WALLET,
+            vec![expiry_frame(deadline), verify_frame(PLAIN_WALLET)],
+            10 * GWEI,
+        ))
+        .await
+        .expect("a deadline ahead of the head");
+    let unrelated = Bytes::from_static(&[0x01]);
+
+    let block = block_calling(
+        &store,
+        &genesis,
+        chain_id,
+        0,
+        Address::repeat_byte(0xEE),
+        unrelated.clone(),
+    )
+    .await;
+    assert_eq!(block.header.timestamp, deadline);
+    pool.revalidate_frame_txs_after_block(&block).unwrap();
+    assert!(
+        pending(&pool, hash),
+        "a deadline equal to the head's timestamp was dropped"
+    );
+
+    let block = block_calling(
+        &store,
+        &block.header,
+        chain_id,
+        1,
+        Address::repeat_byte(0xEE),
+        unrelated,
+    )
+    .await;
+    pool.revalidate_frame_txs_after_block(&block).unwrap();
+    assert!(
+        !pending(&pool, hash),
+        "a deadline behind the head's timestamp stayed pending"
+    );
+}
+
+#[tokio::test]
+async fn a_verify_frame_calling_ecrecover_is_rejected() {
+    let (store, chain_id) = setup_store().await;
+    let pool = Blockchain::new(store, BlockchainOptions::default());
+    let result = pool
+        .add_transaction_to_pool(plain(chain_id, RECOVERING_WALLET))
+        .await;
+    let Err(MempoolError::FrameTxValidationFailed(reason)) = &result else {
+        panic!("a VERIFY frame calling ecrecover was not rejected: {result:?}");
+    };
+    assert!(
+        reason.contains("StaticCallOutsidePureContext"),
+        "rejected for another reason: {reason}"
+    );
+    assert!(!result.unwrap_err().proves_frame_tx_invalid());
+    // A wallet that approves without the call is admitted.
+    pool.add_transaction_to_pool(plain(chain_id, PLAIN_WALLET))
+        .await
+        .expect("a plain wallet");
+}

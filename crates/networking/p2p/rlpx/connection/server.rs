@@ -2458,6 +2458,60 @@ async fn handle_incoming_message(
                     return Err(PeerConnectionError::BroadcastError(e.to_string()));
                 }
 
+                // EIP-8141 §Peer Handling: frame transactions are admitted here, ahead of
+                // the detached admission of the rest of the batch, so that one whose
+                // payload is provably invalid disconnects the peer that sent it. Their
+                // validity never depends on the batch's other transactions: each must
+                // carry its sender's current nonce.
+                let (frame_txs, transactions): (Vec<_>, Vec<_>) =
+                    txs.transactions.into_iter().partition(|tx| {
+                        matches!(tx, ethrex_common::types::Transaction::FrameTransaction(_))
+                    });
+                if !frame_txs.is_empty() {
+                    let blockchain = state.blockchain.clone();
+                    let peer = state.node.to_string();
+                    let admitted = state
+                        .tx_admission_limiter
+                        .run_quantum(&reservation, &state.connection_closed, move |cancel| {
+                            for tx in frame_txs {
+                                if cancel.is_cancelled() {
+                                    break;
+                                }
+                                if let Err(error) = blockchain.add_transaction_to_pool_sync(tx) {
+                                    if error.proves_frame_tx_invalid() {
+                                        return Some(error);
+                                    }
+                                    debug!(peer=%peer, error=%error, "Error adding transaction");
+                                }
+                            }
+                            None
+                        })
+                        .await;
+                    if let Ok(Some(error)) = admitted {
+                        drop(reservation);
+                        let not_admitted = unadmitted(&state.blockchain.mempool, tx_hashes);
+                        if !not_admitted.is_empty()
+                            && let Err(e) = state.tx_broadcaster.forget_txs_for_connection(
+                                not_admitted,
+                                peer_id,
+                                connection_id,
+                            )
+                        {
+                            debug!(peer=%state.node, error=%e, "Failed to forget unadmitted transactions");
+                        }
+                        debug!(
+                            peer=%state.node,
+                            reason=%error,
+                            "Disconnecting peer: invalid frame transaction",
+                        );
+                        send_disconnect_message(state, Some(DisconnectReason::SubprotocolError))
+                            .await;
+                        return Err(PeerConnectionError::DisconnectSent(
+                            DisconnectReason::SubprotocolError,
+                        ));
+                    }
+                }
+
                 // Offload regular tx admission (secp256k1 sender recovery + trie lookup +
                 // mempool locks) through the node-wide FIFO `tx_admission_limiter` off the
                 // Tokio async workers in bounded quanta, using `node_shutdown` so a peer
@@ -2472,7 +2526,7 @@ async fn handle_incoming_message(
                 let is_l2_mode = state.l2_state.is_supported();
                 tokio::spawn(async move {
                     let _reservation = reservation;
-                    let mut remaining = txs.transactions.into_iter();
+                    let mut remaining = transactions.into_iter();
                     while remaining.len() > 0 {
                         if shutdown.is_cancelled() {
                             break;
@@ -2861,10 +2915,13 @@ async fn handle_incoming_message(
                 {
                     Ok(outcome) => outcome,
                     Err(error) => {
+                        // A sidecar that fails validation, or a provably invalid frame
+                        // transaction payload (EIP-8141 §Peer Handling).
                         if matches!(
                             error,
                             ethrex_blockchain::error::MempoolError::BlobsBundleError(_)
-                        ) {
+                        ) || error.proves_frame_tx_invalid()
+                        {
                             debug!(
                                 peer=%state.node,
                                 reason=%error,
@@ -2980,14 +3037,17 @@ async fn handle_incoming_message(
                 {
                     Ok(outcome) => outcome,
                     Err(error) => {
+                        // A sidecar that fails validation, or a provably invalid frame
+                        // transaction payload (EIP-8141 §Peer Handling).
                         if matches!(
                             error,
                             ethrex_blockchain::error::MempoolError::BlobsBundleError(_)
-                        ) {
+                        ) || error.proves_frame_tx_invalid()
+                        {
                             warn!(
                                 peer=%state.node,
                                 reason=%error,
-                                "disconnected from peer (eth/72 blob error)",
+                                "disconnected from peer (eth/72 invalid transaction)",
                             );
                             if let Some((_announced, requested_hashes, _, _)) = &removed_request {
                                 retry_on_alternates(
@@ -4534,6 +4594,7 @@ mod tx_announcement_tests {
         BlockchainOptions,
         mempool::{MAX_ANNOUNCED_HASHES_PER_PEER, MIN_PROVIDERS_BEFORE_SAMPLING},
     };
+    use ethrex_common::U256;
     use ethrex_common::types::{
         BlobsBundle, EIP1559Transaction, EIP4844Transaction, WrappedEIP4844Transaction,
     };
@@ -6789,6 +6850,302 @@ mod tx_announcement_tests {
         assert!(h_eth.await.is_ok());
         assert!(h_cells.await.is_ok());
         assert!(h_tx.await.is_ok());
+    }
+
+    /// A session on a chain whose genesis, at `timestamp`, schedules Hegota at
+    /// `hegota_time` and holds each `(address, balance, code, nonce)` of `alloc`.
+    async fn hegota_session_with(
+        eth_version: u8,
+        hegota_time: u64,
+        timestamp: u64,
+        alloc: &[(ethrex_common::Address, U256, Bytes, u64)],
+    ) -> (Established, mpsc::Receiver<OutboundItem>) {
+        let mut store = Store::new("memory", EngineType::InMemory).expect("in-memory store");
+        let genesis = ethrex_common::types::Genesis {
+            config: ethrex_common::types::ChainConfig {
+                chain_id: 1,
+                shanghai_time: Some(0),
+                hegota_time: Some(hegota_time),
+                ..Default::default()
+            },
+            gas_limit: 30_000_000,
+            timestamp,
+            alloc: alloc
+                .iter()
+                .map(|(address, balance, code, nonce)| {
+                    (
+                        *address,
+                        ethrex_common::types::GenesisAccount {
+                            code: code.clone(),
+                            storage: Default::default(),
+                            balance: *balance,
+                            nonce: *nonce,
+                        },
+                    )
+                })
+                .collect(),
+            ..Default::default()
+        };
+        store
+            .add_initial_state(genesis)
+            .await
+            .expect("the genesis state");
+        session_on(eth_version, store)
+    }
+
+    /// The account of the secp256k1 key `secret`.
+    fn account_of(secret: &SecretKey) -> ethrex_common::Address {
+        let public = secp256k1::PublicKey::from_secret_key(secp256k1::SECP256K1, secret)
+            .serialize_uncompressed();
+        ethrex_common::Address::from_slice(&ethrex_common::utils::keccak(&public[1..]).0[12..])
+    }
+
+    /// A frame transaction of the account of `secret`, shaped by `shape`, behind a
+    /// secp256k1 proof frame of its signature hash that holds.
+    fn signed_frame_tx(
+        secret: &SecretKey,
+        shape: impl FnOnce(&mut ethrex_common::types::FrameTransaction),
+    ) -> ethrex_common::types::FrameTransaction {
+        use crate::rlpx::eth::transactions::frame_tx_variant;
+        let mut tx = frame_tx_variant(account_of(secret), &[0; 65]);
+        shape(&mut tx);
+        let hash = tx.compute_sig_hash().expect("a well-formed claim");
+        let (recovery_id, signature) = secp256k1::SECP256K1
+            .sign_ecdsa_recoverable(&secp256k1::Message::from_digest(hash.0), secret)
+            .serialize_compact();
+        let mut proof =
+            vec![u8::try_from(Into::<i32>::into(recovery_id)).expect("a recovery id below 4")];
+        proof.extend_from_slice(&signature);
+        tx.replace_proof(0, &proof).expect("a proof frame");
+        tx
+    }
+
+    /// Delivers `tx` to a peer session, unsolicited in a `Transactions` message
+    /// when `requested` is false, or as the answer to the request its announcement
+    /// leads to, and returns the handler's result and whether it sent a
+    /// `Disconnect`.
+    async fn deliver(
+        state: &mut Established,
+        outbound: &mut mpsc::Receiver<OutboundItem>,
+        eth_version: u8,
+        tx: ethrex_common::types::FrameTransaction,
+        requested: bool,
+    ) -> (Result<(), PeerConnectionError>, bool) {
+        use crate::rlpx::eth::transactions::Transactions;
+        let result = if requested {
+            let delivered = P2PTransaction::FrameTransaction(tx);
+            handle_incoming_message(
+                state,
+                announcement(eth_version, std::slice::from_ref(&delivered)),
+            )
+            .await
+            .unwrap();
+            let (id, _) = flush_requests(state, outbound).await[0];
+            handle_incoming_message(state, answer(eth_version, id, vec![delivered])).await
+        } else {
+            handle_incoming_message(
+                state,
+                Message::Transactions(Transactions::new(vec![
+                    ethrex_common::types::Transaction::FrameTransaction(tx),
+                ])),
+            )
+            .await
+        };
+        let mut disconnected = false;
+        while let Ok(item) = outbound.try_recv() {
+            disconnected |= matches!(item.message, Message::Disconnect(_));
+        }
+        (result, disconnected)
+    }
+
+    /// EIP-8141 §Peer Handling: a peer that supplies a provably invalid frame
+    /// transaction payload, unsolicited or as a requested answer, is disconnected:
+    /// a proof frame whose claim does not hold, a violated static constraint, or
+    /// another network's chain ID. Nothing is pooled.
+    #[tokio::test]
+    async fn a_provably_invalid_frame_transaction_disconnects_its_peer() {
+        use crate::rlpx::eth::transactions::frame_tx_variant;
+        let secret = SecretKey::from_slice(&[0x31; 32]).expect("a key");
+        let sender = account_of(&secret);
+        let cases: [(&str, ethrex_common::types::FrameTransaction); 3] = [
+            (
+                "a proof that does not hold",
+                frame_tx_variant(sender, &[1; 65]),
+            ),
+            (
+                "a tip of 2**128",
+                signed_frame_tx(&secret, |tx| {
+                    tx.max_priority_fee_per_gas = U256::from(u128::MAX) + 1;
+                }),
+            ),
+            (
+                "another chain ID",
+                signed_frame_tx(&secret, |tx| tx.chain_id = 2),
+            ),
+        ];
+        for eth_version in [68, 72] {
+            for requested in [false, true] {
+                for (case, tx) in &cases {
+                    let (mut state, mut outbound) = hegota_session_with(
+                        eth_version,
+                        0,
+                        0,
+                        &[(sender, U256::MAX, Bytes::new(), 0)],
+                    )
+                    .await;
+                    let (result, disconnected) = deliver(
+                        &mut state,
+                        &mut outbound,
+                        eth_version,
+                        tx.clone(),
+                        requested,
+                    )
+                    .await;
+                    assert!(
+                        matches!(
+                            result,
+                            Err(PeerConnectionError::DisconnectSent(
+                                DisconnectReason::SubprotocolError
+                            ))
+                        ) && disconnected,
+                        "eth/{eth_version}, requested {requested}, {case}: {result:?}"
+                    );
+                    assert_eq!(
+                        state.blockchain.mempool.status().unwrap(),
+                        0,
+                        "eth/{eth_version}, requested {requested}, {case}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// EIP-8141 §Peer Handling: a frame transaction the node rejects for its
+    /// mempool policy, for state the peer may not share, or for a fork it has not
+    /// reached never disconnects the peer that supplied it.
+    #[tokio::test]
+    async fn a_frame_transaction_rejected_for_policy_state_or_fork_keeps_its_peer() {
+        use crate::rlpx::eth::transactions::frame_tx_variant;
+        use ethrex_common::types::{
+            APPROVE_PAYMENT, FRAME_TX_EXPIRY_VERIFIER, FRAME_TX_EXPIRY_VERIFIER_CODE, Frame,
+            FrameMode,
+        };
+        const HEAD_TIMESTAMP: u64 = 1_000;
+        // A sender whose code approves both scopes, the same code at nonce 1, one
+        // whose code approves nothing, and one without an account.
+        let approving = SecretKey::from_slice(&[0x41; 32]).expect("a key");
+        let used = SecretKey::from_slice(&[0x44; 32]).expect("a key");
+        let silent = SecretKey::from_slice(&[0x42; 32]).expect("a key");
+        let absent = SecretKey::from_slice(&[0x43; 32]).expect("a key");
+        let approve = Bytes::from(vec![0x60, 0x03, 0x60, 0x00, 0x60, 0x00, 0xAA, 0x00]);
+        let alloc = [
+            (account_of(&approving), U256::MAX, approve.clone(), 0),
+            (account_of(&used), U256::MAX, approve, 1),
+            (account_of(&silent), U256::MAX, Bytes::from(vec![0x00]), 0),
+            (
+                FRAME_TX_EXPIRY_VERIFIER,
+                U256::zero(),
+                Bytes::from_static(&FRAME_TX_EXPIRY_VERIFIER_CODE),
+                1,
+            ),
+        ];
+        let sponsor_frame = Frame {
+            mode: u8::from(FrameMode::Verify),
+            flags: APPROVE_PAYMENT,
+            target: Some(ethrex_common::Address::repeat_byte(0x5B)),
+            gas_limit: 10_000,
+            ..Default::default()
+        };
+        let expiry_frame = Frame {
+            mode: u8::from(FrameMode::Verify),
+            target: Some(FRAME_TX_EXPIRY_VERIFIER),
+            gas_limit: 10_000,
+            data: Bytes::copy_from_slice(&(HEAD_TIMESTAMP - 1).to_be_bytes()),
+            ..Default::default()
+        };
+        // (case, Hegota time, transaction), each rejected by admission.
+        let cases: [(&str, u64, ethrex_common::types::FrameTransaction); 7] = [
+            (
+                "a VERIFY frame after the prefix",
+                0,
+                signed_frame_tx(&approving, |tx| tx.frames.push(sponsor_frame)),
+            ),
+            (
+                "a balance short of max_fee",
+                0,
+                signed_frame_tx(&absent, |_| {}),
+            ),
+            (
+                "a stale nonce",
+                0,
+                signed_frame_tx(&used, |tx| tx.nonce = 0),
+            ),
+            (
+                "a nonce ahead of the sender's",
+                0,
+                signed_frame_tx(&approving, |tx| tx.nonce = 1),
+            ),
+            (
+                "a sender that does not approve",
+                0,
+                signed_frame_tx(&silent, |_| {}),
+            ),
+            (
+                "a passed deadline",
+                0,
+                signed_frame_tx(&approving, |tx| tx.frames.insert(1, expiry_frame)),
+            ),
+            (
+                "a fork the node has not reached",
+                u64::MAX,
+                frame_tx_variant(account_of(&approving), &[1; 65]),
+            ),
+        ];
+        for eth_version in [68, 72] {
+            for requested in [false, true] {
+                for (case, hegota_time, tx) in &cases {
+                    let (mut state, mut outbound) =
+                        hegota_session_with(eth_version, *hegota_time, HEAD_TIMESTAMP, &alloc)
+                            .await;
+                    let rejection = state
+                        .blockchain
+                        .add_transaction_to_pool_sync(
+                            ethrex_common::types::Transaction::FrameTransaction(tx.clone()),
+                        )
+                        .expect_err("admission rejects it");
+                    assert!(
+                        !rejection.proves_frame_tx_invalid(),
+                        "{case}: {rejection:?}"
+                    );
+                    let (result, disconnected) = deliver(
+                        &mut state,
+                        &mut outbound,
+                        eth_version,
+                        tx.clone(),
+                        requested,
+                    )
+                    .await;
+                    assert!(
+                        result.is_ok() && !disconnected,
+                        "eth/{eth_version}, requested {requested}, {case}: {result:?}"
+                    );
+                    assert_eq!(
+                        state.blockchain.mempool.status().unwrap(),
+                        0,
+                        "eth/{eth_version}, requested {requested}, {case}"
+                    );
+                }
+            }
+        }
+        // The same sender's public transaction is admitted, so the cases above are
+        // rejected for what each changes.
+        let (state, _outbound) = hegota_session_with(68, 0, HEAD_TIMESTAMP, &alloc).await;
+        state
+            .blockchain
+            .add_transaction_to_pool_sync(ethrex_common::types::Transaction::FrameTransaction(
+                signed_frame_tx(&approving, |_| {}),
+            ))
+            .expect("a public transaction of a paying sender");
     }
 }
 

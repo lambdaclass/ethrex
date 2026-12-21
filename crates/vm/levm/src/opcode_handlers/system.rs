@@ -21,6 +21,7 @@ use crate::{
     opcode_handlers::OpcodeHandler,
     precompiles,
     utils::{address_to_word, word_to_address, *},
+    validation_observer::FrameSimViolation,
     vm::{FrameTxContext, Substate, VM},
 };
 use bytes::Bytes;
@@ -310,7 +311,7 @@ impl OpcodeHandler for OpCallHandler {
         // Detect a 7702 delegation without cloning `Code` or reading the delegate account:
         // per EELS the delegate access cost is gas-checked first, so an OOG must not leak
         // the delegate read into execution witnesses (EIP-8025).
-        let (mut target_code_ref, delegation) = peek_code_ref_split(
+        let (target_code_ref, delegation) = peek_code_ref_split(
             &mut vm.db.codes,
             vm.db.store.as_ref(),
             &vm.substate,
@@ -323,16 +324,6 @@ impl OpcodeHandler for OpCallHandler {
             Some((auth_address, access_cost)) => (access_cost, auth_address),
             None => (0, callee),
         };
-
-        // EIP-8141 mempool validation-trace (cold path): release `&Code` before `&mut vm`.
-        if vm.validation_observer.active {
-            let had_target_code = target_code_ref.is_some();
-            target_code_ref = None;
-            vm.validation_check_call_target(callee, is_delegation_7702)?;
-            if had_target_code && let Some(ch) = callee_code_hash {
-                target_code_ref = vm.db.codes.get(&ch);
-            }
-        }
 
         let create_cost = if address_is_empty {
             gas_cost::CALL_TO_EMPTY_ACCOUNT
@@ -555,7 +546,7 @@ impl OpcodeHandler for OpCallCodeHandler {
         // Detect a 7702 delegation without cloning `Code` or reading the delegate account:
         // per EELS the delegate access cost is gas-checked first, so an OOG must not leak
         // the delegate read into execution witnesses (EIP-8025).
-        let (mut target_code_ref, delegation) = peek_code_ref_split(
+        let (target_code_ref, delegation) = peek_code_ref_split(
             &mut vm.db.codes,
             vm.db.store.as_ref(),
             &vm.substate,
@@ -568,18 +559,6 @@ impl OpcodeHandler for OpCallCodeHandler {
             Some((auth_address, access_cost)) => (access_cost, auth_address),
             None => (0, address),
         };
-
-        // EIP-8141 mempool validation-trace: CALLCODE target check (CALLCODE
-        // itself is banned in non-deploy prefix frames; this also guards the
-        // deploy-frame case).
-        if vm.validation_observer.active {
-            let had_target_code = target_code_ref.is_some();
-            target_code_ref = None;
-            vm.validation_check_call_target(address, is_delegation_7702)?;
-            if had_target_code && let Some(ch) = target_code_hash {
-                target_code_ref = vm.db.codes.get(&ch);
-            }
-        }
 
         // BAL touches the target before the delegation gas check.
         if vm.db.bal_recorder.is_some() {
@@ -729,7 +708,7 @@ impl OpcodeHandler for OpDelegateCallHandler {
         // Detect a 7702 delegation without cloning `Code` or reading the delegate account:
         // per EELS the delegate access cost is gas-checked first, so an OOG must not leak
         // the delegate read into execution witnesses (EIP-8025).
-        let (mut target_code_ref, delegation) = peek_code_ref_split(
+        let (target_code_ref, delegation) = peek_code_ref_split(
             &mut vm.db.codes,
             vm.db.store.as_ref(),
             &vm.substate,
@@ -742,17 +721,6 @@ impl OpcodeHandler for OpDelegateCallHandler {
             Some((auth_address, access_cost)) => (access_cost, auth_address),
             None => (0, address),
         };
-
-        // EIP-8141 mempool validation-trace: the call target must be an existing
-        // account or precompile and not EIP-7702-delegated (sender exempt).
-        if vm.validation_observer.active {
-            let had_target_code = target_code_ref.is_some();
-            target_code_ref = None;
-            vm.validation_check_call_target(address, is_delegation_7702)?;
-            if had_target_code && let Some(ch) = target_code_hash {
-                target_code_ref = vm.db.codes.get(&ch);
-            }
-        }
 
         // BAL touches the target before the delegation gas check.
         if vm.db.bal_recorder.is_some() {
@@ -873,6 +841,12 @@ impl OpcodeHandler for OpStaticCallHandler {
             return_len,
         ] = *vm.current_call_frame.stack.pop()?;
         let address = word_to_address(address);
+        // EIP-8141 mempool validation-trace: the sender's VERIFY frame may call only
+        // a precompile the pure context permits.
+        if vm.validation_observer.active && !vm.is_pure_context_precompile(address) {
+            vm.validation_observer
+                .record_violation(FrameSimViolation::StaticCallOutsidePureContext(address));
+        }
         let (args_len, args_offset) = size_offset_to_usize(args_len, args_offset)?;
         let (return_len, return_offset) = size_offset_to_usize(return_len, return_offset)?;
 
@@ -890,7 +864,7 @@ impl OpcodeHandler for OpStaticCallHandler {
         // Detect a 7702 delegation without cloning `Code` or reading the delegate account:
         // per EELS the delegate access cost is gas-checked first, so an OOG must not leak
         // the delegate read into execution witnesses (EIP-8025).
-        let (mut target_code_ref, delegation) = peek_code_ref_split(
+        let (target_code_ref, delegation) = peek_code_ref_split(
             &mut vm.db.codes,
             vm.db.store.as_ref(),
             &vm.substate,
@@ -903,17 +877,6 @@ impl OpcodeHandler for OpStaticCallHandler {
             Some((auth_address, access_cost)) => (access_cost, auth_address),
             None => (0, address),
         };
-
-        // EIP-8141 mempool validation-trace: the call target must be an existing
-        // account or precompile and not EIP-7702-delegated (sender exempt).
-        if vm.validation_observer.active {
-            let had_target_code = target_code_ref.is_some();
-            target_code_ref = None;
-            vm.validation_check_call_target(address, is_delegation_7702)?;
-            if had_target_code && let Some(ch) = target_code_hash {
-                target_code_ref = vm.db.codes.get(&ch);
-            }
-        }
 
         // BAL touches the target before the delegation gas check.
         if vm.db.bal_recorder.is_some() {
@@ -1069,12 +1032,6 @@ impl OpcodeHandler for OpCreateHandler {
             vm.opcode_tracer.last_opcode_gas_cost = Some(create_gas);
         }
 
-        // EIP-8141 mempool validation-trace: contract creation is a state write
-        // permitted only inside the deploy frame.
-        if vm.validation_observer.active {
-            vm.validation_check_create();
-        }
-
         vm.generic_create(value_in_wei, code_offset, code_len, None)
     }
 }
@@ -1103,12 +1060,6 @@ impl OpcodeHandler for OpCreate2Handler {
         // Struct-log: record the opcode-level gas before generic_create charges forwarded gas.
         if vm.opcode_tracer.active {
             vm.opcode_tracer.last_opcode_gas_cost = Some(create2_gas);
-        }
-
-        // EIP-8141 mempool validation-trace: contract creation is a state write
-        // permitted only inside the deploy frame.
-        if vm.validation_observer.active {
-            vm.validation_check_create();
         }
 
         vm.generic_create(value_in_wei, code_offset, code_len, Some(salt))

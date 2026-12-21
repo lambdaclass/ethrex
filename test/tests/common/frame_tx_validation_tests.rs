@@ -2,16 +2,17 @@
 //!
 //! Covers:
 //!   - Blob-gas accounting for frame transactions (migrated from `crates/common/validation.rs`).
-//!   - Validation-prefix recognition and structural validation (Phase 1, task 1.7,
-//!     migrated from `crates/common/types/transaction.rs`).
+//!   - The validation prefix the public mempool admits (EIP-8141 §Mempool,
+//!     Structural Rules).
 
 use bytes::Bytes;
 use ethrex_common::constants::GAS_PER_BLOB;
 use ethrex_common::types::{
     APPROVE_EXECUTION, APPROVE_EXECUTION_AND_PAYMENT, APPROVE_PAYMENT, Block, BlockBody,
-    BlockHeader, ChainConfig, EIP4844Transaction, FRAME_TX_MAX_VERIFY_GAS,
-    FRAME_TX_SECP256K1_VERIFIER, Frame, FrameMode, FrameTransaction, FrameValidationError,
-    PrefixShape, Transaction, frame_tx_expiry_verifier,
+    BlockHeader, ChainConfig, EIP4844Transaction, FRAME_TX_LEANSPHINCS_VERIFIER,
+    FRAME_TX_MAX_VERIFY_GAS, FRAME_TX_MAX_VERIFY_STATE_GAS, FRAME_TX_SECP256K1_VERIFIER, Frame,
+    FrameMode, FrameTransaction, FrameValidationError, Transaction, ValidationPrefix,
+    frame_tx_expiry_verifier,
 };
 
 /// EIP-4844 `VERSIONED_HASH_VERSION_KZG`. The constant itself lives in a private
@@ -114,7 +115,7 @@ fn mixed_eip4844_and_frame_tx_blobs_counted_together() {
 }
 
 // ---------------------------------------------------------------------------
-// EIP-8141 validation-prefix recognition and structural validation (task 1.7)
+// EIP-8141 §Mempool: the validation prefix the public mempool admits
 // ---------------------------------------------------------------------------
 
 fn sender_addr() -> Address {
@@ -152,6 +153,25 @@ fn secp256k1_proof_frame(signer: Address, proof: &[u8]) -> Frame {
     }
 }
 
+/// A proof frame for the leanSPHINCS verifier over a 40-byte key and the 40-byte
+/// signature hash, with a zeroed signature.
+fn leansphincs_proof_frame() -> Frame {
+    let mut data = vec![40u8, 40];
+    data.extend_from_slice(&[0x11; 40]);
+    data.extend_from_slice(&[0u8; 40]);
+    data.extend_from_slice(&[0u8; 6772]);
+    Frame {
+        mode: FrameMode::Proof as u8,
+        flags: 0,
+        target: Some(FRAME_TX_LEANSPHINCS_VERIFIER),
+        gas_limit: 23_600,
+        state_gas_limit: 0,
+        value: U256::zero(),
+        data: Bytes::from(data),
+    }
+}
+
+/// The sender's VERIFY frame, approving execution and payment at once.
 fn self_verify_frame() -> Frame {
     Frame {
         mode: FrameMode::Verify as u8,
@@ -164,39 +184,24 @@ fn self_verify_frame() -> Frame {
     }
 }
 
-fn only_verify_frame() -> Frame {
+fn verify_frame(flags: u8, target: Option<Address>) -> Frame {
     Frame {
-        mode: FrameMode::Verify as u8,
-        flags: APPROVE_EXECUTION,
-        target: Some(sender_addr()),
-        gas_limit: 10_000,
-        state_gas_limit: 100_000,
-        value: U256::zero(),
-        data: Bytes::new(),
+        flags,
+        target,
+        ..self_verify_frame()
     }
 }
 
-fn pay_frame() -> Frame {
+/// A body frame of `mode`, with budgets far above the prefix caps.
+fn body_frame(mode: FrameMode) -> Frame {
     Frame {
-        mode: FrameMode::Verify as u8,
-        flags: APPROVE_PAYMENT,
-        target: Some(sender_addr()),
-        gas_limit: 10_000,
-        state_gas_limit: 100_000,
-        value: U256::zero(),
-        data: Bytes::new(),
-    }
-}
-
-fn deploy_frame() -> Frame {
-    Frame {
-        mode: FrameMode::Default as u8,
+        mode: mode as u8,
         flags: 0x00,
-        target: None,
-        gas_limit: 50_000,
-        state_gas_limit: 200_000,
+        target: Some(Address::from_low_u64_be(0x1234)),
+        gas_limit: 1_000_000,
+        state_gas_limit: 10_000_000,
         value: U256::zero(),
-        data: Bytes::from_static(b"deploy_bytecode"),
+        data: Bytes::new(),
     }
 }
 
@@ -213,286 +218,183 @@ fn base_frame_tx_with_frames(frames: Vec<Frame>) -> FrameTransaction {
     }
 }
 
-// --- Passing shape tests ---
-
 #[test]
-fn prefix_shape_self_verify() {
-    let tx = base_frame_tx_with_frames(vec![self_verify_frame()]);
-    let prefix = tx.validation_prefix().expect("should recognize SelfVerify");
-    assert_eq!(prefix.shape, PrefixShape::SelfVerify);
-    assert_eq!(prefix.frame_indices, vec![0]);
-    assert_eq!(prefix.deploy_index, None);
-    assert_eq!(prefix.pay_index, Some(0));
-    tx.validate_prefix_structure(&prefix, FRAME_TX_MAX_VERIFY_GAS)
-        .expect("SelfVerify structure should be valid");
-}
-
-#[test]
-fn prefix_shape_deploy_self_verify() {
-    let tx = base_frame_tx_with_frames(vec![deploy_frame(), self_verify_frame()]);
-    let prefix = tx
-        .validation_prefix()
-        .expect("should recognize DeploySelfVerify");
-    assert_eq!(prefix.shape, PrefixShape::DeploySelfVerify);
-    assert_eq!(prefix.frame_indices, vec![0, 1]);
-    assert_eq!(prefix.deploy_index, Some(0));
-    assert_eq!(prefix.pay_index, Some(1));
-    tx.validate_prefix_structure(&prefix, FRAME_TX_MAX_VERIFY_GAS)
-        .expect("DeploySelfVerify structure should be valid");
-}
-
-#[test]
-fn prefix_shape_only_verify_pay() {
-    let tx = base_frame_tx_with_frames(vec![only_verify_frame(), pay_frame()]);
-    let prefix = tx
-        .validation_prefix()
-        .expect("should recognize OnlyVerifyPay");
-    assert_eq!(prefix.shape, PrefixShape::OnlyVerifyPay);
-    assert_eq!(prefix.frame_indices, vec![0, 1]);
-    assert_eq!(prefix.deploy_index, None);
-    assert_eq!(prefix.pay_index, Some(1));
-    tx.validate_prefix_structure(&prefix, FRAME_TX_MAX_VERIFY_GAS)
-        .expect("OnlyVerifyPay structure should be valid");
-}
-
-#[test]
-fn prefix_shape_deploy_only_verify_pay() {
-    let tx = base_frame_tx_with_frames(vec![deploy_frame(), only_verify_frame(), pay_frame()]);
-    let prefix = tx
-        .validation_prefix()
-        .expect("should recognize DeployOnlyVerifyPay");
-    assert_eq!(prefix.shape, PrefixShape::DeployOnlyVerifyPay);
-    assert_eq!(prefix.frame_indices, vec![0, 1, 2]);
-    assert_eq!(prefix.deploy_index, Some(0));
-    assert_eq!(prefix.pay_index, Some(2));
-    tx.validate_prefix_structure(&prefix, FRAME_TX_MAX_VERIFY_GAS)
-        .expect("DeployOnlyVerifyPay structure should be valid");
-}
-
-#[test]
-fn prefix_shape_self_verify_with_interleaved_expiry_verifier() {
-    // Expiry-verifier frames are transparent: they are skipped during
-    // shape matching. The prefix should still be recognized as SelfVerify.
-    let tx = base_frame_tx_with_frames(vec![expiry_verifier_frame(), self_verify_frame()]);
-    let prefix = tx
-        .validation_prefix()
-        .expect("should recognize SelfVerify with leading expiry-verifier");
-    assert_eq!(prefix.shape, PrefixShape::SelfVerify);
-    // frame_indices omits the expiry-verifier (index 0); self_verify is at index 1.
-    assert_eq!(prefix.frame_indices, vec![1]);
-    tx.validate_prefix_structure(&prefix, FRAME_TX_MAX_VERIFY_GAS)
-        .expect("SelfVerify with expiry-verifier should be structurally valid");
-}
-
-#[test]
-fn prefix_shape_deploy_self_verify_with_expiry_verifier_between() {
-    // An expiry verifier between deploy and self-verify is transparent to shape
-    // matching, but the frame itself is misplaced: it may only be the first frame.
-    let tx = base_frame_tx_with_frames(vec![
-        deploy_frame(),
-        expiry_verifier_frame(),
-        self_verify_frame(),
-    ]);
-    let prefix = tx
-        .validation_prefix()
-        .expect("should recognize DeploySelfVerify with interleaved expiry-verifier");
-    assert_eq!(prefix.shape, PrefixShape::DeploySelfVerify);
-    assert_eq!(prefix.frame_indices, vec![0, 2]);
-    assert_eq!(prefix.deploy_index, Some(0));
-    assert_eq!(prefix.pay_index, Some(2));
-    assert_eq!(
-        tx.validate_prefix_structure(&prefix, FRAME_TX_MAX_VERIFY_GAS)
-            .unwrap_err(),
-        FrameValidationError::ExpiryFrameNotFirst { frame_index: 1 }
-    );
-}
-
-#[test]
-fn prefix_shape_deploy_self_verify_with_leading_expiry_verifier() {
-    // Expiry-verifier frame at raw index 0 means the deploy frame has raw
-    // index 1. `validate_prefix_structure` must not reject this with
-    // `DeployNotFirst` — the deploy IS first among non-expiry frames.
-    let tx = base_frame_tx_with_frames(vec![
-        expiry_verifier_frame(), // raw index 0 — skipped by shape matching
-        deploy_frame(),          // raw index 1 — first non-expiry frame
-        self_verify_frame(),     // raw index 2
-    ]);
-    let prefix = tx
-        .validation_prefix()
-        .expect("should recognize DeploySelfVerify with leading expiry-verifier");
-    assert_eq!(prefix.shape, PrefixShape::DeploySelfVerify);
-    assert_eq!(prefix.frame_indices, vec![1, 2]);
-    assert_eq!(prefix.deploy_index, Some(1));
-    assert_eq!(prefix.pay_index, Some(2));
-    tx.validate_prefix_structure(&prefix, FRAME_TX_MAX_VERIFY_GAS)
-        .expect("DeploySelfVerify with raw-index-1 deploy should be structurally valid");
-}
-
-// --- Rejection tests ---
-
-#[test]
-fn prefix_rejection_unrecognized_shape() {
-    // A single DEFAULT frame with no VERIFY frames cannot match any shape.
-    let tx = base_frame_tx_with_frames(vec![Frame {
-        mode: FrameMode::Default as u8,
-        flags: 0x00,
-        target: None,
-        gas_limit: 10_000,
-        state_gas_limit: 1_000_000,
-        value: U256::zero(),
-        data: Bytes::new(),
-    }]);
-    assert_eq!(
-        tx.validation_prefix().unwrap_err(),
-        FrameValidationError::UnrecognizedPrefix
-    );
-}
-
-#[test]
-fn prefix_rejection_deploy_not_first() {
-    // A VERIFY frame followed by a DEFAULT frame: the DEFAULT is not at index 0
-    // of non-expiry frames, so this doesn't match any shape that has a deploy.
-    // It also doesn't match SelfVerify (wrong scope) or OnlyVerifyPay (wrong scope).
-    // This is unrecognized.
-    let tx = base_frame_tx_with_frames(vec![
-        Frame {
-            mode: FrameMode::Verify as u8,
-            flags: APPROVE_EXECUTION_AND_PAYMENT,
-            target: Some(sender_addr()),
-            gas_limit: 5_000,
-            state_gas_limit: 100_000,
-            value: U256::zero(),
-            data: Bytes::new(),
-        },
-        deploy_frame(),
-    ]);
-    // Shape matching succeeds (SelfVerify — only the first frame matters for prefix).
-    let prefix = tx
-        .validation_prefix()
-        .expect("SelfVerify recognized (deploy after prefix is ignored)");
-    assert_eq!(prefix.shape, PrefixShape::SelfVerify);
-    // Structure validation passes too (the deploy frame is not in the prefix).
-    tx.validate_prefix_structure(&prefix, FRAME_TX_MAX_VERIFY_GAS)
-        .expect("SelfVerify with trailing deploy is structurally valid");
-}
-
-#[test]
-fn prefix_rejection_two_deploys_in_prefix() {
-    // DeployOnlyVerifyPay with two DEFAULT frames before the pair — the second
-    // DEFAULT would be at non-zero position, which doesn't match any shape.
-    // Shape matching: position 0 is DEFAULT, position 1 is DEFAULT (not VERIFY) —
-    // none of the four shapes matches.
-    let tx = base_frame_tx_with_frames(vec![
-        deploy_frame(),
-        deploy_frame(),
-        only_verify_frame(),
-        pay_frame(),
-    ]);
-    // Position 0=DEFAULT, position 1=DEFAULT → DeployOnlyVerifyPay needs
-    // pos 1 to be VERIFY(exec). Shape is unrecognized.
-    assert_eq!(
-        tx.validation_prefix().unwrap_err(),
-        FrameValidationError::UnrecognizedPrefix
-    );
-}
-
-#[test]
-fn prefix_rejection_target_not_sender() {
-    let other = Address::from_low_u64_be(0xDEAD);
-    let mut frame = self_verify_frame();
-    frame.target = Some(other);
-    let tx = base_frame_tx_with_frames(vec![frame]);
-    let prefix = tx.validation_prefix().expect("shape recognized");
-    assert_eq!(
-        tx.validate_prefix_structure(&prefix, FRAME_TX_MAX_VERIFY_GAS)
-            .unwrap_err(),
-        FrameValidationError::VerifyTargetNotSender { frame_index: 0 }
-    );
-}
-
-#[test]
-fn prefix_rejection_wrong_scope_self_verify() {
-    // SelfVerify frame must have scope APPROVE_EXECUTION_AND_PAYMENT (0x3),
-    // not APPROVE_EXECUTION (0x2).
-    let mut frame = self_verify_frame();
-    frame.flags = APPROVE_EXECUTION;
-    let tx = base_frame_tx_with_frames(vec![frame, pay_frame()]);
-    // With scope 0x2 at position 0 and APPROVE_PAYMENT at position 1, this
-    // matches OnlyVerifyPay shape (pos 0 = VERIFY(exec), pos 1 = VERIFY(pay)).
-    let prefix = tx.validation_prefix().expect("OnlyVerifyPay recognized");
-    assert_eq!(prefix.shape, PrefixShape::OnlyVerifyPay);
-    tx.validate_prefix_structure(&prefix, FRAME_TX_MAX_VERIFY_GAS)
-        .expect("OnlyVerifyPay structure is valid");
-    // Now single VERIFY with wrong scope for SelfVerify: only one VERIFY with
-    // APPROVE_EXECUTION means no SelfVerify shape.
-    let tx2 = base_frame_tx_with_frames(vec![Frame {
-        mode: FrameMode::Verify as u8,
-        flags: APPROVE_EXECUTION,
-        target: Some(sender_addr()),
-        gas_limit: 10_000,
-        state_gas_limit: 1_000_000,
-        value: U256::zero(),
-        data: Bytes::new(),
-    }]);
-    assert_eq!(
-        tx2.validation_prefix().unwrap_err(),
-        FrameValidationError::UnrecognizedPrefix,
-        "VERIFY with APPROVE_EXECUTION alone is not a recognized shape"
-    );
-}
-
-#[test]
-fn prefix_rejection_wrong_scope_only_verify_pay() {
-    // only_verify frame must have APPROVE_EXECUTION (0x2), not 0x3.
-    let mut verify = only_verify_frame();
-    verify.flags = APPROVE_EXECUTION_AND_PAYMENT;
-    // Both frames have scope 0x3: doesn't match OnlyVerifyPay (pos 0 needs 0x2),
-    // but matches SelfVerify (pos 0 has scope 0x3).
-    let tx = base_frame_tx_with_frames(vec![verify, pay_frame()]);
-    let prefix = tx.validation_prefix().expect("SelfVerify recognized");
-    assert_eq!(prefix.shape, PrefixShape::SelfVerify);
-    // The prefix covers only the first frame, which leaves the `pay` frame as a
-    // VERIFY frame after the prefix — banned by structural rule 8.
-    assert_eq!(
-        tx.validate_prefix_structure(&prefix, FRAME_TX_MAX_VERIFY_GAS)
-            .unwrap_err(),
-        FrameValidationError::VerifyFrameAfterPrefix { frame_index: 1 }
-    );
-}
-
-#[test]
-fn prefix_rejection_atomic_batch_in_prefix() {
-    let mut frame = self_verify_frame();
-    frame.flags = APPROVE_EXECUTION_AND_PAYMENT | 0x04; // set atomic batch bit
-    // Need a following frame so static validation doesn't reject atomic batch on last frame.
-    let tx = base_frame_tx_with_frames(vec![frame, pay_frame()]);
-    // Shape: pos 0 has scope 0x3 (bits 0-1 of 0x07 = 0x3) and VERIFY mode → SelfVerify.
-    let prefix = tx.validation_prefix().expect("SelfVerify recognized");
-    assert_eq!(prefix.shape, PrefixShape::SelfVerify);
-    assert_eq!(
-        tx.validate_prefix_structure(&prefix, FRAME_TX_MAX_VERIFY_GAS)
-            .unwrap_err(),
-        FrameValidationError::AtomicBatchInPrefix { frame_index: 0 }
-    );
-}
-
-#[test]
-fn prefix_rejection_gas_budget_exceeded() {
-    // Give the self_verify frame a gas_limit that, combined with the execution
-    // limit of a proof frame ahead of it, exceeds MAX_VERIFY_GAS (100_000).
-    let mut frame = self_verify_frame();
-    frame.gas_limit = FRAME_TX_MAX_VERIFY_GAS; // 100_000 alone already == limit
+fn the_public_prefix_is_protocol_proofs_an_expiry_frame_and_the_senders_verify_frame() {
+    // Every element of the prefix, in order, then a body the public mempool does
+    // not restrict: DEFAULT and SENDER frames with budgets past the prefix caps.
     let tx = base_frame_tx_with_frames(vec![
         secp256k1_proof_frame(sender_addr(), &[0u8; 65]),
-        frame,
+        leansphincs_proof_frame(),
+        expiry_verifier_frame(),
+        self_verify_frame(),
+        body_frame(FrameMode::Default),
+        body_frame(FrameMode::Sender),
     ]);
-    let prefix = tx.validation_prefix().expect("SelfVerify recognized");
-    // 100_000 + 3_100 > 100_000 → budget exceeded.
-    assert!(matches!(
-        tx.validate_prefix_structure(&prefix, FRAME_TX_MAX_VERIFY_GAS)
-            .unwrap_err(),
-        FrameValidationError::VerifyGasBudgetExceeded { .. }
-    ));
+    tx.validate_static_constraints()
+        .expect("a statically valid transaction");
+    assert_eq!(
+        tx.validation_prefix(),
+        Ok(ValidationPrefix {
+            verify_index: 3,
+            expiry_index: Some(2),
+        })
+    );
+
+    // The proof frames and the expiry verifier frame are optional; a null target
+    // stands for the sender.
+    let bare = base_frame_tx_with_frames(vec![
+        verify_frame(APPROVE_EXECUTION_AND_PAYMENT, None),
+        body_frame(FrameMode::Sender),
+    ]);
+    assert_eq!(
+        bare.validation_prefix(),
+        Ok(ValidationPrefix {
+            verify_index: 0,
+            expiry_index: None,
+        })
+    );
+}
+
+#[test]
+fn the_public_prefix_has_no_sponsor_deployment_or_contract_verifier() {
+    let reject = |frames: Vec<Frame>| {
+        base_frame_tx_with_frames(frames)
+            .validation_prefix()
+            .unwrap_err()
+    };
+    // A sponsored transaction: the sender approves execution, a paymaster payment.
+    assert_eq!(
+        reject(vec![
+            verify_frame(APPROVE_EXECUTION, None),
+            verify_frame(APPROVE_PAYMENT, Some(Address::from_low_u64_be(0x5B))),
+        ]),
+        FrameValidationError::VerifyFlagsNotExecutionAndPayment {
+            frame_index: 0,
+            flags: APPROVE_EXECUTION,
+        }
+    );
+    // A paymaster's VERIFY frame first.
+    assert_eq!(
+        reject(vec![verify_frame(
+            APPROVE_PAYMENT,
+            Some(Address::from_low_u64_be(0x5B))
+        )]),
+        FrameValidationError::VerifyFlagsNotExecutionAndPayment {
+            frame_index: 0,
+            flags: APPROVE_PAYMENT,
+        }
+    );
+    // A VERIFY frame of the sender that cannot approve payment, or carries the
+    // atomic batch flag besides both scopes.
+    assert_eq!(
+        reject(vec![verify_frame(0, None)]),
+        FrameValidationError::VerifyFlagsNotExecutionAndPayment {
+            frame_index: 0,
+            flags: 0,
+        }
+    );
+    assert_eq!(
+        reject(vec![verify_frame(
+            APPROVE_EXECUTION_AND_PAYMENT | 0x04,
+            None
+        )]),
+        FrameValidationError::VerifyFlagsNotExecutionAndPayment {
+            frame_index: 0,
+            flags: APPROVE_EXECUTION_AND_PAYMENT | 0x04,
+        }
+    );
+    // A VERIFY frame approving both scopes at another account.
+    assert_eq!(
+        reject(vec![verify_frame(
+            APPROVE_EXECUTION_AND_PAYMENT,
+            Some(Address::from_low_u64_be(0x5B))
+        )]),
+        FrameValidationError::VerifyTargetNotSender { frame_index: 0 }
+    );
+    // A deploy frame before the sender's VERIFY frame.
+    assert_eq!(
+        reject(vec![body_frame(FrameMode::Default), self_verify_frame()]),
+        FrameValidationError::UnexpectedPrefixFrame { frame_index: 0 }
+    );
+    // A proof frame at a contract verifier, explicit or through a null target,
+    // which stands for the sender.
+    let mut contract = secp256k1_proof_frame(sender_addr(), &[0u8; 65]);
+    contract.target = Some(Address::from_low_u64_be(0x7E));
+    assert_eq!(
+        reject(vec![contract.clone(), self_verify_frame()]),
+        FrameValidationError::ProofFrameNotProtocolVerifier { frame_index: 0 }
+    );
+    contract.target = None;
+    assert_eq!(
+        reject(vec![contract, self_verify_frame()]),
+        FrameValidationError::ProofFrameNotProtocolVerifier { frame_index: 0 }
+    );
+    // An expiry verifier frame with no VERIFY frame of the sender after it.
+    assert_eq!(
+        reject(vec![expiry_verifier_frame(), body_frame(FrameMode::Sender)]),
+        FrameValidationError::UnexpectedPrefixFrame { frame_index: 1 }
+    );
+    // Nothing but proof frames.
+    assert_eq!(
+        reject(vec![secp256k1_proof_frame(sender_addr(), &[0u8; 65])]),
+        FrameValidationError::MissingSenderVerify
+    );
+}
+
+#[test]
+fn no_verify_frame_follows_the_public_prefix() {
+    // A paymaster's VERIFY frame, or an expiry verifier frame, after the sender's.
+    for (late, name) in [
+        (
+            verify_frame(APPROVE_PAYMENT, Some(Address::from_low_u64_be(0x5B))),
+            "a payment approval",
+        ),
+        (expiry_verifier_frame(), "an expiry verifier frame"),
+    ] {
+        let tx = base_frame_tx_with_frames(vec![
+            self_verify_frame(),
+            body_frame(FrameMode::Sender),
+            late,
+        ]);
+        assert_eq!(
+            tx.validation_prefix(),
+            Err(FrameValidationError::VerifyFrameAfterPrefix { frame_index: 2 }),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn the_public_prefix_budgets_count_every_prefix_frame() {
+    // Proof, expiry and VERIFY frames share MAX_VERIFY_GAS and
+    // MAX_VERIFY_STATE_GAS; the body's frames do not count.
+    let proof = secp256k1_proof_frame(sender_addr(), &[0u8; 65]);
+    let expiry = expiry_verifier_frame();
+    let mut verify = self_verify_frame();
+    verify.gas_limit = FRAME_TX_MAX_VERIFY_GAS - proof.gas_limit - expiry.gas_limit;
+    verify.state_gas_limit = FRAME_TX_MAX_VERIFY_STATE_GAS;
+    let at_caps =
+        base_frame_tx_with_frames(vec![proof, expiry, verify, body_frame(FrameMode::Sender)]);
+    assert!(at_caps.validation_prefix().is_ok());
+
+    let mut over = at_caps.clone();
+    over.frames[2].gas_limit += 1;
+    assert_eq!(
+        over.validation_prefix(),
+        Err(FrameValidationError::VerifyGasBudgetExceeded {
+            actual: FRAME_TX_MAX_VERIFY_GAS + 1,
+            limit: FRAME_TX_MAX_VERIFY_GAS,
+        })
+    );
+    let mut over = at_caps;
+    over.frames[2].state_gas_limit += 1;
+    assert_eq!(
+        over.validation_prefix(),
+        Err(FrameValidationError::VerifyStateBudgetExceeded {
+            actual: FRAME_TX_MAX_VERIFY_STATE_GAS + 1,
+            limit: FRAME_TX_MAX_VERIFY_STATE_GAS,
+        })
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -688,90 +590,6 @@ fn max_gas_takes_the_calldata_floor_when_it_exceeds_the_standard_limit() {
     assert!(tx.standard_gas_limit() > tx.calldata_floor_total());
     assert_eq!(tx.max_gas(), tx.standard_gas_limit());
     assert!(tx.validate_static_constraints().is_ok());
-}
-
-// ---------------------------------------------------------------------------
-// EIP-8141 §Structural Rules rule 8 and §Expiry Verifier Frame placement
-// ---------------------------------------------------------------------------
-
-/// A `user_op` frame: SENDER mode, no approval scope. Legal after the prefix.
-fn user_op_frame() -> Frame {
-    Frame {
-        mode: FrameMode::Sender as u8,
-        flags: 0x00,
-        target: Some(Address::from_low_u64_be(0x1234)),
-        gas_limit: 10_000,
-        state_gas_limit: 1_000_000,
-        value: U256::zero(),
-        data: Bytes::new(),
-    }
-}
-
-#[test]
-fn prefix_rejection_verify_frame_after_prefix() {
-    // A `pay` frame trailing a complete `self_verify` prefix is a VERIFY frame
-    // outside the prefix: its revert would invalidate the whole transaction
-    // against state the prefix simulation never inspected.
-    let tx = base_frame_tx_with_frames(vec![self_verify_frame(), pay_frame()]);
-    let prefix = tx.validation_prefix().expect("SelfVerify recognized");
-    assert_eq!(prefix.shape, PrefixShape::SelfVerify);
-    assert_eq!(
-        tx.validate_prefix_structure(&prefix, FRAME_TX_MAX_VERIFY_GAS)
-            .unwrap_err(),
-        FrameValidationError::VerifyFrameAfterPrefix { frame_index: 1 }
-    );
-}
-
-#[test]
-fn prefix_accepts_non_verify_frames_after_prefix() {
-    // Rule 8 bans only VERIFY frames after the prefix; `user_op` (SENDER) and
-    // `post_op` (DEFAULT) frames may follow in any number.
-    let post_op = Frame {
-        mode: FrameMode::Default as u8,
-        flags: 0x00,
-        target: Some(Address::from_low_u64_be(0x5678)),
-        gas_limit: 10_000,
-        state_gas_limit: 1_000_000,
-        value: U256::zero(),
-        data: Bytes::new(),
-    };
-    let tx = base_frame_tx_with_frames(vec![
-        self_verify_frame(),
-        user_op_frame(),
-        post_op,
-        user_op_frame(),
-    ]);
-    let prefix = tx.validation_prefix().expect("SelfVerify recognized");
-    tx.validate_prefix_structure(&prefix, FRAME_TX_MAX_VERIFY_GAS)
-        .expect("non-VERIFY frames after the prefix are allowed");
-}
-
-#[test]
-fn prefix_rejection_expiry_frame_not_first() {
-    // An expiry verifier frame may appear only as the first frame of the list.
-    let tx = base_frame_tx_with_frames(vec![
-        self_verify_frame(),
-        expiry_verifier_frame(),
-        user_op_frame(),
-    ]);
-    let prefix = tx.validation_prefix().expect("SelfVerify recognized");
-    assert_eq!(
-        tx.validate_prefix_structure(&prefix, FRAME_TX_MAX_VERIFY_GAS)
-            .unwrap_err(),
-        FrameValidationError::ExpiryFrameNotFirst { frame_index: 1 }
-    );
-}
-
-#[test]
-fn prefix_accepts_expiry_frame_as_first_frame() {
-    let tx = base_frame_tx_with_frames(vec![
-        expiry_verifier_frame(),
-        self_verify_frame(),
-        user_op_frame(),
-    ]);
-    let prefix = tx.validation_prefix().expect("SelfVerify recognized");
-    tx.validate_prefix_structure(&prefix, FRAME_TX_MAX_VERIFY_GAS)
-        .expect("a leading expiry verifier frame is valid");
 }
 
 /// A proof over the canonical signature hash holds only for the transaction it

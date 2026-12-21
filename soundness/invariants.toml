@@ -431,33 +431,23 @@ diagnostic = "DEL-007"
 
 [[invariant]]
 id = "MPL-001"
-spec = "EIP-7851 §Mempool; EIP-8141 §Mempool"
-statement = "SETSELFDELEGATE is admitted in a validation prefix only in the deploy frame, by the sender, while the sender is under construction."
+spec = "EIP-7851 §Mempool; EIP-8141 §Mempool, Structural Rules"
+statement = "A public validation prefix never changes code: SETSELFDELEGATE halts in the sender's VERIFY frame, a static context, leaving the sender's code as it was, and a deploy frame cannot open the prefix."
 package = "ethrex-soundness-hegota"
-test = "delegation::deploy_exception_requires_sender_under_construction"
+test = "delegation::a_public_validation_prefix_never_changes_code"
 profiles = ["tco", "portable"]
 mutation = "planted/hegota/MPL-001.patch"
 diagnostic = "MPL-001"
 
 [[invariant]]
 id = "MPL-002"
-spec = "EIP-8141 §Mempool"
-statement = "The key reads of a keyed payer's default code are admitted and recorded as dependencies, and a rotated key invalidates the prefix."
+spec = "EIP-8141 §Mempool, Validation Prefix; §Replacement and Eviction"
+statement = "The key reads of a keyed sender's default code are admitted and recorded as the transaction's storage dependencies, and a rotated key fails the prefix."
 package = "ethrex-soundness-hegota"
-test = "default_account::keyed_sponsor_key_reads_are_tracked_dependencies"
+test = "default_account::keyed_sender_key_reads_are_tracked_dependencies"
 profiles = ["tco", "portable"]
 mutation = "planted/hegota/MPL-002.patch"
 diagnostic = "MPL-002"
-
-[[invariant]]
-id = "MPL-003"
-spec = "EIP-8151 §Mempool"
-statement = "Pending transactions whose prefixes recover one address share one limit of FRAME_TX_MAX_PENDING_PER_SIGNER, and removing one frees its place."
-package = "ethrex-soundness-hegota"
-test = "mempool::recovery_dependencies_share_one_address_limit"
-profiles = ["tco"]
-mutation = "planted/hegota/MPL-003.patch"
-diagnostic = "MPL-003"
 
 [[invariant]]
 id = "MPL-004"
@@ -471,7 +461,7 @@ diagnostic = "MPL-004"
 
 [[invariant]]
 id = "MPL-005"
-spec = "EIP-8141 §Acceptance Algorithm, step 2; §Networking"
+spec = "EIP-8141 §Validation Prefix; §Networking"
 statement = "A variant with an invalid proof is rejected and does not block the valid one; once the valid one is validated and pooled, a same-hash variant is dropped without being validated, and one that fails the static constraints is rejected rather than dropped."
 package = "ethrex-soundness-hegota"
 test = "mempool::acceptance_drops_a_same_hash_variant_only_after_static_validation"

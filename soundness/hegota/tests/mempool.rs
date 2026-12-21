@@ -1,7 +1,6 @@
-//! The public mempool: its limit on pending frame transactions per recovered
-//! address (invariant `MPL-003`) and its two hashes of a frame transaction, the
-//! transaction hash its pool and acceptance use and the payload hash peers use
-//! (`MPL-004`–`MPL-010`): the broadcast queue and revalidation act on the variant
+//! The public mempool's two hashes of a frame transaction, the transaction hash its
+//! pool and acceptance use and the payload hash peers use (invariants
+//! `MPL-004`–`MPL-010`): the broadcast queue and revalidation act on the variant
 //! they saw, admission gates on the fork first, and a pooled frame transaction
 //! travels in the network wrapper exactly when it carries blobs. It needs
 //! `ethrex-blockchain`, so it runs only with the `mempool` feature.
@@ -10,71 +9,23 @@ use bytes::Bytes;
 use ethrex_common::{
     Address, H256,
     types::{
-        BYTES_PER_BLOB, BlobsBundle, FRAME_TX_MAX_PENDING_PER_SIGNER, FrameMode, FrameTransaction,
-        P2PTransaction, Transaction, WrappedFrameTransaction,
+        BYTES_PER_BLOB, BlobsBundle, FrameMode, FrameTransaction, P2PTransaction, Transaction,
+        WrappedFrameTransaction,
     },
 };
 use ethrex_crypto::NativeCrypto;
 use ethrex_rlp::{decode::RLPDecode, encode::RLPEncode};
 use ethrex_soundness_hegota::{
-    Signers, approve_code, claim, frame, frame_tx,
+    Signers, approve_code, frame, frame_tx,
     mempool::{
-        Mempool, MempoolError, SignerDependency, StorageDependency, add_recovering, block_on,
-        hegota_blockchain, pool, pool_reserved, pre_hegota_blockchain,
+        Mempool, MempoolError, StorageDependency, block_on, hegota_blockchain, pool, pool_reading,
+        pre_hegota_blockchain,
     },
-    proof_frame, secp_key, secp_proof, sign,
+    secp_key, secp_proof, sign,
 };
 
-const SPONSOR: Address = Address::repeat_byte(0x5B);
 /// A sender whose code approves both scopes unconditionally.
 const SENDER: Address = Address::repeat_byte(0x5E);
-/// A contract verifier that holds a claim only for the proof `CONTRACT_PROOF`.
-const CONTRACT_VERIFIER: Address = Address::repeat_byte(0x7C);
-/// The one 32-byte proof `CONTRACT_VERIFIER` accepts.
-const CONTRACT_PROOF: [u8; 32] = [0xC0; 32];
-
-/// `CONTRACT_VERIFIER`'s code: the 32 bytes after a 66-byte claim must be
-/// `CONTRACT_PROOF`, or it reverts.
-fn contract_verifier_code() -> Bytes {
-    let mut code = vec![0x60, 0x42, 0x35, 0x7F]; // PUSH1 66 CALLDATALOAD PUSH32
-    code.extend_from_slice(&CONTRACT_PROOF);
-    code.extend_from_slice(&[
-        0x14, // EQ
-        0x60, 0x2C, 0x57, // PUSH1 44 JUMPI
-        0x60, 0x00, 0x80, 0xFD, // PUSH1 0 DUP1 REVERT
-        0x5B, 0x00, // JUMPDEST STOP
-    ]);
-    Bytes::from(code)
-}
-
-/// The frame transaction of `SENDER` behind a proof frame at `CONTRACT_VERIFIER`
-/// carrying `CONTRACT_PROOF`, which the public mempool admits, and a variant of it
-/// whose proof of the same length the verifier rejects: one transaction hash, two
-/// payload hashes.
-fn contract_verifier_variants() -> (Transaction, Transaction) {
-    let valid = frame_tx(
-        SENDER,
-        vec![
-            proof_frame(
-                CONTRACT_VERIFIER,
-                &claim(&[0x11; 32], &[0u8; 32]),
-                &CONTRACT_PROOF,
-                30_000,
-            ),
-            frame(FrameMode::Verify, 3, None, Bytes::new(), 50_000, 0),
-        ],
-    );
-    let mut invalid = valid.clone();
-    invalid
-        .replace_proof(0, &[0xBA; 32])
-        .expect("a proof frame with a claim");
-    let (valid, invalid) = (
-        Transaction::FrameTransaction(valid),
-        Transaction::FrameTransaction(invalid),
-    );
-    assert_eq!(valid.hash(&NativeCrypto), invalid.hash(&NativeCrypto));
-    (valid, invalid)
-}
 
 /// A frame transaction of `SENDER` behind a secp256k1 proof frame of its signature
 /// hash, signed, which the public mempool admits, and a variant of it whose proof of
@@ -109,33 +60,6 @@ fn variants() -> (Transaction, Transaction) {
         invalid.payload_hash(&NativeCrypto)
     );
     (valid, invalid)
-}
-
-#[test]
-fn recovery_dependencies_share_one_address_limit() {
-    let signer = Address::repeat_byte(0x51);
-    let mempool = Mempool::new(10_000);
-    let mut pooled = Vec::new();
-    for seed in 0..FRAME_TX_MAX_PENDING_PER_SIGNER as u64 {
-        pooled.push(add_recovering(&mempool, seed, signer, SPONSOR).expect("within the limit"));
-    }
-    assert_eq!(
-        mempool.signer_pending_txs(signer).expect("readable"),
-        FRAME_TX_MAX_PENDING_PER_SIGNER
-    );
-    let over = add_recovering(&mempool, 1_000, signer, SPONSOR);
-    assert!(
-        matches!(over, Err(MempoolError::FrameTxSignerDependencyLimit)),
-        "MPL-003 one address took more than {FRAME_TX_MAX_PENDING_PER_SIGNER} dependents: {over:?}"
-    );
-    add_recovering(&mempool, 2_000, Address::repeat_byte(0x52), SPONSOR)
-        .expect("another address has a limit of its own");
-    mempool.remove_transaction(&pooled[0]).expect("removal");
-    add_recovering(&mempool, 1_001, signer, SPONSOR).expect("the freed place");
-    assert_eq!(
-        mempool.signer_pending_txs(signer).expect("readable"),
-        FRAME_TX_MAX_PENDING_PER_SIGNER
-    );
 }
 
 #[test]
@@ -179,30 +103,8 @@ fn the_pool_and_its_payload_index_hold_the_same_transactions() {
 #[test]
 fn acceptance_drops_a_same_hash_variant_only_after_static_validation() {
     block_on(async {
-        let blockchain = hegota_blockchain(&[
-            (SENDER, approve_code(3)),
-            (CONTRACT_VERIFIER, contract_verifier_code()),
-        ])
-        .await;
+        let blockchain = hegota_blockchain(&[(SENDER, approve_code(3))]).await;
         let mempool = &blockchain.mempool;
-
-        // A contract verifier's claim, checked by the validation prefix simulation:
-        // the variant it rejects does not block the one it accepts.
-        let (accepted, rejected) = contract_verifier_variants();
-        let first = blockchain.add_transaction_to_pool(rejected.clone()).await;
-        assert!(
-            matches!(first, Err(MempoolError::FrameTxValidationFailed(_))),
-            "MPL-005 the contract verifier's rejected variant was not rejected: {first:?}"
-        );
-        let admitted = blockchain.add_transaction_to_pool(accepted.clone()).await;
-        assert_eq!(
-            admitted.as_ref().ok(),
-            Some(&accepted.hash(&NativeCrypto)),
-            "MPL-005 the contract verifier's accepted variant was refused: {admitted:?}"
-        );
-        mempool
-            .remove_transaction(&accepted.hash(&NativeCrypto))
-            .expect("removal");
 
         let (valid, invalid) = variants();
         let tx_hash = valid.hash(&NativeCrypto);
@@ -361,30 +263,22 @@ fn revalidation_updates_and_evicts_only_the_variant_it_evaluated() {
         evaluated.payload_hash(&NativeCrypto),
         pooled_now.payload_hash(&NativeCrypto),
     );
-    let (old_signer, new_signer) = (Address::repeat_byte(0x01), Address::repeat_byte(0x02));
-    let slot = StorageDependency {
+    let slot = |byte| StorageDependency {
         address: SENDER,
-        slot: H256::repeat_byte(0x51),
+        slot: H256::repeat_byte(byte),
     };
     // A revalidation pass evaluated one variant; the other, with dependencies of its
     // own, has taken its transaction hash since.
-    pool_reserved(&mempool, &pooled_now, SPONSOR, &[old_signer]).expect("pooled");
+    pool_reading(&mempool, &pooled_now, vec![slot(0x51)]).expect("pooled");
 
-    assert!(
-        mempool
-            .update_frame_tx_dependencies(
-                &tx_hash,
-                stale,
-                vec![SignerDependency { signer: new_signer }],
-                vec![slot],
-            )
-            .expect("updated")
-    );
+    mempool
+        .update_frame_tx_dependencies(&tx_hash, stale, vec![slot(0x52)])
+        .expect("updated");
     assert_eq!(
         mempool
-            .frame_tx_signer_dependencies(&tx_hash)
+            .frame_tx_storage_dependencies(&tx_hash)
             .expect("readable"),
-        Some(vec![SignerDependency { signer: old_signer }]),
+        Some(vec![slot(0x51)]),
         "MPL-008 a stale evaluation moved another variant's dependencies"
     );
     assert!(
@@ -398,18 +292,13 @@ fn revalidation_updates_and_evicts_only_the_variant_it_evaluated() {
 
     // Evaluated for the pooled variant, both apply.
     mempool
-        .update_frame_tx_dependencies(
-            &tx_hash,
-            current,
-            vec![SignerDependency { signer: new_signer }],
-            vec![slot],
-        )
+        .update_frame_tx_dependencies(&tx_hash, current, vec![slot(0x52)])
         .expect("updated");
     assert_eq!(
         mempool
             .frame_tx_storage_dependencies(&tx_hash)
             .expect("readable"),
-        Some(vec![slot])
+        Some(vec![slot(0x52)])
     );
     assert!(mempool.remove_variant(&tx_hash, current).expect("removed"));
     assert!(!mempool.contains_tx(tx_hash).expect("readable"));

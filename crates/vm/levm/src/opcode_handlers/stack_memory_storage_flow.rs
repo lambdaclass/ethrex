@@ -825,12 +825,6 @@ impl OpcodeHandler for OpSStoreHandler {
         // because the implicit SLOAD has already happened.
         vm.record_storage_slot_to_bal(to, storage_slot_key);
 
-        // EIP-8141 mempool validation-trace: SSTORE allowed only inside the
-        // deploy frame and only against the sender's own storage.
-        if vm.validation_observer.active {
-            vm.validation_check_sstore(to, key);
-        }
-
         // EIP-8037 (Amsterdam+): check if state gas is needed for new storage slot (0 -> nonzero),
         // but charge it AFTER regular gas per EELS ordering (ethereum/EIPs#11421).
         // Regular gas OOG must not consume state gas that would inflate the parent's reservoir.

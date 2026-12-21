@@ -272,12 +272,6 @@ impl OpcodeHandler for OpExtCodeSizeHandler {
             return Err(err.into());
         }
 
-        // EIP-8141 mempool validation-trace: EXTCODESIZE target must exist and
-        // not be EIP-7702-delegated (sender exempt).
-        if vm.validation_observer.active {
-            vm.validation_check_extcode_target(address)?;
-        }
-
         // State access AFTER gas check passes (using optimized code length lookup)
         let account_code_length = vm.db.get_code_length(address)?.into();
 
@@ -324,12 +318,6 @@ impl OpcodeHandler for OpExtCodeCopyHandler {
             recorder.record_touched_address(address);
         }
 
-        // EIP-8141 mempool validation-trace: EXTCODECOPY target must exist and
-        // not be EIP-7702-delegated (sender exempt).
-        if vm.validation_observer.active {
-            vm.validation_check_extcode_target(address)?;
-        }
-
         // EELS reads the account's code unconditionally (even for size=0), so
         // fetch the code — not just the account — to keep the read observable
         // for execution witnesses (EIP-8025) and parallel-BAL access tracking.
@@ -370,12 +358,6 @@ impl OpcodeHandler for OpExtCodeHashHandler {
                 vm.db.observe_cold_check(address);
             }
             return Err(err.into());
-        }
-
-        // EIP-8141 mempool validation-trace: EXTCODEHASH target must exist and
-        // not be EIP-7702-delegated (sender exempt).
-        if vm.validation_observer.active {
-            vm.validation_check_extcode_target(address)?;
         }
 
         let account = vm.db.get_account(address)?;

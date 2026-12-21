@@ -459,7 +459,6 @@ impl Evm {
         tx: &Transaction,
         header: &BlockHeader,
         prefix: &ethrex_common::types::ValidationPrefix,
-        canonical_paymaster_code_hash: Option<ethrex_common::H256>,
     ) -> Result<FrameValidationOutcome, EvmError> {
         LEVM::simulate_frame_validation_prefix(
             tx,
@@ -468,7 +467,6 @@ impl Evm {
             self.vm_type,
             self.crypto.as_ref(),
             prefix,
-            canonical_paymaster_code_hash,
         )
     }
 
@@ -537,61 +535,21 @@ pub fn compute_burned_fees(
         .saturating_add(blob_base_fee.saturating_mul(blob_gas_used))
 }
 
-/// How the public mempool accounts for the payer a frame transaction's
-/// validation prefix establishes (EIP-8141 §Replacement and Eviction). Every
-/// payer's pending transactions are bounded by its balance; only a custom
-/// paymaster is also limited to `MAX_PENDING_TXS_USING_NON_CANONICAL_PAYMASTER`
-/// pending transactions.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PayerKind {
-    /// A canonical paymaster instance.
-    CanonicalPaymaster,
-    /// An account that runs the default code: one without code, or delegated to
-    /// `DEFAULT_ACCOUNT`. It is not a paymaster.
-    DefaultAccount,
-    /// An account with any other code.
-    CustomPaymaster,
-}
-
-impl PayerKind {
-    /// Whether the payer counts toward the pending limit of a non-canonical
-    /// paymaster.
-    pub fn is_pending_limited(self) -> bool {
-        self == PayerKind::CustomPaymaster
-    }
-}
-
 /// Outcome of an EIP-8141 mempool validation-prefix simulation
 /// ([`Evm::simulate_frame_validation_prefix`]). A local peer policy result, not
 /// a consensus value.
 #[derive(Clone, Debug)]
 pub struct FrameValidationOutcome {
-    /// Whether the validation prefix passed every trace rule and produced a
-    /// payer without reverting within the verify-gas budget.
+    /// Whether every prefix frame succeeded, the sender's `VERIFY` frame approved
+    /// execution and payment by the sender, and it broke no trace rule.
     pub passed: bool,
-    /// The first validation-trace violation observed, if any (rendered to a
-    /// string for the admission error). `None` when `passed` is true.
+    /// Why the prefix did not pass (rendered to a string for the admission error).
+    /// `None` when `passed` is true.
     pub violation: Option<String>,
-    /// An upper bound on what the payer can be charged in any block that may
-    /// include this transaction, used by the paymaster reservation accounting:
-    /// the transaction's `max_fee`, not the `max_cost` APPROVE collects at one
-    /// block's base fees.
-    pub reservation_ceiling: ethrex_common::U256,
-    /// The payer the prefix established, which may be the sender, and its kind
-    /// as the simulation can tell it: a default account or a custom paymaster
-    /// (the caller recognizes canonical paymaster instances). `None` when the
-    /// prefix set no payer.
-    pub accessed_paymaster: Option<(Address, PayerKind)>,
-    /// Sender storage slots touched during the prefix, recorded for the
-    /// admission-time revalidation affected-set (Phase 3).
+    /// The sender storage slots the sender's `VERIFY` frame read, each listed once,
+    /// the key slots of a keyed sender among them: what the transaction's
+    /// validation depends on besides the sender's nonce, balance and code.
     pub touched_sender_slots: Vec<ethrex_common::H256>,
-    /// The addresses `ecrecover` recovered during the prefix, other than the
-    /// sender (EIP-8151).
-    pub recovered_signers: Vec<ethrex_levm::validation_observer::RecoveredSigner>,
-    /// The key slots of keyed accounts other than the sender that the default code
-    /// read (EIP-8141 `account_key`): the prefix depends on them, so a block that
-    /// rotates such a key fails the revalidation of the transaction.
-    pub key_slots: Vec<(Address, ethrex_common::H256)>,
 }
 
 #[derive(Clone, Debug)]

@@ -606,11 +606,14 @@ impl PooledTransactions {
                         continue;
                     }
                     let payload_hash = tx.payload_hash(&NativeCrypto);
+                    let is_frame = matches!(tx, Transaction::FrameTransaction(_));
                     if let Err(e) = blockchain
                         .add_blob_transaction_to_pool(tx, blobs_bundle)
                         .await
                     {
-                        if matches!(e, MempoolError::BlobsBundleError(_)) {
+                        if matches!(e, MempoolError::BlobsBundleError(_))
+                            || (is_frame && e.proves_frame_tx_invalid())
+                        {
                             return Err(e);
                         }
                         if matches!(e, MempoolError::KzgVerificationOverloaded) {
@@ -625,7 +628,13 @@ impl PooledTransactions {
                     }
                 }
                 None => {
+                    let is_frame = matches!(tx, Transaction::FrameTransaction(_));
                     if let Err(e) = blockchain.add_transaction_to_pool(tx).await {
+                        // EIP-8141 §Peer Handling: a provably invalid frame
+                        // transaction payload disconnects the peer.
+                        if is_frame && e.proves_frame_tx_invalid() {
+                            return Err(e);
+                        }
                         debug!(
                             peer=%node,
                             error=%e,
@@ -683,6 +692,17 @@ pub struct PooledHandleOutcome {
     pub overloaded: Vec<H256>,
     /// Set if cancellation or a worker panic interrupted admission mid-response.
     pub aborted: Option<PooledHandleAbort>,
+}
+
+/// How a quantum of regular pooled transactions ended.
+enum QuantumEnd {
+    /// Every transaction of the quantum was processed.
+    Done,
+    /// Cancellation stopped it before every transaction was processed.
+    Cancelled,
+    /// A frame transaction proved invalid (EIP-8141 §Peer Handling); the rest
+    /// was not processed.
+    Invalid(MempoolError),
 }
 
 /// Processes a `PooledTransactions` / `PooledTransactions72` list in exact wire order:
@@ -803,11 +823,16 @@ pub(crate) async fn handle_pooled_transactions_bounded(
                 continue;
             }
             let payload_hash = is_requested.then(|| tx.payload_hash(&NativeCrypto));
+            let is_frame = matches!(tx, Transaction::FrameTransaction(_));
             if let Err(e) = blockchain
                 .add_blob_transaction_to_pool(tx, blobs_bundle)
                 .await
             {
-                if matches!(e, MempoolError::BlobsBundleError(_)) {
+                // A sidecar that fails validation, or a provably invalid frame
+                // transaction payload (EIP-8141 §Peer Handling), disconnects the peer.
+                if matches!(e, MempoolError::BlobsBundleError(_))
+                    || (is_frame && e.proves_frame_tx_invalid())
+                {
                     return Err(e);
                 }
                 if matches!(e, MempoolError::KzgVerificationOverloaded)
@@ -872,9 +897,15 @@ pub(crate) async fn handle_pooled_transactions_bounded(
                     .run_quantum(reservation, cancel, move |cancel| {
                         for tx in chunk {
                             if cancel.is_cancelled() {
-                                return true;
+                                return QuantumEnd::Cancelled;
                             }
+                            let is_frame = matches!(tx, Transaction::FrameTransaction(_));
                             if let Err(e) = bc.add_transaction_to_pool_sync(tx) {
+                                // EIP-8141 §Peer Handling: a provably invalid frame
+                                // transaction payload disconnects the peer.
+                                if is_frame && e.proves_frame_tx_invalid() {
+                                    return QuantumEnd::Invalid(e);
+                                }
                                 debug!(
                                     peer=%peer_for_worker,
                                     error=%e,
@@ -883,12 +914,13 @@ pub(crate) async fn handle_pooled_transactions_bounded(
                             }
                             processed_in_worker.fetch_add(1, Ordering::Release);
                         }
-                        false
+                        QuantumEnd::Done
                     })
                     .await
                 {
-                    Ok(false) => {}
-                    Ok(true) => {
+                    Ok(QuantumEnd::Done) => {}
+                    Ok(QuantumEnd::Invalid(invalid)) => return Err(invalid),
+                    Ok(QuantumEnd::Cancelled) => {
                         let unprocessed = if is_requested {
                             let done = processed.load(Ordering::Acquire);
                             let mut rest = chunk_hashes[done..].to_vec();

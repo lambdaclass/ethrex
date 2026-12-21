@@ -5,14 +5,13 @@ Expect: MPL-005
 Mutation: Acceptance drops a duplicate of a pooled transaction hash before checking the static constraints.
 
 diff --git a/crates/blockchain/blockchain.rs b/crates/blockchain/blockchain.rs
-index 50b810f..af533c7 100644
 --- a/crates/blockchain/blockchain.rs
 +++ b/crates/blockchain/blockchain.rs
-@@ -11373,7 +11373,6 @@ impl Blockchain {
+@@ -11370,7 +11370,6 @@
              });
          }
          let hash = admission_hash(transaction)?;
--        check_static_before_duplicate(transaction)?;
+-        check_frame_tx_before_duplicate(transaction, self.storage.get_chain_config().chain_id)?;
          if self.mempool.contains_tx(hash)? {
              if !broadcast {
                  warn!(%hash, "tx already public; --mempool.private cannot retroactively un-broadcast");

@@ -14,15 +14,12 @@ use ethrex_common::{
     seeded_hash::{SeededHashMap, SeededHashSet},
     types::{
         BYTES_PER_CELL, Blob, BlobTuple, BlobsBundle, BlockHeader, CELLS_PER_EXT_BLOB, ChainConfig,
-        Commitment, FRAME_TX_MAX_PENDING_NONCANONICAL_PAYMASTER, FRAME_TX_MAX_PENDING_PER_SIGNER,
-        Fork, MempoolTransaction, P2PTransaction, Proof, Transaction, TxType,
+        Commitment, Fork, MempoolTransaction, P2PTransaction, Proof, Transaction, TxType,
         kzg_commitment_to_versioned_hash,
     },
-    utils::keccak,
 };
 use ethrex_crypto::NativeCrypto;
 use ethrex_storage::error::StoreError;
-pub use ethrex_vm::PayerKind;
 use ethrex_vm::{intrinsic_gas_dimensions, intrinsic_gas_floor};
 use tracing::{debug, info, warn};
 
@@ -127,86 +124,20 @@ pub const MAX_BLOB_MEMPOOL_SIZE: usize = 512;
 /// further behind skips the oldest ones.
 pub const NEW_TRANSACTIONS_CAPACITY: usize = 4096;
 
-/// Keccak-256 hash of the canonical paymaster bytecode (EIP-8141).
-///
-/// OQ1 (canonical paymaster bytecode): UNRESOLVED. The draft EIP does not pin
-/// the canonical paymaster's bytecode, and no reference implementation
-/// (execution-specs, execution-spec-tests, geth, goevmlab, hive) ships one.
-/// Until it is pinned, this is a sentinel (`H256::zero()`) that no real account
-/// code can hash to, so [`is_canonical_paymaster`] returns `false` for every
-/// paymaster. That is the conservative interim: ALL paymasters are treated as
-/// non-canonical, which only ever over-rejects (de-facto limit of one pending
-/// sponsored frame tx per paymaster), never under-rejects. When the canonical
-/// hash is pinned, replace this sentinel and the exact-match body below flips on
-/// with no other change.
-pub const FRAME_CANONICAL_PAYMASTER_CODE_HASH: H256 = H256::zero();
-
-/// Whether `code` is the canonical EIP-8141 paymaster bytecode.
-///
-/// OQ1 interim: returns `false` for all paymasters because
-/// [`FRAME_CANONICAL_PAYMASTER_CODE_HASH`] is an unresolved sentinel that no
-/// real bytecode hashes to. The exact-keccak-match body is kept so this flips on
-/// for free once the canonical hash is pinned upstream.
-pub fn is_canonical_paymaster(code: &[u8]) -> bool {
-    keccak(code) == FRAME_CANONICAL_PAYMASTER_CODE_HASH
-}
-
-/// A paymaster reservation recorded for a pending frame transaction (EIP-8141).
-///
-/// Computed during admission (`Blockchain::validate_transaction`) and threaded
-/// into the locked insert in [`Mempool::add_transaction`], so a frame tx that
-/// fails a later admission check never leaks a reservation. Decremented from all
-/// reservation maps in the single removal path
-/// ([`MempoolInner::remove_transaction_with_lock`]).
-#[derive(Debug, Clone)]
-pub struct FramePaymasterReservation {
-    /// The paymaster (payer) that covers this transaction's max cost. For a
-    /// self-funded sender this is the sender itself (OQ2).
-    pub paymaster: Address,
-    /// The max cost (TXPARAM 0x06) reserved against the paymaster's balance.
-    pub reserved_cost: U256,
-    /// What the payer is. Every kind reserves against the payer's balance; only
-    /// a custom paymaster counts toward the one-pending-tx limit of a
-    /// non-canonical paymaster (never canonical today, OQ1).
-    pub payer_kind: PayerKind,
-    /// The paymaster's head balance captured at admission time, so the locked
-    /// re-check in [`Mempool::add_transaction`] can re-validate availability
-    /// against the live reservation map without an async storage read while
-    /// holding the write lock.
-    pub paymaster_balance: U256,
-    /// The addresses the validation prefix recovers with `ecrecover`, each
-    /// listed once (EIP-8151).
-    pub signer_dependencies: Vec<SignerDependency>,
-    /// The storage slots the validation prefix read, each listed once, in
-    /// order: the sender's own, and the key slots of a keyed account the default
-    /// code authenticated (EIP-8141).
-    pub storage_dependencies: Vec<StorageDependency>,
-}
-
-/// An address a pending frame transaction's validation prefix recovers with
-/// `ecrecover`, other than its sender (EIP-8151). A change of that address's
-/// code class can invalidate the transaction, so the pool limits how many
-/// pending transactions depend on one address.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct SignerDependency {
-    pub signer: Address,
-}
-
-/// A storage slot a pending frame transaction's validation prefix read
-/// (EIP-8141): a slot of its sender, or a key slot of a keyed account whose key
-/// the default code read. A block that changes the slot can invalidate the
-/// transaction.
+/// A storage slot of its sender that a pending frame transaction's validation
+/// prefix read (EIP-8141), the key slots of a keyed sender among them. A block
+/// that changes the slot can invalidate the transaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct StorageDependency {
     pub address: Address,
     pub slot: H256,
 }
 
-/// A pending frame transaction's revalidation descriptor: `(hash, payload hash,
-/// sender, paymaster, payer kind)`. Returned by [`Mempool::pending_frame_txs`] for
-/// the post-block revalidation pass, whose updates and evictions apply only to the
-/// variant with that payload hash.
-pub type PendingFrameTx = (H256, H256, Address, Address, PayerKind);
+/// A pending frame transaction's revalidation descriptor: `(hash, payload
+/// hash)`. Returned by [`Mempool::pending_frame_txs`] for the post-block
+/// revalidation pass, whose updates and evictions apply only to the variant with
+/// that payload hash.
+pub type PendingFrameTx = (H256, H256);
 
 /// Precomputed inputs for the per-sender admission gates, re-checked atomically
 /// inside [`Mempool::add_transaction`] under the insertion write lock so the
@@ -229,8 +160,9 @@ pub struct SenderAdmission {
     /// Mempool occupancy percentage at or above which a gapped-nonce tx is
     /// rejected; `100` disables the gate (#6609).
     pub gap_threshold: u8,
-    /// Cumulative-balance inputs (#6606). `None` for frame txs, whose payer is
-    /// unknown until execution and which are therefore not balance-gated.
+    /// Cumulative-balance inputs (#6606). `None` for frame txs, whose sender pays
+    /// and whose one pending transaction admission checks against the sender's
+    /// balance.
     pub balance_check: Option<BalanceCheck>,
 }
 
@@ -284,7 +216,7 @@ fn owned_blob_tuples(refs: &[Option<(&Blob, &Commitment, &[Proof])>]) -> Vec<Opt
 }
 
 /// Maps keyed by values that peers and RPC callers choose (transaction hashes, including hashes
-/// a peer only announces, blob versioned hashes, sender and paymaster addresses, and peer ids,
+/// a peer only announces, blob versioned hashes, sender addresses, and peer ids,
 /// which remote nodes pick for themselves) use a seeded hasher. With an unseeded one, a caller
 /// can pick keys that share a bucket and turn every insert and lookup made under the mempool
 /// lock into a scan. Only cell indices, bounded by a transaction's blob and column counts, keep
@@ -363,30 +295,12 @@ struct MempoolInner {
     /// ambiguity and DoS. Populated on insert; cleared on removal.
     /// Must be kept consistent with `remove_transaction_with_lock`.
     pending_frame_tx_by_sender: SeededHashMap<Address, (H256, u64)>,
-    /// Sum of reserved max-cost (TXPARAM 0x06) per paymaster across all pending
-    /// frame txs that paymaster sponsors (EIP-8141). Admission checks a
-    /// paymaster's balance against this running total so concurrently-pending
-    /// sponsored txs cannot collectively overdraw it. Incremented in the locked
-    /// section of `add_transaction`; decremented in `remove_transaction_with_lock`.
-    reserved_pending_cost: SeededHashMap<Address, U256>,
-    /// Count of pending frame txs sponsored by each custom (non-canonical)
-    /// paymaster (EIP-8141); a default account is not counted. Bounded by
-    /// `FRAME_TX_MAX_PENDING_NONCANONICAL_PAYMASTER`.
-    /// Incremented in the locked section of `add_transaction`; decremented in
-    /// `remove_transaction_with_lock`.
-    noncanonical_paymaster_pending: SeededHashMap<Address, u8>,
-    /// Per-frame-tx reservation record, keyed by tx hash. Carries the paymaster,
-    /// reserved cost, canonical flag, and touched sender slots so the single
-    /// removal path can decrement the other maps and the post-block revalidation
-    /// can bound its affected set. Populated on insert; removed on removal.
-    frame_tx_paymaster: SeededHashMap<H256, FramePaymasterReservation>,
-    /// How many pending frame txs depend on each address their validation
-    /// prefix recovers with `ecrecover` (EIP-8151), at most
-    /// `FRAME_TX_MAX_PENDING_PER_SIGNER` each. Updated with `frame_tx_paymaster`.
-    signer_pending_txs: SeededHashMap<Address, usize>,
+    /// The storage dependencies of each pending frame tx, keyed by tx hash.
+    /// Populated on insert; removed on removal, which also lists the pending
+    /// frame txs to revalidate.
+    frame_tx_dependencies: SeededHashMap<H256, Vec<StorageDependency>>,
     /// The pending frame txs that depend on each storage slot their validation
-    /// prefix read, the reverse of the reservations' `storage_dependencies`.
-    /// Updated with `frame_tx_paymaster`.
+    /// prefix read, the reverse of `frame_tx_dependencies`.
     storage_dependents: SeededHashMap<StorageDependency, Vec<H256>>,
 }
 
@@ -427,38 +341,6 @@ impl MempoolInner {
         }
     }
 
-    /// Rejects `dependencies` when one would take an address past
-    /// `FRAME_TX_MAX_PENDING_PER_SIGNER`, not counting what the replaced
-    /// transaction's `released` dependencies free.
-    fn check_signer_dependencies(
-        &self,
-        dependencies: &[SignerDependency],
-        released: &[SignerDependency],
-    ) -> Result<(), MempoolError> {
-        for dependency in dependencies {
-            let pending = self
-                .signer_pending_txs
-                .get(&dependency.signer)
-                .copied()
-                .unwrap_or(0)
-                .saturating_sub(usize::from(released.contains(dependency)));
-            if pending >= FRAME_TX_MAX_PENDING_PER_SIGNER {
-                return Err(MempoolError::FrameTxSignerDependencyLimit);
-            }
-        }
-        Ok(())
-    }
-
-    fn add_signer_dependencies(&mut self, dependencies: &[SignerDependency]) {
-        for dependency in dependencies {
-            let count = self
-                .signer_pending_txs
-                .entry(dependency.signer)
-                .or_insert(0);
-            *count = count.saturating_add(1);
-        }
-    }
-
     fn add_storage_dependencies(&mut self, hash: H256, dependencies: &[StorageDependency]) {
         for dependency in dependencies {
             let dependents = self.storage_dependents.entry(*dependency).or_default();
@@ -473,17 +355,6 @@ impl MempoolInner {
             if let Entry::Occupied(mut entry) = self.storage_dependents.entry(*dependency) {
                 entry.get_mut().retain(|dependent| dependent != hash);
                 if entry.get().is_empty() {
-                    entry.remove();
-                }
-            }
-        }
-    }
-
-    fn remove_signer_dependencies(&mut self, dependencies: &[SignerDependency]) {
-        for dependency in dependencies {
-            if let Entry::Occupied(mut entry) = self.signer_pending_txs.entry(dependency.signer) {
-                *entry.get_mut() = entry.get().saturating_sub(1);
-                if *entry.get() == 0 {
                     entry.remove();
                 }
             }
@@ -546,9 +417,9 @@ impl MempoolInner {
         self.broadcast_pool.remove(hash);
         self.private_pool.remove(hash);
 
-        // Clear ALL frame-tx reservation state in this single removal path
+        // Clear ALL frame-tx tracking state in this single removal path
         // (eviction / inclusion / reorg all funnel through here), so no outer
-        // call site must decrement anything (which would risk double-decrement).
+        // call site must clean anything up.
         if matches!(tx.tx_type(), TxType::Frame) {
             let sender = tx.sender();
             if self
@@ -558,32 +429,8 @@ impl MempoolInner {
             {
                 self.pending_frame_tx_by_sender.remove(&sender);
             }
-
-            // Decrement the paymaster reservation maps using the recorded
-            // reservation for this tx (if any).
-            if let Some(reservation) = self.frame_tx_paymaster.remove(hash) {
-                self.remove_signer_dependencies(&reservation.signer_dependencies);
-                self.remove_storage_dependencies(hash, &reservation.storage_dependencies);
-                let paymaster = reservation.paymaster;
-                if let Entry::Occupied(mut entry) = self.reserved_pending_cost.entry(paymaster) {
-                    let remaining = entry.get().saturating_sub(reservation.reserved_cost);
-                    if remaining.is_zero() {
-                        entry.remove();
-                    } else {
-                        *entry.get_mut() = remaining;
-                    }
-                }
-                if reservation.payer_kind.is_pending_limited()
-                    && let Entry::Occupied(mut entry) =
-                        self.noncanonical_paymaster_pending.entry(paymaster)
-                {
-                    let remaining = entry.get().saturating_sub(1);
-                    if remaining == 0 {
-                        entry.remove();
-                    } else {
-                        *entry.get_mut() = remaining;
-                    }
-                }
+            if let Some(dependencies) = self.frame_tx_dependencies.remove(hash) {
+                self.remove_storage_dependencies(hash, &dependencies);
             }
         }
 
@@ -931,10 +778,10 @@ impl MempoolInner {
     /// Check whether a new frame transaction from `sender` at `nonce` can be
     /// admitted under the one-pending-frame-tx-per-sender policy.
     ///
-    /// - If no frame tx from `sender` is pending: permit (return `Ok(None)`).
-    /// - If a frame tx with the **same nonce** is pending: defer to fee-bump
-    ///   replacement (`find_tx_to_replace` handles price checks); return the
-    ///   existing hash so the caller can remove it first.
+    /// - If no frame tx from `sender` is pending, or the same one is: permit.
+    /// - If a frame tx with the **same nonce** is pending: permit, as a
+    ///   replacement whose price bump `validate_replacement` checks; the caller
+    ///   removes it.
     /// - If a frame tx with a **different nonce** is pending: reject with
     ///   `FrameTxSenderAlreadyPending`.
     ///
@@ -945,23 +792,14 @@ impl MempoolInner {
         sender: Address,
         nonce: u64,
         incoming_hash: H256,
-    ) -> Result<Option<H256>, MempoolError> {
-        let Some(&(existing_hash, existing_nonce)) = self.pending_frame_tx_by_sender.get(&sender)
-        else {
-            return Ok(None);
-        };
-        if existing_hash == incoming_hash {
-            // Same tx already in pool (re-announced); not a conflict.
-            return Ok(None);
-        }
-        if existing_nonce == nonce {
-            // Same nonce: the incoming tx is a fee-bump replacement; let
-            // `find_tx_to_replace` validate the price bump.
-            Ok(Some(existing_hash))
-        } else {
-            // Different nonce: a live frame tx from this sender is already
-            // pending at a different nonce, reject.
-            Err(MempoolError::FrameTxSenderAlreadyPending)
+    ) -> Result<(), MempoolError> {
+        match self.pending_frame_tx_by_sender.get(&sender) {
+            Some(&(existing_hash, existing_nonce))
+                if existing_hash != incoming_hash && existing_nonce != nonce =>
+            {
+                Err(MempoolError::FrameTxSenderAlreadyPending)
+            }
+            _ => Ok(()),
         }
     }
 }
@@ -1160,7 +998,7 @@ impl Mempool {
         hash: H256,
         sender: Address,
         transaction: MempoolTransaction,
-        frame_reservation: Option<FramePaymasterReservation>,
+        frame_dependencies: Option<Vec<StorageDependency>>,
         sender_admission: Option<SenderAdmission>,
     ) -> Result<(), MempoolError> {
         self.add_transaction_inner(
@@ -1168,7 +1006,7 @@ impl Mempool {
             sender,
             transaction,
             None,
-            frame_reservation,
+            frame_dependencies,
             sender_admission,
             true,
         )
@@ -1183,7 +1021,7 @@ impl Mempool {
         hash: H256,
         sender: Address,
         transaction: MempoolTransaction,
-        frame_reservation: Option<FramePaymasterReservation>,
+        frame_dependencies: Option<Vec<StorageDependency>>,
         sender_admission: Option<SenderAdmission>,
     ) -> Result<(), MempoolError> {
         self.add_transaction_inner(
@@ -1191,7 +1029,7 @@ impl Mempool {
             sender,
             transaction,
             None,
-            frame_reservation,
+            frame_dependencies,
             sender_admission,
             false,
         )
@@ -1208,7 +1046,7 @@ impl Mempool {
         sender: Address,
         transaction: MempoolTransaction,
         blobs_bundle: BlobsBundle,
-        frame_reservation: Option<FramePaymasterReservation>,
+        frame_dependencies: Option<Vec<StorageDependency>>,
         sender_admission: Option<SenderAdmission>,
     ) -> Result<(), MempoolError> {
         self.add_transaction_inner(
@@ -1216,7 +1054,7 @@ impl Mempool {
             sender,
             transaction,
             Some(blobs_bundle),
-            frame_reservation,
+            frame_dependencies,
             sender_admission,
             true,
         )
@@ -1229,7 +1067,7 @@ impl Mempool {
         sender: Address,
         transaction: MempoolTransaction,
         blobs_bundle: BlobsBundle,
-        frame_reservation: Option<FramePaymasterReservation>,
+        frame_dependencies: Option<Vec<StorageDependency>>,
         sender_admission: Option<SenderAdmission>,
     ) -> Result<(), MempoolError> {
         self.add_transaction_inner(
@@ -1237,7 +1075,7 @@ impl Mempool {
             sender,
             transaction,
             Some(blobs_bundle),
-            frame_reservation,
+            frame_dependencies,
             sender_admission,
             false,
         )
@@ -1250,7 +1088,7 @@ impl Mempool {
         sender: Address,
         transaction: MempoolTransaction,
         blobs_bundle: Option<BlobsBundle>,
-        frame_reservation: Option<FramePaymasterReservation>,
+        frame_dependencies: Option<Vec<StorageDependency>>,
         sender_admission: Option<SenderAdmission>,
         broadcast: bool,
     ) -> Result<(), MempoolError> {
@@ -1317,8 +1155,8 @@ impl Mempool {
             // insert in one atomic scope (issue #6938). Gated on the admission
             // guard, so raw index-only inserts (`None`, used by direct callers)
             // keep their existing behavior. Frame txs defer their slot removal
-            // to the paymaster re-check below, so a rejected fee-bump leaves the
-            // old tx intact.
+            // to the frame checks below, so a rejected replacement leaves the old
+            // tx intact.
             if !is_frame
                 && let Some(&old_hash) = inner
                     .txs_by_sender_nonce
@@ -1328,81 +1166,21 @@ impl Mempool {
             }
         }
 
-        // One-pending-frame-tx-per-sender gate (EIP-8141 §Mempool, review fix 1.6).
+        // One-pending-frame-tx-per-sender gate (EIP-8141 §Replacement and Eviction).
         // Must run under the write lock so the check and insert are atomic.
         if is_frame {
             let nonce = transaction.nonce();
-            // Same-nonce replacement: capture the old tx's hash WITHOUT removing
-            // it yet. Removal must be atomic with the re-check below so a
-            // rejected fee-bump never leaves the sender with neither the old nor
-            // the new tx. Price validation already ran in validate_transaction.
-            let existing_frame_hash = inner.check_frame_tx_sender_pending(sender, nonce, hash)?;
+            // A frame tx at another nonce of the sender is rejected: the pool keeps
+            // at most one pending frame tx per sender. A same-nonce frame tx is a
+            // replacement, whose price bump `validate_replacement` checked above.
+            inner.check_frame_tx_sender_pending(sender, nonce, hash)?;
 
-            // Paymaster availability + non-canonical-limit re-check under the
-            // write lock. The check in `validate_transaction` is an unlocked
-            // pre-filter; this locked re-check against the live reservation maps
-            // is what holds the limit and the availability invariant under
-            // concurrent admissions for different senders sharing one paymaster
-            // (the same TOCTOU class review fix 1.6 closed for the per-sender
-            // gate). Runs before any insertion or removal so a rejection has no
-            // side effect.
-            if let Some(reservation) = &frame_reservation {
-                // Account for the impending removal of the old same-nonce tx: if
-                // it shares the new tx's paymaster, its reservation will be
-                // released the moment we remove it, so it must not block a
-                // same-paymaster fee-bump. Subtract the old tx's reserved cost
-                // (availability) and one pending slot (non-canonical limit).
-                let old_reservation = existing_frame_hash
-                    .as_ref()
-                    .and_then(|old_hash| inner.frame_tx_paymaster.get(old_hash))
-                    .filter(|old| old.paymaster == reservation.paymaster);
-
-                if reservation.payer_kind.is_pending_limited() {
-                    let mut pending = inner
-                        .noncanonical_paymaster_pending
-                        .get(&reservation.paymaster)
-                        .copied()
-                        .unwrap_or(0);
-                    if old_reservation.is_some_and(|old| old.payer_kind.is_pending_limited()) {
-                        pending = pending.saturating_sub(1);
-                    }
-                    if pending >= FRAME_TX_MAX_PENDING_NONCANONICAL_PAYMASTER {
-                        return Err(MempoolError::FrameTxNonCanonicalPaymasterLimit);
-                    }
-                }
-                let released = existing_frame_hash
-                    .as_ref()
-                    .and_then(|old_hash| inner.frame_tx_paymaster.get(old_hash))
-                    .map_or(&[][..], |old| old.signer_dependencies.as_slice());
-                inner.check_signer_dependencies(&reservation.signer_dependencies, released)?;
-                let mut reserved = inner
-                    .reserved_pending_cost
-                    .get(&reservation.paymaster)
-                    .copied()
-                    .unwrap_or_default();
-                if let Some(old) = old_reservation {
-                    reserved = reserved.saturating_sub(old.reserved_cost);
-                }
-                if reservation.paymaster_balance.saturating_sub(reserved)
-                    < reservation.reserved_cost
-                {
-                    return Err(MempoolError::FrameTxPaymasterUnderfunded);
-                }
-            }
-
-            // Re-check passed: now remove whatever tx currently occupies this
-            // sender's nonce slot (releasing any reservation) so the new frame tx
-            // can take it. Done only after the re-check so a rejection leaves the
-            // original pending tx intact. The predecessor may be a NON-frame tx:
-            // `find_tx_to_replace` (which validated the fee bump in
-            // `validate_transaction`) matches any tx type, but
-            // `check_frame_tx_sender_pending`/`existing_frame_hash` only sees frame
-            // predecessors. Removing by the (sender, nonce) slot — instead of just
-            // `existing_frame_hash` — covers both, so a same-nonce legacy/EIP-1559
-            // tx is properly replaced rather than orphaned in the pool (its index
-            // entry is overwritten below while the tx itself leaks). When the
-            // predecessor is the same-nonce frame tx, the slot already points to it,
-            // so this is equivalent to the previous `existing_frame_hash` removal.
+            // Every check passed: now remove whatever tx currently occupies this
+            // sender's nonce slot so the new frame tx can take it. Done only after
+            // the checks so a rejection leaves the original pending tx intact. The
+            // predecessor may be a NON-frame tx, which `find_tx_to_replace` matches
+            // as well: removing by the (sender, nonce) slot replaces it rather than
+            // orphaning it in the pool when its index entry is overwritten below.
             if let Some(&old_hash) = inner.txs_by_sender_nonce.get(&(sender, nonce)) {
                 inner.remove_transaction_with_lock(&old_hash)?;
             }
@@ -1478,28 +1256,11 @@ impl Mempool {
                 .pending_frame_tx_by_sender
                 .insert(sender, (hash, tx_nonce));
 
-            // Increment the paymaster reservation maps for this frame tx. The
-            // reservation was computed during admission (validate_transaction)
-            // and is applied here, under the write lock, only once the tx has
-            // cleared every admission check and is actually being inserted (so a
-            // tx rejected after the availability check never leaks a
-            // reservation). Decremented atomically in the single removal path.
-            if let Some(reservation) = frame_reservation {
-                let paymaster = reservation.paymaster;
-                *inner
-                    .reserved_pending_cost
-                    .entry(paymaster)
-                    .or_insert(U256::zero()) += reservation.reserved_cost;
-                if reservation.payer_kind.is_pending_limited() {
-                    let count = inner
-                        .noncanonical_paymaster_pending
-                        .entry(paymaster)
-                        .or_insert(0);
-                    *count = count.saturating_add(1);
-                }
-                inner.add_signer_dependencies(&reservation.signer_dependencies);
-                inner.add_storage_dependencies(hash, &reservation.storage_dependencies);
-                inner.frame_tx_paymaster.insert(hash, reservation);
+            // Record the frame tx's storage dependencies, computed during admission
+            // (validate_transaction). Released in the single removal path.
+            if let Some(dependencies) = frame_dependencies {
+                inner.add_storage_dependencies(hash, &dependencies);
+                inner.frame_tx_dependencies.insert(hash, dependencies);
             }
         }
 
@@ -1609,75 +1370,39 @@ impl Mempool {
         Ok(())
     }
 
-    /// Moves a pending frame transaction's signer dependencies (EIP-8151) and
-    /// storage dependencies (EIP-8141) to those its post-block revalidation
-    /// observed, under one write lock. Returns `false` when the transaction must
-    /// be evicted instead, because the new signer dependencies would take an
-    /// address past its share; its old dependencies then stay recorded until the
-    /// removal releases them. The revalidation evaluated the variant whose payload
-    /// hash is `payload_hash`: a transaction no longer pooled, or replaced by another
-    /// variant with the same transaction hash, is left as it is.
+    /// Moves a pending frame transaction's storage dependencies (EIP-8141) to
+    /// those its post-block revalidation observed, under one write lock. The
+    /// revalidation evaluated the variant whose payload hash is `payload_hash`: a
+    /// transaction no longer pooled, or replaced by another variant with the same
+    /// transaction hash, is left as it is.
     pub fn update_frame_tx_dependencies(
         &self,
         hash: &H256,
         payload_hash: H256,
-        signers: Vec<SignerDependency>,
         storage: Vec<StorageDependency>,
-    ) -> Result<bool, StoreError> {
+    ) -> Result<(), StoreError> {
         let mut inner = self.write()?;
         if !inner.holds_variant(hash, payload_hash) {
-            return Ok(true);
+            return Ok(());
         }
-        let Some(reservation) = inner.frame_tx_paymaster.get(hash) else {
-            return Ok(true);
+        let Some(old_storage) = inner.frame_tx_dependencies.get(hash).cloned() else {
+            return Ok(());
         };
-        let old_signers = reservation.signer_dependencies.clone();
-        let old_storage = reservation.storage_dependencies.clone();
-        if old_signers != signers {
-            if inner
-                .check_signer_dependencies(&signers, &old_signers)
-                .is_err()
-            {
-                return Ok(false);
-            }
-            inner.remove_signer_dependencies(&old_signers);
-            inner.add_signer_dependencies(&signers);
-        }
         if old_storage != storage {
             inner.remove_storage_dependencies(hash, &old_storage);
             inner.add_storage_dependencies(*hash, &storage);
+            inner.frame_tx_dependencies.insert(*hash, storage);
         }
-        if let Some(reservation) = inner.frame_tx_paymaster.get_mut(hash) {
-            reservation.signer_dependencies = signers;
-            reservation.storage_dependencies = storage;
-        }
-        Ok(true)
-    }
-
-    /// The signer dependencies (EIP-8151) recorded for the pending frame
-    /// transaction `hash`, if it is pooled with a reservation.
-    pub fn frame_tx_signer_dependencies(
-        &self,
-        hash: &H256,
-    ) -> Result<Option<Vec<SignerDependency>>, StoreError> {
-        Ok(self
-            .read()?
-            .frame_tx_paymaster
-            .get(hash)
-            .map(|reservation| reservation.signer_dependencies.clone()))
+        Ok(())
     }
 
     /// The storage dependencies (EIP-8141) recorded for the pending frame
-    /// transaction `hash`, if it is pooled with a reservation.
+    /// transaction `hash`, if it is pooled with them.
     pub fn frame_tx_storage_dependencies(
         &self,
         hash: &H256,
     ) -> Result<Option<Vec<StorageDependency>>, StoreError> {
-        Ok(self
-            .read()?
-            .frame_tx_paymaster
-            .get(hash)
-            .map(|reservation| reservation.storage_dependencies.clone()))
+        Ok(self.read()?.frame_tx_dependencies.get(hash).cloned())
     }
 
     /// The pending frame transactions whose validation prefix read
@@ -1692,17 +1417,6 @@ impl Mempool {
             .get(&dependency)
             .cloned()
             .unwrap_or_default())
-    }
-
-    /// How many pending frame transactions depend on `signer`, an address their
-    /// validation prefix recovers (EIP-8151).
-    pub fn signer_pending_txs(&self, signer: Address) -> Result<usize, StoreError> {
-        Ok(self
-            .read()?
-            .signer_pending_txs
-            .get(&signer)
-            .copied()
-            .unwrap_or(0))
     }
 
     /// Add a blobs bundle to the pool by its blob transaction hash
@@ -3093,46 +2807,19 @@ impl Mempool {
         Ok(Some(tx_in_pool.hash(&NativeCrypto)))
     }
 
-    /// Current reserved max-cost total for `paymaster` across pending frame txs
-    /// (EIP-8141). Returns zero when the paymaster sponsors no pending frame tx.
-    pub fn reserved_pending_cost(&self, paymaster: Address) -> Result<U256, StoreError> {
-        Ok(self
-            .read()?
-            .reserved_pending_cost
-            .get(&paymaster)
-            .copied()
-            .unwrap_or_else(U256::zero))
-    }
-
-    /// Number of pending frame txs sponsored by `paymaster` as a custom
-    /// (non-canonical) paymaster (EIP-8141). Returns zero when none are pending.
-    pub fn noncanonical_paymaster_pending(&self, paymaster: Address) -> Result<u8, StoreError> {
-        Ok(self
-            .read()?
-            .noncanonical_paymaster_pending
-            .get(&paymaster)
-            .copied()
-            .unwrap_or(0))
-    }
-
-    /// Snapshot of every pending frame transaction's `(hash, sender, paymaster)`
-    /// for the post-block revalidation pass (EIP-8141, task 3.5). Cloned under
-    /// the read lock so revalidation can re-simulate without holding it.
+    /// Snapshot of every pending frame transaction's `(hash, payload hash)` for
+    /// the post-block revalidation pass (EIP-8141). Cloned under the read lock so
+    /// revalidation can re-simulate without holding it.
     pub fn pending_frame_txs(&self) -> Result<Vec<PendingFrameTx>, StoreError> {
         let inner = self.read()?;
         Ok(inner
-            .frame_tx_paymaster
-            .iter()
-            .filter_map(|(hash, reservation)| {
-                inner.transaction_pool.get(hash).map(|tx| {
-                    (
-                        *hash,
-                        tx.payload_hash(),
-                        tx.sender(),
-                        reservation.paymaster,
-                        reservation.payer_kind,
-                    )
-                })
+            .frame_tx_dependencies
+            .keys()
+            .filter_map(|hash| {
+                inner
+                    .transaction_pool
+                    .get(hash)
+                    .map(|tx| (*hash, tx.payload_hash()))
             })
             .collect())
     }
@@ -3146,17 +2833,15 @@ impl Mempool {
         Ok(self.read()?.transaction_pool.get(&hash).cloned())
     }
 
-    /// Sizes of the four frame-tx tracking maps:
-    /// `(pending_frame_tx_by_sender, reserved_pending_cost,
-    /// noncanonical_paymaster_pending, frame_tx_paymaster)`. Exposed for tests
-    /// that assert the maps return to empty after add + remove (EIP-8141).
-    pub fn frame_tracking_map_sizes(&self) -> Result<(usize, usize, usize, usize), StoreError> {
+    /// Sizes of the frame-tx tracking maps: `(pending_frame_tx_by_sender,
+    /// frame_tx_dependencies, storage_dependents)`. Exposed for tests that assert
+    /// the maps return to empty after add + remove (EIP-8141).
+    pub fn frame_tracking_map_sizes(&self) -> Result<(usize, usize, usize), StoreError> {
         let inner = self.read()?;
         Ok((
             inner.pending_frame_tx_by_sender.len(),
-            inner.reserved_pending_cost.len(),
-            inner.noncanonical_paymaster_pending.len(),
-            inner.frame_tx_paymaster.len(),
+            inner.frame_tx_dependencies.len(),
+            inner.storage_dependents.len(),
         ))
     }
 }
@@ -5559,12 +5244,9 @@ mod tests {
             evaluated.payload_hash(&NativeCrypto),
             pooled_now.payload_hash(&NativeCrypto),
         );
-        let signer = |byte| SignerDependency {
-            signer: Address::repeat_byte(byte),
-        };
-        let slot = StorageDependency {
+        let slot = |byte| StorageDependency {
             address: sender,
-            slot: H256::repeat_byte(0x51),
+            slot: H256::repeat_byte(byte),
         };
         // A revalidation evaluated one variant; another with the same transaction
         // hash, and dependencies of its own, has replaced it since.
@@ -5572,31 +5254,18 @@ mod tests {
             tx_hash,
             sender,
             MempoolTransaction::new(pooled_now.clone(), sender),
-            Some(FramePaymasterReservation {
-                paymaster: Address::repeat_byte(0x5b),
-                reserved_cost: U256::one(),
-                payer_kind: PayerKind::CanonicalPaymaster,
-                paymaster_balance: U256::MAX,
-                signer_dependencies: vec![signer(0x01)],
-                storage_dependencies: Vec::new(),
-            }),
+            Some(vec![slot(0x51)]),
             None,
         )
         .unwrap();
-        assert_eq!(pool.pending_frame_txs().unwrap()[0].1, current);
+        assert_eq!(pool.pending_frame_txs().unwrap(), [(tx_hash, current)]);
 
         // What it decided for the evaluated variant leaves the pooled one as it is.
-        assert!(
-            pool.update_frame_tx_dependencies(&tx_hash, stale, vec![signer(0x02)], vec![slot])
-                .unwrap()
-        );
-        assert_eq!(
-            pool.frame_tx_signer_dependencies(&tx_hash).unwrap(),
-            Some(vec![signer(0x01)])
-        );
+        pool.update_frame_tx_dependencies(&tx_hash, stale, vec![slot(0x52)])
+            .unwrap();
         assert_eq!(
             pool.frame_tx_storage_dependencies(&tx_hash).unwrap(),
-            Some(Vec::new())
+            Some(vec![slot(0x51)])
         );
         assert!(!pool.remove_variant(&tx_hash, stale).unwrap());
         assert_eq!(
@@ -5605,20 +5274,17 @@ mod tests {
         );
 
         // Decided for the pooled variant, both apply.
-        assert!(
-            pool.update_frame_tx_dependencies(&tx_hash, current, vec![signer(0x02)], vec![slot])
-                .unwrap()
-        );
-        assert_eq!(
-            pool.frame_tx_signer_dependencies(&tx_hash).unwrap(),
-            Some(vec![signer(0x02)])
-        );
+        pool.update_frame_tx_dependencies(&tx_hash, current, vec![slot(0x52)])
+            .unwrap();
         assert_eq!(
             pool.frame_tx_storage_dependencies(&tx_hash).unwrap(),
-            Some(vec![slot])
+            Some(vec![slot(0x52)])
         );
+        assert_eq!(pool.frame_txs_reading(slot(0x51)).unwrap(), []);
+        assert_eq!(pool.frame_txs_reading(slot(0x52)).unwrap(), [tx_hash]);
         assert!(pool.remove_variant(&tx_hash, current).unwrap());
         assert!(!pool.contains_tx(tx_hash).unwrap());
+        assert_eq!(pool.frame_tracking_map_sizes().unwrap(), (0, 0, 0));
         assert_payload_index_matches_pool(&pool);
     }
 }

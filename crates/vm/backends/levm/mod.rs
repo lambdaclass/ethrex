@@ -80,7 +80,6 @@ use ethrex_levm::timings::{OPCODE_TIMINGS, PRECOMPILES_TIMINGS};
 use ethrex_levm::tracing::LevmCallTracer;
 use ethrex_levm::utils::get_base_fee_per_blob_gas;
 use ethrex_levm::utils::intrinsic_gas_floor;
-use ethrex_levm::validation_observer::FrameSimViolation;
 #[cfg(feature = "rayon")]
 use ethrex_levm::vm::AtomicPositionCutoff;
 use ethrex_levm::vm::{AtomicCancel, VMType, VmScratch};
@@ -23694,20 +23693,17 @@ impl LEVM {
     }
 
     /// EIP-8141 mempool validation-prefix simulation (local peer policy, never
-    /// consensus). Builds a VM like [`LEVM::execute_tx`] over a fresh
-    /// simulation database, activates the [`ValidationObserver`] for the
-    /// transaction's sender, runs ONLY the validation-prefix frames, and applies
-    /// the admission assertions:
-    ///   - no prefix frame reverted;
-    ///   - each verify/pay frame that must APPROVE did (the prefix established a
-    ///     payer);
-    ///   - the deploy frame (if any) left non-empty code at the sender;
-    ///   - total simulated prefix gas <= MAX_VERIFY_GAS;
-    ///   - no validation-trace rule was violated.
-    ///
-    /// `canonical_paymaster_code_hash` is the pinned canonical paymaster code
-    /// hash, when known (always `None` today, OQ1).
-    #[allow(clippy::too_many_arguments)]
+    /// consensus). Builds a VM like [`LEVM::execute_tx`] over a fresh simulation
+    /// database at the head and runs the frames of the validation prefix, the
+    /// [`ValidationObserver`](ethrex_levm::validation_observer::ValidationObserver)
+    /// tracing the sender's `VERIFY` frame. The prefix passes when:
+    ///   - the code at `EXPIRY_VERIFIER` is the canonical runtime code, if the
+    ///     prefix has an expiry verifier frame, so that frame checks the deadline
+    ///     against the head's timestamp;
+    ///   - every prefix frame succeeds;
+    ///   - the sender's `VERIFY` frame approves execution and payment, leaving the
+    ///     sender as the payer;
+    ///   - that frame breaks no trace rule.
     pub fn simulate_frame_validation_prefix(
         tx: &Transaction,
         block_header: &BlockHeader,
@@ -23715,9 +23711,8 @@ impl LEVM {
         vm_type: VMType,
         crypto: &dyn Crypto,
         prefix: &ethrex_common::types::ValidationPrefix,
-        _canonical_paymaster_code_hash: Option<H256>,
     ) -> Result<FrameValidationOutcome, EvmError> {
-        use ethrex_common::types::FRAME_TX_MAX_VERIFY_GAS;
+        use ethrex_common::types::{FRAME_TX_EXPIRY_VERIFIER, FRAME_TX_EXPIRY_VERIFIER_CODE};
 
         let frame_tx = match tx {
             Transaction::FrameTransaction(ft) => ft,
@@ -23728,6 +23723,23 @@ impl LEVM {
             }
         };
         let sender = frame_tx.sender;
+        let rejected = |reason: String| FrameValidationOutcome {
+            passed: false,
+            violation: Some(reason),
+            touched_sender_slots: Vec::new(),
+        };
+
+        if prefix.expiry_index.is_some()
+            && db
+                .get_account_code(FRAME_TX_EXPIRY_VERIFIER)
+                .map_err(VMError::from)?
+                .code()
+                != FRAME_TX_EXPIRY_VERIFIER_CODE.as_slice()
+        {
+            return Ok(rejected(
+                "the code at EXPIRY_VERIFIER is not the canonical expiry verifier".to_string(),
+            ));
+        }
 
         let env = Self::setup_env(tx, sender, block_header, db, vm_type)?;
         let mut vm = VM::new(
@@ -23740,158 +23752,33 @@ impl LEVM {
             None,
         )?;
 
-        // OQ1: no canonical paymaster is resolvable, so the canonical pay-frame
-        // exemption never fires (always `None`).
-        let canonical_pay_frame: Option<usize> = None;
-
-        let sim = match vm.run_frame_validation_prefix(
-            &prefix.frame_indices,
-            prefix.deploy_index,
-            canonical_pay_frame,
-        ) {
+        let sim = match vm.run_frame_validation_prefix(prefix) {
             Ok(sim) => sim,
             // A failed read says nothing about the transaction: report it as the
             // database failure it is, so the caller does not take it for a rejection.
             Err(err) if err.is_database() => return Err(EvmError::from(err)),
-            Err(err) => {
-                // A preamble / VM error means the prefix cannot be validated;
-                // treat it as a (conservative) rejection rather than failing the
-                // whole admission pipeline.
-                return Ok(FrameValidationOutcome {
-                    passed: false,
-                    violation: Some(EvmError::from(err).to_string()),
-                    reservation_ceiling: Self::frame_tx_reservation_ceiling(frame_tx),
-                    accessed_paymaster: None,
-                    touched_sender_slots: Vec::new(),
-                    recovered_signers: Vec::new(),
-                    key_slots: Vec::new(),
-                });
-            }
+            // A preamble / VM error means the prefix cannot be validated; treat it
+            // as a rejection rather than failing the whole admission pipeline.
+            Err(err) => return Ok(rejected(EvmError::from(err).to_string())),
         };
 
-        let reservation_ceiling = Self::frame_tx_reservation_ceiling(frame_tx);
-        let touched_sender_slots = vm.validation_observer.touched_sender_slots.clone();
-        let recovered_signers = vm.validation_observer.recovered_signers.clone();
-        let key_slots = vm.validation_observer.key_slots.clone();
-        // The payer established by the prefix, the self-funded sender included,
-        // classified by the code it approved with: the default code (no code, or
-        // the keyed account indicator `0xef0101 || DEFAULT_ACCOUNT`) makes it a
-        // default account, any
-        // other code a custom paymaster. No canonical paymaster bytecode is
-        // resolvable here (OQ1), which is also why
-        // `_canonical_paymaster_code_hash` is unused.
-        let accessed_paymaster = match sim.payer_address {
-            Some(payer) => {
-                let runs_default_code = vm
-                    .db
-                    .get_account(payer)
-                    .map_err(VMError::from)?
-                    .info
-                    .code_hash
-                    == *ethrex_common::constants::EMPTY_KECCAK_HASH
-                    || ethrex_common::types::is_keyed_account_code(
-                        vm.db.get_account_code(payer).map_err(VMError::from)?.code(),
-                    );
-                let kind = if runs_default_code {
-                    crate::backends::PayerKind::DefaultAccount
-                } else {
-                    crate::backends::PayerKind::CustomPaymaster
-                };
-                Some((payer, kind))
-            }
-            None => None,
+        let violation = if let Some(violation) = &vm.validation_observer.violation {
+            Some(format!("{violation:?}"))
+        } else if let Some(frame_index) = sim.failed_frame {
+            Some(format!("validation prefix frame {frame_index} failed"))
+        } else if !sim.sender_approved || sim.payer_address != Some(sender) {
+            Some(
+                "the sender's VERIFY frame did not approve execution and payment by the sender"
+                    .to_string(),
+            )
+        } else {
+            None
         };
-
-        // Assertion: a recorded trace violation fails validation.
-        if let Some(violation) = &vm.validation_observer.violation {
-            return Ok(FrameValidationOutcome {
-                passed: false,
-                violation: Some(format!("{violation:?}")),
-                reservation_ceiling,
-                accessed_paymaster,
-                touched_sender_slots,
-                recovered_signers,
-                key_slots,
-            });
-        }
-
-        // Assertion: no prefix frame reverted.
-        if sim.any_revert {
-            return Ok(FrameValidationOutcome {
-                passed: false,
-                violation: Some("validation prefix frame reverted".to_string()),
-                reservation_ceiling,
-                accessed_paymaster,
-                touched_sender_slots,
-                recovered_signers,
-                key_slots,
-            });
-        }
-
-        // Assertion: the prefix established a payer (verify/pay frames must
-        // APPROVE-payment; otherwise the transaction has no payer).
-        if sim.payer_address.is_none() {
-            return Ok(FrameValidationOutcome {
-                passed: false,
-                violation: Some("validation prefix did not establish a payer".to_string()),
-                reservation_ceiling,
-                accessed_paymaster,
-                touched_sender_slots,
-                recovered_signers,
-                key_slots,
-            });
-        }
-
-        // Assertion: a deploy frame must leave non-empty code at the sender.
-        if prefix.deploy_index.is_some() {
-            let code = vm.db.get_account_code(sender).map_err(VMError::from)?;
-            if code.is_empty() {
-                return Ok(FrameValidationOutcome {
-                    passed: false,
-                    violation: Some(format!("{:?}", FrameSimViolation::DeployInstalledNoCode)),
-                    reservation_ceiling,
-                    accessed_paymaster,
-                    touched_sender_slots,
-                    recovered_signers,
-                    key_slots,
-                });
-            }
-        }
-
-        // Assertion: total simulated prefix gas within the verify-gas budget.
-        if sim.total_gas_used > FRAME_TX_MAX_VERIFY_GAS {
-            return Ok(FrameValidationOutcome {
-                passed: false,
-                violation: Some(format!(
-                    "validation prefix gas {} exceeds MAX_VERIFY_GAS {}",
-                    sim.total_gas_used, FRAME_TX_MAX_VERIFY_GAS
-                )),
-                reservation_ceiling,
-                accessed_paymaster,
-                touched_sender_slots,
-                recovered_signers,
-                key_slots,
-            });
-        }
-
         Ok(FrameValidationOutcome {
-            passed: true,
-            violation: None,
-            reservation_ceiling,
-            accessed_paymaster,
-            touched_sender_slots,
-            recovered_signers,
-            key_slots,
+            passed: violation.is_none(),
+            violation,
+            touched_sender_slots: vm.validation_observer.touched_sender_slots.clone(),
         })
-    }
-
-    /// Mempool reservation ceiling for a frame transaction: its `max_fee`.
-    ///
-    /// The `max_cost` that APPROVE collects depends on the base fees of the
-    /// including block, which are not known at admission. `max_fee` bounds it at
-    /// any base fees, so EIP-8141 reserves that instead.
-    fn frame_tx_reservation_ceiling(frame_tx: &ethrex_common::types::FrameTransaction) -> U256 {
-        frame_tx.max_fee
     }
 
     pub fn get_state_transitions(

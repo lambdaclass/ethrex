@@ -1,10 +1,12 @@
 //! EIP-7851 `SETSELFDELEGATE` during construction: the construction context, the
-//! pending-delegation journal, the indicator deposit, both execution paths and the
-//! mempool exception (invariants `DEL-*`, `MPL-001`).
+//! pending-delegation journal, the indicator deposit, both execution paths, and
+//! no code change in a public validation prefix (invariants `DEL-*`, `MPL-001`).
 
 use bytes::Bytes;
-use ethrex_common::{Address, U256, types::TxKind};
-use ethrex_levm::validation_observer::FrameSimViolation;
+use ethrex_common::{
+    Address, U256,
+    types::{FrameValidationError, TxKind},
+};
 use ethrex_soundness_hegota::*;
 
 const SENDER: Address = Address::repeat_byte(0x5E);
@@ -306,75 +308,51 @@ fn the_last_of_several_pending_delegations_is_written() {
 }
 
 #[test]
-fn deploy_exception_requires_sender_under_construction() {
-    const WALLET: Address = Address::repeat_byte(0x3A);
-    const SECOND_LIBRARY: Address = Address::repeat_byte(0x2C);
-    // The sender is the counterfactual account the deploy frame creates; its
-    // constructor delegates it to a wallet that approves both scopes.
-    let simulate = |initcode: Vec<u8>, extra: Vec<(Address, Seed)>| {
-        let sender = create2_address(FACTORY, U256::zero(), &initcode);
-        let tx = frame_tx(
-            sender,
-            vec![
-                default_frame(Some(FACTORY), Bytes::from(initcode)),
-                verify(None, 3),
-            ],
-        );
-        let mut accounts = vec![
-            (sender, Seed::funded()),
-            (FACTORY, Seed::with_code(create2_factory_code())),
-            (LIBRARY, Seed::with_code(setselfdelegate_code(WALLET))),
-            (WALLET, Seed::with_code(approve_code(3))),
-        ];
-        accounts.extend(extra);
-        let mut db = state(&accounts);
-        let simulation = simulate_prefix(&mut db, &tx);
-        (
-            simulation.result.expect("the simulation runs"),
-            simulation.violation,
-        )
-    };
-    // The sender's own constructor: admitted.
-    let (result, violation) = simulate(library_initcode(0xF4), vec![]);
-    assert_eq!(violation, None, "the sender's construction was banned");
-    assert!(!result.any_revert && result.payer_address.is_some());
-
-    // Another account under construction in the deploy frame: banned.
-    let inner = library_initcode_at(SECOND_LIBRARY);
-    let len = u8::try_from(inner.len()).expect("short");
-    let mut initcode = call_code(0xF4, LIBRARY);
-    let offset = u8::try_from(initcode.len() + 13).expect("short");
-    initcode.extend_from_slice(&[
-        0x60, len, 0x60, offset, 0x5F, 0x39, 0x60, len, 0x5F, 0x5F, 0xF0, 0x50, 0x00,
-    ]);
-    initcode.extend_from_slice(&inner);
-    let (_, violation) = simulate(
-        initcode,
-        vec![(
-            SECOND_LIBRARY,
-            Seed::with_code(setselfdelegate_code(WALLET)),
-        )],
-    );
-    assert_eq!(
-        violation,
-        Some(FrameSimViolation::BannedOpcode(0xA7)),
-        "MPL-001 a construction other than the sender's was admitted"
-    );
-
-    // Outside the deploy frame the sender cannot change its code either: its
-    // VERIFY frame runs a delegate that re-delegates it.
+fn a_public_validation_prefix_never_changes_code() {
+    // EIP-7851 §Public Mempool bans SETSELFDELEGATE in the simulated validation
+    // prefix, so validation cannot change code other pending transactions depend
+    // on, except in an EIP-8141 deploy frame. The public prefix has no deploy frame,
+    // and the only account code it runs is the sender's VERIFY frame, a static
+    // context, where SETSELFDELEGATE halts: a sender whose delegate re-delegates it
+    // fails its prefix and keeps its code.
     const REDELEGATING: Address = Address::repeat_byte(0xE1);
-    let tx = frame_tx(SENDER, vec![verify(None, 3)]);
+    const WALLET: Address = Address::repeat_byte(0x3A);
+    let tx = frame_tx(SENDER, vec![self_verify()]);
     let mut db = state(&[
         (
             SENDER,
             Seed::with_code(ecdsa_disabled_indicator(REDELEGATING)),
         ),
         (REDELEGATING, Seed::with_code(setselfdelegate_code(WALLET))),
+        (WALLET, Seed::with_code(approve_code(3))),
     ]);
+    let simulation = simulate_prefix(&mut db, &tx);
+    let result = simulation.result.expect("the simulation runs");
     assert_eq!(
-        simulate_prefix(&mut db, &tx).violation,
-        Some(FrameSimViolation::BannedOpcode(0xA7)),
-        "MPL-001 the sender changed its code outside the deploy frame"
+        result.failed_frame,
+        Some(0),
+        "MPL-001 SETSELFDELEGATE ran in the sender's VERIFY frame"
+    );
+    assert_eq!(result.payer_address, None);
+    assert_eq!(
+        code(&db, SENDER),
+        ecdsa_disabled_indicator(REDELEGATING),
+        "MPL-001 the sender's code changed during its validation prefix"
+    );
+
+    // A deploy frame, where EIP-7851 made its exception, is outside the public
+    // prefix: the sender's VERIFY frame must come first.
+    let initcode = library_initcode(0xF4);
+    let deploying = frame_tx(
+        create2_address(FACTORY, U256::zero(), &initcode),
+        vec![
+            default_frame(Some(FACTORY), Bytes::from(initcode)),
+            verify(None, 3),
+        ],
+    );
+    assert_eq!(
+        deploying.validation_prefix(),
+        Err(FrameValidationError::UnexpectedPrefixFrame { frame_index: 0 }),
+        "MPL-001 a deploy frame opened a public validation prefix"
     );
 }

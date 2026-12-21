@@ -15,8 +15,8 @@ pub use backends::levm::{
     set_ethrexdb_tight_stream_default, set_persistent_worker_start_hook, warm_up_execution_runtime,
 };
 pub use backends::{
-    BlockExecutionResult, Evm, PayerKind, SimTxConfig, TxGasBreakdown, TxStatus,
-    compute_burned_fees, log_gas_used_mismatch,
+    BlockExecutionResult, Evm, SimTxConfig, TxGasBreakdown, TxStatus, compute_burned_fees,
+    log_gas_used_mismatch,
 };
 pub use db::{DynVmDatabase, VmAccountStateWithRootHint, VmDatabase, VmStorageRootHint};
 pub use errors::{EvmError, SimulationTxError};
@@ -55,8 +55,6 @@ pub use ethrex_levm::utils::intrinsic_gas_dimensions;
 /// can match the VM's `validate_min_gas_limit` check at admission time.
 pub use ethrex_levm::utils::intrinsic_gas_floor;
 pub use ethrex_levm::vm::validate_protocol_verifier_claims;
-// An address the EIP-8141 validation prefix recovered with ecrecover (EIP-8151).
-pub use ethrex_levm::validation_observer::RecoveredSigner;
 pub use execution_result::ExecutionResult;
 pub use witness_db::GuestProgramStateWrapper;
 pub mod system_contracts;

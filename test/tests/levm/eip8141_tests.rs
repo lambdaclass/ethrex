@@ -2091,51 +2091,51 @@ mod frame_tx_7702_delegation_tests {
 // (migrated from crates/vm/levm/src/vm.rs)
 
 mod validation_observer_tests {
-    //! EIP-8141 mempool validation-prefix simulation harness tests.
-    //!
-    //! These drive the real frame-execution machinery via
-    //! [`VM::run_frame_validation_prefix`] over signature-less frame
-    //! transactions (an empty signature list trivially passes
-    //! `validate_frame_signatures`, so these stay crypto-free while exercising
-    //! the actual dispatch loop, handlers and observer hooks).
+    //! EIP-8141 mempool simulation of the validation prefix the public mempool
+    //! admits: proof frames at protocol verifiers, an optional expiry verifier
+    //! frame and the sender's VERIFY frame, the only frame the
+    //! [`ValidationObserver`](ethrex_levm::validation_observer::ValidationObserver)
+    //! traces. These drive [`VM::run_frame_validation_prefix`] and
+    //! [`LEVM::simulate_frame_validation_prefix`] over the real dispatch loop and
+    //! handlers.
     use bytes::Bytes;
-    use ethrex_common::constants::EMPTY_TRIE_HASH;
-    use ethrex_common::types::Fork;
-    use ethrex_common::types::Transaction;
     use ethrex_common::types::{
-        Account, AccountState, ChainConfig, Code, CodeMetadata, Frame, FrameTransaction,
-        frame_tx_expiry_verifier,
+        Account, AccountState, BlockHeader, ChainConfig, Code, CodeMetadata,
+        FRAME_TX_EXPIRY_VERIFIER, FRAME_TX_EXPIRY_VERIFIER_CODE, FRAME_TX_SECP256K1_VERIFIER, Fork,
+        Frame, FrameMode, FrameTransaction, Transaction, ValidationPrefix,
     };
     use ethrex_common::{Address, H256, U256};
+    use ethrex_crypto::NativeCrypto;
     use ethrex_levm::db::{Database, gen_db::GeneralizedDatabase};
     use ethrex_levm::environment::{EVMConfig, Environment};
     use ethrex_levm::errors::DatabaseError;
     use ethrex_levm::tracing::LevmCallTracer;
     use ethrex_levm::validation_observer::FrameSimViolation;
     use ethrex_levm::vm::{PrefixSimResult, VM, VMType};
+    use ethrex_vm::backends::levm::LEVM;
     use rustc_hash::FxHashMap;
     use std::sync::Arc;
 
-    /// Pins every banned-opcode byte literal used by
-    /// `check_validation_banned_opcode` to the canonical `Opcode` enum
-    /// discriminant.
+    /// Pins every opcode byte literal `check_validation_banned_opcode` uses to the
+    /// canonical `Opcode` enum discriminant.
     #[test]
     fn validation_observer_opcode_byte_pins() {
         use ethrex_levm::opcodes::Opcode;
+        assert_eq!(u8::from(Opcode::BALANCE), 0x31);
         assert_eq!(u8::from(Opcode::GASPRICE), 0x3A);
+        assert_eq!(u8::from(Opcode::EXTCODESIZE), 0x3B);
+        assert_eq!(u8::from(Opcode::EXTCODECOPY), 0x3C);
+        assert_eq!(u8::from(Opcode::EXTCODEHASH), 0x3F);
         assert_eq!(u8::from(Opcode::BLOCKHASH), 0x40);
         assert_eq!(u8::from(Opcode::COINBASE), 0x41);
         assert_eq!(u8::from(Opcode::TIMESTAMP), 0x42);
         assert_eq!(u8::from(Opcode::NUMBER), 0x43);
         assert_eq!(u8::from(Opcode::PREVRANDAO), 0x44);
         assert_eq!(u8::from(Opcode::GASLIMIT), 0x45);
+        assert_eq!(u8::from(Opcode::SELFBALANCE), 0x47);
         assert_eq!(u8::from(Opcode::BASEFEE), 0x48);
         assert_eq!(u8::from(Opcode::BLOBBASEFEE), 0x4A);
         assert_eq!(u8::from(Opcode::SLOTNUM), 0x4B);
-        assert_eq!(u8::from(Opcode::INVALID), 0xFE);
-        assert_eq!(u8::from(Opcode::SELFDESTRUCT), 0xFF);
-        assert_eq!(u8::from(Opcode::BALANCE), 0x31);
-        assert_eq!(u8::from(Opcode::SELFBALANCE), 0x47);
         assert_eq!(u8::from(Opcode::GAS), 0x5A);
         assert_eq!(u8::from(Opcode::CALL), 0xF1);
         assert_eq!(u8::from(Opcode::CALLCODE), 0xF2);
@@ -2143,22 +2143,11 @@ mod validation_observer_tests {
         assert_eq!(u8::from(Opcode::STATICCALL), 0xFA);
     }
 
-    struct TestStore {
-        accounts: FxHashMap<Address, Account>,
-    }
+    struct TestStore;
 
     impl Database for TestStore {
-        fn get_account_state(&self, address: Address) -> Result<AccountState, DatabaseError> {
-            Ok(self
-                .accounts
-                .get(&address)
-                .map(|acc| AccountState {
-                    nonce: acc.info.nonce,
-                    balance: acc.info.balance,
-                    storage_root: *EMPTY_TRIE_HASH,
-                    code_hash: acc.info.code_hash,
-                })
-                .unwrap_or_default())
+        fn get_account_state(&self, _address: Address) -> Result<AccountState, DatabaseError> {
+            Ok(AccountState::default())
         }
         fn get_storage_value(&self, _a: Address, _k: H256) -> Result<U256, DatabaseError> {
             Ok(U256::zero())
@@ -2167,960 +2156,555 @@ mod validation_observer_tests {
             Ok(H256::zero())
         }
         fn get_chain_config(&self) -> Result<ChainConfig, DatabaseError> {
-            Ok(ChainConfig::default())
+            Ok(ChainConfig {
+                shanghai_time: Some(0),
+                cancun_time: Some(0),
+                prague_time: Some(0),
+                osaka_time: Some(0),
+                amsterdam_time: Some(0),
+                hegota_time: Some(0),
+                ..Default::default()
+            })
         }
-        fn get_account_code(&self, code_hash: H256) -> Result<Code, DatabaseError> {
-            for acc in self.accounts.values() {
-                if acc.info.code_hash == code_hash {
-                    return Ok(acc.code.clone());
-                }
-            }
+        fn get_account_code(&self, _code_hash: H256) -> Result<Code, DatabaseError> {
             Ok(Code::default())
         }
-        fn get_code_metadata(&self, code_hash: H256) -> Result<CodeMetadata, DatabaseError> {
-            for acc in self.accounts.values() {
-                if acc.info.code_hash == code_hash {
-                    return Ok(CodeMetadata {
-                        #[expect(clippy::as_conversions, reason = "test helper")]
-                        length: acc.code.len() as u64,
-                    });
-                }
-            }
+        fn get_code_metadata(&self, _code_hash: H256) -> Result<CodeMetadata, DatabaseError> {
             Ok(CodeMetadata { length: 0 })
         }
     }
 
-    fn addr(x: u64) -> Address {
-        Address::from_low_u64_be(x)
+    const SENDER: Address = Address::repeat_byte(0x5E);
+    /// A contract that is not a precompile.
+    const CONTRACT: Address = Address::repeat_byte(0xC0);
+    const IDENTITY: u8 = 0x04;
+    const SHA256: u8 = 0x02;
+    const ECRECOVER: u8 = 0x01;
+    const HEAD_TIMESTAMP: u64 = 1_000;
+
+    fn db_with(accounts: Vec<(Address, Bytes)>) -> GeneralizedDatabase {
+        let map: FxHashMap<Address, Account> = accounts
+            .into_iter()
+            .map(|(address, code)| {
+                (
+                    address,
+                    Account::new(
+                        U256::zero(),
+                        Code::from_bytecode(code, &NativeCrypto),
+                        0,
+                        FxHashMap::default(),
+                    ),
+                )
+            })
+            .collect();
+        GeneralizedDatabase::new_with_account_state(Arc::new(TestStore), map)
     }
 
-    fn build_db(accounts: Vec<(Address, Account)>) -> GeneralizedDatabase {
-        let store = Arc::new(TestStore {
-            accounts: FxHashMap::default(),
-        });
-        let map: FxHashMap<Address, Account> = accounts.into_iter().collect();
-        GeneralizedDatabase::new_with_account_state(store, map)
+    /// `PUSH1 scope; PUSH1 0; PUSH1 0; APPROVE; STOP`.
+    fn approve(scope: u8) -> Vec<u8> {
+        vec![0x60, scope, 0x60, 0x00, 0x60, 0x00, 0xAA, 0x00]
     }
 
-    fn account_with_code(balance: u64, code: Bytes) -> Account {
-        Account::new(
-            U256::from(balance),
-            Code::from_bytecode(code, &ethrex_crypto::NativeCrypto),
-            0,
-            FxHashMap::default(),
-        )
+    /// `body`, then `APPROVE(APPROVE_EXECUTION_AND_PAYMENT)`.
+    fn then_approve(body: &[u8]) -> Bytes {
+        Bytes::from([body, &approve(0x03)].concat())
     }
 
-    fn hegota_env(sender: Address) -> Environment {
-        let config = EVMConfig::new(Fork::Hegota, EVMConfig::canonical_values(Fork::Hegota));
-        Environment {
-            origin: sender,
-            gas_limit: 30_000_000,
-            block_gas_limit: 30_000_000,
-            config,
-            ..Default::default()
-        }
+    /// `STATICCALL(gas, callee, 0, 0, 0, 0); POP`, the gas pushed by `gas` (`PUSH2
+    /// 0xffff`, or `GAS` right before the call).
+    fn static_call(callee: Address, gas: &[u8]) -> Vec<u8> {
+        let mut code = vec![0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x73];
+        code.extend_from_slice(callee.as_bytes());
+        code.extend_from_slice(gas);
+        code.extend_from_slice(&[0xFA, 0x50]);
+        code
     }
 
-    fn frame_tx_for_obs(sender: Address, frames: Vec<Frame>) -> Transaction {
-        Transaction::FrameTransaction(FrameTransaction {
-            chain_id: 0,
-            nonce_keys: vec![],
-            nonce: 0,
-            sender,
-            frames,
-            max_fee: U256::zero(),
-            max_priority_fee_per_gas: U256::zero(),
-            blob_versioned_hashes: Vec::new(),
-            ..Default::default()
-        })
+    const PUSH2_GAS: [u8; 3] = [0x61, 0xFF, 0xFF];
+
+    fn precompile(byte: u8) -> Address {
+        Address::from_low_u64_be(byte.into())
     }
 
-    fn verify_frame_obs(target: Address, gas_limit: u64, flags: u8, data: Bytes) -> Frame {
+    fn verify(gas_limit: u64) -> Frame {
         Frame {
-            mode: 1, // VERIFY
-            flags,
-            target: Some(target),
+            mode: FrameMode::Verify as u8,
+            flags: 0x03,
+            target: None,
             gas_limit,
-            state_gas_limit: 1_000_000,
-            value: U256::zero(),
-            data,
-        }
-    }
-
-    fn default_frame_obs(target: Address, gas_limit: u64, data: Bytes) -> Frame {
-        Frame {
-            mode: 0, // DEFAULT
-            flags: 0,
-            target: Some(target),
-            gas_limit,
-            state_gas_limit: 1_000_000,
-            value: U256::zero(),
-            data,
-        }
-    }
-
-    /// APPROVE scope `scope` then STOP: PUSH1 scope, PUSH1 0, PUSH1 0, APPROVE.
-    fn approve_code(scope: u8) -> Bytes {
-        Bytes::from(vec![
-            0x60, scope, // PUSH1 scope
-            0x60, 0x00, // PUSH1 0 (length)
-            0x60, 0x00, // PUSH1 0 (offset)
-            0xAA, // APPROVE
-            0x00, // STOP
-        ])
-    }
-
-    /// Run the prefix simulation for `tx` with the given prefix indices and
-    /// optional deploy index; returns the populated VM observer state and result.
-    fn run(
-        tx: &Transaction,
-        db: &mut GeneralizedDatabase,
-        sender: Address,
-        frame_indices: &[usize],
-        deploy_index: Option<usize>,
-    ) -> (PrefixSimResult, Option<FrameSimViolation>) {
-        let env = hegota_env(sender);
-        let mut vm = VM::new(
-            env,
-            db,
-            tx,
-            LevmCallTracer::disabled(),
-            VMType::L1,
-            &ethrex_crypto::NativeCrypto,
-            None,
-        )
-        .unwrap();
-        let result = vm
-            .run_frame_validation_prefix(frame_indices, deploy_index, None)
-            .unwrap();
-        (result, vm.validation_observer.violation.clone())
-    }
-
-    #[test]
-    fn passing_self_verify_sets_payer_and_no_violation() {
-        let sender = addr(0x5E11);
-        let tx = frame_tx_for_obs(
-            sender,
-            vec![verify_frame_obs(sender, 50_000, 0x03, Bytes::new())],
-        );
-        let mut db = build_db(vec![(sender, account_with_code(0, approve_code(0x03)))]);
-        let (result, violation) = run(&tx, &mut db, sender, &[0], None);
-        assert!(violation.is_none(), "self_verify must not violate any rule");
-        assert!(!result.any_revert, "self_verify frame must not revert");
-        assert_eq!(
-            result.payer_address,
-            Some(sender),
-            "self_verify must set the sender as payer"
-        );
-    }
-
-    #[test]
-    fn timestamp_outside_expiry_verifier_is_banned() {
-        let sender = addr(0x7140);
-        // TIMESTAMP (0x42) then STOP — banned in a non-expiry VERIFY frame.
-        let code = Bytes::from(vec![0x42, 0x00]);
-        let tx = frame_tx_for_obs(
-            sender,
-            vec![verify_frame_obs(sender, 50_000, 0x03, Bytes::new())],
-        );
-        let mut db = build_db(vec![(sender, account_with_code(0, code))]);
-        let (_result, violation) = run(&tx, &mut db, sender, &[0], None);
-        assert_eq!(
-            violation,
-            Some(FrameSimViolation::BannedOpcode(0x42)),
-            "TIMESTAMP outside the expiry verifier must be a banned opcode"
-        );
-    }
-
-    #[test]
-    fn timestamp_inside_expiry_verifier_is_allowed() {
-        let sender = addr(0x7141);
-        let expiry = frame_tx_expiry_verifier();
-        // TIMESTAMP POP STOP — exercises TIMESTAMP without leaving stack residue.
-        let code = Bytes::from(vec![0x42, 0x50, 0x00]);
-        // 8-byte deadline data, far in the future.
-        let data = Bytes::from(vec![0xff; 8]);
-        // EIP-8141: an expiry verifier frame declares no state budget.
-        let expiry_frame = Frame {
             state_gas_limit: 0,
-            ..verify_frame_obs(expiry, 50_000, 0x00, data)
-        };
-        let tx = frame_tx_for_obs(sender, vec![expiry_frame]);
-        let mut db = build_db(vec![
-            (sender, account_with_code(0, Bytes::new())),
-            (expiry, account_with_code(0, code)),
-        ]);
-        let env = hegota_env(sender);
-        let mut vm = VM::new(
-            env,
-            &mut db,
-            &tx,
-            LevmCallTracer::disabled(),
-            VMType::L1,
-            &ethrex_crypto::NativeCrypto,
-            None,
-        )
-        .unwrap();
-        let _ = vm.run_frame_validation_prefix(&[0], None, None).unwrap();
-        assert!(
-            vm.validation_observer.violation.is_none(),
-            "TIMESTAMP inside the expiry verifier must be allowed, got {:?}",
-            vm.validation_observer.violation
-        );
-    }
-
-    #[test]
-    fn slotnum_is_banned() {
-        let sender = addr(0x4B00);
-        // SLOTNUM (0x4B) then STOP. EIP-7843's slot number changes between
-        // admission and inclusion exactly like NUMBER/TIMESTAMP, so a prefix
-        // branching on it could pass simulation and revert on inclusion. It is
-        // not covered transitively: the handler reads `env.slot_number` from the
-        // header rather than deriving it from TIMESTAMP.
-        let code = Bytes::from(vec![0x4B, 0x00]);
-        let tx = frame_tx_for_obs(
-            sender,
-            vec![verify_frame_obs(sender, 50_000, 0x03, Bytes::new())],
-        );
-        let mut db = build_db(vec![(sender, account_with_code(0, code))]);
-        let (_result, violation) = run(&tx, &mut db, sender, &[0], None);
-        assert_eq!(
-            violation,
-            Some(FrameSimViolation::BannedOpcode(0x4B)),
-            "SLOTNUM must be a banned opcode during prefix simulation"
-        );
-    }
-
-    /// EIP-7851: `SETSELFDELEGATE` is banned during prefix simulation, as
-    /// `SELFDESTRUCT` is, since it changes the code a pending transaction's
-    /// validation runs.
-    #[test]
-    fn setselfdelegate_is_banned() {
-        let sender = addr(0xA700);
-        // SETSELFDELEGATE(0) then STOP.
-        let code = Bytes::from(vec![0x60, 0x00, 0xA7, 0x00]);
-        let tx = frame_tx_for_obs(
-            sender,
-            vec![verify_frame_obs(sender, 50_000, 0x03, Bytes::new())],
-        );
-        let mut db = build_db(vec![(sender, account_with_code(0, code))]);
-        let (_result, violation) = run(&tx, &mut db, sender, &[0], None);
-        assert_eq!(
-            violation,
-            Some(FrameSimViolation::BannedOpcode(0xA7)),
-            "SETSELFDELEGATE must be a banned opcode during prefix simulation"
-        );
-    }
-
-    /// Code of a sender whose VERIFY frame approves both scopes only if
-    /// `ecrecover` returns `signer` for `signature` over `digest`.
-    fn ecrecover_verify_code(digest: H256, signature: [u8; 65], signer: Address) -> Bytes {
-        let mut code = [&[0x7F][..], digest.as_bytes()].concat();
-        code.extend_from_slice(&[0x60, 0x00, 0x52]); // MSTORE(0, digest)
-        let v = H256::from_low_u64_be(u64::from(signature[64]) + 27);
-        let r = H256::from_slice(&signature[..32]);
-        let s = H256::from_slice(&signature[32..64]);
-        for (offset, word) in [(0x20u8, v), (0x40, r), (0x60, s)] {
-            code.push(0x7F);
-            code.extend_from_slice(word.as_bytes());
-            code.extend_from_slice(&[0x60, offset, 0x52]);
-        }
-        // STATICCALL(0x2000, 0x01, 0, 128, 128, 32); POP; MLOAD(128) == signer
-        code.extend_from_slice(&[
-            0x60, 0x20, 0x60, 0x80, 0x60, 0x80, 0x60, 0x00, 0x60, 0x01, 0x61, 0x20, 0x00, 0xFA,
-            0x50, 0x60, 0x80, 0x51, 0x73,
-        ]);
-        code.extend_from_slice(signer.as_bytes());
-        code.push(0x14); // EQ
-        let approve = u8::try_from(code.len() + 8).unwrap();
-        code.extend_from_slice(&[
-            0x60, approve, 0x57, // JUMPI(approve)
-            0x60, 0x00, 0x60, 0x00, 0xFD, // REVERT(0, 0)
-            0x5B, 0x60, 0x03, 0x60, 0x00, 0x60, 0x00, 0xAA, 0x00, // APPROVE(0, 0, 3)
-        ]);
-        assert_eq!(code[usize::from(approve)], 0x5B);
-        Bytes::from(code)
-    }
-
-    /// The address of a fixed test key, and its signature over `digest`.
-    fn sign(digest: H256) -> (Address, [u8; 65]) {
-        use secp256k1::{Message, PublicKey, SECP256K1, SecretKey};
-        let secret = SecretKey::from_slice(&[0x81; 32]).unwrap();
-        let public = PublicKey::from_secret_key(SECP256K1, &secret).serialize_uncompressed();
-        let signer =
-            Address::from_slice(&ethrex_common::utils::keccak(&public[1..]).as_bytes()[12..]);
-        let (recovery_id, compact) = SECP256K1
-            .sign_ecdsa_recoverable(&Message::from_digest(digest.0), &secret)
-            .serialize_compact();
-        let mut signature = [0u8; 65];
-        signature[..64].copy_from_slice(&compact);
-        signature[64] = u8::try_from(i32::from(recovery_id)).unwrap();
-        (signer, signature)
-    }
-
-    /// Simulates a single-VERIFY-frame prefix of `sender`, whose code is
-    /// [`ecrecover_verify_code`], and returns the result with the signers the
-    /// observer recorded.
-    fn simulate_ecrecover_prefix(
-        over_sig_hash: bool,
-        signer_code: Option<Bytes>,
-    ) -> (
-        PrefixSimResult,
-        Vec<ethrex_levm::validation_observer::RecoveredSigner>,
-        Address,
-    ) {
-        let sender = addr(0x8151);
-        let tx = frame_tx_for_obs(
-            sender,
-            vec![verify_frame_obs(sender, 50_000, 0x03, Bytes::new())],
-        );
-        let Transaction::FrameTransaction(frame_tx) = &tx else {
-            unreachable!()
-        };
-        let digest = if over_sig_hash {
-            frame_tx.compute_sig_hash().unwrap()
-        } else {
-            H256::repeat_byte(0x51)
-        };
-        let (signer, signature) = sign(digest);
-        let code = ecrecover_verify_code(digest, signature, signer);
-        let mut accounts = vec![(sender, account_with_code(0, code))];
-        if let Some(signer_code) = signer_code {
-            accounts.push((signer, account_with_code(0, signer_code)));
-        }
-        let mut db = build_db(accounts);
-        let mut vm = VM::new(
-            hegota_env(sender),
-            &mut db,
-            &tx,
-            LevmCallTracer::disabled(),
-            VMType::L1,
-            &ethrex_crypto::NativeCrypto,
-            None,
-        )
-        .unwrap();
-        let result = vm.run_frame_validation_prefix(&[0], None, None).unwrap();
-        assert!(vm.validation_observer.violation.is_none());
-        (
-            result,
-            vm.validation_observer.recovered_signers.clone(),
-            signer,
-        )
-    }
-
-    /// EIP-8151: a prefix depends on the code of each address `ecrecover`
-    /// recovers, so the observer records it, whatever the digest.
-    #[test]
-    fn the_observer_records_the_signers_ecrecover_recovers() {
-        for over_sig_hash in [true, false] {
-            let (result, recovered, signer) = simulate_ecrecover_prefix(over_sig_hash, None);
-            assert!(!result.any_revert, "an empty-code signer passes");
-            assert_eq!(
-                recovered,
-                vec![ethrex_levm::validation_observer::RecoveredSigner {
-                    address: signer,
-                    frame_index: 0,
-                }]
-            );
-        }
-    }
-
-    /// A recovered signer that gains code no longer passes the prefix it passed:
-    /// the post-block revalidation re-simulates every pending frame transaction,
-    /// so such a transaction is evicted.
-    #[test]
-    fn a_recovered_signer_with_code_fails_the_prefix() {
-        let (result, _, _) = simulate_ecrecover_prefix(true, Some(Bytes::from_static(&[0x00])));
-        assert!(result.any_revert);
-    }
-
-    /// EIP-8141 relaxed the banned list: `ORIGIN` (0x32), `BLOBHASH` (0x49),
-    /// `TLOAD` (0x5C) and `TSTORE` (0x5D) were banned originally and are not any
-    /// more. None of them can make a prefix pass at admission and then fail in a
-    /// block, which is the whole point of the list: `ORIGIN` is fixed per frame by
-    /// the mode, `BLOBHASH` reads the transaction's own versioned hashes, and
-    /// transient storage cannot outlive the transaction that wrote it.
-    ///
-    /// Kept as a test rather than only a comment because the ban is one match arm
-    /// away: re-adding any of the four would silently start rejecting valid frame
-    /// transactions at admission, which no consensus fixture can catch.
-    #[test]
-    fn the_relaxed_opcodes_are_not_banned() {
-        for (opcode, name) in [
-            (0x32u8, "ORIGIN"),
-            (0x49u8, "BLOBHASH"),
-            (0x5Cu8, "TLOAD"),
-            (0x5Du8, "TSTORE"),
-        ] {
-            let sender = addr(0x3200);
-            // The opcode, then POP and STOP: TLOAD/BLOBHASH/ORIGIN each push one
-            // word, and TSTORE needs two operands, so push two zeros up front and
-            // let the extra word be popped.
-            let code = Bytes::from(vec![0x60, 0x00, 0x60, 0x00, opcode, 0x50, 0x00]);
-            let tx = frame_tx_for_obs(
-                sender,
-                vec![verify_frame_obs(sender, 50_000, 0x03, Bytes::new())],
-            );
-            let mut db = build_db(vec![(sender, account_with_code(0, code))]);
-            let (_result, violation) = run(&tx, &mut db, sender, &[0], None);
-            assert!(
-                !matches!(violation, Some(FrameSimViolation::BannedOpcode(op)) if op == opcode),
-                "{name} ({opcode:#04x}) must not be reported as a banned opcode"
-            );
-        }
-    }
-
-    #[test]
-    fn sstore_outside_deploy_is_rejected() {
-        let sender = addr(0x55_00);
-        let code = Bytes::from(vec![0x60, 0x01, 0x60, 0x00, 0x55, 0x00]);
-        let tx = frame_tx_for_obs(
-            sender,
-            vec![default_frame_obs(sender, 100_000, Bytes::new())],
-        );
-        let mut db = build_db(vec![(sender, account_with_code(0, code))]);
-        let (_result, violation) = run(&tx, &mut db, sender, &[0], None);
-        assert_eq!(
-            violation,
-            Some(FrameSimViolation::StateWriteOutsideDeploy),
-            "SSTORE outside the deploy frame must be rejected"
-        );
-    }
-
-    #[test]
-    fn sload_non_sender_is_rejected() {
-        let sender = addr(0x54_00);
-        let other = addr(0x54_FF);
-        // PUSH1 0, SLOAD, POP, STOP.
-        let code = Bytes::from(vec![0x60, 0x00, 0x54, 0x50, 0x00]);
-        let tx = frame_tx_for_obs(
-            sender,
-            // Payment-only scope: a frame targeting a non-sender account may not
-            // ask for APPROVE_EXECUTION.
-            vec![verify_frame_obs(other, 100_000, 0x01, Bytes::new())],
-        );
-        let mut db = build_db(vec![
-            (sender, account_with_code(0, Bytes::new())),
-            (other, account_with_code(0, code)),
-        ]);
-        let (_result, violation) = run(&tx, &mut db, sender, &[0], None);
-        assert_eq!(
-            violation,
-            Some(FrameSimViolation::StorageReadNonSender),
-            "SLOAD of a non-sender account's storage must be rejected"
-        );
-    }
-
-    #[test]
-    fn call_to_nonexistent_address_is_rejected() {
-        let sender = addr(0xCA_11);
-        let ghost = addr(0xDEAD_BEEF);
-        let code = Bytes::from(vec![
-            0x60, 0x00, // retLen
-            0x60, 0x00, // retOffset
-            0x60, 0x00, // argsLen
-            0x60, 0x00, // argsOffset
-            0x73, // PUSH20 ghost address
-            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0xDE, 0xAD, 0xBE, 0xEF, 0x61, 0xFF, 0xFF, // PUSH2 gas
-            0xFA, // STATICCALL
-            0x00, // STOP
-        ]);
-        let tx = frame_tx_for_obs(
-            sender,
-            vec![verify_frame_obs(sender, 200_000, 0x03, Bytes::new())],
-        );
-        let mut db = build_db(vec![(sender, account_with_code(0, code))]);
-        let (_result, violation) = run(&tx, &mut db, sender, &[0], None);
-        assert_eq!(
-            violation,
-            Some(FrameSimViolation::CallToNonexistentOrDelegated(ghost)),
-            "CALL to a nonexistent address must be rejected"
-        );
-    }
-
-    #[test]
-    fn reverting_prefix_frame_fails_and_sets_no_payer() {
-        let sender = addr(0x5E_FF);
-        let code = Bytes::from(vec![0x60, 0x00, 0x60, 0x00, 0xFD]);
-        let tx = frame_tx_for_obs(
-            sender,
-            vec![verify_frame_obs(sender, 50_000, 0x03, Bytes::new())],
-        );
-        let mut db = build_db(vec![(sender, account_with_code(0, code))]);
-        let (result, violation) = run(&tx, &mut db, sender, &[0], None);
-        assert!(
-            violation.is_none(),
-            "a revert is a frame outcome, not a trace violation"
-        );
-        assert!(
-            result.any_revert,
-            "the reverting prefix frame must be flagged"
-        );
-        assert!(
-            result.payer_address.is_none(),
-            "a reverted prefix frame must not establish a payer"
-        );
-    }
-
-    #[test]
-    fn verify_without_approve_sets_no_payer() {
-        let sender = addr(0x5E_AB);
-        let code = Bytes::from(vec![0x00]);
-        let tx = frame_tx_for_obs(
-            sender,
-            vec![verify_frame_obs(sender, 50_000, 0x03, Bytes::new())],
-        );
-        let mut db = build_db(vec![(sender, account_with_code(0, code))]);
-        let (result, violation) = run(&tx, &mut db, sender, &[0], None);
-        assert!(violation.is_none(), "a no-op VERIFY frame violates no rule");
-        assert!(!result.any_revert, "an empty VERIFY frame succeeds");
-        assert!(
-            result.payer_address.is_none(),
-            "a VERIFY frame that never APPROVEs must not establish a payer"
-        );
-    }
-
-    #[test]
-    fn sstore_to_sender_inside_deploy_frame_is_allowed() {
-        let sender = addr(0xDE_91);
-        // PUSH1 1, PUSH1 0, SSTORE, STOP.
-        let code = Bytes::from(vec![0x60, 0x01, 0x60, 0x00, 0x55, 0x00]);
-        let tx = frame_tx_for_obs(
-            sender,
-            vec![default_frame_obs(sender, 300_000, Bytes::new())],
-        );
-        let mut db = build_db(vec![(sender, account_with_code(0, code))]);
-        let env = hegota_env(sender);
-        let mut vm = VM::new(
-            env,
-            &mut db,
-            &tx,
-            LevmCallTracer::disabled(),
-            VMType::L1,
-            &ethrex_crypto::NativeCrypto,
-            None,
-        )
-        .unwrap();
-        let result = vm.run_frame_validation_prefix(&[0], Some(0), None).unwrap();
-        assert!(
-            vm.validation_observer.violation.is_none(),
-            "SSTORE to the sender inside the deploy frame must be allowed, got {:?}",
-            vm.validation_observer.violation
-        );
-        assert!(!result.any_revert, "the deploy frame SSTORE must succeed");
-        assert!(
-            vm.validation_observer
-                .touched_sender_slots
-                .contains(&H256::zero()),
-            "the SSTORE'd sender slot must be recorded"
-        );
-    }
-
-    #[test]
-    fn gas_not_immediately_before_call_is_banned() {
-        use ethrex_levm::validation_observer::ValidationObserver;
-        let sender = addr(0x6A_50);
-        let tx = frame_tx_for_obs(
-            sender,
-            vec![verify_frame_obs(sender, 50_000, 0x03, Bytes::new())],
-        );
-        let mut db = build_db(vec![(sender, account_with_code(0, Bytes::new()))]);
-        let env = hegota_env(sender);
-        let mut vm = VM::new(
-            env,
-            &mut db,
-            &tx,
-            LevmCallTracer::disabled(),
-            VMType::L1,
-            &ethrex_crypto::NativeCrypto,
-            None,
-        )
-        .unwrap();
-        vm.validation_observer = ValidationObserver::new(sender, None, frame_tx_expiry_verifier());
-        // GAS then a non-CALL opcode (ADD): the prior GAS is illegal.
-        vm.check_validation_banned_opcode(0x5A); // GAS
-        vm.check_validation_banned_opcode(0x01); // ADD
-        assert_eq!(
-            vm.validation_observer.violation,
-            Some(FrameSimViolation::BannedOpcode(0x5A)),
-            "GAS not immediately before a *CALL must be a banned opcode"
-        );
-    }
-
-    #[test]
-    fn gas_immediately_before_call_is_allowed() {
-        use ethrex_levm::validation_observer::ValidationObserver;
-        let sender = addr(0x6A_F1);
-        let tx = frame_tx_for_obs(
-            sender,
-            vec![verify_frame_obs(sender, 50_000, 0x03, Bytes::new())],
-        );
-        let mut db = build_db(vec![(sender, account_with_code(0, Bytes::new()))]);
-        let env = hegota_env(sender);
-        let mut vm = VM::new(
-            env,
-            &mut db,
-            &tx,
-            LevmCallTracer::disabled(),
-            VMType::L1,
-            &ethrex_crypto::NativeCrypto,
-            None,
-        )
-        .unwrap();
-        vm.validation_observer = ValidationObserver::new(sender, None, frame_tx_expiry_verifier());
-        // GAS then CALL (0xF1): legal sequence.
-        vm.check_validation_banned_opcode(0x5A); // GAS
-        vm.check_validation_banned_opcode(0xF1); // CALL
-        assert!(
-            vm.validation_observer.violation.is_none(),
-            "GAS immediately before a *CALL must be allowed"
-        );
-    }
-}
-
-// ==================== frame_validation_prefix_tests ====================
-// (migrated from crates/vm/backends/levm/mod.rs)
-
-mod frame_validation_prefix_tests {
-    //! EIP-8141 mempool validation-prefix backend assertions. These
-    //! exercise [`LEVM::simulate_frame_validation_prefix`] over signature-less
-    //! frame transactions (an empty signature list trivially validates), where
-    //! the prefix establishes a payer through real APPROVE code (not the
-    //! signature-gated default-code path).
-    use bytes::Bytes;
-    use ethrex_common::types::Transaction;
-    use ethrex_common::types::{
-        Account, AccountState, BlockHeader, ChainConfig, Code, CodeMetadata,
-        FRAME_TX_MAX_VERIFY_GAS, Frame, FrameTransaction, PrefixShape, ValidationPrefix,
-    };
-    use ethrex_common::{Address, H256, U256};
-    use ethrex_crypto::NativeCrypto;
-    use ethrex_levm::db::{Database, gen_db::GeneralizedDatabase};
-    use ethrex_levm::errors::DatabaseError;
-    use ethrex_levm::vm::VMType;
-    use ethrex_vm::backends::levm::LEVM;
-    use rustc_hash::FxHashMap;
-    use std::sync::Arc;
-
-    struct Store {
-        chain_config: ChainConfig,
-        accounts: FxHashMap<Address, Account>,
-    }
-
-    impl Database for Store {
-        fn get_account_state(&self, address: Address) -> Result<AccountState, DatabaseError> {
-            Ok(self
-                .accounts
-                .get(&address)
-                .map(|acc| AccountState {
-                    nonce: acc.info.nonce,
-                    balance: acc.info.balance,
-                    storage_root: *ethrex_common::constants::EMPTY_TRIE_HASH,
-                    code_hash: acc.info.code_hash,
-                })
-                .unwrap_or_default())
-        }
-        fn get_storage_value(&self, _: Address, _: H256) -> Result<U256, DatabaseError> {
-            Ok(U256::zero())
-        }
-        fn get_block_hash(&self, _: u64) -> Result<H256, DatabaseError> {
-            Ok(H256::zero())
-        }
-        fn get_chain_config(&self) -> Result<ChainConfig, DatabaseError> {
-            Ok(self.chain_config)
-        }
-        fn get_account_code(&self, code_hash: H256) -> Result<Code, DatabaseError> {
-            for acc in self.accounts.values() {
-                if acc.info.code_hash == code_hash {
-                    return Ok(acc.code.clone());
-                }
-            }
-            Ok(Code::default())
-        }
-        fn get_code_metadata(&self, code_hash: H256) -> Result<CodeMetadata, DatabaseError> {
-            for acc in self.accounts.values() {
-                if acc.info.code_hash == code_hash {
-                    return Ok(CodeMetadata {
-                        length: acc.code.len() as u64,
-                    });
-                }
-            }
-            Ok(CodeMetadata { length: 0 })
-        }
-    }
-
-    fn hegota_chain_config() -> ChainConfig {
-        ChainConfig {
-            shanghai_time: Some(0),
-            cancun_time: Some(0),
-            prague_time: Some(0),
-            osaka_time: Some(0),
-            amsterdam_time: Some(0),
-            hegota_time: Some(0),
-            ..Default::default()
-        }
-    }
-
-    fn addr(x: u64) -> Address {
-        Address::from_low_u64_be(x)
-    }
-
-    fn account(balance: u64, code: Bytes) -> Account {
-        Account::new(
-            U256::from(balance),
-            Code::from_bytecode(code, &NativeCrypto),
-            0,
-            FxHashMap::default(),
-        )
-    }
-
-    /// APPROVE scope `scope` then STOP.
-    fn approve_code(scope: u8) -> Bytes {
-        Bytes::from(vec![
-            0x60, scope, // PUSH1 scope
-            0x60, 0x00, // PUSH1 0 (length)
-            0x60, 0x00, // PUSH1 0 (offset)
-            0xAA, // APPROVE
-            0x00, // STOP
-        ])
-    }
-
-    fn db_with(accounts: Vec<(Address, Account)>) -> GeneralizedDatabase {
-        let map: FxHashMap<Address, Account> = accounts.into_iter().collect();
-        GeneralizedDatabase::new_with_account_state(
-            Arc::new(Store {
-                chain_config: hegota_chain_config(),
-                accounts: FxHashMap::default(),
-            }),
-            map,
-        )
-    }
-
-    fn frame(mode: u8, flags: u8, target: Address, gas_limit: u64) -> Frame {
-        Frame {
-            mode,
-            flags,
-            target: Some(target),
-            gas_limit,
-            state_gas_limit: 100_000,
             value: U256::zero(),
             data: Bytes::new(),
         }
     }
 
-    fn frame_tx_prefix(sender: Address, frames: Vec<Frame>) -> Transaction {
+    fn expiry(deadline: u64) -> Frame {
+        Frame {
+            mode: FrameMode::Verify as u8,
+            flags: 0,
+            target: Some(FRAME_TX_EXPIRY_VERIFIER),
+            gas_limit: 10_000,
+            state_gas_limit: 0,
+            value: U256::zero(),
+            data: Bytes::copy_from_slice(&deadline.to_be_bytes()),
+        }
+    }
+
+    /// A secp256k1 proof frame claiming the sender signed the signature hash. The
+    /// simulation counts a protocol verifier's frame without verifying its
+    /// claim, which admission verifies first.
+    fn proof() -> Frame {
+        let mut data = vec![32u8, 32];
+        data.extend_from_slice(H256::from(SENDER).as_bytes());
+        data.extend_from_slice(&[0u8; 32]);
+        data.extend_from_slice(&[0u8; 65]);
+        Frame {
+            mode: FrameMode::Proof as u8,
+            flags: 0,
+            target: Some(FRAME_TX_SECP256K1_VERIFIER),
+            gas_limit: 3_100,
+            state_gas_limit: 0,
+            value: U256::zero(),
+            data: Bytes::from(data),
+        }
+    }
+
+    fn frame_tx(frames: Vec<Frame>) -> Transaction {
         Transaction::FrameTransaction(FrameTransaction {
-            chain_id: 0,
-            nonce_keys: vec![],
-            nonce: 0,
-            sender,
+            sender: SENDER,
             frames,
-            max_fee: U256::zero(),
-            max_priority_fee_per_gas: U256::zero(),
-            blob_versioned_hashes: Vec::new(),
             ..Default::default()
         })
     }
 
     fn header() -> BlockHeader {
         BlockHeader {
-            timestamp: 0,
+            timestamp: HEAD_TIMESTAMP,
             gas_limit: 30_000_000,
             ..Default::default()
         }
     }
 
-    /// A deploy-only+pay prefix (no sender execution approval) whose pay frame
-    /// calls APPROVE_PAYMENT while `sender_approved == false` must fail
-    /// validation: EIP-8141 reverts the premature payment approval, so the prefix
-    /// is rejected with "validation prefix frame reverted" — this fires before the
-    /// deploy-leaves-sender-codeless check is reached.
+    /// The prefix of `tx` as the public mempool's structural rules find it.
+    fn prefix_of(tx: &Transaction) -> ValidationPrefix {
+        let Transaction::FrameTransaction(frame_tx) = tx else {
+            unreachable!("a frame transaction")
+        };
+        frame_tx.validation_prefix().expect("a public prefix")
+    }
+
+    struct Simulated {
+        result: PrefixSimResult,
+        violation: Option<FrameSimViolation>,
+        touched_sender_slots: Vec<H256>,
+    }
+
+    /// Simulates the prefix of `[frames..]` against `db` at the head.
+    fn simulate(frames: Vec<Frame>, db: &mut GeneralizedDatabase) -> Simulated {
+        let tx = frame_tx(frames);
+        let config = EVMConfig::new(Fork::Hegota, EVMConfig::canonical_values(Fork::Hegota));
+        let env = Environment {
+            origin: SENDER,
+            gas_limit: 30_000_000,
+            block_gas_limit: 30_000_000,
+            timestamp: HEAD_TIMESTAMP,
+            config,
+            ..Default::default()
+        };
+        let mut vm = VM::new(
+            env,
+            db,
+            &tx,
+            LevmCallTracer::disabled(),
+            VMType::L1,
+            &NativeCrypto,
+            None,
+        )
+        .unwrap();
+        let result = vm.run_frame_validation_prefix(&prefix_of(&tx)).unwrap();
+        assert!(
+            !vm.validation_observer.active,
+            "the observer is off once the simulation ends"
+        );
+        Simulated {
+            result,
+            violation: vm.validation_observer.violation.clone(),
+            touched_sender_slots: vm.validation_observer.touched_sender_slots.clone(),
+        }
+    }
+
+    /// The violation of a sender whose VERIFY frame runs `code`.
+    fn violation_of(code: Bytes) -> Option<FrameSimViolation> {
+        let mut db = db_with(vec![(SENDER, code)]);
+        simulate(vec![verify(100_000)], &mut db).violation
+    }
+
     #[test]
-    fn prefix_with_payment_before_execution_approval_is_rejected() {
-        let sender = addr(0xDEAD01);
-        let paymaster = addr(0xBEEF01);
-        let frames = vec![
-            frame(0, 0x00, sender, 50_000),
-            frame(1, 0x01, paymaster, 50_000),
+    fn a_self_paying_verify_frame_passes() {
+        let mut db = db_with(vec![(SENDER, Bytes::from(approve(0x03)))]);
+        let simulated = simulate(vec![proof(), verify(50_000)], &mut db);
+        assert_eq!(simulated.violation, None);
+        assert_eq!(simulated.result.failed_frame, None);
+        assert!(simulated.result.sender_approved);
+        assert_eq!(simulated.result.payer_address, Some(SENDER));
+        assert!(simulated.touched_sender_slots.is_empty());
+    }
+
+    #[test]
+    fn every_balance_code_chain_and_block_read_is_a_violation() {
+        // (code, opcode): each read once, its result popped, before approving.
+        let reads: [(Vec<u8>, u8); 15] = [
+            (vec![0x60, 0x00, 0x31, 0x50], 0x31),
+            (vec![0x47, 0x50], 0x47),
+            (vec![0x60, 0x00, 0x3B, 0x50], 0x3B),
+            (
+                vec![0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x3C],
+                0x3C,
+            ),
+            (vec![0x60, 0x00, 0x3F, 0x50], 0x3F),
+            (vec![0x3A, 0x50], 0x3A),
+            (vec![0x60, 0x00, 0x40, 0x50], 0x40),
+            (vec![0x41, 0x50], 0x41),
+            (vec![0x42, 0x50], 0x42),
+            (vec![0x43, 0x50], 0x43),
+            (vec![0x44, 0x50], 0x44),
+            (vec![0x45, 0x50], 0x45),
+            (vec![0x48, 0x50], 0x48),
+            (vec![0x4A, 0x50], 0x4A),
+            (vec![0x4B, 0x50], 0x4B),
         ];
-        let tx = frame_tx_prefix(sender, frames);
-        let mut db = db_with(vec![
-            (sender, account(0, Bytes::new())),
-            (paymaster, account(0, approve_code(0x01))),
-        ]);
-        let prefix = ValidationPrefix {
-            shape: PrefixShape::DeployOnlyVerifyPay,
-            frame_indices: vec![0, 1],
-            deploy_index: Some(0),
-            pay_index: Some(1),
-        };
-        let outcome = LEVM::simulate_frame_validation_prefix(
-            &tx,
-            &header(),
-            &mut db,
-            VMType::L1,
-            &NativeCrypto,
-            &prefix,
-            None,
-        )
-        .expect("simulation runs");
-        assert!(
-            !outcome.passed,
-            "a pay frame approving payment before the sender approves execution must fail validation"
-        );
-        assert_eq!(
-            outcome.violation.as_deref(),
-            Some("validation prefix frame reverted"),
-            "the failure must be the payment-ordering revert, got {:?}",
-            outcome.violation
-        );
-    }
-
-    /// A self_verify prefix that establishes a payer (the sender's APPROVE(3)
-    /// code) and installs no deploy frame must pass validation.
-    #[test]
-    fn self_verify_prefix_passes_validation() {
-        let sender = addr(0x5E_11_01);
-        let frames = vec![frame(1, 0x03, sender, 50_000)];
-        let tx = frame_tx_prefix(sender, frames);
-        let mut db = db_with(vec![(sender, account(0, approve_code(0x03)))]);
-        let prefix = ValidationPrefix {
-            shape: PrefixShape::SelfVerify,
-            frame_indices: vec![0],
-            deploy_index: None,
-            pay_index: Some(0),
-        };
-        let outcome = LEVM::simulate_frame_validation_prefix(
-            &tx,
-            &header(),
-            &mut db,
-            VMType::L1,
-            &NativeCrypto,
-            &prefix,
-            None,
-        )
-        .expect("simulation runs");
-        assert!(
-            outcome.passed,
-            "a self_verify prefix that sets a payer must pass, got {:?}",
-            outcome.violation
-        );
-        assert_eq!(
-            outcome.accessed_paymaster,
-            Some((sender, ethrex_vm::PayerKind::CustomPaymaster))
-        );
-    }
-
-    /// The paymaster reservation is the transaction's `max_fee`, not the `max_cost`
-    /// APPROVE collects at the head block's base fees. Admission simulates against
-    /// the current head while execution charges the base fees of whichever later
-    /// block includes the transaction, and both base fees move per block. EIP-8141
-    /// bounds `max_cost` by `max_fee` at any base fees, so `max_fee` is the ceiling;
-    /// the head's `max_cost` is not.
-    #[test]
-    fn reservation_ceiling_is_the_max_fee() {
-        const MAX_FEE: u64 = 1_000_000_000;
-
-        let sender = addr(0x5E_11_02);
-        let mut tx = frame_tx_prefix(sender, vec![frame(1, 0x03, sender, 50_000)]);
-        let Transaction::FrameTransaction(frame_tx) = &mut tx else {
-            unreachable!("frame_tx_prefix builds a frame transaction")
-        };
-        frame_tx.max_fee = U256::from(MAX_FEE);
-        frame_tx.blob_versioned_hashes = vec![H256([
-            0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0,
-        ])];
-
-        // Enough balance to cover the `max_cost` APPROVE collects at the head's base
-        // fees, which is far below `max_fee`.
-        let mut db = db_with(vec![(sender, account(1_000_000, approve_code(0x03)))]);
-        let prefix = ValidationPrefix {
-            shape: PrefixShape::SelfVerify,
-            frame_indices: vec![0],
-            deploy_index: None,
-            pay_index: Some(0),
-        };
-        let outcome = LEVM::simulate_frame_validation_prefix(
-            &tx,
-            &header(),
-            &mut db,
-            VMType::L1,
-            &NativeCrypto,
-            &prefix,
-            None,
-        )
-        .expect("simulation runs");
-        assert!(
-            outcome.passed,
-            "the blob-carrying self_verify prefix must pass, got {:?}",
-            outcome.violation
-        );
-        assert_eq!(
-            outcome.reservation_ceiling,
-            U256::from(MAX_FEE),
-            "the reservation must be the transaction's max_fee"
-        );
-    }
-
-    /// A sponsored OnlyVerifyPay prefix whose pay frame targets a non-sender
-    /// sponsor. EIP-8141 structural rule 3 restricts only self_verify /
-    /// only_verify targets to `tx.sender`; rule 4 places no target requirement
-    /// on `pay`, so the sponsor may approve payment for the sender. The prefix
-    /// must pass structural validation and the simulation must establish the
-    /// sponsor as the paymaster.
-    #[test]
-    fn sponsored_pay_frame_may_target_non_sender() {
-        let sender = addr(0x5E_11_02);
-        let sponsor = addr(0x42_D9_3E);
-        let frames = vec![
-            frame(1, 0x02, sender, 40_000),  // only_verify -> sender
-            frame(1, 0x01, sponsor, 40_000), // pay -> sponsor
+        for (code, opcode) in reads {
+            assert_eq!(
+                violation_of(then_approve(&code)),
+                Some(FrameSimViolation::BannedOpcode(opcode)),
+                "opcode {opcode:#04x}"
+            );
+        }
+        // The reads that stay open: the frame's own context, data and code, and
+        // the transaction's parameters.
+        let allowed = [
+            vec![0x30, 0x50],                         // ADDRESS
+            vec![0x32, 0x50],                         // ORIGIN
+            vec![0x33, 0x50],                         // CALLER
+            vec![0x46, 0x50],                         // CHAINID
+            vec![0x38, 0x50],                         // CODESIZE
+            vec![0x60, 0x00, 0x49, 0x50],             // BLOBHASH
+            vec![0x60, 0x02, 0xB0, 0x50],             // TXPARAM(sender)
+            vec![0x60, 0x00, 0x5C, 0x50],             // TLOAD
+            vec![0x60, 0x01, 0x60, 0x00, 0xB3, 0x50], // FRAMEPARAM(0, gas limit)
         ];
-        let tx = frame_tx_prefix(sender, frames);
-        let Transaction::FrameTransaction(frame_tx) = &tx else {
-            unreachable!("frame_tx_prefix builds a frame transaction")
-        };
-        let prefix = frame_tx
-            .validation_prefix()
-            .expect("OnlyVerifyPay shape recognized");
-        assert_eq!(prefix.shape, PrefixShape::OnlyVerifyPay);
-        frame_tx
-            .validate_prefix_structure(&prefix, FRAME_TX_MAX_VERIFY_GAS)
-            .expect("a pay frame may target a non-sender sponsor (EIP-8141 structural rule 4)");
+        for code in allowed {
+            assert_eq!(violation_of(then_approve(&code)), None, "{code:02x?}");
+        }
+    }
 
-        let mut db = db_with(vec![
-            (sender, account(0, approve_code(0x02))),
-            (sponsor, account(0, approve_code(0x01))),
-        ]);
-        let outcome = LEVM::simulate_frame_validation_prefix(
-            &tx,
-            &header(),
-            &mut db,
-            VMType::L1,
-            &NativeCrypto,
-            &prefix,
-            None,
-        )
-        .expect("simulation runs");
-        assert!(
-            outcome.passed,
-            "a sponsored prefix must pass validation, got {:?}",
-            outcome.violation
+    #[test]
+    fn only_a_staticcall_to_a_pure_precompile_is_admitted() {
+        // Identity and SHA-256 compute a function of their input.
+        for pure in [IDENTITY, SHA256] {
+            assert_eq!(
+                violation_of(then_approve(&static_call(precompile(pure), &PUSH2_GAS))),
+                None,
+                "STATICCALL to precompile {pure:#04x}"
+            );
+        }
+        // ecrecover reads the code of the account it recovers (EIP-8151), and a
+        // contract, the sender itself and a protocol verifier are no precompile.
+        for callee in [
+            precompile(ECRECOVER),
+            CONTRACT,
+            SENDER,
+            FRAME_TX_SECP256K1_VERIFIER,
+        ] {
+            assert_eq!(
+                violation_of(then_approve(&static_call(callee, &PUSH2_GAS))),
+                Some(FrameSimViolation::StaticCallOutsidePureContext(callee)),
+                "STATICCALL to {callee:#x}"
+            );
+        }
+        // Every other call, even to a pure precompile.
+        let mut identity = vec![0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00];
+        let call_with_value = |opcode: u8| {
+            let mut code = identity.clone();
+            code.extend_from_slice(&[0x60, 0x00, 0x60, IDENTITY, 0x61, 0xFF, 0xFF, opcode, 0x50]);
+            code
+        };
+        assert_eq!(
+            violation_of(then_approve(&call_with_value(0xF1))),
+            Some(FrameSimViolation::BannedOpcode(0xF1)),
+            "CALL"
         );
         assert_eq!(
-            outcome.accessed_paymaster,
-            Some((sponsor, ethrex_vm::PayerKind::CustomPaymaster)),
-            "the sponsor must be identified as the paymaster"
+            violation_of(then_approve(&call_with_value(0xF2))),
+            Some(FrameSimViolation::BannedOpcode(0xF2)),
+            "CALLCODE"
         );
+        identity.extend_from_slice(&[0x60, IDENTITY, 0x61, 0xFF, 0xFF, 0xF4, 0x50]);
+        assert_eq!(
+            violation_of(then_approve(&identity)),
+            Some(FrameSimViolation::BannedOpcode(0xF4)),
+            "DELEGATECALL"
+        );
+    }
+
+    #[test]
+    fn gas_is_read_only_right_before_a_pure_staticcall() {
+        assert_eq!(
+            violation_of(then_approve(&static_call(precompile(IDENTITY), &[0x5A]))),
+            None,
+            "GAS; STATICCALL(identity)"
+        );
+        // GAS read for anything else, at the end of the frame included.
+        assert_eq!(
+            violation_of(then_approve(&[0x5A, 0x50])),
+            Some(FrameSimViolation::BannedOpcode(0x5A)),
+            "GAS; POP"
+        );
+        assert_eq!(
+            violation_of(Bytes::from(vec![0x5A])),
+            Some(FrameSimViolation::BannedOpcode(0x5A)),
+            "GAS; STOP"
+        );
+        // GAS before a STATICCALL that is not admitted: the call is the violation.
+        assert_eq!(
+            violation_of(then_approve(&static_call(CONTRACT, &[0x5A]))),
+            Some(FrameSimViolation::StaticCallOutsidePureContext(CONTRACT)),
+        );
+        // GAS before another call: the GAS is the first violation.
+        let mut code = vec![0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00];
+        code.extend_from_slice(&[0x60, IDENTITY, 0x5A, 0xF4, 0x50]);
+        assert_eq!(
+            violation_of(then_approve(&code)),
+            Some(FrameSimViolation::BannedOpcode(0x5A)),
+            "GAS; DELEGATECALL"
+        );
+    }
+
+    #[test]
+    fn a_completed_frames_execution_gas_usage_is_not_read() {
+        // FRAMEPARAM(0, param) over the proof frame before the VERIFY frame.
+        let read = |param: u8| {
+            let mut db = db_with(vec![(
+                SENDER,
+                then_approve(&[0x60, param, 0x60, 0x00, 0xB3, 0x50]),
+            )]);
+            simulate(vec![proof(), verify(50_000)], &mut db)
+        };
+        let gas_used = read(0x0A);
+        assert_eq!(
+            gas_used.violation,
+            Some(FrameSimViolation::ExecutionGasUsedRead)
+        );
+        // Its status and its state gas usage stay readable.
+        for param in [0x05, 0x0B] {
+            let simulated = read(param);
+            assert_eq!(simulated.violation, None, "param {param:#04x}");
+            assert_eq!(simulated.result.payer_address, Some(SENDER));
+        }
+    }
+
+    #[test]
+    fn the_senders_storage_reads_are_its_dependencies() {
+        // SLOAD(7); SLOAD(9); SLOAD(7): each slot recorded once, in order.
+        let code = then_approve(&[
+            0x60, 0x07, 0x54, 0x50, 0x60, 0x09, 0x54, 0x50, 0x60, 0x07, 0x54, 0x50,
+        ]);
+        let mut db = db_with(vec![(SENDER, code)]);
+        let simulated = simulate(vec![verify(50_000)], &mut db);
+        assert_eq!(simulated.violation, None);
+        assert_eq!(
+            simulated.touched_sender_slots,
+            [H256::from_low_u64_be(7), H256::from_low_u64_be(9)]
+        );
+    }
+
+    #[test]
+    fn a_storage_read_outside_the_sender_is_a_violation() {
+        let tx = frame_tx(vec![verify(50_000)]);
+        let mut db = db_with(vec![(SENDER, Bytes::from(approve(0x03)))]);
+        let config = EVMConfig::new(Fork::Hegota, EVMConfig::canonical_values(Fork::Hegota));
+        let env = Environment {
+            origin: SENDER,
+            config,
+            ..Default::default()
+        };
+        let mut vm = VM::new(
+            env,
+            &mut db,
+            &tx,
+            LevmCallTracer::disabled(),
+            VMType::L1,
+            &NativeCrypto,
+            None,
+        )
+        .unwrap();
+        vm.validation_observer = ethrex_levm::validation_observer::ValidationObserver::new(SENDER);
+        vm.validation_check_sload(SENDER, H256::from_low_u64_be(1));
+        assert_eq!(vm.validation_observer.violation, None);
+        vm.validation_check_sload(CONTRACT, H256::from_low_u64_be(1));
+        assert_eq!(
+            vm.validation_observer.violation,
+            Some(FrameSimViolation::StorageReadOutsideSender)
+        );
+        assert_eq!(
+            vm.validation_observer.touched_sender_slots,
+            [H256::from_low_u64_be(1)]
+        );
+    }
+
+    #[test]
+    fn only_the_senders_verify_frame_is_traced() {
+        // The expiry verifier frame runs its canonical code, TIMESTAMP included,
+        // untraced, and the proof frame is only counted.
+        let mut db = db_with(vec![
+            (SENDER, Bytes::from(approve(0x03))),
+            (
+                FRAME_TX_EXPIRY_VERIFIER,
+                Bytes::from_static(&FRAME_TX_EXPIRY_VERIFIER_CODE),
+            ),
+        ]);
+        let simulated = simulate(
+            vec![proof(), expiry(HEAD_TIMESTAMP), verify(50_000)],
+            &mut db,
+        );
+        assert_eq!(simulated.violation, None);
+        assert_eq!(simulated.result.failed_frame, None);
+        assert_eq!(simulated.result.payer_address, Some(SENDER));
+
+        // A deadline behind the head fails the expiry frame, and the simulation
+        // stops there.
+        let mut db = db_with(vec![
+            (SENDER, Bytes::from(approve(0x03))),
+            (
+                FRAME_TX_EXPIRY_VERIFIER,
+                Bytes::from_static(&FRAME_TX_EXPIRY_VERIFIER_CODE),
+            ),
+        ]);
+        let expired = simulate(
+            vec![proof(), expiry(HEAD_TIMESTAMP - 1), verify(50_000)],
+            &mut db,
+        );
+        assert_eq!(expired.result.failed_frame, Some(1));
+        assert_eq!(expired.result.payer_address, None);
+    }
+
+    #[test]
+    fn a_failing_or_non_approving_verify_frame_sets_no_payer() {
+        // REVERT(0, 0).
+        let mut db = db_with(vec![(
+            SENDER,
+            Bytes::from(vec![0x60, 0x00, 0x60, 0x00, 0xFD]),
+        )]);
+        let reverted = simulate(vec![verify(50_000)], &mut db);
+        assert_eq!(reverted.result.failed_frame, Some(0));
+        assert_eq!(reverted.result.payer_address, None);
+
+        // SSTORE(0, 1): the VERIFY frame runs as a STATICCALL, so the state write
+        // halts it.
+        let mut db = db_with(vec![(
+            SENDER,
+            then_approve(&[0x60, 0x01, 0x60, 0x00, 0x55]),
+        )]);
+        let static_write = simulate(vec![verify(50_000)], &mut db);
+        assert_eq!(static_write.result.failed_frame, Some(0));
+        assert_eq!(static_write.result.payer_address, None);
+
+        // STOP: the frame succeeds without approving.
+        let mut db = db_with(vec![(SENDER, Bytes::from(vec![0x00]))]);
+        let silent = simulate(vec![verify(50_000)], &mut db);
+        assert_eq!(silent.result.failed_frame, None);
+        assert!(!silent.result.sender_approved);
+        assert_eq!(silent.result.payer_address, None);
+    }
+
+    /// Runs the backend simulation of `[frames..]` against `db`.
+    fn outcome(
+        frames: Vec<Frame>,
+        db: &mut GeneralizedDatabase,
+    ) -> ethrex_vm::backends::FrameValidationOutcome {
+        let tx = frame_tx(frames);
+        LEVM::simulate_frame_validation_prefix(
+            &tx,
+            &header(),
+            db,
+            VMType::L1,
+            &NativeCrypto,
+            &prefix_of(&tx),
+        )
+        .expect("simulation runs")
+    }
+
+    #[test]
+    fn the_backend_passes_only_a_self_paying_untainted_prefix() {
+        let mut db = db_with(vec![(SENDER, then_approve(&[0x60, 0x07, 0x54, 0x50]))]);
+        let passed = outcome(vec![proof(), verify(50_000)], &mut db);
+        assert!(passed.passed, "{:?}", passed.violation);
+        assert_eq!(passed.touched_sender_slots, [H256::from_low_u64_be(7)]);
+
+        // A VERIFY frame that approves execution alone leaves no payer.
+        let mut db = db_with(vec![(SENDER, Bytes::from(approve(0x02)))]);
+        let execution_only = outcome(vec![verify(50_000)], &mut db);
+        assert!(!execution_only.passed);
+        assert_eq!(
+            execution_only.violation.as_deref(),
+            Some("the sender's VERIFY frame did not approve execution and payment by the sender")
+        );
+
+        // A trace violation fails the prefix even though the frame approved.
+        let mut db = db_with(vec![(SENDER, then_approve(&[0x42, 0x50]))]);
+        let traced = outcome(vec![verify(50_000)], &mut db);
+        assert!(!traced.passed);
+        assert_eq!(traced.violation.as_deref(), Some("BannedOpcode(66)"));
+
+        // A failed frame.
+        let mut db = db_with(vec![(
+            SENDER,
+            Bytes::from(vec![0x60, 0x00, 0x60, 0x00, 0xFD]),
+        )]);
+        let failed = outcome(vec![verify(50_000)], &mut db);
+        assert!(!failed.passed);
+        assert_eq!(
+            failed.violation.as_deref(),
+            Some("validation prefix frame 0 failed")
+        );
+    }
+
+    #[test]
+    fn an_expiry_frame_needs_the_canonical_expiry_verifier() {
+        let frames = || vec![expiry(HEAD_TIMESTAMP), verify(50_000)];
+        let mut canonical = db_with(vec![
+            (SENDER, Bytes::from(approve(0x03))),
+            (
+                FRAME_TX_EXPIRY_VERIFIER,
+                Bytes::from_static(&FRAME_TX_EXPIRY_VERIFIER_CODE),
+            ),
+        ]);
+        let passed = outcome(frames(), &mut canonical);
+        assert!(passed.passed, "{:?}", passed.violation);
+
+        // No code, which would let any deadline pass, or code other than the
+        // canonical runtime code.
+        let mut altered = FRAME_TX_EXPIRY_VERIFIER_CODE.to_vec();
+        altered[0] ^= 1;
+        for code in [Bytes::new(), Bytes::from(vec![0x00]), Bytes::from(altered)] {
+            let mut db = db_with(vec![
+                (SENDER, Bytes::from(approve(0x03))),
+                (FRAME_TX_EXPIRY_VERIFIER, code.clone()),
+            ]);
+            let rejected = outcome(frames(), &mut db);
+            assert!(!rejected.passed, "code {code:02x?}");
+            assert_eq!(
+                rejected.violation.as_deref(),
+                Some("the code at EXPIRY_VERIFIER is not the canonical expiry verifier"),
+                "code {code:02x?}"
+            );
+        }
+
+        // Without an expiry frame the code at EXPIRY_VERIFIER does not matter.
+        let mut db = db_with(vec![(SENDER, Bytes::from(approve(0x03)))]);
+        assert!(outcome(vec![verify(50_000)], &mut db).passed);
     }
 }
-
-// ==================== Relocated from crates/vm/levm/src/vm.rs ====================
-// Frame-batch, approval-rollback, and frame-signature unit tests (EIP-8141).
-// Exercise crate-public levm internals; kept here per the repo test-location rule.
 
 mod atomic_batch_end_tests {
     use ethrex_common::types::Frame;

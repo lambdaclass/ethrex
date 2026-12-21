@@ -1,18 +1,19 @@
 Invariant: MPL-001
-Test: delegation::deploy_exception_requires_sender_under_construction
+Test: delegation::a_public_validation_prefix_never_changes_code
 Profiles: tco
 Expect: MPL-001
-Mutation: The deploy-frame exception admits SETSELFDELEGATE by any account under construction.
+Mutation: SETSELFDELEGATE runs in a static context, so the sender's VERIFY frame can change the sender's code.
 
-diff --git a/crates/vm/levm/src/vm.rs b/crates/vm/levm/src/vm.rs
-index 9338455..6f46c76 100644
---- a/crates/vm/levm/src/vm.rs
-+++ b/crates/vm/levm/src/vm.rs
-@@ -5499,7 +5499,6 @@ impl<'a> VM<'a> {
-             // installing the sender's code is the purpose of the frame.
-             SETSELFDELEGATE => {
-                 !(self.validation_observer.in_deploy_frame()
--                    && self.current_call_frame.to == self.validation_observer.sender
-                     && self.current_call_frame.is_creating_authority)
-             }
-             // TIMESTAMP is permitted only when the currently executing contract
+diff --git a/crates/vm/levm/src/opcode_handlers/system.rs b/crates/vm/levm/src/opcode_handlers/system.rs
+--- a/crates/vm/levm/src/opcode_handlers/system.rs
++++ b/crates/vm/levm/src/opcode_handlers/system.rs
+@@ -49,9 +49,6 @@
+ impl OpcodeHandler for OpSetSelfDelegateHandler {
+     #[inline(always)]
+     fn eval(vm: &mut VM<'_>) -> Result<OpcodeResult, VMError> {
+-        if vm.current_call_frame.is_static {
+-            return Err(ExceptionalHalt::OpcodeNotAllowedInStaticContext.into());
+-        }
+         let [delegate] = *vm.current_call_frame.stack.pop()?;
+         let delegate = word_to_address(delegate);
+ 

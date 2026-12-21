@@ -173,28 +173,16 @@ pub enum MempoolError {
     InvalidFrameTransaction(String),
     #[error("Invalid frame transaction: the claim of a proof frame does not hold")]
     InvalidFrameProof,
-    #[error("Frame transaction proof frames exceed MAX_VERIFY_GAS")]
-    FrameTxVerifyGasExceeded,
-    #[error("Frame transaction validation prefix does not match any recognized shape")]
-    FrameTxUnrecognizedPrefix,
-    #[error("Frame transaction prefix structure is invalid: {0}")]
+    #[error("Frame transaction is outside the public mempool's structural rules: {0}")]
     FrameTxInvalidPrefixStructure(String),
-    #[error("Frame transaction prefix gas budget (frames + sig cost) exceeds MAX_VERIFY_GAS")]
+    #[error("Frame transaction validation prefix declares more execution gas than MAX_VERIFY_GAS")]
     FrameTxVerifyGasBudgetExceeded,
+    #[error("Frame transaction nonce {actual} is not the sender's nonce {expected}")]
+    FrameTxNonceNotCurrent { expected: u64, actual: u64 },
     #[error("A pending frame transaction from this sender is already in the pool")]
     FrameTxSenderAlreadyPending,
     #[error("Frame transaction validation-prefix simulation failed: {0}")]
     FrameTxValidationFailed(String),
-    #[error("Frame transaction paymaster has insufficient balance to cover the reserved max cost")]
-    FrameTxPaymasterUnderfunded,
-    #[error(
-        "Non-canonical paymaster already sponsors the maximum number of pending frame transactions"
-    )]
-    FrameTxNonCanonicalPaymasterLimit,
-    #[error(
-        "An address the validation prefix recovers with ecrecover already backs the maximum number of pending frame transactions"
-    )]
-    FrameTxSignerDependencyLimit,
     #[error("EIP-7702 transaction has an empty authorization list")]
     EmptyAuthorizationList,
     #[error("EIP-7702 (type-4) transaction is not valid before Prague")]
@@ -207,10 +195,28 @@ pub enum MempoolError {
     KzgVerificationOverloaded,
 }
 
+impl MempoolError {
+    /// Whether this rejection of a frame transaction proves its payload invalid
+    /// under the network and fork rules every peer on the network shares
+    /// (EIP-8141 §Peer Handling): it fails the static constraints, a malformed
+    /// claim among them, it carries another network's chain ID, or the claim of
+    /// one of its proof frames does not hold. A peer that supplies such a payload
+    /// is disconnected. Every other rejection, a mempool policy, a fork the peers
+    /// do not share yet or state such as a stale nonce, too small a balance, a
+    /// sender that does not approve or a passed deadline, is never grounds for it.
+    pub fn proves_frame_tx_invalid(&self) -> bool {
+        matches!(
+            self,
+            MempoolError::InvalidFrameTransaction(_)
+                | MempoolError::InvalidChainId(_)
+                | MempoolError::InvalidFrameProof
+        )
+    }
+}
+
 impl From<FrameValidationError> for MempoolError {
     fn from(err: FrameValidationError) -> Self {
         match err {
-            FrameValidationError::UnrecognizedPrefix => MempoolError::FrameTxUnrecognizedPrefix,
             FrameValidationError::VerifyGasBudgetExceeded { .. } => {
                 MempoolError::FrameTxVerifyGasBudgetExceeded
             }

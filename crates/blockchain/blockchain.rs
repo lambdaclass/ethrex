@@ -83,7 +83,7 @@ use ethrex_common::types::block_execution_witness::{ExecutionWitness, RpcExecuti
 use ethrex_common::types::fee_config::FeeConfig;
 use ethrex_common::types::{
     AccountInfo, AccountState, AccountUpdate, BalSynthesisBatch, Block, BlockHash, BlockHeader,
-    BlockNumber, Code, CompactAccountUpdateBatch, CompactBalSynthesisItem, FRAME_TX_MAX_VERIFY_GAS,
+    BlockNumber, Code, CompactAccountUpdateBatch, CompactBalSynthesisItem, FrameTransaction,
     FrozenAccountUpdateBatch, Transaction, synthesize_bal_updates_flat, validate_block_body,
 };
 #[cfg(test)]
@@ -113,7 +113,6 @@ use ethrex_storage::{
 };
 use ethrex_trie::node::{BranchNode, ExtensionNode, LeafNode};
 use ethrex_trie::{Nibbles, Node, NodeRef, Trie, TrieError, TrieLogger, TrieNode};
-use ethrex_vm::RecoveredSigner;
 #[cfg(feature = "rayon")]
 use ethrex_vm::backends::BLOATED_BATCH_THRESHOLD;
 use ethrex_vm::backends::CachingDatabase;
@@ -123,15 +122,12 @@ use ethrex_vm::backends::VMType;
 use ethrex_vm::backends::levm::LEVM;
 use ethrex_vm::backends::levm::Wave1DoneSignal;
 use ethrex_vm::backends::levm::db::{DatabaseLogger, WitnessReadLog, WitnessReads};
-use ethrex_vm::{BlockExecutionResult, DynVmDatabase, Evm, EvmError, PayerKind, VmDatabase};
+use ethrex_vm::{BlockExecutionResult, DynVmDatabase, Evm, EvmError, VmDatabase};
 use flat_state_cache::{
     FlatStateCache, FlatStateCacheBudget, FlatStateView, InternalBlockStateChanges,
     InternalStateChanges,
 };
-use mempool::{
-    BalanceCheck, FRAME_CANONICAL_PAYMASTER_CODE_HASH, FramePaymasterReservation, Mempool,
-    SenderAdmission, SignerDependency, StorageDependency, is_canonical_paymaster,
-};
+use mempool::{BalanceCheck, Mempool, SenderAdmission, StorageDependency};
 use payload::PayloadOrTask;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::hash_map::Entry;
@@ -3463,19 +3459,6 @@ struct ValidatedTxHeadContext {
     chain_id: u64,
     is_frame_tx: bool,
     tx_cost: U256,
-}
-
-struct PendingFramePaymasterCheck {
-    paymaster: Address,
-    /// The payer's kind as the simulation tells it: a default account or a
-    /// custom paymaster, which the admission may still recognize as canonical.
-    kind: PayerKind,
-    max_cost: U256,
-    is_fee_bump_replacement: bool,
-    /// The addresses the validation prefix recovers with `ecrecover` (EIP-8151).
-    signer_dependencies: Vec<SignerDependency>,
-    /// The storage slots the validation prefix read (EIP-8141).
-    storage_dependencies: Vec<StorageDependency>,
 }
 
 pub(crate) enum FcuMaintenanceWork {
@@ -11194,7 +11177,7 @@ impl Blockchain {
         check_frame_tx_fork(&transaction, fork)?;
 
         let hash = admission_hash(&transaction)?;
-        check_static_before_duplicate(&transaction)?;
+        check_frame_tx_before_duplicate(&transaction, self.storage.get_chain_config().chain_id)?;
 
         // Only a blob-carrying transaction travels with a sidecar: a frame transaction
         // without blob versioned hashes takes no network wrapper (EIP-8141 §Networking),
@@ -11276,7 +11259,7 @@ impl Blockchain {
         // per-sender gate inputs, re-checked atomically inside `add_blob_transaction`,
         // which also re-checks duplicate hashes and inserts the blobs bundle + tx
         // under a single write lock so concurrent submissions cannot strip the sidecar.
-        let (frame_reservation, sender_admission) = match self
+        let (frame_dependencies, sender_admission) = match self
             .validate_transaction(&transaction, sender)
             .await
         {
@@ -11300,7 +11283,7 @@ impl Blockchain {
                 sender,
                 mempool_tx,
                 blobs_bundle,
-                frame_reservation,
+                frame_dependencies,
                 sender_admission,
             )?;
         } else {
@@ -11309,7 +11292,7 @@ impl Blockchain {
                 sender,
                 mempool_tx,
                 blobs_bundle,
-                frame_reservation,
+                frame_dependencies,
                 sender_admission,
             )?;
         }
@@ -11387,7 +11370,7 @@ impl Blockchain {
             });
         }
         let hash = admission_hash(transaction)?;
-        check_static_before_duplicate(transaction)?;
+        check_frame_tx_before_duplicate(transaction, self.storage.get_chain_config().chain_id)?;
         if self.mempool.contains_tx(hash)? {
             if !broadcast {
                 warn!(%hash, "tx already public; --mempool.private cannot retroactively un-broadcast");
@@ -11404,7 +11387,7 @@ impl Blockchain {
         sender: Address,
         transaction: Transaction,
         broadcast: bool,
-        frame_reservation: Option<FramePaymasterReservation>,
+        frame_dependencies: Option<Vec<StorageDependency>>,
         sender_admission: Option<SenderAdmission>,
     ) -> Result<H256, MempoolError> {
         let signer_promotion = transaction.prepare_global_signer_cache_promotion(&NativeCrypto);
@@ -11414,7 +11397,7 @@ impl Blockchain {
                 hash,
                 sender,
                 mempool_tx,
-                frame_reservation,
+                frame_dependencies,
                 sender_admission,
             )?;
         } else {
@@ -11422,7 +11405,7 @@ impl Blockchain {
                 hash,
                 sender,
                 mempool_tx,
-                frame_reservation,
+                frame_dependencies,
                 sender_admission,
             )?;
         }
@@ -11449,9 +11432,9 @@ impl Blockchain {
         // which also removes whatever occupies the sender's nonce slot (any tx
         // type) under the same lock, so replacement detection, the gates, the
         // removal, and the insert are one atomic scope (#6938). For a frame tx
-        // the removal happens only after the locked paymaster re-check, so a
-        // rejected fee-bump leaves the original pending tx intact.
-        let (frame_reservation, sender_admission) =
+        // the removal happens only after the locked frame checks, so a rejected
+        // replacement leaves the original pending tx intact.
+        let (frame_dependencies, sender_admission) =
             self.validate_transaction(&transaction, sender).await?;
 
         self.insert_validated_regular_tx(
@@ -11459,7 +11442,7 @@ impl Blockchain {
             sender,
             transaction,
             broadcast,
-            frame_reservation,
+            frame_dependencies,
             sender_admission,
         )
     }
@@ -11473,7 +11456,7 @@ impl Blockchain {
         else {
             return Ok(transaction.hash(&NativeCrypto));
         };
-        let (frame_reservation, sender_admission) =
+        let (frame_dependencies, sender_admission) =
             self.validate_transaction_sync(&transaction, sender)?;
 
         self.insert_validated_regular_tx(
@@ -11481,7 +11464,7 @@ impl Blockchain {
             sender,
             transaction,
             broadcast,
-            frame_reservation,
+            frame_dependencies,
             sender_admission,
         )
     }
@@ -11818,25 +11801,28 @@ impl Blockchain {
         Ok(retired)
     }
 
-    /// Re-simulate pending frame transactions (EIP-8141) whose validity may have
-    /// changed because of a newly canonical `block`, evicting any that no longer
-    /// pass. A local peer policy: it never affects consensus or block-building.
+    /// Revalidate pending frame transactions (EIP-8141 §Replacement and Eviction)
+    /// against a newly canonical `block`, evicting any that no longer qualify. A
+    /// local peer policy: it never affects consensus or block-building.
     ///
     /// Included frame txs are already released by
     /// `remove_block_transactions_from_pool`, so this only revisits txs that are
-    /// still pending. It re-simulates every one of them, a superset of those whose
-    /// recorded dependencies the block touched (see below), and moves each tx's
-    /// recorded signer and storage dependencies to the ones the new simulation
-    /// observed, so `Mempool::frame_txs_reading` answers for the new head. When
-    /// no frame tx is pending the whole pass is a no-op.
+    /// still pending. A tx whose expiry deadline is behind the new head is dropped;
+    /// every other one is checked again against the head: its structure, its
+    /// nonce against the sender's, the sender's balance against its `max_fee`, and
+    /// the simulation of its validation prefix, which reads the sender's code and
+    /// storage, its key included, the delegate's code and the expiry verifier's
+    /// code. Re-simulating every pending tx is a superset of those whose
+    /// dependencies the block touched. Each tx's recorded storage dependencies
+    /// move to the ones the new simulation observed, so
+    /// `Mempool::frame_txs_reading` answers for the new head. When no frame tx is
+    /// pending the whole pass is a no-op.
     ///
     /// Evictions go through the normal removal path
-    /// (`remove_transaction_with_lock`), which cleans every reservation map.
+    /// (`remove_transaction_with_lock`), which cleans every frame tracking map.
     ///
-    /// Reorg re-add of reservations for re-queued txs is OUT OF SCOPE: txs from a
-    /// re-orged-out block are not re-admitted here, so their reservations are not
-    /// reconstructed (ties to existing TODO #797). A subsequent re-submission
-    /// re-runs full admission and re-reserves.
+    /// Txs from a re-orged-out block are not re-admitted here (ties to existing
+    /// TODO #797); a subsequent re-submission re-runs full admission.
     pub fn revalidate_frame_txs_after_block(&self, block: &Block) -> Result<(), StoreError> {
         self.revalidate_frame_txs_for_generation(block, None)
     }
@@ -11857,25 +11843,15 @@ impl Blockchain {
         // sender storage can change via an internal CALL from an unrelated block
         // tx, so a candidate set derived from tx envelopes (senders, Call
         // targets) would miss those and under-evict. Frame txs are bounded to
-        // ~one per sender, so an unconditional rescan is cheap, and the policy's
+        // one per sender, so an unconditional rescan is cheap, and the policy's
         // invariant (never under-reject) takes precedence over the optimization.
-        //
-        // TODO: when frame-tx volume warrants it, replace the unconditional
-        // rescan with a sound per-tx input-check: snapshot each tx's validation
-        // read-set at admission (sender account, touched sender storage slots
-        // with values, paymaster account) and here re-read only those at the new
-        // head, re-simulating just the txs whose inputs changed. This needs the
-        // validation observer to record slot values (not only keys). The block's
-        // AccountUpdates are not available at this FCU hook (they are produced
-        // during a prior newPayload execution), so an AccountUpdates-derived set
-        // is not an option here without new per-block persistence.
         //
         // The head to simulate against is the just-applied block (its header
         // carries the post-execution state root). Build the read-through state
         // view once for the whole pass; `new_evm` gives each tx its own mutable
         // cache, so the per-tx simulations stay isolated. If the head state can't
-        // be opened we keep the simulation step disabled (None) but still apply
-        // the expiry and structural drops below, which don't need state.
+        // be opened we keep the state checks disabled (None) but still apply the
+        // expiry and structural drops below, which don't need state.
         let vm_db = match StoreVmDatabase::new(self.storage.clone(), block.header.clone()) {
             Ok(vm_db) => Some(vm_db),
             Err(err) => {
@@ -11889,14 +11865,11 @@ impl Blockchain {
         // payload hash: another variant with the same transaction hash that
         // replaced it meanwhile was not evaluated here and is left as it is.
         //
-        // Like `remove_if_current`: `None` when a newer FCU generation took over,
-        // otherwise whether the transaction stays (see
-        // `Mempool::update_frame_tx_dependencies`).
+        // Like `remove_if_current`: `false` when a newer FCU generation took over.
         let update_dependencies_if_current = |hash: &H256,
                                               payload_hash: H256,
-                                              signers: Vec<SignerDependency>,
                                               storage: Vec<StorageDependency>|
-         -> Result<Option<bool>, StoreError> {
+         -> Result<bool, StoreError> {
             if let Some(expected_gen) = expected_generation {
                 let _evict = self
                     .fcu_maintenance
@@ -11904,16 +11877,15 @@ impl Blockchain {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if self.current_fcu_generation() != expected_gen {
-                    return Ok(None);
+                    return Ok(false);
                 }
-                return self
-                    .mempool
-                    .update_frame_tx_dependencies(hash, payload_hash, signers, storage)
-                    .map(Some);
+                self.mempool
+                    .update_frame_tx_dependencies(hash, payload_hash, storage)?;
+                return Ok(true);
             }
             self.mempool
-                .update_frame_tx_dependencies(hash, payload_hash, signers, storage)
-                .map(Some)
+                .update_frame_tx_dependencies(hash, payload_hash, storage)?;
+            Ok(true)
         };
 
         let remove_if_current = |hash: &H256, payload_hash: H256| -> Result<bool, StoreError> {
@@ -11934,7 +11906,7 @@ impl Blockchain {
             }
         };
 
-        for (hash, payload_hash, sender, paymaster, payer_kind) in pending {
+        for (hash, payload_hash) in pending {
             if let Some(expected_gen) = expected_generation
                 && self.current_fcu_generation() != expected_gen
             {
@@ -11943,8 +11915,8 @@ impl Blockchain {
             let Some(mempool_tx) = self.mempool.get_mempool_transaction_by_hash(hash)? else {
                 continue;
             };
-            // The paymaster and payer kind were listed for that variant; another one
-            // pooled since under the same transaction hash waits for the next pass.
+            // Another variant pooled since under the same transaction hash waits
+            // for the next pass.
             if mempool_tx.payload_hash() != payload_hash {
                 continue;
             }
@@ -11964,122 +11936,60 @@ impl Blockchain {
                 continue;
             }
 
-            // Re-derive the prefix and re-simulate against the new head state.
-            let prefix = match frame_tx.validation_prefix() {
-                Ok(prefix) => prefix,
-                Err(_) => {
-                    // Structurally invalid against the current rules: evict.
-                    if !remove_if_current(&hash, payload_hash)? {
-                        return Ok(());
-                    }
-                    continue;
+            // Re-derive the prefix: a tx outside the current structural rules
+            // is evicted.
+            let Ok(prefix) = frame_tx.validation_prefix() else {
+                if !remove_if_current(&hash, payload_hash)? {
+                    return Ok(());
                 }
+                continue;
             };
 
-            // Without a head-state view we cannot re-simulate; keep the tx
-            // (don't under-reject on a transient state-read failure). The
-            // expiry and structural drops above already ran.
+            // Without a head-state view we cannot re-check the state; keep the tx
+            // (don't under-reject on a transient state-read failure). The expiry
+            // and structural drops above already ran.
             let Some(vm_db) = &vm_db else {
                 continue;
             };
-            let evict = match self.new_evm(vm_db.clone()) {
-                Ok(mut vm) => {
-                    match vm.simulate_frame_validation_prefix(&tx, &block.header, &prefix, None) {
-                        // Simulation passed for this tx in isolation. The
-                        // per-tx validation prefix only catches a single-tx
-                        // drain (its own APPROVE underflows). N txs sharing one
-                        // paymaster each simulate against the full post-block
-                        // balance, so collectively they can exceed it; we must
-                        // also re-check the aggregate availability invariant
-                        // that admission enforces. Per tx the needed condition
-                        // is `balance - (reserved - this_cost) >= this_cost`,
-                        // i.e. `balance >= reserved_pending_cost(paymaster)`.
-                        // Because evicting a tx decrements
-                        // `reserved_pending_cost` (single removal path), the
-                        // pass converges to `reserved <= balance` per paymaster
-                        // and never under-evicts. (No paymaster is canonical
-                        // today (OQ1). A block cannot add pending txs to a
-                        // custom paymaster's count, and a payer whose kind
-                        // changes is evicted below, so only the
-                        // balance/reserved aggregate needs re-checking.)
-                        // The payer the prefix establishes now is not the one the
-                        // pool reserved against: evict rather than keep a stale
-                        // reservation.
-                        // So is a payer whose kind changed, a default account
-                        // that gained code for one: its reservation was counted
-                        // as the other kind. The simulation cannot recognize a
-                        // canonical paymaster, which it reports as custom.
-                        Ok(outcome)
-                            if outcome.passed
-                                && outcome.accessed_paymaster.is_none_or(|(payer, kind)| {
-                                    payer != paymaster
-                                        || match payer_kind {
-                                            PayerKind::CanonicalPaymaster => {
-                                                kind != PayerKind::CustomPaymaster
-                                            }
-                                            _ => kind != payer_kind,
-                                        }
-                                }) =>
-                        {
-                            true
-                        }
-                        Ok(outcome) if outcome.passed => {
-                            // The block may have changed which addresses the prefix
-                            // recovers (EIP-8151) and which slots it reads. Move the
-                            // transaction's dependencies to the new ones, or evict
-                            // it when its signers would take an address past its
-                            // share.
-                            let signers = signer_dependencies(&outcome.recovered_signers);
-                            let storage = storage_dependencies(
-                                sender,
-                                &outcome.touched_sender_slots,
-                                &outcome.key_slots,
-                            );
-                            match update_dependencies_if_current(
-                                &hash,
-                                payload_hash,
-                                signers,
-                                storage,
-                            )? {
-                                None => return Ok(()),
-                                Some(false) => {
-                                    if !remove_if_current(&hash, payload_hash)? {
-                                        return Ok(());
-                                    }
-                                    continue;
+            // A failed read says nothing about the tx: keep it.
+            let Ok(account) = vm_db.get_account_state(frame_tx.sender) else {
+                continue;
+            };
+            let (nonce, balance) = account.map_or((0, U256::zero()), |account| {
+                (account.nonce, account.balance)
+            });
+            let evict = if check_frame_tx_state(frame_tx, nonce, balance, block.header.timestamp)
+                .is_err()
+            {
+                true
+            } else {
+                match self.new_evm(vm_db.clone()) {
+                    Ok(mut vm) => {
+                        match vm.simulate_frame_validation_prefix(&tx, &block.header, &prefix) {
+                            // The block may have changed which slots the prefix
+                            // reads: move the tx's dependencies to the new ones.
+                            Ok(outcome) if outcome.passed => {
+                                let storage = storage_dependencies(
+                                    frame_tx.sender,
+                                    &outcome.touched_sender_slots,
+                                );
+                                if !update_dependencies_if_current(&hash, payload_hash, storage)? {
+                                    return Ok(());
                                 }
-                                Some(true) => {}
+                                false
                             }
-                            // Best-effort post-block balance read. A read error
-                            // is treated as "keep the tx" (consistent with the
-                            // transient-failure handling above); never panic,
-                            // never fail the FCU.
-                            let balance = match vm_db.get_account_state(paymaster) {
-                                Ok(Some(state)) => state.balance,
-                                Ok(None) => U256::zero(),
-                                Err(_) => {
-                                    // Keep the tx on a transient read failure.
-                                    continue;
-                                }
-                            };
-                            // `reserved_pending_cost` is read live, not from the
-                            // snapshot: a tx admitted after the snapshot can raise
-                            // it above `balance` and over-evict a snapshotted tx.
-                            // That is benign for a best-effort mempool policy (the
-                            // newcomer passed its own locked availability check).
-                            balance < self.mempool.reserved_pending_cost(paymaster)?
+                            // The prefix no longer passes against the new head.
+                            Ok(_) => true,
+                            // A failed read says nothing about the tx: keep it.
+                            Err(error) if error.is_local_failure() => false,
+                            // A simulation error means the prefix can no longer be
+                            // validated against the new state: evict
+                            // (conservative).
+                            Err(_) => true,
                         }
-                        // Simulation passed flag is false: evict.
-                        Ok(_) => true,
-                        // A failed read says nothing about the tx: keep it, as
-                        // for the balance read above.
-                        Err(error) if error.is_local_failure() => false,
-                        // A simulation error means the prefix can no longer be
-                        // validated against the new state: evict (conservative).
-                        Err(_) => true,
                     }
+                    Err(_) => true,
                 }
-                Err(_) => true,
             };
 
             if evict && !remove_if_current(&hash, payload_hash)? {
@@ -12121,91 +12031,37 @@ impl Blockchain {
     5. Ensure the transactor is able to add a new transaction. The number of transactions sent by an account may be limited by a certain configured value
 
     */
-    /// Returns the paymaster reservation to apply on insert for frame
-    /// transactions (EIP-8141), plus the per-sender admission guard re-checked
-    /// atomically inside `add_transaction`. The reservation is computed here but
-    /// applied in the locked section of `add_transaction`, so a frame tx that
-    /// fails any later admission check never leaks a reservation. Any same-nonce
-    /// tx being replaced is detected and removed live under that write lock, so
-    /// its hash is not returned here.
+    /// Returns the storage dependencies to record on insert for a frame
+    /// transaction (EIP-8141), plus the per-sender admission guard re-checked
+    /// atomically inside `add_transaction`. Any same-nonce tx being replaced is
+    /// detected and removed live under that write lock, so its hash is not
+    /// returned here.
     pub async fn validate_transaction(
         &self,
         tx: &Transaction,
         sender: Address,
-    ) -> Result<(Option<FramePaymasterReservation>, Option<SenderAdmission>), MempoolError> {
+    ) -> Result<(Option<Vec<StorageDependency>>, Option<SenderAdmission>), MempoolError> {
         let Some(ctx) = self.validate_transaction_stateless(tx, sender)? else {
             return Ok((None, None));
         };
         let maybe_sender_acc_info = self.storage.get_account_info(ctx.header_no, sender).await?;
-        let (pending_paymaster, sender_admission) =
-            self.validate_transaction_with_sender(tx, sender, &ctx, maybe_sender_acc_info)?;
-        let frame_reservation = match pending_paymaster {
-            Some(pm) => {
-                let kind = if FRAME_CANONICAL_PAYMASTER_CODE_HASH == H256::zero()
-                    || pm.kind != PayerKind::CustomPaymaster
-                {
-                    pm.kind
-                } else {
-                    let paymaster_code = self
-                        .storage
-                        .get_code_by_account_address(ctx.header_no, pm.paymaster)
-                        .await?
-                        .map(|code| code.code_bytes())
-                        .unwrap_or_default();
-                    canonical_or(pm.kind, &paymaster_code)
-                };
-                let paymaster_balance = self
-                    .storage
-                    .get_account_info(ctx.header_no, pm.paymaster)
-                    .await?
-                    .map(|info| info.balance)
-                    .unwrap_or_else(U256::zero);
-                Some(self.finalize_frame_paymaster_reservation(pm, kind, paymaster_balance)?)
-            }
-            None => None,
-        };
-        Ok((frame_reservation, sender_admission))
+        self.validate_transaction_with_sender(tx, sender, &ctx, maybe_sender_acc_info)
     }
 
-    /// Synchronous counterpart of [`Self::validate_transaction`] for callers already running
-    /// off the async executor. Shares the exact stateless, account, EIP-3607, replacement,
-    /// cumulative-balance, gap, and frame-simulation logic while reading head state via sync
-    /// store readers.
+    /// Synchronous counterpart of [`Self::validate_transaction`] for callers already
+    /// running off the async executor. Shares the exact stateless, account, EIP-3607,
+    /// replacement, cumulative-balance, gap, and frame-simulation logic while reading
+    /// head state via sync store readers.
     pub fn validate_transaction_sync(
         &self,
         tx: &Transaction,
         sender: Address,
-    ) -> Result<(Option<FramePaymasterReservation>, Option<SenderAdmission>), MempoolError> {
+    ) -> Result<(Option<Vec<StorageDependency>>, Option<SenderAdmission>), MempoolError> {
         let Some(ctx) = self.validate_transaction_stateless(tx, sender)? else {
             return Ok((None, None));
         };
         let maybe_sender_acc_info = self.storage.get_account_info_sync(ctx.header_no, sender)?;
-        let (pending_paymaster, sender_admission) =
-            self.validate_transaction_with_sender(tx, sender, &ctx, maybe_sender_acc_info)?;
-        let frame_reservation = match pending_paymaster {
-            Some(pm) => {
-                let kind = if FRAME_CANONICAL_PAYMASTER_CODE_HASH == H256::zero()
-                    || pm.kind != PayerKind::CustomPaymaster
-                {
-                    pm.kind
-                } else {
-                    let paymaster_code = self
-                        .storage
-                        .get_code_by_account_address_sync(ctx.header_no, pm.paymaster)?
-                        .map(|code| code.code_bytes())
-                        .unwrap_or_default();
-                    canonical_or(pm.kind, &paymaster_code)
-                };
-                let paymaster_balance = self
-                    .storage
-                    .get_account_info_sync(ctx.header_no, pm.paymaster)?
-                    .map(|info| info.balance)
-                    .unwrap_or_else(U256::zero);
-                Some(self.finalize_frame_paymaster_reservation(pm, kind, paymaster_balance)?)
-            }
-            None => None,
-        };
-        Ok((frame_reservation, sender_admission))
+        self.validate_transaction_with_sender(tx, sender, &ctx, maybe_sender_acc_info)
     }
 
     fn validate_transaction_stateless(
@@ -12226,7 +12082,8 @@ impl Blockchain {
             return Ok(None);
         }
 
-        // Frame transactions: skip balance/EOA checks (payer unknown until execution)
+        // Frame transactions: the EIP-3607 and cost checks below are replaced by
+        // the EIP-8141 checks of the sender's state.
         let is_frame_tx = matches!(tx, Transaction::FrameTransaction(_));
 
         let header_no = self.storage.get_latest_block_number()?;
@@ -12253,61 +12110,26 @@ impl Blockchain {
             return Err(MempoolError::FrameTxPreFork);
         }
 
-        // EIP-8141 expiry: drop frame txs whose expiry
-        // verifier deadline is already behind the current head timestamp.
-        // Boundary: deadline == timestamp is still valid (the verifier only
-        // reverts when block.timestamp > deadline).
-        if let Transaction::FrameTransaction(frame_tx) = tx
-            && frame_tx
-                .expiry_deadline()
-                .is_some_and(|deadline| deadline < header.timestamp)
-        {
-            return Err(MempoolError::FrameTxExpired);
-        }
-
         if let Transaction::FrameTransaction(frame_tx) = tx {
-            // EIP-8141 static constraints at admission (mirrors the VM check)
-            // so malformed frame txs never occupy pool slots.
-            frame_tx
-                .validate_static_constraints()
-                .map_err(MempoolError::InvalidFrameTransaction)?;
+            // EIP-8141 §Validation Prefix: before reading sender state, the static
+            // constraints, the chain ID and the public mempool's structural rules,
+            // so malformed or non-public frame txs never occupy pool slots. The
+            // admission entry points ran them already, before the duplicate drop;
+            // they run again here for direct callers.
+            check_frame_tx_before_duplicate(tx, config.chain_id)?;
 
-            // Frame `data` size is bounded by the wire-size cap below
-            // (MAX_TX_SIZE over encode_canonical_len), which covers the
-            // frames' payloads since they are part of the canonical encoding.
-
-            // EIP-8141 §Mempool (rule #6): the proof frames count against
-            // MAX_VERIFY_GAS through their execution limits. Reject before any
-            // proof is verified when they alone exceed the budget — such a tx can
-            // never satisfy the validation-prefix gas limit, and this bounds the
-            // crypto work done by validate_protocol_verifier_claims below. (The full
-            // validation-prefix simulation runs below over a throwaway head-state
-            // VM and is the authoritative gas-budget check.)
-            if frame_tx.proof_frames_gas() > FRAME_TX_MAX_VERIFY_GAS {
-                return Err(MempoolError::FrameTxVerifyGasExceeded);
-            }
-
-            // Verify the claims of the protocol verifiers BEFORE admission and
-            // before any state is read (§Acceptance Algorithm, step 5): without this
-            // the unauthenticated `sender` field lets fabricated senders flood the
-            // pool for free (no balance is charged at admission). These claims
-            // depend on no state, so this is the only time they are verified: the
-            // prefix simulation and later revalidations skip them.
-            // A claim this build cannot verify is an error, never a rejection.
+            // Then the claims of the proof frames, in frame order, stopping at the
+            // first that fails: the structural rules leave only protocol
+            // verifiers, which depend on no state, so this is the only time they
+            // are verified (the prefix simulation and later revalidations skip
+            // them). Without this the unauthenticated `sender` field would let
+            // fabricated senders make the node read state for free. A claim this
+            // build cannot verify is an error, never a rejection.
             match ethrex_vm::validate_protocol_verifier_claims(frame_tx, &NativeCrypto) {
                 Ok(true) => {}
                 Ok(false) => return Err(MempoolError::InvalidFrameProof),
                 Err(err) => return Err(MempoolError::FrameTxValidationFailed(err.to_string())),
             }
-
-            // EIP-8141 §Mempool: validate the prefix shape and structural rules.
-            // The full gas-budget check (prefix frame gas limits, proof frames
-            // included, ≤ MAX_VERIFY_GAS) is the authoritative superset of the
-            // cheap pre-filter above; both are kept for defence-in-depth.
-            let prefix = frame_tx.validation_prefix().map_err(MempoolError::from)?;
-            frame_tx
-                .validate_prefix_structure(&prefix, FRAME_TX_MAX_VERIFY_GAS)
-                .map_err(MempoolError::from)?;
         }
 
         // Wire size cap for non-blob txs: peer-policy default, not consensus.
@@ -12454,7 +12276,7 @@ impl Blockchain {
         sender: Address,
         ctx: &ValidatedTxHeadContext,
         maybe_sender_acc_info: Option<ethrex_common::types::AccountInfo>,
-    ) -> Result<(Option<PendingFramePaymasterCheck>, Option<SenderAdmission>), MempoolError> {
+    ) -> Result<(Option<Vec<StorageDependency>>, Option<SenderAdmission>), MempoolError> {
         let nonce = tx.nonce();
         let is_frame_tx = ctx.is_frame_tx;
         let tx_cost = ctx.tx_cost;
@@ -12517,7 +12339,7 @@ impl Blockchain {
                 }
             }
 
-            // Skip the balance check for frame txs (payer unknown until execution).
+            // A frame tx's own balance check is below, with its other state checks.
             if !is_frame_tx && tx_cost > sender_acc_info.balance {
                 return Err(MempoolError::NotEnoughBalance);
             }
@@ -12527,21 +12349,22 @@ impl Blockchain {
             // An account that is not in the database cannot possibly have enough balance to cover the transaction cost
             return Err(MempoolError::NotEnoughBalance);
         } else {
-            // Frame tx from a not-yet-existent sender. This is legitimate for
-            // sponsored transactions, where a separate funded payer covers gas,
-            // so we cannot reject on balance. The account's implied nonce is 0
-            // (EIP-8141: `tx.nonce == state[tx.sender].nonce`), so apply the same
-            // nonce sanity guard as the existing-account path instead of skipping
-            // nonce validation entirely. `nonce < 0` is impossible for a u64, so
-            // only the u64::MAX sentinel is rejectable here; a fresh sender's
-            // nonce-0 tx still passes.
-            if nonce == u64::MAX {
-                return Err(MempoolError::NonceTooLow);
-            }
-            // Frame txs skip the cumulative balance check below, so this
-            // sentinel is never read; it only satisfies the block's type.
+            // A frame tx from a not-yet-existent sender, whose implied nonce and
+            // balance are zero, which the state checks below compare against.
             U256::zero()
         };
+
+        // EIP-8141 §Validation Prefix: the sender pays, so its nonce must be the
+        // transaction's, its balance must cover `max_fee`, and the expiry
+        // deadline, if any, must not be behind the head.
+        if let Transaction::FrameTransaction(frame_tx) = tx {
+            check_frame_tx_state(
+                frame_tx,
+                sender_account_nonce.unwrap_or(0),
+                sender_balance,
+                ctx.header.timestamp,
+            )?;
+        }
 
         // On-chain nonce for the gap-admission check below (0 for a
         // not-yet-existent sender, matching the implied EIP-8141 nonce).
@@ -12570,9 +12393,8 @@ impl Blockchain {
         // (nonce below the sender's on-chain nonce — already mined but not yet
         // pruned) are excluded so they don't inflate the required balance.
         //
-        // Skipped for frame txs: their payer is unknown until execution, so
-        // (matching the single-tx balance check above) they are not gated on
-        // the sender's balance.
+        // Skipped for frame txs: the pool keeps one per sender, so their own
+        // balance check above is the whole check.
         if !is_frame_tx {
             let existing_cost = self.mempool.sum_cost_for_sender(
                 sender,
@@ -12619,34 +12441,29 @@ impl Blockchain {
             }
         }
 
-        let mut pending_paymaster: Option<PendingFramePaymasterCheck> = None;
-
-        // EIP-8141 §Mempool: run the validation-trace simulation + paymaster
-        // availability accounting LAST, after the cheap stateless and nonce/fee
-        // checks have passed, so a malformed nonce / fee / size never pays for an
-        // EVM simulation.
+        // EIP-8141 §Validation Prefix: simulate the validation prefix LAST, after
+        // the cheap stateless and nonce/fee checks have passed, so a malformed
+        // nonce / fee / size never pays for an EVM simulation.
+        let mut frame_dependencies = None;
         if let Transaction::FrameTransaction(frame_tx) = tx {
             // Re-derive the (pure) prefix; structural validity was already
             // checked above, so this cannot fail here.
             let prefix = frame_tx.validation_prefix().map_err(MempoolError::from)?;
 
-            // Run the validation-trace simulation over a FRESH, throwaway
-            // `StoreVmDatabase` at the canonical head (the same state source the
-            // payload builder uses). This is a local peer policy: it never
-            // touches consensus or block-building, may over-reject, and must
-            // never under-reject. The observer enforces the ERC-7562-style trace
-            // rules; the outcome reports whether the prefix established a payer
-            // within the verify-gas budget and which sender slots / paymaster it
-            // touched.
+            // Run the simulation over a FRESH, throwaway `StoreVmDatabase` at the
+            // canonical head (the same state source the payload builder uses).
+            // This is a local peer policy: it never touches consensus or
+            // block-building, may over-reject, and must never under-reject. The
+            // observer enforces the trace rules on the sender's VERIFY frame; the
+            // outcome reports whether the prefix passed and which sender slots it
+            // read.
             let vm_db = StoreVmDatabase::new(self.storage.clone(), ctx.header.clone())
                 .map_err(|err| MempoolError::FrameTxValidationFailed(err.to_string()))?;
             let mut vm = self
                 .new_evm(vm_db)
                 .map_err(|err| MempoolError::FrameTxValidationFailed(err.to_string()))?;
-            // OQ1: no canonical paymaster bytecode is resolvable, so no canonical
-            // code hash is passed (the canonical-pay-frame exemption never fires).
             let outcome = vm
-                .simulate_frame_validation_prefix(tx, &ctx.header, &prefix, None)
+                .simulate_frame_validation_prefix(tx, &ctx.header, &prefix)
                 .map_err(|err| MempoolError::FrameTxValidationFailed(err.to_string()))?;
             if !outcome.passed {
                 return Err(MempoolError::FrameTxValidationFailed(
@@ -12655,25 +12472,7 @@ impl Blockchain {
                         .unwrap_or_else(|| "validation prefix did not pass".to_string()),
                 ));
             }
-
-            if let Some((paymaster, kind)) = outcome.accessed_paymaster {
-                // Defer the increment to `add_transaction`, which re-checks
-                // availability + the non-canonical limit under the write lock
-                // (this unlocked check is a pre-filter). A tx failing any later
-                // admission check must not leak a reservation.
-                let signer_dependencies = signer_dependencies(&outcome.recovered_signers);
-                let storage_dependencies =
-                    storage_dependencies(sender, &outcome.touched_sender_slots, &outcome.key_slots);
-
-                pending_paymaster = Some(PendingFramePaymasterCheck {
-                    paymaster,
-                    kind,
-                    max_cost: outcome.reservation_ceiling,
-                    is_fee_bump_replacement: tx_to_replace_hash.is_some(),
-                    signer_dependencies,
-                    storage_dependencies,
-                });
-            }
+            frame_dependencies = Some(storage_dependencies(sender, &outcome.touched_sender_slots));
         }
 
         // Build the per-sender admission guard so `add_transaction` can re-run
@@ -12686,76 +12485,14 @@ impl Blockchain {
             account_nonce,
             queued_max: self.options.max_queued_txs_per_account,
             gap_threshold: self.options.gap_admit_occupancy_threshold,
-            // Frame txs are not balance-gated (payer unknown until execution).
+            // A frame tx's balance was checked above against its `max_fee`.
             balance_check: (!is_frame_tx).then_some(BalanceCheck {
                 tx_cost,
                 sender_balance,
             }),
         });
 
-        Ok((pending_paymaster, sender_admission))
-    }
-
-    fn finalize_frame_paymaster_reservation(
-        &self,
-        pm: PendingFramePaymasterCheck,
-        kind: PayerKind,
-        paymaster_balance: U256,
-    ) -> Result<FramePaymasterReservation, MempoolError> {
-        let reserved = self.mempool.reserved_pending_cost(pm.paymaster)?;
-
-        // Fee-bump exemption: a same-nonce replacement removes the old tx
-        // (releasing its reservation and noncanonical slot) before the new
-        // one is inserted. This UNLOCKED pre-filter still counts the old
-        // tx's reservation, so it would falsely reject the bump on both
-        // availability and the per-paymaster limit. Skip the whole
-        // pre-filter for replacements; the locked re-check in
-        // `add_transaction` runs AFTER the old tx is removed and is the
-        // authoritative guard. The pre-filter only avoids running the EVM
-        // simulation's downstream work for clearly-rejectable fresh txs.
-        if !pm.is_fee_bump_replacement {
-            if kind == PayerKind::CanonicalPaymaster {
-                // Canonical paymaster: balance minus reservations minus the
-                // pending withdrawal amount (OQ3: ethrex has no paymaster
-                // withdrawal queue, so the withdrawal amount is treated as
-                // 0) must cover the max cost.
-                let withdrawal_amount = U256::zero();
-                let available = paymaster_balance
-                    .saturating_sub(reserved)
-                    .saturating_sub(withdrawal_amount);
-                if available < pm.max_cost {
-                    return Err(MempoolError::FrameTxPaymasterUnderfunded);
-                }
-            } else {
-                // Any other payer: balance minus reservations must cover the
-                // max cost. A custom paymaster may also sponsor at most
-                // FRAME_TX_MAX_PENDING_NONCANONICAL_PAYMASTER pending txs; a
-                // default account is not a paymaster and has no such limit.
-                let available = paymaster_balance.saturating_sub(reserved);
-                if available < pm.max_cost {
-                    return Err(MempoolError::FrameTxPaymasterUnderfunded);
-                }
-                if kind.is_pending_limited()
-                    && self.mempool.noncanonical_paymaster_pending(pm.paymaster)?
-                        >= ethrex_common::types::FRAME_TX_MAX_PENDING_NONCANONICAL_PAYMASTER
-                {
-                    return Err(MempoolError::FrameTxNonCanonicalPaymasterLimit);
-                }
-            }
-        }
-
-        // Defer the increment to `add_transaction`, which re-checks
-        // availability + the non-canonical limit under the write lock
-        // (this unlocked check is a pre-filter). A tx failing any later
-        // admission check must not leak a reservation.
-        Ok(FramePaymasterReservation {
-            paymaster: pm.paymaster,
-            reserved_cost: pm.max_cost,
-            payer_kind: kind,
-            paymaster_balance,
-            signer_dependencies: pm.signer_dependencies,
-            storage_dependencies: pm.storage_dependencies,
-        })
+        Ok((frame_dependencies, sender_admission))
     }
 
     /// Marks the node's chain as up to date with the current chain
@@ -17985,26 +17722,15 @@ fn attach_stateless_validator(evm: &mut Evm) {
     }));
 }
 
-/// The signer dependencies of a pending frame transaction (EIP-8151): the
-/// addresses its validation prefix recovered, other than its sender, each listed
-/// once, whichever frame recovered them and over whatever digest.
-/// The storage slots a validation prefix read, each listed once, in order: the
-/// sender's own slots and the key slots of keyed accounts (EIP-8141).
-fn storage_dependencies(
-    sender: Address,
-    sender_slots: &[H256],
-    key_slots: &[(Address, H256)],
-) -> Vec<StorageDependency> {
+/// The storage slots of `sender` a validation prefix read, each listed once, in
+/// order (EIP-8141), the key slots of a keyed sender among them.
+fn storage_dependencies(sender: Address, sender_slots: &[H256]) -> Vec<StorageDependency> {
     let mut dependencies: Vec<StorageDependency> = sender_slots
         .iter()
         .map(|slot| StorageDependency {
             address: sender,
             slot: *slot,
         })
-        .chain(key_slots.iter().map(|(address, slot)| StorageDependency {
-            address: *address,
-            slot: *slot,
-        }))
         .collect();
     dependencies.sort();
     dependencies.dedup();
@@ -18023,7 +17749,7 @@ fn admission_hash(transaction: &Transaction) -> Result<H256, MempoolError> {
 /// EIP-8141 fork gating, the first admission check of a frame transaction: before
 /// Hegota a frame transaction is rejected for the fork, never for its structure, its
 /// claims or a duplicate, which [`admission_hash`] and
-/// [`check_static_before_duplicate`] check next.
+/// [`check_frame_tx_before_duplicate`] check next.
 fn check_frame_tx_fork(transaction: &Transaction, fork: Fork) -> Result<(), MempoolError> {
     if matches!(transaction, Transaction::FrameTransaction(_)) && fork < Fork::Hegota {
         return Err(MempoolError::FrameTxPreFork);
@@ -18031,17 +17757,56 @@ fn check_frame_tx_fork(transaction: &Transaction, fork: Fork) -> Result<(), Memp
     Ok(())
 }
 
-/// EIP-8141 acceptance, step 2: the static constraints of an arriving frame
-/// transaction are checked before it is dropped as a duplicate of a validated pooled
-/// transaction with the same transaction hash. A variant that only shares the hash,
-/// such as one carrying a proof frame that sets `ELIDED_FLAG`, is rejected as the
-/// invalid transaction it is, never reported as one already pooled. Every other type
-/// has no such constraints at this step.
-fn check_static_before_duplicate(transaction: &Transaction) -> Result<(), MempoolError> {
+/// EIP-8141 §Validation Prefix: before reading sender state, and before an arrival
+/// is dropped as a duplicate of a validated pooled transaction with the same
+/// transaction hash, a frame transaction must meet the static constraints, carry
+/// `chain_id` and follow the public mempool's structural rules. A variant that
+/// only shares the hash, such as one carrying a proof frame that sets
+/// `ELIDED_FLAG`, is rejected as the invalid transaction it is, never reported as
+/// one already pooled. Every other type has no such checks at this step.
+fn check_frame_tx_before_duplicate(
+    transaction: &Transaction,
+    chain_id: u64,
+) -> Result<(), MempoolError> {
     if let Transaction::FrameTransaction(frame_tx) = transaction {
         frame_tx
             .validate_static_constraints()
             .map_err(MempoolError::InvalidFrameTransaction)?;
+        if frame_tx.chain_id != chain_id {
+            return Err(MempoolError::InvalidChainId(chain_id));
+        }
+        frame_tx.validation_prefix().map_err(MempoolError::from)?;
+    }
+    Ok(())
+}
+
+/// EIP-8141 §Validation Prefix: the checks of a frame transaction against the
+/// state of the head, which the sender pays from: its nonce is the sender's
+/// `sender_nonce`, the sender's `sender_balance` covers its `max_fee`, and its
+/// expiry deadline, if any, is not behind the head's timestamp.
+fn check_frame_tx_state(
+    frame_tx: &FrameTransaction,
+    sender_nonce: u64,
+    sender_balance: U256,
+    head_timestamp: u64,
+) -> Result<(), MempoolError> {
+    if frame_tx.nonce < sender_nonce {
+        return Err(MempoolError::NonceTooLow);
+    }
+    if frame_tx.nonce != sender_nonce {
+        return Err(MempoolError::FrameTxNonceNotCurrent {
+            expected: sender_nonce,
+            actual: frame_tx.nonce,
+        });
+    }
+    if sender_balance < frame_tx.max_fee {
+        return Err(MempoolError::NotEnoughBalance);
+    }
+    if frame_tx
+        .expiry_deadline()
+        .is_some_and(|deadline| deadline < head_timestamp)
+    {
+        return Err(MempoolError::FrameTxExpired);
     }
     Ok(())
 }
@@ -18053,29 +17818,6 @@ fn included_hashes(transactions: &[Transaction]) -> Vec<(H256, H256)> {
         .iter()
         .map(|tx| (tx.hash(&NativeCrypto), tx.payload_hash(&NativeCrypto)))
         .collect()
-}
-
-/// `kind`, or `CanonicalPaymaster` when the custom paymaster's `code` is the
-/// canonical paymaster code.
-fn canonical_or(kind: PayerKind, code: &[u8]) -> PayerKind {
-    if kind == PayerKind::CustomPaymaster && is_canonical_paymaster(code) {
-        PayerKind::CanonicalPaymaster
-    } else {
-        kind
-    }
-}
-
-fn signer_dependencies(recovered: &[RecoveredSigner]) -> Vec<SignerDependency> {
-    let mut dependencies: Vec<SignerDependency> = Vec::new();
-    for recovered in recovered {
-        let dependency = SignerDependency {
-            signer: recovered.address,
-        };
-        if !dependencies.contains(&dependency) {
-            dependencies.push(dependency);
-        }
-    }
-    dependencies
 }
 
 /// Performs post-execution checks

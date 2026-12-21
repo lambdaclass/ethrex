@@ -35,7 +35,8 @@ use ethrex_common::{
     tracing::CallType,
     types::{
         AccessListEntry, Code, Fork, Frame, FrameFeeBudget, FrameMode, InitcodeBuffer, Log,
-        SigHash40, Transaction, TxType, block_access_list::TxCheckpoint, fee_config::FeeConfig,
+        SigHash40, Transaction, TxType, ValidationPrefix, block_access_list::TxCheckpoint,
+        fee_config::FeeConfig,
     },
 };
 use ethrex_crypto::Crypto;
@@ -1063,14 +1064,13 @@ pub type PrepareRegionBackupMarker = StateJournalCheckpoint;
 /// Result of [`VM::simulate_validation_prefix`] (EIP-8141 mempool simulation).
 #[derive(Debug, Clone)]
 pub struct PrefixSimResult {
-    /// Whether any prefix frame reverted (fatal for validation).
-    pub any_revert: bool,
-    /// The payer established by the prefix, if any.
+    /// The first prefix frame that reverted or halted, if any; the simulation
+    /// stops there.
+    pub failed_frame: Option<usize>,
+    /// The payer the prefix established, if any.
     pub payer_address: Option<Address>,
-    /// Whether the sender was approved by a verify/pay frame.
+    /// Whether the prefix approved the sender's execution.
     pub sender_approved: bool,
-    /// Total simulated gas used across the prefix frames.
-    pub total_gas_used: u64,
 }
 
 /// Number of taken jumps between periodic progress-heartbeat updates on the atomic cancellation
@@ -4127,18 +4127,13 @@ impl<'a> VM<'a> {
     ///
     /// Performs the frame-tx preamble (static constraints, fee budget, nonce,
     /// `FrameTxContext` init) -- the same checks `execute_frame_tx` runs before any
-    /// frame -- then activates the
+    /// frame -- then sets up the
     /// [`ValidationObserver`](crate::validation_observer::ValidationObserver) for
-    /// `sender` with the prefix's `deploy_index`, runs the prefix via
-    /// [`VM::simulate_validation_prefix`], and returns the raw simulation
-    /// result. Does NOT charge or refund gas. `canonical_paymaster_pay_frame`
-    /// is the index of a canonical paymaster's pay frame (always `None` today);
-    /// when set, the access-restriction skip fires for that frame.
+    /// the sender, runs the prefix via [`VM::simulate_validation_prefix`], and
+    /// returns the raw simulation result. Does NOT charge or refund gas.
     pub fn run_frame_validation_prefix(
         &mut self,
-        frame_indices: &[usize],
-        deploy_index: Option<usize>,
-        canonical_paymaster_pay_frame: Option<usize>,
+        prefix: &ValidationPrefix,
     ) -> Result<PrefixSimResult, VMError> {
         use crate::validation_observer::ValidationObserver;
 
@@ -4187,33 +4182,29 @@ impl<'a> VM<'a> {
             max_gas: frame_tx.max_gas(),
             fee_budget,
         });
+        self.validation_observer = ValidationObserver::new(sender);
 
-        let expiry_verifier = ethrex_common::types::frame_tx_expiry_verifier();
-        let mut observer = ValidationObserver::new(sender, deploy_index, expiry_verifier);
-        observer.canonical_paymaster_pay_frame = canonical_paymaster_pay_frame;
-        self.validation_observer = observer;
-
-        self.simulate_validation_prefix(frame_indices)
+        self.simulate_validation_prefix(prefix)
     }
 
     /// EIP-8141 mempool validation-prefix simulation (local peer policy).
     ///
-    /// Runs the frames of a frame transaction in order, up to the last frame of
-    /// its validation prefix, under an active
-    /// [`ValidationObserver`](crate::validation_observer::ValidationObserver),
-    /// and stops as soon as the payer has been set. It runs them through the same
-    /// [`VM::execute_frame`] and proof frame evaluation that block execution uses.
-    /// A proof frame whose verifier is a protocol verifier depends on no state, so
-    /// the mempool verifies its claim once, before reading any state, and the
-    /// simulation only counts its budget.
+    /// Runs the frames of a frame transaction in order, through the sender's
+    /// `VERIFY` frame that ends its validation prefix, with the same
+    /// [`VM::execute_frame`] block execution uses, and stops at the first frame
+    /// that fails. The proof frames target protocol verifiers, which depend on no
+    /// state, so the mempool verifies their claims once, before reading any
+    /// state, and the simulation only counts their budgets. The
+    /// [`ValidationObserver`](crate::validation_observer::ValidationObserver) traces
+    /// the sender's `VERIFY` frame alone.
     ///
-    /// The caller must have set `frame_tx_context` and activated the observer.
-    /// Does NOT charge fees or refund gas (mempool simulation only); state changes
+    /// The caller must have set `frame_tx_context` and the observer's sender. Does
+    /// NOT charge fees or refund gas (mempool simulation only); state changes
     /// accumulate in the shared `db` and are discarded by the caller (a fresh
     /// simulation database).
     pub fn simulate_validation_prefix(
         &mut self,
-        frame_indices: &[usize],
+        prefix: &ValidationPrefix,
     ) -> Result<PrefixSimResult, VMError> {
         use ethrex_common::types::{FRAME_RECEIPT_STATUS_FAILURE, FRAME_RECEIPT_STATUS_SUCCESS};
         let frame_tx = match &self.tx {
@@ -4224,43 +4215,33 @@ impl<'a> VM<'a> {
                 )));
             }
         };
-        let entry_point = ethrex_common::types::frame_tx_entry_point();
-
-        let mut total_gas_used: u64 = 0;
-        let mut any_revert = false;
-        let Some(last_prefix_idx) = frame_indices.iter().copied().max() else {
+        let Some(prefix_frames) = frame_tx.frames.get(..=prefix.verify_index) else {
             return Err(VMError::from(InternalError::Custom(
-                "empty validation prefix".to_string(),
+                "validation prefix past the last frame".to_string(),
             )));
         };
+        let entry_point = ethrex_common::types::frame_tx_entry_point();
 
+        let mut failed_frame = None;
         self.state_gas_isolated = true;
-        for (frame_idx, frame) in frame_tx.frames.iter().enumerate() {
-            if frame_idx > last_prefix_idx {
-                break;
-            }
+        for (frame_idx, frame) in prefix_frames.iter().enumerate() {
             self.frame_ctx_mut()?.current_frame_index = frame_idx;
-            self.validation_observer.current_frame_index = frame_idx;
-            self.validation_observer.current_frame_mode = frame.mode;
             self.substate.clear_transient_storage();
-            let mode = frame.execution_mode();
-            if mode == FrameMode::Sender {
-                // Structural rules exclude SENDER frames from the prefix.
-                self.state_gas_isolated = false;
-                return Err(VMError::from(InternalError::Custom(
-                    "SENDER frame in validation prefix".to_string(),
-                )));
-            }
             self.env.origin = entry_point;
             self.state_gas_reservoir = frame.state_gas_limit;
 
-            let (success, gas_used, state_gas_used, logs) = if mode == FrameMode::Proof {
+            let (success, gas_used, state_gas_used, logs) = if frame.is_proof() {
                 let verifier = frame.target.unwrap_or(frame_tx.sender);
                 let holds = ethrex_common::types::is_protocol_verifier(&verifier)
                     || self.verify_proof_frame_claim(frame)?;
                 (holds, frame.gas_limit, 0, Vec::new())
             } else {
-                let (success, gas_used, logs) = self.execute_frame(frame, entry_point)?;
+                // Only the sender's VERIFY frame is traced: the expiry verifier
+                // frame runs the canonical code the caller checked.
+                self.validation_observer.active = frame_idx == prefix.verify_index;
+                let executed = self.execute_frame(frame, entry_point);
+                self.validation_observer.active = false;
+                let (success, gas_used, logs) = executed?;
                 let state_gas_used = if success {
                     frame
                         .state_gas_limit
@@ -4270,7 +4251,6 @@ impl<'a> VM<'a> {
                 };
                 (success, gas_used, state_gas_used, logs)
             };
-            total_gas_used = total_gas_used.saturating_add(gas_used);
             let status = if success {
                 FRAME_RECEIPT_STATUS_SUCCESS
             } else {
@@ -4279,15 +4259,9 @@ impl<'a> VM<'a> {
             self.frame_ctx_mut()?
                 .frame_results
                 .push((status, gas_used, state_gas_used, logs));
-
-            // A failed prefix frame is fatal: the transaction can never reach a
-            // valid payer through a reverted proof, verify, pay or deploy frame.
+            // Every prefix frame must succeed.
             if !success {
-                any_revert = true;
-                break;
-            }
-            // Stop as soon as the payer has been set (the prefix is complete).
-            if self.frame_ctx_mut()?.payer_address.is_some() {
+                failed_frame = Some(frame_idx);
                 break;
             }
         }
@@ -4295,10 +4269,9 @@ impl<'a> VM<'a> {
 
         let ctx = self.frame_ctx_mut()?;
         Ok(PrefixSimResult {
-            any_revert,
+            failed_frame,
             payer_address: ctx.payer_address,
             sender_approved: ctx.sender_approved,
-            total_gas_used,
         })
     }
 
@@ -5517,93 +5490,79 @@ impl<'a> VM<'a> {
 
     /// EIP-8141 validation-trace banned-opcode check (mempool simulation only).
     ///
-    /// Called once per dispatch-loop iteration, AFTER the opcode is fetched and
-    /// BEFORE the handler runs, gated by `self.validation_observer.active`. Byte
-    /// values are pinned against `opcodes.rs`.
+    /// Called once per dispatch-loop iteration of the sender's `VERIFY` frame,
+    /// AFTER the opcode is fetched and BEFORE the handler runs, gated by
+    /// `self.validation_observer.active`. Byte values are pinned against
+    /// `opcodes.rs`.
     ///
-    /// Static bans: `GASPRICE`, `BLOCKHASH`, `COINBASE`, `TIMESTAMP` (except when
-    /// the current frame's target is EXPIRY_VERIFIER), `NUMBER`, `PREVRANDAO`,
-    /// `GASLIMIT`, `BASEFEE`, `BLOBBASEFEE`, `SLOTNUM`, `INVALID`, `SELFDESTRUCT`,
-    /// `SETSELFDELEGATE` (EIP-7851) outside the construction of the sender in the
-    /// deploy frame, `BALANCE`, `SELFBALANCE`, and `CALLCODE`
-    /// in non-deploy prefix frames (ERC-7562 bans CALLCODE in validation;
-    /// DELEGATECALL is allowed subject to the CALL-family trace rules in the
-    /// handlers). `SSTORE`/`CREATE`/`CREATE2` are allowed only inside the deploy
-    /// frame and are enforced in their handlers (state-write rules), not here.
+    /// Bans every read of a balance or of another account's code (`BALANCE`,
+    /// `SELFBALANCE`, `EXTCODESIZE`, `EXTCODECOPY`, `EXTCODEHASH`), of the chain or
+    /// the block (`GASPRICE`, `BLOCKHASH`, `COINBASE`, `TIMESTAMP`, `NUMBER`,
+    /// `PREVRANDAO`, `GASLIMIT`, `BASEFEE`, `BLOBBASEFEE`, `SLOTNUM`), and every call
+    /// but `STATICCALL` (`CALL`, `CALLCODE`, `DELEGATECALL`); the `STATICCALL`
+    /// handler admits only a precompile the pure context permits. The frame runs
+    /// as a `STATICCALL`, so the static execution rules already halt every state
+    /// write.
     ///
-    /// Sequential `GAS` rule: `GAS` is allowed only immediately before a
-    /// `*CALL` (`CALL`/`CALLCODE`/`DELEGATECALL`/`STATICCALL`). We detect this by
-    /// remembering `last_opcode`: if the previous iteration was `GAS` and this
-    /// opcode is NOT a `*CALL`, the prior `GAS` was illegal.
+    /// `GAS` is allowed only immediately before a `STATICCALL`: `last_opcode`
+    /// remembers a `GAS` on the previous iteration, which was illegal unless this
+    /// opcode is a `STATICCALL`.
     pub fn check_validation_banned_opcode(&mut self, opcode: u8) {
         use crate::validation_observer::FrameSimViolation;
 
         // Opcode bytes, pinned against `opcodes.rs`. The literal values are
         // asserted equal to the `Opcode` enum discriminants by
-        // `validation_observer_opcode_byte_pins` below (avoids a `const`-context
-        // `as` cast, which the workspace clippy config denies).
+        // `validation_observer_opcode_byte_pins` (avoids a `const`-context `as`
+        // cast, which the workspace clippy config denies).
+        const BALANCE: u8 = 0x31;
         const GASPRICE: u8 = 0x3A;
+        const EXTCODESIZE: u8 = 0x3B;
+        const EXTCODECOPY: u8 = 0x3C;
+        const EXTCODEHASH: u8 = 0x3F;
         const BLOCKHASH: u8 = 0x40;
         const COINBASE: u8 = 0x41;
         const TIMESTAMP: u8 = 0x42;
         const NUMBER: u8 = 0x43;
         const PREVRANDAO: u8 = 0x44;
         const GASLIMIT: u8 = 0x45;
+        const SELFBALANCE: u8 = 0x47;
         const BASEFEE: u8 = 0x48;
         const BLOBBASEFEE: u8 = 0x4A;
         const SLOTNUM: u8 = 0x4B;
-        const INVALID: u8 = 0xFE;
-        const SELFDESTRUCT: u8 = 0xFF;
-        const BALANCE: u8 = 0x31;
-        const SELFBALANCE: u8 = 0x47;
-        const SETSELFDELEGATE: u8 = 0xA7;
         const GAS: u8 = 0x5A;
         const CALL: u8 = 0xF1;
         const CALLCODE: u8 = 0xF2;
         const DELEGATECALL: u8 = 0xF4;
         const STATICCALL: u8 = 0xFA;
 
-        let is_call_family = matches!(opcode, CALL | CALLCODE | DELEGATECALL | STATICCALL);
-
-        // Sequential GAS rule: a `GAS` on the previous iteration is only legal if
-        // THIS opcode is a `*CALL`, or in a proof frame, whose gas depends only on
-        // the transaction. Evaluate before updating `last_opcode`.
-        let in_proof_frame =
-            self.validation_observer.current_frame_mode == u8::from(FrameMode::Proof);
-        if self.validation_observer.last_opcode == GAS && !is_call_family && !in_proof_frame {
+        // Evaluate the previous `GAS` before updating `last_opcode`.
+        if self.validation_observer.last_opcode == GAS && opcode != STATICCALL {
             self.validation_observer
                 .record_violation(FrameSimViolation::BannedOpcode(GAS));
         }
-
-        // Carry `GAS` forward for the next iteration's check; reset otherwise.
         self.validation_observer.last_opcode = if opcode == GAS { GAS } else { 0 };
 
-        let banned = match opcode {
-            GASPRICE | BLOCKHASH | COINBASE | NUMBER | PREVRANDAO | GASLIMIT | BASEFEE
-            | BLOBBASEFEE | SLOTNUM | INVALID | SELFDESTRUCT | BALANCE | SELFBALANCE => true,
-            // EIP-7851: changing an account's code is banned, except in the deploy
-            // frame for `tx.sender` while `tx.sender` is being created, where
-            // installing the sender's code is the purpose of the frame.
-            SETSELFDELEGATE => {
-                !(self.validation_observer.in_deploy_frame()
-                    && self.current_call_frame.to == self.validation_observer.sender
-                    && self.current_call_frame.is_creating_authority)
-            }
-            // TIMESTAMP is permitted only when the currently executing contract
-            // IS the EXPIRY_VERIFIER predeploy (checked by code_address so the
-            // rule tracks the executing contract at every call depth, not just the
-            // top-level frame target). A nested call FROM an expiry frame INTO
-            // another contract is correctly banned; a nested call INTO the
-            // predeploy from any frame is correctly allowed.
-            TIMESTAMP => {
-                self.current_call_frame.code_address != self.validation_observer.expiry_verifier
-            }
-            // CALLCODE is banned in non-deploy prefix frames (ERC-7562).
-            CALLCODE => !self.validation_observer.in_deploy_frame(),
-            _ => false,
-        };
-
-        if banned {
+        if matches!(
+            opcode,
+            BALANCE
+                | SELFBALANCE
+                | EXTCODESIZE
+                | EXTCODECOPY
+                | EXTCODEHASH
+                | GASPRICE
+                | BLOCKHASH
+                | COINBASE
+                | TIMESTAMP
+                | NUMBER
+                | PREVRANDAO
+                | GASLIMIT
+                | BASEFEE
+                | BLOBBASEFEE
+                | SLOTNUM
+                | CALL
+                | CALLCODE
+                | DELEGATECALL
+        ) {
             self.validation_observer
                 .record_violation(FrameSimViolation::BannedOpcode(opcode));
         }
@@ -5612,106 +5571,20 @@ impl<'a> VM<'a> {
     /// EIP-8141 validation-trace `SLOAD` check (mempool simulation only).
     ///
     /// `SLOAD` is allowed only when the storage owner (`address`, the executing
-    /// frame's `to`) is the transaction sender. Records the touched slot for the
-    /// admission-time revalidation affected-set.
+    /// frame's `to`) is the transaction sender. Records the slot as a storage
+    /// dependency of the transaction.
     pub fn validation_check_sload(&mut self, address: Address, slot: H256) {
         self.validation_observer.check_sload(address, slot);
     }
 
-    /// EIP-8141 validation-trace `SSTORE` check (mempool simulation only).
-    ///
-    /// `SSTORE` is allowed only inside the deploy frame AND only when the storage
-    /// owner (`address`, the executing frame's `to`) is the transaction sender.
-    pub fn validation_check_sstore(&mut self, address: Address, slot: H256) {
-        use crate::validation_observer::FrameSimViolation;
-        if self.validation_observer.in_canonical_pay_frame() {
-            return;
-        }
-        if self.validation_observer.in_deploy_frame() && address == self.validation_observer.sender
-        {
-            self.validation_observer.touched_sender_slots.push(slot);
-        } else {
-            self.validation_observer
-                .record_violation(FrameSimViolation::StateWriteOutsideDeploy);
-        }
-    }
-
-    /// EIP-8141 validation-trace state-creation check for `CREATE`/`CREATE2`
-    /// (mempool simulation only). Contract creation is a state write permitted
-    /// only inside the deploy frame.
-    pub fn validation_check_create(&mut self) {
-        use crate::validation_observer::FrameSimViolation;
-        if self.validation_observer.in_canonical_pay_frame() {
-            return;
-        }
-        if !self.validation_observer.in_deploy_frame() {
-            self.validation_observer
-                .record_violation(FrameSimViolation::StateWriteOutsideDeploy);
-        }
-    }
-
-    /// EIP-8141 validation-trace `CALL*`/`EXTCODE*` target check (mempool
-    /// simulation only).
-    ///
-    /// The target must be an existing account or a precompile and must NOT be
-    /// EIP-7702-delegated, except the sender running its own default code (the
-    /// sender is exempt — its existence is a transaction precondition and it may
-    /// have no code). `is_delegation_7702` is the flag already computed by
-    /// `eip7702_get_code` in the CALL-family handlers, threaded in to avoid a
-    /// second delegation resolution (and the `&mut VM` / `&mut db` borrow
-    /// conflict a dispatch-loop stack-peek would create).
-    pub fn validation_check_call_target(
-        &mut self,
-        target: Address,
-        is_delegation_7702: bool,
-    ) -> Result<(), VMError> {
-        use crate::validation_observer::FrameSimViolation;
-        if self.validation_observer.in_canonical_pay_frame() {
-            return Ok(());
-        }
-        // The sender is always a legitimate target (its existence is a tx
-        // precondition; it may legitimately have no code).
-        if target == self.validation_observer.sender {
-            return Ok(());
-        }
-        // A delegated target is disallowed in validation.
-        if is_delegation_7702 {
-            self.validation_observer
-                .record_violation(FrameSimViolation::CallToNonexistentOrDelegated(target));
-            return Ok(());
-        }
-        // Precompiles are always valid targets.
-        if precompiles::is_precompile(&target, self.env.config.fork, self.vm_type) {
-            return Ok(());
-        }
-        // Otherwise the target must be an existing (non-empty) account.
-        if self.db.get_account(target)?.is_empty() {
-            self.validation_observer
-                .record_violation(FrameSimViolation::CallToNonexistentOrDelegated(target));
-        }
-        Ok(())
-    }
-
-    /// EIP-8141 validation-trace `EXTCODE*` target check (mempool simulation
-    /// only). Like [`VM::validation_check_call_target`], but resolves the
-    /// EIP-7702 delegation flag itself (the EXTCODE handlers do not call
-    /// `eip7702_get_code`). The `substate.add_accessed_address` warming the
-    /// EXTCODE gas already performed has happened; resolving here only follows a
-    /// delegation indicator to read its flag, mirroring the CALL-family path.
-    pub fn validation_check_extcode_target(&mut self, target: Address) -> Result<(), VMError> {
-        if self.validation_observer.in_canonical_pay_frame()
-            || target == self.validation_observer.sender
-        {
-            return Ok(());
-        }
-        let (is_delegation_7702, _access_cost, _code_address, _bytecode) =
-            crate::utils::eip7702_get_code(
-                self.db,
-                &mut self.substate,
-                target,
-                self.env.config.fork,
-            )?;
-        self.validation_check_call_target(target, is_delegation_7702)
+    /// Whether `address` is a precompile the pure context of EIP-8141 permits a
+    /// `STATICCALL` to: an active precompile that reads no state. From Hegota,
+    /// EIP-8151's `ecrecover` reads the code of the account it recovers, so it is
+    /// not one.
+    pub(crate) fn is_pure_context_precompile(&self, address: Address) -> bool {
+        self.address_is_precompile(&address)
+            && !(self.env.config.fork >= Fork::Hegota
+                && self.effective_precompile_address(address) == precompiles::ECRECOVER.address)
     }
 
     /// Struct-log pre-step capture, split out of the interpreter loop and kept
@@ -5907,9 +5780,6 @@ impl<'a> VM<'a> {
         self.substate.add_accessed_address(signer);
         if let Some(recorder) = self.db.bal_recorder.as_mut() {
             recorder.record_touched_address(signer);
-        }
-        if self.validation_observer.active {
-            self.validation_observer.record_recovered_signer(signer);
         }
         let code = self.db.get_account_code(signer)?.code();
         let permitted = code.is_empty() || ethrex_common::types::is_eip7702_delegation(code);
