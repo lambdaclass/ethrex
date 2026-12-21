@@ -2,21 +2,18 @@ Invariant: MPL-016
 Test: mempool::admission_needs_the_senders_nonce_and_a_balance_covering_max_fee
 Profiles: tco
 Expect: MPL-016
-Mutation: Admission leaves a frame transaction's nonce unchecked against the sender's.
+Mutation: Admission leaves the sender's balance unchecked against max_fee, so the simulation, whose escrow is max_cost, admits a max_fee the sender cannot cover.
 
 diff --git a/crates/blockchain/blockchain.rs b/crates/blockchain/blockchain.rs
 --- a/crates/blockchain/blockchain.rs
 +++ b/crates/blockchain/blockchain.rs
-@@ -17793,12 +17793,6 @@
-     if frame_tx.nonce < sender_nonce {
-         return Err(MempoolError::NonceTooLow);
+@@ -17799,9 +17799,6 @@
+             actual: frame_tx.nonce,
+         });
      }
--    if frame_tx.nonce != sender_nonce {
--        return Err(MempoolError::FrameTxNonceNotCurrent {
--            expected: sender_nonce,
--            actual: frame_tx.nonce,
--        });
+-    if sender_balance < frame_tx.max_fee {
+-        return Err(MempoolError::NotEnoughBalance);
 -    }
-     if sender_balance < frame_tx.max_fee {
-         return Err(MempoolError::NotEnoughBalance);
-     }
+     if frame_tx
+         .expiry_deadline()
+         .is_some_and(|deadline| deadline < head_timestamp)

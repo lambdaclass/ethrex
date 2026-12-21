@@ -2201,6 +2201,80 @@ async fn mempool_rejects_a_frame_tx_a_sponsor_pays_for() {
 }
 
 #[tokio::test]
+async fn a_delegated_sender_pays_only_through_an_existing_non_delegated_contract() {
+    // EIP-8141 §Validation Prefix: the sender may use an EIP-7702 or EIP-7851
+    // delegation to an existing, non-delegated contract. Nothing checks the
+    // delegation itself: the sender's VERIFY frame must approve, which a
+    // delegation to an account without code cannot (it runs empty code), nor one
+    // to an account that is itself delegated (its indicator runs as code and
+    // halts). Neither rejection is grounds to disconnect a peer.
+    let wallet = Address::from_low_u64_be(0xA11E7);
+    let delegated = Address::from_low_u64_be(0xDE1E);
+    let indicator =
+        |prefix: [u8; 3], target: Address| Bytes::from([&prefix[..], target.as_bytes()].concat());
+    const EIP7702: [u8; 3] = [0xef, 0x01, 0x00];
+    const EIP7851: [u8; 3] = [0xef, 0x01, 0x01];
+    let senders = [
+        (0x7702, indicator(EIP7702, wallet), true),
+        (0x7851, indicator(EIP7851, wallet), true),
+        (
+            0xAB5E,
+            indicator(EIP7702, Address::from_low_u64_be(0xAB5E_0000)),
+            false,
+        ),
+        (0xDDDD, indicator(EIP7702, delegated), false),
+    ]
+    .map(|(seed, code, admitted)| (Address::from_low_u64_be(seed), code, admitted));
+    let account = |code: Bytes| GenesisAccount {
+        code,
+        storage: BTreeMap::new(),
+        balance: U256::from(10u64).pow(U256::from(18u64)),
+        nonce: 0,
+    };
+    let mut alloc: BTreeMap<Address, GenesisAccount> = senders
+        .iter()
+        .map(|(sender, code, _)| (*sender, account(code.clone())))
+        .collect();
+    alloc.insert(wallet, account(approve_code(APPROVE_EXECUTION_AND_PAYMENT)));
+    alloc.insert(delegated, account(indicator(EIP7702, wallet)));
+    let genesis = Genesis {
+        config: ChainConfig {
+            chain_id: 0,
+            shanghai_time: Some(0),
+            hegota_time: Some(0),
+            ..Default::default()
+        },
+        gas_limit: 100_000_000,
+        alloc,
+        ..Default::default()
+    };
+    let mut store = Store::new("hegota-delegated-senders", EngineType::InMemory).unwrap();
+    store.add_initial_state(genesis).await.unwrap();
+    let blockchain = Blockchain::default_with_store(store);
+
+    for (sender, code, admitted) in senders {
+        let mut frame_tx = funded_frame_tx(1_000_000_000, 1_000_000_000);
+        frame_tx.sender = sender;
+        frame_tx.frames[0].target = None;
+        // The delegate's cold access and the APPROVE.
+        frame_tx.frames[0].gas_limit = 30_000;
+        frame_tx.max_fee = U256::from(1_000_000_000u64) * U256::from(frame_tx.max_gas());
+        let result = blockchain
+            .add_transaction_to_pool(Transaction::FrameTransaction(frame_tx))
+            .await;
+        if admitted {
+            assert!(result.is_ok(), "sender code {code:x}: {result:?}");
+        } else {
+            assert!(
+                matches!(&result, Err(MempoolError::FrameTxValidationFailed(_))),
+                "sender code {code:x}: {result:?}"
+            );
+            assert!(!result.unwrap_err().proves_frame_tx_invalid());
+        }
+    }
+}
+
+#[tokio::test]
 async fn mempool_rejects_second_frame_tx_same_sender_new_nonce() {
     // The one-pending-frame-tx-per-sender policy must reject a second frame tx
     // from the same sender at a DIFFERENT nonce with FrameTxSenderAlreadyPending.
