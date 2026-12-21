@@ -1,34 +1,37 @@
-//! Re-derives the transaction and receipt roots of every stored block from the
-//! bodies and receipts on disk, and compares them to the (consensus-validated)
-//! headers.
-//!
-//! This is the offline, full-coverage counterpart to spot-checking against a
-//! block explorer. It needs no network and no third party, and unlike a
-//! fetch-time check it also catches corruption that happened *after* the write
-//! (bit rot, a bad compaction), because it recomputes from what is actually on
-//! disk right now.
-//!
-//! RocksDB is single-process, so point this at a snapshot (a hard-link copy of a
-//! cleanly-stopped datadir) rather than at a live node's directory.
+//! Re-derives transaction roots, ommers hashes, withdrawals roots, receipts roots, and logs
+//! blooms of every stored block in `[first..=last]` from the bodies and receipts on disk
+//! (including mounted immutable `HistoryFileV1` segments), and compares them against the
+//! canonical headers. Exits with non-zero status on ANY missing or mismatched block.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
+use std::{
+    process::ExitCode,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Instant,
 };
-use std::time::Instant;
 
 use clap::Parser;
-use ethrex_common::constants::DEFAULT_OMMERS_HASH;
-use ethrex_common::types::{compute_receipts_root, validate_block_body};
-use ethrex_crypto::NativeCrypto;
+use ethrex_common::{
+    H256,
+    types::{compute_receipts_root_and_logs_bloom, validate_block_body},
+};
+use ethrex_crypto::{Crypto, NativeCrypto};
+use ethrex_rlp::encode::RLPEncode;
 use ethrex_storage::{EngineType, Store};
 
 #[derive(Parser)]
-#[command(about = "Re-derive tx/receipt roots for a block range and compare to headers")]
+#[command(
+    about = "Re-derive tx/ommers/withdrawals/receipt roots and logs blooms and fail closed on any mismatch"
+)]
 struct Args {
-    /// Datadir to validate (use a snapshot, not a live node's directory).
+    /// Datadir to validate (use a snapshot or cleanly stopped node).
     #[arg(long)]
     datadir: String,
+    /// Storage backend (`ethrexdb` or `rocksdb`).
+    #[arg(long = "storage-backend", default_value = "ethrexdb")]
+    storage_backend: String,
     #[arg(long)]
     first: u64,
     #[arg(long)]
@@ -45,18 +48,39 @@ struct Counts {
     missing_header: AtomicU64,
     bad_body: AtomicU64,
     bad_receipts: AtomicU64,
+    bad_bloom: AtomicU64,
 }
 
 #[tokio::main]
-async fn main() {
+async fn main() -> ExitCode {
     let args = Args::parse();
-    let store = Store::new(&args.datadir, EngineType::RocksDB).expect("open store");
+    if args.last < args.first || args.workers == 0 {
+        eprintln!(
+            "invalid range {}..={} or workers={}",
+            args.first, args.last, args.workers
+        );
+        return ExitCode::FAILURE;
+    }
+    let engine = match args.storage_backend.trim().to_ascii_lowercase().as_str() {
+        "ethrexdb" => EngineType::EthrexDbHybrid,
+        "rocksdb" => EngineType::RocksDB,
+        other => {
+            eprintln!("unsupported --storage-backend `{other}` (expected `ethrexdb` or `rocksdb`)");
+            return ExitCode::FAILURE;
+        }
+    };
+    let store = match Store::new(&args.datadir, engine) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("failed to open store at {}: {e}", args.datadir);
+            return ExitCode::FAILURE;
+        }
+    };
+
     let counts = Arc::new(Counts::default());
     let total = args.last - args.first + 1;
     let started = Instant::now();
 
-    // Split the range into contiguous shards, one task each. Contiguity keeps the
-    // reads sequential per shard, which matters far more than perfect balance.
     let per = total.div_ceil(args.workers);
     let mut tasks = Vec::new();
     for w in 0..args.workers {
@@ -78,38 +102,42 @@ async fn main() {
                     counts.missing_body.fetch_add(1, Ordering::Relaxed);
                     continue;
                 };
-                // `validate_block_body` covers transactions_root and
-                // withdrawals_root. It does *not* look at ommers_hash: it only
-                // asserts the ommers list is empty (EIP-3675). That is correct for
-                // post-merge blocks but leaves the header field unchecked, so tie
-                // the two together here. Note this makes the tool post-merge only,
-                // which matches the range backfill can reach (>= Byzantium is the
-                // floor, and pre-merge blocks would need real ommers hashing).
-                if body.ommers.is_empty() && header.ommers_hash != *DEFAULT_OMMERS_HASH {
+                let ommers_hash = H256(crypto.keccak256(&body.ommers.encode_to_vec()));
+                if ommers_hash != header.ommers_hash
+                    || validate_block_body(&header, &body, &crypto).is_err()
+                {
                     counts.bad_body.fetch_add(1, Ordering::Relaxed);
-                    println!(
-                        "BAD OMMERS block {n} (empty body ommers, header says {:?})",
-                        header.ommers_hash
-                    );
+                    eprintln!("BAD BODY block {n}");
                 }
-                if validate_block_body(&header, &body, &crypto).is_err() {
-                    counts.bad_body.fetch_add(1, Ordering::Relaxed);
-                    println!("BAD BODY   block {n}");
-                }
-                let receipts = store
-                    .get_receipts_for_block(&header.hash())
-                    .await
-                    .unwrap_or_default();
-                if compute_receipts_root(&receipts, &crypto) != header.receipts_root {
+                let receipts = match store.get_receipts_for_block(&header.hash()).await {
+                    Ok(r) => r,
+                    Err(e) => {
+                        counts.bad_receipts.fetch_add(1, Ordering::Relaxed);
+                        eprintln!("RECEIPT READ ERROR block {n}: {e}");
+                        continue;
+                    }
+                };
+                if receipts.len() != body.transactions.len() {
                     counts.bad_receipts.fetch_add(1, Ordering::Relaxed);
-                    println!(
-                        "BAD RECEIPTS block {n} (stored {} receipts, {} txs)",
+                    eprintln!(
+                        "BAD RECEIPT COUNT block {n} (stored {} receipts, {} txs)",
                         receipts.len(),
                         body.transactions.len()
                     );
+                } else {
+                    let (receipts_root, logs_bloom) =
+                        compute_receipts_root_and_logs_bloom(&receipts, &crypto);
+                    if receipts_root != header.receipts_root {
+                        counts.bad_receipts.fetch_add(1, Ordering::Relaxed);
+                        eprintln!("BAD RECEIPT ROOT block {n}");
+                    }
+                    if logs_bloom != header.logs_bloom {
+                        counts.bad_bloom.fetch_add(1, Ordering::Relaxed);
+                        eprintln!("BAD LOGS BLOOM block {n}");
+                    }
                 }
                 let done = counts.checked.fetch_add(1, Ordering::Relaxed) + 1;
-                if done % 250_000 == 0 {
+                if done.is_multiple_of(250_000) {
                     let rate = done as f64 / started.elapsed().as_secs_f64();
                     println!(
                         "  {done}/{total} checked  {rate:.0} blk/s  eta {:.0} min",
@@ -119,32 +147,44 @@ async fn main() {
             }
         }));
     }
+
+    let mut worker_failed = false;
     for t in tasks {
-        let _ = t.await;
+        if let Err(e) = t.await {
+            eprintln!("validator worker panicked: {e}");
+            worker_failed = true;
+        }
     }
 
+    let checked = counts.checked.load(Ordering::Relaxed);
+    let missing_header = counts.missing_header.load(Ordering::Relaxed);
+    let missing_body = counts.missing_body.load(Ordering::Relaxed);
+    let bad_body = counts.bad_body.load(Ordering::Relaxed);
+    let bad_receipts = counts.bad_receipts.load(Ordering::Relaxed);
+    let bad_bloom = counts.bad_bloom.load(Ordering::Relaxed);
     let secs = started.elapsed().as_secs_f64();
+
     println!("\n===== RESULT =====");
+    println!("backend            {}", args.storage_backend);
     println!("range              {}..={}", args.first, args.last);
-    println!(
-        "blocks checked     {}",
-        counts.checked.load(Ordering::Relaxed)
-    );
-    println!(
-        "missing header     {}",
-        counts.missing_header.load(Ordering::Relaxed)
-    );
-    println!(
-        "missing body       {}",
-        counts.missing_body.load(Ordering::Relaxed)
-    );
-    println!(
-        "BAD BODY ROOTS     {}",
-        counts.bad_body.load(Ordering::Relaxed)
-    );
-    println!(
-        "BAD RECEIPT ROOTS  {}",
-        counts.bad_receipts.load(Ordering::Relaxed)
-    );
-    println!("elapsed            {:.0}s ({:.1} min)", secs, secs / 60.0);
+    println!("blocks checked     {checked}/{total}");
+    println!("missing header     {missing_header}");
+    println!("missing body       {missing_body}");
+    println!("BAD BODY ROOTS     {bad_body}");
+    println!("BAD RECEIPT ROOTS  {bad_receipts}");
+    println!("BAD LOGS BLOOMS    {bad_bloom}");
+    println!("elapsed            {:.1}s ({:.1} min)", secs, secs / 60.0);
+
+    if worker_failed
+        || checked != total
+        || missing_header > 0
+        || missing_body > 0
+        || bad_body > 0
+        || bad_receipts > 0
+        || bad_bloom > 0
+    {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
 }

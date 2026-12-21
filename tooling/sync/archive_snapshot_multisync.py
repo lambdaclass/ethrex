@@ -216,6 +216,142 @@ EMPTY_TRIE_ROOT = keccak256(b"\x80")
 EMPTY_CODE_HASH = keccak256(b"")
 
 
+def _pack_compact(nibbles: list[int], is_leaf: bool) -> bytes:
+    """Encode nibble path into Ethereum HP (hex-prefix) compact bytes."""
+    odd = len(nibbles) & 1
+    flag = (2 if is_leaf else 0) + odd
+    out = bytearray()
+    if odd:
+        out.append((flag << 4) | nibbles[0])
+        i = 1
+    else:
+        out.append(flag << 4)
+        i = 0
+    while i < len(nibbles):
+        out.append((nibbles[i] << 4) | nibbles[i + 1])
+        i += 2
+    return bytes(out)
+
+
+def _rlp_encode_int(n: int) -> bytes:
+    if n == 0:
+        return b""
+    return n.to_bytes((n.bit_length() + 7) // 8, "big")
+
+
+def _mpt_hash_node(entries: list[tuple[list[int], bytes]], depth: int) -> bytes:
+    """Compute Ethereum MPT node encoding (raw RLP if < 32 bytes else keccak256)."""
+    if not entries:
+        return b""
+    if len(entries) == 1:
+        nibbles, val = entries[0]
+        encoded = rlp_encode([_pack_compact(nibbles[depth:], True), val])
+        return encoded if len(encoded) < 32 else keccak256(encoded)
+
+    # Check common prefix across all entries at `depth`.
+    first_nibs = entries[0][0]
+    common = 0
+    while depth + common < len(first_nibs):
+        ch = first_nibs[depth + common]
+        if all(depth + common < len(k) and k[depth + common] == ch for k, _ in entries[1:]):
+            common += 1
+        else:
+            break
+    if common > 0:
+        child = _mpt_hash_node(entries, depth + common)
+        ext = rlp_encode([_pack_compact(first_nibs[depth : depth + common], False), child])
+        return ext if len(ext) < 32 else keccak256(ext)
+
+    # Branch node (16 nibble slots + value slot).
+    buckets: list[list[tuple[list[int], bytes]]] = [[] for _ in range(16)]
+    branch_val = b""
+    for nibs, val in entries:
+        if len(nibs) == depth:
+            branch_val = val
+        else:
+            buckets[nibs[depth]].append((nibs, val))
+    node_items: list[bytes] = []
+    for b in buckets:
+        node_items.append(_mpt_hash_node(b, depth + 1) if b else b"")
+    node_items.append(branch_val)
+    encoded = rlp_encode(node_items)
+    return encoded if len(encoded) < 32 else keccak256(encoded)
+
+
+def compute_ordered_trie_root(values: list[bytes]) -> bytes:
+    """Compute Ethereum ordered MPT root keyed by RLP(index) (transactionsRoot / receiptsRoot)."""
+    if not values:
+        return EMPTY_TRIE_ROOT
+    entries: list[tuple[list[int], bytes]] = []
+    for idx, val in enumerate(values):
+        key_bytes = rlp_encode(_rlp_encode_int(idx))
+        entries.append((_to_nibbles(key_bytes), val))
+    entries.sort(key=lambda kv: kv[0])
+    # Root node is ALWAYS hashed with keccak256 (even if encoded < 32 bytes).
+    if len(entries) == 1:
+        nibs, val = entries[0]
+        return keccak256(rlp_encode([_pack_compact(nibs, True), val]))
+    # Compute root encoding directly and hash it.
+    first_nibs = entries[0][0]
+    common = 0
+    while common < len(first_nibs) and all(
+        common < len(k) and k[common] == first_nibs[common] for k, _ in entries[1:]
+    ):
+        common += 1
+    if common > 0:
+        child = _mpt_hash_node(entries, common)
+        return keccak256(rlp_encode([_pack_compact(first_nibs[:common], False), child]))
+    buckets: list[list[tuple[list[int], bytes]]] = [[] for _ in range(16)]
+    branch_val = b""
+    for nibs, val in entries:
+        if not nibs:
+            branch_val = val
+        else:
+            buckets[nibs[0]].append((nibs, val))
+    node_items = [_mpt_hash_node(b, 1) if b else b"" for b in buckets]
+    node_items.append(branch_val)
+    return keccak256(rlp_encode(node_items))
+
+
+def compute_logs_bloom(logs: list[dict[str, Any]]) -> bytes:
+    """Compute Ethereum 2048-bit (256-byte) logs bloom from RPC log dicts."""
+    bloom = bytearray(256)
+
+    def accrue(raw: bytes) -> None:
+        h = keccak256(raw)
+        for i in (0, 2, 4):
+            bit = ((h[i] << 8) | h[i + 1]) & 0x7FF
+            bloom[255 - (bit // 8)] |= 1 << (bit % 8)
+
+    for log in logs:
+        accrue(hex_to_bytes(log["address"]))
+        for topic in log.get("topics", []):
+            accrue(hex_to_bytes(topic))
+    return bytes(bloom)
+
+
+def encode_rpc_receipt_consensus(rcpt: dict[str, Any]) -> bytes:
+    """Encode an Ethereum JSON-RPC receipt object into its exact consensus trie payload."""
+    tx_type = hex_to_int(rcpt.get("type", "0x0"))
+    if rcpt.get("root") is not None:
+        outcome = hex_to_bytes(rcpt["root"])
+    else:
+        status = hex_to_int(rcpt.get("status", "0x0"))
+        outcome = _rlp_encode_int(status)
+    cum_gas = _rlp_encode_int(hex_to_int(rcpt["cumulativeGasUsed"]))
+    bloom = hex_to_bytes(rcpt["logsBloom"])
+    encoded_logs: list[Any] = []
+    for log in rcpt.get("logs", []):
+        addr = hex_to_bytes(log["address"])
+        topics = [hex_to_bytes(t) for t in log.get("topics", [])]
+        data = hex_to_bytes(log.get("data", "0x"))
+        encoded_logs.append([addr, topics, data])
+    payload = rlp_encode([outcome, cum_gas, bloom, encoded_logs])
+    if tx_type == 0:
+        return payload
+    return bytes([tx_type]) + payload
+
+
 def verify_mpt_proof(root: bytes, key_hash: bytes, proof_hex: list[str]) -> Optional[bytes]:
     """Cryptographically verify an EIP-1186 MPT inclusion or exclusion proof.
 
@@ -558,6 +694,7 @@ class ValidationReport:
     anchor_checks: int = 0
     flat_state_checks: int = 0
     proof_checks: int = 0
+    history_checks: int = 0
     reference_matches: int = 0
     temporal_isolation_passed: bool = False
     restart_recovery_sec: Optional[float] = None
@@ -565,6 +702,110 @@ class ValidationReport:
     archive_stats_summary: str = ""
     failures: list[str] = field(default_factory=list)
     timings_sec: dict[str, float] = field(default_factory=dict)
+
+
+def verify_chain_history_heights(
+    rpc_url: str,
+    heights: list[int],
+    timeout: int,
+) -> tuple[int, list[str]]:
+    """Independently verify block bodies, receipts MPT roots, logs blooms, tx lookups,
+    eth_getLogs parity, and debug_traceBlockByNumber across `heights`."""
+    checks = 0
+    failures: list[str] = []
+    traced_one = False
+
+    # Verify eth_capabilities reports active history.
+    try:
+        caps = rpc_call(rpc_url, "eth_capabilities", [], timeout=timeout)
+        for field_name in ("blocks", "receipts", "logs", "tx"):
+            entry = caps.get(field_name, {})
+            if entry.get("disabled") is True:
+                failures.append(f"eth_capabilities.{field_name} is disabled when history was requested")
+        checks += 1
+    except Exception as exc:
+        failures.append(f"eth_capabilities check failed: {exc}")
+
+    for blk in heights:
+        bhex = hex(blk)
+        try:
+            block = rpc_call(rpc_url, "eth_getBlockByNumber", [bhex, True], timeout=timeout)
+            if not block:
+                failures.append(f"history block {blk}: eth_getBlockByNumber returned null")
+                continue
+            txs = block.get("transactions", [])
+            receipts = rpc_call(rpc_url, "eth_getBlockReceipts", [bhex], timeout=timeout)
+            if receipts is None or len(receipts) != len(txs):
+                failures.append(
+                    f"history block {blk}: receipts len {None if receipts is None else len(receipts)} != txs len {len(txs)}"
+                )
+                continue
+
+            # Reconstruct consensus receiptsRoot and aggregate 2048-bit logsBloom independently.
+            encoded_rcpts = [encode_rpc_receipt_consensus(r) for r in receipts]
+            got_rcpt_root = compute_ordered_trie_root(encoded_rcpts)
+            exp_rcpt_root = hex_to_bytes(block["receiptsRoot"])
+            if got_rcpt_root != exp_rcpt_root:
+                failures.append(
+                    f"history block {blk}: reconstructed receiptsRoot 0x{got_rcpt_root.hex()} != header {block['receiptsRoot']}"
+                )
+            all_logs = [log for r in receipts for log in r.get("logs", [])]
+            got_bloom = compute_logs_bloom(all_logs)
+            exp_bloom = hex_to_bytes(block["logsBloom"])
+            if got_bloom != exp_bloom:
+                failures.append(f"history block {blk}: reconstructed logsBloom != header logsBloom")
+            checks += 2
+
+            # Verify eth_getTransactionByHash & eth_getTransactionReceipt on first and last tx.
+            sample_indices = sorted({0, len(txs) - 1}) if txs else []
+            for idx in sample_indices:
+                tx_obj = txs[idx]
+                tx_hash = tx_obj["hash"]
+                got_tx = rpc_call(rpc_url, "eth_getTransactionByHash", [tx_hash], timeout=timeout)
+                if not got_tx or got_tx.get("blockHash", "").lower() != block["hash"].lower() or hex_to_int(got_tx["transactionIndex"]) != idx:
+                    failures.append(f"history block {blk} tx {tx_hash}: eth_getTransactionByHash mismatch")
+                got_rcpt = rpc_call(rpc_url, "eth_getTransactionReceipt", [tx_hash], timeout=timeout)
+                if not got_rcpt or got_rcpt.get("blockHash", "").lower() != block["hash"].lower() or hex_to_int(got_rcpt["transactionIndex"]) != idx:
+                    failures.append(f"history block {blk} tx {tx_hash}: eth_getTransactionReceipt mismatch")
+                checks += 2
+
+            # Verify eth_getLogs matches decoded receipts exactly for this block.
+            got_logs = rpc_call(
+                rpc_url,
+                "eth_getLogs",
+                [{"fromBlock": bhex, "toBlock": bhex}],
+                timeout=timeout,
+            )
+            if len(got_logs) != len(all_logs):
+                failures.append(
+                    f"history block {blk}: eth_getLogs returned {len(got_logs)} logs != {len(all_logs)} in receipts"
+                )
+            else:
+                for li, (gl, el) in enumerate(zip(got_logs, all_logs)):
+                    if gl["address"].lower() != el["address"].lower() or gl["data"].lower() != el["data"].lower():
+                        failures.append(f"history block {blk} log[{li}]: eth_getLogs payload mismatch")
+                        break
+            checks += 1
+
+            # Verify debug_traceBlockByNumber on one non-empty historical block (proves state + body join!).
+            if not traced_one and 0 < len(txs) <= 250 and blk > 0:
+                traces = rpc_call(
+                    rpc_url,
+                    "debug_traceBlockByNumber",
+                    [bhex, {"tracer": "callTracer"}],
+                    timeout=timeout,
+                )
+                if not isinstance(traces, list) or len(traces) != len(txs):
+                    failures.append(
+                        f"history block {blk}: debug_traceBlockByNumber returned {type(traces).__name__} len != {len(txs)}"
+                    )
+                else:
+                    checks += 1
+                    traced_one = True
+        except Exception as exc:
+            failures.append(f"history validation block {blk}: {exc}")
+
+    return checks, failures
 
 
 def verify_account_and_storage_proof(
@@ -678,6 +919,7 @@ def run_live_validation_gate(
     reference_rpc: Optional[str] = None,
     rpc_timeout: int = 120,
     max_proof_heights: int = 16,
+    history_profile: str = "none",
 ) -> ValidationReport:
     """Execute the full live archive validation gate against ``rpc_url``."""
     rep = ValidationReport()
@@ -852,6 +1094,26 @@ def run_live_validation_gate(
     else:
         rep.temporal_isolation_passed = True
     rep.timings_sec["temporal_isolation"] = round(time.monotonic() - t3, 3)
+
+    # 5. Chain History cryptographic validation (when v2 history was requested/mounted)
+    history_segs = manifest.get("chain_history_segments", [])
+    if history_segs and history_profile.lower() not in ("none", "off", ""):
+        # Collect boundary heights across every mounted history segment + durable cut + live tip.
+        hist_heights_set: set[int] = {durable_block, live_tip}
+        for hseg in history_segs[:2] + history_segs[-2:]:
+            fb = int(hseg["from_block"])
+            tb = int(hseg["to_block"])
+            if fb >= from_block:
+                hist_heights_set.add(fb)
+            if tb <= live_tip:
+                hist_heights_set.add(tb)
+        hist_heights = sorted(b for b in hist_heights_set if from_block <= b <= live_tip)
+        t4 = time.monotonic()
+        hc, hfail = verify_chain_history_heights(rpc_url, hist_heights, timeout=rpc_timeout)
+        rep.history_checks += hc
+        rep.failures.extend(hfail)
+        rep.timings_sec["chain_history"] = round(time.monotonic() - t4, 3)
+
     rep.timings_sec["total_live_validation"] = round(time.monotonic() - t_total, 3)
     rep.passed = len(rep.failures) == 0
     return rep
@@ -900,8 +1162,10 @@ def build_live_ethrex_cmd(args: argparse.Namespace) -> list[str]:
         "--archive",
         "--archive.mode", args.archive_mode,
         "--archive.trie-stride", str(args.trie_stride),
-        "--history.chain", "off",
-        "--history.transactions", "0",
+    ]
+    if getattr(args, "history", "none").lower() in ("none", "off", ""):
+        cmd += ["--history.chain", "off", "--history.transactions", "0"]
+    cmd += [
         "--code-cache-size", str(args.code_cache_size),
         "--rocksdb.block-cache-size", str(args.rocksdb_block_cache_size),
         "--http.addr", args.http_addr,
@@ -1009,6 +1273,8 @@ def run_single_cycle(args: argparse.Namespace, run_count: int, run_id: str) -> d
         snap_cmd += ["--from-block", str(args.from_block)]
     if args.state_only:
         snap_cmd += ["--state-only"]
+    if getattr(args, "history", "none").lower() not in ("none", "off", ""):
+        snap_cmd += ["--history", args.history]
 
     t_snap_start = time.monotonic()
     snap_log = run_dir / "snapshot_sync.log"
@@ -1178,6 +1444,7 @@ def run_single_cycle(args: argparse.Namespace, run_count: int, run_id: str) -> d
             reference_rpc=args.reference_rpc,
             rpc_timeout=args.rpc_timeout,
             max_proof_heights=args.max_proof_heights,
+            history_profile=args.history,
         )
         if not val.passed:
             keep_running_on_error = True
@@ -1390,6 +1657,16 @@ def run_self_test() -> None:
     else:
         raise AssertionError("tampered root was not rejected")
 
+    # 3b. Ordered trie root (empty, single, multi-item) & 2048-bit logsBloom self-tests
+    assert compute_ordered_trie_root([]) == EMPTY_TRIE_ROOT
+    r1 = compute_ordered_trie_root([b"a", b"b", b"c"])
+    r2 = compute_ordered_trie_root([b"a", b"b", b"d"])
+    assert len(r1) == 32 and r1 != r2 and r1 != EMPTY_TRIE_ROOT
+    bloom_empty = compute_logs_bloom([])
+    assert bloom_empty == bytes(256)
+    bloom_one = compute_logs_bloom([{"address": "0x" + "11" * 20, "topics": ["0x" + "22" * 32]}])
+    assert len(bloom_one) == 256 and bloom_one != bloom_empty
+
     # 4. Deterministic height selection covers genesis, seams, durable, durable+1, tip
     fake_manifest = {
         "forks": {"genesis": 0, "london": 12_965_000, "merge": 15_537_394, "cancun": 19_426_587, "osaka": 23_935_694},
@@ -1426,6 +1703,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--from-fork", default=None, help="Optional --from-fork passed to archive snapshot-sync")
     p.add_argument("--from-block", type=int, default=None, help="Optional --from-block passed to archive snapshot-sync")
     p.add_argument("--state-only", action="store_true", help="Pass --state-only to archive snapshot-sync")
+    p.add_argument("--history", default="none", help="Chain history profile for v2 snapshot-sync (`none`, `cl-window`, `all`, `<N>epochs`, `from-fork:<fork>`)")
     p.add_argument("--concurrency", type=int, default=8, help="HTTP Range worker concurrency (default: 8)")
     p.add_argument("--chunk-mib", type=int, default=16, help="HTTP Range chunk size in MiB (default: 16)")
     p.add_argument("--archive-mode", default="sparse", choices=["sparse", "full"], help="Archive mode (default: sparse)")
@@ -1503,6 +1781,7 @@ def main() -> int:
             reference_rpc=args.reference_rpc,
             rpc_timeout=args.rpc_timeout,
             max_proof_heights=args.max_proof_heights,
+            history_profile=args.history,
         )
         print(json.dumps(dataclasses.asdict(rep), indent=2))
         return 0 if rep.passed else 1

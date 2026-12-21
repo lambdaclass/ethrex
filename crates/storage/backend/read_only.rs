@@ -59,6 +59,10 @@ impl StorageReadView for ReadOnlyReadView {
         self.inner.is_inline_merkle_v2()
     }
 
+    fn mounted_history(&self) -> Option<Arc<dyn crate::history_router::MountedHistory>> {
+        self.inner.mounted_history()
+    }
+
     fn get_flat_account_typed(
         &self,
         hashed_address: &[u8; 32],
@@ -507,6 +511,17 @@ impl StorageBackend for ReadOnlyBackend {
 
     fn has_read_cache(&self) -> bool {
         self.inner.has_read_cache()
+    }
+
+    fn mounted_history(&self) -> Option<Arc<dyn crate::history_router::MountedHistory>> {
+        self.inner.mounted_history()
+    }
+
+    fn set_mounted_history(
+        &self,
+        _mounted: Option<Arc<dyn crate::history_router::MountedHistory>>,
+    ) -> Result<(), StoreError> {
+        Err(Self::reject("set_mounted_history"))
     }
 
     fn get_pinned_with(

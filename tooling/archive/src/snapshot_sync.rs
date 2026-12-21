@@ -61,12 +61,17 @@ pub const SYNC_JOURNAL_FILE: &str = ".snapshot_sync_state.json";
 /// Bootstrap metadata filename written inside the exported bootstrap directory.
 pub const BOOTSTRAP_META_FILE: &str = "bootstrap_meta.json";
 
-/// Remote snapshot catalog (`mainnet/v1/manifest.json`) supporting both v1 and fork-aware v2
-/// layouts.
+/// Remote snapshot catalog (`mainnet/v1/manifest.json` and `mainnet/v2/manifest.json`)
+/// supporting state snapshots, bootstraps, archive segments, and v2 immutable chain-history
+/// segments.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SnapshotManifest {
     pub schema_version: u32,
     pub network: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub genesis_hash: Option<H256>,
     #[serde(default)]
     pub updated_at: Option<String>,
     /// Optional logical fork name -> canonical first activation block mapping (e.g.
@@ -81,6 +86,10 @@ pub struct SnapshotManifest {
     pub bootstraps: Vec<SnapshotBootstrapEntry>,
     #[serde(default)]
     pub checkpoints: Vec<SnapshotFileEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chain_history_segments: Vec<crate::history_sync::SnapshotHistorySegment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tx_locator: Option<crate::history_sync::SnapshotTxLocatorSpec>,
 }
 
 /// One immutable archive segment artifact published in [`SnapshotManifest`].

@@ -4827,8 +4827,12 @@ async fn v6_sparse_export_bootstrap_and_snapshot_sync_end_to_end() {
     let manifest = SnapshotManifest {
         schema_version: 1,
         network: "mainnet".to_string(),
+        chain_id: Some(1),
+        genesis_hash: None,
         updated_at: None,
         forks: BTreeMap::new(),
+        chain_history_segments: vec![],
+        tx_locator: None,
         archive_segments: vec![
             SnapshotArchiveSegment {
                 key: "seg-0-5.tar.zst".to_string(),

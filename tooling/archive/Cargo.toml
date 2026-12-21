@@ -32,6 +32,7 @@ rayon.workspace = true
 tracing.workspace = true
 # Era1 history files: snappy-framed records, SSZ accumulator roots.
 snap.workspace = true
+zstd.workspace = true
 libssz-merkle.workspace = true
 thiserror.workspace = true
 # The version ethrex-metrics uses, so the archive's metrics land in the same default

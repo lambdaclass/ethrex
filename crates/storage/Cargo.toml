@@ -18,10 +18,14 @@ ethrex-trie.workspace = true
 
 anyhow = "1.0.86"
 bytes.workspace = true
+crc32fast.workspace = true
+hex.workspace = true
 tracing.workspace = true
 thiserror.workspace = true
 serde.workspace = true
 serde_json = "1.0.117"
+sha2.workspace = true
+zstd.workspace = true
 # Zstd for the blob files of bodies and receipts.
 rocksdb = { workspace = true, optional = true, features = ["zstd"] }
 ethrexdb = { git = "https://github.com/lambdaclass/ethrexdb.git", rev = "22a10129393e7beddb01f1cd96871dc37805ea1c", optional = true }

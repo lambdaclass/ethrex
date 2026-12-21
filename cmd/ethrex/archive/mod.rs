@@ -301,10 +301,18 @@ pub enum ArchiveSubcommand {
     /// local-vs-remote capability status for a snapshot manifest and history profile.
     #[command(name = "hypersync-plan")]
     HyperSyncPlan(HyperSyncPlanCommand),
-    /// Build a zero-wire compact 256-bucket SHA-256 verified local transaction locator (14 B/tx)
-    /// directly from canonical block bodies in the local store.
+    /// Build a zero-wire compact 256-bucket SHA-256 verified local transaction locator (V2,
+    /// bounded-RAM spill-and-sort with 16 KiB sparse fence index) from canonical block bodies.
     #[command(name = "build-tx-locator")]
     BuildTxLocator(BuildTxLocatorCommand),
+    /// Export verified immutable `HistoryFileV1` segments (`<sha256>.bodies` + `<sha256>.receipts`)
+    /// from `.ere`/`.erae` files or a local store for Snapshot Sync v2 distribution.
+    #[command(name = "export-history")]
+    ExportHistory(ExportHistoryCommand),
+    /// Prune expired mounted immutable chain-history segments in O(1) via `unlink()` under
+    /// EIP-4444 / `ethrex#6673` rules (preserving genesis `#0`, supporting `--dry-run`).
+    #[command(name = "prune-history")]
+    PruneHistory(PruneHistoryCommand),
 }
 
 impl ArchiveCommand {
@@ -323,6 +331,8 @@ impl ArchiveCommand {
             ArchiveSubcommand::SnapshotSync(command) => command.run().await,
             ArchiveSubcommand::HyperSyncPlan(command) => command.run().await,
             ArchiveSubcommand::BuildTxLocator(command) => command.run().await,
+            ArchiveSubcommand::ExportHistory(command) => command.run().await,
+            ArchiveSubcommand::PruneHistory(command) => command.run().await,
         }
     }
 }
@@ -2109,6 +2119,11 @@ pub struct SnapshotSyncCommand {
     /// without downloading historical archive segments).
     #[arg(long = "state-only", default_value_t = false)]
     pub state_only: bool,
+    /// Chain-history download & verification profile (`none`, `cl-window`, `all`, `<N>epochs`,
+    /// or `from-fork:<fork>`). Requires a v2 manifest with `chain_history_segments` when not
+    /// `none`.
+    #[arg(long = "history", value_name = "PROFILE", default_value = "none")]
+    pub history: String,
     /// Optional expected block hash at the restored durable tip (fail-closed).
     #[arg(long = "expected-hash", value_name = "HASH", value_parser = parse_block_hash)]
     pub expected_hash: Option<H256>,
@@ -2178,6 +2193,15 @@ impl SnapshotSyncCommand {
             opts.archive_mode,
             stride,
             !self.state_only,
+        )?;
+        let history_profile =
+            ethrex_archive::history_sync::HistoryRetentionProfile::parse(&self.history)?;
+        let history_plan = ethrex_archive::history_sync::resolve_history_plan(
+            &manifest,
+            plan.target_block,
+            plan.target_hash,
+            &history_profile,
+            &genesis.config,
         )?;
         if let Some(exp_h) = self.expected_hash
             && plan.target_hash != exp_h
@@ -2369,8 +2393,57 @@ impl SnapshotSyncCommand {
             );
         }
 
+        // 4b. Download immutable `HistoryFileV1` objects (bodies, receipts, optional BALs)
+        // directly into `<datadir>/chain_history/objects/<sha256>.<ext>` via parallel HTTP Range.
+        if let Some(ref hplan) = history_plan {
+            let objs_dir = ethrex_storage::history_router::objects_dir(&datadir);
+            std::fs::create_dir_all(&objs_dir)?;
+            for seg in hplan.segments.iter().rev() {
+                let mut objects: Vec<(&str, &ethrex_archive::history_sync::SnapshotHistoryObject)> =
+                    vec![("bodies", &seg.bodies), ("receipts", &seg.receipts)];
+                if let Some(ref bals) = seg.bals {
+                    objects.push(("bals", bals));
+                }
+                for (ext, obj) in objects {
+                    let sha_lower = obj.sha256.to_ascii_lowercase();
+                    let dest = objs_dir.join(format!("{sha_lower}.{ext}"));
+                    if journal.completed.get(&obj.key).map(String::as_str)
+                        == Some(obj.sha256.as_str())
+                        && dest.is_file()
+                    {
+                        println!(
+                            "[history:{}:{ext}] already verified on disk, skipping",
+                            seg.id
+                        );
+                        continue;
+                    }
+                    let url = resolve_artifact_url(&self.manifest_url, &obj.key)?;
+                    let dt = stream_verified_artifact(
+                        &client,
+                        &url,
+                        obj.size_bytes,
+                        &obj.sha256,
+                        ArtifactSink::RawFile(dest),
+                        dl_cfg,
+                    )
+                    .await?;
+                    journal
+                        .completed
+                        .insert(obj.key.clone(), obj.sha256.clone());
+                    journal.save_atomic(&datadir)?;
+                    println!(
+                        "[history:{}:{ext}] verified in {:.1}s ({})",
+                        seg.id,
+                        dt.as_secs_f64(),
+                        human_bytes(obj.size_bytes)
+                    );
+                }
+            }
+        }
+
         // 5. Anchor fresh writable tip archive at durable head D (cryptographically checking
-        // `computed_root == state_root`) and atomically publish `archive/segments.json`.
+        // `computed_root == state_root`), verify/index/publish Chain History when requested, and
+        // atomically publish `archive/segments.json`.
         // Scope `store` and `tip_archive` explicitly so `.ethrex_datadir.lock` (`LOCK_EX`) and
         // RocksDB `LOCK` are released before Step 6's fail-closed `open_for_inspection` reopen.
         let (anchored_block, anchored_hash, anchored_root, schema_ver, eff_stride) = {
@@ -2394,8 +2467,30 @@ impl SnapshotSyncCommand {
             let schema_ver = tip_archive.schema().version();
             let eff_stride = tip_archive.trie_stride().unwrap_or(stride);
             drop(tip_archive);
-            let (anchored_block, anchored_hash, anchored_root) =
-                with_shutdown(&store, anchor_res.map_err(eyre::Error::from)).await?;
+            let (anchored_block, anchored_hash, anchored_root) = match anchor_res {
+                Ok(v) => v,
+                Err(err) => {
+                    let _ = store.shutdown().await;
+                    return Err(eyre::Error::from(err));
+                }
+            };
+            if let Some(ref hplan) = history_plan {
+                let genesis_hash = genesis.get_block().hash();
+                let hist_res = ethrex_archive::history_sync::verify_index_and_publish_history(
+                    &datadir,
+                    &store,
+                    genesis.config.chain_id,
+                    genesis_hash,
+                    hplan,
+                    1,
+                )
+                .await;
+                if let Err(err) = hist_res {
+                    let _ = store.shutdown().await;
+                    return Err(eyre::Error::from(err));
+                }
+            }
+            with_shutdown(&store, Ok(())).await?;
             drop(store);
             (
                 anchored_block,
@@ -2425,25 +2520,33 @@ impl SnapshotSyncCommand {
             seg_manifest.write_atomic(&archive_dir)?;
         }
 
-        // 6. Fail-closed end-to-end reopen check across mounted segments + tip!
+        // 6. Fail-closed end-to-end reopen check across mounted segments + tip + mounted history!
         let (reopened_store, reopened_archive, _) = open_for_inspection(opts).await?;
         let lowest = reopened_archive.oldest_archived_block()?;
         let highest = reopened_archive.highest_archived_block()?;
         let mounted = reopened_archive.mounted_segments().len();
+        let mounted_history_cov = reopened_store.mounted_history().map(|m| m.coverage());
+        if history_plan.is_some() && mounted_history_cov.is_none() {
+            let _ = reopened_store.shutdown().await;
+            return Err(eyre::eyre!(
+                "chain history was published but failed to auto-mount on reopen inspection"
+            ));
+        }
         with_shutdown(&reopened_store, Ok(())).await?;
         drop(reopened_archive);
         drop(reopened_store);
 
         println!(
             "snapshot-sync complete in {:.1}s: datadir={}, block={}, hash={:#x}, state={:#x}, \
-             archive_range={:?}..={:?}, mounted_segments={mounted}",
+             archive_range={:?}..={:?}, mounted_segments={mounted}, mounted_history={:?}",
             started.elapsed().as_secs_f64(),
             datadir.display(),
             anchored_block,
             anchored_hash,
             anchored_root,
             lowest,
-            highest
+            highest,
+            mounted_history_cov.map(|c| (c.first_block, c.last_block, c.segment_count)),
         );
         Ok(())
     }
@@ -2907,7 +3010,7 @@ pub struct BuildTxLocatorCommand {
 
 impl BuildTxLocatorCommand {
     pub async fn run(self) -> eyre::Result<()> {
-        use ethrex_archive::hypersync::tx_locator::CompactTxLocatorBuilder;
+        use ethrex_storage::tx_locator_v2::CompactTxLocatorV2Builder;
         let (_filter, _guard) = init_tracing(&self.opts);
         let network = get_network(&self.opts);
         let datadir = compute_effective_datadir(&self.opts.datadir, &network, self.opts.dev);
@@ -2925,21 +3028,29 @@ impl BuildTxLocatorCommand {
             return Err(eyre::eyre!("empty block range {}..={to}", self.from));
         }
         let out_dir = self.output.unwrap_or_else(|| datadir.join("tx_locator"));
-        let mut builder = CompactTxLocatorBuilder::new();
+        let spill_dir = out_dir.with_extension(format!("spill.{}", std::process::id()));
+        let mut builder = CompactTxLocatorV2Builder::new(&spill_dir)?;
         for blk in self.from..=to {
-            if let Some(body) = store.get_block_body(blk).await? {
-                for (idx, tx) in body.transactions.iter().enumerate() {
-                    builder.insert(tx.hash(&ethrex_crypto::NativeCrypto), blk, idx)?;
-                }
-            }
+            let body = store.get_block_body(blk).await?.ok_or_else(|| {
+                eyre::eyre!(
+                    "missing canonical block body at height {blk} (refusing incomplete tx locator over {}..={to})",
+                    self.from
+                )
+            })?;
+            let hashes: Vec<H256> = body
+                .transactions
+                .iter()
+                .map(|tx| tx.hash(&ethrex_crypto::NativeCrypto))
+                .collect();
+            builder.push_block(blk, &hashes)?;
         }
         let manifest = builder.finish(&out_dir)?;
         store.shutdown().await?;
         println!(
-            "built compact tx locator at {} for blocks {}..={}: {} txs in {} ({:.1} B/tx)",
+            "built compact tx locator V2 at {} for blocks {}..={}: {} txs in {} ({:.1} B/tx)",
             out_dir.display(),
-            manifest.min_block,
-            manifest.max_block,
+            manifest.first_block,
+            manifest.last_block,
             manifest.total_transactions,
             human_bytes(manifest.total_bytes_on_disk),
             if manifest.total_transactions > 0 {
@@ -2948,6 +3059,198 @@ impl BuildTxLocatorCommand {
                 0.0
             }
         );
+        Ok(())
+    }
+}
+
+/// `ethrex archive export-history`.
+#[derive(Parser)]
+pub struct ExportHistoryCommand {
+    /// Source directory containing verified `.ere`/`.erae` files (mutually exclusive with reading
+    /// from local `--datadir`).
+    #[arg(long = "ere-dir", value_name = "DIR")]
+    pub ere_dir: Option<PathBuf>,
+    /// Starting `.ere` epoch when exporting from `--ere-dir`.
+    #[arg(long = "from-epoch", value_name = "EPOCH")]
+    pub from_epoch: Option<u64>,
+    /// Ending `.ere` epoch (inclusive) when exporting from `--ere-dir`.
+    #[arg(long = "to-epoch", value_name = "EPOCH")]
+    pub to_epoch: Option<u64>,
+    /// Consecutive epochs packed into each immutable `HistoryFileV1` segment (default: 4, ~2-3 GiB).
+    #[arg(long = "epochs-per-segment", value_name = "N", default_value_t = 4)]
+    pub epochs_per_segment: usize,
+    /// Starting block height when exporting directly from `--datadir`.
+    #[arg(long = "from-block", value_name = "NUMBER")]
+    pub from_block: Option<u64>,
+    /// Ending block height (inclusive) when exporting directly from `--datadir`.
+    #[arg(long = "to-block", value_name = "NUMBER")]
+    pub to_block: Option<u64>,
+    /// Output directory where `<sha256>.bodies` and `<sha256>.receipts` objects are written.
+    #[arg(long = "output", value_name = "DIR")]
+    pub output: PathBuf,
+    /// Optional JSON output path for the emitted `Vec<SnapshotHistorySegment>` manifest entries.
+    #[arg(long = "manifest-out", value_name = "FILE")]
+    pub manifest_out: Option<PathBuf>,
+    /// Object key prefix in the emitted manifest entries (default: `mainnet/v2/history/objects`).
+    #[arg(
+        long = "key-prefix",
+        value_name = "PREFIX",
+        default_value = "mainnet/v2/history/objects"
+    )]
+    pub key_prefix: String,
+    /// Logical fork label for segment IDs (default: `osaka`).
+    #[arg(long = "fork-label", value_name = "FORK", default_value = "osaka")]
+    pub fork_label: String,
+    /// Zstd compression level (default: 9).
+    #[arg(
+        long = "zstd-level",
+        value_name = "LEVEL",
+        default_value_t = ethrex_archive::history_sync::DEFAULT_HISTORY_ZSTD_LEVEL
+    )]
+    pub zstd_level: i32,
+    /// Network, data directory, and logging options.
+    #[command(flatten)]
+    pub opts: Options,
+}
+
+impl ExportHistoryCommand {
+    pub async fn run(self) -> eyre::Result<()> {
+        use ethrex_archive::history_sync::{
+            HistoryExportConfig, export_history_segment_from_store,
+            export_history_segments_from_ere_dir,
+        };
+        let (_filter, _guard) = init_tracing(&self.opts);
+        let network = get_network(&self.opts);
+        let genesis = network.get_genesis()?;
+        let cfg = HistoryExportConfig {
+            chain_id: genesis.config.chain_id,
+            genesis_hash: genesis.get_block().hash(),
+            network: network.to_string(),
+            key_prefix: self.key_prefix,
+            fork_label: self.fork_label,
+            chunk_blocks: ethrex_storage::history_file::DEFAULT_HISTORY_CHUNK_BLOCKS,
+            zstd_level: self.zstd_level,
+        };
+
+        let segments = if let Some(ref ere_dir) = self.ere_dir {
+            let from_ep = self
+                .from_epoch
+                .ok_or_else(|| eyre::eyre!("--from-epoch is required with --ere-dir"))?;
+            let to_ep = self
+                .to_epoch
+                .ok_or_else(|| eyre::eyre!("--to-epoch is required with --ere-dir"))?;
+            export_history_segments_from_ere_dir(
+                ere_dir,
+                from_ep,
+                to_ep,
+                self.epochs_per_segment,
+                &self.output,
+                &cfg,
+            )?
+        } else {
+            let from_blk = self
+                .from_block
+                .ok_or_else(|| eyre::eyre!("--from-block is required without --ere-dir"))?;
+            let to_blk = self
+                .to_block
+                .ok_or_else(|| eyre::eyre!("--to-block is required without --ere-dir"))?;
+            let datadir = compute_effective_datadir(&self.opts.datadir, &network, self.opts.dev);
+            let (backend_override, _) = resolve_archive_backend(&self.opts)?;
+            let mut store =
+                open_store_with_backend(&datadir, backend_override, StoreConfig::default())
+                    .map_err(|e| eyre::eyre!("Failed to open store: {e}"))?;
+            store.set_chain_config(&genesis.config).await?;
+            store.load_initial_state().await?;
+            let seg =
+                export_history_segment_from_store(&store, from_blk, to_blk, &self.output, &cfg)?;
+            store.shutdown().await?;
+            vec![seg]
+        };
+
+        let json = serde_json::to_string_pretty(&segments)?;
+        if let Some(ref out_file) = self.manifest_out {
+            std::fs::write(out_file, &json)?;
+        }
+        println!(
+            "exported {} verified HistoryFileV1 segment(s) into {}",
+            segments.len(),
+            self.output.display()
+        );
+        Ok(())
+    }
+}
+
+/// `ethrex archive prune-history`.
+#[derive(Parser)]
+pub struct PruneHistoryCommand {
+    /// Retention policy (`cl-window`, `all`, `<N>epochs`, or `from-fork:<fork>`).
+    #[arg(long = "retention", value_name = "POLICY", default_value = "cl-window")]
+    pub retention: String,
+    /// Explicit opt-in required to prune shorter than `cl-window` (33,024 epochs), matching
+    /// `ethrex#6673`.
+    #[arg(long = "below-cl-window", default_value_t = false)]
+    pub below_cl_window: bool,
+    /// Preview which immutable history segments and bytes would be reclaimed without mutating disk.
+    #[arg(long = "dry-run", default_value_t = false)]
+    pub dry_run: bool,
+    /// Network, data directory, and logging options.
+    #[command(flatten)]
+    pub opts: Options,
+}
+
+impl PruneHistoryCommand {
+    pub async fn run(self) -> eyre::Result<()> {
+        use ethrex_archive::history_sync::{HistoryRetentionProfile, resolve_prune_barrier};
+        use ethrex_storage::history_router::prune_mounted_segments_below;
+        let (_filter, _guard) = init_tracing(&self.opts);
+        let network = get_network(&self.opts);
+        let genesis = network.get_genesis()?;
+        let datadir = compute_effective_datadir(&self.opts.datadir, &network, self.opts.dev);
+        let (backend_override, _) = resolve_archive_backend(&self.opts)?;
+        let mut store = open_store_with_backend(&datadir, backend_override, StoreConfig::default())
+            .map_err(|e| eyre::eyre!("Failed to open store: {e}"))?;
+        store.set_chain_config(&genesis.config).await?;
+        store.load_initial_state().await?;
+        let head = store.get_latest_block_number()?;
+        let profile = HistoryRetentionProfile::parse(&self.retention)?;
+        let Some(barrier) = resolve_prune_barrier(
+            &profile,
+            head,
+            self.below_cl_window,
+            &genesis.config,
+            &std::collections::BTreeMap::new(),
+        )?
+        else {
+            store.shutdown().await?;
+            println!("retention policy `all` keeps all history; nothing to prune");
+            return Ok(());
+        };
+        let report = prune_mounted_segments_below(&datadir, barrier, self.dry_run)?;
+        match report {
+            None => {
+                println!(
+                    "no mounted chain_history generation found under {}",
+                    datadir.display()
+                );
+            }
+            Some(rep) => {
+                if !self.dry_run
+                    && let Some(new_floor) = rep.retained_first_block
+                {
+                    let _ = store.advance_earliest_block_number(new_floor).await?;
+                }
+                println!(
+                    "prune-history (dry_run={}): barrier={}, pruned_segments={}, reclaimed={}, new_gen={:?}, retained_first={:?}",
+                    rep.dry_run,
+                    rep.barrier_block,
+                    rep.pruned_segments.len(),
+                    human_bytes(rep.reclaimed_bytes),
+                    rep.new_generation,
+                    rep.retained_first_block
+                );
+            }
+        }
+        store.shutdown().await?;
         Ok(())
     }
 }

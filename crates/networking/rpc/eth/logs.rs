@@ -4,7 +4,9 @@
 // - Ethereum's reference: https://ethereum.org/en/developers/docs/apis/json-rpc/#eth_newfilter
 use crate::{
     cache::{BlockLogSummary, LogFingerprint, RpcResultCache, join_json_array, map_each_in_order},
-    eth::block::{ensure_history_retained, ensure_receipts_retained, run_scan},
+    eth::block::{
+        ensure_history_retained, ensure_logs_retained, ensure_receipts_retained, run_scan,
+    },
     response::RpcOutput,
     rpc::{RawRpcHandler, RpcApiContext, RpcHandler},
     types::{
@@ -719,7 +721,7 @@ async fn fetch_logs(
             limits.check_work(&work)?;
             let hold = LogQueryHold::new(limits.reserve(&work)?);
             // Before the bloom check, as geth and reth do.
-            ensure_history_retained(&storage, block_header.number).await?;
+            ensure_logs_retained(&storage, block_header.number).await?;
             // Derived once the query is accepted: the address and topic blooms make the
             // header-bloom check a cheap bit-subset test.
             let scan_filter = Arc::new(LogScanFilter::new(&address_filter, &filter.topics));
@@ -779,7 +781,7 @@ async fn fetch_logs(
             let hold = LogQueryHold::new(limits.reserve(&work)?);
             // Before the scan, so the answer does not depend on the blooms, as in reth.
             // Genesis does not count: every database keeps it whole.
-            ensure_history_retained(&storage, from.max(1).min(to)).await?;
+            ensure_logs_retained(&storage, from.max(1).min(to)).await?;
             // Derived once the query is accepted: the address and topic blooms make each
             // block's header-bloom check a cheap bit-subset test.
             let scan_filter = Arc::new(LogScanFilter::new(&address_filter, &filter.topics));

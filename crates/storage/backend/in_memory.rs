@@ -2,6 +2,8 @@ use crate::api::{
     PrefixResult, StorageBackend, StorageLockedView, StorageReadView, StorageWriteBatch,
 };
 use crate::error::StoreError;
+use crate::history_router::{MountedHistory, MountedHistoryHandle};
+use arc_swap::ArcSwapOption;
 use rustc_hash::FxHashMap;
 use std::collections::BTreeMap;
 use std::ops::Bound;
@@ -18,12 +20,14 @@ pub struct InMemoryBackend {
     // map of tables and of each table: if read snapshots are still alive, a write clones the
     // tables it changes, and shares the others with them.
     inner: Arc<RwLock<Arc<Database>>>,
+    mounted_history: Arc<ArcSwapOption<MountedHistoryHandle>>,
 }
 
 impl InMemoryBackend {
     pub fn open() -> Result<Self, StoreError> {
         Ok(Self {
             inner: Arc::new(RwLock::new(Arc::new(Database::default()))),
+            mounted_history: Arc::new(ArcSwapOption::empty()),
         })
     }
 }
@@ -51,7 +55,24 @@ impl StorageBackend for InMemoryBackend {
             .read()
             .map_err(|_| StoreError::Custom("Failed to acquire read lock".to_string()))?
             .clone();
-        Ok(Arc::new(InMemoryReadTx { snapshot }))
+        let mounted_history = self.mounted_history.load_full().map(|h| Arc::clone(&h.0));
+        Ok(Arc::new(InMemoryReadTx {
+            snapshot,
+            mounted_history,
+        }))
+    }
+
+    fn mounted_history(&self) -> Option<Arc<dyn MountedHistory>> {
+        self.mounted_history.load_full().map(|h| Arc::clone(&h.0))
+    }
+
+    fn set_mounted_history(
+        &self,
+        mounted: Option<Arc<dyn MountedHistory>>,
+    ) -> Result<(), StoreError> {
+        self.mounted_history
+            .store(mounted.map(|m| Arc::new(MountedHistoryHandle(m))));
+        Ok(())
     }
 
     fn begin_write(&self) -> Result<Box<dyn StorageWriteBatch + 'static>, StoreError> {
@@ -97,11 +118,16 @@ impl StorageLockedView for InMemoryLocked {
 
 pub struct InMemoryReadTx {
     snapshot: Arc<Database>,
+    mounted_history: Option<Arc<dyn MountedHistory>>,
 }
 
 impl StorageReadView for InMemoryReadTx {
     fn is_pinned_snapshot(&self) -> bool {
         true
+    }
+
+    fn mounted_history(&self) -> Option<Arc<dyn MountedHistory>> {
+        self.mounted_history.clone()
     }
 
     fn get(&self, table: &str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {

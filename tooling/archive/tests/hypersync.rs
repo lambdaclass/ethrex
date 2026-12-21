@@ -933,8 +933,12 @@ fn hypersync_pillar4_reverse_time_qos_scheduler_and_byzantine_mirror_pool() {
     let manifest = SnapshotManifest {
         schema_version: 1,
         network: "mainnet".into(),
+        chain_id: Some(1),
+        genesis_hash: None,
         updated_at: Some("2026-12-21T00:00:00Z".into()),
         forks,
+        chain_history_segments: vec![],
+        tx_locator: None,
         bootstraps: vec![SnapshotBootstrapEntry {
             key: "bootstraps/bootstrap-mainnet-00000000-26675588.tar.zst".into(),
             sha256: "00".repeat(32),

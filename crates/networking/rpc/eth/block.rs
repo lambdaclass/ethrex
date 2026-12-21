@@ -577,38 +577,72 @@ impl TypedRpcHandler for GetBlobBaseFee {
 }
 
 /// `4444` for a block below the earliest one whose body and receipts are kept.
+/// Returns `4444` (`PrunedHistoryUnavailable`) when `number` lies below the node's retained
+/// block-body floor. Genesis (`0`) is always retained.
 pub(crate) async fn ensure_history_retained(
     storage: &Store,
     number: BlockNumber,
 ) -> Result<(), RpcErr> {
-    ensure_retained(storage, number, false).await
-}
-
-/// Also `4444` at the earliest block: a snap pivot is stored without its receipts.
-pub(crate) async fn ensure_receipts_retained(
-    storage: &Store,
-    number: BlockNumber,
-) -> Result<(), RpcErr> {
-    ensure_retained(storage, number, true).await
-}
-
-async fn ensure_retained(
-    storage: &Store,
-    number: BlockNumber,
-    including_earliest: bool,
-) -> Result<(), RpcErr> {
-    // Never stored above the head, and every database keeps the genesis block whole.
     if number == 0 || number > storage.get_latest_block_number()? {
         return Ok(());
     }
     let earliest = storage.get_earliest_block_number().await?;
+    let body_floor = earliest.max(storage.get_body_floor().await?.unwrap_or(earliest));
+    if number < body_floor {
+        return Err(pruned_history(number, body_floor));
+    }
+    Ok(())
+}
+
+/// Returns `4444` (`PrunedHistoryUnavailable`) when `number` lies below the node's retained
+/// receipts/logs floor. When an explicit persisted `receipt_floor` is recorded, blocks from
+/// `receipt_floor` upward (inclusive) are permitted; otherwise falls back to the legacy
+/// snap-pivot check (`number <= earliest`). Genesis (`0`) is always retained.
+pub(crate) async fn ensure_receipts_retained(
+    storage: &Store,
+    number: BlockNumber,
+) -> Result<(), RpcErr> {
+    if number == 0 || number > storage.get_latest_block_number()? {
+        return Ok(());
+    }
+    let earliest = storage.get_earliest_block_number().await?;
+    if let Some(receipt_floor) = storage.get_receipt_floor().await? {
+        let floor = earliest.max(receipt_floor);
+        if number < floor {
+            return Err(RpcErr::PrunedHistoryUnavailable(format!(
+                "receipts of block {number} are unavailable, receipts are available from block {floor}"
+            )));
+        }
+        return Ok(());
+    }
     if number < earliest {
         return Err(pruned_history(number, earliest));
     }
-    if including_earliest && number == earliest {
+    if number == earliest {
         return Err(RpcErr::PrunedHistoryUnavailable(format!(
             "receipts of block {number} are unavailable, receipts are available from block {}",
             number + 1
+        )));
+    }
+    Ok(())
+}
+
+/// Returns `4444` (`PrunedHistoryUnavailable`) when `number` lies below an explicitly persisted
+/// `receipt_floor` (or below `earliest` / `body_floor`). Used before header-bloom filtering in
+/// `eth_getLogs` so queries crossing an explicit receipt floor never return partial empty logs.
+pub(crate) async fn ensure_logs_retained(
+    storage: &Store,
+    number: BlockNumber,
+) -> Result<(), RpcErr> {
+    ensure_history_retained(storage, number).await?;
+    if number == 0 || number > storage.get_latest_block_number()? {
+        return Ok(());
+    }
+    if let Some(receipt_floor) = storage.get_receipt_floor().await?
+        && number < receipt_floor
+    {
+        return Err(RpcErr::PrunedHistoryUnavailable(format!(
+            "logs of block {number} are unavailable, receipts are available from block {receipt_floor}"
         )));
     }
     Ok(())

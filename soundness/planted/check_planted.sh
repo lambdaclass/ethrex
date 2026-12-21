@@ -4,7 +4,7 @@ set -euo pipefail
 # Planted-bug mutation gate ("tests that test the tests").
 #
 # Runs 9 passing controls in an isolated temporary workspace first (verifying exact
-# executed test names, counts, and anchored TLC state counts!), then injects 37
+# executed test names, counts, and anchored TLC state counts!), then injects 43
 # controlled regressions inside fresh isolated temporary copies (NEVER modifying
 # the real working tree, symlinking `.git`, or touching an inherited caller
 # `CARGO_TARGET_DIR` root) and asserts that every mutant is KILLED by the exact
@@ -28,7 +28,7 @@ set -euo pipefail
 #     Control 9: guest_stateless_and_consensus_math arithmetic oracle + witness attacks +
 #                blob base fee past 256 bits (exact 3 named tests passed)
 #
-#   Mutants (37 total: 34 Rust + 3 TLC):
+#   Mutants (43 total: 40 Rust + 3 TLC):
 #     Mutant 1a (drift_guard ordering): Swap `set_latest_valid_ancestor` /
 #         `add_bad_block` inside `classify_execution`'s `InvalidBlock` arm.
 #     Mutant 1b (drift_guard control-flow): Wrap `pending_trie_roots.clear` inside
@@ -1508,6 +1508,192 @@ assert_cargo_killed \
         -- --exact hypersync_pillar3b_compact_tx_locator_and_72bit_collision_defense
 
 # ---------------------------------------------------------------------------
+# Mutant 5g: Skip frame SHA-256 check in HistoryFileReader (crates/storage/history_file.rs)
+# ---------------------------------------------------------------------------
+M5G="$TMP_ROOT/m5g"
+setup_isolated_repo "$M5G"
+rm -rf \
+    "$PLANTED_TARGET_DIR/debug/.fingerprint/ethrex-storage-"* \
+    "$PLANTED_TARGET_DIR/debug/build/ethrex-storage"* \
+    "$PLANTED_TARGET_DIR/debug/deps/libethrex_storage"*
+materialize_crate_file "$M5G" "storage/history_file.rs"
+
+python3 - "$M5G/crates/storage/history_file.rs" <<'PY'
+import sys
+p = sys.argv[1]
+src = open(p).read()
+old = """        if actual_sha.as_slice() != entry.frame_sha256 {"""
+new = """        if false { // planted bug: skip HistoryFileV1 compressed frame SHA-256 verification"""
+assert src.count(old) == 1, f"expected unique frame_sha256 check in history_file.rs, found {src.count(old)}"
+open(p, "w").write(src.replace(old, new, 1))
+PY
+
+touch "$PLANTED_TARGET_DIR/.mutated-ethrex-storage"
+assert_cargo_killed \
+    "Mutant 5g (Missing frame SHA-256 check in HistoryFileReader)" \
+    "history_file::tests::history_file_v1_rejects_bitflip_and_truncation_fail_closed" \
+    "assertion" \
+    "" \
+    cargo test --locked --manifest-path "$M5G/Cargo.toml" \
+        -p ethrex-storage --lib \
+        -- --exact history_file::tests::history_file_v1_rejects_bitflip_and_truncation_fail_closed
+
+# ---------------------------------------------------------------------------
+# Mutant 5h: Skip page CRC32 check in CompactTxLocatorV2 (crates/storage/tx_locator_v2.rs)
+# ---------------------------------------------------------------------------
+M5H="$TMP_ROOT/m5h"
+setup_isolated_repo "$M5H"
+rm -rf \
+    "$PLANTED_TARGET_DIR/debug/.fingerprint/ethrex-storage-"* \
+    "$PLANTED_TARGET_DIR/debug/build/ethrex-storage"* \
+    "$PLANTED_TARGET_DIR/debug/deps/libethrex_storage"*
+materialize_crate_file "$M5H" "storage/tx_locator_v2.rs"
+
+python3 - "$M5H/crates/storage/tx_locator_v2.rs" <<'PY'
+import sys
+p = sys.argv[1]
+src = open(p).read()
+old = """    if actual_crc != fence.page_crc32 {"""
+new = """    if false { // planted bug: skip 16 KiB page CRC32 verification on pread lookup"""
+assert src.count(old) == 1, f"expected unique page_crc32 check in tx_locator_v2.rs, found {src.count(old)}"
+open(p, "w").write(src.replace(old, new, 1))
+PY
+
+touch "$PLANTED_TARGET_DIR/.mutated-ethrex-storage"
+assert_cargo_killed \
+    "Mutant 5h (Missing 16 KiB page CRC32 check in CompactTxLocatorV2)" \
+    "tx_locator_v2::tests::locator_v2_rejects_missing_block_and_page_bitflip_fail_closed" \
+    "assertion" \
+    "" \
+    cargo test --locked --manifest-path "$M5H/Cargo.toml" \
+        -p ethrex-storage --lib \
+        -- --exact tx_locator_v2::tests::locator_v2_rejects_missing_block_and_page_bitflip_fail_closed
+
+# ---------------------------------------------------------------------------
+# Mutant 5i: Drop parent_hash seam check in HistorySegmentRouter (history_router.rs)
+# ---------------------------------------------------------------------------
+M5I="$TMP_ROOT/m5i"
+setup_isolated_repo "$M5I"
+rm -rf \
+    "$PLANTED_TARGET_DIR/debug/.fingerprint/ethrex-storage-"* \
+    "$PLANTED_TARGET_DIR/debug/build/ethrex-storage"* \
+    "$PLANTED_TARGET_DIR/debug/deps/libethrex_storage"*
+materialize_crate_file "$M5I" "storage/history_router.rs"
+
+python3 - "$M5I/crates/storage/history_router.rs" <<'PY'
+import sys
+p = sys.argv[1]
+src = open(p).read()
+old = """            if seg.parent_hash != prev.last_hash {"""
+new = """            if false { // planted bug: allow disjoint history segment seam with mismatched parent_hash"""
+assert src.count(old) == 1, f"expected unique parent_hash seam check in history_router.rs, found {src.count(old)}"
+open(p, "w").write(src.replace(old, new, 1))
+PY
+
+touch "$PLANTED_TARGET_DIR/.mutated-ethrex-storage"
+assert_cargo_killed \
+    "Mutant 5i (Missing parent_hash seam check in HistorySegmentRouter)" \
+    "history_router::tests::router_rejects_swapped_or_gapped_segments_fail_closed" \
+    "assertion" \
+    "" \
+    cargo test --locked --manifest-path "$M5I/Cargo.toml" \
+        -p ethrex-storage --lib \
+        -- --exact history_router::tests::router_rejects_swapped_or_gapped_segments_fail_closed
+
+# ---------------------------------------------------------------------------
+# Mutant 5j: Drop genesis #0 protection during O(1) history pruning (history_router.rs)
+# ---------------------------------------------------------------------------
+M5J="$TMP_ROOT/m5j"
+setup_isolated_repo "$M5J"
+rm -rf \
+    "$PLANTED_TARGET_DIR/debug/.fingerprint/ethrex-storage-"* \
+    "$PLANTED_TARGET_DIR/debug/build/ethrex-storage"* \
+    "$PLANTED_TARGET_DIR/debug/deps/libethrex_storage"*
+materialize_crate_file "$M5J" "storage/history_router.rs"
+
+python3 - "$M5J/crates/storage/history_router.rs" <<'PY'
+import sys
+p = sys.argv[1]
+src = open(p).read()
+old = """        if seg.first_block >= LOWEST_PRUNABLE_BLOCK && seg.last_block < effective_barrier {"""
+new = """        if seg.last_block < effective_barrier { // planted bug: allow pruning genesis segment #0"""
+assert src.count(old) == 1, f"expected unique LOWEST_PRUNABLE_BLOCK guard in history_router.rs, found {src.count(old)}"
+open(p, "w").write(src.replace(old, new, 1))
+PY
+
+touch "$PLANTED_TARGET_DIR/.mutated-ethrex-storage"
+assert_cargo_killed \
+    "Mutant 5j (Missing genesis #0 preservation guard in prune_mounted_segments_below)" \
+    "history_router::tests::router_mounts_disjoint_segments_and_prunes_with_o1_unlink_preserving_genesis" \
+    "assertion" \
+    "" \
+    cargo test --locked --manifest-path "$M5J/Cargo.toml" \
+        -p ethrex-storage --lib \
+        -- --exact history_router::tests::router_mounts_disjoint_segments_and_prunes_with_o1_unlink_preserving_genesis
+
+# ---------------------------------------------------------------------------
+# Mutant 5k: Skip receipts_root verification in verify_block_and_receipts (erae.rs)
+# ---------------------------------------------------------------------------
+M5K="$TMP_ROOT/m5k"
+setup_isolated_repo "$M5K"
+rm -rf \
+    "$PLANTED_TARGET_DIR/debug/.fingerprint/ethrex-archive-"* \
+    "$PLANTED_TARGET_DIR/debug/build/ethrex-archive"* \
+    "$PLANTED_TARGET_DIR/debug/deps/libethrex_archive"*
+materialize_repo_file "$M5K" "tooling" "archive/src/erae.rs"
+
+python3 - "$M5K/tooling/archive/src/erae.rs" <<'PY'
+import sys
+p = sys.argv[1]
+src = open(p).read()
+old = """    if receipts_root != header.receipts_root {"""
+new = """    if false { // planted bug: skip consensus receipts_root commitment verification"""
+assert src.count(old) == 1, f"expected unique receipts_root check in erae.rs, found {src.count(old)}"
+open(p, "w").write(src.replace(old, new, 1))
+PY
+
+touch "$PLANTED_TARGET_DIR/.mutated-ethrex-archive"
+assert_cargo_killed \
+    "Mutant 5k (Missing receipts_root verification in verify_block_and_receipts)" \
+    "erae::tests::verify_block_and_receipts_rejects_corrupted_tx_receipt_ommer_and_withdrawals" \
+    "assertion" \
+    "" \
+    cargo test --locked --manifest-path "$M5K/Cargo.toml" \
+        -p ethrex-archive --lib \
+        -- --exact erae::tests::verify_block_and_receipts_rejects_corrupted_tx_receipt_ommer_and_withdrawals
+
+# ---------------------------------------------------------------------------
+# Mutant 5l: Drop --below-cl-window opt-in guard in resolve_prune_barrier (history_sync.rs)
+# ---------------------------------------------------------------------------
+M5L="$TMP_ROOT/m5l"
+setup_isolated_repo "$M5L"
+rm -rf \
+    "$PLANTED_TARGET_DIR/debug/.fingerprint/ethrex-archive-"* \
+    "$PLANTED_TARGET_DIR/debug/build/ethrex-archive"* \
+    "$PLANTED_TARGET_DIR/debug/deps/libethrex_archive"*
+materialize_repo_file "$M5L" "tooling" "archive/src/history_sync.rs"
+
+python3 - "$M5L/tooling/archive/src/history_sync.rs" <<'PY'
+import sys
+p = sys.argv[1]
+src = open(p).read()
+old = """    if !allow_below_cl_window && profile.is_below_cl_window(head, chain_config, manifest_forks)? {"""
+new = """    if false { // planted bug: silently allow pruning below cl-window without opt-in"""
+assert src.count(old) == 1, f"expected unique below-cl-window guard in history_sync.rs, found {src.count(old)}"
+open(p, "w").write(src.replace(old, new, 1))
+PY
+
+touch "$PLANTED_TARGET_DIR/.mutated-ethrex-archive"
+assert_cargo_killed \
+    "Mutant 5l (Missing --below-cl-window guard in resolve_prune_barrier)" \
+    "history_sync::tests::retention_profile_parsing_and_cl_window_barrier_parity" \
+    "assertion" \
+    "" \
+    cargo test --locked --manifest-path "$M5L/Cargo.toml" \
+        -p ethrex-archive --lib \
+        -- --exact history_sync::tests::retention_profile_parsing_and_cl_window_barrier_parity
+
+# ---------------------------------------------------------------------------
 # Mutant 7: System-call Environment without the header slot number (EIP-7843). Only the
 # slot_number field changes; the other fields of the Environment keep their values.
 # ---------------------------------------------------------------------------
@@ -1724,7 +1910,7 @@ assert_cargo_killed \
         -- --exact "$BLOB_BASE_FEE_TEST"
 
 if [[ "$TLC_MUTANTS_RUN" == "1" ]]; then
-    echo "=== ALL 37 PLANTED MUTANTS KILLED (incl. EIP-6110 deposit word bounds, replayed-chain finality, system-call SLOTNUM, gas limit bounds, access list item count, guest witness headers, EIP-7918 reserve price, blob base fee past 256 bits, Snapshot Sync SHA-256 gate, HyperSync witness & tx-locator collision defense, archive 3-DB ordering, packed-history prefix isolation, RLPx pruned stop, closure control-flow, precedence, epoch/saturation fills, split overlays, recovery head + watermark rewrite, real upstream bugs, TLC safety & isolated fairness)! Working tree untouched. ==="
+    echo "=== ALL 43 PLANTED MUTANTS KILLED (incl. EIP-6110 deposit word bounds, replayed-chain finality, system-call SLOTNUM, gas limit bounds, access list item count, guest witness headers, EIP-7918 reserve price, blob base fee past 256 bits, Chain History HistoryFileV1/TxLocatorV2/Router/Genesis/ReceiptsRoot/CL-Window, Snapshot Sync SHA-256 gate, HyperSync witness & tx-locator collision defense, archive 3-DB ordering, packed-history prefix isolation, RLPx pruned stop, closure control-flow, precedence, epoch/saturation fills, split overlays, recovery head + watermark rewrite, real upstream bugs, TLC safety & isolated fairness)! Working tree untouched. ==="
 else
-    echo "=== 34/34 RUST PLANTED MUTANTS KILLED (3 TLC mutants skipped; set REQUIRE_TLC=1 to require TLC). Working tree untouched. ==="
+    echo "=== 40/40 RUST PLANTED MUTANTS KILLED (3 TLC mutants skipped; set REQUIRE_TLC=1 to require TLC). Working tree untouched. ==="
 fi

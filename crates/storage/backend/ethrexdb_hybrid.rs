@@ -9208,6 +9208,11 @@ impl StorageReadView for EthrexDbHybridReadView {
     }
 
     #[inline]
+    fn mounted_history(&self) -> Option<Arc<dyn crate::history_router::MountedHistory>> {
+        self.history_view.mounted_history()
+    }
+
+    #[inline]
     fn state_root(&self) -> Option<ethrex_common::H256> {
         Some(ethrex_common::H256::from(self.state_snap.state_root().0))
     }
@@ -10139,6 +10144,10 @@ impl StorageReadView for HistoryOnlyReadView {
         self.inner.is_pinned_snapshot()
     }
 
+    fn mounted_history(&self) -> Option<Arc<dyn crate::history_router::MountedHistory>> {
+        self.inner.mounted_history()
+    }
+
     fn get(&self, table: &'static str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
         Self::check(table)?;
         self.inner.get(table, key)
@@ -10765,6 +10774,18 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
 
     fn has_read_cache(&self) -> bool {
         true
+    }
+
+    fn mounted_history(&self) -> Option<Arc<dyn crate::history_router::MountedHistory>> {
+        self.history.mounted_history()
+    }
+
+    fn set_mounted_history(
+        &self,
+        mounted: Option<Arc<dyn crate::history_router::MountedHistory>>,
+    ) -> Result<(), StoreError> {
+        self.ensure_writable("set_mounted_history")?;
+        self.history.set_mounted_history(mounted)
     }
 
     fn get_pinned_with(

@@ -35,15 +35,21 @@ impl RpcHandler for CapabilitiesRequest {
         // before the bounds: read after them, it could have been set in between and
         // vouch for bounds read before they were corrected.
         let (blocks, tx, logs, receipts) = if storage.history_bounds_reconciled().await? {
-            // Bodies are stored from `earliest` to the head and never pruned.
+            // Respect explicit persisted body/receipt/tx floors when recorded (e.g. snapshot
+            // bootstraps with unequal body/receipt tails or mounted immutable history segments),
+            // falling back cleanly to `earliest` for legacy databases.
             let earliest = storage.get_earliest_block_number().await?;
-            let tx = earliest.max(storage.get_tx_index_floor().await?.unwrap_or_default());
-            let logs = oldest_block_with_receipts(storage, earliest).await?;
+            let body_floor = earliest.max(storage.get_body_floor().await?.unwrap_or(earliest));
+            let tx = body_floor.max(storage.get_tx_index_floor().await?.unwrap_or_default());
+            let logs = match storage.get_receipt_floor().await? {
+                Some(receipt_floor) => body_floor.max(receipt_floor),
+                None => oldest_block_with_receipts(storage, body_floor).await?,
+            };
             // `eth_getTransactionReceipt` needs the tx index, so this stays at `tx` even
             // where `eth_getBlockReceipts` serves from `logs`.
             let receipts = logs.max(tx);
             (
-                available_from(earliest, head_number),
+                available_from(body_floor, head_number),
                 available_from(tx, head_number),
                 available_from(logs, head_number),
                 available_from(receipts, head_number),

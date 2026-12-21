@@ -76,6 +76,8 @@ mod checkpoint_worker;
 pub mod error;
 #[cfg(any(test, feature = "testing"))]
 pub mod failpoint;
+pub mod history_file;
+pub mod history_router;
 pub mod integrity;
 pub mod journal;
 mod layering;
@@ -87,6 +89,7 @@ pub mod rlp;
 pub mod store;
 pub mod trie;
 pub mod trie_handoff;
+pub mod tx_locator_v2;
 pub mod utils;
 pub mod v6_archive;
 pub mod witness_cache;

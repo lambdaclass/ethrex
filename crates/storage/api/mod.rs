@@ -768,6 +768,19 @@ pub trait StorageBackend: Debug + Send + Sync {
         false
     }
 
+    /// Returns the currently mounted immutable chain-history generation, if any.
+    fn mounted_history(&self) -> Option<Arc<dyn crate::history_router::MountedHistory>> {
+        None
+    }
+
+    /// Atomically installs or clears the mounted immutable chain-history generation.
+    fn set_mounted_history(
+        &self,
+        _mounted: Option<Arc<dyn crate::history_router::MountedHistory>>,
+    ) -> Result<(), StoreError> {
+        Ok(())
+    }
+
     /// Zero-copy point lookup without allocating a `StorageReadView` wrapper or copying the value.
     fn get_pinned_with(
         &self,
@@ -1769,6 +1782,11 @@ pub trait StorageReadView: Send + Sync {
     /// Returns the state root pinned by this read view when known natively by the backend
     /// (e.g. inline-Merkle `ethrexdb` snapshots that do not store legacy `ACCOUNT_TRIE_NODES`).
     fn state_root(&self) -> Option<ethrex_common::H256> {
+        None
+    }
+
+    /// Returns the mounted immutable chain-history generation visible to this read view, if any.
+    fn mounted_history(&self) -> Option<Arc<dyn crate::history_router::MountedHistory>> {
         None
     }
 

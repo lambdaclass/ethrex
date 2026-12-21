@@ -6490,42 +6490,60 @@ impl Store {
         let bodies_cache = self.packed_bodies_cache.clone();
         tokio::task::spawn_blocking(move || {
             let tx = db.begin_history_read()?;
-            let Some(bytes) = tx.get(TRANSACTION_LOCATIONS, transaction_hash.as_bytes())? else {
-                return Ok(false);
-            };
-            let locations = crate::packed_history::decode_tx_locations(&bytes)?;
             let mut block_number_for_hash: Option<Option<BlockNumber>> = None;
-            for loc in locations {
-                match loc.block_hash {
-                    Some(hash) => {
-                        if hash == block_hash {
-                            return Ok(true);
+            let mut resolve_target_num =
+                |tx: &dyn StorageReadView| -> Result<Option<BlockNumber>, StoreError> {
+                    match block_number_for_hash {
+                        Some(n) => Ok(n),
+                        None => {
+                            let n = tx
+                                .get(BLOCK_NUMBERS, &block_hash.encode_to_vec())?
+                                .map(decode_block_number)
+                                .transpose()?;
+                            block_number_for_hash = Some(n);
+                            Ok(n)
                         }
                     }
-                    None => {
-                        let target_num = match block_number_for_hash {
-                            Some(n) => n,
-                            None => {
-                                let n = tx
-                                    .get(BLOCK_NUMBERS, &block_hash.encode_to_vec())?
-                                    .map(decode_block_number)
-                                    .transpose()?;
-                                block_number_for_hash = Some(n);
-                                n
+                };
+            if let Some(bytes) = tx.get(TRANSACTION_LOCATIONS, transaction_hash.as_bytes())? {
+                let locations = crate::packed_history::decode_tx_locations(&bytes)?;
+                for loc in locations {
+                    match loc.block_hash {
+                        Some(hash) => {
+                            if hash == block_hash {
+                                return Ok(true);
                             }
-                        };
-                        if target_num == Some(loc.block_number)
-                            && crate::packed_history::block_holds_transaction_at(
-                                tx.as_ref(),
-                                block_hash,
-                                loc.block_number,
-                                loc.index,
-                                transaction_hash,
-                                Some(&bodies_cache),
-                            )?
-                        {
-                            return Ok(true);
                         }
+                        None => {
+                            if resolve_target_num(tx.as_ref())? == Some(loc.block_number)
+                                && crate::packed_history::block_holds_transaction_at(
+                                    tx.as_ref(),
+                                    block_hash,
+                                    loc.block_number,
+                                    loc.index,
+                                    transaction_hash,
+                                    Some(&bodies_cache),
+                                )?
+                            {
+                                return Ok(true);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(mounted) = tx.mounted_history() {
+                for cand in mounted.transaction_candidates(transaction_hash)? {
+                    if resolve_target_num(tx.as_ref())? == Some(cand.block_number)
+                        && block_holds_transaction_at_fast(
+                            tx.as_ref(),
+                            block_hash,
+                            cand.block_number,
+                            u64::from(cand.tx_index),
+                            transaction_hash,
+                            Some(&bodies_cache),
+                        )?
+                    {
+                        return Ok(true);
                     }
                 }
             }
@@ -8012,7 +8030,7 @@ impl Store {
         Ok(())
     }
 
-    /// Update earliest block number
+    /// Update earliest block number (allows lowering during reverse-time backfill).
     pub async fn update_earliest_block_number(
         &self,
         block_number: BlockNumber,
@@ -8020,6 +8038,143 @@ impl Store {
         let key = chain_data_key(ChainDataIndex::EarliestBlockNumber);
         let value = block_number.to_le_bytes().to_vec();
         self.write_async(CHAIN_DATA, key, value).await
+    }
+
+    /// Explicit alias for [`Self::update_earliest_block_number`] used by reverse-time history
+    /// backfill and snapshot restoration.
+    pub async fn set_earliest_block_number(
+        &self,
+        block_number: BlockNumber,
+    ) -> Result<(), StoreError> {
+        self.update_earliest_block_number(block_number).await
+    }
+
+    /// Monotonically advances `EarliestBlockNumber` upward (for EIP-4444 / `ethrex#6673`
+    /// rolling pruning). Never lowers an already-higher persisted floor.
+    pub async fn advance_earliest_block_number(
+        &self,
+        block_number: BlockNumber,
+    ) -> Result<BlockNumber, StoreError> {
+        let backend = self.backend.clone();
+        tokio::task::spawn_blocking(move || {
+            let current = backend
+                .begin_read()?
+                .get(
+                    CHAIN_DATA,
+                    &chain_data_key(ChainDataIndex::EarliestBlockNumber),
+                )?
+                .map(decode_block_number)
+                .transpose()?
+                .unwrap_or(0);
+            let next = current.max(block_number);
+            if next != current || current == 0 && block_number == 0 {
+                let mut txn = backend.begin_write()?;
+                txn.put(
+                    CHAIN_DATA,
+                    &chain_data_key(ChainDataIndex::EarliestBlockNumber),
+                    &next.to_le_bytes(),
+                )?;
+                txn.commit()?;
+            }
+            Ok(next)
+        })
+        .await
+        .map_err(|e| StoreError::Custom(format!("advance earliest block task panicked: {e}")))?
+    }
+
+    /// Atomically publishes verified history coverage bounds after mounting an immutable
+    /// `HistorySegmentRouter` generation (updating `EarliestBlockNumber`, `BodyFloor`,
+    /// `ReceiptFloor`, `TxIndexFloor`, `VerifiedHistoryThrough`, `ActiveHistoryGeneration`,
+    /// and `HistoryBoundsReconciled` in one write batch).
+    pub async fn publish_mounted_history_bounds(
+        &self,
+        body_floor: BlockNumber,
+        receipt_floor: BlockNumber,
+        tx_index_floor: Option<BlockNumber>,
+        verified_through: BlockNumber,
+        active_generation: u64,
+    ) -> Result<(), StoreError> {
+        let backend = self.backend.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut txn = backend.begin_write()?;
+            txn.put(
+                CHAIN_DATA,
+                &chain_data_key(ChainDataIndex::EarliestBlockNumber),
+                &body_floor.to_le_bytes(),
+            )?;
+            txn.put(
+                CHAIN_DATA,
+                &chain_data_key(ChainDataIndex::BodyFloor),
+                &body_floor.to_le_bytes(),
+            )?;
+            txn.put(
+                CHAIN_DATA,
+                &chain_data_key(ChainDataIndex::ReceiptFloor),
+                &receipt_floor.to_le_bytes(),
+            )?;
+            if let Some(tx_floor) = tx_index_floor {
+                txn.put(
+                    CHAIN_DATA,
+                    &chain_data_key(ChainDataIndex::TxIndexFloor),
+                    &tx_floor.to_le_bytes(),
+                )?;
+            }
+            txn.put(
+                CHAIN_DATA,
+                &chain_data_key(ChainDataIndex::VerifiedHistoryThrough),
+                &verified_through.to_le_bytes(),
+            )?;
+            txn.put(
+                CHAIN_DATA,
+                &chain_data_key(ChainDataIndex::ActiveHistoryGeneration),
+                &active_generation.to_le_bytes(),
+            )?;
+            txn.put(
+                CHAIN_DATA,
+                &chain_data_key(ChainDataIndex::HistoryBoundsReconciled),
+                &1u64.to_le_bytes(),
+            )?;
+            txn.commit()
+        })
+        .await
+        .map_err(|e| StoreError::Custom(format!("mounted history bounds task panicked: {e}")))?
+    }
+
+    /// Returns the currently mounted immutable chain-history router, if any.
+    pub fn mounted_history(&self) -> Option<Arc<dyn crate::history_router::MountedHistory>> {
+        self.backend.mounted_history()
+    }
+
+    /// Atomically installs or clears the mounted immutable chain-history router.
+    pub fn set_mounted_history(
+        &self,
+        mounted: Option<Arc<dyn crate::history_router::MountedHistory>>,
+    ) -> Result<(), StoreError> {
+        self.backend.set_mounted_history(mounted)
+    }
+
+    /// Persisted lowest block with continuous body coverage, if explicitly recorded.
+    pub async fn get_body_floor(&self) -> Result<Option<BlockNumber>, StoreError> {
+        self.read_chain_data_block_number(ChainDataIndex::BodyFloor)
+            .await
+    }
+
+    /// Persisted lowest block with continuous receipt/log coverage, if explicitly recorded.
+    pub async fn get_receipt_floor(&self) -> Result<Option<BlockNumber>, StoreError> {
+        self.read_chain_data_block_number(ChainDataIndex::ReceiptFloor)
+            .await
+    }
+
+    /// Persisted highest block whose mounted chain history has been cryptographically verified.
+    pub async fn get_verified_history_through(&self) -> Result<Option<BlockNumber>, StoreError> {
+        self.read_chain_data_block_number(ChainDataIndex::VerifiedHistoryThrough)
+            .await
+    }
+
+    /// Persisted active generation id under `<datadir>/chain_history/generations/`.
+    pub async fn get_active_history_generation(&self) -> Result<Option<u64>, StoreError> {
+        self.read_chain_data_block_number(ChainDataIndex::ActiveHistoryGeneration)
+            .await
     }
 
     /// Atomically publishes verified history coverage bounds after a completed backfill join:
@@ -16367,7 +16522,8 @@ impl Store {
         self.write(BLOCK_ACCESS_LISTS, block_hash.as_bytes().to_vec(), encoded)
     }
 
-    /// Returns the block access list for a given block hash, if stored.
+    /// Returns the block access list for a given block hash, if stored (checking mutable
+    /// `BLOCK_ACCESS_LISTS` first, then mounted immutable history).
     pub fn get_block_access_list(
         &self,
         block_hash: BlockHash,
@@ -16379,7 +16535,21 @@ impl Store {
                     .map_err(|e| StoreError::Custom(format!("Failed to decode BAL: {e}")))?;
                 Ok(Some(bal))
             }
-            None => Ok(None),
+            None => {
+                let read = self.backend.begin_history_read()?;
+                if let Some(mounted) = read.mounted_history()
+                    && let Some(number) = read
+                        .get(BLOCK_NUMBERS, &block_hash.encode_to_vec())?
+                        .map(decode_block_number)
+                        .transpose()?
+                    && let Some(value) = mounted.block_access_list(number, block_hash)?
+                {
+                    let bal = BlockAccessList::decode(&value)
+                        .map_err(|e| StoreError::Custom(format!("Failed to decode BAL: {e}")))?;
+                    return Ok(Some(bal));
+                }
+                Ok(None)
+            }
         }
     }
 
@@ -16396,9 +16566,24 @@ impl Store {
             block_hash.as_bytes(),
             &mut |bytes| decoded = Some(BlockAccessList::decode(bytes)),
         )?;
-        decoded
-            .transpose()
-            .map_err(|e| StoreError::Custom(format!("Failed to decode BAL: {e}")))
+        if let Some(res) = decoded {
+            return res
+                .map(Some)
+                .map_err(|e| StoreError::Custom(format!("Failed to decode BAL: {e}")));
+        }
+        let read = self.backend.begin_history_read()?;
+        if let Some(mounted) = read.mounted_history()
+            && let Some(number) = read
+                .get(BLOCK_NUMBERS, &block_hash.encode_to_vec())?
+                .map(decode_block_number)
+                .transpose()?
+            && let Some(value) = mounted.block_access_list(number, block_hash)?
+        {
+            let bal = BlockAccessList::decode(&value)
+                .map_err(|e| StoreError::Custom(format!("Failed to decode BAL: {e}")))?;
+            return Ok(Some(bal));
+        }
+        Ok(None)
     }
 
     /// Fetches block access lists for a slice of block hashes, preserving order.
@@ -32304,7 +32489,30 @@ fn read_canonical_block_hash(
     Ok(hash)
 }
 
-/// The first of `buffered_locations`, followed by the ones the transaction index holds for
+/// Verifies that the canonical block body at `(number, block_hash)` contains `transaction_hash`
+/// at `index` by decoding ONLY the single target transaction via [`decode_body_transaction`].
+fn block_holds_transaction_at_fast(
+    read: &dyn StorageReadView,
+    block_hash: BlockHash,
+    number: BlockNumber,
+    index: Index,
+    transaction_hash: H256,
+    bodies_cache: Option<&crate::packed_history::PackedChunkCache>,
+) -> Result<bool, StoreError> {
+    let Ok(idx) = usize::try_from(index) else {
+        return Ok(false);
+    };
+    let Some(bytes) =
+        crate::packed_history::read_block_body_bytes(read, block_hash, Some(number), bodies_cache)?
+    else {
+        return Ok(false);
+    };
+    Ok(decode_body_transaction(&bytes, idx)?
+        .is_some_and(|tx| tx.hash(&NativeCrypto) == transaction_hash))
+}
+
+/// The first of `buffered_locations`, followed by the ones the transaction index (mutable
+/// `TRANSACTION_LOCATIONS`, then mounted immutable `CompactTxLocatorV2`) holds for
 /// `transaction_hash`, whose block is the canonical one at its height.
 fn canonical_transaction_location(
     backend: &dyn StorageBackend,
@@ -32344,7 +32552,7 @@ fn canonical_transaction_location(
                     }
                 }
                 None => {
-                    if crate::packed_history::block_holds_transaction_at(
+                    if block_holds_transaction_at_fast(
                         tx.as_ref(),
                         canonical_hash,
                         loc.block_number,
@@ -32355,6 +32563,31 @@ fn canonical_transaction_location(
                         return Ok(Some((loc.block_number, canonical_hash, loc.index)));
                     }
                 }
+            }
+        }
+    }
+    if let Some(mounted) = tx.mounted_history() {
+        for cand in mounted.transaction_candidates(transaction_hash)? {
+            let Some(canonical_hash) = tx
+                .get(
+                    CANONICAL_BLOCK_HASHES,
+                    cand.block_number.to_le_bytes().as_slice(),
+                )?
+                .map(|bytes| H256::decode(bytes.as_slice()))
+                .transpose()?
+            else {
+                continue;
+            };
+            let idx = u64::from(cand.tx_index);
+            if block_holds_transaction_at_fast(
+                tx.as_ref(),
+                canonical_hash,
+                cand.block_number,
+                idx,
+                transaction_hash,
+                bodies_cache,
+            )? {
+                return Ok(Some((cand.block_number, canonical_hash, idx)));
             }
         }
     }

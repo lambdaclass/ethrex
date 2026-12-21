@@ -506,8 +506,24 @@ pub(crate) fn read_replay_row(
     read.get(FULLSYNC_REPLAY, &replay_key(number, block_hash))
 }
 
-/// The encoded body of block `block_hash`, checking `BODIES_V2`, then `BODIES`, then
-/// `FULLSYNC_REPLAY`.
+/// Resolves the block height for `block_hash` using `number_hint` when given, or
+/// `BLOCK_NUMBERS` otherwise.
+fn resolve_block_number_for_history(
+    read: &dyn StorageReadView,
+    block_hash: BlockHash,
+    number_hint: Option<BlockNumber>,
+) -> Result<Option<BlockNumber>, StoreError> {
+    match number_hint {
+        Some(number) => Ok(Some(number)),
+        None => read
+            .get(BLOCK_NUMBERS, &block_hash.encode_to_vec())?
+            .map(decode_block_number)
+            .transpose(),
+    }
+}
+
+/// The encoded body of block `block_hash`, checking mutable `BODIES_V2` and `BODIES`, then
+/// mounted immutable `HistorySegmentRouter`, then `FULLSYNC_REPLAY`.
 pub(crate) fn read_block_body_bytes(
     read: &dyn StorageReadView,
     block_hash: BlockHash,
@@ -520,14 +536,20 @@ pub(crate) fn read_block_body_bytes(
     if let Some(body) = read.get(BODIES, &block_hash.encode_to_vec())? {
         return Ok(Some(body));
     }
+    if let Some(mounted) = read.mounted_history()
+        && let Some(number) = resolve_block_number_for_history(read, block_hash, number_hint)?
+        && let Some(body) = mounted.body(number, block_hash)?
+    {
+        return Ok(Some(body));
+    }
     let Some(row) = read_replay_row(read, block_hash, number_hint)? else {
         return Ok(None);
     };
     Ok(Some(decode_replay_row(&row)?.0.to_vec()))
 }
 
-/// Whether the body of block `block_hash` exists on disk in `BODIES_V2`, `BODIES`, or
-/// `FULLSYNC_REPLAY`.
+/// Whether the body of block `block_hash` exists on disk in `BODIES_V2`, `BODIES`, mounted
+/// immutable history, or `FULLSYNC_REPLAY`.
 pub(crate) fn has_block_body_on_disk(
     read: &dyn StorageReadView,
     block_hash: BlockHash,
@@ -538,6 +560,12 @@ pub(crate) fn has_block_body_on_disk(
         return Ok(true);
     }
     if read.get_pinned_with(BODIES, &block_hash.encode_to_vec(), &mut |_| {})? {
+        return Ok(true);
+    }
+    if let Some(mounted) = read.mounted_history()
+        && let Some(number) = resolve_block_number_for_history(read, block_hash, number_hint)?
+        && mounted.body(number, block_hash)?.is_some()
+    {
         return Ok(true);
     }
     Ok(read_replay_row(read, block_hash, number_hint)?.is_some())
@@ -596,6 +624,15 @@ pub(crate) fn read_receipt_at(
             None => Ok(None),
         };
     }
+    if let Some(mounted) = read.mounted_history()
+        && let Some(number) = resolve_block_number_for_history(read, block_hash, number_hint)?
+        && let Some(packed) = mounted.receipts(number, block_hash)?
+    {
+        if packed.is_empty() {
+            return Ok(None);
+        }
+        return decode_receipt_at(&packed, position);
+    }
     match read_replay_receipts(read, block_hash, number_hint)? {
         Some(packed) if !packed.is_empty() => decode_receipt_at(&packed, position),
         _ => Ok(None),
@@ -603,7 +640,8 @@ pub(crate) fn read_receipt_at(
 }
 
 /// All receipts of `block_hash` starting at `start_index`, checking `RECEIPTS_V4`,
-/// `RECEIPTS_V3`, `RECEIPTS_V2`, and `FULLSYNC_REPLAY` in that exact precedence order.
+/// `RECEIPTS_V3`, `RECEIPTS_V2`, mounted immutable history, and `FULLSYNC_REPLAY` in that
+/// exact precedence order.
 pub(crate) fn read_block_receipts_from_disk(
     read: &dyn StorageReadView,
     block_hash: BlockHash,
@@ -625,8 +663,17 @@ pub(crate) fn read_block_receipts_from_disk(
         return Ok(Some(decode_block_receipts_from(&packed, start, max_count)?));
     }
     if has_legacy_receipts_v2(read, block_hash)? {
-        // Authoritative legacy/sparse per-receipt RECEIPTS_V2 rows take precedence over replay.
+        // Authoritative legacy/sparse per-receipt RECEIPTS_V2 rows take precedence over mounted/replay.
         return Ok(None);
+    }
+    if let Some(mounted) = read.mounted_history()
+        && let Some(number) = resolve_block_number_for_history(read, block_hash, number_hint)?
+        && let Some(packed) = mounted.receipts(number, block_hash)?
+    {
+        if packed.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        return Ok(Some(decode_block_receipts_from(&packed, start, max_count)?));
     }
     if let Some(packed) = read_replay_receipts(read, block_hash, number_hint)? {
         if packed.is_empty() {
@@ -638,11 +685,13 @@ pub(crate) fn read_block_receipts_from_disk(
 }
 
 /// Lazily visits receipts of `block_hash` starting at `start_index` from packed tables
-/// (`RECEIPTS_V4`, `RECEIPTS_V3`, `FULLSYNC_REPLAY`), decoding each receipt only right before
-/// invoking `visit` and stopping immediately on `ControlFlow::Break(())`.
+/// (`RECEIPTS_V4`, `RECEIPTS_V3`, mounted immutable history, `FULLSYNC_REPLAY`), decoding each
+/// receipt only right before invoking `visit` and stopping immediately on
+/// `ControlFlow::Break(())`.
 ///
-/// Returns `Ok(true)` if the block's receipts were served from a packed table, or `Ok(false)`
-/// when the caller should fall back to legacy per-receipt `RECEIPTS_V2` rows.
+/// Returns `Ok(true)` if the block's receipts were served from a packed table or mounted
+/// history, or `Ok(false)` when the caller should fall back to legacy per-receipt `RECEIPTS_V2`
+/// rows.
 pub(crate) fn visit_packed_receipts_from_disk<F>(
     read: &dyn StorageReadView,
     block_hash: BlockHash,
@@ -662,6 +711,11 @@ where
         (p, false)
     } else if has_legacy_receipts_v2(read, block_hash)? {
         return Ok(false);
+    } else if let Some(mounted) = read.mounted_history()
+        && let Some(number) = resolve_block_number_for_history(read, block_hash, number_hint)?
+        && let Some(p) = mounted.receipts(number, block_hash)?
+    {
+        (p, true)
     } else if let Some(p) = read_replay_receipts(read, block_hash, number_hint)? {
         (p, true)
     } else {

@@ -30,18 +30,23 @@ use std::{
 
 use ethrex_common::{
     H256,
-    types::{Block, BlockBody, BlockHeader, BlockNumber, validate_block_body},
+    types::{
+        Block, BlockBody, BlockHeader, BlockNumber, Receipt, ReceiptWithBloom,
+        compute_receipts_root_and_logs_bloom, validate_block_body,
+    },
 };
-use ethrex_crypto::NativeCrypto;
-use ethrex_rlp::decode::RLPDecode;
+use ethrex_crypto::{Crypto, NativeCrypto};
+use ethrex_rlp::{decode::RLPDecode, encode::RLPEncode};
 use ethrex_storage::error::StoreError;
 
 use crate::{
     block_source::BlockSource,
-    era1::{BLOCKS_PER_FILE, COMPRESSED_BODY, COMPRESSED_HEADER, VERSION},
+    era1::{BLOCKS_PER_FILE, COMPRESSED_BODY, COMPRESSED_HEADER, COMPRESSED_RECEIPTS, VERSION},
 };
 
-/// Record type of the multi-component block index closing an `.erae` file.
+/// Record type of compressed slim receipts (`eth/69` `Receipt` list without blooms) in `.erae`/`.ere`.
+pub const COMPRESSED_SLIM_RECEIPTS: u16 = 0x000a;
+/// Record type of the multi-component block index closing an `.erae` / `.ere` file.
 pub const COMPONENT_INDEX: u16 = 0x3267;
 /// Size of an e2store record header (`kind: u16, length: u32, reserved: u16`).
 const RECORD_HEADER_SIZE: u64 = 8;
@@ -62,7 +67,9 @@ pub struct EraEFileName {
 
 impl EraEFileName {
     pub fn parse(name: &str) -> Option<Self> {
-        let stem = name.strip_suffix(".erae")?;
+        let stem = name
+            .strip_suffix(".erae")
+            .or_else(|| name.strip_suffix(".ere"))?;
         let mut parts = stem.rsplitn(3, '-');
         let short_id = parts.next()?;
         let epoch_str = parts.next()?;
@@ -172,7 +179,223 @@ fn decompress_snappy(data: &[u8], what: &str) -> Result<Vec<u8>, StoreError> {
     Ok(out)
 }
 
-/// An opened, index-validated `.erae` file with O(1) block lookup.
+/// Verifies a block's body and receipts against its canonical header commitments.
+///
+/// Enforces fail-closed:
+/// - `transactions_root`, `withdrawals_root` (`validate_block_body`)
+/// - `ommers_hash == keccak256(RLP(ommers))`
+/// - `receipts.len() == body.transactions.len()`
+/// - per-index transaction/receipt `tx_type` agreement
+/// - monotonic `cumulative_gas_used` (bounded by `header.gas_used`)
+/// - consensus `receipts_root == header.receipts_root` (preserving pre-Byzantium EIP-658
+///   `post_state_root` and EIP-2718 typed receipt envelopes)
+/// - aggregate `logs_bloom == header.logs_bloom`
+pub fn verify_block_and_receipts(
+    header: &BlockHeader,
+    body: &BlockBody,
+    receipts: &[Receipt],
+) -> Result<(), StoreError> {
+    let invalid = |reason: String| {
+        StoreError::Custom(format!(
+            "block {} failed cryptographic history check: {reason}",
+            header.number
+        ))
+    };
+    validate_block_body(header, body, &NativeCrypto)
+        .map_err(|e| invalid(format!("body commitment mismatch: {e}")))?;
+    let ommers_hash = H256(NativeCrypto.keccak256(&body.ommers.encode_to_vec()));
+    if ommers_hash != header.ommers_hash {
+        return Err(invalid(format!(
+            "ommers_hash {ommers_hash:#x} != header {:#x}",
+            header.ommers_hash
+        )));
+    }
+    if receipts.len() != body.transactions.len() {
+        return Err(invalid(format!(
+            "receipt count {} != transaction count {}",
+            receipts.len(),
+            body.transactions.len()
+        )));
+    }
+    let mut prev_cum_gas = 0u64;
+    for (idx, (tx, receipt)) in body.transactions.iter().zip(receipts.iter()).enumerate() {
+        if tx.tx_type() != receipt.tx_type {
+            return Err(invalid(format!(
+                "tx {idx} type {:?} != receipt type {:?}",
+                tx.tx_type(),
+                receipt.tx_type
+            )));
+        }
+        if receipt.cumulative_gas_used < prev_cum_gas {
+            return Err(invalid(format!(
+                "receipt {idx} cumulative_gas_used {} < previous {prev_cum_gas}",
+                receipt.cumulative_gas_used
+            )));
+        }
+        prev_cum_gas = receipt.cumulative_gas_used;
+    }
+    if let Some(last) = receipts.last() {
+        if last.cumulative_gas_used != header.gas_used {
+            return Err(invalid(format!(
+                "final receipt cumulative_gas_used {} != header.gas_used {}",
+                last.cumulative_gas_used, header.gas_used
+            )));
+        }
+    } else if header.gas_used != 0 {
+        return Err(invalid(format!(
+            "empty block has non-zero header.gas_used {}",
+            header.gas_used
+        )));
+    }
+    let (receipts_root, logs_bloom) = compute_receipts_root_and_logs_bloom(receipts, &NativeCrypto);
+    if receipts_root != header.receipts_root {
+        return Err(invalid(format!(
+            "receipts_root {receipts_root:#x} != header {:#x}",
+            header.receipts_root
+        )));
+    }
+    if logs_bloom != header.logs_bloom {
+        return Err(invalid(
+            "reconstructed logs_bloom != header.logs_bloom".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Decodes a decompressed e2store `CompressedSlimReceipts` (`0x000a`) payload.
+///
+/// Supports the `eth/69` slim receipt list layout (`Vec<Receipt>`, where each receipt is
+/// `[tx_type, status_or_root, cumulative_gas_used, logs]`) used by `.ere`/`.erae`.
+fn decode_slim_receipts_rlp(rlp: &[u8]) -> Result<Vec<Receipt>, StoreError> {
+    Vec::<Receipt>::decode(rlp)
+        .map_err(|e| StoreError::Custom(format!("failed to decode slim receipts (0x000a): {e}")))
+}
+
+/// Raw snappy-compressed records for a single block inside an `.ere`/`.erae` file, enabling
+/// sequential I/O followed by parallel Rayon decompression and cryptographic verification.
+#[derive(Debug, Clone)]
+pub struct RawEraEBlockRecords {
+    pub number: BlockNumber,
+    pub compressed_header: Vec<u8>,
+    pub compressed_body: Vec<u8>,
+    pub receipts_kind: u16,
+    pub compressed_receipts: Vec<u8>,
+}
+
+impl RawEraEBlockRecords {
+    /// Decompresses, decodes, and cryptographically verifies this block and its receipts.
+    pub fn decode_and_verify(&self) -> Result<(Block, Vec<Receipt>), StoreError> {
+        let header_rlp = decompress_snappy(&self.compressed_header, "header")?;
+        let header = BlockHeader::decode(&header_rlp).map_err(|e| {
+            StoreError::Custom(format!("failed to decode header {}: {e}", self.number))
+        })?;
+        if header.number != self.number {
+            return Err(StoreError::Custom(format!(
+                "header claims block {}, expected {}",
+                header.number, self.number
+            )));
+        }
+        let body_rlp = decompress_snappy(&self.compressed_body, "body")?;
+        let body = BlockBody::decode(&body_rlp).map_err(|e| {
+            StoreError::Custom(format!("failed to decode body {}: {e}", self.number))
+        })?;
+        let receipts_rlp = decompress_snappy(&self.compressed_receipts, "receipts")?;
+        let receipts = match self.receipts_kind {
+            COMPRESSED_SLIM_RECEIPTS => decode_slim_receipts_rlp(&receipts_rlp)?,
+            COMPRESSED_RECEIPTS => Vec::<ReceiptWithBloom>::decode(&receipts_rlp)
+                .map_err(|e| {
+                    StoreError::Custom(format!(
+                        "failed to decode full receipts (0x0005) {}: {e}",
+                        self.number
+                    ))
+                })?
+                .iter()
+                .map(Receipt::from)
+                .collect(),
+            other => {
+                return Err(StoreError::Custom(format!(
+                    "unsupported receipts record kind {other:#06x} at block {}",
+                    self.number
+                )));
+            }
+        };
+        verify_block_and_receipts(&header, &body, &receipts)?;
+        Ok((Block::new(header, body), receipts))
+    }
+}
+
+/// Public standalone reader for a single `.ere` or `.erae` file with O(1) block+receipt access.
+pub struct EraEFile {
+    inner: OpenEraEFile,
+}
+
+impl EraEFile {
+    /// Opens an `.ere` or `.erae` file, deriving `expected_first` from its filename when
+    /// `expected_first` is `None`.
+    pub fn open(path: &Path, expected_first: Option<BlockNumber>) -> Result<Self, StoreError> {
+        let first = match expected_first {
+            Some(f) => f,
+            None => {
+                let name = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
+                    StoreError::Custom(format!("invalid .ere/.erae path {}", path.display()))
+                })?;
+                let parsed = EraEFileName::parse(name).ok_or_else(|| {
+                    StoreError::Custom(format!(
+                        "cannot parse epoch from .ere/.erae filename '{name}'"
+                    ))
+                })?;
+                parsed
+                    .first_block()
+                    .ok_or_else(|| StoreError::Custom("erae epoch overflow".into()))?
+            }
+        };
+        Ok(Self {
+            inner: OpenEraEFile::open(path, first)?,
+        })
+    }
+
+    pub fn first_block(&self) -> BlockNumber {
+        self.inner.first
+    }
+
+    pub fn last_block(&self) -> BlockNumber {
+        self.inner.last()
+    }
+
+    pub fn block_count(&self) -> usize {
+        self.inner.count
+    }
+
+    pub fn components_per_block(&self) -> usize {
+        self.inner.components_per_block
+    }
+
+    pub fn read_header(&mut self, number: BlockNumber) -> Result<BlockHeader, StoreError> {
+        self.inner.read_header(number)
+    }
+
+    pub fn read_block(&mut self, number: BlockNumber) -> Result<Block, StoreError> {
+        self.inner.read_block(number)
+    }
+
+    pub fn read_block_with_receipts(
+        &mut self,
+        number: BlockNumber,
+    ) -> Result<(Block, Vec<Receipt>), StoreError> {
+        self.inner.read_block_with_receipts(number)
+    }
+
+    /// Reads raw compressed header, body, and receipt records for block `number` without
+    /// decompressing, so callers can verify and repack in parallel across CPU cores.
+    pub fn read_raw_block_records(
+        &mut self,
+        number: BlockNumber,
+    ) -> Result<RawEraEBlockRecords, StoreError> {
+        self.inner.read_raw_block_records(number)
+    }
+}
+
+/// An opened, index-validated `.erae` / `.ere` file with O(1) block lookup.
 struct OpenEraEFile {
     path: PathBuf,
     file: File,
@@ -382,6 +605,84 @@ impl OpenEraEFile {
         Ok(header)
     }
 
+    fn read_raw_record_any_kind(
+        &mut self,
+        offset: u64,
+        allowed_kinds: &[u16],
+        what: &str,
+    ) -> Result<(u16, Vec<u8>), StoreError> {
+        self.file
+            .seek(SeekFrom::Start(offset))
+            .map_err(|e| StoreError::Custom(format!("seek {}: {e}", self.path.display())))?;
+        let hdr = RecordHeader::read(&mut self.file)?;
+        if !allowed_kinds.contains(&hdr.kind) {
+            return Err(StoreError::Custom(format!(
+                "{}: expected {what} ({allowed_kinds:#06x?}) at offset {offset}, found {:#06x}",
+                self.path.display(),
+                hdr.kind
+            )));
+        }
+        let end = offset
+            .checked_add(RECORD_HEADER_SIZE)
+            .and_then(|o| o.checked_add(u64::from(hdr.length)))
+            .ok_or_else(|| StoreError::Custom("erae record end overflow".to_string()))?;
+        if end > self.index_offset {
+            return Err(StoreError::Custom(format!(
+                "{}: {what} record at offset {offset} overlaps index",
+                self.path.display()
+            )));
+        }
+        let mut compressed = vec![0u8; hdr.length as usize];
+        self.file
+            .read_exact(&mut compressed)
+            .map_err(|e| StoreError::Custom(format!("read {}: {e}", self.path.display())))?;
+        Ok((hdr.kind, compressed))
+    }
+
+    fn read_raw_block_records(
+        &mut self,
+        number: BlockNumber,
+    ) -> Result<RawEraEBlockRecords, StoreError> {
+        if self.components_per_block < 3 {
+            return Err(StoreError::Custom(format!(
+                "{} has only {} components per block (receipts component missing; refusing receipt-less profile)",
+                self.path.display(),
+                self.components_per_block
+            )));
+        }
+        let pos = usize::try_from(number.checked_sub(self.first).ok_or_else(|| {
+            StoreError::Custom(format!("block {number} below file start {}", self.first))
+        })?)
+        .map_err(|_| StoreError::Custom("erae block position overflow".to_string()))?;
+        let hdr_off = self.component_offset(pos, 0)?;
+        let body_off = self.component_offset(pos, 1)?;
+        let rcpt_off = self.component_offset(pos, 2)?;
+        let (_, compressed_header) =
+            self.read_raw_record_any_kind(hdr_off, &[COMPRESSED_HEADER], "header")?;
+        let (_, compressed_body) =
+            self.read_raw_record_any_kind(body_off, &[COMPRESSED_BODY], "body")?;
+        let (receipts_kind, compressed_receipts) = self.read_raw_record_any_kind(
+            rcpt_off,
+            &[COMPRESSED_SLIM_RECEIPTS, COMPRESSED_RECEIPTS],
+            "receipts",
+        )?;
+        Ok(RawEraEBlockRecords {
+            number,
+            compressed_header,
+            compressed_body,
+            receipts_kind,
+            compressed_receipts,
+        })
+    }
+
+    fn read_block_with_receipts(
+        &mut self,
+        number: BlockNumber,
+    ) -> Result<(Block, Vec<Receipt>), StoreError> {
+        let raw = self.read_raw_block_records(number)?;
+        raw.decode_and_verify()
+    }
+
     fn read_block(&mut self, number: BlockNumber) -> Result<Block, StoreError> {
         let header = self.read_header(number)?;
         let pos = (number - self.first) as usize;
@@ -427,11 +728,11 @@ impl EraEBlockSource {
         })
     }
 
-    /// Returns the last block number held by the newest `.erae` file in the directory.
+    /// Returns the last block number held by the newest `.erae` / `.ere` file in the directory.
     pub fn last_block(&mut self) -> Result<BlockNumber, StoreError> {
         let Some((_, name)) = self.files.last() else {
             return Err(StoreError::Custom(format!(
-                "no .erae files in {}",
+                "no .erae/.ere files in {}",
                 self.dir.display()
             )));
         };
@@ -439,6 +740,19 @@ impl EraEBlockSource {
             .first_block()
             .ok_or_else(|| StoreError::Custom("erae epoch overflow".to_string()))?;
         Ok(self.file_holding(first)?.last())
+    }
+
+    /// Reads and cryptographically verifies block `number` together with its receipts.
+    pub fn read_block_with_receipts(
+        &mut self,
+        number: BlockNumber,
+    ) -> Result<(Block, Vec<Receipt>), StoreError> {
+        let file = self.file_holding(number)?;
+        let (block, receipts) = file.read_block_with_receipts(number)?;
+        if number == file.last() {
+            file.last_hash = Some(block.hash());
+        }
+        Ok((block, receipts))
     }
 
     fn file_holding(&mut self, number: BlockNumber) -> Result<&mut OpenEraEFile, StoreError> {
@@ -634,5 +948,107 @@ mod tests {
         let rest = src.read_batch(3, 4, 10).unwrap();
         assert_eq!(rest.len(), 2);
         assert_eq!(rest[1].hash(), blocks[4].hash());
+    }
+
+    #[test]
+    fn verify_block_and_receipts_rejects_corrupted_tx_receipt_ommer_and_withdrawals() {
+        use ethrex_common::{
+            Address, U256,
+            types::{
+                LegacyTransaction, Log, Transaction, TxKind, TxType, Withdrawal,
+                compute_transactions_root, compute_withdrawals_root,
+            },
+        };
+
+        let tx = Transaction::LegacyTransaction(LegacyTransaction {
+            nonce: 1,
+            gas_price: U256::from(1_000_000_000u64),
+            gas: 21_000,
+            to: TxKind::Call(Address::repeat_byte(0x11)),
+            value: U256::from(7u64),
+            v: U256::from(27u64),
+            r: U256::from(1u64),
+            s: U256::from(1u64),
+            ..Default::default()
+        });
+        let receipt = Receipt {
+            tx_type: TxType::Legacy,
+            succeeded: true,
+            post_state_root: None,
+            cumulative_gas_used: 21_000,
+            logs: vec![Log {
+                address: Address::repeat_byte(0x22),
+                topics: vec![H256::repeat_byte(0x33)],
+                data: vec![0x44, 0x55].into(),
+            }],
+            payer: None,
+            frame_receipts: None,
+        };
+        let withdrawal = Withdrawal {
+            index: 0,
+            validator_index: 1,
+            address: Address::repeat_byte(0xaa),
+            amount: 100,
+        };
+        let body = BlockBody {
+            transactions: vec![tx.clone()],
+            ommers: vec![],
+            withdrawals: Some(vec![withdrawal]),
+        };
+        let (receipts_root, logs_bloom) =
+            compute_receipts_root_and_logs_bloom(std::slice::from_ref(&receipt), &NativeCrypto);
+        let header = BlockHeader {
+            number: 17_034_870,
+            gas_used: 21_000,
+            transactions_root: compute_transactions_root(&body.transactions, &NativeCrypto),
+            ommers_hash: H256(NativeCrypto.keccak256(&body.ommers.encode_to_vec())),
+            withdrawals_root: Some(compute_withdrawals_root(
+                body.withdrawals.as_deref().unwrap(),
+                &NativeCrypto,
+            )),
+            receipts_root,
+            logs_bloom,
+            ..Default::default()
+        };
+
+        // Valid baseline MUST pass.
+        verify_block_and_receipts(&header, &body, std::slice::from_ref(&receipt))
+            .expect("valid block+receipts must pass");
+
+        // 1. Altered receipt status -> MUST fail!
+        let mut bad_status = receipt.clone();
+        bad_status.succeeded = false;
+        assert!(verify_block_and_receipts(&header, &body, &[bad_status]).is_err());
+
+        // 2. Altered log topic -> MUST fail!
+        let mut bad_topic = receipt.clone();
+        bad_topic.logs[0].topics[0] = H256::repeat_byte(0x99);
+        assert!(verify_block_and_receipts(&header, &body, &[bad_topic]).is_err());
+
+        // 3. Pre-Byzantium post_state_root mismatch -> MUST fail!
+        let mut pre_byz = receipt.clone();
+        pre_byz.post_state_root = Some(H256::repeat_byte(0x77));
+        let (pb_root, pb_bloom) =
+            compute_receipts_root_and_logs_bloom(std::slice::from_ref(&pre_byz), &NativeCrypto);
+        let pb_header = BlockHeader {
+            receipts_root: pb_root,
+            logs_bloom: pb_bloom,
+            ..header.clone()
+        };
+        verify_block_and_receipts(&pb_header, &body, std::slice::from_ref(&pre_byz))
+            .expect("valid pre-Byzantium post_state_root must pass");
+        let mut bad_pb = pre_byz.clone();
+        bad_pb.post_state_root = Some(H256::repeat_byte(0x78));
+        assert!(verify_block_and_receipts(&pb_header, &body, &[bad_pb]).is_err());
+
+        // 4. Omitted Shanghai withdrawal -> MUST fail!
+        let mut no_w = body.clone();
+        no_w.withdrawals = Some(vec![]);
+        assert!(verify_block_and_receipts(&header, &no_w, &[receipt.clone()]).is_err());
+
+        // 5. Corrupted ommers_hash -> MUST fail!
+        let mut bad_ommer_hdr = header.clone();
+        bad_ommer_hdr.ommers_hash = H256::repeat_byte(0xee);
+        assert!(verify_block_and_receipts(&bad_ommer_hdr, &body, &[receipt]).is_err());
     }
 }

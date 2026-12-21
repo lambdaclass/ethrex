@@ -2757,6 +2757,9 @@ pub struct RocksDBBackend {
     /// `EthrexDbHybridBackend`'s archival metadata sidecar so RocksDB never allocates per-thread
     /// `io_uring` rings or spawns the `rocksdb-read` ring pool alongside EthrexDB.
     batched_async_io: bool,
+    /// Optional mounted immutable chain-history generation (`HistorySegmentRouter`), atomically
+    /// swappable lock-free via `ArcSwapOption`.
+    mounted_history: Arc<arc_swap::ArcSwapOption<crate::history_router::MountedHistoryHandle>>,
 }
 
 struct RocksDBBlockCaches {
@@ -3621,9 +3624,17 @@ impl RocksDBBackend {
             ROCKSDB_BATCHED_READS_NEEDED.store(true, std::sync::atomic::Ordering::Release);
         }
         let db = Arc::new(RocksDBHandle::new(db));
+        let initial_mounted =
+            crate::history_router::HistorySegmentRouter::open_active(path.as_ref(), None, None)?
+                .map(|router| {
+                    let dyn_router: Arc<dyn crate::history_router::MountedHistory> = router;
+                    Arc::new(crate::history_router::MountedHistoryHandle(dyn_router))
+                });
+        let mounted_history = Arc::new(arc_swap::ArcSwapOption::new(initial_mounted));
         let read_view: Arc<dyn StorageReadView> = Arc::new(RocksDBReadTx {
             db: Arc::clone(&db),
             batched_async_io,
+            mounted_history: Arc::clone(&mounted_history),
         });
 
         // Opening replays the WAL into fresh SST files, so every memtable starts empty
@@ -3640,6 +3651,7 @@ impl RocksDBBackend {
             block_caches: Some(block_caches),
             range_deletes: Arc::new(range_deletes),
             batched_async_io,
+            mounted_history,
         })
     }
 
@@ -3683,9 +3695,17 @@ impl RocksDBBackend {
         probe_io_uring_runtime();
 
         let db = Arc::new(RocksDBHandle::new(db));
+        let initial_mounted =
+            crate::history_router::HistorySegmentRouter::open_active(path.as_ref(), None, None)?
+                .map(|router| {
+                    let dyn_router: Arc<dyn crate::history_router::MountedHistory> = router;
+                    Arc::new(crate::history_router::MountedHistoryHandle(dyn_router))
+                });
+        let mounted_history = Arc::new(arc_swap::ArcSwapOption::new(initial_mounted));
         let read_view: Arc<dyn StorageReadView> = Arc::new(RocksDBReadTx {
             db: Arc::clone(&db),
             batched_async_io: true,
+            mounted_history: Arc::clone(&mounted_history),
         });
         Ok(Self {
             db,
@@ -3694,6 +3714,7 @@ impl RocksDBBackend {
             block_caches: None,
             range_deletes: Arc::new(Default::default()),
             batched_async_io: true,
+            mounted_history,
         })
     }
 
@@ -3873,6 +3894,19 @@ impl StorageBackend for RocksDBBackend {
 
     fn has_read_cache(&self) -> bool {
         true
+    }
+
+    fn mounted_history(&self) -> Option<Arc<dyn crate::history_router::MountedHistory>> {
+        self.mounted_history.load_full().map(|h| Arc::clone(&h.0))
+    }
+
+    fn set_mounted_history(
+        &self,
+        mounted: Option<Arc<dyn crate::history_router::MountedHistory>>,
+    ) -> Result<(), StoreError> {
+        self.mounted_history
+            .store(mounted.map(|m| Arc::new(crate::history_router::MountedHistoryHandle(m))));
+        Ok(())
     }
 
     #[inline]
@@ -4109,6 +4143,7 @@ impl StorageBackend for RocksDBBackend {
             opts.set_async_io(true);
             opts
         });
+        let pinned_mounted_history = self.mounted_history.load_full().map(|h| Arc::clone(&h.0));
         Ok(Arc::new(RocksDBSnapshotReadTx {
             db,
             snapshot,
@@ -4118,6 +4153,7 @@ impl StorageBackend for RocksDBBackend {
             read_opts_batched,
             #[cfg(feature = "rocksdb-io-uring")]
             read_opts_batched_no_cache,
+            mounted_history: pinned_mounted_history,
         }))
     }
 
@@ -4285,6 +4321,7 @@ impl StorageBackend for RocksDBBackend {
 pub struct RocksDBReadTx {
     db: Arc<RocksDBHandle>,
     batched_async_io: bool,
+    mounted_history: Arc<arc_swap::ArcSwapOption<crate::history_router::MountedHistoryHandle>>,
 }
 
 impl RocksDBReadTx {
@@ -4308,6 +4345,10 @@ impl RocksDBReadTx {
 }
 
 impl StorageReadView for RocksDBReadTx {
+    fn mounted_history(&self) -> Option<Arc<dyn crate::history_router::MountedHistory>> {
+        self.mounted_history.load_full().map(|h| Arc::clone(&h.0))
+    }
+
     fn get(&self, table: &'static str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
         let cf = self
             .db
@@ -4748,6 +4789,8 @@ pub struct RocksDBSnapshotReadTx {
     /// before `snapshot` in `Drop`.
     #[cfg(feature = "rocksdb-io-uring")]
     read_opts_batched_no_cache: Option<ReadOptions>,
+    /// Pinned mounted immutable chain-history generation captured when this snapshot opened.
+    mounted_history: Option<Arc<dyn crate::history_router::MountedHistory>>,
 }
 
 // SAFETY: `db` uniquely owns a heap-allocated `Arc<RocksDBHandle>` (which is `Send + Sync`)
@@ -4816,6 +4859,10 @@ impl RocksDBSnapshotReadTx {
 impl StorageReadView for RocksDBSnapshotReadTx {
     fn is_pinned_snapshot(&self) -> bool {
         true
+    }
+
+    fn mounted_history(&self) -> Option<Arc<dyn crate::history_router::MountedHistory>> {
+        self.mounted_history.clone()
     }
 
     fn get(&self, table: &'static str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {

@@ -23,6 +23,18 @@ pub enum ChainDataIndex {
     /// Highest block whose `FULLSYNC_REPLAY` row has been deleted, once any has. Absent
     /// before the first deletion.
     FullSyncReplayPrunedThrough = 10,
+    /// Lowest block from which canonical block bodies are continuously available (including
+    /// mounted immutable `HistoryFileV1` segments).
+    BodyFloor = 11,
+    /// Lowest block from which canonical block receipts/logs are continuously available
+    /// (including mounted immutable `HistoryFileV1` segments).
+    ReceiptFloor = 12,
+    /// Highest block whose mounted immutable chain history has been cryptographically verified
+    /// against canonical headers (`transactions_root`, `ommers_hash`, `withdrawals_root`,
+    /// `receipts_root`, `logs_bloom`).
+    VerifiedHistoryThrough = 13,
+    /// Active published generation counter under `<datadir>/chain_history/generations/`.
+    ActiveHistoryGeneration = 14,
 }
 
 /// Represents the key for each unique value of the snap state stored in the db

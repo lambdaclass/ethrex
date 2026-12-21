@@ -10,7 +10,7 @@ use ethrex_rlp::{
     error::{RLPDecodeError, RLPEncodeError},
     structs::{Decoder, Encoder},
 };
-use ethrex_storage::Store;
+use ethrex_storage::{Store, error::StoreError};
 
 #[derive(Debug, Clone)]
 pub struct BlockRangeUpdate {
@@ -23,9 +23,14 @@ impl BlockRangeUpdate {
     pub async fn new(storage: &Store) -> Result<Self, PeerConnectionError> {
         // See StatusDataPost68::new — this is the ongoing half of the same
         // advertisement, so it must track the earliest block as it moves, and cap it at
-        // the latest block the same way.
+        // the latest block the same way. Real backend errors fail; only an earliest block
+        // that was never set counts as genesis.
         let latest_block = storage.get_latest_block_number()?;
-        let earliest_block = announced_earliest_block(storage, latest_block).await?;
+        let earliest_block = match announced_earliest_block(storage, latest_block).await {
+            Ok(number) => number,
+            Err(PeerConnectionError::StoreError(StoreError::MissingEarliestBlockNumber)) => 0,
+            Err(error) => return Err(error),
+        };
         let block_header =
             storage
                 .get_block_header(latest_block)?
