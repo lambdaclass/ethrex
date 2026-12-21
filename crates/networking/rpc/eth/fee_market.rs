@@ -794,7 +794,7 @@ fn calculate_percentiles_for_block(
             (tip, gas_used)
         })
         .collect();
-    rewards.sort_by(|a, b| a.0.cmp(&b.0));
+    rewards.sort_by_key(|(reward, _)| *reward);
 
     // Each percentile's reward is that of the first transaction, in reward order, whose
     // gas and that of every transaction before it reach the percentile of all the gas.
