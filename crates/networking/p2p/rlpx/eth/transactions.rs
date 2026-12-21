@@ -18,7 +18,7 @@ use bytes::Bytes;
 use ethrex_blockchain::Blockchain;
 use ethrex_blockchain::error::MempoolError;
 use ethrex_common::types::{
-    Fork, MempoolTransaction, P2PTransaction,
+    Fork, MempoolTransaction, P2PTransaction, frame_ssz::FrameHashError,
     wrapped_blob_carrying_canonical_len_from_sidecar_fields,
 };
 use ethrex_common::{H256, types::Transaction};
@@ -570,9 +570,10 @@ impl PooledTransactions {
 
     /// Validates that the received TXs match the request, returning each one's payload hash
     /// with its size as delivered. A delivered transaction answers a request only if its
-    /// payload hash (see [`P2PTransaction::payload_hash`]) is the requested hash: a variant
-    /// of an EIP-8141 frame transaction that shares only its transaction hash with the
-    /// requested one does not.
+    /// payload hash (see [`P2PTransaction::try_payload_hash`]) is the requested hash: a
+    /// variant of an EIP-8141 frame transaction that shares only its transaction hash with
+    /// the requested one does not, and a frame transaction without tree hashes, which has
+    /// no payload hash, proves the peer invalid.
     #[allow(clippy::as_conversions, clippy::indexing_slicing)]
     pub fn validate_requested(
         &self,
@@ -587,7 +588,7 @@ impl PooledTransactions {
         for tx in &self.pooled_transactions {
             // Reject duplicates before any per-tx work (blob validation, hash lookup) so a peer
             // echoing the same tx N times can't force N rounds of that work — fail fast.
-            let payload_hash = tx.payload_hash();
+            let payload_hash = tx.try_payload_hash().map_err(invalid_frame_tx)?;
             if delivered.contains_key(&payload_hash) {
                 return Err(MempoolError::DuplicatePooledTx);
             }
@@ -633,6 +634,7 @@ impl PooledTransactions {
         blockchain: &Blockchain,
         is_l2_mode: bool,
     ) -> Result<Vec<H256>, MempoolError> {
+        check_tree_hashes(&self.pooled_transactions)?;
         let mut overloaded = Vec::new();
         for tx in self.pooled_transactions {
             let (tx, blobs_bundle) = tx
@@ -734,6 +736,22 @@ pub struct PooledHandleOutcome {
     pub aborted: Option<PooledHandleAbort>,
 }
 
+/// The error a frame transaction without EIP-8141 tree hashes gives: a malformed proof
+/// claim or a fee field of 2**128 or more, which static validation refuses, so the
+/// transaction proves the peer that sent it invalid (EIP-8141 §Peer Handling).
+pub(crate) fn invalid_frame_tx(error: FrameHashError) -> MempoolError {
+    MempoolError::InvalidFrameTransaction(error.to_string())
+}
+
+/// Checks, without hashing, that every frame transaction of a pooled response has tree
+/// hashes, before anything of it is reserved, tracked or admitted: one without them has no
+/// payload hash to be tracked by, and proves the peer invalid (see [`invalid_frame_tx`]).
+pub(crate) fn check_tree_hashes(transactions: &[P2PTransaction]) -> Result<(), MempoolError> {
+    transactions
+        .iter()
+        .try_for_each(|tx| tx.check_hashable().map_err(invalid_frame_tx))
+}
+
 /// How a quantum of regular pooled transactions ended.
 enum QuantumEnd {
     /// Every transaction of the quantum was processed.
@@ -761,6 +779,9 @@ pub(crate) async fn handle_pooled_transactions_bounded(
     limiter: &TxAdmissionLimiter,
     cancel: &CancellationToken,
 ) -> Result<PooledHandleOutcome, MempoolError> {
+    // Every payload hash computed below, for the transactions left unprocessed, is one
+    // this check guarantees.
+    check_tree_hashes(&pooled_transactions)?;
     let mut outcome = PooledHandleOutcome::default();
     let peer_label = node.to_string();
 
@@ -804,7 +825,7 @@ pub(crate) async fn handle_pooled_transactions_bounded(
                         pooled_transactions
                             .iter()
                             .filter(|tx| tx.blob_parts().is_none())
-                            .map(|tx| tx.payload_hash()),
+                            .filter_map(|tx| tx.try_payload_hash().ok()),
                     );
                 }
                 pooled_transactions.retain(|tx| tx.blob_parts().is_some());
@@ -815,7 +836,7 @@ pub(crate) async fn handle_pooled_transactions_bounded(
                 let unprocessed = if is_requested {
                     pooled_transactions
                         .iter()
-                        .map(|tx| tx.payload_hash())
+                        .filter_map(|tx| tx.try_payload_hash().ok())
                         .collect()
                 } else {
                     Vec::new()
@@ -833,7 +854,7 @@ pub(crate) async fn handle_pooled_transactions_bounded(
     while iter.peek().is_some() {
         if cancel.is_cancelled() {
             let unprocessed = if is_requested {
-                iter.map(|tx| tx.payload_hash()).collect()
+                iter.filter_map(|tx| tx.try_payload_hash().ok()).collect()
             } else {
                 Vec::new()
             };
@@ -958,7 +979,7 @@ pub(crate) async fn handle_pooled_transactions_bounded(
                             let done = processed.load(Ordering::Acquire);
                             let mut rest = chunk_hashes[done..].to_vec();
                             rest.extend(remaining.map(|tx| tx.payload_hash(&NativeCrypto)));
-                            rest.extend(iter.map(|tx| tx.payload_hash()));
+                            rest.extend(iter.filter_map(|tx| tx.try_payload_hash().ok()));
                             rest
                         } else {
                             Vec::new()
@@ -974,7 +995,7 @@ pub(crate) async fn handle_pooled_transactions_bounded(
                             let done = processed.load(Ordering::Acquire);
                             let mut rest = chunk_hashes[done..].to_vec();
                             rest.extend(remaining.map(|tx| tx.payload_hash(&NativeCrypto)));
-                            rest.extend(iter.map(|tx| tx.payload_hash()));
+                            rest.extend(iter.filter_map(|tx| tx.try_payload_hash().ok()));
                             rest
                         } else {
                             Vec::new()
@@ -1289,7 +1310,7 @@ mod tests {
                 .collect::<Vec<_>>()
                 .into(),
             txs.iter().map(|t| t.encode_canonical_len()).collect(),
-            txs.iter().map(|t| t.payload_hash()).collect(),
+            txs.iter().map(|t| t.try_payload_hash().unwrap()).collect(),
         )
     }
 
@@ -1299,7 +1320,7 @@ mod tests {
         let announced = announcement_for(&txs);
         let delivered: HashMap<H256, usize> = txs
             .iter()
-            .map(|tx| (tx.payload_hash(), tx.encode_canonical_len()))
+            .map(|tx| (tx.try_payload_hash().unwrap(), tx.encode_canonical_len()))
             .collect();
         let response = PooledTransactions::new(0, txs);
         assert_eq!(
@@ -1358,7 +1379,7 @@ mod tests {
             data: Bytes::from(vec![0xab; 1200]),
             ..Default::default()
         });
-        let big_hash = big_tx.payload_hash();
+        let big_hash = big_tx.try_payload_hash().unwrap();
         let cancel = CancellationToken::new();
 
         // Unsolicited (`is_requested = false`) must NOT consume the reserved pooled headroom
@@ -1411,7 +1432,7 @@ mod tests {
                 .add_transaction(
                     hash,
                     sender,
-                    MempoolTransaction::new(tx, sender),
+                    MempoolTransaction::new(tx, sender).unwrap(),
                     None,
                     None,
                 )
@@ -1448,7 +1469,7 @@ mod tests {
         let returned_hashes: Vec<H256> = response
             .pooled_transactions
             .iter()
-            .map(P2PTransaction::payload_hash)
+            .map(|tx| tx.try_payload_hash().unwrap())
             .collect();
         assert_eq!(returned_hashes, real_hashes[..MAX_POOLED_TX_LOOKUPS]);
 
@@ -1476,8 +1497,11 @@ mod tests {
             P2PTransaction::FrameTransaction(valid),
             P2PTransaction::FrameTransaction(other),
         );
-        assert_ne!(valid.payload_hash(), other.payload_hash());
-        assert_ne!(valid.payload_hash(), tx_hash);
+        assert_ne!(
+            valid.try_payload_hash().unwrap(),
+            other.try_payload_hash().unwrap()
+        );
+        assert_ne!(valid.try_payload_hash().unwrap(), tx_hash);
         (valid, other, tx_hash)
     }
 
@@ -1507,12 +1531,12 @@ mod tests {
         };
 
         // The requested variant answers the request for its payload hash, keyed by it.
-        let by_payload_hash = request(valid.payload_hash());
+        let by_payload_hash = request(valid.try_payload_hash().unwrap());
         for delivered in deliver(&by_payload_hash, &valid) {
             let delivered = delivered.expect("the requested variant answers");
             assert_eq!(
                 delivered.into_keys().collect::<Vec<_>>(),
-                vec![valid.payload_hash()]
+                vec![valid.try_payload_hash().unwrap()]
             );
         }
         // A variant that shares only the transaction hash does not.
@@ -1618,7 +1642,7 @@ mod tests {
             .add_transaction(
                 tx_hash,
                 sender,
-                MempoolTransaction::new(tx, sender),
+                MempoolTransaction::new(tx, sender).unwrap(),
                 None,
                 None,
             )
@@ -1626,7 +1650,11 @@ mod tests {
 
         let response = GetPooledTransactions::new(
             1,
-            vec![tx_hash, other.payload_hash(), valid.payload_hash()],
+            vec![
+                tx_hash,
+                other.try_payload_hash().unwrap(),
+                valid.try_payload_hash().unwrap(),
+            ],
         )
         .handle(&blockchain, false)
         .expect("served");
@@ -1634,9 +1662,9 @@ mod tests {
             response
                 .pooled_transactions
                 .iter()
-                .map(P2PTransaction::payload_hash)
+                .map(|tx| tx.try_payload_hash().unwrap())
                 .collect::<Vec<_>>(),
-            vec![valid.payload_hash()]
+            vec![valid.try_payload_hash().unwrap()]
         );
     }
 
@@ -1669,7 +1697,7 @@ mod tests {
         for (tx, bundle) in [(plain, None), (with_blobs, Some(bundle))] {
             let sender = tx.sender(&NativeCrypto).expect("explicit sender");
             let hash = tx.hash(&NativeCrypto);
-            let mempool_tx = MempoolTransaction::new(tx, sender);
+            let mempool_tx = MempoolTransaction::new(tx, sender).unwrap();
             pooled.push(mempool_tx.clone());
             match bundle {
                 Some(bundle) => blockchain
@@ -1733,8 +1761,10 @@ mod tests {
                 ))
             })
             .collect();
-        let payload_hashes: Vec<H256> =
-            delivered.iter().map(P2PTransaction::payload_hash).collect();
+        let payload_hashes: Vec<H256> = delivered
+            .iter()
+            .map(|tx| tx.try_payload_hash().unwrap())
+            .collect();
 
         // A saturated admission queue leaves them overloaded, to be retried.
         let limiter = TxAdmissionLimiter::new(TxAdmissionConfig {

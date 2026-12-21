@@ -847,7 +847,8 @@ pub mod mempool {
         mempool.add_transaction(
             tx.hash(&NativeCrypto),
             sender,
-            MempoolTransaction::new(tx.clone(), sender),
+            MempoolTransaction::new(tx.clone(), sender)
+                .map_err(|error| MempoolError::InvalidFrameTransaction(error.to_string()))?,
             None,
             None,
         )
@@ -864,7 +865,8 @@ pub mod mempool {
         mempool.add_transaction(
             tx.hash(&NativeCrypto),
             sender,
-            MempoolTransaction::new(tx.clone(), sender),
+            MempoolTransaction::new(tx.clone(), sender)
+                .map_err(|error| MempoolError::InvalidFrameTransaction(error.to_string()))?,
             Some(dependencies),
             None,
         )

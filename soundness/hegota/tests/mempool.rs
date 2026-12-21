@@ -193,7 +193,7 @@ fn peers_are_served_by_payload_hash_never_by_a_shared_transaction_hash() {
         .get_p2p_transaction_by_hash(valid_payload)
         .expect("readable");
     assert_eq!(
-        served.map(|tx| tx.payload_hash()),
+        served.map(|tx| tx.try_payload_hash().expect("tree hashes")),
         Some(valid_payload),
         "MPL-006 the pooled variant was not served for its payload hash"
     );
@@ -752,7 +752,7 @@ fn pool_any(mempool: &Mempool, tx: &Transaction) -> H256 {
         .add_blob_transaction(
             hash,
             sender,
-            MempoolTransaction::new(tx.clone(), sender),
+            MempoolTransaction::new(tx.clone(), sender).expect("a transaction with tree hashes"),
             BlobsBundle::default(),
             None,
             None,

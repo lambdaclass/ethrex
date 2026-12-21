@@ -2105,7 +2105,7 @@ mod tests {
             max_priority_fee_per_gas: tip,
             ..Default::default()
         });
-        (sender, MempoolTransaction::new(tx, sender))
+        (sender, MempoolTransaction::new(tx, sender).unwrap())
     }
 
     #[test]
@@ -3011,7 +3011,7 @@ mod tests {
                 max_priority_fee_per_gas: 50,
                 ..Default::default()
             });
-            MempoolTransaction::new(tx, sender)
+            MempoolTransaction::new(tx, sender).unwrap()
         }
 
         struct BatchCountingDb {
@@ -3261,7 +3261,7 @@ mod tests {
                 max_priority_fee_per_gas: 50,
                 ..Default::default()
             });
-            txs.insert(sender, vec![MempoolTransaction::new(tx, sender)]);
+            txs.insert(sender, vec![MempoolTransaction::new(tx, sender).unwrap()]);
         }
 
         let mut nonce_cache = SeededHashMap::default();

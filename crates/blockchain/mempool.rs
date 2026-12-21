@@ -3231,7 +3231,7 @@ mod tests {
             access_list: Default::default(),
             ..Default::default()
         });
-        MempoolTransaction::new(tx, sender)
+        MempoolTransaction::new(tx, sender).unwrap()
     }
 
     fn fill_mempool(mempool: &Mempool, count: usize) {
@@ -3310,7 +3310,7 @@ mod tests {
                 to: TxKind::Call(sender),
                 ..Default::default()
             });
-            MempoolTransaction::new(tx, sender)
+            MempoolTransaction::new(tx, sender).unwrap()
         };
         for (sender, nonce) in [(a, 2u64), (b, 1), (a, 0), (b, 0), (a, 1)] {
             let mtx = make(sender, nonce);
@@ -3349,7 +3349,7 @@ mod tests {
 
     fn add_tx(pool: &Mempool, sender: Address, nonce: u64) -> H256 {
         let tx = build_tx(nonce);
-        let mtx = MempoolTransaction::new(tx, sender);
+        let mtx = MempoolTransaction::new(tx, sender).unwrap();
         let hash = mtx.hash(&NativeCrypto);
         pool.add_transaction(hash, sender, mtx, None, None).unwrap();
         hash
@@ -3447,7 +3447,7 @@ mod tests {
         account_nonce: u64,
         max: usize,
     ) -> Result<(), MempoolError> {
-        let mtx = MempoolTransaction::new(build_tx(nonce), sender);
+        let mtx = MempoolTransaction::new(build_tx(nonce), sender).unwrap();
         let hash = mtx.hash(&NativeCrypto);
         pool.add_transaction(
             hash,
@@ -3534,7 +3534,7 @@ mod tests {
 
     // Seed a cost-bearing tx directly into the pool (no admission gate).
     fn add_tx_cost(pool: &Mempool, sender: Address, nonce: u64, cost: u64) -> H256 {
-        let mtx = MempoolTransaction::new(build_tx_cost(nonce, cost), sender);
+        let mtx = MempoolTransaction::new(build_tx_cost(nonce, cost), sender).unwrap();
         let hash = mtx.hash(&NativeCrypto);
         pool.add_transaction(hash, sender, mtx, None, None).unwrap();
         hash
@@ -3550,7 +3550,7 @@ mod tests {
         tx_cost: u64,
         sender_balance: u64,
     ) -> Result<(), MempoolError> {
-        let mtx = MempoolTransaction::new(build_tx_cost(nonce, tx_cost), sender);
+        let mtx = MempoolTransaction::new(build_tx_cost(nonce, tx_cost), sender).unwrap();
         let hash = mtx.hash(&NativeCrypto);
         pool.add_transaction(
             hash,
@@ -3579,7 +3579,7 @@ mod tests {
         account_nonce: u64,
         gap_threshold: u8,
     ) -> Result<(), MempoolError> {
-        let mtx = MempoolTransaction::new(build_tx_cost(nonce, 1), sender);
+        let mtx = MempoolTransaction::new(build_tx_cost(nonce, 1), sender).unwrap();
         let hash = mtx.hash(&NativeCrypto);
         pool.add_transaction(
             hash,
@@ -3677,7 +3677,7 @@ mod tests {
             gas_limit: 1,
             ..Default::default()
         });
-        let mtx = MempoolTransaction::new(replacement, sender);
+        let mtx = MempoolTransaction::new(replacement, sender).unwrap();
         let hash = mtx.hash(&NativeCrypto);
         assert!(
             pool.add_transaction(
@@ -3720,7 +3720,7 @@ mod tests {
             gas_limit: 50,
             ..Default::default()
         });
-        let mtx = MempoolTransaction::new(replacement, sender);
+        let mtx = MempoolTransaction::new(replacement, sender).unwrap();
         let hash = mtx.hash(&NativeCrypto);
         let res = pool.add_transaction(
             hash,
@@ -3854,7 +3854,7 @@ mod tests {
     fn settled_transactions_are_those_pooled_or_recently_included() {
         let pool = Mempool::new(64);
         let sender = Address::from_low_u64_be(1);
-        let mtx = MempoolTransaction::new(build_tx(0), sender);
+        let mtx = MempoolTransaction::new(build_tx(0), sender).unwrap();
         let pooled = mtx.hash(&NativeCrypto);
         pool.add_transaction(pooled, sender, mtx, None, None)
             .unwrap();
@@ -3909,7 +3909,7 @@ mod tests {
     fn admitting_a_transaction_releases_its_alternates() {
         let pool = Mempool::new(64);
         let sender = Address::from_low_u64_be(1);
-        let mtx = MempoolTransaction::new(build_tx(0), sender);
+        let mtx = MempoolTransaction::new(build_tx(0), sender).unwrap();
         let hash = mtx.hash(&NativeCrypto);
         let fallback = H256::from_low_u64_be(2);
         reserve_all(&pool, &[hash], H256::from_low_u64_be(1));
@@ -3984,7 +3984,7 @@ mod tests {
     // --- RBF price-bump helpers --------------------------------------------
 
     fn add_to_pool(pool: &Mempool, sender: Address, tx: Transaction) -> H256 {
-        let mtx = MempoolTransaction::new(tx, sender);
+        let mtx = MempoolTransaction::new(tx, sender).unwrap();
         let hash = mtx.hash(&NativeCrypto);
         pool.add_transaction(hash, sender, mtx, None, None).unwrap();
         hash
@@ -4401,7 +4401,7 @@ mod tests {
         pool.add_blob_transaction(
             hash,
             sender,
-            MempoolTransaction::new(blob_tx.clone(), sender),
+            MempoolTransaction::new(blob_tx.clone(), sender).unwrap(),
             make_bundle(),
             None,
             Some(make_admission()),
@@ -4417,7 +4417,7 @@ mod tests {
         pool.add_blob_transaction(
             hash,
             sender,
-            MempoolTransaction::new(blob_tx, sender),
+            MempoolTransaction::new(blob_tx, sender).unwrap(),
             make_bundle(),
             None,
             Some(make_admission()),
@@ -4572,7 +4572,7 @@ mod tests {
         pool.add_transaction(
             high_hash,
             sender,
-            MempoolTransaction::new(high_tx.clone(), sender),
+            MempoolTransaction::new(high_tx.clone(), sender).unwrap(),
             None,
             Some(make_admission()),
         )
@@ -4586,7 +4586,7 @@ mod tests {
             .add_transaction(
                 low_hash,
                 sender,
-                MempoolTransaction::new(low_tx, sender),
+                MempoolTransaction::new(low_tx, sender).unwrap(),
                 None,
                 Some(make_admission()),
             )
@@ -4602,7 +4602,7 @@ mod tests {
             .add_transaction(
                 underbumped_hash,
                 sender,
-                MempoolTransaction::new(underbumped_tx, sender),
+                MempoolTransaction::new(underbumped_tx, sender).unwrap(),
                 None,
                 Some(make_admission()),
             )
@@ -4617,7 +4617,7 @@ mod tests {
             .add_blob_transaction(
                 blob_hash,
                 sender,
-                MempoolTransaction::new(blob_tx, sender),
+                MempoolTransaction::new(blob_tx, sender).unwrap(),
                 BlobsBundle::default(),
                 None,
                 Some(make_admission()),
@@ -4630,7 +4630,7 @@ mod tests {
         pool.add_transaction(
             high_hash,
             sender,
-            MempoolTransaction::new(high_tx, sender),
+            MempoolTransaction::new(high_tx, sender).unwrap(),
             None,
             Some(make_admission()),
         )
@@ -4643,7 +4643,7 @@ mod tests {
         pool.add_transaction(
             valid_bump_hash,
             sender,
-            MempoolTransaction::new(valid_bump_tx, sender),
+            MempoolTransaction::new(valid_bump_tx, sender).unwrap(),
             None,
             Some(make_admission()),
         )
@@ -4674,7 +4674,7 @@ mod tests {
         pool.add_blob_transaction(
             high_hash,
             sender,
-            MempoolTransaction::new(high_blob, sender),
+            MempoolTransaction::new(high_blob, sender).unwrap(),
             make_bundle(),
             None,
             Some(make_admission()),
@@ -4688,7 +4688,7 @@ mod tests {
             .add_blob_transaction(
                 underbumped_hash,
                 sender,
-                MempoolTransaction::new(underbumped_blob, sender),
+                MempoolTransaction::new(underbumped_blob, sender).unwrap(),
                 make_bundle(),
                 None,
                 Some(make_admission()),
@@ -4706,7 +4706,7 @@ mod tests {
             .add_transaction(
                 regular_hash,
                 sender,
-                MempoolTransaction::new(regular_tx, sender),
+                MempoolTransaction::new(regular_tx, sender).unwrap(),
                 None,
                 Some(make_admission()),
             )
@@ -4720,7 +4720,7 @@ mod tests {
         pool.add_blob_transaction(
             bumped_hash,
             sender,
-            MempoolTransaction::new(bumped_blob, sender),
+            MempoolTransaction::new(bumped_blob, sender).unwrap(),
             make_bundle(),
             None,
             Some(make_admission()),
@@ -4743,7 +4743,7 @@ mod tests {
         pool.add_transaction(
             tx_hash,
             sender,
-            MempoolTransaction::new(blob_tx, sender),
+            MempoolTransaction::new(blob_tx, sender).unwrap(),
             None,
             None,
         )
@@ -4783,7 +4783,7 @@ mod tests {
         pool.add_transaction(
             tx_hash_live,
             sender,
-            MempoolTransaction::new(blob_tx_live, sender),
+            MempoolTransaction::new(blob_tx_live, sender).unwrap(),
             None,
             None,
         )
@@ -4826,7 +4826,7 @@ mod tests {
         pool.add_transaction(
             hash0,
             sender,
-            MempoolTransaction::new(tx0, sender),
+            MempoolTransaction::new(tx0, sender).unwrap(),
             None,
             Some(admission),
         )
@@ -4844,7 +4844,7 @@ mod tests {
             .add_transaction(
                 hash_15_pct,
                 sender,
-                MempoolTransaction::new(tx_15_pct, sender),
+                MempoolTransaction::new(tx_15_pct, sender).unwrap(),
                 None,
                 Some(admission),
             )
@@ -4858,7 +4858,7 @@ mod tests {
         pool.add_transaction(
             hash_25_pct,
             sender,
-            MempoolTransaction::new(tx_25_pct, sender),
+            MempoolTransaction::new(tx_25_pct, sender).unwrap(),
             None,
             Some(admission),
         )
@@ -4904,7 +4904,7 @@ mod tests {
 
     /// Pools `tx` of `sender`, with an empty sidecar when it carries blobs.
     fn pool_tx(pool: &Mempool, sender: Address, tx: Transaction) -> H256 {
-        let mtx = MempoolTransaction::new(tx, sender);
+        let mtx = MempoolTransaction::new(tx, sender).unwrap();
         let hash = mtx.hash(&NativeCrypto);
         if mtx.transaction().is_blob_carrying() {
             pool.add_blob_transaction(hash, sender, mtx, BlobsBundle::default(), None, None)
@@ -5132,7 +5132,7 @@ mod tests {
         pool.add_transaction(
             high_hash,
             sender,
-            MempoolTransaction::new(high_regular, sender),
+            MempoolTransaction::new(high_regular, sender).unwrap(),
             None,
             None,
         )
@@ -5152,7 +5152,7 @@ mod tests {
             .add_transaction(
                 low_frame_hash,
                 sender,
-                MempoolTransaction::new(low_frame, sender),
+                MempoolTransaction::new(low_frame, sender).unwrap(),
                 None,
                 None,
             )
@@ -5173,7 +5173,7 @@ mod tests {
         pool.add_transaction(
             bumped_frame_hash,
             sender,
-            MempoolTransaction::new(bumped_frame, sender),
+            MempoolTransaction::new(bumped_frame, sender).unwrap(),
             None,
             None,
         )
@@ -5205,7 +5205,7 @@ mod tests {
             pool.add_transaction(
                 base_hash,
                 sender,
-                MempoolTransaction::new(base_tx, sender),
+                MempoolTransaction::new(base_tx, sender).unwrap(),
                 None,
                 Some(admission),
             )
@@ -5246,7 +5246,7 @@ mod tests {
                     let res = pool.add_transaction(
                         hash,
                         sender,
-                        MempoolTransaction::new(tx, sender),
+                        MempoolTransaction::new(tx, sender).unwrap(),
                         None,
                         Some(admission),
                     );
@@ -5364,7 +5364,7 @@ mod tests {
         pool.add_transaction(
             tx.hash(&NativeCrypto),
             sender,
-            MempoolTransaction::new(tx.clone(), sender),
+            MempoolTransaction::new(tx.clone(), sender).unwrap(),
             None,
             None,
         )
@@ -5412,7 +5412,10 @@ mod tests {
         assert!(!pool.contains_p2p_tx(other_payload).unwrap());
         assert!(!pool.contains_p2p_tx(tx_hash).unwrap());
         let served = pool.get_p2p_transaction_by_hash(valid_payload).unwrap();
-        assert_eq!(served.map(|tx| tx.payload_hash()), Some(valid_payload));
+        assert_eq!(
+            served.map(|tx| tx.try_payload_hash().unwrap()),
+            Some(valid_payload)
+        );
         assert!(
             pool.get_p2p_transaction_by_hash(other_payload)
                 .unwrap()
@@ -5587,7 +5590,7 @@ mod tests {
         pool.add_transaction(
             tx_hash,
             sender,
-            MempoolTransaction::new(pooled_now.clone(), sender),
+            MempoolTransaction::new(pooled_now.clone(), sender).unwrap(),
             Some(vec![slot(0x51)]),
             None,
         )

@@ -65,7 +65,9 @@ use ethrex_common::H256;
 #[cfg(feature = "l2")]
 use ethrex_common::types::Transaction;
 use ethrex_common::types::block_access_list::BlockAccessList;
-use ethrex_common::types::{MAX_BLOB_COUNT, MAX_BLOB_TX_SIZE, P2PTransaction, Receipt, TxType};
+use ethrex_common::types::{
+    MAX_BLOB_COUNT, MAX_BLOB_TX_SIZE, P2PTransaction, Receipt, TxType, frame_ssz::FrameHashError,
+};
 use ethrex_crypto::NativeCrypto;
 use ethrex_rlp::encode::{RLPEncode, list_length};
 use ethrex_storage::{Store, error::StoreError};
@@ -2148,11 +2150,14 @@ where
 
 /// The hashes the network tracks `transactions` by, their payload hashes (see
 /// `Transaction::payload_hash`): never the transaction hash an EIP-8141 frame transaction
-/// shares with the variants that differ from it only in proofs of the same length.
-fn tracked_hashes(transactions: &[ethrex_common::types::Transaction]) -> Vec<H256> {
+/// shares with the variants that differ from it only in proofs of the same length. Fails
+/// for a frame transaction without tree hashes, which has no payload hash.
+fn tracked_hashes(
+    transactions: &[ethrex_common::types::Transaction],
+) -> Result<Vec<H256>, FrameHashError> {
     transactions
         .iter()
-        .map(|tx| tx.payload_hash(&NativeCrypto))
+        .map(|tx| tx.try_payload_hash(&NativeCrypto))
         .collect()
 }
 
@@ -2440,7 +2445,26 @@ async fn handle_incoming_message(
                     }
                 };
 
-                let tx_hashes = tracked_hashes(&txs.transactions);
+                // EIP-8141 §Peer Handling: a frame transaction without tree hashes, whose fee
+                // field is 2**128 or more, has no payload hash to track it by and proves the
+                // peer that sent it invalid. The batch is refused before the broadcaster marks
+                // any of it as known to the peer and before any of it reaches the pool.
+                let tx_hashes = match tracked_hashes(&txs.transactions) {
+                    Ok(tx_hashes) => tx_hashes,
+                    Err(error) => {
+                        drop(reservation);
+                        debug!(
+                            peer=%state.node,
+                            reason=%error,
+                            "Disconnecting peer: invalid frame transaction",
+                        );
+                        send_disconnect_message(state, Some(DisconnectReason::SubprotocolError))
+                            .await;
+                        return Err(PeerConnectionError::DisconnectSent(
+                            DisconnectReason::SubprotocolError,
+                        ));
+                    }
+                };
 
                 // Tell the broadcaster right away that the peer knows these, before
                 // any of them can reach the pool: it only tracks hashes to avoid
@@ -4728,7 +4752,17 @@ mod tx_announcement_tests {
             .collect::<Vec<_>>()
             .into();
         let sizes = txs.iter().map(|tx| tx.encode_canonical_len()).collect();
-        let hashes = txs.iter().map(|tx| tx.payload_hash()).collect();
+        // A frame transaction without tree hashes has no payload hash: a peer can only
+        // announce it by another hash, here the Keccak-256 hash of its encoding.
+        let hashes = txs
+            .iter()
+            .map(|tx| {
+                tx.try_payload_hash().unwrap_or_else(|_| {
+                    let (tx, _) = tx.clone().into_transaction_and_blobs().unwrap();
+                    tx.hash(&NativeCrypto)
+                })
+            })
+            .collect();
         if eth_version >= 72 {
             Message::NewPooledTransactionHashes72(NewPooledTransactionHashes72::from_raw(
                 types, sizes, hashes, None,
@@ -4823,7 +4857,7 @@ mod tx_announcement_tests {
             let (id, first) = &requests[0];
             let delivered: Vec<P2PTransaction> = announced
                 .iter()
-                .filter(|tx| first.contains(&tx.payload_hash()))
+                .filter(|tx| first.contains(&tx.try_payload_hash().unwrap()))
                 .cloned()
                 .collect();
             handle_incoming_message(&mut state, answer(eth_version, *id, delivered))
@@ -4926,7 +4960,10 @@ mod tx_announcement_tests {
                 .unwrap();
             // Another peer announced the same transactions meanwhile and is their fallback.
             let other_peer = H256::from_low_u64_be(0xfa11);
-            let hashes: Vec<H256> = announced.iter().map(|tx| tx.payload_hash()).collect();
+            let hashes: Vec<H256> = announced
+                .iter()
+                .map(|tx| tx.try_payload_hash().unwrap())
+                .collect();
             state
                 .blockchain
                 .mempool
@@ -5118,7 +5155,10 @@ mod tx_announcement_tests {
                 .hash(&NativeCrypto)
         };
         assert_eq!(tx_hash(&valid), tx_hash(&other));
-        assert_ne!(valid.payload_hash(), other.payload_hash());
+        assert_ne!(
+            valid.try_payload_hash().unwrap(),
+            other.try_payload_hash().unwrap()
+        );
         (valid, other)
     }
 
@@ -5139,7 +5179,7 @@ mod tx_announcement_tests {
             assert_eq!(requests.len(), 1, "eth/{eth_version}");
             assert_eq!(
                 requests[0].1,
-                vec![valid.payload_hash()],
+                vec![valid.try_payload_hash().unwrap()],
                 "eth/{eth_version}"
             );
             handle_incoming_message(&mut state, answer(eth_version, requests[0].0, vec![valid]))
@@ -5197,7 +5237,7 @@ mod tx_announcement_tests {
                 mismatched,
             )
             .expect("a blob-carrying frame transaction wraps");
-            let payload_hash = delivered.payload_hash();
+            let payload_hash = delivered.try_payload_hash().unwrap();
             handle_incoming_message(
                 &mut state,
                 announcement(eth_version, std::slice::from_ref(&delivered)),
@@ -5287,7 +5327,7 @@ mod tx_announcement_tests {
                 .add_blob_transaction(
                     tx_hash,
                     sender,
-                    MempoolTransaction::new(pooled.clone(), sender),
+                    MempoolTransaction::new(pooled.clone(), sender).unwrap(),
                     sidecar.clone(),
                     None,
                     None,
@@ -5302,7 +5342,7 @@ mod tx_announcement_tests {
                 },
             )
             .expect("a blob-carrying frame transaction wraps");
-            let payload_hash = delivered.payload_hash();
+            let payload_hash = delivered.try_payload_hash().unwrap();
             handle_incoming_message(
                 &mut state,
                 announcement(eth_version, std::slice::from_ref(&delivered)),
@@ -5380,7 +5420,7 @@ mod tx_announcement_tests {
                 },
             )
             .expect("a blob-carrying frame transaction wraps");
-            let payload_hash = delivered.payload_hash();
+            let payload_hash = delivered.try_payload_hash().unwrap();
             handle_incoming_message(
                 &mut state,
                 announcement(eth_version, std::slice::from_ref(&delivered)),
@@ -5444,7 +5484,7 @@ mod tx_announcement_tests {
                 blob_versioned_hashes: vec![H256::repeat_byte(0x01)],
                 ..frame_tx_variant(ethrex_common::Address::from_low_u64_be(0x5e), &[1; 65])
             });
-            let payload_hash = bare.payload_hash();
+            let payload_hash = bare.try_payload_hash().unwrap();
             let (tx_type, size) = (bare.tx_type() as u8, bare.encode_canonical_len());
             handle_incoming_message(
                 &mut state,
@@ -5520,7 +5560,7 @@ mod tx_announcement_tests {
             .add_transaction(
                 tx_hash,
                 sender,
-                ethrex_common::types::MempoolTransaction::new(pooled, sender),
+                ethrex_common::types::MempoolTransaction::new(pooled, sender).unwrap(),
                 None,
                 None,
             )
@@ -5528,17 +5568,23 @@ mod tx_announcement_tests {
         assert_eq!(
             unadmitted(
                 &state.blockchain.mempool,
-                vec![valid.payload_hash(), other.payload_hash()]
+                vec![
+                    valid.try_payload_hash().unwrap(),
+                    other.try_payload_hash().unwrap()
+                ]
             ),
-            vec![other.payload_hash()]
+            vec![other.try_payload_hash().unwrap()]
         );
         // The sender is marked as knowing each by its payload hash.
-        let payload_hashes = vec![valid.payload_hash(), other.payload_hash()];
+        let payload_hashes = vec![
+            valid.try_payload_hash().unwrap(),
+            other.try_payload_hash().unwrap(),
+        ];
         let received: Vec<ethrex_common::types::Transaction> = [valid, other]
             .into_iter()
             .map(|tx| TryInto::try_into(tx).expect("a transaction"))
             .collect();
-        assert_eq!(tracked_hashes(&received), payload_hashes);
+        assert_eq!(tracked_hashes(&received), Ok(payload_hashes.clone()));
         assert!(!payload_hashes.contains(&tx_hash));
     }
 
@@ -5547,7 +5593,10 @@ mod tx_announcement_tests {
         for eth_version in [68, 72] {
             let (mut state, mut outbound) = session(eth_version);
             let announced = txs(0, 4);
-            let hashes: Vec<H256> = announced.iter().map(|tx| tx.payload_hash()).collect();
+            let hashes: Vec<H256> = announced
+                .iter()
+                .map(|tx| tx.try_payload_hash().unwrap())
+                .collect();
             handle_incoming_message(&mut state, announcement(eth_version, &announced))
                 .await
                 .unwrap();
@@ -5615,7 +5664,10 @@ mod tx_announcement_tests {
     async fn non_short_partial_answer_retries_undelivered_hashes_without_strike() {
         let (mut state, mut outbound) = session(68);
         let announced = txs(0, 4);
-        let hashes: Vec<H256> = announced.iter().map(|tx| tx.payload_hash()).collect();
+        let hashes: Vec<H256> = announced
+            .iter()
+            .map(|tx| tx.try_payload_hash().unwrap())
+            .collect();
         handle_incoming_message(&mut state, announcement(68, &announced))
             .await
             .unwrap();
@@ -5677,10 +5729,13 @@ mod tx_announcement_tests {
         let fillers = txs(0, 7);
         let mut types: Vec<u8> = fillers.iter().map(|tx| tx.tx_type() as u8).collect();
         let mut sizes: Vec<usize> = fillers.iter().map(|tx| tx.encode_canonical_len()).collect();
-        let mut hashes: Vec<H256> = fillers.iter().map(|tx| tx.payload_hash()).collect();
+        let mut hashes: Vec<H256> = fillers
+            .iter()
+            .map(|tx| tx.try_payload_hash().unwrap())
+            .collect();
         types.push(3);
         sizes.push(MAX_POOLED_RESPONSE_BYTES);
-        hashes.push(blob_tx.payload_hash());
+        hashes.push(blob_tx.try_payload_hash().unwrap());
         let announcement = Message::NewPooledTransactionHashes72(
             NewPooledTransactionHashes72::from_raw(types.into(), sizes, hashes, None),
         );
@@ -6227,7 +6282,10 @@ mod tx_announcement_tests {
             // Requested PooledTransactions{,72} under saturation returns regular txs as
             // overloaded -> alternates are retried rather than forgotten.
             let announced = txs(10, 2);
-            let hashes: Vec<H256> = announced.iter().map(|tx| tx.payload_hash()).collect();
+            let hashes: Vec<H256> = announced
+                .iter()
+                .map(|tx| tx.try_payload_hash().unwrap())
+                .collect();
             handle_incoming_message(&mut state, announcement(eth_version, &announced))
                 .await
                 .unwrap();
@@ -6636,7 +6694,7 @@ mod tx_announcement_tests {
             .add_transaction(
                 blob_hash,
                 blob_sender,
-                ethrex_common::types::MempoolTransaction::new(blob_tx_enum, blob_sender),
+                ethrex_common::types::MempoolTransaction::new(blob_tx_enum, blob_sender).unwrap(),
                 None,
                 None,
             )
@@ -6669,7 +6727,7 @@ mod tx_announcement_tests {
                 .add_transaction(
                     ord_hash,
                     ord_sender,
-                    ethrex_common::types::MempoolTransaction::new(ord, ord_sender),
+                    ethrex_common::types::MempoolTransaction::new(ord, ord_sender).unwrap(),
                     None,
                     None,
                 )
@@ -6708,7 +6766,12 @@ mod tx_announcement_tests {
                     expected_len,
                     "eth/72 responder must not truncate any request chunk"
                 );
-                served_hashes.extend(reply.pooled_transactions.iter().map(|tx| tx.payload_hash()));
+                served_hashes.extend(
+                    reply
+                        .pooled_transactions
+                        .iter()
+                        .map(|tx| tx.try_payload_hash().unwrap()),
+                );
             }
         }
         assert!(req_count >= 2);
@@ -7065,8 +7128,8 @@ mod tx_announcement_tests {
     /// a proof frame whose claim does not hold, a violated static constraint, or
     /// another network's chain ID. A fee field of 2**128 or more, which the SSZ
     /// `uint128` cannot hold, is such a constraint: the transaction has no tree
-    /// hash, so it is announced and tracked by the Keccak-256 hash of its encoding,
-    /// and fails closed. Nothing is pooled.
+    /// hash, so it can only be announced by another, the Keccak-256 hash of its
+    /// encoding, and fails closed. Nothing is pooled.
     #[tokio::test]
     async fn a_provably_invalid_frame_transaction_disconnects_its_peer() {
         use crate::rlpx::eth::transactions::frame_tx_variant;
@@ -7130,6 +7193,138 @@ mod tx_announcement_tests {
                     );
                 }
             }
+        }
+    }
+
+    /// A frame transaction without tree hashes, whose max_fee is 2**128, has no payload
+    /// hash, and proves the peer that sent it invalid. An unsolicited `Transactions` or
+    /// `PooledTransactions` message holding one after a valid frame transaction is refused
+    /// whole before anything of it is tracked or admitted: the peer is disconnected and
+    /// nothing is pooled, the valid transaction included.
+    #[tokio::test]
+    async fn an_unhashable_frame_transaction_refuses_its_unsolicited_message_whole() {
+        use crate::rlpx::eth::transactions::{Transactions, frame_tx_variant};
+        let approve = Bytes::from(vec![0x60, 0x03, 0x60, 0x00, 0x60, 0x00, 0xAA, 0x00]);
+        let valid_secret = SecretKey::from_slice(&[0x51; 32]).expect("a key");
+        let unhashable_secret = SecretKey::from_slice(&[0x52; 32]).expect("a key");
+        let alloc = [
+            (account_of(&valid_secret), U256::MAX, approve.clone(), 0),
+            (account_of(&unhashable_secret), U256::MAX, approve, 0),
+        ];
+        let valid = signed_frame_tx(&valid_secret, |_| {});
+        let mut unhashable = frame_tx_variant(account_of(&unhashable_secret), &[0; 65]);
+        unhashable.max_fee = U256::from(u128::MAX) + 1;
+        assert!(unhashable.try_payload_hash().is_err(), "no tree hash");
+
+        for (eth_version, pooled_answer) in [(68, false), (68, true), (72, true)] {
+            let (mut state, mut outbound) = hegota_session_with(eth_version, 0, 0, &alloc).await;
+            let message = if pooled_answer {
+                answer(
+                    eth_version,
+                    7,
+                    vec![
+                        P2PTransaction::FrameTransaction(valid.clone()),
+                        P2PTransaction::FrameTransaction(unhashable.clone()),
+                    ],
+                )
+            } else {
+                Message::Transactions(Transactions::new(vec![
+                    ethrex_common::types::Transaction::FrameTransaction(valid.clone()),
+                    ethrex_common::types::Transaction::FrameTransaction(unhashable.clone()),
+                ]))
+            };
+            let result = handle_incoming_message(&mut state, message).await;
+            let mut disconnected = false;
+            while let Ok(item) = outbound.try_recv() {
+                disconnected |= matches!(item.message, Message::Disconnect(_));
+            }
+            let what = format!("eth/{eth_version}, pooled answer {pooled_answer}");
+            assert!(
+                matches!(
+                    result,
+                    Err(PeerConnectionError::DisconnectSent(
+                        DisconnectReason::SubprotocolError
+                    ))
+                ) && disconnected,
+                "{what}: {result:?}"
+            );
+            assert_eq!(state.blockchain.mempool.status().unwrap(), 0, "{what}");
+        }
+    }
+
+    /// A peer that announces a frame transaction without tree hashes by the Keccak-256
+    /// hash of its encoding, and answers the request with it, is disconnected while its
+    /// answer is validated: the answer is never matched to the request, so it settles no
+    /// delivery accounting, and nothing is pooled.
+    #[tokio::test]
+    async fn an_unhashable_frame_transaction_answers_no_request() {
+        use crate::rlpx::eth::transactions::frame_tx_variant;
+        let secret = SecretKey::from_slice(&[0x53; 32]).expect("a key");
+        let sender = account_of(&secret);
+        let mut unhashable = frame_tx_variant(sender, &[0; 65]);
+        unhashable.max_fee = U256::from(u128::MAX) + 1;
+        let delivered = P2PTransaction::FrameTransaction(unhashable.clone());
+        let encoding_hash =
+            ethrex_common::types::Transaction::FrameTransaction(unhashable).hash(&NativeCrypto);
+        let types = Bytes::from(vec![TxType::Frame as u8]);
+        let sizes = vec![delivered.encode_canonical_len()];
+
+        for eth_version in [68, 72] {
+            let (mut state, mut outbound) =
+                hegota_session_with(eth_version, 0, 0, &[(sender, U256::MAX, Bytes::new(), 0)])
+                    .await;
+            let announcement = if eth_version >= 72 {
+                Message::NewPooledTransactionHashes72(NewPooledTransactionHashes72::from_raw(
+                    types.clone(),
+                    sizes.clone(),
+                    vec![encoding_hash],
+                    None,
+                ))
+            } else {
+                Message::NewPooledTransactionHashes(NewPooledTransactionHashes::from_raw(
+                    types.clone(),
+                    sizes.clone(),
+                    vec![encoding_hash],
+                ))
+            };
+            handle_incoming_message(&mut state, announcement)
+                .await
+                .unwrap();
+            let requests = flush_requests(&mut state, &mut outbound).await;
+            assert_eq!(
+                requests.len(),
+                1,
+                "eth/{eth_version}: the announcement was requested"
+            );
+            let (id, _) = requests[0];
+            state.short_tx_answer_strikes = 2;
+            let result = handle_incoming_message(
+                &mut state,
+                answer(eth_version, id, vec![delivered.clone()]),
+            )
+            .await;
+            let mut disconnected = false;
+            while let Ok(item) = outbound.try_recv() {
+                disconnected |= matches!(item.message, Message::Disconnect(_));
+            }
+            assert!(
+                matches!(
+                    result,
+                    Err(PeerConnectionError::DisconnectSent(
+                        DisconnectReason::SubprotocolError
+                    ))
+                ) && disconnected,
+                "eth/{eth_version}: {result:?}"
+            );
+            assert_eq!(
+                state.short_tx_answer_strikes, 2,
+                "eth/{eth_version}: the answer settled delivery accounting"
+            );
+            assert_eq!(
+                state.blockchain.mempool.status().unwrap(),
+                0,
+                "eth/{eth_version}"
+            );
         }
     }
 

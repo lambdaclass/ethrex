@@ -277,7 +277,7 @@ fn get_cells_does_not_serve_a_private_transaction() {
         .add_transaction_no_broadcast(
             tx_hash,
             sender,
-            MempoolTransaction::new(tx, sender),
+            MempoolTransaction::new(tx, sender).unwrap(),
             None,
             None,
         )
@@ -310,7 +310,7 @@ fn store_full_columns(mempool: &Mempool, tx_hash: H256, nonce: u64, blob_count: 
         .add_transaction(
             tx_hash,
             sender,
-            MempoolTransaction::new(tx, sender),
+            MempoolTransaction::new(tx, sender).unwrap(),
             None,
             None,
         )
@@ -406,7 +406,7 @@ fn add_blob_tx_with_bundle(
         ..Default::default()
     });
     let sender = Address::from_low_u64_be(3);
-    let mtx = MempoolTransaction::new(tx.clone(), sender);
+    let mtx = MempoolTransaction::new(tx.clone(), sender).unwrap();
     let hash = mtx.hash(&ethrex_crypto::NativeCrypto);
     if let Some(bundle) = bundle {
         bc.mempool
@@ -489,7 +489,7 @@ fn eth72_announces_and_serves_a_frame_tx_with_blobs_whole() {
         ..Default::default()
     });
     let sender = Address::from_low_u64_be(3);
-    let mtx = MempoolTransaction::new(tx.clone(), sender);
+    let mtx = MempoolTransaction::new(tx.clone(), sender).unwrap();
     let hash = mtx.hash(&ethrex_crypto::NativeCrypto);
     // Peers know it by its payload hash, taken from the transaction, not the wrapper.
     let payload_hash = mtx.payload_hash();

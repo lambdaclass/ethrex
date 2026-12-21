@@ -314,7 +314,7 @@ fn pending_transaction() -> (H256, MempoolTransaction) {
     let hash = tx.hash(&NativeCrypto);
     (
         hash,
-        MempoolTransaction::new(tx, Address::from_low_u64_be(1)),
+        MempoolTransaction::new(tx, Address::from_low_u64_be(1)).unwrap(),
     )
 }
 

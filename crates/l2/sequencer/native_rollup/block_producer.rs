@@ -423,8 +423,12 @@ impl NativeBlockProducer {
                 .await
                 .map_err(|e| NativeBlockProducerError::Signer(e.to_string()))?;
 
+            // An EIP-1559 transaction always has its payload hash, its transaction hash.
+            let tx = MempoolTransaction::new(tx, relayer_address).map_err(|error| {
+                ethrex_blockchain::error::ChainError::InvalidTransaction(error.to_string())
+            })?;
             relayer_txs.push_back(HeadTransaction {
-                tx: MempoolTransaction::new(tx, relayer_address),
+                tx,
                 tip: U256::zero(),
             });
         }

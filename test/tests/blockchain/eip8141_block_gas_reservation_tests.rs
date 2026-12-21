@@ -190,7 +190,7 @@ fn add_to_pool(blockchain: &Blockchain, sender: Address, tx: &Transaction) {
         .add_transaction(
             tx.hash(&NativeCrypto),
             sender,
-            MempoolTransaction::new(tx.clone(), sender),
+            MempoolTransaction::new(tx.clone(), sender).unwrap(),
             None,
             None,
         )
@@ -225,7 +225,7 @@ async fn builder_includes_a_frame_tx_whose_dimensions_fit_though_its_max_gas_doe
         .add_transaction(
             tx.hash(&NativeCrypto),
             SENDER,
-            MempoolTransaction::new(tx.clone(), SENDER),
+            MempoolTransaction::new(tx.clone(), SENDER).unwrap(),
             None,
             None,
         )

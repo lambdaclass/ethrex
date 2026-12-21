@@ -978,7 +978,7 @@ mod tests {
                 .add_transaction(
                     hash,
                     sender,
-                    MempoolTransaction::new(tx, sender),
+                    MempoolTransaction::new(tx, sender).unwrap(),
                     None,
                     None,
                 )

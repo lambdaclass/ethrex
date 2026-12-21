@@ -905,7 +905,7 @@ mod tests {
             .add_blob_transaction(
                 full_hash,
                 sender,
-                MempoolTransaction::new(full_blob.clone(), sender),
+                MempoolTransaction::new(full_blob.clone(), sender).unwrap(),
                 full_bundle,
                 None,
                 None,
@@ -916,7 +916,7 @@ mod tests {
             .add_blob_transaction(
                 elided_hash,
                 sender,
-                MempoolTransaction::new(elided_blob.clone(), sender),
+                MempoolTransaction::new(elided_blob.clone(), sender).unwrap(),
                 elided_bundle,
                 None,
                 None,
@@ -1053,7 +1053,7 @@ mod tests {
             let mempool = &bc.blockchain.mempool;
             let pool = |sender: Address, tx: &Transaction| {
                 let hash = tx.hash(&NativeCrypto);
-                let mtx = MempoolTransaction::new(tx.clone(), sender);
+                let mtx = MempoolTransaction::new(tx.clone(), sender).unwrap();
                 if tx.is_blob_carrying() {
                     mempool.add_blob_transaction(
                         hash,
@@ -1235,7 +1235,7 @@ mod tests {
             .add_transaction(
                 tx.hash(&NativeCrypto),
                 sender,
-                MempoolTransaction::new(tx, sender),
+                MempoolTransaction::new(tx, sender).unwrap(),
                 None,
                 None,
             )

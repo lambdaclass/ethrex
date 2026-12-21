@@ -564,10 +564,10 @@ async fn validate_transaction_rejects_oversize_non_blob() {
 fn test_filter_mempool_transactions() {
     let plain_tx_decoded = Transaction::decode_canonical(&hex::decode("f86d80843baa0c4082f618946177843db3138ae69679a54b95cf345ed759450d870aa87bee538000808360306ba0151ccc02146b9b11adf516e6787b59acae3e76544fdcd75e77e67c6b598ce65da064c5dd5aae2fbb535830ebbdad0234975cd7ece3562013b63ea18cc0df6c97d4").unwrap()).unwrap();
     let plain_tx_sender = plain_tx_decoded.sender(&NativeCrypto).unwrap();
-    let plain_tx = MempoolTransaction::new(plain_tx_decoded, plain_tx_sender);
+    let plain_tx = MempoolTransaction::new(plain_tx_decoded, plain_tx_sender).unwrap();
     let blob_tx_decoded = Transaction::decode_canonical(&hex::decode("03f88f0780843b9aca008506fc23ac00830186a09400000000000000000000000000000000000001008080c001e1a0010657f37554c781402a22917dee2f75def7ab966d7b770905398eba3c44401401a0840650aa8f74d2b07f40067dc33b715078d73422f01da17abdbd11e02bbdfda9a04b2260f6022bf53eadb337b3e59514936f7317d872defb891a708ee279bdca90").unwrap()).unwrap();
     let blob_tx_sender = blob_tx_decoded.sender(&NativeCrypto).unwrap();
-    let blob_tx = MempoolTransaction::new(blob_tx_decoded, blob_tx_sender);
+    let blob_tx = MempoolTransaction::new(blob_tx_decoded, blob_tx_sender).unwrap();
     let plain_tx_hash = plain_tx.hash(&NativeCrypto);
     let blob_tx_hash = blob_tx.hash(&NativeCrypto);
     let mempool = Mempool::new(MEMPOOL_MAX_SIZE_TEST);
@@ -907,7 +907,10 @@ async fn an_invalid_variant_neither_blocks_nor_poisons_the_valid_one() {
     let served = blockchain
         .get_p2p_transaction_by_hash(&valid.payload_hash(&NativeCrypto))
         .expect("served to peers by its payload hash");
-    assert_eq!(served.payload_hash(), valid.payload_hash(&NativeCrypto));
+    assert_eq!(
+        served.try_payload_hash().unwrap(),
+        valid.payload_hash(&NativeCrypto)
+    );
 }
 
 /// A frame transaction without EIP-8141 tree hashes, here one whose `max_fee` is
@@ -1018,7 +1021,7 @@ fn frame_tx_tracking_maps_clear_after_add_and_remove() {
         .add_transaction(
             hash,
             sender,
-            MempoolTransaction::new(tx, sender),
+            MempoolTransaction::new(tx, sender).unwrap(),
             Some(vec![dependency]),
             None,
         )
@@ -1490,7 +1493,7 @@ fn blobs_bundle_insert_and_remove() {
             .add_transaction(
                 hash,
                 sender,
-                MempoolTransaction::new(tx, sender),
+                MempoolTransaction::new(tx, sender).unwrap(),
                 None,
                 None,
             )
@@ -1852,7 +1855,7 @@ fn blob_txs_are_not_evicted_by_regular_tx_flood() {
             .add_transaction(
                 blob_hash,
                 blob_sender,
-                MempoolTransaction::new(blob_tx, blob_sender),
+                MempoolTransaction::new(blob_tx, blob_sender).unwrap(),
                 None,
                 None,
             )
@@ -1878,7 +1881,7 @@ fn blob_txs_are_not_evicted_by_regular_tx_flood() {
             .add_transaction(
                 hash,
                 sender,
-                MempoolTransaction::new(tx, sender),
+                MempoolTransaction::new(tx, sender).unwrap(),
                 None,
                 None,
             )
@@ -1929,7 +1932,7 @@ fn add_blob_tx(mempool: &Mempool, nonce: u64, blob_fee: u64) -> H256 {
         .add_transaction(
             hash,
             sender,
-            MempoolTransaction::new(tx, sender),
+            MempoolTransaction::new(tx, sender).unwrap(),
             None,
             None,
         )
@@ -1958,7 +1961,7 @@ fn add_blob_tx_with_sender(mempool: &Mempool, sender: Address, nonce: u64) -> H2
         .add_transaction(
             hash,
             sender,
-            MempoolTransaction::new(tx, sender),
+            MempoolTransaction::new(tx, sender).unwrap(),
             None,
             None,
         )
@@ -2334,7 +2337,7 @@ async fn mempool_rejects_second_frame_tx_same_sender_new_nonce() {
         .add_transaction(
             nonce1_hash,
             sender,
-            MempoolTransaction::new(nonce1_tx, sender),
+            MempoolTransaction::new(nonce1_tx, sender).unwrap(),
             None,
             None,
         )
@@ -2423,7 +2426,7 @@ async fn mempool_frame_tx_replaces_same_nonce_non_frame_tx() {
         .add_transaction(
             regular_hash,
             sender,
-            MempoolTransaction::new(regular_tx, sender),
+            MempoolTransaction::new(regular_tx, sender).unwrap(),
             None,
             None,
         )
@@ -3292,7 +3295,7 @@ fn fill_mempool(mempool: &Mempool, count: usize) {
             .add_transaction(
                 hash,
                 sender,
-                MempoolTransaction::new(tx, sender),
+                MempoolTransaction::new(tx, sender).unwrap(),
                 None,
                 None,
             )
@@ -3422,7 +3425,7 @@ async fn replacement_at_existing_nonce_bypasses_gap_admission() {
         .add_transaction(
             original_hash,
             sender,
-            MempoolTransaction::new(original_tx, sender),
+            MempoolTransaction::new(original_tx, sender).unwrap(),
             None,
             None,
         )
@@ -3538,7 +3541,7 @@ mod p2p_serve_tests {
             .add_transaction(
                 hash,
                 sender,
-                MempoolTransaction::new(tx, sender),
+                MempoolTransaction::new(tx, sender).unwrap(),
                 None,
                 None,
             )
@@ -3552,7 +3555,7 @@ mod p2p_serve_tests {
             .get_p2p_transaction_by_hash(&payload_hash)
             .expect("frame tx should be served over P2P");
         assert!(matches!(served, P2PTransaction::FrameTransaction(_)));
-        assert_eq!(served.payload_hash(), payload_hash);
+        assert_eq!(served.try_payload_hash().unwrap(), payload_hash);
         assert!(
             blockchain
                 .find_p2p_transaction_by_hash(&hash)
@@ -3586,7 +3589,7 @@ mod cumulative_balance_tests {
             .add_transaction(
                 hash,
                 sender,
-                MempoolTransaction::new(tx, sender),
+                MempoolTransaction::new(tx, sender).unwrap(),
                 None,
                 None,
             )
@@ -3723,7 +3726,7 @@ fn insert_frame_tx(mempool: &Mempool, sender: Address, tx: Transaction) -> H256 
         .add_transaction(
             hash,
             sender,
-            MempoolTransaction::new(tx, sender),
+            MempoolTransaction::new(tx, sender).unwrap(),
             None,
             None,
         )
@@ -3874,7 +3877,7 @@ fn add_transaction_no_broadcast_keeps_tx_out_of_broadcast_pool() {
         "f86d80843baa0c4082f618946177843db3138ae69679a54b95cf345ed759450d870aa87bee538000808360306ba0151ccc02146b9b11adf516e6787b59acae3e76544fdcd75e77e67c6b598ce65da064c5dd5aae2fbb535830ebbdad0234975cd7ece3562013b63ea18cc0df6c97d4",
     ).unwrap()).unwrap();
     let public_sender = public_decoded.sender(&NativeCrypto).unwrap();
-    let public_tx = MempoolTransaction::new(public_decoded, public_sender);
+    let public_tx = MempoolTransaction::new(public_decoded, public_sender).unwrap();
     let public_hash = public_tx.hash(&NativeCrypto);
     let public_payload_hash = public_tx.payload_hash();
 
@@ -3894,7 +3897,7 @@ fn add_transaction_no_broadcast_keeps_tx_out_of_broadcast_pool() {
     // Using a synthetic sender so we don't need a signed tx for this test.
     let private_sender = Address::from_low_u64_be(0xCAFE);
     let private_hash = private_decoded.hash(&NativeCrypto);
-    let private_tx = MempoolTransaction::new(private_decoded, private_sender);
+    let private_tx = MempoolTransaction::new(private_decoded, private_sender).unwrap();
 
     mempool
         .add_transaction(public_hash, public_sender, public_tx, None, None)
@@ -3946,7 +3949,7 @@ fn add_transaction_no_broadcast_marks_tx_as_private_for_p2p_filters() {
         "f86d80843baa0c4082f618946177843db3138ae69679a54b95cf345ed759450d870aa87bee538000808360306ba0151ccc02146b9b11adf516e6787b59acae3e76544fdcd75e77e67c6b598ce65da064c5dd5aae2fbb535830ebbdad0234975cd7ece3562013b63ea18cc0df6c97d4",
     ).unwrap()).unwrap();
     let public_sender = public_decoded.sender(&NativeCrypto).unwrap();
-    let public_tx = MempoolTransaction::new(public_decoded, public_sender);
+    let public_tx = MempoolTransaction::new(public_decoded, public_sender).unwrap();
     let public_hash = public_tx.hash(&NativeCrypto);
 
     let private_decoded = Transaction::EIP1559Transaction(EIP1559Transaction {
@@ -3961,7 +3964,7 @@ fn add_transaction_no_broadcast_marks_tx_as_private_for_p2p_filters() {
     });
     let private_sender = Address::from_low_u64_be(0xCAFE);
     let private_hash = private_decoded.hash(&NativeCrypto);
-    let private_tx = MempoolTransaction::new(private_decoded, private_sender);
+    let private_tx = MempoolTransaction::new(private_decoded, private_sender).unwrap();
 
     mempool
         .add_transaction(public_hash, public_sender, public_tx, None, None)
@@ -4078,7 +4081,7 @@ mod ecdsa_disabled_senders {
             .add_transaction(
                 hash,
                 sender,
-                MempoolTransaction::new(tx, sender),
+                MempoolTransaction::new(tx, sender).unwrap(),
                 None,
                 None,
             )

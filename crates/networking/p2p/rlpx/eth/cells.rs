@@ -549,7 +549,7 @@ mod tests {
                 .add_blob_transaction(
                     *hash,
                     sender,
-                    MempoolTransaction::new(tx, sender),
+                    MempoolTransaction::new(tx, sender).unwrap(),
                     bundle.clone(),
                     None,
                     None,
@@ -576,7 +576,7 @@ mod tests {
             .add_blob_transaction(
                 frame,
                 sender,
-                MempoolTransaction::new(frame_tx, sender),
+                MempoolTransaction::new(frame_tx, sender).unwrap(),
                 full_bundle(1, 2),
                 None,
                 None,

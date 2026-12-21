@@ -5276,7 +5276,7 @@ mod tests {
                 .add_transaction(
                     hash,
                     sender,
-                    MempoolTransaction::new(tx, sender),
+                    MempoolTransaction::new(tx, sender).unwrap(),
                     None,
                     None,
                 )
@@ -7021,7 +7021,7 @@ mod tests {
             .add_transaction(
                 pending_hash,
                 pending_sender,
-                MempoolTransaction::new(pending, pending_sender),
+                MempoolTransaction::new(pending, pending_sender).unwrap(),
                 None,
                 None,
             )

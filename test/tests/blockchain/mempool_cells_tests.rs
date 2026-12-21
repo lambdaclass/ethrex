@@ -27,7 +27,7 @@ fn pool_blob_tx(mp: &Mempool, tx_hash: H256, nonce: u64, bundle: BlobsBundle) {
     mp.add_blob_transaction(
         tx_hash,
         sender,
-        MempoolTransaction::new(tx, sender),
+        MempoolTransaction::new(tx, sender).unwrap(),
         bundle,
         None,
         None,

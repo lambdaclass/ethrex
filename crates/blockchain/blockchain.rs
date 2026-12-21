@@ -11352,7 +11352,10 @@ impl Blockchain {
             };
 
         let signer_promotion = transaction.prepare_global_signer_cache_promotion(&NativeCrypto);
-        let mempool_tx = MempoolTransaction::new(transaction, sender);
+        // Validation refuses a frame transaction without tree hashes before it is pooled;
+        // one never reaches the pool without the payload hash it is tracked by.
+        let mempool_tx = MempoolTransaction::new(transaction, sender)
+            .map_err(|error| MempoolError::InvalidFrameTransaction(error.to_string()))?;
         if broadcast {
             self.mempool.add_blob_transaction(
                 hash,
@@ -11506,7 +11509,10 @@ impl Blockchain {
         sender_admission: Option<SenderAdmission>,
     ) -> Result<H256, MempoolError> {
         let signer_promotion = transaction.prepare_global_signer_cache_promotion(&NativeCrypto);
-        let mempool_tx = MempoolTransaction::new(transaction, sender);
+        // Validation refuses a frame transaction without tree hashes before it is pooled;
+        // one never reaches the pool without the payload hash it is tracked by.
+        let mempool_tx = MempoolTransaction::new(transaction, sender)
+            .map_err(|error| MempoolError::InvalidFrameTransaction(error.to_string()))?;
         if broadcast {
             self.mempool.add_transaction(
                 hash,
@@ -26740,7 +26746,7 @@ mod fcu_pool_maintenance_tests {
                     .add_transaction(
                         hash,
                         sender,
-                        MempoolTransaction::new(tx, sender),
+                        MempoolTransaction::new(tx, sender).unwrap(),
                         None,
                         None,
                     )
@@ -26831,7 +26837,7 @@ mod fcu_pool_maintenance_tests {
             .add_transaction(
                 tx_hash,
                 sender,
-                MempoolTransaction::new(pooled_tx.clone(), sender),
+                MempoolTransaction::new(pooled_tx.clone(), sender).unwrap(),
                 None,
                 None,
             )

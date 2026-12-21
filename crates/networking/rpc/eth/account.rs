@@ -831,7 +831,7 @@ mod tests {
             .add_transaction(
                 H256::random(),
                 address,
-                MempoolTransaction::new(tx, address),
+                MempoolTransaction::new(tx, address).unwrap(),
                 None,
                 None,
             )

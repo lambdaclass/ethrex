@@ -70,7 +70,7 @@ fn add_mempool_tx(bc: &Blockchain, nonce: u64, data_len: usize) -> H256 {
         ..Default::default()
     });
     let sender = Address::from_low_u64_be(1);
-    let mtx = MempoolTransaction::new(tx, sender);
+    let mtx = MempoolTransaction::new(tx, sender).unwrap();
     let hash = mtx.hash(&NativeCrypto);
     bc.mempool
         .add_transaction(hash, sender, mtx, None, None)
@@ -150,7 +150,7 @@ fn add_blob_tx_with_bundle(
         ..Default::default()
     });
     let sender = Address::from_low_u64_be(2);
-    let mtx = MempoolTransaction::new(tx.clone(), sender);
+    let mtx = MempoolTransaction::new(tx.clone(), sender).unwrap();
     let hash = mtx.hash(&NativeCrypto);
     if let Some(bundle) = bundle {
         bc.mempool

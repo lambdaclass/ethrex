@@ -5209,9 +5209,11 @@ mod canonic_encoding {
 
         /// The hash peers announce, request, deliver and track this transaction by
         /// (see [`Transaction::payload_hash`]): the payload hash of a frame
-        /// transaction and the transaction hash of every other type.
-        pub fn payload_hash(&self) -> H256 {
-            match self {
+        /// transaction and the transaction hash of every other type. Fails for a
+        /// frame transaction without tree hashes, which has no payload hash and which
+        /// static validation refuses, so a peer never tracks one by a stand-in.
+        pub fn try_payload_hash(&self) -> Result<H256, FrameHashError> {
+            Ok(match self {
                 P2PTransaction::LegacyTransaction(t) => {
                     Transaction::LegacyTransaction(t.clone()).compute_hash(&NativeCrypto)
                 }
@@ -5233,8 +5235,19 @@ mod canonic_encoding {
                 // EIP-8141 §Networking: a frame transaction is tracked by its
                 // payload hash, computed from the transaction itself, never from
                 // its blob sidecar wrapper (see `Transaction::payload_hash`).
-                P2PTransaction::FrameTransaction(t) => t.payload_hash(&NativeCrypto),
-                P2PTransaction::FrameTransactionWithBlobs(t) => t.tx.payload_hash(&NativeCrypto),
+                P2PTransaction::FrameTransaction(t) => t.try_payload_hash()?,
+                P2PTransaction::FrameTransactionWithBlobs(t) => t.tx.try_payload_hash()?,
+            })
+        }
+
+        /// Whether the transaction has the hashes peers track it by: every type does but
+        /// a frame transaction without tree hashes (see
+        /// [`FrameTransaction::check_hashable`]). It checks without hashing.
+        pub fn check_hashable(&self) -> Result<(), FrameHashError> {
+            match self {
+                P2PTransaction::FrameTransaction(t) => t.check_hashable(),
+                P2PTransaction::FrameTransactionWithBlobs(t) => t.tx.check_hashable(),
+                _ => Ok(()),
             }
         }
     }
@@ -6692,16 +6705,18 @@ mod mempool {
     }
 
     impl MempoolTransaction {
-        pub fn new(tx: Transaction, sender: Address) -> Self {
-            Self {
+        /// A pooled `tx` sent by `sender`. Fails for a frame transaction without tree
+        /// hashes, which has no payload hash for the pool to track it by.
+        pub fn new(tx: Transaction, sender: Address) -> Result<Self, FrameHashError> {
+            Ok(Self {
                 timestamp: SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .expect("Invalid system time")
                     .as_micros(),
                 sender,
-                payload_hash: tx.payload_hash(&NativeCrypto),
+                payload_hash: tx.try_payload_hash(&NativeCrypto)?,
                 inner: Arc::new(tx),
-            }
+            })
         }
         pub fn time(&self) -> u128 {
             self.timestamp
@@ -8852,6 +8867,31 @@ mod tests {
         }
     }
 
+    /// A frame transaction without tree hashes has no payload hash for a peer or the
+    /// pool to track it by: neither its network form nor a pooled transaction answers
+    /// a stand-in for it.
+    #[test]
+    fn an_unhashable_frame_transaction_has_no_tracked_hash() {
+        let mut tx = make_test_frame_tx_with_proof();
+        tx.max_fee = U256::from(u128::MAX) + 1;
+        let error = FrameHashError::MaxFeeTooLarge;
+        for p2p in [
+            P2PTransaction::FrameTransaction(tx.clone()),
+            P2PTransaction::FrameTransactionWithBlobs(WrappedFrameTransaction {
+                tx: tx.clone(),
+                wrapper_version: Some(1),
+                blobs_bundle: BlobsBundle::default(),
+            }),
+        ] {
+            assert_eq!(p2p.try_payload_hash(), Err(error));
+            assert_eq!(p2p.check_hashable(), Err(error));
+        }
+        assert_eq!(
+            MempoolTransaction::new(Transaction::FrameTransaction(tx), Address::zero()),
+            Err(error)
+        );
+    }
+
     #[test]
     fn static_validation_accepts_leading_proof_frames() {
         let mut tx = make_test_frame_tx_with_proof();
@@ -9919,7 +9959,9 @@ mod tests {
         let payload_hash = tx.payload_hash(&NativeCrypto);
         assert_ne!(payload_hash, tx.compute_tx_hash().unwrap());
         assert_eq!(
-            P2PTransaction::FrameTransaction(tx.clone()).payload_hash(),
+            P2PTransaction::FrameTransaction(tx.clone())
+                .try_payload_hash()
+                .unwrap(),
             payload_hash
         );
 
@@ -9939,11 +9981,11 @@ mod tests {
         )
         .expect("a blob-carrying frame transaction wraps");
         assert_eq!(
-            wrapped.payload_hash(),
+            wrapped.try_payload_hash().unwrap(),
             with_blobs.payload_hash(&NativeCrypto)
         );
         assert_ne!(
-            wrapped.payload_hash(),
+            wrapped.try_payload_hash().unwrap(),
             keccak(wrapped.encode_canonical_to_vec()),
             "the payload hash was taken over the wrapper"
         );
@@ -9963,7 +10005,7 @@ mod tests {
     fn a_mempool_transaction_carries_its_payload_hash() {
         let tx = Transaction::FrameTransaction(make_test_frame_tx_with_proof());
         let sender = Address::from_low_u64_be(0xABCD);
-        let pooled = MempoolTransaction::new(tx.clone(), sender);
+        let pooled = MempoolTransaction::new(tx.clone(), sender).unwrap();
         assert_eq!(pooled.payload_hash(), tx.payload_hash(&NativeCrypto));
         assert_ne!(pooled.payload_hash(), tx.hash(&NativeCrypto));
         // Its encoding decodes back to it, its timestamp and sender included, and

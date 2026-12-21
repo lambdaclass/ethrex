@@ -2728,11 +2728,19 @@ impl Blockchain {
                 }
             };
             let tip = tx.effective_gas_tip(base_fee).unwrap_or_default();
-            let head = HeadTransaction {
-                tx: MempoolTransaction::new(tx, sender),
-                tip,
+            let hash = tx.hash(&NativeCrypto);
+            let tx = match MempoolTransaction::new(tx, sender) {
+                Ok(tx) => tx,
+                Err(error) => {
+                    rejected.push(T8nRejectedTransaction {
+                        index,
+                        hash,
+                        error: error.to_string(),
+                    });
+                    continue;
+                }
             };
-            let hash = head.tx.hash(&NativeCrypto);
+            let head = HeadTransaction { tx, tip };
             if let Err(error) = self.apply_tx_to_payload(head, &mut context) {
                 if context.vm_poisoned {
                     return Err(error);
@@ -3275,7 +3283,8 @@ impl Blockchain {
             })?;
             let tip = tx.effective_gas_tip(base_fee).unwrap_or_default();
             let head = HeadTransaction {
-                tx: MempoolTransaction::new(tx, sender),
+                tx: MempoolTransaction::new(tx, sender)
+                    .map_err(|error| ChainError::InvalidTransaction(error.to_string()))?,
                 tip,
             };
             self.apply_tx_to_payload(head, context)?;
@@ -4532,7 +4541,7 @@ mod payload_lifecycle_tests {
             .add_transaction(
                 hash,
                 sender,
-                MempoolTransaction::new(tx, sender),
+                MempoolTransaction::new(tx, sender).unwrap(),
                 None,
                 None,
             )
@@ -7401,7 +7410,7 @@ mod payload_lifecycle_tests {
             .add_blob_transaction(
                 tx_v1.hash(&NativeCrypto),
                 sender_v1,
-                MempoolTransaction::new(tx_v1.clone(), sender_v1),
+                MempoolTransaction::new(tx_v1.clone(), sender_v1).unwrap(),
                 v1_bundle.clone(),
                 None,
                 None,
@@ -7412,7 +7421,7 @@ mod payload_lifecycle_tests {
             .add_blob_transaction(
                 tx_v0.hash(&NativeCrypto),
                 sender_v0,
-                MempoolTransaction::new(tx_v0.clone(), sender_v0),
+                MempoolTransaction::new(tx_v0.clone(), sender_v0).unwrap(),
                 v0_bundle.clone(),
                 None,
                 None,
@@ -7488,7 +7497,7 @@ mod payload_lifecycle_tests {
             .add_blob_transaction(
                 tx.hash(&NativeCrypto),
                 sender,
-                MempoolTransaction::new(tx, sender),
+                MempoolTransaction::new(tx, sender).unwrap(),
                 v1_bundle,
                 None,
                 None,
@@ -7575,7 +7584,7 @@ mod payload_lifecycle_tests {
             .add_blob_transaction(
                 full_hash,
                 sender_full,
-                MempoolTransaction::new(tx_full.clone(), sender_full),
+                MempoolTransaction::new(tx_full.clone(), sender_full).unwrap(),
                 BlobsBundle {
                     blobs: vec![[0u8; ethrex_common::types::BYTES_PER_BLOB]],
                     commitments: vec![commitment_full],
@@ -7591,7 +7600,7 @@ mod payload_lifecycle_tests {
             .add_blob_transaction(
                 elided_hash,
                 sender_elided,
-                MempoolTransaction::new(tx_elided.clone(), sender_elided),
+                MempoolTransaction::new(tx_elided.clone(), sender_elided).unwrap(),
                 BlobsBundle {
                     blobs: vec![],
                     commitments: vec![commitment_elided],
@@ -7671,7 +7680,7 @@ mod payload_lifecycle_tests {
         poisoned_ctx.block_regular_gas_used = poisoned_ctx.payload.header.gas_limit - 1;
 
         let head1 = HeadTransaction {
-            tx: MempoolTransaction::new(tx1, sender1),
+            tx: MempoolTransaction::new(tx1, sender1).unwrap(),
             tip: U256::from(100u64),
         };
         let err = apply_plain_transaction(&head1, &mut poisoned_ctx).unwrap_err();
@@ -7689,7 +7698,7 @@ mod payload_lifecycle_tests {
         let empty_bc = Arc::new(Blockchain::default_with_store(store));
         assert!(empty_bc.fill_transactions(&mut poisoned_ctx).is_err());
         let head2 = HeadTransaction {
-            tx: MempoolTransaction::new(tx2, sender2),
+            tx: MempoolTransaction::new(tx2, sender2).unwrap(),
             tip: U256::from(50u64),
         };
         assert!(

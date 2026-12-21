@@ -340,7 +340,7 @@ async fn a_blob_frame_tx_without_tree_hashes_is_rejected_before_its_sidecar() {
         .add_blob_transaction(
             tx_hash,
             SENDER,
-            MempoolTransaction::new(pooled, SENDER),
+            MempoolTransaction::new(pooled, SENDER).unwrap(),
             bundle.clone(),
             None,
             None,
@@ -393,7 +393,7 @@ async fn a_blob_frame_variant_is_dropped_as_a_duplicate_only_with_a_valid_sideca
         .add_blob_transaction(
             tx_hash,
             SENDER,
-            MempoolTransaction::new(pooled.clone(), SENDER),
+            MempoolTransaction::new(pooled.clone(), SENDER).unwrap(),
             bundle.clone(),
             None,
             None,
@@ -505,7 +505,7 @@ async fn a_failed_proof_stands_against_a_variant_pooled_during_validation() {
         .add_blob_transaction(
             tx_hash,
             SENDER,
-            MempoolTransaction::new(pooled, SENDER),
+            MempoolTransaction::new(pooled, SENDER).unwrap(),
             bundle,
             None,
             None,

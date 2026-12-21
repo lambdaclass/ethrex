@@ -4,8 +4,8 @@ use std::sync::Arc;
 use crate::rlpx::{
     eth::transactions::{
         BlobRejection, BroadcastTxView, MAX_POOLED_TRANSACTIONS_BYTES, POOLED_TX_SIZE_TOLERANCE,
-        PooledHandleOutcome, blob_rejection, decode_announced_txs, filter_announced,
-        handle_pooled_transactions_bounded,
+        PooledHandleOutcome, blob_rejection, check_tree_hashes, decode_announced_txs,
+        filter_announced, handle_pooled_transactions_bounded, invalid_frame_tx,
     },
     message::RLPxMessage,
     tx_admission::TxAdmissionLimiter,
@@ -385,7 +385,8 @@ impl PooledTransactions72 {
     /// Validates that the received TXs match the request, returning each one's payload hash
     /// with its size as delivered (blob transactions without their blobs). A delivered
     /// transaction answers a request only if its payload hash (see
-    /// [`P2PTransaction::payload_hash`]) is the requested hash.
+    /// [`P2PTransaction::try_payload_hash`]) is the requested hash, and a frame transaction
+    /// without tree hashes, which has no payload hash, proves the peer invalid.
     #[allow(clippy::as_conversions, clippy::indexing_slicing)]
     pub fn validate_requested(
         &self,
@@ -397,7 +398,7 @@ impl PooledTransactions72 {
         // (mirrors the eth/71 path in `PooledTransactions::validate_requested`).
         let mut delivered = HashMap::with_capacity(self.pooled_transactions.len());
         for tx in &self.pooled_transactions {
-            let payload_hash = tx.payload_hash();
+            let payload_hash = tx.try_payload_hash().map_err(invalid_frame_tx)?;
             if delivered.contains_key(&payload_hash) {
                 return Err(MempoolError::DuplicatePooledTx);
             }
@@ -440,6 +441,7 @@ impl PooledTransactions72 {
         blockchain: &Blockchain,
         is_l2_mode: bool,
     ) -> Result<Vec<H256>, MempoolError> {
+        check_tree_hashes(&self.pooled_transactions)?;
         let mut overloaded = Vec::new();
         for tx in self.pooled_transactions {
             let (tx, blobs_bundle) = tx

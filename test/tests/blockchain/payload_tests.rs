@@ -184,7 +184,7 @@ async fn builder_caps_elided_blob_bundles_to_fork_max() {
 
         let transaction = Transaction::EIP4844Transaction(tx);
         let tx_hash = transaction.hash(&ethrex_crypto::NativeCrypto);
-        let mempool_tx = MempoolTransaction::new(transaction, sender);
+        let mempool_tx = MempoolTransaction::new(transaction, sender).unwrap();
 
         blockchain
             .mempool
