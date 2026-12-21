@@ -890,6 +890,15 @@ pub async fn stream_verified_artifact(
         return Err(err);
     }
 
+    // If a tar.zst RocksDB directory artifact was packed with a single wrapper directory
+    // (e.g. `archive/CURRENT`, `archive/*.sst`), unwrap that single non-symlink wrapper atomically
+    // so `final_path` always contains RocksDB's `CURRENT` directly.
+    let publish_source = if is_dir_sink {
+        resolve_unwrapped_rocksdb_dir(&staging_path)?
+    } else {
+        staging_path.clone()
+    };
+
     // Atomic publication from verified staging path to final destination.
     if is_dir_sink {
         if final_path.exists() {
@@ -908,19 +917,58 @@ pub async fn stream_verified_artifact(
             ))
         })?;
     }
-    fs::rename(&staging_path, &final_path).map_err(|e| {
+    fs::rename(&publish_source, &final_path).map_err(|e| {
         StoreError::Custom(format!(
             "failed to atomically publish {} -> {}: {e}",
-            staging_path.display(),
+            publish_source.display(),
             final_path.display()
         ))
     })?;
+    if publish_source != staging_path {
+        let _ = fs::remove_dir_all(&staging_path);
+    }
     if let Some(parent) = final_path.parent()
         && let Ok(dir) = File::open(parent)
     {
         let _ = dir.sync_all();
     }
     Ok(started.elapsed())
+}
+
+fn resolve_unwrapped_rocksdb_dir(staging_dir: &Path) -> Result<PathBuf, StoreError> {
+    if staging_dir.join("CURRENT").is_file() {
+        return Ok(staging_dir.to_path_buf());
+    }
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(staging_dir).map_err(|e| {
+        StoreError::Custom(format!(
+            "failed to inspect staging directory {}: {e}",
+            staging_dir.display()
+        ))
+    })? {
+        let entry = entry.map_err(|e| {
+            StoreError::Custom(format!(
+                "failed to read staging directory entry in {}: {e}",
+                staging_dir.display()
+            ))
+        })?;
+        entries.push(entry.path());
+    }
+    if entries.len() == 1 {
+        let only = &entries[0];
+        let meta = fs::symlink_metadata(only)
+            .map_err(|e| StoreError::Custom(format!("failed to stat {}: {e}", only.display())))?;
+        if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
+            let cur = only.join("CURRENT");
+            if let Ok(cur_meta) = fs::symlink_metadata(&cur)
+                && cur_meta.file_type().is_file()
+                && !cur_meta.file_type().is_symlink()
+            {
+                return Ok(only.clone());
+            }
+        }
+    }
+    Ok(staging_dir.to_path_buf())
 }
 
 fn log_progress(url: &str, done: u64, total: u64, started: Instant, last_log: &mut Instant) {

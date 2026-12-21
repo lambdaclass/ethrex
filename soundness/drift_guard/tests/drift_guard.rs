@@ -4781,7 +4781,7 @@ fn archive_protocol_ordering_and_safety_anchors() {
     );
 
     // 7. Streaming Snapshot Sync (`stream_verified_artifact`) MUST verify exact wire byte length
-    //    and SHA-256 digest strictly BEFORE atomic `fs::rename(&staging_path, &final_path)`.
+    //    and SHA-256 digest strictly BEFORE atomic `fs::rename(&publish_source, &final_path)`.
     assert_token_order(
         "tooling/archive/src/snapshot_sync.rs",
         None,
@@ -4789,7 +4789,7 @@ fn archive_protocol_ordering_and_safety_anchors() {
         &[
             "if total_wire != expected_size",
             "if actual_sha != expected_sha_for_thread",
-            "fs::rename(&staging_path, &final_path)",
+            "fs::rename(&publish_source, &final_path)",
         ],
     );
 
