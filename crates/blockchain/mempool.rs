@@ -2875,11 +2875,20 @@ fn validate_replacement(
 
     // Blob replacements use a stricter bump (default 100%) because blob
     // sidecars are expensive to re-propagate; all other tx types use the
-    // base bump (default 10%).
-    let bump = if new_is_blob {
+    // base bump (default 10%). An EIP-8141 frame transaction takes the base
+    // bump with or without blobs (§Replacement and Eviction: an increment of
+    // 10% by default on `max_fee` and `max_priority_fee_per_gas`), and has
+    // to reach it exactly rather than to a threshold rounded down.
+    let is_frame = matches!(new_tx, Transaction::FrameTransaction(_));
+    let bump = if new_is_blob && !is_frame {
         blob_price_bump_percent
     } else {
         price_bump_percent
+    };
+    let is_bumped = if is_frame {
+        is_bumped_exactly
+    } else {
+        is_bumped_u256
     };
 
     // A replacement must STRICTLY out-bid the pooled tx on both fee
@@ -2892,12 +2901,12 @@ fn validate_replacement(
         return Err(MempoolError::UnderpricedReplacement);
     }
 
-    let bumped_fee_cap = is_bumped_u256(old_tx.gas_fee_cap(), new_tx.gas_fee_cap(), bump);
-    let bumped_tip = is_bumped_u256(old_tx.gas_tip_cap(), new_tx.gas_tip_cap(), bump);
+    let bumped_fee_cap = is_bumped(old_tx.gas_fee_cap(), new_tx.gas_fee_cap(), bump);
+    let bumped_tip = is_bumped(old_tx.gas_tip_cap(), new_tx.gas_tip_cap(), bump);
     // Blob fee dimension (both sides are blob txs here, per the gate). An
     // EIP-8141 frame tx has none: its `max_fee` budget, compared above as the
     // fee cap, pays for its blob gas too.
-    let bumped_blob = if new_is_blob && !matches!(new_tx, Transaction::FrameTransaction(_)) {
+    let bumped_blob = if new_is_blob && !is_frame {
         is_bumped_u256(
             old_tx.max_fee_per_blob_gas().unwrap_or_default(),
             new_tx.max_fee_per_blob_gas().unwrap_or_default(),
@@ -2937,6 +2946,15 @@ fn is_bumped_u256(existing: U256, new: U256, bump_percent: u64) -> bool {
         return false;
     };
     new >= threshold
+}
+
+/// Returns true iff `new` is at least `existing` raised by `bump_percent`, with no
+/// rounding: `new * 100 >= existing * (100 + bump_percent)`, so a 10% increment
+/// from 19 needs 21, never 20. The products are taken in 512 bits, where neither
+/// can overflow. Used for an EIP-8141 frame transaction's fee fields.
+fn is_bumped_exactly(existing: U256, new: U256, bump_percent: u64) -> bool {
+    let hundred = U256::from(100u64);
+    new.full_mul(hundred) >= existing.full_mul(hundred + U256::from(bump_percent))
 }
 
 /// Filter applied by the payload builder when querying pending transactions
@@ -4786,6 +4804,66 @@ mod tests {
         .unwrap();
         assert!(!pool.contains_tx(hash0).unwrap());
         assert!(pool.contains_tx(hash_25_pct).unwrap());
+    }
+
+    /// A frame transaction with `max_fee` and `max_priority_fee_per_gas` as given,
+    /// carrying `blobs` blobs.
+    fn frame_tx_with_fees(max_fee: u64, max_priority: u64, blobs: usize) -> Transaction {
+        Transaction::FrameTransaction(ethrex_common::types::FrameTransaction {
+            max_fee: U256::from(max_fee),
+            max_priority_fee_per_gas: U256::from(max_priority),
+            blob_versioned_hashes: vec![H256::repeat_byte(1); blobs],
+            ..Default::default()
+        })
+    }
+
+    /// EIP-8141 §Replacement and Eviction: both `max_fee` and
+    /// `max_priority_fee_per_gas` increase by the configured increment, reached
+    /// exactly: from 19, 20 is a 5.26% increase, short of 10%.
+    #[test]
+    fn frame_replacement_needs_the_full_increment_on_both_fees() {
+        for blobs in [0, 1] {
+            let old = frame_tx_with_fees(19, 19, blobs);
+            for (max_fee, tip) in [(20, 21), (21, 20)] {
+                let result =
+                    validate_replacement(&old, &frame_tx_with_fees(max_fee, tip, blobs), 10, 100);
+                assert!(
+                    matches!(result, Err(MempoolError::UnderpricedReplacement)),
+                    "{blobs} blobs: 19 -> ({max_fee}, {tip}) replaced at 10%: {result:?}"
+                );
+            }
+            validate_replacement(&old, &frame_tx_with_fees(21, 21, blobs), 10, 100)
+                .unwrap_or_else(|err| panic!("{blobs} blobs: 19 -> 21 refused at 10%: {err:?}"));
+        }
+    }
+
+    /// A blob-carrying frame transaction takes the frame increment, 10% by default,
+    /// not the EIP-4844 blob increment: its `max_fee` covers its blob gas, and it has
+    /// no blob fee of its own to bump.
+    #[test]
+    fn blob_carrying_frame_replacement_takes_the_frame_increment() {
+        let pool = Mempool::new(64);
+        let sender = Address::from_low_u64_be(0x8141);
+        let old_hash = add_to_pool(&pool, sender, frame_tx_with_fees(1_000, 100, 1));
+        let found = pool
+            .find_tx_to_replace(sender, 0, &frame_tx_with_fees(1_100, 110, 1), 10, 100)
+            .expect("a 10% increase replaces a blob-carrying frame transaction");
+        assert_eq!(found, Some(old_hash));
+        let short = frame_tx_with_fees(1_099, 110, 1);
+        assert!(matches!(
+            validate_replacement(&frame_tx_with_fees(1_000, 100, 1), &short, 10, 100),
+            Err(MempoolError::UnderpricedReplacement)
+        ));
+        // A configured increment other than 10% applies to it as well.
+        assert!(matches!(
+            validate_replacement(
+                &frame_tx_with_fees(1_000, 100, 1),
+                &frame_tx_with_fees(1_100, 110, 1),
+                25,
+                100
+            ),
+            Err(MempoolError::UnderpricedReplacement)
+        ));
     }
 
     #[test]
