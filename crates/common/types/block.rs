@@ -536,6 +536,23 @@ pub fn compute_receipts_root_and_logs_bloom(
     Ok((trie.root(&leaf_hashes, crypto), logs_bloom))
 }
 
+/// Inserts the trie `value` of the receipt at `idx` into the dynamic receipts trie,
+/// hashing its pending nodes every 32 insertions.
+fn insert_dynamic_receipt(
+    trie: &mut Trie,
+    unhashed_count: &mut usize,
+    idx: usize,
+    value: Vec<u8>,
+    crypto: &dyn Crypto,
+) {
+    let _ = trie.insert(idx.encode_to_vec(), value);
+    *unhashed_count += 1;
+    if *unhashed_count >= 32 {
+        let _ = trie.hash_no_commit_sequential(crypto);
+        *unhashed_count = 0;
+    }
+}
+
 enum ReceiptsTrieState {
     /// Dynamic trie fallback when the total receipt count is not known up front.
     Dynamic { trie: Trie, unhashed_count: usize },
@@ -645,12 +662,7 @@ impl ReceiptsTrieBuilder {
                 let mut value = Vec::new();
                 receipt.encode_trie_value_into(bloom, &mut value)?;
                 self.logs_bloom |= bloom;
-                let _ = trie.insert(idx.encode_to_vec(), value);
-                *unhashed_count += 1;
-                if *unhashed_count >= 32 {
-                    let _ = trie.hash_no_commit_sequential(crypto);
-                    *unhashed_count = 0;
-                }
+                insert_dynamic_receipt(trie, unhashed_count, idx, value, crypto);
             }
         }
         Ok(())
@@ -707,23 +719,66 @@ impl ReceiptsTrieBuilder {
 
     /// Pushes a batch of `(idx, receipt, precomputed_bloom)` entries sequentially without
     /// dispatching onto Rayon. When backed by `OrderedTrie`, validates the entire batch before
-    /// mutating builder state so any invalid index panic leaves `self` unchanged. Stops at the
-    /// first receipt without a trie value (see [`Self::push`]).
+    /// mutating builder state so any invalid index panic leaves `self` unchanged. Every
+    /// receipt's trie value and bloom are computed before any is inserted, so a batch holding
+    /// a receipt without a trie value (see [`Self::push`]) fails leaving `self` unchanged, as
+    /// the parallel path of [`Self::push_batch`] does, and the corrected batch can be pushed.
     pub fn push_batch_sequential(
         &mut self,
         batch: &[(usize, Receipt, Option<Bloom>)],
         crypto: &dyn Crypto,
     ) -> Result<(), FrameHashError> {
-        if let ReceiptsTrieState::Ordered {
-            leaf_hashes,
-            pushed,
-            ..
-        } = &self.state
-        {
-            Self::validate_ordered_batch(batch, leaf_hashes.len(), pushed);
-        }
-        for (idx, receipt, precomputed_bloom) in batch {
-            self.push(*idx, receipt, *precomputed_bloom, crypto)?;
+        match &mut self.state {
+            ReceiptsTrieState::Ordered {
+                trie,
+                leaf_hashes,
+                pushed,
+                pushed_count,
+                rlp_buf,
+                leaf_buf,
+            } => {
+                Self::validate_ordered_batch(batch, leaf_hashes.len(), pushed);
+                let mut staged = Vec::with_capacity(batch.len());
+                let mut batch_bloom = Bloom::zero();
+                for (idx, receipt, precomputed_bloom) in batch {
+                    let (leaf_hash, bloom) = receipt_leaf(
+                        trie,
+                        *idx,
+                        receipt,
+                        *precomputed_bloom,
+                        rlp_buf,
+                        leaf_buf,
+                        crypto,
+                    )?;
+                    staged.push((*idx, leaf_hash));
+                    batch_bloom |= bloom;
+                }
+                for (idx, leaf_hash) in staged {
+                    leaf_hashes[idx] = leaf_hash;
+                    pushed[idx] = true;
+                    *pushed_count += 1;
+                }
+                self.logs_bloom |= batch_bloom;
+            }
+            ReceiptsTrieState::Dynamic {
+                trie,
+                unhashed_count,
+            } => {
+                let mut staged = Vec::with_capacity(batch.len());
+                let mut batch_bloom = Bloom::zero();
+                for (idx, receipt, precomputed_bloom) in batch {
+                    let bloom = precomputed_bloom
+                        .unwrap_or_else(|| crate::types::bloom_from_logs(&receipt.logs, crypto));
+                    let mut value = Vec::new();
+                    receipt.encode_trie_value_into(bloom, &mut value)?;
+                    staged.push((*idx, value));
+                    batch_bloom |= bloom;
+                }
+                for (idx, value) in staged {
+                    insert_dynamic_receipt(trie, unhashed_count, idx, value, crypto);
+                }
+                self.logs_bloom |= batch_bloom;
+            }
         }
         Ok(())
     }
@@ -2366,6 +2421,58 @@ mod test {
             assert_eq!(decoded.payer, receipt.payer);
             assert_eq!(decoded.frame_receipts, receipt.frame_receipts);
             assert_eq!(decoded.frame_receipt_root(), Ok(root));
+        }
+    }
+
+    /// A sequential batch holding a receipt without a trie value fails leaving the
+    /// builder as it was, of known length or dynamic: no index is marked pushed and no
+    /// bloom is taken in, so the corrected batch is pushed and the builder finishes with
+    /// the root and bloom of the receipts it holds, as the parallel path leaves it.
+    #[test]
+    fn a_failing_sequential_receipt_batch_leaves_the_builder_unchanged() {
+        use crate::types::{FrameHashError, Log, TxType, bloom_from_logs};
+        let crypto = ethrex_crypto::NativeCrypto;
+        let vectors: Vec<serde_json::Value> = serde_json::from_str(RECEIPT_VECTORS).unwrap();
+        let frame_receipt = vector_receipt(&vectors[0]);
+        let ordinary = |i: u64| {
+            let log = Log {
+                address: Address::from_low_u64_be(0x40 + i),
+                topics: vec![H256::from_low_u64_be(i)],
+                data: Bytes::from(vec![i as u8; 8]),
+            };
+            Receipt::new(TxType::EIP1559, true, (i + 1) * 21_000, vec![log])
+        };
+        // Its first receipt logs what the corrected batch's does not, so a bloom taken
+        // in from the failed batch would show in the one the builder finishes with.
+        let mut broken = frame_receipt.clone();
+        broken.frame_receipts.as_mut().unwrap()[1].logs[0].topics =
+            vec![H256::repeat_byte(0x05); 5];
+        let failing = [(0, ordinary(7), None), (1, broken, None)];
+        let corrected = [(0, ordinary(0), None), (1, frame_receipt, None)];
+        let last = (2, ordinary(2), None);
+        let receipts = [
+            corrected[0].1.clone(),
+            corrected[1].1.clone(),
+            last.1.clone(),
+        ];
+        let expected = compute_receipts_root_and_logs_bloom(&receipts, &crypto).unwrap();
+        assert_ne!(
+            bloom_from_logs(&failing[0].1.logs, &crypto),
+            bloom_from_logs(&corrected[0].1.logs, &crypto)
+        );
+
+        for (name, mut builder) in [
+            ("with_len", ReceiptsTrieBuilder::with_len(3)),
+            ("dynamic", ReceiptsTrieBuilder::new()),
+        ] {
+            assert_eq!(
+                builder.push_batch_sequential(&failing, &crypto),
+                Err(FrameHashError::TooManyTopics(5)),
+                "{name}"
+            );
+            builder.push_batch_sequential(&corrected, &crypto).unwrap();
+            builder.push(last.0, &last.1, last.2, &crypto).unwrap();
+            assert_eq!(builder.finish(&crypto), expected, "{name}");
         }
     }
 
