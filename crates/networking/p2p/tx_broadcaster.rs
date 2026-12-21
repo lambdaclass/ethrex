@@ -204,6 +204,12 @@ async fn send_tx_hash_views<'a>(
     let use_eth72_announcement = eth.version >= 72;
     let mut enqueued_hashes = Vec::with_capacity(views.len());
     for chunk in views.chunks(NEW_POOLED_TRANSACTION_HASHES_SOFT_LIMIT) {
+        // Only the variants the pool still holds, right before they are announced: one
+        // evicted or replaced since the views were taken is not propagated again.
+        let chunk = held_views(chunk, blockchain)?;
+        if chunk.is_empty() {
+            continue;
+        }
         let (hashes_message, chunk_hashes) = if use_eth72_announcement {
             let announcement =
                 NewPooledTransactionHashes72::from_tx_views(chunk.iter().copied(), blockchain)?;
@@ -230,6 +236,21 @@ async fn send_tx_hash_views<'a>(
         }
     }
     Ok(enqueued_hashes)
+}
+
+/// The views of `views` whose variant the pool still holds, by transaction hash and
+/// payload hash.
+fn held_views<'a>(
+    views: &[BroadcastTxView<'a>],
+    blockchain: &Blockchain,
+) -> Result<Vec<BroadcastTxView<'a>>, StoreError> {
+    let variants: Vec<(H256, H256)> = views.iter().map(|view| (view.tx_hash, view.hash)).collect();
+    let held = blockchain.mempool.holds_variants(&variants)?;
+    Ok(views
+        .iter()
+        .zip(held)
+        .filter_map(|(view, held)| held.then_some(*view))
+        .collect())
 }
 
 /// Sends transaction-hash announcements for a borrowed slice of mempool transactions without
@@ -552,6 +573,23 @@ impl TxBroadcaster {
         (txs_to_send, hashes_to_mark, overflow_announce_txs)
     }
 
+    /// The entries of `entries` whose variant the pool still holds.
+    fn held_entries<'a>(
+        &self,
+        entries: &[&'a BroadcastTxEntry<'a>],
+    ) -> Result<Vec<&'a BroadcastTxEntry<'a>>, TxBroadcasterError> {
+        let variants: Vec<(H256, H256)> = entries
+            .iter()
+            .map(|entry| (entry.view.tx_hash, entry.view.hash))
+            .collect();
+        let held = self.blockchain.mempool.holds_variants(&variants)?;
+        Ok(entries
+            .iter()
+            .zip(held)
+            .filter_map(|(entry, held)| held.then_some(*entry))
+            .collect())
+    }
+
     #[allow(clippy::arithmetic_side_effects, clippy::as_conversions)]
     async fn do_broadcast_txs(&mut self) -> Result<(), TxBroadcasterError> {
         let txs_to_broadcast = self
@@ -620,8 +658,11 @@ impl TxBroadcaster {
                 self.do_register_peer(peer_id, cid);
             }
             let peer_idx = self.peer_index(peer_id);
+            // Only what the pool still holds right before this peer's batch is formed: a
+            // transaction removed while earlier peers were sent theirs is not sent again.
+            let held_full_txs = self.held_entries(&full_txs)?;
             let (txs_to_send, hashes_to_mark, overflow_announce_txs) =
-                self.partition_full_body_for_peer(&full_txs, peer_idx);
+                self.partition_full_body_for_peer(&held_full_txs, peer_idx);
             if !txs_to_send.is_empty() {
                 // If a peer is selected to receive the full transactions, we don't send the
                 // announce-only transactions (blob/frame) or over-budget ordinary overflow in
@@ -983,6 +1024,112 @@ mod tests {
             !bc.known_txs.contains_key(&regular_hash),
             "failed send to disconnected peer must not mark hash in known_txs"
         );
+    }
+
+    /// EIP-8141 §Replacement and Eviction: a transaction evicted after the broadcast
+    /// took it from the pool, or a frame variant replaced since by another with its
+    /// transaction hash, with or without blobs, is not announced to the peers it has
+    /// yet to reach, while the variants the pool holds are. A replaced blob-carrying
+    /// variant is never announced with the sidecar of the one that replaced it.
+    #[tokio::test]
+    async fn a_variant_the_pool_no_longer_holds_is_not_announced() {
+        use crate::rlpx::eth::transactions::frame_tx_variant;
+        use ethrex_common::{
+            Address,
+            types::{BlobsBundle, EIP1559Transaction, FrameTransaction},
+        };
+        use ethrex_crypto::NativeCrypto;
+
+        fn entry(tx: &Transaction) -> BroadcastTxEntry<'_> {
+            BroadcastTxEntry {
+                view: BroadcastTxView::from_tx(tx),
+                estimated_bytes: estimated_tx_bytes(tx),
+                is_privileged: false,
+            }
+        }
+
+        for eth_version in [68, 72] {
+            let mut bc = broadcaster();
+            let mempool = &bc.blockchain.mempool;
+            let pool = |sender: Address, tx: &Transaction| {
+                let hash = tx.hash(&NativeCrypto);
+                let mtx = MempoolTransaction::new(tx.clone(), sender);
+                if tx.is_blob_carrying() {
+                    mempool.add_blob_transaction(
+                        hash,
+                        sender,
+                        mtx,
+                        BlobsBundle::default(),
+                        None,
+                        None,
+                    )
+                } else {
+                    mempool.add_transaction(hash, sender, mtx, None, None)
+                }
+                .expect("pooled");
+                hash
+            };
+            let (frame_sender, blob_sender) = (
+                Address::from_low_u64_be(0x5e),
+                Address::from_low_u64_be(0x5f),
+            );
+            let blob_variant = |proof: &[u8; 65]| {
+                Transaction::FrameTransaction(FrameTransaction {
+                    blob_versioned_hashes: vec![H256::repeat_byte(1)],
+                    ..frame_tx_variant(blob_sender, proof)
+                })
+            };
+            let evicted = Transaction::EIP1559Transaction(EIP1559Transaction {
+                nonce: 3,
+                ..Default::default()
+            });
+            let replaced = Transaction::FrameTransaction(frame_tx_variant(frame_sender, &[1; 65]));
+            let replacing = Transaction::FrameTransaction(frame_tx_variant(frame_sender, &[2; 65]));
+            let replaced_blob = blob_variant(&[1; 65]);
+            let replacing_blob = blob_variant(&[2; 65]);
+
+            let evicted_hash = pool(Address::from_low_u64_be(0x5d), &evicted);
+            let frame_hash = pool(frame_sender, &replaced);
+            let blob_hash = pool(blob_sender, &replaced_blob);
+            // Taken from the pool, then evicted or replaced before being announced.
+            let stale = [entry(&evicted), entry(&replaced), entry(&replaced_blob)];
+            mempool.remove_transaction(&evicted_hash).unwrap();
+            mempool.remove_transaction(&frame_hash).unwrap();
+            mempool.remove_transaction(&blob_hash).unwrap();
+            pool(frame_sender, &replacing);
+            pool(blob_sender, &replacing_blob);
+            let current = [entry(&replacing), entry(&replacing_blob)];
+
+            let all: Vec<&BroadcastTxEntry<'_>> = stale.iter().chain(current.iter()).collect();
+            assert_eq!(
+                bc.held_entries(&all).unwrap().len(),
+                current.len(),
+                "eth/{eth_version}: a full-body batch keeps what the pool no longer holds"
+            );
+            let peer_id = H256::from_low_u64_be(0x77);
+            let mut connection = PeerConnection::unestablished();
+            bc.send_tx_hashes_internal(
+                &all,
+                Some(Capability::eth(eth_version)),
+                &mut connection,
+                peer_id,
+                None,
+            )
+            .await
+            .expect("announced");
+            for stale in &stale {
+                assert!(
+                    !bc.known_txs.contains_key(&stale.view.hash),
+                    "eth/{eth_version}: a variant the pool no longer holds was announced"
+                );
+            }
+            for current in &current {
+                assert!(
+                    bc.known_txs.contains_key(&current.view.hash),
+                    "eth/{eth_version}: a pooled variant was not announced"
+                );
+            }
+        }
     }
 
     #[tokio::test]

@@ -1508,13 +1508,33 @@ impl Mempool {
         Ok(self.read()?.blobs_bundle_pool.get(&tx_hash).cloned())
     }
 
+    /// Which of `variants`, each a `(transaction hash, payload hash)` pair, the pool
+    /// still holds, read under one lock. A broadcast checks them right before each
+    /// message it sends, so that a variant evicted or replaced since it took them from
+    /// the pool is not propagated again (EIP-8141 §Replacement and Eviction).
+    pub fn holds_variants(&self, variants: &[(H256, H256)]) -> Result<Vec<bool>, StoreError> {
+        let inner = self.read()?;
+        Ok(variants
+            .iter()
+            .map(|(tx_hash, payload_hash)| inner.holds_variant(tx_hash, *payload_hash))
+            .collect())
+    }
+
     /// Reads the announcement size, full-bundle status, and eth/72 cell availability mask
     /// for a pooled blob transaction under a single read lock without cloning the bundle.
+    /// The bundle is read only while the pool holds the variant with payload hash
+    /// `payload_hash` under `tx_hash`: a variant replaced by another one with the same
+    /// transaction hash has none, so it is never announced with the sidecar of the one
+    /// that replaced it.
     pub fn blob_announcement_info(
         &self,
         tx_hash: H256,
+        payload_hash: H256,
     ) -> Result<Option<BlobAnnouncementInfo>, StoreError> {
         let inner = self.read()?;
+        if !inner.holds_variant(&tx_hash, payload_hash) {
+            return Ok(None);
+        }
         let Some(bundle) = inner.blobs_bundle_pool.get(&tx_hash) else {
             return Ok(None);
         };

@@ -270,7 +270,9 @@ impl NewPooledTransactionHashes {
                     // against the delivered one (geth's tx fetcher, and our own
                     // `validate_requested` below, both with an 8-byte tolerance) will
                     // disconnect us for the mismatch.
-                    let Some(info) = blockchain.mempool.blob_announcement_info(view.tx_hash)?
+                    let Some(info) = blockchain
+                        .mempool
+                        .blob_announcement_info(view.tx_hash, view.hash)?
                     else {
                         continue;
                     };

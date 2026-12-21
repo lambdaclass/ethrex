@@ -144,7 +144,9 @@ impl NewPooledTransactionHashes72 {
                     // See `NewPooledTransactionHashes::from_tx_views`: a blob tx whose
                     // bundle is no longer in the pool cannot be served, so it must not be
                     // announced. Eth/72 accepts stored elided bundles as well as full ones.
-                    let Some(info) = blockchain.mempool.blob_announcement_info(view.tx_hash)?
+                    let Some(info) = blockchain
+                        .mempool
+                        .blob_announcement_info(view.tx_hash, view.hash)?
                     else {
                         continue;
                     };
