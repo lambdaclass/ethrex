@@ -17,7 +17,7 @@ use crate::{
     utils::RpcErr,
 };
 use ethrex_common::{
-    H256,
+    H256, U256,
     types::{
         Block, BlockBody, BlockHash, BlockHeader, BlockNumber, Receipt, Transaction,
         calculate_base_fee_per_blob_gas,
@@ -851,7 +851,7 @@ fn block_receipts_json(storage: &Store, hash: BlockHash) -> Result<BlockReceipts
         return BlockReceiptsJson::serialize::<RpcReceipt>(&[])
             .map(|json| BlockReceiptsRead::Built(Arc::new(json)));
     }
-    let blob_base_fee = receipt_blob_base_fee(&header, storage)?;
+    let blob_base_fee = receipt_blob_base_fee(&header, storage);
     let mut receipts = receipts?;
     let expected = body.transactions.len();
     // Only as many receipts count as the block has transactions, as when they were read up
@@ -940,19 +940,17 @@ pub(crate) fn serialize_result<T: serde::Serialize>(value: &T) -> Result<Bytes, 
     Ok(Bytes::from(json))
 }
 
-/// The blob base fee of `header`'s block, as its receipts report it.
-fn receipt_blob_base_fee(header: &BlockHeader, storage: &Store) -> Result<u64, RpcErr> {
+/// The blob base fee of `header`'s block, as its receipts report it: at 256 bits, as it
+/// has no upper bound.
+fn receipt_blob_base_fee(header: &BlockHeader, storage: &Store) -> U256 {
     let config = storage.get_chain_config();
-    let blob_base_fee = calculate_base_fee_per_blob_gas(
+    calculate_base_fee_per_blob_gas(
         header.excess_blob_gas.unwrap_or_default(),
         config
             .get_fork_blob_schedule(header.timestamp)
             .map(|schedule| schedule.base_fee_update_fraction)
             .unwrap_or_default(),
-    );
-    blob_base_fee
-        .try_into()
-        .map_err(|_| RpcErr::Internal("blob_base_fee does not fit in u64".to_owned()))
+    )
 }
 
 /// Fetches the RPC receipts of every transaction in a block (for `eth_getBlockReceipts`).
@@ -982,12 +980,12 @@ async fn block_receipts_of(
     header: &BlockHeader,
     tx_count: usize,
     storage: &Store,
-) -> Result<Option<(Vec<Receipt>, u64)>, RpcErr> {
+) -> Result<Option<(Vec<Receipt>, U256)>, RpcErr> {
     // Check if this is the genesis block
     if header.parent_hash.is_zero() {
         return Ok(None);
     }
-    let blob_base_fee = receipt_blob_base_fee(header, storage)?;
+    let blob_base_fee = receipt_blob_base_fee(header, storage);
     let receipts = storage
         .get_receipts_for_block_from_index(&header.hash(), 0, Some(tx_count))
         .await?;
@@ -1012,7 +1010,7 @@ fn build_block_rpc_receipts<T: Send>(
     header: BlockHeader,
     transactions: Vec<Transaction>,
     receipts: Vec<Receipt>,
-    blob_base_fee: u64,
+    blob_base_fee: U256,
     in_parallel: bool,
     finish: impl Fn(RpcReceipt) -> Result<T, RpcErr> + Send + Sync,
 ) -> Result<Vec<T>, RpcErr> {
@@ -1117,7 +1115,7 @@ async fn rpc_receipt_of(
     if header.parent_hash.is_zero() {
         return Ok(None);
     }
-    let blob_base_fee_u64 = receipt_blob_base_fee(&header, storage)?;
+    let blob_base_fee = receipt_blob_base_fee(&header, storage);
     let base_fee_per_gas = header.base_fee_per_gas;
     let block_number = header.number;
     let block_hash = header.hash();
@@ -1157,7 +1155,7 @@ async fn rpc_receipt_of(
         tx_hash,
         index,
         gas_used,
-        blob_base_fee_u64,
+        blob_base_fee,
         base_fee_per_gas,
     )?;
     Ok(Some(RpcReceipt::new(
@@ -1244,6 +1242,15 @@ mod tests {
     /// Stores a block of `tx_count` signed transactions whose receipts carry
     /// `index % 3` logs each and differing gas, and returns its header and body.
     async fn store_block(store: &Store, tx_count: u64) -> (BlockHeader, BlockBody) {
+        store_block_with_excess_blob_gas(store, tx_count, 0).await
+    }
+
+    /// [`store_block`] with a header whose excess blob gas is `excess_blob_gas`.
+    async fn store_block_with_excess_blob_gas(
+        store: &Store,
+        tx_count: u64,
+        excess_blob_gas: u64,
+    ) -> (BlockHeader, BlockBody) {
         let secret = secp256k1::SecretKey::from_byte_array(&[0x11; 32]).unwrap();
         let transactions = (0..tx_count).map(|i| signed_tx(&secret, i)).collect();
         let mut cumulative_gas_used = 0;
@@ -1264,7 +1271,7 @@ mod tests {
             parent_hash: H256::repeat_byte(1),
             number: 1,
             base_fee_per_gas: Some(1_000_000_000),
-            excess_blob_gas: Some(0),
+            excess_blob_gas: Some(excess_blob_gas),
             blob_gas_used: Some(0),
             timestamp: 1000,
             gas_limit: 30_000_000,
@@ -1302,6 +1309,35 @@ mod tests {
                 "receipt {index}"
             );
         }
+    }
+
+    /// A block's blob base fee has no upper bound, so its receipts report it at 256 bits:
+    /// one past `u64` leaves every receipt of the block available, a blobless
+    /// transaction's too.
+    #[tokio::test]
+    async fn receipts_are_available_at_a_blob_base_fee_past_u64() {
+        let store = setup_store().await;
+        let fraction = store
+            .get_chain_config()
+            .get_fork_blob_schedule(1000)
+            .expect("blobs are scheduled at the block")
+            .base_fee_update_fraction;
+        let excess_blob_gas = fraction * 50;
+        assert!(calculate_base_fee_per_blob_gas(excess_blob_gas, fraction) > U256::from(u64::MAX));
+        let (header, body) = store_block_with_excess_blob_gas(&store, 2, excess_blob_gas).await;
+
+        let all = get_all_block_rpc_receipts(header.clone(), body.clone(), &store)
+            .await
+            .expect("the receipts of a block whose blob base fee exceeds u64");
+        assert_eq!(all.len(), 2);
+        let single = get_block_rpc_receipt(header, body, &store, 1)
+            .await
+            .expect("the receipt of a block whose blob base fee exceeds u64")
+            .expect("the block's second transaction");
+        assert_eq!(
+            serde_json::to_value(&single).unwrap(),
+            serde_json::to_value(&all[1]).unwrap()
+        );
     }
 
     #[tokio::test]

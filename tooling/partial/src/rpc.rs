@@ -400,7 +400,7 @@ fn receipt(node: &Node, hash: H256) -> Result<Value, RpcErr> {
         located.tx.clone(),
         receipt.index(),
         receipt.gas_used(),
-        blob_gas_price,
+        blob_gas_price.into(),
         base_fee,
     )?;
     let block_info = RpcReceiptBlockInfo::from_block_header(header.header().clone());

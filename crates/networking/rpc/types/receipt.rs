@@ -4,8 +4,8 @@ use ethrex_common::{
     evm::calculate_create_address,
     serde_utils,
     types::{
-        BlockHash, BlockHeader, BlockNumber, FrameReceipt, Log, Receipt, Transaction, TxKind,
-        TxType, bloom_from_logs,
+        BlockHash, BlockHeader, BlockNumber, FrameReceipt, FrameTransaction, Log, Receipt,
+        Transaction, TxKind, TxType, bloom_from_logs,
     },
 };
 use ethrex_crypto::NativeCrypto;
@@ -332,12 +332,9 @@ pub struct RpcReceiptTxInfo {
     /// A quantity like the others, kept at 256 bits: an EIP-8141 frame transaction's
     /// fee fields reach 2**128, so its price per gas can exceed `u64`.
     pub effective_gas_price: U256,
-    #[serde(
-        skip_serializing_if = "Option::is_none",
-        with = "serde_utils::u64::hex_str_opt",
-        default = "Option::default"
-    )]
-    pub blob_gas_price: Option<u64>,
+    /// The block's blob base fee, kept at 256 bits: it has no upper bound.
+    #[serde(skip_serializing_if = "Option::is_none", default = "Option::default")]
+    pub blob_gas_price: Option<U256>,
     #[serde(
         skip_serializing_if = "Option::is_none",
         with = "serde_utils::u64::hex_str_opt",
@@ -351,7 +348,7 @@ impl RpcReceiptTxInfo {
         transaction: Transaction,
         index: u64,
         gas_used: u64,
-        block_blob_gas_price: u64,
+        block_blob_gas_price: U256,
         base_fee_per_gas: Option<u64>,
     ) -> Result<Self, RpcErr> {
         let transaction_hash = transaction.hash(&NativeCrypto);
@@ -372,21 +369,20 @@ impl RpcReceiptTxInfo {
         transaction_hash: H256,
         index: u64,
         gas_used: u64,
-        block_blob_gas_price: u64,
+        block_blob_gas_price: U256,
         base_fee_per_gas: Option<u64>,
     ) -> Result<Self, RpcErr> {
         let nonce = transaction.nonce();
         let from = transaction.sender(&NativeCrypto)?;
         let effective_gas_price = match &transaction {
-            // EIP-8141: a frame transaction's price per gas comes from its `max_fee`
-            // budget at the block's base fees. Report the price `GASPRICE` returned
-            // to its frames, the lower bound of what the payer paid per gas used.
-            Transaction::FrameTransaction(tx) => tx
-                .fee_budget(
-                    U256::from(base_fee_per_gas.unwrap_or_default()),
-                    U256::from(block_blob_gas_price),
-                )
-                .map(|budget| budget.gas_price),
+            // EIP-8141: a frame transaction's price per gas is what its settlement
+            // charged for the gas it used, the base fee and the priority fee paid per
+            // gas. Its blob gas is reported apart, as `blobGasPrice` and `blobGasUsed`.
+            Transaction::FrameTransaction(tx) => {
+                let base_fee_per_gas = U256::from(base_fee_per_gas.unwrap_or_default());
+                frame_tx_priority_fee_paid(tx, gas_used, base_fee_per_gas, block_blob_gas_price)
+                    .map(|priority_fee| base_fee_per_gas.saturating_add(priority_fee))
+            }
             _ => transaction.effective_gas_price(base_fee_per_gas),
         };
         let effective_gas_price = effective_gas_price.ok_or(RpcErr::Internal(
@@ -427,12 +423,38 @@ impl RpcReceiptTxInfo {
     }
 }
 
+/// EIP-8141: the priority fee per gas a frame transaction paid in a block with base
+/// fee `base_fee_per_gas` and blob base fee `blob_base_fee`, the priority fee its
+/// settlement credited the coinbase over the `gas_used` it settled, rounded down, and
+/// zero when it used no gas. Unused gas leaves escrow the priority fee can draw on, so
+/// this is at least the tip `GASPRICE` reported to its frames, and can be more. `None`
+/// when the block's base fees leave the transaction invalid, so it is in no block.
+pub(crate) fn frame_tx_priority_fee_paid(
+    tx: &FrameTransaction,
+    gas_used: u64,
+    base_fee_per_gas: U256,
+    blob_base_fee: U256,
+) -> Option<U256> {
+    let settlement = tx.fee_budget(base_fee_per_gas, blob_base_fee)?.settle(
+        tx,
+        gas_used,
+        base_fee_per_gas,
+        blob_base_fee,
+    );
+    Some(
+        settlement
+            .priority_fee_paid
+            .checked_div(U256::from(gas_used))
+            .unwrap_or_default(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use ethrex_common::{
         Bytes,
-        types::{FrameTransaction, Log, TxType},
+        types::{Log, TxType},
     };
     use hex_literal::hex;
 
@@ -660,7 +682,7 @@ mod tests {
                             contract_address: creates.then(|| Address::repeat_byte(0x44)),
                             gas_used: 21_000,
                             effective_gas_price: U256::from(1_000_000_007u64),
-                            blob_gas_price: is_blob.then_some(3),
+                            blob_gas_price: is_blob.then_some(U256::from(3)),
                             blob_gas_used: is_blob.then_some(131_072),
                         },
                         RpcReceiptBlockInfo {
@@ -726,7 +748,8 @@ mod tests {
             ..Default::default()
         });
 
-        let info = RpcReceiptTxInfo::from_transaction(tx, 0, 21_000, 0, Some(0)).unwrap();
+        let info =
+            RpcReceiptTxInfo::from_transaction(tx, 0, 21_000, U256::zero(), Some(0)).unwrap();
 
         assert_eq!(info.from, sender);
         assert_eq!(info.to, None);
@@ -743,12 +766,13 @@ mod tests {
             ..Default::default()
         };
         tx.max_fee = U256::from(tx.max_gas()) * ((U256::one() << 64) + 1);
+        let gas_used = tx.max_gas();
 
         let info = RpcReceiptTxInfo::from_transaction(
             Transaction::FrameTransaction(tx),
             0,
-            21_000,
-            0,
+            gas_used,
+            U256::zero(),
             Some(1),
         )
         .expect("a price per gas past u64 is reported");
@@ -756,6 +780,58 @@ mod tests {
         assert_eq!(info.effective_gas_price, (U256::one() << 64) + 1);
         let json = serde_json::to_value(&info).expect("serialize");
         assert_eq!(json["effectiveGasPrice"], "0x10000000000000001");
+    }
+
+    // EIP-8141: gas a frame transaction leaves unused releases escrow its priority fee draws on,
+    // so it pays more per gas used than the price `GASPRICE` reports. Its receipt reports what
+    // its settlement charged: the base fee plus the priority fee paid per gas used.
+    #[test]
+    fn frame_transaction_receipt_reports_the_price_its_settlement_charged() {
+        let base_fee = 7u64;
+        let mut tx = FrameTransaction {
+            max_priority_fee_per_gas: U256::from(10),
+            ..Default::default()
+        };
+        let max_gas = tx.max_gas();
+        // One wei per gas over the base fee: `GASPRICE` reports a price of eight.
+        tx.max_fee = U256::from(max_gas) * U256::from(base_fee + 1);
+        let gas_used = max_gas / 2;
+        let budget = tx
+            .fee_budget(U256::from(base_fee), U256::zero())
+            .expect("the base fee is covered");
+        assert_eq!(budget.gas_price, U256::from(base_fee + 1));
+        let settlement = budget.settle(&tx, gas_used, U256::from(base_fee), U256::zero());
+        let expected = U256::from(base_fee) + settlement.priority_fee_paid / U256::from(gas_used);
+        assert!(expected > budget.gas_price);
+
+        let info = RpcReceiptTxInfo::from_transaction(
+            Transaction::FrameTransaction(tx),
+            0,
+            gas_used,
+            U256::zero(),
+            Some(base_fee),
+        )
+        .expect("a receipt");
+        assert_eq!(info.effective_gas_price, expected);
+    }
+
+    // A block's blob base fee has no upper bound: a blob-carrying transaction's receipt reports
+    // one past `u64` as a quantity like any other.
+    #[test]
+    fn a_receipt_reports_a_blob_gas_price_beyond_u64() {
+        let tx = Transaction::FrameTransaction(FrameTransaction {
+            max_fee: U256::MAX,
+            blob_versioned_hashes: vec![H256::repeat_byte(1)],
+            ..Default::default()
+        });
+        let blob_base_fee = U256::one() << 64;
+
+        let info = RpcReceiptTxInfo::from_transaction(tx, 0, 21_000, blob_base_fee, Some(0))
+            .expect("a blob gas price past u64 is reported");
+
+        assert_eq!(info.blob_gas_price, Some(blob_base_fee));
+        let json = serde_json::to_value(&info).expect("serialize");
+        assert_eq!(json["blobGasPrice"], "0x10000000000000000");
     }
 
     // The execution-apis frame receipt: `gasUsed` is execution plus state gas, both parts are
@@ -868,15 +944,16 @@ mod tests {
             frame_tx(vec![H256::repeat_byte(1), H256::repeat_byte(2)]),
             0,
             21_000,
-            3,
+            U256::from(3),
             Some(0),
         )
         .unwrap();
         assert_eq!(with_blobs.blob_gas_used, Some(2 * GAS_PER_BLOB as u64));
-        assert_eq!(with_blobs.blob_gas_price, Some(3));
+        assert_eq!(with_blobs.blob_gas_price, Some(U256::from(3)));
 
         let without_blobs =
-            RpcReceiptTxInfo::from_transaction(frame_tx(vec![]), 0, 21_000, 3, Some(0)).unwrap();
+            RpcReceiptTxInfo::from_transaction(frame_tx(vec![]), 0, 21_000, U256::from(3), Some(0))
+                .unwrap();
         assert_eq!(without_blobs.blob_gas_used, None);
         assert_eq!(without_blobs.blob_gas_price, None);
     }
