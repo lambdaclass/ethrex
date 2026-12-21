@@ -815,6 +815,43 @@ mod tests {
         assert_eq!(info.effective_gas_price, expected);
     }
 
+    // EIP-8141: a blob-carrying frame transaction's settlement burns its blob gas at the blob
+    // base fee too, which its receipt reports apart, as `blobGasPrice` times `blobGasUsed`: its
+    // price per gas is the base fee plus the priority fee paid per gas used, the blob gas left
+    // out, so that a wallet adding the two parts counts the blob burn once.
+    #[test]
+    fn a_blob_carrying_frame_transaction_receipt_prices_its_gas_without_the_blob_burn() {
+        let (base_fee, blob_base_fee) = (7u64, U256::from(1_000u64));
+        let mut tx = FrameTransaction {
+            max_priority_fee_per_gas: U256::from(10),
+            blob_versioned_hashes: vec![H256::repeat_byte(1)],
+            ..Default::default()
+        };
+        let max_gas = tx.max_gas();
+        tx.max_fee = U256::from(max_gas) * U256::from(base_fee + 10)
+            + U256::from(tx.blob_gas()) * blob_base_fee;
+        let gas_used = max_gas / 2;
+        let settlement = tx
+            .fee_budget(U256::from(base_fee), blob_base_fee)
+            .expect("both base fees are covered")
+            .settle(&tx, gas_used, U256::from(base_fee), blob_base_fee);
+        let expected = U256::from(base_fee) + settlement.priority_fee_paid / U256::from(gas_used);
+        let with_the_blob_burn =
+            (settlement.base_fee_paid + settlement.priority_fee_paid) / U256::from(gas_used);
+        assert!(with_the_blob_burn > expected);
+
+        let info = RpcReceiptTxInfo::from_transaction(
+            Transaction::FrameTransaction(tx),
+            0,
+            gas_used,
+            blob_base_fee,
+            Some(base_fee),
+        )
+        .expect("a receipt");
+        assert_eq!(info.effective_gas_price, expected);
+        assert_eq!(info.blob_gas_price, Some(blob_base_fee));
+    }
+
     // A block's blob base fee has no upper bound: a blob-carrying transaction's receipt reports
     // one past `u64` as a quantity like any other.
     #[test]
