@@ -22,7 +22,7 @@ use crate::{
     precompiles,
     utils::{address_to_word, word_to_address, *},
     validation_observer::FrameSimViolation,
-    vm::{FrameTxContext, Substate, VM},
+    vm::{FrameTxContext, Substate, VM, VMType},
 };
 use bytes::Bytes;
 use ethrex_common::seeded_hash::SeededHashMap;
@@ -188,6 +188,7 @@ fn resolve_call_delegation_split(
     auth_address: Address,
     access_cost: u64,
     fork: Fork,
+    vm_type: VMType,
 ) -> Result<Option<H256>, VMError> {
     let total_cost = static_cost
         .checked_add(access_cost)
@@ -197,17 +198,17 @@ fn resolve_call_delegation_split(
         return Err(err.into());
     }
     substate.add_accessed_address(auth_address);
+    let runs_empty_code = crate::utils::delegate_runs_empty_code(db, &auth_address, fork, vm_type);
     let auth_code_hash = {
         let auth_acc = db.get_account(auth_address)?;
         auth_acc.has_code().then_some(auth_acc.info.code_hash)
     };
     match auth_code_hash {
         Some(ch) => {
+            // The code is read even when it does not run (see `delegate_runs_empty_code`),
+            // as the access the delegation pays for.
             let code = GeneralizedDatabase::get_code_split(&mut db.codes, db.store.as_ref(), ch)?;
-            // From Hegota a delegation to a protocol verifier (EIP-8141) executes nothing
-            // (see `delegated_code`); its code is still read, as the access the delegation
-            // pays for.
-            if fork >= Fork::Hegota && ethrex_common::types::is_protocol_verifier(&auth_address) {
+            if runs_empty_code {
                 return Ok(None);
             }
             Ok((!code.is_empty()).then_some(ch))
@@ -358,6 +359,7 @@ impl OpcodeHandler for OpCallHandler {
                 auth_address,
                 access_cost,
                 vm.env.config.fork,
+                vm.vm_type,
             )?;
             delegate_hash.and_then(|ch| vm.db.codes.get(&ch))
         } else {
@@ -583,6 +585,7 @@ impl OpcodeHandler for OpCallCodeHandler {
                 auth_address,
                 access_cost,
                 vm.env.config.fork,
+                vm.vm_type,
             )?;
             delegate_hash.and_then(|ch| vm.db.codes.get(&ch))
         } else {
@@ -745,6 +748,7 @@ impl OpcodeHandler for OpDelegateCallHandler {
                 auth_address,
                 access_cost,
                 vm.env.config.fork,
+                vm.vm_type,
             )?;
             delegate_hash.and_then(|ch| vm.db.codes.get(&ch))
         } else {
@@ -901,6 +905,7 @@ impl OpcodeHandler for OpStaticCallHandler {
                 auth_address,
                 access_cost,
                 vm.env.config.fork,
+                vm.vm_type,
             )?;
             delegate_hash.and_then(|ch| vm.db.codes.get(&ch))
         } else {

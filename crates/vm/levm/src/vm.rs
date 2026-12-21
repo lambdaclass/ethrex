@@ -4040,6 +4040,7 @@ impl<'a> VM<'a> {
                         &mut self.substate,
                         delegate,
                         fork,
+                        self.vm_type,
                     )?;
                     if let Some(recorder) = self.db.bal_recorder.as_mut() {
                         recorder.record_touched_address(delegate);

@@ -16,6 +16,7 @@ mod difffuzz_kzg;
 mod difffuzz_ops;
 pub(crate) mod difffuzz_precompiles;
 mod eip2780_tests;
+mod eip7702_precompile_delegation_tests;
 mod eip7702_tests;
 mod eip7708_tests;
 mod eip7778_tests;

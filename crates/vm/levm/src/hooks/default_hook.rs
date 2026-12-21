@@ -1158,6 +1158,7 @@ fn set_bytecode_and_code_address_with_code_hash(
                 &mut vm.substate,
                 to,
                 vm.env.config.fork,
+                vm.vm_type,
                 prefetched_recipient_code_hash,
             )?;
 

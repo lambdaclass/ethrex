@@ -11,7 +11,8 @@ use crate::{
         cold_account_access_cost, floor_tokens_in_access_list, total_cost_floor_per_token,
         tx_base_cost,
     },
-    vm::{Substate, VM},
+    precompiles,
+    vm::{Substate, VM, VMType},
 };
 use ExceptionalHalt::OutOfGas;
 use bytes::Bytes;
@@ -755,9 +756,10 @@ pub fn eip7702_get_code(
     accrued_substate: &mut Substate,
     address: Address,
     fork: Fork,
+    vm_type: VMType,
 ) -> Result<(bool, u64, Address, Code), VMError> {
     let (is_delegation, cost, code_address, bytecode) =
-        eip7702_get_code_opt(db, accrued_substate, address, fork)?;
+        eip7702_get_code_opt(db, accrued_substate, address, fork, vm_type)?;
     Ok((
         is_delegation,
         cost,
@@ -774,8 +776,9 @@ pub(crate) fn eip7702_get_code_opt(
     accrued_substate: &mut Substate,
     address: Address,
     fork: Fork,
+    vm_type: VMType,
 ) -> Result<(bool, u64, Address, Option<Code>), VMError> {
-    eip7702_get_code_opt_with_code_hash(db, accrued_substate, address, fork, None)
+    eip7702_get_code_opt_with_code_hash(db, accrued_substate, address, fork, vm_type, None)
 }
 
 /// Like [`eip7702_get_code_opt`], accepting an optional pre-fetched `code_hash` for `address`
@@ -786,6 +789,7 @@ pub(crate) fn eip7702_get_code_opt_with_code_hash(
     accrued_substate: &mut Substate,
     address: Address,
     fork: Fork,
+    vm_type: VMType,
     prefetched_code_hash: Option<H256>,
 ) -> Result<(bool, u64, Address, Option<Code>), VMError> {
     let (bytecode, delegation) = match prefetched_code_hash {
@@ -798,13 +802,15 @@ pub(crate) fn eip7702_get_code_opt_with_code_hash(
         return Ok((false, 0, address, bytecode));
     };
 
-    let authorized_bytecode = eip7702_load_delegate(db, accrued_substate, auth_address, fork)?;
+    let authorized_bytecode =
+        eip7702_load_delegate(db, accrued_substate, auth_address, fork, vm_type)?;
     Ok((true, access_cost, auth_address, authorized_bytecode))
 }
 
 /// Second half of [`eip7702_get_code`]: warm `delegate`, the account a delegation
 /// designation names, and read the code a call through the designation executes
-/// (`None` when there is none). Only call it once the access to `delegate` is paid
+/// (`None` when it executes empty code, see [`delegate_runs_empty_code`]). Only call
+/// it once the access to `delegate` is paid
 /// for: reading it before would put an account the caller may not reach into the
 /// execution witness.
 pub(crate) fn eip7702_load_delegate(
@@ -812,41 +818,42 @@ pub(crate) fn eip7702_load_delegate(
     accrued_substate: &mut Substate,
     delegate: Address,
     fork: Fork,
+    vm_type: VMType,
 ) -> Result<Option<Code>, VMError> {
+    let runs_empty_code = delegate_runs_empty_code(db, &delegate, fork, vm_type);
     accrued_substate.add_accessed_address(delegate);
     let auth_account = db.get_account(delegate)?;
     if !auth_account.has_code() {
         return Ok(None);
     }
     let auth_code_hash = auth_account.info.code_hash;
+    // The code is read even when it does not run, as the access the delegation pays for.
     let code = db.get_code(auth_code_hash)?;
-    // From Hegota a delegation to a protocol verifier (EIP-8141) executes nothing
-    // (see `delegated_code`); its code is still read, as the access the delegation
-    // pays for.
-    if code.is_empty()
-        || (fork >= Fork::Hegota && ethrex_common::types::is_protocol_verifier(&delegate))
-    {
+    if code.is_empty() || runs_empty_code {
         return Ok(None);
     }
     Ok(Some(code.clone()))
 }
 
-/// The code a call that resolves a delegation to `delegate` executes.
+/// Whether a call that resolves a delegation to `delegate` executes empty code,
+/// whatever code `delegate` holds in state.
 ///
-/// From Hegota a protocol verifier (EIP-8141) is an address, not an account: a
-/// call reaching one through a delegation is not a call to it and executes
-/// nothing, whatever code its address holds. The delegate's code is read either
-/// way, as the access the delegation pays for.
-pub fn delegated_code(
-    db: &mut GeneralizedDatabase,
-    delegate: Address,
+/// - An active precompile (EIP-7702, Precompiles): the delegation is followed to
+///   empty code and the precompile does not run.
+/// - From Hegota, a protocol verifier (EIP-8141): an address, not an account, so a
+///   call reaching it through a delegation is not a call to it.
+///
+/// Either way the delegation keeps its access charge, warms the delegate and
+/// records it in the block access list, and the delegate's code is read as the
+/// access the delegation pays for.
+pub(crate) fn delegate_runs_empty_code(
+    db: &GeneralizedDatabase,
+    delegate: &Address,
     fork: Fork,
-) -> Result<Code, VMError> {
-    let code = db.get_account_code(delegate)?;
-    if fork >= Fork::Hegota && ethrex_common::types::is_protocol_verifier(&delegate) {
-        return Ok(Code::default());
-    }
-    Ok(code.clone())
+    vm_type: VMType,
+) -> bool {
+    precompiles::is_precompile_with_moves(delegate, fork, vm_type, db.precompile_moves.as_deref())
+        || (fork >= Fork::Hegota && ethrex_common::types::is_protocol_verifier(delegate))
 }
 
 /// A call target's code (`None` when it has none or is delegated) and, when it is an EIP-7702
