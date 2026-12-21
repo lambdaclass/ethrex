@@ -432,8 +432,9 @@ impl PooledTransactions72 {
 
     /// Stores transactions; blob txs are stored with commitments+proofs, blobs elided.
     ///
-    /// Returns the payload hashes of any blob transactions skipped for a local failure
-    /// ([`MempoolError::is_local_failure`]), such as a full KZG verification queue.
+    /// Returns the payload hashes of any transactions skipped for a local failure
+    /// ([`MempoolError::is_local_failure`]), such as a full KZG verification queue or a
+    /// frame transaction's validation prefix that could not be simulated here.
     pub async fn handle(
         self,
         node: &Node,
@@ -477,7 +478,11 @@ impl PooledTransactions72 {
                     }
                 }
                 None => {
+                    let payload_hash = tx.payload_hash(&ethrex_crypto::NativeCrypto);
                     if let Err(e) = blockchain.add_transaction_to_pool(tx).await {
+                        if e.is_local_failure() {
+                            overloaded.push(payload_hash);
+                        }
                         debug!(
                             peer=%node,
                             error=%e,

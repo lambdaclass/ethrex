@@ -12781,13 +12781,11 @@ impl Blockchain {
             // outcome reports whether the prefix passed and which sender slots it
             // read.
             let vm_db = StoreVmDatabase::new(self.storage.clone(), ctx.header.clone())
-                .map_err(|err| MempoolError::FrameTxValidationFailed(err.to_string()))?;
-            let mut vm = self
-                .new_evm(vm_db)
-                .map_err(|err| MempoolError::FrameTxValidationFailed(err.to_string()))?;
+                .map_err(prefix_simulation_error)?;
+            let mut vm = self.new_evm(vm_db).map_err(prefix_simulation_error)?;
             let outcome = vm
                 .simulate_frame_validation_prefix(tx, &ctx.header, &prefix)
-                .map_err(|err| MempoolError::FrameTxValidationFailed(err.to_string()))?;
+                .map_err(prefix_simulation_error)?;
             if !outcome.passed {
                 return Err(MempoolError::FrameTxValidationFailed(
                     outcome
@@ -18045,6 +18043,19 @@ fn attach_stateless_validator(evm: &mut Evm) {
     }));
 }
 
+/// What admission makes of `err`, a failure to simulate a frame transaction's
+/// validation prefix: one of this node ([`EvmError::is_local_failure`]), such as a
+/// failed read of its store or state or a header it does not hold, says nothing about
+/// the transaction, and keeps its own variant so a peer delivering it is kept and the
+/// transaction asked for again; any other fails the prefix.
+fn prefix_simulation_error(err: EvmError) -> MempoolError {
+    if err.is_local_failure() {
+        MempoolError::FrameTxValidationUnavailable(err)
+    } else {
+        MempoolError::FrameTxValidationFailed(err.to_string())
+    }
+}
+
 /// The storage slots of `sender` a validation prefix read, each listed once, in
 /// order (EIP-8141), the key slots of a keyed sender among them.
 fn storage_dependencies(sender: Address, sender_slots: &[H256]) -> Vec<StorageDependency> {
@@ -18497,6 +18508,38 @@ mod tests {
     };
     use ethrex_storage::EngineType;
     use std::path::Path;
+
+    /// A frame transaction's validation prefix that could not be simulated for a failure
+    /// of this node, a failed read or state or a header it does not hold, keeps its own
+    /// variant, a local failure that proves nothing about the transaction, while any other
+    /// simulation error fails the prefix.
+    #[test]
+    fn a_prefix_that_could_not_be_simulated_here_is_a_local_failure() {
+        for local in [
+            EvmError::DB("read failed".to_string()),
+            EvmError::MissingState("state root missing".to_string()),
+            EvmError::Internal("lock poisoned".to_string()),
+        ] {
+            let error = prefix_simulation_error(local);
+            assert!(
+                matches!(error, MempoolError::FrameTxValidationUnavailable(_)),
+                "{error:?}"
+            );
+            assert!(error.is_local_failure(), "{error:?}");
+            assert!(!error.proves_frame_tx_invalid(), "{error:?}");
+        }
+        for failed in [
+            EvmError::Transaction("insufficient funds".to_string()),
+            EvmError::Custom("prefix".to_string()),
+        ] {
+            let error = prefix_simulation_error(failed);
+            assert!(
+                matches!(error, MempoolError::FrameTxValidationFailed(_)),
+                "{error:?}"
+            );
+            assert!(!error.is_local_failure(), "{error:?}");
+        }
+    }
 
     #[test]
     fn unique_code_hashes_keeps_the_first_read_of_each_hash() {

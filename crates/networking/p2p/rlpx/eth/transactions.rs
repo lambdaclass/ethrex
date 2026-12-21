@@ -627,10 +627,10 @@ impl PooledTransactions {
 
     /// Saves every incoming pooled transaction to the mempool.
     ///
-    /// Returns the payload hashes of any blob transactions that could not be checked for a
+    /// Returns the payload hashes of any transactions that could not be checked for a
     /// local failure ([`MempoolError::is_local_failure`]), such as a full KZG verification
-    /// queue, so the caller can keep/retry their alternate announcers instead of discarding
-    /// them.
+    /// queue or a frame transaction's validation prefix that could not be simulated here,
+    /// so the caller can keep/retry their alternate announcers instead of discarding them.
     pub async fn handle(
         self,
         node: &Node,
@@ -672,12 +672,16 @@ impl PooledTransactions {
                     }
                 }
                 None => {
+                    let payload_hash = tx.payload_hash(&NativeCrypto);
                     let is_frame = matches!(tx, Transaction::FrameTransaction(_));
                     if let Err(e) = blockchain.add_transaction_to_pool(tx).await {
                         // EIP-8141 §Peer Handling: a provably invalid frame
                         // transaction payload disconnects the peer.
                         if is_frame && e.proves_frame_tx_invalid() {
                             return Err(e);
+                        }
+                        if e.is_local_failure() {
+                            overloaded.push(payload_hash);
                         }
                         debug!(
                             peer=%node,
@@ -732,7 +736,7 @@ pub struct PooledHandleAbort {
 #[derive(Debug, Default)]
 pub struct PooledHandleOutcome {
     /// Payload hashes skipped because the regular P2P tx admission queue was overloaded or a
-    /// blob transaction could not be checked for a local failure
+    /// transaction could not be checked for a local failure
     /// ([`MempoolError::is_local_failure`]) (callers keep and retry alternate announcers).
     pub overloaded: Vec<H256>,
     /// Set if cancellation or a worker panic interrupted admission mid-response.
@@ -931,18 +935,24 @@ pub(crate) async fn handle_pooled_transactions_bounded(
                 let bc = Arc::clone(blockchain);
                 let peer_for_worker = peer_label.clone();
 
-                match limiter
+                let quantum = limiter
                     .run_quantum(reservation, cancel, move |cancel| {
-                        for tx in chunk {
+                        // The positions in the chunk of the transactions refused for a
+                        // failure of this node.
+                        let mut local_failures = Vec::new();
+                        for (index, tx) in chunk.into_iter().enumerate() {
                             if cancel.is_cancelled() {
-                                return QuantumEnd::Cancelled;
+                                return (QuantumEnd::Cancelled, local_failures);
                             }
                             let is_frame = matches!(tx, Transaction::FrameTransaction(_));
                             if let Err(e) = bc.add_transaction_to_pool_sync(tx) {
                                 // EIP-8141 §Peer Handling: a provably invalid frame
                                 // transaction payload disconnects the peer.
                                 if is_frame && e.proves_frame_tx_invalid() {
-                                    return QuantumEnd::Invalid(e);
+                                    return (QuantumEnd::Invalid(e), local_failures);
+                                }
+                                if e.is_local_failure() {
+                                    local_failures.push(index);
                                 }
                                 debug!(
                                     peer=%peer_for_worker,
@@ -952,10 +962,21 @@ pub(crate) async fn handle_pooled_transactions_bounded(
                             }
                             processed_in_worker.fetch_add(1, Ordering::Release);
                         }
-                        QuantumEnd::Done
+                        (QuantumEnd::Done, local_failures)
                     })
                     .await
-                {
+                    .map(|(end, local_failures)| {
+                        // A transaction refused for a failure of this node, which says
+                        // nothing about it, does not complete the request: it is asked
+                        // for again from its other announcers.
+                        outcome.overloaded.extend(
+                            local_failures
+                                .into_iter()
+                                .filter_map(|index| chunk_hashes.get(index).copied()),
+                        );
+                        end
+                    });
+                match quantum {
                     Ok(QuantumEnd::Done) => {}
                     Ok(QuantumEnd::Invalid(invalid)) => return Err(invalid),
                     Ok(QuantumEnd::Cancelled) => {

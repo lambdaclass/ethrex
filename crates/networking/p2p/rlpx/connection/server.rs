@@ -5268,6 +5268,49 @@ mod tx_announcement_tests {
         assert_eq!(retried, vec![payload_hash]);
     }
 
+    /// The pool refusing a delivered transaction without blobs, a frame transaction whose
+    /// fork the node cannot read here, for a failure of the node is a local failure too:
+    /// plain or bounded, on eth/68 and eth/72, its payload hash is handed back to be
+    /// requested from its other announcers, and the peer is not at fault.
+    #[tokio::test]
+    async fn a_delivery_without_blobs_refused_for_a_local_failure_is_retried() {
+        use crate::rlpx::eth::eth72::transactions::PooledTransactions72;
+        use ethrex_common::types::FrameTransaction;
+
+        for eth_version in [68, 72] {
+            let (state, _outbound) = session(eth_version);
+            let delivered = P2PTransaction::FrameTransaction(FrameTransaction::default());
+            let payload_hash = delivered.payload_hash();
+            state.storage.mark_fcu_state_indeterminate();
+
+            let retried = if eth_version == 68 {
+                PooledTransactions::new(1, vec![delivered.clone()])
+                    .handle(&state.node, &state.blockchain, false)
+                    .await
+            } else {
+                PooledTransactions72::new(1, vec![delivered.clone()])
+                    .handle(&state.node, &state.blockchain, false)
+                    .await
+            }
+            .expect("a local failure is not the peer's fault");
+            assert_eq!(retried, vec![payload_hash], "eth/{eth_version}");
+
+            let outcome = PooledTransactions::new(2, vec![delivered])
+                .handle_bounded(
+                    &state.node,
+                    &state.blockchain,
+                    false,
+                    true,
+                    &state.tx_admission_limiter,
+                    &CancellationToken::new(),
+                )
+                .await
+                .expect("a local failure is not the peer's fault");
+            assert_eq!(outcome.overloaded, vec![payload_hash], "eth/{eth_version}");
+            assert!(outcome.aborted.is_none(), "eth/{eth_version}");
+        }
+    }
+
     #[tokio::test]
     async fn a_delivery_failing_its_sidecar_leaves_its_payload_hash_requestable() {
         use crate::rlpx::eth::transactions::frame_tx_variant;

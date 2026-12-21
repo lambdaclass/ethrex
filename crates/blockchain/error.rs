@@ -183,6 +183,11 @@ pub enum MempoolError {
     FrameTxSenderAlreadyPending,
     #[error("Frame transaction validation-prefix simulation failed: {0}")]
     FrameTxValidationFailed(String),
+    /// The validation prefix of a frame transaction could not be simulated here, for a
+    /// failure of this node that says nothing about the transaction: a failed read of its
+    /// store, or state or a header it does not hold ([`EvmError::is_local_failure`]).
+    #[error("Frame transaction validation prefix could not be simulated here: {0}")]
+    FrameTxValidationUnavailable(EvmError),
     #[error("EIP-7702 transaction has an empty authorization list")]
     EmptyAuthorizationList,
     #[error("EIP-7702 (type-4) transaction is not valid before Prague")]
@@ -213,12 +218,17 @@ impl MempoolError {
     }
 
     /// Whether a delivered transaction was refused for a failure of this node that
-    /// says nothing about it: a local KZG failure ([`Self::is_local_kzg_failure`]) or a
+    /// says nothing about it: a local KZG failure ([`Self::is_local_kzg_failure`]), a
     /// failed read of the node's own store, the fork read before the sidecar is
-    /// verified among them. The peer that delivered it is not at fault, and the
-    /// delivery does not complete the request, which is retried.
+    /// verified among them, or a frame transaction's validation prefix that could not
+    /// be simulated here. The peer that delivered it is not at fault, and the delivery
+    /// does not complete the request, which is retried.
     pub fn is_local_failure(&self) -> bool {
-        self.is_local_kzg_failure() || matches!(self, MempoolError::StoreError(_))
+        self.is_local_kzg_failure()
+            || matches!(
+                self,
+                MempoolError::StoreError(_) | MempoolError::FrameTxValidationUnavailable(_)
+            )
     }
 
     /// Whether this rejection of a frame transaction proves its payload invalid
