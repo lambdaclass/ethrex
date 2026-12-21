@@ -304,7 +304,8 @@ struct MempoolInner {
     storage_dependents: SeededHashMap<StorageDependency, Vec<H256>>,
     /// The execution and blob base fees of the current head, at which eviction
     /// ranks frame transactions by the priority fee their budget pays (EIP-8141
-    /// §Replacement and Eviction). Zero until a head is noted.
+    /// §Replacement and Eviction). The node notes its canonical head's before each
+    /// insertion; zero until one is noted.
     head_base_fees: (U256, U256),
 }
 
@@ -942,14 +943,18 @@ impl Mempool {
         self
     }
 
-    /// Notes the execution and blob base fees of a new head, at which eviction ranks
-    /// frame transactions by the priority fee their budget pays.
+    /// Notes the execution and blob base fees of the current head, at which eviction
+    /// ranks frame transactions by the priority fee their budget pays. The pool is
+    /// written only when they changed.
     pub fn set_head_base_fees(
         &self,
         base_fee_per_gas: U256,
         blob_base_fee: U256,
     ) -> Result<(), StoreError> {
-        self.write()?.head_base_fees = (base_fee_per_gas, blob_base_fee);
+        let fees = (base_fee_per_gas, blob_base_fee);
+        if self.read()?.head_base_fees != fees {
+            self.write()?.head_base_fees = fees;
+        }
         Ok(())
     }
 

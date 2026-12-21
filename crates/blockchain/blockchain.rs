@@ -11370,6 +11370,7 @@ impl Blockchain {
 
         let signer_promotion = transaction.prepare_global_signer_cache_promotion(&NativeCrypto);
         let mempool_tx = MempoolTransaction::new(transaction, sender);
+        self.note_head_base_fees()?;
         if broadcast {
             self.mempool.add_blob_transaction(
                 hash,
@@ -11513,6 +11514,32 @@ impl Blockchain {
         Ok(Some((hash, sender)))
     }
 
+    /// Notes the canonical head's execution and blob base fees in the pool, which its
+    /// eviction ranks frame transactions at (EIP-8141 §Replacement and Eviction), right
+    /// before a transaction is inserted. Eviction runs only on insertion, so it ranks them
+    /// at the head that is current, from the node's start on and as soon as a new head is
+    /// published, ahead of that head's revalidation. A frame transaction is inserted under
+    /// the store's hold on the head (see [`Self::validate_for_insertion`]), so the head
+    /// noted is the one it was validated against.
+    fn note_head_base_fees(&self) -> Result<(), StoreError> {
+        let head = self.storage.get_latest_block_header();
+        let blob_base_fee = self
+            .storage
+            .get_chain_config()
+            .get_fork_blob_schedule(head.timestamp)
+            .map(|schedule| {
+                ethrex_common::types::calculate_base_fee_per_blob_gas(
+                    head.excess_blob_gas.unwrap_or_default(),
+                    schedule.base_fee_update_fraction,
+                )
+            })
+            .unwrap_or_default();
+        self.mempool.set_head_base_fees(
+            U256::from(head.base_fee_per_gas.unwrap_or_default()),
+            blob_base_fee,
+        )
+    }
+
     fn insert_validated_regular_tx(
         &self,
         hash: H256,
@@ -11524,6 +11551,7 @@ impl Blockchain {
     ) -> Result<H256, MempoolError> {
         let signer_promotion = transaction.prepare_global_signer_cache_promotion(&NativeCrypto);
         let mempool_tx = MempoolTransaction::new(transaction, sender);
+        self.note_head_base_fees()?;
         if broadcast {
             self.mempool.add_transaction(
                 hash,
@@ -11999,24 +12027,6 @@ impl Blockchain {
         block: &Block,
         expected_generation: Option<u64>,
     ) -> Result<(), StoreError> {
-        // Eviction ranks frame txs by the tip their budget pays at the head's base
-        // fees, including those of any that arrive before the next head.
-        let blob_base_fee = self
-            .storage
-            .get_chain_config()
-            .get_fork_blob_schedule(block.header.timestamp)
-            .map(|schedule| {
-                ethrex_common::types::calculate_base_fee_per_blob_gas(
-                    block.header.excess_blob_gas.unwrap_or_default(),
-                    schedule.base_fee_update_fraction,
-                )
-            })
-            .unwrap_or_default();
-        self.mempool.set_head_base_fees(
-            U256::from(block.header.base_fee_per_gas.unwrap_or_default()),
-            blob_base_fee,
-        )?;
-
         let pending = self.mempool.pending_frame_txs()?;
         // No-op when no frame tx is pending.
         if pending.is_empty() {
