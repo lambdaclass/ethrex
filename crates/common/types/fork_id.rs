@@ -613,7 +613,7 @@ mod tests {
             (50000000, 2000000000, "0xb58019c7", 0), // Future Amsterdam block
             (50000000, 2740434112, "0xb58019c7", 0), // Far future Amsterdam block
         ];
-        let test_cases = rows
+        let test_cases: Vec<TestCase> = rows
             .into_iter()
             .map(|(head, time, fork_hash, fork_next)| TestCase {
                 head,
@@ -625,6 +625,22 @@ mod tests {
                 is_valid: true,
             })
             .collect();
+        // Each row is the fork ID this node advertises at that head and time. `is_valid`
+        // alone accepts a wrong local `fork_next` whenever the fork hashes agree.
+        for test_case in &test_cases {
+            assert_eq!(
+                ForkId::new(
+                    genesis.config,
+                    genesis_header.clone(),
+                    test_case.time,
+                    test_case.head
+                ),
+                test_case.fork_id,
+                "local fork ID at head {} and time {}",
+                test_case.head,
+                test_case.time
+            );
+        }
         assert_test_cases(test_cases, genesis.config, genesis_header);
     }
 
