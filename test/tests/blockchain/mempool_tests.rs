@@ -1146,22 +1146,36 @@ async fn mempool_rejects_a_frame_tx_whose_state_budgets_exceed_the_block_gas_lim
 }
 
 #[tokio::test]
-async fn mempool_admits_a_frame_tx_whose_max_gas_exceeds_the_total_gas_cap() {
+async fn mempool_rejects_a_frame_tx_whose_max_gas_exceeds_the_total_gas_cap() {
     // A block whose gas limit is above TX_MAX_TOTAL_GAS_LIMIT, so only the cap
     // could turn the transaction away.
     let gas_limit = 1u64 << 33;
     let store = setup_hegota_store_with_gas_limit(gas_limit).await;
     let blockchain = Blockchain::default_with_store(store);
 
-    // EIP-8141 caps a frame transaction's execution reservation alone; its state
-    // budgets are bounded by the block's state gas, not by the total gas cap.
-    let frame_tx = frame_tx_with_total_state_gas(gas_limit);
-    assert!(frame_tx.max_gas() > TX_MAX_TOTAL_GAS_LIMIT_AMSTERDAM);
-
-    let tx = Transaction::FrameTransaction(frame_tx);
-    let validation = blockchain.validate_transaction(&tx, tx.sender(&NativeCrypto).unwrap());
-    let result = validation.await;
+    // EIP-8141 + EIP-8037: a frame transaction's `max_gas`, its execution
+    // reservation plus its state budgets, is at most TX_MAX_TOTAL_GAS_LIMIT, a
+    // static constraint. At the cap it is admitted; one unit of state gas past it
+    // is rejected as invalid.
+    let mut frame_tx = frame_tx_with_total_state_gas(TX_MAX_TOTAL_GAS_LIMIT_AMSTERDAM);
+    let over = frame_tx.max_gas() - TX_MAX_TOTAL_GAS_LIMIT_AMSTERDAM;
+    frame_tx.frames.last_mut().unwrap().state_gas_limit -= over;
+    assert_eq!(frame_tx.max_gas(), TX_MAX_TOTAL_GAS_LIMIT_AMSTERDAM);
+    let tx = Transaction::FrameTransaction(frame_tx.clone());
+    let result = blockchain
+        .validate_transaction(&tx, tx.sender(&NativeCrypto).unwrap())
+        .await;
     assert!(result.is_ok(), "got {result:?}");
+
+    frame_tx.frames.last_mut().unwrap().state_gas_limit += 1;
+    let tx = Transaction::FrameTransaction(frame_tx);
+    let result = blockchain
+        .validate_transaction(&tx, tx.sender(&NativeCrypto).unwrap())
+        .await;
+    assert!(
+        matches!(&result, Err(MempoolError::InvalidFrameTransaction(msg)) if msg.contains("TX_MAX_TOTAL_GAS_LIMIT")),
+        "got {result:?}"
+    );
 }
 
 #[tokio::test]
