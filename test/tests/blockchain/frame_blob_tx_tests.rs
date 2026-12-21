@@ -463,6 +463,48 @@ async fn a_blob_frame_tx_outside_the_public_prefix_is_refused_for_an_invalid_sid
     assert_eq!(blockchain.mempool.status().unwrap(), 0);
 }
 
+/// EIP-8141 §Peer Handling: a blob-carrying arrival whose validation proves its
+/// payload invalid is rejected for it even when a variant with its transaction hash
+/// was pooled while it was being validated, so the peer that delivered it is
+/// disconnected. A rejection that proves nothing drops it as that variant's
+/// duplicate instead, as the drop before validation would have.
+#[tokio::test]
+async fn a_failed_proof_stands_against_a_variant_pooled_during_validation() {
+    let (store, chain_id) = setup_store().await;
+    let blockchain = Blockchain::default_with_store(store);
+    let (pooled, bundle) = frame_tx_with_one_blob_behind_a_proof(chain_id, &[0u8; 65]);
+    let pooled = Transaction::FrameTransaction(pooled);
+    let tx_hash = pooled.hash(&NativeCrypto);
+    let outcome = |error| blockchain.failed_validation_outcome_for_testing(tx_hash, error, true);
+    for error in [
+        MempoolError::InvalidFrameProof,
+        MempoolError::NotEnoughBalance,
+    ] {
+        assert!(
+            outcome(error).is_err(),
+            "nothing pooled, yet the arrival was dropped"
+        );
+    }
+
+    blockchain
+        .mempool
+        .add_blob_transaction(
+            tx_hash,
+            SENDER,
+            MempoolTransaction::new(pooled, SENDER),
+            bundle,
+            None,
+            None,
+        )
+        .expect("pooled");
+    let result = outcome(MempoolError::InvalidFrameProof);
+    assert!(
+        matches!(result, Err(MempoolError::InvalidFrameProof)),
+        "a failed proof was swallowed by a variant pooled meanwhile: {result:?}"
+    );
+    assert_eq!(outcome(MempoolError::NotEnoughBalance).ok(), Some(tx_hash));
+}
+
 /// A frame transaction without blob versioned hashes takes no network wrapper
 /// (EIP-8141 §Networking), so one submitted with a sidecar is rejected rather than
 /// pooled beside a bundle nothing validated.

@@ -11326,21 +11326,11 @@ impl Blockchain {
         // per-sender gate inputs, re-checked atomically inside `add_blob_transaction`,
         // which also re-checks duplicate hashes and inserts the blobs bundle + tx
         // under a single write lock so concurrent submissions cannot strip the sidecar.
-        let (frame_dependencies, sender_admission) = match self
-            .validate_transaction(&transaction, sender)
-            .await
-        {
-            Ok(validated) => validated,
-            Err(err) => {
-                if self.mempool.contains_tx(hash)? {
-                    if !broadcast {
-                        warn!(%hash, "tx already public; --mempool.private cannot retroactively un-broadcast");
-                    }
-                    return Ok(hash);
-                }
-                return Err(err);
-            }
-        };
+        let (frame_dependencies, sender_admission) =
+            match self.validate_transaction(&transaction, sender).await {
+                Ok(validated) => validated,
+                Err(err) => return self.failed_validation_outcome(hash, err, broadcast),
+            };
 
         let signer_promotion = transaction.prepare_global_signer_cache_promotion(&NativeCrypto);
         let mempool_tx = MempoolTransaction::new(transaction, sender);
@@ -11369,6 +11359,43 @@ impl Blockchain {
             promotion.promote();
         }
         Ok(hash)
+    }
+
+    /// The outcome of admitting a transaction with transaction hash `hash` whose
+    /// validation failed with `error`. A transaction with that hash may have been
+    /// pooled while it was being validated: the arrival is then dropped as its
+    /// duplicate, as it would have been before validation, unless `error` proves the
+    /// payload invalid. That rejection stands, so the peer that delivered the payload
+    /// is disconnected for it (EIP-8141 §Peer Handling).
+    #[cfg(any(feature = "c-kzg", test, feature = "testing"))]
+    fn failed_validation_outcome(
+        &self,
+        hash: H256,
+        error: MempoolError,
+        broadcast: bool,
+    ) -> Result<H256, MempoolError> {
+        if error.proves_frame_tx_invalid() {
+            return Err(error);
+        }
+        if self.mempool.contains_tx(hash)? {
+            if !broadcast {
+                warn!(%hash, "tx already public; --mempool.private cannot retroactively un-broadcast");
+            }
+            return Ok(hash);
+        }
+        Err(error)
+    }
+
+    /// [`Self::failed_validation_outcome`], for tests: no admission can be paused
+    /// between its validation and this decision to pool a transaction meanwhile.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn failed_validation_outcome_for_testing(
+        &self,
+        hash: H256,
+        error: MempoolError,
+        broadcast: bool,
+    ) -> Result<H256, MempoolError> {
+        self.failed_validation_outcome(hash, error, broadcast)
     }
 
     /// Add a transaction to the mempool checking that the transaction is valid.
