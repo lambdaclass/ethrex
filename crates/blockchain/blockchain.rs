@@ -11195,11 +11195,36 @@ impl Blockchain {
 
         let hash = admission_hash(&transaction)?;
         check_static_before_duplicate(&transaction)?;
-        if self.mempool.contains_tx(hash)? {
-            if !broadcast {
-                warn!(%hash, "tx already public; --mempool.private cannot retroactively un-broadcast");
-            }
-            return Ok(hash);
+
+        // Only a blob-carrying transaction travels with a sidecar: a frame transaction
+        // without blob versioned hashes takes no network wrapper (EIP-8141 §Networking),
+        // so a bundle beside one is malformed and is never stored without validation.
+        if !transaction.is_blob_carrying() {
+            return Err(ethrex_common::types::BlobsBundleError::BlobsBundleWrongLen.into());
+        }
+
+        // The sidecar is validated before the transaction can be dropped as a duplicate
+        // of a pooled one with the same transaction hash. The payload hash a peer
+        // requests does not commit to the sidecar, and EIP-8141 §Networking says a
+        // delivery that fails wrapper or blob sidecar validation does not complete the
+        // request: its error reaches the peer handlers, which keep the request's other
+        // announcers, where an early `Ok` for a duplicate would let them drop those.
+        // Run cheap structural checks inline, then offload synchronous C-KZG proof verification
+        // (which can take 30–130 ms on Fulu/Osaka 128-cell proofs) to `spawn_blocking` under a
+        // bounded concurrency semaphore so Tokio workers never stall Auth-RPC or P2P tasks and a
+        // burst of blob txs cannot saturate all CPU cores.
+        // A frame tx with blobs always carries them: eth/72 elision is defined for
+        // EIP-4844 txs only, so an elided frame bundle fails the full check below.
+        let blob_versioned_hashes = transaction.blob_versioned_hashes();
+        // eth/72 elided bundles carry commitments + cell proofs but no blobs;
+        // full KZG verification is deferred until cells are fetched via GetCells.
+        let is_elided = matches!(transaction, Transaction::EIP4844Transaction(_))
+            && blobs_bundle.blobs.is_empty()
+            && !blobs_bundle.commitments.is_empty();
+        if is_elided {
+            blobs_bundle.validate_elided_for_hashes(&blob_versioned_hashes, fork)?;
+        } else {
+            blobs_bundle.validate_cheap_for_hashes(&blob_versioned_hashes, fork)?;
         }
 
         // Wire-wrapper size cap for blob txs. Matches geth `txMaxSize = 1 MiB`
@@ -11207,7 +11232,9 @@ impl Blockchain {
         // wire-wrapper form including the sidecar. ethrex stores the core tx
         // and the bundle in separate structs, so sum the two encoded sizes
         // (the ±few bytes of outer list framing are rounding error at this
-        // scale).
+        // scale). It runs after the structural checks, so a wrapper they accept
+        // has the size its blob count and wrapper version give it, and exceeding
+        // the cap is a property of the transaction rather than of this sidecar.
         let wrapper_len = transaction.encode_canonical_len() + blobs_bundle.length();
         if wrapper_len > MAX_BLOB_TX_SIZE {
             return Err(MempoolError::TxSizeExceeded {
@@ -11216,52 +11243,34 @@ impl Blockchain {
             });
         }
 
-        // Validate blobs bundle after checking if it's already added.
-        // Run cheap structural checks inline, then offload synchronous C-KZG proof verification
-        // (which can take 30–130 ms on Fulu/Osaka 128-cell proofs) to `spawn_blocking` under a
-        // bounded concurrency semaphore so Tokio workers never stall Auth-RPC or P2P tasks and a
-        // burst of blob txs cannot saturate all CPU cores.
-        // A frame tx with blobs always carries them: eth/72 elision is defined for
-        // EIP-4844 txs only, so an elided frame bundle fails the full check below.
-        let blob_versioned_hashes = transaction.blob_versioned_hashes();
-        let blobs_bundle = if transaction.is_blob_carrying() {
-            // eth/72 elided bundles carry commitments + cell proofs but no blobs;
-            // full KZG verification is deferred until cells are fetched via GetCells.
-            if matches!(transaction, Transaction::EIP4844Transaction(_))
-                && blobs_bundle.blobs.is_empty()
-                && !blobs_bundle.commitments.is_empty()
-            {
-                blobs_bundle.validate_elided_for_hashes(&blob_versioned_hashes, fork)?;
-                blobs_bundle
-            } else {
-                blobs_bundle.validate_cheap_for_hashes(&blob_versioned_hashes, fork)?;
-                kzg_verify_limiter()
-                    .run_blocking(move || {
-                        blobs_bundle.verify_kzg_proofs()?;
-                        Ok::<_, ethrex_common::types::BlobsBundleError>(blobs_bundle)
-                    })
-                    .await
-                    .map_err(|err| match err {
-                        KzgVerifyRunError::Acquire(KzgVerifyAcquireError::Overloaded)
-                        | KzgVerifyRunError::SpawnFailed => MempoolError::KzgVerificationOverloaded,
-                        other => MempoolError::StoreError(StoreError::Custom(other.to_string())),
-                    })??
-            }
-        } else {
+        let blobs_bundle = if is_elided {
             blobs_bundle
+        } else {
+            kzg_verify_limiter()
+                .run_blocking(move || {
+                    blobs_bundle.verify_kzg_proofs()?;
+                    Ok::<_, ethrex_common::types::BlobsBundleError>(blobs_bundle)
+                })
+                .await
+                .map_err(|err| match err {
+                    KzgVerifyRunError::Acquire(KzgVerifyAcquireError::Overloaded)
+                    | KzgVerifyRunError::SpawnFailed => MempoolError::KzgVerificationOverloaded,
+                    other => MempoolError::StoreError(StoreError::Custom(other.to_string())),
+                })??
         };
 
-        let sender = transaction.sender(&NativeCrypto)?;
-
-        // Re-check for a concurrent duplicate that landed while KZG verification was
-        // running off-thread, before `validate_transaction` counts the pooled copy
-        // against the sender's cumulative balance.
+        // With its sidecar valid, a transaction whose transaction hash is pooled is
+        // dropped as a duplicate. This also catches a duplicate that landed while KZG
+        // verification was running off-thread, before `validate_transaction` counts
+        // the pooled copy against the sender's cumulative balance.
         if self.mempool.contains_tx(hash)? {
             if !broadcast {
                 warn!(%hash, "tx already public; --mempool.private cannot retroactively un-broadcast");
             }
             return Ok(hash);
         }
+
+        let sender = transaction.sender(&NativeCrypto)?;
 
         // Validate transaction. The returned `sender_admission` carries the
         // per-sender gate inputs, re-checked atomically inside `add_blob_transaction`,

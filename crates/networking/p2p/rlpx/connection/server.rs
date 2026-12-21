@@ -5172,6 +5172,100 @@ mod tx_announcement_tests {
         }
     }
 
+    /// A requested variant of a pooled frame transaction with blobs, sharing its
+    /// transaction hash, delivered with the commitment its versioned hash names and
+    /// cell proofs that do not verify, does not complete the request (EIP-8141
+    /// §Networking): the peer is disconnected, and the request is retried on its
+    /// other announcers rather than counted as answered. The same variant with a
+    /// valid sidecar answers it and is dropped as a duplicate.
+    #[cfg(feature = "c-kzg")]
+    #[tokio::test]
+    async fn a_variant_failing_kzg_completes_no_request_while_its_transaction_hash_is_pooled() {
+        use crate::rlpx::eth::transactions::frame_tx_variant;
+        use ethrex_common::types::{
+            BYTES_PER_BLOB, FIELD_ELEMENTS_PER_BLOB, FrameTransaction, MempoolTransaction,
+            Transaction, kzg_commitment_to_versioned_hash,
+        };
+        let mut blob = [0u8; BYTES_PER_BLOB];
+        for i in 0..FIELD_ELEMENTS_PER_BLOB {
+            blob[i * 32 + 28] = (i & 0xFF) as u8;
+            blob[i * 32 + 31] = ((i >> 8) & 0xFF) as u8;
+        }
+        let sidecar = BlobsBundle::create_from_blobs(&vec![blob], Some(1)).expect("a sidecar");
+        let mut swapped = sidecar.clone();
+        swapped.proofs.swap(0, 1);
+        assert_ne!(swapped.proofs, sidecar.proofs);
+        let sender = ethrex_common::Address::from_low_u64_be(0x5e);
+        let variant = |proof: &[u8; 65]| {
+            Transaction::FrameTransaction(FrameTransaction {
+                blob_versioned_hashes: vec![kzg_commitment_to_versioned_hash(
+                    &sidecar.commitments[0],
+                )],
+                ..frame_tx_variant(sender, proof)
+            })
+        };
+
+        for (eth_version, sidecar_is_valid) in [(68, false), (72, false), (68, true), (72, true)] {
+            let (mut state, mut outbound) = hegota_session(eth_version).await;
+            let pooled = variant(&[1; 65]);
+            let tx_hash = pooled.hash(&NativeCrypto);
+            state
+                .blockchain
+                .mempool
+                .add_blob_transaction(
+                    tx_hash,
+                    sender,
+                    MempoolTransaction::new(pooled.clone(), sender),
+                    sidecar.clone(),
+                    None,
+                    None,
+                )
+                .expect("pooled");
+            let delivered = P2PTransaction::with_blobs_bundle(
+                variant(&[2; 65]),
+                if sidecar_is_valid {
+                    sidecar.clone()
+                } else {
+                    swapped.clone()
+                },
+            )
+            .expect("a blob-carrying frame transaction wraps");
+            let payload_hash = delivered.payload_hash();
+            handle_incoming_message(
+                &mut state,
+                announcement(eth_version, std::slice::from_ref(&delivered)),
+            )
+            .await
+            .unwrap();
+            let (id, requested) = flush_requests(&mut state, &mut outbound).await[0].clone();
+            assert_eq!(requested, vec![payload_hash], "eth/{eth_version}");
+
+            let result =
+                handle_incoming_message(&mut state, answer(eth_version, id, vec![delivered])).await;
+            if sidecar_is_valid {
+                assert!(result.is_ok(), "eth/{eth_version}: got {result:?}");
+            } else {
+                assert!(
+                    matches!(
+                        result,
+                        Err(PeerConnectionError::DisconnectSent(
+                            DisconnectReason::SubprotocolError
+                        ))
+                    ),
+                    "eth/{eth_version}: a delivery failing KZG answered the request: {result:?}"
+                );
+            }
+            // Either way the pooled variant stays, and the delivered one is not pooled.
+            let mempool = &state.blockchain.mempool;
+            assert_eq!(
+                mempool.get_transaction_by_hash(tx_hash).unwrap(),
+                Some(pooled),
+                "eth/{eth_version}"
+            );
+            assert!(!mempool.contains_p2p_tx(payload_hash).unwrap());
+        }
+    }
+
     #[tokio::test]
     async fn an_unsolicited_variant_is_unadmitted_whatever_shares_its_transaction_hash() {
         let (state, _outbound) = session(68);

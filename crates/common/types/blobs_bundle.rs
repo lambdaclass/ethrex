@@ -201,9 +201,9 @@ impl BlobsBundle {
     }
 
     /// Validates blob bundle structure without expensive KZG cryptographic verification.
-    /// Used in P2P validation where full KZG is deferred to mempool insertion
-    /// (after dedup check), avoiding redundant proof verification for the same
-    /// blob tx received from multiple peers.
+    /// Used in P2P validation where full KZG is deferred to mempool admission, which
+    /// verifies the proofs before it drops a duplicate, since a sidecar is not covered
+    /// by the hash a transaction is requested by.
     #[cfg(feature = "c-kzg")]
     pub fn validate_cheap(
         &self,

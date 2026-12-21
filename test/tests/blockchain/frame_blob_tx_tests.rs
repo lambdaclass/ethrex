@@ -106,6 +106,33 @@ fn frame_tx_with_one_blob(chain_id: u64) -> (FrameTransaction, BlobsBundle) {
     (tx, bundle)
 }
 
+/// [`frame_tx_with_one_blob`] behind a leading secp256k1 proof frame carrying
+/// `proof`: variants built with proofs of one length share their transaction hash
+/// and differ in their payload hash.
+fn frame_tx_with_one_blob_behind_a_proof(
+    chain_id: u64,
+    proof: &[u8; 65],
+) -> (FrameTransaction, BlobsBundle) {
+    let (mut tx, bundle) = frame_tx_with_one_blob(chain_id);
+    let mut data = vec![32u8, 32];
+    data.extend_from_slice(H256::from(SENDER).as_bytes());
+    data.extend_from_slice(&[0u8; 32]);
+    data.extend_from_slice(proof);
+    tx.frames.insert(
+        0,
+        Frame {
+            mode: FrameMode::Proof as u8,
+            flags: 0,
+            target: Some(FRAME_TX_SECP256K1_VERIFIER),
+            gas_limit: 3_100,
+            state_gas_limit: 0,
+            value: U256::zero(),
+            data: Bytes::from(data),
+        },
+    );
+    (tx, bundle)
+}
+
 #[tokio::test]
 async fn a_frame_tx_with_blobs_is_built_with_its_blob_gas_and_sidecar_and_the_block_imports() {
     let (store, chain_id) = setup_store().await;
@@ -262,6 +289,99 @@ async fn a_statically_invalid_blob_frame_variant_is_rejected_not_dropped_as_a_du
             if reason.contains("invalid flags for its mode")),
         "got {result:?}"
     );
+}
+
+/// EIP-8141 §Networking: a delivery that fails blob sidecar validation does not
+/// complete the request. The sidecar of a variant of a pooled frame transaction with
+/// blobs, which shares its transaction hash, is validated before the variant is
+/// dropped as a duplicate: one whose cell proofs do not verify is rejected for them,
+/// and one whose sidecar is valid is dropped, leaving the pooled variant in place.
+#[tokio::test]
+async fn a_blob_frame_variant_is_dropped_as_a_duplicate_only_with_a_valid_sidecar() {
+    let (store, chain_id) = setup_store().await;
+    let blockchain = Blockchain::default_with_store(store);
+    let (pooled, bundle) = frame_tx_with_one_blob_behind_a_proof(chain_id, &[0u8; 65]);
+    let (arriving, _) = frame_tx_with_one_blob_behind_a_proof(chain_id, &[1u8; 65]);
+    let (pooled, arriving) = (
+        Transaction::FrameTransaction(pooled),
+        Transaction::FrameTransaction(arriving),
+    );
+    let tx_hash = pooled.hash(&NativeCrypto);
+    assert_eq!(arriving.hash(&NativeCrypto), tx_hash);
+    assert_ne!(
+        arriving.payload_hash(&NativeCrypto),
+        pooled.payload_hash(&NativeCrypto)
+    );
+    blockchain
+        .mempool
+        .add_blob_transaction(
+            tx_hash,
+            SENDER,
+            MempoolTransaction::new(pooled.clone(), SENDER),
+            bundle.clone(),
+            None,
+            None,
+        )
+        .expect("pooled");
+
+    // Its commitment matches its versioned hash and its counts are right, but two of
+    // its cell proofs are swapped.
+    let mut swapped = bundle.clone();
+    swapped.proofs.swap(0, 1);
+    assert_ne!(swapped.proofs, bundle.proofs);
+    let result = blockchain
+        .add_blob_transaction_to_pool(arriving.clone(), swapped)
+        .await;
+    assert!(
+        matches!(
+            result,
+            Err(MempoolError::BlobsBundleError(
+                BlobsBundleError::BlobToCommitmentAndProofError
+            ))
+        ),
+        "got {result:?}"
+    );
+
+    // With its valid sidecar it is dropped as a duplicate of the pooled variant.
+    let result = blockchain
+        .add_blob_transaction_to_pool(arriving.clone(), bundle)
+        .await;
+    assert_eq!(result.ok(), Some(tx_hash));
+    assert_eq!(
+        blockchain.mempool.get_transaction_by_hash(tx_hash).unwrap(),
+        Some(pooled)
+    );
+    assert!(
+        !blockchain
+            .mempool
+            .contains_p2p_tx(arriving.payload_hash(&NativeCrypto))
+            .unwrap()
+    );
+}
+
+/// A frame transaction without blob versioned hashes takes no network wrapper
+/// (EIP-8141 §Networking), so one submitted with a sidecar is rejected rather than
+/// pooled beside a bundle nothing validated.
+#[tokio::test]
+async fn the_pool_rejects_a_sidecar_beside_a_frame_tx_without_blobs() {
+    let (store, chain_id) = setup_store().await;
+    let blockchain = Blockchain::default_with_store(store);
+    let (mut tx, bundle) = frame_tx_with_one_blob(chain_id);
+    tx.blob_versioned_hashes.clear();
+
+    let result = blockchain
+        .add_blob_transaction_to_pool(Transaction::FrameTransaction(tx), bundle)
+        .await;
+    assert!(
+        matches!(
+            result,
+            Err(MempoolError::BlobsBundleError(
+                BlobsBundleError::BlobsBundleWrongLen
+            ))
+        ),
+        "got {result:?}"
+    );
+    assert_eq!(blockchain.mempool.status().unwrap(), 0);
 }
 
 /// Before Hegota a frame transaction is rejected for the fork, on the regular and the

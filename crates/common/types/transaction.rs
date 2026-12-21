@@ -509,13 +509,30 @@ impl RLPDecode for P2PTransaction {
                 EnvelopeTxType::EIP7702 => {
                     P2PTransaction::EIP7702Transaction(EIP7702Transaction::decode(tx_encoding)?)
                 }
+                // EIP-8141 §Networking: a frame transaction with blob versioned hashes
+                // travels in the EIP-7594 network wrapper and one without them as the
+                // plain payload. Either form holding the other's body is malformed, so
+                // it is rejected here and never answers a request. Block bodies decode
+                // the bare transaction through `Transaction`, not through this type.
                 EnvelopeTxType::Frame => {
                     if WrappedFrameTransaction::is_wrapped(tx_encoding)? {
-                        P2PTransaction::FrameTransactionWithBlobs(WrappedFrameTransaction::decode(
-                            tx_encoding,
-                        )?)
+                        let wrapped = WrappedFrameTransaction::decode(tx_encoding)?;
+                        if wrapped.tx.blob_versioned_hashes.is_empty() {
+                            return Err(RLPDecodeError::Custom(
+                                "a frame transaction without blobs is sent without the network wrapper"
+                                    .to_string(),
+                            ));
+                        }
+                        P2PTransaction::FrameTransactionWithBlobs(wrapped)
                     } else {
-                        P2PTransaction::FrameTransaction(FrameTransaction::decode(tx_encoding)?)
+                        let tx = FrameTransaction::decode(tx_encoding)?;
+                        if !tx.blob_versioned_hashes.is_empty() {
+                            return Err(RLPDecodeError::Custom(
+                                "a frame transaction with blobs is sent in the network wrapper"
+                                    .to_string(),
+                            ));
+                        }
+                        P2PTransaction::FrameTransaction(tx)
                     }
                 }
                 EnvelopeTxType::FeeToken => {
@@ -8434,6 +8451,56 @@ mod tests {
         // (frame txs carry no blobs bundle).
         let as_tx: Transaction = decoded.try_into().unwrap();
         assert!(matches!(as_tx, Transaction::FrameTransaction(_)));
+    }
+
+    #[test]
+    fn a_pooled_frame_transaction_is_wrapped_exactly_when_it_carries_blobs() {
+        let with_blobs = FrameTransaction {
+            blob_versioned_hashes: vec![H256::repeat_byte(0x01)],
+            ..make_test_frame_tx_with_proof()
+        };
+        let bundle = BlobsBundle {
+            blobs: vec![[0u8; crate::types::BYTES_PER_BLOB]],
+            commitments: vec![[0u8; 48]],
+            proofs: vec![[0u8; 48]],
+            version: 0,
+        };
+        // With blobs, in the network wrapper: a pooled transaction.
+        let wrapped = P2PTransaction::with_blobs_bundle(
+            Transaction::FrameTransaction(with_blobs.clone()),
+            bundle.clone(),
+        )
+        .unwrap();
+        assert_eq!(
+            P2PTransaction::decode(&wrapped.encode_to_vec()).unwrap(),
+            wrapped
+        );
+        // With blobs, bare: a malformed pooled transaction.
+        let bare = P2PTransaction::FrameTransaction(with_blobs.clone());
+        assert!(P2PTransaction::decode(&bare.encode_to_vec()).is_err());
+        // A block body holds exactly that bare transaction.
+        let in_block = Transaction::FrameTransaction(with_blobs);
+        assert_eq!(
+            Transaction::decode(&in_block.encode_to_vec()).unwrap(),
+            in_block
+        );
+        assert_eq!(
+            Transaction::decode_canonical(&in_block.encode_canonical_to_vec()).unwrap(),
+            in_block
+        );
+        // Without blobs, in the network wrapper: a malformed pooled transaction.
+        let wrapped_blobless = P2PTransaction::FrameTransactionWithBlobs(WrappedFrameTransaction {
+            tx: make_test_frame_tx_with_proof(),
+            wrapper_version: None,
+            blobs_bundle: bundle,
+        });
+        assert!(P2PTransaction::decode(&wrapped_blobless.encode_to_vec()).is_err());
+        // Without blobs, bare: a pooled transaction.
+        let blobless = P2PTransaction::FrameTransaction(make_test_frame_tx_with_proof());
+        assert_eq!(
+            P2PTransaction::decode(&blobless.encode_to_vec()).unwrap(),
+            blobless
+        );
     }
 
     #[test]

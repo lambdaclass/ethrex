@@ -1357,6 +1357,75 @@ mod tests {
     }
 
     #[test]
+    fn a_pooled_response_holding_a_frame_tx_in_the_other_form_does_not_decode() {
+        use ethrex_common::types::{
+            BYTES_PER_BLOB, BlobsBundle, FrameTransaction, WrappedFrameTransaction,
+        };
+        let sender = ethrex_common::Address::from_low_u64_be(0x5e);
+        let bundle = BlobsBundle {
+            blobs: vec![[0; BYTES_PER_BLOB]],
+            commitments: vec![[0; 48]],
+            proofs: vec![[0; 48]],
+            version: 0,
+        };
+        let blobless = super::frame_tx_variant(sender, &[1; 65]);
+        let with_blobs = FrameTransaction {
+            blob_versioned_hashes: vec![H256::repeat_byte(0x01)],
+            ..blobless.clone()
+        };
+        let encode = |eth72: bool, tx: &P2PTransaction| {
+            let mut buf = Vec::new();
+            if eth72 {
+                PooledTransactions72::new(1, vec![tx.clone()]).encode(&mut buf)
+            } else {
+                PooledTransactions::new(1, vec![tx.clone()]).encode(&mut buf)
+            }
+            .expect("encodes");
+            buf
+        };
+        let decode = |eth72: bool, msg: &[u8]| -> Result<Vec<P2PTransaction>, RLPDecodeError> {
+            if eth72 {
+                PooledTransactions72::decode(msg).map(|m| m.pooled_transactions)
+            } else {
+                PooledTransactions::decode(msg).map(|m| m.pooled_transactions)
+            }
+        };
+
+        // A frame transaction with blob versioned hashes but no network wrapper, and
+        // the network wrapper around one without them, are malformed: the response
+        // never reaches the handler that would count it as an answer.
+        let malformed = [
+            P2PTransaction::FrameTransaction(with_blobs.clone()),
+            P2PTransaction::FrameTransactionWithBlobs(WrappedFrameTransaction {
+                tx: blobless.clone(),
+                wrapper_version: None,
+                blobs_bundle: bundle.clone(),
+            }),
+        ];
+        // Each form around its own body decodes.
+        let well_formed = [
+            P2PTransaction::FrameTransaction(blobless),
+            P2PTransaction::with_blobs_bundle(Transaction::FrameTransaction(with_blobs), bundle)
+                .expect("a blob-carrying frame transaction wraps"),
+        ];
+        for eth72 in [false, true] {
+            for (i, tx) in malformed.iter().enumerate() {
+                assert!(
+                    decode(eth72, &encode(eth72, tx)).is_err(),
+                    "eth72={eth72}: malformed form {i} decoded"
+                );
+            }
+            for tx in &well_formed {
+                assert_eq!(
+                    decode(eth72, &encode(eth72, tx)).expect("decodes"),
+                    vec![tx.clone()],
+                    "eth72={eth72}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn the_pool_serves_a_frame_tx_for_its_payload_hash_only() {
         use ethrex_common::types::MempoolTransaction;
         use ethrex_storage::{EngineType, Store};
