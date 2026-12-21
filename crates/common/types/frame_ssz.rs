@@ -71,7 +71,8 @@ static ZERO_HASHES: LazyLock<[SszRoot; ZERO_HASH_DEPTHS]> = LazyLock::new(|| {
 
 /// Why a frame transaction or a frame transaction's receipt has no SHAKE256/320
 /// tree hash. No valid transaction or receipt lacks one: static validation rejects
-/// the first two, and the EVM emits at most four topics per log.
+/// the first two, the EVM emits at most four topics per log, and execution gives
+/// every frame transaction's receipt its payer and per-frame receipts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameHashError {
     /// A proof frame's data does not open with a well-formed claim, or its proof
@@ -83,6 +84,8 @@ pub enum FrameHashError {
     MaxPriorityFeeTooLarge,
     /// A log of a frame receipt has more topics than `MAX_TOPICS_PER_LOG`.
     TooManyTopics(usize),
+    /// A frame transaction's receipt lacks its payer or its per-frame receipts.
+    IncompleteReceipt,
 }
 
 impl From<ProofClaimError> for FrameHashError {
@@ -103,6 +106,9 @@ impl Display for FrameHashError {
                 f,
                 "a log of {topics} topics exceeds MAX_TOPICS_PER_LOG ({MAX_TOPICS_PER_LOG})"
             ),
+            FrameHashError::IncompleteReceipt => {
+                write!(f, "a frame receipt without its payer or per-frame receipts")
+            }
         }
     }
 }

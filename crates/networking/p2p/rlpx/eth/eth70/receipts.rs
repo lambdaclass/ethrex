@@ -332,7 +332,12 @@ mod tests {
             // makes this false.
             succeeded: false,
             cumulative_gas_used: 123_456,
-            logs: vec![],
+            // The frames' logs, in frame order, as execution gives them and as
+            // decoding rebuilds them: the wire form does not repeat them.
+            logs: frame_receipts
+                .iter()
+                .flat_map(|frame| frame.logs.clone())
+                .collect(),
             payer: Some(payer),
             frame_receipts: Some(frame_receipts.clone()),
         };

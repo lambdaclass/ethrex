@@ -2348,7 +2348,25 @@ mod test {
         assert_ne!(wire, value);
         let (decoded, rest) = Receipt::decode_inner_with_bloom(&wire).unwrap();
         assert!(rest.is_empty());
-        assert_eq!(decoded.frame_receipt_root(), Ok(root));
+        let listed = Receipt::decode(&receipt.encode_to_vec()).unwrap();
+        // Neither wire form repeats the receipt's logs: decoding gives it those of its
+        // frames, in frame order, so its bloom is the one the header aggregates.
+        assert_eq!(
+            receipt.logs.len(),
+            2,
+            "the vector's second frame logs twice"
+        );
+        let bloom = crate::types::bloom_from_logs(&receipt.logs, &ethrex_crypto::NativeCrypto);
+        for decoded in [decoded, listed] {
+            assert_eq!(decoded.logs, receipt.logs);
+            assert_eq!(
+                crate::types::bloom_from_logs(&decoded.logs, &ethrex_crypto::NativeCrypto),
+                bloom
+            );
+            assert_eq!(decoded.payer, receipt.payer);
+            assert_eq!(decoded.frame_receipts, receipt.frame_receipts);
+            assert_eq!(decoded.frame_receipt_root(), Ok(root));
+        }
     }
 
     /// The receipts root of a block mixing ordinary and frame transaction receipts

@@ -249,7 +249,7 @@ impl Evm {
         cumulative_gas_spent: &mut u64,
         sender: Address,
     ) -> Result<(Receipt, ExecutionReport), EvmError> {
-        let mut execution_report = LEVM::execute_tx(
+        let execution_report = LEVM::execute_tx(
             tx,
             sender,
             block_header,
@@ -262,31 +262,7 @@ impl Evm {
         // Track cumulative post-refund gas for receipt
         *cumulative_gas_spent += execution_report.gas_spent;
 
-        let mut receipt = Receipt::new(
-            tx.tx_type(),
-            execution_report.is_success(),
-            *cumulative_gas_spent,
-            execution_report.logs.clone(),
-        );
-
-        // For frame transactions, populate payer and per-frame receipts
-        if matches!(tx, Transaction::FrameTransaction(_)) {
-            receipt.payer = execution_report.payer_address;
-            receipt.frame_receipts = execution_report.frame_results.take().map(|results| {
-                results
-                    .into_iter()
-                    .map(|(status, gas_used, state_gas_used, logs)| {
-                        ethrex_common::types::FrameReceipt {
-                            status,
-                            gas_used,
-                            state_gas_used,
-                            logs,
-                        }
-                    })
-                    .collect()
-            });
-        }
-
+        let receipt = receipt_from_report(tx, &execution_report, *cumulative_gas_spent);
         Ok((receipt, execution_report))
     }
 
@@ -511,6 +487,28 @@ impl Evm {
             }
         }
     }
+}
+
+/// The receipt block execution gives `tx`, which executed into `report`, with
+/// `cumulative_gas_spent` the post-refund gas the block's transactions have spent up to
+/// and including it. An EIP-8141 frame transaction's receipt also holds its payer and
+/// its per-frame receipts, in frame order, which its receipt trie value commits to.
+pub fn receipt_from_report(
+    tx: &Transaction,
+    report: &ExecutionReport,
+    cumulative_gas_spent: u64,
+) -> Receipt {
+    let mut receipt = Receipt::new(
+        tx.tx_type(),
+        report.is_success(),
+        cumulative_gas_spent,
+        report.logs.clone(),
+    );
+    if matches!(tx, Transaction::FrameTransaction(_)) {
+        receipt.payer = report.payer_address;
+        receipt.frame_receipts = levm::frame_receipts_from(report.frame_results.clone());
+    }
+    receipt
 }
 
 /// Compute burned fees for a block (EIP-8079, LStar+).

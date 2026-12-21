@@ -16,7 +16,7 @@ pub use backends::levm::{
 };
 pub use backends::{
     BlockExecutionResult, Evm, SimTxConfig, TxGasBreakdown, TxStatus, compute_burned_fees,
-    log_gas_used_mismatch,
+    log_gas_used_mismatch, receipt_from_report,
 };
 pub use db::{DynVmDatabase, VmAccountStateWithRootHint, VmDatabase, VmStorageRootHint};
 pub use errors::{EvmError, SimulationTxError};

@@ -251,7 +251,7 @@ pub struct LEVM;
 /// Build the per-frame receipts (EIP-8141) for a frame transaction from an
 /// execution report's `frame_results`. Returns `None` when the report carries
 /// no frame results.
-fn frame_receipts_from(
+pub(crate) fn frame_receipts_from(
     frame_results: Option<Vec<ethrex_levm::errors::FrameResult>>,
 ) -> Option<Vec<FrameReceipt>> {
     frame_results.map(|results| {

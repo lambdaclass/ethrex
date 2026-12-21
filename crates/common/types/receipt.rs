@@ -189,21 +189,24 @@ impl Receipt {
         let (_, decoder): (u8, _) = decoder.decode_field("tx-type")?;
         let (succeeded, decoder) = decoder.decode_field("succeeded")?;
         let (cumulative_gas_used, decoder) = decoder.decode_field("cumulative_gas_used")?;
-        let (logs, decoder) = decoder.decode_field("logs")?;
+        let (logs, decoder): (Vec<Log>, _) = decoder.decode_field("logs")?;
         let (payer, decoder): (Address, _) = decoder.decode_field("payer")?;
         let (frame_receipts, decoder): (Vec<FrameReceipt>, _) =
             decoder.decode_field("frame_receipts")?;
         decoder.finish()?;
+        // A receipt received from a peer was stored without the logs of its frames,
+        // which the wire form does not repeat: they are its frames' logs, in order.
+        let logs = if logs.is_empty() {
+            logs_of_frames(&frame_receipts)
+        } else {
+            logs
+        };
         Ok(Receipt {
             tx_type: TxType::Frame,
             succeeded,
             cumulative_gas_used,
             logs,
-            payer: if payer == Address::zero() {
-                None
-            } else {
-                Some(payer)
-            },
+            payer: Some(payer),
             frame_receipts: Some(frame_receipts),
         })
     }
@@ -218,8 +221,10 @@ impl Receipt {
     /// this returns `Ok(0)` without calling `on_log` or reading past its status. Any other
     /// receipt is checked as [`Self::decode_storage`] checks it, and fails where it fails,
     /// except that the per-frame receipts of a frame transaction are only checked to be a
-    /// list. On an error, `on_log` may already have been called for the logs before the
-    /// malformed one.
+    /// list. A frame transaction's receipt stored without its logs, as one received from a
+    /// peer was, has its frames' logs read instead, in frame order, as
+    /// [`Self::decode_storage`] reads them. On an error, `on_log` may already have been
+    /// called for the logs before the malformed one.
     pub fn scan_storage_logs<F>(rlp: &[u8], mut on_log: F) -> Result<u64, RLPDecodeError>
     where
         F: FnMut(u64, Address, &[H256], &[u8]),
@@ -243,16 +248,18 @@ impl Receipt {
             return Ok(0);
         }
         let (_cumulative_gas_used, fields) = u64::decode_unfinished(fields)?;
-        let (is_list, mut logs, mut fields) = decode_rlp_item(fields)?;
+        let (is_list, logs, mut fields) = decode_rlp_item(fields)?;
         if !is_list {
             return Err(RLPDecodeError::MalformedData);
         }
+        let mut frame_receipts: &[u8] = &[];
         if tx_type == TxType::Frame {
             let (_payer, rest) = Address::decode_unfinished(fields)?;
-            let (is_list, _frame_receipts, rest) = decode_rlp_item(rest)?;
+            let (is_list, frames, rest) = decode_rlp_item(rest)?;
             if !is_list {
                 return Err(RLPDecodeError::MalformedData);
             }
+            frame_receipts = frames;
             fields = rest;
         }
         if !fields.is_empty() {
@@ -260,44 +267,26 @@ impl Receipt {
         }
 
         let mut count = 0;
-        let mut stack_topics = [H256::zero(); 4];
-        let mut heap_topics = Vec::new();
-        while !logs.is_empty() {
-            let (is_list, log, rest) = decode_rlp_item(logs)?;
+        if !logs.is_empty() {
+            scan_log_list(logs, &mut count, &mut on_log)?;
+            return Ok(count);
+        }
+        // A frame transaction's receipt received from a peer was stored without its
+        // logs, which are its frames' logs (see `decode_storage`).
+        let mut frame_receipts = frame_receipts;
+        while !frame_receipts.is_empty() {
+            let (is_list, frame_receipt, rest) = decode_rlp_item(frame_receipts)?;
             if !is_list {
                 return Err(RLPDecodeError::UnexpectedString);
             }
-            logs = rest;
-            let (address, log) = Address::decode_unfinished(log)?;
-            let (is_list, mut topic_items, log) = decode_rlp_item(log)?;
-            if !is_list {
+            frame_receipts = rest;
+            let (_status, frame_receipt) = u8::decode_unfinished(frame_receipt)?;
+            let (_gas_used, frame_receipt) = <(u64, u64)>::decode_unfinished(frame_receipt)?;
+            let (is_list, frame_logs, frame_receipt) = decode_rlp_item(frame_receipt)?;
+            if !is_list || !frame_receipt.is_empty() {
                 return Err(RLPDecodeError::MalformedData);
             }
-            let mut topic_count = 0;
-            heap_topics.clear();
-            while !topic_items.is_empty() {
-                let (topic, rest) = H256::decode_unfinished(topic_items)?;
-                topic_items = rest;
-                match stack_topics.get_mut(topic_count) {
-                    Some(slot) => *slot = topic,
-                    None => {
-                        if heap_topics.is_empty() {
-                            heap_topics.extend_from_slice(&stack_topics);
-                        }
-                        heap_topics.push(topic);
-                    }
-                }
-                topic_count += 1;
-            }
-            let (data, log) = decode_bytes(log)?;
-            if !log.is_empty() {
-                return Err(RLPDecodeError::MalformedData);
-            }
-            let topics = stack_topics
-                .get(..topic_count)
-                .unwrap_or(heap_topics.as_slice());
-            on_log(count, address, topics, data);
-            count += 1;
+            scan_log_list(frame_logs, &mut count, &mut on_log)?;
         }
         Ok(count)
     }
@@ -380,16 +369,15 @@ impl Receipt {
 
     /// `hash_tree_root(ssz_receipt(cumulative_gas_used, payer, frame_receipts))`
     /// (EIP-8141 §Merkleization), over the fields an EIP-8141 frame transaction's
-    /// receipt holds: a missing payer is the zero address and missing frame
-    /// receipts an empty list, as the receipt's encoding has them. Fails when a log
-    /// of a frame receipt has more than `MAX_TOPICS_PER_LOG` topics, which no
-    /// execution emits.
+    /// receipt holds. Fails for a receipt without its payer or its per-frame
+    /// receipts, which execution always gives it, rather than taking the zero
+    /// address or an empty list for them, and when a log of a frame receipt has more
+    /// than `MAX_TOPICS_PER_LOG` topics, which no execution emits.
     pub fn frame_receipt_root(&self) -> Result<SszRoot, FrameHashError> {
-        frame_ssz::frame_tx_receipt_root(
-            self.cumulative_gas_used,
-            &self.payer.unwrap_or_default(),
-            self.frame_receipts.as_deref().unwrap_or_default(),
-        )
+        let (Some(payer), Some(frame_receipts)) = (&self.payer, &self.frame_receipts) else {
+            return Err(FrameHashError::IncompleteReceipt);
+        };
+        frame_ssz::frame_tx_receipt_root(self.cumulative_gas_used, payer, frame_receipts)
     }
 
     /// Inverse of [`Receipt::encode_inner_with_bloom`].
@@ -404,7 +392,9 @@ impl Receipt {
     /// For frame receipts (tx_type 0x06) the layout is the EIP-8141
     /// `[cumulative_gas_used, payer, [frame_receipt, ...]]`: there is no
     /// top-level `succeeded` (it is derived from the frame statuses, identical
-    /// to the `RLPDecode for Receipt` frame branch) and no top-level `logs`.
+    /// to the `RLPDecode for Receipt` frame branch) and no top-level `logs` (they
+    /// are the frames' logs, in frame order, as execution gives them). The payer is
+    /// kept as encoded, the zero address included.
     pub fn decode_inner_with_bloom(rlp: &[u8]) -> Result<(Receipt, &[u8]), RLPDecodeError> {
         // Determine the tx type from the optional 1-byte type prefix. A leading
         // byte < 0x7f denotes the EIP-2718 type; otherwise it is a legacy
@@ -436,11 +426,6 @@ impl Receipt {
                 decoder.decode_field("frame_receipts")?;
             // `finish`: extra fields after the known ones are a malformed receipt.
             let remaining = decoder.finish()?;
-            let payer = if payer == Address::zero() {
-                None
-            } else {
-                Some(payer)
-            };
             // Derive succeeded from frame receipts: true iff every frame's status
             // is SUCCESS (same rule as `RLPDecode for Receipt`).
             let succeeded = frame_receipts
@@ -451,8 +436,8 @@ impl Receipt {
                     tx_type,
                     succeeded,
                     cumulative_gas_used,
-                    logs: Vec::new(),
-                    payer,
+                    logs: logs_of_frames(&frame_receipts),
+                    payer: Some(payer),
                     frame_receipts: Some(frame_receipts),
                 },
                 remaining,
@@ -479,6 +464,65 @@ impl Receipt {
             ))
         }
     }
+}
+
+/// Calls `on_log(index, address, topics, data)` for each log of the RLP list payload
+/// `logs`, numbering them on from `count`, which it advances past them. The topics are
+/// read into a buffer on the stack, or on the heap past four, and the data is borrowed.
+fn scan_log_list<F>(mut logs: &[u8], count: &mut u64, on_log: &mut F) -> Result<(), RLPDecodeError>
+where
+    F: FnMut(u64, Address, &[H256], &[u8]),
+{
+    let mut stack_topics = [H256::zero(); 4];
+    let mut heap_topics = Vec::new();
+    while !logs.is_empty() {
+        let (is_list, log, rest) = decode_rlp_item(logs)?;
+        if !is_list {
+            return Err(RLPDecodeError::UnexpectedString);
+        }
+        logs = rest;
+        let (address, log) = Address::decode_unfinished(log)?;
+        let (is_list, mut topic_items, log) = decode_rlp_item(log)?;
+        if !is_list {
+            return Err(RLPDecodeError::MalformedData);
+        }
+        let mut topic_count = 0;
+        heap_topics.clear();
+        while !topic_items.is_empty() {
+            let (topic, rest) = H256::decode_unfinished(topic_items)?;
+            topic_items = rest;
+            match stack_topics.get_mut(topic_count) {
+                Some(slot) => *slot = topic,
+                None => {
+                    if heap_topics.is_empty() {
+                        heap_topics.extend_from_slice(&stack_topics);
+                    }
+                    heap_topics.push(topic);
+                }
+            }
+            topic_count += 1;
+        }
+        let (data, log) = decode_bytes(log)?;
+        if !log.is_empty() {
+            return Err(RLPDecodeError::MalformedData);
+        }
+        let topics = stack_topics
+            .get(..topic_count)
+            .unwrap_or(heap_topics.as_slice());
+        on_log(*count, address, topics, data);
+        *count += 1;
+    }
+    Ok(())
+}
+
+/// A frame transaction's logs: those of its frames, in frame order, as execution
+/// gives them. A decoded frame transaction's receipt takes them from its frames,
+/// since its encodings do not repeat them.
+fn logs_of_frames(frame_receipts: &[FrameReceipt]) -> Vec<Log> {
+    frame_receipts
+        .iter()
+        .flat_map(|frame_receipt| frame_receipt.logs.iter().cloned())
+        .collect()
 }
 
 pub fn bloom_from_logs(logs: &[Log], crypto: &dyn Crypto) -> Bloom {
@@ -588,11 +632,6 @@ impl RLPDecode for Receipt {
             let (payer, decoder): (Address, _) = decoder.decode_field("payer")?;
             let (frame_receipts, decoder): (Vec<FrameReceipt>, _) =
                 decoder.decode_field("frame_receipts")?;
-            let payer = if payer == Address::zero() {
-                None
-            } else {
-                Some(payer)
-            };
             // Derive succeeded from frame receipts: true iff every frame's status is SUCCESS.
             // Any FAILURE or SKIPPED frame disqualifies the transaction from `succeeded`.
             let succeeded = frame_receipts
@@ -603,8 +642,8 @@ impl RLPDecode for Receipt {
                     tx_type,
                     succeeded,
                     cumulative_gas_used,
-                    logs: Vec::new(),
-                    payer,
+                    logs: logs_of_frames(&frame_receipts),
+                    payer: Some(payer),
                     frame_receipts: Some(frame_receipts),
                 },
                 decoder.finish()?,
@@ -1122,7 +1161,11 @@ mod test {
         assert_eq!(decoded.cumulative_gas_used, 315000);
         assert_eq!(decoded.payer, Some(Address::from_low_u64_be(0x1234)));
         assert!(decoded.succeeded); // derived: all frame receipts succeeded
-        assert!(decoded.logs.is_empty()); // top-level logs not encoded for frame txs
+        // Top-level logs are not encoded for frame txs: they are the frames' logs.
+        assert_eq!(
+            decoded.logs,
+            receipt.frame_receipts.as_ref().unwrap()[1].logs
+        );
         assert_eq!(decoded.frame_receipts, receipt.frame_receipts);
     }
 
@@ -1216,6 +1259,147 @@ mod test {
         // have flipped it to false; storage must keep it verbatim.
         let decoded = Receipt::decode_storage(&receipt.encode_storage()).unwrap();
         assert_eq!(decoded, receipt);
+    }
+
+    /// A frame transaction's receipt as execution gives it: its frames with
+    /// `statuses`, the second logging twice, and the logs of its frames, in order.
+    fn frame_receipt_with_logs(payer: Address, statuses: [u8; 3]) -> Receipt {
+        let log = |n: u64| Log {
+            address: Address::from_low_u64_be(n),
+            topics: vec![H256::from_low_u64_be(n)],
+            data: Bytes::from(vec![n as u8]),
+        };
+        let frame_receipts = vec![
+            FrameReceipt {
+                status: statuses[0],
+                gas_used: 1000,
+                state_gas_used: 0,
+                logs: vec![],
+            },
+            FrameReceipt {
+                status: statuses[1],
+                gas_used: 2000,
+                state_gas_used: 300,
+                logs: vec![log(1), log(2)],
+            },
+            FrameReceipt {
+                status: statuses[2],
+                gas_used: 0,
+                state_gas_used: 0,
+                logs: vec![],
+            },
+        ];
+        Receipt {
+            tx_type: TxType::Frame,
+            succeeded: statuses
+                .iter()
+                .all(|status| *status == FRAME_RECEIPT_STATUS_SUCCESS),
+            cumulative_gas_used: 60_000,
+            logs: vec![log(1), log(2)],
+            payer: Some(payer),
+            frame_receipts: Some(frame_receipts),
+        }
+    }
+
+    /// Neither wire form of a frame transaction's receipt, the eth/68 item nor the RLP
+    /// of the later protocol versions, repeats its logs: decoding gives it those of its
+    /// frames, in frame order, so its bloom and its SSZ root are those of the receipt
+    /// execution gave. The payer is kept as encoded, the zero address included.
+    #[test]
+    fn a_decoded_frame_receipt_has_its_frames_logs_and_its_payer() {
+        let crypto = ethrex_crypto::NativeCrypto;
+        for payer in [Address::from_low_u64_be(0xBEEF), Address::zero()] {
+            let receipt = frame_receipt_with_logs(
+                payer,
+                [
+                    FRAME_RECEIPT_STATUS_SUCCESS,
+                    FRAME_RECEIPT_STATUS_SUCCESS,
+                    FRAME_RECEIPT_STATUS_SKIPPED,
+                ],
+            );
+            let wire = receipt.encode_inner_with_bloom(&crypto);
+            let (eth68, rest) = Receipt::decode_inner_with_bloom(&wire).unwrap();
+            assert!(rest.is_empty());
+            let listed = Receipt::decode(&receipt.encode_to_vec()).unwrap();
+            for decoded in [eth68, listed] {
+                assert_eq!(decoded, receipt, "payer {payer:#x}");
+                assert_eq!(
+                    bloom_from_logs(&decoded.logs, &crypto),
+                    bloom_from_logs(&receipt.logs, &crypto)
+                );
+                assert!(decoded.frame_receipt_root().is_ok());
+                assert_eq!(decoded.frame_receipt_root(), receipt.frame_receipt_root());
+            }
+        }
+    }
+
+    /// A frame transaction's receipt received from a peer was stored without its logs.
+    /// Read back, decoded or scanned for logs, it has its frames' logs, in frame order,
+    /// and a stored zero payer is still the payer.
+    #[test]
+    fn a_frame_receipt_stored_without_its_logs_reads_its_frames_logs() {
+        let receipt = frame_receipt_with_logs(Address::zero(), [FRAME_RECEIPT_STATUS_SUCCESS; 3]);
+        let stored = Receipt {
+            logs: vec![],
+            ..receipt.clone()
+        }
+        .encode_storage();
+        assert_eq!(Receipt::decode_storage(&stored).unwrap(), receipt);
+        for stored in [stored, receipt.encode_storage()] {
+            let mut scanned = Vec::new();
+            let count = Receipt::scan_storage_logs(&stored, |index, address, topics, data| {
+                scanned.push((
+                    index,
+                    Log {
+                        address,
+                        topics: topics.to_vec(),
+                        data: Bytes::copy_from_slice(data),
+                    },
+                ))
+            })
+            .unwrap();
+            assert_eq!(count, 2);
+            assert_eq!(
+                scanned,
+                receipt
+                    .logs
+                    .iter()
+                    .cloned()
+                    .enumerate()
+                    .map(|(i, log)| (i as u64, log))
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    /// A frame transaction's receipt without its payer or its per-frame receipts has no
+    /// SSZ root, rather than that of a receipt paid by the zero address or of no frames,
+    /// and so gives the block's receipts no root.
+    #[test]
+    fn a_frame_receipt_without_its_payer_or_frames_has_no_root() {
+        let receipt = frame_receipt_with_logs(Address::zero(), [FRAME_RECEIPT_STATUS_SUCCESS; 3]);
+        assert!(receipt.frame_receipt_root().is_ok());
+        let without_payer = Receipt {
+            payer: None,
+            ..receipt.clone()
+        };
+        let without_frames = Receipt {
+            frame_receipts: None,
+            ..receipt.clone()
+        };
+        for incomplete in [without_payer, without_frames] {
+            assert_eq!(
+                incomplete.frame_receipt_root(),
+                Err(FrameHashError::IncompleteReceipt)
+            );
+            assert_eq!(
+                crate::types::compute_receipts_root(
+                    &[receipt.clone(), incomplete],
+                    &ethrex_crypto::NativeCrypto
+                ),
+                Err(FrameHashError::IncompleteReceipt)
+            );
+        }
     }
 
     #[test]
@@ -1339,7 +1523,12 @@ mod test {
             tx_type: TxType::Frame,
             succeeded: true,
             cumulative_gas_used: 315000,
-            logs: vec![],
+            // The frames' logs, in frame order, as execution gives them.
+            logs: vec![Log {
+                address: Address::from_low_u64_be(0xbeef),
+                topics: vec![],
+                data: Bytes::from_static(b"frame2"),
+            }],
             payer: Some(Address::from_low_u64_be(0x1234)),
             frame_receipts: Some(vec![
                 FrameReceipt {
@@ -1368,19 +1557,19 @@ mod test {
         assert_eq!(decoded.payer, Some(Address::from_low_u64_be(0x1234)));
         assert_eq!(decoded.frame_receipts, receipt.frame_receipts);
         assert!(decoded.succeeded); // derived: all frame receipts succeeded
-        assert!(decoded.logs.is_empty());
+        assert_eq!(decoded.logs, receipt.logs); // the frames' logs
         // Full equality: the whole receipt round-trips.
         assert_eq!(decoded, receipt);
     }
 
     #[test]
-    fn decode_inner_with_bloom_frame_zero_payer_maps_to_none() {
+    fn decode_inner_with_bloom_frame_zero_payer_stays_the_payer() {
         let receipt = Receipt {
             tx_type: TxType::Frame,
             succeeded: true,
             cumulative_gas_used: 21000,
             logs: vec![],
-            payer: None,
+            payer: Some(Address::zero()),
             frame_receipts: Some(vec![FrameReceipt {
                 status: FRAME_RECEIPT_STATUS_SUCCESS,
                 gas_used: 21000,
@@ -1390,7 +1579,7 @@ mod test {
         };
         let encoded = receipt.encode_inner_with_bloom(&ethrex_crypto::NativeCrypto);
         let (decoded, _) = Receipt::decode_inner_with_bloom(&encoded).unwrap();
-        assert_eq!(decoded.payer, None);
+        assert_eq!(decoded.payer, Some(Address::zero()));
         assert_eq!(decoded, receipt);
     }
 
@@ -1859,7 +2048,7 @@ mod test {
                 succeeded: true,
                 cumulative_gas_used: 2_500_000,
                 logs: Vec::new(),
-                payer: None,
+                payer: Some(Address::zero()),
                 frame_receipts: Some(Vec::new()),
             },
             Receipt {

@@ -9,9 +9,11 @@ use ethrex_common::types::{
 use ethrex_common::{H256, U256};
 use ethrex_crypto::NativeCrypto;
 use ethrex_levm::{
+    errors::ExecutionReport,
     tracing::LevmCallTracer,
     vm::{VM, VMType},
 };
+use ethrex_vm::receipt_from_report;
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -69,6 +71,18 @@ pub async fn run_tests(tests: Vec<Test>) -> Result<(), RunnerError> {
     Ok(())
 }
 
+/// The receipts of the block holding only `tx`, which executed into `report`, and the
+/// gas its header accounts for. The receipt is the one block execution gives the
+/// transaction (see [`receipt_from_report`]): its cumulative gas is the post-refund gas
+/// spent, and an EIP-8141 frame transaction's holds its payer and per-frame receipts,
+/// which its receipt trie value commits to.
+fn block_receipts(tx: &Transaction, report: &ExecutionReport) -> (Vec<Receipt>, u64) {
+    (
+        vec![receipt_from_report(tx, report, report.gas_spent)],
+        report.gas_used,
+    )
+}
+
 pub async fn run_test(test: &Test, test_case: &TestCase) -> Result<(), RunnerError> {
     // 1. We need to do a pre-execution with LEVM because we need to know gas used and generate receipts for the block header.
     let env = get_vm_env_for_test(test.env, test_case)?;
@@ -90,15 +104,7 @@ pub async fn run_test(test: &Test, test_case: &TestCase) -> Result<(), RunnerErr
     let execution_result = vm.execute();
 
     let (receipts, gas_used) = match execution_result {
-        Ok(report) => {
-            let receipt = Receipt::new(
-                tx.tx_type(),
-                report.is_success(),
-                report.gas_used,
-                report.logs.clone(),
-            );
-            (vec![receipt], report.gas_used)
-        }
+        Ok(report) => block_receipts(&tx, &report),
         Err(e) => {
             if test_case.post.expected_exceptions.is_some() {
                 (vec![], 0)
@@ -220,4 +226,66 @@ pub async fn run_test(test: &Test, test_case: &TestCase) -> Result<(), RunnerErr
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ethrex_common::Address;
+    use ethrex_common::types::{FrameReceipt, FrameTransaction, Log, TxType};
+    use ethrex_levm::errors::{TxResult, VMError};
+
+    /// A frame transaction in a state test's block gets the receipt block execution
+    /// gives it: its payer, its per-frame receipts in frame order and the post-refund
+    /// gas spent, so the receipts root is the one execution commits to. The header
+    /// keeps the gas the block accounts for.
+    #[test]
+    fn a_frame_transaction_gets_the_receipt_block_execution_gives_it() {
+        let tx = Transaction::FrameTransaction(FrameTransaction::default());
+        let payer = Address::from_low_u64_be(0xAA);
+        let log = |n: u8| Log {
+            address: Address::from_low_u64_be(n.into()),
+            topics: vec![H256::from_low_u64_be(n.into())],
+            data: Bytes::from(vec![n]),
+        };
+        let report = ExecutionReport {
+            result: TxResult::Revert(VMError::RevertOpcode),
+            gas_used: 90_000,
+            gas_spent: 70_000,
+            gas_refunded: 20_000,
+            state_gas_used: 0,
+            output: Bytes::new(),
+            logs: vec![log(1), log(2)],
+            payer_address: Some(payer),
+            frame_results: Some(vec![
+                (1, 30_000, 0, vec![log(1), log(2)]),
+                (0, 40_000, 0, vec![]),
+            ]),
+        };
+
+        let (receipts, header_gas_used) = block_receipts(&tx, &report);
+
+        let mut expected = Receipt::new(TxType::Frame, false, 70_000, vec![log(1), log(2)]);
+        expected.payer = Some(payer);
+        expected.frame_receipts = Some(vec![
+            FrameReceipt {
+                status: 1,
+                gas_used: 30_000,
+                state_gas_used: 0,
+                logs: vec![log(1), log(2)],
+            },
+            FrameReceipt {
+                status: 0,
+                gas_used: 40_000,
+                state_gas_used: 0,
+                logs: vec![],
+            },
+        ]);
+        assert_eq!(receipts, vec![expected.clone()]);
+        assert_eq!(header_gas_used, 90_000);
+        assert_eq!(
+            compute_receipts_root(&receipts, &NativeCrypto).unwrap(),
+            compute_receipts_root(&[expected], &NativeCrypto).unwrap()
+        );
+    }
 }
