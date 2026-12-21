@@ -193,9 +193,23 @@ pub enum MempoolError {
     L2OnlyTransactionType,
     #[error("KZG verification queue is full; try again later")]
     KzgVerificationOverloaded,
+    #[error("KZG verification could not run: {0}")]
+    KzgVerificationUnavailable(String),
 }
 
 impl MempoolError {
+    /// Whether a blob sidecar could not be verified here, for a reason that says
+    /// nothing about the sidecar: the verification queue was full or closed, its
+    /// worker could not be spawned or failed, or the KZG library could not allocate.
+    /// The peer that delivered it is not at fault, and the delivery does not complete
+    /// the request, which is retried.
+    pub fn is_local_kzg_failure(&self) -> bool {
+        matches!(
+            self,
+            MempoolError::KzgVerificationOverloaded | MempoolError::KzgVerificationUnavailable(_)
+        )
+    }
+
     /// Whether this rejection of a frame transaction proves its payload invalid
     /// under the network and fork rules every peer on the network shares
     /// (EIP-8141 §Peer Handling): it fails the static constraints, a malformed

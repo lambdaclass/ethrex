@@ -151,7 +151,7 @@ use ethrex_metrics::bal::METRICS_BAL;
 use ethrex_metrics::blocks::METRICS_BLOCKS;
 
 #[cfg(feature = "c-kzg")]
-use ethrex_common::types::BlobsBundle;
+use ethrex_common::types::{BlobsBundle, BlobsBundleError};
 
 const MAX_PAYLOADS: usize = 10;
 const MAX_MEMPOOL_SIZE_DEFAULT: usize = 10_000;
@@ -324,6 +324,70 @@ pub enum KzgVerifyAcquireError {
     Overloaded,
     #[error("KZG verification limiter closed")]
     Closed,
+}
+
+/// What verifying a blob sidecar's KZG proofs off-thread established, told apart
+/// three ways: the sidecar is valid; it is invalid, which the peer that delivered it
+/// is at fault for ([`MempoolError::BlobsBundleError`]); or the verification could not
+/// run here, which says nothing about the sidecar
+/// ([`MempoolError::is_local_kzg_failure`]): the queue was full or closed, the worker
+/// could not be spawned or failed, or the KZG library could not allocate.
+#[cfg(feature = "c-kzg")]
+fn kzg_verification_outcome(
+    result: Result<Result<BlobsBundle, BlobsBundleError>, KzgVerifyRunError>,
+) -> Result<BlobsBundle, MempoolError> {
+    match result {
+        Ok(Ok(bundle)) => Ok(bundle),
+        Ok(Err(BlobsBundleError::Kzg(err))) if err.is_local_allocation_error() => {
+            Err(MempoolError::KzgVerificationUnavailable(err.to_string()))
+        }
+        Ok(Err(err)) => Err(err.into()),
+        Err(
+            KzgVerifyRunError::Acquire(KzgVerifyAcquireError::Overloaded)
+            | KzgVerifyRunError::SpawnFailed,
+        ) => Err(MempoolError::KzgVerificationOverloaded),
+        Err(err) => Err(MempoolError::KzgVerificationUnavailable(err.to_string())),
+    }
+}
+
+#[cfg(all(test, feature = "c-kzg"))]
+mod kzg_verification_outcome_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_local_failure_is_told_apart_from_an_invalid_sidecar() {
+        let panicked = tokio::spawn(async { panic!("the verification worker failed") })
+            .await
+            .expect_err("a failed worker");
+        let local = [
+            KzgVerifyRunError::Acquire(KzgVerifyAcquireError::Overloaded),
+            KzgVerifyRunError::Acquire(KzgVerifyAcquireError::Closed),
+            KzgVerifyRunError::SpawnFailed,
+            KzgVerifyRunError::Join(panicked),
+        ];
+        for error in local {
+            let label = error.to_string();
+            let outcome = kzg_verification_outcome(Err(error)).expect_err("not verified");
+            assert!(
+                outcome.is_local_kzg_failure() && !matches!(outcome, MempoolError::StoreError(_)),
+                "{label}: {outcome:?}"
+            );
+        }
+
+        let invalid =
+            kzg_verification_outcome(Ok(Err(BlobsBundleError::BlobToCommitmentAndProofError)))
+                .expect_err("an invalid sidecar");
+        assert!(
+            matches!(invalid, MempoolError::BlobsBundleError(_)) && !invalid.is_local_kzg_failure(),
+            "{invalid:?}"
+        );
+
+        let bundle = BlobsBundle::default();
+        assert_eq!(
+            kzg_verification_outcome(Ok(Ok(bundle.clone()))).expect("a valid sidecar"),
+            bundle
+        );
+    }
 }
 
 /// RAII permit representing one active C-KZG verification job and its queue reservation.
@@ -11216,17 +11280,14 @@ impl Blockchain {
         let blobs_bundle = if is_elided {
             blobs_bundle
         } else {
-            kzg_verify_limiter()
-                .run_blocking(move || {
-                    blobs_bundle.verify_kzg_proofs()?;
-                    Ok::<_, ethrex_common::types::BlobsBundleError>(blobs_bundle)
-                })
-                .await
-                .map_err(|err| match err {
-                    KzgVerifyRunError::Acquire(KzgVerifyAcquireError::Overloaded)
-                    | KzgVerifyRunError::SpawnFailed => MempoolError::KzgVerificationOverloaded,
-                    other => MempoolError::StoreError(StoreError::Custom(other.to_string())),
-                })??
+            kzg_verification_outcome(
+                kzg_verify_limiter()
+                    .run_blocking(move || {
+                        blobs_bundle.verify_kzg_proofs()?;
+                        Ok(blobs_bundle)
+                    })
+                    .await,
+            )?
         };
 
         // Wire-wrapper size cap for blob txs. Matches geth `txMaxSize = 1 MiB`

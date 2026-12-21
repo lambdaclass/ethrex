@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use crate::rlpx::{
     eth::transactions::{
-        BroadcastTxView, MAX_POOLED_TRANSACTIONS_BYTES, POOLED_TX_SIZE_TOLERANCE,
-        PooledHandleOutcome, decode_announced_txs, filter_announced,
+        BlobRejection, BroadcastTxView, MAX_POOLED_TRANSACTIONS_BYTES, POOLED_TX_SIZE_TOLERANCE,
+        PooledHandleOutcome, blob_rejection, decode_announced_txs, filter_announced,
         handle_pooled_transactions_bounded,
     },
     message::RLPxMessage,
@@ -456,15 +456,15 @@ impl PooledTransactions72 {
                         continue;
                     }
                     let payload_hash = tx.payload_hash(&ethrex_crypto::NativeCrypto);
+                    let is_frame = matches!(tx, Transaction::FrameTransaction(_));
                     if let Err(e) = blockchain
                         .add_blob_transaction_to_pool(tx, blobs_bundle)
                         .await
                     {
-                        if matches!(e, MempoolError::BlobsBundleError(_)) {
-                            return Err(e);
-                        }
-                        if matches!(e, MempoolError::KzgVerificationOverloaded) {
-                            overloaded.push(payload_hash);
+                        match blob_rejection(&e, is_frame) {
+                            BlobRejection::PeerFault => return Err(e),
+                            BlobRejection::LocalFailure => overloaded.push(payload_hash),
+                            BlobRejection::Refused => {}
                         }
                         debug!(
                             peer=%node,

@@ -113,6 +113,38 @@ impl RLPxMessage for Transactions {
     }
 }
 
+/// What a peer handler makes of the pool's refusal of a delivered blob-carrying
+/// transaction, an EIP-4844 one or an EIP-8141 frame one with blobs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BlobRejection {
+    /// Its sidecar failed validation or, for a frame transaction, its payload is
+    /// provably invalid (EIP-8141 §Peer Handling): the peer is disconnected, and the
+    /// request is retried on its other announcers.
+    PeerFault,
+    /// Its sidecar could not be verified here, for a reason that says nothing about
+    /// it ([`MempoolError::is_local_kzg_failure`]): the peer is kept, and the delivery
+    /// does not complete the request, whose payload hash is retried on its other
+    /// announcers.
+    LocalFailure,
+    /// Refused with a valid sidecar, for a policy, the node's fork or the sender's
+    /// state: the peer is kept, and the delivery completes the request.
+    Refused,
+}
+
+/// Classifies the pool's refusal `error` of a delivered blob-carrying transaction,
+/// which is a frame transaction when `is_frame` is set.
+pub(crate) fn blob_rejection(error: &MempoolError, is_frame: bool) -> BlobRejection {
+    if matches!(error, MempoolError::BlobsBundleError(_))
+        || (is_frame && error.proves_frame_tx_invalid())
+    {
+        BlobRejection::PeerFault
+    } else if error.is_local_kzg_failure() {
+        BlobRejection::LocalFailure
+    } else {
+        BlobRejection::Refused
+    }
+}
+
 // https://github.com/ethereum/devp2p/blob/master/caps/eth.md#newpooledtransactionhashes-0x08
 // Broadcast message
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -620,13 +652,10 @@ impl PooledTransactions {
                         .add_blob_transaction_to_pool(tx, blobs_bundle)
                         .await
                     {
-                        if matches!(e, MempoolError::BlobsBundleError(_))
-                            || (is_frame && e.proves_frame_tx_invalid())
-                        {
-                            return Err(e);
-                        }
-                        if matches!(e, MempoolError::KzgVerificationOverloaded) {
-                            overloaded.push(payload_hash);
+                        match blob_rejection(&e, is_frame) {
+                            BlobRejection::PeerFault => return Err(e),
+                            BlobRejection::LocalFailure => overloaded.push(payload_hash),
+                            BlobRejection::Refused => {}
                         }
                         debug!(
                             peer=%node,
@@ -837,17 +866,10 @@ pub(crate) async fn handle_pooled_transactions_bounded(
                 .add_blob_transaction_to_pool(tx, blobs_bundle)
                 .await
             {
-                // A sidecar that fails validation, or a provably invalid frame
-                // transaction payload (EIP-8141 §Peer Handling), disconnects the peer.
-                if matches!(e, MempoolError::BlobsBundleError(_))
-                    || (is_frame && e.proves_frame_tx_invalid())
-                {
-                    return Err(e);
-                }
-                if matches!(e, MempoolError::KzgVerificationOverloaded)
-                    && let Some(hash) = payload_hash
-                {
-                    outcome.overloaded.push(hash);
+                match blob_rejection(&e, is_frame) {
+                    BlobRejection::PeerFault => return Err(e),
+                    BlobRejection::LocalFailure => outcome.overloaded.extend(payload_hash),
+                    BlobRejection::Refused => {}
                 }
                 debug!(
                     peer=%peer_label,
@@ -1163,6 +1185,38 @@ mod tests {
     fn a_transactions_message_with_bytes_after_its_list_is_malformed() {
         let decoded = Transactions::decode(&raw_transactions(&listed_transactions(), &[0x80]));
         assert!(decoded.is_err(), "trailing bytes were ignored: {decoded:?}");
+    }
+
+    #[test]
+    fn a_blob_rejection_tells_a_peer_fault_from_a_local_failure() {
+        use ethrex_common::types::BlobsBundleError;
+        for is_frame in [false, true] {
+            let invalid_sidecar =
+                MempoolError::BlobsBundleError(BlobsBundleError::BlobToCommitmentAndProofError);
+            assert_eq!(
+                blob_rejection(&invalid_sidecar, is_frame),
+                BlobRejection::PeerFault
+            );
+            for local in [
+                MempoolError::KzgVerificationOverloaded,
+                MempoolError::KzgVerificationUnavailable("the limiter is closed".into()),
+            ] {
+                assert_eq!(
+                    blob_rejection(&local, is_frame),
+                    BlobRejection::LocalFailure,
+                    "{local:?}"
+                );
+            }
+            assert_eq!(
+                blob_rejection(&MempoolError::NotEnoughBalance, is_frame),
+                BlobRejection::Refused
+            );
+        }
+        // A frame transaction's provably invalid payload disconnects its peer.
+        assert_eq!(
+            blob_rejection(&MempoolError::InvalidFrameProof, true),
+            BlobRejection::PeerFault
+        );
     }
 
     #[test]
