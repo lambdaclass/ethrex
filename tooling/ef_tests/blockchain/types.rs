@@ -746,10 +746,7 @@ impl From<Transaction> for FrameTransaction {
         // cannot mask an accepted transaction, since a fee that large is
         // unaffordable at any balance.
         FrameTransaction {
-            chain_id: val
-                .chain_id
-                .map(|id| id.try_into().unwrap_or(u64::MAX))
-                .unwrap_or(1),
+            chain_id: val.chain_id.unwrap_or(U256::one()),
             nonce_keys: val.nonce_keys.unwrap_or_default(),
             nonce: val.nonce.try_into().unwrap_or(u64::MAX),
             sender: val.sender.unwrap_or_default(),

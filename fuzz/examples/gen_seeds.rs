@@ -961,7 +961,7 @@ fn raw_transaction_seeds(root: &Path, harness: &RpcHarness) {
     add(
         "frame",
         p2p(P2PTransaction::FrameTransaction(FrameTransaction {
-            chain_id,
+            chain_id: U256::from(chain_id),
             ..Default::default()
         })),
     );

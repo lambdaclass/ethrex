@@ -12646,7 +12646,7 @@ impl Blockchain {
 
         if tx
             .chain_id()
-            .is_some_and(|chain_id| chain_id != ctx.chain_id)
+            .is_some_and(|chain_id| chain_id != U256::from(ctx.chain_id))
         {
             return Err(MempoolError::InvalidChainId(ctx.chain_id));
         }
@@ -18017,7 +18017,7 @@ fn check_frame_tx_validity(transaction: &Transaction, chain_id: u64) -> Result<(
         frame_tx
             .validate_static_constraints()
             .map_err(MempoolError::InvalidFrameTransaction)?;
-        if frame_tx.chain_id != chain_id {
+        if frame_tx.chain_id != U256::from(chain_id) {
             return Err(MempoolError::InvalidChainId(chain_id));
         }
     }
@@ -26790,7 +26790,7 @@ mod fcu_pool_maintenance_tests {
         data.extend_from_slice(&[0u8; 32]);
         data.extend_from_slice(proof);
         Transaction::FrameTransaction(FrameTransaction {
-            chain_id: 1,
+            chain_id: U256::one(),
             sender,
             frames: vec![
                 Frame {

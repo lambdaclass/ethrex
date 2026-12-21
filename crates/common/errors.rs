@@ -1,4 +1,5 @@
 use crate::types::{InvalidBlockBodyError, InvalidBlockHeaderError};
+use ethereum_types::U256;
 
 /// Errors that occur during block validation.
 ///
@@ -54,5 +55,5 @@ pub enum InvalidBlockError {
     #[error("Transaction type {0:#x} is not allowed in an L1 block")]
     UnsupportedTransactionType(u8),
     #[error("Transaction has invalid chain id: have {have}, want {want}")]
-    InvalidTransactionChainId { have: u64, want: u64 },
+    InvalidTransactionChainId { have: U256, want: u64 },
 }

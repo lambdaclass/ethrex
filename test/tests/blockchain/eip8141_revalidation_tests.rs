@@ -154,7 +154,7 @@ fn expiry_frame(deadline: u64) -> Frame {
 /// genesis nonce, with a `max_fee` of `fee` for every unit of its `max_gas`.
 fn self_paying(chain_id: u64, sender: Address, frames: Vec<Frame>, fee: u64) -> Transaction {
     let mut tx = FrameTransaction {
-        chain_id,
+        chain_id: U256::from(chain_id),
         nonce_keys: vec![],
         nonce: 1,
         sender,
@@ -405,7 +405,7 @@ async fn revalidation_evicts_a_transaction_whose_budget_no_longer_fits_the_heads
 /// `max_fee` covers `base_fee` and then `tip` on each unit of its `max_gas`.
 fn paying(chain_id: u64, sender: Address, base_fee: u64, tip: u64, tip_cap: u64) -> Transaction {
     let mut tx = FrameTransaction {
-        chain_id,
+        chain_id: U256::from(chain_id),
         nonce: 1,
         sender,
         frames: vec![verify_frame(sender)],

@@ -145,7 +145,7 @@ fn proof_transaction(chain_id: u64, key: &Key, signer: &Key) -> FrameTransaction
     let mut placeholder = claim(&key.public, &[0u8; 40]);
     placeholder.extend_from_slice(&[0u8; SIGNATURE_SIZE]);
     let mut tx = FrameTransaction {
-        chain_id,
+        chain_id: U256::from(chain_id),
         nonce_keys: vec![],
         nonce: 0,
         sender: key.account,

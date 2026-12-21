@@ -171,7 +171,7 @@ fn full_rate(frame: &Frame) -> u64 {
 
 fn tx_with_frames(frames: Vec<Frame>) -> FrameTransaction {
     FrameTransaction {
-        chain_id: 1,
+        chain_id: U256::one(),
         nonce: 0,
         sender: SENDER,
         frames,

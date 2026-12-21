@@ -2703,7 +2703,7 @@ impl Blockchain {
                 continue;
             }
             if let Some(tx_chain_id) = tx.chain_id()
-                && tx_chain_id != chain_config.chain_id
+                && tx_chain_id != U256::from(chain_config.chain_id)
             {
                 rejected.push(T8nRejectedTransaction {
                     index,

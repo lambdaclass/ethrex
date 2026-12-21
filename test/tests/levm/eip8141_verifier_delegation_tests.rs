@@ -178,7 +178,7 @@ impl Run {
             data: Bytes::new(),
         };
         let tx = FrameTransaction {
-            chain_id: CHAIN_ID,
+            chain_id: U256::from(CHAIN_ID),
             nonce_keys: vec![],
             // `seeded_db` gives an account with code nonce 1.
             nonce: 1,

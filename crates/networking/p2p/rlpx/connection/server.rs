@@ -7093,7 +7093,7 @@ mod tx_announcement_tests {
             ),
             (
                 "another chain ID",
-                signed_frame_tx(&secret, |tx| tx.chain_id = 2),
+                signed_frame_tx(&secret, |tx| tx.chain_id = U256::from(2)),
             ),
         ];
         for eth_version in [68, 72] {
@@ -7165,7 +7165,7 @@ mod tx_announcement_tests {
                         secret,
                         |tx| {
                             if Some(index) == invalid_at {
-                                tx.chain_id = 2;
+                                tx.chain_id = U256::from(2);
                             }
                         },
                     ))

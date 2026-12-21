@@ -240,7 +240,7 @@ pub fn run_with(
 /// above what the harness base fee requires.
 pub fn frame_tx(sender: Address, frames: Vec<Frame>) -> FrameTransaction {
     FrameTransaction {
-        chain_id: CHAIN_ID,
+        chain_id: U256::from(CHAIN_ID),
         nonce_keys: vec![],
         nonce: 0,
         sender,

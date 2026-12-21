@@ -1455,7 +1455,7 @@ mod test {
         use ethrex_common::types::{Frame, FrameTransaction};
         let sender = Address::repeat_byte(0x11);
         Transaction::FrameTransaction(FrameTransaction {
-            chain_id: 1,
+            chain_id: U256::one(),
             nonce,
             sender,
             frames: vec![Frame {

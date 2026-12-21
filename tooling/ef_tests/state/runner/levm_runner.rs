@@ -331,7 +331,8 @@ fn validate_from_txbytes(
         Err(_) => (true, false),
         Ok(tx) => (
             tx.sender(&NativeCrypto).is_err(),
-            tx.chain_id().is_some_and(|chain_id| chain_id != 1),
+            tx.chain_id()
+                .is_some_and(|chain_id| chain_id != U256::one()),
         ),
     };
 

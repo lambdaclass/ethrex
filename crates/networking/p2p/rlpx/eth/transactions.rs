@@ -1044,7 +1044,7 @@ pub(crate) fn frame_tx_variant(
     data.extend_from_slice(&[0u8; 32]);
     data.extend_from_slice(proof);
     FrameTransaction {
-        chain_id: 1,
+        chain_id: ethrex_common::U256::one(),
         sender,
         frames: vec![
             Frame {

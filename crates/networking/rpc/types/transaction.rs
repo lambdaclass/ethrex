@@ -337,7 +337,7 @@ mod tests {
                 ..Default::default()
             }),
             Transaction::FrameTransaction(FrameTransaction {
-                chain_id: 1,
+                chain_id: U256::one(),
                 nonce: 9,
                 sender: Address::repeat_byte(0x12),
                 frames: vec![

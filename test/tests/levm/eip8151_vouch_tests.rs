@@ -584,7 +584,7 @@ fn a_vouch_lasts_across_the_frames_of_a_frame_transaction() {
         data: Bytes::new(),
     };
     let tx = FrameTransaction {
-        chain_id: 1,
+        chain_id: U256::one(),
         nonce_keys: vec![],
         nonce: 1,
         sender: FRAME_SENDER,

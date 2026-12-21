@@ -119,7 +119,7 @@ fn signed(chain_id: u64, secrets: &[[u8; 32]], body: Vec<Frame>, fee: u64) -> Tr
     let mut frames: Vec<Frame> = secrets.iter().map(claim_of).collect();
     frames.extend(body);
     let mut tx = FrameTransaction {
-        chain_id,
+        chain_id: U256::from(chain_id),
         nonce_keys: vec![],
         nonce: 0,
         sender: KEYED_SENDER,

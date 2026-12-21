@@ -2549,7 +2549,7 @@ mod test {
         let crypto = ethrex_crypto::NativeCrypto;
         let frame_tx = |max_fee: U256| {
             Transaction::FrameTransaction(FrameTransaction {
-                chain_id: 1,
+                chain_id: U256::one(),
                 sender: Address::repeat_byte(0x11),
                 frames: vec![Frame {
                     target: Address::repeat_byte(0x11),

@@ -780,7 +780,7 @@ fn run_frames(frames: Vec<Frame>) -> GeneralizedDatabase {
     let mut all = vec![frame(FrameMode::Verify, 0x03, Vec::new())];
     all.extend(frames);
     let tx = FrameTransaction {
-        chain_id: CHAIN_ID,
+        chain_id: U256::from(CHAIN_ID),
         nonce_keys: vec![],
         nonce: 0,
         sender: ACCOUNT,
@@ -934,7 +934,7 @@ fn run_owner_frames(
 ) -> (Result<ExecutionReport, VMError>, GeneralizedDatabase) {
     let owner = secret_to_address(&owner_key());
     let mut tx = FrameTransaction {
-        chain_id: CHAIN_ID,
+        chain_id: U256::from(CHAIN_ID),
         nonce_keys: vec![],
         nonce: 0,
         sender: owner,

@@ -25,7 +25,7 @@ use std::process::ExitCode;
 
 use clap::Args;
 use ethrex_common::{
-    H256,
+    H256, U256,
     tracing::{Eip3155Step, OpcodeStep},
     types::{Fork, Transaction},
 };
@@ -174,7 +174,7 @@ fn check_tx_bytes(test_case: &TestCase) -> Result<(), String> {
     tx.sender(&NativeCrypto)
         .map_err(|e| format!("invalid transaction signature: {e:?}"))?;
     if let Some(chain_id) = tx.chain_id()
-        && chain_id != 1
+        && chain_id != U256::one()
     {
         return Err(format!("invalid chain id: have {chain_id}, want 1"));
     }

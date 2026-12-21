@@ -78,7 +78,7 @@ async fn rejects_block_with_wrong_chain_id_transaction() {
         tx.sender(&NativeCrypto).expect("ethrex recovers sender"),
         sender
     );
-    assert_eq!(tx.chain_id(), Some(FOREIGN_CHAIN_ID));
+    assert_eq!(tx.chain_id(), Some(U256::from(FOREIGN_CHAIN_ID)));
 
     // Genesis funds the sender with exactly the 1 wei it transfers (fees are zero).
     let mut alloc = BTreeMap::new();

@@ -37,7 +37,7 @@ fn cancun_config() -> ChainConfig {
 /// A minimal FrameTransaction with the given number of blob versioned hashes.
 fn frame_tx_with_blobs(n_blobs: usize) -> FrameTransaction {
     FrameTransaction {
-        chain_id: 0,
+        chain_id: U256::zero(),
         nonce_keys: vec![],
         nonce: 0,
         sender: Default::default(),
@@ -209,7 +209,7 @@ fn base_frame_tx_with_frames(frames: Vec<Frame>) -> FrameTransaction {
     FrameTransaction {
         sender: sender_addr(),
         frames,
-        chain_id: 1,
+        chain_id: U256::one(),
         nonce_keys: vec![],
         nonce: 42,
         max_fee: U256::from(10_000_000_000_000_000u64),
@@ -403,7 +403,7 @@ fn the_public_prefix_budgets_count_every_prefix_frame() {
 /// then violate exactly one of them.
 fn make_test_frame_tx() -> FrameTransaction {
     FrameTransaction {
-        chain_id: 1,
+        chain_id: U256::one(),
         nonce_keys: vec![],
         nonce: 42,
         sender: Address::from_low_u64_be(0xABCD),

@@ -489,7 +489,7 @@ fn a_provably_invalid_frame_transaction_payload_is_grounds_to_disconnect() {
             ),
             (
                 "another network's chain ID",
-                signed(SENDER, |tx| tx.chain_id = CHAIN_ID + 1),
+                signed(SENDER, |tx| tx.chain_id = U256::from(CHAIN_ID + 1)),
             ),
         ];
         for (case, tx) in cases {
@@ -821,7 +821,7 @@ fn the_regular_path_checks_a_frame_transaction_before_refusing_it_for_policy() {
             })
         };
         let error = blockchain
-            .add_transaction_to_pool(with_blobs(CHAIN_ID + 1))
+            .add_transaction_to_pool(with_blobs(U256::from(CHAIN_ID + 1)))
             .await
             .expect_err("refused");
         assert!(
@@ -829,7 +829,7 @@ fn the_regular_path_checks_a_frame_transaction_before_refusing_it_for_policy() {
             "MPL-025 another network's chain ID was hidden by a policy rejection: {error:?}"
         );
         let error = blockchain
-            .add_transaction_to_pool(with_blobs(CHAIN_ID))
+            .add_transaction_to_pool(with_blobs(U256::from(CHAIN_ID)))
             .await
             .expect_err("refused");
         assert!(

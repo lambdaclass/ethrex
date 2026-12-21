@@ -138,7 +138,7 @@ fn frame_tx(
     state_gas_limit: u64,
 ) -> FrameTransaction {
     let mut tx = FrameTransaction {
-        chain_id,
+        chain_id: U256::from(chain_id),
         nonce: 0,
         sender,
         frames: vec![

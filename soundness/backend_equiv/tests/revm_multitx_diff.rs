@@ -1858,7 +1858,9 @@ fn tx_to_revm_env(tx_idx: usize, tx: &Transaction) -> Result<TxEnv, RevmBlockErr
                 value: to_ru256(t.value),
                 data: RBytes::copy_from_slice(t.data.as_ref()),
                 nonce: t.nonce,
-                chain_id: tx.chain_id(),
+                chain_id: tx
+                    .chain_id()
+                    .and_then(|chain_id| u64::try_from(chain_id).ok()),
                 access_list: RAccessList::default(),
                 gas_priority_fee: None,
                 blob_hashes: Vec::new(),
@@ -4551,7 +4553,7 @@ fn assert_chain_tx_error_matches(
                     ChainError::InvalidBlock(InvalidBlockError::InvalidTransactionChainId {
                         have: h,
                         want: w
-                    }) if *h == have && *w == want
+                    }) if *h == U256::from(have) && *w == want
                 ),
                 "{label}: expected InvalidTransactionChainId(have={have}, want={want}), got: {err:?}"
             );
@@ -4605,7 +4607,7 @@ fn assert_guest_tx_error_matches(
                     ExecutionError::BlockValidation(InvalidBlockError::InvalidTransactionChainId {
                         have: h,
                         want: w
-                    }) if *h == have && *w == want
+                    }) if *h == U256::from(have) && *w == want
                 ),
                 "{label}: guest expected InvalidTransactionChainId(have={have}, want={want}), got: {err:?}"
             );

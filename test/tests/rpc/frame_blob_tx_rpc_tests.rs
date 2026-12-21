@@ -101,7 +101,7 @@ async fn send_a_frame_tx_in_its_blob_network_wrapper() {
         .expect("build the blob sidecar");
     let versioned_hash = kzg_commitment_to_versioned_hash(&bundle.commitments[0]);
     let tx = FrameTransaction {
-        chain_id,
+        chain_id: U256::from(chain_id),
         nonce_keys: vec![],
         nonce: 0,
         sender: SENDER,

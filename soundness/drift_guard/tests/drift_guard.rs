@@ -245,7 +245,7 @@ fn invalid_block_error_lock(err: &InvalidBlockError) -> &'static str {
             "UnsupportedTransactionType"
         }
         InvalidBlockError::InvalidTransactionChainId { have, want } => {
-            assert_exact_type::<u64>(have);
+            assert_exact_type::<ethrex_common::U256>(have);
             assert_exact_type::<u64>(want);
             "InvalidTransactionChainId"
         }

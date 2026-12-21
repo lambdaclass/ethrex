@@ -332,7 +332,7 @@ impl Blockchain {
                 .ok_or(CallBundleError::FeeCapTooLow)?;
             if tx
                 .chain_id()
-                .is_some_and(|tx_chain_id| tx_chain_id != chain_id)
+                .is_some_and(|tx_chain_id| tx_chain_id != U256::from(chain_id))
             {
                 return Err(CallBundleError::InvalidChainId);
             }

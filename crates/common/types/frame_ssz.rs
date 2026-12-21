@@ -342,7 +342,7 @@ pub fn frame_tx_payload_root(tx: &FrameTransaction) -> Result<SszRoot, FrameHash
     let blob_versioned_hashes: Vec<SszRoot> =
         tx.blob_versioned_hashes.iter().map(bytes32_root).collect();
     let payload = progressive_container_root(&[
-        chunk(&tx.chain_id.to_le_bytes()),
+        uint256_root(tx.chain_id),
         progressive_list_root(&nonce_keys),
         chunk(&tx.nonce.to_le_bytes()),
         address_root(&tx.sender),

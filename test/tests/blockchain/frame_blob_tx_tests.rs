@@ -84,7 +84,7 @@ fn frame_tx_with_one_blob(chain_id: u64) -> (FrameTransaction, BlobsBundle) {
     let bundle = BlobsBundle::create_from_blobs(&vec![sample_blob()], Some(1))
         .expect("build the blob sidecar");
     let tx = FrameTransaction {
-        chain_id,
+        chain_id: U256::from(chain_id),
         nonce_keys: vec![],
         nonce: 0,
         sender: SENDER,
@@ -254,14 +254,21 @@ async fn the_regular_path_checks_a_frame_tx_payload_before_refusing_it_for_polic
             "{form}: a valid payload was not refused for policy alone: {error:?}"
         );
 
-        let mut wrong_chain = valid.clone();
-        wrong_chain.chain_id = chain_id + 1;
-        let error = admit(wrong_chain).await;
-        assert!(
-            matches!(error, MempoolError::InvalidChainId(_)),
-            "{form}: another network's chain ID was not found: {error:?}"
-        );
-        assert!(error.proves_frame_tx_invalid());
+        // The chain ID is a `uint256`: one that matches this chain's in its low 64
+        // bits names another network all the same.
+        for wrong_chain_id in [
+            U256::from(chain_id + 1),
+            (U256::one() << 64) + U256::from(chain_id),
+        ] {
+            let mut wrong_chain = valid.clone();
+            wrong_chain.chain_id = wrong_chain_id;
+            let error = admit(wrong_chain).await;
+            assert!(
+                matches!(error, MempoolError::InvalidChainId(_)),
+                "{form}: another network's chain ID {wrong_chain_id:#x} was not found: {error:?}"
+            );
+            assert!(error.proves_frame_tx_invalid());
+        }
 
         let mut invalid = valid;
         invalid.frames[0].mode = 7;

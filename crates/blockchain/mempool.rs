@@ -5329,7 +5329,7 @@ mod tests {
         data.extend_from_slice(&[0u8; 32]);
         data.extend_from_slice(proof);
         Transaction::FrameTransaction(FrameTransaction {
-            chain_id: 1,
+            chain_id: U256::one(),
             nonce,
             sender,
             frames: vec![

@@ -538,7 +538,7 @@ impl Node {
             ));
         }
         match tx.chain_id() {
-            Some(id) if id == self.chain_id() => {}
+            Some(id) if id == U256::from(self.chain_id()) => {}
             Some(id) => {
                 return Err(NodeError::InvalidTransaction(format!(
                     "chain id {id} is not this chain's {}",

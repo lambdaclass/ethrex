@@ -7540,7 +7540,7 @@ mod set_delegate_tests {
                 .into(),
         };
         let tx = FrameTransaction {
-            chain_id: 1,
+            chain_id: U256::one(),
             nonce_keys: Vec::new(),
             nonce: 0,
             sender,
@@ -7715,7 +7715,7 @@ mod approve_nonce_ceiling_tests {
         sender_approved: bool,
     ) -> Outcome {
         let tx = FrameTransaction {
-            chain_id: 1,
+            chain_id: U256::one(),
             nonce_keys: Vec::new(),
             nonce: 0,
             sender: SENDER,

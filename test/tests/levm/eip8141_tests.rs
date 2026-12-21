@@ -129,7 +129,7 @@ fn frame_tx_env(tx: &FrameTransaction) -> Environment {
 /// what the harness base fee requires.
 fn frame_tx_with_frames(frames: Vec<Frame>) -> FrameTransaction {
     FrameTransaction {
-        chain_id: HARNESS_CHAIN_ID,
+        chain_id: U256::from(HARNESS_CHAIN_ID),
         nonce_keys: vec![],
         nonce: 0,
         sender: FUNDED_SENDER,

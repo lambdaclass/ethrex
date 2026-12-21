@@ -668,7 +668,7 @@ async fn setup_hegota_store_with_gas_limit(gas_limit: u64) -> Store {
 fn minimal_valid_frame_tx() -> FrameTransaction {
     let sender = Address::from_low_u64_be(0xABCD);
     FrameTransaction {
-        chain_id: 0, // matches ChainConfig::default().chain_id
+        chain_id: U256::zero(), // matches ChainConfig::default().chain_id
         nonce_keys: vec![],
         nonce: 0,
         sender,
@@ -1332,7 +1332,7 @@ fn frame_tx_with_expiry(deadline: u64) -> FrameTransaction {
     let mut data = [0u8; FRAME_TX_EXPIRY_DATA_LENGTH];
     data.copy_from_slice(&deadline.to_be_bytes());
     FrameTransaction {
-        chain_id: 0,
+        chain_id: U256::zero(),
         nonce_keys: vec![],
         nonce: 0,
         sender,
@@ -2077,7 +2077,7 @@ async fn setup_hegota_store_funded() -> Store {
 fn funded_frame_tx(max_fee_per_gas: u64, max_priority_fee_per_gas: u64) -> FrameTransaction {
     let sender = Address::from_low_u64_be(FRAME_TX_SELF_SENDER);
     let mut tx = FrameTransaction {
-        chain_id: 0,
+        chain_id: U256::zero(),
         nonce_keys: vec![],
         nonce: 0,
         sender,
@@ -2164,7 +2164,7 @@ fn sponsored_by_default_account(
         data: Bytes::new(),
     };
     let mut tx = FrameTransaction {
-        chain_id: 0,
+        chain_id: U256::zero(),
         nonce_keys: vec![],
         nonce: 0,
         sender,
@@ -2309,7 +2309,7 @@ async fn mempool_rejects_second_frame_tx_same_sender_new_nonce() {
 
     // Directly insert a frame tx at nonce=1 (bypasses simulation nonce check).
     let nonce1_frame_tx = FrameTransaction {
-        chain_id: 0,
+        chain_id: U256::zero(),
         nonce_keys: vec![],
         nonce: 1,
         sender,
@@ -3488,7 +3488,7 @@ mod p2p_serve_tests {
 
     fn make_frame_tx() -> FrameTransaction {
         FrameTransaction {
-            chain_id: 1,
+            chain_id: U256::one(),
             nonce_keys: vec![],
             nonce: 7,
             sender: Address::from_low_u64_be(0xABCD),

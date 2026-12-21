@@ -1997,7 +1997,7 @@ impl Transaction {
                 // parity bit (which would recover a bogus sender). `v` is taken
                 // at its full width: a chain id near 2^64 still fits in 64 bits,
                 // but its `v` does not.
-                let chain_id = self.chain_id();
+                let chain_id = derive_legacy_chain_id(tx.v);
                 let signature_y_parity = match chain_id {
                     // The chain id is derived from this `v` as (v - 35) / 2, so `v` is
                     // 35 + chain_id * 2 + parity, which is odd exactly when the parity is 0.
@@ -2223,15 +2223,19 @@ impl Transaction {
         }
     }
 
-    pub fn chain_id(&self) -> Option<u64> {
+    /// The chain id the transaction is bound to, or `None` for a legacy transaction
+    /// without EIP-155 replay protection. It is 256 bits wide because an EIP-8141
+    /// frame transaction's `chain_id` is a `uint256`; every other type's fits in 64
+    /// bits.
+    pub fn chain_id(&self) -> Option<U256> {
         match self {
-            Transaction::LegacyTransaction(tx) => derive_legacy_chain_id(tx.v),
-            Transaction::EIP2930Transaction(tx) => Some(tx.chain_id),
-            Transaction::EIP1559Transaction(tx) => Some(tx.chain_id),
-            Transaction::EIP4844Transaction(tx) => Some(tx.chain_id),
-            Transaction::EIP7702Transaction(tx) => Some(tx.chain_id),
-            Transaction::PrivilegedL2Transaction(tx) => Some(tx.chain_id),
-            Transaction::FeeTokenTransaction(tx) => Some(tx.chain_id),
+            Transaction::LegacyTransaction(tx) => derive_legacy_chain_id(tx.v).map(U256::from),
+            Transaction::EIP2930Transaction(tx) => Some(U256::from(tx.chain_id)),
+            Transaction::EIP1559Transaction(tx) => Some(U256::from(tx.chain_id)),
+            Transaction::EIP4844Transaction(tx) => Some(U256::from(tx.chain_id)),
+            Transaction::EIP7702Transaction(tx) => Some(U256::from(tx.chain_id)),
+            Transaction::PrivilegedL2Transaction(tx) => Some(U256::from(tx.chain_id)),
+            Transaction::FeeTokenTransaction(tx) => Some(U256::from(tx.chain_id)),
             Transaction::FrameTransaction(tx) => Some(tx.chain_id),
         }
     }
@@ -3953,7 +3957,9 @@ impl SigHash40 {
 /// No ECDSA signature — sender is explicit. Authentication happens via APPROVE opcode.
 #[derive(Clone, Debug, Eq, Default, RSerialize, RDeserialize, Archive)]
 pub struct FrameTransaction {
-    pub chain_id: u64,
+    /// EIP-8141 `chain_id`, a `uint256`.
+    #[rkyv(with=crate::rkyv_utils::U256Wrapper)]
+    pub chain_id: U256,
     /// Reserved list of nonce keys, which must be empty. A later fork may let a
     /// transaction take its replay protection from keyed nonce sequences instead
     /// of the account nonce; reserving the list keeps the encoding and the
@@ -6611,7 +6617,9 @@ mod serde_impl {
                 blob_versioned_hashes: value.blob_versioned_hashes,
                 blobs: vec![],
                 wrapper_version: None,
-                chain_id: Some(value.chain_id),
+                // `GenericTransaction` keeps a 64-bit chain id; a frame transaction's
+                // `uint256` one of 2**64 or more is left out, as no chain has it.
+                chain_id: u64::try_from(value.chain_id).ok(),
                 input: Bytes::new(),
             }
         }
@@ -6808,9 +6816,9 @@ mod tests {
             assert_eq!(legacy_chain_id(v), None, "v={v} must yield no chain id");
         }
         // EIP-155 values (v = chain_id * 2 + 35/36) still derive correctly.
-        assert_eq!(legacy_chain_id(35), Some(0));
-        assert_eq!(legacy_chain_id(36), Some(0));
-        assert_eq!(legacy_chain_id(37), Some(1));
+        assert_eq!(legacy_chain_id(35), Some(U256::zero()));
+        assert_eq!(legacy_chain_id(36), Some(U256::zero()));
+        assert_eq!(legacy_chain_id(37), Some(U256::one()));
     }
 
     /// EIP-155 at the 64-bit boundary. Signed for chain id 2^64 - 1, a legacy
@@ -6851,7 +6859,7 @@ mod tests {
             unreachable!("signed_for builds legacy transactions");
         };
         assert!(legacy.v > U256::from(u64::MAX), "the case under test");
-        assert_eq!(largest.chain_id(), Some(u64::MAX));
+        assert_eq!(largest.chain_id(), Some(U256::from(u64::MAX)));
         assert_eq!(largest.sender(&NativeCrypto).unwrap(), signer);
 
         let too_large = Transaction::LegacyTransaction(LegacyTransaction {
@@ -7529,7 +7537,7 @@ mod tests {
 
     fn make_test_frame_tx() -> FrameTransaction {
         FrameTransaction {
-            chain_id: 1,
+            chain_id: U256::one(),
             nonce_keys: vec![],
             nonce: 42,
             sender: Address::from_low_u64_be(0xABCD),
@@ -7786,7 +7794,7 @@ mod tests {
 
         assert_eq!(tx.tx_type(), TxType::Frame);
         assert_eq!(tx.nonce(), 42);
-        assert_eq!(tx.chain_id(), Some(1));
+        assert_eq!(tx.chain_id(), Some(U256::one()));
         assert_eq!(tx.to(), TxKind::Call(Address::from_low_u64_be(0xABCD)));
         assert_eq!(tx.value(), U256::zero());
         assert_eq!(tx.data(), &Bytes::new());
@@ -7868,7 +7876,7 @@ mod tests {
             })
             .collect();
         FrameTransaction {
-            chain_id: 1,
+            chain_id: U256::one(),
             nonce_keys: vec![],
             nonce: 0,
             sender: Address::from_low_u64_be(0xABCD),
@@ -8086,7 +8094,7 @@ mod tests {
     /// respect the test in question is not exercising.
     fn frame_tx_with(frames: Vec<Frame>) -> FrameTransaction {
         FrameTransaction {
-            chain_id: 1,
+            chain_id: U256::one(),
             nonce_keys: vec![],
             nonce: 0,
             sender: Address::from_low_u64_be(0xABCD),
@@ -8158,7 +8166,7 @@ mod tests {
     fn validate_static_constraints_rejects_nonzero_value_on_non_sender_frames() {
         // VERIFY frame with non-zero value must be rejected.
         let verify_tx = FrameTransaction {
-            chain_id: 1,
+            chain_id: U256::one(),
             nonce_keys: vec![],
             nonce: 0,
             sender: Address::from_low_u64_be(0xABCD),
@@ -9475,6 +9483,49 @@ mod tests {
         longer.replace_proof(0, &vec![0u8; length + 1]).unwrap();
         assert_ne!(longer.payload_root(), mixed.payload_root());
         assert_ne!(longer.compute_tx_hash(), mixed.compute_tx_hash());
+    }
+
+    /// EIP-8141's `chain_id` is a `uint256`: the `no-proofs` vector with a chain id
+    /// of 2**64 or 2**256 - 1 round-trips through its typed encoding and has the
+    /// payload root and 40-byte signature hash the EIP's reference implementation
+    /// (`assets/eip-8141/frame_tx_hashes.py`) gives it.
+    #[test]
+    fn a_chain_id_wider_than_64_bits_round_trips_and_hashes_as_a_uint256() {
+        let vectors: Vec<serde_json::Value> =
+            serde_json::from_str(TRANSACTION_HASH_VECTORS).unwrap();
+        let vector = vector_named(&vectors, "no-proofs");
+        for (chain_id, payload_root, sig_hash_40) in [
+            (
+                U256::one() << 64,
+                "69c95a309c0fbb432f4425de181e6890f1c4d6ae3c9f77f346a736559f4526b5bf71fa2b5421c70c",
+                "1e8de1ee84bed61c2e4f4aa9c6f7fca70160e1430136c22990693a15c829899c2d833febc351fa14",
+            ),
+            (
+                U256::MAX,
+                "ca067a53dce5a294b259862ea0937a4ab3261106c1a0855ac5f9d647e8d52eda48695762e023fd66",
+                "a432f3aaf0832972adace90ecdb45212eba24c2d6c298c0a2f54498d6352eb72baf7cfb34864ac57",
+            ),
+        ] {
+            let mut tx = decode_vector(vector);
+            tx.chain_id = chain_id;
+            let encoded = Transaction::FrameTransaction(tx.clone()).encode_canonical_to_vec();
+            let decoded = Transaction::decode_canonical(&encoded).unwrap();
+            assert_eq!(decoded.chain_id(), Some(chain_id));
+            let Transaction::FrameTransaction(decoded) = decoded else {
+                panic!("not a frame transaction");
+            };
+            assert_eq!(decoded, tx);
+            assert_eq!(
+                decoded.payload_root().unwrap().to_vec(),
+                hex::decode(payload_root).unwrap(),
+                "{chain_id:#x}: payload root"
+            );
+            assert_eq!(
+                decoded.compute_sig_hash_40().unwrap().0.to_vec(),
+                hex::decode(sig_hash_40).unwrap(),
+                "{chain_id:#x}: signature hash"
+            );
+        }
     }
 
     /// The EIP-8141 mixed signature vector (`assets/eip-8141/mixed-signatures.json` of

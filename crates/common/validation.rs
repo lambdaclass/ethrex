@@ -13,6 +13,7 @@ use crate::types::{
     validate_cancun_header_fields, validate_prague_header_fields,
     validate_pre_cancun_header_fields,
 };
+use ethereum_types::U256;
 use ethrex_crypto::{Crypto, NativeCrypto};
 use ethrex_rlp::encode::RLPEncode;
 use ethrex_rlp::error::RLPDecodeError;
@@ -382,24 +383,32 @@ fn validate_block_pre_execution_inner(
         validate_pre_cancun_header_fields(&block.header)?;
     }
 
-    // A transaction's chain id is bound into its signature (EIP-155 / the typed-tx
-    // `chain_id` field), so the recovered sender is only valid for that chain. Reject any
-    // transaction whose chain id does not match this chain: other clients (geth's signer)
-    // reject it at block validation, so accepting one would split consensus. Legacy
-    // pre-EIP-155 transactions carry no chain id (`None`) and are left untouched.
-    //
-    // Privileged (L2) transactions are exempt: their sender comes from an unsigned `from`
-    // field, so chain id is not a signature-binding scalar for them, and on L2 it may name
-    // a different source chain (cross-chain deposits). On L1 they are rejected outright as
-    // an unsupported transaction type, so this exemption opens no L1 gap. The other L2-only
-    // type, `FeeTokenTransaction` (0x7d), is signature-recovered and therefore stays
-    // checked — on L2 it carries the L2 chain id; on L1 it is rejected as unsupported.
+    validate_transaction_chain_ids(block, chain_config)
+}
+
+/// A transaction's chain id is bound into its signature (EIP-155 / the typed-tx
+/// `chain_id` field), so the recovered sender is only valid for that chain. Reject any
+/// transaction whose chain id does not match this chain: other clients (geth's signer)
+/// reject it at block validation, so accepting one would split consensus. Legacy
+/// pre-EIP-155 transactions carry no chain id (`None`) and are left untouched. An
+/// EIP-8141 frame transaction's chain id is a `uint256`, compared at its full width.
+///
+/// Privileged (L2) transactions are exempt: their sender comes from an unsigned `from`
+/// field, so chain id is not a signature-binding scalar for them, and on L2 it may name
+/// a different source chain (cross-chain deposits). On L1 they are rejected outright as
+/// an unsupported transaction type, so this exemption opens no L1 gap. The other L2-only
+/// type, `FeeTokenTransaction` (0x7d), is signature-recovered and therefore stays
+/// checked — on L2 it carries the L2 chain id; on L1 it is rejected as unsupported.
+fn validate_transaction_chain_ids(
+    block: &Block,
+    chain_config: &ChainConfig,
+) -> Result<(), InvalidBlockError> {
     for tx in &block.body.transactions {
         if matches!(tx, Transaction::PrivilegedL2Transaction(_)) {
             continue;
         }
         if let Some(tx_chain_id) = tx.chain_id()
-            && tx_chain_id != chain_config.chain_id
+            && tx_chain_id != U256::from(chain_config.chain_id)
         {
             return Err(InvalidBlockError::InvalidTransactionChainId {
                 have: tx_chain_id,
@@ -407,7 +416,6 @@ fn validate_block_pre_execution_inner(
             });
         }
     }
-
     Ok(())
 }
 
@@ -803,6 +811,37 @@ mod tests {
                 withdrawals: Some(vec![]),
             },
         }
+    }
+
+    /// An EIP-8141 frame transaction's chain id is a `uint256`, compared with this
+    /// chain's at its full width: one that matches it only in its low 64 bits makes
+    /// the block invalid.
+    #[test]
+    fn a_frame_tx_chain_id_is_compared_at_its_full_width() {
+        use crate::types::FrameTransaction;
+        let config = ChainConfig {
+            chain_id: 9,
+            ..Default::default()
+        };
+        let frame_tx = |chain_id: U256| {
+            Transaction::FrameTransaction(FrameTransaction {
+                chain_id,
+                ..Default::default()
+            })
+        };
+        let block = make_block(vec![frame_tx(U256::from(9))], 0);
+        assert!(validate_transaction_chain_ids(&block, &config).is_ok());
+
+        let aliased = (U256::one() << 64) + U256::from(9);
+        let block = make_block(vec![frame_tx(aliased)], 0);
+        let result = validate_transaction_chain_ids(&block, &config);
+        assert!(
+            matches!(
+                result,
+                Err(InvalidBlockError::InvalidTransactionChainId { have, want: 9 }) if have == aliased
+            ),
+            "{result:?}"
+        );
     }
 
     // --- EIP-4844 blob gas accounting (regression guard) ---
