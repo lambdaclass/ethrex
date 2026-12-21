@@ -2371,27 +2371,40 @@ impl SnapshotSyncCommand {
 
         // 5. Anchor fresh writable tip archive at durable head D (cryptographically checking
         // `computed_root == state_root`) and atomically publish `archive/segments.json`.
-        let store_config = opts
-            .rocksdb_block_cache_size
-            .map(StoreConfig::with_rocksdb_block_cache_size)
-            .unwrap_or_default();
-        let mut store = open_store_with_backend(&datadir, backend_override, store_config)
-            .map_err(|error| eyre::eyre!("Failed to open restored database: {error}"))?;
-        store.set_chain_config(&genesis.config).await?;
-        store.load_initial_state().await?;
+        // Scope `store` and `tip_archive` explicitly so `.ethrex_datadir.lock` (`LOCK_EX`) and
+        // RocksDB `LOCK` are released before Step 6's fail-closed `open_for_inspection` reopen.
+        let (anchored_block, anchored_hash, anchored_root, schema_ver, eff_stride) = {
+            let store_config = opts
+                .rocksdb_block_cache_size
+                .map(StoreConfig::with_rocksdb_block_cache_size)
+                .unwrap_or_default();
+            let mut store = open_store_with_backend(&datadir, backend_override, store_config)
+                .map_err(|error| eyre::eyre!("Failed to open restored database: {error}"))?;
+            store.set_chain_config(&genesis.config).await?;
+            store.load_initial_state().await?;
 
-        // Remove any prior segments.json before anchoring the writable tip, then write fresh.
-        let seg_manifest_path = archive_dir.join(ethrex_archive::segments::SEGMENTS_MANIFEST_FILE);
-        if seg_manifest_path.exists() {
-            std::fs::remove_file(&seg_manifest_path)?;
-        }
-        let tip_archive = open_archive_store(opts, &archive_dir)?;
-        let anchor_res = store.anchor_archive_at_current_head(&tip_archive);
-        let schema_ver = tip_archive.schema().version();
-        let eff_stride = tip_archive.trie_stride().unwrap_or(stride);
-        drop(tip_archive);
-        let (anchored_block, anchored_hash, anchored_root) =
-            with_shutdown(&store, anchor_res.map_err(eyre::Error::from)).await?;
+            // Remove any prior segments.json before anchoring the writable tip, then write fresh.
+            let seg_manifest_path =
+                archive_dir.join(ethrex_archive::segments::SEGMENTS_MANIFEST_FILE);
+            if seg_manifest_path.exists() {
+                std::fs::remove_file(&seg_manifest_path)?;
+            }
+            let tip_archive = open_archive_store(opts, &archive_dir)?;
+            let anchor_res = store.anchor_archive_at_current_head(&tip_archive);
+            let schema_ver = tip_archive.schema().version();
+            let eff_stride = tip_archive.trie_stride().unwrap_or(stride);
+            drop(tip_archive);
+            let (anchored_block, anchored_hash, anchored_root) =
+                with_shutdown(&store, anchor_res.map_err(eyre::Error::from)).await?;
+            drop(store);
+            (
+                anchored_block,
+                anchored_hash,
+                anchored_root,
+                schema_ver,
+                eff_stride,
+            )
+        };
 
         if anchored_block != plan.target_block
             || anchored_hash != plan.target_hash
@@ -2418,6 +2431,8 @@ impl SnapshotSyncCommand {
         let highest = reopened_archive.highest_archived_block()?;
         let mounted = reopened_archive.mounted_segments().len();
         with_shutdown(&reopened_store, Ok(())).await?;
+        drop(reopened_archive);
+        drop(reopened_store);
 
         println!(
             "snapshot-sync complete in {:.1}s: datadir={}, block={}, hash={:#x}, state={:#x}, \
