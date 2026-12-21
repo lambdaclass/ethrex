@@ -274,7 +274,7 @@ fn frame_length_is_its_encoded_length_at_every_rlp_edge() {
     frames.push(sender_frame(SENDER, U256::one() << 255));
     frames.push(sender_frame(SENDER, U256::MAX));
 
-    // Every mode, the flags in use, and a frame with and without a target.
+    // Every mode and the flags in use.
     for mode in [FrameMode::Default, FrameMode::Verify, FrameMode::Sender] {
         for flags in [0x00, 0x03, 0x04] {
             frames.push(Frame {

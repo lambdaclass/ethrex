@@ -3720,9 +3720,8 @@ impl RLPEncode for Frame {
             .finish();
     }
 
-    /// The length of `encode`'s output from the fields' own lengths, so the
-    /// calldata floor and the list headers that sum frame lengths never encode a
-    /// frame's data to measure it.
+    /// The length of `encode`'s output from the fields' own lengths, so the list
+    /// headers that sum frame lengths never encode a frame's data to measure it.
     fn length(&self) -> usize {
         let payload_len = (self.mode as u64).length()
             + (self.flags as u64).length()

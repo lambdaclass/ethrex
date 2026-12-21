@@ -196,7 +196,7 @@ diagnostic = "NON-003"
 [[invariant]]
 id = "APR-001"
 spec = "EIP-8141 §APPROVE"
-statement = "APPROVE in a static context halts exceptionally unless the executing frame is a VERIFY frame: a STATICCALL in a DEFAULT or SENDER frame, to the approving account or another one, consumes the gas it forwarded and approves nothing, while APPROVE outside a static call and in a VERIFY frame, also from a STATICCALL to its resolved target, still approves."
+statement = "APPROVE in a static context halts exceptionally unless the executing frame is a VERIFY frame: a STATICCALL in a DEFAULT or SENDER frame, to the approving account or another one, consumes the gas it forwarded and approves nothing, while APPROVE outside a static call and in a VERIFY frame, also from a STATICCALL to its target, still approves."
 package = "ethrex-soundness-hegota"
 test = "approve::approve_halts_in_a_static_context_outside_verify_frames"
 profiles = ["tco", "portable"]
@@ -551,7 +551,7 @@ diagnostic = "MPL-010"
 [[invariant]]
 id = "MPL-011"
 spec = "EIP-8141 §Mempool, Structural Rules"
-statement = "The public mempool admits only a validation prefix of zero or more proof frames at protocol verifiers, an optional expiry verifier frame and the sender's VERIFY frame with flags exactly APPROVE_EXECUTION_AND_PAYMENT, explicitly or through a null target, with no VERIFY frame after it: a contract verifier, a deploy frame, a split or batched approval and a sponsor are all outside it."
+statement = "The public mempool admits only a validation prefix of zero or more proof frames at protocol verifiers, an optional expiry verifier frame and the sender's VERIFY frame, targeting the sender, with flags exactly APPROVE_EXECUTION_AND_PAYMENT, with no VERIFY frame after it: a contract verifier, a deploy frame, a split or batched approval and a sponsor are all outside it."
 package = "ethrex-soundness-hegota"
 test = "prefix::only_a_self_paying_prefix_is_public"
 profiles = ["tco", "portable"]

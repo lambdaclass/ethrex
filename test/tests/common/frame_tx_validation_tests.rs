@@ -240,8 +240,7 @@ fn the_public_prefix_is_protocol_proofs_an_expiry_frame_and_the_senders_verify_f
         })
     );
 
-    // The proof frames and the expiry verifier frame are optional; a null target
-    // stands for the sender.
+    // The proof frames and the expiry verifier frame are optional.
     let bare = base_frame_tx_with_frames(vec![
         verify_frame(APPROVE_EXECUTION_AND_PAYMENT, sender_addr()),
         body_frame(FrameMode::Sender),

@@ -1450,24 +1450,33 @@ mod test {
         assert_eq!(error.to_string(), first_error);
     }
 
+    /// An EIP-8141 frame transaction of `sender` with `max_fee`, approving itself.
+    fn frame_transaction(nonce: u64, max_fee: U256) -> Transaction {
+        use ethrex_common::types::{Frame, FrameTransaction};
+        let sender = Address::repeat_byte(0x11);
+        Transaction::FrameTransaction(FrameTransaction {
+            chain_id: 1,
+            nonce,
+            sender,
+            frames: vec![Frame {
+                mode: 1,
+                flags: 3,
+                target: sender,
+                gas_limit: 21_000,
+                ..Default::default()
+            }],
+            max_fee,
+            ..Default::default()
+        })
+    }
+
     /// A frame transaction whose `max_fee` is 2**128, which the SSZ `uint128` cannot
     /// hold, decodes but has no trie value, so a payload holding one, on either side
     /// of the pool threshold, has no transactions root: building its block fails with
     /// the reason, as for an undecodable transaction.
     #[test]
     fn into_block_fails_for_a_frame_transaction_without_a_tree_hash() {
-        use ethrex_common::types::{Frame, FrameTransaction};
-        let unhashable = Transaction::FrameTransaction(FrameTransaction {
-            chain_id: 1,
-            sender: Address::repeat_byte(0x11),
-            frames: vec![Frame {
-                target: Address::repeat_byte(0x11),
-                gas_limit: 21_000,
-                ..Default::default()
-            }],
-            max_fee: U256::from(u128::MAX) + U256::one(),
-            ..Default::default()
-        });
+        let unhashable = frame_transaction(0, U256::from(u128::MAX) + U256::one());
         let raw = Bytes::from(unhashable.encode_canonical_to_vec());
         for count in [
             1,
@@ -1478,10 +1487,90 @@ mod test {
             let index = count / 2;
             payload.transactions[index] = EncodedTransaction(raw.clone());
             assert!(payload.transactions[index].decode().is_ok(), "it decodes");
+            let raw_json = serde_json::to_string(&payload).unwrap();
             let error = payload.into_block(None, None, None).unwrap_err();
             assert!(
                 error.to_string().contains("no tree hash"),
                 "{count} transactions: {error}"
+            );
+            // The hex decoder of `engine_newPayload` fails for it too.
+            let borrowed: BorrowedExecutionPayload<'_> = serde_json::from_str(&raw_json).unwrap();
+            let error = decode_hex_transactions_and_withdrawals_root(&borrowed.transactions, None)
+                .unwrap_err();
+            assert!(
+                format!("{error:?}").contains("no tree hash"),
+                "{count} transactions, hex: {error:?}"
+            );
+        }
+    }
+
+    /// A payload mixing frame transactions with others decodes, through `into_block`
+    /// and through the hex decoder of `engine_newPayload`, on both sides of the pool
+    /// threshold, to the root of the reference trie that holds each frame
+    /// transaction's `FRAME_TX_TYPE || hash_tree_root(ssz_transaction(tx))` and every
+    /// other transaction's typed encoding.
+    #[test]
+    fn frame_transactions_decode_to_the_root_of_their_ssz_trie_values() {
+        let crypto = &ethrex_crypto::NativeCrypto;
+        for count in [
+            2,
+            MIN_TRANSACTIONS_FOR_PAYLOAD_POOL - 1,
+            MIN_TRANSACTIONS_FOR_PAYLOAD_POOL,
+            3 * MIN_TRANSACTIONS_FOR_PAYLOAD_POOL + 1,
+        ] {
+            let transactions: Vec<Transaction> = (0..count)
+                .map(|i| {
+                    if i % 2 == 1 {
+                        frame_transaction(i as u64, U256::from(1_000_000u64))
+                    } else {
+                        sample_transaction(i)
+                    }
+                })
+                .collect();
+            let expected = ethrex_trie::Trie::compute_hash_from_unsorted_iter(
+                transactions.iter().enumerate().map(|(index, tx)| {
+                    let value = match tx {
+                        Transaction::FrameTransaction(frame_tx) => {
+                            [&[0x06u8][..], &frame_tx.tx_ssz_root().unwrap()].concat()
+                        }
+                        _ => tx.encode_canonical_to_vec(),
+                    };
+                    (ethrex_rlp::encode::RLPEncode::encode_to_vec(&index), value)
+                }),
+                crypto,
+            );
+            assert_eq!(
+                ethrex_common::types::compute_transactions_root(&transactions, crypto),
+                Ok(expected),
+                "{count} transactions"
+            );
+            let body = BlockBody {
+                transactions: transactions.clone(),
+                ommers: vec![],
+                withdrawals: Some(vec![]),
+            };
+            let payload =
+                ExecutionPayload::from_block(Block::new(BlockHeader::default(), body), None);
+
+            let raw_json = serde_json::to_string(&payload).unwrap();
+            let borrowed: BorrowedExecutionPayload<'_> = serde_json::from_str(&raw_json).unwrap();
+            let (decoded, root, _) =
+                decode_hex_transactions_and_withdrawals_root(&borrowed.transactions, None).unwrap();
+            assert_eq!(root, expected, "{count} transactions, hex");
+            assert_eq!(
+                decoded.into_transactions(),
+                transactions,
+                "{count} transactions, hex"
+            );
+
+            let block = payload.into_block(None, None, None).unwrap();
+            assert_eq!(
+                block.header.transactions_root, expected,
+                "{count} transactions"
+            );
+            assert_eq!(
+                block.body.transactions, transactions,
+                "{count} transactions"
             );
         }
     }

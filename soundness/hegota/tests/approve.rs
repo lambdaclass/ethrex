@@ -5,7 +5,7 @@ use ethrex_common::{Address, H256, U256, types::FrameMode};
 use ethrex_soundness_hegota::*;
 
 const SENDER: Address = Address::repeat_byte(0x5E);
-/// The account a frame approves payment for, the frame's resolved target.
+/// The account a frame approves payment for, the frame's target.
 const SPONSOR: Address = Address::repeat_byte(0x5B);
 /// An account whose code approves payment unconditionally.
 const OTHER: Address = Address::repeat_byte(0x0E);
@@ -91,7 +91,7 @@ fn approve_halts_in_a_static_context_outside_verify_frames() {
     );
 
     // The same from a static call into another account, whose APPROVE does not run
-    // at the frame's resolved target and would only revert: it halts too.
+    // at the frame's target and would only revert: it halts too.
     let mut db = state(&[
         (SENDER, Seed::with_code(approve_code(2))),
         (
@@ -157,7 +157,7 @@ fn approve_halts_in_a_static_context_outside_verify_frames() {
     assert_eq!(report.payer_address, Some(SENDER));
 
     // A VERIFY frame is static and may approve, also from a static call to its
-    // resolved target.
+    // target.
     let tx = frame_tx(
         SENDER,
         vec![

@@ -1760,7 +1760,7 @@ mod frame_value_transfer_tests {
     use ethrex_levm::vm::{Substate, frame_value_exceeds_balance};
 
     #[test]
-    fn frame_value_transfers_from_sender_to_resolved_target_on_success() {
+    fn frame_value_transfers_from_sender_to_target_on_success() {
         // A sufficiently funded sender must not revert — the transfer proceeds.
         let sender_balance = U256::from(10u64).saturating_mul(U256::exp10(18)); // 10 ETH
         let value = U256::from(1u64).saturating_mul(U256::exp10(17)); // 0.1 ETH
@@ -1837,7 +1837,7 @@ mod frame_value_transfer_tests {
 
 mod frame_tx_7702_delegation_tests {
     //! EIP-8141 §Execution step 1 (lines 348-351) requires that at frame entry,
-    //! if `resolved_target` has an EIP-7702 delegation indicator the frame
+    //! if `frame.target` has an EIP-7702 delegation indicator the frame
     //! executes according to EIP-7702's delegated-code semantics — i.e. the
     //! delegatee's code runs while ADDRESS/storage stay tied to the delegator.
     //! Default code runs ONLY when the target has neither code nor a delegation.
