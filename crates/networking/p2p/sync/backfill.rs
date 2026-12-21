@@ -404,22 +404,59 @@ async fn reconcile_history_bounds_when(
 /// past EIP-7975's 10 MiB soft response limit and comes back truncated — paying a
 /// large request to receive a handful of blocks. This is sized to stay under that
 /// limit for recent mainnet blocks.
-const BACKFILL_BATCH_SIZE: u64 = 64;
+/// Maximum blocks requested per individual peer RPC inside a backfill wave.
+///
+/// Sized at 24 blocks so even 60-Mgas Osaka receipt responses stay under EIP-7975's
+/// 10 MiB soft response cap instead of coming back truncated.
+const BACKFILL_CHUNK_SIZE: u64 = 24;
 #[allow(clippy::as_conversions)]
 const _: () = assert!(
-    BACKFILL_BATCH_SIZE <= MAX_BLOCK_BODIES_TO_REQUEST as u64,
-    "batch must not exceed the eth GetBlockBodies limit"
+    BACKFILL_CHUNK_SIZE <= MAX_BLOCK_BODIES_TO_REQUEST as u64,
+    "chunk must not exceed the eth GetBlockBodies limit"
 );
-/// Pause between successful batches so backfill yields peers/bandwidth to
-/// head-following sync rather than saturating them.
-const BACKFILL_BATCH_INTERVAL: Duration = Duration::from_millis(500);
-/// Consecutive non-advancing steps before backfill reports itself stalled. At
-/// `BACKFILL_IDLE_INTERVAL` per step this is a couple of minutes of no progress,
-/// long enough not to fire on a transient peer gap.
+/// Default number of disjoint chunks fetched concurrently per backfill wave.
+const DEFAULT_BACKFILL_CONCURRENCY: usize = 8;
+/// Hard ceiling on concurrent backfill chunk fetches so head-following sync always
+/// keeps plenty of free peer slots.
+const MAX_BACKFILL_CONCURRENCY: usize = 24;
+/// Default pause between successful waves so backfill yields gently to head sync.
+const DEFAULT_BACKFILL_BATCH_INTERVAL_MS: u64 = 50;
+/// Consecutive non-advancing steps before backfill reports itself stalled.
 const BACKFILL_STALL_STEPS: u32 = 12;
-/// Backoff when a batch makes no progress (no peers, incomplete response) or
+/// Backoff when a wave makes no progress (no peers, incomplete response) or
 /// while initial sync is still running.
-const BACKFILL_IDLE_INTERVAL: Duration = Duration::from_secs(10);
+const BACKFILL_IDLE_INTERVAL: Duration = Duration::from_secs(3);
+
+fn backfill_concurrency() -> usize {
+    std::env::var("ETHREX_BACKFILL_CONCURRENCY")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .map(|n| n.clamp(1, MAX_BACKFILL_CONCURRENCY))
+        .unwrap_or(DEFAULT_BACKFILL_CONCURRENCY)
+}
+
+fn backfill_batch_interval() -> Duration {
+    let ms = std::env::var("ETHREX_BACKFILL_INTERVAL_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(DEFAULT_BACKFILL_BATCH_INTERVAL_MS);
+    Duration::from_millis(ms.min(5_000))
+}
+
+/// Collects the longest strictly contiguous top-down prefix across ordered chunk
+/// results, stopping immediately at the first incomplete chunk so a backfill
+/// commit can never advance `earliest_block_number` past a hole.
+fn collect_contiguous_prefix<T>(chunks: Vec<(usize, Vec<T>)>) -> Vec<T> {
+    let mut out = Vec::new();
+    for (expected_len, items) in chunks {
+        let got = items.len();
+        out.extend(items);
+        if got < expected_len {
+            break;
+        }
+    }
+    out
+}
 
 /// Configuration for the historical-chain backfill task.
 #[derive(Debug, Clone)]
@@ -523,7 +560,7 @@ pub async fn run_history_backfill(
                 }
                 idle_steps = 0;
                 diagnostics.write().await.backfill_stalled = false;
-                BACKFILL_BATCH_INTERVAL
+                backfill_batch_interval()
             }
             // Nothing left to fill, ever: stop instead of waking every 10s to
             // re-check a frontier and floor that cannot change.
@@ -649,68 +686,85 @@ async fn backfill_step(
     } else {
         frontier - 1
     };
-    let batch_lo = batch_hi.saturating_sub(BACKFILL_BATCH_SIZE - 1).max(floor);
+    let concurrency = backfill_concurrency();
+    let wave_blocks = BACKFILL_CHUNK_SIZE.saturating_mul(concurrency as u64);
+    let batch_lo = batch_hi.saturating_sub(wave_blocks - 1).max(floor);
     debug_assert!(batch_lo <= batch_hi, "batch range must be non-empty");
-    let mut headers: Vec<BlockHeader> = Vec::with_capacity((batch_hi - batch_lo + 1) as usize);
-    for number in (batch_lo..=batch_hi).rev() {
-        let header = store
-            .get_block_header(number)?
-            .ok_or(SyncError::CorruptDB)?;
-        headers.push(header);
-    }
 
-    // Bodies and receipts are each validated against the headers inside the peer
-    // request (block-body validation; receipts-root recomputed from logs, which
-    // reconstructs the bloom omitted from eth/69 onward).
-    //
-    // Receipts are requested first because they are the likelier of the two to come
-    // back short or not at all (they are far larger on the wire and fewer peers
-    // retain them), and whatever the other request returned would be discarded and
-    // re-fetched next round. Only a block whose receipts a peer splits across responses
-    // needs its body before them, and the receipts request gets that body by itself: its
-    // partial lists are checked against the block's transactions, as EIP-7975 asks.
-    let receipts_opt = tokio::select! {
-        biased;
-        _ = cancel_token.cancelled() => return Ok(BackfillProgress::Waiting),
-        res = peers.request_receipts(&headers) => res?,
-    };
-    let Some(receipts) = receipts_opt else {
-        return Ok(BackfillProgress::Waiting);
-    };
-    let bodies_opt = tokio::select! {
-        biased;
-        _ = cancel_token.cancelled() => return Ok(BackfillProgress::Waiting),
-        res = peers.request_block_bodies(&headers) => res?,
-    };
-    let Some(bodies) = bodies_opt else {
-        return Ok(BackfillProgress::Waiting);
-    };
-
-    // Only take blocks that have BOTH a body and receipts; because both responses
-    // are prefixes of the top-down header list, their common prefix is contiguous
-    // from the frontier downward.
-    let filled = bodies.len().min(receipts.len());
-    if filled == 0 {
-        return Ok(BackfillProgress::Waiting);
+    // Partition `[batch_lo..=batch_hi]` top-down into disjoint chunks of at most
+    // `BACKFILL_CHUNK_SIZE` headers and fetch receipts + bodies concurrently across peers.
+    let mut header_chunks: Vec<Vec<BlockHeader>> = Vec::with_capacity(concurrency);
+    let mut cur_hi = batch_hi;
+    while cur_hi >= batch_lo {
+        let chunk_lo = cur_hi.saturating_sub(BACKFILL_CHUNK_SIZE - 1).max(batch_lo);
+        let mut chunk = Vec::with_capacity((cur_hi - chunk_lo + 1) as usize);
+        for number in (chunk_lo..=cur_hi).rev() {
+            let header = store
+                .get_block_header(number)?
+                .ok_or(SyncError::CorruptDB)?;
+            chunk.push(header);
+        }
+        header_chunks.push(chunk);
+        if chunk_lo == 0 || chunk_lo == batch_lo {
+            break;
+        }
+        cur_hi = chunk_lo - 1;
     }
 
     let head = plan.head;
     let horizon = config.tx_index_horizon;
-    let blocks: Vec<BackfilledBlock> = headers
-        .into_iter()
-        .zip(bodies)
-        .zip(receipts)
-        .take(filled)
-        .map(|((header, body), block_receipts)| {
-            let index_transactions = horizon == 0 || head.saturating_sub(header.number) < horizon;
-            BackfilledBlock {
-                header,
-                body,
-                receipts: block_receipts,
-                index_transactions,
-            }
-        })
-        .collect();
+    let futs = header_chunks.into_iter().map(|chunk_headers| {
+        let mut peers_r = peers.clone();
+        let mut peers_b = peers.clone();
+        async move {
+            let expected_len = chunk_headers.len();
+            let (receipts_res, bodies_res) = tokio::join!(
+                peers_r.request_receipts(&chunk_headers),
+                peers_b.request_block_bodies(&chunk_headers),
+            );
+            let receipts = match receipts_res {
+                Ok(Some(r)) => r,
+                _ => return (expected_len, Vec::new()),
+            };
+            let bodies = match bodies_res {
+                Ok(Some(b)) => b,
+                _ => return (expected_len, Vec::new()),
+            };
+            let filled = bodies.len().min(receipts.len());
+            let items: Vec<BackfilledBlock> = chunk_headers
+                .into_iter()
+                .zip(bodies)
+                .zip(receipts)
+                .take(filled)
+                .map(|((header, body), block_receipts)| {
+                    let index_transactions =
+                        horizon == 0 || head.saturating_sub(header.number) < horizon;
+                    BackfilledBlock {
+                        header,
+                        body,
+                        receipts: block_receipts,
+                        index_transactions,
+                    }
+                })
+                .collect();
+            (expected_len, items)
+        }
+    });
+
+    let wave_results = tokio::select! {
+        biased;
+        _ = cancel_token.cancelled() => return Ok(BackfillProgress::Waiting),
+        res = futures::future::join_all(futs) => res,
+    };
+
+    // Only commit the strictly contiguous top-down prefix starting from `batch_hi`;
+    // any chunk after the first partial/empty chunk is discarded so no hole can ever
+    // be persisted beneath `new_earliest`.
+    let blocks = collect_contiguous_prefix(wave_results);
+    let filled = blocks.len();
+    if filled == 0 {
+        return Ok(BackfillProgress::Waiting);
+    }
 
     if cancel_token.is_cancelled() {
         return Ok(BackfillProgress::Waiting);
@@ -1286,5 +1340,25 @@ mod tests {
                 .unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn collect_contiguous_prefix_stops_at_first_incomplete_chunk_with_zero_holes() {
+        // All chunks full -> entire contiguous wave committed.
+        let full = collect_contiguous_prefix(vec![(3, vec![10, 9, 8]), (3, vec![7, 6, 5])]);
+        assert_eq!(full, vec![10, 9, 8, 7, 6, 5]);
+
+        // Second chunk partial -> stops immediately after partial prefix; third chunk discarded.
+        let partial = collect_contiguous_prefix(vec![
+            (3, vec![10, 9, 8]),
+            (3, vec![7, 6]),
+            (3, vec![4, 3, 2]),
+        ]);
+        assert_eq!(partial, vec![10, 9, 8, 7, 6]);
+
+        // First chunk empty -> zero progress rather than creating a hole.
+        let hole_at_head =
+            collect_contiguous_prefix(vec![(3, Vec::<u64>::new()), (3, vec![7, 6, 5])]);
+        assert!(hole_at_head.is_empty());
     }
 }
