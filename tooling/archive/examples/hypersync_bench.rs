@@ -16,7 +16,7 @@ use std::{
 
 use bytes::Bytes;
 use ethrex_archive::{
-    RocksDbArchiveStore,
+    ArchiveMode, RocksDbArchiveStore,
     hypersync::{
         ShardPromotionState,
         columnar::{
@@ -43,52 +43,55 @@ use ethrex_archive::{
 use ethrex_blockchain::{Blockchain, BlockchainOptions, BlockchainType};
 use ethrex_common::{
     Address, H256, U256,
-    constants::EMPTY_KECCACK_HASH,
+    constants::{DEFAULT_OMMERS_HASH, EMPTY_KECCAK_HASH},
     types::{
-        AccountState, Block, BlockBody, BlockHeader, ChainConfig, Genesis, GenesisAccount,
-        LegacyTransaction, Transaction, TxKind, calculate_base_fee_per_gas,
+        AccountState, Block, BlockBody, BlockHeader, ELASTICITY_MULTIPLIER, Genesis,
+        GenesisAccount, LegacyTransaction, Transaction, TxKind, calculate_base_fee_per_gas,
+        compute_receipts_root_and_logs_bloom, compute_transactions_root,
     },
     utils::keccak,
 };
-use ethrex_crypto::NativeCrypto;
-use ethrex_rlp::encode::RLPEncode;
-use ethrex_storage::{EngineType, Store, StoreConfig, error::StoreError};
+use ethrex_crypto::{Crypto, NativeCrypto};
+use ethrex_rlp::encode::{PayloadRLPEncode, RLPEncode};
+use ethrex_storage::{
+    EngineType, HistoricalStateView, IntermediateStateRoots, Store, StoreConfig, error::StoreError,
+};
 use ethrex_trie::EMPTY_TRIE_HASH;
 use ethrex_vm::Evm;
 use rayon::prelude::*;
 use secp256k1::{Message, SECP256K1, SecretKey};
 use tempfile::TempDir;
 
-const SENDER_SK: [u8; 32] = [0x42; 32];
+fn key_for(seed: u8) -> SecretKey {
+    SecretKey::from_byte_array(&[seed.max(1); 32]).expect("valid secret key")
+}
 
-fn sender_address() -> Address {
-    let sk = SecretKey::from_slice(&SENDER_SK).expect("valid sk");
+fn sender_address(sk: &SecretKey) -> Address {
     let pk = sk.public_key(SECP256K1);
     let uncompressed = pk.serialize_uncompressed();
     let hash = keccak(&uncompressed[1..]);
     Address::from_slice(&hash.as_bytes()[12..])
 }
 
-fn sign_legacy_tx(nonce: u64, to: Address, value: U256, data: Bytes) -> Transaction {
+fn sign_legacy_tx(nonce: u64, to: Address, value: U256, data: Bytes, seed: u8) -> Transaction {
+    let key = key_for(seed);
     let mut tx = LegacyTransaction {
-        gas: 100_000,
-        gas_price: U256::from(10_000_000_000u64),
         nonce,
+        gas_price: U256::from(20_000_000_000u64),
+        gas: 100_000,
         to: TxKind::Call(to),
         value,
         data,
         ..Default::default()
     };
-    let sk = SecretKey::from_slice(&SENDER_SK).expect("valid sk");
-    let payload = tx.encode_payload_to_vec();
-    let hash = keccak(&payload);
-    let msg = Message::from_digest_slice(hash.as_bytes()).expect("digest");
-    let (rec_id, sig) = SECP256K1
-        .sign_ecdsa_recoverable(&msg, &sk)
+    let hash = keccak(&tx.encode_payload_to_vec());
+    let msg = Message::from_digest(hash.0);
+    let (recovery_id, sig) = SECP256K1
+        .sign_ecdsa_recoverable(&msg, &key)
         .serialize_compact();
+    tx.v = U256::from(27u8 + u8::try_from(i32::from(recovery_id)).expect("rec id"));
     tx.r = U256::from_big_endian(&sig[..32]);
-    tx.s = U256::from_big_endian(&sig[32..64]);
-    tx.v = U256::from(rec_id.to_i32() as u64 + 27);
+    tx.s = U256::from_big_endian(&sig[32..]);
     Transaction::LegacyTransaction(tx)
 }
 
@@ -98,54 +101,58 @@ fn build_executed_block(
     txs: Vec<Transaction>,
     coinbase: Address,
 ) -> Block {
-    let number = parent.number + 1;
-    let base_fee = calculate_base_fee_per_gas(
+    let base_fee_per_gas = calculate_base_fee_per_gas(
         parent.gas_limit,
         parent.gas_limit,
         parent.gas_used,
         parent.base_fee_per_gas.unwrap_or(1_000_000_000),
+        ELASTICITY_MULTIPLIER,
     );
     let header = BlockHeader {
         parent_hash: parent.hash(),
+        ommers_hash: *DEFAULT_OMMERS_HASH,
         coinbase,
-        number,
+        difficulty: U256::zero(),
+        number: parent.number + 1,
         gas_limit: parent.gas_limit,
         timestamp: parent.timestamp + 12,
-        base_fee_per_gas: base_fee,
-        excess_blob_gas: Some(0),
+        base_fee_per_gas,
+        withdrawals_root: Some(EMPTY_TRIE_HASH),
         blob_gas_used: Some(0),
+        excess_blob_gas: Some(0),
         parent_beacon_block_root: Some(H256::zero()),
+        transactions_root: compute_transactions_root(&txs, &NativeCrypto),
         ..Default::default()
     };
-    let mut block = Block {
-        header,
-        body: BlockBody {
-            transactions: txs,
-            ..Default::default()
-        },
+    let body = BlockBody {
+        transactions: txs,
+        ommers: Vec::new(),
+        withdrawals: Some(Vec::new()),
     };
-    let mut vm_db =
-        ethrex_blockchain::vm::StoreVmDatabase::new(store.clone(), parent.clone()).expect("vm db");
-    let mut evm = Evm::new_for_l1(vm_db.clone(), &NativeCrypto);
-    let result = evm.execute_block(&block).expect("execute_block");
+    let mut block = Block::new(header, body);
+    let crypto: Arc<dyn Crypto> = Arc::new(NativeCrypto);
+    let vm_db =
+        ethrex_blockchain::vm::StoreVmDatabase::new_read_only(store.clone(), parent.clone())
+            .expect("open vm db");
+    let mut evm = Evm::new_for_l1(vm_db, crypto);
+    let (exec, _) = evm.execute_block(&block).expect("execute block");
     let account_updates = evm.get_state_transitions().expect("state transitions");
-    let receipts_root = ethrex_common::types::compute_receipts_root(&result.receipts);
-    let txs_root = ethrex_common::types::compute_transactions_root(&block.body.transactions);
-    let gas_used = result
-        .receipts
-        .last()
-        .map(|r| r.cumulative_gas_used)
-        .unwrap_or(0);
-    let state_root = store
-        .apply_account_updates_from_trie_batch(parent.state_root, &account_updates)
-        .expect("state_root")
-        .expect("some state_root")
-        .state_root;
-    block.header.state_root = state_root;
+    let (receipts_root, logs_bloom) =
+        compute_receipts_root_and_logs_bloom(&exec.receipts, &NativeCrypto);
     block.header.receipts_root = receipts_root;
-    block.header.transactions_root = txs_root;
-    block.header.gas_used = gas_used;
-    let _ = &mut vm_db;
+    block.header.logs_bloom = logs_bloom;
+    block.header.gas_used = exec.receipts.last().map_or(0, |r| r.cumulative_gas_used);
+    let mut root_calc = IntermediateStateRoots::new_for_parent_hash(
+        store,
+        parent.number,
+        parent.hash(),
+        parent.state_root,
+    )
+    .expect("root calc")
+    .expect("parent state");
+    block.header.state_root = root_calc
+        .apply(&account_updates)
+        .expect("compute state_root");
     block
 }
 
@@ -154,17 +161,13 @@ struct ByzantineTamperProvider {
 }
 
 impl WitnessProvider for ByzantineTamperProvider {
-    fn provider_id(&self) -> &str {
-        "byzantine-primary"
-    }
-
     fn fetch_witness(
         &self,
         req: &HistoricalWitnessRequest,
     ) -> Result<HistoricalWitnessResponse, StoreError> {
         let mut resp = self.honest.fetch_witness(req)?;
         if let Some(first) = resp.account_proof.first_mut()
-            && let Some(b) = first.first_mut()
+            && let Some(b) = first.last_mut()
         {
             *b ^= 0xff;
         }
@@ -177,56 +180,46 @@ async fn bench_pillar1_witnesses() {
         "=== PILLAR 1: Instant Virtual Archive (Verified Witness + Cache + Byzantine Failover) ==="
     );
     let tmp = TempDir::new().expect("tempdir");
-    let sender = sender_address();
-    let contract = Address::from_low_u64_be(0xc0de);
+    let sender = sender_address(&key_for(1));
+    let contract = Address::from_low_u64_be(0x2002);
     let coinbase = Address::from_low_u64_be(0xface);
-    // SSTORE slot0 = calldataload(0)
-    let bytecode = Bytes::from_static(&[0x60, 0x00, 0x35, 0x60, 0x00, 0x55, 0x00]);
-    let slot0 = H256::zero();
+    let slot0 = H256::from_low_u64_be(1);
+    let bytecode = Bytes::from_static(&[0x60, 0x00, 0x35, 0x60, 0x01, 0x55, 0x00]);
 
-    let mut alloc = BTreeMap::new();
-    alloc.insert(
+    let mut genesis: Genesis =
+        serde_json::from_str(include_str!("../../../fixtures/genesis/l1.json"))
+            .expect("parse genesis");
+    genesis.config.prague_time = None;
+    genesis.config.osaka_time = None;
+    genesis.alloc.insert(
         sender,
         GenesisAccount {
             balance: U256::from(10u128.pow(21)),
-            ..Default::default()
+            nonce: 0,
+            code: Bytes::new(),
+            storage: BTreeMap::new(),
         },
     );
-    alloc.insert(
+    let mut init_storage = BTreeMap::new();
+    init_storage.insert(U256::from(1u64), U256::from(111u64));
+    genesis.alloc.insert(
         contract,
         GenesisAccount {
-            balance: U256::zero(),
+            balance: U256::from(500u64),
+            nonce: 1,
             code: bytecode.clone(),
-            ..Default::default()
+            storage: init_storage,
         },
     );
-    let genesis = Genesis {
-        config: ChainConfig {
-            chain_id: 1,
-            homestead_block: Some(0),
-            tangerine_whistle_block: Some(0),
-            spurious_dragon_block: Some(0),
-            byzantium_block: Some(0),
-            constantinople_block: Some(0),
-            petersburg_block: Some(0),
-            istanbul_block: Some(0),
-            berlin_block: Some(0),
-            london_block: Some(0),
-            merge_netsplit_block: Some(0),
-            shanghai_time: Some(0),
-            cancun_time: Some(0),
-            terminal_total_difficulty: Some(0),
-            terminal_total_difficulty_passed: true,
-            ..Default::default()
-        },
-        gas_limit: 30_000_000,
-        alloc,
-        ..Default::default()
-    };
 
     let archive = Arc::new(
-        RocksDbArchiveStore::open_sparse(&tmp.path().join("archive"), 4096)
-            .expect("open sparse archive"),
+        RocksDbArchiveStore::open_with_options(
+            tmp.path().join("archive"),
+            ArchiveMode::Sparse,
+            64 * 1024 * 1024,
+            Some(2),
+        )
+        .expect("open sparse archive"),
     );
     let mut store = Store::new_with_config(
         &tmp.path().join("db"),
@@ -255,6 +248,7 @@ async fn bench_pillar1_witnesses() {
             contract,
             U256::from(1u64),
             Bytes::copy_from_slice(&calldata),
+            1,
         );
         let block = build_executed_block(&store, &parent, vec![tx], coinbase);
         let hdr = block.header.clone();
@@ -289,20 +283,22 @@ async fn bench_pillar1_witnesses() {
     };
     let witness = honest.fetch_witness(&req).expect("fetch");
 
-    // Pure client-side cryptographic verification latency (MPT account + storage + Keccak(code))
     let iters = 5_000u32;
     let t0 = Instant::now();
     for _ in 0..iters {
-        let verified = verify_historical_witness(&req, &witness).expect("verify");
+        let verified =
+            verify_historical_witness(root, contract, &[slot0], &witness).expect("verify");
         assert_eq!(
-            verified.storage_values.get(&slot0),
-            Some(&U256::from(1000 + blk * 77))
+            verified
+                .storage_slots
+                .iter()
+                .find(|(k, _)| *k == slot0)
+                .and_then(|(_, v)| *v),
+            Some(U256::from(1000 + blk * 77))
         );
     }
-    let dt_verify = t0.elapsed();
-    let us_per_verify = dt_verify.as_secs_f64() * 1e6 / f64::from(iters);
+    let us_per_verify = t0.elapsed().as_secs_f64() * 1e6 / f64::from(iters);
 
-    // Byzantine failover latency (tampered primary rejected -> honest secondary verified)
     let byzantine: Arc<dyn WitnessProvider> = Arc::new(ByzantineTamperProvider {
         honest: honest.clone(),
     });
@@ -314,13 +310,15 @@ async fn bench_pillar1_witnesses() {
     for _ in 0..failover_iters {
         let v = failover.fetch_verified(&req).expect("failover verified");
         assert_eq!(
-            v.storage_values.get(&slot0),
-            Some(&U256::from(1000 + blk * 77))
+            v.storage_slots
+                .iter()
+                .find(|(k, _)| *k == slot0)
+                .and_then(|(_, val)| *val),
+            Some(U256::from(1000 + blk * 77))
         );
     }
     let us_per_failover = t1.elapsed().as_secs_f64() * 1e6 / f64::from(failover_iters);
 
-    // Warm VerifiedWitnessCache hit latency
     let remote_view = RemoteVerifiedHistoricalStateView::new(blk, root, failover, cache);
     let _ = remote_view.storage_at(contract, slot0).expect("warm");
     let cache_iters = 200_000u32;
@@ -355,11 +353,10 @@ fn synthetic_shard_key(shard: u8, id: u32) -> H256 {
     let mut raw = [0u8; 32];
     raw[0..4].copy_from_slice(&id.to_be_bytes());
     raw[4] = shard;
-    let mut h = keccak(&raw);
+    let h = keccak(&raw);
     let mut b = h.to_fixed_bytes();
     b[0] = (shard << 4) | (b[0] & 0x0f);
-    h = H256::from(b);
-    h
+    H256::from(b)
 }
 
 fn build_16_shard_synthetic_history(
@@ -379,7 +376,6 @@ fn build_16_shard_synthetic_history(
     let mut slot_changes: Vec<BTreeMap<H256, BTreeMap<H256, Vec<(u64, Option<Vec<u8>>)>>>> =
         (0..16).map(|_| BTreeMap::new()).collect();
 
-    // Initialize genesis (block 0) across all 16 shards.
     let mut shard_keys: Vec<Vec<H256>> = Vec::with_capacity(16);
     for shard in 0..16u8 {
         let mut keys = Vec::with_capacity(accts_per_shard);
@@ -399,7 +395,7 @@ fn build_16_shard_synthetic_history(
                 nonce: 1,
                 balance: U256::from(1_000_000u64 + i as u64),
                 storage_root: sroot,
-                code_hash: *EMPTY_KECCACK_HASH,
+                code_hash: *EMPTY_KECCAK_HASH,
             };
             shard_accounts_state[usize::from(shard)].insert(k, acct);
         }
@@ -409,7 +405,6 @@ fn build_16_shard_synthetic_history(
     let mut expected_roots = BTreeMap::new();
     let mut summaries = BTreeMap::new();
 
-    // Block 0 commitment
     let compute_block_summary = |states: &[BTreeMap<H256, AccountState>]| {
         let mut children: [HistoricalSubtree; 16] =
             std::array::from_fn(|_| HistoricalSubtree::Empty);
@@ -436,7 +431,6 @@ fn build_16_shard_synthetic_history(
     expected_roots.insert(0, r0);
     summaries.insert(0, s0);
 
-    // Mutate 4 accounts + 1 storage slot per shard per block.
     for blk in 1..=blocks {
         for shard in 0..16usize {
             for j in 0..4usize {
@@ -510,7 +504,7 @@ fn build_16_shard_synthetic_history(
 
 fn bench_pillar2_temporal_sweep() {
     println!("\n=== PILLAR 2: 16-Shard Bottom-Up Temporal Merkle Sweep (Parallel Scaling) ===");
-    let accts_per_shard = 64usize; // 1,024 accounts total across 16 shards
+    let accts_per_shard = 64usize;
     let blocks = 128u64;
     let t_gen = Instant::now();
     let (histories, expected_roots, summaries) =
@@ -558,14 +552,18 @@ fn bench_pillar2_temporal_sweep() {
         );
     }
 
-    // Atomic ShardPromotionState persistence latency
     let tmp = TempDir::new().expect("tmp");
-    let mut state = ShardPromotionState::new(blocks, expected_roots[&blocks]);
+    let mut state = ShardPromotionState::new(
+        blocks,
+        H256::from_low_u64_be(blocks),
+        expected_roots[&blocks],
+    );
     let t_prom = Instant::now();
     for s in 0..16u8 {
         state
-            .promote_shard_atomic(tmp.path(), s, H256::from_low_u64_be(u64::from(s) + 1))
+            .promote_shard(s, H256::from_low_u64_be(u64::from(s) + 1))
             .expect("promote");
+        state.save_atomic(tmp.path()).expect("save atomic");
     }
     let prom_ms = t_prom.elapsed().as_secs_f64() * 1e3;
     let reloaded = ShardPromotionState::load_if_present(tmp.path())
@@ -582,7 +580,7 @@ fn bench_pillar2_temporal_sweep() {
 fn bench_pillar3a_columnar() {
     println!("\n=== PILLAR 3A: ETHXCOL1 Columnar Wire Codec (None vs Snappy vs Layout-2 KV) ===");
     let num_accts = 25_000usize;
-    let diffs_per_acct = 10u64; // 250,000 reverse-diff entries
+    let diffs_per_acct = 10u64;
     let mut accounts = Vec::with_capacity(num_accts);
     for i in 0..num_accts {
         let k = synthetic_shard_key(0, i as u32);
@@ -590,7 +588,7 @@ fn bench_pillar3a_columnar() {
             nonce: diffs_per_acct + 1,
             balance: U256::from(10u64.pow(15) + i as u64 * 1000),
             storage_root: EMPTY_TRIE_HASH,
-            code_hash: *EMPTY_KECCACK_HASH,
+            code_hash: *EMPTY_KECCAK_HASH,
         }
         .encode_to_vec();
         let mut changes = Vec::with_capacity(diffs_per_acct as usize);
@@ -600,7 +598,7 @@ fn bench_pillar3a_columnar() {
                 nonce: d + 1,
                 balance: U256::from(10u64.pow(15) + i as u64 * 1000 - (diffs_per_acct - d) * 10),
                 storage_root: EMPTY_TRIE_HASH,
-                code_hash: *EMPTY_KECCACK_HASH,
+                code_hash: *EMPTY_KECCAK_HASH,
             }
             .encode_to_vec();
             changes.push((blk, Some(pre)));
@@ -619,7 +617,6 @@ fn bench_pillar3a_columnar() {
         storages: BTreeMap::new(),
     };
 
-    // Baseline Layout-2 KV bytes
     let t_kv = Instant::now();
     let (acct_kv, _) = emit_sorted_archive_kv_entries(&history).expect("emit kv");
     let kv_ms = t_kv.elapsed().as_secs_f64() * 1e3;
@@ -649,7 +646,6 @@ fn bench_pillar3a_columnar() {
         assert_eq!(decoded.accounts.len(), num_accts);
         assert_eq!(dec_stats.diff_entries, stats.diff_entries);
 
-        // Verify 1-bit tamper rejection
         let mut bad = wire.clone();
         let mid = bad.len() / 2;
         bad[mid] ^= 0x01;
@@ -689,13 +685,12 @@ fn bench_pillar3b_tx_locator(real_dir: Option<&Path>) {
             m.total_bytes_on_disk as f64 / m.total_transactions.max(1) as f64,
             open_ms
         );
-        // Probe 10,000 random hashes for cold/warm candidate lookup latency
         let probes = 10_000u32;
         let t_q = Instant::now();
         let mut hits = 0usize;
         for i in 0..probes {
             let h = keccak(&i.to_be_bytes());
-            hits += loc.locate_candidates(h).expect("locate").len();
+            hits += loc.lookup_candidates(h).expect("locate").len();
         }
         let us_per_q = t_q.elapsed().as_secs_f64() * 1e6 / f64::from(probes);
         println!(
@@ -704,7 +699,6 @@ fn bench_pillar3b_tx_locator(real_dir: Option<&Path>) {
         );
     }
 
-    // Synthetic 1,000,000 tx benchmark (scale test -> exact projection to 2.8B Mainnet txs)
     let tmp = TempDir::new().expect("tmp");
     let n_txs = 1_000_000u64;
     let mut hashes = Vec::with_capacity(n_txs as usize);
@@ -770,7 +764,6 @@ fn bench_pillar4_scheduler_and_mirrors() {
         max_total_inflight: 4,
         per_class_limit: [4, 4, 4, 4, 2],
     });
-    // Saturate global pool with 4 background tasks
     for s in 0..4u8 {
         sched.enqueue(
             QosClass::BackgroundHistoryShards,
@@ -783,7 +776,6 @@ fn bench_pillar4_scheduler_and_mirrors() {
         );
         let _ = sched.pop_next().expect("fill bg");
     }
-    // Enqueue 10,000 more background tasks
     for i in 0..10_000u64 {
         sched.enqueue(
             QosClass::BackgroundHistoryShards,
@@ -795,7 +787,6 @@ fn bench_pillar4_scheduler_and_mirrors() {
             },
         );
     }
-    // Verify LiveConsensus ALWAYS preempts immediately even at 100% background saturation
     let ops = 50_000u64;
     let t0 = Instant::now();
     for i in 0..ops {
