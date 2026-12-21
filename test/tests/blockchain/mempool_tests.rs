@@ -3812,28 +3812,30 @@ fn frame_tx_eviction_drops_the_nearest_expiry_first() {
 #[test]
 fn frame_tx_eviction_falls_back_to_the_lowest_priority_fee() {
     // With no deadlines to compare, the spec order sacrifices the lowest
-    // effective priority fee rather than the oldest arrival.
+    // effective priority fee rather than the oldest arrival. Each budget covers
+    // the tip it declares, which is then the tip it pays.
+    let budget = 1 << 40;
     let mempool = Mempool::new(3);
     let richest = insert_frame_tx(
         &mempool,
         Address::from_low_u64_be(0xB1),
-        priced_frame_tx(Address::from_low_u64_be(0xB1), 0, 100, 90, None),
+        priced_frame_tx(Address::from_low_u64_be(0xB1), 0, budget, 90, None),
     );
     let cheapest = insert_frame_tx(
         &mempool,
         Address::from_low_u64_be(0xB2),
-        priced_frame_tx(Address::from_low_u64_be(0xB2), 0, 100, 1, None),
+        priced_frame_tx(Address::from_low_u64_be(0xB2), 0, budget, 1, None),
     );
     let middle = insert_frame_tx(
         &mempool,
         Address::from_low_u64_be(0xB3),
-        priced_frame_tx(Address::from_low_u64_be(0xB3), 0, 100, 50, None),
+        priced_frame_tx(Address::from_low_u64_be(0xB3), 0, budget, 50, None),
     );
 
     insert_frame_tx(
         &mempool,
         Address::from_low_u64_be(0xB4),
-        priced_frame_tx(Address::from_low_u64_be(0xB4), 0, 100, 70, None),
+        priced_frame_tx(Address::from_low_u64_be(0xB4), 0, budget, 70, None),
     );
 
     assert!(

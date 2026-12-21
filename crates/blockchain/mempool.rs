@@ -302,6 +302,10 @@ struct MempoolInner {
     /// The pending frame txs that depend on each storage slot their validation
     /// prefix read, the reverse of `frame_tx_dependencies`.
     storage_dependents: SeededHashMap<StorageDependency, Vec<H256>>,
+    /// The execution and blob base fees of the current head, at which eviction
+    /// ranks frame transactions by the priority fee their budget pays (EIP-8141
+    /// §Replacement and Eviction). Zero until a head is noted.
+    head_base_fees: (U256, U256),
 }
 
 /// Charges `peer` one announced hash against `MAX_ANNOUNCED_HASHES_PER_PEER`.
@@ -662,8 +666,9 @@ impl MempoolInner {
     }
 
     /// Evict the oldest regular (non-blob) transactions until the regular pool is
-    /// back under its cap. Only drains `txs_order`, so blob txs are never evicted
-    /// by regular-tx pressure.
+    /// back under its cap. Only drains `txs_order` and, for a frame transaction it
+    /// holds, the regular frame transactions, so blob txs are never evicted by
+    /// regular-tx pressure.
     fn remove_oldest_regular_transaction(&mut self) -> Result<(), StoreError> {
         while self.regular_tx_count() >= self.max_mempool_size {
             let Some(oldest_hash) = self.txs_order.pop_front() else {
@@ -677,7 +682,7 @@ impl MempoolInner {
                 .get(&oldest_hash)
                 .is_some_and(|tx| matches!(&**tx, Transaction::FrameTransaction(_)));
             let victim = if is_frame_tx {
-                self.worst_frame_tx().unwrap_or(oldest_hash)
+                self.worst_frame_tx(false).unwrap_or(oldest_hash)
             } else {
                 oldest_hash
             };
@@ -692,29 +697,41 @@ impl MempoolInner {
         Ok(())
     }
 
-    /// The frame transaction the EIP-8141 eviction order sacrifices first:
-    /// nearest expiry deadline, then lowest priority fee. Transactions with no
-    /// deadline sort last.
+    /// The frame transaction of one subpool, the blob subpool when
+    /// `blob_subpool` is set and the regular one otherwise, that the EIP-8141
+    /// eviction order sacrifices first: one whose `max_fee` does not cover the
+    /// head's base fees, then the nearest expiry deadline, then the lowest
+    /// effective priority fee, the tip per gas its budget pays at the head's base
+    /// fees. Transactions with no deadline sort after those with one. Only the
+    /// subpool under pressure is searched, so every eviction frees a place in it.
     ///
     /// The order's first tier, transactions already invalid against the current
-    /// head, is served by the revalidation after each block, which has the
-    /// head-state view this path lacks.
+    /// head, is otherwise served by the revalidation after each block, which has
+    /// the head-state view this path lacks.
     ///
-    /// Scans the pool, so it runs only when arrival order already picked a frame
+    /// Scans the pool, so it runs only when another order already picked a frame
     /// transaction for eviction.
-    fn worst_frame_tx(&self) -> Option<H256> {
+    fn worst_frame_tx(&self, blob_subpool: bool) -> Option<H256> {
+        let (base_fee, blob_base_fee) = self.head_base_fees;
         self.transaction_pool
             .iter()
+            .filter(|(hash, _)| self.blobs_bundle_pool.contains_key(*hash) == blob_subpool)
             .filter_map(|(hash, tx)| match &**tx {
-                Transaction::FrameTransaction(frame_tx) => Some((
-                    *hash,
-                    frame_tx.expiry_deadline().unwrap_or(u64::MAX),
-                    tx.max_priority_fee().unwrap_or_default(),
-                )),
+                Transaction::FrameTransaction(frame_tx) => {
+                    let tip = frame_tx
+                        .fee_budget(base_fee, blob_base_fee)
+                        .map(|budget| budget.gas_price.saturating_sub(base_fee));
+                    Some((
+                        *hash,
+                        tip.is_some(),
+                        frame_tx.expiry_deadline().unwrap_or(u64::MAX),
+                        tip.unwrap_or_default(),
+                    ))
+                }
                 _ => None,
             })
-            .min_by_key(|&(_, deadline, priority_fee)| (deadline, priority_fee))
-            .map(|(hash, _, _)| hash)
+            .min_by_key(|&(_, covers_base_fees, deadline, tip)| (covers_base_fees, deadline, tip))
+            .map(|(hash, ..)| hash)
     }
 
     /// Evict blob transactions until the blob sub-pool is back under its cap.
@@ -760,7 +777,16 @@ impl MempoolInner {
                     let offset = tx.nonce().saturating_sub(baseline);
                     (offset, Reverse(tx.max_fee_per_blob_gas()))
                 })
-                .map(|(hash, _)| hash);
+                .map(|(hash, tx)| {
+                    // A frame transaction, which has no blob fee of its own, makes way for
+                    // the one the EIP-8141 eviction order sacrifices first among the
+                    // blob-carrying frame transactions.
+                    if matches!(&**tx, Transaction::FrameTransaction(_)) {
+                        self.worst_frame_tx(true).unwrap_or(hash)
+                    } else {
+                        hash
+                    }
+                });
             match worst {
                 Some(hash) => self.remove_transaction_with_lock(&hash)?,
                 None => {
@@ -907,6 +933,17 @@ impl Mempool {
             inner.max_blob_mempool_size = max_blob_mempool_size;
         }
         self
+    }
+
+    /// Notes the execution and blob base fees of a new head, at which eviction ranks
+    /// frame transactions by the priority fee their budget pays.
+    pub fn set_head_base_fees(
+        &self,
+        base_fee_per_gas: U256,
+        blob_base_fee: U256,
+    ) -> Result<(), StoreError> {
+        self.write()?.head_base_fees = (base_fee_per_gas, blob_base_fee);
+        Ok(())
     }
 
     /// Create a mempool with blob sampling enabled and eager-provider mode on.
@@ -4808,6 +4845,199 @@ mod tests {
         .unwrap();
         assert!(!pool.contains_tx(hash0).unwrap());
         assert!(pool.contains_tx(hash_25_pct).unwrap());
+    }
+
+    /// A frame transaction of `sender` with `max_fee` and `max_priority_fee_per_gas`
+    /// as given, an expiry deadline when `deadline` is set, and `blobs` blobs.
+    fn frame_tx_of(
+        sender: Address,
+        max_fee: u64,
+        max_priority: u64,
+        deadline: Option<u64>,
+        blobs: usize,
+    ) -> Transaction {
+        use ethrex_common::types::{
+            APPROVE_EXECUTION_AND_PAYMENT, FRAME_TX_EXPIRY_VERIFIER, Frame, FrameMode,
+        };
+        let verify = |flags, target, data: Vec<u8>| Frame {
+            mode: FrameMode::Verify as u8,
+            flags,
+            target,
+            gas_limit: 10_000,
+            data: data.into(),
+            ..Default::default()
+        };
+        let mut frames: Vec<Frame> = deadline
+            .map(|deadline| {
+                verify(
+                    0,
+                    Some(FRAME_TX_EXPIRY_VERIFIER),
+                    deadline.to_be_bytes().to_vec(),
+                )
+            })
+            .into_iter()
+            .collect();
+        frames.push(verify(APPROVE_EXECUTION_AND_PAYMENT, None, Vec::new()));
+        Transaction::FrameTransaction(ethrex_common::types::FrameTransaction {
+            sender,
+            frames,
+            max_fee: U256::from(max_fee),
+            max_priority_fee_per_gas: U256::from(max_priority),
+            blob_versioned_hashes: vec![H256::repeat_byte(1); blobs],
+            ..Default::default()
+        })
+    }
+
+    /// Pools `tx` of `sender`, with an empty sidecar when it carries blobs.
+    fn pool_tx(pool: &Mempool, sender: Address, tx: Transaction) -> H256 {
+        let mtx = MempoolTransaction::new(tx, sender);
+        let hash = mtx.hash(&NativeCrypto);
+        if mtx.transaction().is_blob_carrying() {
+            pool.add_blob_transaction(hash, sender, mtx, BlobsBundle::default(), None, None)
+                .unwrap();
+        } else {
+            pool.add_transaction(hash, sender, mtx, None, None).unwrap();
+        }
+        hash
+    }
+
+    /// EIP-8141 §Replacement and Eviction under regular-pool pressure: the frame
+    /// transaction evicted to make room is a regular one, never one in the blob
+    /// subpool, however near its deadline, so every eviction frees a regular place.
+    #[test]
+    fn regular_pressure_evicts_only_a_regular_frame_transaction() {
+        let pool = Mempool::new(2);
+        let sender = Address::from_low_u64_be;
+        let blob_frame = pool_tx(
+            &pool,
+            sender(1),
+            frame_tx_of(sender(1), 1 << 40, 1, Some(1), 1),
+        );
+        let regular_frame = pool_tx(
+            &pool,
+            sender(2),
+            frame_tx_of(sender(2), 1 << 40, 1, None, 0),
+        );
+        let older = pool_tx(&pool, sender(3), eip1559(0, 1_000, 100));
+        let newer = pool_tx(&pool, sender(4), eip1559(0, 1_000, 100));
+
+        assert!(
+            pool.contains_tx(blob_frame).unwrap(),
+            "regular-pool pressure evicted a blob-carrying frame transaction"
+        );
+        assert!(!pool.contains_tx(regular_frame).unwrap());
+        assert!(pool.contains_tx(older).unwrap() && pool.contains_tx(newer).unwrap());
+    }
+
+    /// A frame transaction of `sender` with no blobs, declaring `tip_cap`, whose
+    /// `max_fee` covers `base_fee` and then `tip` on each unit of its own `max_gas`,
+    /// less `short` wei.
+    fn frame_tx_paying(
+        sender: Address,
+        base_fee: u64,
+        tip: u64,
+        tip_cap: u64,
+        deadline: Option<u64>,
+        short: u64,
+    ) -> Transaction {
+        let Transaction::FrameTransaction(mut tx) = frame_tx_of(sender, 0, tip_cap, deadline, 0)
+        else {
+            unreachable!("a frame transaction")
+        };
+        tx.max_fee = U256::from(tx.max_gas()) * U256::from(base_fee + tip) - U256::from(short);
+        Transaction::FrameTransaction(tx)
+    }
+
+    /// Among frame transactions with no deadline, the one whose budget pays the
+    /// lowest tip per gas at the head's base fees is evicted first, whatever the
+    /// tip cap it declares; one whose budget no longer covers the base fees goes
+    /// before any of them, even before one with a deadline.
+    #[test]
+    fn eviction_ranks_frame_transactions_by_the_tip_their_budget_pays() {
+        let base_fee = 1_000u64;
+        let sender = Address::from_low_u64_be;
+
+        let pool = Mempool::new(2);
+        pool.set_head_base_fees(U256::from(base_fee), U256::zero())
+            .unwrap();
+        // Declares a tip of 100 and pays it.
+        let paying = pool_tx(
+            &pool,
+            sender(1),
+            frame_tx_paying(sender(1), base_fee, 100, 100, None, 0),
+        );
+        // Declares a tip of 1,000, but its budget pays 50 at this base fee.
+        let capped = pool_tx(
+            &pool,
+            sender(2),
+            frame_tx_paying(sender(2), base_fee, 50, 1_000, None, 0),
+        );
+        pool_tx(&pool, sender(3), eip1559(0, 1_000, 100));
+        assert!(
+            !pool.contains_tx(capped).unwrap(),
+            "the frame transaction with the higher tip cap but the lower tip paid stayed"
+        );
+        assert!(pool.contains_tx(paying).unwrap());
+
+        let pool = Mempool::new(2);
+        pool.set_head_base_fees(U256::from(base_fee), U256::zero())
+            .unwrap();
+        let due = pool_tx(
+            &pool,
+            sender(1),
+            frame_tx_paying(sender(1), base_fee, 100, 100, Some(1), 0),
+        );
+        let short = pool_tx(
+            &pool,
+            sender(2),
+            frame_tx_paying(sender(2), base_fee, 0, 100, None, 1),
+        );
+        pool_tx(&pool, sender(3), eip1559(0, 1_000, 100));
+        assert!(
+            !pool.contains_tx(short).unwrap(),
+            "a budget short of the head's base fees was not evicted first"
+        );
+        assert!(pool.contains_tx(due).unwrap());
+    }
+
+    /// Under blob-pool pressure a blob-carrying frame transaction picked for
+    /// eviction makes way for the one the frame eviction order sacrifices first
+    /// in the blob subpool, the nearest deadline here.
+    #[test]
+    fn blob_pressure_applies_the_frame_eviction_order() {
+        let pool = Mempool::new(64).with_max_blob_mempool_size(3);
+        let sender = Address::from_low_u64_be;
+        // The blob order picks the sender's frame transaction, queued behind its
+        // EIP-4844 one.
+        let queued_sender = sender(1);
+        pool_tx(&pool, queued_sender, eip4844(0, 1_000, 100, 50));
+        let queued = pool_tx(
+            &pool,
+            queued_sender,
+            match frame_tx_of(queued_sender, 1 << 40, 1, Some(100), 1) {
+                Transaction::FrameTransaction(mut tx) => {
+                    tx.nonce = 1;
+                    Transaction::FrameTransaction(tx)
+                }
+                _ => unreachable!("a frame transaction"),
+            },
+        );
+        let due = pool_tx(
+            &pool,
+            sender(2),
+            frame_tx_of(sender(2), 1 << 40, 1, Some(50), 1),
+        );
+        let arriving = pool_tx(
+            &pool,
+            sender(3),
+            frame_tx_of(sender(3), 1 << 40, 1, None, 1),
+        );
+
+        assert!(
+            !pool.contains_tx(due).unwrap(),
+            "the blob-carrying frame transaction nearest its deadline stayed"
+        );
+        assert!(pool.contains_tx(queued).unwrap() && pool.contains_tx(arriving).unwrap());
     }
 
     /// A frame transaction with `max_fee` and `max_priority_fee_per_gas` as given,

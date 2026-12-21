@@ -11929,6 +11929,24 @@ impl Blockchain {
         block: &Block,
         expected_generation: Option<u64>,
     ) -> Result<(), StoreError> {
+        // Eviction ranks frame txs by the tip their budget pays at the head's base
+        // fees, including those of any that arrive before the next head.
+        let blob_base_fee = self
+            .storage
+            .get_chain_config()
+            .get_fork_blob_schedule(block.header.timestamp)
+            .map(|schedule| {
+                ethrex_common::types::calculate_base_fee_per_blob_gas(
+                    block.header.excess_blob_gas.unwrap_or_default(),
+                    schedule.base_fee_update_fraction,
+                )
+            })
+            .unwrap_or_default();
+        self.mempool.set_head_base_fees(
+            U256::from(block.header.base_fee_per_gas.unwrap_or_default()),
+            blob_base_fee,
+        )?;
+
         let pending = self.mempool.pending_frame_txs()?;
         // No-op when no frame tx is pending.
         if pending.is_empty() {

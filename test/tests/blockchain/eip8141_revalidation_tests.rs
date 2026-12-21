@@ -401,6 +401,68 @@ async fn revalidation_evicts_a_transaction_whose_budget_no_longer_fits_the_heads
     );
 }
 
+/// A frame transaction of the wallet `sender` declaring a tip of `tip_cap`, whose
+/// `max_fee` covers `base_fee` and then `tip` on each unit of its `max_gas`.
+fn paying(chain_id: u64, sender: Address, base_fee: u64, tip: u64, tip_cap: u64) -> Transaction {
+    let mut tx = FrameTransaction {
+        chain_id,
+        nonce: 1,
+        sender,
+        frames: vec![verify_frame(sender)],
+        max_priority_fee_per_gas: U256::from(tip_cap),
+        ..Default::default()
+    };
+    tx.max_fee = U256::from(tx.max_gas()) * U256::from(base_fee + tip);
+    Transaction::FrameTransaction(tx)
+}
+
+/// EIP-8141 §Replacement and Eviction: under pressure the pool evicts the frame
+/// transaction whose budget pays the lowest tip per gas at the base fee of the
+/// head it last revalidated against, not the lowest tip it declares.
+#[tokio::test]
+async fn eviction_ranks_frame_transactions_by_the_tip_paid_at_the_heads_base_fee() {
+    let (store, chain_id) = setup_store().await;
+    let pool = Blockchain::new(
+        store.clone(),
+        BlockchainOptions {
+            max_mempool_size: 2,
+            ..Default::default()
+        },
+    );
+    let genesis = store.get_block_header(0).unwrap().unwrap();
+    let block = block_calling(
+        &store,
+        &genesis,
+        chain_id,
+        0,
+        Address::repeat_byte(0xEE),
+        Bytes::new(),
+    )
+    .await;
+    pool.revalidate_frame_txs_after_block(&block).unwrap();
+    let base_fee = block.header.base_fee_per_gas.expect("a base fee");
+    assert!(base_fee >= GWEI / 2);
+
+    let one_gwei = pool
+        .add_transaction_to_pool(paying(chain_id, PLAIN_WALLET, base_fee, GWEI, GWEI))
+        .await
+        .expect("a tip of one gwei");
+    // Declares ten gwei but pays half of one at the head's base fee; at a base fee
+    // of zero its budget would pay more than one.
+    let capped = pool
+        .add_transaction_to_pool(paying(chain_id, SLOT_WALLET, base_fee, GWEI / 2, 10 * GWEI))
+        .await
+        .expect("a tip of half a gwei");
+    pool.add_transaction_to_pool(plain(chain_id, DRAINING_WALLET))
+        .await
+        .expect("a third transaction, past the pool's size");
+    assert!(
+        !pending(&pool, capped),
+        "the frame transaction paying the lowest tip at the head's base fee stayed"
+    );
+    assert!(pending(&pool, one_gwei));
+}
+
 #[tokio::test]
 async fn revalidation_keeps_a_deadline_at_the_head_and_drops_one_behind_it() {
     let (store, chain_id) = setup_store().await;
