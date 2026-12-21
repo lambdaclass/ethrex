@@ -5733,12 +5733,10 @@ impl<'a> VM<'a> {
     /// EIP-8565: an account holding other code can still vouch for one signature: its
     /// address is returned while its vouch storage holds a non-zero value under
     /// `keccak256(input)`, where `input` is the call's four words as recovery read them
-    /// (see [`Self::ecrecover_input`]). Only `VOUCH` executed as the account writes
-    /// there; transient storage is never read. Looking up the vouch costs no gas, warms
-    /// nothing and is no storage access for the block access list.
-    ///
-    /// During mempool simulation the observer records the signer checked, whatever
-    /// the digest it was recovered over.
+    /// (see [`Self::ecrecover_input`]). Only a vouch made as the account writes there,
+    /// by the `VOUCH` opcode or by the default code's native vouch operation; transient
+    /// storage is never read. Looking up the vouch costs no gas, warms nothing and is no
+    /// storage access for the block access list.
     pub(crate) fn check_ecrecover_signer_code(
         &mut self,
         code_address: Address,
