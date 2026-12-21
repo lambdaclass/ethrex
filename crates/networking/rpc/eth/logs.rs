@@ -1668,8 +1668,8 @@ struct MatchingLog<'a> {
 }
 
 /// The logs of a block's `receipts` that match the filter's addresses and topics, in
-/// order, with their block-absolute indices. Only the logs of successful transactions
-/// count, for matching and for the indices, as in [`collect_receipt_logs`].
+/// order, with their block-absolute indices. Only the logs log queries count (see
+/// [`Receipt::queryable_logs`]) are matched and indexed, as in [`collect_receipt_logs`].
 #[cfg(test)]
 fn matching_logs<'a>(
     receipts: &'a [Receipt],
@@ -1679,10 +1679,7 @@ fn matching_logs<'a>(
     let mut matching = Vec::new();
     let mut block_log_index = 0_u64;
     for (tx_index, receipt) in receipts.iter().enumerate() {
-        if !receipt.succeeded {
-            continue;
-        }
-        for log in &receipt.logs {
+        for log in receipt.queryable_logs() {
             if log_matches(log, address_filter, topic_filter) {
                 matching.push(MatchingLog {
                     tx_index,
@@ -1723,26 +1720,24 @@ pub(crate) fn collect_receipt_logs(
             )));
         };
 
-        if receipt.succeeded {
-            // Hashed once, and only for a transaction with a matching log.
-            let mut tx_hash = None;
-            for log in &receipt.logs {
-                if log_matches(log, address_filter, topic_filter) {
-                    // Some extra data is needed when
-                    // forming the RPC response.
-                    logs.push(RpcLog {
-                        log: log.clone().into(),
-                        log_index: block_log_index,
-                        transaction_hash: *tx_hash.get_or_insert_with(|| tx.hash(&NativeCrypto)),
-                        transaction_index: tx_index as u64,
-                        block_number: block_num,
-                        block_hash,
-                        block_timestamp: block_header.timestamp,
-                        removed: false,
-                    });
-                }
-                block_log_index += 1;
+        // Hashed once, and only for a transaction with a matching log.
+        let mut tx_hash = None;
+        for log in receipt.queryable_logs() {
+            if log_matches(log, address_filter, topic_filter) {
+                // Some extra data is needed when
+                // forming the RPC response.
+                logs.push(RpcLog {
+                    log: log.clone().into(),
+                    log_index: block_log_index,
+                    transaction_hash: *tx_hash.get_or_insert_with(|| tx.hash(&NativeCrypto)),
+                    transaction_index: tx_index as u64,
+                    block_number: block_num,
+                    block_hash,
+                    block_timestamp: block_header.timestamp,
+                    removed: false,
+                });
             }
+            block_log_index += 1;
         }
     }
     Ok(())
@@ -2378,6 +2373,94 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    /// An EIP-8141 frame transaction whose frame failed is not `succeeded`, yet keeps the
+    /// logs of its frames before it: `eth_getLogs` returns both logs of its second frame,
+    /// as log subscriptions do, and gives the log of the transaction after it the block
+    /// log index 2.
+    #[tokio::test]
+    async fn get_logs_counts_a_frame_transactions_surviving_logs() {
+        use ethrex_common::types::{
+            Block, BlockBody, FRAME_RECEIPT_STATUS_FAILURE, FRAME_RECEIPT_STATUS_SKIPPED,
+            FRAME_RECEIPT_STATUS_SUCCESS, FrameReceipt, LegacyTransaction, Log, Receipt,
+            Transaction, TxType, bloom_from_logs,
+        };
+        use ethrex_storage::EngineType;
+
+        let log = |address: u64| Log {
+            address: addr(address),
+            topics: vec![topic(address)],
+            data: Default::default(),
+        };
+        let frame = |status: u8, logs: Vec<Log>| FrameReceipt {
+            status,
+            gas_used: 10_000,
+            state_gas_used: 0,
+            logs,
+        };
+        let receipts = vec![
+            Receipt {
+                tx_type: TxType::Frame,
+                succeeded: false,
+                cumulative_gas_used: 50_000,
+                logs: vec![log(1), log(2)],
+                payer: Some(addr(9)),
+                frame_receipts: Some(vec![
+                    frame(FRAME_RECEIPT_STATUS_SUCCESS, vec![]),
+                    frame(FRAME_RECEIPT_STATUS_SUCCESS, vec![log(1), log(2)]),
+                    frame(FRAME_RECEIPT_STATUS_FAILURE, vec![]),
+                    frame(FRAME_RECEIPT_STATUS_SKIPPED, vec![]),
+                ]),
+            },
+            Receipt::new(TxType::Legacy, true, 71_000, vec![log(3)]),
+        ];
+        let header = BlockHeader {
+            logs_bloom: bloom_from_logs(&[log(1), log(2), log(3)], &NativeCrypto),
+            ..Default::default()
+        };
+        let body = BlockBody {
+            transactions: (0..2)
+                .map(|nonce| {
+                    Transaction::LegacyTransaction(LegacyTransaction {
+                        nonce,
+                        ..Default::default()
+                    })
+                })
+                .collect(),
+            ommers: Default::default(),
+            withdrawals: Default::default(),
+        };
+        let block = Block::new(header.clone(), body.clone());
+        let hash = block.hash();
+        let storage =
+            Store::new("temp.db", EngineType::InMemory).expect("Failed to create test DB");
+        storage.update_earliest_block_number(0).await.unwrap();
+        storage.add_block(block).await.unwrap();
+        storage.add_receipts(hash, receipts.clone()).await.unwrap();
+        storage
+            .forkchoice_update(vec![(0, hash)], 0, hash, None, None)
+            .await
+            .unwrap();
+
+        let expected: Vec<LogPosition> = vec![(0, 0, 0, 1), (0, 0, 1, 2), (0, 1, 2, 3)];
+        let positions = query(&storage, json!({"fromBlock": "0x0", "toBlock": "0x0"})).await;
+        assert_eq!(positions, expected);
+
+        let mut logs = Vec::new();
+        collect_receipt_logs(&header, &body, &receipts, &HashSet::new(), &[], &mut logs).unwrap();
+        let positions: Vec<LogPosition> = logs
+            .iter()
+            .map(|log| {
+                (
+                    log.block_number,
+                    log.transaction_index,
+                    log.log_index,
+                    log.log.address.to_low_u64_be(),
+                )
+            })
+            .collect();
+        assert_eq!(positions, expected);
     }
 
     /// Pins which logs each kind of filter returns, and in what order, over a small chain

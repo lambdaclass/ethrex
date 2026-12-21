@@ -7994,9 +7994,10 @@ impl Store {
     }
 
     /// The number of receipts [`Self::get_receipts_for_block_sync`] reads for block
-    /// `block_hash`, and the logs of its successful ones that `matches` accepts by address
-    /// and topics, in order, each with its receipt's index and its index among the logs of
-    /// the block's successful receipts. Read on the calling thread.
+    /// `block_hash`, and the logs log queries count of them (see
+    /// [`Receipt::queryable_logs`]) that `matches` accepts by address and topics, in order,
+    /// each with its receipt's index and its index among the block's logs that count.
+    /// Read on the calling thread.
     ///
     /// No receipt is built: a stored receipt's logs are read in place, and only the
     /// matching ones are copied out, so a block none of whose logs match costs no
@@ -8015,10 +8016,7 @@ impl Store {
         let buffered = self.buffer()?.get_buffered_block(block_hash);
         if let Some(block) = buffered {
             for (tx_index, receipt) in block.receipts.iter().enumerate() {
-                if !receipt.succeeded {
-                    continue;
-                }
-                for log in &receipt.logs {
+                for log in receipt.queryable_logs() {
                     if matches(log.address, &log.topics) {
                         matched.push((tx_index, block_log_index, log.clone()));
                     }
@@ -26410,7 +26408,7 @@ pub fn verify_pgo_seed_db_read_only(
 type BlockTransactionsAt = (usize, Vec<Option<Transaction>>);
 
 /// A log [`Store::scan_block_logs_sync`] matched: its receipt's index in the block, its index
-/// among the logs of the block's successful receipts, and the log.
+/// among the block's logs log queries count, and the log.
 type MatchedBlockLog = (usize, u64, Log);
 
 /// The receipts stored for block `block_hash` from `start_index` on, at most `max_count` of
@@ -34351,7 +34349,7 @@ mod sync_read_tests {
     }
 
     /// Scanning a block's logs SHALL count the receipts reading them counts and report, of
-    /// the successful ones, the logs the filter accepts with their receipt and block log
+    /// the logs log queries count, those the filter accepts with their receipt and block log
     /// indices, as filtering the receipts read whole does: for a block on disk, one still
     /// buffered, an empty block and a block the store does not hold, with failed receipts
     /// among them, under filters accepting every log, none, or some.
@@ -34410,10 +34408,7 @@ mod sync_read_tests {
                 let mut expected = Vec::new();
                 let mut block_log_index = 0;
                 for (tx_index, receipt) in receipts.iter().enumerate() {
-                    if !receipt.succeeded {
-                        continue;
-                    }
-                    for log in &receipt.logs {
+                    for log in receipt.queryable_logs() {
                         if filter(log.address, &log.topics) {
                             expected.push((tx_index, block_log_index, log.clone()));
                         }
@@ -34442,6 +34437,67 @@ mod sync_read_tests {
                 .unwrap(),
             (0, Vec::new())
         );
+    }
+
+    /// An EIP-8141 frame transaction whose frame failed is not `succeeded`, yet keeps the
+    /// logs of its frames before it, which log queries count: scanning its block, on disk
+    /// or still buffered, reports both logs of its second frame and gives the log of the
+    /// transaction after it the block log index 2.
+    #[tokio::test]
+    async fn scanned_block_logs_count_a_frame_transactions_surviving_logs() {
+        use ethrex_common::types::{
+            FRAME_RECEIPT_STATUS_FAILURE, FRAME_RECEIPT_STATUS_SKIPPED,
+            FRAME_RECEIPT_STATUS_SUCCESS, FrameReceipt,
+        };
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        let log = |address: u64| Log {
+            address: Address::from_low_u64_be(address),
+            topics: vec![H256::from_low_u64_be(address)],
+            data: Bytes::from(vec![address as u8; 3]),
+        };
+        let frame = |status: u8, logs: Vec<Log>| FrameReceipt {
+            status,
+            gas_used: 10_000,
+            state_gas_used: 0,
+            logs,
+        };
+        let receipts = || {
+            vec![
+                Receipt {
+                    tx_type: TxType::Frame,
+                    succeeded: false,
+                    cumulative_gas_used: 50_000,
+                    logs: vec![log(1), log(2)],
+                    payer: Some(Address::from_low_u64_be(9)),
+                    frame_receipts: Some(vec![
+                        frame(FRAME_RECEIPT_STATUS_SUCCESS, vec![]),
+                        frame(FRAME_RECEIPT_STATUS_SUCCESS, vec![log(1), log(2)]),
+                        frame(FRAME_RECEIPT_STATUS_FAILURE, vec![]),
+                        frame(FRAME_RECEIPT_STATUS_SKIPPED, vec![]),
+                    ]),
+                },
+                Receipt::new(TxType::EIP1559, true, 71_000, vec![log(3)]),
+            ]
+        };
+        let on_disk = block(1, H256::repeat_byte(1), 0..2);
+        let buffered = block(2, on_disk.hash(), 10..12);
+        store.add_block(on_disk.clone()).await.unwrap();
+        store
+            .add_receipts(on_disk.hash(), receipts())
+            .await
+            .unwrap();
+        store
+            .block_data_buffer
+            .write()
+            .unwrap()
+            .insert(buffered.clone(), receipts(), vec![]);
+        for hash in [on_disk.hash(), buffered.hash()] {
+            assert_eq!(
+                store.scan_block_logs_sync(&hash, |_, _| true).unwrap(),
+                (2, vec![(0, 0, log(1)), (0, 1, log(2)), (1, 2, log(3))]),
+                "{hash:#x}"
+            );
+        }
     }
 
     /// Reading a range of headers SHALL give each header reading it alone gives, for blocks
@@ -42063,10 +42119,11 @@ mod durable_head_tests {
         let logs_b = store_b
             .scan_block_logs_sync(&block_hash, |_, _| true)
             .expect("scan_block_logs_sync b");
-        // `scan_storage_logs` omits logs of failed receipts (`frame_failed` has `succeeded == false`),
-        // so `frame_ok` (2 logs) + `eip1559` (1 log) = 3 matched logs.
+        // A frame transaction keeps the logs of its frames that succeeded when a sibling frame
+        // fails (`frame_failed` has `succeeded == false`), and log queries count them, so
+        // `frame_ok` (2 logs) + `frame_failed` (1 log) + `eip1559` (1 log) = 4 matched logs.
         assert_eq!(logs_a.0, receipts.len());
-        assert_eq!(logs_a.1.len(), 3);
+        assert_eq!(logs_a.1.len(), 4);
         assert_eq!(logs_a, logs_b);
     }
 
