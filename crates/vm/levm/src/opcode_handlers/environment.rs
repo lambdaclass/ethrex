@@ -431,13 +431,11 @@ impl OpcodeHandler for OpReturnDataCopyHandler {
                 len,
             )?)?;
 
-        // Memory expansion bounds `dst_offset + len`, not `src_offset + len`: with both
-        // up to `u32::MAX`, the sum overflows a 32-bit `usize`, so an overflow is out of
-        // bounds too.
-        if src_offset
-            .checked_add(len)
-            .is_none_or(|end| end > vm.current_call_frame.sub_return_data.len())
-        {
+        if !return_data_slice_in_bounds(
+            src_offset,
+            len,
+            vm.current_call_frame.sub_return_data.len(),
+        ) {
             return Err(ExceptionalHalt::OutOfBounds.into());
         }
 
@@ -465,10 +463,26 @@ impl OpcodeHandler for OpReturnDataCopyHandler {
     }
 }
 
+/// Whether the `len` bytes of return data starting at `src_offset` lie within the
+/// `return_data_len` bytes of return data. Memory expansion bounds `dst_offset + len`, not
+/// `src_offset + len`: with both up to `u32::MAX`, the sum overflows a 32-bit `usize`, so
+/// an overflow is out of bounds too.
+#[inline]
+pub(crate) fn return_data_slice_in_bounds(
+    src_offset: usize,
+    len: usize,
+    return_data_len: usize,
+) -> bool {
+    src_offset
+        .checked_add(len)
+        .is_some_and(|end| end <= return_data_len)
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::expect_used, clippy::as_conversions)]
 
+    use super::return_data_slice_in_bounds;
     use crate::{
         Environment,
         db::{Database, gen_db::GeneralizedDatabase},
@@ -590,5 +604,18 @@ mod tests {
             run(&bytecode),
             TxResult::Revert(VMError::ExceptionalHalt(ExceptionalHalt::OutOfBounds))
         );
+    }
+
+    /// The opcode test above cannot overflow a 64-bit `usize`, because the interpreter
+    /// caps both operands at `u32::MAX`. The bound itself takes `usize` arguments, so
+    /// this checks on every host that `usize::MAX + 1` does not wrap to 0 and pass, even
+    /// against non-empty return data.
+    #[test]
+    fn returndatacopy_bounds_check_rejects_usize_overflow() {
+        assert!(!return_data_slice_in_bounds(usize::MAX, 1, 32));
+        assert!(!return_data_slice_in_bounds(usize::MAX, 1, 0));
+        assert!(return_data_slice_in_bounds(0, 32, 32));
+        assert!(!return_data_slice_in_bounds(1, 32, 32));
+        assert!(return_data_slice_in_bounds(32, 0, 32));
     }
 }
