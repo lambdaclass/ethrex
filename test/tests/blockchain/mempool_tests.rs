@@ -4126,6 +4126,7 @@ fn add_transaction_no_broadcast_keeps_tx_out_of_broadcast_pool() {
     let public_sender = public_decoded.sender(&NativeCrypto).unwrap();
     let public_tx = MempoolTransaction::new(public_decoded, public_sender);
     let public_hash = public_tx.hash(&NativeCrypto);
+    let public_payload_hash = public_tx.payload_hash();
 
     // Private tx — goes through `add_transaction_no_broadcast`, only
     // distinguishable from `public_tx` by sender (so the per-sender-nonce
@@ -4171,7 +4172,9 @@ fn add_transaction_no_broadcast_keeps_tx_out_of_broadcast_pool() {
 
     // After remove_broadcasted_txs clears the public hash, the private tx
     // remains absent (proving the broadcast pool never contained it).
-    mempool.remove_broadcasted_txs(&[public_hash]).unwrap();
+    mempool
+        .remove_broadcasted_txs(&[(public_hash, public_payload_hash)])
+        .unwrap();
     let broadcast_after: Vec<H256> = mempool
         .get_txs_for_broadcast()
         .unwrap()
@@ -4460,12 +4463,18 @@ mod signer_dependencies {
         }
         let other = H160::repeat_byte(0x52);
         let hash = add(&mempool, 100, other).expect("another signer");
+        let payload_hash = mempool
+            .get_mempool_transaction_by_hash(hash)
+            .unwrap()
+            .expect("pooled")
+            .payload_hash();
 
         // Moving it onto the full signer fails and changes nothing: the caller evicts.
         assert!(
             !mempool
                 .update_frame_tx_dependencies(
                     &hash,
+                    payload_hash,
                     vec![SignerDependency { signer: SIGNER }],
                     Vec::new()
                 )
@@ -4487,6 +4496,7 @@ mod signer_dependencies {
             mempool
                 .update_frame_tx_dependencies(
                     &hash,
+                    payload_hash,
                     vec![SignerDependency { signer: third }],
                     Vec::new()
                 )
@@ -4498,7 +4508,12 @@ mod signer_dependencies {
         // A transaction no longer pooled is left alone.
         assert!(
             mempool
-                .update_frame_tx_dependencies(&H256::random(), Vec::new(), Vec::new())
+                .update_frame_tx_dependencies(
+                    &H256::random(),
+                    H256::random(),
+                    Vec::new(),
+                    Vec::new()
+                )
                 .unwrap()
         );
     }

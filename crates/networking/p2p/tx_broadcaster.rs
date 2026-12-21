@@ -678,12 +678,17 @@ impl TxBroadcaster {
             )
             .await?;
         }
-        // The pool queues transactions for broadcast by transaction hash.
-        let broadcasted_hashes: Vec<H256> =
-            entries.iter().map(|entry| entry.view.tx_hash).collect();
+        // The pool queues transactions for broadcast by transaction hash. Each entry is
+        // acknowledged with the payload hash of the variant this pass snapshotted, so a
+        // variant with the same transaction hash admitted while it was sending stays
+        // queued.
+        let broadcasted: Vec<(H256, H256)> = entries
+            .iter()
+            .map(|entry| (entry.view.tx_hash, entry.view.hash))
+            .collect();
         self.blockchain
             .mempool
-            .remove_broadcasted_txs(&broadcasted_hashes)?;
+            .remove_broadcasted_txs(&broadcasted)?;
         Ok(())
     }
 

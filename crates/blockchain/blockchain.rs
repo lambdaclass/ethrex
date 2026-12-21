@@ -11884,10 +11884,16 @@ impl Blockchain {
             }
         };
 
+        // Every update and eviction below is decided on a snapshot of one variant
+        // of a frame transaction, so it applies to that variant only, by its
+        // payload hash: another variant with the same transaction hash that
+        // replaced it meanwhile was not evaluated here and is left as it is.
+        //
         // Like `remove_if_current`: `None` when a newer FCU generation took over,
         // otherwise whether the transaction stays (see
         // `Mempool::update_frame_tx_dependencies`).
         let update_dependencies_if_current = |hash: &H256,
+                                              payload_hash: H256,
                                               signers: Vec<SignerDependency>,
                                               storage: Vec<StorageDependency>|
          -> Result<Option<bool>, StoreError> {
@@ -11902,15 +11908,15 @@ impl Blockchain {
                 }
                 return self
                     .mempool
-                    .update_frame_tx_dependencies(hash, signers, storage)
+                    .update_frame_tx_dependencies(hash, payload_hash, signers, storage)
                     .map(Some);
             }
             self.mempool
-                .update_frame_tx_dependencies(hash, signers, storage)
+                .update_frame_tx_dependencies(hash, payload_hash, signers, storage)
                 .map(Some)
         };
 
-        let remove_if_current = |hash: &H256| -> Result<bool, StoreError> {
+        let remove_if_current = |hash: &H256, payload_hash: H256| -> Result<bool, StoreError> {
             if let Some(expected_gen) = expected_generation {
                 let _evict = self
                     .fcu_maintenance
@@ -11920,15 +11926,15 @@ impl Blockchain {
                 if self.current_fcu_generation() != expected_gen {
                     return Ok(false);
                 }
-                self.mempool.remove_transaction(hash)?;
+                self.mempool.remove_variant(hash, payload_hash)?;
                 Ok(true)
             } else {
-                self.mempool.remove_transaction(hash)?;
+                self.mempool.remove_variant(hash, payload_hash)?;
                 Ok(true)
             }
         };
 
-        for (hash, sender, paymaster, payer_kind) in pending {
+        for (hash, payload_hash, sender, paymaster, payer_kind) in pending {
             if let Some(expected_gen) = expected_generation
                 && self.current_fcu_generation() != expected_gen
             {
@@ -11937,6 +11943,11 @@ impl Blockchain {
             let Some(mempool_tx) = self.mempool.get_mempool_transaction_by_hash(hash)? else {
                 continue;
             };
+            // The paymaster and payer kind were listed for that variant; another one
+            // pooled since under the same transaction hash waits for the next pass.
+            if mempool_tx.payload_hash() != payload_hash {
+                continue;
+            }
             let tx = mempool_tx.transaction().clone();
             let Transaction::FrameTransaction(frame_tx) = &tx else {
                 continue;
@@ -11947,7 +11958,7 @@ impl Blockchain {
                 .expiry_deadline()
                 .is_some_and(|deadline| deadline < block.header.timestamp)
             {
-                if !remove_if_current(&hash)? {
+                if !remove_if_current(&hash, payload_hash)? {
                     return Ok(());
                 }
                 continue;
@@ -11958,7 +11969,7 @@ impl Blockchain {
                 Ok(prefix) => prefix,
                 Err(_) => {
                     // Structurally invalid against the current rules: evict.
-                    if !remove_if_current(&hash)? {
+                    if !remove_if_current(&hash, payload_hash)? {
                         return Ok(());
                     }
                     continue;
@@ -12024,10 +12035,15 @@ impl Blockchain {
                                 &outcome.touched_sender_slots,
                                 &outcome.key_slots,
                             );
-                            match update_dependencies_if_current(&hash, signers, storage)? {
+                            match update_dependencies_if_current(
+                                &hash,
+                                payload_hash,
+                                signers,
+                                storage,
+                            )? {
                                 None => return Ok(()),
                                 Some(false) => {
-                                    if !remove_if_current(&hash)? {
+                                    if !remove_if_current(&hash, payload_hash)? {
                                         return Ok(());
                                     }
                                     continue;
@@ -12066,7 +12082,7 @@ impl Blockchain {
                 Err(_) => true,
             };
 
-            if evict && !remove_if_current(&hash)? {
+            if evict && !remove_if_current(&hash, payload_hash)? {
                 return Ok(());
             }
         }

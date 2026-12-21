@@ -3139,6 +3139,10 @@ impl Blockchain {
 
             // TODO: maybe fetch hash too when filtering mempool so we don't have to compute it here (we can do this in the same refactor as adding timestamp)
             let tx_hash = head_tx.tx.hash(&NativeCrypto);
+            // Evictions below apply to the variant evaluated here: another variant of
+            // an EIP-8141 frame transaction pooled meanwhile under the same transaction
+            // hash was not, and stays.
+            let payload_hash = head_tx.tx.payload_hash();
 
             // Check whether the tx is replay-protected
             if head_tx.tx.protected() && !chain_config.is_eip155_activated(context.block_number()) {
@@ -3150,7 +3154,7 @@ impl Blockchain {
                 debug!("Ignoring replay-protected transaction: {}", tx_hash);
                 txs.pop();
                 if evict_from_mempool {
-                    self.remove_transaction_from_pool(&tx_hash)?;
+                    self.mempool.remove_variant(&tx_hash, payload_hash)?;
                 }
                 continue;
             }
@@ -3167,7 +3171,7 @@ impl Blockchain {
                 debug!("Skipping frame transaction before Hegota fork: {}", tx_hash);
                 txs.pop();
                 if evict_from_mempool {
-                    self.remove_transaction_from_pool(&tx_hash)?;
+                    self.mempool.remove_variant(&tx_hash, payload_hash)?;
                 }
                 continue;
             }
@@ -3186,7 +3190,7 @@ impl Blockchain {
                 debug!("Skipping expired frame transaction: {}", tx_hash);
                 txs.pop();
                 if evict_from_mempool {
-                    self.remove_transaction_from_pool(&tx_hash)?;
+                    self.mempool.remove_variant(&tx_hash, payload_hash)?;
                 }
                 continue;
             }
@@ -3223,7 +3227,7 @@ impl Blockchain {
                     };
                     if evict && evict_from_mempool {
                         debug!("Evicting transaction {tx_hash} from the pool: {e}");
-                        self.remove_transaction_from_pool(&tx_hash)?;
+                        self.mempool.remove_variant(&tx_hash, payload_hash)?;
                     }
                     txs.pop()
                 }
@@ -3444,7 +3448,8 @@ impl Blockchain {
                     // expensive KZG work.
                     if is_osaka && stored_bundle.version == 0 {
                         if evict_from_mempool {
-                            self.remove_transaction_from_pool(&tx_hash)?;
+                            self.mempool
+                                .remove_variant(&tx_hash, head.tx.payload_hash())?;
                         }
                         return Err(EvmError::Custom(format!(
                             "dropping blob tx {tx_hash}: pre-Osaka (v0) blob sidecar is invalid post-Osaka"

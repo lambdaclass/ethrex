@@ -202,10 +202,11 @@ pub struct StorageDependency {
     pub slot: H256,
 }
 
-/// A pending frame transaction's revalidation descriptor: `(hash, sender,
-/// paymaster, payer kind)`. Returned by [`Mempool::pending_frame_txs`] for the
-/// post-block revalidation pass.
-pub type PendingFrameTx = (H256, Address, Address, PayerKind);
+/// A pending frame transaction's revalidation descriptor: `(hash, payload hash,
+/// sender, paymaster, payer kind)`. Returned by [`Mempool::pending_frame_txs`] for
+/// the post-block revalidation pass, whose updates and evictions apply only to the
+/// variant with that payload hash.
+pub type PendingFrameTx = (H256, H256, Address, Address, PayerKind);
 
 /// Precomputed inputs for the per-sender admission gates, re-checked atomically
 /// inside [`Mempool::add_transaction`] under the insertion write lock so the
@@ -497,6 +498,15 @@ impl MempoolInner {
                 release_announcer(&mut self.announced_per_peer, alternate.peer_id);
             }
         }
+    }
+
+    /// Whether the pool holds, under transaction hash `hash`, the transaction whose
+    /// payload hash is `payload_hash`, and not another variant of an EIP-8141 frame
+    /// transaction that shares its transaction hash.
+    fn holds_variant(&self, hash: &H256, payload_hash: H256) -> bool {
+        self.transaction_pool
+            .get(hash)
+            .is_some_and(|tx| tx.payload_hash() == payload_hash)
     }
 
     /// Remove a transaction from the pool with the transaction pool lock already taken
@@ -1516,10 +1526,17 @@ impl Mempool {
         Ok(txs)
     }
 
-    pub fn remove_broadcasted_txs(&self, hashes: &[H256]) -> Result<(), StoreError> {
+    /// Takes off the broadcast queue the transactions a broadcast pass sent, given as
+    /// `(transaction hash, payload hash)` pairs. The queue is keyed by transaction
+    /// hash, so an entry is taken off only while the pool still holds the variant the
+    /// pass snapshotted: another variant with the same transaction hash, admitted
+    /// while the pass was sending, stays queued and is announced by the next pass.
+    pub fn remove_broadcasted_txs(&self, sent: &[(H256, H256)]) -> Result<(), StoreError> {
         let mut inner = self.write()?;
-        for hash in hashes {
-            inner.broadcast_pool.remove(hash);
+        for (hash, payload_hash) in sent {
+            if inner.holds_variant(hash, *payload_hash) {
+                inner.broadcast_pool.remove(hash);
+            }
         }
         Ok(())
     }
@@ -1587,14 +1604,20 @@ impl Mempool {
     /// observed, under one write lock. Returns `false` when the transaction must
     /// be evicted instead, because the new signer dependencies would take an
     /// address past its share; its old dependencies then stay recorded until the
-    /// removal releases them. A transaction no longer pooled is left as it is.
+    /// removal releases them. The revalidation evaluated the variant whose payload
+    /// hash is `payload_hash`: a transaction no longer pooled, or replaced by another
+    /// variant with the same transaction hash, is left as it is.
     pub fn update_frame_tx_dependencies(
         &self,
         hash: &H256,
+        payload_hash: H256,
         signers: Vec<SignerDependency>,
         storage: Vec<StorageDependency>,
     ) -> Result<bool, StoreError> {
         let mut inner = self.write()?;
+        if !inner.holds_variant(hash, payload_hash) {
+            return Ok(true);
+        }
         let Some(reservation) = inner.frame_tx_paymaster.get(hash) else {
             return Ok(true);
         };
@@ -1957,6 +1980,21 @@ impl Mempool {
         let mut inner = self.write()?;
         inner.remove_transaction_with_lock(hash)?;
         Ok(())
+    }
+
+    /// Removes the transaction `hash` only while the pool holds the variant whose
+    /// payload hash is `payload_hash`, and returns whether it did. An eviction
+    /// decided on a snapshot of one variant of an EIP-8141 frame transaction then
+    /// never removes another variant with the same transaction hash that replaced it
+    /// in the meantime. Removing the transactions of an included block keys by
+    /// transaction hash instead (see [`Self::remove_included_transactions`]).
+    pub fn remove_variant(&self, hash: &H256, payload_hash: H256) -> Result<bool, StoreError> {
+        let mut inner = self.write()?;
+        if !inner.holds_variant(hash, payload_hash) {
+            return Ok(false);
+        }
+        inner.remove_transaction_with_lock(hash)?;
+        Ok(true)
     }
 
     /// Removes the transactions of a new head block, given as `(transaction hash, payload
@@ -3068,6 +3106,7 @@ impl Mempool {
                 inner.transaction_pool.get(hash).map(|tx| {
                     (
                         *hash,
+                        tx.payload_hash(),
                         tx.sender(),
                         reservation.paymaster,
                         reservation.payer_kind,
@@ -5450,5 +5489,115 @@ mod tests {
                 .unwrap(),
             [pooled_payload, included_payload]
         );
+    }
+
+    #[test]
+    fn a_broadcast_acknowledgement_leaves_a_variant_admitted_meanwhile_queued() {
+        let pool = Mempool::new(64);
+        let sender = Address::from_low_u64_be(0x5e);
+        let snapshotted = frame_variant(sender, 0, 1_000_000, &[1; 65]);
+        let admitted = frame_variant(sender, 0, 1_000_000, &[2; 65]);
+        let tx_hash = snapshotted.hash(&NativeCrypto);
+        let queued = |pool: &Mempool| -> Vec<H256> {
+            pool.get_txs_for_broadcast()
+                .unwrap()
+                .iter()
+                .map(MempoolTransaction::payload_hash)
+                .collect()
+        };
+        pool_variant(&pool, &snapshotted).unwrap();
+
+        // A broadcast pass snapshots the pooled variant; while it sends, that
+        // variant leaves and another with the same transaction hash is admitted.
+        let snapshot = pool.get_txs_for_broadcast().unwrap();
+        let sent: Vec<(H256, H256)> = snapshot
+            .iter()
+            .map(|tx| (tx.transaction().hash(&NativeCrypto), tx.payload_hash()))
+            .collect();
+        assert_eq!(sent, [(tx_hash, snapshotted.payload_hash(&NativeCrypto))]);
+        pool.remove_transaction(&tx_hash).unwrap();
+        pool_variant(&pool, &admitted).unwrap();
+
+        // Acknowledging the pass leaves the admitted variant queued.
+        pool.remove_broadcasted_txs(&sent).unwrap();
+        assert_eq!(queued(&pool), [admitted.payload_hash(&NativeCrypto)]);
+        // Its own acknowledgement takes it off.
+        pool.remove_broadcasted_txs(&[(tx_hash, admitted.payload_hash(&NativeCrypto))])
+            .unwrap();
+        assert!(queued(&pool).is_empty());
+    }
+
+    #[test]
+    fn a_stale_variant_neither_updates_nor_evicts_the_one_pooled_now() {
+        let pool = Mempool::new(64);
+        let sender = Address::from_low_u64_be(0x5e);
+        let evaluated = frame_variant(sender, 0, 1_000_000, &[1; 65]);
+        let pooled_now = frame_variant(sender, 0, 1_000_000, &[2; 65]);
+        let tx_hash = pooled_now.hash(&NativeCrypto);
+        let (stale, current) = (
+            evaluated.payload_hash(&NativeCrypto),
+            pooled_now.payload_hash(&NativeCrypto),
+        );
+        let signer = |byte| SignerDependency {
+            signer: Address::repeat_byte(byte),
+        };
+        let slot = StorageDependency {
+            address: sender,
+            slot: H256::repeat_byte(0x51),
+        };
+        // A revalidation evaluated one variant; another with the same transaction
+        // hash, and dependencies of its own, has replaced it since.
+        pool.add_transaction(
+            tx_hash,
+            sender,
+            MempoolTransaction::new(pooled_now.clone(), sender),
+            Some(FramePaymasterReservation {
+                paymaster: Address::repeat_byte(0x5b),
+                reserved_cost: U256::one(),
+                payer_kind: PayerKind::CanonicalPaymaster,
+                paymaster_balance: U256::MAX,
+                signer_dependencies: vec![signer(0x01)],
+                storage_dependencies: Vec::new(),
+            }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(pool.pending_frame_txs().unwrap()[0].1, current);
+
+        // What it decided for the evaluated variant leaves the pooled one as it is.
+        assert!(
+            pool.update_frame_tx_dependencies(&tx_hash, stale, vec![signer(0x02)], vec![slot])
+                .unwrap()
+        );
+        assert_eq!(
+            pool.frame_tx_signer_dependencies(&tx_hash).unwrap(),
+            Some(vec![signer(0x01)])
+        );
+        assert_eq!(
+            pool.frame_tx_storage_dependencies(&tx_hash).unwrap(),
+            Some(Vec::new())
+        );
+        assert!(!pool.remove_variant(&tx_hash, stale).unwrap());
+        assert_eq!(
+            pool.get_transaction_by_hash(tx_hash).unwrap(),
+            Some(pooled_now)
+        );
+
+        // Decided for the pooled variant, both apply.
+        assert!(
+            pool.update_frame_tx_dependencies(&tx_hash, current, vec![signer(0x02)], vec![slot])
+                .unwrap()
+        );
+        assert_eq!(
+            pool.frame_tx_signer_dependencies(&tx_hash).unwrap(),
+            Some(vec![signer(0x02)])
+        );
+        assert_eq!(
+            pool.frame_tx_storage_dependencies(&tx_hash).unwrap(),
+            Some(vec![slot])
+        );
+        assert!(pool.remove_variant(&tx_hash, current).unwrap());
+        assert!(!pool.contains_tx(tx_hash).unwrap());
+        assert_payload_index_matches_pool(&pool);
     }
 }
