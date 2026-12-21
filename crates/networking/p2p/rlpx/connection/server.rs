@@ -5327,6 +5327,97 @@ mod tx_announcement_tests {
         }
     }
 
+    /// A requested frame transaction with blobs whose prefix the public mempool does
+    /// not admit, delivered with cell proofs that do not verify, does not complete the
+    /// request (EIP-8141 §Networking): its sidecar is validated before the prefix is
+    /// refused for policy, so the peer is disconnected and the payload hash stays
+    /// requestable from its other announcers. With a valid sidecar the same delivery
+    /// is refused for its prefix alone, which keeps the peer.
+    #[cfg(feature = "c-kzg")]
+    #[tokio::test]
+    async fn a_blob_delivery_outside_the_public_prefix_is_settled_only_with_a_valid_sidecar() {
+        use crate::rlpx::eth::transactions::frame_tx_variant;
+        use ethrex_common::types::{
+            APPROVE_EXECUTION, BYTES_PER_BLOB, FIELD_ELEMENTS_PER_BLOB, FrameTransaction,
+            Transaction, kzg_commitment_to_versioned_hash,
+        };
+        let mut blob = [0u8; BYTES_PER_BLOB];
+        for i in 0..FIELD_ELEMENTS_PER_BLOB {
+            blob[i * 32 + 28] = (i & 0xFF) as u8;
+            blob[i * 32 + 31] = ((i >> 8) & 0xFF) as u8;
+        }
+        let sidecar = BlobsBundle::create_from_blobs(&vec![blob], Some(1)).expect("a sidecar");
+        let mut swapped = sidecar.clone();
+        swapped.proofs.swap(0, 1);
+        let mut tx = FrameTransaction {
+            blob_versioned_hashes: vec![kzg_commitment_to_versioned_hash(&sidecar.commitments[0])],
+            ..frame_tx_variant(ethrex_common::Address::from_low_u64_be(0x5e), &[1; 65])
+        };
+        // The sender approves execution only: a split approval, outside the public
+        // mempool's structural rules.
+        tx.frames[1].flags = APPROVE_EXECUTION;
+        let tx = Transaction::FrameTransaction(tx);
+
+        for (eth_version, sidecar_is_valid) in [(68, false), (72, false), (68, true), (72, true)] {
+            let (mut state, mut outbound) = hegota_session(eth_version).await;
+            let delivered = P2PTransaction::with_blobs_bundle(
+                tx.clone(),
+                if sidecar_is_valid {
+                    sidecar.clone()
+                } else {
+                    swapped.clone()
+                },
+            )
+            .expect("a blob-carrying frame transaction wraps");
+            let payload_hash = delivered.payload_hash();
+            handle_incoming_message(
+                &mut state,
+                announcement(eth_version, std::slice::from_ref(&delivered)),
+            )
+            .await
+            .unwrap();
+            let (id, requested) = flush_requests(&mut state, &mut outbound).await[0].clone();
+            assert_eq!(requested, vec![payload_hash], "eth/{eth_version}");
+
+            let result = handle_incoming_message(
+                &mut state,
+                answer(eth_version, id, vec![delivered.clone()]),
+            )
+            .await;
+            let mempool = &state.blockchain.mempool;
+            assert!(!mempool.contains_p2p_tx(payload_hash).unwrap());
+            if sidecar_is_valid {
+                assert!(
+                    result.is_ok(),
+                    "eth/{eth_version}: a policy rejection disconnected the peer: {result:?}"
+                );
+                continue;
+            }
+            assert!(
+                matches!(
+                    result,
+                    Err(PeerConnectionError::DisconnectSent(
+                        DisconnectReason::SubprotocolError
+                    ))
+                ),
+                "eth/{eth_version}: a delivery failing KZG was settled on its prefix: {result:?}"
+            );
+            let other_peer = H256::from_low_u64_be(0x0a17);
+            assert_eq!(
+                mempool
+                    .reserve_unknown_hashes(
+                        &[payload_hash],
+                        &[delivered.tx_type() as u8],
+                        &[delivered.encode_canonical_len()],
+                        other_peer,
+                    )
+                    .unwrap(),
+                vec![payload_hash],
+                "eth/{eth_version}"
+            );
+        }
+    }
+
     /// A pooled response holding a frame transaction with blob versioned hashes
     /// outside its network wrapper does not decode (EIP-8141 §Networking), so no
     /// handler counts it as an answer: the request stays pending with its other

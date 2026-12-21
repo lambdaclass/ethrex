@@ -11177,7 +11177,7 @@ impl Blockchain {
         check_frame_tx_fork(&transaction, fork)?;
 
         let hash = admission_hash(&transaction)?;
-        check_frame_tx_before_duplicate(&transaction, self.storage.get_chain_config().chain_id)?;
+        check_frame_tx_validity(&transaction, self.storage.get_chain_config().chain_id)?;
 
         // Only a blob-carrying transaction travels with a sidecar: a frame transaction
         // without blob versioned hashes takes no network wrapper (EIP-8141 §Networking),
@@ -11186,12 +11186,15 @@ impl Blockchain {
             return Err(ethrex_common::types::BlobsBundleError::BlobsBundleWrongLen.into());
         }
 
-        // The sidecar is validated before the transaction can be dropped as a duplicate
-        // of a pooled one with the same transaction hash. The payload hash a peer
-        // requests does not commit to the sidecar, and EIP-8141 §Networking says a
-        // delivery that fails wrapper or blob sidecar validation does not complete the
-        // request: its error reaches the peer handlers, which keep the request's other
-        // announcers, where an early `Ok` for a duplicate would let them drop those.
+        // The sidecar is validated before any policy can refuse the transaction and
+        // before the transaction can be dropped as a duplicate of a pooled one with the
+        // same transaction hash. EIP-8141 §Networking says a delivery that fails wrapper
+        // or blob sidecar validation does not complete the request: its error reaches
+        // the peer handlers, which disconnect the peer and keep the request's other
+        // announcers, where a policy rejection or an early `Ok` for a duplicate would
+        // let them count the delivery and drop those. The payload hash a peer requests
+        // does not commit to the sidecar, so only the sidecar's own checks tell a valid
+        // delivery from an invalid one.
         // Run cheap structural checks inline, then offload synchronous C-KZG proof verification
         // (which can take 30–130 ms on Fulu/Osaka 128-cell proofs) to `spawn_blocking` under a
         // bounded concurrency semaphore so Tokio workers never stall Auth-RPC or P2P tasks and a
@@ -11210,22 +11213,6 @@ impl Blockchain {
             blobs_bundle.validate_cheap_for_hashes(&blob_versioned_hashes, fork)?;
         }
 
-        // Wire-wrapper size cap for blob txs. Matches geth `txMaxSize = 1 MiB`
-        // (blobpool) and nethermind `MaxBlobTxSize`, which both bound the
-        // wire-wrapper form including the sidecar. ethrex stores the core tx
-        // and the bundle in separate structs, so sum the two encoded sizes
-        // (the ±few bytes of outer list framing are rounding error at this
-        // scale). It runs after the structural checks, so a wrapper they accept
-        // has the size its blob count and wrapper version give it, and exceeding
-        // the cap is a property of the transaction rather than of this sidecar.
-        let wrapper_len = transaction.encode_canonical_len() + blobs_bundle.length();
-        if wrapper_len > MAX_BLOB_TX_SIZE {
-            return Err(MempoolError::TxSizeExceeded {
-                actual: wrapper_len,
-                limit: MAX_BLOB_TX_SIZE,
-            });
-        }
-
         let blobs_bundle = if is_elided {
             blobs_bundle
         } else {
@@ -11241,6 +11228,25 @@ impl Blockchain {
                     other => MempoolError::StoreError(StoreError::Custom(other.to_string())),
                 })??
         };
+
+        // Wire-wrapper size cap for blob txs. Matches geth `txMaxSize = 1 MiB`
+        // (blobpool) and nethermind `MaxBlobTxSize`, which both bound the
+        // wire-wrapper form including the sidecar. ethrex stores the core tx
+        // and the bundle in separate structs, so sum the two encoded sizes
+        // (the ±few bytes of outer list framing are rounding error at this
+        // scale). It runs after the sidecar checks, so a wrapper they accept
+        // has the size its blob count and wrapper version give it, and exceeding
+        // the cap is a property of the transaction rather than of this sidecar.
+        let wrapper_len = transaction.encode_canonical_len() + blobs_bundle.length();
+        if wrapper_len > MAX_BLOB_TX_SIZE {
+            return Err(MempoolError::TxSizeExceeded {
+                actual: wrapper_len,
+                limit: MAX_BLOB_TX_SIZE,
+            });
+        }
+
+        // Then the public mempool's structural rules, a policy like the size cap.
+        check_frame_tx_structure(&transaction)?;
 
         // With its sidecar valid, a transaction whose transaction hash is pooled is
         // dropped as a duplicate. This also catches a duplicate that landed while KZG

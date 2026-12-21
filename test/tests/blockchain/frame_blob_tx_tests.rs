@@ -14,8 +14,8 @@ use ethrex_common::{
     Address, H160, H256, U256,
     constants::GAS_PER_BLOB,
     types::{
-        APPROVE_EXECUTION_AND_PAYMENT, BYTES_PER_BLOB, BlobsBundle, BlobsBundleError,
-        DEFAULT_BUILDER_GAS_CEIL, ELASTICITY_MULTIPLIER, FIELD_ELEMENTS_PER_BLOB,
+        APPROVE_EXECUTION, APPROVE_EXECUTION_AND_PAYMENT, BYTES_PER_BLOB, BlobsBundle,
+        BlobsBundleError, DEFAULT_BUILDER_GAS_CEIL, ELASTICITY_MULTIPLIER, FIELD_ELEMENTS_PER_BLOB,
         FRAME_TX_MAX_VERIFY_STATE_GAS, FRAME_TX_SECP256K1_VERIFIER, Frame, FrameMode,
         FrameTransaction, Genesis, GenesisAccount, MAX_TX_SIZE, MempoolTransaction, Transaction,
         kzg_commitment_to_versioned_hash,
@@ -419,6 +419,48 @@ async fn a_blob_frame_variant_is_dropped_as_a_duplicate_only_with_a_valid_sideca
             .contains_p2p_tx(arriving.payload_hash(&NativeCrypto))
             .unwrap()
     );
+}
+
+/// EIP-8141 §Networking: a delivery that fails blob sidecar validation does not
+/// complete the request, whatever else is wrong with the transaction. The sidecar of
+/// a frame transaction with blobs is validated before its prefix is checked against
+/// the public mempool's structural rules, so one whose prefix the pool does not admit
+/// is refused for an invalid sidecar, the peer's fault, and only with a valid sidecar
+/// for its prefix, a policy that is no grounds to disconnect.
+#[tokio::test]
+async fn a_blob_frame_tx_outside_the_public_prefix_is_refused_for_an_invalid_sidecar_first() {
+    let (store, chain_id) = setup_store().await;
+    let blockchain = Blockchain::default_with_store(store);
+    let (mut tx, bundle) = frame_tx_with_one_blob(chain_id);
+    // The sender approves execution only: a split approval, outside the structural rules.
+    tx.frames[0].flags = APPROVE_EXECUTION;
+    let tx = Transaction::FrameTransaction(tx);
+    let mut swapped = bundle.clone();
+    swapped.proofs.swap(0, 1);
+
+    let result = blockchain
+        .add_blob_transaction_to_pool(tx.clone(), swapped)
+        .await;
+    assert!(
+        matches!(
+            result,
+            Err(MempoolError::BlobsBundleError(
+                BlobsBundleError::BlobToCommitmentAndProofError
+            ))
+        ),
+        "an invalid sidecar was hidden by the prefix's policy rejection: {result:?}"
+    );
+
+    let error = blockchain
+        .add_blob_transaction_to_pool(tx, bundle)
+        .await
+        .expect_err("outside the public prefix");
+    assert!(
+        matches!(error, MempoolError::FrameTxInvalidPrefixStructure(_))
+            && !error.proves_frame_tx_invalid(),
+        "got {error:?}"
+    );
+    assert_eq!(blockchain.mempool.status().unwrap(), 0);
 }
 
 /// A frame transaction without blob versioned hashes takes no network wrapper
