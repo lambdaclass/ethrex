@@ -710,10 +710,11 @@ async fn get_range(
     let mut start_block_num = (finish_block_num + 1).saturating_sub(block_count);
     // Rewards need bodies and receipts, so they start at the earliest block with history,
     // or the one after it when it is a snap pivot, whose body is stored without its
-    // receipts. Header fields alone are served below it.
+    // receipts. Header fields alone are served below it. Only a range that reaches the
+    // earliest block reads whether it is one.
     if with_rewards {
         let mut earliest = storage.get_earliest_block_number().await?;
-        if has_body_without_receipts(storage, earliest).await? {
+        if start_block_num <= earliest && has_body_without_receipts(storage, earliest).await? {
             earliest = earliest.saturating_add(1);
         }
         if finish_block_num < earliest {
