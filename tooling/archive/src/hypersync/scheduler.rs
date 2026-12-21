@@ -345,7 +345,10 @@ pub fn plan_reverse_time_materialization(
             .iter()
             .map(|(name, &blk)| (name.clone(), blk))
             .collect();
-        fork_windows.sort_by_key(|&(_, blk)| blk);
+        // Sort deterministically by activation block then canonical label, deduplicating fork
+        // aliases that share an activation block (e.g. `pectra`/`prague`, `osaka`/`fusaka`).
+        fork_windows.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        fork_windows.dedup_by_key(|w| w.1);
         if fork_windows.is_empty() {
             plan.push((
                 QosClass::BackgroundHistoryShards,
@@ -358,6 +361,7 @@ pub fn plan_reverse_time_materialization(
             ));
         } else {
             let mut end = tip_block;
+            let mut covered_genesis = false;
             for (name, start) in fork_windows.into_iter().rev() {
                 if start <= end {
                     let qos = if end >= merge_cutoff {
@@ -375,12 +379,13 @@ pub fn plan_reverse_time_materialization(
                         },
                     ));
                     if start == 0 {
+                        covered_genesis = true;
                         break;
                     }
                     end = start.saturating_sub(1);
                 }
             }
-            if end > 0 {
+            if !covered_genesis {
                 plan.push((
                     QosClass::BackgroundHistoryShards,
                     end,

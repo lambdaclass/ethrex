@@ -917,11 +917,15 @@ fn hypersync_pillar3b_compact_tx_locator_and_72bit_collision_defense() {
 #[test]
 fn hypersync_pillar4_reverse_time_qos_scheduler_and_byzantine_mirror_pool() {
     let mut forks = BTreeMap::new();
+    forks.insert("genesis".into(), 0);
+    forks.insert("homestead".into(), 1_150_000);
     forks.insert("merge".into(), 15_537_394);
     forks.insert("shanghai".into(), 17_034_870);
     forks.insert("cancun".into(), 19_426_587);
+    forks.insert("pectra".into(), 22_431_084);
     forks.insert("prague".into(), 22_431_084);
     forks.insert("osaka".into(), 23_935_694);
+    forks.insert("fusaka".into(), 23_935_694);
 
     let bh = H256::from_low_u64_be(1);
     let sr = H256::from_low_u64_be(2);
@@ -1027,6 +1031,31 @@ fn hypersync_pillar4_reverse_time_qos_scheduler_and_byzantine_mirror_pool() {
         pre_promoted,
     )
     .expect("full plan");
+
+    // Verify MaterializeChainHistory windows are strictly reverse-time, non-overlapping,
+    // deduplicated across fork aliases, and contiguously cover 0..=26_675_588 with no duplicate
+    // genesis/pre-merge entry.
+    let chain_windows: Vec<(u64, u64)> = full_plan
+        .iter()
+        .filter_map(|(_, _, w)| match w {
+            MaterializationWork::MaterializeChainHistory {
+                from_block,
+                to_block,
+                ..
+            } => Some((*from_block, *to_block)),
+            _ => None,
+        })
+        .collect();
+    assert!(!chain_windows.is_empty());
+    assert_eq!(chain_windows.first().unwrap().1, 26_675_588);
+    assert_eq!(chain_windows.last().unwrap().0, 0);
+    for pair in chain_windows.windows(2) {
+        assert_eq!(
+            pair[0].0,
+            pair[1].1 + 1,
+            "chain history windows must be contiguous and non-overlapping: {pair:?}"
+        );
+    }
     let shard_tasks: Vec<u8> = full_plan
         .iter()
         .filter_map(|(_, _, w)| match w {
