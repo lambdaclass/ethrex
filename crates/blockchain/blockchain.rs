@@ -12242,6 +12242,31 @@ impl Blockchain {
         let Some(ctx) = self.validate_transaction_stateless(tx, sender)? else {
             return Ok((None, None, None));
         };
+        self.validate_transaction_with_head(tx, sender, &ctx)
+    }
+
+    /// [`Self::validate_transaction_sync`] against `header`, whether or not it is the
+    /// canonical head, so a test can validate against a block that is not canonical
+    /// at its number.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn validate_transaction_against_header_for_testing(
+        &self,
+        tx: &Transaction,
+        sender: Address,
+        header: BlockHeader,
+    ) -> Result<(Option<Vec<StorageDependency>>, Option<SenderAdmission>), MempoolError> {
+        let ctx = self.validate_transaction_stateless_at(tx, sender, header)?;
+        self.validate_transaction_with_head(tx, sender, &ctx)
+            .map(|(frame_dependencies, sender_admission, _)| (frame_dependencies, sender_admission))
+    }
+
+    /// The checks of a transaction against the sender's state at `ctx`'s head.
+    fn validate_transaction_with_head(
+        &self,
+        tx: &Transaction,
+        sender: Address,
+        ctx: &ValidatedTxHeadContext,
+    ) -> Result<ValidatedTx, MempoolError> {
         // The sender's account is read at the block the rest of validation reads, by
         // its hash: by its number, the read would find whichever block is canonical at
         // that height by then, which a reorg can make another than the one the prefix
@@ -12249,7 +12274,7 @@ impl Blockchain {
         let head_hash = ctx.header.hash();
         let maybe_sender_acc_info = self.storage.get_account_info_by_hash(head_hash, sender)?;
         let (frame_dependencies, sender_admission) =
-            self.validate_transaction_with_sender(tx, sender, &ctx, maybe_sender_acc_info)?;
+            self.validate_transaction_with_sender(tx, sender, ctx, maybe_sender_acc_info)?;
         Ok((frame_dependencies, sender_admission, Some(head_hash)))
     }
 
@@ -12324,15 +12349,26 @@ impl Blockchain {
             return Ok(None);
         }
 
-        // Frame transactions: the EIP-3607 and cost checks below are replaced by
-        // the EIP-8141 checks of the sender's state.
-        let is_frame_tx = matches!(tx, Transaction::FrameTransaction(_));
-
         let header_no = self.storage.get_latest_block_number()?;
         let header = self
             .storage
             .get_block_header(header_no)?
             .ok_or(MempoolError::NoBlockHeaderError)?;
+        self.validate_transaction_stateless_at(tx, sender, header)
+            .map(Some)
+    }
+
+    /// The checks of [`Self::validate_transaction_stateless`] after it reads the
+    /// head, against `header`.
+    fn validate_transaction_stateless_at(
+        &self,
+        tx: &Transaction,
+        sender: Address,
+        header: BlockHeader,
+    ) -> Result<ValidatedTxHeadContext, MempoolError> {
+        // Frame transactions: the EIP-3607 and cost checks below are replaced by
+        // the EIP-8141 checks of the sender's state.
+        let is_frame_tx = matches!(tx, Transaction::FrameTransaction(_));
         let config = self.storage.get_chain_config();
 
         // Every fork gate below must resolve the fork exactly like execution does,
@@ -12503,12 +12539,12 @@ impl Blockchain {
             .cost_without_base_fee()
             .ok_or(MempoolError::InvalidTxGasvalues)?;
 
-        Ok(Some(ValidatedTxHeadContext {
+        Ok(ValidatedTxHeadContext {
             header,
             chain_id: config.chain_id,
             is_frame_tx,
             tx_cost,
-        }))
+        })
     }
 
     fn validate_transaction_with_sender(

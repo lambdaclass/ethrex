@@ -15,6 +15,7 @@ use bytes::Bytes;
 use ethrex_blockchain::{
     Blockchain, BlockchainOptions,
     error::MempoolError,
+    fork_choice::apply_fork_choice,
     mempool::StorageDependency,
     payload::{BuildPayloadArgs, create_payload},
 };
@@ -571,6 +572,94 @@ async fn a_frame_transaction_enters_the_pool_only_at_the_head_it_was_validated_a
     pool.add_transaction_to_pool_sync(replacement)
         .expect("the replacement at a head that stands still");
     assert!(!pending(&pool, hash) && pending(&pool, replacement_hash));
+}
+
+/// EIP-8141 §Validation Prefix: admission reads the sender's nonce and balance at
+/// the block it validates the transaction against, by that block's hash, never at
+/// whichever block is canonical at its number when the account is read. Against a
+/// block that is not canonical at its number, the sender's state in that block
+/// decides.
+#[tokio::test]
+async fn admission_reads_the_sender_at_the_block_it_validates_against() {
+    let (store, chain_id) = setup_store().await;
+    let pool = Blockchain::new(store.clone(), BlockchainOptions::default());
+    let genesis = store.get_block_header(0).unwrap().unwrap();
+    // Imported, not made canonical: it empties the sender's balance, its nonce unchanged.
+    let block = block_calling(
+        &store,
+        &genesis,
+        chain_id,
+        0,
+        DRAINING_WALLET,
+        Bytes::from_static(&[0x01]),
+    )
+    .await;
+    assert_ne!(
+        store
+            .get_canonical_block_hash_sync(block.header.number)
+            .unwrap(),
+        Some(block.header.hash()),
+        "the block is canonical at its number"
+    );
+
+    let result = pool.validate_transaction_against_header_for_testing(
+        &plain(chain_id, DRAINING_WALLET),
+        DRAINING_WALLET,
+        block.header.clone(),
+    );
+    assert!(
+        matches!(result, Err(MempoolError::NotEnoughBalance)),
+        "the sender was read elsewhere than at the block validated against: {result:?}"
+    );
+}
+
+/// A frame transaction validated against a head that stops being the canonical head
+/// before it is inserted is validated again against the new one, even when nothing
+/// advanced the FCU maintenance generation meanwhile.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_frame_transaction_is_validated_again_when_the_canonical_head_moves() {
+    let (store, chain_id) = setup_store().await;
+    let pool = Blockchain::new(store.clone(), BlockchainOptions::default());
+    let genesis = store.get_block_header(0).unwrap().unwrap();
+    let block = block_calling(
+        &store,
+        &genesis,
+        chain_id,
+        0,
+        Address::repeat_byte(0xEE),
+        Bytes::new(),
+    )
+    .await;
+    assert_eq!(
+        store.get_latest_block_number().unwrap(),
+        0,
+        "the block is already the head"
+    );
+
+    let validations = std::cell::Cell::new(0);
+    let hash = pool
+        .add_transaction_to_pool_moving_the_head_for_testing(plain(chain_id, PLAIN_WALLET), &|| {
+            validations.set(validations.get() + 1);
+            if validations.get() == 1 {
+                tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(apply_fork_choice(
+                        &store,
+                        block.header.hash(),
+                        H256::zero(),
+                        H256::zero(),
+                        None,
+                    ))
+                })
+                .expect("the head moves to the block");
+            }
+        })
+        .expect("validated again against the new head");
+    assert_eq!(
+        validations.get(),
+        2,
+        "not validated again after the canonical head moved"
+    );
+    assert!(pending(&pool, hash));
 }
 
 #[tokio::test]
