@@ -329,8 +329,9 @@ pub struct RpcReceiptTxInfo {
     pub contract_address: Option<Address>,
     #[serde(with = "ethrex_common::serde_utils::u64::hex_str")]
     pub gas_used: u64,
-    #[serde(with = "ethrex_common::serde_utils::u64::hex_str")]
-    pub effective_gas_price: u64,
+    /// A quantity like the others, kept at 256 bits: an EIP-8141 frame transaction's
+    /// fee fields reach 2**128, so its price per gas can exceed `u64`.
+    pub effective_gas_price: U256,
     #[serde(
         skip_serializing_if = "Option::is_none",
         with = "serde_utils::u64::hex_str_opt",
@@ -388,10 +389,9 @@ impl RpcReceiptTxInfo {
                 .map(|budget| budget.gas_price),
             _ => transaction.effective_gas_price(base_fee_per_gas),
         };
-        let effective_gas_price = u64::try_from(effective_gas_price.ok_or(RpcErr::Internal(
+        let effective_gas_price = effective_gas_price.ok_or(RpcErr::Internal(
             "Could not get effective gas price from tx".into(),
-        ))?)
-        .map_err(|_| RpcErr::Internal("effective gas price overflows u64".into()))?;
+        ))?;
         let transaction_index = index;
         // EIP-4844 transactions and EIP-8141 frame transactions that carry blobs.
         let (blob_gas_price, blob_gas_used) = if transaction.is_blob_carrying() {
@@ -460,7 +460,7 @@ mod tests {
                 ))),
                 contract_address: None,
                 gas_used: 147,
-                effective_gas_price: 157,
+                effective_gas_price: U256::from(157),
                 blob_gas_price: None,
                 blob_gas_used: None,
             },
@@ -503,7 +503,7 @@ mod tests {
                 to: None,
                 contract_address: None,
                 gas_used: 21_000,
-                effective_gas_price: 1,
+                effective_gas_price: U256::one(),
                 blob_gas_price: None,
                 blob_gas_used: None,
             },
@@ -659,7 +659,7 @@ mod tests {
                             to: (!creates).then(|| Address::repeat_byte(0x33)),
                             contract_address: creates.then(|| Address::repeat_byte(0x44)),
                             gas_used: 21_000,
-                            effective_gas_price: 1_000_000_007,
+                            effective_gas_price: U256::from(1_000_000_007u64),
                             blob_gas_price: is_blob.then_some(3),
                             blob_gas_used: is_blob.then_some(131_072),
                         },
@@ -733,6 +733,31 @@ mod tests {
         assert_eq!(info.contract_address, None);
     }
 
+    // EIP-8141 bounds a frame transaction's fee fields below 2**128, not 2**64: with a tip cap of
+    // 2**64 and a max_fee covering it at a base fee of 1, its price per gas is 2**64 + 1, which
+    // the receipt reports as a quantity like any other.
+    #[test]
+    fn frame_transaction_receipt_reports_a_price_per_gas_beyond_u64() {
+        let mut tx = FrameTransaction {
+            max_priority_fee_per_gas: U256::one() << 64,
+            ..Default::default()
+        };
+        tx.max_fee = U256::from(tx.max_gas()) * ((U256::one() << 64) + 1);
+
+        let info = RpcReceiptTxInfo::from_transaction(
+            Transaction::FrameTransaction(tx),
+            0,
+            21_000,
+            0,
+            Some(1),
+        )
+        .expect("a price per gas past u64 is reported");
+
+        assert_eq!(info.effective_gas_price, (U256::one() << 64) + 1);
+        let json = serde_json::to_value(&info).expect("serialize");
+        assert_eq!(json["effectiveGasPrice"], "0x10000000000000001");
+    }
+
     // The execution-apis frame receipt: `gasUsed` is execution plus state gas, both parts are
     // reported, and each frame's logs are full log objects whose indexes continue the block-global
     // sequence across frames, as in the receipt's own `logs`.
@@ -778,7 +803,7 @@ mod tests {
                 to: None,
                 contract_address: None,
                 gas_used: 100_000,
-                effective_gas_price: 1,
+                effective_gas_price: U256::one(),
                 blob_gas_price: None,
                 blob_gas_used: None,
             },

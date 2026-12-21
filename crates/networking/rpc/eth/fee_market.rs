@@ -352,11 +352,18 @@ fn fee_history_entry(
     };
     let blob_schedule = blob_schedule_opt.unwrap_or_default();
     let base_fee_per_gas = header.base_fee_per_gas.unwrap_or_default();
+    let base_fee_per_blob_gas = calculate_base_fee_per_blob_gas(
+        header.excess_blob_gas.unwrap_or_default(),
+        blob_schedule.base_fee_update_fraction,
+    );
     let sorted_priority_fees = if need_rewards {
         let Some(body) = storage.get_block_body_by_hash_sync(hash)? else {
             return Ok(Err(block_number));
         };
-        Some(sorted_priority_fees(&body.transactions, base_fee_per_gas).into())
+        Some(
+            sorted_priority_fees(&body.transactions, base_fee_per_gas, base_fee_per_blob_gas)
+                .into(),
+        )
     } else {
         None
     };
@@ -364,10 +371,7 @@ fn fee_history_entry(
         hash,
         FeeHistoryBlockEntry {
             base_fee_per_gas,
-            base_fee_per_blob_gas: calculate_base_fee_per_blob_gas(
-                header.excess_blob_gas.unwrap_or_default(),
-                blob_schedule.base_fee_update_fraction,
-            ),
+            base_fee_per_blob_gas,
             gas_used_ratio: header.gas_used as f64 / header.gas_limit as f64,
             blob_gas_used_ratio,
             sorted_priority_fees,
@@ -402,7 +406,7 @@ fn fee_history_response(
                 let fees = entry.sorted_priority_fees.as_deref().unwrap_or_default();
                 percentiles_of(fees, reward_percentiles)
                     .into_iter()
-                    .map(u64_to_hex_str)
+                    .map(u256_to_hex_str)
                     .collect()
             })
             .collect()
@@ -431,49 +435,63 @@ fn fee_history_response(
 }
 
 /// The effective priority fees of `transactions` in a block whose base fee is
-/// `base_fee_per_gas`, sorted.
-fn sorted_priority_fees(transactions: &[Transaction], base_fee_per_gas: u64) -> Vec<u64> {
-    let mut fees: Vec<u64> = transactions
+/// `base_fee_per_gas` and whose blob base fee is `base_fee_per_blob_gas`, sorted.
+fn sorted_priority_fees(
+    transactions: &[Transaction],
+    base_fee_per_gas: u64,
+    base_fee_per_blob_gas: U256,
+) -> Vec<U256> {
+    let mut fees: Vec<U256> = transactions
         .iter()
         .map(|transaction| match transaction {
-            Transaction::LegacyTransaction(_) | Transaction::EIP2930Transaction(_) => 0,
+            Transaction::LegacyTransaction(_) | Transaction::EIP2930Transaction(_) => U256::zero(),
             Transaction::EIP1559Transaction(t) => t
                 .max_priority_fee_per_gas
-                .min(t.max_fee_per_gas.saturating_sub(base_fee_per_gas)),
+                .min(t.max_fee_per_gas.saturating_sub(base_fee_per_gas))
+                .into(),
             Transaction::EIP4844Transaction(t) => t
                 .max_priority_fee_per_gas
-                .min(t.max_fee_per_gas.saturating_sub(base_fee_per_gas)),
+                .min(t.max_fee_per_gas.saturating_sub(base_fee_per_gas))
+                .into(),
             Transaction::EIP7702Transaction(t) => t
                 .max_priority_fee_per_gas
-                .min(t.max_fee_per_gas.saturating_sub(base_fee_per_gas)),
+                .min(t.max_fee_per_gas.saturating_sub(base_fee_per_gas))
+                .into(),
             Transaction::PrivilegedL2Transaction(t) => t
                 .max_priority_fee_per_gas
-                .min(t.max_fee_per_gas.saturating_sub(base_fee_per_gas)),
+                .min(t.max_fee_per_gas.saturating_sub(base_fee_per_gas))
+                .into(),
             Transaction::FeeTokenTransaction(t) => t
                 .max_priority_fee_per_gas
-                .min(t.max_fee_per_gas.saturating_sub(base_fee_per_gas)),
-            // EIP-8141: the tip per gas a frame transaction's `max_fee` budget pays
-            // at this base fee, the price `GASPRICE` reports less the base fee.
-            Transaction::FrameTransaction(t) => t
-                .fee_budget(
-                    ethrex_common::U256::from(base_fee_per_gas),
-                    ethrex_common::U256::zero(),
-                )
-                .map(|budget| {
-                    budget
-                        .gas_price
-                        .saturating_sub(ethrex_common::U256::from(base_fee_per_gas))
-                })
-                .map_or(0, |tip| u64::try_from(tip).unwrap_or(u64::MAX)),
+                .min(t.max_fee_per_gas.saturating_sub(base_fee_per_gas))
+                .into(),
+            Transaction::FrameTransaction(t) => {
+                frame_tx_priority_fee(t, base_fee_per_gas, base_fee_per_blob_gas)
+            }
         })
         .collect();
     fees.sort();
     fees
 }
 
+/// EIP-8141: the tip per gas a frame transaction's `max_fee` budget pays at a block's
+/// base fee and blob base fee, the price `GASPRICE` reports less the base fee. Its fee
+/// fields reach 2**128, so it is kept at 256 bits; it is zero for a transaction the
+/// block's base fees leave invalid.
+fn frame_tx_priority_fee(
+    tx: &ethrex_common::types::FrameTransaction,
+    base_fee_per_gas: u64,
+    base_fee_per_blob_gas: U256,
+) -> U256 {
+    let base_fee_per_gas = U256::from(base_fee_per_gas);
+    tx.fee_budget(base_fee_per_gas, base_fee_per_blob_gas)
+        .map(|budget| budget.gas_price.saturating_sub(base_fee_per_gas))
+        .unwrap_or_default()
+}
+
 /// The fee at each of `percentiles` among the `sorted` fees of a block, `0` for a block
 /// without transactions.
-fn percentiles_of(sorted: &[u64], percentiles: &[f32]) -> Vec<u64> {
+fn percentiles_of(sorted: &[U256], percentiles: &[f32]) -> Vec<U256> {
     let t_len = sorted.len() as f32;
     percentiles
         .iter()
@@ -515,7 +533,7 @@ impl FeeHistoryScan {
         let mut base_fee_per_blob_gas = vec![U256::zero(); block_count + 1];
         let mut gas_used_ratio = vec![0_f64; block_count];
         let mut blob_gas_used_ratio = vec![0_f64; block_count];
-        let mut reward = Vec::<Vec<u64>>::with_capacity(block_count);
+        let mut reward = Vec::<Vec<U256>>::with_capacity(block_count);
 
         for block_number in start_block..=end_block {
             let idx: usize = (block_number - start_block) as usize;
@@ -565,6 +583,7 @@ impl FeeHistoryScan {
                 };
                 reward.push(calculate_percentiles_for_block(
                     Block::new(header, body),
+                    blob_base_fee,
                     &reward_percentiles,
                 ));
             }
@@ -583,7 +602,7 @@ impl FeeHistoryScan {
             blob_gas_used_ratio,
             reward: reward
                 .into_iter()
-                .map(|v| v.into_iter().map(u64_to_hex_str).collect())
+                .map(|v| v.into_iter().map(u256_to_hex_str).collect())
                 .collect(),
         }))
     }
@@ -649,37 +668,46 @@ async fn get_range(
 }
 
 #[cfg(test)]
-fn calculate_percentiles_for_block(block: Block, percentiles: &[f32]) -> Vec<u64> {
+fn calculate_percentiles_for_block(
+    block: Block,
+    base_fee_per_blob_gas: U256,
+    percentiles: &[f32],
+) -> Vec<U256> {
     let base_fee_per_gas = block.header.base_fee_per_gas.unwrap_or_default();
-    let mut effective_priority_fees: Vec<u64> = block
+    let mut effective_priority_fees: Vec<U256> = block
         .body
         .transactions
         .into_iter()
         .map(|t: Transaction| match t {
-            Transaction::LegacyTransaction(_) | Transaction::EIP2930Transaction(_) => 0,
+            Transaction::LegacyTransaction(_) | Transaction::EIP2930Transaction(_) => U256::zero(),
             Transaction::EIP1559Transaction(t) => t
                 .max_priority_fee_per_gas
-                .min(t.max_fee_per_gas.saturating_sub(base_fee_per_gas)),
+                .min(t.max_fee_per_gas.saturating_sub(base_fee_per_gas))
+                .into(),
             Transaction::EIP4844Transaction(t) => t
                 .max_priority_fee_per_gas
-                .min(t.max_fee_per_gas.saturating_sub(base_fee_per_gas)),
+                .min(t.max_fee_per_gas.saturating_sub(base_fee_per_gas))
+                .into(),
             Transaction::EIP7702Transaction(t) => t
                 .max_priority_fee_per_gas
-                .min(t.max_fee_per_gas.saturating_sub(base_fee_per_gas)),
+                .min(t.max_fee_per_gas.saturating_sub(base_fee_per_gas))
+                .into(),
             Transaction::PrivilegedL2Transaction(t) => t
                 .max_priority_fee_per_gas
-                .min(t.max_fee_per_gas.saturating_sub(base_fee_per_gas)),
+                .min(t.max_fee_per_gas.saturating_sub(base_fee_per_gas))
+                .into(),
             Transaction::FeeTokenTransaction(t) => t
                 .max_priority_fee_per_gas
-                .min(t.max_fee_per_gas.saturating_sub(base_fee_per_gas)),
-            // A frame transaction's fee fields are `U256` (EIP-8141 bounds them at
-            // 2**256), and its tip per gas comes from its `max_fee` budget. The
-            // reward reported here is an effective priority fee, which a payer must
-            // actually be able to cover, so clamping to `u64` matches every other
-            // arm and cannot understate a fee anyone paid.
-            Transaction::FrameTransaction(_) => t
-                .effective_gas_tip(Some(base_fee_per_gas))
-                .map_or(0, |tip| u64::try_from(tip).unwrap_or(u64::MAX)),
+                .min(t.max_fee_per_gas.saturating_sub(base_fee_per_gas))
+                .into(),
+            // A frame transaction's tip per gas comes from its `max_fee` budget at both
+            // base fees, its blob gas included.
+            Transaction::FrameTransaction(t) => {
+                let base_fee_per_gas = U256::from(base_fee_per_gas);
+                t.fee_budget(base_fee_per_gas, base_fee_per_blob_gas)
+                    .map(|budget| budget.gas_price - base_fee_per_gas)
+                    .unwrap_or_default()
+            }
         })
         .collect();
 
@@ -700,6 +728,47 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
     use crate::test_utils::{add_eip1559_tx_blocks, default_context_with_storage, setup_store};
+
+    /// EIP-8141: a frame transaction's reward is the tip its `max_fee` budget pays once
+    /// both base fees are covered, its blob gas at the block's blob base fee included,
+    /// and its fee fields reach 2**128, so the reward is kept past `u64`.
+    #[test]
+    fn a_blob_carrying_frame_transaction_reward_covers_its_blob_gas_at_full_width() {
+        use ethrex_common::{constants::GAS_PER_BLOB, types::FrameTransaction};
+        let (base_fee, blob_base_fee) = (7u64, U256::from(1_000u64));
+        let tip = (U256::one() << 64) + 5;
+        let mut tx = FrameTransaction {
+            max_priority_fee_per_gas: U256::one() << 65,
+            blob_versioned_hashes: vec![ethrex_common::H256::repeat_byte(1)],
+            ..Default::default()
+        };
+        let max_gas = U256::from(tx.max_gas());
+        tx.max_fee =
+            max_gas * (U256::from(base_fee) + tip) + U256::from(GAS_PER_BLOB) * blob_base_fee;
+        let block = vec![Transaction::FrameTransaction(tx)];
+
+        assert_eq!(
+            sorted_priority_fees(&block, base_fee, blob_base_fee),
+            [tip],
+            "the reward is the tip left once the blob gas is paid for"
+        );
+        assert!(
+            sorted_priority_fees(&block, base_fee, U256::zero())[0] > tip,
+            "the blob base fee makes no difference to the reward"
+        );
+        let header = BlockHeader {
+            base_fee_per_gas: Some(base_fee),
+            ..Default::default()
+        };
+        let body = ethrex_common::types::BlockBody {
+            transactions: block,
+            ..Default::default()
+        };
+        assert_eq!(
+            calculate_percentiles_for_block(Block::new(header, body), blob_base_fee, &[50.0]),
+            [tip]
+        );
+    }
 
     async fn fee_history(context: &RpcApiContext, reward_percentiles: Vec<f32>) -> Value {
         FeeHistoryRequest {
@@ -788,8 +857,17 @@ mod tests {
                 );
                 if !reward_percentiles.is_empty() {
                     let body = storage.get_block_body(number).await.unwrap().unwrap();
+                    let blob_base_fee = calculate_base_fee_per_blob_gas(
+                        header.excess_blob_gas.unwrap_or_default(),
+                        storage
+                            .get_chain_config()
+                            .get_fork_blob_schedule(header.timestamp)
+                            .unwrap_or_default()
+                            .base_fee_update_fraction,
+                    );
                     let rewards: Vec<String> = calculate_percentiles_for_block(
                         Block::new(header, body),
+                        blob_base_fee,
                         &reward_percentiles,
                     )
                     .into_iter()
