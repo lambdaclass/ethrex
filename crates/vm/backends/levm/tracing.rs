@@ -327,7 +327,8 @@ impl LEVM {
             None,
         )?;
         vm.cancel_check = cancel;
-        vm.opcode_tracer = LevmOpcodeTracer::new(cfg);
+        let fork = vm.env.config.fork;
+        vm.opcode_tracer = LevmOpcodeTracer::new(cfg, fork);
         vm.execute()?;
         Ok(vm.opcode_tracer.take_result())
     }

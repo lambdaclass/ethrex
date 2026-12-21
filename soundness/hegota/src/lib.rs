@@ -231,13 +231,17 @@ pub fn run_with(
         None,
     )?;
     if dispatch == Dispatch::Traced {
-        vm.opcode_tracer = LevmOpcodeTracer::new(OpcodeTracerConfig {
-            disable_stack: true,
-            enable_memory: false,
-            disable_storage: true,
-            enable_return_data: false,
-            limit: 1,
-        });
+        let fork = vm.env.config.fork;
+        vm.opcode_tracer = LevmOpcodeTracer::new(
+            OpcodeTracerConfig {
+                disable_stack: true,
+                enable_memory: false,
+                disable_storage: true,
+                enable_return_data: false,
+                limit: 1,
+            },
+            fork,
+        );
     }
     vm.execute()
 }

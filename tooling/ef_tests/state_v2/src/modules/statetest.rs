@@ -120,7 +120,7 @@ pub async fn execute_case(
         Err(err) => return Err(RunnerError::VMError(err)),
     };
     if let Some(cfg) = tracer {
-        vm.opcode_tracer = LevmOpcodeTracer::new(cfg);
+        vm.opcode_tracer = LevmOpcodeTracer::new(cfg, test_case.fork);
     }
 
     let report = match vm.execute() {
@@ -259,7 +259,7 @@ async fn run_case(
     // `stack: []` when disabled) — what goevmlab's opLog unmarshaler expects,
     // not the geth-RPC structLogger shape.
     for step in &execution.steps {
-        let line = serde_json::to_string(&Eip3155Step(step))
+        let line = serde_json::to_string(&Eip3155Step(step, test_case.fork))
             .map_err(|e| RunnerError::Custom(format!("failed to serialize trace step: {e}")))?;
         eprintln!("{line}");
     }
@@ -295,7 +295,7 @@ mod tests {
     //!      raw byte search (see [revm.go](https://github.com/holiman/goevmlab/blob/master/evms/revm.go)).
 
     use super::stateroot_line;
-    use ethrex_common::{H256, U256, tracing::Eip3155Step, tracing::OpcodeStep};
+    use ethrex_common::{H256, U256, tracing::Eip3155Step, tracing::OpcodeStep, types::Fork};
     use serde_json::Value;
 
     /// Builds a minimal `OpcodeStep` for `PUSH1` (opcode 0x60) with one stack entry.
@@ -318,7 +318,8 @@ mod tests {
 
     #[test]
     fn eip3155_step_matches_goevmlab_oplog_shape() {
-        let line = serde_json::to_string(&Eip3155Step(&sample_step())).expect("serialize");
+        let line =
+            serde_json::to_string(&Eip3155Step(&sample_step(), Fork::Prague)).expect("serialize");
         let v: Value = serde_json::from_str(&line).expect("valid JSON");
 
         // EIP-3155 spec types, mirroring the fields goevmlab's gen_oplog.go
@@ -356,7 +357,7 @@ mod tests {
     fn eip3155_step_stack_disabled_renders_as_empty_array() {
         let mut step = sample_step();
         step.stack = None;
-        let line = serde_json::to_string(&Eip3155Step(&step)).expect("serialize");
+        let line = serde_json::to_string(&Eip3155Step(&step, Fork::Prague)).expect("serialize");
         let v: Value = serde_json::from_str(&line).expect("valid JSON");
         assert_eq!(
             v["stack"],

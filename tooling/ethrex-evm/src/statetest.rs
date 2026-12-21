@@ -217,7 +217,7 @@ async fn run_file(
             let execution = execute_case(test, test_case, tracer.cloned())
                 .await
                 .map_err(|e| format!("{}: {}: {}", path.display(), test.name, runner_error(&e)))?;
-            write_case_output(&mut stderr, &execution, tracer.is_some())
+            write_case_output(&mut stderr, &execution, test_case.fork, tracer.is_some())
                 .map_err(|e| format!("failed to write to stderr: {e}"))?;
             let error = check(test_case, &execution);
             results.push(TestResult {
@@ -232,16 +232,18 @@ async fn run_file(
     Ok(results)
 }
 
-/// Writes one case's trace (if traced), end line and state root, then flushes
-/// so a batch-mode reader sees the whole case before the next path is read.
+/// Writes one case's trace (if traced), its opcodes named at `fork`, end line and state
+/// root, then flushes so a batch-mode reader sees the whole case before the next path is
+/// read.
 fn write_case_output(
     out: &mut impl Write,
     execution: &CaseExecution,
+    fork: Fork,
     traced: bool,
 ) -> std::io::Result<()> {
     if traced {
         for step in &execution.steps {
-            serde_json::to_writer(&mut *out, &Eip3155Step(step))?;
+            serde_json::to_writer(&mut *out, &Eip3155Step(step, fork))?;
             out.write_all(b"\n")?;
         }
         // geth prints this line only for transactions that ran.

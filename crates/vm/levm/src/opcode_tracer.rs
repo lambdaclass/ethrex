@@ -2,6 +2,7 @@ use bytes::Bytes;
 use ethrex_common::{
     H256, U256,
     tracing::{MemoryChunk, OpcodeStep, OpcodeTraceResult},
+    types::Fork,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -50,6 +51,8 @@ pub struct LevmOpcodeTracer {
     pub active: bool,
     /// Configuration.
     pub cfg: OpcodeTracerConfig,
+    /// The fork the traced transaction runs at, which names its opcodes in the result.
+    pub fork: Fork,
     /// Collected per-step entries.
     pub logs: Vec<OpcodeStep>,
     /// Final output bytes (from RETURN / REVERT).
@@ -91,6 +94,7 @@ impl LevmOpcodeTracer {
         Self {
             active: false,
             cfg: OpcodeTracerConfig::default(),
+            fork: Fork::default(),
             logs: Vec::new(),
             output: Bytes::new(),
             error: None,
@@ -101,11 +105,12 @@ impl LevmOpcodeTracer {
         }
     }
 
-    /// Returns an active tracer with the given config.
-    pub fn new(cfg: OpcodeTracerConfig) -> Self {
+    /// Returns an active tracer with the given config, for a transaction run at `fork`.
+    pub fn new(cfg: OpcodeTracerConfig, fork: Fork) -> Self {
         Self {
             active: true,
             cfg,
+            fork,
             logs: Vec::new(),
             output: Bytes::new(),
             error: None,
@@ -315,6 +320,7 @@ impl LevmOpcodeTracer {
     /// Assembles the final `OpcodeTraceResult` after the transaction finishes.
     pub fn take_result(&mut self) -> OpcodeTraceResult {
         OpcodeTraceResult {
+            fork: self.fork,
             pass: self.error.is_none(),
             gas_used: self.gas_used,
             output: std::mem::take(&mut self.output),
@@ -423,7 +429,7 @@ mod tests {
     /// and each step SHALL keep the map as it stood at that step.
     #[test]
     fn storage_snapshots_are_shared_until_the_map_changes() {
-        let mut tracer = LevmOpcodeTracer::new(OpcodeTracerConfig::default());
+        let mut tracer = LevmOpcodeTracer::new(OpcodeTracerConfig::default(), Fork::Prague);
         let (sload, sstore, push1) = (0x54, 0x55, 0x60);
         capture(&mut tracer, sload, Some((slot(1), slot(10))));
         capture(&mut tracer, sload, Some((slot(1), slot(10))));
@@ -467,10 +473,13 @@ mod tests {
     /// A step past the `limit` cap SHALL still update the map later steps embed.
     #[test]
     fn steps_past_the_limit_still_update_the_map() {
-        let mut tracer = LevmOpcodeTracer::new(OpcodeTracerConfig {
-            limit: 1,
-            ..Default::default()
-        });
+        let mut tracer = LevmOpcodeTracer::new(
+            OpcodeTracerConfig {
+                limit: 1,
+                ..Default::default()
+            },
+            Fork::Prague,
+        );
         capture(&mut tracer, 0x54, Some((slot(1), slot(10))));
         capture(&mut tracer, 0x55, Some((slot(2), slot(20))));
         assert_eq!(tracer.cumulative_storage.as_ref().map_or(0, |m| m.len()), 2);
@@ -486,7 +495,7 @@ mod tests {
 
     #[test]
     fn active_tracer_pre_step_capture_checkpoint_rollback() {
-        let mut tracer = LevmOpcodeTracer::new(OpcodeTracerConfig::default());
+        let mut tracer = LevmOpcodeTracer::new(OpcodeTracerConfig::default(), Fork::Prague);
         assert!(tracer.cumulative_storage.is_some());
         assert!(tracer.cumulative_storage.as_ref().unwrap().is_empty());
 
