@@ -1,0 +1,20 @@
+Invariant: CLM-011
+Test: claims::an_elided_proof_frame_hashes_unchanged
+Profiles: tco
+Expect: CLM-011
+Mutation: elide elides a proof frame that is already elided again.
+
+diff --git a/crates/common/types/transaction.rs b/crates/common/types/transaction.rs
+index 974c047..eacd6e4 100644
+--- a/crates/common/types/transaction.rs
++++ b/crates/common/types/transaction.rs
+@@ -3613,9 +3613,6 @@ impl Frame {
+             return Ok(self.clone());
+         }
+         let parts = self.proof_parts()?;
+-        if self.flags & ELIDED_FLAG != 0 {
+-            return Ok(self.clone());
+-        }
+         let proof_length = elided_proof_length(parts.proof.len())?;
+         Ok(Frame {
+             mode: self.mode,

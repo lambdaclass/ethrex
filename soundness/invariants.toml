@@ -94,6 +94,26 @@ test = "claims::round_trip_keeps_every_claim_byte"
 profiles = ["tco", "portable"]
 
 [[invariant]]
+id = "CLM-010"
+spec = "EIP-8141 §Flags, ELIDED_FLAG"
+statement = "ELIDED_FLAG (0x40) is valid with no mode: a frame of any mode that sets it, the stripped and flagged reference vectors among them, fails the static constraints."
+package = "ethrex-soundness-hegota"
+test = "claims::elided_flag_is_valid_with_no_mode"
+profiles = ["tco", "portable"]
+mutation = "planted/hegota/CLM-010.patch"
+diagnostic = "CLM-010"
+
+[[invariant]]
+id = "CLM-011"
+spec = "EIP-8141 §Signature hash, elide"
+statement = "elide sets ELIDED_FLAG and replaces a proof frame's data with its claim and uint32be(len(proof)); a frame that already sets ELIDED_FLAG is hashed unchanged, so the stripped vector has the signing preimage and the hashes of its complete form."
+package = "ethrex-soundness-hegota"
+test = "claims::an_elided_proof_frame_hashes_unchanged"
+profiles = ["tco", "portable"]
+mutation = "planted/hegota/CLM-011.patch"
+diagnostic = "CLM-011"
+
+[[invariant]]
 id = "FLR-001"
 spec = "EIP-8141 §Gas accounting, frame_floor_gas; EIPs#12966; EIPs#12919"
 statement = "calldata_floor_gas is FRAME_TX_INTRINSIC_COST (9,000) plus every frame's encoded bytes at FLOOR_GAS_PER_BYTE (64), except the proof after the claim of a PROOF frame whose target is SECP256K1_VERIFIER or LEANSPHINCS_VERIFIER, at PROOF_FLOOR_GAS_PER_BYTE (48); a floor-bound transaction is charged exactly that floor."
@@ -368,6 +388,36 @@ test = "mempool::recovery_dependencies_share_one_address_limit"
 profiles = ["tco"]
 mutation = "planted/hegota/MPL-003.patch"
 diagnostic = "MPL-003"
+
+[[invariant]]
+id = "MPL-004"
+spec = "EIP-8141 §Networking"
+statement = "The pool keys transactions by transaction hash and indexes exactly the same transactions by payload hash: an insertion adds its payload hash, a same-hash variant dropped as a duplicate adds none, and a removal takes its payload hash away."
+package = "ethrex-soundness-hegota"
+test = "mempool::the_pool_and_its_payload_index_hold_the_same_transactions"
+profiles = ["tco"]
+mutation = "planted/hegota/MPL-004.patch"
+diagnostic = "MPL-004"
+
+[[invariant]]
+id = "MPL-005"
+spec = "EIP-8141 §Acceptance Algorithm, step 2; §Networking"
+statement = "A variant with an invalid proof is rejected and does not block the valid one; once the valid one is validated and pooled, a same-hash variant is dropped without being validated, and one that fails the static constraints is rejected rather than dropped."
+package = "ethrex-soundness-hegota"
+test = "mempool::acceptance_drops_a_same_hash_variant_only_after_static_validation"
+profiles = ["tco"]
+mutation = "planted/hegota/MPL-005.patch"
+diagnostic = "MPL-005"
+
+[[invariant]]
+id = "MPL-006"
+spec = "EIP-8141 §Networking"
+statement = "Peers are served, and announcements checked, by payload hash: a pooled variant answers for its own payload hash, never for another variant's or for the transaction hash they share."
+package = "ethrex-soundness-hegota"
+test = "mempool::peers_are_served_by_payload_hash_never_by_a_shared_transaction_hash"
+profiles = ["tco"]
+mutation = "planted/hegota/MPL-006.patch"
+diagnostic = "MPL-006"
 
 [[invariant]]
 id = "REC-001"

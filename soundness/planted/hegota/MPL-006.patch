@@ -1,0 +1,21 @@
+Invariant: MPL-006
+Test: mempool::peers_are_served_by_payload_hash_never_by_a_shared_transaction_hash
+Profiles: tco
+Expect: MPL-006
+Mutation: The pool serves peers the transaction whose transaction hash is the hash they ask for.
+
+diff --git a/crates/blockchain/mempool.rs b/crates/blockchain/mempool.rs
+index 75a2683..5875775 100644
+--- a/crates/blockchain/mempool.rs
++++ b/crates/blockchain/mempool.rs
+@@ -2354,9 +2354,7 @@ impl Mempool {
+         payload_hash: H256,
+     ) -> Result<Option<P2PTransaction>, StoreError> {
+         let inner = self.read()?;
+-        let Some(&hash) = inner.by_payload_hash.get(&payload_hash) else {
+-            return Ok(None);
+-        };
++        let hash = payload_hash;
+         if inner.private_pool.contains(&hash) {
+             return Ok(None);
+         }

@@ -14,8 +14,9 @@ publish = false
 default = ["tco", "mempool"]
 tco = ["ethrex-levm/nightly-tco"]
 # The mempool invariants need `ethrex-blockchain`, whose default features turn the
-# tail-call dispatcher on, so the portable profile leaves them out.
-mempool = ["dep:ethrex-blockchain"]
+# tail-call dispatcher on, so the portable profile leaves them out. Admission through
+# `Blockchain` also needs an in-memory store and a runtime to run it on.
+mempool = ["dep:ethrex-blockchain", "dep:ethrex-storage", "dep:tokio"]
 
 [dependencies]
 bytes.workspace = true
@@ -24,9 +25,11 @@ ethrex-common.workspace = true
 ethrex-crypto = { path = "../../crates/common/crypto", features = ["leansphincs"] }
 ethrex-levm = { path = "../../crates/vm/levm", default-features = false, features = ["secp256k1", "leansphincs"] }
 ethrex-rlp.workspace = true
+ethrex-storage = { workspace = true, optional = true }
 lean_sphincs = { git = "https://github.com/leanEthereum/leanVM", rev = "9e2be15fa108cebd2b374f20e7e5955af6cacdbf" }
 rustc-hash.workspace = true
 secp256k1.workspace = true
+tokio = { workspace = true, optional = true }
 
 [dev-dependencies]
 ethrex-vm = { path = "../../crates/vm", default-features = false }

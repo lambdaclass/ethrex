@@ -758,14 +758,79 @@ pub fn simulate_prefix(db: &mut GeneralizedDatabase, tx: &FrameTransaction) -> P
     }
 }
 
-/// The public mempool's limit on pending frame transactions per recovered
-/// address (EIP-8151).
+/// The public mempool: its limit on pending frame transactions per recovered
+/// address (EIP-8151), and its two hashes of a frame transaction (EIP-8141
+/// §Networking): the pool and the duplicate check of acceptance use the
+/// transaction hash, and peers the payload hash.
 #[cfg(feature = "mempool")]
 pub mod mempool {
-    use super::{Address, H256, NativeCrypto, Transaction, U256, frame_tx, verify};
+    use super::{
+        Address, Bytes, CHAIN_ID, H256, NativeCrypto, RICH, Transaction, U256, frame_tx, verify,
+    };
     use ethrex_blockchain::mempool::{FramePaymasterReservation, PayerKind, SignerDependency};
-    pub use ethrex_blockchain::{error::MempoolError, mempool::Mempool};
-    use ethrex_common::types::MempoolTransaction;
+    pub use ethrex_blockchain::{Blockchain, error::MempoolError, mempool::Mempool};
+    use ethrex_common::types::{ChainConfig, Genesis, GenesisAccount, MempoolTransaction};
+    use ethrex_storage::{EngineType, Store};
+    use std::collections::BTreeMap;
+
+    /// Runs `future` to completion on a runtime of its own, as a node runs
+    /// admission.
+    pub fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime")
+            .block_on(future)
+    }
+
+    /// A blockchain on an in-memory store whose genesis activates Hegota at
+    /// time 0 and holds `accounts` with their code, each with a balance no
+    /// harness transaction can exhaust, for admission through the public
+    /// mempool.
+    pub async fn hegota_blockchain(accounts: &[(Address, Bytes)]) -> Blockchain {
+        let genesis = Genesis {
+            config: ChainConfig {
+                chain_id: CHAIN_ID,
+                shanghai_time: Some(0),
+                hegota_time: Some(0),
+                ..Default::default()
+            },
+            gas_limit: 100_000_000,
+            alloc: accounts
+                .iter()
+                .map(|(address, code)| {
+                    let account = GenesisAccount {
+                        code: code.clone(),
+                        storage: BTreeMap::new(),
+                        balance: U256::from(RICH) * U256::from(1_000u64),
+                        nonce: 0,
+                    };
+                    (*address, account)
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let mut store =
+            Store::new("soundness-hegota", EngineType::InMemory).expect("an in-memory store");
+        store
+            .add_initial_state(genesis)
+            .await
+            .expect("the genesis state");
+        Blockchain::default_with_store(store)
+    }
+
+    /// Pools `tx`, sent by `sender`, under its transaction hash without
+    /// validating it, as admission does once it has.
+    pub fn pool(mempool: &Mempool, tx: &Transaction) -> Result<(), MempoolError> {
+        let sender = tx.sender(&NativeCrypto).expect("an explicit sender");
+        mempool.add_transaction(
+            tx.hash(&NativeCrypto),
+            sender,
+            MempoolTransaction::new(tx.clone(), sender),
+            None,
+            None,
+        )
+    }
 
     /// Pools a frame transaction of a fresh sender, numbered `seed`, whose
     /// validation prefix recovers `signer` and whose paymaster is the canonical

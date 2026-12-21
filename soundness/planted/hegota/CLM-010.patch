@@ -1,0 +1,19 @@
+Invariant: CLM-010
+Test: claims::elided_flag_is_valid_with_no_mode
+Profiles: tco
+Expect: CLM-010
+Mutation: Static validation lets a proof frame set ELIDED_FLAG.
+
+diff --git a/crates/common/types/transaction.rs b/crates/common/types/transaction.rs
+index 974c047..45098fc 100644
+--- a/crates/common/types/transaction.rs
++++ b/crates/common/types/transaction.rs
+@@ -4622,7 +4622,7 @@ impl FrameTransaction {
+             // scope and the atomic batch flag. Bits 3-7, `ELIDED_FLAG` among them,
+             // are valid with no mode.
+             let valid_flags = if frame.is_proof() {
+-                0
++                ELIDED_FLAG
+             } else {
+                 APPROVE_EXECUTION_AND_PAYMENT | ATOMIC_BATCH_FLAG
+             };

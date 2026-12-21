@@ -1,0 +1,22 @@
+Invariant: MPL-004
+Test: mempool::the_pool_and_its_payload_index_hold_the_same_transactions
+Profiles: tco
+Expect: MPL-004
+Mutation: Removing a transaction leaves its payload hash in the payload index.
+
+diff --git a/crates/blockchain/mempool.rs b/crates/blockchain/mempool.rs
+index 75a2683..5ec99ab 100644
+--- a/crates/blockchain/mempool.rs
++++ b/crates/blockchain/mempool.rs
+@@ -504,11 +504,6 @@ impl MempoolInner {
+         let Some(tx) = self.transaction_pool.remove(hash) else {
+             return Ok(());
+         };
+-        if let Entry::Occupied(entry) = self.by_payload_hash.entry(tx.payload_hash())
+-            && entry.get() == hash
+-        {
+-            entry.remove();
+-        }
+         // "Blob" means carrying a sidecar: an EIP-4844 tx or an EIP-8141 frame tx
+         // with blobs, whose bundle is stored the same way.
+         if tx.transaction().is_blob_carrying() {
