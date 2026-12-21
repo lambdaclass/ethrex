@@ -2912,8 +2912,12 @@ impl BuildTxLocatorCommand {
         let network = get_network(&self.opts);
         let datadir = compute_effective_datadir(&self.opts.datadir, &network, self.opts.dev);
         let (backend_override, _) = resolve_archive_backend(&self.opts)?;
-        let store = open_store_with_backend(&datadir, backend_override, StoreConfig::default())
+        let mut store = open_store_with_backend(&datadir, backend_override, StoreConfig::default())
             .map_err(|e| eyre::eyre!("Failed to open store: {e}"))?;
+        store
+            .set_chain_config(&network.get_genesis()?.config)
+            .await?;
+        store.load_initial_state().await?;
         let head = store.get_latest_block_number()?;
         let to = self.to.unwrap_or(head).min(head);
         if self.from > to {
