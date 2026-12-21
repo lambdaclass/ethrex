@@ -509,6 +509,16 @@ impl MempoolInner {
             .is_some_and(|tx| tx.payload_hash() == payload_hash)
     }
 
+    /// Whether `tx_hash` is a pooled EIP-4844 transaction: the one type whose blob
+    /// cells eth/72 retrieves and serves apart from its body (EIP-8070). An EIP-8141
+    /// frame transaction with blobs travels whole, so its cells are neither served
+    /// nor sampled.
+    fn has_separate_cells(&self, tx_hash: &H256) -> bool {
+        self.transaction_pool
+            .get(tx_hash)
+            .is_some_and(|tx| matches!(tx.transaction(), Transaction::EIP4844Transaction(_)))
+    }
+
     /// Remove a transaction from the pool with the transaction pool lock already taken
     fn remove_transaction_with_lock(&mut self, hash: &H256) -> Result<(), StoreError> {
         let Some(tx) = self.transaction_pool.remove(hash) else {
@@ -2708,9 +2718,10 @@ impl Mempool {
         self.custody_generation.load(Ordering::Relaxed)
     }
 
-    /// For every pending blob tx, the columns we want but do NOT yet hold cells
-    /// for. Used by the p2p sweep to fill the gap after a custody expansion or
-    /// after eager mode latched on. Only returns entries with a non-empty mask.
+    /// For every pending EIP-4844 blob tx, the columns we want but do NOT yet hold
+    /// cells for. Used by the p2p sweep to fill the gap after a custody expansion or
+    /// after eager mode latched on. Only returns entries with a non-empty mask. An
+    /// EIP-8141 frame tx with blobs is held whole, so it has no cells to fetch.
     ///
     /// An eager provider wants every column, since it must hold complete blob data
     /// for any tx it may include in a payload (EIP-8070, "Execution clients ::
@@ -2727,6 +2738,9 @@ impl Mempool {
         }
         let mut out = Vec::new();
         for tx_hash in inner.blobs_bundle_pool.keys() {
+            if !inner.has_separate_cells(tx_hash) {
+                continue;
+            }
             let have = inner.cells.get(tx_hash).map(|tc| tc.mask()).unwrap_or(0);
             let missing = wanted & !have;
             if missing != 0 {
@@ -2837,6 +2851,13 @@ impl Mempool {
             .get(&tx_hash)
             .map(|tc| tc.mask())
             .unwrap_or(0))
+    }
+
+    /// Whether `tx_hash` is a pooled EIP-4844 transaction, the one type whose blob
+    /// cells eth/72 serves apart from its body (EIP-8070); `GetCells` serves no
+    /// other's.
+    pub fn has_separate_cells(&self, tx_hash: H256) -> Result<bool, StoreError> {
+        Ok(self.read()?.has_separate_cells(&tx_hash))
     }
 
     /// Return the set of columns available for `tx_hash` when building outbound

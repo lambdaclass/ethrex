@@ -1,7 +1,10 @@
 use ethrex_blockchain::mempool::Mempool;
 use ethrex_common::{
-    H256,
-    types::{BYTES_PER_BLOB, BYTES_PER_CELL, BlobsBundle, CELLS_PER_EXT_BLOB},
+    Address, H256,
+    types::{
+        BYTES_PER_BLOB, BYTES_PER_CELL, BlobsBundle, CELLS_PER_EXT_BLOB, EIP4844Transaction,
+        MempoolTransaction, Transaction,
+    },
 };
 
 // Convenience: build a fake cell of a recognizable pattern.
@@ -11,6 +14,25 @@ fn cell(byte: u8) -> Box<[u8; BYTES_PER_CELL]> {
 
 fn h(n: u64) -> H256 {
     H256::from_low_u64_be(n)
+}
+
+/// Pools an EIP-4844 transaction with `nonce` under `tx_hash`, with `bundle`: custody
+/// sampling covers the cells of EIP-4844 transactions only.
+fn pool_blob_tx(mp: &Mempool, tx_hash: H256, nonce: u64, bundle: BlobsBundle) {
+    let sender = Address::from_low_u64_be(0xb10b);
+    let tx = Transaction::EIP4844Transaction(EIP4844Transaction {
+        nonce,
+        ..Default::default()
+    });
+    mp.add_blob_transaction(
+        tx_hash,
+        sender,
+        MempoolTransaction::new(tx, sender),
+        bundle,
+        None,
+        None,
+    )
+    .unwrap();
 }
 
 // ── TxCells store/retrieve coherence ─────────────────────────────────────────
@@ -184,7 +206,7 @@ fn blob_txs_missing_cells_returns_expected_pairs() {
         proofs: vec![[0u8; 48]; CELLS_PER_EXT_BLOB],
         version: 0,
     };
-    mp.add_blobs_bundle(tx_hash, bundle).unwrap();
+    pool_blob_tx(&mp, tx_hash, 0, bundle);
 
     // Store cell for column 0 only.
     mp.store_cells(tx_hash, 1, vec![(0, 0, cell(0x01))])
@@ -198,7 +220,7 @@ fn blob_txs_missing_cells_returns_expected_pairs() {
         proofs: vec![[1u8; 48]; CELLS_PER_EXT_BLOB],
         version: 0,
     };
-    mp.add_blobs_bundle(tx_hash2, bundle2).unwrap();
+    pool_blob_tx(&mp, tx_hash2, 1, bundle2);
 
     let missing = mp.blob_txs_missing_cells().unwrap();
     // Both txs should appear; h(10) missing column 1, h(11) missing both 0 and 1.
@@ -234,7 +256,7 @@ fn eager_provider_wants_every_column_not_just_custody() {
         proofs: vec![[0u8; 48]; CELLS_PER_EXT_BLOB],
         version: 1,
     };
-    mp.add_blobs_bundle(tx_hash, bundle).unwrap();
+    pool_blob_tx(&mp, tx_hash, 0, bundle);
     mp.store_cells(tx_hash, 1, vec![(0, 0, cell(0x01))])
         .unwrap();
 

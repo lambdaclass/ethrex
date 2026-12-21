@@ -298,11 +298,12 @@ impl GetCells {
     /// and we compute cells on demand via `cells_for_columns`. When only sampled
     /// cells are held, the TxCells mask is used.
     ///
-    /// Consequence of the uniform mask: if ANY requested hash is unknown, private
-    /// or we hold no cells for it, the intersection collapses and we serve zero cells
-    /// for the whole batch. This is a protocol-level limitation of the single
-    /// per-message `cell_mask`, not a bug; callers should request hashes they
-    /// expect us to hold together.
+    /// Consequence of the uniform mask: if ANY requested hash is unknown, private,
+    /// not an EIP-4844 transaction (the only type whose cells eth/72 serves apart
+    /// from its body), or we hold no cells for it, the intersection collapses and
+    /// we serve zero cells for the whole batch. This is a protocol-level limitation
+    /// of the single per-message `cell_mask`, not a bug; callers should request
+    /// hashes they expect us to hold together.
     ///
     /// The response is capped at [`MAX_CELLS_SERVED`] cells: an unbounded reply would
     /// let a peer pull `MAX_CELL_REQUEST_HASHES * MAX_CELLS_PER_TX` cells (~384 MiB)
@@ -426,8 +427,12 @@ impl GetCells {
         let mut served = self.cell_mask;
         for &tx_hash in &distinct {
             // A private tx never propagates, so its blob data is treated as
-            // unavailable here, exactly like an unknown hash.
-            if mempool.is_private(tx_hash).unwrap_or(true) {
+            // unavailable here, exactly like an unknown hash. So are the blobs of any
+            // transaction but an EIP-4844 one: eth/72 serves those cells alone apart
+            // from the body, and sends an EIP-8141 frame tx with blobs whole.
+            if mempool.is_private(tx_hash).unwrap_or(true)
+                || !mempool.has_separate_cells(tx_hash).unwrap_or(false)
+            {
                 served = 0;
                 break;
             }
@@ -506,7 +511,13 @@ fn get_cells_for_tx_from_bundle(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ethrex_common::types::{BYTES_PER_BLOB, BlobsBundle};
+    use ethrex_common::{
+        Address,
+        types::{
+            BYTES_PER_BLOB, BlobsBundle, EIP4844Transaction, FrameTransaction, MempoolTransaction,
+            Transaction,
+        },
+    };
 
     /// A full-payload bundle of `blob_count` blobs. Every field element keeps a
     /// zero top byte, so each blob is a valid KZG input; commitments and proofs
@@ -525,14 +536,83 @@ mod tests {
         }
     }
 
+    /// A pool holding, under each hash, an EIP-4844 transaction with its bundle.
     fn mempool_with(bundles: &[(H256, BlobsBundle)]) -> Mempool {
         let mempool = Mempool::new(100);
-        for (hash, bundle) in bundles {
+        let sender = Address::from_low_u64_be(0xb10b);
+        for (nonce, (hash, bundle)) in (0u64..).zip(bundles) {
+            let tx = Transaction::EIP4844Transaction(EIP4844Transaction {
+                nonce,
+                ..Default::default()
+            });
             mempool
-                .add_blobs_bundle(*hash, bundle.clone())
-                .expect("add blobs bundle");
+                .add_blob_transaction(
+                    *hash,
+                    sender,
+                    MempoolTransaction::new(tx, sender),
+                    bundle.clone(),
+                    None,
+                    None,
+                )
+                .expect("pooled");
         }
         mempool
+    }
+
+    #[test]
+    fn a_blob_frame_transaction_has_no_cells_served_or_sampled() {
+        // One bundle under an EIP-4844 transaction, and one under an EIP-8141 frame
+        // transaction with blobs, which eth/72 sends whole.
+        let type3 = H256::from_low_u64_be(1);
+        let frame = H256::from_low_u64_be(2);
+        let mempool = mempool_with(&[(type3, full_bundle(1, 1))]);
+        let sender = Address::from_low_u64_be(0xf4a3);
+        let frame_tx = Transaction::FrameTransaction(FrameTransaction {
+            sender,
+            blob_versioned_hashes: vec![H256::repeat_byte(0x01)],
+            ..Default::default()
+        });
+        mempool
+            .add_blob_transaction(
+                frame,
+                sender,
+                MempoolTransaction::new(frame_tx, sender),
+                full_bundle(1, 2),
+                None,
+                None,
+            )
+            .expect("pooled");
+
+        // `GetCells` serves the EIP-4844 transaction's cells, and none of the frame
+        // transaction's under its transaction hash, alone or beside the other.
+        let mask = (1u128 << 3) | (1u128 << 70);
+        assert_eq!(
+            GetCells::new(1, vec![type3], mask).plan(&mempool),
+            ServePlan {
+                served_mask: mask,
+                hashes: vec![type3]
+            }
+        );
+        for (id, hashes) in [(2, vec![frame]), (3, vec![type3, frame])] {
+            let request = GetCells::new(id, hashes.clone(), mask);
+            assert_eq!(
+                request.plan(&mempool),
+                ServePlan {
+                    served_mask: 0,
+                    hashes
+                }
+            );
+            let response = request.handle(&mempool);
+            assert_eq!(response.cell_mask, 0);
+            assert!(response.cells.iter().all(Vec::is_empty));
+        }
+
+        // Custody sampling wants the EIP-4844 transaction's columns only.
+        mempool.set_custody_columns(0b11).expect("custody set");
+        assert_eq!(
+            mempool.blob_txs_missing_cells().expect("readable"),
+            vec![(type3, 0b11)]
+        );
     }
 
     #[test]

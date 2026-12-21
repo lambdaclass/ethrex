@@ -294,9 +294,27 @@ fn get_cells_does_not_serve_a_private_transaction() {
     );
 }
 
-/// Store every column of `blob_count` blobs for `tx_hash`, so the whole 128-column
-/// mask is available and each served column costs `blob_count` cells.
-fn store_full_columns(mempool: &Mempool, tx_hash: H256, blob_count: usize) {
+/// Pool an EIP-4844 transaction with `nonce` under `tx_hash`, the only type whose
+/// cells `GetCells` serves, and store every column of `blob_count` blobs for it, so
+/// the whole 128-column mask is available and each served column costs `blob_count`
+/// cells.
+fn store_full_columns(mempool: &Mempool, tx_hash: H256, nonce: u64, blob_count: usize) {
+    let sender = Address::from_low_u64_be(1);
+    let tx = Transaction::EIP4844Transaction(EIP4844Transaction {
+        nonce,
+        gas: 21_000,
+        to: Address::from_low_u64_be(2),
+        ..Default::default()
+    });
+    mempool
+        .add_transaction(
+            tx_hash,
+            sender,
+            MempoolTransaction::new(tx, sender),
+            None,
+            None,
+        )
+        .expect("add blob tx");
     let cells = (0..blob_count)
         .flat_map(|blob_idx| {
             (0..CELLS_PER_EXT_BLOB)
@@ -316,8 +334,8 @@ fn get_cells_truncates_at_the_serve_budget() {
     let mempool = Mempool::new(64);
     let first = H256::from_low_u64_be(11);
     let second = H256::from_low_u64_be(12);
-    store_full_columns(&mempool, first, MAX_BLOB_COUNT);
-    store_full_columns(&mempool, second, MAX_BLOB_COUNT);
+    store_full_columns(&mempool, first, 0, MAX_BLOB_COUNT);
+    store_full_columns(&mempool, second, 1, MAX_BLOB_COUNT);
 
     let request = GetCells::new(1, vec![first, second], u128::MAX);
     let response = request.handle(&mempool);
