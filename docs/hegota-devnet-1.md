@@ -4,16 +4,19 @@
 
 ## Changes from Devnet-0
 
-The EIP changes below are merged on `ethereum/EIPs@master` at [`9d3f950512`](https://github.com/ethereum/EIPs/commit/9d3f950512).
+The EIP baseline is `ethereum/EIPs@master` at [`19ca3abf6c`](https://github.com/ethereum/EIPs/commit/19ca3abf6c), including [EIPs#13001](https://github.com/ethereum/EIPs/pull/13001), which reverts [EIPs#12946](https://github.com/ethereum/EIPs/pull/12946)'s `SELFDESTRUCT` ban in frame transactions in favor of EIP-4758.
+
+The EELS baseline is `ethereum/execution-specs@devnets/hegota/1` at [`d5e051240f`](https://github.com/ethereum/execution-specs/commit/d5e051240f). EELS [#4209](https://github.com/ethereum/execution-specs/pull/4209) and [#4224](https://github.com/ethereum/execution-specs/pull/4224) are merged; [#4199](https://github.com/ethereum/execution-specs/pull/4199) and [#4200](https://github.com/ethereum/execution-specs/pull/4200) are closed.
 
 | EIP | Specification changes followed | ethrex behavior |
 |---|---|---|
-| EIP-8141 | [EIPs#12932](https://github.com/ethereum/EIPs/pull/12932), [EIPs#12954](https://github.com/ethereum/EIPs/pull/12954), [EIPs#12958](https://github.com/ethereum/EIPs/pull/12958), [EIPs#12946](https://github.com/ethereum/EIPs/pull/12946), [EIPs#12951](https://github.com/ethereum/EIPs/pull/12951), [EIPs#12776](https://github.com/ethereum/EIPs/pull/12776), [EIPs#12975](https://github.com/ethereum/EIPs/pull/12975), [EIPs#12966](https://github.com/ethereum/EIPs/pull/12966), [EIPs#12919](https://github.com/ethereum/EIPs/pull/12919), [`c1f411a686`](https://github.com/ethereum/EIPs/commit/c1f411a686), [EIPs#12999](https://github.com/ethereum/EIPs/pull/12999), [EIPs#12863](https://github.com/ethereum/EIPs/pull/12863), [EIPs#12864](https://github.com/ethereum/EIPs/pull/12864), [EIPs#12827](https://github.com/ethereum/EIPs/pull/12827), [EIPs#12991](https://github.com/ethereum/EIPs/pull/12991), [EIPs#12839](https://github.com/ethereum/EIPs/pull/12839), [EIPs#12821](https://github.com/ethereum/EIPs/pull/12821); EELS [#4209](https://github.com/ethereum/execution-specs/pull/4209), [#4199](https://github.com/ethereum/execution-specs/pull/4199), [#4200](https://github.com/ethereum/execution-specs/pull/4200) | Variable-length claims, 40-byte SHAKE256 signature hashes, transaction hashes without proofs, separate P2P payload hashes, the 160-bit leanSPHINCS verifier and official mixed-signature fixture, the new `HASCLAIM`, `SELFDESTRUCT` reverting in frames, atomic rollback on exceptional halts, keyed default code with one-byte selectors and native vouching, revised gas and fee bounds, `APPROVE` static and nonce-overflow halts, and self-paying public mempool admission and peer handling. `FRAME_TX_INTRINSIC_COST` is 9,000; protocol verifier proofs have a 48-gas-per-byte floor. Where EELS#4209 lags EIPs#12958 and EIPs#12932, ethrex follows the EIPs. |
+| EIP-8141 | [EIPs#12932](https://github.com/ethereum/EIPs/pull/12932), [EIPs#12954](https://github.com/ethereum/EIPs/pull/12954), [EIPs#12958](https://github.com/ethereum/EIPs/pull/12958), [EIPs#12951](https://github.com/ethereum/EIPs/pull/12951), [EIPs#12776](https://github.com/ethereum/EIPs/pull/12776), [EIPs#12975](https://github.com/ethereum/EIPs/pull/12975), [EIPs#12919](https://github.com/ethereum/EIPs/pull/12919), [`c1f411a686`](https://github.com/ethereum/EIPs/commit/c1f411a686), [EIPs#12999](https://github.com/ethereum/EIPs/pull/12999), [EIPs#12863](https://github.com/ethereum/EIPs/pull/12863), [EIPs#12864](https://github.com/ethereum/EIPs/pull/12864), [EIPs#12827](https://github.com/ethereum/EIPs/pull/12827), [EIPs#12991](https://github.com/ethereum/EIPs/pull/12991), [EIPs#12839](https://github.com/ethereum/EIPs/pull/12839), [EIPs#12821](https://github.com/ethereum/EIPs/pull/12821); EELS [#4209](https://github.com/ethereum/execution-specs/pull/4209) | Variable-length claims, 40-byte SHAKE256 signature hashes, transaction hashes without proofs, separate P2P payload hashes, the 160-bit leanSPHINCS verifier and official mixed-signature fixture, the new `HASCLAIM`, `SELFDESTRUCT` (`SENDALL` via EIP-4758) permitted in frames, atomic rollback on exceptional halts, keyed default code with one-byte selectors and native vouching, revised gas and fee bounds, `APPROVE` static and nonce-overflow halts, and self-paying public mempool admission and peer handling. `FRAME_TX_INTRINSIC_COST` is 12,000; protocol verifier proofs have a 48-gas-per-byte floor. Where EELS#4209 lags EIPs#12958 and EIPs#12932, ethrex follows the EIPs. |
+| EIP-4758 | [EIPs#12823](https://github.com/ethereum/EIPs/pull/12823), [EIPs#13001](https://github.com/ethereum/EIPs/pull/13001); EELS `eips/bogota/eip-4758` merged in `devnets/hegota/1` | From `Fork::Hegota`, `0xFF` (`SENDALL`) transfers the executing account's full balance to the beneficiary and halts without deleting any account, including contracts created earlier in the same transaction. This replaces the EIP-8141 `SELFDESTRUCT` frame ban. |
 | EIP-7851 | [EIPs#12947](https://github.com/ethereum/EIPs/pull/12947), [EIPs#12983](https://github.com/ethereum/EIPs/pull/12983) | `SETSELFDELEGATE` during account creation; vouching is defined by EIP-8565. |
 | EIP-8151 | [EIPs#12854](https://github.com/ethereum/EIPs/pull/12854), [EIPs#12967](https://github.com/ethereum/EIPs/pull/12967), [EIPs#12983](https://github.com/ethereum/EIPs/pull/12983); EELS [#4154](https://github.com/ethereum/execution-specs/pull/4154), [#4223](https://github.com/ethereum/execution-specs/pull/4223) | `ecrecover` base cost of 2,800 gas. Transient storage no longer vouches; EIP-8565 replaces it. Public validation prefixes cannot call `ecrecover`, so the per-recovered-signer mempool dependency limit is retired. |
-| EIP-8565 | [EIPs#12965](https://github.com/ethereum/EIPs/pull/12965) | New `VOUCH` instruction (`0xa5`, 100 gas), native default-code vouch operation (`VOUCH_SELECTOR = 0x02`, 65-byte payload, 100 gas), and vouch storage read by `ecrecover`. |
+| EIP-8565 | [EIPs#12965](https://github.com/ethereum/EIPs/pull/12965); merged EELS [#4224](https://github.com/ethereum/execution-specs/pull/4224) | New `VOUCH` instruction (`0xa5`, 100 gas), native default-code vouch operation (`VOUCH_SELECTOR = 0x02`, 65-byte payload, 100 gas), and vouch storage read by `ecrecover`. |
 | EIP-8483 | [EIPs#12962](https://github.com/ethereum/EIPs/pull/12962), [EIPs#12978](https://github.com/ethereum/EIPs/pull/12978); EELS [#4183](https://github.com/ethereum/execution-specs/pull/4183), [#4214](https://github.com/ethereum/execution-specs/pull/4214) | Registration queues and the leanXMSS verifier at their CREATE2 addresses; `BAL_SYSTEM_ITEMS` added to the block access list cap. |
-| EIP-8163 | EELS [#4211](https://github.com/ethereum/execution-specs/pull/4211) | `EXTENSION` (`0xae`) is reserved and halts as `INVALID`. ethrex assigns it no instruction. |
+| EIP-8163 | EELS [#4211](https://github.com/ethereum/execution-specs/pull/4211), not in `devnets/hegota/1` | `0xae` remains unassigned and halts as `INVALID`. ethrex assigns it no instruction. |
 
 leanSPHINCS verification uses leanVM [`bindings-v0.25.0`](https://github.com/leanEthereum/leanVM/releases/tag/bindings-v0.25.0), pinned to [`9e2be15fa108cebd2b374f20e7e5955af6cacdbf`](https://github.com/leanEthereum/leanVM/commit/9e2be15fa108cebd2b374f20e7e5955af6cacdbf) in every lockfile.
 
@@ -57,11 +60,11 @@ Tests cover all 13 official vectors in `crates/common/types/testdata/eip8141_tra
 
 | Constant | Value |
 |---|---:|
-| `FRAME_TX_INTRINSIC_COST` | 9,000 |
+| `FRAME_TX_INTRINSIC_COST` | 12,000 |
 | `FLOOR_GAS_PER_BYTE` | 64 |
 | `PROOF_FLOOR_GAS_PER_BYTE` | 48 |
 
-`FRAME_TX_INTRINSIC_COST` is EIP-2780's 12,000 minus the 3,000 for one ECDSA recovery, which a frame transaction pays in its signature-verification frames. It contributes to both `frame_tx_intrinsic_gas` and the calldata floor:
+`FRAME_TX_INTRINSIC_COST` is EIP-2780's `TX_BASE_COST` of 12,000, matching `hegota-devnet-1` and `execution-specs@devnets/hegota/1`. [EIPs#12966](https://github.com/ethereum/EIPs/pull/12966)'s 9,000 intrinsic cost is deferred from `hegota-devnet-1`. The constant contributes to both `frame_tx_intrinsic_gas` and the calldata floor:
 
 ```text
 calldata_floor_gas = FRAME_TX_INTRINSIC_COST + sum(frame_floor_gas(frame) for frame in tx.frames)
@@ -87,7 +90,9 @@ max_gas <= TX_MAX_TOTAL_GAS_LIMIT = 4,294,967,295 = u32::MAX
 
 The sums use `u128` without overflow. The total cap includes intrinsic gas and the calldata floor and replaces the `total_frame_gas < 2^64` bound.
 
-Both `max_fee` and `max_priority_fee_per_gas` must be below `2^128`. They decode as `U256`; values at or above the bound fail static validation. RPC receipts retain `RpcReceiptTxInfo.effective_gas_price` as `U256`, and `eth_feeHistory` retains rewards as `U256`, preserving valid frame gas prices of `2^64` or more. Frame rewards use the block's actual blob base fee.
+Both `max_fee` and `max_priority_fee_per_gas` must be below `2^128`. They decode as `U256`; values at or above the bound fail static validation. RPC receipts retain `RpcReceiptTxInfo.effective_gas_price` as `U256`, and `eth_feeHistory` retains rewards as `U256`, preserving valid frame gas prices of `2^64` or more.
+
+Receipts keep the block's `blob_base_fee` as `U256`. A frame transaction's receipt `effectiveGasPrice` is `base_fee + priority_fee_paid / gas_used`, with a zero priority-fee component when `gas_used == 0`. This excludes the blob gas burn, reported separately as `blobGasPrice * blobGasUsed`. Frame rewards use the block's actual blob base fee. `eth_feeHistory` weights reward percentiles by each transaction's gas used from its receipt, handles the 100th percentile and empty blocks, and skips a receiptless snap-pivot block when a requested range with rewards reaches it.
 
 ### Protocol verifiers
 
@@ -103,7 +108,7 @@ Each verifier also charges the 100-gas warm entry. secp256k1 requires `v` of 0 o
 - `HASCLAIM` (`0xb4`) pops `verifier, offset, length`. A `length` outside 66 to 130 costs 3 gas and pushes 0 without converting `offset` or touching memory. Otherwise, it costs `3 + 3 * ceil(length / 32)` plus memory expansion, reads `memory[offset..offset+length]`, and pushes 1 if that slice is a complete claim, resolved as above, proven by a proof frame at the 32-byte `verifier`.
 - `APPROVE` (`0xaa`) halts exceptionally outside a frame transaction. In a static context, it halts with `ExceptionalHalt::OpcodeNotAllowedInStaticContext` whenever `frame.mode != VERIFY`; this check precedes operands and revert checks. For `APPROVE_PAYMENT` and `APPROVE_EXECUTION_AND_PAYMENT`, a sender nonce of `2^64 - 1` causes `ExceptionalHalt::NonceOverflow` after the revert checks and before the sender-existence state-gas charge. The nonce check applies to both the opcode and native default-code `VERIFY`.
 - `TXPARAM` `0x08` is no longer a parameter and halts, as `0x10` does. `FRAMEPARAM` `0x08` still returns the frame's value.
-- `SELFDESTRUCT` in a frame transaction, at any depth, reverts its call frame with empty output before reading the stack, checking the static context or charging gas.
+- From Hegota, opcode `0xFF` (`SENDALL`, EIP-4758) runs in frame transactions as in ordinary transactions, with no frame-transaction revert ban. In a static context, including `STATICCALL` and pure-verifier `PROOF` frames, it halts with `ExceptionalHalt::OpcodeNotAllowedInStaticContext`.
 
 Exceptional halts unroll atomic batches identically to reverts: they restore state, warm/cold access status, vouch storage, approval context, logs and block access list writes. Only the gas charged for the failing frame differs.
 
@@ -156,21 +161,31 @@ The sender's `VERIFY` trace cannot:
 
 On both regular and blob admission paths, the fork gate runs first and returns `FrameTxPreFork` before Hegota. Static constraints and chain ID checks precede policy exits for `BlobTxNoBlobsBundle`, `TxSizeExceeded` and prefix structure. Protocol proofs admitted by the prefix rules are verified before sender state is read.
 
-On the blob path, wrapper and sidecar structure checks and KZG verification precede duplicate dropping and prefix policy rejection, so an invalid sidecar cannot settle a request. Pooled frame transactions use a blob wrapper if and only if they carry blobs. `GetCells` and custody sampling serve EIP-4844 transactions (type 3) only. Local KZG failures, including overload, allocation failure, a closed queue or a failed worker, keep the peer connected and retain the payload hash for retry. A concurrent duplicate insertion cannot suppress an error for which `MempoolError::proves_frame_tx_invalid()` is true.
+On the blob path, wrapper and sidecar structure checks and KZG verification precede duplicate dropping and prefix policy rejection, so an invalid sidecar cannot settle a request. Pooled frame transactions use a blob wrapper if and only if they carry blobs. `GetCells` and custody sampling serve EIP-4844 transactions (type 3) only. `MempoolError::is_local_failure` covers local KZG failures, including overload, allocation failure, a closed queue or a failed worker, and store read failures, including `current_fork()` before sidecar verification. On eth/68 and eth/72 blob deliveries, these failures keep the peer connected and retain the payload hash for retry on alternate announcers. A concurrent duplicate insertion cannot suppress an error for which `MempoolError::proves_frame_tx_invalid()` is true.
 
-The sender account read uses the captured block hash. Insertion checks both the canonical fork-choice update (FCU) generation and head; if either changes, validation retries against the new head. Admission allows up to three validation attempts before returning `FrameTxHeadChanged`.
+The sender account read uses the captured block hash. Insertion checks both the canonical fork-choice update (FCU) generation and head; if either changes, validation retries against the new head. Frame transaction insertion holds the store's head-publication lock, `Store::hold_latest_block_header`, from the canonical-head check through mempool insertion, with lock order `eviction_lock -> head_lock -> pool_lock`. Admission allows up to three validation attempts before returning `FrameTxHeadChanged`.
 
 The pool permits at most one pending frame transaction per sender. Replacing a frame transaction with another requires a strict increase in both `max_fee` and `max_priority_fee_per_gas`, with each satisfying `new * 100 >= old * (100 + bump_percent)`. The default increment is 10%, with or without blobs; the threshold does not round down.
 
-Eviction stays within the subpool that needs room. It ranks frame transactions first by a budget unable to cover the head's base fees, then by nearest expiry deadline, then by lowest effective priority fee at the head's execution and blob base fees. Transactions without a deadline sort after those with one.
+Eviction stays within the subpool that needs room. It ranks frame transactions first by a budget unable to cover the head's base fees, then by nearest expiry deadline, then by lowest effective priority fee at the head's execution and blob base fees. Transactions without a deadline sort after those with one. The pool refreshes the head's execution and blob base fees immediately before each insertion, so eviction ranks frame transactions against the current head even before revalidation runs.
 
 At a new head, revalidation drops transactions with `deadline < head.timestamp`, checks `check_2d_gas_allowance` against the new head's gas limit, and rechecks sender nonce and balance. It re-simulates every remaining pending frame transaction, covering changes to sender storage, keyed-account `KEY_SLOT` words, sender and delegate code, and `EXPIRY_VERIFIER` code.
 
 The pool records sender storage reads as dependencies and indexes them through `Mempool::frame_txs_reading`. Revalidation refreshes these dependencies; replacement and eviction remove them. A key rotation evicts transactions proving the old key. Dependency updates and evictions apply only to the payload variant that was checked.
 
-Immediately before forming each outgoing batch, the broadcaster checks current pool membership by `payload_hash` and reads blob metadata from that exact variant.
+Immediately before forming each outgoing batch, the broadcaster checks current pool membership by `payload_hash` and reads blob metadata from that exact variant. `Mempool::holds_variants` and `blob_announcement_info` treat transactions held only in the private pool as not held for public peer broadcast.
 
 `Transactions::decode` rejects the entire message on any malformed element or trailing bytes. Unsolicited frame transactions enter admission in quanta of 64 transactions. Peers are disconnected for malformed encoding, invalid blob sidecars, or errors classified by `MempoolError::proves_frame_tx_invalid`: static consensus constraint violations, wrong chain ID or failed protocol proofs. Mempool policy rejections, `FrameTxPreFork` and state-dependent failures alone never cause disconnection.
+
+## EIP-4758: SENDALL
+
+From `Fork::Hegota`, opcode `0xFF` (`SENDALL`) transfers the executing account's entire balance to `beneficiary` and halts. It never marks an account for deletion, including one created earlier in the same transaction, whether the sweep runs in initcode, a deploy frame, a `SENDER` frame or a regular transaction. The account keeps its nonce, code and storage, preventing replay of a sponsored frame transaction that deploys and sweeps its own sender.
+
+Gas and two-phase block access list (BAL) tracking match Amsterdam, including EIP-8038 cold/account-write costs and EIP-8037 new-account state gas. Frame transactions pay new-account state gas from the executing frame's state-gas pool, with no state-gas refill on `SENDALL`.
+
+Sweeping to self (`to == beneficiary`) moves no ETH, burns nothing and emits no consensus transfer log. Sweeping to a protocol verifier address transfers ETH under the usual gas and BAL rules without invoking the verifier or establishing a claim.
+
+Pre-Hegota forks retain their existing `SELFDESTRUCT` behavior unchanged: Amsterdam's EIP-8246, Cancun's EIP-6780 and the rules of earlier forks.
 
 ## EIP-7851: Construction
 
@@ -218,7 +233,7 @@ From Hegota, both block access list validators accept up to `gas_limit / 2,000 +
 
 ## Soundness Harness
 
-`soundness/hegota` (`ethrex-soundness-hegota`) checks 86 registered invariants against the production LEVM, blockchain and P2P paths, with one test per invariant registered in `soundness/invariants.toml`. The two dispatcher profiles run 155 invariant tests: 86 under the tail-call dispatcher shipped with the node and 69 under the portable dispatcher. The 17 mempool/P2P invariants run only under the tail-call profile, which builds `ethrex-blockchain`, `ethrex-p2p` and `c-kzg`.
+`soundness/hegota` (`ethrex-soundness-hegota`) checks 87 registered invariants against the production LEVM, blockchain and P2P paths, with one test per invariant registered in `soundness/invariants.toml`. The two dispatcher profiles run 157 invariant tests: 87 under the tail-call dispatcher shipped with the node and 70 under the portable dispatcher. The 17 mempool/P2P invariants run only under the tail-call profile, which builds `ethrex-blockchain`, `ethrex-p2p` and `c-kzg`.
 
 ```sh
 make -C soundness hegota            # both dispatcher profiles
@@ -228,13 +243,12 @@ make -C soundness hegota-planted    # the kill matrix
 Expected output:
 
 ```text
-hegota (tco): 86 invariant tests passed
-hegota (portable): 69 invariant tests passed
-...
+hegota (tco): 87 invariant tests passed
+hegota (portable): 70 invariant tests passed
 Hegotá kill matrix: 83/83 KILLED
 ```
 
-The kill matrix has 0 survived patches and 0 errors.
+The kill matrix covers 83 planted bugs: `83/83 KILLED`, 0 survived and 0 errors.
 
 `soundness/planted/check_hegota.sh` applies each of the 83 patches in `soundness/planted/hegota/` to a disposable worktree of `HEAD`, compiles the test named by the patch, and requires it to fail with the patch's `Expect:` text. It reads `soundness/invariants.toml` and the patches from that worktree. It refuses to run if an invariant ID is declared twice, the declared mutations and patch files differ, or a patch header does not match its invariant.
 
@@ -244,10 +258,11 @@ A kill requires a failed-test exit status, exactly the named test failing, and t
 
 ## Known Limitations
 
-- **Guest program:** `crates/guest-program-v2` retains its own `gas_limit / 2,000` block access list bound and does not apply `BAL_SYSTEM_ITEMS`.
+- **Guest program:** `crates/guest-program-v2` does not yet include the Hegota fork. Its block access list bound remains `gas_limit / 2,000`; `BAL_SYSTEM_ITEMS` and EIP-4758 `SENDALL` apply when Hegota is added there.
 - **leanSPHINCS in zkVM guests:** the guest programs build `ethrex-vm` without default features, so they do not link the leanSPHINCS verifier. They fail with an internal error on a block containing a leanSPHINCS proof frame instead of evaluating it.
 - **SHAKE256 implementation:** the signature hash uses the FIPS 202 SHAKE256 implementation from `tiny-keccak`, an existing dependency, rather than the `sha3` crate.
 - **Peer rate limiting:** per-peer rate limiting of repeated state-dependent failures, a `SHOULD` in EIP-8141 §Peer Handling, is not implemented.
+- **Opcode traces:** traces still format `0xFF` as `SELFDESTRUCT`; this is non-consensus.
 
 ## File Reference
 
@@ -261,13 +276,15 @@ A kill requires a failed-test exit status, exactly the named test failing, and t
 | `HASCLAIM`, `APPROVE`, `TXPARAM`, default code and native vouching | `crates/vm/levm/src/opcode_handlers/frame_tx.rs` |
 | `VOUCH` | `crates/vm/levm/src/opcode_handlers/stack_memory_storage_flow.rs` |
 | Frame execution, atomic rollback, construction, `ecrecover` code check and vouch storage | `crates/vm/levm/src/vm.rs`, `crates/vm/levm/src/execution_handlers.rs`, `crates/vm/levm/src/opcode_handlers/system.rs` |
+| EIP-4758 `SENDALL` and pre-Hegota `SELFDESTRUCT` | `crates/vm/levm/src/opcode_handlers/system.rs` |
 | Delegation and empty-code execution for precompile delegates | `crates/vm/levm/src/utils.rs`, `crates/vm/levm/src/opcode_handlers/system.rs` |
 | Validation trace restrictions and storage dependencies | `crates/vm/levm/src/validation_observer.rs`, `crates/vm/levm/src/vm.rs` |
 | Mempool admission, replacement, eviction, head coherence and revalidation | `crates/blockchain/mempool.rs`, `crates/blockchain/blockchain.rs`, `crates/blockchain/error.rs` |
+| Head-publication lock | `crates/storage/store.rs` (`hold_latest_block_header`) |
 | P2P transaction encoding, payload hashes and pooled responses | `crates/networking/p2p/rlpx/eth/transactions.rs`, `crates/networking/p2p/rlpx/eth/eth72/transactions.rs` |
 | Peer handling and admission quanta | `crates/networking/p2p/rlpx/connection/server.rs`, `crates/networking/p2p/rlpx/tx_admission.rs` |
 | Transaction broadcasting | `crates/networking/p2p/tx_broadcaster.rs` |
-| Receipt gas prices and fee-history rewards | `crates/networking/rpc/types/receipt.rs`, `crates/networking/rpc/eth/fee_market.rs` |
+| Receipt gas prices and fee-history rewards | `crates/networking/rpc/types/receipt.rs`, `crates/networking/rpc/eth/block.rs` (`receipt_blob_base_fee`), `crates/networking/rpc/eth/fee_market.rs` |
 | EIP-8483 contracts | `crates/vm/system_contracts.rs`, `fixtures/genesis/l1-hegota.json` |
 | Block access list cap | `crates/common/validation.rs` (`max_bal_items`), `crates/common/constants.rs` |
 | Invariants and kill matrix | `soundness/hegota/`, `soundness/invariants.toml`, `soundness/planted/check_hegota.sh`, `soundness/planted/hegota/` |
