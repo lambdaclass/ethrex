@@ -42102,6 +42102,93 @@ mod durable_head_tests {
         assert_eq!(logs_a, logs_b);
     }
 
+    /// A frame receipt received from a peer was stored without logs at the top level,
+    /// which its consensus encoding does not carry: read back, one at a time, with its
+    /// block or scanned for a log query, it holds its frames' logs, in frame order, and
+    /// the logs after it keep their block-wide indices.
+    #[tokio::test]
+    async fn a_frame_receipt_stored_without_its_logs_reads_back_its_frames_logs() {
+        use ethrex_common::types::{
+            FRAME_RECEIPT_STATUS_SUCCESS, FrameReceipt, Log, Receipt, TxType,
+        };
+
+        let log = |n: u64| Log {
+            address: Address::from_low_u64_be(n),
+            topics: vec![H256::from_low_u64_be(n)],
+            data: Bytes::new(),
+        };
+        let frame = |logs: Vec<Log>| FrameReceipt {
+            status: FRAME_RECEIPT_STATUS_SUCCESS,
+            gas_used: 21_000,
+            state_gas_used: 0,
+            logs,
+        };
+        let executed = Receipt {
+            tx_type: TxType::Frame,
+            succeeded: true,
+            cumulative_gas_used: 63_000,
+            logs: vec![log(1), log(2), log(3)],
+            payer: Some(Address::from_low_u64_be(9)),
+            frame_receipts: Some(vec![
+                frame(vec![log(1)]),
+                frame(vec![]),
+                frame(vec![log(2), log(3)]),
+            ]),
+        };
+        let received = Receipt {
+            logs: Vec::new(),
+            ..executed.clone()
+        };
+        let after = Receipt::new(TxType::EIP1559, true, 84_000, vec![log(4)]);
+
+        let header = BlockHeader {
+            number: 1,
+            parent_hash: H256::zero(),
+            state_root: H256::from_low_u64_be(1),
+            ..Default::default()
+        };
+        let block_hash = header.hash();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::from_backend_for_test(
+            Arc::new(InMemoryBackend::open().expect("open mem")),
+            dir.path(),
+        )
+        .expect("store");
+        store
+            .add_block(Block::new(header, Default::default()))
+            .await
+            .expect("add_block");
+        store
+            .add_receipts(block_hash, vec![received, after.clone()])
+            .await
+            .expect("add_receipts");
+        store
+            .forkchoice_update(vec![(1, block_hash)], 1, block_hash, None, None)
+            .await
+            .expect("fcu");
+
+        assert_eq!(
+            store.get_receipt(1, 0).await.expect("get_receipt"),
+            Some(executed.clone())
+        );
+        assert_eq!(
+            store
+                .get_receipts_for_block(&block_hash)
+                .await
+                .expect("get_receipts_for_block"),
+            vec![executed, after]
+        );
+        let (receipt_count, logs) = store
+            .scan_block_logs_sync(&block_hash, |_, _| true)
+            .expect("scan_block_logs_sync");
+        assert_eq!(receipt_count, 2);
+        let positions: Vec<(usize, u64, u64)> = logs
+            .iter()
+            .map(|(tx_index, log_index, log)| (*tx_index, *log_index, log.address.to_low_u64_be()))
+            .collect();
+        assert_eq!(positions, [(0, 0, 1), (0, 1, 2), (0, 2, 3), (1, 3, 4)]);
+    }
+
     #[test]
     fn spawn_background_flush_all_cfs_cancels_and_joins_before_backend_drop() {
         use std::sync::atomic::AtomicUsize;

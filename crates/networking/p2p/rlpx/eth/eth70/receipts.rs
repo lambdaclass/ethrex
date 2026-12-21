@@ -332,7 +332,8 @@ mod tests {
             // makes this false.
             succeeded: false,
             cumulative_gas_used: 123_456,
-            logs: vec![],
+            // Rebuilt on decode from the frames' logs, in frame order.
+            logs: frame_receipts[0].logs.clone(),
             payer: Some(payer),
             frame_receipts: Some(frame_receipts.clone()),
         };
