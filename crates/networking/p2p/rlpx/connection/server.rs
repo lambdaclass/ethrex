@@ -2880,7 +2880,20 @@ async fn handle_incoming_message(
             if state.blockchain.is_synced() {
                 let mut delivered = None;
                 if let Some((announced, requested_hashes, _)) = &removed_request {
-                    let fork = state.blockchain.current_fork()?;
+                    let fork = match state.blockchain.current_fork() {
+                        Ok(fork) => fork,
+                        Err(error) => {
+                            // Nothing of the delivery was checked: the peer is kept and
+                            // its hashes are requested from their other announcers.
+                            retry_on_alternates(
+                                &state.blockchain,
+                                &state.peer_table,
+                                requested_hashes,
+                            )
+                            .await;
+                            return Err(error.into());
+                        }
+                    };
                     let sizes = match msg.validate_requested(announced, fork) {
                         Ok(sizes) => sizes,
                         Err(error) => {
@@ -3003,7 +3016,20 @@ async fn handle_incoming_message(
             if state.blockchain.is_synced() {
                 let mut delivered = None;
                 if let Some((announced, requested_hashes, _, _)) = &removed_request {
-                    let fork = state.blockchain.current_fork()?;
+                    let fork = match state.blockchain.current_fork() {
+                        Ok(fork) => fork,
+                        Err(error) => {
+                            // Nothing of the delivery was checked: the peer is kept and
+                            // its hashes are requested from their other announcers.
+                            retry_on_alternates(
+                                &state.blockchain,
+                                &state.peer_table,
+                                requested_hashes,
+                            )
+                            .await;
+                            return Err(error.into());
+                        }
+                    };
                     let sizes = match msg.validate_requested(announced, fork) {
                         Ok(sizes) => sizes,
                         Err(error) => {
@@ -5170,6 +5196,76 @@ mod tx_announcement_tests {
             assert_eq!(state.blockchain.mempool.status().unwrap(), 0);
             assert_eq!(tracked(&state), 0, "eth/{eth_version}");
         }
+    }
+
+    /// A read of the node's store that fails before a delivery is checked settles nothing:
+    /// the peer is kept, and the request's hashes are requested from their other
+    /// announcers.
+    #[tokio::test]
+    async fn a_store_failure_before_a_delivery_is_checked_keeps_its_announcers() {
+        for eth_version in [68, 72] {
+            let (mut state, mut outbound) = session(eth_version);
+            let announced = txs(0, 2);
+            let hashes: Vec<H256> = announced.iter().map(|tx| tx.payload_hash()).collect();
+            handle_incoming_message(&mut state, announcement(eth_version, &announced))
+                .await
+                .unwrap();
+            let other_peer = H256::from_low_u64_be(0xfa11);
+            state
+                .blockchain
+                .mempool
+                .reserve_unknown_hashes(&hashes, &[2, 2], &[100, 100], other_peer)
+                .unwrap();
+            let (id, _) = flush_requests(&mut state, &mut outbound).await[0];
+
+            // The canonical head, and with it the fork, can no longer be read.
+            state.storage.mark_fcu_state_indeterminate();
+            let result =
+                handle_incoming_message(&mut state, answer(eth_version, id, announced)).await;
+            assert!(
+                matches!(result, Err(PeerConnectionError::StoreError(_))),
+                "eth/{eth_version}: got {result:?}"
+            );
+            assert!(
+                outbound.try_recv().is_err(),
+                "eth/{eth_version}: the peer was sent something"
+            );
+            // The other announcer was taken for every hash (it is not connected here, so
+            // nothing is sent to it).
+            for hash in &hashes {
+                assert!(
+                    state
+                        .blockchain
+                        .mempool
+                        .pop_alternate(*hash)
+                        .unwrap()
+                        .is_none(),
+                    "eth/{eth_version}: an announcer was left unrequested"
+                );
+            }
+        }
+    }
+
+    /// The pool refusing a delivered blob-carrying transaction because a read of the
+    /// node's store failed, the fork it reads before verifying the sidecar, is a local
+    /// failure: the payload hash is handed back to be requested from its other
+    /// announcers, and the peer is not at fault.
+    #[tokio::test]
+    async fn a_blob_delivery_refused_for_a_store_failure_is_retried() {
+        let (state, _outbound) = session(68);
+        let delivered = P2PTransaction::EIP4844TransactionWithBlobs(WrappedEIP4844Transaction {
+            tx: EIP4844Transaction::default(),
+            wrapper_version: None,
+            blobs_bundle: BlobsBundle::default(),
+        });
+        let payload_hash = delivered.payload_hash();
+        state.storage.mark_fcu_state_indeterminate();
+
+        let retried = PooledTransactions::new(1, vec![delivered])
+            .handle(&state.node, &state.blockchain, false)
+            .await
+            .expect("a local failure is not the peer's fault");
+        assert_eq!(retried, vec![payload_hash]);
     }
 
     #[tokio::test]

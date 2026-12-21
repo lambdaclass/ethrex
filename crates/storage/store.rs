@@ -7373,6 +7373,14 @@ impl Store {
         self.fcu_state_indeterminate.load(Ordering::Acquire)
     }
 
+    /// Leaves the canonical forkchoice state indeterminate, as a forkchoice commit whose
+    /// outcome could not be verified does: every read of the canonical head fails from
+    /// then on. Shared by every clone of this store. For tests only.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn mark_fcu_state_indeterminate(&self) {
+        self.fcu_state_indeterminate.store(true, Ordering::SeqCst);
+    }
+
     #[inline]
     fn check_fcu_state_determinate(&self) -> Result<(), StoreError> {
         if self.fcu_state_indeterminate.load(Ordering::Acquire) {

@@ -212,6 +212,15 @@ impl MempoolError {
         )
     }
 
+    /// Whether a delivered transaction was refused for a failure of this node that
+    /// says nothing about it: a local KZG failure ([`Self::is_local_kzg_failure`]) or a
+    /// failed read of the node's own store, the fork read before the sidecar is
+    /// verified among them. The peer that delivered it is not at fault, and the
+    /// delivery does not complete the request, which is retried.
+    pub fn is_local_failure(&self) -> bool {
+        self.is_local_kzg_failure() || matches!(self, MempoolError::StoreError(_))
+    }
+
     /// Whether this rejection of a frame transaction proves its payload invalid
     /// under the network and fork rules every peer on the network shares
     /// (EIP-8141 §Peer Handling): it fails the static constraints, a malformed

@@ -432,8 +432,8 @@ impl PooledTransactions72 {
 
     /// Stores transactions; blob txs are stored with commitments+proofs, blobs elided.
     ///
-    /// Returns the payload hashes of any blob transactions skipped because the local KZG
-    /// verification queue was full.
+    /// Returns the payload hashes of any blob transactions skipped for a local failure
+    /// ([`MempoolError::is_local_failure`]), such as a full KZG verification queue.
     pub async fn handle(
         self,
         node: &Node,

@@ -121,13 +121,16 @@ pub(crate) enum BlobRejection {
     /// provably invalid (EIP-8141 §Peer Handling): the peer is disconnected, and the
     /// request is retried on its other announcers.
     PeerFault,
-    /// Its sidecar could not be verified here, for a reason that says nothing about
-    /// it ([`MempoolError::is_local_kzg_failure`]): the peer is kept, and the delivery
-    /// does not complete the request, whose payload hash is retried on its other
-    /// announcers.
+    /// It could not be checked here, for a reason that says nothing about it
+    /// ([`MempoolError::is_local_failure`]): its sidecar could not be verified, or a
+    /// read of the node's store failed, before its sidecar was verified or after. The
+    /// peer is kept, and the delivery does not complete the request, whose payload
+    /// hash is retried on its other announcers.
     LocalFailure,
-    /// Refused with a valid sidecar, for a policy, the node's fork or the sender's
-    /// state: the peer is kept, and the delivery completes the request.
+    /// Refused with a valid sidecar, for a policy or the sender's state, or, before
+    /// its sidecar is verified, a frame transaction refused for the node's fork, which
+    /// takes no frame transaction from any announcer: the peer is kept, and the
+    /// delivery completes the request.
     Refused,
 }
 
@@ -138,7 +141,7 @@ pub(crate) fn blob_rejection(error: &MempoolError, is_frame: bool) -> BlobReject
         || (is_frame && error.proves_frame_tx_invalid())
     {
         BlobRejection::PeerFault
-    } else if error.is_local_kzg_failure() {
+    } else if error.is_local_failure() {
         BlobRejection::LocalFailure
     } else {
         BlobRejection::Refused
@@ -624,9 +627,10 @@ impl PooledTransactions {
 
     /// Saves every incoming pooled transaction to the mempool.
     ///
-    /// Returns the payload hashes of any blob transactions that could not be verified because
-    /// the local KZG verification queue was full, so the caller can keep/retry their alternate
-    /// announcers instead of discarding them.
+    /// Returns the payload hashes of any blob transactions that could not be checked for a
+    /// local failure ([`MempoolError::is_local_failure`]), such as a full KZG verification
+    /// queue, so the caller can keep/retry their alternate announcers instead of discarding
+    /// them.
     pub async fn handle(
         self,
         node: &Node,
@@ -727,8 +731,9 @@ pub struct PooledHandleAbort {
 /// Outcome of bounded pooled-transaction admission for both pre-72 and eth/72 responses.
 #[derive(Debug, Default)]
 pub struct PooledHandleOutcome {
-    /// Payload hashes skipped because either the KZG verification queue or the regular P2P
-    /// tx admission queue was overloaded (callers keep and retry alternate announcers).
+    /// Payload hashes skipped because the regular P2P tx admission queue was overloaded or a
+    /// blob transaction could not be checked for a local failure
+    /// ([`MempoolError::is_local_failure`]) (callers keep and retry alternate announcers).
     pub overloaded: Vec<H256>,
     /// Set if cancellation or a worker panic interrupted admission mid-response.
     pub aborted: Option<PooledHandleAbort>,
@@ -1202,6 +1207,9 @@ mod tests {
             for local in [
                 MempoolError::KzgVerificationOverloaded,
                 MempoolError::KzgVerificationUnavailable("the limiter is closed".into()),
+                // A read of the node's store, the fork read before the sidecar is
+                // verified among them, failing says nothing about the delivery.
+                MempoolError::StoreError(StoreError::Custom("the store is unreadable".into())),
             ] {
                 assert_eq!(
                     blob_rejection(&local, is_frame),
