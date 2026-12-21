@@ -7911,7 +7911,7 @@ mod tests {
         tx.max_priority_fee_per_gas = U256::MAX;
         assert!(tx.validate_static_constraints().is_err());
         // The fields still decode: the bound is a static constraint, not a width.
-        let encoded = Transaction::FrameTransaction(tx.clone()).encode_canonical_to_vec();
+        let encoded = Transaction::FrameTransaction(tx).encode_canonical_to_vec();
         let Transaction::FrameTransaction(decoded) =
             Transaction::decode_canonical(&encoded).unwrap()
         else {
@@ -8926,7 +8926,7 @@ mod tests {
             })
         );
         // The body's frames do not count.
-        let mut body = tx.clone();
+        let mut body = tx;
         body.frames[2].gas_limit = FRAME_TX_MAX_VERIFY_GAS * 10;
         body.frames[2].state_gas_limit = FRAME_TX_MAX_VERIFY_STATE_GAS * 10;
         assert!(body.validation_prefix().is_ok());
