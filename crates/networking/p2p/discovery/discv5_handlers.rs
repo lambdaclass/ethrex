@@ -259,19 +259,31 @@ impl DiscoveryServer {
     }
 
     pub(crate) async fn discv5_revalidate(&mut self) -> Result<(), DiscoveryServerError> {
-        if let Some(contact) = self
+        const COLD_RAMP_V5_REVALIDATE_BATCH: usize = 8;
+        let batch_size = if self.is_cold_ramp_active().await {
+            COLD_RAMP_V5_REVALIDATE_BATCH
+        } else {
+            1
+        };
+        let contacts = self
             .peer_table
-            .get_contact_to_revalidate(REVALIDATION_INTERVAL, DiscoveryProtocol::Discv5)
-            .await?
-            && let Err(e) = self.discv5_send_ping(&contact.node).await
-        {
-            trace!(protocol = "discv5", node = %contact.node.node_id(), err = ?e, "Failed to send revalidation PING");
+            .get_contacts_to_revalidate_batch(
+                REVALIDATION_INTERVAL,
+                DiscoveryProtocol::Discv5,
+                batch_size,
+            )
+            .await?;
+        for contact in contacts {
+            if let Err(e) = self.discv5_send_ping(&contact.node).await {
+                trace!(protocol = "discv5", node = %contact.node.node_id(), err = ?e, "Failed to send revalidation PING");
+            }
         }
         Ok(())
     }
 
     #[allow(clippy::expect_used)]
     pub(crate) async fn discv5_lookup(&mut self) -> Result<(), DiscoveryServerError> {
+        const COLD_RAMP_V5_MAX_ACTIVE_LOOKUPS: usize = 3;
         if self.discv5.is_none() {
             return Ok(());
         }
@@ -283,46 +295,52 @@ impl DiscoveryServer {
             .active_lookups
             .retain(|l| !l.is_finished());
 
-        // If a lookup is already active, advance it instead of starting a new
-        // one. Lookups are timer-driven: each tick sends the next alpha queries.
-        // Responses feed results into the lookup but don't trigger new queries,
-        // which naturally throttles traffic.
-        if !self
+        let max_active = if self.is_cold_ramp_active().await {
+            COLD_RAMP_V5_MAX_ACTIVE_LOOKUPS
+        } else {
+            1
+        };
+
+        let active_len = self
             .discv5
             .as_ref()
             .expect("discv5 state must exist")
             .active_lookups
-            .is_empty()
-        {
-            return self.advance_v5_lookup().await;
+            .len();
+
+        if active_len < max_active {
+            let mut rng = OsRng;
+            let target_id: H256 = rng.r#gen();
+
+            // Prefer validated discv5 contacts first, falling back to `connection_pool`.
+            let seed: Vec<(H256, Node)> = self
+                .peer_table
+                .get_closest_bonded_for_lookup(
+                    target_id,
+                    LOOKUP_BUCKET_SIZE,
+                    DiscoveryProtocol::Discv5,
+                )
+                .await?
+                .into_iter()
+                .map(|(id, node, _)| (id, node))
+                .collect();
+            if !seed.is_empty() {
+                trace!(
+                    protocol = "discv5",
+                    seeds = seed.len(),
+                    "Starting new iterative lookup"
+                );
+                let lookup = IterativeLookup::new(target_id, seed);
+                let discv5 = self.discv5.as_mut().expect("discv5 state must exist");
+                discv5.active_lookups.push(lookup);
+            } else {
+                trace!(
+                    protocol = "discv5",
+                    "No seeds for lookup, connection pool empty"
+                );
+            }
         }
 
-        let mut rng = OsRng;
-        let target_id: H256 = rng.r#gen();
-
-        // Seed with closest known nodes from the connection pool
-        let seed = self
-            .peer_table
-            .get_closest_from_pool(target_id, LOOKUP_BUCKET_SIZE)
-            .await?;
-        if seed.is_empty() {
-            trace!(
-                protocol = "discv5",
-                "No seeds for lookup, connection pool empty"
-            );
-            return Ok(());
-        }
-
-        trace!(
-            protocol = "discv5",
-            seeds = seed.len(),
-            "Starting new iterative lookup"
-        );
-        let lookup = IterativeLookup::new(target_id, seed);
-        let discv5 = self.discv5.as_mut().expect("discv5 state must exist");
-        discv5.active_lookups.push(lookup);
-
-        // Fire the initial queries for the new lookup
         self.advance_v5_lookup().await
     }
 
@@ -354,7 +372,7 @@ impl DiscoveryServer {
                 if let Some(discv5) = &mut self.discv5
                     && let Some(lookup) = discv5.active_lookups.get_mut(idx)
                 {
-                    lookup.record_timeout();
+                    lookup.record_timeout_for(&node_id);
                 }
             }
         }
@@ -413,9 +431,14 @@ impl DiscoveryServer {
         &mut self,
         pong_message: PongMessage,
         sender_id: H256,
+        sender_addr: SocketAddr,
     ) -> Result<(), DiscoveryServerError> {
-        self.peer_table
-            .record_pong_received(sender_id, pong_message.req_id)?;
+        self.peer_table.record_pong_received(
+            sender_id,
+            pong_message.req_id,
+            DiscoveryProtocol::Discv5,
+            sender_addr,
+        )?;
 
         if let Some(contact) = self.peer_table.get_contact(sender_id).await? {
             let cached_seq = contact.record.as_ref().map_or(0, |r| r.seq);
@@ -455,7 +478,7 @@ impl DiscoveryServer {
     ) -> Result<(), DiscoveryServerError> {
         let send_to_contact = match self
             .peer_table
-            .validate_contact(sender_id, sender_addr.ip())
+            .validate_contact(sender_id, sender_addr.ip(), DiscoveryProtocol::Discv5)
             .await?
         {
             ContactValidation::Valid(contact) => Some(*contact),
@@ -548,9 +571,7 @@ impl DiscoveryServer {
                 .collect();
             for lookup in &mut discv5.active_lookups {
                 lookup.feed_results(entries.clone());
-            }
-            if let Some(lookup) = discv5.active_lookups.first_mut() {
-                lookup.record_response();
+                lookup.record_response_from(&sender_id);
             }
         }
 
@@ -566,7 +587,12 @@ impl DiscoveryServer {
         });
 
         self.discv5_send_ordinary(ping, node).await?;
-        self.peer_table.record_ping_sent(node.node_id(), req_id)?;
+        self.peer_table.record_ping_sent(
+            node.node_id(),
+            req_id,
+            DiscoveryProtocol::Discv5,
+            node.udp_addr(),
+        )?;
 
         Ok(())
     }
@@ -871,7 +897,8 @@ impl DiscoveryServer {
                     .await?
             }
             Message::Pong(pong_message) => {
-                self.discv5_handle_pong(pong_message, sender_id).await?;
+                self.discv5_handle_pong(pong_message, sender_id, sender_addr)
+                    .await?;
             }
             Message::FindNode(find_node_message) => {
                 if find_node_message.req_id.len() > 8 {

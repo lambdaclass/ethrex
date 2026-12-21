@@ -629,12 +629,25 @@ fn two_stage_warm_mid_end(
     fast_cpus: usize,
     ira_recommended: bool,
 ) -> usize {
-    const TWO_STAGE_HEAD_MIN_TXS: usize = 192;
-    const TWO_STAGE_MID_MIN_END: usize = 96;
+    const TWO_STAGE_HEAD_MIN_TXS_LOW_CORE: usize = 192;
+    const TWO_STAGE_HEAD_MIN_TXS_HIGH_CORE: usize = 96;
+    const TWO_STAGE_MID_MIN_END_LOW_CORE: usize = 96;
+    const TWO_STAGE_MID_MIN_END_HIGH_CORE: usize = 64;
     const TWO_STAGE_MID_MAX_END: usize = 144;
-    if n_txs > TWO_STAGE_HEAD_MIN_TXS && (fast_cpus >= 8 || !ira_recommended) {
+    let (min_txs, min_end) = if fast_cpus >= 8 {
+        (
+            TWO_STAGE_HEAD_MIN_TXS_HIGH_CORE,
+            TWO_STAGE_MID_MIN_END_HIGH_CORE,
+        )
+    } else {
+        (
+            TWO_STAGE_HEAD_MIN_TXS_LOW_CORE,
+            TWO_STAGE_MID_MIN_END_LOW_CORE,
+        )
+    };
+    if n_txs > min_txs && (fast_cpus >= 8 || !ira_recommended) {
         (n_txs / 2)
-            .clamp(TWO_STAGE_MID_MIN_END, TWO_STAGE_MID_MAX_END)
+            .clamp(min_end, TWO_STAGE_MID_MAX_END)
             .min(n_txs)
             .max(head_end)
     } else {
@@ -1032,6 +1045,14 @@ const HEAVY_SENDER_GAS_FRACTION: u64 = 8;
 fn split_heavy_sender_groups(groups: Vec<WarmUnit<'_>>, workers: usize) -> Vec<WarmUnit<'_>> {
     let total_gas: u64 = groups.iter().map(WarmUnit::gas_limit).sum();
     let threshold = (total_gas / workers.max(1) as u64).max(total_gas / HEAVY_SENDER_GAS_FRACTION);
+    split_heavy_sender_groups_with_threshold(groups, threshold)
+}
+
+#[cfg(feature = "rayon")]
+fn split_heavy_sender_groups_with_threshold(
+    groups: Vec<WarmUnit<'_>>,
+    threshold: u64,
+) -> Vec<WarmUnit<'_>> {
     let mut units = Vec::with_capacity(groups.len());
     for group in groups {
         if group.txs.len() > 1 && group.gas_limit() > threshold {
@@ -2120,6 +2141,12 @@ pub struct WarmedTx {
     /// intra-block writes), allowing `holds()` to skip `db.store` lookups for accounts/slots
     /// untouched by earlier txs.
     base_is_parent_store: bool,
+    /// True iff every account read and every storage read NOT listed in `spec_forwarded_slots`
+    /// came directly from the unmodified parent `store` (or canonical `OverlayDb` on top of it),
+    /// allowing `holds()` and `apply()` to skip `db.store` lookups for untouched accounts and
+    /// unforwarded slots while still verifying every key in `spec_forwarded_slots` against
+    /// `db.store`.
+    unforwarded_from_parent_store: bool,
     /// True iff this transaction observed at least one uncommitted cross-sender speculative
     /// storage write via [`SpeculativeForwardDb`]. Whenever `true`, `base_is_parent_store` MUST
     /// be `false`.
@@ -2483,6 +2510,7 @@ impl WarmedTx {
             cold_checked_addresses,
             prewarm_env,
             base_is_parent_store,
+            unforwarded_from_parent_store: base_is_parent_store,
             used_spec_forward: false,
             spec_forwarded_slots: Vec::new(),
             spec_pub_gen: 0,
@@ -2811,8 +2839,12 @@ impl WarmedTx {
         // and written keys are never evicted from the initial state for the rest of the block.
         // A change that publishes non-canonical values to the overlay, or evicts written keys,
         // must capture those runs with `base_is_parent_store == false`.
-        let skip_store = same_parent_store
+        let skip_all_slot_store = same_parent_store
             && self.base_is_parent_store
+            && db.shared_base.is_none()
+            && db.lazy_bal.is_none();
+        let skip_account_store = same_parent_store
+            && (self.base_is_parent_store || self.unforwarded_from_parent_store)
             && db.shared_base.is_none()
             && db.lazy_bal.is_none();
 
@@ -2852,7 +2884,9 @@ impl WarmedTx {
                             if val != before {
                                 return Ok(false);
                             }
-                        } else if !skip_store && db.store.get_storage_value(address, key)? != before
+                        } else if !skip_all_slot_store
+                            && (!skip_account_store || self.is_spec_forwarded(address, key))
+                            && db.store.get_storage_value(address, key)? != before
                         {
                             return Ok(false);
                         }
@@ -2873,7 +2907,10 @@ impl WarmedTx {
                         if !before.is_zero() {
                             return Ok(false);
                         }
-                    } else if !skip_store && db.store.get_storage_value(address, key)? != before {
+                    } else if !skip_all_slot_store
+                        && (!skip_account_store || self.is_spec_forwarded(address, key))
+                        && db.store.get_storage_value(address, key)? != before
+                    {
                         return Ok(false);
                     }
                 }
@@ -2882,10 +2919,20 @@ impl WarmedTx {
                     check_initial || !db.initial_accounts_state.contains_key(&address),
                     "initial_accounts_state contains {address:?} while current_accounts_state missed and has_evicted_current_accounts is false"
                 );
-                if !skip_store {
-                    for &(key, before) in slots {
-                        if db.store.get_storage_value(address, key)? != before {
-                            return Ok(false);
+                if !skip_all_slot_store {
+                    if !skip_account_store {
+                        for &(key, before) in slots {
+                            if db.store.get_storage_value(address, key)? != before {
+                                return Ok(false);
+                            }
+                        }
+                    } else if self.has_spec_forwarded_for(address) {
+                        for &(key, before) in slots {
+                            if self.is_spec_forwarded(address, key)
+                                && db.store.get_storage_value(address, key)? != before
+                            {
+                                return Ok(false);
+                            }
                         }
                     }
                 }
@@ -2920,7 +2967,7 @@ impl WarmedTx {
                 ) {
                     return Ok(false);
                 }
-            } else if !skip_store {
+            } else if !skip_account_store {
                 let state = db.store.get_account_state(read.address)?;
                 let is_default = state == ethrex_common::types::AccountState::default();
                 if !read.matches_fields(
@@ -3189,6 +3236,44 @@ impl WarmedTx {
     /// Writes the transaction's changes to `db`, which [`Self::holds`] its reads, appends any
     /// modified account snapshots to `overlay.pending_accounts` and flushes to `overlay` when
     /// storage/code changed (or periodically), and returns its report and precomputed logs bloom.
+    #[inline]
+    fn is_spec_forwarded(&self, address: Address, key: H256) -> bool {
+        #[cfg(feature = "rayon")]
+        {
+            self.used_spec_forward
+                && self
+                    .spec_forwarded_slots
+                    .binary_search(&(address, key))
+                    .is_ok()
+        }
+        #[cfg(not(feature = "rayon"))]
+        {
+            let _ = (address, key);
+            false
+        }
+    }
+
+    #[inline]
+    fn has_spec_forwarded_for(&self, address: Address) -> bool {
+        #[cfg(feature = "rayon")]
+        {
+            if !self.used_spec_forward || self.spec_forwarded_slots.is_empty() {
+                return false;
+            }
+            let idx = self
+                .spec_forwarded_slots
+                .partition_point(|&(a, _)| a < address);
+            self.spec_forwarded_slots
+                .get(idx)
+                .is_some_and(|&(a, _)| a == address)
+        }
+        #[cfg(not(feature = "rayon"))]
+        {
+            let _ = address;
+            false
+        }
+    }
+
     fn apply(
         self,
         db: &mut GeneralizedDatabase,
@@ -3200,7 +3285,7 @@ impl WarmedTx {
         #[cfg(feature = "rayon")]
         let mut overlay_state = overlay;
         let skip_store = same_parent_store
-            && self.base_is_parent_store
+            && (self.base_is_parent_store || self.unforwarded_from_parent_store)
             && db.shared_base.is_none()
             && db.lazy_bal.is_none()
             && db.tx_reads.is_none();
@@ -5603,6 +5688,52 @@ pub fn set_persistent_worker_start_hook(_hook: fn()) -> bool {
     false
 }
 
+/// Process-wide typed default for EthrexDB tight streaming flush threshold
+/// (`0 = unset`, `1 = false`, `2 = true`), populated from `ethrex.toml`
+/// `[storage.ethrexdb].tight_stream`.
+static ETHREXDB_TIGHT_STREAM_CONFIG_DEFAULT: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
+
+/// Sets the process-wide default for EthrexDB tight streaming flush threshold from typed
+/// configuration (`ethrex.toml` `[storage.ethrexdb].tight_stream`). Explicit
+/// `ETHREXDB_TIGHT_STREAM` environment variables always take precedence.
+pub fn set_ethrexdb_tight_stream_default(enabled: bool) {
+    ETHREXDB_TIGHT_STREAM_CONFIG_DEFAULT.store(
+        if enabled { 2 } else { 1 },
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+#[inline]
+fn ethrexdb_tight_stream_enabled() -> bool {
+    #[cfg(feature = "ethrexdb")]
+    {
+        static ENV_TIGHT_STREAM: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+        if let Some(env_val) = *ENV_TIGHT_STREAM.get_or_init(|| {
+            std::env::var("ETHREXDB_TIGHT_STREAM")
+                .ok()
+                .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "on" | "ON"))
+        }) {
+            return env_val;
+        }
+        match ETHREXDB_TIGHT_STREAM_CONFIG_DEFAULT.load(std::sync::atomic::Ordering::Relaxed) {
+            1 => return false,
+            2 => return true,
+            _ => {}
+        }
+        static ENV_BACKEND_ETHREXDB: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENV_BACKEND_ETHREXDB.get_or_init(|| {
+            std::env::var("ETHREX_STORAGE_BACKEND")
+                .ok()
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("ethrexdb"))
+        })
+    }
+    #[cfg(not(feature = "ethrexdb"))]
+    {
+        false
+    }
+}
+
 /// Eagerly initializes process-wide LEVM execution and warming runtime structures (CPU topology,
 /// secp256k1 order constants, persistent warming thread pools, streaming receipts hasher thread,
 /// and callable-stub bytecode hash) at node startup so the first `engine_newPayload` incurs zero
@@ -5610,13 +5741,20 @@ pub fn set_persistent_worker_start_hook(_hook: fn()) -> bool {
 ///
 /// Idempotent and panic-free. Call after [`set_persistent_worker_start_hook`] has been installed.
 pub fn warm_up_execution_runtime() {
-    std::hint::black_box(ethrex_common::utils::effective_fast_cpus());
+    let fast_cpus = ethrex_common::utils::effective_fast_cpus();
+    std::hint::black_box(fast_cpus);
     std::hint::black_box(&*ethrex_levm::constants::SECP256K1_ORDER);
     std::hint::black_box(&*ethrex_levm::constants::SECP256K1_ORDER_OVER2);
     #[cfg(feature = "rayon")]
     {
         std::hint::black_box(read_ahead_pool());
-        std::hint::black_box(wave2_rewarm_pool());
+        // On `<= 7`-CPU hosts (`wave2_pool_threads <= 1`), warm blocks run Wave-2 inline on
+        // `warmer-coord` without needing `wave2_rewarm_pool`; keep it lazy there so low-core
+        // nodes avoid eagerly spawning an unused persistent Rayon thread (while remaining
+        // lazily available if a cold `rayon::join` or Rayon-worker caller falls back).
+        if wave2_pool_threads(fast_cpus) > 1 {
+            std::hint::black_box(wave2_rewarm_pool());
+        }
         std::hint::black_box(receipts_hasher_queue());
         std::hint::black_box(&*CALLABLE_STUB);
     }
@@ -11080,13 +11218,25 @@ enum PrelaunchLeadDisposition<'a> {
 /// Coordinates exclusive ownership of a multi-tx tail sender whose first tail tx is `mpos`,
 /// applying the exact same [`MAX_PRELAUNCH_CONT_TXS`] cap to both `Running` and `CompletedWithDb`
 /// states so thread completion order never changes whether a long non-split group uses Wave 1.
-#[cfg(feature = "rayon")]
+#[cfg(all(test, feature = "rayon"))]
 fn coordinate_prelaunch_lead_sender<'a>(
     unit: &WarmUnit<'a>,
     block_gas_limit: u64,
     ctrl: &TailPrelaunchControl<'a>,
 ) -> PrelaunchLeadDisposition<'a> {
-    let triggers_split = should_split_warm_sender_group(unit, block_gas_limit);
+    coordinate_prelaunch_lead_sender_with_split(
+        unit,
+        should_split_warm_sender_group(unit, block_gas_limit),
+        ctrl,
+    )
+}
+
+#[cfg(feature = "rayon")]
+fn coordinate_prelaunch_lead_sender_with_split<'a>(
+    unit: &WarmUnit<'a>,
+    triggers_split: bool,
+    ctrl: &TailPrelaunchControl<'a>,
+) -> PrelaunchLeadDisposition<'a> {
     let fits_prelaunch_cont = !triggers_split && unit.txs.len() <= 1 + MAX_PRELAUNCH_CONT_TXS;
     let mut state = ctrl.cont.lock().unwrap_or_else(PoisonError::into_inner);
     if fits_prelaunch_cont {
@@ -11152,7 +11302,7 @@ fn coordinate_prelaunch_lead_sender<'a>(
 
 /// Hard ceiling on parallel tail-monster prelaunch workers alongside head warming.
 #[cfg(feature = "rayon")]
-const MAX_TAIL_MONSTER_PRELAUNCHES: usize = 2;
+const MAX_TAIL_MONSTER_PRELAUNCHES: usize = 4;
 
 /// Maximum number of top `>= 4 Mgas` distinct-sender tail units to pre-launch alongside head
 /// warming on a host with `fast_cpus` fast CPUs and `pool_threads` Rayon worker threads.
@@ -11358,6 +11508,48 @@ impl Database for AbortableStore {
         self.inner.peek_account_code(code_hash)
     }
 
+    fn prefetch_accounts_batched(
+        &self,
+        addresses: &[Address],
+        measure_io: bool,
+    ) -> Result<
+        (
+            Vec<H256>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        ethrex_levm::errors::DatabaseError,
+    > {
+        self.check_aborted()?;
+        self.inner.prefetch_accounts_batched(addresses, measure_io)
+    }
+
+    fn prefetch_storage_batched(
+        &self,
+        keys: &[(Address, H256)],
+        measure_io: bool,
+    ) -> Result<
+        ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ethrex_levm::errors::DatabaseError,
+    > {
+        self.check_aborted()?;
+        self.inner.prefetch_storage_batched(keys, measure_io)
+    }
+
+    fn prefetch_codes_batched(
+        &self,
+        code_hashes: &[H256],
+        measure_io: bool,
+    ) -> Result<
+        (
+            u64,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        ethrex_levm::errors::DatabaseError,
+    > {
+        self.check_aborted()?;
+        self.inner.prefetch_codes_batched(code_hashes, measure_io)
+    }
+
     fn prefetch_codes_batched_bounded(
         &self,
         code_hashes: &[H256],
@@ -11531,7 +11723,7 @@ fn select_tail_monster_prelaunches<'a>(
     max_units: usize,
     crypto: &dyn Crypto,
     skip_pos: &dyn Fn(usize) -> bool,
-    should_stop: &dyn Fn() -> bool,
+    should_stop: &(dyn Fn() -> bool + Sync),
 ) -> Vec<WarmUnit<'a>> {
     if max_units == 0 || should_stop() {
         return Vec::new();
@@ -11570,16 +11762,42 @@ fn select_tail_monster_prelaunches<'a>(
         }
     }
 
+    // Recover the <= MAX_TAIL_MONSTER_SCAN_RECOVERIES candidate senders in parallel so
+    // `mid_with_sender` and tail monster workers never wait up to ~500 µs behind serial
+    // ecrecover on `warmer-coord`.
+    let recovered: Vec<(usize, &'a Transaction, Option<Address>)> = if top.len() > 1 {
+        use rayon::prelude::*;
+        top.par_iter()
+            .map(|&(_, _, pos, tx)| {
+                if should_stop() {
+                    (pos, tx, None)
+                } else {
+                    (pos, tx, tx.sender(crypto).ok())
+                }
+            })
+            .collect()
+    } else {
+        top.into_iter()
+            .map(|(_, _, pos, tx)| {
+                if should_stop() {
+                    (pos, tx, None)
+                } else {
+                    (pos, tx, tx.sender(crypto).ok())
+                }
+            })
+            .collect()
+    };
+
     // Track each distinct non-head sender in priority order (ranked by highest score candidate,
     // tie-broken by gas limit then earliest position) while choosing that sender's earliest
     // candidate position among the scanned top-K so a multi-tx monster sender starts at the head
     // of its nonce chain.
     let mut chosen: Vec<(Address, usize, &'a Transaction)> = Vec::with_capacity(max_units);
-    for (_, _, pos, tx) in top {
+    for (pos, tx, sender_opt) in recovered {
         if should_stop() {
             return Vec::new();
         }
-        let Ok(sender) = tx.sender(crypto) else {
+        let Some(sender) = sender_opt else {
             continue;
         };
         if head_senders.contains(&sender) {
@@ -11616,7 +11834,7 @@ fn select_tail_monster_prelaunch<'a>(
     tail_offset: usize,
     head_senders: &FxHashSet<Address>,
     crypto: &dyn Crypto,
-    should_stop: &dyn Fn() -> bool,
+    should_stop: &(dyn Fn() -> bool + Sync),
 ) -> Option<WarmUnit<'a>> {
     select_tail_monster_prelaunches(
         tail_txs,
@@ -11842,31 +12060,69 @@ fn receipts_hasher_queue() -> Option<&'static std::sync::mpsc::SyncSender<Receip
     .as_ref()
 }
 
-/// Dedicated 2-thread pool for parallelizing mega-log bursts (`>= 512` logs across `>= 2`
-/// receipts) inside [`StreamingReceiptsHasher`]. Lazily created ONLY on genuine mega-log bursts
-/// (so ordinary blocks incur zero persistent Rayon spin-wait threads), strictly independent from
-/// the global Rayon pool (zero circular deadlock even when a caller invokes VM execution from a
-/// global Rayon worker while `finish()` blocks on `recv()`), and never invokes
-/// `PERSISTENT_WORKER_START_HOOK` (consuming zero storage I/O registration slots).
+/// Single lazy plain OS thread paired with the calling thread (`receipts-hasher` or Core 0)
+/// for 2-way parallel hashing of mega-log bursts (`>= 512` logs across `>= 2` receipts) inside
+/// [`StreamingReceiptsHasher`].
+///
+/// Replacing the previous 2-thread `receipts-par-*` Rayon pool with 1 plain thread parked on
+/// `mpsc::recv` eliminates an entire persistent Rayon pool (zero idle spin-wait CPU burn, -1 OS
+/// thread) while preserving 2-core mega-log burst parallelism, strict independence from the
+/// global Rayon pool (zero circular deadlock under full global Rayon saturation), and zero
+/// storage I/O registration slot consumption.
 #[cfg(feature = "rayon")]
-fn receipts_parallel_pool() -> Option<&'static rayon::ThreadPool> {
-    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
-    if let Some(pool) = POOL.get() {
-        return pool.as_ref();
+type ReceiptsHelperJob = Box<dyn FnOnce(&mut Vec<u8>, &mut Vec<u8>) + Send + 'static>;
+
+#[cfg(feature = "rayon")]
+static RECEIPTS_HELPER_BUSY: AtomicBool = AtomicBool::new(false);
+
+#[cfg(feature = "rayon")]
+struct ReceiptsHelperLease;
+
+#[cfg(feature = "rayon")]
+impl Drop for ReceiptsHelperLease {
+    fn drop(&mut self) {
+        RECEIPTS_HELPER_BUSY.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(feature = "rayon")]
+fn receipts_helper_queue() -> Option<&'static std::sync::mpsc::SyncSender<ReceiptsHelperJob>> {
+    static QUEUE: std::sync::OnceLock<Option<std::sync::mpsc::SyncSender<ReceiptsHelperJob>>> =
+        std::sync::OnceLock::new();
+    if let Some(queue) = QUEUE.get() {
+        return queue.as_ref();
     }
     ethrex_common::utils::try_with_unpinned_thread_affinity(|| {
-        POOL.get_or_init(|| {
-            match rayon::ThreadPoolBuilder::new()
-                .num_threads(2)
-                .thread_name(|i| format!("receipts-par-{i}"))
-                .build()
-            {
-                Ok(pool) => Some(pool),
+        QUEUE.get_or_init(|| {
+            const MAX_RETAINED_SCRATCH: usize = 128 * 1024;
+            let (tx, rx) = std::sync::mpsc::sync_channel::<ReceiptsHelperJob>(1);
+            match std::thread::Builder::new()
+                .name("receipts-helper".to_string())
+                .spawn(move || {
+                    let mut rlp_buf = Vec::with_capacity(512);
+                    let mut leaf_buf = Vec::with_capacity(512);
+                    while let Ok(job) = rx.recv() {
+                        if let Err(payload) =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                job(&mut rlp_buf, &mut leaf_buf)
+                            }))
+                        {
+                            dispose_panic_payload(payload);
+                        }
+                        rlp_buf.clear();
+                        leaf_buf.clear();
+                        if rlp_buf.capacity() > MAX_RETAINED_SCRATCH {
+                            rlp_buf = Vec::with_capacity(512);
+                        }
+                        if leaf_buf.capacity() > MAX_RETAINED_SCRATCH {
+                            leaf_buf = Vec::with_capacity(512);
+                        }
+                    }
+                }) {
+                Ok(_) => Some(tx),
                 Err(err) => {
                     warn_contained(|| {
-                        ::tracing::warn!(
-                            "Failed to create streaming receipts parallel thread pool: {err}"
-                        );
+                        ::tracing::warn!("Failed to spawn streaming receipts helper thread: {err}");
                     });
                     None
                 }
@@ -11874,6 +12130,235 @@ fn receipts_parallel_pool() -> Option<&'static rayon::ThreadPool> {
         })
     })?
     .as_ref()
+}
+
+/// Picks a split index `mid` in `1..batch.len()` that best balances total log count across
+/// `batch[..mid]` and `batch[mid..]`.
+#[cfg(feature = "rayon")]
+fn split_receipt_batch_by_logs(batch: &[(usize, Receipt, Option<Bloom>)]) -> usize {
+    debug_assert!(batch.len() >= 2);
+    let total_logs: usize = batch.iter().map(|(_, r, _)| r.logs.len()).sum();
+    let target = total_logs / 2;
+    let mut best_mid = 1usize;
+    let mut best_diff = usize::MAX;
+    let mut prefix = 0usize;
+    for (idx, (_, r, _)) in batch.iter().enumerate().take(batch.len() - 1) {
+        prefix = prefix.saturating_add(r.logs.len());
+        let diff = prefix.abs_diff(target);
+        if diff < best_diff {
+            best_diff = diff;
+            best_mid = idx + 1;
+        }
+    }
+    best_mid
+}
+
+/// Attempts to hash `batch` 2-way in parallel by offloading its log-balanced second half to the
+/// single parked `receipts-helper` thread while hashing the first half on the calling thread.
+///
+/// Returns `None` if `receipts-helper` is unavailable or already busy (caller seamlessly falls
+/// back to sequential inline hashing with zero deadlock risk).
+#[cfg(feature = "rayon")]
+fn try_hash_batch_with_helper(
+    work_queue: &Arc<ReceiptsWorkQueue>,
+    batch: &SharedReceiptBatch,
+    check_aborted: bool,
+    rlp_buf: &mut Vec<u8>,
+    leaf_buf: &mut Vec<u8>,
+) -> Option<Option<HashedReceiptChunk>> {
+    if batch.len() < 2 {
+        return None;
+    }
+    if RECEIPTS_HELPER_BUSY
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return None;
+    }
+    let lease = ReceiptsHelperLease;
+    let Some(queue) = receipts_helper_queue() else {
+        drop(lease);
+        return None;
+    };
+    let mid = split_receipt_batch_by_logs(batch);
+    let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<Option<HashedReceiptChunk>>(1);
+    let wq_h = Arc::clone(work_queue);
+    let batch_h = Arc::clone(batch);
+    let job: ReceiptsHelperJob = Box::new(move |h_rlp, h_leaf| {
+        let lease = lease;
+        let _core0_guard = ethrex_common::utils::WorkerCore0YieldGuard::enter_warmer();
+        let res = wq_h.layout.hash_batch_sequential(
+            &batch_h[mid..],
+            &NativeCrypto,
+            check_aborted.then_some(&wq_h.aborted),
+            h_rlp,
+            h_leaf,
+        );
+        // Release the helper lease BEFORE publishing completion so an immediate next burst
+        // observing `done_rx.recv()` never races against `RECEIPTS_HELPER_BUSY` still true.
+        drop(lease);
+        let _ = done_tx.send(res);
+    });
+    if queue.try_send(job).is_err() {
+        return None;
+    }
+    #[cfg(test)]
+    TEST_RECEIPTS_PARALLEL_BURSTS.fetch_add(1, Ordering::Relaxed);
+    let aborted_ref = check_aborted.then_some(&work_queue.aborted);
+    let left = work_queue.layout.hash_batch_sequential(
+        &batch[..mid],
+        &NativeCrypto,
+        aborted_ref,
+        rlp_buf,
+        leaf_buf,
+    );
+    let right = match done_rx.recv() {
+        Ok(res) => res,
+        Err(_) => work_queue.layout.hash_batch_sequential(
+            &batch[mid..],
+            &NativeCrypto,
+            aborted_ref,
+            rlp_buf,
+            leaf_buf,
+        ),
+    };
+    Some(match (left, right) {
+        (Some(l), Some(r)) => Some(l.merge(r)),
+        _ => None,
+    })
+}
+
+/// Attempts to hash multiple queued receipt chunks 2-way in parallel across the calling thread
+/// and `receipts-helper`, balancing chunks by total log count.
+#[cfg(feature = "rayon")]
+fn try_hash_items_with_helper(
+    work_queue: &Arc<ReceiptsWorkQueue>,
+    items: &[(usize, SharedReceiptBatch)],
+    check_aborted: bool,
+    rlp_buf: &mut Vec<u8>,
+    leaf_buf: &mut Vec<u8>,
+) -> Option<Option<Vec<(usize, HashedReceiptChunk)>>> {
+    if items.len() == 1 {
+        let (chunk_id, batch) = &items[0];
+        return try_hash_batch_with_helper(work_queue, batch, check_aborted, rlp_buf, leaf_buf)
+            .map(|res| res.map(|chunk| vec![(*chunk_id, chunk)]));
+    }
+    if RECEIPTS_HELPER_BUSY
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return None;
+    }
+    let lease = ReceiptsHelperLease;
+    let Some(queue) = receipts_helper_queue() else {
+        drop(lease);
+        return None;
+    };
+    let total_logs: usize = items
+        .iter()
+        .flat_map(|(_, b)| b.iter())
+        .map(|(_, r, _)| r.logs.len())
+        .sum();
+    let target = total_logs / 2;
+    let mut best_mid = 1usize;
+    let mut best_diff = usize::MAX;
+    let mut prefix = 0usize;
+    for (idx, (_, b)) in items.iter().enumerate().take(items.len() - 1) {
+        let chunk_logs: usize = b.iter().map(|(_, r, _)| r.logs.len()).sum();
+        prefix = prefix.saturating_add(chunk_logs);
+        let diff = prefix.abs_diff(target);
+        if diff < best_diff {
+            best_diff = diff;
+            best_mid = idx + 1;
+        }
+    }
+    let right_items: Vec<(usize, SharedReceiptBatch)> = items[best_mid..].to_vec();
+    let (done_tx, done_rx) =
+        std::sync::mpsc::sync_channel::<Option<Vec<(usize, HashedReceiptChunk)>>>(1);
+    let wq_h = Arc::clone(work_queue);
+    let job: ReceiptsHelperJob = Box::new(move |h_rlp, h_leaf| {
+        let lease = lease;
+        let _core0_guard = ethrex_common::utils::WorkerCore0YieldGuard::enter_warmer();
+        let abort_flag = check_aborted.then_some(&wq_h.aborted);
+        let mut out = Vec::with_capacity(right_items.len());
+        for (chunk_id, batch) in right_items {
+            if check_aborted && wq_h.aborted.load(Ordering::Acquire) {
+                drop(lease);
+                let _ = done_tx.send(None);
+                return;
+            }
+            let Some(chunk) =
+                wq_h.layout
+                    .hash_batch_sequential(&batch, &NativeCrypto, abort_flag, h_rlp, h_leaf)
+            else {
+                drop(lease);
+                let _ = done_tx.send(None);
+                return;
+            };
+            out.push((chunk_id, chunk));
+        }
+        drop(lease);
+        let _ = done_tx.send(Some(out));
+    });
+    if queue.try_send(job).is_err() {
+        return None;
+    }
+    #[cfg(test)]
+    TEST_RECEIPTS_PARALLEL_BURSTS.fetch_add(1, Ordering::Relaxed);
+    let abort_flag = check_aborted.then_some(&work_queue.aborted);
+    let mut left_out = Some(Vec::with_capacity(best_mid));
+    for (chunk_id, batch) in &items[..best_mid] {
+        if check_aborted && work_queue.aborted.load(Ordering::Acquire) {
+            left_out = None;
+            break;
+        }
+        match work_queue.layout.hash_batch_sequential(
+            batch,
+            &NativeCrypto,
+            abort_flag,
+            rlp_buf,
+            leaf_buf,
+        ) {
+            Some(chunk) => {
+                if let Some(ref mut v) = left_out {
+                    v.push((*chunk_id, chunk));
+                }
+            }
+            None => {
+                left_out = None;
+                break;
+            }
+        }
+    }
+    let right_out = match done_rx.recv() {
+        Ok(res) => res,
+        Err(_) => {
+            let mut fallback = Vec::with_capacity(items.len() - best_mid);
+            let mut ok = true;
+            for (chunk_id, batch) in &items[best_mid..] {
+                if let Some(chunk) = work_queue.layout.hash_batch_sequential(
+                    batch,
+                    &NativeCrypto,
+                    abort_flag,
+                    rlp_buf,
+                    leaf_buf,
+                ) {
+                    fallback.push((*chunk_id, chunk));
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            ok.then_some(fallback)
+        }
+    };
+    Some(match (left_out, right_out) {
+        (Some(mut l), Some(r)) => {
+            l.extend(r);
+            Some(l)
+        }
+        _ => None,
+    })
 }
 
 #[cfg(all(test, feature = "rayon"))]
@@ -11942,7 +12427,7 @@ impl StreamingReceiptsHasher {
     /// hashing on the background worker without sitting buffered on Core 0.
     const HEAVY_RECEIPT_LOGS: usize = 96;
     /// Minimum total logs across `>= 2` receipts before dispatching onto
-    /// [`receipts_parallel_pool`], avoiding spin-wait worker overhead on ordinary blocks.
+    /// [`receipts_helper_queue`], avoiding idle Rayon worker overhead on ordinary blocks.
     const PARALLEL_BURST_MIN_LOGS: usize = 512;
 
     /// Claims the dedicated single-thread receipts hasher worker if idle; returns `None` when
@@ -12090,31 +12575,15 @@ impl StreamingReceiptsHasher {
                             .sum();
                         let parallel_burst =
                             total_receipts >= 2 && total_logs >= Self::PARALLEL_BURST_MIN_LOGS;
-                        if parallel_burst && let Some(pool) = receipts_parallel_pool() {
-                            #[cfg(test)]
-                            TEST_RECEIPTS_PARALLEL_BURSTS.fetch_add(1, Ordering::Relaxed);
-                            let hashed_chunks = if items.len() == 1 {
-                                let (chunk_id, batch) = &items[0];
-                                pool.install(|| {
-                                    worker_queue.layout.hash_batch_parallel(
-                                        batch,
-                                        &NativeCrypto,
-                                        Some(&worker_queue.aborted),
-                                    )
-                                })
-                                .map(|chunk| vec![(*chunk_id, chunk)])
-                            } else {
-                                let slices: Vec<&[(usize, Receipt, Option<Bloom>)]> =
-                                    items.iter().map(|(_, b)| b.as_slice()).collect();
-                                pool.install(|| {
-                                    worker_queue.layout.hash_batch_slices_parallel(
-                                        &slices,
-                                        &NativeCrypto,
-                                        Some(&worker_queue.aborted),
-                                    )
-                                })
-                                .map(|chunks| items.iter().map(|(id, _)| *id).zip(chunks).collect())
-                            };
+                        if parallel_burst
+                            && let Some(hashed_chunks) = try_hash_items_with_helper(
+                                &worker_queue,
+                                &items,
+                                true,
+                                &mut rlp_buf,
+                                &mut leaf_buf,
+                            )
+                        {
                             drop(items);
                             if let Some(hashed_chunks) = hashed_chunks {
                                 let mut state = worker_queue
@@ -12219,30 +12688,25 @@ impl StreamingReceiptsHasher {
     }
 
     fn hash_chunk_on_core0(
-        layout: &ReceiptsOrderedLayout,
-        batch: &[(usize, Receipt, Option<Bloom>)],
+        work_queue: &Arc<ReceiptsWorkQueue>,
+        batch: &SharedReceiptBatch,
         rlp_buf: &mut Vec<u8>,
         leaf_buf: &mut Vec<u8>,
     ) -> Arc<HashedReceiptChunk> {
         let parallel_burst = batch.len() >= 2
             && batch.iter().map(|(_, r, _)| r.logs.len()).sum::<usize>()
                 >= Self::PARALLEL_BURST_MIN_LOGS;
-        // Never call `receipts_parallel_pool().install(...)` when already executing inside a
-        // Rayon worker: Rayon may execute unrelated work from the caller's pool while waiting,
-        // which could re-enter and deadlock if the outer call holds a backend lock.
         if parallel_burst
-            && rayon::current_thread_index().is_none()
-            && let Some(pool) = receipts_parallel_pool()
+            && let Some(res) =
+                try_hash_batch_with_helper(work_queue, batch, false, rlp_buf, leaf_buf)
         {
-            #[cfg(test)]
-            TEST_RECEIPTS_PARALLEL_BURSTS.fetch_add(1, Ordering::Relaxed);
             return Arc::new(
-                pool.install(|| layout.hash_batch_parallel(batch, &NativeCrypto, None))
-                    .expect("unaborted parallel receipt chunk hashing always returns Some"),
+                res.expect("unaborted parallel receipt chunk hashing always returns Some"),
             );
         }
         Arc::new(
-            layout
+            work_queue
+                .layout
                 .hash_batch_sequential(batch, &NativeCrypto, None, rlp_buf, leaf_buf)
                 .expect("unaborted sequential receipt chunk hashing always returns Some"),
         )
@@ -12287,13 +12751,38 @@ impl StreamingReceiptsHasher {
                 if !stolen.is_empty() {
                     rlp_buf.reserve(512);
                     leaf_buf.reserve(512);
-                    for (chunk_id, batch) in stolen.drain(..) {
-                        completed[chunk_id] = Some(Self::hash_chunk_on_core0(
-                            &self.queue.layout,
-                            &batch,
+                    let total_stolen_logs: usize = stolen
+                        .iter()
+                        .flat_map(|(_, b)| b.iter())
+                        .map(|(_, r, _)| r.logs.len())
+                        .sum();
+                    let parallel_steal = stolen.len() >= 2
+                        && (total_stolen_logs >= Self::PARALLEL_BURST_MIN_LOGS
+                            || (stolen.len() >= 4 && total_stolen_logs >= 128));
+                    if parallel_steal
+                        && let Some(res) = try_hash_items_with_helper(
+                            &self.queue,
+                            &stolen,
+                            false,
                             &mut rlp_buf,
                             &mut leaf_buf,
-                        ));
+                        )
+                    {
+                        let hashed_chunks =
+                            res.expect("unaborted parallel receipt steal always returns Some");
+                        for (chunk_id, chunk) in hashed_chunks {
+                            completed[chunk_id] = Some(Arc::new(chunk));
+                        }
+                        stolen.clear();
+                    } else {
+                        for (chunk_id, batch) in stolen.drain(..) {
+                            completed[chunk_id] = Some(Self::hash_chunk_on_core0(
+                                &self.queue,
+                                &batch,
+                                &mut rlp_buf,
+                                &mut leaf_buf,
+                            ));
+                        }
                     }
                 }
                 if completed.iter().any(Option::is_none) {
@@ -12323,7 +12812,7 @@ impl StreamingReceiptsHasher {
                         for (chunk_id, slot) in completed.iter_mut().enumerate() {
                             if slot.is_none() {
                                 *slot = Some(Self::hash_chunk_on_core0(
-                                    &self.queue.layout,
+                                    &self.queue,
                                     &self.chunks[chunk_id],
                                     &mut rlp_buf,
                                     &mut leaf_buf,
@@ -12354,7 +12843,7 @@ impl StreamingReceiptsHasher {
 
     /// Waits up to `timeout` for the background worker to finish finalizing `(root, bloom)`,
     /// returning `None` if the deadline expires (used by concurrency tests exercising dedicated
-    /// background `receipts_parallel_pool` dispatch under a saturated global Rayon pool).
+    /// background `receipts_helper_queue` dispatch under a saturated global Rayon pool).
     #[cfg(test)]
     fn finish_timeout(
         mut self,
@@ -14447,6 +14936,9 @@ impl MerkleizerSender {
     }
 }
 
+#[cfg(feature = "rayon")]
+type DrainPriorFn<'a> = &'a (dyn Fn(bool, &mut VmScratch, &dyn Fn() -> bool) + Sync);
+
 impl LEVM {
     /// Execute a block and return the execution result.
     ///
@@ -15560,24 +16052,7 @@ impl LEVM {
             }
 
             let remaining_txs = n_txs.saturating_sub(tx_idx + 1);
-            let tight_stream = {
-                #[cfg(feature = "ethrexdb")]
-                {
-                    static TIGHT_STREAM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                    *TIGHT_STREAM.get_or_init(|| {
-                        if let Ok(v) = std::env::var("ETHREXDB_TIGHT_STREAM") {
-                            return matches!(v.trim(), "1" | "true" | "TRUE" | "on" | "ON");
-                        }
-                        std::env::var("ETHREX_STORAGE_BACKEND")
-                            .ok()
-                            .is_some_and(|v| v.trim().eq_ignore_ascii_case("ethrexdb"))
-                    })
-                }
-                #[cfg(not(feature = "ethrexdb"))]
-                {
-                    false
-                }
-            };
+            let tight_stream = ethrexdb_tight_stream_enabled();
             let flush_threshold = if tight_stream {
                 if remaining_txs <= 16 { 0 } else { 1 }
             } else if remaining_txs <= 16 {
@@ -17953,6 +18428,7 @@ impl LEVM {
         results: Option<&WarmedTxs>,
         block_chain_config: ethrex_common::types::ChainConfig,
         discovery_gas: &DiscoveryGas,
+        sampler: &BlockReadSampler<'_>,
     ) {
         let should_stop = || {
             cancelled.load(Ordering::Acquire)
@@ -18086,15 +18562,25 @@ impl LEVM {
             return;
         }
         if !static_accts.is_empty() || !static_slots.is_empty() {
-            let _ = feeder_store.prepare_ira_primary(&static_accts, &static_slots, cancelled);
+            let primary_measured =
+                match feeder_store.prepare_ira_primary(&static_accts, &static_slots, cancelled) {
+                    Ok(primary_counts) if primary_counts.disk > 0 || primary_counts.warm > 0 => {
+                        sampler.record_static_counts(primary_counts);
+                        true
+                    }
+                    _ => false,
+                };
             if !sync_cancel()
-                && let Ok((code_hashes, _)) = feeder_store.prefetch_mixed_batched(
+                && let Ok((code_hashes, counts)) = feeder_store.prefetch_mixed_batched(
                     &static_accts,
                     &static_slots,
-                    false,
+                    !primary_measured,
                     Some(cancelled),
                 )
             {
+                if !primary_measured {
+                    sampler.record_static_counts(counts);
+                }
                 let uncached_codes: Vec<H256> = code_hashes
                     .into_iter()
                     .filter(|&h| !feeder_store.has_resident_code(h))
@@ -18226,13 +18712,14 @@ impl LEVM {
                 let slots_vec: Vec<(Address, H256)> = merged_slots.into_iter().collect();
                 let mut codes_vec: Vec<H256> = merged_codes.into_iter().collect();
                 if (!accts_vec.is_empty() || !slots_vec.is_empty())
-                    && let Ok((new_codes, _)) = feeder_store.prefetch_mixed_batched(
+                    && let Ok((new_codes, counts)) = feeder_store.prefetch_mixed_batched(
                         &accts_vec,
                         &slots_vec,
-                        false,
+                        true,
                         Some(cancelled),
                     )
                 {
+                    sampler.record_batch_counts(counts);
                     for h in new_codes {
                         if !feeder_store.has_resident_code(h) {
                             codes_vec.push(h);
@@ -18301,9 +18788,12 @@ impl LEVM {
                     accounts: guaranteed_dirty_accts,
                 });
             }
-            if !sender_accts.is_empty() && !sync_cancel() {
-                let _ =
-                    feeder_store.prefetch_mixed_batched(&sender_accts, &[], false, Some(cancelled));
+            if !sender_accts.is_empty()
+                && !sync_cancel()
+                && let Ok((_, counts)) =
+                    feeder_store.prefetch_mixed_batched(&sender_accts, &[], true, Some(cancelled))
+            {
+                sampler.record_static_counts(counts);
             }
         }
         if sync_cancel() {
@@ -18348,8 +18838,34 @@ impl LEVM {
             && !cancelled.load(Ordering::Acquire)
             && !results.is_some_and(|r| r.overlay.done.load(Ordering::Acquire));
         let discovery_gas = DiscoveryGas::new(block.header.gas_limit);
+        let owned_sampler = external_sampler
+            .is_none()
+            .then(|| COLD_STORE.block_sampler(block.header.number));
+        let sampler: &BlockReadSampler<'static> = match (external_sampler, owned_sampler.as_ref()) {
+            (Some(ext), _) => &ext.0,
+            (None, Some(owned)) => owned,
+            (None, None) => {
+                unreachable!("owned_sampler is constructed when external_sampler is None")
+            }
+        };
+        let commit_sampler = |owned: Option<BlockReadSampler<'static>>, completed: bool| {
+            if completed && let Some(owned) = owned {
+                let native_results = results.filter(|_| crypto.is_native_crypto());
+                if let Some(results) = native_results {
+                    // Defer recording Core-0 execution reads and committing the classifier
+                    // transition until both warming and execution have completed
+                    // (`WarmedTxs::finish_cold_classifier`).
+                    *results
+                        .pending_sampler
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner) = Some(owned);
+                } else {
+                    owned.finish();
+                }
+            }
+        };
         if !ira_feeder_enabled {
-            return Self::warm_block_inner(
+            let completed = Self::warm_block_inner(
                 block,
                 store,
                 vm_type,
@@ -18359,9 +18875,12 @@ impl LEVM {
                 results,
                 discovery,
                 wave1_done,
-                external_sampler,
+                sampler,
                 &discovery_gas,
-            );
+                false,
+            )?;
+            commit_sampler(owned_sampler, completed);
+            return Ok(());
         }
         let block_chain_config = store.get_chain_config()?;
         let cold = store_reads_are_cold();
@@ -18378,8 +18897,8 @@ impl LEVM {
                 self.0.store(true, Ordering::Release);
             }
         }
-        std::thread::scope(|scope| {
-            let _feeder = std::thread::Builder::new()
+        let completed = std::thread::scope(|scope| {
+            let feeder_spawned = std::thread::Builder::new()
                 .name("ira-feeder".to_string())
                 .spawn_scoped(scope, || {
                     ethrex_common::utils::seed_inherited_baseline_affinity(inherited_baseline);
@@ -18396,12 +18915,14 @@ impl LEVM {
                                 feeder_results,
                                 block_chain_config,
                                 &discovery_gas,
+                                sampler,
                             );
                         }))
                     {
                         dispose_panic_payload(payload);
                     }
-                });
+                })
+                .is_ok();
             // Unwind-safe drop guard guarantees `ira_feeder_cancel` fires even if `warm_block_inner` panics.
             let _cancel_guard = FeederCancelGuard(&ira_feeder_cancel);
             Self::warm_block_inner(
@@ -18414,10 +18935,13 @@ impl LEVM {
                 results,
                 discovery,
                 wave1_done,
-                external_sampler,
+                sampler,
                 &discovery_gas,
+                feeder_spawned,
             )
-        })
+        })?;
+        commit_sampler(owned_sampler, completed);
+        Ok(())
     }
 
     #[cfg(feature = "rayon")]
@@ -18435,11 +18959,10 @@ impl LEVM {
         // Signaled as soon as Wave-1 warming completes so concurrent merkleizers can start
         // flushing storage tries immediately while spare cores run Wave-2 conflict re-warming.
         wave1_done: Option<&dyn Wave1DoneSignal>,
-        // Optional caller-owned classifier sampler shared with sequential execution when `results`
-        // is `None` (committed by the caller only after both warming and execution finish).
-        external_sampler: Option<&ColdBlockSampler>,
+        sampler: &BlockReadSampler<'static>,
         discovery_gas: &DiscoveryGas,
-    ) -> Result<(), EvmError> {
+        ira_feeder_enabled: bool,
+    ) -> Result<bool, EvmError> {
         const HEAD_PRE_RECOVER_TXS: usize = 32;
         const HEAD_HEAVY_GAS: u64 = 1_000_000;
         if !crypto.is_native_crypto()
@@ -18480,23 +19003,15 @@ impl LEVM {
             results.spec_index.set_enabled(false);
         }
         let auth_budget = AtomicUsize::new(MAX_EIP7702_PREWARM_AUTHS);
-        let owned_sampler = external_sampler
-            .is_none()
-            .then(|| COLD_STORE.block_sampler(block.header.number));
-        let sampler: &BlockReadSampler<'static> = match (external_sampler, owned_sampler.as_ref()) {
-            (Some(ext), _) => &ext.0,
-            (None, Some(owned)) => owned,
-            (None, None) => {
-                unreachable!("owned_sampler is constructed when external_sampler is None")
-            }
-        };
         let txs = &block.body.transactions;
 
-        // Warm-store fast path: recover the first 32 senders fine-grained (~50 µs across all
-        // workers) so Core 0 hits cached senders immediately, then start warming `0..32` right
-        // away while recovering senders `32..N` concurrently in parallel. Requires >= 2 Rayon
-        // threads so head warming never sits queued behind a single-thread Wave-2 join.
-        let warmed = if !cold
+        // Fast-launch path (warm stores AND cold stores backed by `ira-feeder`, which already
+        // handles Wave 0A static account/slot/code prefetching concurrently on its own thread):
+        // recover the first 32 senders fine-grained (~50 µs across all workers) so Core 0 hits
+        // cached senders immediately, then start warming `0..32` + pre-launched tail monsters
+        // right away while recovering senders `32..N` concurrently in parallel. Requires >= 2
+        // Rayon threads so head warming never sits queued behind a single-thread Wave-2 join.
+        let warmed = if (!cold || ira_feeder_enabled)
             && let Some(results) = results
             && txs.len() > HEAD_PRE_RECOVER_TXS
             && rayon::current_num_threads() >= 2
@@ -18509,13 +19024,20 @@ impl LEVM {
                 &should_stop,
             )?
             else {
-                return Ok(());
+                return Ok(false);
             };
-            let head_units = split_warm_monster_sender_groups(
-                group_by_sender(&head_with_sender),
-                block.header.gas_limit,
-                true,
-            );
+            let head_units = if cold {
+                split_heavy_sender_groups(
+                    group_by_sender(&head_with_sender),
+                    rayon::current_num_threads(),
+                )
+            } else {
+                split_warm_monster_sender_groups(
+                    group_by_sender(&head_with_sender),
+                    block.header.gas_limit,
+                    true,
+                )
+            };
             let mut head_first_split: FxHashMap<Address, usize> = FxHashMap::default();
             for unit in head_units
                 .iter()
@@ -18537,7 +19059,7 @@ impl LEVM {
             let head_upfront = |unit: &WarmUnit<'_>| {
                 unit_discovery_passes(
                     discovery,
-                    false,
+                    cold,
                     unit.txs.len() == 1 && !unit.split && !unit.shadow_prewarm,
                     unit.gas_limit(),
                     false,
@@ -18570,7 +19092,8 @@ impl LEVM {
             let chain_id = chain_config.chain_id;
             let base_blob_fee_per_gas =
                 get_base_fee_per_blob_gas(block.header.excess_blob_gas, &evm_config)?;
-            if !defer_warm_wave1_done(fast_cpus)
+            if !cold
+                && !defer_warm_wave1_done(fast_cpus)
                 && let Some(done) = wave1_done
             {
                 done.signal();
@@ -18581,6 +19104,7 @@ impl LEVM {
             let head_next = AtomicUsize::new(0);
             let head_next_heavy = AtomicUsize::new(0);
             let head_abort = AtomicBool::new(false);
+            let cancelled_early = AtomicBool::new(false);
             let head_stopped = || {
                 should_stop()
                     || head_abort.load(Ordering::Acquire)
@@ -18621,7 +19145,8 @@ impl LEVM {
                         if aborted() || results.passed(unit) {
                             return;
                         }
-                        if allow_upfront
+                        if !cold
+                            && allow_upfront
                             && fast_cpus <= LOW_CORE_WARM_LOOKAHEAD_MAX_CPUS
                             && let Some(core0_pos) = results.read_ahead.core0_progress()
                         {
@@ -18668,7 +19193,7 @@ impl LEVM {
                         }),
                         progress: None,
                     };
-                    let (mut db, mut tx_in_unit_idx, used_overlay, prelaunch_spec_db): (
+                    let (mut db, mut tx_in_unit_idx, _used_overlay, prelaunch_spec_db): (
                         GeneralizedDatabase,
                         usize,
                         bool,
@@ -18865,7 +19390,19 @@ impl LEVM {
                                             });
                                         }
                                     }
-                                    results.put(unit.first_position(), captured);
+                                    if let Some(extra_abort) = extra_abort_ref {
+                                        if let Some(guard) = results.try_begin_in_flight_checked(
+                                            unit.first_position(),
+                                            Some(extra_abort),
+                                        ) {
+                                            guard.finish_if_not_aborted(
+                                                Some(captured),
+                                                Some(extra_abort),
+                                            );
+                                        }
+                                    } else {
+                                        results.put(unit.first_position(), captured);
+                                    }
                                     return;
                                 }
                             }
@@ -19013,7 +19550,7 @@ impl LEVM {
                                     || (allow_upfront
                                         && batch_idx + 1 == batch.len()
                                         && ReadAhead::low_core_warm_cutoff_applies(
-                                            false,
+                                            cold,
                                             tx.gas_limit(),
                                             fast_cpus,
                                         ))) {
@@ -19146,8 +19683,7 @@ impl LEVM {
                                     let forwarded = prelaunch_spec_db
                                         .as_ref()
                                         .is_some_and(|sdb| sdb.forwarded_any());
-                                    let base_is_parent_store =
-                                        !used_overlay && cur_idx == 0 && !forwarded;
+                                    let base_is_parent_store = cur_idx == 0 && !forwarded;
                                     let mut captured = coinbase_before.and_then(|cb| {
                                         WarmedTx::capture(
                                             db,
@@ -19166,6 +19702,9 @@ impl LEVM {
                                         w.used_spec_forward = true;
                                         if let Some(ref sdb) = prelaunch_spec_db {
                                             w.spec_forwarded_slots = sdb.snapshot_forwarded_slots();
+                                            if cur_idx == 0 {
+                                                w.unforwarded_from_parent_store = true;
+                                            }
                                         }
                                     }
                                     if let Some(guard) = in_flight {
@@ -19238,7 +19777,7 @@ impl LEVM {
                         &mut rebase_through_tx,
                         scratch,
                     );
-                    if let Some(cont) = continuation {
+                    if !upfront && let Some(cont) = continuation {
                         let mut writes_streamed = false;
                         loop {
                             // Stream speculative writes outside `cont` mutex before attempting to
@@ -19461,7 +20000,7 @@ impl LEVM {
                                     warm_fn(
                                         &unit,
                                         true,
-                                        false,
+                                        cold && fast_cpus >= 8,
                                         Some(&ctrl.abort),
                                         Some(&ctrl.cont),
                                         None,
@@ -19497,6 +20036,7 @@ impl LEVM {
                             ) {
                                 Ok(Some(v)) => v,
                                 Ok(None) => {
+                                    cancelled_early.store(true, Ordering::Release);
                                     head_abort.store(true, Ordering::Release);
                                     return Ok(());
                                 }
@@ -19534,11 +20074,18 @@ impl LEVM {
                                     }
                                 }
                             }
-                            mid_units = split_warm_monster_sender_groups(
-                                raw_mid_units,
-                                block.header.gas_limit,
-                                true,
-                            );
+                            mid_units = if cold {
+                                split_heavy_sender_groups(
+                                    raw_mid_units,
+                                    rayon::current_num_threads(),
+                                )
+                            } else {
+                                split_warm_monster_sender_groups(
+                                    raw_mid_units,
+                                    block.header.gas_limit,
+                                    true,
+                                )
+                            };
                             for unit in mid_units.iter().filter(|unit| {
                                 unit.split && !unit.shadow_prewarm && !unit.prior_head_sender
                             }) {
@@ -19599,7 +20146,17 @@ impl LEVM {
                                 }
                             }
                             let _mid_abort_on_unwind = AbortOnUnwind(&head_abort);
-                            for mid_lane in 0..mid_workers {
+                            // On low-core (`<= 8`-CPU) hosts, spawn only 1 ascending mid-window
+                            // worker before tail sender recovery so `recover_tx_slice_senders`
+                            // (`mid_end..N`) is never starved to 1 thread while Core 0 races
+                            // past `mid_end`; launch any remaining `mid_workers` immediately
+                            // after tail sender recovery completes.
+                            let pre_tail_mid_workers = if fast_cpus <= 8 {
+                                1.min(mid_workers)
+                            } else {
+                                mid_workers
+                            };
+                            let spawn_mid_worker = |use_heavy: bool| {
                                 prelaunch_remaining.fetch_add(1, Ordering::AcqRel);
                                 let mid_units_ref = &mid_units;
                                 let mid_heavy_ref = &mid_heavy;
@@ -19646,7 +20203,7 @@ impl LEVM {
                                                 writes.on_event(WarmWritesEvent::Flush);
                                             }
                                         };
-                                        if mid_lane < mid_heavy_workers {
+                                        if use_heavy {
                                             while let Some(&idx) = mid_heavy_ref.get(
                                                 mid_next_heavy_ref.fetch_add(1, Ordering::Relaxed),
                                             ) {
@@ -19680,6 +20237,11 @@ impl LEVM {
                                         dispose_panic_payload(payload);
                                     }
                                 });
+                            };
+                            for mid_lane in 0..pre_tail_mid_workers {
+                                spawn_mid_worker(
+                                    pre_tail_mid_workers > 1 && mid_lane < mid_heavy_workers,
+                                );
                             }
 
                             let Some(tail_with_sender) = (match recover_tx_slice_senders(
@@ -19695,9 +20257,15 @@ impl LEVM {
                                     return Err(e);
                                 }
                             }) else {
+                                cancelled_early.store(true, Ordering::Release);
                                 head_abort.store(true, Ordering::Release);
                                 return Ok(());
                             };
+                            for mid_lane in pre_tail_mid_workers..mid_workers {
+                                spawn_mid_worker(
+                                    mid_lane < pre_tail_mid_workers + mid_heavy_workers,
+                                );
+                            }
                             let mut txs_with_sender = Vec::with_capacity(txs.len());
                             txs_with_sender.extend_from_slice(&head_with_sender);
                             txs_with_sender.extend_from_slice(&mid_with_sender);
@@ -19733,6 +20301,12 @@ impl LEVM {
                                     Option<Arc<SpeculativeForwardDb>>,
                                 )> = Vec::new();
                                 let mut forced_split_units: Vec<WarmUnit<'_>> = Vec::new();
+                                let cold_split_threshold = cold.then(|| {
+                                    let total_gas: u64 =
+                                        raw_tail_units.iter().map(WarmUnit::gas_limit).sum();
+                                    let workers = rayon::current_num_threads().max(1) as u64;
+                                    (total_gas / workers).max(total_gas / HEAVY_SENDER_GAS_FRACTION)
+                                });
                                 raw_tail_units.retain_mut(|unit| {
                                     if combined_head_senders.contains(&unit.sender) {
                                         unit.prior_head_sender = true;
@@ -19750,17 +20324,32 @@ impl LEVM {
                                             return false;
                                         }
                                         if unit.positions[0] == mpos {
-                                            match coordinate_prelaunch_lead_sender(
+                                            let triggers_split =
+                                                if let Some(threshold) = cold_split_threshold {
+                                                    unit.txs.len() > 1
+                                                        && (unit.gas_limit() > threshold
+                                                            || (fast_cpus >= 8
+                                                                && unit.txs[0].gas_limit()
+                                                                    > HEAVY_UPFRONT_DISCOVERY_GAS))
+                                                } else {
+                                                    should_split_warm_sender_group(
+                                                        unit,
+                                                        block.header.gas_limit,
+                                                    )
+                                                };
+                                            match coordinate_prelaunch_lead_sender_with_split(
                                                 unit,
-                                                block.header.gas_limit,
+                                                triggers_split,
                                                 ctrl,
                                             ) {
                                                 PrelaunchLeadDisposition::QueuedOnWorker => {
-                                                    push_warm_chain_shadows(
-                                                        &mut forced_split_units,
-                                                        unit,
-                                                        block.header.gas_limit,
-                                                    );
+                                                    if !cold {
+                                                        push_warm_chain_shadows(
+                                                            &mut forced_split_units,
+                                                            unit,
+                                                            block.header.gas_limit,
+                                                        );
+                                                    }
                                                     #[cfg(test)]
                                                     results
                                                         .test_prelaunch_cont_or_handoff
@@ -19772,11 +20361,13 @@ impl LEVM {
                                                     warm_db,
                                                     spec_db,
                                                 ) => {
-                                                    push_warm_chain_shadows(
-                                                        &mut forced_split_units,
-                                                        unit,
-                                                        block.header.gas_limit,
-                                                    );
+                                                    if !cold {
+                                                        push_warm_chain_shadows(
+                                                            &mut forced_split_units,
+                                                            unit,
+                                                            block.header.gas_limit,
+                                                        );
+                                                    }
                                                     deferred_continuations.push((
                                                         suffix_unit,
                                                         warm_db,
@@ -19914,17 +20505,121 @@ impl LEVM {
                                         }
                                     });
                                 }
-                                let mut tail_units = split_warm_monster_sender_groups(
-                                    raw_tail_units,
-                                    block.header.gas_limit,
-                                    true,
-                                );
+                                let mut tail_units = if let Some(threshold) = cold_split_threshold {
+                                    split_heavy_sender_groups_with_threshold(
+                                        raw_tail_units,
+                                        threshold,
+                                    )
+                                } else {
+                                    split_warm_monster_sender_groups(
+                                        raw_tail_units,
+                                        block.header.gas_limit,
+                                        true,
+                                    )
+                                };
                                 if !forced_split_units.is_empty() {
                                     tail_units.extend(forced_split_units);
                                     tail_units.sort_by_key(WarmUnit::first_position);
                                 }
                                 tail_units
                             };
+
+                            // Once tail sender recovery completes, let every Wave-1 worker pitch
+                            // in to drain any remaining unclaimed `head`/`mid` units BEFORE
+                            // jumping ahead to `mid_end..N` so `0..mid_end` is never starved on
+                            // `head_workers`/`mid_workers` (especially `mid_workers = 1` on 6c).
+                            let drain_prior =
+                                |heavy_only: bool,
+                                 scratch: &mut VmScratch,
+                                 wave_stopped: &dyn Fn() -> bool| {
+                                    let run_head_idx = |idx: usize, scratch: &mut VmScratch| {
+                                        if head_claimed[idx].swap(true, Ordering::Relaxed) {
+                                            return;
+                                        }
+                                        let unit = &head_units[idx];
+                                        let keep_results = !unit.shadow_prewarm
+                                            && (!unit.split
+                                                || head_first_split.get(&unit.sender)
+                                                    == Some(&unit.first_position()));
+                                        warm_prelaunch_unit(
+                                            unit,
+                                            keep_results,
+                                            true,
+                                            None,
+                                            None,
+                                            None,
+                                            &head_store,
+                                            scratch,
+                                        );
+                                    };
+                                    let run_mid_idx = |idx: usize, scratch: &mut VmScratch| {
+                                        if mid_claimed[idx].swap(true, Ordering::Relaxed) {
+                                            return;
+                                        }
+                                        let unit = &mid_units[idx];
+                                        let keep_results = !unit.shadow_prewarm
+                                            && !unit.prior_head_sender
+                                            && (!unit.split
+                                                || mid_first_split.get(&unit.sender)
+                                                    == Some(&unit.first_position()));
+                                        warm_prelaunch_unit(
+                                            unit,
+                                            keep_results,
+                                            true,
+                                            None,
+                                            None,
+                                            None,
+                                            &head_store,
+                                            scratch,
+                                        );
+                                        if unit.gas_limit() >= TAIL_MONSTER_PRELAUNCH_MIN_GAS
+                                            && let Some(writes) = writes
+                                            && !head_stopped()
+                                            && !wave_stopped()
+                                        {
+                                            writes.on_event(WarmWritesEvent::Flush);
+                                        }
+                                    };
+                                    if heavy_only {
+                                        while let Some(&idx) = head_heavy
+                                            .get(head_next_heavy.fetch_add(1, Ordering::Relaxed))
+                                        {
+                                            if head_stopped() || wave_stopped() {
+                                                return;
+                                            }
+                                            run_head_idx(idx, scratch);
+                                        }
+                                        while let Some(&idx) = mid_heavy
+                                            .get(mid_next_heavy.fetch_add(1, Ordering::Relaxed))
+                                        {
+                                            if head_stopped() || wave_stopped() {
+                                                return;
+                                            }
+                                            run_mid_idx(idx, scratch);
+                                        }
+                                    } else {
+                                        loop {
+                                            let idx = head_next.fetch_add(1, Ordering::Relaxed);
+                                            if idx >= head_units.len()
+                                                || head_stopped()
+                                                || wave_stopped()
+                                            {
+                                                break;
+                                            }
+                                            run_head_idx(idx, scratch);
+                                        }
+                                        loop {
+                                            let idx = mid_next.fetch_add(1, Ordering::Relaxed);
+                                            if idx >= mid_units.len()
+                                                || head_stopped()
+                                                || wave_stopped()
+                                            {
+                                                break;
+                                            }
+                                            run_mid_idx(idx, scratch);
+                                        }
+                                    }
+                                };
 
                             Self::warm_units_discovering(
                                 prepare_tail_units,
@@ -19937,7 +20632,7 @@ impl LEVM {
                                 writes,
                                 Some(results),
                                 discovery,
-                                false,
+                                cold,
                                 sampler,
                                 discovery_gas,
                                 wave1_done,
@@ -19949,6 +20644,9 @@ impl LEVM {
                                     budget: &auth_budget,
                                     prelaunch_remaining: Some(&prelaunch_remaining),
                                 }),
+                                in_place,
+                                Some(&head_abort),
+                                Some(&drain_prior),
                             )
                             .inspect_err(|_| head_abort.store(true, Ordering::Release))
                         })
@@ -19965,7 +20663,7 @@ impl LEVM {
             if let Some(payload) = head_body_panic {
                 std::panic::resume_unwind(payload);
             }
-            scope_result
+            scope_result.map(|()| !cancelled_early.load(Ordering::Acquire))
         } else {
             let txs_with_sender = if txs.len() > HEAD_PRE_RECOVER_TXS {
                 let Some(mut v) = recover_tx_slice_senders(
@@ -19976,7 +20674,7 @@ impl LEVM {
                     &should_stop,
                 )?
                 else {
-                    return Ok(());
+                    return Ok(false);
                 };
                 let Some(tail) = recover_tx_slice_senders(
                     &txs[HEAD_PRE_RECOVER_TXS..],
@@ -19986,7 +20684,7 @@ impl LEVM {
                     &should_stop,
                 )?
                 else {
-                    return Ok(());
+                    return Ok(false);
                 };
                 v.extend(tail);
                 v
@@ -19999,7 +20697,7 @@ impl LEVM {
                     &should_stop,
                 )?
                 else {
-                    return Ok(());
+                    return Ok(false);
                 };
                 v
             };
@@ -20020,7 +20718,7 @@ impl LEVM {
                 )
             };
 
-            if cold {
+            if cold && !ira_feeder_enabled {
                 // Up-front t=0 batched prefetch of statically-known block keys on a cold store
                 // (senders, recipients, EIP-2930 access-list accounts+slots, EIP-7702 delegation
                 // targets, system contracts, coinbase, withdrawals). Dedup before probing the cache
@@ -20278,6 +20976,9 @@ impl LEVM {
                                 wave1_done,
                                 Some(&cold_wave1_done),
                                 None,
+                                false,
+                                None,
+                                None,
                             )
                         })) {
                             Ok(res) => res,
@@ -20290,12 +20991,13 @@ impl LEVM {
                         }
                     },
                 );
-                warmed
+                warmed.map(|()| true)
             } else {
                 // Warm store: launch Wave-1 immediately on the calling thread without moving the
                 // coordinator onto global Rayon; `run_wave1` spawns a single cancellable
                 // spare-worker EIP-7702 helper only when a large Type-4 list is present and a
                 // spare worker exists beyond Wave-1's active worker budget.
+                let caller_off_global_rayon = rayon::current_thread_index().is_none();
                 Self::warm_units_discovering(
                     || units,
                     &txs_with_sender,
@@ -20319,7 +21021,11 @@ impl LEVM {
                         budget: &auth_budget,
                         prelaunch_remaining: None,
                     }),
+                    caller_off_global_rayon,
+                    None,
+                    None,
                 )
+                .map(|()| true)
             }
         };
         let discovery_disk_weight =
@@ -20327,18 +21033,6 @@ impl LEVM {
         let discovery_warm_weight =
             sampler.discovery_warm_weight.load(Ordering::Relaxed) / CLASSIFIER_WEIGHT_SCALE;
         let zero_miss_probes = sampler.zero_miss_probes.load(Ordering::Relaxed);
-        if let Some(owned) = owned_sampler {
-            if let Some(results) = results {
-                // Defer recording Core-0 execution reads and committing the classifier transition
-                // until both warming and execution have completed (`WarmedTxs::finish_cold_classifier`).
-                *results
-                    .pending_sampler
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner) = Some(owned);
-            } else {
-                owned.finish();
-            }
-        }
         ::tracing::debug!(
             block = block.header.number,
             cold,
@@ -20658,6 +21352,9 @@ impl LEVM {
         wave1_done: Option<&dyn Wave1DoneSignal>,
         wave1_boundary_done: Option<&AtomicBool>,
         eip7702_helper: Option<Eip7702WarmHelper<'_>>,
+        caller_off_global_rayon: bool,
+        shared_abort: Option<&AtomicBool>,
+        drain_prior: Option<DrainPriorFn<'_>>,
     ) -> Result<(), EvmError> {
         if let Some(results) = results {
             results.set_parent_store(&store);
@@ -20665,7 +21362,8 @@ impl LEVM {
         // Once execution finishes, refuse all store reads so in-flight warming and fetches stop
         // immediately rather than delaying `warm_handle.join()`.
         let store = WarmingStore::wrap(store, results);
-        let local_abort = AtomicBool::new(false);
+        let owned_abort = AtomicBool::new(false);
+        let local_abort = shared_abort.unwrap_or(&owned_abort);
         let stopped = || {
             local_abort.load(Ordering::Acquire)
                 || cancelled.load(Ordering::Relaxed)
@@ -20874,10 +21572,12 @@ impl LEVM {
                 wave1_done,
                 wave1_boundary_done,
                 eip7702_helper,
-                &local_abort,
+                local_abort,
                 evm_config,
                 chain_id,
                 base_blob_fee_per_gas,
+                caller_off_global_rayon,
+                drain_prior,
             );
         };
         // Full sender recovery is needed for chained discovery. Start the server before
@@ -20926,6 +21626,8 @@ impl LEVM {
         evm_config: EVMConfig,
         chain_id: u64,
         base_blob_fee_per_gas: U256,
+        caller_off_global_rayon: bool,
+        drain_prior: Option<DrainPriorFn<'_>>,
     ) {
         let stopped = || {
             local_abort.load(Ordering::Acquire)
@@ -21190,6 +21892,9 @@ impl LEVM {
                                     w.used_spec_forward = true;
                                     if let Some(sdb) = spec_db {
                                         w.spec_forwarded_slots = sdb.snapshot_forwarded_slots();
+                                        if using_parent_store && tx_in_unit_idx == 0 {
+                                            w.unforwarded_from_parent_store = true;
+                                        }
                                     }
                                 }
                                 if let Some(guard) = in_flight {
@@ -21798,7 +22503,7 @@ impl LEVM {
         let worker = |lane: usize| {
             let mut worker_scratch = BlockExecScratchGuard::take_worker();
             let scratch = worker_scratch.get_mut();
-            let mut take = |i: usize| {
+            let take = |i: usize, scratch: &mut VmScratch| {
                 if claimed[i].swap(true, Ordering::Relaxed) {
                     return;
                 }
@@ -21845,19 +22550,29 @@ impl LEVM {
                 warm_one(scratch, unit, passes, upfront, is_probe);
             };
             if lane < heavy_lane_workers {
+                if let Some(drain) = drain_prior
+                    && !stopped()
+                {
+                    drain(true, scratch, &stopped);
+                }
                 while let Some(&i) = heavy.get(next_heavy.fetch_add(1, Ordering::Relaxed)) {
                     if stopped() {
                         break;
                     }
-                    take(i);
+                    take(i, scratch);
                 }
+            }
+            if let Some(drain) = drain_prior
+                && !stopped()
+            {
+                drain(false, scratch, &stopped);
             }
             loop {
                 let i = next.fetch_add(1, Ordering::Relaxed);
                 if i >= units.len() || stopped() {
                     break;
                 }
-                take(i);
+                take(i, scratch);
             }
             // As soon as half the workers finish Wave 1, all units have been claimed and
             // spare global Rayon cores are free — flush any pending speculative trie-warm
@@ -22093,6 +22808,7 @@ impl LEVM {
                                     w.used_spec_forward = true;
                                     if let Some(ref sdb) = spec_db {
                                         w.spec_forwarded_slots = sdb.snapshot_forwarded_slots();
+                                        w.unforwarded_from_parent_store = true;
                                     }
                                 }
                             }
@@ -22227,9 +22943,7 @@ impl LEVM {
                     } else {
                         run_wave1();
                     }
-                } else if wave2_pool_threads(fast_cpus) <= 1
-                    && rayon::current_thread_index().is_none()
-                {
+                } else if wave2_pool_threads(fast_cpus) <= 1 && caller_off_global_rayon {
                     drop(wave2_lease);
                     // Low-core hosts (`<= 7` fast CPUs) run the single Wave-2 lane inline on
                     // `block_executor_warmer` (zero extra OS threads, never parking a global
@@ -26011,6 +26725,7 @@ mod reuse_tests {
             cold_checked_addresses: Vec::new(),
             prewarm_env: None,
             base_is_parent_store: false,
+            unforwarded_from_parent_store: false,
             #[cfg(feature = "rayon")]
             used_spec_forward: false,
             #[cfg(feature = "rayon")]
@@ -26468,6 +27183,92 @@ mod reuse_tests {
         let reads_before = store.slot_reads.load(Ordering::Relaxed);
         assert!(!holds_check(&w_stale, &db, &tx(4), &h, true));
         assert_eq!(store.slot_reads.load(Ordering::Relaxed), reads_before);
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn holds_and_apply_skip_unforwarded_store_probes_while_verifying_forwarded_slots() {
+        struct CountingStore {
+            acct_reads: AtomicUsize,
+            slot_reads: AtomicUsize,
+            fwd_key: H256,
+            fwd_val: U256,
+        }
+
+        impl Database for CountingStore {
+            fn get_account_state(&self, addr: Address) -> Result<AccountState, DatabaseError> {
+                self.acct_reads.fetch_add(1, Ordering::Relaxed);
+                Store.get_account_state(addr)
+            }
+            fn get_storage_value(&self, addr: Address, k: H256) -> Result<U256, DatabaseError> {
+                self.slot_reads.fetch_add(1, Ordering::Relaxed);
+                if addr == pool() && k == self.fwd_key {
+                    return Ok(self.fwd_val);
+                }
+                Store.get_storage_value(addr, k)
+            }
+            fn get_block_hash(&self, n: u64) -> Result<H256, DatabaseError> {
+                Store.get_block_hash(n)
+            }
+            fn get_chain_config(&self) -> Result<ChainConfig, DatabaseError> {
+                Store.get_chain_config()
+            }
+            fn get_account_code(&self, h: H256) -> Result<Code, DatabaseError> {
+                Store.get_account_code(h)
+            }
+            fn get_code_metadata(&self, h: H256) -> Result<CodeMetadata, DatabaseError> {
+                Store.get_code_metadata(h)
+            }
+        }
+
+        let h = header();
+        let fwd_key = H256::from_low_u64_be(99);
+        let store = Arc::new(CountingStore {
+            acct_reads: AtomicUsize::new(0),
+            slot_reads: AtomicUsize::new(0),
+            fwd_key,
+            fwd_val: U256::from(10),
+        });
+
+        // Case 1: Forwarded slot `(pool(), fwd_key)` expected 11, but producer reverted so
+        // `parent_store` still holds 10 and `pool()` is untouched in `db`. `holds()` MUST probe
+        // ONLY `fwd_key` (1 slot read, 0 account reads) and reject.
+        let mut w_stale = warmed();
+        let mut reads = TxReads::default();
+        reads.accounts.insert(sender(), snapshot(4, 100));
+        reads.accounts.insert(pool(), snapshot(4, 100));
+        reads.slots.insert((pool(), key()), U256::from(5));
+        reads.slots.insert((pool(), fwd_key), U256::from(11));
+        let CompiledReads { slot_reads, .. } = WarmedTx::compile_reads(reads, sender());
+        w_stale.base_is_parent_store = false;
+        w_stale.unforwarded_from_parent_store = true;
+        w_stale.used_spec_forward = true;
+        w_stale.spec_forwarded_slots = vec![(pool(), fwd_key)];
+        w_stale.slot_reads = slot_reads;
+        let db_stale = GeneralizedDatabase::new(store.clone());
+        assert!(!holds_check(&w_stale, &db_stale, &tx(4), &h, true));
+        assert_eq!(store.acct_reads.load(Ordering::Relaxed), 0);
+        assert_eq!(store.slot_reads.load(Ordering::Relaxed), 1);
+
+        // Case 2: Producer committed `fwd_key = 11` in `db`; `holds()` verifies `fwd_key` from
+        // `current_accounts_state` and skips `db.store` for both unforwarded `key()` and untouched
+        // accounts (0 new slot reads, 0 account reads). `apply()` also skips `db.store` for
+        // written accounts.
+        let mut db_ok = GeneralizedDatabase::new(store.clone());
+        db_ok.get_account_mut(pool()).unwrap().storage.write_slot(
+            fwd_key,
+            U256::from(11),
+            U256::from(10),
+        );
+        let acct_before = store.acct_reads.load(Ordering::Relaxed);
+        let slot_before = store.slot_reads.load(Ordering::Relaxed);
+        assert!(holds_check(&w_stale, &db_ok, &tx(4), &h, true));
+        assert_eq!(store.acct_reads.load(Ordering::Relaxed), acct_before);
+        assert_eq!(store.slot_reads.load(Ordering::Relaxed), slot_before);
+        w_stale.apply(&mut db_ok, coinbase(), true, None).unwrap();
+        // Only coinbase (not in `account_reads` writes) may read store; sender & pool skip store.
+        assert!(store.acct_reads.load(Ordering::Relaxed) <= acct_before + 1);
+        assert_eq!(store.slot_reads.load(Ordering::Relaxed), slot_before);
     }
 
     #[cfg(feature = "rayon")]
@@ -27752,7 +28553,81 @@ mod reuse_tests {
 
     #[cfg(feature = "rayon")]
     #[test]
+    fn streaming_receipts_hasher_parallel_multi_chunk_steal_matches_canonical() {
+        let _test_guard = STREAMING_RECEIPTS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        use ethrex_common::types::compute_receipts_root_and_logs_bloom;
+
+        // 32 receipts (4 chunks of 8) x 5 logs = 160 logs total (>= 128 across >= 4 chunks,
+        // while each individual chunk has only 40 logs < PARALLEL_BURST_MIN_LOGS).
+        let receipts: Vec<Receipt> = (0..32usize)
+            .map(|i| {
+                let logs = (0..5u64)
+                    .map(|j| Log {
+                        address: Address::from_low_u64_be(0x3000 + i as u64),
+                        topics: vec![H256::from_low_u64_be((i as u64) * 16 + j)],
+                        data: Bytes::from(vec![(i as u8).wrapping_add(j as u8); 32]),
+                    })
+                    .collect();
+                Receipt::new(TxType::EIP1559, i % 3 != 0, (i as u64 + 1) * 21_000, logs)
+            })
+            .collect();
+        let expected = compute_receipts_root_and_logs_bloom(&receipts, &NativeCrypto);
+
+        let pause_gate = Arc::new((Mutex::new(true), Condvar::new()));
+        struct UnpauseOnDrop(Arc<(Mutex<bool>, Condvar)>);
+        impl Drop for UnpauseOnDrop {
+            fn drop(&mut self) {
+                let mut paused = self.0.0.lock().unwrap_or_else(PoisonError::into_inner);
+                *paused = false;
+                self.0.1.notify_all();
+            }
+        }
+        let _unpause = UnpauseOnDrop(Arc::clone(&pause_gate));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut hasher = loop {
+            if let Some(h) = StreamingReceiptsHasher::try_start_inner(
+                receipts.len(),
+                Some(Arc::clone(&pause_gate)),
+            ) {
+                break h;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out acquiring paused StreamingReceiptsHasher"
+            );
+            std::thread::yield_now();
+        };
+        let queue = Arc::clone(&hasher.queue);
+        for (idx, r) in receipts.iter().cloned().enumerate() {
+            hasher.push(idx, r, None);
+        }
+        let bursts_before = TEST_RECEIPTS_PARALLEL_BURSTS.load(Ordering::Acquire);
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(hasher.finish());
+        });
+        let (out_receipts, root, bloom) = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("parallel multi-chunk steal finish timed out")
+            .expect("parallel multi-chunk steal finish returned None");
+        handle.join().expect("steal thread panicked");
+        assert_eq!(out_receipts, receipts);
+        assert_eq!((root, bloom), expected);
+        assert_eq!(queue.test_stolen_chunks.load(Ordering::Relaxed), 4);
+        assert!(
+            TEST_RECEIPTS_PARALLEL_BURSTS.load(Ordering::Acquire) > bursts_before,
+            "multi-chunk tail steal (>= 4 chunks, >= 128 logs) must dispatch parallel slice hashing"
+        );
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
     fn streaming_receipts_hasher_core0_fallback_avoids_rayon_reentrancy_deadlock() {
+        let _guard = STREAMING_RECEIPTS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         use ethrex_common::types::compute_receipts_root_and_logs_bloom;
 
         // Build an 8-receipt, 512-log batch (`>= PARALLEL_BURST_MIN_LOGS`) and run
@@ -27780,7 +28655,23 @@ mod reuse_tests {
             .enumerate()
             .map(|(i, r)| (i, r, None))
             .collect();
-        let layout = ReceiptsOrderedLayout::new(receipts.len());
+        let wq = Arc::new(ReceiptsWorkQueue {
+            layout: ReceiptsOrderedLayout::new(receipts.len()),
+            state: Mutex::new(ReceiptsWorkState {
+                pending: std::collections::VecDeque::new(),
+                results: Vec::new(),
+                closed: false,
+                worker_waiting: false,
+                finish_started: false,
+                final_result: None,
+                test_done_waiter: false,
+            }),
+            cvar: Condvar::new(),
+            aborted: AtomicBool::new(false),
+            test_pause: None,
+            test_stolen_chunks: AtomicUsize::new(0),
+        });
+        let batch = Arc::new(batch);
 
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(1)
@@ -27802,13 +28693,13 @@ mod reuse_tests {
             let mut rlp_buf = Vec::new();
             let mut leaf_buf = Vec::new();
             let chunk = StreamingReceiptsHasher::hash_chunk_on_core0(
-                &layout,
+                &wq,
                 &batch,
                 &mut rlp_buf,
                 &mut leaf_buf,
             );
             assert_eq!(
-                layout.finish_chunks([chunk.as_ref()], &NativeCrypto),
+                wq.layout.finish_chunks([chunk.as_ref()], &NativeCrypto),
                 expected
             );
         });
@@ -35360,10 +36251,11 @@ mod read_ahead_retry_tests {
         })
     }
 
+    static STORE_MODE_TESTS: Mutex<()> = Mutex::new(());
+
     /// Runs `f` with the process-wide cold-store classifier in warm mode, one such test at a
     /// time, and puts the classifier back as it found it.
     fn on_a_warm_store<R>(f: impl FnOnce() -> R) -> R {
-        static WARM_STORE_TESTS: Mutex<()> = Mutex::new(());
         struct Restore(bool, u64);
         impl Drop for Restore {
             fn drop(&mut self) {
@@ -35371,7 +36263,7 @@ mod read_ahead_retry_tests {
                 COLD_STORE.disk_share_ppm.store(self.1, Ordering::Relaxed);
             }
         }
-        let _one_at_a_time = WARM_STORE_TESTS
+        let _one_at_a_time = STORE_MODE_TESTS
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let _restore = Restore(
@@ -35380,6 +36272,30 @@ mod read_ahead_retry_tests {
         );
         COLD_STORE.cold_mode.store(false, Ordering::Release);
         COLD_STORE.disk_share_ppm.store(0, Ordering::Relaxed);
+        f()
+    }
+
+    /// Runs `f` with the process-wide cold-store classifier in cold mode, one such test at a
+    /// time, and puts the classifier back as it found it.
+    fn on_a_cold_store<R>(f: impl FnOnce() -> R) -> R {
+        struct Restore(bool, u64);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                COLD_STORE.cold_mode.store(self.0, Ordering::Release);
+                COLD_STORE.disk_share_ppm.store(self.1, Ordering::Relaxed);
+            }
+        }
+        let _one_at_a_time = STORE_MODE_TESTS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let _restore = Restore(
+            COLD_STORE.cold_mode.load(Ordering::Acquire),
+            COLD_STORE.disk_share_ppm.load(Ordering::Relaxed),
+        );
+        COLD_STORE.cold_mode.store(true, Ordering::Release);
+        COLD_STORE
+            .disk_share_ppm
+            .store(1_000_000, Ordering::Relaxed);
         f()
     }
 
@@ -36526,12 +37442,10 @@ mod read_ahead_retry_tests {
             select_tail_monster_prelaunch(&tail_txs, 32, &head_senders, &NativeCrypto, &|| true)
                 .is_none()
         );
-        let calls = std::cell::Cell::new(0usize);
+        let calls = AtomicUsize::new(0);
         assert!(
             select_tail_monster_prelaunch(&tail_txs, 32, &head_senders, &NativeCrypto, &|| {
-                let n = calls.get();
-                calls.set(n + 1);
-                n >= 2
+                calls.fetch_add(1, Ordering::Relaxed) >= 2
             })
             .is_none()
         );
@@ -36599,8 +37513,8 @@ mod read_ahead_retry_tests {
         assert_eq!(tail_monster_prelaunch_limit(16, 3), 0);
         assert_eq!(tail_monster_prelaunch_limit(4, 4), 1);
         assert_eq!(tail_monster_prelaunch_limit(6, 6), 2);
-        assert_eq!(tail_monster_prelaunch_limit(16, 16), 2);
-        assert_eq!(tail_monster_prelaunch_limit(32, 32), 2);
+        assert_eq!(tail_monster_prelaunch_limit(16, 16), 4);
+        assert_eq!(tail_monster_prelaunch_limit(32, 32), 4);
 
         // 2. Multi-monster selection picks up to `max_units` distinct non-head senders, and when
         // one non-head sender has multiple `>= 4 Mgas` txs in the tail, picks that sender's
@@ -37104,6 +38018,555 @@ mod read_ahead_retry_tests {
     }
 
     #[test]
+    fn cold_ira_feeder_fast_launch_warms_head_and_records_static_sampler_counts() {
+        on_a_cold_store(|| {
+            struct IraColdStore {
+                primary_calls: AtomicUsize,
+                max_account_batch_len: AtomicUsize,
+                cached_accounts: std::sync::RwLock<FxHashSet<Address>>,
+            }
+            impl IraColdStore {
+                fn account_for(address: Address) -> AccountState {
+                    if address == Address::from_low_u64_be(0xdead) {
+                        AccountState::default()
+                    } else {
+                        AccountState {
+                            nonce: 0,
+                            balance: U256::from(10_000_000_000_000_000_000u128),
+                            storage_root: *EMPTY_TRIE_HASH,
+                            code_hash: *EMPTY_KECCAK_HASH,
+                        }
+                    }
+                }
+            }
+            impl Database for IraColdStore {
+                fn get_account_state(
+                    &self,
+                    address: Address,
+                ) -> Result<AccountState, DatabaseError> {
+                    self.cached_accounts
+                        .write()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(address);
+                    Ok(Self::account_for(address))
+                }
+                fn cached_account_state(&self, address: Address) -> Option<AccountState> {
+                    self.cached_accounts
+                        .read()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .contains(&address)
+                        .then(|| Self::account_for(address))
+                }
+                fn get_storage_value(&self, _: Address, _: H256) -> Result<U256, DatabaseError> {
+                    Ok(U256::zero())
+                }
+                fn get_block_hash(&self, _: u64) -> Result<H256, DatabaseError> {
+                    Ok(H256::zero())
+                }
+                fn get_chain_config(&self) -> Result<ChainConfig, DatabaseError> {
+                    Ok(chain_config())
+                }
+                fn get_account_code(&self, _: H256) -> Result<Code, DatabaseError> {
+                    Ok(Code::default())
+                }
+                fn get_code_metadata(&self, _: H256) -> Result<CodeMetadata, DatabaseError> {
+                    Ok(CodeMetadata { length: 0 })
+                }
+                fn ira_arena_recommended(&self) -> bool {
+                    true
+                }
+                fn prepare_ira_primary(
+                    &self,
+                    accounts: &[Address],
+                    slots: &[(Address, H256)],
+                    _cancel: &AtomicBool,
+                ) -> Result<
+                    ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+                    DatabaseError,
+                > {
+                    self.primary_calls.fetch_add(1, Ordering::Relaxed);
+                    {
+                        let mut cached = self
+                            .cached_accounts
+                            .write()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        for &addr in accounts {
+                            cached.insert(addr);
+                        }
+                    }
+                    let n = accounts.len() + slots.len();
+                    Ok(
+                        ethrex_common::utils::backend_read_metrics::BatchReadCounts {
+                            disk: n,
+                            warm: 0,
+                        },
+                    )
+                }
+                fn prefetch_accounts_batched(
+                    &self,
+                    addresses: &[Address],
+                    _measure_io: bool,
+                ) -> Result<
+                    (
+                        Vec<H256>,
+                        ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+                    ),
+                    DatabaseError,
+                > {
+                    self.max_account_batch_len
+                        .fetch_max(addresses.len(), Ordering::Relaxed);
+                    let mut cached = self
+                        .cached_accounts
+                        .write()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    for &addr in addresses {
+                        cached.insert(addr);
+                    }
+                    Ok((
+                        Vec::new(),
+                        ethrex_common::utils::backend_read_metrics::BatchReadCounts::default(),
+                    ))
+                }
+                fn prefetch_mixed_batched(
+                    &self,
+                    addresses: &[Address],
+                    _slots: &[(Address, H256)],
+                    measure_io: bool,
+                    _cancelled: Option<&AtomicBool>,
+                ) -> Result<
+                    (
+                        Vec<H256>,
+                        ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+                    ),
+                    DatabaseError,
+                > {
+                    let mut cached = self
+                        .cached_accounts
+                        .write()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    let mut new_reads = 0usize;
+                    for &addr in addresses {
+                        if cached.insert(addr) {
+                            new_reads += 1;
+                        }
+                    }
+                    let counts = if measure_io && new_reads > 0 {
+                        ethrex_common::utils::backend_read_metrics::BatchReadCounts {
+                            disk: new_reads,
+                            warm: 0,
+                        }
+                    } else {
+                        ethrex_common::utils::backend_read_metrics::BatchReadCounts::default()
+                    };
+                    Ok((Vec::new(), counts))
+                }
+            }
+
+            let txs: Vec<Transaction> = (10u8..50u8)
+                .map(|k| signed_call(k, Address::from_low_u64_be(0xdead), 21_000))
+                .collect();
+            let mut hdr = header();
+            hdr.gas_limit = 60_000_000;
+            hdr.base_fee_per_gas = Some(1);
+            let block = Block {
+                header: hdr,
+                body: ethrex_common::types::BlockBody {
+                    transactions: txs,
+                    ommers: Vec::new(),
+                    withdrawals: None,
+                },
+            };
+
+            let store = Arc::new(IraColdStore {
+                primary_calls: AtomicUsize::new(0),
+                max_account_batch_len: AtomicUsize::new(0),
+                cached_accounts: std::sync::RwLock::new(FxHashSet::default()),
+            });
+            let results = WarmedTxs::new(block.body.transactions.len());
+            let cancelled = AtomicBool::new(false);
+            let ext_sampler = ColdBlockSampler(COLD_STORE.block_sampler(block.header.number));
+
+            // Keep the warmer coordinator outside Rayon so `safe_to_spawn_feeder` stays true,
+            // wait for captures with a deadline, then call `results.finish()` before joining so
+            // `serve_read_aheads` and Wave-2 exit cleanly.
+            let mut all_ready = false;
+            std::thread::scope(|scope| {
+                let warmer = scope.spawn(|| {
+                    LEVM::warm_block(
+                        &block,
+                        store.clone(),
+                        VMType::L1,
+                        &NativeCrypto,
+                        &cancelled,
+                        None,
+                        Some(&results),
+                        true,
+                        None,
+                        Some(&ext_sampler),
+                    )
+                });
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while std::time::Instant::now() < deadline {
+                    if (0..block.body.transactions.len()).all(|i| {
+                        results.slots[i]
+                            .slot
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .tx
+                            .is_some()
+                    }) && store.primary_calls.load(Ordering::Relaxed) >= 1
+                        && ext_sampler.0.static_disk_weight.load(Ordering::Relaxed) > 0
+                    {
+                        all_ready = true;
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                results.finish();
+                warmer.join().unwrap().unwrap();
+            });
+            assert!(
+                all_ready,
+                "timed out waiting for cold ira-feeder fast-launch captures and primary static counts"
+            );
+
+            // `run_ira_feeder` Wave 0A prepared the primary arena and recorded actual disk counts
+            // into `sampler.static_disk_weight` without double-counting already-prepared keys as
+            // warm hits or running the legacy duplicate `else`-branch static prefetch loop.
+            assert!(
+                store.primary_calls.load(Ordering::Relaxed) >= 1,
+                "expected ira-feeder to run Wave 0A prepare_ira_primary"
+            );
+            // Legacy `else`-branch static prefetch batches up to `PREFETCH_ACCOUNT_CHUNK = 64`
+            // accounts (all 40+ static block addresses) into `prefetch_accounts_batched`; on the
+            // fast-launch path `prepare_ira_primary` handles the block-wide static batch and any
+            // small per-tx discovery fallback in `fetch_misses` stays below `< 8` keys.
+            assert!(
+                store.max_account_batch_len.load(Ordering::Relaxed) < 8,
+                "cold ira-feeder fast-launch must skip duplicate legacy static prefetch batch (max batch len = {})",
+                store.max_account_batch_len.load(Ordering::Relaxed),
+            );
+            assert!(
+                ext_sampler.0.static_disk_weight.load(Ordering::Relaxed) > 0,
+                "expected ira-feeder Wave 0A prepare_ira_primary to record static disk counts"
+            );
+            assert_eq!(
+                ext_sampler.0.static_warm_weight.load(Ordering::Relaxed),
+                0,
+                "post-prepare mixed lookup must not falsely vote warm on already-prepared keys"
+            );
+
+            // Every warmed transaction must replay with bit-identical transitions vs canonical.
+            let mut db_canon = GeneralizedDatabase::new(store.clone());
+            let mut db_replay = GeneralizedDatabase::new(store);
+            let evm_cfg = EVMConfig::new_from_chain_config(&chain_config(), &block.header);
+            let blob_fee =
+                get_base_fee_per_blob_gas(block.header.excess_blob_gas, &evm_cfg).unwrap();
+            let mut reused = 0usize;
+            for (i, tx) in block.body.transactions.iter().enumerate() {
+                let s_addr = tx.sender(&NativeCrypto).unwrap();
+                let canon_rep = LEVM::execute_tx_in_block(
+                    tx,
+                    s_addr,
+                    &block.header,
+                    &mut db_canon,
+                    VMType::L1,
+                    blob_fee,
+                    &mut VmScratch::new(),
+                    false,
+                    false,
+                    &NativeCrypto,
+                    evm_cfg,
+                    1,
+                    None,
+                )
+                .unwrap();
+                if let Some(w) = results.take(i)
+                    && w.holds(&db_replay, tx, &block.header, blob_fee, true)
+                        .unwrap()
+                {
+                    let (rep, _) = w
+                        .apply(&mut db_replay, block.header.coinbase, true, None)
+                        .unwrap();
+                    assert_eq!(rep.gas_used, canon_rep.gas_used);
+                    assert_eq!(rep.result, canon_rep.result);
+                    reused += 1;
+                } else {
+                    let rep = LEVM::execute_tx_in_block(
+                        tx,
+                        s_addr,
+                        &block.header,
+                        &mut db_replay,
+                        VMType::L1,
+                        blob_fee,
+                        &mut VmScratch::new(),
+                        false,
+                        false,
+                        &NativeCrypto,
+                        evm_cfg,
+                        1,
+                        None,
+                    )
+                    .unwrap();
+                    assert_eq!(rep.gas_used, canon_rep.gas_used);
+                }
+            }
+            assert_eq!(
+                reused,
+                block.body.transactions.len(),
+                "expected all 40 cold ira-feeder fast-launch txs to capture and replay"
+            );
+            let mut u_replay = db_replay.get_state_transitions().unwrap();
+            let mut u_canon = db_canon.get_state_transitions().unwrap();
+            u_replay.sort_by_key(|u| u.address);
+            u_canon.sort_by_key(|u| u.address);
+            assert_eq!(u_replay, u_canon);
+        });
+    }
+
+    #[test]
+    fn cooperative_wave1_drain_prior_warms_mid_window_without_double_claims() {
+        on_a_warm_store(|| {
+            const N_TXS: usize = 200;
+            const RECIPIENT_BASE: u64 = 0x10_0000;
+            struct WarmMidStore {
+                warming_active: AtomicBool,
+                recipient_reads: Vec<AtomicUsize>,
+            }
+            impl WarmMidStore {
+                fn recipient_pos(address: Address) -> Option<usize> {
+                    let bytes = address.0;
+                    if bytes[..12].iter().all(|&b| b == 0) {
+                        let low = u64::from_be_bytes(bytes[12..20].try_into().unwrap());
+                        if (RECIPIENT_BASE..RECIPIENT_BASE + N_TXS as u64).contains(&low) {
+                            return Some((low - RECIPIENT_BASE) as usize);
+                        }
+                    }
+                    None
+                }
+                fn account_for(address: Address) -> AccountState {
+                    if Self::recipient_pos(address).is_some() {
+                        AccountState::default()
+                    } else {
+                        AccountState {
+                            nonce: 0,
+                            balance: U256::from(10_000_000_000_000_000_000u128),
+                            storage_root: *EMPTY_TRIE_HASH,
+                            code_hash: *EMPTY_KECCAK_HASH,
+                        }
+                    }
+                }
+            }
+            impl Database for WarmMidStore {
+                fn get_account_state(
+                    &self,
+                    address: Address,
+                ) -> Result<AccountState, DatabaseError> {
+                    if self.warming_active.load(Ordering::Acquire)
+                        && let Some(pos) = Self::recipient_pos(address)
+                    {
+                        self.recipient_reads[pos].fetch_add(1, Ordering::Relaxed);
+                    }
+                    Ok(Self::account_for(address))
+                }
+                fn cached_account_state(&self, address: Address) -> Option<AccountState> {
+                    Some(Self::account_for(address))
+                }
+                fn get_storage_value(&self, _: Address, _: H256) -> Result<U256, DatabaseError> {
+                    Ok(U256::zero())
+                }
+                fn get_block_hash(&self, _: u64) -> Result<H256, DatabaseError> {
+                    Ok(H256::zero())
+                }
+                fn get_chain_config(&self) -> Result<ChainConfig, DatabaseError> {
+                    Ok(chain_config())
+                }
+                fn get_account_code(&self, _: H256) -> Result<Code, DatabaseError> {
+                    Ok(Code::default())
+                }
+                fn get_code_metadata(&self, _: H256) -> Result<CodeMetadata, DatabaseError> {
+                    Ok(CodeMetadata { length: 0 })
+                }
+            }
+
+            // > 192 transactions triggers two-stage `mid_units` (`32..mid_end`) + `tail_units`
+            // (`mid_end..N`). Include heavy (`1.5M` gas) transactions in both `head` and `mid`
+            // windows so heavy and ascending lanes overlap across `head_workers`, `mid_workers`,
+            // and cooperative Wave-1 `drain_prior`.
+            let txs: Vec<Transaction> = (0..N_TXS)
+                .map(|pos| {
+                    let key = (pos + 1) as u8;
+                    let recipient = Address::from_low_u64_be(RECIPIENT_BASE + pos as u64);
+                    let gas = if matches!(pos, 5 | 12 | 40 | 60 | 80) {
+                        1_500_000
+                    } else {
+                        21_000
+                    };
+                    signed_call(key, recipient, gas)
+                })
+                .collect();
+            let mut hdr = header();
+            hdr.gas_limit = 60_000_000;
+            hdr.base_fee_per_gas = Some(1);
+            let block = Block {
+                header: hdr,
+                body: ethrex_common::types::BlockBody {
+                    transactions: txs,
+                    ommers: Vec::new(),
+                    withdrawals: None,
+                },
+            };
+
+            let store = Arc::new(WarmMidStore {
+                warming_active: AtomicBool::new(true),
+                recipient_reads: (0..N_TXS).map(|_| AtomicUsize::new(0)).collect(),
+            });
+            let results = WarmedTxs::new(block.body.transactions.len());
+            let cancelled = AtomicBool::new(false);
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(6)
+                .build()
+                .unwrap();
+
+            let mut all_ready = false;
+            std::thread::scope(|scope| {
+                let warmer = scope.spawn(|| {
+                    pool.install(|| {
+                        LEVM::warm_block(
+                            &block,
+                            store.clone(),
+                            VMType::L1,
+                            &NativeCrypto,
+                            &cancelled,
+                            None,
+                            Some(&results),
+                            true,
+                            None,
+                            None,
+                        )
+                    })
+                });
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while std::time::Instant::now() < deadline {
+                    if (0..N_TXS).all(|i| {
+                        results.slots[i]
+                            .slot
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .tx
+                            .is_some()
+                    }) {
+                        all_ready = true;
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                results.finish();
+                warmer.join().unwrap().unwrap();
+            });
+            store.warming_active.store(false, Ordering::Release);
+            assert!(
+                all_ready,
+                "timed out waiting for all 200 head/mid/tail transactions to warm"
+            );
+
+            // Every `head` and `mid` unit (`0..mid_end`) must be executed exclusively once across
+            // dedicated `head_workers`/`mid_workers` and cooperative Wave-1 `drain_prior` lanes.
+            let mid_end = two_stage_warm_mid_end(
+                N_TXS,
+                32,
+                ethrex_common::utils::effective_fast_cpus(),
+                false,
+            );
+            for (pos, slot) in store.recipient_reads.iter().enumerate().take(mid_end) {
+                let count = slot.load(Ordering::Relaxed);
+                assert_eq!(
+                    count, 1,
+                    "head/mid tx at pos {pos} must be executed exactly once (got {count})"
+                );
+            }
+            for (pos, slot) in store
+                .recipient_reads
+                .iter()
+                .enumerate()
+                .take(N_TXS)
+                .skip(mid_end)
+            {
+                let count = slot.load(Ordering::Relaxed);
+                assert!(
+                    count <= 1,
+                    "tail tx at pos {pos} must not be executed more than once (got {count})"
+                );
+            }
+
+            let mut db_canon = GeneralizedDatabase::new(store.clone());
+            let mut db_replay = GeneralizedDatabase::new(store);
+            let evm_cfg = EVMConfig::new_from_chain_config(&chain_config(), &block.header);
+            let blob_fee =
+                get_base_fee_per_blob_gas(block.header.excess_blob_gas, &evm_cfg).unwrap();
+            let mut reused = 0usize;
+            for (i, tx) in block.body.transactions.iter().enumerate() {
+                let s_addr = tx.sender(&NativeCrypto).unwrap();
+                let canon_rep = LEVM::execute_tx_in_block(
+                    tx,
+                    s_addr,
+                    &block.header,
+                    &mut db_canon,
+                    VMType::L1,
+                    blob_fee,
+                    &mut VmScratch::new(),
+                    false,
+                    false,
+                    &NativeCrypto,
+                    evm_cfg,
+                    1,
+                    None,
+                )
+                .unwrap();
+                if let Some(w) = results.take(i)
+                    && w.holds(&db_replay, tx, &block.header, blob_fee, true)
+                        .unwrap()
+                {
+                    let (rep, _) = w
+                        .apply(&mut db_replay, block.header.coinbase, true, None)
+                        .unwrap();
+                    assert_eq!(rep.gas_used, canon_rep.gas_used);
+                    assert_eq!(rep.result, canon_rep.result);
+                    reused += 1;
+                } else {
+                    let rep = LEVM::execute_tx_in_block(
+                        tx,
+                        s_addr,
+                        &block.header,
+                        &mut db_replay,
+                        VMType::L1,
+                        blob_fee,
+                        &mut VmScratch::new(),
+                        false,
+                        false,
+                        &NativeCrypto,
+                        evm_cfg,
+                        1,
+                        None,
+                    )
+                    .unwrap();
+                    assert_eq!(rep.gas_used, canon_rep.gas_used);
+                }
+            }
+            assert_eq!(
+                reused,
+                block.body.transactions.len(),
+                "expected all 200 txs across head/mid/tail stages to capture and replay cleanly"
+            );
+            let mut u_replay = db_replay.get_state_transitions().unwrap();
+            let mut u_canon = db_canon.get_state_transitions().unwrap();
+            u_replay.sort_by_key(|u| u.address);
+            u_canon.sort_by_key(|u| u.address);
+            assert_eq!(u_replay, u_canon);
+        });
+    }
+
+    #[test]
     fn in_flight_finish_if_not_aborted_preserves_overlay_rewarm_marker() {
         let make_dummy_tx = || WarmedTx {
             sender: Address::zero(),
@@ -37119,6 +38582,7 @@ mod read_ahead_retry_tests {
             cold_checked_addresses: Vec::new(),
             prewarm_env: None,
             base_is_parent_store: true,
+            unforwarded_from_parent_store: true,
             #[cfg(feature = "rayon")]
             used_spec_forward: false,
             #[cfg(feature = "rayon")]
@@ -37968,12 +39432,15 @@ mod read_ahead_retry_tests {
         assert!(wave2_writes_sink_enabled(true, 7));
         assert!(wave2_writes_sink_enabled(true, 16));
         assert!(wave2_writes_sink_enabled(true, 24));
-        // Two-stage warm head window activates only on `> 192`-tx blocks, caps `mid_end` in
-        // `96..=144`, and stays disabled on constrained (`<= 7`-CPU) hosts when adaptive IRA
-        // cold-feeder admission is active.
+        // Two-stage warm head window activates on `> 96`-tx blocks on `>= 8`-CPU hosts (capping
+        // `mid_end` in `64..=144`), stays on `> 192`-tx (`96..=144`) on `< 8`-CPU hosts, and stays
+        // disabled on constrained (`<= 7`-CPU) hosts when adaptive IRA cold-feeder admission is
+        // active.
         assert_eq!(two_stage_warm_mid_end(32, 32, 6, false), 32);
         assert_eq!(two_stage_warm_mid_end(192, 32, 6, false), 32);
-        assert_eq!(two_stage_warm_mid_end(192, 32, 16, false), 32);
+        assert_eq!(two_stage_warm_mid_end(96, 32, 16, false), 32);
+        assert_eq!(two_stage_warm_mid_end(97, 32, 16, false), 64);
+        assert_eq!(two_stage_warm_mid_end(149, 32, 16, false), 74);
         assert_eq!(two_stage_warm_mid_end(193, 32, 6, false), 96);
         assert_eq!(two_stage_warm_mid_end(250, 32, 6, false), 125);
         assert_eq!(two_stage_warm_mid_end(500, 32, 6, false), 144);
@@ -40445,7 +41912,76 @@ mod cross_sender_speculative_forwarding_tests {
             .expect("global Rayon saturation worker panicked");
         assert!(
             parallel_bursts >= 1,
-            "expected deterministic parallel_burst execution on receipts_parallel_pool"
+            "expected deterministic parallel_burst execution on receipts_helper"
+        );
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn receipts_helper_log_split_and_busy_fallback_match_canonical() {
+        let _guard = STREAMING_RECEIPTS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        use ethrex_common::types::{Log, Receipt, TxType, compute_receipts_root_and_logs_bloom};
+
+        // Skewed log distribution: receipt 0 has 300 logs, receipts 1..8 have 32 each.
+        let receipts: Vec<Receipt> = (0..8usize)
+            .map(|i| {
+                let n_logs = if i == 0 { 300u64 } else { 32u64 };
+                let logs = (0..n_logs)
+                    .map(|j| Log {
+                        address: Address::from_low_u64_be(0x2000 + i as u64),
+                        topics: vec![H256::from_low_u64_be((i as u64) * 1000 + j)],
+                        data: Bytes::from(vec![(j & 0xff) as u8; 16]),
+                    })
+                    .collect();
+                Receipt::new(TxType::EIP1559, true, (i as u64 + 1) * 100_000, logs)
+            })
+            .collect();
+        let expected = compute_receipts_root_and_logs_bloom(&receipts, &NativeCrypto);
+        let batch: SharedReceiptBatch = Arc::new(
+            receipts
+                .iter()
+                .enumerate()
+                .map(|(i, r)| (i, r.clone(), None))
+                .collect(),
+        );
+        // Log-balanced split isolates the 300-log receipt from the 7x32=224-log tail.
+        assert_eq!(split_receipt_batch_by_logs(&batch), 1);
+
+        let wq = Arc::new(ReceiptsWorkQueue {
+            layout: ReceiptsOrderedLayout::new(receipts.len()),
+            state: Mutex::new(ReceiptsWorkState {
+                pending: std::collections::VecDeque::new(),
+                results: Vec::new(),
+                closed: false,
+                finish_started: false,
+                final_result: None,
+                worker_waiting: false,
+                test_done_waiter: false,
+            }),
+            cvar: Condvar::new(),
+            aborted: AtomicBool::new(false),
+            test_pause: None,
+            test_stolen_chunks: AtomicUsize::new(0),
+        });
+        let mut rlp_buf = Vec::new();
+        let mut leaf_buf = Vec::new();
+        let chunk = try_hash_batch_with_helper(&wq, &batch, false, &mut rlp_buf, &mut leaf_buf)
+            .expect("helper must accept burst when idle")
+            .expect("unaborted burst returns Some");
+        assert_eq!(wq.layout.finish_chunks([&chunk], &NativeCrypto), expected);
+
+        // When helper is already busy, try_hash_batch_with_helper must return None immediately
+        // without blocking (allowing deadlock-free inline fallback).
+        assert!(
+            RECEIPTS_HELPER_BUSY
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        );
+        let _busy_guard = ReceiptsHelperLease;
+        assert!(
+            try_hash_batch_with_helper(&wq, &batch, false, &mut rlp_buf, &mut leaf_buf).is_none()
         );
     }
 

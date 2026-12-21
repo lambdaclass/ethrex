@@ -39,7 +39,7 @@ pub use client::{
     RequestMetadata, RequestStorageTrieNodesError, request_account_range, request_bytecodes,
     request_state_trienodes, request_storage_ranges, request_storage_trienodes,
 };
-pub(crate) use client::{request_bytecodes_speculative, request_bytecodes_streaming};
+pub(crate) use client::{request_bytecodes_speculative_streaming, request_bytecodes_streaming};
 
 // Helper to convert proof to RLP-encodable format
 #[inline]

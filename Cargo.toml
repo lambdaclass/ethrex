@@ -26,6 +26,7 @@ members = [
   "crates/common/config",
   "tooling/history_validator",
   "tooling/partial",
+  "tooling/fork",
   "tooling/repl",
   "test",
 ]
@@ -106,6 +107,7 @@ ethrex = { path = "./cmd/ethrex" }
 ethrex-l2-rpc = { path = "./crates/l2/networking/rpc", version = "33.0.0" }
 ethrex-monitor = { path = "./tooling/monitor" }
 ethrex-partial = { path = "./tooling/partial" }
+ethrex-fork = { path = "./tooling/fork" }
 ethrex-repl = { path = "./tooling/repl" }
 
 tracing = { version = "0.1", features = ["log"] }
@@ -116,6 +118,7 @@ ethereum-types = { version = "0.15.1", features = ["serialize"] }
 serde = { version = "1.0.203", features = ["derive", "rc"] }
 serde_with = "3.11.0"
 serde_json = { version = "1.0.117", features = ["raw_value"] }
+toml = "0.8"
 bytes = { version = "1.6.0", features = ["serde"] }
 tokio = { version = "1.41.1", default-features = false }
 thiserror = "2.0.9"

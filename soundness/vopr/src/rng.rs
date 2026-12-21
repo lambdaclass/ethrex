@@ -95,7 +95,8 @@ impl VoprRng {
 ///
 /// Different seeds explore vastly different operating regimes (shallow vs deep reorgs,
 /// quiet vs aggressive crash storms, frequent partitions vs Byzantine floods).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SwarmConfig {
     pub seed: u64,
     pub honest_nodes: usize,

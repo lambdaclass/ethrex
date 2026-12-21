@@ -1,4 +1,3 @@
-use clap::Parser;
 use ethrex::{
     cli::CLI,
     initializers::{init_l1, init_tracing},
@@ -7,8 +6,9 @@ use ethrex::{
 use ethrex_blockchain::Blockchain;
 use ethrex_p2p::{peer_table::PeerTable, types::SharedLocalNode};
 use ethrex_storage::Store;
+use eyre::Context as _;
 use serde::Deserialize;
-use std::{path::Path, time::Duration};
+use std::{path::Path, sync::Arc, time::Duration};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
@@ -64,35 +64,47 @@ pub static malloc_conf: MallocConf = MallocConf(
 async fn server_shutdown(
     datadir: &Path,
     cancel_token: &CancellationToken,
-    authrpc_done: &CancellationToken,
+    authrpc_shutdown: &ethrex_rpc::AuthRpcShutdownHandle,
     peer_table: PeerTable,
     shared_local_node: SharedLocalNode,
     store: &Store,
-    blockchain: &Blockchain,
+    blockchain: &Arc<Blockchain>,
     p2p_context: &ethrex_p2p::network::P2PContext,
     clean_user_shutdown: bool,
 ) {
     info!("Server shut down started...");
     let shutdown_started = std::time::Instant::now();
-    // Close warm-start, payload-builder, and snap-serving admission and cancel all active
-    // work immediately (before Auth-RPC teardown) so blocking jobs unwind in parallel.
+    // Close warm-start admission and stop accepting new Engine API connections/requests
+    // synchronously on SIGTERM BEFORE awaiting payload-builder async mutexes, so in-flight
+    // `engine_newPayload` calls drain cleanly while background work unwinds in parallel.
     blockchain.begin_warm_start_shutdown();
-    blockchain.begin_payload_build_shutdown().await;
-    p2p_context.begin_snap_serving_shutdown();
-    // Stop feeding new blocks before draining, so the persist queue can't grow.
     cancel_token.cancel();
+    p2p_context.begin_snap_serving_shutdown();
+    blockchain.begin_payload_build_shutdown().await;
     // Wait for Auth-RPC (bounded connection drain, handler cancellation, detached
-    // `engine_newPayload` classifier drain, and runtime teardown) to finish before
-    // flushing and closing the database, without waiting behind stalled public HTTP/WS
-    // connections.
-    if tokio::time::timeout(
+    // `engine_newPayload` classifier + admitted store-write drain, synchronous `block_executor`
+    // drain, and runtime teardown) to finish before flushing and closing the database, without
+    // waiting behind stalled public HTTP/WS connections.
+    let authrpc_finished = tokio::time::timeout(
         ethrex_rpc::AUTHRPC_MAX_SHUTDOWN_TIMEOUT,
-        authrpc_done.cancelled(),
+        authrpc_shutdown.wait(),
     )
     .await
-    .is_err()
+    .is_ok();
+    let authrpc_drained = authrpc_finished && authrpc_shutdown.drained_cleanly();
+    if !authrpc_drained {
+        tracing::error!(
+            authrpc_finished,
+            "Auth-RPC handlers/executors did not finish within shutdown drain budget; skipping database flush to avoid overlapping live storage access"
+        );
+    }
+    // No block is imported any more: stop the witness builds before the store shuts down, so
+    // none writes to it afterwards. A build already running finishes first.
+    let witness_blockchain = Arc::clone(blockchain);
+    if let Err(err) =
+        tokio::task::spawn_blocking(move || witness_blockchain.shutdown_witness_worker()).await
     {
-        tracing::warn!("Auth-RPC server did not finish shutting down before deadline; continuing");
+        error!("Failed to stop the execution witness builds: {err}");
     }
     // Drain the persist worker, force-flush the block-data buffer, and fsync the
     // DB. Without this an abrupt exit (e.g. `docker restart -t 0`) loses the
@@ -101,8 +113,8 @@ async fn server_shutdown(
     // re-executed on the next start (see `Store::shutdown`).
     // Wait in parallel for all payload-builder workers and runtime-independent blocking
     // closures, plus all admitted blocking snap serving jobs, to exit before flushing
-    // storage. Enforce both drain results at the flush boundary so `store.shutdown()`
-    // never overlaps live blocking storage readers/builders.
+    // storage. Enforce Auth-RPC, payload-builder, and snap-serving drain results at the
+    // flush boundary so `store.shutdown()` does not overlap those drained subsystems.
     let (payload_drained, snap_drained, warm_start_drained) = tokio::join!(
         blockchain.cancel_and_drain_payload_builds(Duration::from_secs(5)),
         p2p_context.drain_snap_serving(Duration::from_secs(5)),
@@ -123,7 +135,7 @@ async fn server_shutdown(
             "Active read-only warm-start DB reads did not finish within shutdown drain budget; proceeding with database durability flush"
         );
     }
-    let store_shutdown_ok = if payload_drained && snap_drained {
+    let store_shutdown_ok = if authrpc_drained && payload_drained && snap_drained {
         info!("Flushing database to disk...");
         match store.shutdown().await {
             Ok(()) => true,
@@ -143,6 +155,7 @@ async fn server_shutdown(
     info!(
         version = %get_client_version(),
         backend = if store.is_inline_merkle_v2() { "ethrexdb" } else { "rocksdb" },
+        authrpc_drained,
         payload_drained,
         snap_drained,
         warm_start_drained,
@@ -278,71 +291,66 @@ async fn periodically_check_version_update() {
     }
 }
 
-/// Resolves `TOKIO_WORKER_THREADS`: uses `default` when absent, and returns an error on zero or
-/// unparseable values to match Tokio's own startup validation.
-fn resolve_tokio_thread_count_override(
-    raw: Result<String, std::env::VarError>,
-    default: usize,
-) -> eyre::Result<usize> {
-    match raw {
-        Err(std::env::VarError::NotPresent) => Ok(default),
-        Err(std::env::VarError::NotUnicode(_)) => Err(eyre::eyre!(
-            "TOKIO_WORKER_THREADS must be valid UTF-8 and a positive integer"
-        )),
-        Ok(value) => match value.parse::<usize>() {
-            Ok(n) if n > 0 => Ok(n),
-            _ => Err(eyre::eyre!(
-                "invalid TOKIO_WORKER_THREADS={value:?}; expected a positive integer"
-            )),
-        },
-    }
-}
+use ethrex::config::{
+    default_rayon_threads, default_tokio_threads, resolve_rayon_thread_count,
+    resolve_tokio_thread_count_override,
+};
 
-/// Resolves Rayon's thread-count override matching `rayon`'s own precedence:
-/// `RAYON_NUM_THREADS` first (with `0` explicitly requesting automatic `default` sizing without
-/// consulting `RAYON_RS_NUM_CPUS`), then legacy `RAYON_RS_NUM_CPUS`, otherwise `default`.
+#[cfg(test)]
 fn resolve_rayon_thread_count_override(
     primary: Option<&str>,
     legacy: Option<&str>,
     default: usize,
 ) -> usize {
-    let parse = |raw: Option<&str>| raw.and_then(|v| v.parse::<usize>().ok());
-    if let Some(n) = parse(primary) {
-        return if n == 0 { default } else { n };
-    }
-    if let Some(n) = parse(legacy) {
-        return if n == 0 { default } else { n };
-    }
-    default
-}
-
-/// Default global Rayon worker count: bounded by the fast/P-core CPU budget (`1..=16`) so hybrid
-/// NUCs avoid spawning extra Rayon workers beyond their P-core capacity and high-core servers do
-/// not oversubscribe SMT threads alongside dedicated merkle, warming, and Tokio pools.
-fn default_rayon_threads(fast_cpus: usize) -> usize {
-    fast_cpus.clamp(1, 16)
-}
-
-/// Default Tokio multi-thread worker count: bounded to `2..=8` (`fast_cpus / 2`) since Engine API
-/// executes on its dedicated `block_executor` thread and CPU-heavy RPC runs on `spawn_blocking`,
-/// avoiding excess idle async worker threads alongside execution, merkle, and warming pools.
-fn default_tokio_threads(fast_cpus: usize) -> usize {
-    (fast_cpus / 2).clamp(2, 8)
+    resolve_rayon_thread_count(primary, legacy, None, default)
+        .expect("valid test rayon thread count")
 }
 
 fn main() -> eyre::Result<()> {
     let _ = ethrex_metrics::init_boot_instant();
-    let CLI { opts, command } = CLI::parse();
+    let (CLI { opts, command, .. }, runtime_config) = CLI::parse_with_config()?;
+
+    // Dispatch synchronous read-only `ethrex doctor` BEFORE Rayon/Tokio threadpool setup so
+    // invalid runtime env vars (`TOKIO_WORKER_THREADS=0`, excessive `RAYON_NUM_THREADS`, etc.)
+    // are reported cleanly inside `doctor`'s structured report (including `--json`).
+    if let Some(ethrex::cli::Subcommand::Doctor {
+        datadir,
+        json,
+        resolved_config,
+        ..
+    }) = command
+    {
+        return ethrex::doctor::run_doctor(ethrex::doctor::DoctorInputs {
+            effective_opts: opts,
+            doctor_datadir: datadir,
+            config_status: resolved_config,
+            runtime_config,
+            json,
+        });
+    }
+
+    // Apply typed `[storage.ethrexdb]` process-wide defaults before any execution or storage work
+    // begins (explicit `ETHREX_IRA_ARENA` / `ETHREXDB_TIGHT_STREAM` env vars still take precedence).
+    if let Some(ira_arena) = opts.ethrexdb_config.ira_arena {
+        ethrex_storage::set_ira_arena_default(ira_arena);
+    }
+    if let Some(tight_stream) = opts.ethrexdb_config.tight_stream {
+        ethrex_vm::set_ethrexdb_tight_stream_default(tight_stream);
+    }
 
     let fast_cpus = ethrex_common::utils::effective_fast_cpus();
-    let rayon_threads = resolve_rayon_thread_count_override(
+    let rayon_threads = resolve_rayon_thread_count(
         std::env::var("RAYON_NUM_THREADS").ok().as_deref(),
         std::env::var("RAYON_RS_NUM_CPUS").ok().as_deref(),
+        runtime_config.as_ref().and_then(|r| r.rayon_threads),
         default_rayon_threads(fast_cpus),
-    );
+    )?;
     let tokio_threads = resolve_tokio_thread_count_override(
         std::env::var("TOKIO_WORKER_THREADS"),
-        default_tokio_threads(fast_cpus),
+        runtime_config
+            .as_ref()
+            .and_then(|r| r.tokio_threads)
+            .unwrap_or_else(|| default_tokio_threads(fast_cpus)),
     )?;
 
     // Cap registered global Rayon workers to match `default_rayon_threads`'s upper bound so a
@@ -379,7 +387,7 @@ fn main() -> eyre::Result<()> {
     }
     rayon_builder
         .build_global()
-        .expect("failed to build rayon threadpool");
+        .context("failed to build rayon threadpool")?;
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(tokio_threads)
@@ -417,11 +425,16 @@ async fn async_main(
     );
     tokio::spawn(periodically_check_version_update());
 
+    // Install SIGTERM handling BEFORE `init_l1` so an overlapping rollout termination arriving
+    // while RPC/P2P are still initializing is queued for graceful `server_shutdown()` instead of
+    // killing the process with the default signal disposition.
+    let mut signal_terminate = signal(SignalKind::terminate())?;
+
     let (
         datadir,
         _datadir_lock,
         cancel_token,
-        authrpc_done,
+        authrpc_shutdown,
         peer_table,
         shared_local_node,
         store,
@@ -429,20 +442,18 @@ async fn async_main(
         p2p_context,
     ) = init_l1(opts, Some(log_filter_handler)).await?;
 
-    let mut signal_terminate = signal(SignalKind::terminate())?;
-
     log_global_allocator();
 
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {
-            server_shutdown(&datadir, &cancel_token, &authrpc_done, peer_table, shared_local_node, &store, &blockchain, &p2p_context, true).await;
+            server_shutdown(&datadir, &cancel_token, &authrpc_shutdown, peer_table, shared_local_node, &store, &blockchain, &p2p_context, true).await;
         }
         _ = signal_terminate.recv() => {
-            server_shutdown(&datadir, &cancel_token, &authrpc_done, peer_table, shared_local_node, &store, &blockchain, &p2p_context, true).await;
+            server_shutdown(&datadir, &cancel_token, &authrpc_shutdown, peer_table, shared_local_node, &store, &blockchain, &p2p_context, true).await;
         }
         // A fatal subsystem (e.g. the RPC server) cancels the token to abort the node.
         _ = cancel_token.cancelled() => {
-            server_shutdown(&datadir, &cancel_token, &authrpc_done, peer_table, shared_local_node, &store, &blockchain, &p2p_context, false).await;
+            server_shutdown(&datadir, &cancel_token, &authrpc_shutdown, peer_table, shared_local_node, &store, &blockchain, &p2p_context, false).await;
         }
     }
 
@@ -477,12 +488,13 @@ fn resolve_implicit_l1_is_ethrexdb(opts: &ethrex::cli::Options) -> bool {
         &genesis,
         opts.dev,
     );
-    ethrex::labs_self_heal::resolve_l1_storage_policy(
+    ethrex::labs_self_heal::resolve_l1_storage_policy_with_config(
         &effective_datadir,
         is_memory_datadir(&effective_datadir),
         None,
         &opts.syncmode,
         opts.dev,
+        &opts.self_heal_config,
     )
     .is_ok_and(|policy| policy.backend == "ethrexdb")
 }
@@ -577,5 +589,27 @@ mod tests {
             resolve_rayon_thread_count_override(Some("8"), Some("3"), 12),
             8
         );
+
+        // Runtime TOML config sits below env vars and above auto defaults, while
+        // `RAYON_NUM_THREADS=0` still explicitly resets to auto sizing.
+        assert_eq!(
+            resolve_rayon_thread_count(None, None, Some(6), 12).unwrap(),
+            6
+        );
+        assert_eq!(
+            resolve_rayon_thread_count(Some("8"), None, Some(6), 12).unwrap(),
+            8
+        );
+        assert_eq!(
+            resolve_rayon_thread_count(None, Some("5"), Some(6), 12).unwrap(),
+            5
+        );
+        assert_eq!(
+            resolve_rayon_thread_count(Some("0"), None, Some(6), 12).unwrap(),
+            12
+        );
+        assert!(resolve_rayon_thread_count(Some("5000"), None, None, 12).is_err());
+        assert!(resolve_rayon_thread_count(None, Some("5000"), None, 12).is_err());
+        assert!(resolve_tokio_thread_count_override(Ok("5000".to_string()), 12).is_err());
     }
 }

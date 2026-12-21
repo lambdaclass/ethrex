@@ -2588,3 +2588,243 @@ pub fn verify_tla_spec_and_fairness(
     }
     Ok(())
 }
+
+/// Extract all string-literal elements of a uniquely named `const <NAME>: &[&str] = &[...]` or
+/// `const <NAME>: [&str; N] = [...]` item in a Rust source file via `syn` AST parsing.
+/// Fails closed if the constant is missing, duplicated, or contains a non-literal expression.
+pub fn extract_const_str_slice(src: &str, const_name: &str) -> Result<Vec<String>, String> {
+    fn walk_items(
+        items: &[syn::Item],
+        const_name: &str,
+        matches: &mut Vec<Vec<String>>,
+    ) -> Result<(), String> {
+        for item in items {
+            match item {
+                syn::Item::Const(ic) if ic.ident == const_name => {
+                    let expr = peel_transparent_parens(&ic.expr);
+                    let arr = match expr {
+                        Expr::Array(a) => a,
+                        Expr::Reference(r) => match peel_transparent_parens(&r.expr) {
+                            Expr::Array(a) => a,
+                            other => {
+                                return Err(format!(
+                                    "const `{const_name}` reference is not an array literal: {}",
+                                    other.to_token_stream()
+                                ));
+                            }
+                        },
+                        other => {
+                            return Err(format!(
+                                "const `{const_name}` is not a string array/slice literal: {}",
+                                other.to_token_stream()
+                            ));
+                        }
+                    };
+                    let mut elems = Vec::with_capacity(arr.elems.len());
+                    for elem in &arr.elems {
+                        match peel_transparent_parens(elem) {
+                            Expr::Lit(el) => match &el.lit {
+                                syn::Lit::Str(s) => elems.push(s.value()),
+                                other => {
+                                    return Err(format!(
+                                        "const `{const_name}` has non-string literal: {}",
+                                        other.to_token_stream()
+                                    ));
+                                }
+                            },
+                            other => {
+                                return Err(format!(
+                                    "const `{const_name}` has non-literal element: {}",
+                                    other.to_token_stream()
+                                ));
+                            }
+                        }
+                    }
+                    matches.push(elems);
+                }
+                syn::Item::Mod(im) => {
+                    if let Some((_, inner)) = &im.content {
+                        walk_items(inner, const_name, matches)?;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    let file = syn::parse_file(src)
+        .map_err(|e| format!("failed to parse Rust file while extracting `{const_name}`: {e}"))?;
+    let mut matches = Vec::new();
+    walk_items(&file.items, const_name, &mut matches)?;
+    match matches.len() {
+        1 => Ok(matches.pop().unwrap_or_default()),
+        0 => Err(format!("const `{const_name}` not found in file")),
+        n => Err(format!(
+            "expected unique const `{const_name}`, found {n} definitions"
+        )),
+    }
+}
+
+/// Collect the function names of EVERY `fn` or `impl` method decorated with `#[ignore]`,
+/// `#[ignore = "..."]`, or conditional `#[cfg_attr(..., ignore)]` (including nested `cfg_attr`)
+/// in a Rust source file via `syn` AST parsing.
+pub fn collect_ignored_fns_in_rust_src(src: &str) -> Result<Vec<String>, String> {
+    fn is_ignore_path(path: &syn::Path) -> bool {
+        path.is_ident("ignore")
+            || path
+                .segments
+                .last()
+                .is_some_and(|seg| seg.ident == "ignore")
+    }
+
+    fn meta_contains_ignore(meta: &syn::Meta) -> bool {
+        if is_ignore_path(meta.path()) {
+            return true;
+        }
+        if meta.path().is_ident("cfg_attr")
+            && let syn::Meta::List(list) = meta
+            && let Ok(nested) = list.parse_args_with(
+                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+            )
+        {
+            // First argument of `cfg_attr(pred, attr1, attr2, ...)` is the predicate; inspect all subsequent attrs.
+            return nested.iter().skip(1).any(meta_contains_ignore);
+        }
+        false
+    }
+
+    fn has_ignore_attr(attrs: &[syn::Attribute]) -> bool {
+        attrs.iter().any(|attr| meta_contains_ignore(&attr.meta))
+    }
+
+    fn walk_items(items: &[syn::Item], out: &mut Vec<String>) {
+        for item in items {
+            match item {
+                syn::Item::Fn(f) => {
+                    if has_ignore_attr(&f.attrs) {
+                        out.push(f.sig.ident.to_string());
+                    }
+                }
+                syn::Item::Mod(m) => {
+                    if let Some((_, inner)) = &m.content {
+                        walk_items(inner, out);
+                    }
+                }
+                syn::Item::Impl(imp) => {
+                    for impl_item in &imp.items {
+                        if let syn::ImplItem::Fn(m) = impl_item
+                            && has_ignore_attr(&m.attrs)
+                        {
+                            out.push(m.sig.ident.to_string());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let file = syn::parse_file(src)
+        .map_err(|e| format!("failed to parse Rust file while scanning #[ignore]: {e}"))?;
+    let mut out = Vec::new();
+    walk_items(&file.items, &mut out);
+    Ok(out)
+}
+
+/// Structurally verify via `syn` AST that `fn_name`'s top-level `for` loop executes
+/// `required_call` unconditionally without any `continue`, `return`, `break` (including inside
+/// nested loops or `let ... else` diverge blocks) and without gating `required_call` inside an
+/// `if`/`match` filter (preventing silent fork/EIP/path allowlist filters under any variable name).
+pub fn assert_fn_for_loop_unconditional(
+    src: &str,
+    fn_name: &str,
+    required_call: &str,
+) -> Result<(), String> {
+    fn expr_has_skip_control(expr: &Expr) -> bool {
+        match peel_transparent_parens(expr) {
+            Expr::Continue(_) | Expr::Return(_) | Expr::Break(_) => true,
+            Expr::If(ei) => {
+                block_has_skip_control(&ei.then_branch)
+                    || ei
+                        .else_branch
+                        .as_ref()
+                        .is_some_and(|(_, e)| expr_has_skip_control(e))
+            }
+            Expr::Block(eb) => block_has_skip_control(&eb.block),
+            Expr::Match(em) => em.arms.iter().any(|arm| expr_has_skip_control(&arm.body)),
+            Expr::ForLoop(fl) => block_has_skip_control(&fl.body),
+            Expr::While(ew) => block_has_skip_control(&ew.body),
+            Expr::Loop(el) => block_has_skip_control(&el.body),
+            _ => false,
+        }
+    }
+
+    fn block_has_skip_control(block: &syn::Block) -> bool {
+        block.stmts.iter().any(|stmt| match stmt {
+            Stmt::Expr(e, _) => expr_has_skip_control(e),
+            Stmt::Local(l) => l.init.as_ref().is_some_and(|i| {
+                expr_has_skip_control(&i.expr)
+                    || i.diverge
+                        .as_ref()
+                        .is_some_and(|(_, div)| expr_has_skip_control(div))
+            }),
+            Stmt::Item(_) | Stmt::Macro(_) => false,
+        })
+    }
+
+    fn expr_is_unconditional_call(expr: &Expr, target: &str) -> bool {
+        match peel_transparent_parens(expr) {
+            Expr::Call(ec) => match peel_transparent_parens(&ec.func) {
+                Expr::Path(ep) => ep
+                    .path
+                    .segments
+                    .last()
+                    .is_some_and(|seg| seg.ident == target),
+                _ => false,
+            },
+            Expr::Await(ea) => expr_is_unconditional_call(&ea.base, target),
+            Expr::Try(et) => expr_is_unconditional_call(&et.expr, target),
+            Expr::ForLoop(fl) => block_has_unconditional_call(&fl.body, target),
+            Expr::Block(eb) => block_has_unconditional_call(&eb.block, target),
+            _ => false,
+        }
+    }
+
+    fn block_has_unconditional_call(block: &syn::Block, target: &str) -> bool {
+        block.stmts.iter().any(|stmt| match stmt {
+            Stmt::Expr(e, _) => expr_is_unconditional_call(e, target),
+            Stmt::Local(l) => l
+                .init
+                .as_ref()
+                .is_some_and(|i| expr_is_unconditional_call(&i.expr, target)),
+            Stmt::Item(_) | Stmt::Macro(_) => false,
+        })
+    }
+
+    let fn_block = extract_unique_fn_block(src, None, fn_name)?;
+    let mut for_loops = 0usize;
+    for stmt in &fn_block.stmts {
+        if let Stmt::Expr(e, _) = stmt
+            && let Expr::ForLoop(fl) = peel_transparent_parens(e)
+        {
+            for_loops += 1;
+            if block_has_skip_control(&fl.body) {
+                return Err(format!(
+                    "`{fn_name}` `for` loop contains a conditional skip (`continue`/`return`/`break`), which could silently drop test fixtures"
+                ));
+            }
+            if !block_has_unconditional_call(&fl.body, required_call) {
+                return Err(format!(
+                    "`{fn_name}` `for` loop does not unconditionally invoke `{required_call}(...)` (e.g. gated behind an `if`/`match` filter)"
+                ));
+            }
+        }
+    }
+    if for_loops != 1 {
+        return Err(format!(
+            "expected exactly 1 top-level `for` loop in `{fn_name}`, found {for_loops}"
+        ));
+    }
+    Ok(())
+}

@@ -270,16 +270,35 @@ impl PeerSnapStats {
     ///
     /// When only a few peers are connected (cold startup), allows strong pipelining (up to 16)
     /// so initial account/storage download saturates early links immediately. Once a large healthy
-    /// pool is available (`> 48` proven peers), tightens per-peer concurrency to `<= 3` so 80+
-    /// storage workers fan out across 30–80 distinct peers instead of piling 15–48 requests onto
-    /// 6–18 peers behind single-connection remote TCP/serving queues.
+    /// pool is available (`> 24` proven peers), tiers per-peer concurrency by recent proven
+    /// throughput (`last_success <= 60s`) and RTT so blazing-fast low-RTT peers (`>= 4 MiB/s`,
+    /// `<= 300 ms`) pipeline up to `8` requests and fast peers (`>= 1.5 MiB/s`, `<= 500 ms`)
+    /// pipeline up to `6`, while slow peers (`> 900 ms` RTT) stay capped at `<= 2` and medium
+    /// peers stay capped at `3..=4` so slow links never hoard tasks or trigger hedge storms.
     #[allow(clippy::as_conversions)] // f64 throughput-to-slot count conversion, clamped to [1, MAX_PIPELINED_PER_PEER]
     pub fn max_concurrency_for_pool(&self, proven_pool_size: usize, now: Instant) -> usize {
+        const FAST_TIER_FRESHNESS: Duration = Duration::from_secs(60);
         let base = self.max_concurrency(now);
+        let recent_fast_eligible = self.success_count > 0
+            && self.timeout_or_empty_streak == 0
+            && self
+                .last_success
+                .is_some_and(|ts| now.saturating_duration_since(ts) <= FAST_TIER_FRESHNESS);
         let pool_cap = if proven_pool_size <= 8 {
             16
-        } else if proven_pool_size <= 24 {
+        } else if proven_pool_size <= 24
+            || (recent_fast_eligible
+                && self.verified_bytes_per_sec >= 4.0 * 1024.0 * 1024.0
+                && self.ewma_rtt_ms <= 300.0)
+        {
             8
+        } else if recent_fast_eligible
+            && self.verified_bytes_per_sec >= 1.5 * 1024.0 * 1024.0
+            && self.ewma_rtt_ms <= 500.0
+        {
+            6
+        } else if self.ewma_rtt_ms > 900.0 {
+            2
         } else if proven_pool_size <= 48 {
             4
         } else {
@@ -1580,19 +1599,20 @@ mod tests {
             guards.push(guard);
         }
 
-        // Pool-aware concurrency cap (`<= 3` per peer when `proven > 48`) + queueing-aware
-        // ranking MUST spread 80 workers across at least 27 distinct peers (typically 40-80),
-        // never piling all 80 onto the top 6 peers!
+        // Tiered pool-aware concurrency cap (`<= 8` for blazing-fast low-RTT peers, `<= 6` for
+        // fast peers, `<= 3` for medium, `<= 2` for slow) + queueing-aware ranking MUST still
+        // spread 80 workers across at least 27 distinct peers instead of piling all 80 onto 6!
         assert!(
             distinct_peers.len() >= 27,
             "expected >= 27 distinct peers serving 80 workers, got {}",
             distinct_peers.len()
         );
-        for &id in &candidates {
+        for (idx, &id) in candidates.iter().enumerate() {
             let in_flight = sched.stats_for(id).unwrap().in_flight_requests;
+            let expected_cap = if idx < 6 { 8 } else { 6 };
             assert!(
-                in_flight <= 3,
-                "peer {id:?} exceeded pool-aware cap of 3 (in_flight={in_flight})"
+                in_flight <= expected_cap,
+                "peer {id:?} exceeded tiered pool-aware cap of {expected_cap} (in_flight={in_flight})"
             );
         }
         drop(guards);
@@ -1858,9 +1878,30 @@ mod tests {
         assert_eq!(fast.max_concurrency_for_pool(8, now), 16);
         assert_eq!(fast.max_concurrency_for_pool(9, now), 8);
         assert_eq!(fast.max_concurrency_for_pool(24, now), 8);
-        assert_eq!(fast.max_concurrency_for_pool(25, now), 4);
-        assert_eq!(fast.max_concurrency_for_pool(48, now), 4);
-        assert_eq!(fast.max_concurrency_for_pool(49, now), 3);
+        // Blazing-fast low-RTT peers (>= 4 MiB/s, <= 300 ms) keep 8 pipelined slots even in large pools.
+        assert_eq!(fast.max_concurrency_for_pool(25, now), 8);
+        assert_eq!(fast.max_concurrency_for_pool(49, now), 8);
+
+        // Medium and slow peers still tighten cleanly as pool size grows.
+        let med_id = peer(98);
+        for _ in 0..8 {
+            sched_cap.record_success(med_id, 512 * 1024, Duration::from_millis(600), now);
+        }
+        let med = sched_cap.stats_for(med_id).expect("medium stats");
+        assert_eq!(med.max_concurrency_for_pool(25, now), 3);
+        assert_eq!(med.max_concurrency_for_pool(49, now), 3);
+
+        let slow_id = peer(97);
+        for _ in 0..8 {
+            sched_cap.record_success(slow_id, 1_024 * 1024, Duration::from_millis(1_100), now);
+        }
+        let slow = sched_cap.stats_for(slow_id).expect("slow stats");
+        assert_eq!(slow.max_concurrency_for_pool(25, now), 2);
+        assert_eq!(slow.max_concurrency_for_pool(49, now), 2);
+
+        // Stale fast-tier eligibility expires after 60s of inactivity.
+        let stale_now = now + Duration::from_secs(61);
+        assert_eq!(fast.max_concurrency_for_pool(49, stale_now), 3);
 
         // With 9 proven peers, pool-aware cap is 8. Even if proven peers exhaust their remaining
         // physical permits while holding in-flight Snap requests, hedge selection MUST keep

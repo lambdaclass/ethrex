@@ -904,9 +904,9 @@ dependencies = [
 
 [[package]]
 name = "ark-crypto-primitives"
-version = "0.5.0"
+version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e0c292754729c8a190e50414fd1a37093c786c709899f29c9f7daccecfa855e"
+checksum = "5fbaeff96386f38fbee45bddc45fac97dcecba26a2b900304d3f1ab9e03728c7"
 dependencies = [
  "ahash",
  "ark-crypto-primitives-macros",
@@ -3716,6 +3716,7 @@ dependencies = [
  "ethrex-config",
  "ethrex-crypto",
  "ethrex-dev",
+ "ethrex-fork",
  "ethrex-l2",
  "ethrex-l2-common",
  "ethrex-l2-prover",
@@ -3750,6 +3751,7 @@ dependencies = [
  "tikv-jemallocator",
  "tokio",
  "tokio-util",
+ "toml",
  "tracing",
  "tracing-appender",
  "tracing-subscriber 0.3.23",
@@ -3798,6 +3800,8 @@ dependencies = [
  "rayon",
  "rustc-hash 2.1.2",
  "rustix 1.1.6",
+ "secp256k1 0.30.0",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
@@ -3892,6 +3896,40 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "ethrex-fork"
+version = "33.0.0"
+dependencies = [
+ "anyhow",
+ "axum 0.8.9",
+ "bytes",
+ "ethrex-blockchain",
+ "ethrex-common",
+ "ethrex-crypto",
+ "ethrex-rlp",
+ "ethrex-storage",
+ "ethrex-trie",
+ "ethrex-vm",
+ "flate2",
+ "futures",
+ "hex",
+ "hmac",
+ "k256",
+ "pbkdf2",
+ "rayon",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "tracing",
+ "url",
+ "zeroize",
 ]
 
 [[package]]
@@ -4495,7 +4533,7 @@ dependencies = [
 [[package]]
 name = "ethrexdb"
 version = "0.5.0"
-source = "git+https://github.com/lambdaclass/ethrexdb.git?rev=bc4ee89174ec4ca9702a05f3f9987556e964b956#bc4ee89174ec4ca9702a05f3f9987556e964b956"
+source = "git+https://github.com/lambdaclass/ethrexdb.git?rev=9218bf518601fbf5b64df8b129b9fe03e1a37d5d#9218bf518601fbf5b64df8b129b9fe03e1a37d5d"
 dependencies = [
  "arc-swap",
  "bytes",
@@ -8592,6 +8630,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "83a0692ec44e4cf1ef28ca317f14f8f07da2d95ec3fa01f86e4467b725e60917"
 dependencies = [
  "digest 0.10.7",
+ "hmac",
 ]
 
 [[package]]
@@ -10969,9 +11008,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.149"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "83fc039473c5595ace860d8c4fafa220ff474b3fc6bfdb4293327f1a37e94d86"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",

@@ -40,6 +40,16 @@ const FOLLOW_DISTANCE: u64 = 8;
 /// full-sync batch is cancelled because an authoritative FCU advanced `fcu_epoch`.
 const FULL_SYNC_SUPERSEDED_MSG: &str = "full sync batch superseded";
 
+/// Peers asked for the same header before an ancestry walk gives up on it. The walk starts at
+/// the head the consensus client announced moments ago, which a random peer may not have yet.
+/// One more peer, asked after the store is checked again, covers a head still propagating.
+/// Callers that run the walk again multiply this bound, so a header nobody serves costs at most
+/// one extra request per walk.
+const MAX_ANCESTRY_PEER_ATTEMPTS: usize = 2;
+
+/// Wait between two peers asked for the same ancestry header, so the head can propagate.
+const ANCESTRY_PEER_RETRY_DELAY: Duration = Duration::from_millis(250);
+
 /// Render a duration in seconds as a compact human string, e.g. "13d 4h".
 fn humanize_secs(secs: u64) -> String {
     if secs < 60 {
@@ -169,6 +179,9 @@ pub(crate) fn sync_head_executed_verified(
     store: &Store,
     sync_head: H256,
 ) -> Result<bool, SyncError> {
+    if store.is_canonical_wal_sync_pending() {
+        return Ok(false);
+    }
     let Some(header) = store.get_block_header_by_hash(sync_head)? else {
         return Ok(false);
     };
@@ -399,6 +412,10 @@ impl SyncTargetGuard {
         self
     }
 
+    pub(crate) fn cancel_token(&self) -> &CancellationToken {
+        &self.cancel_token
+    }
+
     /// Rebinds this guard to a newly adopted target `(new_rev, new_head)` at the same `fcu_epoch`,
     /// allocating fresh per-target verification/ancestry/unrecoverable state so stale cached
     /// proofs from the previous target can never leak across a retarget or Snap->Full handoff.
@@ -528,7 +545,8 @@ impl SyncTargetGuard {
             if self.cancel_token.is_cancelled() {
                 return Ok(None);
             }
-            let TargetAncestryOutcome::Approved(approved_rev) = self
+            let rev_before_walk = self.current_rev();
+            let approved_rev = match self
                 .resolve_eligibility_outside_lock_detailed(
                     store,
                     peers.as_deref_mut(),
@@ -537,8 +555,20 @@ impl SyncTargetGuard {
                     true,
                 )
                 .await?
-            else {
-                return Ok(None);
+            {
+                TargetAncestryOutcome::Approved(approved_rev) => approved_rev,
+                TargetAncestryOutcome::CompetingBranch(_) => return Ok(None),
+                TargetAncestryOutcome::Inconclusive => {
+                    // A newer target that arrived during the walk ended it; walk again from
+                    // that target instead of giving up on a chain it may still extend.
+                    if attempt + 1 < MAX_REVALIDATE_ATTEMPTS
+                        && self.current_rev() != rev_before_walk
+                        && self.may_retry_ancestry(store)
+                    {
+                        continue;
+                    }
+                    return Ok(None);
+                }
             };
             let fcu_guard = store.lock_fcu().await;
             if self.cancel_token.is_cancelled() {
@@ -694,6 +724,21 @@ impl SyncTargetGuard {
             }
         }
         Ok(SnapPivotLockOutcome::Inconclusive)
+    }
+
+    /// Whether an inconclusive ancestry walk may run again: the cycle is not cancelled, no
+    /// authoritative FCU advanced `fcu_epoch`, and the target is still a live head of that epoch.
+    pub(crate) fn may_retry_ancestry(&self, store: &Store) -> bool {
+        if self.cancel_token.is_cancelled() || store.fcu_epoch() != self.target_fcu_epoch {
+            return false;
+        }
+        match self.latest_target {
+            Some(ref latest) => {
+                let cur = **latest.load();
+                !cur.head.is_zero() && cur.epoch == self.target_fcu_epoch
+            }
+            None => !self.target_head.is_zero(),
+        }
     }
 
     /// Strictly O(1) check under `Store::lock_fcu` for whether the active sync target has been
@@ -940,6 +985,7 @@ impl SyncTargetGuard {
         let mut epoch_rx: Option<ethrex_storage::store::FcuEpochSubscription> = None;
         let mut lowest_height: Option<u64> = expected_number;
         let mut lowest_hash: H256 = cursor;
+        let mut cursor_peer_misses: usize = 0;
         const MAX_ANCESTRY_STEPS: usize = 65_536;
         const MAX_ANCESTRY_P2P_BATCHES: usize = 32;
 
@@ -1032,6 +1078,32 @@ impl SyncTargetGuard {
                         }
                         p2p_cache.remove(&cursor)
                     }
+                    _ if cursor_peer_misses + 1 < MAX_ANCESTRY_PEER_ATTEMPTS => {
+                        // One peer lacking the header proves nothing: ask another after a short
+                        // wait. The miss does not use up a batch, and the next pass looks in the
+                        // store first, where the head may arrive through `engine_newPayload`.
+                        cursor_peer_misses += 1;
+                        p2p_batches -= 1;
+                        tokio::select! {
+                            biased;
+                            _ = self.cancel_token.cancelled() => {}
+                            _ = rx.changed() => {}
+                            _ = tokio::time::sleep(ANCESTRY_PEER_RETRY_DELAY) => {}
+                        }
+                        if self.cancel_token.is_cancelled()
+                            || store.fcu_epoch() != self.target_fcu_epoch
+                            || target_rev_changed()
+                        {
+                            persist_walked_cache(
+                                &mut walked_chain,
+                                cached_max_height,
+                                lowest_height,
+                                lowest_hash,
+                            );
+                            return Ok(TargetAncestryOutcome::Inconclusive);
+                        }
+                        continue;
+                    }
                     _ => None,
                 }
             } else {
@@ -1050,6 +1122,7 @@ impl SyncTargetGuard {
                 );
                 return Ok(TargetAncestryOutcome::Inconclusive);
             };
+            cursor_peer_misses = 0;
 
             if let Some(expected) = expected_number
                 && header.number != expected

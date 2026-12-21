@@ -829,11 +829,20 @@ impl StoreVmDatabase {
     /// Falls back to [`Self::new`] when no view opens, which is also where a missing state
     /// is reported.
     pub fn new_with_state_view(store: Store, block_header: BlockHeader) -> Result<Self, EvmError> {
+        Self::new_with_state_view_ref(store, &block_header)
+    }
+
+    /// Reference-taking variant of [`Self::new_with_state_view`] so read-only callers
+    /// (e.g. `eth_call`) do not clone the 550+ byte [`BlockHeader`] on every request.
+    pub fn new_with_state_view_ref(
+        store: Store,
+        block_header: &BlockHeader,
+    ) -> Result<Self, EvmError> {
         let Some(view) = store
             .state_view(block_header.state_root)
             .map_err(|e| EvmError::DB(e.to_string()))?
         else {
-            return Self::new(store, block_header);
+            return Self::new(store, block_header.clone());
         };
         let block_hash = block_header.hash();
         let mut block_hash_cache = BTreeMap::new();

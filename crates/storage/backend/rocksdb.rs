@@ -444,6 +444,16 @@ fn run_speculative_batched_read<R>(
     SpeculativeReadOutcome::Completed(batched())
 }
 
+/// Set once any primary `RocksDBBackend` opens (`batched_async_io = true`), so persistent
+/// `shard-read-*` workers skip opening unused RocksDB `io_uring` rings on EthrexDB nodes
+/// (which only open RocksDB as an archival `PointReads` sidecar or read-only metadata probe).
+static ROCKSDB_BATCHED_READS_NEEDED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn is_rocksdb_batched_reads_needed() -> bool {
+    ROCKSDB_BATCHED_READS_NEEDED.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// Lets the calling thread run RocksDB batched reads itself instead of handing them to the
 /// batched-read threads. Only a thread that lives as long as the process may ask, since each
 /// one may keep an `io_uring` ring. At most `REGISTERED_THREADS` threads get the permission;
@@ -1439,6 +1449,12 @@ mod db_handle {
         pinned_point_read_calls: std::sync::atomic::AtomicUsize,
         #[cfg(test)]
         native_multi_get_calls: std::sync::atomic::AtomicUsize,
+        /// Optional exclusive datadir lock guard retained on writable RocksDB instances.
+        /// Declared LAST so `RocksDBHandle::drop` finishes `cancel_all_background_work(true)` and
+        /// closes the underlying `DB` BEFORE Rust drops this field and releases `LOCK_EX`.
+        /// Because `RocksDBBackend`, `RocksDBReadTx`, and escaping tries all hold
+        /// `Arc<RocksDBHandle>`, `LOCK_EX` cannot be released until the final handle drops.
+        exclusive_datadir_lock: std::sync::OnceLock<Arc<dyn std::any::Any + Send + Sync>>,
     }
 
     // SAFETY: `db` uniquely owns a heap-allocated `DBWithThreadMode<MultiThreaded>` (which is
@@ -1464,7 +1480,15 @@ mod db_handle {
                 pinned_point_read_calls: std::sync::atomic::AtomicUsize::new(0),
                 #[cfg(test)]
                 native_multi_get_calls: std::sync::atomic::AtomicUsize::new(0),
+                exclusive_datadir_lock: std::sync::OnceLock::new(),
             }
+        }
+
+        pub(super) fn set_exclusive_datadir_lock(
+            &self,
+            lock: Arc<dyn std::any::Any + Send + Sync>,
+        ) {
+            let _ = self.exclusive_datadir_lock.set(lock);
         }
 
         /// Returns and resets `(copying_point_reads, pinned_point_reads, native_multi_gets)`.
@@ -2996,7 +3020,6 @@ impl RocksDBBackend {
     /// bodies, receipts, block numbers — no live state/trie), capping background compaction
     /// threads and write bandwidth so `rocksdb:low` compactions never steal foreground CPU
     /// or L3 cache from live block execution.
-    #[cfg(feature = "ethrexdb")]
     pub(crate) fn open_archival_sidecar(
         path: impl AsRef<Path>,
         block_cache_size: usize,
@@ -3004,7 +3027,6 @@ impl RocksDBBackend {
         Self::open_inner(path, block_cache_size, false, true)
     }
 
-    #[cfg(feature = "ethrexdb")]
     pub(crate) fn sync_wal(&self) -> Result<(), StoreError> {
         self.db
             .flush_wal(true)
@@ -3504,6 +3526,9 @@ impl RocksDBBackend {
         }
 
         let batched_async_io = !archival_sidecar;
+        if batched_async_io {
+            ROCKSDB_BATCHED_READS_NEEDED.store(true, std::sync::atomic::Ordering::Release);
+        }
         let db = Arc::new(RocksDBHandle::new(db));
         let read_view: Arc<dyn StorageReadView> = Arc::new(RocksDBReadTx {
             db: Arc::clone(&db),
@@ -3527,6 +3552,13 @@ impl RocksDBBackend {
         })
     }
 
+    /// Attaches a lifetime-scoped exclusive datadir lock guard directly to the underlying
+    /// `RocksDBHandle` so `LOCK_EX` stays held until the last `Arc<RocksDBHandle>` (including
+    /// escaping `RocksDBReadTx` / `BackendTrieDB` handles) finishes closing RocksDB.
+    pub(crate) fn set_exclusive_datadir_lock(&self, lock: Arc<dyn std::any::Any + Send + Sync>) {
+        self.db.set_exclusive_datadir_lock(lock);
+    }
+
     /// Opens an existing database read-only, for offline inspection.
     ///
     /// Unlike [`Self::open`] it never writes: no file or column family is created or
@@ -3535,7 +3567,9 @@ impl RocksDBBackend {
     /// is there rather than what this binary's [`TABLES`] expects. The view is the
     /// database as of the open: writes a running node makes afterwards are not seen.
     pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self, StoreError> {
-        let opts = Options::default();
+        let mut opts = Options::default();
+        // Pin opened SST file descriptors so concurrent compactions cannot unlink files underneath us.
+        opts.set_max_open_files(-1);
         let existing_cfs = DBWithThreadMode::<MultiThreaded>::list_cf(&opts, path.as_ref())
             .map_err(|e| StoreError::Custom(format!("Failed to list RocksDB CFs: {e}")))?;
         let cf_descriptors = existing_cfs.iter().map(|cf_name| {
@@ -4104,6 +4138,29 @@ impl StorageBackend for RocksDBBackend {
                     StoreError::Custom(format!("RocksDB flush_cf({table}) failed: {e}"))
                 })?;
             }
+        }
+        self.db
+            .flush_wal(true)
+            .map_err(|e| StoreError::Custom(format!("RocksDB flush_wal failed: {e}")))
+    }
+
+    fn sync_wal(&self) -> Result<(), StoreError> {
+        Self::sync_wal(self)
+    }
+
+    fn flush_cancellable(&self, cancel: &std::sync::atomic::AtomicBool) -> Result<(), StoreError> {
+        for table in TABLES {
+            if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                return Ok(());
+            }
+            if let Some(cf) = self.db.cf_handle_fast(table) {
+                self.db.flush_cf(cf.as_cf()).map_err(|e| {
+                    StoreError::Custom(format!("RocksDB flush_cf({table}) failed: {e}"))
+                })?;
+            }
+        }
+        if cancel.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(());
         }
         self.db
             .flush_wal(true)

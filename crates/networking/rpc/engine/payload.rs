@@ -18,7 +18,7 @@ use ethrex_p2p::sync_manager::SyncManager;
 use ethrex_rlp::{decode::RLPDecode, encode::RLPEncode, error::RLPDecodeError};
 use ethrex_storage::{Store, error::StoreError};
 use ethrex_vm::EvmError;
-use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
+use rayon::iter::{IndexedParallelIterator, IntoParallelIterator, ParallelIterator};
 use serde::Deserialize;
 use serde_json::{Value, value::RawValue};
 use std::ops::Range;
@@ -1673,17 +1673,21 @@ async fn validate_ancestors(
 
     // Check if the parent block has already been invalidated
     if let Some(latest_valid_hash) = parent_invalid {
-        // Invalidate child too
-        let receiving = receiving.take();
-        let storage = context.storage.clone();
-        tokio::spawn(async move {
-            let _receiving = receiving;
-            storage
-                .set_latest_valid_ancestor(block_hash, latest_valid_hash)
-                .await
-        })
-        .await
-        .map_err(|e| RpcErr::Internal(format!("invalid ancestor record task failed: {e}")))??;
+        // Invalidate child too, gated by the Auth-RPC shutdown tracker so a detached invalid
+        // ancestor write cannot race `store.shutdown()` during graceful teardown.
+        if let Some(write_token) = context.block_worker_channel.try_reserve_executor_job() {
+            let receiving = receiving.take();
+            let storage = context.storage.clone();
+            tokio::spawn(async move {
+                let _write_token = write_token;
+                let _receiving = receiving;
+                storage
+                    .set_latest_valid_ancestor(block_hash, latest_valid_hash)
+                    .await
+            })
+            .await
+            .map_err(|e| RpcErr::Internal(format!("invalid ancestor record task failed: {e}")))??;
+        }
         return Ok(Some(
             super::fork_choice::invalid_payload_status_with_normalized_ancestor(
                 &context.storage,
@@ -2314,18 +2318,29 @@ fn recover_sender_slice(txs: &[ethrex_common::types::Transaction], cancel: &Atom
     if txs.is_empty() || cancel.load(Ordering::Acquire) {
         return;
     }
-    txs.par_iter().for_each_init(
-        ethrex_common::utils::WorkerCore0YieldGuard::enter_warmer,
-        |yield_guard, tx| {
-            if cancel.load(Ordering::Acquire) {
-                return;
+    // Pull indices via an ascending `AtomicUsize` cursor so workers always prioritize the
+    // canonical prefix (`32, 33, ...`) ahead of Core 0 rather than bisecting toward the tail.
+    let cursor = AtomicUsize::new(0);
+    let n_workers = rayon::current_num_threads().min(txs.len()).max(1);
+    (0..n_workers)
+        .into_par_iter()
+        .with_min_len(1)
+        .for_each(|_| {
+            let mut yield_guard = ethrex_common::utils::WorkerCore0YieldGuard::enter_warmer();
+            loop {
+                if cancel.load(Ordering::Acquire) {
+                    break;
+                }
+                let idx = cursor.fetch_add(1, Ordering::Relaxed);
+                let Some(tx) = txs.get(idx) else {
+                    break;
+                };
+                yield_guard.sync(true);
+                if tx.cached_sender().is_none() {
+                    let _ = tx.sender(&NativeCrypto);
+                }
             }
-            yield_guard.sync(true);
-            if tx.cached_sender().is_none() {
-                let _ = tx.sender(&NativeCrypto);
-            }
-        },
-    );
+        });
 }
 
 fn recover_sender_batches(block: &Block, cancel: &AtomicBool) {
