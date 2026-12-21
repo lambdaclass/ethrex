@@ -605,7 +605,7 @@ async fn admission_reads_the_sender_at_the_block_it_validates_against() {
     let result = pool.validate_transaction_against_header_for_testing(
         &plain(chain_id, DRAINING_WALLET),
         DRAINING_WALLET,
-        block.header.clone(),
+        block.header,
     );
     assert!(
         matches!(result, Err(MempoolError::NotEnoughBalance)),
