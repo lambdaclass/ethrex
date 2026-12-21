@@ -527,3 +527,134 @@ fn halting_and_reverting_frames_differ_only_in_gas() {
         );
     }
 }
+
+#[test]
+fn an_atomic_batch_unrolled_by_a_halt_restores_warmth_like_a_revert() {
+    // EIP-8141 #12776: the first frame of an atomic batch warms an account and a
+    // slot, clears a slot and logs; the batch's last frame then fails. Whether it
+    // reverts, halts on an invalid instruction or runs out of gas, the batch is
+    // unrolled alike: a later frame finds the account and the slot cold again and
+    // the cleared slot restored, the transaction keeps no log, and only the
+    // failing frame's gas differs.
+    const SENDER: Address = Address::repeat_byte(0x5E);
+    const WRITER: Address = Address::repeat_byte(0x57);
+    const FAILER: Address = Address::repeat_byte(0xFA);
+    const WARMED: Address = Address::repeat_byte(0xAB);
+    // On empty data: BALANCE(WARMED); SLOAD(7); SSTORE(0, 0) over a 1; LOG0; STOP.
+    // Otherwise: the gas of BALANCE(WARMED) and of SLOAD(7), each with the PUSH,
+    // POP and GAS around it, in slots 0x10 and 0x11.
+    let mut writer = vec![0x36, 0x60, 0x00, 0x57]; // if CALLDATASIZE jump measure
+    writer.push(0x73);
+    writer.extend_from_slice(WARMED.as_bytes());
+    writer.extend_from_slice(&[0x31, 0x50, 0x60, 0x07, 0x54, 0x50]);
+    writer.extend_from_slice(&[0x5F, 0x5F, 0x55, 0x5F, 0x5F, 0xA0, 0x00]);
+    let measure = u8::try_from(writer.len()).expect("short code");
+    writer[2] = measure;
+    writer.extend_from_slice(&[0x5B, 0x5A, 0x73]);
+    writer.extend_from_slice(WARMED.as_bytes());
+    writer.extend_from_slice(&[0x31, 0x50, 0x5A, 0x90, 0x03, 0x60, 0x10, 0x55]);
+    writer.extend_from_slice(&[
+        0x5A, 0x60, 0x07, 0x54, 0x50, 0x5A, 0x90, 0x03, 0x60, 0x11, 0x55,
+    ]);
+    writer.push(0x00);
+    // The PUSH, POP and GAS around each measured instruction.
+    const AROUND: u64 = 7;
+    const BATCH_BUDGET: u64 = 100_000;
+
+    let run_with_failer = |failer: Vec<u8>, failer_budget: u64| {
+        let tx = frame_tx(
+            SENDER,
+            vec![
+                verify(None, 3),
+                frame(
+                    FrameMode::Sender,
+                    ATOMIC_BATCH_FLAG,
+                    Some(WRITER),
+                    Bytes::new(),
+                    BATCH_BUDGET,
+                    1_000_000,
+                ),
+                frame(
+                    FrameMode::Sender,
+                    0,
+                    Some(FAILER),
+                    Bytes::new(),
+                    failer_budget,
+                    0,
+                ),
+                sender_frame(Some(WRITER), Bytes::from_static(&[0x01])),
+            ],
+        );
+        let mut db = state(&[
+            (SENDER, Seed::with_code(approve_code(3))),
+            (
+                WRITER,
+                Seed::with_code(writer.clone()).slot(H256::zero(), U256::one()),
+            ),
+            (FAILER, Seed::with_code(failer)),
+            (WARMED, Seed::funded()),
+        ]);
+        let report = run(&mut db, &tx).expect("a valid transaction");
+        let measured = (
+            slot(&db, WRITER, H256::from_low_u64_be(0x10)),
+            slot(&db, WRITER, H256::from_low_u64_be(0x11)),
+        );
+        (report, db, measured)
+    };
+
+    // The control: the batch succeeds and the account and the slot stay warm.
+    let (report, db, measured) = run_with_failer(vec![0x00], 100_000);
+    assert_eq!(receipt(&report, 2).0, 1);
+    assert_eq!(
+        measured,
+        (U256::from(WARM + AROUND), U256::from(WARM + AROUND))
+    );
+    assert_eq!(slot(&db, WRITER, H256::zero()), U256::zero());
+    assert_eq!(report.logs.len(), 1);
+
+    let (reverted, _, reverted_measured) = run_with_failer(vec![0x5F, 0x5F, 0xFD], 100_000);
+    for (how, failer, budget) in [
+        ("an invalid instruction", vec![0xFE], 100_000),
+        // JUMPDEST; PUSH0; JUMP: loops until the budget runs out.
+        ("running out of gas", vec![0x5B, 0x5F, 0x56], 30_000),
+    ] {
+        let (report, mut db, measured) = run_with_failer(failer, budget);
+        assert_eq!(
+            receipt(&report, 2),
+            (0, budget, 0),
+            "RBK-007 {how}: the failing frame did not halt with its whole budget"
+        );
+        assert_eq!(
+            measured,
+            (
+                U256::from(COLD_ACCOUNT + AROUND),
+                U256::from(COLD_SLOT + AROUND)
+            ),
+            "RBK-007 {how}: an unrolled batch left its warmth"
+        );
+        assert_eq!(
+            measured, reverted_measured,
+            "RBK-007 {how}: a halt and a revert left different warmth"
+        );
+        assert_eq!(
+            slot(&db, WRITER, H256::zero()),
+            U256::one(),
+            "RBK-007 {how}: the batch's storage write stayed"
+        );
+        assert!(report.logs.is_empty(), "RBK-007 {how}: a log stayed");
+        // The batch's first frame keeps its status and execution gas, with no
+        // state gas, as after a revert; the frames outside the batch match.
+        for index in [0, 1, 3] {
+            assert_eq!(
+                receipt(&report, index),
+                receipt(&reverted, index),
+                "RBK-007 {how}: frame {index} differs from the reverted batch"
+            );
+        }
+        assert_eq!(receipt(&report, 1).2, 0);
+        assert!(
+            bal_lists(&bal(&mut db), WARMED),
+            "RBK-007 {how}: the read of the warmed account left the block access list"
+        );
+    }
+}
