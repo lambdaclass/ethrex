@@ -235,12 +235,42 @@ impl World {
     /// A signed EIP-1559 transfer from signer `from`. The gas limit covers an EIP-8037
     /// account creation, so transfers to fresh addresses succeed.
     pub fn transfer(&self, from: usize, nonce: u64, to: Address, value: U256) -> Transaction {
-        self.eip1559(from, nonce, TxKind::Call(to), value, Bytes::new(), 400_000)
+        self.transfer_tipping(from, nonce, to, value, 400_000, 1_000_000_000)
+    }
+
+    /// A signed EIP-1559 transfer from signer `from` under `gas_limit`, tipping `tip` wei
+    /// per gas.
+    pub fn transfer_tipping(
+        &self,
+        from: usize,
+        nonce: u64,
+        to: Address,
+        value: U256,
+        gas_limit: u64,
+        tip: u64,
+    ) -> Transaction {
+        self.eip1559(
+            from,
+            nonce,
+            TxKind::Call(to),
+            value,
+            Bytes::new(),
+            gas_limit,
+            tip,
+        )
     }
 
     /// A signed EIP-1559 call from signer `from`.
     pub fn call(&self, from: usize, nonce: u64, to: Address, data: Bytes) -> Transaction {
-        self.eip1559(from, nonce, TxKind::Call(to), U256::zero(), data, 1_000_000)
+        self.eip1559(
+            from,
+            nonce,
+            TxKind::Call(to),
+            U256::zero(),
+            data,
+            1_000_000,
+            1_000_000_000,
+        )
     }
 
     /// A signed EIP-1559 create from signer `from`.
@@ -252,6 +282,7 @@ impl World {
             U256::zero(),
             initcode,
             2_000_000,
+            1_000_000_000,
         )
     }
 
@@ -263,12 +294,13 @@ impl World {
         value: U256,
         data: Bytes,
         gas_limit: u64,
+        tip: u64,
     ) -> Transaction {
         let signer = self.signer(from);
         let mut tx = EIP1559Transaction {
             chain_id: self.chain_id,
             nonce,
-            max_priority_fee_per_gas: 1_000_000_000,
+            max_priority_fee_per_gas: tip,
             max_fee_per_gas: 100_000_000_000,
             gas_limit,
             to,

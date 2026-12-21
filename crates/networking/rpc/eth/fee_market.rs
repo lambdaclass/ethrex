@@ -460,8 +460,9 @@ fn fee_history_response(
 
 /// The effective priority fee per gas of each of `transactions` in a block whose base fee
 /// is `base_fee_per_gas` and whose blob base fee is `base_fee_per_blob_gas`, with the gas
-/// it used, which its receipt among `receipts` gives, sorted by the fee.
-fn sorted_rewards(
+/// it used, which its receipt among `receipts` gives, sorted by the fee: the rewards
+/// `eth_feeHistory` reports a block's percentiles of with [`percentiles_of`].
+pub fn sorted_rewards(
     transactions: &[Transaction],
     receipts: &[Receipt],
     base_fee_per_gas: u64,
@@ -527,7 +528,7 @@ fn sorted_rewards(
 /// `eth_feeHistory` asks, the reward of the first transaction in reward order at which
 /// the gas used so far reaches the percentile of the gas the block's transactions used,
 /// or of the last one. `0` for a block without transactions.
-fn percentiles_of(sorted: &[(U256, u64)], percentiles: &[f64]) -> Vec<U256> {
+pub fn percentiles_of(sorted: &[(U256, u64)], percentiles: &[f64]) -> Vec<U256> {
     let total_gas_used = sorted
         .iter()
         .fold(0u64, |total, &(_, gas_used)| total.saturating_add(gas_used));

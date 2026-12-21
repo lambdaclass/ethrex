@@ -632,7 +632,9 @@ impl Node {
     }
 
     /// `eth_feeHistory` over held headers: base fees, gas-used ratios and, if asked, reward
-    /// percentiles from verified bodies. `newest` is the newest block included.
+    /// percentiles from verified bodies and receipts, each transaction's reward weighted by
+    /// the gas its receipt says it used, as a full node computes them. `newest` is the
+    /// newest block included.
     pub async fn fee_history(
         &self,
         block_count: u64,
@@ -676,7 +678,8 @@ impl Node {
             history
                 .base_fee_per_gas
                 .push(h.base_fee_per_gas.unwrap_or_default());
-            history.base_fee_per_blob_gas.push(blob_base_fee(h, config));
+            let base_fee_per_blob_gas = blob_base_fee(h, config);
+            history.base_fee_per_blob_gas.push(base_fee_per_blob_gas);
             history.gas_used_ratio.push(ratio(h.gas_used, h.gas_limit));
             let max_blob_gas = config.get_fork_blob_schedule(h.timestamp).map_or(0, |s| {
                 u64::from(s.max).saturating_mul(u64::from(ethrex_common::constants::GAS_PER_BLOB))
@@ -685,35 +688,20 @@ impl Node {
                 .blob_gas_used_ratio
                 .push(ratio(h.blob_gas_used.unwrap_or_default(), max_blob_gas));
             if !reward_percentiles.is_empty() {
-                let body = fetch::body(self.shared.peers.as_ref(), header.clone()).await?;
-                let mut tips: Vec<(u64, u64)> = body
-                    .body()
-                    .transactions
-                    .iter()
-                    .filter_map(|tx| {
-                        let effective = tx.effective_gas_price(h.base_fee_per_gas)?;
-                        let tip = effective
-                            .saturating_sub(U256::from(h.base_fee_per_gas.unwrap_or_default()));
-                        Some((u64::try_from(tip).ok()?, tx.gas_limit()))
-                    })
-                    .collect();
-                tips.sort_unstable();
-                let total_gas: u64 = tips.iter().map(|(_, gas)| *gas).sum();
-                let rewards = reward_percentiles
-                    .iter()
-                    .map(|p| {
-                        let threshold = (total_gas as f64) * p / 100.0;
-                        let mut acc = 0u64;
-                        for (tip, gas) in &tips {
-                            acc = acc.saturating_add(*gas);
-                            if (acc as f64) >= threshold {
-                                return *tip;
-                            }
-                        }
-                        tips.last().map_or(0, |(tip, _)| *tip)
-                    })
-                    .collect();
-                history.reward.push(rewards);
+                let peers = self.shared.peers.as_ref();
+                let body = fetch::body(peers, header.clone()).await?;
+                let receipts = fetch::receipts(peers, header.clone()).await?;
+                // A frame transaction's reward is the priority fee its settlement paid,
+                // which can pass 2**64.
+                let rewards = ethrex_rpc::sorted_rewards(
+                    &body.body().transactions,
+                    receipts.receipts(),
+                    h.base_fee_per_gas.unwrap_or_default(),
+                    base_fee_per_blob_gas,
+                );
+                history
+                    .reward
+                    .push(ethrex_rpc::percentiles_of(&rewards, reward_percentiles));
             }
         }
         if let Some(last) = headers.last() {
@@ -768,7 +756,7 @@ pub struct FeeHistory {
     /// Blob gas used over the maximum, per block.
     pub blob_gas_used_ratio: Vec<f64>,
     /// Reward percentiles per block, if requested.
-    pub reward: Vec<Vec<u64>>,
+    pub reward: Vec<Vec<U256>>,
 }
 
 fn single(miss: Miss) -> Misses {
@@ -798,7 +786,8 @@ pub fn next_base_fee(header: &BlockHeader, _config: &ChainConfig) -> u64 {
     .unwrap_or(parent_base_fee)
 }
 
-fn blob_base_fee(header: &BlockHeader, config: &ChainConfig) -> U256 {
+/// The blob base fee of the block of `header`, at which its blob gas is priced.
+pub(crate) fn blob_base_fee(header: &BlockHeader, config: &ChainConfig) -> U256 {
     let Some(schedule) = config.get_fork_blob_schedule(header.timestamp) else {
         return U256::zero();
     };

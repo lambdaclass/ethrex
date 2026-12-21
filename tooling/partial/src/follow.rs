@@ -741,6 +741,39 @@ mod tests {
         assert_eq!(after, before + eth(3));
     }
 
+    /// `eth_feeHistory` weighs each reward by the gas its verified receipt says its
+    /// transaction used, as a full node does, not by its gas limit: of two transfers using
+    /// the same gas, one tipping 1 gwei under a gas limit of 400,000 and one tipping 2 gwei
+    /// under 1,000,000, the 50th percentile is the first one's tip.
+    #[tokio::test]
+    async fn fee_history_rewards_weigh_the_gas_each_receipt_used() {
+        const GWEI: u64 = 1_000_000_000;
+        let bob = World::new().await.signer(2).address;
+        let mut h = harness(vec![], ProofMode::Off).await;
+        h.follower.step().await.unwrap();
+        let txs = {
+            let world = h.world.lock().await;
+            vec![
+                world.transfer_tipping(0, 0, bob, eth(1), 400_000, GWEI),
+                world.transfer_tipping(1, 0, bob, eth(1), 1_000_000, 2 * GWEI),
+            ]
+        };
+        mine(&h, txs).await;
+        advance_heads(&h).await;
+        h.follower.step().await.unwrap();
+
+        let history = h
+            .node
+            .fee_history(1, BlockSel::Latest, &[0.0, 50.0, 100.0])
+            .await
+            .unwrap();
+        assert_eq!(history.oldest_block, 1);
+        assert_eq!(
+            history.reward,
+            vec![[GWEI, GWEI, 2 * GWEI].map(U256::from).to_vec()]
+        );
+    }
+
     #[tokio::test]
     async fn a_submitted_transaction_is_located_and_gets_a_verified_receipt() {
         let bob = World::new().await.signer(1).address;
