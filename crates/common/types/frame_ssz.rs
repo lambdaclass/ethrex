@@ -407,14 +407,24 @@ pub fn signing_preimage(payload_root: &SszRoot) -> [u8; SIGNING_PREIMAGE_LENGTH]
 
 /// The root of a `Log`, a fixed container of `address`, `topics`, a fixed
 /// `List[Bytes32, MAX_TOPICS_PER_LOG]`, and `data`, a `ProgressiveByteList`. A log
-/// with more topics has none.
+/// with more topics has none, and is refused before anything is computed for it. The
+/// topics' chunks are kept on the stack, so the root takes no heap allocation.
 pub fn log_root(log: &Log) -> Result<SszRoot, FrameHashError> {
-    let topics: Vec<SszRoot> = log.topics.iter().map(bytes32_root).collect();
-    let topics_root = merkleize(&topics, MAX_TOPICS_PER_LOG)
-        .ok_or(FrameHashError::TooManyTopics(log.topics.len()))?;
+    let topic_count = log.topics.len();
+    if topic_count > MAX_TOPICS_PER_LOG {
+        return Err(FrameHashError::TooManyTopics(topic_count));
+    }
+    let mut topics = [ZERO_CHUNK; MAX_TOPICS_PER_LOG];
+    for (chunk, topic) in topics.iter_mut().zip(&log.topics) {
+        *chunk = bytes32_root(topic);
+    }
+    let topics_root = topics
+        .get(..topic_count)
+        .and_then(|topics| merkleize(topics, MAX_TOPICS_PER_LOG))
+        .ok_or(FrameHashError::TooManyTopics(topic_count))?;
     Ok(container_root(&[
         address_root(&log.address),
-        hash_nodes(&topics_root, &length_chunk(log.topics.len())),
+        hash_nodes(&topics_root, &length_chunk(topic_count)),
         progressive_byte_list_root(&log.data),
     ]))
 }

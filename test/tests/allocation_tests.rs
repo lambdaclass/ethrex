@@ -429,3 +429,36 @@ async fn a_block_does_not_copy_its_call_arguments() {
          (cold_many={cold_many}, cold_few={cold_few})"
     );
 }
+
+/// The SHAKE256/320 SSZ root of a frame receipt's log takes no heap allocation: its
+/// topics are Merkleized on the stack, and a log with more topics than
+/// `MAX_TOPICS_PER_LOG` is refused before anything is computed for it.
+#[test]
+fn a_log_root_takes_no_heap_allocation() {
+    use ethrex_common::types::{
+        Log,
+        frame_ssz::{FrameHashError, MAX_TOPICS_PER_LOG, log_root},
+    };
+    let log = |topics: usize| Log {
+        address: Address::from_low_u64_be(0x40),
+        topics: vec![H256::repeat_byte(7); topics],
+        data: Bytes::from_static(b"frame log data"),
+    };
+    // The first root builds the shared table of zero hashes; count from the second.
+    let _ = log_root(&log(MAX_TOPICS_PER_LOG));
+    for topics in 0..=MAX_TOPICS_PER_LOG {
+        let log = log(topics);
+        let mut root = None;
+        let allocations = allocations_in(|| root = Some(log_root(&log)));
+        assert!(matches!(root, Some(Ok(_))), "{topics} topics: {root:?}");
+        assert_eq!(allocations, 0, "{topics} topics");
+    }
+    let log = log(MAX_TOPICS_PER_LOG + 1);
+    let mut root = None;
+    let allocations = allocations_in(|| root = Some(log_root(&log)));
+    assert_eq!(
+        root,
+        Some(Err(FrameHashError::TooManyTopics(MAX_TOPICS_PER_LOG + 1)))
+    );
+    assert_eq!(allocations, 0);
+}
