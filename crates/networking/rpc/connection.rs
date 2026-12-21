@@ -421,7 +421,8 @@ mod tests {
         let transaction = MempoolTransaction::new(
             Transaction::LegacyTransaction(Default::default()),
             Address::zero(),
-        ).unwrap();
+        )
+        .unwrap();
         for nonce in 0..BURST {
             manager
                 .new_pending_transaction(H256::from_low_u64_be(nonce), transaction.clone())
@@ -504,7 +505,8 @@ mod tests {
         let transaction = MempoolTransaction::new(
             Transaction::LegacyTransaction(Default::default()),
             Address::zero(),
-        ).unwrap();
+        )
+        .unwrap();
         for nonce in 0..(SUBSCRIBER_CHANNEL_CAPACITY as u64 + 100) {
             manager
                 .new_pending_transaction(H256::from_low_u64_be(nonce), transaction.clone())
