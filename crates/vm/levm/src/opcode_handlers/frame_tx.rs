@@ -9,11 +9,12 @@
 //!   - `HASCLAIM` (0xB4)
 //!   - `STATICCALL` as the pure context of a proof frame's verifier restricts it
 //!   - The default code of a frame whose target has no code or is delegated to
-//!     `DEFAULT_ACCOUNT` (EIP-8141 §"Default code"): a `VERIFY` frame approves on
-//!     the target's key, read from its storage for a keyed account; the
-//!     set-delegate operation gives the sender an EIP-7851 ECDSA-disabled
-//!     delegation; the set-key operation stores a new key and makes the sender a
-//!     keyed account.
+//!     the default code, `0xef0101 || DEFAULT_ACCOUNT` (EIP-8141 §"Default
+//!     code"): a `VERIFY` frame approves on the target's key, read from its
+//!     storage for a keyed account; the set-delegate operation gives the sender an
+//!     EIP-7851 ECDSA-disabled delegation; the set-key operation stores a new key
+//!     and makes the sender a keyed account; the vouch operation writes the
+//!     sender's EIP-8565 vouch storage.
 
 use crate::{
     errors::{ExceptionalHalt, InternalError, OpcodeResult, VMError},
@@ -34,9 +35,9 @@ use ethrex_common::{
         APPROVE_EXECUTION, APPROVE_EXECUTION_AND_PAYMENT, APPROVE_PAYMENT, DEFAULT_ACCOUNT,
         FRAME_TX_SECP256K1_VERIFIER, Fork, Frame, FrameMode, KEY_TWO_WORD_MAX_LENGTH,
         PROOF_CLAIM_FIELD_MAX_LENGTH, PROOF_CLAIM_FIELD_MIN_LENGTH, PROOF_CLAIM_MAX_LENGTH,
-        PROOF_CLAIM_MIN_LENGTH, ProofParts, SET_DELEGATE_DATA_LENGTH, SET_DELEGATE_SELECTOR,
-        SET_KEY_DATA_MAX_LENGTH, SET_KEY_DATA_MIN_LENGTH, SET_KEY_SELECTOR, is_keyed_account_code,
-        key_slot, key_storage_words,
+        PROOF_CLAIM_MIN_LENGTH, ProofParts, SET_DELEGATE_DATA_LENGTH, SET_KEY_DATA_MAX_LENGTH,
+        SET_KEY_DATA_MIN_LENGTH, VOUCH_DATA_LENGTH, is_keyed_account_code, key_slot,
+        key_storage_words,
     },
 };
 
@@ -464,6 +465,8 @@ pub enum DefaultCodeOp {
     SetDelegate,
     /// The set-key operation of a `SENDER` frame at the sender.
     SetKey,
+    /// The vouch operation of a `SENDER` frame at the sender.
+    Vouch,
 }
 
 /// Run `op`, the default code of a frame whose resolved target is `target`. The
@@ -484,6 +487,7 @@ pub fn execute_default_code(
         DefaultCodeOp::Verify => execute_default_verify(vm, frame, target),
         DefaultCodeOp::SetDelegate => execute_default_set_delegate(vm, frame, target),
         DefaultCodeOp::SetKey => execute_default_set_key(vm, frame, target),
+        DefaultCodeOp::Vouch => execute_default_vouch(vm, frame, target),
     }
 }
 
@@ -589,10 +593,11 @@ fn execute_default_verify(
     attempt_approval(vm, allowed_scope)
 }
 
-/// Make `sender` a delegated account if its code is not `indicator_code` yet, as
-/// the set-delegate and set-key operations do: the creation of a sender that does
-/// not exist under EIP-8037, `SETSELFDELEGATE_WRITE_GAS`, and the 23 indicator
-/// bytes as state gas when the sender has no code, in that order.
+/// Write `0xef0101 || delegate` as the code of `sender`, as the set-delegate and
+/// set-key operations do: the creation of a sender that does not exist under
+/// EIP-8037, `SETSELFDELEGATE_WRITE_GAS`, and the 23 indicator bytes as state gas
+/// when the sender has no code, in that order. A sender running the default code
+/// either has no code or is a keyed account, whose indicator is replaced.
 fn write_sender_indicator(
     vm: &mut VM<'_>,
     sender: Address,
@@ -630,7 +635,7 @@ fn execute_default_set_delegate(
     }
     let delegate = frame
         .data
-        .get(SET_DELEGATE_SELECTOR.len()..)
+        .get(1..SET_DELEGATE_DATA_LENGTH)
         .map(Address::from_slice)
         .ok_or(InternalError::Slicing)?;
     if delegate.is_zero() || delegate == DEFAULT_ACCOUNT {
@@ -649,11 +654,12 @@ fn execute_default_set_delegate(
 ///
 /// Returns `Ok(false)`, a revert, unless the data has that length and the
 /// transaction proves both the sender's current key and the new one. A sender
-/// that is not keyed yet then gets `0xef0101 || DEFAULT_ACCOUNT` as its code,
-/// charged as the set-delegate operation charges its write. The key is stored
-/// last, one word per `SSTORE` of the sender in increasing slot order, two words
-/// for a key of up to 43 bytes and three otherwise; a third word a two-word key
-/// does not use is neither read nor cleared. The verifier is not accessed.
+/// that is not keyed yet, whose code is then empty, gets `0xef0101 ||
+/// DEFAULT_ACCOUNT` as its code, charged as the set-delegate operation charges its
+/// write to an account without code. The key is stored last, one word per `SSTORE`
+/// of the sender in increasing slot order, two words for a key of up to 43 bytes
+/// and three otherwise; a third word a two-word key does not use is neither read
+/// nor cleared. The verifier is not accessed.
 fn execute_default_set_key(
     vm: &mut VM<'_>,
     frame: &Frame,
@@ -663,11 +669,7 @@ fn execute_default_set_key(
     if !(SET_KEY_DATA_MIN_LENGTH..=SET_KEY_DATA_MAX_LENGTH).contains(&frame.data.len()) {
         return Ok(false);
     }
-    let verifier_end = SET_KEY_SELECTOR.len().saturating_add(20);
-    let (Some(verifier), Some(key)) = (
-        frame.data.get(SET_KEY_SELECTOR.len()..verifier_end),
-        frame.data.get(verifier_end..),
-    ) else {
+    let (Some(verifier), Some(key)) = (frame.data.get(1..21), frame.data.get(21..)) else {
         return Err(InternalError::Slicing.into());
     };
     let verifier = Address::from_slice(verifier);
@@ -685,5 +687,34 @@ fn execute_default_set_key(
     for (index, word) in (0u64..).zip(words) {
         native_sstore(vm, key_slot(index), word)?;
     }
+    Ok(true)
+}
+
+/// The vouch operation of the default code (EIP-8141 §Vouch operation): set the
+/// EIP-8565 vouch storage of `sender` at the frame data's key to its value,
+/// `VOUCH_SELECTOR || key (32 bytes) || value (32 bytes)`.
+///
+/// Returns `Ok(false)`, a revert, unless the data has exactly that length and the
+/// transaction proves the sender's key. It then charges `VOUCH_GAS`, which halts
+/// when the frame's execution gas cannot cover it, and writes the vouch storage as
+/// `VOUCH` does, a zero value clearing it: no state gas, no refund, no storage
+/// access and no block access list entry beyond the reads of a keyed sender's key.
+/// The write is journaled under the frame's checkpoint, so a failed atomic batch
+/// takes it back; otherwise it lasts until the transaction ends.
+fn execute_default_vouch(vm: &mut VM<'_>, frame: &Frame, sender: Address) -> Result<bool, VMError> {
+    debug_assert_eq!(frame.execution_mode(), FrameMode::Sender);
+    if frame.data.len() != VOUCH_DATA_LENGTH {
+        return Ok(false);
+    }
+    let (Some(key), Some(value)) = (frame.data.get(1..33), frame.data.get(33..65)) else {
+        return Err(InternalError::Slicing.into());
+    };
+    let (key, value) = (U256::from_big_endian(key), U256::from_big_endian(value));
+    if proves_account_key(vm, sender)? != Some(true) {
+        return Ok(false);
+    }
+    vm.current_call_frame
+        .increase_consumed_gas(gas_cost::VOUCH)?;
+    vm.substate.set_vouch(sender, key, value);
     Ok(true)
 }

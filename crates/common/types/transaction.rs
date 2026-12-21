@@ -4085,30 +4085,35 @@ pub const FRAME_TX_EXPIRY_VERIFIER: Address = ethereum_types::H160(hex_literal::
 /// Required `data` length for an expiry verifier frame (8-byte BE deadline).
 pub const FRAME_TX_EXPIRY_DATA_LENGTH: usize = 8;
 
-/// EIP-8141 `SET_DELEGATE_SELECTOR`: the first four bytes of
-/// `keccak256("setDelegate(address)")`. A `SENDER` frame at a sender without code
-/// whose data starts with it runs the set-delegate operation of the default code.
-pub const SET_DELEGATE_SELECTOR: [u8; 4] = [0xca, 0x5e, 0xb5, 0xe1];
+/// EIP-8141 `SET_DELEGATE_SELECTOR`: a `SENDER` frame at the sender, running the
+/// default code, whose data starts with this byte runs the set-delegate operation.
+pub const SET_DELEGATE_SELECTOR: u8 = 0x00;
 /// EIP-8141 `SET_DELEGATE_DATA_LENGTH`: a set-delegate frame's data is exactly
 /// the selector followed by the delegate's 20-byte address, not ABI-encoded.
-pub const SET_DELEGATE_DATA_LENGTH: usize = 24;
+pub const SET_DELEGATE_DATA_LENGTH: usize = 21;
 
 /// EIP-8141 `DEFAULT_ACCOUNT`: the reserved address that stands for the default
-/// code. It holds no code; an account whose code is a delegation indicator naming
-/// it is delegated to the default code. A provisional devnet assignment.
+/// code. It holds no code; an account whose code is the ECDSA-disabled delegation
+/// indicator `0xef0101 || DEFAULT_ACCOUNT` is delegated to the default code, a
+/// keyed account. A provisional devnet assignment.
 pub const DEFAULT_ACCOUNT: Address = ethereum_types::H160(hex_literal::hex!(
     "0000000000000000000000000000000000008141"
 ));
-/// EIP-8141 `SET_KEY_SELECTOR`: the first four bytes of
-/// `keccak256("setKey(address,bytes)")`. A `SENDER` frame at a sender running the
-/// default code whose data starts with it runs the set-key operation.
-pub const SET_KEY_SELECTOR: [u8; 4] = [0x32, 0x7e, 0xf5, 0x92];
+/// EIP-8141 `SET_KEY_SELECTOR`: a `SENDER` frame at the sender, running the
+/// default code, whose data starts with this byte runs the set-key operation.
+pub const SET_KEY_SELECTOR: u8 = 0x01;
 /// The shortest set-key frame data: the selector, a 20-byte verifier and a
 /// 32-byte key.
-pub const SET_KEY_DATA_MIN_LENGTH: usize = 4 + 20 + PROOF_CLAIM_FIELD_MIN_LENGTH;
+pub const SET_KEY_DATA_MIN_LENGTH: usize = 1 + 20 + PROOF_CLAIM_FIELD_MIN_LENGTH;
 /// The longest set-key frame data: the selector, a 20-byte verifier and a
 /// 64-byte key.
-pub const SET_KEY_DATA_MAX_LENGTH: usize = 4 + 20 + PROOF_CLAIM_FIELD_MAX_LENGTH;
+pub const SET_KEY_DATA_MAX_LENGTH: usize = 1 + 20 + PROOF_CLAIM_FIELD_MAX_LENGTH;
+/// EIP-8141 `VOUCH_SELECTOR`: a `SENDER` frame at the sender, running the default
+/// code, whose data starts with this byte runs the vouch operation.
+pub const VOUCH_SELECTOR: u8 = 0x02;
+/// EIP-8141 `VOUCH_DATA_LENGTH`: a vouch frame's data is exactly the selector, a
+/// 32-byte vouch storage key and a 32-byte value.
+pub const VOUCH_DATA_LENGTH: usize = 65;
 /// EIP-8141 `KEY_SLOT`: the first of the storage slots a keyed account holds its
 /// key in, the ERC-7201 location of the namespace `eip8141.key`.
 pub const KEY_SLOT: H256 = ethereum_types::H256(hex_literal::hex!(
@@ -4118,17 +4123,11 @@ pub const KEY_SLOT: H256 = ethereum_types::H256(hex_literal::hex!(
 /// k (1 byte) || key` fits 64 bytes up to a 43-byte key.
 pub const KEY_TWO_WORD_MAX_LENGTH: usize = 64 - 21;
 
-/// Whether `code` is a delegation indicator naming `DEFAULT_ACCOUNT`, either
-/// `0xef0100 || DEFAULT_ACCOUNT` or `0xef0101 || DEFAULT_ACCOUNT`: the account is
-/// delegated to the default code.
-pub fn is_default_account_delegation(code: &[u8]) -> bool {
-    (super::is_eip7702_delegation(code) || super::is_ecdsa_disabled_delegation(code))
-        && code.get(3..) == Some(DEFAULT_ACCOUNT.as_bytes())
-}
-
-/// Whether `code` is `0xef0101 || DEFAULT_ACCOUNT`: the account is a keyed
-/// account, whose ECDSA key is off and whose key the default code reads from its
-/// storage.
+/// Whether `code` is `0xef0101 || DEFAULT_ACCOUNT`: the account is delegated to
+/// the default code, a keyed account, whose ECDSA key is off and whose key the
+/// default code reads from its storage. An EIP-7702 delegation `0xef0100 ||
+/// DEFAULT_ACCOUNT` is not: it is an ordinary delegation to an address without
+/// code.
 pub fn is_keyed_account_code(code: &[u8]) -> bool {
     super::is_ecdsa_disabled_delegation(code) && code.get(3..) == Some(DEFAULT_ACCOUNT.as_bytes())
 }

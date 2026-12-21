@@ -3875,10 +3875,12 @@ impl<'a> VM<'a> {
     /// budget less the pool left in `state_gas_reservoir`.
     ///
     /// The frame charges its resolved target's access from its own execution
-    /// budget, then either runs the default code of a `VERIFY` frame whose target
-    /// has no code, or checks the value it sends and either runs the set-delegate
-    /// operation of a `SENDER` frame at a sender without code whose data starts
-    /// with `SET_DELEGATE_SELECTOR`, or charges the creation of a target that
+    /// budget and checks the value it sends. A target without code or delegated to
+    /// the default code (`0xef0101 || DEFAULT_ACCOUNT`) runs the default code: a
+    /// `VERIFY` frame approves on the target's key, and a `SENDER` frame at the
+    /// sender whose data starts with `SET_DELEGATE_SELECTOR`, `SET_KEY_SELECTOR` or
+    /// `VOUCH_SELECTOR` runs that operation; any other frame at such a target runs
+    /// empty code. Otherwise the frame charges the creation of a target that
     /// receives value and does not exist, resolves a delegation and runs the
     /// target's code. A failure undoes every state and frame context change the
     /// frame made, its state gas included.
@@ -3934,14 +3936,17 @@ impl<'a> VM<'a> {
         let is_protocol_verifier = ethrex_common::types::is_protocol_verifier(&target);
         let is_active_precompile = self.address_is_precompile(&target);
         // EIP-8141 dispatch: a protocol verifier, then an active precompile; then a
-        // target without code, or delegated to `DEFAULT_ACCOUNT`, runs the default
+        // target without code, or delegated to the default code with the
+        // ECDSA-disabled indicator `0xef0101 || DEFAULT_ACCOUNT`, runs the default
         // code. That delegation is not followed: nothing is loaded from
-        // `DEFAULT_ACCOUNT`, which is neither charged, warmed nor recorded.
+        // `DEFAULT_ACCOUNT`, which is neither charged, warmed nor recorded. An
+        // EIP-7702 delegation `0xef0100 || DEFAULT_ACCOUNT` is an ordinary
+        // delegation to an address without code, resolved below.
         let runs_default_code = !is_protocol_verifier
             && !is_active_precompile
             && (self.db.get_account(target)?.info.code_hash
                 == *ethrex_common::constants::EMPTY_KECCAK_HASH
-                || ethrex_common::types::is_default_account_delegation(
+                || ethrex_common::types::is_keyed_account_code(
                     self.db.get_account_code(target)?.code(),
                 ));
 
@@ -3956,28 +3961,24 @@ impl<'a> VM<'a> {
         }
 
         // The operations of the default code, run natively. A VERIFY frame has no
-        // value; the set-delegate and set-key operations run at the sender, so
-        // their value goes from the sender to itself, which changes no balance,
+        // value; the set-delegate, set-key and vouch operations run at the sender,
+        // so their value goes from the sender to itself, which changes no balance,
         // and a sender that covers a non-zero value exists: nothing is transferred
-        // or charged for it.
+        // or charged for it. Each is selected by the first byte of the frame's
+        // data; any other data, empty data included, runs empty code.
         let default_code_op = if !runs_default_code {
             None
         } else if mode == FrameMode::Verify {
             Some(crate::opcode_handlers::frame_tx::DefaultCodeOp::Verify)
-        } else if mode == FrameMode::Sender
-            && target == sender
-            && frame
-                .data
-                .starts_with(&ethrex_common::types::SET_DELEGATE_SELECTOR)
-        {
-            Some(crate::opcode_handlers::frame_tx::DefaultCodeOp::SetDelegate)
-        } else if mode == FrameMode::Sender
-            && target == sender
-            && frame
-                .data
-                .starts_with(&ethrex_common::types::SET_KEY_SELECTOR)
-        {
-            Some(crate::opcode_handlers::frame_tx::DefaultCodeOp::SetKey)
+        } else if mode == FrameMode::Sender && target == sender {
+            use crate::opcode_handlers::frame_tx::DefaultCodeOp;
+            use ethrex_common::types::{SET_DELEGATE_SELECTOR, SET_KEY_SELECTOR, VOUCH_SELECTOR};
+            match frame.data.first().copied() {
+                Some(SET_DELEGATE_SELECTOR) => Some(DefaultCodeOp::SetDelegate),
+                Some(SET_KEY_SELECTOR) => Some(DefaultCodeOp::SetKey),
+                Some(VOUCH_SELECTOR) => Some(DefaultCodeOp::Vouch),
+                _ => None,
+            }
         } else {
             None
         };
@@ -7666,7 +7667,7 @@ mod set_delegate_tests {
             gas_limit: 100_000,
             state_gas_limit: 100_000,
             value: U256::zero(),
-            data: [&SET_DELEGATE_SELECTOR[..], delegate.as_bytes()]
+            data: [&[SET_DELEGATE_SELECTOR][..], delegate.as_bytes()]
                 .concat()
                 .into(),
         };

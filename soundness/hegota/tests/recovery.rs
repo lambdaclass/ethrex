@@ -1,10 +1,12 @@
 //! EIP-8151 `ecrecover` pricing and its code check (invariants `REC-*`), and the
-//! EIP-8565 `VOUCH` instruction and vouch storage (invariants `VCH-*`).
+//! EIP-8565 `VOUCH` instruction, the default code's vouch operation and vouch
+//! storage (invariants `VCH-*`).
 
 use bytes::Bytes;
 use ethrex_common::{
     Address, H256, U256,
-    types::{ATOMIC_BATCH_FLAG, Fork, FrameMode, TxKind},
+    types::{ATOMIC_BATCH_FLAG, Fork, FrameMode, TxKind, key_storage_words},
+    utils::keccak,
 };
 use ethrex_crypto::NativeCrypto;
 use ethrex_levm::{
@@ -922,4 +924,247 @@ fn vouch_storage_lasts_the_transaction_and_rolls_back() {
             "VCH-002 a vouch made by {how} leaked into the next transaction"
         );
     }
+}
+
+/// EIP-8565 `VOUCH_GAS`, which the vouch operation charges.
+const VOUCH_GAS: u64 = 100;
+
+/// The storage words of a keyed account holding the secp256k1 key of `account`.
+fn own_secp_key_words(account: Address) -> Vec<(H256, U256)> {
+    key_storage_words(FRAME_TX_SECP256K1_VERIFIER, H256::from(account).as_bytes())
+        .expect("a 32-byte key")
+        .into_iter()
+        .enumerate()
+        .map(|(index, word)| {
+            (
+                key_slot(index as u64),
+                U256::from_big_endian(word.as_bytes()),
+            )
+        })
+        .collect()
+}
+
+/// The data of a vouch operation setting the vouch for `input` to `value`:
+/// `VOUCH_SELECTOR || keccak256(input) || value`.
+fn vouch_data(input: &[u8; 128], value: u64) -> Bytes {
+    Bytes::from(
+        [
+            &[VOUCH_SELECTOR][..],
+            keccak(input).as_bytes(),
+            H256::from_low_u64_be(value).as_bytes(),
+        ]
+        .concat(),
+    )
+}
+
+#[test]
+fn the_vouch_operation_writes_the_senders_vouch_storage() {
+    // A keyed account whose key is its own secp256k1 key: its ECDSA key is off, so
+    // `ecrecover` withholds its signatures unless it vouches for them.
+    let (secret, sender) = secp_key(0x88);
+    let [a, b, c] = [0x71u8, 0x72, 0x73].map(|n| input(&secret, [n; 32]));
+    const FAILER: Address = Address::repeat_byte(0xD5);
+    const CHECKER: Address = Address::repeat_byte(0xD6);
+    // The sender is warm and the VERIFY frame warmed its two key words.
+    let operation = WARM + 2 * WARM + VOUCH_GAS;
+    let mut tx = frame_tx(
+        sender,
+        vec![
+            secp_proof(sender),
+            verify(None, 3),
+            // 2: vouch for `a`.
+            sender_frame(None, vouch_data(&a, 1)),
+            // 3, 4: vouch for `b` in a batch whose next frame fails.
+            frame(
+                FrameMode::Sender,
+                ATOMIC_BATCH_FLAG,
+                None,
+                vouch_data(&b, 1),
+                500_000,
+                0,
+            ),
+            default_frame(Some(FAILER), Bytes::new()),
+            // 5, 6: vouch for `c`, then clear it.
+            sender_frame(None, vouch_data(&c, 1)),
+            sender_frame(None, vouch_data(&c, 0)),
+            // 7: one byte short.
+            sender_frame(None, vouch_data(&b, 1).slice(..64)),
+            // 8: one gas short of VOUCH_GAS.
+            frame(
+                FrameMode::Sender,
+                0,
+                None,
+                vouch_data(&b, 1),
+                operation - 1,
+                0,
+            ),
+            default_frame(Some(CHECKER), Bytes::new()),
+        ],
+    );
+    sign(
+        &mut tx,
+        &Signers {
+            secp: vec![secret],
+            lean: vec![],
+        },
+    );
+    let mut keyed = Seed::with_code(ecdsa_disabled_indicator(DEFAULT_ACCOUNT));
+    for (slot, value) in own_secp_key_words(sender) {
+        keyed = keyed.slot(slot, value);
+    }
+    let mut db = state(&[
+        (sender, keyed),
+        (FAILER, Seed::with_code(vec![0x5F, 0x5F, 0xFD])),
+        (
+            CHECKER,
+            Seed::with_code(
+                Probe::default()
+                    .recover(&a, ANY_RECOVERY)
+                    .recover(&b, ANY_RECOVERY)
+                    .recover(&c, ANY_RECOVERY)
+                    .code(),
+            ),
+        ),
+    ]);
+    let report = run(&mut db, &tx).expect("a valid transaction");
+    assert_eq!(
+        receipt(&report, 2),
+        (1, operation, 0),
+        "VCH-003 the vouch operation is the sender's access, its key reads and VOUCH_GAS, and no state gas"
+    );
+    assert_eq!(
+        receipt(&report, 3),
+        (1, operation, 0),
+        "the batched vouch ran"
+    );
+    assert_eq!(receipt(&report, 4).0, 0, "the batch failed");
+    assert_eq!(
+        receipt(&report, 6),
+        (1, operation, 0),
+        "VCH-003 clearing a vouch is charged as setting one, with no refund"
+    );
+    assert_eq!(
+        receipt(&report, 7),
+        (0, WARM, 0),
+        "VCH-003 data of another length did not revert before the key reads"
+    );
+    assert_eq!(
+        receipt(&report, 8),
+        (0, operation - 1, 0),
+        "VCH-003 the operation did not halt one gas short of VOUCH_GAS"
+    );
+    assert_eq!(
+        recovery(&db, CHECKER, 0),
+        returned(sender),
+        "VCH-003 the vouch did not last into a later frame"
+    );
+    assert_eq!(
+        recovery(&db, CHECKER, 1),
+        withheld(),
+        "VCH-003 an unrolled batch or a halted operation kept its vouch"
+    );
+    assert_eq!(
+        recovery(&db, CHECKER, 2),
+        withheld(),
+        "VCH-003 a zero value did not clear the vouch"
+    );
+    // The operation reads only the sender's key words and records nothing else of
+    // the sender's storage in the block access list.
+    let bal = bal(&mut db);
+    let changes = bal
+        .accounts()
+        .iter()
+        .find(|changes| changes.address == sender)
+        .expect("the sender is in the block access list");
+    let mut slots = changes.storage_reads.clone();
+    slots.extend(changes.storage_changes.iter().map(|change| change.slot));
+    slots.sort();
+    assert_eq!(
+        slots,
+        [
+            U256::from_big_endian(key_slot(0).as_bytes()),
+            U256::from_big_endian(key_slot(1).as_bytes())
+        ],
+        "VCH-003 the operation touched storage beyond the sender's key"
+    );
+
+    // An account without code runs the default code too, without key reads.
+    let (other_secret, other) = secp_key(0x89);
+    let mut tx = frame_tx(
+        other,
+        vec![
+            secp_proof(other),
+            verify(None, 3),
+            sender_frame(None, vouch_data(&a, 1)),
+        ],
+    );
+    sign(
+        &mut tx,
+        &Signers {
+            secp: vec![other_secret],
+            lean: vec![],
+        },
+    );
+    let mut db = state(&[(other, Seed::funded())]);
+    let report = run(&mut db, &tx).expect("a valid transaction");
+    assert_eq!(receipt(&report, 2), (1, WARM + VOUCH_GAS, 0));
+}
+
+#[test]
+fn the_vouch_operation_requires_a_proof_of_the_senders_key() {
+    // The sender approves through its wallet, which then stores the secp256k1 key
+    // of `victim` as the sender's key and moves the sender to the default code.
+    // The vouch operation that follows must prove that key.
+    let (victim_secret, victim) = secp_key(0x8A);
+    let signed_input = input(&victim_secret, [0x74; 32]);
+    const WALLET: Address = Address::repeat_byte(0x3A);
+    let words = own_secp_key_words(victim);
+    // Empty data: APPROVE(0, 0, 3). Otherwise: store the victim's key words, then
+    // SETSELFDELEGATE(DEFAULT_ACCOUNT).
+    let mut wallet = vec![0x36, 0x15, 0x60, 0x00, 0x57];
+    for (slot, value) in &words {
+        wallet.extend_from_slice(&push32(*value));
+        wallet.extend_from_slice(&push32(U256::from_big_endian(slot.as_bytes())));
+        wallet.push(0x55);
+    }
+    wallet.extend_from_slice(&setselfdelegate_code(DEFAULT_ACCOUNT));
+    let approve_at = u8::try_from(wallet.len()).expect("short code");
+    wallet.extend_from_slice(&[0x5B, 0x60, 0x03, 0x5F, 0x5F, 0xAA]);
+    wallet[3] = approve_at;
+
+    let run_vouch = |with_victim_proof: bool| {
+        let mut frames = Vec::new();
+        if with_victim_proof {
+            frames.push(secp_proof(victim));
+        }
+        frames.extend([
+            verify(None, 3),
+            sender_frame(None, Bytes::from_static(&[0xFF])),
+            sender_frame(None, vouch_data(&signed_input, 1)),
+        ]);
+        let mut tx = frame_tx(SENDER, frames);
+        sign(
+            &mut tx,
+            &Signers {
+                secp: vec![victim_secret],
+                lean: vec![],
+            },
+        );
+        let mut db = state(&[
+            (SENDER, Seed::with_code(ecdsa_disabled_indicator(WALLET))),
+            (WALLET, Seed::with_code(wallet.clone())),
+        ]);
+        let report = run(&mut db, &tx).expect("a valid transaction");
+        let last = tx.frames.len() - 1;
+        assert_eq!(receipt(&report, last - 1).0, 1, "the wallet switched");
+        assert_eq!(code(&db, SENDER), ecdsa_disabled_indicator(DEFAULT_ACCOUNT));
+        receipt(&report, last)
+    };
+    // The wallet wrote both key words, so the operation reads them warm.
+    assert_eq!(
+        run_vouch(false),
+        (0, WARM + 2 * WARM, 0),
+        "VCH-004 a vouch was written without a proof of the sender's key"
+    );
+    assert_eq!(run_vouch(true), (1, WARM + 2 * WARM + VOUCH_GAS, 0));
 }

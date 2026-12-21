@@ -174,7 +174,7 @@ fn sponsored(chain_id: u64, fee: u64) -> Transaction {
 /// The keyed sponsor's own transaction, which rotates its key to `NEW_KEY`.
 fn rotation(chain_id: u64) -> Transaction {
     let data = [
-        &SET_KEY_SELECTOR[..],
+        &[SET_KEY_SELECTOR][..],
         ACCEPTING_VERIFIER.as_bytes(),
         &NEW_KEY[..],
     ]

@@ -1,5 +1,6 @@
-//! EIP-8141 default code: delegation to `DEFAULT_ACCOUNT`, keyed accounts, the
-//! account key, and the set-key and set-delegate operations (invariants `KEY-*`).
+//! EIP-8141 default code: delegation to the default code, keyed accounts, the
+//! account key, the one-byte operation selectors, and the set-key, set-delegate and
+//! vouch operations (invariants `KEY-*`, `VCH-003`).
 
 use bytes::Bytes;
 use ethrex_common::{
@@ -15,11 +16,11 @@ const ACCEPTING_VERIFIER: Address = Address::repeat_byte(0x7E);
 const WALLET: Address = Address::repeat_byte(0x3A);
 
 fn set_key_data(verifier: Address, key: &[u8]) -> Bytes {
-    Bytes::from([&SET_KEY_SELECTOR[..], verifier.as_bytes(), key].concat())
+    Bytes::from([&[SET_KEY_SELECTOR][..], verifier.as_bytes(), key].concat())
 }
 
 fn set_delegate_data(delegate: Address) -> Bytes {
-    Bytes::from([&SET_DELEGATE_SELECTOR[..], delegate.as_bytes()].concat())
+    Bytes::from([&[SET_DELEGATE_SELECTOR][..], delegate.as_bytes()].concat())
 }
 
 /// The storage words of a keyed account holding `key` under `verifier`.
@@ -44,6 +45,12 @@ fn keyed(verifier: Address, key: &[u8]) -> Seed {
         seed = seed.slot(slot, value);
     }
     seed
+}
+
+/// A keyed account whose key is the secp256k1 key of its own address, so a
+/// secp256k1 proof frame of `account` proves it.
+fn keyed_by_own_secp_key(account: Address) -> Seed {
+    keyed(FRAME_TX_SECP256K1_VERIFIER, H256::from(account).as_bytes())
 }
 
 /// A proof frame at the accepting contract verifier claiming `key` over the
@@ -81,9 +88,9 @@ fn key_slot_word(index: u64) -> U256 {
 
 #[test]
 fn native_default_dispatch_never_accesses_delegate() {
-    // An account delegated to the default code with `0xef0100` keeps its ECDSA
-    // key: its VERIFY frame runs the default code on its secp256k1 claim, without
-    // following the indicator. Only the sender's warm access is charged, and
+    // A keyed account, `0xef0101 || DEFAULT_ACCOUNT`, runs the default code without
+    // following its indicator: its VERIFY frame approves on the key in its storage,
+    // paying only the sender's warm access and the reads of its two key words, and
     // `DEFAULT_ACCOUNT` is neither read, warmed nor recorded.
     let (secret, sender) = secp_key(0x71);
     let mut tx = frame_tx(sender, vec![secp_proof(sender), verify(None, 3)]);
@@ -94,13 +101,14 @@ fn native_default_dispatch_never_accesses_delegate() {
             lean: vec![],
         },
     );
-    let mut db = state(&[(sender, Seed::with_code(eip7702_indicator(DEFAULT_ACCOUNT)))]);
-    let report = run(&mut db, &tx)
-        .unwrap_or_else(|err| panic!("KEY-001 default code did not run for 0xef0100: {err:?}"));
+    let mut db = state(&[(sender, keyed_by_own_secp_key(sender))]);
+    let report = run(&mut db, &tx).unwrap_or_else(|err| {
+        panic!("KEY-001 the default code did not run for a keyed account: {err:?}")
+    });
     assert_eq!(
         receipt(&report, 1),
-        (1, WARM, 0),
-        "KEY-001 the frame paid for more than its target"
+        (1, WARM + 2 * COLD_SLOT, 0),
+        "KEY-001 the frame paid for more than its target and its key"
     );
     assert!(
         !bal_lists(&bal(&mut db), DEFAULT_ACCOUNT),
@@ -128,11 +136,64 @@ fn native_default_dispatch_never_accesses_delegate() {
     let mut caller = call_code(0xF1, sender);
     caller.push(0x00);
     let mut db = state(&[
-        (sender, Seed::with_code(eip7702_indicator(DEFAULT_ACCOUNT))),
+        (sender, keyed_by_own_secp_key(sender)),
         (CALLER, Seed::with_code(caller)),
     ]);
     run(&mut db, &tx).expect("valid transaction");
     assert!(bal_lists(&bal(&mut db), DEFAULT_ACCOUNT));
+}
+
+#[test]
+fn an_eip7702_delegation_to_the_default_account_is_an_ordinary_delegation() {
+    // `0xef0100 || DEFAULT_ACCOUNT` does not run the default code. A VERIFY frame at
+    // such a sender follows the delegation to the empty code at `DEFAULT_ACCOUNT`,
+    // which approves nothing, so even a valid secp256k1 claim of the sender, whose
+    // ECDSA key is still on, leaves the transaction without a payer.
+    let (secret, sender) = secp_key(0x72);
+    let mut tx = frame_tx(sender, vec![secp_proof(sender), verify(None, 3)]);
+    sign(
+        &mut tx,
+        &Signers {
+            secp: vec![secret],
+            lean: vec![],
+        },
+    );
+    let mut db = state(&[(sender, Seed::with_code(eip7702_indicator(DEFAULT_ACCOUNT)))]);
+    let result = run(&mut db, &tx);
+    assert!(
+        is_invalid(&result),
+        "KEY-009 a VERIFY frame at 0xef0100 || DEFAULT_ACCOUNT approved: {result:?}"
+    );
+
+    // A frame at such an account pays for the delegate's access and records it, as
+    // for any delegation to an address without code, and runs empty code: data that
+    // would select the set-delegate operation changes nothing.
+    const DELEGATING: Address = Address::repeat_byte(0xD7);
+    let tx = frame_tx(
+        SENDER,
+        vec![
+            verify(None, 3),
+            default_frame(Some(DELEGATING), set_delegate_data(WALLET)),
+        ],
+    );
+    let mut db = state(&[
+        (SENDER, Seed::with_code(approve_code(3))),
+        (
+            DELEGATING,
+            Seed::with_code(eip7702_indicator(DEFAULT_ACCOUNT)),
+        ),
+    ]);
+    let report = run(&mut db, &tx).expect("valid transaction");
+    assert_eq!(
+        receipt(&report, 1),
+        (1, COLD_ACCOUNT + COLD_ACCOUNT, 0),
+        "KEY-009 the frame did not pay for DEFAULT_ACCOUNT as a delegate"
+    );
+    assert!(
+        bal_lists(&bal(&mut db), DEFAULT_ACCOUNT),
+        "KEY-009 DEFAULT_ACCOUNT was not recorded as a delegate"
+    );
+    assert_eq!(code(&db, DELEGATING), eip7702_indicator(DEFAULT_ACCOUNT));
 }
 
 #[test]
@@ -366,7 +427,7 @@ fn set_key_receipt(seed: u8, sender_code: Bytes) -> (u8, u64, u64) {
 fn enabled_indicator_has_no_code_growth_charge() {
     // Two cold slots set from zero: access, write and state gas each.
     let words = 2 * (COLD_SLOT + STORAGE_WRITE);
-    // From no code: the indicator write and its 23 bytes.
+    // A set-key operation from no code: the indicator write and its 23 bytes.
     assert_eq!(
         set_key_receipt(0x81, Bytes::new()),
         (
@@ -375,16 +436,33 @@ fn enabled_indicator_has_no_code_growth_charge() {
             INDICATOR_STATE_GAS + 2 * SLOT_STATE_GAS
         )
     );
-    // From `0xef0100 || DEFAULT_ACCOUNT`: the write, but no code growth.
-    assert_eq!(
-        set_key_receipt(0x82, eip7702_indicator(DEFAULT_ACCOUNT)),
-        (
-            1,
-            WARM + SETSELFDELEGATE_WRITE_GAS + words,
-            2 * SLOT_STATE_GAS
-        ),
-        "KEY-004 replacing an enabled indicator was charged as code growth"
+    // A set-delegate operation from a keyed account replaces its indicator: after
+    // the reads of its two key words, the write, but no code growth.
+    let (secret, sender) = secp_key(0x82);
+    let mut tx = frame_tx(
+        sender,
+        vec![
+            secp_proof(sender),
+            verify(None, 3),
+            sender_frame(None, set_delegate_data(WALLET)),
+        ],
     );
+    sign(
+        &mut tx,
+        &Signers {
+            secp: vec![secret],
+            lean: vec![],
+        },
+    );
+    let mut db = state(&[(sender, keyed_by_own_secp_key(sender))]);
+    let report = run(&mut db, &tx).expect("valid transaction");
+    // The VERIFY frame warmed both key words, so the operation reads them warm.
+    assert_eq!(
+        receipt(&report, 2),
+        (1, WARM + 2 * WARM + SETSELFDELEGATE_WRITE_GAS, 0),
+        "KEY-004 replacing a keyed account's indicator was charged as code growth"
+    );
+    assert_eq!(code(&db, sender), ecdsa_disabled_indicator(WALLET));
 }
 
 #[test]
@@ -517,16 +595,29 @@ fn set_delegate_rejects_default_account() {
     );
     assert_eq!(code_after, ecdsa_disabled_indicator(WALLET));
     assert!(!bal_lists(&bal(&mut db), WALLET));
-    // From `0xef0100 || DEFAULT_ACCOUNT`, with key storage: no code growth, and
-    // the storage stays.
-    let stored = vec![(key_slot(0), U256::from(7)), (key_slot(1), U256::from(9))];
-    let (frame, code_after, db) =
-        run_set_delegate(WALLET, eip7702_indicator(DEFAULT_ACCOUNT), stored.clone());
-    assert_eq!(frame, (1, WARM + SETSELFDELEGATE_WRITE_GAS, 0));
+    // From a keyed account: no code growth, and its key storage stays.
+    let stored = key_words(FRAME_TX_SECP256K1_VERIFIER, H256::from(sender).as_bytes());
+    let (frame, code_after, db) = run_set_delegate(
+        WALLET,
+        ecdsa_disabled_indicator(DEFAULT_ACCOUNT),
+        stored.clone(),
+    );
+    assert_eq!(frame, (1, WARM + 2 * WARM + SETSELFDELEGATE_WRITE_GAS, 0));
     assert_eq!(code_after, ecdsa_disabled_indicator(WALLET));
     for (slot, value) in stored {
         assert_eq!(slot_of(&db, sender, slot), value);
     }
+    // A keyed account cannot name DEFAULT_ACCOUNT either.
+    let (frame, code_after, _) = run_set_delegate(
+        DEFAULT_ACCOUNT,
+        ecdsa_disabled_indicator(DEFAULT_ACCOUNT),
+        key_words(FRAME_TX_SECP256K1_VERIFIER, H256::from(sender).as_bytes()),
+    );
+    assert_eq!(
+        frame.0, 0,
+        "KEY-007 a keyed account delegated to DEFAULT_ACCOUNT"
+    );
+    assert_eq!(code_after, ecdsa_disabled_indicator(DEFAULT_ACCOUNT));
 }
 
 const SENDER: Address = Address::repeat_byte(0x5E);

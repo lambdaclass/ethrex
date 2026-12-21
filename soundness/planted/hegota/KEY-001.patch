@@ -2,18 +2,18 @@ Invariant: KEY-001
 Test: default_account::native_default_dispatch_never_accesses_delegate
 Profiles: tco
 Expect: KEY-001
-Mutation: A target delegated to DEFAULT_ACCOUNT follows the delegation instead of running the default code.
+Mutation: A keyed account follows its delegation indicator instead of running the default code.
 
 diff --git a/crates/vm/levm/src/vm.rs b/crates/vm/levm/src/vm.rs
 --- a/crates/vm/levm/src/vm.rs
 +++ b/crates/vm/levm/src/vm.rs
-@@ -3865,11 +3865,8 @@
-         // `DEFAULT_ACCOUNT`, which is neither charged, warmed nor recorded.
+@@ -3944,11 +3944,8 @@ impl<'a> VM<'a> {
+         // delegation to an address without code, resolved below.
          let runs_default_code = !is_protocol_verifier
              && !is_active_precompile
 -            && (self.db.get_account(target)?.info.code_hash
 -                == *ethrex_common::constants::EMPTY_KECCAK_HASH
--                || ethrex_common::types::is_default_account_delegation(
+-                || ethrex_common::types::is_keyed_account_code(
 -                    self.db.get_account_code(target)?.code(),
 -                ));
 +            && self.db.get_account(target)?.info.code_hash

@@ -23775,7 +23775,8 @@ impl LEVM {
         let key_slots = vm.validation_observer.key_slots.clone();
         // The payer established by the prefix, the self-funded sender included,
         // classified by the code it approved with: the default code (no code, or
-        // a delegation to `DEFAULT_ACCOUNT`) makes it a default account, any
+        // the keyed account indicator `0xef0101 || DEFAULT_ACCOUNT`) makes it a
+        // default account, any
         // other code a custom paymaster. No canonical paymaster bytecode is
         // resolvable here (OQ1), which is also why
         // `_canonical_paymaster_code_hash` is unused.
@@ -23788,7 +23789,7 @@ impl LEVM {
                     .info
                     .code_hash
                     == *ethrex_common::constants::EMPTY_KECCAK_HASH
-                    || ethrex_common::types::is_default_account_delegation(
+                    || ethrex_common::types::is_keyed_account_code(
                         vm.db.get_account_code(payer).map_err(VMError::from)?.code(),
                     );
                 let kind = if runs_default_code {

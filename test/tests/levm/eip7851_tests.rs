@@ -17,8 +17,9 @@ use ethrex_common::types::{
     APPROVE_EXECUTION, APPROVE_PAYMENT, ATOMIC_BATCH_FLAG, Account, AuthorizationTuple,
     BlockHeader, Code, EIP1559Transaction, EIP7702Transaction, FRAME_RECEIPT_STATUS_FAILURE,
     FRAME_RECEIPT_STATUS_SKIPPED, FRAME_RECEIPT_STATUS_SUCCESS, FRAME_TX_SECP256K1_VERIFIER, Fork,
-    Frame, FrameMode, FrameTransaction, SECP256K1_VERIFIER_GAS, SET_DELEGATE_SELECTOR, Transaction,
-    TxKind,
+    Frame, FrameMode, FrameTransaction, SECP256K1_VERIFIER_GAS, SET_DELEGATE_DATA_LENGTH,
+    SET_DELEGATE_SELECTOR, SET_KEY_DATA_MAX_LENGTH, SET_KEY_DATA_MIN_LENGTH, SET_KEY_SELECTOR,
+    Transaction, TxKind, VOUCH_DATA_LENGTH, VOUCH_SELECTOR,
 };
 use ethrex_common::utils::keccak;
 use ethrex_common::{Address, H256, U256, constants::EMPTY_TRIE_HASH};
@@ -867,7 +868,7 @@ fn sponsor_key() -> SecretKey {
 }
 
 fn set_delegate_data(delegate: Address) -> Vec<u8> {
-    [&SET_DELEGATE_SELECTOR[..], delegate.as_bytes()].concat()
+    [&[SET_DELEGATE_SELECTOR][..], delegate.as_bytes()].concat()
 }
 
 /// A proof frame claiming `signer`'s secp256k1 signature over the signature hash,
@@ -990,11 +991,17 @@ fn frame_results(report: &ExecutionReport) -> &[ethrex_levm::errors::FrameResult
 }
 
 #[test]
-fn set_delegate_selector_is_that_of_setdelegate_address() {
+fn default_code_selectors_are_one_byte_indices() {
+    // The data of the default code's operations is not ABI-encoded: a one-byte,
+    // zero-based selector, then the operation's fields.
     assert_eq!(
-        &keccak(b"setDelegate(address)").as_bytes()[..4],
-        &SET_DELEGATE_SELECTOR[..]
+        (SET_DELEGATE_SELECTOR, SET_KEY_SELECTOR, VOUCH_SELECTOR),
+        (0x00, 0x01, 0x02)
     );
+    assert_eq!(SET_DELEGATE_DATA_LENGTH, 1 + 20);
+    assert_eq!((SET_KEY_DATA_MIN_LENGTH, SET_KEY_DATA_MAX_LENGTH), (53, 85));
+    assert_eq!(VOUCH_DATA_LENGTH, 1 + 32 + 32);
+    assert_eq!(set_delegate_data(DELEGATE).len(), SET_DELEGATE_DATA_LENGTH);
 }
 
 #[test]
@@ -1067,12 +1074,15 @@ fn a_failed_atomic_batch_undoes_the_set_delegate_write() {
 fn set_delegate_reverts_for_anything_but_the_selector_and_a_non_zero_address() {
     let full = set_delegate_data(DELEGATE);
     let malformed = [
-        ("one byte short", full[..23].to_vec()),
+        (
+            "one byte short",
+            full[..SET_DELEGATE_DATA_LENGTH - 1].to_vec(),
+        ),
         ("one byte long", [full.clone(), vec![0]].concat()),
-        ("the selector alone", SET_DELEGATE_SELECTOR.to_vec()),
+        ("the selector alone", vec![SET_DELEGATE_SELECTOR]),
         (
             "ABI-encoded",
-            [&SET_DELEGATE_SELECTOR[..], &word(DELEGATE)].concat(),
+            [&[SET_DELEGATE_SELECTOR][..], &word(DELEGATE)].concat(),
         ),
         ("the zero address", set_delegate_data(Address::zero())),
     ];
@@ -1216,16 +1226,25 @@ fn set_delegate_pays_for_a_sender_that_does_not_exist_yet() {
 fn other_frames_at_an_account_without_code_call_empty_code() {
     let owner = secret_to_address(&owner_key());
     let mut other_selector = set_delegate_data(DELEGATE);
-    other_selector[3] ^= 1;
+    other_selector[0] = VOUCH_SELECTOR + 1;
+    // The four-byte ABI selector of `setDelegate(address)` starts with 0xca, which
+    // selects no operation.
+    let abi_selector = [
+        &keccak(b"setDelegate(address)").as_bytes()[..4],
+        DELEGATE.as_bytes(),
+    ]
+    .concat();
     let cases = [
         (
-            "another selector",
+            "the first byte past the selectors",
             frame(FrameMode::Sender, 0, other_selector),
         ),
         (
-            "three selector bytes",
-            frame(FrameMode::Sender, 0, SET_DELEGATE_SELECTOR[..3].to_vec()),
+            "a first byte of 0xff",
+            frame(FrameMode::Sender, 0, vec![0xff; SET_DELEGATE_DATA_LENGTH]),
         ),
+        ("an ABI selector", frame(FrameMode::Sender, 0, abi_selector)),
+        ("empty data", frame(FrameMode::Sender, 0, Vec::new())),
         (
             "a default frame",
             Frame {

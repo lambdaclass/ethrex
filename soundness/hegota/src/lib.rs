@@ -30,7 +30,7 @@ use std::sync::Arc;
 
 pub use ethrex_common::types::{
     DEFAULT_ACCOUNT, FRAME_TX_LEANSPHINCS_VERIFIER, FRAME_TX_SECP256K1_VERIFIER, KEY_SLOT,
-    SET_DELEGATE_SELECTOR, SET_KEY_SELECTOR,
+    SET_DELEGATE_SELECTOR, SET_KEY_SELECTOR, VOUCH_SELECTOR,
 };
 
 /// Chain id of every harness transaction.

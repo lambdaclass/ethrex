@@ -213,8 +213,8 @@ diagnostic = "RBK-006"
 
 [[invariant]]
 id = "KEY-001"
-spec = "EIP-8141 §Default code"
-statement = "A target delegated to DEFAULT_ACCOUNT runs the default code natively, and DEFAULT_ACCOUNT is never charged, warmed or recorded."
+spec = "EIP-8141 §Delegation to the default code"
+statement = "A keyed account, 0xef0101 || DEFAULT_ACCOUNT, runs the default code natively, and DEFAULT_ACCOUNT is never charged, warmed or recorded."
 package = "ethrex-soundness-hegota"
 test = "default_account::native_default_dispatch_never_accesses_delegate"
 profiles = ["tco", "portable"]
@@ -243,8 +243,8 @@ diagnostic = "KEY-003"
 
 [[invariant]]
 id = "KEY-004"
-spec = "EIP-8141 §Set-key operation; EIP-7851"
-statement = "Replacing an existing delegation indicator is not charged as code growth."
+spec = "EIP-8141 §Set-key operation, §Set-delegate operation; EIP-7851"
+statement = "Only an account without code pays for the 23 bytes of the indicator it gets; replacing the indicator of a keyed account is not charged as code growth."
 package = "ethrex-soundness-hegota"
 test = "default_account::enabled_indicator_has_no_code_growth_charge"
 profiles = ["tco", "portable"]

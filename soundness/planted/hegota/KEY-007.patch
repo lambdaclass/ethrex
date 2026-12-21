@@ -5,11 +5,10 @@ Expect: KEY-007
 Mutation: The set-delegate operation accepts DEFAULT_ACCOUNT as the delegate.
 
 diff --git a/crates/vm/levm/src/opcode_handlers/frame_tx.rs b/crates/vm/levm/src/opcode_handlers/frame_tx.rs
-index 73ed26c..21cf297 100644
 --- a/crates/vm/levm/src/opcode_handlers/frame_tx.rs
 +++ b/crates/vm/levm/src/opcode_handlers/frame_tx.rs
-@@ -623,7 +623,7 @@ fn execute_default_set_delegate(
-         .get(SET_DELEGATE_SELECTOR.len()..)
+@@ -638,7 +638,7 @@ fn execute_default_set_delegate(
+         .get(1..SET_DELEGATE_DATA_LENGTH)
          .map(Address::from_slice)
          .ok_or(InternalError::Slicing)?;
 -    if delegate.is_zero() || delegate == DEFAULT_ACCOUNT {
