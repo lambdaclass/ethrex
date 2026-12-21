@@ -1164,9 +1164,10 @@ impl Transaction {
 
     /// Returns a reference to the `cached_canonical` cell for non-legacy
     /// transaction types, or `None` for legacy transactions and for a frame
-    /// transaction with a malformed proof claim. Such a transaction's encoding is
-    /// never cached, so no bytes encoded with the malformed claim outlive its
-    /// repair.
+    /// transaction without EIP-8141 tree hashes: one with a malformed proof claim or
+    /// a fee field of 2**128 or more (see [`FrameTransaction::check_hashable`]), as
+    /// [`Transaction::hash`] caches no hash for it. Such a transaction's encoding is
+    /// never cached, so no bytes encoded before its repair outlive it.
     fn cached_canonical_cell(&self) -> Option<&OnceCell<Vec<u8>>> {
         match self {
             Transaction::LegacyTransaction(_) => None,
@@ -1177,7 +1178,7 @@ impl Transaction {
             Transaction::PrivilegedL2Transaction(t) => Some(&t.cached_canonical),
             Transaction::FeeTokenTransaction(t) => Some(&t.cached_canonical),
             Transaction::FrameTransaction(t) => {
-                t.check_claims().is_ok().then_some(&t.cached_canonical)
+                t.check_hashable().is_ok().then_some(&t.cached_canonical)
             }
         }
     }
@@ -8791,6 +8792,64 @@ mod tests {
         assert_eq!(as_tx.hash(&NativeCrypto), keccak(&encoding));
         assert_ne!(as_tx.hash(&NativeCrypto), hash);
         assert_eq!(as_tx.encode_canonical_to_vec(), encoding);
+    }
+
+    /// A fee field of 2**128 or more leaves a frame transaction without tree hashes,
+    /// so nothing it is hashed or encoded with is cached: once the fee is repaired, its
+    /// encoding, transaction hash, payload hash and trie value are those of the repaired
+    /// transaction built afresh.
+    #[test]
+    fn an_oversized_fee_caches_nothing_its_repair_would_contradict() {
+        type FeeField = fn(&mut FrameTransaction) -> &mut U256;
+        let fields: [(&str, FeeField); 2] = [
+            ("max_fee", |tx| &mut tx.max_fee),
+            ("max_priority_fee_per_gas", |tx| {
+                &mut tx.max_priority_fee_per_gas
+            }),
+        ];
+        let trie_value = |tx: &Transaction| {
+            let mut buf = Vec::new();
+            tx.encode_trie_value_into(&mut buf).unwrap();
+            buf
+        };
+        let fresh = Transaction::FrameTransaction(make_test_frame_tx_with_proof());
+        for (name, field) in fields {
+            let mut as_tx = Transaction::FrameTransaction(make_test_frame_tx_with_proof());
+            let Transaction::FrameTransaction(tx) = &mut as_tx else {
+                unreachable!("a frame transaction")
+            };
+            let fee = *field(tx);
+            *field(tx) = U256::from(u128::MAX) + 1;
+            let _ = as_tx.hash(&NativeCrypto);
+            let oversized = as_tx.encode_canonical_to_vec();
+            assert!(as_tx.with_canonical_bytes(|bytes| bytes == oversized.as_slice()));
+            let Transaction::FrameTransaction(tx) = &mut as_tx else {
+                unreachable!("a frame transaction")
+            };
+            assert!(
+                tx.cached_canonical.get().is_none(),
+                "{name}: the encoding of a fee of 2**128 was cached"
+            );
+
+            *field(tx) = fee;
+            assert_ne!(as_tx.encode_canonical_to_vec(), oversized, "{name}");
+            assert_eq!(
+                as_tx.encode_canonical_to_vec(),
+                fresh.encode_canonical_to_vec(),
+                "{name}: wire bytes"
+            );
+            assert_eq!(
+                as_tx.hash(&NativeCrypto),
+                fresh.hash(&NativeCrypto),
+                "{name}: transaction hash"
+            );
+            assert_eq!(
+                as_tx.try_payload_hash(&NativeCrypto),
+                fresh.try_payload_hash(&NativeCrypto),
+                "{name}: payload hash"
+            );
+            assert_eq!(trie_value(&as_tx), trie_value(&fresh), "{name}: trie value");
+        }
     }
 
     #[test]
