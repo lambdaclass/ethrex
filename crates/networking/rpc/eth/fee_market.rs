@@ -43,7 +43,7 @@ const PARALLEL_FILL_MIN_BLOCKS: usize = 16;
 pub struct FeeHistoryRequest {
     pub block_count: u64,
     pub newest_block: BlockIdentifier,
-    pub reward_percentiles: Vec<f32>,
+    pub reward_percentiles: Vec<f64>,
 }
 
 #[derive(Serialize, Default, Clone, Debug)]
@@ -79,7 +79,7 @@ impl RpcHandler for FeeHistoryRequest {
                 "Too large block_count parameter".to_owned(),
             ));
         }
-        let rp: Vec<f32> = serde_json::from_str(params[2].get())?;
+        let rp: Vec<f64> = serde_json::from_str(params[2].get())?;
         // NOTE: This check is offspec
         if rp.len() > MAX_PERCENTILE_ARRAY_LEN {
             return Err(RpcErr::BadParams(format!(
@@ -194,7 +194,7 @@ fn in_place_fee_history(
     cache: &RpcResultCache,
     start_block: BlockNumber,
     end_block: BlockNumber,
-    reward_percentiles: &[f32],
+    reward_percentiles: &[f64],
     gas_ceil: u64,
 ) -> Result<Option<FeeHistoryResponse>, RpcErr> {
     let block_count = end_block - start_block + 1;
@@ -243,7 +243,7 @@ struct FeeHistoryFill {
     cache: Arc<RpcResultCache>,
     start_block: BlockNumber,
     end_block: BlockNumber,
-    reward_percentiles: Vec<f32>,
+    reward_percentiles: Vec<f64>,
     gas_ceil: u64,
 }
 
@@ -410,7 +410,7 @@ fn fee_history_response(
     oldest_block: BlockNumber,
     entries: &[Arc<FeeHistoryBlockEntry>],
     end_header: &BlockHeader,
-    reward_percentiles: &[f32],
+    reward_percentiles: &[f64],
     gas_ceil: u64,
 ) -> Result<FeeHistoryResponse, RpcErr> {
     let blob_schedule = config
@@ -527,7 +527,7 @@ fn sorted_rewards(
 /// `eth_feeHistory` asks, the reward of the first transaction in reward order at which
 /// the gas used so far reaches the percentile of the gas the block's transactions used,
 /// or of the last one. `0` for a block without transactions.
-fn percentiles_of(sorted: &[(U256, u64)], percentiles: &[f32]) -> Vec<U256> {
+fn percentiles_of(sorted: &[(U256, u64)], percentiles: &[f64]) -> Vec<U256> {
     let total_gas_used = sorted
         .iter()
         .fold(0u64, |total, &(_, gas_used)| total.saturating_add(gas_used));
@@ -536,7 +536,7 @@ fn percentiles_of(sorted: &[(U256, u64)], percentiles: &[f32]) -> Vec<U256> {
     percentiles
         .iter()
         .map(|&percentile| {
-            let threshold = (total_gas_used as f64 * f64::from(percentile) / 100.0) as u64;
+            let threshold = (total_gas_used as f64 * percentile / 100.0) as u64;
             while gas_used_so_far < threshold
                 && let Some(&(_, gas_used)) = sorted.get(index + 1)
             {
@@ -558,7 +558,7 @@ struct FeeHistoryScan {
     config: ChainConfig,
     start_block: BlockNumber,
     end_block: BlockNumber,
-    reward_percentiles: Vec<f32>,
+    reward_percentiles: Vec<f64>,
     gas_ceil: u64,
 }
 
@@ -747,7 +747,7 @@ fn calculate_percentiles_for_block(
     block: Block,
     receipts: &[Receipt],
     base_fee_per_blob_gas: U256,
-    percentiles: &[f32],
+    percentiles: &[f64],
 ) -> Vec<U256> {
     let base_fee_per_gas = block.header.base_fee_per_gas.unwrap_or_default();
     let gas_used: Vec<u64> = receipts
@@ -826,7 +826,7 @@ fn calculate_percentiles_for_block(
     percentiles
         .iter()
         .map(|p| {
-            let threshold = (total as f64 * f64::from(*p) / 100.0) as u64;
+            let threshold = (total as f64 * *p / 100.0) as u64;
             let position = prefix
                 .iter()
                 .position(|&used| used >= threshold)
@@ -1055,7 +1055,7 @@ mod tests {
         }
     }
 
-    async fn fee_history(context: &RpcApiContext, reward_percentiles: Vec<f32>) -> Value {
+    async fn fee_history(context: &RpcApiContext, reward_percentiles: Vec<f64>) -> Value {
         FeeHistoryRequest {
             block_count: 5,
             newest_block: BlockIdentifier::Number(5),
@@ -1278,7 +1278,7 @@ mod tests {
         context: &RpcApiContext,
         block_count: u64,
         newest: u64,
-        reward_percentiles: &[f32],
+        reward_percentiles: &[f64],
     ) -> Vec<u8> {
         let storage = &context.storage;
         let (start_block, end_block) = get_range(
@@ -1308,7 +1308,7 @@ mod tests {
         context: &RpcApiContext,
         block_count: u64,
         newest: u64,
-        reward_percentiles: &[f32],
+        reward_percentiles: &[f64],
     ) -> Result<Vec<u8>, RpcErr> {
         let request = FeeHistoryRequest {
             block_count,
@@ -1350,7 +1350,7 @@ mod tests {
         let storage = setup_store().await;
         store_fee_blocks(&storage, 1..=40, 0, &[]).await;
         let context = default_context_with_storage(storage).await;
-        let percentiles: Vec<f32> = vec![0.0, 10.0, 25.5, 50.0, 90.0, 99.9, 100.0];
+        let percentiles: Vec<f64> = vec![0.0, 10.0, 25.5, 50.0, 90.0, 99.9, 100.0];
 
         // Cold, 40 blocks missing at once, without rewards: kept without fees.
         assert_eq!(kept_entries(&context, 1, 40), (0, 0));
@@ -1406,7 +1406,7 @@ mod tests {
             );
         }
         // Too many reward values to answer in place, still answered from the entries.
-        let many: Vec<f32> = (0..100).map(|p| p as f32).collect();
+        let many: Vec<f64> = (0..100).map(f64::from).collect();
         assert!(
             in_place_fee_history(
                 &context.storage,
@@ -1472,6 +1472,88 @@ mod tests {
         assert_eq!(with_rewards["reward"].as_array().unwrap().len(), 3);
         let without_rewards = fee_history(&context, vec![]).await;
         assert_eq!(without_rewards["oldestBlock"], "0x1");
+    }
+
+    /// A reward percentile is kept as the JSON number it was asked as, to double precision:
+    /// in a block of two transactions using 30,000,000 gas each, 50.0000017 asks for the
+    /// reward at 30,000,001 gas, the second transaction's, where single precision rounds it
+    /// to 50 and gives the first's. Computed in place, from the cache or without it.
+    #[tokio::test]
+    async fn reward_percentiles_keep_double_precision_at_a_gas_boundary() {
+        use ethrex_common::types::{BlockBody, EIP1559Transaction};
+        use serde_json::value::RawValue;
+
+        let storage = setup_store().await;
+        let transactions: Vec<Transaction> = [1, 2]
+            .map(|tip| {
+                Transaction::EIP1559Transaction(EIP1559Transaction {
+                    nonce: tip,
+                    max_fee_per_gas: 100,
+                    max_priority_fee_per_gas: tip,
+                    ..Default::default()
+                })
+            })
+            .to_vec();
+        let block = Block::new(
+            BlockHeader {
+                number: 1,
+                timestamp: 12,
+                base_fee_per_gas: Some(10),
+                gas_limit: 60_000_000,
+                gas_used: 60_000_000,
+                ..Default::default()
+            },
+            BlockBody {
+                transactions,
+                ommers: Default::default(),
+                withdrawals: Default::default(),
+            },
+        );
+        let hash = block.hash();
+        storage
+            .add_receipts(
+                hash,
+                receipts_using(&block.body.transactions, &[30_000_000, 30_000_000]),
+            )
+            .await
+            .unwrap();
+        storage.add_block(block).await.unwrap();
+        storage
+            .forkchoice_update(vec![(1, hash)], 1, hash, None, None)
+            .await
+            .unwrap();
+        let context = default_context_with_storage(storage).await;
+
+        let params = |percentiles: &str| {
+            Some(
+                ["\"0x1\"", "\"0x1\"", percentiles]
+                    .map(|param| RawValue::from_string(param.to_string()).unwrap())
+                    .to_vec(),
+            )
+        };
+        for (percentiles, reward) in [("[50.0000017]", "0x2"), ("[50]", "0x1")] {
+            let request = FeeHistoryRequest::parse(&params(percentiles)).unwrap();
+            let expected = serde_json::json!([[reward]]);
+            let uncached: Value = serde_json::from_slice(
+                &uncached(&context, 1, 1, &request.reward_percentiles).await,
+            )
+            .unwrap();
+            assert_eq!(uncached["reward"], expected, "{percentiles} uncached");
+            // Filled into the cache, then answered in place from it.
+            for _ in 0..2 {
+                let RpcOutput::Raw(raw) = request.handle_raw(context.clone()).await.unwrap() else {
+                    panic!("expected a serialized result");
+                };
+                let served: Value = serde_json::from_slice(&raw).unwrap();
+                assert_eq!(served["reward"], expected, "{percentiles} served");
+            }
+        }
+        assert_eq!(
+            FeeHistoryRequest::parse(&params("[50.0000017]"))
+                .unwrap()
+                .reward_percentiles,
+            [50.0000017]
+        );
     }
 
     /// A body the rewards need and the store does not hold SHALL fail the fee history at
