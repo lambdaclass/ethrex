@@ -6826,6 +6826,7 @@ mod mempool {
         fn encode(&self, buf: &mut dyn bytes::BufMut) {
             Encoder::new(buf)
                 .encode_field(&self.timestamp)
+                .encode_field(&self.sender)
                 .encode_field(&*self.inner)
                 .finish();
         }
@@ -9471,14 +9472,12 @@ mod tests {
         let pooled = MempoolTransaction::new(tx.clone(), sender);
         assert_eq!(pooled.payload_hash(), tx.payload_hash(&NativeCrypto));
         assert_ne!(pooled.payload_hash(), tx.hash(&NativeCrypto));
-        // Decoding computes it again from the decoded transaction.
-        let mut buf = Vec::new();
-        Encoder::new(&mut buf)
-            .encode_field(&7u128)
-            .encode_field(&sender)
-            .encode_field(&tx)
-            .finish();
-        let decoded = MempoolTransaction::decode(&buf).unwrap();
+        // Its encoding decodes back to it, its timestamp and sender included, and
+        // decoding computes the payload hash again from the decoded transaction.
+        let decoded = MempoolTransaction::decode(&pooled.encode_to_vec()).unwrap();
+        assert_eq!(decoded, pooled);
+        assert_eq!(decoded.time(), pooled.time());
+        assert_eq!(decoded.sender(), sender);
         assert_eq!(decoded.payload_hash(), pooled.payload_hash());
     }
 
