@@ -55,6 +55,7 @@ use crate::{
     opcode_handlers::{
         arithmetic::{sign_extend, wrapping_mul, wrapping_pow},
         bitwise_comparison::{shift_left, shift_right},
+        environment::return_data_slice_in_bounds,
     },
     utils::{size_offset_to_usize, u256_to_usize, word_to_address},
     vm::{SubstateJournalEntry, TcoSlotCache, VM},
@@ -2531,10 +2532,7 @@ extern "rust-preserve-none" fn op_returndatacopy(
                 && let Ok(src_offset) = u256_to_usize(src_u256)
             {
                 let ret_data = &*addr_of!((*vm).current_call_frame.sub_return_data);
-                if src_offset
-                    .checked_add(len)
-                    .is_some_and(|e| e <= ret_data.len())
-                {
+                if return_data_slice_in_bounds(src_offset, len, ret_data.len()) {
                     if len == 0 {
                         let new_gas = gas_rem - 3;
                         if new_gas >= 0 {
