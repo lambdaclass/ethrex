@@ -2,12 +2,13 @@
 
 use bytes::Bytes;
 use ethrex_common::{
-    Address,
+    Address, U256,
     types::{
         FRAME_TX_FLOOR_GAS_PER_BYTE, FRAME_TX_INTRINSIC_COST, Frame, FrameMode, FrameTransaction,
         PROOF_FLOOR_GAS_PER_BYTE,
     },
 };
+use ethrex_rlp::encode::RLPEncode;
 use ethrex_soundness_hegota::*;
 
 const SENDER: Address = Address::repeat_byte(0xF1);
@@ -187,5 +188,70 @@ fn calldata_floor_discounts_only_protocol_verifier_proofs() {
         (report.gas_used, report.gas_spent),
         (floor(&tx), floor(&tx)),
         "FLR-001 a secp256k1 transaction is not charged its floor"
+    );
+}
+
+#[test]
+fn the_floor_counts_a_frames_fields_at_70_bytes_whatever_their_encoding() {
+    // A frame's fields other than its data count at the 70 bytes of their types,
+    // whatever their values and however they encode: frames without data floor at
+    // 70 bytes with a zero value and limits and with full-width ones, at a target
+    // and at another.
+    let narrow = sender_frame(SENDER, Bytes::new());
+    let frames = [
+        Frame {
+            value: U256::zero(),
+            gas_limit: 0,
+            state_gas_limit: 0,
+            ..narrow.clone()
+        },
+        Frame {
+            value: U256::MAX,
+            gas_limit: u64::MAX,
+            state_gas_limit: u64::MAX,
+            ..narrow.clone()
+        },
+        Frame {
+            target: Address::repeat_byte(0xD0),
+            ..narrow.clone()
+        },
+        verify(SENDER, 3),
+    ];
+    let lengths: Vec<usize> = frames
+        .iter()
+        .map(|frame| frame.encode_to_vec().len())
+        .collect();
+    assert!(
+        lengths.iter().any(|length| *length != lengths[0]),
+        "FLR-002 the frames encode alike: {lengths:?}"
+    );
+    for frame in &frames {
+        assert_eq!(
+            frame.floor_gas(),
+            64 * FIELD_BYTES,
+            "FLR-002 a frame without data encoded in {} bytes is not floored at its 70 field bytes",
+            frame.encode_to_vec().len()
+        );
+    }
+    // Each data byte adds one floor byte, whatever its value and however the data's
+    // length encodes.
+    for length in [1usize, 55, 56, 1_024] {
+        for byte in [0x00u8, 0x7f, 0x80] {
+            let frame = Frame {
+                data: Bytes::from(vec![byte; length]),
+                ..narrow.clone()
+            };
+            assert_eq!(
+                frame.floor_gas(),
+                64 * (FIELD_BYTES + length as u64),
+                "FLR-002 {length} data bytes of {byte:#04x}"
+            );
+        }
+    }
+    let tx = frame_tx(SENDER, frames.to_vec());
+    assert_eq!(
+        tx.calldata_floor_total(),
+        FRAME_TX_INTRINSIC_COST + 4 * 64 * FIELD_BYTES,
+        "FLR-002 calldata_floor_gas of four frames without data"
     );
 }

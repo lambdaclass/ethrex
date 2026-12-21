@@ -1,0 +1,20 @@
+Invariant: FLR-002
+Test: floor::the_floor_counts_a_frames_fields_at_70_bytes_whatever_their_encoding
+Profiles: tco
+Expect: FLR-002
+Mutation: The calldata floor counts a frame's encoded length in place of its 70 field bytes and its data.
+
+diff --git a/crates/common/types/transaction.rs b/crates/common/types/transaction.rs
+--- a/crates/common/types/transaction.rs
++++ b/crates/common/types/transaction.rs
+@@ -3701,8 +3701,8 @@
+         let proof_len = u64::try_from(self.protocol_proof_len())
+             .unwrap_or(u64::MAX)
+             .min(data_len);
+-        FRAME_FLOOR_FIELD_BYTES
+-            .saturating_add(data_len.saturating_sub(proof_len))
++        (self.length() as u64)
++            .saturating_sub(proof_len)
+             .saturating_mul(FRAME_TX_FLOOR_GAS_PER_BYTE)
+             .saturating_add(proof_len.saturating_mul(PROOF_FLOOR_GAS_PER_BYTE))
+     }

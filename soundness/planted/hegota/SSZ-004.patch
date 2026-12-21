@@ -1,0 +1,25 @@
+Invariant: SSZ-004
+Test: ssz::the_receipt_trie_holds_a_frame_receipt_by_its_ssz_root
+Profiles: tco
+Expect: SSZ-004
+Mutation: The receipt trie holds a frame transaction's receipt by its typed encoding instead of its SSZ root.
+
+diff --git a/crates/common/types/receipt.rs b/crates/common/types/receipt.rs
+--- a/crates/common/types/receipt.rs
++++ b/crates/common/types/receipt.rs
+@@ -367,14 +367,7 @@
+         bloom: Bloom,
+         buf: &mut Vec<u8>,
+     ) -> Result<(), FrameHashError> {
+-        if self.tx_type == TxType::Frame {
+-            let root = self.frame_receipt_root()?;
+-            buf.reserve(1 + root.len());
+-            buf.push(TxType::Frame as u8);
+-            buf.extend_from_slice(&root);
+-        } else {
+-            self.encode_inner_with_precomputed_bloom_into(bloom, buf);
+-        }
++        self.encode_inner_with_precomputed_bloom_into(bloom, buf);
+         Ok(())
+     }
+ 

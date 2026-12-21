@@ -134,6 +134,16 @@ mutation = "planted/hegota/FLR-001.patch"
 diagnostic = "FLR-001"
 
 [[invariant]]
+id = "FLR-002"
+spec = "EIP-8141 §Gas accounting, frame_floor_gas"
+statement = "frame_floor_gas counts a frame's fields other than data at the 70 bytes of their types in a BasicFrame, whatever their values and however they encode: a frame without data floors at 70 bytes with zero and with full-width value and limits, and each data byte adds one."
+package = "ethrex-soundness-hegota"
+test = "floor::the_floor_counts_a_frames_fields_at_70_bytes_whatever_their_encoding"
+profiles = ["tco", "portable"]
+mutation = "planted/hegota/FLR-002.patch"
+diagnostic = "FLR-002"
+
+[[invariant]]
 id = "GAS-001"
 spec = "EIP-8141 §Constraints; EIP-8037"
 statement = "max_gas, the intrinsic cost plus the execution budgets or the calldata floor if higher, plus the state budgets, is at most TX_MAX_TOTAL_GAS_LIMIT (2^32 - 1): a transaction at the cap executes, and one gas above it, a state budget of 2^64 - 1 and state budgets summing past 2^64 fail the static constraints and are rejected for the gas cap."
@@ -856,3 +866,53 @@ test = "dispatch::a_report_is_never_produced_for_an_unpaid_transaction"
 profiles = ["tco", "portable"]
 mutation = "planted/hegota/SM-002.patch"
 diagnostic = "SM-002"
+
+[[invariant]]
+id = "SSZ-001"
+spec = "EIP-8141 §Merkleization; EIP-7916; EIP-8526"
+statement = "hash_tree_root(ssz_transaction(tx)) is the root of the fixed Container Transaction, hash_nodes(payload_root, proofs_root), the proofs a ProgressiveList of ProgressiveByteList in frame order: every root of the 18 EIP-8141 and EIP-8250 vectors matches."
+package = "ethrex-soundness-hegota"
+test = "ssz::the_transaction_root_is_the_fixed_container_of_the_payload_and_the_proofs"
+profiles = ["tco", "portable"]
+mutation = "planted/hegota/SSZ-001.patch"
+diagnostic = "SSZ-001"
+
+[[invariant]]
+id = "SSZ-002"
+spec = "EIP-8141 §Networking"
+statement = "The payload hash, by which peers track a frame transaction, is the first 32 bytes of hash_tree_root(ssz_transaction(tx)), never a hash of its encoding: a same-length proof replacement keeps the transaction hash and changes the payload hash with the root."
+package = "ethrex-soundness-hegota"
+test = "ssz::the_payload_hash_is_the_first_32_bytes_of_the_transaction_root"
+profiles = ["tco", "portable"]
+mutation = "planted/hegota/SSZ-002.patch"
+diagnostic = "SSZ-002"
+
+[[invariant]]
+id = "SSZ-003"
+spec = "EIP-8141 §Merkleization; EIP-2718"
+statement = "The transaction trie holds FRAME_TX_TYPE || hash_tree_root(ssz_transaction(tx)), 41 bytes, for a frame transaction and the typed encoding for any other: a mixed block's transactions root from compute_transactions_root and from the payload leaf hasher is the reference trie's, a header holding the root of the typed encodings fails validation, and a frame transaction without tree hashes leaves the body without a root."
+package = "ethrex-soundness-hegota"
+test = "ssz::the_transaction_trie_holds_a_frame_transaction_by_its_ssz_root"
+profiles = ["tco", "portable"]
+mutation = "planted/hegota/SSZ-003.patch"
+diagnostic = "SSZ-003"
+
+[[invariant]]
+id = "SSZ-004"
+spec = "EIP-8141 §Merkleization, ssz_receipt"
+statement = "The receipt trie holds FRAME_TX_TYPE || hash_tree_root(ssz_receipt(...)), 41 bytes, for a frame transaction's receipt and the typed encoding for any other: the receipt vector's root matches, a mixed block's receipts root and logs bloom from every builder are the reference trie's, a header holding the root of the typed encodings fails validation, and a log of five topics leaves the receipts without a root."
+package = "ethrex-soundness-hegota"
+test = "ssz::the_receipt_trie_holds_a_frame_receipt_by_its_ssz_root"
+profiles = ["tco", "portable"]
+mutation = "planted/hegota/SSZ-004.patch"
+diagnostic = "SSZ-004"
+
+[[invariant]]
+id = "SSZ-005"
+spec = "EIP-8141 §Constraints, frame target"
+statement = "A frame's target decodes only as a 20-byte string: the empty string and any other length fail to decode, alone and inside a transaction, and a frame approving execution must name the sender."
+package = "ethrex-soundness-hegota"
+test = "ssz::a_frame_target_decodes_only_as_twenty_bytes"
+profiles = ["tco", "portable"]
+mutation = "planted/hegota/SSZ-005.patch"
+diagnostic = "SSZ-005"

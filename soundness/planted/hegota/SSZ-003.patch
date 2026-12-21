@@ -1,0 +1,21 @@
+Invariant: SSZ-003
+Test: ssz::the_transaction_trie_holds_a_frame_transaction_by_its_ssz_root
+Profiles: tco
+Expect: SSZ-003
+Mutation: The transaction trie holds a frame transaction by its typed encoding instead of its SSZ root.
+
+diff --git a/crates/common/types/transaction.rs b/crates/common/types/transaction.rs
+--- a/crates/common/types/transaction.rs
++++ b/crates/common/types/transaction.rs
+@@ -2851,10 +2851,7 @@
+     /// nothing, for a frame transaction without EIP-8141 hashes, which has no trie
+     /// value.
+     pub fn encode_trie_value_into(&self, buf: &mut Vec<u8>) -> Result<(), FrameHashError> {
+-        match self {
+-            Transaction::FrameTransaction(tx) => buf.extend_from_slice(&tx.trie_value()?),
+-            _ => self.encode_canonical(buf),
+-        }
++        self.encode_canonical(buf);
+         Ok(())
+     }
+ 

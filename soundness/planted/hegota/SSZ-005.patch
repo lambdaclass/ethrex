@@ -1,0 +1,22 @@
+Invariant: SSZ-005
+Test: ssz::a_frame_target_decodes_only_as_twenty_bytes
+Profiles: tco
+Expect: SSZ-005
+Mutation: A frame whose target is the empty string decodes, with the zero address as its target.
+
+diff --git a/crates/common/types/transaction.rs b/crates/common/types/transaction.rs
+--- a/crates/common/types/transaction.rs
++++ b/crates/common/types/transaction.rs
+@@ -3745,7 +3745,11 @@
+             .map_err(|_| RLPDecodeError::Custom(format!("Frame flags too large: {flags_u64}")))?;
+         // The target is a 20-byte string: an empty one, which names no target, does
+         // not decode.
+-        let (target, decoder): (Address, _) = decoder.decode_field("target")?;
++        let (target, decoder): (TxKind, _) = decoder.decode_field("target")?;
++        let target = match target {
++            TxKind::Call(address) => address,
++            TxKind::Create => Address::zero(),
++        };
+         let ((gas_limit, state_gas_limit), decoder): ((u64, u64), _) =
+             decoder.decode_field("limits")?;
+         let (value, decoder): (U256, _) = decoder.decode_field("value")?;

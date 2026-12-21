@@ -42,6 +42,7 @@ secp256k1.workspace = true
 tokio = { workspace = true, optional = true }
 
 [dev-dependencies]
+ethrex-trie.workspace = true
 ethrex-vm = { path = "../../crates/vm", default-features = false }
 serde_json.workspace = true
 

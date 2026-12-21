@@ -1,0 +1,26 @@
+Invariant: SSZ-002
+Test: ssz::the_payload_hash_is_the_first_32_bytes_of_the_transaction_root
+Profiles: tco
+Expect: SSZ-002
+Mutation: The payload hash is the Keccak-256 hash of the typed encoding instead of the first 32 bytes of the transaction root.
+
+diff --git a/crates/common/types/transaction.rs b/crates/common/types/transaction.rs
+--- a/crates/common/types/transaction.rs
++++ b/crates/common/types/transaction.rs
+@@ -4307,12 +4307,10 @@
+     /// frame transaction by this hash. It is computed from the transaction itself,
+     /// never from a pooled wrapper or blob sidecar.
+     pub fn try_payload_hash(&self) -> Result<H256, FrameHashError> {
+-        let root = self.tx_ssz_root()?;
+-        let mut hash = [0u8; 32];
+-        for (dst, src) in hash.iter_mut().zip(root.iter()) {
+-            *dst = *src;
+-        }
+-        Ok(H256(hash))
++        self.check_hashable()?;
++        let mut typed = vec![TxType::Frame as u8];
++        self.encode(&mut typed);
++        Ok(H256(NativeCrypto.keccak256(&typed)))
+     }
+ 
+     /// The hash peers track the transaction by: its payload hash (see

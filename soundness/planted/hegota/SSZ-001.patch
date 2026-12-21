@@ -1,0 +1,18 @@
+Invariant: SSZ-001
+Test: ssz::the_transaction_root_is_the_fixed_container_of_the_payload_and_the_proofs
+Profiles: tco
+Expect: SSZ-001
+Mutation: The transaction root merkleizes the payload and the proofs as a progressive container instead of a fixed one.
+
+diff --git a/crates/common/types/frame_ssz.rs b/crates/common/types/frame_ssz.rs
+--- a/crates/common/types/frame_ssz.rs
++++ b/crates/common/types/frame_ssz.rs
+@@ -365,7 +365,7 @@
+ /// `hash_tree_root(ssz_transaction(tx))`: the root of the fixed `Transaction`
+ /// container of the payload and the proofs. It commits to every proof byte.
+ pub fn frame_tx_root(tx: &FrameTransaction) -> Result<SszRoot, FrameHashError> {
+-    Ok(container_root(&[
++    Ok(progressive_container_root(&[
+         frame_tx_payload_root(tx)?,
+         frame_tx_proofs_root(tx)?,
+     ]))
