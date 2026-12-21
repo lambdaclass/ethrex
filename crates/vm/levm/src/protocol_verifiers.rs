@@ -200,16 +200,10 @@ mod tests {
     };
     use ethrex_crypto::NativeCrypto;
 
-    /// Known-answer claims and signatures for the two protocol verifiers, taken from
-    /// the mixed signature vector proposed in EIPs#12932 (`mixed-signatures`): a
-    /// transaction with a secp256k1 proof frame and a leanSPHINCS proof frame, both
-    /// with a zero message, and the claims they prove, each message resolved to the
-    /// signature hash its proof signs. That hash follows the signature hash rule the
-    /// proofs were made under, which elided a proof to `[claim, len(proof)]`, so it is
-    /// not this transaction's signature hash today and the transaction's own claims
-    /// do not hold. The verifiers are checked on the given claims and the proofs
-    /// alone: a verifier checks a claim against its proof, whatever rule gave the
-    /// claim its message.
+    /// The EIP-8141 mixed signature vector (`assets/eip-8141/mixed-signatures.json`
+    /// of the EIP): a transaction with a secp256k1 proof frame and a leanSPHINCS proof
+    /// frame, both with a zero message, and the claims they prove, each message
+    /// resolved to the transaction's signature hash of its length.
     const MIXED_SIGNATURES: &str =
         include_str!("../../../common/types/testdata/eip8141_mixed_signatures.json");
 
@@ -250,15 +244,18 @@ mod tests {
         }
     }
 
-    /// The input the verifier of proof frame `index` receives: its resolved claim,
-    /// then its proof.
+    /// The input the verifier of proof frame `index` receives: its claim resolved
+    /// against the transaction's own 40-byte signature hash, which must be the
+    /// vector's resolved claim, then its proof.
     fn verifier_input(tx: &FrameTransaction, index: usize) -> Vec<u8> {
-        let claim = vector_field("resolvedClaims").remove(index);
         let parts = tx.frames.get(index).unwrap().proof_parts().unwrap();
-        // The claim's lengths and key are the frame's; only its message is resolved.
-        assert_eq!(claim.get(..2), parts.claim.get(..2));
-        assert!(claim.get(2..).unwrap().starts_with(parts.key));
-        [claim.as_slice(), parts.proof].concat()
+        let claim = parts.resolve(&tx.compute_sig_hash_40().unwrap());
+        assert_eq!(
+            claim.to_vec(),
+            vector_field("resolvedClaims").remove(index),
+            "proof frame {index}: resolved claim"
+        );
+        [claim.as_ref(), parts.proof].concat()
     }
 
     #[test]

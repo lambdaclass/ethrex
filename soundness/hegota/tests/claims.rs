@@ -674,3 +674,61 @@ fn round_trip_keeps_every_claim_byte() {
         "CLM-009 the frame mode"
     );
 }
+
+/// The EIP's mixed signature vector (`assets/eip-8141/mixed-signatures.json`).
+const MIXED_SIGNATURES: &str =
+    include_str!("../../../crates/common/types/testdata/eip8141_mixed_signatures.json");
+
+#[test]
+fn the_mixed_signature_vector_executes_both_protocol_verifiers() {
+    let vector: serde_json::Value = serde_json::from_str(MIXED_SIGNATURES).expect("vector");
+    let tx = decode_vector(&vector);
+    // Its sender is a keyed account whose key is the leanSPHINCS public key the
+    // second proof frame claims, so its VERIFY frame runs the default code and
+    // approves on that claim; the secp256k1 claim is of another signer.
+    let lean = tx.frames[1].proof_parts().expect("leanSPHINCS claim");
+    assert_eq!((lean.key.len(), lean.msg.len()), (40, 40));
+    let words = ethrex_common::types::key_storage_words(FRAME_TX_LEANSPHINCS_VERIFIER, lean.key)
+        .expect("a 40-byte key");
+    assert_eq!(words.len(), 2, "a 40-byte key takes two words");
+    let mut sender = Seed::with_code(ecdsa_disabled_indicator(DEFAULT_ACCOUNT)).nonce(tx.nonce);
+    for (index, word) in (0u64..).zip(&words) {
+        sender = sender.slot(key_slot(index), U256::from_big_endian(word.as_bytes()));
+    }
+    let mut db = state(&[(tx.sender, sender)]);
+    let report = run(&mut db, &tx).expect("CLM-012 the vector is a valid transaction");
+    // Each proof frame is charged its whole budget, the warm verifier access plus
+    // its verifier's cost.
+    assert_eq!(
+        receipt(&report, 0),
+        (1, WARM + 3_000, 0),
+        "CLM-012 secp256k1"
+    );
+    assert_eq!(
+        receipt(&report, 1),
+        (1, WARM + LEANSPHINCS_VERIFIER_GAS, 0),
+        "CLM-012 leanSPHINCS"
+    );
+    // The default code reads the two key words of the warm sender.
+    assert_eq!(receipt(&report, 2), (1, WARM + 2 * COLD_SLOT, 0));
+    assert_eq!(receipt(&report, 3).0, 1);
+    assert_eq!(report.payer_address, Some(tx.sender));
+    assert_eq!(nonce(&db, tx.sender), tx.nonce + 1);
+
+    // With one bit of the leanSPHINCS signature flipped the claim fails, and with
+    // it the transaction.
+    let mut tampered = tx.clone();
+    let mut data = tampered.frames[1].data.to_vec();
+    let last = data.len() - 1;
+    data[last] ^= 1;
+    tampered.frames[1].data = Bytes::from(data);
+    let mut sender = Seed::with_code(ecdsa_disabled_indicator(DEFAULT_ACCOUNT)).nonce(tx.nonce);
+    for (index, word) in (0u64..).zip(&words) {
+        sender = sender.slot(key_slot(index), U256::from_big_endian(word.as_bytes()));
+    }
+    let mut db = state(&[(tx.sender, sender)]);
+    assert!(
+        is_invalid(&run(&mut db, &tampered)),
+        "CLM-012 a tampered leanSPHINCS proof held"
+    );
+}

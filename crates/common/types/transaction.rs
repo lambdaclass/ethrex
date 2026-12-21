@@ -9258,6 +9258,73 @@ mod tests {
         }
     }
 
+    /// The EIP-8141 mixed signature vector (`assets/eip-8141/mixed-signatures.json` of
+    /// the EIP): a valid transaction whose secp256k1 and leanSPHINCS proof frames sign
+    /// its 32-byte and 40-byte signature hashes.
+    const MIXED_SIGNATURES_VECTOR: &str = include_str!("testdata/eip8141_mixed_signatures.json");
+
+    #[test]
+    fn eip8141_mixed_signatures_vector() {
+        let vector: serde_json::Value = serde_json::from_str(MIXED_SIGNATURES_VECTOR).unwrap();
+        assert_eq!(vector["name"], "mixed-signatures");
+        let raw = vector_bytes(&vector, "rawTransaction");
+        let tx = decode_vector(&vector);
+        let as_tx = Transaction::FrameTransaction(tx.clone());
+        assert_eq!(as_tx.encode_canonical_to_vec(), raw);
+        assert_eq!(tx.validate_static_constraints(), Ok(()));
+        assert_eq!(
+            tx.signing_preimage().unwrap(),
+            vector_bytes(&vector, "signingPreimage")
+        );
+        let wide = tx.compute_sig_hash_40().unwrap();
+        assert_eq!(
+            wide.as_bytes().to_vec(),
+            vector_bytes(&vector, "wideSigHash")
+        );
+        let sig_hash = tx.compute_sig_hash().unwrap();
+        assert_eq!(
+            sig_hash.as_bytes().to_vec(),
+            vector_bytes(&vector, "sigHash")
+        );
+        let tx_hash = tx.compute_tx_hash().unwrap();
+        assert_eq!(tx_hash.as_bytes().to_vec(), vector_bytes(&vector, "txHash"));
+        assert_eq!(tx_hash, sig_hash);
+        assert_eq!(as_tx.hash(&NativeCrypto), tx_hash);
+        assert_eq!(
+            tx.payload_hash(&NativeCrypto).as_bytes().to_vec(),
+            vector_bytes(&vector, "payloadHash")
+        );
+        assert_eq!(tx.payload_hash(&NativeCrypto), keccak(&raw));
+
+        // The secp256k1 proof frame claims its signer over the 32-byte signature hash
+        // and the leanSPHINCS one its 40-byte public key over the 40-byte one; each
+        // zero `msg` resolves to the signature hash of its length.
+        let proof_frames: Vec<&Frame> = tx.frames.iter().filter(|f| f.is_proof()).collect();
+        assert_eq!(
+            proof_frames
+                .iter()
+                .map(|frame| frame.target)
+                .collect::<Vec<_>>(),
+            [
+                Some(FRAME_TX_SECP256K1_VERIFIER),
+                Some(FRAME_TX_LEANSPHINCS_VERIFIER)
+            ]
+        );
+        let expected: Vec<Vec<u8>> = vector["resolvedClaims"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|claim| hex::decode(claim.as_str().unwrap().trim_start_matches("0x")).unwrap())
+            .collect();
+        let resolved: Vec<Vec<u8>> = proof_frames
+            .iter()
+            .map(|frame| frame.proof_parts().unwrap().resolve(&wide).to_vec())
+            .collect();
+        assert_eq!(resolved, expected);
+        assert!(resolved[0].ends_with(sig_hash.as_bytes()));
+        assert!(resolved[1].ends_with(wide.as_bytes()));
+    }
+
     #[test]
     fn a_stripped_proof_hashes_as_the_complete_transaction() {
         let vectors: Vec<serde_json::Value> =
