@@ -536,13 +536,20 @@ pub fn resolve_artifact_url(manifest_url: &str, object_key: &str) -> Result<Stri
     // If manifest_url ends with `/<network>/v1/manifest.json` and key starts with `<network>/v1/`,
     // join against the bucket root.
     if let Some(base_prefix) = manifest_url.strip_suffix("/manifest.json") {
-        // Find longest overlap suffix of `base_prefix` matching a prefix of `trimmed_key`.
+        // If `trimmed_key` is already bucket-root-relative (starts with the full manifest
+        // prefix such as `mainnet/v2/...` OR shares the leading network root segment such as
+        // `mainnet/v1/...` referenced from `mainnet/v2/manifest.json`), join against the origin.
         if let Some(scheme_idx) = base_prefix.find("://") {
             let after_scheme = &base_prefix[scheme_idx + 3..];
             if let Some(path_rel_idx) = after_scheme.find('/') {
                 let origin = &base_prefix[..scheme_idx + 3 + path_rel_idx];
                 let url_path = after_scheme[path_rel_idx + 1..].trim_matches('/');
-                if !url_path.is_empty() && trimmed_key.starts_with(url_path) {
+                let root_segment = url_path.split('/').next().unwrap_or("");
+                if !url_path.is_empty()
+                    && (trimmed_key.starts_with(url_path)
+                        || (!root_segment.is_empty()
+                            && trimmed_key.starts_with(&format!("{root_segment}/"))))
+                {
                     return Ok(format!("{origin}/{trimmed_key}"));
                 }
             }
@@ -2010,6 +2017,25 @@ mod tests {
         assert_eq!(
             url,
             "http://127.0.0.1:9002/mainnet/v1/archive-segments/seg.tar.zst"
+        );
+        // Cross-version bucket-root-relative key: v2 manifest referencing shared v1 state objects.
+        let v1_from_v2 = resolve_artifact_url(
+            "https://snapshots.ethrex.xyz/mainnet/v2/manifest.json",
+            "mainnet/v1/archive-segments/seg.tar.zst",
+        )
+        .expect("v1 from v2 url");
+        assert_eq!(
+            v1_from_v2,
+            "https://snapshots.ethrex.xyz/mainnet/v1/archive-segments/seg.tar.zst"
+        );
+        let v2_from_v2 = resolve_artifact_url(
+            "https://snapshots.ethrex.xyz/mainnet/v2/manifest.json",
+            "mainnet/v2/history/objects/abc.bodies",
+        )
+        .expect("v2 from v2 url");
+        assert_eq!(
+            v2_from_v2,
+            "https://snapshots.ethrex.xyz/mainnet/v2/history/objects/abc.bodies"
         );
     }
 
