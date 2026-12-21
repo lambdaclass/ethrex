@@ -173,6 +173,16 @@ fn plain(chain_id: u64, sender: Address) -> Transaction {
 /// Builds on `parent`, from a pool of its own, a block whose only transaction is
 /// `tx`, and imports it. The transactions under test stay in the other pool.
 async fn block_with(store: &Store, parent: &BlockHeader, tx: Transaction) -> Block {
+    block_with_gas_ceil(store, parent, tx, DEFAULT_BUILDER_GAS_CEIL).await
+}
+
+/// [`block_with`], with its builder aiming its gas limit at `gas_ceil`.
+async fn block_with_gas_ceil(
+    store: &Store,
+    parent: &BlockHeader,
+    tx: Transaction,
+    gas_ceil: u64,
+) -> Block {
     let builder = Blockchain::new(store.clone(), BlockchainOptions::default());
     builder
         .add_transaction_to_pool(tx)
@@ -188,7 +198,7 @@ async fn block_with(store: &Store, parent: &BlockHeader, tx: Transaction) -> Blo
         slot_number: Some(parent.number + 1),
         version: 1,
         elasticity_multiplier: ELASTICITY_MULTIPLIER,
-        gas_ceil: DEFAULT_BUILDER_GAS_CEIL,
+        gas_ceil,
     };
     let payload = create_payload(&args, store, Bytes::new()).unwrap();
     let built = builder.build_payload(payload).unwrap();
@@ -213,6 +223,16 @@ async fn block_calling(
     to: Address,
     data: Bytes,
 ) -> Block {
+    block_with(
+        store,
+        parent,
+        admin_call(chain_id, admin_nonce, to, data).await,
+    )
+    .await
+}
+
+/// The admin's call of `to` with `data`, signed.
+async fn admin_call(chain_id: u64, admin_nonce: u64, to: Address, data: Bytes) -> Transaction {
     let signer: Signer = LocalSigner::new(SecretKey::from_slice(&ADMIN_KEY).unwrap()).into();
     let mut tx = Transaction::EIP1559Transaction(EIP1559Transaction {
         chain_id,
@@ -225,7 +245,7 @@ async fn block_calling(
         ..Default::default()
     });
     tx.sign_inplace(&signer).await.unwrap();
-    block_with(store, parent, tx).await
+    tx
 }
 
 fn pending(pool: &Blockchain, hash: H256) -> bool {
@@ -325,6 +345,60 @@ async fn revalidation_evicts_a_sender_whose_read_storage_balance_or_nonce_moved(
         "a sender whose nonce moved stayed pending"
     );
     assert_eq!(pool.mempool.status().unwrap(), 0);
+}
+
+/// [`plain`], with a body frame declaring `state_gas` of state gas.
+fn reserving_state_gas(chain_id: u64, sender: Address, state_gas: u64) -> Transaction {
+    let body = Frame {
+        mode: u8::from(FrameMode::Default),
+        flags: 0,
+        target: Some(Address::repeat_byte(0xEE)),
+        gas_limit: 21_000,
+        state_gas_limit: state_gas,
+        value: U256::zero(),
+        data: Bytes::new(),
+    };
+    self_paying(
+        chain_id,
+        sender,
+        vec![verify_frame(sender), body],
+        10 * GWEI,
+    )
+}
+
+#[tokio::test]
+async fn revalidation_evicts_a_transaction_whose_budget_no_longer_fits_the_heads_gas_limit() {
+    let (store, chain_id) = setup_store().await;
+    let pool = Blockchain::new(store.clone(), BlockchainOptions::default());
+    let genesis = store.get_block_header(0).unwrap().unwrap();
+    let (over, under) = (genesis.gas_limit - 20_000, genesis.gas_limit - 30_000);
+    let evicted = pool
+        .add_transaction_to_pool(reserving_state_gas(chain_id, PLAIN_WALLET, over))
+        .await
+        .expect("a state budget within the genesis gas limit");
+    let kept = pool
+        .add_transaction_to_pool(reserving_state_gas(chain_id, SLOT_WALLET, under))
+        .await
+        .expect("a state budget within the genesis gas limit");
+
+    // A builder aiming below the parent's gas limit lowers it by the most a block
+    // may, to between the two budgets.
+    let unrelated = admin_call(chain_id, 0, Address::repeat_byte(0xEE), Bytes::new()).await;
+    let block = block_with_gas_ceil(&store, &genesis, unrelated, 0).await;
+    assert!(
+        under <= block.header.gas_limit && block.header.gas_limit < over,
+        "the head's gas limit {} is not between the budgets",
+        block.header.gas_limit
+    );
+    pool.revalidate_frame_txs_after_block(&block).unwrap();
+    assert!(
+        !pending(&pool, evicted),
+        "a state budget past the head's gas limit stayed pending"
+    );
+    assert!(
+        pending(&pool, kept),
+        "a state budget within the head's gas limit was evicted"
+    );
 }
 
 #[tokio::test]

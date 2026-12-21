@@ -11809,7 +11809,8 @@ impl Blockchain {
     /// `remove_block_transactions_from_pool`, so this only revisits txs that are
     /// still pending. A tx whose expiry deadline is behind the new head is dropped;
     /// every other one is checked again against the head: its structure, its
-    /// nonce against the sender's, the sender's balance against its `max_fee`, and
+    /// execution and state budgets against the head's gas limit, its nonce
+    /// against the sender's, the sender's balance against its `max_fee`, and
     /// the simulation of its validation prefix, which reads the sender's code and
     /// storage, its key included, the delegate's code and the expiry verifier's
     /// code. Re-simulating every pending tx is a superset of those whose
@@ -11944,6 +11945,16 @@ impl Blockchain {
                 }
                 continue;
             };
+
+            // A tx whose execution or state budget no longer fits an empty block at
+            // the new head's gas limit is evicted, as admission at this head would
+            // reject it.
+            if ethrex_vm::check_2d_gas_allowance(&tx, 0, 0, block.header.gas_limit).is_err() {
+                if !remove_if_current(&hash, payload_hash)? {
+                    return Ok(());
+                }
+                continue;
+            }
 
             // Without a head-state view we cannot re-check the state; keep the tx
             // (don't under-reject on a transient state-read failure). The expiry
