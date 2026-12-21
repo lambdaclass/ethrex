@@ -167,14 +167,28 @@ pub fn attempt_approval(vm: &mut VM<'_>, scope: u8) -> Result<bool, VMError> {
 
 /// APPROVE (0xAA) -- Frame transaction approval opcode.
 ///
-/// Pops `[offset, length, scope]`. Charges the memory expansion of the return-data
-/// region, as RETURN does, then reverts unless the executing account is the
-/// frame's resolved target and the approval of `scope` is granted. On success it
-/// exits the call frame with `memory[offset..offset+length]` as its output.
+/// Halts outside a frame transaction, and in a static context unless the frame is
+/// a `VERIFY` frame: it writes the sender's nonce and the payer's balance, which
+/// only a `VERIFY` frame may do while static. Then pops `[offset, length, scope]`,
+/// charges the memory expansion of the return-data region, as RETURN does, and
+/// reverts unless the executing account is the frame's resolved target and the
+/// approval of `scope` is granted. On success it exits the call frame with
+/// `memory[offset..offset+length]` as its output.
 pub struct OpApproveHandler;
 impl OpcodeHandler for OpApproveHandler {
     #[inline(always)]
     fn eval(vm: &mut VM<'_>) -> Result<OpcodeResult, VMError> {
+        let ctx = frame_context(vm)?;
+        let frame = ctx
+            .tx
+            .frames
+            .get(ctx.current_frame_index)
+            .ok_or(ExceptionalHalt::InvalidOpcode)?;
+        let resolved_target = frame.target.unwrap_or(ctx.tx.sender);
+        if vm.current_call_frame.is_static && frame.execution_mode() != FrameMode::Verify {
+            return Err(ExceptionalHalt::OpcodeNotAllowedInStaticContext.into());
+        }
+
         let [offset, length, scope] = *vm.current_call_frame.stack.pop()?;
         let (length, offset) = size_offset_to_usize(length, offset)?;
 
@@ -184,13 +198,6 @@ impl OpcodeHandler for OpApproveHandler {
                 vm.current_call_frame.memory.len(),
             )?)?;
 
-        let ctx = frame_context(vm)?;
-        let frame = ctx
-            .tx
-            .frames
-            .get(ctx.current_frame_index)
-            .ok_or(ExceptionalHalt::InvalidOpcode)?;
-        let resolved_target = frame.target.unwrap_or(ctx.tx.sender);
         if vm.current_call_frame.to != resolved_target {
             return Err(VMError::RevertOpcode);
         }
