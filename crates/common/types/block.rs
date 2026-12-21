@@ -3,7 +3,7 @@ use super::{
     GAS_LIMIT_ADJUSTMENT_FACTOR, GAS_LIMIT_MINIMUM, INITIAL_BASE_FEE,
 };
 use crate::{
-    Address, H256, U256,
+    Address, H256, U256, U512,
     constants::{
         BLOB_BASE_COST, DEFAULT_OMMERS_HASH, EMPTY_WITHDRAWALS_HASH, GAS_PER_BLOB,
         MIN_BASE_FEE_PER_BLOB_GAS,
@@ -1180,18 +1180,24 @@ pub fn calculate_base_fee_per_blob_gas(parent_excess_blob_gas: u64, update_fract
         return U256::zero();
     }
 
+    // A fee past 2**256 is past every transaction's `max_fee_per_blob_gas`, so it saturates
+    // to the largest fee rather than wrapping to a fee every transaction covers.
     fake_exponential(
         U256::from(MIN_BASE_FEE_PER_BLOB_GAS),
         U256::from(parent_excess_blob_gas),
         update_fraction,
     )
-    .unwrap_or_default()
+    .unwrap_or(U256::MAX)
 }
 
 /// Approximates factor * e ** (numerator / denominator) using Taylor expansion
 /// https://eips.ethereum.org/EIPS/eip-4844#helpers
-/// 400_000_000 numerator is the limit for this operation to work with U256,
-/// it will overflow with a larger numerator
+///
+/// The series is summed exactly, in 512 bits: a result that fits in 256 bits can need
+/// intermediates past 256 bits, `factor * denominator` and each term times `numerator`
+/// before its division, and narrowing those would lose the result. Only the result is
+/// narrowed, after the final division, and one that does not fit in 256 bits is
+/// [`FakeExponentialError::ResultOverflow`].
 pub fn fake_exponential(
     factor: U256,
     numerator: U256,
@@ -1205,53 +1211,42 @@ pub fn fake_exponential(
         return Ok(factor);
     }
 
-    let mut output: U256 = U256::zero();
-    let denominator_u256: U256 = denominator.into();
+    let numerator = U512::from(numerator);
+    let denominator = U512::from(denominator);
+    // `output / denominator` fits in 256 bits exactly when `output` is below
+    // 2**256 * denominator, itself under 2**321. The sum only grows, so a sum that
+    // reaches it is an overflow already.
+    let output_limit = (U512::from(U256::MAX) + U512::one()) * denominator;
 
-    // Initial multiplication: factor * denominator
-    let mut numerator_accum = factor
-        .checked_mul(denominator_u256)
-        .ok_or(FakeExponentialError::CheckedMul)?;
-
-    let mut denominator_by_i = denominator_u256;
-
-    #[expect(
-        clippy::arithmetic_side_effects,
-        reason = "division can't overflow since denominator is not 0"
-    )]
-    {
-        while !numerator_accum.is_zero() {
-            // Safe addition to output
-            output = output
-                .checked_add(numerator_accum)
-                .ok_or(FakeExponentialError::CheckedAdd)?;
-
-            // Safe multiplication and division within loop
-            numerator_accum = numerator_accum
-                .checked_mul(numerator)
-                .ok_or(FakeExponentialError::CheckedMul)?
-                / denominator_by_i;
-
-            // denominator comes from a u64 value, will never overflow before other variables.
-            denominator_by_i += denominator_u256;
-        }
-
-        output
-            .checked_div(denominator.into())
-            .ok_or(FakeExponentialError::CheckedDiv)
+    let mut output = U512::zero();
+    // Under 2**320: `factor` has 256 bits and `denominator` 64.
+    let mut numerator_accum = U512::from(factor) * denominator;
+    let mut i = U512::one();
+    while !numerator_accum.is_zero() {
+        // A sum past 512 bits has a term past `output_limit`.
+        output = output
+            .checked_add(numerator_accum)
+            .filter(|output| *output < output_limit)
+            .ok_or(FakeExponentialError::ResultOverflow)?;
+        // `numerator_accum` is at most `output`, under 2**321, so the product leaves 512
+        // bits only for a numerator past 2**191, and then the next term, over 2**512
+        // divided by `denominator * i`, under 2**128, is past `output_limit` anyway.
+        numerator_accum = numerator_accum
+            .checked_mul(numerator)
+            .ok_or(FakeExponentialError::ResultOverflow)?
+            / (denominator * i);
+        i += U512::one();
     }
+
+    U256::try_from(output / denominator).map_err(|_| FakeExponentialError::ResultOverflow)
 }
 
 #[derive(Debug, thiserror::Error, Serialize, Clone, PartialEq, Deserialize, Eq)]
 pub enum FakeExponentialError {
     #[error("FakeExponentialError: Denominator cannot be zero.")]
     DenominatorIsZero,
-    #[error("FakeExponentialError: Checked div failed is None.")]
-    CheckedDiv,
-    #[error("FakeExponentialError: Checked mul failed is None.")]
-    CheckedMul,
-    #[error("FakeExponentialError: Checked add failed is None.")]
-    CheckedAdd,
+    #[error("FakeExponentialError: The result does not fit in 256 bits.")]
+    ResultOverflow,
 }
 
 // Calculates the base fee for the current block based on its gas_limit and parent's gas and fee
@@ -1985,7 +1980,7 @@ mod test {
 
     #[test]
     fn test_fake_exponential_bounds_overflow() {
-        // Making sure the limit we state in the documentation of 400_000_000 works
+        // A numerator of 400_000_000 at the Cancun update fraction.
         let thing = fake_exponential(
             MIN_BASE_FEE_PER_BLOB_GAS.into(),
             400_000_000.into(),
@@ -1993,6 +1988,75 @@ mod test {
         );
         // With u64 this overflows
         assert!(thing.is_ok());
+    }
+
+    /// Blob base fees at the Prague update fraction, against the EIP-4844 `fake_exponential`
+    /// in unbounded integers. At an excess of 160 update fractions the fee has 231 bits,
+    /// but a term times the excess reaches 278 bits before its division, past 256; 177
+    /// fractions give the last fee that fits in 256 bits and 178 the first that does not.
+    #[test]
+    fn blob_base_fees_that_fit_in_256_bits_are_exact() {
+        const UPDATE_FRACTION: u64 = 5_007_716;
+        let fee = |excess: u64| {
+            fake_exponential(
+                MIN_BASE_FEE_PER_BLOB_GAS.into(),
+                excess.into(),
+                UPDATE_FRACTION,
+            )
+        };
+        for (excess, expected) in [
+            (UPDATE_FRACTION, "2"),
+            (50 * UPDATE_FRACTION, "5184705528553908270369"),
+            (400_000_000, "48980690787953896757236758600209812"),
+            (
+                150 * UPDATE_FRACTION,
+                "139370958066637969731833323857517293852271362714455183216509218962",
+            ),
+            (
+                160 * UPDATE_FRACTION,
+                "3069849640643943129884752814221328988620506035825171386651679075828480",
+            ),
+            (
+                177 * UPDATE_FRACTION,
+                "74152073030341598979570263636852238590292260454013196306507018594683824243821",
+            ),
+        ] {
+            let expected = U256::from_dec_str(expected).unwrap();
+            assert_eq!(fee(excess), Ok(expected), "excess {excess}");
+            assert_eq!(
+                calculate_base_fee_per_blob_gas(excess, UPDATE_FRACTION),
+                expected,
+                "excess {excess}"
+            );
+        }
+        assert_eq!(
+            fee(178 * UPDATE_FRACTION),
+            Err(FakeExponentialError::ResultOverflow)
+        );
+        // A fee past 2**256 is one no transaction covers, never one every transaction does.
+        assert_eq!(
+            calculate_base_fee_per_blob_gas(178 * UPDATE_FRACTION, UPDATE_FRACTION),
+            U256::MAX
+        );
+        assert_eq!(
+            calculate_base_fee_per_blob_gas(u64::MAX, UPDATE_FRACTION),
+            U256::MAX
+        );
+    }
+
+    /// A factor and numerator at the top of their 256 bits and a denominator of one: the
+    /// result, and the first terms, are far past 2**256, and the sum ends in an error.
+    #[test]
+    fn fake_exponential_past_256_bits_is_an_error() {
+        assert_eq!(
+            fake_exponential(U256::MAX, U256::MAX, 1),
+            Err(FakeExponentialError::ResultOverflow)
+        );
+        assert_eq!(
+            fake_exponential(U256::MAX, U256::one(), 1),
+            Err(FakeExponentialError::ResultOverflow)
+        );
+        assert_eq!(fake_exponential(U256::MAX, U256::zero(), 1), Ok(U256::MAX));
     }
 
     #[test]
