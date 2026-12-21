@@ -297,6 +297,14 @@ pub enum ArchiveSubcommand {
     /// manifest using zero-merge immutable segment mounting and streaming SHA-256 verification.
     #[command(name = "snapshot-sync")]
     SnapshotSync(SnapshotSyncCommand),
+    /// Inspect HyperSync reverse-time materialization plan, QoS priority schedule, and honest
+    /// local-vs-remote capability status for a snapshot manifest and history profile.
+    #[command(name = "hypersync-plan")]
+    HyperSyncPlan(HyperSyncPlanCommand),
+    /// Build a zero-wire compact 256-bucket SHA-256 verified local transaction locator (14 B/tx)
+    /// directly from canonical block bodies in the local store.
+    #[command(name = "build-tx-locator")]
+    BuildTxLocator(BuildTxLocatorCommand),
 }
 
 impl ArchiveCommand {
@@ -313,6 +321,8 @@ impl ArchiveCommand {
             ArchiveSubcommand::AnchorPivot(command) => command.run().await,
             ArchiveSubcommand::ExportBootstrap(command) => command.run().await,
             ArchiveSubcommand::SnapshotSync(command) => command.run().await,
+            ArchiveSubcommand::HyperSyncPlan(command) => command.run().await,
+            ArchiveSubcommand::BuildTxLocator(command) => command.run().await,
         }
     }
 }
@@ -2782,6 +2792,144 @@ fn human_bytes(bytes: u64) -> String {
         format!("{bytes} B")
     } else {
         format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+/// `ethrex archive hypersync-plan`.
+#[derive(Parser)]
+pub struct HyperSyncPlanCommand {
+    /// Snapshot manifest URL (`http://`, `https://`, or `file:///path/to/manifest.json`).
+    #[arg(long = "manifest-url", value_name = "URL")]
+    pub manifest_url: String,
+    /// HyperSync modular history profile: `remote`, `state-local`, or `full-local`.
+    #[arg(
+        long = "profile",
+        default_value = "state-local",
+        value_name = "PROFILE"
+    )]
+    pub profile: String,
+    /// Optional existing archive directory to read promoted shard state (`hypersync_shards.json`).
+    #[arg(long = "archive-dir", value_name = "DIR")]
+    pub archive_dir: Option<PathBuf>,
+}
+
+impl HyperSyncPlanCommand {
+    pub async fn run(self) -> eyre::Result<()> {
+        use ethrex_archive::{
+            hypersync::{
+                ArchiveHistoryProfile, ShardPromotionState,
+                scheduler::{QosConfig, QosScheduler, plan_reverse_time_materialization},
+            },
+            snapshot_sync::fetch_manifest_default,
+        };
+        let profile = match self.profile.to_ascii_lowercase().as_str() {
+            "remote" => ArchiveHistoryProfile::Remote,
+            "state-local" | "state_local" => ArchiveHistoryProfile::StateLocal,
+            "full-local" | "full_local" => ArchiveHistoryProfile::FullLocal,
+            other => {
+                return Err(eyre::eyre!(
+                    "invalid --profile {other:?} (expected remote, state-local, or full-local)"
+                ));
+            }
+        };
+        let manifest = fetch_manifest_default(&self.manifest_url).await?;
+        let verified_mask = match &self.archive_dir {
+            Some(dir) => {
+                ShardPromotionState::load_if_present(dir)?.map_or(0u16, |s| s.verified_shards_mask)
+            }
+            None => 0u16,
+        };
+        let tasks = plan_reverse_time_materialization(&manifest, profile, verified_mask)?;
+        let mut scheduler = QosScheduler::new(QosConfig::default());
+        for (qos, prio_blk, work) in &tasks {
+            scheduler.enqueue(*qos, *prio_blk, work.clone());
+        }
+        let tip_block = manifest
+            .state_snapshots
+            .iter()
+            .map(|s| s.to_block)
+            .max()
+            .unwrap_or(0);
+        println!("HyperSync Materialization Plan");
+        println!("  network          {}", manifest.network);
+        println!("  durable block    {tip_block}");
+        println!("  profile          {profile:?}");
+        println!(
+            "  verified shards  {}/16 (mask 0x{:04x})",
+            verified_mask.count_ones(),
+            verified_mask
+        );
+        println!("  scheduled tasks  {}", tasks.len());
+        let mut order = 0usize;
+        while let Some(task) = scheduler.pop_next() {
+            order += 1;
+            println!(
+                "  [{order:>2}] qos={:?} prio_block={} work={:?}",
+                task.qos, task.priority_block, task.work
+            );
+            scheduler.mark_completed(task.qos);
+        }
+        Ok(())
+    }
+}
+
+/// `ethrex archive build-tx-locator`.
+#[derive(Parser)]
+pub struct BuildTxLocatorCommand {
+    /// First canonical block to index (default: 0).
+    #[arg(long = "from", default_value_t = 0)]
+    pub from: u64,
+    /// Last canonical block to index (default: latest block in store).
+    #[arg(long = "to")]
+    pub to: Option<u64>,
+    /// Output directory for the 256-bucket compact transaction locator (default: `<datadir>/tx_locator`).
+    #[arg(long = "output", value_name = "DIR")]
+    pub output: Option<PathBuf>,
+    /// Network, data directory, and logging options.
+    #[command(flatten)]
+    pub opts: Options,
+}
+
+impl BuildTxLocatorCommand {
+    pub async fn run(self) -> eyre::Result<()> {
+        use ethrex_archive::hypersync::tx_locator::CompactTxLocatorBuilder;
+        let (_filter, _guard) = init_tracing(&self.opts);
+        let network = get_network(&self.opts);
+        let datadir = compute_effective_datadir(&self.opts.datadir, &network, self.opts.dev);
+        let (backend_override, _) = resolve_archive_backend(&self.opts)?;
+        let store = open_store_with_backend(&datadir, backend_override, StoreConfig::default())
+            .map_err(|e| eyre::eyre!("Failed to open store: {e}"))?;
+        let head = store.get_latest_block_number()?;
+        let to = self.to.unwrap_or(head).min(head);
+        if self.from > to {
+            let _ = store.shutdown().await;
+            return Err(eyre::eyre!("empty block range {}..={to}", self.from));
+        }
+        let out_dir = self.output.unwrap_or_else(|| datadir.join("tx_locator"));
+        let mut builder = CompactTxLocatorBuilder::new();
+        for blk in self.from..=to {
+            if let Some(body) = store.get_block_body(blk).await? {
+                for (idx, tx) in body.transactions.iter().enumerate() {
+                    builder.insert(tx.hash(&ethrex_crypto::NativeCrypto), blk, idx)?;
+                }
+            }
+        }
+        let manifest = builder.finish(&out_dir)?;
+        store.shutdown().await?;
+        println!(
+            "built compact tx locator at {} for blocks {}..={}: {} txs in {} ({:.1} B/tx)",
+            out_dir.display(),
+            manifest.min_block,
+            manifest.max_block,
+            manifest.total_transactions,
+            human_bytes(manifest.total_bytes_on_disk),
+            if manifest.total_transactions > 0 {
+                manifest.total_bytes_on_disk as f64 / manifest.total_transactions as f64
+            } else {
+                0.0
+            }
+        );
+        Ok(())
     }
 }
 

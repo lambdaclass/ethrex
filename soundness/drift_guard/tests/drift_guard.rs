@@ -4792,4 +4792,47 @@ fn archive_protocol_ordering_and_safety_anchors() {
             "fs::rename(&staging_path, &final_path)",
         ],
     );
+
+    // 8. HyperSync Instant Virtual Archive (`verify_historical_witness`) MUST cryptographically
+    //    prove account inclusion/exclusion against `expected_state_root` BEFORE verifying
+    //    `keccak(code) == account.code_hash` and proving storage slots against `account.storage_root`.
+    assert_token_order(
+        "tooling/archive/src/hypersync/witness.rs",
+        None,
+        "verify_historical_witness",
+        &[
+            "prove_path(",
+            "expected_state_root",
+            "keccak(code)",
+            "acct.storage_root",
+        ],
+    );
+
+    // 9. HyperSync 16-Shard Temporal Merkle Sweep (`verify_shard_temporal_sweep`) MUST enforce
+    //    shard-nibble ownership and validate reverse-diff timelines BEFORE comparing computed
+    //    shard commitments against authenticated `MERKLE_BLOCK_ROOT` summaries.
+    assert_token_order(
+        "tooling/archive/src/hypersync/temporal_sweep.rs",
+        None,
+        "verify_shard_temporal_sweep",
+        &[
+            "reverse_diffs_to_forward_timeline(",
+            "compute_shard_subtree(",
+            "extract_authenticated_shard_commitment(",
+            "if cur_shard_subtree != expected_shard",
+        ],
+    );
+
+    // 10. HyperSync Compact Transaction Locator (`locate_verified`) MUST independently verify the
+    //     full 32-byte `tx_hash` against the canonical block body BEFORE returning a match.
+    assert_token_order(
+        "tooling/archive/src/hypersync/tx_locator.rs",
+        Some("CompactTxLocator"),
+        "locate_verified",
+        &[
+            "self.lookup_candidates(tx_hash)?",
+            "fetch_tx_hash(cand.block_number, cand.tx_index)?",
+            "actual_hash == tx_hash",
+        ],
+    );
 }

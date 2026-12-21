@@ -68,6 +68,7 @@ pub mod bulk;
 pub mod era1;
 pub mod era_parallel;
 pub mod erae;
+pub mod hypersync;
 pub mod index;
 pub mod keys;
 pub mod lookup;

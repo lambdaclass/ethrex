@@ -570,7 +570,11 @@ pub fn prove_account(
 
 /// Checks the nodes of `proof` against `root` alone, every node checked against the hash its
 /// parent names, and returns the value they prove at `path` (`None` for a proof of absence).
-fn prove_path(root: H256, path: &[u8], proof: &[Vec<u8>]) -> Result<Option<Vec<u8>>, String> {
+pub(crate) fn prove_path(
+    root: H256,
+    path: &[u8],
+    proof: &[Vec<u8>],
+) -> Result<Option<Vec<u8>>, String> {
     // Each node is keyed by the hash of the bytes the proof carries, not of their decoded
     // node encoded again: a node in a non-canonical encoding then hashes to nothing its
     // parent names, and the walk fails on it.

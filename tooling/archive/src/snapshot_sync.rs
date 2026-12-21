@@ -550,6 +550,15 @@ pub fn resolve_artifact_url(manifest_url: &str, object_key: &str) -> Result<Stri
 }
 
 /// Fetches and parses a [`SnapshotManifest`] from `http://`, `https://`, or `file://`.
+/// Convenience wrapper around [`fetch_manifest`] using a default HTTP client.
+pub async fn fetch_manifest_default(manifest_url: &str) -> Result<SnapshotManifest, StoreError> {
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|e| StoreError::Custom(format!("failed to build HTTP client: {e}")))?;
+    fetch_manifest(&client, manifest_url, None).await
+}
+
 pub async fn fetch_manifest(
     client: &reqwest::Client,
     manifest_url: &str,
