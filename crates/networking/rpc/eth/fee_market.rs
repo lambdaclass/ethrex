@@ -708,10 +708,14 @@ async fn get_range(
     // Calculate start and finish block numbers, considering finish block inclusion
     let finish_block_num = expected_finish_block_num.min(latest_block_num);
     let mut start_block_num = (finish_block_num + 1).saturating_sub(block_count);
-    // Rewards need bodies, so they start at the earliest block with history. Header
-    // fields alone are served below it.
+    // Rewards need bodies and receipts, so they start at the earliest block with history,
+    // or the one after it when it is a snap pivot, whose body is stored without its
+    // receipts. Header fields alone are served below it.
     if with_rewards {
-        let earliest = storage.get_earliest_block_number().await?;
+        let mut earliest = storage.get_earliest_block_number().await?;
+        if has_body_without_receipts(storage, earliest).await? {
+            earliest = earliest.saturating_add(1);
+        }
         if finish_block_num < earliest {
             return Err(pruned_history(finish_block_num, earliest));
         }
@@ -724,6 +728,15 @@ async fn get_range(
 /// The rewards at `percentiles` of `block`, whose receipts are `receipts`: each
 /// transaction's tip per gas, weighted by the gas it used, which the difference of the
 /// cumulative gas of its receipt and the one before gives.
+/// Whether block `number`'s body is stored with transactions and their receipts are not,
+/// as a snap pivot's until history backfill stores them.
+async fn has_body_without_receipts(storage: &Store, number: BlockNumber) -> Result<bool, RpcErr> {
+    let Some(body) = storage.get_block_body(number).await? else {
+        return Ok(false);
+    };
+    Ok(!body.transactions.is_empty() && storage.get_receipt(number, 0).await?.is_none())
+}
+
 #[cfg(test)]
 fn calculate_percentiles_for_block(
     block: Block,
@@ -1375,6 +1388,25 @@ mod tests {
         // Both chains' entries are kept, each by its own hash.
         let (_, replaced) = before[19];
         assert!(context.result_cache.cached_fee_history(&replaced).is_some());
+    }
+
+    /// Rewards SHALL start at the first block with receipts, past a snap pivot whose body
+    /// is stored without them, while the fields read from headers start at the pivot.
+    #[tokio::test]
+    async fn rewards_start_past_a_pivot_without_receipts() {
+        let storage = setup_store().await;
+        add_eip1559_tx_blocks(&storage, 5, 10).await;
+        // Block 2 is the pivot: history starts there, and only the blocks executed after
+        // it hold receipts.
+        storage.update_earliest_block_number(2).await.unwrap();
+        store_receipts(&storage, 3..=5).await;
+        let context = default_context_with_storage(storage).await;
+
+        let with_rewards = fee_history(&context, vec![50.0]).await;
+        assert_eq!(with_rewards["oldestBlock"], "0x3");
+        assert_eq!(with_rewards["reward"].as_array().unwrap().len(), 3);
+        let without_rewards = fee_history(&context, vec![]).await;
+        assert_eq!(without_rewards["oldestBlock"], "0x1");
     }
 
     /// A body the rewards need and the store does not hold SHALL fail the fee history at
