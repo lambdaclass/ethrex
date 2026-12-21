@@ -125,8 +125,8 @@ diagnostic = "CLM-012"
 
 [[invariant]]
 id = "FLR-001"
-spec = "EIP-8141 §Gas accounting, frame_floor_gas; EIPs#12966; EIPs#12919"
-statement = "calldata_floor_gas is FRAME_TX_INTRINSIC_COST (9,000) plus every frame's encoded bytes at FLOOR_GAS_PER_BYTE (64), except the proof after the claim of a PROOF frame whose target is SECP256K1_VERIFIER or LEANSPHINCS_VERIFIER, at PROOF_FLOOR_GAS_PER_BYTE (48); a floor-bound transaction is charged exactly that floor."
+spec = "EIP-8141 §Gas accounting, frame_floor_gas; EIP-2780; EIPs#12919"
+statement = "calldata_floor_gas is FRAME_TX_INTRINSIC_COST (12,000) plus every frame's encoded bytes at FLOOR_GAS_PER_BYTE (64), except the proof after the claim of a PROOF frame whose target is SECP256K1_VERIFIER or LEANSPHINCS_VERIFIER, at PROOF_FLOOR_GAS_PER_BYTE (48); a floor-bound transaction is charged exactly that floor."
 package = "ethrex-soundness-hegota"
 test = "floor::calldata_floor_discounts_only_protocol_verifier_proofs"
 profiles = ["tco", "portable"]

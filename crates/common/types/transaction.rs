@@ -3972,10 +3972,8 @@ impl PartialEq for FrameTransaction {
     }
 }
 
-/// EIP-8141 `FRAME_TX_INTRINSIC_COST`: EIP-2780's `TX_BASE_COST` of 12,000 less the
-/// 3,000 of one ECDSA recovery, which a frame transaction pays in the frames that
-/// verify its signatures instead.
-pub const FRAME_TX_INTRINSIC_COST: u64 = 9000;
+/// EIP-8141 `FRAME_TX_INTRINSIC_COST`: EIP-2780's `TX_BASE_COST` of 12,000.
+pub const FRAME_TX_INTRINSIC_COST: u64 = 12_000;
 /// EIP-2780 `TX_VALUE_COST`: the intrinsic charge for a value-moving frame.
 pub const TX_VALUE_COST: u64 = 6000;
 /// Per-frame cost (EIP-8141): CALL context overhead (100) + G_log (375)
