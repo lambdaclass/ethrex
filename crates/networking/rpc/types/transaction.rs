@@ -7,28 +7,71 @@ use ethrex_common::{
     types::{
         BlockHash, BlockNumber, EIP1559Transaction, EIP2930Transaction, EIP7702Transaction,
         EnvelopeTxType, FeeTokenTransaction, FrameTransaction, LegacyTransaction,
-        PrivilegedL2Transaction, Transaction, WrappedEIP4844Transaction, WrappedFrameTransaction,
+        PrivilegedL2Transaction, Transaction, TxType, WrappedEIP4844Transaction,
+        WrappedFrameTransaction,
     },
 };
 use ethrex_crypto::NativeCrypto;
 use ethrex_rlp::{decode::RLPDecode, error::RLPDecodeError};
-use serde::{Deserialize, Serialize, Serializer, ser::SerializeMap};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _, ser::SerializeMap};
 
 /// Serialized by hand, with the fields of its [`Transaction`] written inline as the
 /// transaction writes them (see [`FlatFields`]); deserialized with them flattened.
 #[allow(unused)]
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug)]
 pub struct RpcTransaction {
-    #[serde(flatten)]
     pub tx: Transaction,
-    #[serde(with = "serde_utils::u64::hex_str_opt")]
     block_number: Option<BlockNumber>,
     block_hash: Option<BlockHash>,
     from: Address,
     pub hash: H256,
-    #[serde(with = "serde_utils::u64::hex_str_opt")]
     transaction_index: Option<u64>,
+}
+
+impl<'de> Deserialize<'de> for RpcTransaction {
+    /// The transaction's own fields are read from the rest of the object. An EIP-8141
+    /// frame transaction names its sender, which the object carries as `from`, so it
+    /// reads `from` too.
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Fields {
+            #[serde(flatten)]
+            tx: serde_json::Map<String, serde_json::Value>,
+            #[serde(with = "serde_utils::u64::hex_str_opt")]
+            block_number: Option<BlockNumber>,
+            block_hash: Option<BlockHash>,
+            from: Address,
+            hash: H256,
+            #[serde(with = "serde_utils::u64::hex_str_opt")]
+            transaction_index: Option<u64>,
+        }
+        let Fields {
+            mut tx,
+            block_number,
+            block_hash,
+            from,
+            hash,
+            transaction_index,
+        } = Fields::deserialize(deserializer)?;
+        let tx_type = tx
+            .get("type")
+            .and_then(|tx_type| serde_json::from_value::<TxType>(tx_type.clone()).ok());
+        if tx_type == Some(TxType::Frame) {
+            let from = serde_json::to_value(from).map_err(D::Error::custom)?;
+            tx.insert("from".to_owned(), from);
+        }
+        let tx =
+            Transaction::deserialize(serde_json::Value::Object(tx)).map_err(D::Error::custom)?;
+        Ok(RpcTransaction {
+            tx,
+            block_number,
+            block_hash,
+            from,
+            hash,
+            transaction_index,
+        })
+    }
 }
 
 impl Serialize for RpcTransaction {
@@ -424,6 +467,58 @@ mod tests {
             let written = serde_json::to_vec(&rpc_tx).unwrap();
             let read: RpcTransaction = serde_json::from_slice(&written).unwrap();
             assert_eq!(serde_json::to_vec(&read).unwrap(), written);
+        }
+    }
+
+    /// Every EIP-8141 transaction hash vector, served as `eth_getTransactionByHash`
+    /// serializes it, reads back as the transaction it was, its sender taken from
+    /// `from`: the same fields, transaction hash and payload hash, and the same JSON.
+    /// A frame `mode` or `flags` that does not fit in a byte is refused, not truncated.
+    #[test]
+    fn a_served_frame_transaction_reads_back_as_itself() {
+        let vectors: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+            "../../../common/types/testdata/eip8141_transaction_hash_vectors.json"
+        ))
+        .unwrap();
+        assert!(!vectors.is_empty());
+        for vector in &vectors {
+            let name = vector["name"].as_str().unwrap();
+            let raw = hex::decode(
+                vector["rawTransaction"]
+                    .as_str()
+                    .unwrap()
+                    .trim_start_matches("0x"),
+            )
+            .unwrap();
+            let tx = Transaction::decode_canonical(&raw).unwrap();
+            let served =
+                RpcTransaction::build(tx.clone(), Some(7), Some(H256::repeat_byte(3)), Some(1))
+                    .unwrap();
+            let json = serde_json::to_value(&served).unwrap();
+            let read: RpcTransaction = serde_json::from_value(json.clone()).unwrap();
+            assert_eq!(read.tx, tx, "{name}");
+            assert_eq!(read.hash, served.hash, "{name}");
+            assert_eq!(
+                read.tx.hash(&NativeCrypto),
+                tx.hash(&NativeCrypto),
+                "{name}"
+            );
+            assert_eq!(
+                read.tx.try_payload_hash(&NativeCrypto),
+                tx.try_payload_hash(&NativeCrypto),
+                "{name}"
+            );
+            assert_eq!(read.tx.encode_canonical_to_vec(), raw, "{name}");
+            assert_eq!(serde_json::to_value(&read).unwrap(), json, "{name}");
+
+            for field in ["mode", "flags"] {
+                let mut wide = json.clone();
+                wide["frames"][0][field] = serde_json::json!("0x103");
+                assert!(
+                    serde_json::from_value::<RpcTransaction>(wide).is_err(),
+                    "{name}: a {field} of 0x103 was read"
+                );
+            }
         }
     }
 

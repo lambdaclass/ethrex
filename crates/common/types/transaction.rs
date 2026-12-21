@@ -5405,17 +5405,24 @@ mod serde_impl {
         }
     }
 
-    impl From<FrameEntry> for Frame {
-        fn from(entry: FrameEntry) -> Frame {
-            Frame {
-                mode: entry.mode as u8,
-                flags: entry.flags as u8,
+    /// A frame from its JSON shape, whose `mode` and `flags` must each fit in a byte.
+    impl TryFrom<FrameEntry> for Frame {
+        type Error = String;
+
+        fn try_from(entry: FrameEntry) -> Result<Frame, String> {
+            let mode = u8::try_from(entry.mode)
+                .map_err(|_| format!("frame mode {:#x} does not fit in a byte", entry.mode))?;
+            let flags = u8::try_from(entry.flags)
+                .map_err(|_| format!("frame flags {:#x} do not fit in a byte", entry.flags))?;
+            Ok(Frame {
+                mode,
+                flags,
                 target: entry.target,
                 gas_limit: entry.execution_gas,
                 state_gas_limit: entry.state_gas,
                 value: entry.value,
                 data: entry.data,
-            }
+            })
         }
     }
 
@@ -5777,9 +5784,13 @@ mod serde_impl {
                             serde::de::Error::custom(format!("Couldn't Deserialize FeeToken {e}"))
                         })
                 }
-                TxType::Frame => Err(serde::de::Error::custom(
-                    "Frame transaction JSON deserialization not supported",
-                )),
+                TxType::Frame => {
+                    FrameTransaction::deserialize(serde::de::value::MapDeserializer::new(iter))
+                        .map(Transaction::FrameTransaction)
+                        .map_err(|e| {
+                            serde::de::Error::custom(format!("Couldn't Deserialize Frame {e}"))
+                        })
+                }
             }
         }
     }
@@ -5880,6 +5891,39 @@ mod serde_impl {
                 .map_err(serde::de::Error::custom)?,
                 signature_r: deserialize_field::<U256, D>(&mut map, "r")?,
                 signature_s: deserialize_field::<U256, D>(&mut map, "s")?,
+                ..Default::default()
+            })
+        }
+    }
+
+    /// The JSON shape [`FrameTransaction`]'s `Serialize` writes, with the sender under
+    /// `from`, where every RPC transaction object carries it.
+    impl<'de> Deserialize<'de> for FrameTransaction {
+        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            let mut map = <HashMap<String, serde_json::Value>>::deserialize(deserializer)?;
+            let frames = deserialize_field::<Vec<FrameEntry>, D>(&mut map, "frames")?
+                .into_iter()
+                .map(Frame::try_from)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(D::Error::custom)?;
+            Ok(FrameTransaction {
+                chain_id: deserialize_field::<U256, D>(&mut map, "chainId")?,
+                nonce_keys: deserialize_field::<Vec<U256>, D>(&mut map, "nonceKeys")?,
+                nonce: deserialize_u64_field::<D>(&mut map, "nonce")?,
+                sender: deserialize_field::<Address, D>(&mut map, "from")?,
+                frames,
+                max_fee: deserialize_field::<U256, D>(&mut map, "maxFee")?,
+                max_priority_fee_per_gas: deserialize_field::<U256, D>(
+                    &mut map,
+                    "maxPriorityFeePerGas",
+                )?,
+                blob_versioned_hashes: deserialize_field::<Vec<H256>, D>(
+                    &mut map,
+                    "blobVersionedHashes",
+                )?,
                 ..Default::default()
             })
         }
