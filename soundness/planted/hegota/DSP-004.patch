@@ -7,11 +7,11 @@ Mutation: A frame reads its target's delegate before checking that it can pay fo
 diff --git a/crates/vm/levm/src/vm.rs b/crates/vm/levm/src/vm.rs
 --- a/crates/vm/levm/src/vm.rs
 +++ b/crates/vm/levm/src/vm.rs
-@@ -3955,6 +3955,7 @@
+@@ -4030,6 +4030,7 @@
              match delegation {
                  None => (target, code.unwrap_or_default()),
                  Some((delegate, delegation_access_cost)) => {
-+                    crate::utils::eip7702_load_delegate(self.db, &mut self.substate, delegate, fork)?;
++                    crate::utils::eip7702_load_delegate(self.db, &mut self.substate, delegate, fork, self.vm_type)?;
                      let Some(left) = gas_left.checked_sub(delegation_access_cost) else {
                          self.db.observe_cold_check(delegate);
                          fail_frame!(self, budget);
