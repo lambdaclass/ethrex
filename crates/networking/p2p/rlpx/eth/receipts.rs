@@ -7,7 +7,7 @@ pub type GetReceipts68 = GetReceipts;
 pub type GetReceipts69 = GetReceipts;
 use crate::rlpx::{
     message::RLPxMessage,
-    utils::{snappy_compress, snappy_decompress},
+    utils::{finish_exact, snappy_compress, snappy_decompress},
 };
 
 use bytes::BufMut;
@@ -56,7 +56,8 @@ impl RLPxMessage for GetReceipts {
         let decompressed_data = snappy_decompress(msg_data)?;
         let decoder = Decoder::new(&decompressed_data)?;
         let (id, decoder): (u64, _) = decoder.decode_field("request-id")?;
-        let (block_hashes, _): (Vec<BlockHash>, _) = decoder.decode_field("blockHashes")?;
+        let (block_hashes, decoder): (Vec<BlockHash>, _) = decoder.decode_field("blockHashes")?;
+        finish_exact(decoder)?;
 
         Ok(Self::new(id, block_hashes))
     }

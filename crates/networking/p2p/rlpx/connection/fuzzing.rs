@@ -30,7 +30,7 @@ use crate::rlpx::{
     utils::{decompress_pubkey, ecdh_xchng, kdf, sha256, sha256_hmac},
 };
 
-type Aes128Ctr64BE = ctr::Ctr64BE<aes::Aes128>;
+type Aes128Ctr128BE = ctr::Ctr128BE<aes::Aes128>;
 
 #[allow(clippy::expect_used)]
 fn key(byte: u8) -> SecretKey {
@@ -218,7 +218,7 @@ impl HandshakeHarness {
         let mut ciphertext = body.to_vec();
         {
             use aes::cipher::{KeyIvInit as _, StreamCipher as _};
-            let Ok(mut cipher) = Aes128Ctr64BE::new_from_slices(&keys[..16], &iv) else {
+            let Ok(mut cipher) = Aes128Ctr128BE::new_from_slices(&keys[..16], &iv) else {
                 return Vec::new();
             };
             cipher.apply_keystream(&mut ciphertext);

@@ -1,6 +1,6 @@
 use crate::rlpx::{
     message::RLPxMessage,
-    utils::{snappy_compress, snappy_decompress},
+    utils::{finish_exact, snappy_compress, snappy_decompress},
 };
 use bytes::BufMut;
 use ethrex_common::types::{BlockBody, BlockHash, BlockHeader, BlockNumber};
@@ -285,8 +285,9 @@ impl RLPxMessage for GetBlockHeaders {
         let decompressed_data = snappy_decompress(msg_data)?;
         let decoder = Decoder::new(&decompressed_data)?;
         let (id, decoder): (u64, _) = decoder.decode_field("request-id")?;
-        let ((start_block, limit, skip, reverse), _): ((HashOrNumber, u64, u64, bool), _) =
+        let ((start_block, limit, skip, reverse), decoder): ((HashOrNumber, u64, u64, bool), _) =
             decoder.decode_field("get headers request params")?;
+        finish_exact(decoder)?;
         Ok(Self::new(id, start_block, limit, skip, reverse))
     }
 }
@@ -326,7 +327,8 @@ impl RLPxMessage for BlockHeaders {
         let decompressed_data = snappy_decompress(msg_data)?;
         let decoder = Decoder::new(&decompressed_data)?;
         let (id, decoder): (u64, _) = decoder.decode_field("request-id")?;
-        let (block_headers, _): (Vec<BlockHeader>, _) = decoder.decode_field("headers")?;
+        let (block_headers, decoder): (Vec<BlockHeader>, _) = decoder.decode_field("headers")?;
+        finish_exact(decoder)?;
 
         Ok(Self::new(id, block_headers))
     }
@@ -349,17 +351,50 @@ pub const BLOCK_BODY_LIMIT: usize = 1024;
 /// for `GetBlockBodies` responses served to peers.
 pub const BLOCK_BODIES_SOFT_RESPONSE_LIMIT: usize = 2 * 1024 * 1024;
 
+/// The bodies of a response to a [`GetBlockBodies`], whose message stays within
+/// [`BLOCK_BODIES_SOFT_RESPONSE_LIMIT`].
+struct BodiesResponse {
+    id_len: usize,
+    payload_len: usize,
+    bodies: Vec<BlockBody>,
+}
+
+impl BodiesResponse {
+    fn new(id: u64) -> Self {
+        Self {
+            id_len: id.length(),
+            payload_len: 0,
+            bodies: Vec::new(),
+        }
+    }
+
+    /// Adds `body` unless it takes the uncompressed message `[id, [body, ...]]` past the
+    /// limit, and returns whether it was added. The first body always is.
+    fn push(&mut self, body: BlockBody) -> bool {
+        let payload_len = self.payload_len.saturating_add(body.length());
+        let message_len = list_length(self.id_len.saturating_add(list_length(payload_len)));
+        if !self.bodies.is_empty() && message_len > BLOCK_BODIES_SOFT_RESPONSE_LIMIT {
+            return false;
+        }
+        self.payload_len = payload_len;
+        self.bodies.push(body);
+        true
+    }
+}
+
 impl GetBlockBodies {
     pub fn new(id: u64, block_hashes: Vec<BlockHash>) -> Self {
         Self { block_hashes, id }
     }
+
+    /// The bodies of the requested blocks that the node has, in order: of the first
+    /// [`BLOCK_BODY_LIMIT`] hashes, up to [`BLOCK_BODIES_SOFT_RESPONSE_LIMIT`] of response.
     pub async fn fetch_blocks(&self, storage: &Store) -> Vec<BlockBody> {
-        let mut block_bodies = vec![];
-        for block_hash in &self.block_hashes {
+        let mut response = BodiesResponse::new(self.id);
+        for block_hash in self.block_hashes.iter().take(BLOCK_BODY_LIMIT) {
             match storage.get_block_body_by_hash(*block_hash).await {
                 Ok(Some(block)) => {
-                    block_bodies.push(block);
-                    if block_bodies.len() >= BLOCK_BODY_LIMIT {
+                    if !response.push(block) {
                         break;
                     }
                 }
@@ -374,7 +409,7 @@ impl GetBlockBodies {
                 }
             }
         }
-        block_bodies
+        response.bodies
     }
 
     /// Synchronous, cooperatively cancellable counterpart of [`Self::fetch_blocks`] intended
@@ -389,28 +424,14 @@ impl GetBlockBodies {
         storage: &Store,
         cancel: &CancellationToken,
     ) -> Option<Vec<BlockBody>> {
-        let id_len = self.id.length();
-        let mut block_bodies = Vec::new();
-        let mut bodies_payload_bytes = 0usize;
+        let mut response = BodiesResponse::new(self.id);
         for block_hash in self.block_hashes.iter().take(BLOCK_BODY_LIMIT) {
             if cancel.is_cancelled() {
                 return None;
             }
             match storage.get_block_body_by_hash_sync(*block_hash) {
                 Ok(Some(block)) => {
-                    let next_payload_bytes = bodies_payload_bytes.saturating_add(block.length());
-                    // Charge the complete uncompressed `BlockBodies` RLP response
-                    // `RLP([id, RLP([body_0, ...])])` against the soft limit.
-                    let candidate_response_len =
-                        list_length(id_len.saturating_add(list_length(next_payload_bytes)));
-                    if !block_bodies.is_empty()
-                        && candidate_response_len > BLOCK_BODIES_SOFT_RESPONSE_LIMIT
-                    {
-                        break;
-                    }
-                    bodies_payload_bytes = next_payload_bytes;
-                    block_bodies.push(block);
-                    if block_bodies.len() >= BLOCK_BODY_LIMIT {
+                    if !response.push(block) {
                         break;
                     }
                 }
@@ -425,7 +446,7 @@ impl GetBlockBodies {
                 }
             }
         }
-        Some(block_bodies)
+        Some(response.bodies)
     }
 }
 
@@ -447,7 +468,8 @@ impl RLPxMessage for GetBlockBodies {
         let decompressed_data = snappy_decompress(msg_data)?;
         let decoder = Decoder::new(&decompressed_data)?;
         let (id, decoder): (u64, _) = decoder.decode_field("request-id")?;
-        let (block_hashes, _): (Vec<BlockHash>, _) = decoder.decode_field("blockHashes")?;
+        let (block_hashes, decoder): (Vec<BlockHash>, _) = decoder.decode_field("blockHashes")?;
+        finish_exact(decoder)?;
 
         Ok(Self::new(id, block_hashes))
     }
@@ -486,7 +508,8 @@ impl RLPxMessage for BlockBodies {
         let decompressed_data = snappy_decompress(msg_data)?;
         let decoder = Decoder::new(&decompressed_data)?;
         let (id, decoder): (u64, _) = decoder.decode_field("request-id")?;
-        let (block_bodies, _): (Vec<BlockBody>, _) = decoder.decode_field("blockBodies")?;
+        let (block_bodies, decoder): (Vec<BlockBody>, _) = decoder.decode_field("blockBodies")?;
+        finish_exact(decoder)?;
 
         Ok(Self::new(id, block_bodies))
     }
@@ -553,5 +576,139 @@ mod fetch_headers_tests {
         assert_eq!(served(1, 5, 0, true).await, [1, 0]);
         assert_eq!(served(6, 5, 0, false).await, [6, 7]);
         assert!(served(u64::MAX, 5, 0, false).await.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod fetch_bodies_tests {
+    use super::*;
+    use ethrex_common::types::{Block, EIP1559Transaction, Transaction};
+    use ethrex_storage::EngineType;
+
+    /// A block whose body holds one transaction with `data_len` bytes of calldata.
+    fn block(number: u64, data_len: usize) -> Block {
+        let transaction = EIP1559Transaction {
+            data: vec![0xab; data_len].into(),
+            ..Default::default()
+        };
+        Block {
+            header: BlockHeader {
+                number,
+                ..Default::default()
+            },
+            body: BlockBody {
+                transactions: vec![Transaction::EIP1559Transaction(transaction)],
+                ..Default::default()
+            },
+        }
+    }
+
+    /// The bodies served for `hashes`, which both ways of fetching them agree on.
+    async fn served(store: &Store, hashes: Vec<BlockHash>) -> Vec<BlockBody> {
+        let request = GetBlockBodies::new(1, hashes);
+        let bodies = request.fetch_blocks(store).await;
+        let bodies_sync = request
+            .fetch_blocks_sync(store, &CancellationToken::new())
+            .expect("not cancelled");
+        assert_eq!(bodies, bodies_sync);
+        bodies
+    }
+
+    #[tokio::test]
+    async fn bodies_are_served_within_the_count_and_size_limits() {
+        let store = Store::new("", EngineType::InMemory).expect("in-memory store");
+        let small = block(1, 10);
+        let medium: Vec<_> = (2..6).map(|number| block(number, 600 * 1024)).collect();
+        let large = block(7, BLOCK_BODIES_SOFT_RESPONSE_LIMIT + 1);
+        for block in medium.iter().chain([&small, &large]) {
+            store.add_block(block.clone()).await.expect("stored");
+        }
+        let medium_hashes: Vec<_> = medium.iter().map(Block::hash).collect();
+
+        // Unknown hashes count too, so a known block after the limit is not reached.
+        let mut hashes = vec![BlockHash::repeat_byte(0xff); BLOCK_BODY_LIMIT];
+        hashes.push(small.hash());
+        assert!(served(&store, hashes).await.is_empty());
+        let hashes = vec![small.hash(); BLOCK_BODY_LIMIT + 1];
+        assert_eq!(served(&store, hashes).await.len(), BLOCK_BODY_LIMIT);
+
+        // Three bodies of 600 KiB fit in 2 MiB, and a fourth does not.
+        let bodies = served(&store, medium_hashes.clone()).await;
+        assert_eq!(bodies.len(), 3);
+        let mut message = vec![];
+        BlockBodies::new(1, bodies)
+            .encode(&mut message)
+            .expect("encode");
+        let message_len = snappy_decompress(&message).expect("decompress").len();
+        assert!(message_len <= BLOCK_BODIES_SOFT_RESPONSE_LIMIT);
+
+        // The first body is served whatever its size, and nothing after it.
+        let hashes = vec![large.hash(), small.hash()];
+        assert_eq!(
+            served(&store, hashes).await,
+            std::slice::from_ref(&large.body)
+        );
+    }
+}
+
+#[cfg(test)]
+mod decode_tests {
+    use super::*;
+    use crate::rlpx::eth::receipts::{
+        GetReceipts, GetReceipts70, Receipts68, Receipts69, Receipts70,
+    };
+    use ethrex_common::types::{Receipt, TxType};
+    use ethrex_rlp::decode::decode_rlp_item;
+
+    /// Checks that `message` decodes, and that it does not with an item after its last one,
+    /// or with a byte after its list.
+    fn rejects_an_extra_item_and_trailing_bytes<M: RLPxMessage>(message: M) {
+        let name = core::any::type_name::<M>();
+        let mut encoded = vec![];
+        message.encode(&mut encoded).expect("encode");
+        assert!(M::decode(&encoded).is_ok(), "{name}");
+
+        let list = snappy_decompress(&encoded).expect("decompress");
+        let (_, payload, _) = decode_rlp_item(&list).expect("list");
+        let mut extended = vec![];
+        Encoder::new(&mut extended)
+            .encode_raw(payload)
+            .encode_field(&0u64)
+            .finish();
+        let extended = snappy_compress(extended).expect("compress");
+        assert!(M::decode(&extended).is_err(), "{name} with an extra item");
+
+        let mut trailing = list;
+        trailing.push(0x80);
+        let trailing = snappy_compress(trailing).expect("compress");
+        assert!(M::decode(&trailing).is_err(), "{name} with a trailing byte");
+    }
+
+    #[test]
+    fn messages_with_an_extra_item_or_trailing_bytes_are_rejected() {
+        let receipts = || {
+            vec![vec![
+                Receipt::new(TxType::Legacy, true, 21_000, vec![]),
+                Receipt::new(TxType::EIP1559, false, 42_000, vec![]),
+            ]]
+        };
+        rejects_an_extra_item_and_trailing_bytes(GetBlockHeaders::new(
+            1,
+            HashOrNumber::Number(2),
+            3,
+            0,
+            false,
+        ));
+        rejects_an_extra_item_and_trailing_bytes(BlockHeaders::new(
+            1,
+            vec![BlockHeader::default()],
+        ));
+        rejects_an_extra_item_and_trailing_bytes(GetBlockBodies::new(1, vec![BlockHash::zero()]));
+        rejects_an_extra_item_and_trailing_bytes(BlockBodies::new(1, vec![BlockBody::default()]));
+        rejects_an_extra_item_and_trailing_bytes(GetReceipts::new(1, vec![BlockHash::zero()]));
+        rejects_an_extra_item_and_trailing_bytes(GetReceipts70::new(1, 2, vec![BlockHash::zero()]));
+        rejects_an_extra_item_and_trailing_bytes(Receipts68::new(1, receipts()));
+        rejects_an_extra_item_and_trailing_bytes(Receipts69::new(1, receipts()));
+        rejects_an_extra_item_and_trailing_bytes(Receipts70::new(1, true, receipts()));
     }
 }

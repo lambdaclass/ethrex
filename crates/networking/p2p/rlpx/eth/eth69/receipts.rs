@@ -1,6 +1,8 @@
 use crate::rlpx::{
+    eth::receipts::MAX_RECEIPTS_BLOCK_LISTS,
     message::RLPxMessage,
-    utils::{snappy_compress, snappy_decompress},
+    snap::decode_bounded_list,
+    utils::{finish_exact, snappy_compress, snappy_decompress},
 };
 use bytes::BufMut;
 use ethrex_common::types::Receipt;
@@ -46,8 +48,38 @@ impl RLPxMessage for Receipts69 {
         let decompressed_data = snappy_decompress(msg_data)?;
         let decoder = Decoder::new(&decompressed_data)?;
         let (id, decoder): (u64, _) = decoder.decode_field("request-id")?;
-        let (receipts, _): (Vec<Vec<Receipt>>, _) = decoder.decode_field("receipts")?;
+        let (receipts, decoder) =
+            decode_bounded_list::<Vec<Receipt>>(decoder, "receipts", MAX_RECEIPTS_BLOCK_LISTS)?;
+        finish_exact(decoder)?;
 
         Ok(Self::new(id, receipts))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An empty receipt list takes one byte: a message is refused for holding one more of them
+    /// than a request is answered with, and for holding as many as fit in it.
+    #[test]
+    fn a_message_with_too_many_block_lists_is_rejected() {
+        let decode = |count: usize| {
+            let mut receipts = Vec::new();
+            ethrex_rlp::encode::encode_length(count, &mut receipts);
+            receipts.resize(receipts.len() + count, 0xc0);
+            let mut message = Vec::new();
+            Encoder::new(&mut message)
+                .encode_field(&7u64)
+                .encode_raw(&receipts)
+                .finish();
+            Receipts69::decode(&snappy_compress(message).unwrap())
+        };
+        let accepted = decode(MAX_RECEIPTS_BLOCK_LISTS).unwrap();
+        assert_eq!(accepted.receipts, vec![vec![]; MAX_RECEIPTS_BLOCK_LISTS]);
+        for count in [MAX_RECEIPTS_BLOCK_LISTS + 1, 16_000_000] {
+            let error = decode(count).unwrap_err().to_string();
+            assert!(error.contains("exceeded maximum 256"), "{count}: {error}");
+        }
     }
 }
