@@ -3725,6 +3725,7 @@ dependencies = [
  "ethrex-metrics",
  "ethrex-p2p",
  "ethrex-partial",
+ "ethrex-quote-engine",
  "ethrex-repl",
  "ethrex-rlp",
  "ethrex-rpc",
@@ -3929,6 +3930,7 @@ dependencies = [
  "ethrex-blockchain",
  "ethrex-common",
  "ethrex-crypto",
+ "ethrex-quote",
  "ethrex-rlp",
  "ethrex-storage",
  "ethrex-trie",
@@ -3941,6 +3943,7 @@ dependencies = [
  "pbkdf2",
  "rayon",
  "reqwest 0.12.28",
+ "ruint",
  "serde",
  "serde_json",
  "sha2",
@@ -4313,6 +4316,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "ethrex-quote"
+version = "33.0.0"
+dependencies = [
+ "ruint",
+]
+
+[[package]]
+name = "ethrex-quote-engine"
+version = "33.0.0"
+dependencies = [
+ "arc-swap",
+ "bytes",
+ "ethrex-blockchain",
+ "ethrex-common",
+ "ethrex-crypto",
+ "ethrex-quote",
+ "ethrex-storage",
+ "ethrex-vm",
+ "hex",
+ "ruint",
+ "secp256k1 0.30.0",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "ethrex-repl"
 version = "35.0.0"
 dependencies = [
@@ -4361,6 +4394,7 @@ dependencies = [
  "ethrex-l2-common",
  "ethrex-metrics",
  "ethrex-p2p",
+ "ethrex-quote-engine",
  "ethrex-rlp",
  "ethrex-rpc",
  "ethrex-storage",

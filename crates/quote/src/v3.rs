@@ -1,0 +1,485 @@
+//! Uniswap V3 exact-input quotes in O(log ticks), and swaps that need no rebuild.
+//!
+//! A swap is a run of steps, each ending at a tick. The input needed to go from one tick to the
+//! next (amount in plus fee) and its output are fixed until someone adds or removes liquidity.
+//! We store them as prefix sums over the whole loaded range, one table per direction. A quote
+//! computes the step from the current price to the next tick, binary-searches how many whole
+//! steps follow, and computes the last partial step.
+//!
+//! The tables do not depend on the current price, so a swap only moves the price and shares
+//! the tables with the pool it came from.
+//!
+//! Pools also stop at the edge of each 256-tick bitmap word, even with no liquidity change
+//! there. Amounts are rounded at every stop, so those stops are kept to stay exact.
+
+use crate::math::{div_up, mul_div, mul_div_up, sqrt_price_at_tick};
+use ruint::aliases::U256;
+use std::sync::Arc;
+
+const FEE_UNIT: u32 = 1_000_000;
+const WORD: i32 = 256;
+
+/// Every stop in one direction, in travel order. `liquidity[i]` applies on the way to `end[i]`.
+/// `cost[i + 1] - cost[i]` and `out[i + 1] - out[i]` cover the step from `end[i - 1]` to `end[i]`.
+#[derive(Debug, Default)]
+struct Table {
+    end: Vec<U256>,
+    liquidity: Vec<u128>,
+    cost: Vec<u128>,
+    out: Vec<u128>,
+}
+
+#[derive(Debug)]
+struct Tables {
+    fee: u32,
+    down: Table,
+    up: Table,
+}
+
+/// Input and output to reach the next stop from the current price. `None` when they exceed 128
+/// bits, which no quote can reach.
+type Step = Option<(u128, u128)>;
+
+/// The next stop in one direction. `step` is `None` until someone works it out: after a swap,
+/// most callers use one direction or neither.
+#[derive(Clone, Copy, Debug)]
+struct Next {
+    index: usize,
+    step: Option<Step>,
+}
+
+impl Next {
+    fn new(index: usize) -> Self {
+        Self { index, step: None }
+    }
+}
+
+/// A pool at one price. Cloning and swapping share the tables.
+#[derive(Clone, Debug)]
+pub struct V3Pool {
+    tables: Arc<Tables>,
+    sqrt_price: U256,
+    down: Next,
+    up: Next,
+}
+
+/// Pool state as read from storage. `ticks` are the initialized ticks in
+/// `[tick_lo, tick_hi]`, ascending, with their `liquidityNet`.
+#[derive(Clone, Debug)]
+pub struct V3State {
+    pub sqrt_price: U256,
+    pub tick: i32,
+    pub liquidity: u128,
+    pub fee: u32,
+    pub spacing: i32,
+    pub tick_lo: i32,
+    pub tick_hi: i32,
+    pub ticks: Vec<(i32, i128)>,
+}
+
+/// Where an exact input runs out: `done` steps completed, the last one exactly or not.
+struct Landing {
+    done: usize,
+    left: u128,
+    out: u128,
+}
+
+impl V3Pool {
+    /// `None` if the state is inconsistent.
+    pub fn new(s: &V3State) -> Option<Self> {
+        if s.spacing <= 0 || s.fee >= FEE_UNIT || s.sqrt_price.is_zero() {
+            return None;
+        }
+        if s.tick < s.tick_lo || s.tick > s.tick_hi {
+            return None;
+        }
+        let (down, down_index) = Table::build(s, true)?;
+        let (up, up_index) = Table::build(s, false)?;
+        let pool = Self {
+            tables: Arc::new(Tables {
+                fee: s.fee,
+                down,
+                up,
+            }),
+            sqrt_price: s.sqrt_price,
+            down: Next::new(down_index),
+            up: Next::new(up_index),
+        };
+        Some(pool.prepared())
+    }
+
+    /// Works out both next steps now. Worth it when a pool that came out of a swap will be
+    /// quoted many times.
+    pub fn prepared(mut self) -> Self {
+        self.down.step = Some(self.side(true).2);
+        self.up.step = Some(self.side(false).2);
+        self
+    }
+
+    /// The same pool at a price read from the chain, sharing the tables. `None` if the price is
+    /// outside them or `liquidity` disagrees with them: the pool has to be loaded again.
+    pub fn moved_to(&self, sqrt_price: U256, tick: i32, liquidity: u128) -> Option<Self> {
+        let at = sqrt_price_at_tick(tick)?;
+        let down = self.tables.down.end.partition_point(|p| *p > at);
+        let up = self.tables.up.end.partition_point(|p| *p <= at);
+        // Before the first stop of a table, stops may be missing.
+        if down == 0 || up == 0 {
+            return None;
+        }
+        let pool = Self {
+            tables: Arc::clone(&self.tables),
+            sqrt_price,
+            down: Next::new(down),
+            up: Next::new(up),
+        };
+        let agrees = |t: &Table, i: usize| t.liquidity.get(i) == Some(&liquidity);
+        (agrees(&self.tables.down, down) && agrees(&self.tables.up, up)).then(|| pool.prepared())
+    }
+
+    fn side(&self, zero_for_one: bool) -> (&Table, usize, Step) {
+        let (t, next) = if zero_for_one {
+            (&self.tables.down, self.down)
+        } else {
+            (&self.tables.up, self.up)
+        };
+        let step = next.step.unwrap_or_else(|| {
+            let (end, liquidity) = (t.end.get(next.index)?, t.liquidity.get(next.index)?);
+            full_step(
+                self.sqrt_price,
+                *end,
+                *liquidity,
+                self.tables.fee,
+                zero_for_one,
+            )
+        });
+        (t, next.index, step)
+    }
+
+    pub fn sqrt_price(&self) -> U256 {
+        self.sqrt_price
+    }
+
+    /// Liquidity in range at the current price.
+    pub fn liquidity(&self) -> Option<u128> {
+        self.tables
+            .down
+            .liquidity
+            .get(self.down.index)
+            .or_else(|| self.tables.up.liquidity.get(self.up.index))
+            .copied()
+    }
+
+    /// Largest input this pool can quote from the ticks it was given.
+    pub fn max_in(&self, zero_for_one: bool) -> u128 {
+        let (t, index, step) = self.side(zero_for_one);
+        let rest = || t.cost.last()?.checked_sub(*t.cost.get(index + 1)?);
+        step.zip(rest())
+            .and_then(|((cost, _), rest)| cost.checked_add(rest))
+            .map_or(0, |total| total.saturating_sub(1))
+    }
+
+    /// Inputs that end exactly on each stop ahead, nearest first.
+    pub fn stop_costs(&self, zero_for_one: bool) -> Vec<u128> {
+        let (t, index, step) = self.side(zero_for_one);
+        let (Some((first, _)), Some(base)) = (step, t.cost.get(index + 1)) else {
+            return Vec::new();
+        };
+        t.cost
+            .iter()
+            .skip(index + 1)
+            .filter_map(|c| first.checked_add(c - base))
+            .collect()
+    }
+
+    fn land(&self, amount_in: u128, zero_for_one: bool) -> Option<Landing> {
+        let (t, index, step) = self.side(zero_for_one);
+        let (first_cost, first_out) = step?;
+        if amount_in < first_cost {
+            return Some(Landing {
+                done: index,
+                left: amount_in,
+                out: 0,
+            });
+        }
+        let base = index + 1;
+        let target = (amount_in - first_cost).checked_add(*t.cost.get(base)?)?;
+        // First entry >= target. Equal means the input runs out exactly there.
+        let at = base + t.cost.get(base..)?.partition_point(|c| *c < target);
+        let done = if *t.cost.get(at)? == target {
+            at
+        } else {
+            at - 1
+        };
+        Some(Landing {
+            done,
+            left: target - t.cost.get(done)?,
+            out: (t.out.get(done)? - t.out.get(base)?).checked_add(first_out)?,
+        })
+    }
+
+    /// `(output, price after)` once `land` has found where the input runs out.
+    fn finish(&self, l: &Landing, zero_for_one: bool) -> Option<(u128, U256)> {
+        let (t, index) = if zero_for_one {
+            (&self.tables.down, self.down.index)
+        } else {
+            (&self.tables.up, self.up.index)
+        };
+        let price = if l.done == index {
+            self.sqrt_price
+        } else {
+            *t.end.get(l.done - 1)?
+        };
+        if l.left == 0 {
+            return Some((l.out, price));
+        }
+        let (out, price) = partial_step(
+            price,
+            *t.liquidity.get(l.done)?,
+            l.left,
+            self.tables.fee,
+            zero_for_one,
+        )?;
+        Some((l.out.checked_add(out)?, price))
+    }
+
+    /// Output for an exact input. `None` past the loaded ticks.
+    pub fn quote(&self, amount_in: u128, zero_for_one: bool) -> Option<u128> {
+        Some(
+            self.finish(&self.land(amount_in, zero_for_one)?, zero_for_one)?
+                .0,
+        )
+    }
+
+    /// Output for an exact input, and the pool after that swap. Shares the tables.
+    pub fn swap(&self, amount_in: u128, zero_for_one: bool) -> Option<(u128, Self)> {
+        let l = self.land(amount_in, zero_for_one)?;
+        let (out, price) = self.finish(&l, zero_for_one)?;
+        let index = if zero_for_one { self.down } else { self.up }.index;
+        if price == self.sqrt_price && l.done == index {
+            return Some((out, self.clone())); // Too small to move the price.
+        }
+        // Turning back, the next stop may be the one just crossed: a step of zero length that
+        // restores its liquidity.
+        let (down, up) = if zero_for_one {
+            (l.done, self.tables.up.end.partition_point(|p| *p < price))
+        } else {
+            (self.tables.down.end.partition_point(|p| *p > price), l.done)
+        };
+        let pool = Self {
+            tables: Arc::clone(&self.tables),
+            sqrt_price: price,
+            down: Next::new(down),
+            up: Next::new(up),
+        };
+        Some((out, pool))
+    }
+
+    /// The same quote by walking every step, as the contract does. Reference for tests and
+    /// benchmarks.
+    pub fn quote_by_walking(&self, amount_in: u128, zero_for_one: bool) -> Option<u128> {
+        let (t, index, _) = self.side(zero_for_one);
+        let fee = self.tables.fee;
+        let (mut price, mut left, mut out) = (self.sqrt_price, amount_in, 0u128);
+        for (end, liquidity) in t.end.iter().zip(&t.liquidity).skip(index) {
+            let (cost, step_out) = full_step(price, *end, *liquidity, fee, zero_for_one)?;
+            if cost > left {
+                return out
+                    .checked_add(partial_step(price, *liquidity, left, fee, zero_for_one)?.0);
+            }
+            left -= cost;
+            out = out.checked_add(step_out)?;
+            price = *end;
+            if left == 0 {
+                return Some(out);
+            }
+        }
+        None
+    }
+}
+
+impl Table {
+    /// The table, and the index of the next stop from the current tick.
+    fn build(s: &V3State, down: bool) -> Option<(Self, usize)> {
+        // Word edges: the lowest tick of a word going down, the highest going up.
+        let edge = if down { 0 } else { WORD - 1 };
+        let loaded = |t: i32| t >= s.tick_lo && t <= s.tick_hi;
+        let first_word = s.tick_lo.div_euclid(s.spacing).div_euclid(WORD);
+        let last_word = s.tick_hi.div_euclid(s.spacing).div_euclid(WORD);
+        let mut stops: Vec<(i32, i128)> = s
+            .ticks
+            .iter()
+            .copied()
+            .filter(|(t, _)| loaded(*t))
+            .collect();
+        for word in first_word..=last_word {
+            let t = (word * WORD + edge) * s.spacing;
+            if loaded(t) && s.ticks.binary_search_by_key(&t, |(t, _)| *t).is_err() {
+                stops.push((t, 0));
+            }
+        }
+        stops.sort_unstable_by_key(|(t, _)| if down { -*t } else { *t });
+
+        // Liquidity where the table starts: undo every tick between there and here. Summed
+        // first, because undoing them one by one can pass below zero on a valid pool.
+        let mut undone = 0i128;
+        for (tick, net) in &stops {
+            if down && *tick > s.tick {
+                undone = undone.checked_add(*net)?;
+            } else if !down && *tick <= s.tick {
+                undone = undone.checked_sub(*net)?;
+            }
+        }
+        let mut liquidity = s.liquidity.checked_add_signed(undone)?;
+
+        let mut t = Table {
+            cost: vec![0],
+            out: vec![0],
+            ..Default::default()
+        };
+        let mut index = None;
+        let mut price = None;
+        for (tick, net) in stops {
+            let ahead = if down { tick <= s.tick } else { tick > s.tick };
+            if ahead && index.is_none() {
+                index = Some(t.end.len());
+            }
+            let end = sqrt_price_at_tick(tick)?;
+            // The first stop has no step before it.
+            let sums = price
+                .map_or(Some((0, 0)), |p| full_step(p, end, liquidity, s.fee, down))
+                .and_then(|(c, o)| {
+                    Some((
+                        t.cost.last()?.checked_add(c)?,
+                        t.out.last()?.checked_add(o)?,
+                    ))
+                });
+            let sums = match (sums, index) {
+                (Some(sums), _) => sums,
+                // Amounts beyond 128 bits. Behind us: restart the table here. Ahead: end it.
+                (None, None) => {
+                    t = Table {
+                        cost: vec![0],
+                        out: vec![0],
+                        ..Default::default()
+                    };
+                    (0, 0)
+                }
+                (None, Some(i)) if i == t.end.len() => (*t.cost.last()?, *t.out.last()?),
+                (None, Some(_)) => break,
+            };
+            t.end.push(end);
+            t.liquidity.push(liquidity);
+            t.cost.push(sums.0);
+            t.out.push(sums.1);
+            price = Some(end);
+            liquidity =
+                liquidity.checked_add_signed(if down { net.checked_neg()? } else { net })?;
+        }
+        let index = index.unwrap_or(t.end.len());
+        Some((t, index))
+    }
+}
+
+/// Token0 between two prices, `lo <= hi`.
+fn amount0(lo: U256, hi: U256, liquidity: u128, round_up: bool) -> Option<U256> {
+    let scaled = U256::from(liquidity) << 96;
+    let diff = hi.checked_sub(lo)?;
+    if round_up {
+        div_up(mul_div_up(scaled, diff, hi)?, lo)
+    } else {
+        mul_div(scaled, diff, hi)?.0.checked_div(lo)
+    }
+}
+
+/// Token1 between two prices, `lo <= hi`.
+fn amount1(lo: U256, hi: U256, liquidity: u128, round_up: bool) -> Option<U256> {
+    let (l, diff, q96) = (U256::from(liquidity), hi.checked_sub(lo)?, U256::ONE << 96);
+    if round_up {
+        mul_div_up(l, diff, q96)
+    } else {
+        Some(mul_div(l, diff, q96)?.0)
+    }
+}
+
+/// `(input including fee, output)` for moving the price all the way to `end`.
+fn full_step(
+    price: U256,
+    end: U256,
+    liquidity: u128,
+    fee: u32,
+    down: bool,
+) -> Option<(u128, u128)> {
+    let (input, output) = if down {
+        (
+            amount0(end, price, liquidity, true)?,
+            amount1(end, price, liquidity, false)?,
+        )
+    } else {
+        (
+            amount1(price, end, liquidity, true)?,
+            amount0(price, end, liquidity, false)?,
+        )
+    };
+    let fee_paid = mul_div_up(input, U256::from(fee), U256::from(FEE_UNIT - fee))?;
+    Some((
+        u128::try_from(input.checked_add(fee_paid)?).ok()?,
+        u128::try_from(output).ok()?,
+    ))
+}
+
+/// `(output, new price)` of a step that runs out of input before its end price.
+fn partial_step(
+    price: U256,
+    liquidity: u128,
+    left: u128,
+    fee: u32,
+    down: bool,
+) -> Option<(u128, U256)> {
+    let input = U256::from(left) * U256::from(FEE_UNIT - fee) / U256::from(FEE_UNIT);
+    let (output, next) = if down {
+        let scaled = U256::from(liquidity) << 96;
+        let den = input.checked_mul(price).and_then(|p| p.checked_add(scaled));
+        let next = match den {
+            Some(den) => mul_div_up(scaled, price, den)?,
+            None => div_up(scaled, scaled.checked_div(price)?.checked_add(input)?)?,
+        };
+        (amount1(next, price, liquidity, false)?, next)
+    } else {
+        // `input` is at most 128 bits, so the shift cannot overflow.
+        let shifted: U256 = input << 96;
+        let next = price.checked_add(shifted.checked_div(U256::from(liquidity))?)?;
+        (amount0(price, next, liquidity, false)?, next)
+    };
+    Some((u128::try_from(output).ok()?, next))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two positions end below the price, so undoing the first tick alone would leave less
+    /// than zero.
+    #[test]
+    fn loads_a_pool_whose_liquidity_was_larger_below() {
+        let state = |tick: i32, liquidity| V3State {
+            sqrt_price: sqrt_price_at_tick(tick).unwrap(),
+            tick,
+            liquidity,
+            fee: 500,
+            spacing: 10,
+            tick_lo: -2560,
+            tick_hi: 2550,
+            ticks: vec![(-100, 900), (-50, -900), (500, 5_000), (600, -5_000)],
+        };
+        for (tick, liquidity) in [
+            (0, 100),
+            (-70, 1_000),
+            (-200, 100),
+            (550, 5_100),
+            (700, 100),
+        ] {
+            let pool = V3Pool::new(&state(tick, liquidity)).expect("valid pool");
+            assert_eq!(pool.liquidity(), Some(liquidity));
+        }
+    }
+}

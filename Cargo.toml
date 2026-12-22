@@ -20,6 +20,8 @@ members = [
   "crates/networking/p2p",
   "crates/networking/rpc",
   "crates/storage",
+  "crates/quote",
+  "crates/quote/engine",
   "crates/vm",
   "crates/vm/levm",
   "crates/vm/levm/runner",
@@ -98,6 +100,8 @@ ethrex-vm = { path = "./crates/vm", version = "35.0.0", default-features = false
 ethrex-levm = { path = "./crates/vm/levm", version = "35.0.0", default-features = false }
 ethrex-trie = { path = "./crates/common/trie", version = "35.0.0" }
 ethrex-rlp = { path = "./crates/common/rlp", version = "35.0.0" }
+ethrex-quote = { path = "./crates/quote", version = "35.0.0", default-features = false }
+ethrex-quote-engine = { path = "./crates/quote/engine", version = "35.0.0", default-features = false }
 ethrex-crypto = { path = "./crates/common/crypto", version = "35.0.0", default-features = false }
 ethrex-metrics = { path = "./crates/blockchain/metrics", version = "35.0.0" }
 ethrex-l2 = { path = "./crates/l2" }
