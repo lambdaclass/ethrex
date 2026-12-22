@@ -130,6 +130,13 @@ pub enum NodeError {
     /// The reward percentiles are not in increasing order within 0 and 100.
     #[error("reward percentiles must be ascending within 0..=100")]
     InvalidRewardPercentiles,
+    /// No block can follow this one, so it has no next blob base fee: no excess blob gas
+    /// follows its own.
+    #[error("no excess blob gas follows the one of block {number}")]
+    NoNextExcessBlobGas {
+        /// The block's number.
+        number: u64,
+    },
     /// The node is not anchored yet or is stopping.
     #[error("node not ready")]
     NotReady,
@@ -721,7 +728,7 @@ impl Node {
                 .push(next_base_fee(last.header(), config));
             history
                 .base_fee_per_blob_gas
-                .push(next_blob_base_fee(last.header(), config));
+                .push(next_blob_base_fee(last.header(), config)?);
         }
         Ok(history)
     }
@@ -808,11 +815,22 @@ pub(crate) fn blob_base_fee(header: &BlockHeader, config: &ChainConfig) -> U256 
     )
 }
 
-fn next_blob_base_fee(header: &BlockHeader, config: &ChainConfig) -> U256 {
+/// The blob base fee of the block after `header`.
+pub(crate) fn next_blob_base_fee(
+    header: &BlockHeader,
+    config: &ChainConfig,
+) -> Result<U256, NodeError> {
     let Some(schedule) = config.get_fork_blob_schedule(header.timestamp) else {
-        return U256::zero();
+        return Ok(U256::zero());
     };
     let fork = config.fork(header.timestamp);
-    let excess = ethrex_common::types::calc_excess_blob_gas(header, schedule, fork);
-    calculate_base_fee_per_blob_gas(excess, schedule.base_fee_update_fraction)
+    let excess = ethrex_common::types::calc_excess_blob_gas(header, schedule, fork).ok_or(
+        NodeError::NoNextExcessBlobGas {
+            number: header.number,
+        },
+    )?;
+    Ok(calculate_base_fee_per_blob_gas(
+        excess,
+        schedule.base_fee_update_fraction,
+    ))
 }

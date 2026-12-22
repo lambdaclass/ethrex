@@ -189,11 +189,16 @@ pub fn run(args: T8nArgs) -> Result<(), T8nError> {
             ELASTICITY_MULTIPLIER,
         )
     });
-    let excess_blob_gas = env.current_excess_blob_gas.or_else(|| {
-        config
-            .get_fork_blob_schedule(timestamp)
-            .map(|schedule| calc_excess_blob_gas(&parent_header, schedule, config.fork(timestamp)))
-    });
+    let blob_schedule = config.get_fork_blob_schedule(timestamp);
+    let excess_blob_gas = match (env.current_excess_blob_gas, blob_schedule) {
+        (Some(excess_blob_gas), _) => Some(excess_blob_gas),
+        (None, Some(schedule)) => Some(
+            calc_excess_blob_gas(&parent_header, schedule, config.fork(timestamp)).ok_or_else(
+                || T8nError::Build("no excess blob gas follows the parent's".to_string()),
+            )?,
+        ),
+        (None, None) => None,
+    };
     let withdrawals = config
         .is_shanghai_activated(timestamp)
         .then(|| env.withdrawals.clone().unwrap_or_default());

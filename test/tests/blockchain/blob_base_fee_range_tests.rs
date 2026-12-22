@@ -10,6 +10,7 @@ use std::{collections::BTreeMap, fs::File, io::BufReader, path::PathBuf, str::Fr
 use bytes::Bytes;
 use ethrex_blockchain::{
     Blockchain,
+    error::{ChainError, InvalidBlockError},
     payload::{BuildPayloadArgs, PayloadBuildContext, TransactionQueue, create_payload},
 };
 use ethrex_common::{
@@ -17,8 +18,9 @@ use ethrex_common::{
     constants::GAS_PER_BLOB,
     types::{
         BYTES_PER_BLOB, BlobsBundle, Block, DEFAULT_BUILDER_GAS_CEIL, EIP1559Transaction,
-        EIP4844Transaction, ELASTICITY_MULTIPLIER, Genesis, GenesisAccount, Transaction, TxKind,
-        calculate_base_fee_per_blob_gas, kzg_commitment_to_versioned_hash,
+        EIP4844Transaction, ELASTICITY_MULTIPLIER, Genesis, GenesisAccount,
+        InvalidBlockHeaderError, Transaction, TxKind, calculate_base_fee_per_blob_gas,
+        kzg_commitment_to_versioned_hash,
     },
 };
 use ethrex_crypto::NativeCrypto;
@@ -88,6 +90,10 @@ impl Chain {
 
     /// An unfilled block on top of genesis.
     fn payload(&self) -> Block {
+        self.try_payload().expect("create the payload")
+    }
+
+    fn try_payload(&self) -> Result<Block, ChainError> {
         let parent = self.store.get_block_header(0).unwrap().unwrap();
         let timestamp = parent.timestamp + 12;
         let args = BuildPayloadArgs {
@@ -106,7 +112,7 @@ impl Chain {
             elasticity_multiplier: ELASTICITY_MULTIPLIER,
             gas_ceil: DEFAULT_BUILDER_GAS_CEIL,
         };
-        create_payload(&args, &self.store, Bytes::new()).expect("create the payload")
+        create_payload(&args, &self.store, Bytes::new())
     }
 
     /// The blob base fee of `block`, `U256::MAX` when it does not fit in 256 bits.
@@ -259,6 +265,32 @@ async fn blocks_past_a_256_bit_blob_base_fee_execute_without_blob_gas() {
             .await;
         let (_, included) = chain.build_and_import(payload).await;
         assert_eq!(included, [plain], "{genesis_file}");
+    }
+}
+
+/// No payload is built on a block whose excess blob gas and blob gas used pass 64 bits, which
+/// no block can follow. At their last sum that fits, the chain goes on.
+#[tokio::test]
+async fn no_payload_is_built_on_a_blob_gas_sum_past_64_bits() {
+    for genesis_file in GENESIS_FILES {
+        let mut genesis = Chain::new(genesis_file, 0).await.genesis;
+        genesis.blob_gas_used = Some(u64::from(GAS_PER_BLOB));
+        genesis.excess_blob_gas = Some(u64::MAX - u64::from(GAS_PER_BLOB));
+        let chain = Chain::from_genesis(genesis.clone()).await;
+        let (_, included) = chain.build_and_import(chain.payload()).await;
+        assert!(included.is_empty(), "{genesis_file}");
+
+        genesis.excess_blob_gas = genesis.excess_blob_gas.map(|excess| excess + 1);
+        let chain = Chain::from_genesis(genesis).await;
+        assert!(
+            matches!(
+                chain.try_payload(),
+                Err(ChainError::InvalidBlock(InvalidBlockError::InvalidHeader(
+                    InvalidBlockHeaderError::ExcessBlobGasIncorrect
+                )))
+            ),
+            "{genesis_file}"
+        );
     }
 }
 

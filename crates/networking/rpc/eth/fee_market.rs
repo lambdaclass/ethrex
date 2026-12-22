@@ -413,9 +413,7 @@ fn fee_history_response(
     reward_percentiles: &[f64],
     gas_ceil: u64,
 ) -> Result<FeeHistoryResponse, RpcErr> {
-    let blob_schedule = config
-        .get_fork_blob_schedule(end_header.timestamp)
-        .unwrap_or_default();
+    let blob_schedule = config.get_fork_blob_schedule(end_header.timestamp);
     let fork = config.get_fork(end_header.timestamp);
     let (next_base_fee_per_gas, next_base_fee_per_blob_gas) =
         project_next_block_base_fee_values(end_header, blob_schedule, fork, gas_ceil)?;
@@ -618,7 +616,7 @@ impl FeeHistoryScan {
 
             if block_number == end_block {
                 (base_fee_per_gas[idx + 1], base_fee_per_blob_gas[idx + 1]) =
-                    project_next_block_base_fee_values(&header, blob_schedule, fork, gas_ceil)?;
+                    project_next_block_base_fee_values(&header, blob_schedule_opt, fork, gas_ceil)?;
             }
             // Only the rewards need the block's transactions and receipts, so they are
             // read only when percentiles are requested.
@@ -667,10 +665,12 @@ impl FeeHistoryScan {
     }
 }
 
-// Project base_fee_per_gas and base_fee_per_blob_gas of next block, from provided block
+// Project base_fee_per_gas and base_fee_per_blob_gas of next block, from provided block. The
+// blob base fee is zero without a blob schedule, and an error when no block can follow the
+// provided one because its excess blob gas has no next one.
 fn project_next_block_base_fee_values(
     header: &BlockHeader,
-    schedule: ForkBlobSchedule,
+    schedule: Option<ForkBlobSchedule>,
     fork: Fork,
     gas_ceil: u64,
 ) -> Result<(u64, U256), RpcErr> {
@@ -687,9 +687,19 @@ fn project_next_block_base_fee_values(
         ELASTICITY_MULTIPLIER,
     )
     .unwrap_or_default();
-    let next_excess_blob_gas = calc_excess_blob_gas(header, schedule, fork);
-    let base_fee_per_blob =
-        calculate_base_fee_per_blob_gas(next_excess_blob_gas, schedule.base_fee_update_fraction);
+    let base_fee_per_blob = match schedule {
+        Some(schedule) => {
+            let next_excess_blob_gas =
+                calc_excess_blob_gas(header, schedule, fork).ok_or_else(|| {
+                    RpcErr::Internal(format!(
+                        "No excess blob gas follows the one of block {}",
+                        header.number
+                    ))
+                })?;
+            calculate_base_fee_per_blob_gas(next_excess_blob_gas, schedule.base_fee_update_fraction)
+        }
+        None => U256::zero(),
+    };
     Ok((base_fee_per_gas, base_fee_per_blob))
 }
 
@@ -1555,6 +1565,38 @@ mod tests {
                 .reward_percentiles,
             [50.0000017]
         );
+    }
+
+    /// A history up to a block no excess blob gas can follow SHALL be an error, computed or
+    /// from kept entries, rather than project a blob base fee that block's child cannot have;
+    /// one that ends before it SHALL be answered.
+    #[tokio::test]
+    async fn a_history_up_to_a_block_without_a_next_excess_blob_gas_is_an_error() {
+        let storage = setup_store().await;
+        let mut canonical = store_fee_blocks(&storage, 1..=2, 0, &[]).await;
+        let last = BlockHeader {
+            excess_blob_gas: Some(u64::MAX),
+            blob_gas_used: Some(1),
+            ..varied_header(3, 0)
+        };
+        let hash = last.hash();
+        canonical.push((3, hash));
+        storage.add_block_headers(vec![last]).await.unwrap();
+        storage
+            .forkchoice_update(canonical, 3, hash, None, None)
+            .await
+            .unwrap();
+        let context = default_context_with_storage(storage).await;
+
+        for from in ["the store", "the cache"] {
+            let error = served(&context, 3, 3, &[]).await.unwrap_err();
+            assert!(
+                matches!(&error, RpcErr::Internal(message) if message.contains("excess blob gas")),
+                "from {from}: {error:?}"
+            );
+            assert_eq!(kept_entries(&context, 1, 3), (3, 0), "from {from}");
+        }
+        served(&context, 2, 2, &[]).await.unwrap();
     }
 
     /// A body the rewards need and the store does not hold SHALL fail the fee history at

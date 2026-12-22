@@ -639,7 +639,14 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
     header.gas_used = 0;
     if let Some(schedule) = config.get_fork_blob_schedule(header.timestamp) {
         let fork = config.fork(header.timestamp);
-        header.excess_blob_gas = Some(calc_excess_blob_gas(parent, schedule, fork));
+        let Some(excess_blob_gas) = calc_excess_blob_gas(parent, schedule, fork) else {
+            debug!(
+                "Prewarm pass for child of block {} skipped: no excess blob gas follows its own",
+                parent.number
+            );
+            return;
+        };
+        header.excess_blob_gas = Some(excess_blob_gas);
         header.blob_gas_used = Some(0);
     }
 

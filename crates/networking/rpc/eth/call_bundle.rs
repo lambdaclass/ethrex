@@ -474,7 +474,8 @@ impl CallBundleRequest {
             difficulty: fields.difficulty,
             base_fee: fields.base_fee,
         };
-        let mut header = call_bundle_next_header(&parent, &env, &chain_config);
+        let mut header = call_bundle_next_header(&parent, &env, &chain_config)
+            .map_err(call_bundle_error_to_rpc)?;
         if let Some(overrides) = &self.block_overrides {
             apply_header_overrides(overrides, &mut header, &chain_config);
         }

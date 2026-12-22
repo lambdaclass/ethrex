@@ -467,6 +467,32 @@ mod tests {
     use ethrex_common::constants::GAS_PER_BLOB;
     use ethrex_common::types::{BlockHeader, FrameTransaction, Genesis, Transaction};
 
+    /// The blob base fee projected for the next block is an error, not some fee, after a block
+    /// whose excess blob gas and blob gas used pass 64 bits: no block can follow it.
+    #[test]
+    fn a_block_without_a_next_excess_blob_gas_has_no_next_blob_base_fee() {
+        let genesis: Genesis =
+            serde_json::from_str(include_str!("../../../fixtures/genesis/l1-bal.json")).unwrap();
+        let next = |excess_blob_gas: u64| {
+            let header = BlockHeader {
+                number: 1,
+                timestamp: 12,
+                base_fee_per_gas: Some(7),
+                excess_blob_gas: Some(excess_blob_gas),
+                blob_gas_used: Some(1),
+                ..Default::default()
+            };
+            crate::node::next_blob_base_fee(&header, &genesis.config)
+        };
+        assert_eq!(next(0).unwrap(), U256::one());
+        // The last excess that has a next one, at a fee past 256 bits.
+        assert_eq!(next(u64::MAX - 1).unwrap(), U256::MAX);
+        assert!(matches!(
+            next(u64::MAX),
+            Err(NodeError::NoNextExcessBlobGas { number: 1 })
+        ));
+    }
+
     /// A receipt prices its blob gas at the blob base fee of the block that includes it, not
     /// at the next block's execution base fee, and a blob-carrying frame transaction's
     /// price per gas is the base fee plus the priority fee its settlement paid at that blob
