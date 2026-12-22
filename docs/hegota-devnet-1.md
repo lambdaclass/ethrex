@@ -233,7 +233,7 @@ From Hegota, both block access list validators accept up to `gas_limit / 2,000 +
 
 ## Soundness Harness
 
-`soundness/hegota` (`ethrex-soundness-hegota`) checks 87 registered invariants against the production LEVM, blockchain and P2P paths, with one test per invariant registered in `soundness/invariants.toml`. The two dispatcher profiles run 157 invariant tests: 87 under the tail-call dispatcher shipped with the node and 70 under the portable dispatcher. The 17 mempool/P2P invariants run only under the tail-call profile, which builds `ethrex-blockchain`, `ethrex-p2p` and `c-kzg`.
+`soundness/hegota` (`ethrex-soundness-hegota`) checks 88 registered invariants against the production LEVM, blockchain and P2P paths, with one test per invariant registered in `soundness/invariants.toml`. The two dispatcher profiles run 159 invariant tests: 88 under the tail-call dispatcher shipped with the node and 71 under the portable dispatcher. The 17 mempool/P2P invariants run only under the tail-call profile, which builds `ethrex-blockchain`, `ethrex-p2p` and `c-kzg`.
 
 ```sh
 make -C soundness hegota            # both dispatcher profiles
@@ -243,14 +243,14 @@ make -C soundness hegota-planted    # the kill matrix
 Expected output:
 
 ```text
-hegota (tco): 87 invariant tests passed
-hegota (portable): 70 invariant tests passed
-Hegotá kill matrix: 83/83 KILLED
+hegota (tco): 88 invariant tests passed
+hegota (portable): 71 invariant tests passed
+Hegotá kill matrix: 84/84 KILLED
 ```
 
-The kill matrix covers 83 planted bugs: `83/83 KILLED`, 0 survived and 0 errors.
+The kill matrix covers 84 planted bugs: `84/84 KILLED`, 0 survived and 0 errors.
 
-`soundness/planted/check_hegota.sh` applies each of the 83 patches in `soundness/planted/hegota/` to a disposable worktree of `HEAD`, compiles the test named by the patch, and requires it to fail with the patch's `Expect:` text. It reads `soundness/invariants.toml` and the patches from that worktree. It refuses to run if an invariant ID is declared twice, the declared mutations and patch files differ, or a patch header does not match its invariant.
+`soundness/planted/check_hegota.sh` applies each of the 84 patches in `soundness/planted/hegota/` to a disposable worktree of `HEAD`, compiles the test named by the patch, and requires it to fail with the patch's `Expect:` text. It reads `soundness/invariants.toml` and the patches from that worktree. It refuses to run if an invariant ID is declared twice, the declared mutations and patch files differ, or a patch header does not match its invariant.
 
 A kill requires a failed-test exit status, exactly the named test failing, and the `Expect:` text in a single panic message from that test's own thread within that test's stdout block. Multiple panics matching the test's name are an error. Output outside that message does not count. A patch that fails to apply, fails to compile or fails in any other way is an error, not a kill. The script checks that every registered test passes on the unmodified worktree before and after the mutations.
 

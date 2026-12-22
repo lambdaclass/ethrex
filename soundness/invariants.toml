@@ -154,6 +154,16 @@ mutation = "planted/hegota/FEE-001.patch"
 diagnostic = "FEE-001"
 
 [[invariant]]
+id = "FEE-002"
+spec = "EIP-8141 §Constraints"
+statement = "A frame transaction whose max_fee or max_priority_fee_per_gas is 2^128 or more does not decode, and the error names the field; fields of 2^128 - 1 decode to themselves."
+package = "ethrex-soundness-hegota"
+test = "constraints::fee_fields_of_two_to_the_128_do_not_decode"
+profiles = ["tco", "portable"]
+mutation = "planted/hegota/FEE-002.patch"
+diagnostic = "FEE-002"
+
+[[invariant]]
 id = "NON-001"
 spec = "EIP-8141 §APPROVE"
 statement = "A payment approval increments the sender's nonce, creating a sender that does not exist, so a sponsored transaction never replays."
