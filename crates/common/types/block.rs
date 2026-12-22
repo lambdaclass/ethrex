@@ -1615,28 +1615,35 @@ fn validate_excess_blob_gas(
     Ok(())
 }
 
+/// The excess blob gas of the block after `parent` (EIP-4844), with the EIP-7918 reserve
+/// price from Osaka on. Defined for every excess blob gas of `parent`: the blob base fee
+/// alone can take 256 bits, so its reserve price is compared in 512, and a sum past
+/// `u64::MAX` saturates.
 pub fn calc_excess_blob_gas(parent: &BlockHeader, schedule: ForkBlobSchedule, fork: Fork) -> u64 {
     let parent_blob_gas_used = parent.blob_gas_used.unwrap_or_default();
     let parent_base_fee_per_gas = parent.base_fee_per_gas.unwrap_or_default();
     let parent_excess_blob_gas = parent.excess_blob_gas.unwrap_or_default();
 
-    let excess_blob_gas = parent_excess_blob_gas + parent_blob_gas_used;
+    let excess_blob_gas = parent_excess_blob_gas.saturating_add(parent_blob_gas_used);
     let target_blob_gas_per_block = (schedule.target * GAS_PER_BLOB) as u64;
     if excess_blob_gas < target_blob_gas_per_block {
         return 0;
     }
 
+    // The left side is under 2**77, so a blob base fee saturated at `U256::MAX` compares as
+    // the exact one would.
     if fork >= Fork::Osaka
-        && U256::from(BLOB_BASE_COST) * U256::from(parent_base_fee_per_gas)
-            > (U256::from(GAS_PER_BLOB))
-                * calculate_base_fee_per_blob_gas(
+        && U512::from(BLOB_BASE_COST) * U512::from(parent_base_fee_per_gas)
+            > U512::from(GAS_PER_BLOB)
+                * U512::from(calculate_base_fee_per_blob_gas(
                     parent_excess_blob_gas,
                     schedule.base_fee_update_fraction,
-                )
+                ))
     {
-        return parent_excess_blob_gas
-            + parent_blob_gas_used * (schedule.max as u64 - schedule.target as u64)
-                / schedule.max as u64;
+        return parent_excess_blob_gas.saturating_add(
+            parent_blob_gas_used * (schedule.max as u64 - schedule.target as u64)
+                / schedule.max as u64,
+        );
     }
 
     excess_blob_gas - target_blob_gas_per_block
@@ -1970,6 +1977,56 @@ mod test {
 
         let res = calc_excess_blob_gas(&parent, schedule, config.fork(100));
         assert_eq!(res, 4 * GAS_PER_BLOB as u64);
+    }
+
+    /// Every excess blob gas gives a next one, whatever blob base fee it stands for: at 160
+    /// update fractions the fee has 231 bits, at 177 it still fits in 256 but its reserve
+    /// price does not, and at 178 the fee itself does not. The reserve price is met at all of
+    /// them, so the excess drops by the target, also for the largest base fee a header can
+    /// carry.
+    #[test]
+    fn excess_blob_gas_follows_any_representable_excess() {
+        let schedule = ForkBlobSchedule {
+            target: 6,
+            max: 9,
+            base_fee_update_fraction: 5_007_716,
+        };
+        let target = u64::from(schedule.target * GAS_PER_BLOB);
+        let used = u64::from(GAS_PER_BLOB);
+        let next = |excess: u64, base_fee: u64, fork: Fork| {
+            let parent = BlockHeader {
+                excess_blob_gas: Some(excess),
+                blob_gas_used: Some(used),
+                base_fee_per_gas: Some(base_fee),
+                ..Default::default()
+            };
+            calc_excess_blob_gas(&parent, schedule, fork)
+        };
+
+        let last_fee = calculate_base_fee_per_blob_gas(
+            177 * schedule.base_fee_update_fraction,
+            schedule.base_fee_update_fraction,
+        );
+        assert!(
+            last_fee < U256::MAX && last_fee.checked_mul(GAS_PER_BLOB.into()).is_none(),
+            "177 fractions must give a fee whose reserve price passes 256 bits"
+        );
+        for fractions in [160, 177, 178] {
+            let excess = fractions * schedule.base_fee_update_fraction;
+            for fork in [Fork::Prague, Fork::Osaka, Fork::Hegota] {
+                for base_fee in [7, u64::MAX] {
+                    assert_eq!(
+                        next(excess, base_fee, fork),
+                        excess + used - target,
+                        "{fractions} fractions, base fee {base_fee}, {fork:?}"
+                    );
+                }
+            }
+        }
+        // Past the last excess the parent's blobs fit in, the sum saturates.
+        for fork in [Fork::Prague, Fork::Osaka] {
+            assert_eq!(next(u64::MAX, u64::MAX, fork), u64::MAX - target);
+        }
     }
 
     #[test]
