@@ -1,7 +1,7 @@
 use ethrex_common::{
     Address, H256,
     types::{
-        BYTES_PER_BLOB, BYTES_PER_CELL, BlobsBundle, CELLS_PER_EXT_BLOB, ChainConfig,
+        BYTES_PER_BLOB, BYTES_PER_CELL, BlobsBundle, CELLS_PER_EXT_BLOB, ChainConfig, Genesis,
         kzg_commitment_to_versioned_hash,
     },
 };
@@ -39,19 +39,7 @@ async fn fresh_context() -> TestContext {
 // getBlobsV4 (EIP-8070) is an Amsterdam Engine API method, so the serving-path
 // tests activate Amsterdam (which implies Osaka, where cell proofs first exist).
 async fn amsterdam_context() -> TestContext {
-    let mut store = Store::new("test-amsterdam", EngineType::InMemory).expect("store");
-    let config = ChainConfig {
-        chain_id: 1,
-        shanghai_time: Some(0),
-        cancun_time: Some(0),
-        prague_time: Some(0),
-        osaka_time: Some(0),
-        amsterdam_time: Some(0),
-        deposit_contract_address: Address::zero(),
-        ..Default::default()
-    };
-    store.set_chain_config(&config).await.expect("set config");
-    default_context_with_storage(store).await
+    context_with_chain_config(true).await
 }
 
 // ── engine_getBlobsV4 ─────────────────────────────────────────────────────────
@@ -59,29 +47,28 @@ async fn amsterdam_context() -> TestContext {
 #[tokio::test]
 async fn blobs_v4_pre_amsterdam_returns_null() {
     // amsterdam.md getBlobsV4 §6: while unable to serve (here pre-Amsterdam /
-    // syncing) the method MUST return `null` per hash, not a bespoke -38005.
-    let ctx = fresh_context().await; // no fork times configured
+    // syncing) the method MUST return the `null` literal, neither an array of nulls nor a
+    // bespoke -38005.
+    let ctx = context_with_chain_config(false).await; // synced, with its head before Amsterdam
     let req = BlobsV4Request::parse(&raw_params(&Some(vec![
         json!([H256::zero()]),
         json!(hex_mask(1u128)),
     ])))
     .unwrap();
     let result = req.handle(ctx.clone()).await.unwrap();
-    let arr = result.as_array().unwrap();
-    assert_eq!(arr.len(), 1);
-    assert!(arr[0].is_null(), "pre-Amsterdam must return null entry");
+    assert_eq!(result, Value::Null);
 }
 
 #[tokio::test]
 async fn blobs_v4_rejects_over_cap() {
-    let ctx = amsterdam_context().await;
+    // The params are refused as they are read, before the request reaches the node.
     let hashes: Vec<H256> = (0..=128).map(H256::from_low_u64_be).collect();
-    let req = BlobsV4Request::parse(&raw_params(&Some(vec![
+    let err = BlobsV4Request::parse(&raw_params(&Some(vec![
         serde_json::to_value(&hashes).unwrap(),
         json!(hex_mask(1u128)),
     ])))
-    .unwrap();
-    let err = req.handle(ctx.clone()).await.unwrap_err();
+    .err()
+    .expect("over-cap params must be refused");
     assert!(
         matches!(err, RpcErr::TooLargeRequest),
         "over-cap must return TooLargeRequest, got {err:?}"
@@ -141,7 +128,7 @@ async fn blobs_v4_single_column_mask_returns_one_entry() {
     assert_eq!(arr.len(), 1);
     let entry = &arr[0];
     assert!(!entry.is_null(), "known hash must return non-null entry");
-    let blob_cells = entry["blobCells"].as_array().unwrap();
+    let blob_cells = entry["blob_cells"].as_array().unwrap();
     let proofs = entry["proofs"].as_array().unwrap();
     // Compact matrices (amsterdam.md getBlobsV4 §1): the single selected column
     // gives a single entry per matrix, not a length-128 matrix holding the value
@@ -357,14 +344,20 @@ fn chain_config(active: bool) -> ChainConfig {
     }
 }
 
+/// A synced node whose canonical head is the genesis block of `chain_config(osaka_active)`.
 async fn context_with_chain_config(osaka_active: bool) -> TestContext {
     let mut storage =
         Store::new("test-blobs", EngineType::InMemory).expect("Failed to create test store");
     storage
-        .set_chain_config(&chain_config(osaka_active))
+        .add_initial_state(Genesis {
+            config: chain_config(osaka_active),
+            ..Default::default()
+        })
         .await
-        .expect("Failed to set chain config");
-    default_context_with_storage(storage).await
+        .expect("Failed to store the genesis block");
+    let context = default_context_with_storage(storage).await;
+    context.blockchain.set_synced();
+    context
 }
 
 #[tokio::test]
@@ -419,7 +412,7 @@ async fn blobs_v4_response_is_compact() {
     let request = blobs_v4_request(vec![hashes[0]], mask);
     let result = request.handle(context.clone()).await.unwrap();
     let entry = &result.as_array().unwrap()[0];
-    let blob_cells = entry["blobCells"].as_array().unwrap();
+    let blob_cells = entry["blob_cells"].as_array().unwrap();
     let proofs = entry["proofs"].as_array().unwrap();
     assert_eq!(blob_cells.len(), columns.len());
     assert_eq!(proofs.len(), columns.len());
@@ -452,17 +445,100 @@ async fn blobs_v4_missing_stored_and_no_blob_returns_null_cell() {
         .add_blobs_bundle(tx_hash, bundle)
         .unwrap();
 
-    // No stored cells, blob is elided — expect null cell.
-    let request = blobs_v4_request(vec![hashes[0]], 1); // column 0 only
-    let result = request.handle(context.clone()).await.unwrap();
-    let arr = result.as_array().unwrap();
-    // The hash resolved, so we get Some(BlobCellsAndProofsV1) with a null cell.
-    let entry = &arr[0];
-    if !entry.is_null() {
-        let blob_cells = entry["blobCells"].as_array().unwrap();
-        assert!(blob_cells[0].is_null());
+    // No stored cells and no blob to derive them from: there is nothing to serve at any column,
+    // so the blob itself is missing, whatever the mask selects.
+    for mask in [0, 1, u128::MAX] {
+        let request = blobs_v4_request(vec![hashes[0]], mask);
+        let result = request.handle(context.clone()).await.unwrap();
+        assert_eq!(result, json!([null]), "mask {mask:#x}");
     }
-    // else: blob_idx=0 is out of bounds for empty blobs slice → None entry, also acceptable.
+}
+
+/// `engine_getBlobsV4` params that must be refused with -32602, and what is wrong with them.
+fn assert_blobs_v4_invalid_params(hashes: Value, indices_bitarray: Value, reason: &str) {
+    let Err(error) = BlobsV4Request::parse(&raw_params(&Some(vec![hashes, indices_bitarray])))
+    else {
+        panic!("accepted {reason}");
+    };
+    assert_eq!(RpcErrorMetadata::from(error).code, -32602, "{reason}");
+}
+
+#[test]
+fn blobs_v4_parse_rejects_malformed_indices_bitarray() {
+    let digits = "0102030405060708090a0b0c0d0e0f10";
+    for (indices_bitarray, reason) in [
+        (json!(digits), "no prefix"),
+        (json!(format!("0X{digits}")), "uppercase prefix"),
+        (json!(format!("0x0x{digits}")), "two prefixes"),
+        (json!(format!(" 0x{digits}")), "leading space"),
+        (json!(""), "empty string"),
+        (json!("0x"), "no bytes"),
+        (json!(format!("0x{}", &digits[1..])), "odd number of digits"),
+        (json!(format!("0x{}", &digits[2..])), "15 bytes"),
+        (json!(format!("0x{digits}00")), "17 bytes"),
+        (json!(format!("0x{}zz", &digits[2..])), "not hex"),
+        (json!(1), "a number"),
+        (json!(null), "null"),
+        (json!([format!("0x{digits}")]), "an array"),
+    ] {
+        assert_blobs_v4_invalid_params(json!([H256::zero()]), indices_bitarray, reason);
+    }
+}
+
+#[test]
+fn blobs_v4_parse_rejects_malformed_versioned_hashes() {
+    let digits = "01".repeat(32);
+    let valid = format!("0x{digits}");
+    for (hash, reason) in [
+        (json!(digits), "no prefix"),
+        (json!(format!("0X{digits}")), "uppercase prefix"),
+        (json!(""), "empty string"),
+        (json!("0x"), "no bytes"),
+        (json!(format!("0x{}", &digits[1..])), "odd number of digits"),
+        (json!(format!("0x{}", &digits[2..])), "31 bytes"),
+        (json!(format!("0x{digits}01")), "33 bytes"),
+        (json!(format!("0x{}zz", &digits[2..])), "not hex"),
+        (json!(1), "a number"),
+        (json!(null), "null"),
+    ] {
+        // Alone, and after a valid hash.
+        assert_blobs_v4_invalid_params(json!([hash]), json!(hex_mask(1)), reason);
+        assert_blobs_v4_invalid_params(json!([valid, hash]), json!(hex_mask(1)), reason);
+    }
+    assert_blobs_v4_invalid_params(json!(valid), json!(hex_mask(1)), "not an array");
+    assert_blobs_v4_invalid_params(json!(null), json!(hex_mask(1)), "null hashes");
+}
+
+/// `DATA` takes hex digits in either case. What the node sends back is lowercase.
+#[tokio::test]
+async fn blobs_v4_accepts_uppercase_digits_and_answers_in_lowercase() {
+    let context = context_with_chain_config(true).await;
+    let (bundle, hashes) = sample_bundle(1);
+    let tx_hash = H256::from_low_u64_be(1);
+    let mempool = &context.blockchain.mempool;
+    mempool.add_blobs_bundle(tx_hash, bundle).unwrap();
+    let columns = [1usize, 3, 121];
+    for col in columns {
+        mempool
+            .store_cells(tx_hash, 1, vec![(0, col, Box::new([0xAB; BYTES_PER_CELL]))])
+            .unwrap();
+    }
+
+    let mask = columns.iter().fold(0u128, |mask, col| mask | 1 << col);
+    let uppercase = |data: String| format!("0x{}", data[2..].to_uppercase());
+    let request = BlobsV4Request::parse(&raw_params(&Some(vec![
+        json!([uppercase(format!("{:#x}", hashes[0]))]),
+        json!(uppercase(hex_mask(mask))),
+    ])))
+    .unwrap();
+    let result = request.handle(context.clone()).await.unwrap();
+
+    let cell = format!("0x{}", "ab".repeat(BYTES_PER_CELL));
+    let proof = format!("0x{}", "02".repeat(48));
+    assert_eq!(
+        result,
+        json!([{"blob_cells": vec![cell; 3], "proofs": vec![proof; 3]}])
+    );
 }
 
 fn sample_bundle(count: usize) -> (BlobsBundle, Vec<H256>) {

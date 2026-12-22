@@ -2240,22 +2240,65 @@ impl Mempool {
         )
     }
 
-    /// Return a cell for a specific `(tx_hash, blob_idx, column)` triple, or `None`
-    /// if not available locally.
-    pub fn get_cell(
+    /// The transactions whose sidecar holds the blob `versioned_hash`, lowest hash first.
+    ///
+    /// Only their hashes are copied under the read lock. No sidecar is looked at until it is
+    /// read with [`Self::with_cell_proof_holder`], under a lock of its own, so however many
+    /// transactions hold a blob, pool writers never wait for more than one sidecar, and a reader
+    /// can stop between them.
+    ///
+    /// Fails when the pool cannot be read, rather than answering as if it held nothing.
+    pub fn blob_holders(&self, versioned_hash: H256) -> Result<Vec<H256>, StoreError> {
+        let mut holders: Vec<H256> = self
+            .read()?
+            .blobs_bundle_by_versioned_hash
+            .get(&versioned_hash)
+            .map(|holders| holders.keys().copied().collect())
+            .unwrap_or_default();
+        holders.sort_unstable();
+        Ok(holders)
+    }
+
+    /// Invokes `f` under a read lock with the cell-proof sidecar of the transaction `tx_hash`,
+    /// every position of the blob `versioned_hash` in it, lowest first, and the cells held for the
+    /// transaction. Returns `None` when the pool holds no such sidecar, as when the transaction
+    /// has left the pool since [`Self::blob_holders`] listed it, or carries blob proofs.
+    ///
+    /// Fails when the pool cannot be read, rather than answering as if it held nothing.
+    pub fn with_cell_proof_holder<T>(
         &self,
+        versioned_hash: H256,
         tx_hash: H256,
-        blob_idx: usize,
-        col: usize,
-    ) -> Option<Box<[u8; BYTES_PER_CELL]>> {
-        let Ok(inner) = self.read() else {
-            return None;
+        f: impl FnOnce(&BlobsBundle, &[usize], Option<&TxCells>) -> T,
+    ) -> Result<Option<T>, StoreError> {
+        let inner = self.read()?;
+        let Some(&indexed) = inner
+            .blobs_bundle_by_versioned_hash
+            .get(&versioned_hash)
+            .and_then(|holders| holders.get(&tx_hash))
+        else {
+            return Ok(None);
         };
-        inner
-            .cells
+        let Some(bundle) = inner
+            .blobs_bundle_pool
             .get(&tx_hash)
-            .and_then(|tc| tc.cells.get(&(blob_idx * CELLS_PER_EXT_BLOB + col)))
-            .cloned()
+            .filter(|bundle| BlobProofKind::Cell.carried_by(bundle))
+        else {
+            return Ok(None);
+        };
+        let Some(commitment) = bundle.commitments.get(indexed) else {
+            return Ok(None);
+        };
+        // The index keeps one position per transaction, but a sidecar can repeat a commitment,
+        // and cells are held by position: each occurrence counts.
+        let positions: Vec<usize> = bundle
+            .commitments
+            .iter()
+            .enumerate()
+            .filter(|(_, other)| *other == commitment)
+            .map(|(position, _)| position)
+            .collect();
+        Ok(Some(f(bundle, &positions, inner.cells.get(&tx_hash))))
     }
 
     /// Look up the `(tx_hash, blob_index)` pair for a versioned blob hash.
@@ -3060,6 +3103,91 @@ mod tests {
                     .is_none()
             );
         }
+    }
+
+    /// The holders of a blob are listed by hash alone, without looking at their sidecars, and each
+    /// sidecar is then read under a lock of its own: no lock SHALL be held in between, so pool
+    /// writers go through, and what the pool holds when a holder's turn comes SHALL be what is
+    /// read, at the positions the blob has then.
+    #[test]
+    fn a_listed_blob_holder_is_read_as_the_pool_holds_it_then() {
+        let versioned_hash = kzg_commitment_to_versioned_hash(&[7u8; 48]);
+        let (sampled, full, blob_proof) = (
+            H256::repeat_byte(0x01),
+            H256::repeat_byte(0x02),
+            H256::repeat_byte(0x03),
+        );
+        let mempool = Mempool::new(16);
+        for (tx_hash, bundle) in [
+            (blob_proof, shared_blob_bundle(0, true)),
+            (full, shared_blob_bundle(1, true)),
+            (sampled, shared_blob_bundle(1, false)),
+        ] {
+            mempool
+                .add_blobs_bundle(tx_hash, bundle)
+                .expect("add bundle");
+        }
+        mempool
+            .store_cells(sampled, 1, vec![(0, 5, Box::new([9u8; BYTES_PER_CELL]))])
+            .expect("store sampled cell");
+        let positions = |tx_hash| {
+            mempool
+                .with_cell_proof_holder(versioned_hash, tx_hash, |_, positions, _| {
+                    positions.to_vec()
+                })
+                .expect("read holder")
+        };
+
+        assert_eq!(
+            mempool.blob_holders(versioned_hash).expect("list holders"),
+            [sampled, full, blob_proof],
+            "every transaction holding the blob, whatever its sidecar carries"
+        );
+        assert_eq!(
+            mempool.blob_holders(H256::zero()).expect("list holders"),
+            []
+        );
+        assert!(
+            mempool.inner.try_write().is_ok(),
+            "no lock is held once the holders are listed"
+        );
+        let cell = mempool
+            .with_cell_proof_holder(versioned_hash, sampled, |_, positions, cells| {
+                assert!(
+                    mempool.inner.try_write().is_err(),
+                    "a holder is read under the lock"
+                );
+                assert_eq!(positions, [0]);
+                cells
+                    .and_then(|cells| cells.cells.get(&5))
+                    .map(|cell| cell[0])
+            })
+            .expect("read holder");
+        assert_eq!(cell, Some(Some(9)));
+        assert!(
+            mempool.inner.try_write().is_ok(),
+            "no lock is held once a holder is read"
+        );
+        assert_eq!(positions(full), Some(vec![0]));
+        assert_eq!(
+            positions(blob_proof),
+            None,
+            "its sidecar carries blob proofs"
+        );
+
+        // The pool changes after the listing: one holder leaves, and the sidecar of another is
+        // replaced by one that holds the blob twice, at other positions.
+        mempool
+            .remove_blobs_bundle(&full)
+            .expect("remove full bundle");
+        let mut repeated = shared_blob_bundle(1, false);
+        repeated.commitments = vec![[8u8; 48], [7u8; 48], [7u8; 48]];
+        repeated.proofs = vec![[2u8; 48]; 3 * CELLS_PER_EXT_BLOB];
+        mempool
+            .add_blobs_bundle(sampled, repeated)
+            .expect("replace the sampled sidecar");
+        assert_eq!(positions(full), None);
+        assert_eq!(positions(sampled), Some(vec![1, 2]));
     }
 
     fn dummy_mempool_tx(sender: Address, nonce: u64) -> MempoolTransaction {
