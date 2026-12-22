@@ -4342,9 +4342,9 @@ mod tests {
 
     #[test]
     fn typed_replacement_against_legacy_pool_tx_uses_translated_dimensions() {
-        // Regression (review): previously the pooled legacy tx's per-field
-        // maxes were `None` → 0, so an underpriced typed replacement was
-        // accepted. The gas_fee_cap/gas_tip_cap translation closes the hole.
+        // A pooled legacy tx has no per-field maxes: its gas price stands for both, and
+        // a typed replacement must bump it. Reading the missing fields as 0 would accept
+        // any typed replacement, however underpriced.
         let pool = Mempool::new(64);
         let sender = Address::from_low_u64_be(6);
         add_to_pool(&pool, sender, legacy(0, 1_000));
