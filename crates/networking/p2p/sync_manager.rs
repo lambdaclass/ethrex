@@ -1,4 +1,5 @@
 use std::{
+    collections::VecDeque,
     path::PathBuf,
     sync::{
         Arc,
@@ -7,7 +8,7 @@ use std::{
 };
 
 use arc_swap::ArcSwap;
-use ethrex_blockchain::Blockchain;
+use ethrex_blockchain::{Blockchain, fork_choice::record_invalid_branch};
 use ethrex_common::{H256, types::ChainConfig};
 use ethrex_storage::Store;
 use tokio::{
@@ -20,7 +21,9 @@ use tracing::{error, info, warn};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::{
-    peer_handler::{BlockBodiesOutcome, MAX_BLOCK_BODIES_TO_REQUEST, PeerHandler},
+    peer_handler::{
+        BlockBodiesOutcome, InvalidCommittedBody, MAX_BLOCK_BODIES_TO_REQUEST, PeerHandler,
+    },
     peer_table::{PeerTableServerProtocol, SnapSlotReserveCheck},
     sync::{
         BackfillConfig, HistoryChain, SnapVersion, SyncDiagnostics, SyncError, SyncMode, Syncer,
@@ -475,6 +478,10 @@ impl SyncManager {
     /// A fetch that does not get every body never starts a sync: a sync cycle could not get
     /// these bodies, and by the time the fetch ends a later forkchoice update may have
     /// chosen another head. The next update that still needs them fetches them again.
+    ///
+    /// A body that proves its block invalid is not fetched again. The blocks from that one up
+    /// to `head` are recorded as invalid if its parent is known to be valid. Otherwise the next
+    /// update finds out, as it executes the branch up to that parent.
     pub fn fetch_block_bodies(self: &Arc<Self>, hashes: Vec<H256>, head: H256) {
         if self.body_fetch_in_flight.swap(true, Ordering::AcqRel) {
             return;
@@ -482,13 +489,18 @@ impl SyncManager {
         self.body_fetches_started.fetch_add(1, Ordering::Relaxed);
         let manager = Arc::clone(self);
         self.runtime.spawn(async move {
-            match fetch_and_store_bodies(&manager.peers, &manager.store, &hashes).await {
-                Ok(true) => info!(
+            match fetch_and_store_bodies(&manager.peers, &manager.blockchain, &hashes, head).await {
+                Ok(BodyFetch::Complete) => info!(
                     bodies = hashes.len(),
                     %head,
                     "Fetched the missing side-chain block bodies"
                 ),
-                Ok(false) => warn!(
+                Ok(BodyFetch::InvalidBlock(invalid)) => warn!(
+                    %invalid,
+                    %head,
+                    "A side-chain block is invalid, and so is the head on top of it"
+                ),
+                Ok(BodyFetch::Incomplete) => warn!(
                     %head,
                     "Peers did not serve every missing side-chain block body; the next forkchoice update fetches again"
                 ),
@@ -1256,46 +1268,80 @@ pub(crate) fn state_sync_needs_trie_nodes(
     }
 }
 
-/// Fetches the bodies of `hashes` from peers, each checked against its stored header,
-/// and stores them. `Ok(false)` when a header is not stored or peers did not serve
-/// every body. Fails when a header commits to a body that proves its block invalid.
+/// What [`fetch_and_store_bodies`] found.
+#[derive(Debug)]
+enum BodyFetch {
+    /// Every body is stored.
+    Complete,
+    /// A header is not stored, or peers did not serve every body.
+    Incomplete,
+    /// This block is invalid, and the bodies before it are stored.
+    InvalidBlock(InvalidCommittedBody),
+}
+
+/// Fetches the bodies of `hashes`, blocks of the branch of `head` from oldest to newest, from
+/// peers, each checked against its stored header, and stores them.
+///
+/// Stops at a block its body proves invalid, but still gets the bodies before it that the peer
+/// skipped: the branch has to be executed up to there to tell the latest valid block.
 #[allow(clippy::indexing_slicing)]
 async fn fetch_and_store_bodies(
     peers: &PeerHandler,
-    store: &Store,
+    blockchain: &Blockchain,
     hashes: &[H256],
-) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
-    let mut headers = Vec::with_capacity(hashes.len());
+    head: H256,
+) -> Result<BodyFetch, Box<dyn std::error::Error + Send + Sync>> {
+    let store = blockchain.store();
+    let mut remaining = VecDeque::with_capacity(hashes.len());
     for hash in hashes {
         match store.get_block_header_by_hash(*hash)? {
-            Some(header) => headers.push(header),
-            None => return Ok(false),
+            Some(header) => remaining.push_back(header),
+            None => return Ok(BodyFetch::Incomplete),
         }
     }
     let mut peers = peers.clone();
-    let mut remaining = headers.as_slice();
+    let mut invalid: Option<InvalidCommittedBody> = None;
     while !remaining.is_empty() {
-        let chunk = &remaining[..remaining.len().min(MAX_BLOCK_BODIES_TO_REQUEST)];
+        let headers = remaining.make_contiguous();
+        let chunk = &headers[..headers.len().min(MAX_BLOCK_BODIES_TO_REQUEST)];
         // Bodies come back validated against their headers, as a leading run.
         let bodies = match peers.request_block_bodies(chunk).await? {
-            Some(BlockBodiesOutcome::Bodies(bodies)) => bodies,
-            // The branch cannot be replayed past an invalid block. It is not recorded as one
-            // here: that takes the last valid block before it, and the replay has not run.
-            Some(BlockBodiesOutcome::InvalidBlock { invalid, .. }) => {
-                return Err(SyncError::from(invalid).into());
+            Some(BlockBodiesOutcome::Bodies(bodies)) if !bodies.is_empty() => bodies,
+            Some(BlockBodiesOutcome::InvalidBlock {
+                valid_prefix,
+                invalid: body,
+            }) => {
+                let invalid_hash = body.header.hash();
+                let position = remaining
+                    .iter()
+                    .position(|header| header.hash() == invalid_hash)
+                    .ok_or(SyncError::InvalidRangeReceived)?;
+                remaining.truncate(position);
+                blockchain.mark_undecodable(invalid_hash);
+                invalid = Some(body);
+                valid_prefix
             }
-            None => return Ok(false),
+            _ => return Ok(BodyFetch::Incomplete),
         };
-        if bodies.is_empty() {
-            return Ok(false);
-        }
-        let served = bodies.len();
-        for (header, body) in chunk.iter().zip(bodies) {
+        for body in bodies {
+            let header = remaining
+                .pop_front()
+                .ok_or(SyncError::InvalidRangeReceived)?;
             store.add_block_body(header.hash(), body).await?;
         }
-        remaining = &remaining[served..];
     }
-    Ok(true)
+    let Some(invalid) = invalid else {
+        return Ok(BodyFetch::Complete);
+    };
+    let parent_hash = invalid.header.parent_hash;
+    if let Some(parent) = store.get_block_header_by_hash(parent_hash)?
+        && store
+            .is_block_validated_async(parent.number, parent_hash, parent.state_root)
+            .await?
+    {
+        record_invalid_branch(store, &invalid.header, head).await?;
+    }
+    Ok(BodyFetch::InvalidBlock(invalid))
 }
 
 #[cfg(test)]

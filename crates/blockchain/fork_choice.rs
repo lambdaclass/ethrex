@@ -1293,7 +1293,7 @@ async fn reorg_apply_deep(
     // node lacks is missing data, not a reason to tear that state down: report the
     // missing bodies (the Engine API answers SYNCING and fetches them) and keep the
     // cache.
-    let missing = missing_bodies(store, &replay_iter).await?;
+    let missing = missing_bodies(blockchain, store, &replay_iter).await?;
     if !missing.is_empty() {
         warn!(
             %head_hash,
@@ -1301,6 +1301,13 @@ async fn reorg_apply_deep(
             "deep-reorg: side-chain block bodies missing"
         );
         return Err(InvalidForkChoice::MissingBodies(missing));
+    }
+    // With nothing to execute before an invalid block, the canonical block it is on is the
+    // latest valid one: no reason to touch the state either.
+    if let Some(&(_, first)) = replay_iter.first()
+        && blockchain.is_undecodable(first)
+    {
+        return Err(reject_undecodable(store, first, head_hash).await);
     }
 
     // Keep execution-witness requests (work outside the Engine API that writes block
@@ -1896,17 +1903,70 @@ const DEEP_REORG_STATE_WRITER_WAIT: std::time::Duration = std::time::Duration::f
 
 /// The blocks of `replay` whose bodies this node does not hold, oldest first. Bodies are
 /// read one at a time and not kept, so a long branch is never held in memory at once.
+///
+/// The replay ends at a block known to be undecodable, so it needs no body from that one on.
 async fn missing_bodies(
+    blockchain: &Blockchain,
     store: &Store,
     replay: &[(BlockNumber, H256)],
 ) -> Result<Vec<H256>, InvalidForkChoice> {
     let mut missing = Vec::new();
     for &(_, block_hash) in replay {
+        if blockchain.is_undecodable(block_hash) {
+            break;
+        }
         if store.get_block_body_by_hash(block_hash).await?.is_none() {
             missing.push(block_hash);
         }
     }
     Ok(missing)
+}
+
+/// Records the blocks from `invalid` up to `head`, one on top of it whose headers are stored,
+/// as invalid, so the Engine API answers `INVALID` for any of them with the parent of
+/// `invalid`, which SHALL be a valid block. The head goes first: it is the block the consensus
+/// client asks about.
+///
+/// Records nothing if the stored headers do not lead from `head` to `invalid`.
+pub async fn record_invalid_branch(
+    store: &Store,
+    invalid: &BlockHeader,
+    head: H256,
+) -> Result<(), StoreError> {
+    let invalid_hash = invalid.hash();
+    let mut branch = vec![head];
+    let mut cursor = head;
+    while cursor != invalid_hash {
+        match store.get_block_header_by_hash(cursor)? {
+            Some(header) if header.number > invalid.number => cursor = header.parent_hash,
+            _ => {
+                warn!(%head, %invalid_hash, "no stored headers from the head to an invalid block");
+                return Ok(());
+            }
+        }
+        branch.push(cursor);
+    }
+    for block_hash in branch {
+        store
+            .set_latest_valid_ancestor(block_hash, invalid.parent_hash)
+            .await?;
+    }
+    Ok(())
+}
+
+/// The answer to a forkchoice update to `head`, on top of block `block_hash`, which is known
+/// to be undecodable and whose parent is valid.
+async fn reject_undecodable(store: &Store, block_hash: H256, head: H256) -> InvalidForkChoice {
+    let invalid = match store.get_block_header_by_hash(block_hash) {
+        Ok(Some(invalid)) => invalid,
+        Ok(None) => return InvalidForkChoice::StateNotReachable,
+        Err(error) => return error.into(),
+    };
+    warn!(%head, %block_hash, "the branch holds a block with a transaction that does not decode");
+    if let Err(error) = record_invalid_branch(store, &invalid, head).await {
+        return error.into();
+    }
+    InvalidForkChoice::InvalidAncestor(engine_latest_valid_hash(store, invalid.parent_hash))
 }
 
 /// Executes the side-chain replay loop for [`reorg_apply_deep`] on the calling
@@ -1921,7 +1981,13 @@ fn run_reorg_replay(
 ) -> Result<(), InvalidForkChoice> {
     #[cfg(feature = "metrics")]
     let mut first_block = true;
+    let head = replay_iter.last().map(|&(_, head)| head);
     for (number, block_hash) in replay_iter {
+        // Every block before this one has just been executed.
+        if blockchain.is_undecodable(block_hash) {
+            let head = head.unwrap_or(block_hash);
+            return Err(handle.block_on(reject_undecodable(store, block_hash, head)));
+        }
         let block = match handle.block_on(store.get_block_by_hash(block_hash))? {
             Some(b) => b,
             // A body this node does not hold is missing data, not proof that the branch

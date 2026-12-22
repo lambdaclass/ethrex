@@ -4,13 +4,18 @@
 //! The script gives block bodies as encoded bytes, and the node's own decoder reads the
 //! response. This node cannot encode the bodies that matter here, those of a block with a
 //! transaction that does not decode.
+#![allow(
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::expect_used
+)]
 
 use crate::{
     network::P2PContext,
     peer_handler::PeerHandler,
     peer_table::{PeerTableServer, PeerTableServerProtocol as _},
     rlpx::{
-        connection::server::{PeerConnection, tx_announcement_tests::session_on},
+        connection::server::{PeerConnection, test_session::session_on},
         eth::{
             blocks::{BlockBodies, BlockHeaders, GetBlockHeaders, HashOrNumber},
             receipts::Receipts68,
@@ -42,7 +47,7 @@ use tokio::sync::Semaphore;
 use tokio_util::task::TaskTracker;
 
 /// A peer handler on `store` with no peers.
-pub(crate) fn handler(store: &Store) -> PeerHandler {
+pub fn handler(store: &Store) -> PeerHandler {
     let signer = SecretKey::from_slice(&[0x0a; 32]).expect("a key");
     let node = node(&signer);
     let table = PeerTableServer::spawn(node.node_id(), 10, store.clone());
@@ -67,7 +72,7 @@ pub(crate) fn handler(store: &Store) -> PeerHandler {
 /// for block bodies with the encoded ones `bodies` gives for the hashes. Returns its id.
 ///
 /// `seed` tells peers apart.
-pub(crate) async fn connect(
+pub async fn connect(
     peers: &PeerHandler,
     store: &Store,
     seed: u8,
@@ -165,7 +170,7 @@ fn serve_headers(chain: &[BlockHeader], request: &GetBlockHeaders) -> Vec<BlockH
 }
 
 /// The payload of a `BlockBodies` message of `bodies`, already encoded.
-pub(crate) fn block_bodies_payload(id: u64, bodies: &[Vec<u8>]) -> Vec<u8> {
+pub fn block_bodies_payload(id: u64, bodies: &[Vec<u8>]) -> Vec<u8> {
     let mut encoded = Vec::new();
     Encoder::new(&mut encoded)
         .encode_field(&id)
@@ -175,7 +180,7 @@ pub(crate) fn block_bodies_payload(id: u64, bodies: &[Vec<u8>]) -> Vec<u8> {
 }
 
 /// The RLP list of `items`, already encoded.
-pub(crate) fn list(items: &[Vec<u8>]) -> Vec<u8> {
+pub fn list(items: &[Vec<u8>]) -> Vec<u8> {
     let mut encoded = Vec::new();
     Encoder::new(&mut encoded)
         .encode_raw(&items.concat())
@@ -184,7 +189,7 @@ pub(crate) fn list(items: &[Vec<u8>]) -> Vec<u8> {
 }
 
 /// The item of a body's list of transactions for a transaction the trie holds as `encoded`.
-pub(crate) fn transaction_item(encoded: &[u8]) -> Vec<u8> {
+pub fn transaction_item(encoded: &[u8]) -> Vec<u8> {
     match encoded.first() {
         Some(0xc0..) => encoded.to_vec(),
         _ => <[u8] as RLPEncode>::encode_to_vec(encoded),
@@ -193,7 +198,7 @@ pub(crate) fn transaction_item(encoded: &[u8]) -> Vec<u8> {
 
 /// The encoded body of a block after Shanghai with the given transactions, each as the trie
 /// holds it, no ommers and no withdrawals.
-pub(crate) fn encoded_body(transactions: &[Vec<u8>]) -> Vec<u8> {
+pub fn encoded_body(transactions: &[Vec<u8>]) -> Vec<u8> {
     let items: Vec<Vec<u8>> = transactions
         .iter()
         .map(|encoded| transaction_item(encoded))
@@ -206,14 +211,14 @@ pub(crate) fn encoded_body(transactions: &[Vec<u8>]) -> Vec<u8> {
 }
 
 /// The transactions root of transactions as the trie holds them.
-pub(crate) fn transactions_root(transactions: &[Vec<u8>]) -> H256 {
+pub fn transactions_root(transactions: &[Vec<u8>]) -> H256 {
     let transactions: Vec<&[u8]> = transactions.iter().map(Vec::as_slice).collect();
     compute_encoded_transactions_root(&transactions, &NativeCrypto)
 }
 
 /// A chain of headers after Shanghai, from block 1 on, that commit to the given lists of
 /// transactions, each as the trie holds it, and to nothing else.
-pub(crate) fn headers_committing_to(blocks: &[Vec<Vec<u8>>]) -> Vec<BlockHeader> {
+pub fn headers_committing_to(blocks: &[Vec<Vec<u8>>]) -> Vec<BlockHeader> {
     let mut parent_hash = H256::zero();
     (1..)
         .zip(blocks)
@@ -234,13 +239,13 @@ pub(crate) fn headers_committing_to(blocks: &[Vec<Vec<u8>>]) -> Vec<BlockHeader>
 }
 
 /// A transaction that decodes, as the trie holds it.
-pub(crate) fn decodable() -> Vec<u8> {
+pub fn decodable() -> Vec<u8> {
     Transaction::EIP1559Transaction(EIP1559Transaction::default()).encode_canonical_to_vec()
 }
 
 /// Transactions a block can commit to that do not decode, as the trie holds them, each with
 /// what is wrong with it.
-pub(crate) fn undecodable() -> Vec<(&'static str, Vec<u8>)> {
+pub fn undecodable() -> Vec<(&'static str, Vec<u8>)> {
     let two_to_the_128 = U256::from(u128::MAX) + 1;
     let proof_frame = |data: &'static [u8]| FrameTransaction {
         frames: vec![Frame {

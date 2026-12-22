@@ -389,23 +389,8 @@ impl PeerConnection {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 impl PeerConnection {
-    /// A handle whose actor never completes a handshake. Enough for the peer
-    /// table to register and rank the peer, never for sending it anything.
-    pub(crate) fn unestablished() -> PeerConnection {
-        let awaited_responses = Arc::new(std::sync::Mutex::new(AwaitedResponses::default()));
-        let connection = PeerConnectionServer {
-            state: ConnectionState::HandshakeFailed,
-            awaited_responses: Arc::clone(&awaited_responses),
-            _admission_permit: None,
-        };
-        Self {
-            handle: connection.start(),
-            awaited_responses,
-        }
-    }
-
     /// Starts a live actor already in the [`ConnectionState::Established`] state (skipping
     /// TCP handshake) so tests can exercise actor handlers, on-demand flush timers, and
     /// disconnect teardown directly.
@@ -428,6 +413,24 @@ impl PeerConnection {
         permit: OwnedSemaphorePermit,
     ) -> Result<(), ActorError> {
         self.handle.incoming_message(message, permit, None)
+    }
+}
+
+#[cfg(test)]
+impl PeerConnection {
+    /// A handle whose actor never completes a handshake. Enough for the peer
+    /// table to register and rank the peer, never for sending it anything.
+    pub(crate) fn unestablished() -> PeerConnection {
+        let awaited_responses = Arc::new(std::sync::Mutex::new(AwaitedResponses::default()));
+        let connection = PeerConnectionServer {
+            state: ConnectionState::HandshakeFailed,
+            awaited_responses: Arc::clone(&awaited_responses),
+            _admission_permit: None,
+        };
+        Self {
+            handle: connection.start(),
+            awaited_responses,
+        }
     }
 
     pub(crate) fn flush_pending_tx_requests_for_test(
@@ -781,7 +784,7 @@ impl PeerConnectionServer {
         let snap_version: Arc<RwLock<Option<SnapCapVersion>>> = Arc::new(RwLock::new(None));
         // Take ownership of the state, replacing with HandshakeFailed as placeholder
         let state = std::mem::replace(&mut self.state, ConnectionState::HandshakeFailed);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "testing"))]
         if let ConnectionState::Established(established_state) = state {
             // Test helper `PeerConnection::start_established_for_test` starts an actor
             // directly in the `Established` state without running TCP handshake or
@@ -4622,53 +4625,17 @@ async fn retry_on_alternates(
     }
 }
 
-#[cfg(test)]
-pub(crate) mod tx_announcement_tests {
+/// An established session over no connection, for tests.
+#[cfg(any(test, feature = "testing"))]
+#[allow(clippy::expect_used)]
+pub(crate) mod test_session {
     use super::*;
-    use crate::{peer_table::PeerTableServer, rlpx::eth::transactions::PooledTransactions};
-    use bytes::Bytes;
-    use ethrex_blockchain::{
-        BlockchainOptions,
-        mempool::{MAX_ANNOUNCED_HASHES_PER_PEER, MIN_PROVIDERS_BEFORE_SAMPLING},
-    };
-    use ethrex_common::U256;
-    use ethrex_common::types::{
-        BlobsBundle, EIP1559Transaction, EIP4844Transaction, WrappedEIP4844Transaction,
-    };
-    use ethrex_storage::EngineType;
+    use crate::peer_table::PeerTableServer;
     use std::net::{IpAddr, Ipv4Addr};
     use tokio::sync::mpsc;
 
-    /// An established, synced session with a peer speaking `eth_version`, and the receiving end
-    /// of its outbound queue, to see what the handler sends back.
-    fn session(eth_version: u8) -> (Established, mpsc::Receiver<OutboundItem>) {
-        session_on(
-            eth_version,
-            Store::new("memory", EngineType::InMemory).expect("in-memory store"),
-        )
-    }
-
-    /// [`session`] on a chain whose genesis activates Hegota, so a frame transaction's
-    /// admission gets past the fork gate to its sidecar and duplicate checks.
-    async fn hegota_session(eth_version: u8) -> (Established, mpsc::Receiver<OutboundItem>) {
-        let mut store = Store::new("memory", EngineType::InMemory).expect("in-memory store");
-        let genesis = ethrex_common::types::Genesis {
-            config: ethrex_common::types::ChainConfig {
-                chain_id: 1,
-                shanghai_time: Some(0),
-                hegota_time: Some(0),
-                ..Default::default()
-            },
-            gas_limit: 30_000_000,
-            ..Default::default()
-        };
-        store
-            .add_initial_state(genesis)
-            .await
-            .expect("the genesis state");
-        session_on(eth_version, store)
-    }
-
+    /// An established, synced session on `store` with a peer speaking `eth_version`, and the
+    /// receiving end of its outbound queue, to see what the handler sends back.
     pub(crate) fn session_on(
         eth_version: u8,
         store: Store,
@@ -4735,6 +4702,54 @@ pub(crate) mod tx_announcement_tests {
             missed_pongs: 0,
         };
         (state, outbound_rx)
+    }
+}
+
+#[cfg(test)]
+mod tx_announcement_tests {
+    use super::{test_session::session_on, *};
+    use crate::{peer_table::PeerTableServer, rlpx::eth::transactions::PooledTransactions};
+    use bytes::Bytes;
+    use ethrex_blockchain::{
+        BlockchainOptions,
+        mempool::{MAX_ANNOUNCED_HASHES_PER_PEER, MIN_PROVIDERS_BEFORE_SAMPLING},
+    };
+    use ethrex_common::U256;
+    use ethrex_common::types::{
+        BlobsBundle, EIP1559Transaction, EIP4844Transaction, WrappedEIP4844Transaction,
+    };
+    use ethrex_storage::EngineType;
+    use std::net::{IpAddr, Ipv4Addr};
+    use tokio::sync::mpsc;
+
+    /// An established, synced session with a peer speaking `eth_version`, and the receiving end
+    /// of its outbound queue, to see what the handler sends back.
+    fn session(eth_version: u8) -> (Established, mpsc::Receiver<OutboundItem>) {
+        session_on(
+            eth_version,
+            Store::new("memory", EngineType::InMemory).expect("in-memory store"),
+        )
+    }
+
+    /// [`session`] on a chain whose genesis activates Hegota, so a frame transaction's
+    /// admission gets past the fork gate to its sidecar and duplicate checks.
+    async fn hegota_session(eth_version: u8) -> (Established, mpsc::Receiver<OutboundItem>) {
+        let mut store = Store::new("memory", EngineType::InMemory).expect("in-memory store");
+        let genesis = ethrex_common::types::Genesis {
+            config: ethrex_common::types::ChainConfig {
+                chain_id: 1,
+                shanghai_time: Some(0),
+                hegota_time: Some(0),
+                ..Default::default()
+            },
+            gas_limit: 30_000_000,
+            ..Default::default()
+        };
+        store
+            .add_initial_state(genesis)
+            .await
+            .expect("the genesis state");
+        session_on(eth_version, store)
     }
 
     /// Distinct well-formed transactions. They are never admitted (unsigned), which is fine:

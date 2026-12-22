@@ -273,29 +273,40 @@ fn a_full_sync_never_needs_trie_nodes() {
     ));
 }
 
-/// A side chain with a block whose header commits to an undecodable body cannot be replayed:
-/// fetching its bodies SHALL fail, and store none of them.
+/// A side chain with a block whose header commits to an undecodable body can be replayed up to
+/// that block only: its fetch SHALL store the bodies before it, and none from it on. It SHALL
+/// record nothing as invalid, since the block before it was not executed.
 #[tokio::test]
-async fn side_chain_bodies_are_not_stored_when_one_is_undecodable() {
+async fn side_chain_bodies_are_stored_up_to_an_undecodable_one() {
     use crate::scripted_peer::{connect, encoded_body, handler, headers_committing_to};
     use ethrex_storage::EngineType;
 
     let store = Store::new("", EngineType::InMemory).expect("in-memory store");
+    let blockchain = Blockchain::default_with_store(store.clone());
     let blocks = [vec![], vec![vec![0x05, 0xc0]], vec![]];
     let headers = headers_committing_to(&blocks);
     let hashes: Vec<H256> = headers.iter().map(|header| header.hash()).collect();
-    store.add_block_headers(headers).await.expect("headers");
+    store
+        .add_block_headers(headers.clone())
+        .await
+        .expect("headers");
     let peers = handler(&store);
     connect(&peers, &store, 1, vec![], move |_| {
         blocks.iter().map(|block| encoded_body(block)).collect()
     })
     .await;
 
-    let error = super::fetch_and_store_bodies(&peers, &store, &hashes)
+    let fetched = super::fetch_and_store_bodies(&peers, &blockchain, &hashes, hashes[2])
         .await
-        .expect_err("the side chain is invalid");
-    assert!(error.to_string().contains("does not decode"), "{error}");
-    for hash in hashes {
-        assert_eq!(store.get_block_body_by_hash(hash).await.unwrap(), None);
+        .expect("the peer answers");
+    let BodyFetch::InvalidBlock(invalid) = fetched else {
+        panic!("{fetched:?}");
+    };
+    assert_eq!(*invalid.header, headers[1]);
+    for (position, hash) in hashes.into_iter().enumerate() {
+        let body = store.get_block_body_by_hash(hash).await.unwrap();
+        assert_eq!(body.is_some(), position == 0);
+        assert_eq!(blockchain.is_undecodable(hash), position == 1);
+        assert_eq!(store.get_latest_valid_ancestor(hash).await.unwrap(), None);
     }
 }
