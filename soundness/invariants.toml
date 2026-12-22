@@ -125,8 +125,8 @@ diagnostic = "CLM-012"
 
 [[invariant]]
 id = "FLR-001"
-spec = "EIP-8141 §Gas accounting, frame_floor_gas; EIPs#12966; EIPs#12919"
-statement = "calldata_floor_gas is FRAME_TX_INTRINSIC_COST (9,000) plus, for every frame, 70 bytes and every byte of its data at FLOOR_GAS_PER_BYTE (64), except the proof after the claim of a PROOF frame whose target is SECP256K1_VERIFIER or LEANSPHINCS_VERIFIER, at PROOF_FLOOR_GAS_PER_BYTE (48); a floor-bound transaction is charged exactly that floor."
+spec = "EIP-8141 §Gas accounting, frame_floor_gas; EIP-2780; EIPs#12919"
+statement = "calldata_floor_gas is FRAME_TX_INTRINSIC_COST (12,000) plus, for every frame, 70 bytes and every byte of its data at FLOOR_GAS_PER_BYTE (64), except the proof after the claim of a PROOF frame whose target is SECP256K1_VERIFIER or LEANSPHINCS_VERIFIER, at PROOF_FLOOR_GAS_PER_BYTE (48); a floor-bound transaction is charged exactly that floor."
 package = "ethrex-soundness-hegota"
 test = "floor::calldata_floor_discounts_only_protocol_verifier_proofs"
 profiles = ["tco", "portable"]
@@ -162,6 +162,16 @@ test = "constraints::fee_fields_are_below_two_to_the_128"
 profiles = ["tco", "portable"]
 mutation = "planted/hegota/FEE-001.patch"
 diagnostic = "FEE-001"
+
+[[invariant]]
+id = "FEE-002"
+spec = "EIP-8141 §Constraints"
+statement = "A frame transaction whose max_fee or max_priority_fee_per_gas is 2^128 or more does not decode, and the error names the field; fields of 2^128 - 1 decode to themselves."
+package = "ethrex-soundness-hegota"
+test = "constraints::fee_fields_of_two_to_the_128_do_not_decode"
+profiles = ["tco", "portable"]
+mutation = "planted/hegota/FEE-002.patch"
+diagnostic = "FEE-002"
 
 [[invariant]]
 id = "NON-001"
@@ -205,10 +215,10 @@ diagnostic = "APR-001"
 
 [[invariant]]
 id = "RBK-001"
-spec = "EIP-8141 §SELFDESTRUCT"
-statement = "In a frame transaction SELFDESTRUCT reverts its call frame with empty output before reading the stack, checking the static context or charging gas."
+spec = "EIP-4758; EIP-6780; EIP-8141"
+statement = "From Hegota SENDALL moves the whole balance to the beneficiary and deletes nothing: an account created earlier in the transaction keeps its nonce, code and storage, in a plain and in a frame transaction, so a sponsored frame transaction that deploys its sender and sweeps it never runs twice. Before Hegota EIP-6780 still clears such an account."
 package = "ethrex-soundness-hegota"
-test = "rollback::selfdestruct_reverts_before_static_stack_and_gas"
+test = "rollback::sendall_deletes_no_account_created_in_the_transaction"
 profiles = ["tco", "portable"]
 mutation = "planted/hegota/RBK-001.patch"
 diagnostic = "RBK-001"
@@ -270,6 +280,16 @@ test = "rollback::an_atomic_batch_unrolled_by_a_halt_restores_warmth_like_a_reve
 profiles = ["tco", "portable"]
 mutation = "planted/hegota/RBK-007.patch"
 diagnostic = "RBK-007"
+
+[[invariant]]
+id = "RBK-008"
+spec = "EIP-4758; EIP-8141 (EIPs#13001)"
+statement = "In a frame transaction SENDALL runs as in any other: at the top of a frame it moves the balance with one transfer log and halts successfully, to itself it moves and logs nothing, and to a protocol verifier it creates the verifier's account without running it. In a static context, a contract verifier's pure context included, it halts exceptionally."
+package = "ethrex-soundness-hegota"
+test = "rollback::sendall_runs_in_frames_and_halts_in_static_contexts"
+profiles = ["tco", "portable"]
+mutation = "planted/hegota/RBK-008.patch"
+diagnostic = "RBK-008"
 
 [[invariant]]
 id = "KEY-001"
@@ -411,13 +431,11 @@ diagnostic = "DEL-004"
 
 [[invariant]]
 id = "DEL-005"
-spec = "EIP-7851; EIP-6780"
-statement = "Pending delegations are written before the EIP-6780 deletions, so a deleted account keeps no indicator."
+spec = "EIP-7851; EIP-4758"
+statement = "Pending delegations are written at the end of the top-level frame and SENDALL deletes nothing, so an account created, re-delegated and swept in one transaction keeps the new indicator and its nonce."
 package = "ethrex-soundness-hegota"
-test = "delegation::ordinary_delegation_commits_before_6780_deletion"
+test = "delegation::ordinary_delegation_survives_sendall_of_a_created_account"
 profiles = ["tco", "portable"]
-mutation = "planted/hegota/DEL-005.patch"
-diagnostic = "DEL-005"
 
 [[invariant]]
 id = "DEL-006"

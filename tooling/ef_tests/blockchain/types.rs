@@ -739,12 +739,12 @@ impl From<Transaction> for FrameTransaction {
         // the ENTRY_POINT the caller-side fields are shaped around, and the real
         // sender is the explicit `sender` field, not a recovered signature.
         //
-        // The scalar fields saturate rather than panic. The EIP bounds the nonce at
-        // 2**64 and the fee fields at 2**256, so a fixture can legitimately carry a
-        // fee beyond what ethrex's `u64` fields hold -- and does, to assert the
+        // The chain id, the nonce and the gas limits saturate rather than panic: a
+        // fixture can carry one beyond ethrex's `u64` fields, to assert that the
         // transaction is rejected for it. Saturating keeps this `From` total; it
-        // cannot mask an accepted transaction, since a fee that large is
-        // unaffordable at any balance.
+        // cannot mask an accepted transaction, since 2**64 - 1 is past the bound of a
+        // nonce and of a gas limit, and is no fixture's chain id. The fees, which a
+        // valid transaction has below 2**128, are carried whole.
         FrameTransaction {
             chain_id: val.chain_id.unwrap_or(U256::one()),
             nonce_keys: val.nonce_keys.unwrap_or_default(),
@@ -864,8 +864,9 @@ pub enum BlockChainExpectedException {
     /// sender recovery while executing the block.
     InvalidSignature,
     /// A fee field, or the `gas_limit * price` product, that exceeds what
-    /// ethrex's `u64` fee and gas fields can hold. Rejected while decoding
-    /// rather than at validation.
+    /// ethrex's `u64` fee and gas fields, or the `u128` fee fields of an
+    /// EIP-8141 transaction, can hold. Rejected while decoding rather than at
+    /// validation.
     FeeOverflow,
     /// EIP-8141: a type-0x06 transaction whose frame list breaks a structural
     /// rule (frame count, reserved mode or flag bits, a target a frame's mode

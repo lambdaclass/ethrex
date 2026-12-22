@@ -55,7 +55,7 @@ fn frame_floor(frame: &Frame) -> u64 {
 
 /// EIP-8141 `calldata_floor_gas`, from its definition.
 fn floor(tx: &FrameTransaction) -> u64 {
-    9_000 + tx.frames.iter().map(frame_floor).sum::<u64>()
+    12_000 + tx.frames.iter().map(frame_floor).sum::<u64>()
 }
 
 /// The 70 field bytes and every data byte of `frame` at 64.
@@ -71,7 +71,7 @@ fn calldata_floor_discounts_only_protocol_verifier_proofs() {
             FRAME_TX_FLOOR_GAS_PER_BYTE,
             PROOF_FLOOR_GAS_PER_BYTE
         ),
-        (9_000, 64, 48),
+        (12_000, 64, 48),
         "FLR-001 the floor constants moved"
     );
 

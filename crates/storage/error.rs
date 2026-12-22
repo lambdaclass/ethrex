@@ -1,4 +1,7 @@
-use ethrex_common::{H256, types::FrameHashError};
+use ethrex_common::{
+    H256,
+    types::{FrameHashError, GenesisError},
+};
 use ethrex_rlp::error::RLPDecodeError;
 use ethrex_trie::TrieError;
 use thiserror::Error;
@@ -46,6 +49,8 @@ pub enum StoreError {
     LockError,
     #[error("Incompatible chain configuration")]
     IncompatibleChainConfig,
+    #[error(transparent)]
+    Genesis(#[from] GenesisError),
     #[error("Failed to convert index: {0}")]
     TryInto(#[from] std::num::TryFromIntError),
     #[error("Update batch contains no blocks")]

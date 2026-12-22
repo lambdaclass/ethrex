@@ -542,6 +542,35 @@ mod tests {
         assert_eq!(tx_admission_permits_for_cpus(64), 2);
     }
 
+    /// The byte estimate of a frame transaction counts its nonce keys, bare or in the pooled
+    /// response that carries its blobs: a list of them that no valid transaction has weighs
+    /// in the queue what it holds in memory.
+    #[test]
+    fn frame_transaction_nonce_keys_count_in_the_byte_estimate() {
+        use ethrex_common::U256;
+        use ethrex_common::types::WrappedFrameTransaction;
+        let estimates = |keys: usize| {
+            let tx = FrameTransaction {
+                nonce_keys: vec![U256::MAX; keys],
+                ..Default::default()
+            };
+            let wrapped = WrappedFrameTransaction {
+                tx: tx.clone(),
+                wrapper_version: None,
+                blobs_bundle: Default::default(),
+            };
+            [
+                estimated_tx_bytes(&Transaction::FrameTransaction(tx.clone())),
+                estimated_p2p_tx_bytes(&P2PTransaction::FrameTransaction(tx)),
+                estimated_p2p_tx_bytes(&P2PTransaction::FrameTransactionWithBlobs(wrapped)),
+            ]
+        };
+        let without = estimates(0);
+        for keys in [1, 10_000] {
+            assert_eq!(estimates(keys), without.map(|bytes| bytes + 32 * keys));
+        }
+    }
+
     #[test]
     fn per_peer_and_reserved_pooled_headroom_are_enforced() {
         let cfg = TxAdmissionConfig {

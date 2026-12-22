@@ -167,16 +167,6 @@ pub(crate) fn exception_matches_expected(
                 TransactionExpectedException::NonceMismatchTooHigh,
                 TxValidationError::NonceMismatch { expected, actual },
             ) => return actual > expected,
-            // A frame transaction's fee of 2**128 or more, which decodes when it is below
-            // 2**256, breaks a static rule that names it.
-            (
-                TransactionExpectedException::GasPriceOverflow,
-                TxValidationError::InvalidFrameTransactionFormat(reason),
-            ) => return reason.starts_with("max_fee "),
-            (
-                TransactionExpectedException::PriorityOverflow,
-                TxValidationError::InvalidFrameTransactionFormat(reason),
-            ) => return reason.starts_with("max_priority_fee_per_gas "),
             _ => {}
         }
         matches!(
@@ -406,6 +396,8 @@ mod tests {
     #[test]
     fn an_exception_matches_only_the_errors_that_stand_for_it() {
         let nonce = |expected, actual| TxValidationError::NonceMismatch { expected, actual };
+        // The static rule holds for a transaction built in memory. One of a fixture is decoded,
+        // which is where its fee overflows (see `decode_error_is_expected`).
         let oversized_fee = |tx: FrameTransaction| {
             TxValidationError::InvalidFrameTransactionFormat(
                 tx.validate_static_constraints()
@@ -460,8 +452,8 @@ mod tests {
                 &[Type6InvalidFrameExecution],
             ),
             (format, &[Type6InvalidFrameFormat]),
-            (max_fee, &[Type6InvalidFrameFormat, GasPriceOverflow]),
-            (priority_fee, &[Type6InvalidFrameFormat, PriorityOverflow]),
+            (max_fee, &[Type6InvalidFrameFormat]),
+            (priority_fee, &[Type6InvalidFrameFormat]),
             (
                 TxValidationError::InsufficientMaxFeePerGas,
                 &[InsufficientMaxFeePerGas],

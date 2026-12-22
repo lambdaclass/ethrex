@@ -5,7 +5,8 @@
 //!     omitting it must be rejected (and a pre-Amsterdam header carrying it must
 //!     also be rejected).
 //!   - EIP-7918 (`calc_excess_blob_gas`): the reserve-price comparison must not
-//!     overflow u64 when the parent base fee is very large.
+//!     overflow u64 when the parent base fee is very large, and no header is valid
+//!     after a parent whose blob gas passes u64.
 
 use ethrex_common::constants::{BLOB_BASE_COST, GAS_PER_BLOB};
 use ethrex_common::types::{
@@ -134,7 +135,7 @@ fn calc_excess_blob_gas_does_not_overflow_on_large_base_fee() {
 
     // LHS (8192 * u64::MAX) dwarfs the RHS, so the reserve-price branch fires:
     // excess_blob_gas + blob_gas_used * (max - target) / max = target_blob_gas.
-    assert_eq!(result, target_blob_gas);
+    assert_eq!(result, Some(target_blob_gas));
 }
 
 #[test]
@@ -165,7 +166,40 @@ fn calc_excess_blob_gas_large_base_fee_matches_u256_math() {
     let expected = target_blob_gas
         + (GAS_PER_BLOB as u64) * (schedule.max as u64 - schedule.target as u64)
             / schedule.max as u64;
-    assert_eq!(result, expected);
+    assert_eq!(result, Some(expected));
+}
+
+/// No excess blob gas is correct after a parent whose own and the blob gas it used pass 64
+/// bits: the execution specs raise there. One less still has a child, whose excess is the sum
+/// less the target.
+#[test]
+fn a_header_after_a_blob_gas_sum_past_64_bits_is_rejected() {
+    let cfg = amsterdam_config();
+    let target = cfg.get_fork_blob_schedule(0).unwrap().target;
+    let largest = u64::MAX - u64::from(target) * u64::from(GAS_PER_BLOB);
+    let validate = |parent_excess: u64, excess: u64| {
+        let parent = BlockHeader {
+            excess_blob_gas: Some(parent_excess),
+            blob_gas_used: Some(1),
+            ..base_header()
+        };
+        let header = BlockHeader {
+            excess_blob_gas: Some(excess),
+            ..base_header()
+        };
+        validate_prague_header_fields(&header, &parent, &cfg)
+    };
+
+    validate(u64::MAX - 1, largest).expect("the sum fits in 64 bits");
+    for excess in [0, largest, u64::MAX] {
+        assert!(
+            matches!(
+                validate(u64::MAX, excess),
+                Err(InvalidBlockHeaderError::ExcessBlobGasIncorrect)
+            ),
+            "{excess}"
+        );
+    }
 }
 
 // ==================== EIP-8079: burned_fees presence ====================

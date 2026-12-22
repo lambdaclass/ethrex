@@ -2,7 +2,7 @@
 
 These are the official execution spec tests. There are two kinds: `state tests` and `blockchain tests`, you can execute them with:
 
-The state and blockchain Makefile targets below use the base `tests@v21.0.2` fixtures pinned in `tooling/ef_tests/.fixtures_url`, with `tests-hegota-devnet@v0.1.0` from `tooling/ef_tests/.fixtures_url_hegota` overlaid only for Hegota. The engine Makefile uses the same pins. See [Hegota EF tests and verification](../../../hegota-devnet-0.md#ef-tests-and-verification) for the extracted subtrees and verified results.
+The state and blockchain Makefile targets below use the base `tests@v21.0.2` fixtures pinned in `tooling/ef_tests/.fixtures_url`, with `tests-hegota-devnet@v1.0.0` from `tooling/ef_tests/.fixtures_url_hegota` overlaid only for Hegota. The engine Makefile uses the same pins. See [Hegota EF tests](../../../hegota-devnet-1.md#ef-tests) for the extracted subtrees and verified results.
 
 ### State tests
 
@@ -26,6 +26,16 @@ then run the tests:
 ```sh
 make run-evm-ef-tests
 ```
+
+### Transaction tests
+
+A transaction test is one encoded transaction and what it is on its own, whatever the block and the state are: its hash, sender and intrinsic gas, or the exception that makes it invalid. `make download-evm-ef-tests` also extracts the transaction tests of Hegota's frame transactions (EIP-8141) into `tooling/ef_tests/state/vectors_transaction`. From `tooling/ef_tests/state`:
+
+```sh
+make test-transactions
+```
+
+An invalid transaction must fail to decode, or fail both `FrameTransaction::validate_static_constraints` and execution, for an exception the fixture lists.
 
 ### Blockchain tests
 

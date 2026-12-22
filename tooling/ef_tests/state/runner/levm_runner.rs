@@ -210,7 +210,7 @@ async fn run_frame_tx(
     // A budget below the requirement leaves the transaction invalid, which the VM reports
     // before any frame can read the price.
     let gas_price = frame_tx
-        .fee_budget(base_fee_per_gas, base_blob_fee_per_gas)
+        .fee_budget(base_fee_per_gas, base_blob_fee_per_gas.unwrap_or(U256::MAX))
         .map_or(base_fee_per_gas, |budget| budget.gas_price);
 
     let env = Environment {
@@ -225,7 +225,8 @@ async fn run_frame_tx(
         slot_number: test.env.slot_number.unwrap_or_default(),
         chain_id: U256::from(1),
         base_fee_per_gas,
-        base_blob_fee_per_gas,
+        base_blob_fee_per_gas: base_blob_fee_per_gas.unwrap_or(U256::MAX),
+        base_blob_fee_overflow: base_blob_fee_per_gas.is_none(),
         gas_price,
         block_excess_blob_gas,
         block_blob_gas_used: None,
@@ -292,9 +293,10 @@ fn ensure_frame_decode_failure_expected(
 /// Whether a frame transaction's decoding failure is the exception a fixture expects. The
 /// decoder names the field it rejected (`Error decoding field '<name>' of type ...`), and the
 /// field tells the exceptions apart: a frame or a reserved nonce key too wide for its type
-/// breaks the frame format, and a fee past 2**256 overflows the fee it names. Any other
-/// decoding failure matches no exception.
-fn frame_decode_error_is_expected(
+/// breaks the frame format, and a fee of 2**128 or more, which the decoder says exceeds 128
+/// bits, overflows the fee it names. A fee that is missing, cut short, not a canonical integer
+/// or a list overflows nothing: it, like any other decoding failure, matches no exception.
+pub(super) fn frame_decode_error_is_expected(
     exception: &TransactionExpectedException,
     error: &RLPDecodeError,
 ) -> bool {
@@ -302,12 +304,13 @@ fn frame_decode_error_is_expected(
         return false;
     };
     let rejected = |field: &str| message.starts_with(&format!("Error decoding field '{field}' "));
+    let overflows = |field: &str| rejected(field) && message.ends_with(": exceeds 128 bits");
     match exception {
         TransactionExpectedException::Type6InvalidFrameFormat => {
             rejected("frames") || rejected("nonce_keys")
         }
-        TransactionExpectedException::GasPriceOverflow => rejected("max_fee"),
-        TransactionExpectedException::PriorityOverflow => rejected("max_priority_fee_per_gas"),
+        TransactionExpectedException::GasPriceOverflow => overflows("max_fee"),
+        TransactionExpectedException::PriorityOverflow => overflows("max_priority_fee_per_gas"),
         _ => false,
     }
 }
@@ -464,7 +467,8 @@ pub fn prepare_vm_for_tx<'a>(
             slot_number: test.env.slot_number.unwrap_or_default(),
             chain_id: U256::from(1),
             base_fee_per_gas: test.env.current_base_fee.unwrap_or_default(),
-            base_blob_fee_per_gas,
+            base_blob_fee_per_gas: base_blob_fee_per_gas.unwrap_or(U256::MAX),
+            base_blob_fee_overflow: base_blob_fee_per_gas.is_none(),
             gas_price: effective_gas_price(test, &test_tx)?,
             block_excess_blob_gas: test
                 .env
@@ -554,7 +558,7 @@ fn ensure_pre_state_condition(
 
 // Exceptions not covered: RlpInvalidValue, and GasPriceOverflow and PriorityOverflow, which
 // only a decoding failure raises (see `frame_decode_error_is_expected`).
-fn exception_is_expected(
+pub(super) fn exception_is_expected(
     expected_exceptions: Vec<TransactionExpectedException>,
     returned_error: VMError,
 ) -> bool {
@@ -884,8 +888,11 @@ mod tests {
         let frames = frames_with_gas_limit(0u64);
         let wide_gas_frames = frames_with_gas_limit(wide_integer(9));
         let fees = (U256::zero(), U256::zero()).encode_to_vec();
-        let wide_max_fee = (wide_integer(33), U256::zero()).encode_to_vec();
-        let wide_priority_fee = (U256::zero(), wide_integer(33)).encode_to_vec();
+        // The fees are below 2**128, so 2**128 is the first to overflow. 2**256 overflows a
+        // 256-bit integer as well.
+        let two_to_the = |bits: usize| Bytes::from([vec![1], vec![0; bits / 8]].concat());
+        let wide_max_fee = |bits| (two_to_the(bits), U256::zero()).encode_to_vec();
+        let wide_priority_fee = |bits| (U256::zero(), two_to_the(bits)).encode_to_vec();
 
         // The well-formed payload decodes, so each failure below comes from the field it widens.
         assert!(Transaction::decode_canonical(&frame_tx_payload(&no_keys, &frames, &fees)).is_ok());
@@ -900,11 +907,19 @@ mod tests {
                 Type6InvalidFrameFormat,
             ),
             (
-                frame_tx_payload(&no_keys, &frames, &wide_max_fee),
+                frame_tx_payload(&no_keys, &frames, &wide_max_fee(128)),
                 GasPriceOverflow,
             ),
             (
-                frame_tx_payload(&no_keys, &frames, &wide_priority_fee),
+                frame_tx_payload(&no_keys, &frames, &wide_max_fee(256)),
+                GasPriceOverflow,
+            ),
+            (
+                frame_tx_payload(&no_keys, &frames, &wide_priority_fee(128)),
+                PriorityOverflow,
+            ),
+            (
+                frame_tx_payload(&no_keys, &frames, &wide_priority_fee(256)),
                 PriorityOverflow,
             ),
         ];
@@ -928,6 +943,70 @@ mod tests {
             assert!(ensure_frame_decode_failure_expected(&[expected], &error).is_ok());
             // A decoding failure the fixture does not expect fails the case.
             assert!(ensure_frame_decode_failure_expected(&[], &error).is_err());
+        }
+    }
+
+    /// A fee that fails to decode for anything but its width, one that is missing, cut short or
+    /// a list, or that has a leading zero, is no fee overflow, although the error names the
+    /// same field.
+    #[test]
+    fn a_malformed_fee_is_no_fee_overflow() {
+        let no_keys = Vec::<U256>::new().encode_to_vec();
+        let frames = frames_with_gas_limit(0u64);
+        let leading_zero = || Bytes::from(vec![0, 1]);
+        let wide_leading_zero = || Bytes::from(vec![0; 17]);
+        let list = Vec::<U256>::new;
+        let zero = U256::zero();
+        for (fees, field, reason) in [
+            // `[]`, `[1]`, and a fee of 17 bytes of which the list has two.
+            (vec![0xc0], "max_fee", "InvalidLength"),
+            (vec![0xc1, 1], "max_priority_fee_per_gas", "InvalidLength"),
+            (vec![0xc3, 0x91, 1, 0], "max_fee", "InvalidLength"),
+            (
+                vec![0xc4, 1, 0x91, 1, 0],
+                "max_priority_fee_per_gas",
+                "InvalidLength",
+            ),
+            (
+                (leading_zero(), zero).encode_to_vec(),
+                "max_fee",
+                "MalformedData",
+            ),
+            (
+                (wide_leading_zero(), zero).encode_to_vec(),
+                "max_fee",
+                "MalformedData",
+            ),
+            ((list(), zero).encode_to_vec(), "max_fee", "UnexpectedList"),
+            (
+                (zero, leading_zero()).encode_to_vec(),
+                "max_priority_fee_per_gas",
+                "MalformedData",
+            ),
+            (
+                (zero, wide_leading_zero()).encode_to_vec(),
+                "max_priority_fee_per_gas",
+                "MalformedData",
+            ),
+            (
+                (zero, list()).encode_to_vec(),
+                "max_priority_fee_per_gas",
+                "UnexpectedList",
+            ),
+        ] {
+            let error = decode_error(&frame_tx_payload(&no_keys, &frames, &fees));
+            assert_eq!(
+                error,
+                RLPDecodeError::Custom(format!(
+                    "Error decoding field '{field}' of type u128: {reason}"
+                ))
+            );
+            for exception in [GasPriceOverflow, PriorityOverflow, Type6InvalidFrameFormat] {
+                assert!(
+                    !frame_decode_error_is_expected(&exception, &error),
+                    "{exception:?} against {error:?}"
+                );
+            }
         }
     }
 

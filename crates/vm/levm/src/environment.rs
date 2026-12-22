@@ -424,7 +424,11 @@ pub struct Environment {
     pub slot_number: U256,
     pub chain_id: U256,
     pub base_fee_per_gas: U256,
+    /// `U256::MAX` when [`Self::base_blob_fee_overflow`] is set.
     pub base_blob_fee_per_gas: U256,
+    /// When true, the block's blob base fee does not fit in 256 bits, which a fee of exactly
+    /// `U256::MAX` does: `BLOBBASEFEE` pushes the one and fails the transaction at the other.
+    pub base_blob_fee_overflow: bool,
     pub gas_price: U256, // Effective gas price
     pub block_excess_blob_gas: Option<u64>,
     pub block_blob_gas_used: Option<u64>,

@@ -215,12 +215,6 @@ pub async fn run_test(test: &Test, test_case: &TestCase) -> Result<(), RunnerErr
         }
     };
 
-    // A frame transaction with a fee of 2**128 or more has no tree hash, so no transactions
-    // root can commit to it: there is no block to import, as when it does not decode.
-    if expected_exceptions.is_some() && tx.check_hashable().is_err() {
-        return Ok(());
-    }
-
     // 2. Set up Block Body and Block Header
 
     let transactions = vec![tx.clone()];
@@ -250,7 +244,7 @@ pub async fn run_test(test: &Test, test_case: &TestCase) -> Result<(), RunnerErr
     // Otherwise it will fail block header validations
     let (excess_blob_gas, blob_gas_used, parent_beacon_block_root) = if fork >= Fork::Cancun {
         let blob_gas_used = match &tx {
-            Transaction::EIP4844Transaction(blob_tx) => Some(get_total_blob_gas(blob_tx) as u64),
+            Transaction::EIP4844Transaction(blob_tx) => Some(get_total_blob_gas(blob_tx)),
             Transaction::FrameTransaction(frame_tx) => Some(frame_tx.blob_gas()),
             _ => Some(0),
         };
@@ -623,9 +617,8 @@ mod tests {
 
     /// The exceptions of a frame transaction, and the fee overflows, are those that refuse it,
     /// alone and in the block, whether it decodes or not: a static rule it breaks, a VERIFY
-    /// frame that approves nothing, and a fee of 2**128, which decodes, or of 2**256, which
-    /// does not. A fee with a leading zero or none at all does not decode either, and is no
-    /// overflow.
+    /// frame that approves nothing, and a fee of 2**128 or more, which does not decode. A fee
+    /// with a leading zero or none at all does not decode either, and is no overflow.
     #[tokio::test]
     async fn a_frame_transaction_is_refused_for_the_exception_that_names_its_fault() {
         use TransactionExpectedException::*;
@@ -655,7 +648,7 @@ mod tests {
                 .finish();
             Bytes::from(bytes)
         };
-        let cases: [(Bytes, &[TransactionExpectedException]); 9] = [
+        let cases: [(Bytes, &[TransactionExpectedException]); 10] = [
             (
                 encoded(|tx| tx.frames[0].flags |= 0x80),
                 &[Type6InvalidFrameFormat],
@@ -673,7 +666,11 @@ mod tests {
             ),
             (
                 encoded(|tx| tx.max_fee = U256::from(u128::MAX) + 1),
-                &[Type6InvalidFrameFormat, GasPriceOverflow],
+                &[GasPriceOverflow, Type6FieldWidthExceeded],
+            ),
+            (
+                encoded(|tx| tx.max_priority_fee_per_gas = U256::from(u128::MAX) + 1),
+                &[PriorityOverflow, Type6FieldWidthExceeded],
             ),
             (
                 with_fees(&[1], Some(&[1; 33])),

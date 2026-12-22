@@ -273,7 +273,7 @@ The verifier addresses, `SETSELFDELEGATE` byte assignment, and registration addr
 
 ## EF Tests and Verification
 
-The second official Hegota Devnet-0 EELS test release, [`tests-hegota-devnet@v0.1.0`](https://github.com/ethereum/execution-specs/releases/tag/tests-hegota-devnet%40v0.1.0), is pinned in `tooling/ef_tests/.fixtures_url_hegota`. The blockchain, engine, and state EF test Makefiles overlay it on the base `tests@v21.0.2` fixtures pinned in `tooling/ef_tests/.fixtures_url`.
+The second official Hegota Devnet-0 EELS test release, [`tests-hegota-devnet@v0.1.0`](https://github.com/ethereum/execution-specs/releases/tag/tests-hegota-devnet%40v0.1.0), was verified as described below. `tooling/ef_tests/.fixtures_url_hegota` now pins the [Devnet-1 release](./hegota-devnet-1.md#ef-tests). The blockchain, engine, and state EF test Makefiles overlay the pinned release on the base `tests@v21.0.2` fixtures pinned in `tooling/ef_tests/.fixtures_url`.
 
 The blockchain and engine overlays extract only these six subtrees from `fixtures/blockchain_tests` and `fixtures/blockchain_tests_engine`, respectively:
 

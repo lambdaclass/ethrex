@@ -1471,13 +1471,15 @@ mod test {
     }
 
     /// A frame transaction whose `max_fee` is 2**128, which the SSZ `uint128` cannot
-    /// hold, decodes but has no trie value, so a payload holding one, on either side
-    /// of the pool threshold, has no transactions root: building its block fails with
-    /// the reason, as for an undecodable transaction.
+    /// hold, has no trie value and does not decode, so a payload holding one, on either
+    /// side of the pool threshold, has no transactions root: building its block fails
+    /// with the reason.
     #[test]
     fn into_block_fails_for_a_frame_transaction_without_a_tree_hash() {
         let unhashable = frame_transaction(0, U256::from(u128::MAX) + U256::one());
+        assert!(unhashable.check_hashable().is_err());
         let raw = Bytes::from(unhashable.encode_canonical_to_vec());
+        let reason = "'max_fee' of type u128: exceeds 128 bits";
         for count in [
             1,
             MIN_TRANSACTIONS_FOR_PAYLOAD_POOL,
@@ -1486,11 +1488,10 @@ mod test {
             let mut payload = payload_with_transactions(count);
             let index = count / 2;
             payload.transactions[index] = EncodedTransaction(raw.clone());
-            assert!(payload.transactions[index].decode().is_ok(), "it decodes");
             let raw_json = serde_json::to_string(&payload).unwrap();
             let error = payload.into_block(None, None, None).unwrap_err();
             assert!(
-                error.to_string().contains("no tree hash"),
+                error.to_string().contains(reason),
                 "{count} transactions: {error}"
             );
             // The hex decoder of `engine_newPayload` fails for it too.
@@ -1498,7 +1499,7 @@ mod test {
             let error = decode_hex_transactions_and_withdrawals_root(&borrowed.transactions, None)
                 .unwrap_err();
             assert!(
-                format!("{error:?}").contains("no tree hash"),
+                format!("{error:?}").contains(reason),
                 "{count} transactions, hex: {error:?}"
             );
         }

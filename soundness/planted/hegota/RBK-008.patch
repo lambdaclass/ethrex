@@ -1,0 +1,20 @@
+Invariant: RBK-008
+Test: rollback::sendall_runs_in_frames_and_halts_in_static_contexts
+Profiles: tco portable
+Expect: RBK-008
+Mutation: SENDALL reverts its call frame in a frame transaction before it does anything else.
+
+diff --git a/crates/vm/levm/src/opcode_handlers/system.rs b/crates/vm/levm/src/opcode_handlers/system.rs
+--- a/crates/vm/levm/src/opcode_handlers/system.rs
++++ b/crates/vm/levm/src/opcode_handlers/system.rs
+@@ -1084,6 +1084,10 @@
+         // created earlier in the same transaction. It runs as in any other
+         // transaction in a frame transaction, whose state gas pool pays a new
+         // beneficiary and refills nothing on the sweep.
++        if vm.frame_tx_context.is_some() {
++            vm.current_call_frame.output = ReturnData::default();
++            return Err(VMError::RevertOpcode);
++        }
+         if vm.current_call_frame.is_static {
+             return Err(ExceptionalHalt::OpcodeNotAllowedInStaticContext.into());
+         }

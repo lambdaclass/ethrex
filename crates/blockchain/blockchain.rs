@@ -186,7 +186,8 @@ const STREAM_WARMING_LOCAL_FLUSH_QUANTUM: usize = 4;
 const STREAM_POST_WARM_LOCAL_FLUSH_QUANTUM: usize = 8;
 const STREAM_POST_WARM_SHARDED_FLUSH_QUANTUM: usize = COLLECT_STORAGE_BATCH_SIZE;
 // Bounded FIFO message batch popped per shard claim while routing is still open, so a large
-// burst on one shard cannot monopolize SIGMA's 1-worker warming budget or starve peer shards.
+// burst on one shard cannot monopolize a 6-core host's 1-worker warming budget or starve peer
+// shards.
 /// Minimum initial per-shard pure `ACCOUNT_TRIE` write/prefetch duration (excluding trie open
 /// and `ACCOUNT_FLATKEYVALUE` lookups) that counts as cold-store `ACCOUNT_TRIE` latency.
 const ACCOUNT_TRIE_COLD_SINGLE_THRESHOLD: std::time::Duration =
@@ -373,6 +374,15 @@ mod kzg_verification_outcome_tests {
                 "{label}: {outcome:?}"
             );
         }
+
+        // The KZG library failing to allocate says nothing of the sidecar either.
+        let allocation = kzg_verification_outcome(Ok(Err(BlobsBundleError::Kzg(
+            ethrex_crypto::kzg::KzgError::CKzg(c_kzg::Error::CError(
+                c_kzg::CkzgError::C_KZG_MALLOC,
+            )),
+        ))))
+        .expect_err("not verified");
+        assert!(allocation.is_local_kzg_failure(), "{allocation:?}");
 
         let invalid =
             kzg_verification_outcome(Ok(Err(BlobsBundleError::BlobToCommitmentAndProofError)))
@@ -581,7 +591,7 @@ pub fn kzg_verify_limiter() -> &'static KzgVerifyLimiter {
     static LIMITER: OnceLock<KzgVerifyLimiter> = OnceLock::new();
     LIMITER.get_or_init(|| {
         let fast_cpus = ethrex_common::utils::effective_fast_cpus();
-        // On low-core (`<= 8`-CPU, e.g. 6-core SIGMA) hosts, cap concurrent background C-KZG FFI
+        // On low-core (`<= 8`-CPU, e.g. 6-core) hosts, cap concurrent background C-KZG FFI
         // verifications to `fast_cpus / 4` (1 on 6c, 2 on 8c) so P2P/mempool high-blob bursts
         // never consume 50% of host CPUs concurrently with `engine_newPayload`.
         let active_permits = if fast_cpus <= 8 {
@@ -3525,13 +3535,21 @@ type ValidatedTx = (
     Option<BlockHash>,
 );
 
-/// What validation establishes for a transaction's insertion, with the eviction lock a
-/// frame transaction is inserted under (see `Blockchain::validate_for_insertion`).
+/// What validation establishes for a transaction's insertion, with the locks a frame
+/// transaction is inserted under (see `Blockchain::validate_for_insertion`).
 type ValidatedForInsertion<'a> = (
     Option<Vec<StorageDependency>>,
     Option<SenderAdmission>,
-    Option<std::sync::MutexGuard<'a, ()>>,
+    Option<FrameTxInsertionLocks<'a>>,
 );
+
+/// The locks a frame transaction is inserted under, taken in this order: the eviction
+/// lock, and the store's hold on the canonical head, which no new head is published
+/// past until the transaction is pooled (see `Blockchain::validate_for_insertion`).
+struct FrameTxInsertionLocks<'a> {
+    _evict: std::sync::MutexGuard<'a, ()>,
+    _head: std::sync::MutexGuard<'a, ()>,
+}
 
 /// How many times admission validates a frame transaction against a head that keeps
 /// changing before it refuses it (see `Blockchain::validate_for_insertion`).
@@ -6697,7 +6715,7 @@ impl Blockchain {
 
         // Host-sized runnable worker budget across execution warming, post-warm overlap,
         // and post-execution drain: keeps 16 logical nibble shards while never oversubscribing
-        // low-core hosts (e.g. 6-thread SIGMA) or deadlocking on small pools (down to 1 thread).
+        // low-core hosts (e.g. 6-thread ones) or deadlocking on small pools (down to 1 thread).
         let fast_cpus = ethrex_common::utils::effective_fast_cpus();
         let pool_threads = merkle_pool.current_num_threads();
         #[cfg(test)]
@@ -11360,7 +11378,7 @@ impl Blockchain {
         // per-sender gate inputs, re-checked atomically inside `add_blob_transaction`,
         // which also re-checks duplicate hashes and inserts the blobs bundle + tx
         // under a single write lock so concurrent submissions cannot strip the sidecar.
-        let (frame_dependencies, sender_admission, _head) =
+        let (frame_dependencies, sender_admission, locks) =
             match self.validate_for_insertion(&transaction, sender, &|| {}) {
                 Ok(validated) => validated,
                 Err(err) => return self.failed_validation_outcome(hash, err, broadcast),
@@ -11368,25 +11386,24 @@ impl Blockchain {
 
         let signer_promotion = transaction.prepare_global_signer_cache_promotion(&NativeCrypto);
         let mempool_tx = mempool_transaction(transaction, sender, payload_hash)?;
-        if broadcast {
-            self.mempool.add_blob_transaction(
+        {
+            // See `insert_validated_regular_tx`: no new head is published from the read
+            // of the head's fees through the insertion that notes them.
+            let _head = locks
+                .is_none()
+                .then(|| self.storage.hold_latest_block_header());
+            self.mempool.admit_transaction(
                 hash,
                 sender,
                 mempool_tx,
-                blobs_bundle,
+                Some(blobs_bundle),
                 frame_dependencies,
                 sender_admission,
-            )?;
-        } else {
-            self.mempool.add_blob_transaction_no_broadcast(
-                hash,
-                sender,
-                mempool_tx,
-                blobs_bundle,
-                frame_dependencies,
-                sender_admission,
+                broadcast,
+                self.head_base_fees(),
             )?;
         }
+        drop(locks);
         // Promote strictly after locked mempool admission succeeds so rejected transactions never
         // displace active mempool entries from `GLOBAL_SIGNER_CACHE`'s protected tier.
         if let Some(promotion) = signer_promotion {
@@ -11466,7 +11483,7 @@ impl Blockchain {
         transaction: Transaction,
         payload_hash: Option<H256>,
     ) -> Result<H256, MempoolError> {
-        self.add_transaction_to_pool_with(transaction, payload_hash, true, &|| {})
+        self.add_transaction_to_pool_with(transaction, payload_hash, true, &|| {}, &|| {})
     }
 
     /// Equivalent of `add_transaction_to_pool` for transactions submitted via
@@ -11522,6 +11539,38 @@ impl Blockchain {
         Ok(Some((hash, sender)))
     }
 
+    /// The canonical head's execution and blob base fees, which the pool's eviction ranks
+    /// frame transactions at (EIP-8141 §Replacement and Eviction). Each insertion notes
+    /// them in the pool, under the lock it inserts and evicts under, so eviction ranks
+    /// at the head that is current, from the node's start on and as soon as a new head is
+    /// published, ahead of that head's revalidation.
+    fn head_base_fees(&self) -> (U256, U256) {
+        let head = self.storage.get_latest_block_header();
+        let blob_base_fee = self
+            .storage
+            .get_chain_config()
+            .get_fork_blob_schedule(head.timestamp)
+            .map(|schedule| {
+                ethrex_common::types::calculate_base_fee_per_blob_gas(
+                    head.excess_blob_gas.unwrap_or_default(),
+                    schedule.base_fee_update_fraction,
+                )
+            })
+            .unwrap_or_default();
+        (
+            U256::from(head.base_fee_per_gas.unwrap_or_default()),
+            blob_base_fee,
+        )
+    }
+
+    /// Inserts a validated transaction, under `locks` for a frame transaction (see
+    /// [`Self::validate_for_insertion`]). The store's hold on the head is kept from the
+    /// read of the head's fees through the insertion that notes them, which a frame
+    /// transaction's locks keep already and any other transaction takes here: a head
+    /// published in between would leave the pool noting the fees of a head no longer
+    /// current, after the new head's own were noted. `before_insertion` runs under the
+    /// hold, right before the insertion.
+    #[allow(clippy::too_many_arguments)]
     fn insert_validated_regular_tx(
         &self,
         hash: H256,
@@ -11529,26 +11578,30 @@ impl Blockchain {
         broadcast: bool,
         frame_dependencies: Option<Vec<StorageDependency>>,
         sender_admission: Option<SenderAdmission>,
+        locks: Option<FrameTxInsertionLocks<'_>>,
+        before_insertion: &dyn Fn(),
     ) -> Result<H256, MempoolError> {
         let sender = mempool_tx.sender();
         let signer_promotion = mempool_tx.prepare_global_signer_cache_promotion(&NativeCrypto);
-        if broadcast {
-            self.mempool.add_transaction(
+        {
+            // The publication mutex is not re-entrant: a frame transaction's locks hold it.
+            let _head = locks
+                .is_none()
+                .then(|| self.storage.hold_latest_block_header());
+            let head_base_fees = self.head_base_fees();
+            before_insertion();
+            self.mempool.admit_transaction(
                 hash,
                 sender,
                 mempool_tx,
+                None,
                 frame_dependencies,
                 sender_admission,
-            )?;
-        } else {
-            self.mempool.add_transaction_no_broadcast(
-                hash,
-                sender,
-                mempool_tx,
-                frame_dependencies,
-                sender_admission,
+                broadcast,
+                head_base_fees,
             )?;
         }
+        drop(locks);
         // Promote strictly after locked mempool admission succeeds so rejected transactions never
         // displace active mempool entries from `GLOBAL_SIGNER_CACHE`'s protected tier.
         if let Some(promotion) = signer_promotion {
@@ -11574,7 +11627,7 @@ impl Blockchain {
         // removal, and the insert are one atomic scope (#6938). For a frame tx
         // the removal happens only after the locked frame checks, so a rejected
         // replacement leaves the original pending tx intact.
-        let (frame_dependencies, sender_admission, _head) =
+        let (frame_dependencies, sender_admission, locks) =
             self.validate_for_insertion(&transaction, sender, &|| {})?;
 
         self.insert_validated_regular_tx(
@@ -11583,6 +11636,8 @@ impl Blockchain {
             broadcast,
             frame_dependencies,
             sender_admission,
+            locks,
+            &|| {},
         )
     }
 
@@ -11595,7 +11650,20 @@ impl Blockchain {
         transaction: Transaction,
         after_validation: &dyn Fn(),
     ) -> Result<H256, MempoolError> {
-        self.add_transaction_to_pool_with(transaction, None, true, after_validation)
+        self.add_transaction_to_pool_with(transaction, None, true, after_validation, &|| {})
+    }
+
+    /// [`Self::add_transaction_to_pool_sync`], running `before_insertion` under the
+    /// store's hold on the head, after a frame transaction's last check of it and after
+    /// the read of its fees, right before the transaction is inserted, which lets a test
+    /// try to publish another head in between.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn add_transaction_to_pool_before_insertion_for_testing(
+        &self,
+        transaction: Transaction,
+        before_insertion: &dyn Fn(),
+    ) -> Result<H256, MempoolError> {
+        self.add_transaction_to_pool_with(transaction, None, true, &|| {}, before_insertion)
     }
 
     fn add_transaction_to_pool_with(
@@ -11604,12 +11672,13 @@ impl Blockchain {
         payload_hash: Option<H256>,
         broadcast: bool,
         after_validation: &dyn Fn(),
+        before_insertion: &dyn Fn(),
     ) -> Result<H256, MempoolError> {
         let Some((hash, sender)) = self.prepare_regular_tx_admission(&transaction, broadcast)?
         else {
             return Ok(transaction.hash(&NativeCrypto));
         };
-        let (frame_dependencies, sender_admission, _head) =
+        let (frame_dependencies, sender_admission, locks) =
             self.validate_for_insertion(&transaction, sender, after_validation)?;
 
         self.insert_validated_regular_tx(
@@ -11618,6 +11687,8 @@ impl Blockchain {
             broadcast,
             frame_dependencies,
             sender_admission,
+            locks,
+            before_insertion,
         )
     }
 
@@ -11985,24 +12056,6 @@ impl Blockchain {
         block: &Block,
         expected_generation: Option<u64>,
     ) -> Result<(), StoreError> {
-        // Eviction ranks frame txs by the tip their budget pays at the head's base
-        // fees, including those of any that arrive before the next head.
-        let blob_base_fee = self
-            .storage
-            .get_chain_config()
-            .get_fork_blob_schedule(block.header.timestamp)
-            .map(|schedule| {
-                ethrex_common::types::calculate_base_fee_per_blob_gas(
-                    block.header.excess_blob_gas.unwrap_or_default(),
-                    schedule.base_fee_update_fraction,
-                )
-            })
-            .unwrap_or_default();
-        self.mempool.set_head_base_fees(
-            U256::from(block.header.base_fee_per_gas.unwrap_or_default()),
-            blob_base_fee,
-        )?;
-
         let pending = self.mempool.pending_frame_txs()?;
         // No-op when no frame tx is pending.
         if pending.is_empty() {
@@ -12249,6 +12302,31 @@ impl Blockchain {
         let Some(ctx) = self.validate_transaction_stateless(tx, sender)? else {
             return Ok((None, None, None));
         };
+        self.validate_transaction_with_head(tx, sender, &ctx)
+    }
+
+    /// [`Self::validate_transaction_sync`] against `header`, whether or not it is the
+    /// canonical head, so a test can validate against a block that is not canonical
+    /// at its number.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn validate_transaction_against_header_for_testing(
+        &self,
+        tx: &Transaction,
+        sender: Address,
+        header: BlockHeader,
+    ) -> Result<(Option<Vec<StorageDependency>>, Option<SenderAdmission>), MempoolError> {
+        let ctx = self.validate_transaction_stateless_at(tx, sender, header)?;
+        self.validate_transaction_with_head(tx, sender, &ctx)
+            .map(|(frame_dependencies, sender_admission, _)| (frame_dependencies, sender_admission))
+    }
+
+    /// The checks of a transaction against the sender's state at `ctx`'s head.
+    fn validate_transaction_with_head(
+        &self,
+        tx: &Transaction,
+        sender: Address,
+        ctx: &ValidatedTxHeadContext,
+    ) -> Result<ValidatedTx, MempoolError> {
         // The sender's account is read at the block the rest of validation reads, by
         // its hash: by its number, the read would find whichever block is canonical at
         // that height by then, which a reorg can make another than the one the prefix
@@ -12256,7 +12334,7 @@ impl Blockchain {
         let head_hash = ctx.header.hash();
         let maybe_sender_acc_info = self.storage.get_account_info_by_hash(head_hash, sender)?;
         let (frame_dependencies, sender_admission) =
-            self.validate_transaction_with_sender(tx, sender, &ctx, maybe_sender_acc_info)?;
+            self.validate_transaction_with_sender(tx, sender, ctx, maybe_sender_acc_info)?;
         Ok((frame_dependencies, sender_admission, Some(head_hash)))
     }
 
@@ -12277,10 +12355,18 @@ impl Blockchain {
     /// `FrameTxHeadChanged`, which says nothing about the transaction. Insertion under
     /// the lock either precedes the next head's change of the generation, and then
     /// that head's revalidation finds it pooled, or follows it, which the check
-    /// refuses. Every other type is validated once and inserted without the lock.
+    /// refuses. The canonical head is checked under the store's hold on it, kept with
+    /// the eviction lock until the transaction is inserted: a fork choice advances the
+    /// generation before it publishes its head, so without the hold the head could be
+    /// published between the check and the insertion, and a transaction validated
+    /// against the old head would enter the pool, displacing whatever it replaces, once
+    /// the new head is current. Nothing under the hold reads the store or waits on
+    /// anything but the pool's own lock. Every other type is validated once and
+    /// inserted without the eviction lock, under the hold on the head alone (see
+    /// [`Self::insert_validated_regular_tx`]).
     ///
-    /// `after_validation` runs after each validation; tests use it to move the head
-    /// in between.
+    /// `after_validation` runs after each validation; tests use it to move the head in
+    /// between.
     fn validate_for_insertion(
         &self,
         transaction: &Transaction,
@@ -12303,11 +12389,16 @@ impl Blockchain {
                 .eviction_lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let head = self.storage.hold_latest_block_header();
             if self.current_fcu_generation() == generation
                 && head_hash
                     .is_none_or(|hash| self.storage.get_latest_block_header().hash() == hash)
             {
-                return Ok((frame_dependencies, sender_admission, Some(evict)));
+                let locks = FrameTxInsertionLocks {
+                    _evict: evict,
+                    _head: head,
+                };
+                return Ok((frame_dependencies, sender_admission, Some(locks)));
             }
         }
         Err(MempoolError::FrameTxHeadChanged)
@@ -12331,15 +12422,26 @@ impl Blockchain {
             return Ok(None);
         }
 
-        // Frame transactions: the EIP-3607 and cost checks below are replaced by
-        // the EIP-8141 checks of the sender's state.
-        let is_frame_tx = matches!(tx, Transaction::FrameTransaction(_));
-
         let header_no = self.storage.get_latest_block_number()?;
         let header = self
             .storage
             .get_block_header(header_no)?
             .ok_or(MempoolError::NoBlockHeaderError)?;
+        self.validate_transaction_stateless_at(tx, sender, header)
+            .map(Some)
+    }
+
+    /// The checks of [`Self::validate_transaction_stateless`] after it reads the
+    /// head, against `header`.
+    fn validate_transaction_stateless_at(
+        &self,
+        tx: &Transaction,
+        sender: Address,
+        header: BlockHeader,
+    ) -> Result<ValidatedTxHeadContext, MempoolError> {
+        // Frame transactions: the EIP-3607 and cost checks below are replaced by
+        // the EIP-8141 checks of the sender's state.
+        let is_frame_tx = matches!(tx, Transaction::FrameTransaction(_));
         let config = self.storage.get_chain_config();
 
         // Every fork gate below must resolve the fork exactly like execution does,
@@ -12510,12 +12612,12 @@ impl Blockchain {
             .cost_without_base_fee()
             .ok_or(MempoolError::InvalidTxGasvalues)?;
 
-        Ok(Some(ValidatedTxHeadContext {
+        Ok(ValidatedTxHeadContext {
             header,
             chain_id: config.chain_id,
             is_frame_tx,
             tx_cost,
-        }))
+        })
     }
 
     fn validate_transaction_with_sender(
@@ -12706,13 +12808,11 @@ impl Blockchain {
             // outcome reports whether the prefix passed and which sender slots it
             // read.
             let vm_db = StoreVmDatabase::new(self.storage.clone(), ctx.header.clone())
-                .map_err(|err| MempoolError::FrameTxValidationFailed(err.to_string()))?;
-            let mut vm = self
-                .new_evm(vm_db)
-                .map_err(|err| MempoolError::FrameTxValidationFailed(err.to_string()))?;
+                .map_err(prefix_simulation_error)?;
+            let mut vm = self.new_evm(vm_db).map_err(prefix_simulation_error)?;
             let outcome = vm
                 .simulate_frame_validation_prefix(tx, &ctx.header, &prefix)
-                .map_err(|err| MempoolError::FrameTxValidationFailed(err.to_string()))?;
+                .map_err(prefix_simulation_error)?;
             if !outcome.passed {
                 return Err(MempoolError::FrameTxValidationFailed(
                     outcome
@@ -13990,7 +14090,7 @@ enum SchedulerPhase {
 
 /// Host-sized runnable worker concurrency limits for the 16 logical merkle shards across the
 /// three block-import phases. Keeps Core 0 execution and demand/warmer I/O uncontended on
-/// low-core hosts (e.g. 6-thread SIGMA) while still overlapping `STORAGE_TRIE_NODES` reads during
+/// low-core hosts (e.g. 6-thread ones) while still overlapping `STORAGE_TRIE_NODES` reads during
 /// warming, and bounds drain to `min(fast_cpus, pool_threads, 16)` so low-core hosts never
 /// unleash 16 concurrent threads at drain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -14113,8 +14213,8 @@ impl Wave1DoneSignal for WarmingSignal {
 fn pick_shard(candidates: u16, preferred: u8, rr_cursor: u8, use_affinity: bool) -> u8 {
     debug_assert_ne!(candidates, 0);
     // Only prefer a worker's home shard when all 16 shards can run simultaneously (`budget == 16`),
-    // where starvation is impossible. Under any tighter budget (e.g. SIGMA's 2-worker warming or
-    // 6-worker drain), strict round-robin prevents a busy shard from starving peers.
+    // where starvation is impossible. Under any tighter budget (e.g. a 6-core host's 2-worker
+    // warming or 6-worker drain), strict round-robin prevents a busy shard from starving peers.
     if use_affinity && preferred < 16 && (candidates & (1u16 << preferred)) != 0 {
         return preferred;
     }
@@ -17970,6 +18070,19 @@ fn attach_stateless_validator(evm: &mut Evm) {
     }));
 }
 
+/// What admission makes of `err`, a failure to simulate a frame transaction's
+/// validation prefix: one of this node ([`EvmError::is_local_failure`]), such as a
+/// failed read of its store or state or a header it does not hold, says nothing about
+/// the transaction, and keeps its own variant so a peer delivering it is kept and the
+/// transaction asked for again; any other fails the prefix.
+fn prefix_simulation_error(err: EvmError) -> MempoolError {
+    if err.is_local_failure() {
+        MempoolError::FrameTxValidationUnavailable(err)
+    } else {
+        MempoolError::FrameTxValidationFailed(err.to_string())
+    }
+}
+
 /// The storage slots of `sender` a validation prefix read, each listed once, in
 /// order (EIP-8141), the key slots of a keyed sender among them.
 fn storage_dependencies(sender: Address, sender_slots: &[H256]) -> Vec<StorageDependency> {
@@ -18444,6 +18557,38 @@ mod tests {
     use ethrex_storage::EngineType;
     use std::path::Path;
 
+    /// A frame transaction's validation prefix that could not be simulated for a failure
+    /// of this node, a failed read or state or a header it does not hold, keeps its own
+    /// variant, a local failure that proves nothing about the transaction, while any other
+    /// simulation error fails the prefix.
+    #[test]
+    fn a_prefix_that_could_not_be_simulated_here_is_a_local_failure() {
+        for local in [
+            EvmError::DB("read failed".to_string()),
+            EvmError::MissingState("state root missing".to_string()),
+            EvmError::Internal("lock poisoned".to_string()),
+        ] {
+            let error = prefix_simulation_error(local);
+            assert!(
+                matches!(error, MempoolError::FrameTxValidationUnavailable(_)),
+                "{error:?}"
+            );
+            assert!(error.is_local_failure(), "{error:?}");
+            assert!(!error.proves_frame_tx_invalid(), "{error:?}");
+        }
+        for failed in [
+            EvmError::Transaction("insufficient funds".to_string()),
+            EvmError::Custom("prefix".to_string()),
+        ] {
+            let error = prefix_simulation_error(failed);
+            assert!(
+                matches!(error, MempoolError::FrameTxValidationFailed(_)),
+                "{error:?}"
+            );
+            assert!(!error.is_local_failure(), "{error:?}");
+        }
+    }
+
     #[test]
     fn unique_code_hashes_keeps_the_first_read_of_each_hash() {
         let [a, b, c] = [1, 2, 3].map(H256::from_low_u64_be);
@@ -18497,7 +18642,7 @@ mod tests {
         .expect("imported block witness must support stateless validation");
     }
 
-    /// P0 Block Production (`build_payload` / `P1-11` non-publishing `StateBranch`) + Witness
+    /// Block Production (`build_payload` / non-publishing `StateBranch`) + Witness
     /// Generation + Stateless Proving Parity on EthrexDB Format v6:
     /// 1. Competing `build_payload` candidates on the same parent leave ZERO leaked state
     ///    mutations in EthrexDB when discarded.
@@ -18805,7 +18950,7 @@ mod tests {
         .expect("2-block batch witness on EthrexDB v6 must pass stateless validation");
 
         // --- 4. Verify state-changing `eth_simulateV1` computes exact Format v6 state_root
-        // natively via `preview_account_updates_state_root` without mutating EthrexDB (P1-11) ---
+        // natively via `preview_account_updates_state_root` without mutating EthrexDB ---
         let head_before_sim = store.inline_merkle_v2_head_block();
         let mut sim_calldata = vec![0u8; 64];
         sim_calldata[31] = 0x00;
@@ -21908,7 +22053,7 @@ mod tests {
         });
 
         assert_eq!(state_root, canonical.state_trie_hash);
-        // Verify P1 #1 (local): `addr_tombstone`'s emitted storage nodes MUST include the flat-KV
+        // Verify (local): `addr_tombstone`'s emitted storage nodes MUST include the flat-KV
         // leaf removal tombstone for `h_b` even though `h_a = 0` emptied the trie before `h_c = 1`.
         let tombstone_nodes = all_storage_nodes
             .get(&h_tombstone)
@@ -21920,7 +22065,7 @@ mod tests {
                 .any(|(nib, val)| *nib == expected_b_nibbles && val.is_empty()),
             "expected leaf removal tombstone for h_b in local storage diff"
         );
-        // Verify P1 #1 (post-wipe sharded dedup): every zero-written slot in `addr_post_wipe`
+        // Verify (post-wipe sharded dedup): every zero-written slot in `addr_post_wipe`
         // MUST emit a flat-KV tombstone even though the 64-write threshold flush ran after a wipe
         // (`storage_root == EMPTY_TRIE_HASH`) and deduplicated 32 inserts + 32 zeros to 32 zeros.
         let post_wipe_nodes = all_storage_nodes
@@ -22525,7 +22670,7 @@ mod tests {
                 },
             ),
             (
-                "sigma_6t",
+                "6t",
                 6usize,
                 MerkleWorkerBudgets {
                     exec_warming: 2,
@@ -22534,7 +22679,7 @@ mod tests {
                 },
             ),
             (
-                "utility_16t",
+                "16t",
                 16usize,
                 MerkleWorkerBudgets {
                     exec_warming: 8,
@@ -23758,9 +23903,9 @@ mod tests {
     }
 
     /// Verifies that a single large `ProcessAccount` (`> STREAM_ROUTING_SLOT_QUANTUM` slots)
-    /// yields across bounded slot-routing chunks without monopolizing SIGMA's warming worker,
-    /// while preserving exact per-shard FIFO ordering with a subsequent wipe + rewrite on the
-    /// same account.
+    /// yields across bounded slot-routing chunks without monopolizing a 6-core host's warming
+    /// worker, while preserving exact per-shard FIFO ordering with a subsequent wipe + rewrite on
+    /// the same account.
     #[tokio::test]
     async fn phase1b_large_account_slot_routing_yields_and_preserves_fifo() {
         let store = Store::new("store.db", EngineType::InMemory).expect("store");
@@ -24436,8 +24581,8 @@ mod tests {
         assert!(!cancel_out.completed);
         assert!(!shard_cancel.completed);
 
-        // Also run the same sequence end-to-end through `handle_merkleization_inner` on a 6t
-        // SIGMA pool and verify bit-identical state root & storage diffs vs canonical!
+        // Also run the same sequence end-to-end through `handle_merkleization_inner` on a
+        // 6-thread pool and verify bit-identical state root & storage diffs vs canonical!
         let genesis_header = BlockHeader {
             state_root: *EMPTY_TRIE_HASH,
             ..BlockHeader::default()
@@ -25053,7 +25198,7 @@ mod tests {
             assert_eq!(counters.state_trie_fallbacks.load(Ordering::Acquire), 2);
         }
 
-        // 4. Mismatched attached `FlatStateView` provenance (P2 #3): a `CachingDatabase` backed
+        // 4. Mismatched attached `FlatStateView` provenance: a `CachingDatabase` backed
         //    by pinned `parent_header.state_root` with an attached `FlatStateView` from
         //    `other_header` MUST degrade to `Unverified` and reject 100% of hints!
         {
@@ -25392,7 +25537,7 @@ mod tests {
             .expect("header lookup")
             .expect("genesis header");
 
-        // P1 #2 check: `open_trie_read_context(EMPTY_TRIE_HASH)` and `compute_sharded_storage_root`
+        // Check: `open_trie_read_context(EMPTY_TRIE_HASH)` and `compute_sharded_storage_root`
         // with empty parent/storage roots must succeed even when disk holds a non-empty genesis,
         // AND reads against that empty context must NEVER fall through to populated flat-KV rows.
         let empty_ctx = store
@@ -29902,7 +30047,7 @@ mod fcu_pool_maintenance_tests {
         drop(cell);
     }
 
-    /// P2 #6: If baseline affinity restoration fails after a job, the persistent coordinator MUST
+    /// If baseline affinity restoration fails after a job, the persistent coordinator MUST
     /// retire before signaling completion so the next job immediately receives `Err(job)` (with
     /// ownership preserved for a fresh baseline-affinity fallback thread) and never runs on a
     /// narrowed mask.

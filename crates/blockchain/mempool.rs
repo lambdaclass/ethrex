@@ -304,7 +304,8 @@ struct MempoolInner {
     storage_dependents: SeededHashMap<StorageDependency, Vec<H256>>,
     /// The execution and blob base fees of the current head, at which eviction
     /// ranks frame transactions by the priority fee their budget pays (EIP-8141
-    /// §Replacement and Eviction). Zero until a head is noted.
+    /// §Replacement and Eviction). The node notes its canonical head's before each
+    /// insertion; zero until one is noted.
     head_base_fees: (U256, U256),
 }
 
@@ -382,6 +383,13 @@ impl MempoolInner {
         self.transaction_pool
             .get(hash)
             .is_some_and(|tx| tx.payload_hash() == payload_hash)
+    }
+
+    /// [`Self::holds_variant`], for a variant peers may be told of: never one the pool
+    /// holds as a private transaction, which no P2P path propagates, even when the same
+    /// bytes were pooled publicly before.
+    fn holds_public_variant(&self, hash: &H256, payload_hash: H256) -> bool {
+        self.holds_variant(hash, payload_hash) && !self.private_pool.contains(hash)
     }
 
     /// Whether `tx_hash` is a pooled EIP-4844 transaction: the one type whose blob
@@ -935,15 +943,26 @@ impl Mempool {
         self
     }
 
-    /// Notes the execution and blob base fees of a new head, at which eviction ranks
-    /// frame transactions by the priority fee their budget pays.
+    /// Notes the execution and blob base fees of the current head, at which eviction
+    /// ranks frame transactions by the priority fee their budget pays. The pool is
+    /// written only when they changed. Admission notes them itself, with each insertion
+    /// (see [`Self::admit_transaction`]).
     pub fn set_head_base_fees(
         &self,
         base_fee_per_gas: U256,
         blob_base_fee: U256,
     ) -> Result<(), StoreError> {
-        self.write()?.head_base_fees = (base_fee_per_gas, blob_base_fee);
+        let fees = (base_fee_per_gas, blob_base_fee);
+        if self.read()?.head_base_fees != fees {
+            self.write()?.head_base_fees = fees;
+        }
         Ok(())
+    }
+
+    /// The execution and blob base fees eviction ranks frame transactions at.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn head_base_fees(&self) -> Result<(U256, U256), StoreError> {
+        Ok(self.read()?.head_base_fees)
     }
 
     /// Create a mempool with blob sampling enabled and eager-provider mode on.
@@ -1046,6 +1065,7 @@ impl Mempool {
             frame_dependencies,
             sender_admission,
             true,
+            None,
         )
     }
 
@@ -1069,6 +1089,7 @@ impl Mempool {
             frame_dependencies,
             sender_admission,
             false,
+            None,
         )
     }
 
@@ -1094,6 +1115,38 @@ impl Mempool {
             frame_dependencies,
             sender_admission,
             true,
+            None,
+        )
+    }
+
+    /// Admission's insertion of a validated transaction, with its blobs bundle when it
+    /// carries blobs, queued for P2P broadcast when `broadcast` is set: as
+    /// [`Self::add_transaction`] and its variants, after noting `head_base_fees`, the
+    /// execution and blob base fees of the head current at the insertion, under the
+    /// write lock that inserts it and evicts. A concurrent insertion that read an older
+    /// head's fees cannot note them after it, and eviction ranks frame transactions at
+    /// the fees the last insertion noted.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn admit_transaction(
+        &self,
+        hash: H256,
+        sender: Address,
+        transaction: MempoolTransaction,
+        blobs_bundle: Option<BlobsBundle>,
+        frame_dependencies: Option<Vec<StorageDependency>>,
+        sender_admission: Option<SenderAdmission>,
+        broadcast: bool,
+        head_base_fees: (U256, U256),
+    ) -> Result<(), MempoolError> {
+        self.add_transaction_inner(
+            hash,
+            sender,
+            transaction,
+            blobs_bundle,
+            frame_dependencies,
+            sender_admission,
+            broadcast,
+            Some(head_base_fees),
         )
     }
 
@@ -1115,6 +1168,7 @@ impl Mempool {
             frame_dependencies,
             sender_admission,
             false,
+            None,
         )
     }
 
@@ -1128,8 +1182,12 @@ impl Mempool {
         frame_dependencies: Option<Vec<StorageDependency>>,
         sender_admission: Option<SenderAdmission>,
         broadcast: bool,
+        head_base_fees: Option<(U256, U256)>,
     ) -> Result<(), MempoolError> {
         let mut inner = self.write()?;
+        if let Some(head_base_fees) = head_base_fees {
+            inner.head_base_fees = head_base_fees;
+        }
         let is_frame = matches!(transaction.tx_type(), TxType::Frame);
         let is_blob = transaction.transaction().is_blob_carrying();
 
@@ -1509,30 +1567,32 @@ impl Mempool {
     }
 
     /// Which of `variants`, each a `(transaction hash, payload hash)` pair, the pool
-    /// still holds, read under one lock. A broadcast checks them right before each
-    /// message it sends, so that a variant evicted or replaced since it took them from
-    /// the pool is not propagated again (EIP-8141 §Replacement and Eviction).
+    /// still holds for peers, read under one lock. A broadcast checks them right before
+    /// each message it sends, so that a variant evicted or replaced since it took them
+    /// from the pool is not propagated again (EIP-8141 §Replacement and Eviction), nor
+    /// one the pool holds again only as a private transaction.
     pub fn holds_variants(&self, variants: &[(H256, H256)]) -> Result<Vec<bool>, StoreError> {
         let inner = self.read()?;
         Ok(variants
             .iter()
-            .map(|(tx_hash, payload_hash)| inner.holds_variant(tx_hash, *payload_hash))
+            .map(|(tx_hash, payload_hash)| inner.holds_public_variant(tx_hash, *payload_hash))
             .collect())
     }
 
     /// Reads the announcement size, full-bundle status, and eth/72 cell availability mask
     /// for a pooled blob transaction under a single read lock without cloning the bundle.
     /// The bundle is read only while the pool holds the variant with payload hash
-    /// `payload_hash` under `tx_hash`: a variant replaced by another one with the same
-    /// transaction hash has none, so it is never announced with the sidecar of the one
-    /// that replaced it.
+    /// `payload_hash` under `tx_hash` for peers: a variant replaced by another one with
+    /// the same transaction hash has none, so it is never announced with the sidecar of
+    /// the one that replaced it, and neither has one the pool holds as a private
+    /// transaction.
     pub fn blob_announcement_info(
         &self,
         tx_hash: H256,
         payload_hash: H256,
     ) -> Result<Option<BlobAnnouncementInfo>, StoreError> {
         let inner = self.read()?;
-        if !inner.holds_variant(&tx_hash, payload_hash) {
+        if !inner.holds_public_variant(&tx_hash, payload_hash) {
             return Ok(None);
         }
         let Some(bundle) = inner.blobs_bundle_pool.get(&tx_hash) else {
@@ -1838,14 +1898,9 @@ impl Mempool {
                     // EIP-8141: one `max_fee` budget pays for the blob gas too, so it
                     // must cover the worst case at both base fees.
                     Transaction::FrameTransaction(frame_tx) => frame_tx
-                        .fee_budget(
-                            U256::from(filter.base_fee.unwrap_or_default()),
-                            U256::from(blob_fee),
-                        )
+                        .fee_budget(U256::from(filter.base_fee.unwrap_or_default()), blob_fee)
                         .is_some(),
-                    _ => tx
-                        .max_fee_per_blob_gas()
-                        .is_some_and(|fee| fee >= blob_fee.into()),
+                    _ => tx.max_fee_per_blob_gas().is_some_and(|fee| fee >= blob_fee),
                 };
                 if !covers_blob_fee {
                     return false;
@@ -3029,7 +3084,7 @@ pub struct PendingTxFilter {
     /// admission check — see `crates/common/types/constants.rs::MIN_GAS_TIP`.
     pub min_tip: Option<u64>,
     pub base_fee: Option<u64>,
-    pub blob_fee: Option<u64>,
+    pub blob_fee: Option<U256>,
     pub only_plain_txs: bool,
     pub only_blob_txs: bool,
 }
@@ -4287,9 +4342,9 @@ mod tests {
 
     #[test]
     fn typed_replacement_against_legacy_pool_tx_uses_translated_dimensions() {
-        // Regression: previously the pooled legacy tx's per-field
-        // maxes were `None` → 0, so an underpriced typed replacement was
-        // accepted. The gas_fee_cap/gas_tip_cap translation closes the hole.
+        // A pooled legacy tx has no per-field maxes: its gas price stands for both, and
+        // a typed replacement must bump it. Reading the missing fields as 0 would accept
+        // any typed replacement, however underpriced.
         let pool = Mempool::new(64);
         let sender = Address::from_low_u64_be(6);
         add_to_pool(&pool, sender, legacy(0, 1_000));

@@ -243,13 +243,14 @@ fn sanitize_blocks(
 /// run like `eth_call`), and the blob fee market rolls forward in both modes.
 /// Difficulty defaults to zero rather than to the parent's: geth inherits it and then
 /// zeroes it for a post-merge block, so that post-merge forks are recognized as
-/// active, and every chain this engine can simulate is post-merge.
+/// active, and every chain this engine can simulate is post-merge. A parent whose excess blob
+/// gas has no next one is an error unless the block overrides it.
 fn make_sim_header(
     parent: &BlockHeader,
     sanitized: &SanitizedBlock,
     chain_config: &ChainConfig,
     validation: bool,
-) -> BlockHeader {
+) -> Result<BlockHeader, SimulationError> {
     let overrides = &sanitized.spec.overrides;
     let number = sanitized.number;
     let timestamp = sanitized.timestamp;
@@ -276,22 +277,25 @@ fn make_sim_header(
         None => None,
     };
 
-    let excess_blob_gas = if chain_config.is_cancun_activated(timestamp) {
-        Some(overrides.excess_blob_gas.unwrap_or_else(|| {
-            if parent.excess_blob_gas.is_some() {
-                chain_config
-                    .get_fork_blob_schedule(timestamp)
-                    .map(|schedule| calc_excess_blob_gas(parent, schedule, fork))
-                    .unwrap_or_default()
-            } else {
-                0
-            }
-        }))
-    } else {
+    let excess_blob_gas = if !chain_config.is_cancun_activated(timestamp) {
         None
+    } else if let Some(excess_blob_gas) = overrides.excess_blob_gas {
+        Some(excess_blob_gas)
+    } else if parent.excess_blob_gas.is_some()
+        && let Some(schedule) = chain_config.get_fork_blob_schedule(timestamp)
+    {
+        let excess_blob_gas = calc_excess_blob_gas(parent, schedule, fork).ok_or_else(|| {
+            internal(format!(
+                "no excess blob gas follows the one of block {}",
+                parent.number
+            ))
+        })?;
+        Some(excess_blob_gas)
+    } else {
+        Some(0)
     };
 
-    BlockHeader {
+    Ok(BlockHeader {
         parent_hash: parent.hash(),
         ommers_hash: *DEFAULT_OMMERS_HASH,
         coinbase: overrides.coinbase.unwrap_or(parent.coinbase),
@@ -321,7 +325,7 @@ fn make_sim_header(
             .then_some(*DEFAULT_REQUESTS_HASH),
         slot_number: parent.slot_number.map(|slot| slot + 1),
         ..Default::default()
-    }
+    })
 }
 
 /// Materialize a user state override as an [`AccountUpdate`], reading the
@@ -795,7 +799,7 @@ impl Blockchain {
         for sanitized in blocks {
             check_cancelled()?;
             let mut header =
-                make_sim_header(&parent, &sanitized, &chain_config, request.validation);
+                make_sim_header(&parent, &sanitized, &chain_config, request.validation)?;
             let fork = chain_config.fork(header.timestamp);
 
             // State overrides are applied prior to execution of the block and
@@ -1203,7 +1207,7 @@ mod tests {
             number: 101,
             timestamp: 1012,
         };
-        let header = make_sim_header(&parent, &sanitized, &chain_config, false);
+        let header = make_sim_header(&parent, &sanitized, &chain_config, false).unwrap();
         assert_eq!(header.coinbase, parent.coinbase);
         assert_eq!(header.gas_limit, parent.gas_limit);
         assert_eq!(header.base_fee_per_gas, Some(0));
@@ -1211,7 +1215,7 @@ mod tests {
         assert_eq!(header.timestamp, 1012);
         assert_eq!(header.parent_hash, parent.hash());
 
-        let validated = make_sim_header(&parent, &sanitized, &chain_config, true);
+        let validated = make_sim_header(&parent, &sanitized, &chain_config, true).unwrap();
         // Parent used exactly its gas target (0 used of 30M) so the base fee
         // decreases; what matters here is that it is EIP-1559-derived, not 0.
         assert!(validated.base_fee_per_gas.unwrap() > 0);
@@ -1235,11 +1239,42 @@ mod tests {
             number: 101,
             timestamp: 1012,
         };
-        let header = make_sim_header(&parent, &sanitized, &chain_config, false);
+        let header = make_sim_header(&parent, &sanitized, &chain_config, false).unwrap();
         assert_eq!(header.gas_limit, 10_000_000);
         assert_eq!(header.coinbase, Address::repeat_byte(0x01));
         assert_eq!(header.base_fee_per_gas, Some(7));
         assert_eq!(header.difficulty, U256::from(5));
+    }
+
+    /// A block on a parent whose excess blob gas and blob gas used pass 64 bits is an error,
+    /// not a block with some other blob base fee, unless it overrides its excess blob gas.
+    #[test]
+    fn a_header_needs_an_excess_blob_gas_that_follows_its_parents() {
+        let chain_config = ChainConfig {
+            cancun_time: Some(0),
+            ..Default::default()
+        };
+        let parent = BlockHeader {
+            excess_blob_gas: Some(u64::MAX),
+            blob_gas_used: Some(1),
+            ..base_header(100, 1000)
+        };
+        let header = |excess_blob_gas: Option<u64>| {
+            let sanitized = SanitizedBlock {
+                spec: SimulationBlockSpec {
+                    overrides: SimBlockOverrides {
+                        excess_blob_gas,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                number: 101,
+                timestamp: 1012,
+            };
+            make_sim_header(&parent, &sanitized, &chain_config, false)
+        };
+        assert!(matches!(header(None), Err(SimulationError::Internal(_))));
+        assert_eq!(header(Some(5)).unwrap().excess_blob_gas, Some(5));
     }
 
     #[test]

@@ -19,7 +19,8 @@ use ethrex_common::{
     },
     types::{
         AccountUpdate, BlobsBundle, Block, BlockBody, BlockHash, BlockHeader, BlockNumber,
-        ChainConfig, Fork, MempoolTransaction, Receipt, Transaction, TxType, Withdrawal,
+        ChainConfig, Fork, InvalidBlockHeaderError, MempoolTransaction, Receipt, Transaction,
+        TxType, Withdrawal,
         block_access_list::BlockAccessList,
         bloom_from_logs, calc_excess_blob_gas, calculate_base_fee_per_blob_gas,
         calculate_base_fee_per_gas, compute_receipts_root, compute_transactions_root,
@@ -637,7 +638,12 @@ pub fn create_payload(
     let gas_limit = calc_gas_limit(parent_block.gas_limit, args.gas_ceil);
     let excess_blob_gas = chain_config
         .get_fork_blob_schedule(args.timestamp)
-        .map(|schedule| calc_excess_blob_gas(&parent_block, schedule, fork));
+        .map(|schedule| {
+            calc_excess_blob_gas(&parent_block, schedule, fork)
+                .ok_or(InvalidBlockHeaderError::ExcessBlobGasIncorrect)
+        })
+        .transpose()
+        .map_err(InvalidBlockError::from)?;
 
     let header = BlockHeader {
         parent_hash: args.parent,
@@ -2939,13 +2945,10 @@ impl Blockchain {
         &self,
         context: &mut PayloadBuildContext,
     ) -> Result<(TransactionQueue, TransactionQueue), ChainError> {
-        let blob_fee: u64 = context.base_fee_per_blob_gas.try_into().map_err(|_| {
-            ChainError::Custom("base_fee_per_blob_gas does not fit in u64".to_owned())
-        })?;
         let tx_filter = PendingTxFilter {
             /*TODO(https://github.com/lambdaclass/ethrex/issues/680): add tip filter */
             base_fee: context.base_fee_per_gas(),
-            blob_fee: Some(blob_fee),
+            blob_fee: Some(context.base_fee_per_blob_gas),
             ..Default::default()
         };
         let plain_tx_filter = PendingTxFilter {

@@ -155,12 +155,12 @@ pub fn undecodable_frame_txs() -> Vec<(&'static str, Bytes, bool)> {
             with_field(4, rlp_list(&[frame_with(4, wide(33)), first_frame.clone()])),
         ),
         (
-            "a maximum fee of 33 bytes",
-            with_field(5, rlp_list(&[wide(33), zero.clone()])),
+            "a maximum fee of 17 bytes",
+            with_field(5, rlp_list(&[wide(17), zero.clone()])),
         ),
         (
-            "a priority fee of 33 bytes",
-            with_field(5, rlp_list(&[zero.clone(), wide(33)])),
+            "a priority fee of 17 bytes",
+            with_field(5, rlp_list(&[zero.clone(), wide(17)])),
         ),
     ];
     let otherwise_wrong = [
@@ -280,6 +280,15 @@ pub fn undecodable_frame_txs() -> Vec<(&'static str, Bytes, bool)> {
             "a frame value of 33 bytes with a leading zero",
             with_frame_field(4, leading_zero(33)),
         ),
+        (
+            "a maximum fee of 17 bytes with a leading zero",
+            with_field(5, rlp_list(&[leading_zero(17), zero.clone()])),
+        ),
+        (
+            "a priority fee of 17 bytes with a leading zero",
+            with_field(5, rlp_list(&[zero.clone(), leading_zero(17)])),
+        ),
+        ("no fees", with_field(5, rlp_list(&[]))),
         (
             "a versioned hash of 33 bytes",
             with_field(6, rlp_list(&[wide(33)])),

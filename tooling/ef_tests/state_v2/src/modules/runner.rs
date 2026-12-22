@@ -228,7 +228,8 @@ pub(crate) fn validate_from_txbytes(
 /// exceptions apart (see [`rejected_field`]). A signature is at fault only when it is that
 /// field: a frame transaction has none, so failing to decode is never an invalid signature of
 /// it. A fee overflows, and a field of a frame transaction exceeds its width, only by an integer
-/// too wide for its type, not by one that is malformed, cut short or missing.
+/// too wide for its type, not by one that is malformed, cut short or missing. The decoder says so
+/// itself of a frame transaction's fee, of 2**128 or more.
 fn decode_error_is_expected(
     exception: &TransactionExpectedException,
     error: &RLPDecodeError,
@@ -240,14 +241,18 @@ fn decode_error_is_expected(
     let Some(field) = rejected_field(error) else {
         return false;
     };
-    // The decoder has the same error for an integer too wide for its type and for a field cut
-    // short, missing or of a wrong fixed length: the bytes tell which it is.
-    let too_wide = error
-        .to_string()
-        .ends_with(&RLPDecodeError::InvalidLength.to_string())
+    let is_frame = tx_bytes.first() == Some(&(TxType::Frame as u8));
+    // Of any integer but a frame transaction's fee, the decoder has the same error when it is too
+    // wide for its type and when it is cut short, missing or of a wrong fixed length: the bytes
+    // tell which it is.
+    let reason = if is_frame && ["max_fee", "max_priority_fee_per_gas"].contains(&field) {
+        "exceeds 128 bits".to_string()
+    } else {
+        RLPDecodeError::InvalidLength.to_string()
+    };
+    let too_wide = error.to_string().ends_with(&format!(": {reason}"))
         && rejected_integer(tx_bytes, field)
             .is_some_and(|(integer, width)| is_wider_than(integer, width));
-    let is_frame = tx_bytes.first() == Some(&(TxType::Frame as u8));
     match exception {
         TransactionExpectedException::InvalidSignatureVrs => [
             "signature_y_parity",
@@ -291,7 +296,8 @@ fn rejected_field(error: &RLPDecodeError) -> Option<&str> {
 /// bytes. `None` when that is no integer, or when it, or a list it is in, is cut short or
 /// missing.
 ///
-/// The types are the protocol's: every fee is a `uint256`, also one ethrex reads as 64 bits.
+/// The types are the protocol's: a fee is a `uint256`, also one ethrex reads as 64 bits, and a
+/// `uint128` in a frame transaction.
 fn rejected_integer<'a>(tx_bytes: &'a [u8], field: &str) -> Option<(&'a [u8], usize)> {
     let (tx_type, typed) = tx_bytes.split_first()?;
     let integer = match (TxType::from_u8(*tx_type), field) {
@@ -325,8 +331,8 @@ fn rejected_integer<'a>(tx_bytes: &'a [u8], field: &str) -> Option<(&'a [u8], us
             }
         }
         // The two fees of a frame transaction are a list of their own.
-        (Some(TxType::Frame), "max_fee") => (item(item(typed, 5)?, 0)?, 32),
-        (Some(TxType::Frame), "max_priority_fee_per_gas") => (item(item(typed, 5)?, 1)?, 32),
+        (Some(TxType::Frame), "max_fee") => (item(item(typed, 5)?, 0)?, 16),
+        (Some(TxType::Frame), "max_priority_fee_per_gas") => (item(item(typed, 5)?, 1)?, 16),
         _ => return None,
     };
     Some(integer)
@@ -388,6 +394,8 @@ pub fn get_vm_env_for_test(
         .transpose()?;
     let base_blob_fee_per_gas = get_base_fee_per_blob_gas(block_excess_blob_gas, &config)
         .map_err(|e| RunnerError::Custom(format!("Failed to get blob base fee: {e}")))?;
+    let base_blob_fee_overflow = base_blob_fee_per_gas.is_none();
+    let base_blob_fee_per_gas = base_blob_fee_per_gas.unwrap_or(U256::MAX);
     let base_fee_per_gas = test_env.current_base_fee.unwrap_or_default();
     let gas_price = match tx {
         // As in block execution: the price the `max_fee` budget pays at the block's base
@@ -411,6 +419,7 @@ pub fn get_vm_env_for_test(
         chain_id: U256::from(1),
         base_fee_per_gas,
         base_blob_fee_per_gas,
+        base_blob_fee_overflow,
         gas_price,
         block_excess_blob_gas,
         block_blob_gas_used: None,
@@ -742,8 +751,8 @@ mod tests {
         let wide_key = vec![wide_integer(33)].encode_to_vec();
         let wide_nonce = wide_integer(9).encode_to_vec();
         let wide_gas = frames_with_gas_limit(wide_integer(9));
-        let wide_max_fee = (wide_integer(33), U256::zero()).encode_to_vec();
-        let wide_priority_fee = (U256::zero(), wide_integer(33)).encode_to_vec();
+        let wide_max_fee = (wide_integer(17), U256::zero()).encode_to_vec();
+        let wide_priority_fee = (U256::zero(), wide_integer(17)).encode_to_vec();
         for (payload, named) in [
             (
                 frame_payload(&wide_key, &nonce, &frames, &fees),
@@ -835,10 +844,10 @@ mod tests {
         }
     }
 
-    /// A fee overflows only as an integer past the 32 bytes of its type, in every type of
-    /// transaction: one with a leading zero, whether it fits the type or not, one in no minimal
-    /// form, a list, one cut short and one missing do not decode either, and are invalid values
-    /// alone. So is one that fits the type and not the 64 bits ethrex reads some fees as.
+    /// A fee overflows only as an integer past the bytes of its type, 16 in a frame transaction
+    /// and 32 in any other: one with a leading zero, whether it fits the type or not, one in no
+    /// minimal form, a list, one cut short and one missing do not decode either, and are invalid
+    /// values alone. So is one that fits the type and not the 64 bits ethrex reads some fees as.
     #[test]
     fn only_a_fee_too_wide_for_its_type_overflows() {
         use TransactionExpectedException::*;
@@ -863,18 +872,19 @@ mod tests {
             }
             _ => [vec![tx_type as u8], rlp_list(fields)].concat(),
         };
-        // Each type's fees, by how many items come before them, with the bytes ethrex reads.
-        for (tx_type, before, read, overflow) in [
-            (TxType::Legacy, 1, 32, GasPriceOverflow),
-            (TxType::EIP2930, 2, 32, GasPriceOverflow),
-            (TxType::EIP1559, 2, 8, PriorityOverflow),
-            (TxType::EIP1559, 3, 8, GasPriceOverflow),
-            (TxType::EIP4844, 2, 8, PriorityOverflow),
-            (TxType::EIP4844, 3, 8, GasPriceOverflow),
-            (TxType::EIP7702, 2, 8, PriorityOverflow),
-            (TxType::EIP7702, 3, 8, GasPriceOverflow),
-            (TxType::Frame, 0, 32, GasPriceOverflow),
-            (TxType::Frame, 1, 32, PriorityOverflow),
+        // Each type's fees, by how many items come before them, with the bytes ethrex reads and
+        // those of the fee's type.
+        for (tx_type, before, read, width, overflow) in [
+            (TxType::Legacy, 1, 32, 32, GasPriceOverflow),
+            (TxType::EIP2930, 2, 32, 32, GasPriceOverflow),
+            (TxType::EIP1559, 2, 8, 32, PriorityOverflow),
+            (TxType::EIP1559, 3, 8, 32, GasPriceOverflow),
+            (TxType::EIP4844, 2, 8, 32, PriorityOverflow),
+            (TxType::EIP4844, 3, 8, 32, GasPriceOverflow),
+            (TxType::EIP7702, 2, 8, 32, PriorityOverflow),
+            (TxType::EIP7702, 3, 8, 32, GasPriceOverflow),
+            (TxType::Frame, 0, 16, 16, GasPriceOverflow),
+            (TxType::Frame, 1, 16, 16, PriorityOverflow),
         ] {
             let leading_zero = |len: usize| {
                 let mut bytes = vec![0xff; len];
@@ -882,18 +892,19 @@ mod tests {
                 Bytes::from(bytes).encode_to_vec()
             };
             // One byte short of what its prefix announces.
-            let mut cut_short = wide_integer(33).encode_to_vec();
+            let mut cut_short = wide_integer(width + 1).encode_to_vec();
             cut_short.pop();
-            let unread = (read < 32).then(|| wide_integer(read + 1).encode_to_vec());
+            let unread = (read < width).then(|| wide_integer(read + 1).encode_to_vec());
             for (fee, is_wide) in [
+                (wide_integer(width + 1).encode_to_vec(), true),
                 (wide_integer(33).encode_to_vec(), true),
                 (wide_integer(62).encode_to_vec(), true),
                 (leading_zero(2), false),
-                (leading_zero(32), false),
-                (leading_zero(33), false),
+                (leading_zero(width), false),
+                (leading_zero(width + 1), false),
                 (vec![0x81, 0x01], false),
                 (rlp_list(&[]), false),
-                (rlp_list(&[wide_integer(33).encode_to_vec()]), false),
+                (rlp_list(&[wide_integer(width + 1).encode_to_vec()]), false),
                 (cut_short, false),
                 (vec![], false),
             ]

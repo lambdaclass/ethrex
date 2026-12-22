@@ -1,10 +1,11 @@
-//! EIP-8141 replay protection, the payment nonce, `SELFDESTRUCT` in frames and the
-//! rollback of calls, frames and atomic batches (invariants `NON-*`, `RBK-*`).
+//! EIP-8141 replay protection, the payment nonce, EIP-4758 `SENDALL` in plain and
+//! frame transactions and the rollback of calls, frames and atomic batches
+//! (invariants `NON-*`, `RBK-*`).
 
 use bytes::Bytes;
 use ethrex_common::{
     Address, H256, U256,
-    types::{ATOMIC_BATCH_FLAG, FrameMode},
+    types::{ATOMIC_BATCH_FLAG, Fork, FrameMode, TxKind},
 };
 use ethrex_levm::errors::{TxValidationError, VMError};
 use ethrex_soundness_hegota::*;
@@ -193,14 +194,304 @@ fn metered_call(opcode: u8, callee: Address) -> Bytes {
     Bytes::from(code)
 }
 
+/// `prelude`, then initcode returning `runtime` as the created account's code.
+fn initcode_after(prelude: &[u8], runtime: &[u8]) -> Vec<u8> {
+    let length = u8::try_from(runtime.len()).expect("a short runtime");
+    let offset = u8::try_from(prelude.len() + 11).expect("a short prelude");
+    let mut code = prelude.to_vec();
+    // PUSH1 len; DUP1; PUSH1 offset; PUSH0; CODECOPY; PUSH0; RETURN; then runtime
+    code.extend_from_slice(&[0x60, length, 0x80, 0x60, offset, 0x5F, 0x39, 0x5F, 0xF3]);
+    code.extend_from_slice(&[0x00, 0x00]);
+    code.extend_from_slice(runtime);
+    code
+}
+
+/// `PUSH20 beneficiary; SENDALL`.
+fn sendall_to(beneficiary: Address) -> Vec<u8> {
+    let mut code = vec![0x73];
+    code.extend_from_slice(beneficiary.as_bytes());
+    code.push(0xFF);
+    code
+}
+
+/// A factory: create the account its calldata initializes, with `value` wei,
+/// through `CREATE`, or `CREATE2` with salt 0 when `salted`; then call it with
+/// `data_len` bytes of data.
+fn create_then_call(salted: bool, value: u8, data_len: u8) -> Bytes {
+    let mut code = vec![0x36, 0x5F, 0x5F, 0x37]; // CALLDATACOPY(0, 0, CALLDATASIZE)
+    if salted {
+        code.extend_from_slice(&[0x5F, 0x36, 0x5F, 0x60, value, 0xF5]); // CREATE2
+    } else {
+        code.extend_from_slice(&[0x36, 0x5F, 0x60, value, 0xF0]); // CREATE
+    }
+    // CALL(GAS, created, 0, 0, data_len, 0, 0); STOP
+    code.extend_from_slice(&[
+        0x5F, 0x5F, 0x60, data_len, 0x5F, 0x5F, 0x85, 0x5A, 0xF1, 0x00,
+    ]);
+    Bytes::from(code)
+}
+
+/// The number of logs frame `index` emitted.
+fn frame_logs(report: &ethrex_levm::errors::ExecutionReport, index: usize) -> usize {
+    report
+        .frame_results
+        .as_ref()
+        .and_then(|results| results.get(index))
+        .expect("a receipt per frame")
+        .3
+        .len()
+}
+
 #[test]
-fn selfdestruct_reverts_before_static_stack_and_gas() {
-    const CALLER_CONTRACT: Address = Address::repeat_byte(0xCC);
-    const SELF_DESTRUCTOR: Address = Address::repeat_byte(0xD5);
+fn sendall_deletes_no_account_created_in_the_transaction() {
+    // EIP-4758: from Hegota SENDALL moves the whole balance to the beneficiary
+    // and halts, and deletes nothing, not even an account created earlier in the
+    // same transaction.
+    const FACTORY: Address = Address::repeat_byte(0xFA);
+    const ORIGIN: Address = Address::repeat_byte(0x0A);
+    const SWEPT: u8 = 7;
+    // A plain transaction: the factory creates a child with 7 wei, whose
+    // constructor writes slot 0 and deploys `PUSH20 BENEFICIARY; SENDALL`, then
+    // calls it. Before Hegota, EIP-6780 still clears the child.
+    let runtime = sendall_to(BENEFICIARY);
+    let initcode = initcode_after(&[0x60, 0x01, 0x5F, 0x55], &runtime);
+    let child = create_address(FACTORY, 1);
+    for fork in [Fork::Hegota, Fork::Amsterdam, Fork::Cancun] {
+        for fresh in [false, true] {
+            let mut db = state(&[
+                (ORIGIN, Seed::funded()),
+                (
+                    FACTORY,
+                    Seed::with_code(create_then_call(false, SWEPT, 0)).nonce(1),
+                ),
+            ]);
+            let report = run_plain_at(
+                &mut db,
+                fork,
+                ORIGIN,
+                TxKind::Call(FACTORY),
+                initcode.clone(),
+                fresh,
+            )
+            .expect("valid transaction");
+            assert!(report.is_success(), "{fork:?}: {:?}", report.result);
+            let kept = (
+                nonce(&db, child),
+                code(&db, child),
+                slot(&db, child, H256::zero()),
+            );
+            if fork >= Fork::Hegota {
+                assert_eq!(
+                    kept,
+                    (1, Bytes::from(runtime.clone()), U256::one()),
+                    "RBK-001 fresh={fresh}: SENDALL deleted an account created in the transaction"
+                );
+            } else {
+                assert_eq!(
+                    kept,
+                    (0, Bytes::new(), U256::zero()),
+                    "RBK-001 {fork:?} fresh={fresh}: EIP-6780 kept the account"
+                );
+            }
+            assert_eq!(
+                (balance(&db, child), balance(&db, BENEFICIARY)),
+                (U256::zero(), U256::from(SWEPT)),
+                "RBK-001 {fork:?} fresh={fresh}: the sweep"
+            );
+        }
+    }
+
+    // A sponsored frame transaction at nonce 0 deploys its own sender, which
+    // holds 7 wei in advance and sweeps them: from the deploy frame that creates
+    // it, from its constructor, or from a SENDER frame. The sender keeps the
+    // nonce its creation and the payment gave it, 2, so the same transaction
+    // fails the nonce check from then on, in the same block or any later one.
+    const CREATE2_FACTORY: Address = Address::repeat_byte(0xF2);
+    const DEPLOYER: Address = Address::repeat_byte(0xD1);
+    const KILLER: Address = Address::repeat_byte(0xD5);
+    // Empty data: APPROVE(0, 0, 2). Any data: SENDALL to the beneficiary.
+    let mut sweeping_wallet = vec![0x36, 0x15, 0x60, 0x1B, 0x57];
+    sweeping_wallet.extend_from_slice(&sendall_to(BENEFICIARY));
+    sweeping_wallet.extend_from_slice(&[0x5B, 0x60, 0x02, 0x5F, 0x5F, 0xAA]);
+    assert_eq!(sweeping_wallet[0x1B], 0x5B);
+    // DELEGATECALL(GAS, KILLER, 0, 0, 0, 0); POP: the killer sweeps the account
+    // under construction.
+    let mut delegate_to_killer = vec![0x5F, 0x5F, 0x5F, 0x5F, 0x73];
+    delegate_to_killer.extend_from_slice(KILLER.as_bytes());
+    delegate_to_killer.extend_from_slice(&[0x5A, 0xF4, 0x50]);
+    let approver = approve_code(2).to_vec();
+    let variants = [
+        (
+            "SENDER frame",
+            CREATE2_FACTORY,
+            &[][..],
+            &sweeping_wallet,
+            true,
+        ),
+        ("deploy frame", DEPLOYER, &[][..], &sweeping_wallet, false),
+        (
+            "constructor",
+            CREATE2_FACTORY,
+            &delegate_to_killer[..],
+            &approver,
+            false,
+        ),
+    ];
+    for (place, deployer, prelude, runtime, sweeps_in_sender_frame) in variants {
+        let initcode = initcode_after(prelude, runtime);
+        let sender = create2_address(deployer, U256::zero(), &initcode);
+        let mut frames = vec![
+            default_frame(deployer, Bytes::from(initcode)),
+            verify(sender, 2),
+            frame(
+                FrameMode::Verify,
+                1,
+                SPONSOR,
+                Bytes::new(),
+                100_000,
+                1_000_000,
+            ),
+        ];
+        if sweeps_in_sender_frame {
+            frames.push(sender_frame(sender, Bytes::from_static(&[0x01])));
+        }
+        let tx = frame_tx(sender, frames);
+        let mut db = state(&[
+            (sender, Seed::default().balance(U256::from(SWEPT))),
+            (CREATE2_FACTORY, Seed::with_code(create2_factory_code())),
+            (DEPLOYER, Seed::with_code(create_then_call(true, 0, 1))),
+            (KILLER, Seed::with_code(sendall_to(BENEFICIARY))),
+            (SPONSOR, Seed::with_code(approve_code(1))),
+        ]);
+        let report = run(&mut db, &tx).expect("the sponsored transaction is valid");
+        assert_eq!(report.payer_address, Some(SPONSOR));
+        assert_eq!(
+            (nonce(&db, sender), code(&db, sender)),
+            (2, Bytes::from(runtime.clone())),
+            "RBK-001 {place}: SENDALL deleted the sender the transaction deployed"
+        );
+        assert_eq!(
+            (balance(&db, sender), balance(&db, BENEFICIARY)),
+            (U256::zero(), U256::from(SWEPT)),
+            "RBK-001 {place}: the sweep"
+        );
+        let replay = run(&mut db, &tx);
+        assert!(
+            is_nonce_mismatch(&replay),
+            "RBK-001 {place}: a sponsored transaction that sweeps the sender it deploys replayed: {replay:?}"
+        );
+        assert_eq!(nonce(&db, sender), 2);
+    }
+}
+
+#[test]
+fn sendall_runs_in_frames_and_halts_in_static_contexts() {
     const SENDER: Address = Address::repeat_byte(0x5E);
-    // SELFDESTRUCT with an empty stack: only a revert that precedes the stack
-    // read returns the forwarded gas; a stack underflow would consume it.
-    for opcode in [0xF1u8, 0xF2, 0xF4, 0xFA] {
+    const VICTIM: Address = Address::repeat_byte(0xD5);
+    const CALLER_CONTRACT: Address = Address::repeat_byte(0xCC);
+    const VERIFIER: Address = Address::repeat_byte(0x7E);
+    // At the top of a DEFAULT and of a SENDER frame: the frame succeeds, paying
+    // the cold access to its target and to the beneficiary, the balance moves
+    // with one transfer log, and the code and storage stay. The INVALID after
+    // SENDALL never runs.
+    let mut victim = sendall_to(BENEFICIARY);
+    victim.push(0xFE);
+    for (mode, body) in [
+        ("DEFAULT", default_frame(VICTIM, Bytes::new())),
+        ("SENDER", sender_frame(VICTIM, Bytes::new())),
+    ] {
+        let tx = frame_tx(SENDER, vec![verify(SENDER, 3), body]);
+        let mut db = state(&[
+            (SENDER, Seed::with_code(approve_code(3))),
+            (
+                VICTIM,
+                Seed::with_code(victim.clone()).slot(H256::zero(), U256::one()),
+            ),
+            (BENEFICIARY, Seed::funded()),
+        ]);
+        let report = run(&mut db, &tx).expect("valid transaction");
+        assert_eq!(
+            (receipt(&report, 1), frame_logs(&report, 1)),
+            ((1, COLD_ACCOUNT + 3 + SENDALL_BASE + COLD_ACCOUNT, 0), 1),
+            "RBK-008 SENDALL at the top of a {mode} frame"
+        );
+        assert_eq!(
+            (balance(&db, VICTIM), balance(&db, BENEFICIARY)),
+            (U256::zero(), U256::from(RICH) * 2),
+            "RBK-008 {mode}: the sweep"
+        );
+        assert_eq!(
+            (code(&db, VICTIM), slot(&db, VICTIM, H256::zero())),
+            (Bytes::from(victim.clone()), U256::one()),
+            "RBK-008 {mode}: SENDALL changed the code or the storage"
+        );
+    }
+
+    // To itself: nothing moves, no transfer is logged, and the frame halts
+    // successfully.
+    let to_itself = vec![0x30, 0xFF, 0xFE]; // ADDRESS; SENDALL; INVALID
+    let tx = frame_tx(
+        SENDER,
+        vec![verify(SENDER, 3), default_frame(VICTIM, Bytes::new())],
+    );
+    let mut db = state(&[
+        (SENDER, Seed::with_code(approve_code(3))),
+        (VICTIM, Seed::with_code(to_itself.clone())),
+    ]);
+    let report = run(&mut db, &tx).expect("valid transaction");
+    assert_eq!(
+        (receipt(&report, 1), frame_logs(&report, 1)),
+        ((1, COLD_ACCOUNT + 2 + SENDALL_BASE, 0), 0),
+        "RBK-008 SENDALL to itself"
+    );
+    assert_eq!(
+        (balance(&db, VICTIM), code(&db, VICTIM)),
+        (U256::from(RICH), Bytes::from(to_itself)),
+        "RBK-008 SENDALL to itself burned the balance or changed the code"
+    );
+
+    // To a protocol verifier: SENDALL makes no message call, so the verifier
+    // does not run and nothing halts. The sweep pays the cold access to the
+    // verifier and the creation of its account, and the balance arrives. A
+    // later transaction proves a claim with that verifier as before.
+    let (secret, signer) = secp_key(0x58);
+    let tx = frame_tx(
+        SENDER,
+        vec![verify(SENDER, 3), default_frame(VICTIM, Bytes::new())],
+    );
+    let mut db = state(&[
+        (SENDER, Seed::with_code(approve_code(3))),
+        (
+            VICTIM,
+            Seed::with_code(sendall_to(FRAME_TX_SECP256K1_VERIFIER)).balance(U256::from(5)),
+        ),
+        (signer, Seed::with_code(approve_code(3))),
+    ]);
+    let report = run(&mut db, &tx).expect("valid transaction");
+    assert_eq!(
+        receipt(&report, 1),
+        (
+            1,
+            COLD_ACCOUNT + 3 + SENDALL_BASE + COLD_ACCOUNT + ACCOUNT_WRITE,
+            NEW_ACCOUNT_STATE_GAS
+        ),
+        "RBK-008 SENDALL to a protocol verifier"
+    );
+    assert_eq!(balance(&db, FRAME_TX_SECP256K1_VERIFIER), U256::from(5));
+    assert!(bal_lists(&bal(&mut db), FRAME_TX_SECP256K1_VERIFIER));
+    let mut proving = frame_tx(signer, vec![secp_proof(signer), verify(signer, 3)]);
+    sign(
+        &mut proving,
+        &Signers {
+            secp: vec![secret],
+            lean: vec![],
+        },
+    );
+    run(&mut db, &proving).expect("RBK-008 the funded verifier still proves the claim");
+
+    // Under STATICCALL the sweep halts exceptionally and consumes the gas
+    // forwarded to it, and nothing moves; under CALL it succeeds.
+    for (opcode, result, consumed) in [(0xFAu8, 0u64, true), (0xF1, 1, false)] {
         let tx = frame_tx(
             SENDER,
             vec![
@@ -212,50 +503,45 @@ fn selfdestruct_reverts_before_static_stack_and_gas() {
             (SENDER, Seed::with_code(approve_code(3))),
             (
                 CALLER_CONTRACT,
-                Seed::with_code(metered_call(opcode, SELF_DESTRUCTOR)),
+                Seed::with_code(metered_call(opcode, VICTIM)),
             ),
-            (SELF_DESTRUCTOR, Seed::with_code(vec![0xFF])),
+            (VICTIM, Seed::with_code(sendall_to(BENEFICIARY))),
         ]);
         let report = run(&mut db, &tx).expect("valid transaction");
         assert_eq!(receipt(&report, 1).0, 1, "the caller frame succeeds");
-        assert_eq!(slot(&db, CALLER_CONTRACT, H256::zero()), U256::zero());
         let spent = slot(&db, CALLER_CONTRACT, H256::from_low_u64_be(1));
-        assert!(
-            spent < U256::from(50_000),
-            "RBK-001 SELFDESTRUCT under {opcode:#04x} consumed the forwarded gas ({spent})"
-        );
         assert_eq!(
-            slot(&db, CALLER_CONTRACT, H256::from_low_u64_be(2)),
-            U256::zero()
+            (
+                slot(&db, CALLER_CONTRACT, H256::zero()),
+                spent >= U256::from(50_000),
+                balance(&db, VICTIM).is_zero(),
+            ),
+            (U256::from(result), consumed, !consumed),
+            "RBK-008 SENDALL under {opcode:#04x}"
         );
-        assert_eq!(code(&db, SELF_DESTRUCTOR), Bytes::from_static(&[0xFF]));
     }
-    // At the top of a frame, with a beneficiary: the frame fails, keeping the
-    // gas it did not use, and nothing moves, is deleted or is accessed.
-    let mut destructor = vec![0x73];
-    destructor.extend_from_slice(BENEFICIARY.as_bytes());
-    destructor.push(0xFF);
+
+    // A contract verifier runs in the pure context, which is static: the sweep
+    // halts it, so the claim never holds, and nothing moves.
     let tx = frame_tx(
         SENDER,
         vec![
+            proof_frame(VERIFIER, &claim(&[1u8; 32], &[0u8; 32]), &[], 60_000),
             verify(SENDER, 3),
-            default_frame(SELF_DESTRUCTOR, Bytes::new()),
         ],
     );
     let mut db = state(&[
         (SENDER, Seed::with_code(approve_code(3))),
-        (SELF_DESTRUCTOR, Seed::with_code(destructor.clone())),
+        (VERIFIER, Seed::with_code(sendall_to(BENEFICIARY))),
     ]);
-    let report = run(&mut db, &tx).expect("valid transaction");
-    let (status, execution, state_gas) = receipt(&report, 1);
-    assert_eq!(status, 0);
-    assert_eq!(execution, COLD_ACCOUNT + 3, "access and PUSH20 only");
-    assert_eq!(state_gas, 0);
-    assert_eq!(balance(&db, SELF_DESTRUCTOR), U256::from(RICH));
-    assert_eq!(code(&db, SELF_DESTRUCTOR), Bytes::from(destructor));
+    let result = run(&mut db, &tx);
     assert!(
-        !bal_lists(&bal(&mut db), BENEFICIARY),
-        "the beneficiary was accessed"
+        format!("{result:?}").contains("InvalidFrameProof"),
+        "RBK-008 SENDALL ran in a contract verifier's pure context: {result:?}"
+    );
+    assert_eq!(
+        (balance(&db, VERIFIER), balance(&db, BENEFICIARY)),
+        (U256::from(RICH), U256::zero())
     );
 }
 

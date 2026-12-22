@@ -1,0 +1,18 @@
+Invariant: FEE-002
+Test: constraints::fee_fields_of_two_to_the_128_do_not_decode
+Profiles: tco
+Expect: FEE-002
+Mutation: max_priority_fee_per_gas decodes as a 256-bit integer, leaving its bound to the static constraints.
+
+diff --git a/crates/common/types/transaction.rs b/crates/common/types/transaction.rs
+--- a/crates/common/types/transaction.rs
++++ b/crates/common/types/transaction.rs
+@@ -4930,7 +4930,7 @@ impl RLPDecode for FrameTransaction {
+         let fees_decoder = Decoder::new(&fees_encoded)?;
+         let (max_fee, fees_decoder) = decode_frame_fee(fees_decoder, "max_fee")?;
+         let (max_priority_fee_per_gas, fees_decoder) =
+-            decode_frame_fee(fees_decoder, "max_priority_fee_per_gas")?;
++            fees_decoder.decode_field::<U256>("max_priority_fee_per_gas")?;
+         fees_decoder.finish()?;
+         let (blob_versioned_hashes, decoder) = decoder.decode_field("blob_versioned_hashes")?;
+         let tx = FrameTransaction {

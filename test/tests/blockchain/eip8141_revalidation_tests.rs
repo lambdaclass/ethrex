@@ -14,7 +14,8 @@ use std::{collections::BTreeMap, fs::File, io::BufReader, path::PathBuf};
 use bytes::Bytes;
 use ethrex_blockchain::{
     Blockchain, BlockchainOptions,
-    error::MempoolError,
+    error::{InvalidForkChoice, MempoolError},
+    fork_choice::apply_fork_choice,
     mempool::StorageDependency,
     payload::{BuildPayloadArgs, create_payload},
 };
@@ -418,7 +419,7 @@ fn paying(chain_id: u64, sender: Address, base_fee: u64, tip: u64, tip_cap: u64)
 
 /// EIP-8141 §Replacement and Eviction: under pressure the pool evicts the frame
 /// transaction whose budget pays the lowest tip per gas at the base fee of the
-/// head it last revalidated against, not the lowest tip it declares.
+/// current head, not the lowest tip it declares.
 #[tokio::test]
 async fn eviction_ranks_frame_transactions_by_the_tip_paid_at_the_heads_base_fee() {
     let (store, chain_id) = setup_store().await;
@@ -439,7 +440,15 @@ async fn eviction_ranks_frame_transactions_by_the_tip_paid_at_the_heads_base_fee
         Bytes::new(),
     )
     .await;
-    pool.revalidate_frame_txs_after_block(&block).unwrap();
+    apply_fork_choice(
+        &store,
+        block.header.hash(),
+        H256::zero(),
+        H256::zero(),
+        None,
+    )
+    .await
+    .expect("the head moves to the block");
     let base_fee = block.header.base_fee_per_gas.expect("a base fee");
     assert!(base_fee >= GWEI / 2);
 
@@ -461,6 +470,129 @@ async fn eviction_ranks_frame_transactions_by_the_tip_paid_at_the_heads_base_fee
         "the frame transaction paying the lowest tip at the head's base fee stayed"
     );
     assert!(pending(&pool, one_gwei));
+}
+
+/// The tip per gas `tx`'s budget pays at base fee `base_fee` and no blob base fee.
+fn tip_at(tx: &Transaction, base_fee: u64) -> U256 {
+    let Transaction::FrameTransaction(tx) = tx else {
+        unreachable!("a frame transaction")
+    };
+    let budget = tx
+        .fee_budget(U256::from(base_fee), U256::zero())
+        .expect("the base fee is covered");
+    budget.gas_price - U256::from(base_fee)
+}
+
+/// EIP-8141 §Replacement and Eviction: pool pressure that arises before any
+/// revalidation has run, right after the node starts, ranks frame transactions at the
+/// base fee of the head, never at fees no head was noted for.
+#[tokio::test]
+async fn eviction_before_any_revalidation_ranks_at_the_heads_base_fee() {
+    let (store, chain_id) = setup_store().await;
+    let pool = Blockchain::new(
+        store.clone(),
+        BlockchainOptions {
+            max_mempool_size: 2,
+            ..Default::default()
+        },
+    );
+    let base_fee = store
+        .get_block_header(0)
+        .unwrap()
+        .unwrap()
+        .base_fee_per_gas
+        .expect("a base fee");
+    let one_gwei = paying(chain_id, PLAIN_WALLET, base_fee, GWEI, GWEI);
+    let capped = paying(chain_id, SLOT_WALLET, base_fee, GWEI / 2, 10 * GWEI);
+    // At the head's base fee the capped one pays less; at a base fee of zero, more.
+    assert!(tip_at(&capped, base_fee) < tip_at(&one_gwei, base_fee));
+    assert!(tip_at(&capped, 0) > tip_at(&one_gwei, 0));
+
+    let one_gwei = pool
+        .add_transaction_to_pool(one_gwei)
+        .await
+        .expect("a tip of one gwei");
+    let capped = pool
+        .add_transaction_to_pool(capped)
+        .await
+        .expect("a tip of half a gwei");
+    pool.add_transaction_to_pool(plain(chain_id, DRAINING_WALLET))
+        .await
+        .expect("a third transaction, past the pool's size");
+    assert!(
+        !pending(&pool, capped),
+        "the frame transaction paying the lowest tip at the head's base fee stayed"
+    );
+    assert!(pending(&pool, one_gwei));
+}
+
+/// EIP-8141 §Replacement and Eviction: pool pressure that arises once a new head is
+/// published, before its revalidation, ranks frame transactions at the new head's base
+/// fee, not at the base fee of the head the pool last revalidated against.
+#[tokio::test]
+async fn eviction_after_a_new_head_ranks_at_its_base_fee_before_its_revalidation() {
+    let (store, chain_id) = setup_store().await;
+    let pool = Blockchain::new(
+        store.clone(),
+        BlockchainOptions {
+            max_mempool_size: 2,
+            ..Default::default()
+        },
+    );
+    let genesis = store.get_block_header(0).unwrap().unwrap();
+    let old_base_fee = genesis.base_fee_per_gas.expect("a base fee");
+    // A tip capped at three tenths of a gwei, which its budget pays at either head, and
+    // a budget paying a fifth of a gwei over the old head's base fee, and more at the
+    // new head's lower one.
+    let capped = paying(chain_id, PLAIN_WALLET, old_base_fee, GWEI, 3 * GWEI / 10);
+    let budgeted = paying(chain_id, SLOT_WALLET, old_base_fee, GWEI / 5, 10 * GWEI);
+    let capped = pool
+        .add_transaction_to_pool(capped.clone())
+        .await
+        .map(|hash| (hash, capped))
+        .expect("a tip capped at three tenths of a gwei");
+    let budgeted = pool
+        .add_transaction_to_pool(budgeted.clone())
+        .await
+        .map(|hash| (hash, budgeted))
+        .expect("a fifth of a gwei over the base fee");
+    let genesis_block = Block::new(
+        genesis.clone(),
+        store.get_block_body(0).await.unwrap().unwrap(),
+    );
+    pool.revalidate_frame_txs_after_block(&genesis_block)
+        .unwrap();
+
+    let block = block_calling(
+        &store,
+        &genesis,
+        chain_id,
+        0,
+        Address::repeat_byte(0xEE),
+        Bytes::new(),
+    )
+    .await;
+    let new_base_fee = block.header.base_fee_per_gas.expect("a base fee");
+    assert!(tip_at(&budgeted.1, old_base_fee) < tip_at(&capped.1, old_base_fee));
+    assert!(tip_at(&budgeted.1, new_base_fee) > tip_at(&capped.1, new_base_fee));
+    apply_fork_choice(
+        &store,
+        block.header.hash(),
+        H256::zero(),
+        H256::zero(),
+        None,
+    )
+    .await
+    .expect("the head moves to the block");
+
+    pool.add_transaction_to_pool(plain(chain_id, DRAINING_WALLET))
+        .await
+        .expect("a third transaction, past the pool's size");
+    assert!(
+        !pending(&pool, capped.0),
+        "the frame transaction paying the lowest tip at the new head's base fee stayed"
+    );
+    assert!(pending(&pool, budgeted.0));
 }
 
 #[tokio::test]
@@ -571,6 +703,239 @@ async fn a_frame_transaction_enters_the_pool_only_at_the_head_it_was_validated_a
     pool.add_transaction_to_pool_sync(replacement)
         .expect("the replacement at a head that stands still");
     assert!(!pending(&pool, hash) && pending(&pool, replacement_hash));
+}
+
+/// EIP-8141 §Validation Prefix: admission reads the sender's nonce and balance at
+/// the block it validates the transaction against, by that block's hash, never at
+/// whichever block is canonical at its number when the account is read. Against a
+/// block that is not canonical at its number, the sender's state in that block
+/// decides.
+#[tokio::test]
+async fn admission_reads_the_sender_at_the_block_it_validates_against() {
+    let (store, chain_id) = setup_store().await;
+    let pool = Blockchain::new(store.clone(), BlockchainOptions::default());
+    let genesis = store.get_block_header(0).unwrap().unwrap();
+    // Imported, not made canonical: it empties the sender's balance, its nonce unchanged.
+    let block = block_calling(
+        &store,
+        &genesis,
+        chain_id,
+        0,
+        DRAINING_WALLET,
+        Bytes::from_static(&[0x01]),
+    )
+    .await;
+    assert_ne!(
+        store
+            .get_canonical_block_hash_sync(block.header.number)
+            .unwrap(),
+        Some(block.header.hash()),
+        "the block is canonical at its number"
+    );
+
+    let result = pool.validate_transaction_against_header_for_testing(
+        &plain(chain_id, DRAINING_WALLET),
+        DRAINING_WALLET,
+        block.header,
+    );
+    assert!(
+        matches!(result, Err(MempoolError::NotEnoughBalance)),
+        "the sender was read elsewhere than at the block validated against: {result:?}"
+    );
+}
+
+/// A frame transaction validated against a head that stops being the canonical head
+/// before it is inserted is validated again against the new one, even when nothing
+/// advanced the FCU maintenance generation meanwhile.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_frame_transaction_is_validated_again_when_the_canonical_head_moves() {
+    let (store, chain_id) = setup_store().await;
+    let pool = Blockchain::new(store.clone(), BlockchainOptions::default());
+    let genesis = store.get_block_header(0).unwrap().unwrap();
+    let block = block_calling(
+        &store,
+        &genesis,
+        chain_id,
+        0,
+        Address::repeat_byte(0xEE),
+        Bytes::new(),
+    )
+    .await;
+    assert_eq!(
+        store.get_latest_block_number().unwrap(),
+        0,
+        "the block is already the head"
+    );
+
+    let validations = std::cell::Cell::new(0);
+    let hash = pool
+        .add_transaction_to_pool_moving_the_head_for_testing(plain(chain_id, PLAIN_WALLET), &|| {
+            validations.set(validations.get() + 1);
+            if validations.get() == 1 {
+                tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(apply_fork_choice(
+                        &store,
+                        block.header.hash(),
+                        H256::zero(),
+                        H256::zero(),
+                        None,
+                    ))
+                })
+                .expect("the head moves to the block");
+            }
+        })
+        .expect("validated again against the new head");
+    assert_eq!(
+        validations.get(),
+        2,
+        "not validated again after the canonical head moved"
+    );
+    assert!(pending(&pool, hash));
+}
+
+/// Starts, on a thread of its own, a fork choice to `new_head`, and returns once the
+/// fork choice waits to publish it, on the hold the caller keeps on the latest head,
+/// with the receiver of its outcome.
+fn fork_choice_waiting_on_the_hold(
+    store: &Store,
+    runtime: &tokio::runtime::Handle,
+    new_head: H256,
+) -> std::sync::mpsc::Receiver<Result<BlockHeader, InvalidForkChoice>> {
+    use std::time::{Duration, Instant};
+    let (fork_choice_store, runtime) = (store.clone(), runtime.clone());
+    let (done, outcome) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let result = runtime.block_on(apply_fork_choice(
+            &fork_choice_store,
+            new_head,
+            H256::zero(),
+            H256::zero(),
+            None,
+        ));
+        done.send(result)
+            .expect("the test waits for the fork choice");
+    });
+    // The fork choice commits the block, then waits on the hold to publish it.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while store.head_publications_waiting() == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the fork choice never waited to publish its head"
+        );
+        std::thread::yield_now();
+    }
+    outcome
+}
+
+/// The outcome of the fork choice `outcome` receives, which must finish once the hold on
+/// the latest head is released.
+fn published(outcome: std::sync::mpsc::Receiver<Result<BlockHeader, InvalidForkChoice>>) {
+    outcome
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .expect("the fork choice publishes once the hold is released")
+        .expect("the head moves to the block");
+}
+
+/// No new head is published between the last check of the head a frame transaction
+/// was validated against and its insertion: a fork choice publishing a head meanwhile
+/// waits until the transaction is pooled, so it never enters the pool, displacing what
+/// it replaces, once a head it was not validated against is current.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_head_is_published_between_the_head_check_and_the_insertion() {
+    let (store, chain_id) = setup_store().await;
+    let pool = Blockchain::new(store.clone(), BlockchainOptions::default());
+    let genesis = store.get_block_header(0).unwrap().unwrap();
+    let block = block_calling(
+        &store,
+        &genesis,
+        chain_id,
+        0,
+        Address::repeat_byte(0xEE),
+        Bytes::new(),
+    )
+    .await;
+    assert_eq!(
+        store.get_latest_block_number().unwrap(),
+        0,
+        "the block is already the head"
+    );
+
+    let runtime = tokio::runtime::Handle::current();
+    let fork_choice = std::cell::RefCell::new(None);
+    let head_at_insertion = std::cell::Cell::new(None);
+    let hash = pool
+        .add_transaction_to_pool_before_insertion_for_testing(
+            plain(chain_id, PLAIN_WALLET),
+            &|| {
+                fork_choice.replace(Some(fork_choice_waiting_on_the_hold(
+                    &store,
+                    &runtime,
+                    block.header.hash(),
+                )));
+                head_at_insertion.set(Some(store.get_latest_block_header().hash()));
+            },
+        )
+        .expect("pooled at the head it was validated against");
+    assert_eq!(
+        head_at_insertion.get(),
+        Some(genesis.hash()),
+        "a new head was published between the head check and the insertion"
+    );
+    published(fork_choice.take().expect("the fork choice started"));
+    assert_eq!(store.get_latest_block_header().hash(), block.header.hash());
+    assert_eq!(store.head_publications_waiting(), 0);
+    assert!(pending(&pool, hash));
+}
+
+/// A transaction of any type, not only a frame one, notes for eviction the fees of the
+/// head it holds from the read of those fees through its insertion: a fork choice
+/// publishing another head in between waits until the transaction is pooled, so the
+/// pool never notes the fees of a head no longer current after the new head's, and the
+/// next insertion notes the new head's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_regular_insertion_notes_the_fees_of_the_head_it_holds() {
+    let (store, chain_id) = setup_store().await;
+    let pool = Blockchain::new(store.clone(), BlockchainOptions::default());
+    let genesis = store.get_block_header(0).unwrap().unwrap();
+    let block = block_calling(
+        &store,
+        &genesis,
+        chain_id,
+        0,
+        Address::repeat_byte(0xEE),
+        Bytes::new(),
+    )
+    .await;
+    let base_fee = |header: &BlockHeader| U256::from(header.base_fee_per_gas.unwrap());
+    assert_ne!(base_fee(&genesis), base_fee(&block.header));
+
+    let runtime = tokio::runtime::Handle::current();
+    let fork_choice = std::cell::RefCell::new(None);
+    let head_at_insertion = std::cell::Cell::new(None);
+    let transfer = admin_call(chain_id, 0, Address::repeat_byte(0xDD), Bytes::new()).await;
+    pool.add_transaction_to_pool_before_insertion_for_testing(transfer, &|| {
+        fork_choice.replace(Some(fork_choice_waiting_on_the_hold(
+            &store,
+            &runtime,
+            block.header.hash(),
+        )));
+        head_at_insertion.set(Some(store.get_latest_block_header().hash()));
+    })
+    .expect("pooled at the head whose fees it read");
+    assert_eq!(head_at_insertion.get(), Some(genesis.hash()));
+    assert_eq!(pool.mempool.head_base_fees().unwrap().0, base_fee(&genesis));
+
+    published(fork_choice.take().expect("the fork choice started"));
+    assert_eq!(store.get_latest_block_header().hash(), block.header.hash());
+    pool.add_transaction_to_pool(
+        admin_call(chain_id, 1, Address::repeat_byte(0xDD), Bytes::new()).await,
+    )
+    .await
+    .expect("the admin's next nonce");
+    assert_eq!(
+        pool.mempool.head_base_fees().unwrap().0,
+        base_fee(&block.header)
+    );
 }
 
 #[tokio::test]

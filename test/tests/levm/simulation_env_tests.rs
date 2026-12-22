@@ -17,7 +17,8 @@
 use bytes::Bytes;
 use ethrex_blockchain::vm::StoreVmDatabase;
 use ethrex_common::types::{
-    AccessListEntry, Account, BlockHeader, ChainConfig, Code, GenericTransaction, TxKind,
+    AccessListEntry, Account, BlockHeader, ChainConfig, Code, EIP1559Transaction,
+    GenericTransaction, Transaction, TxKind,
 };
 use ethrex_common::{Address, H256, U256, constants::EMPTY_TRIE_HASH};
 use ethrex_crypto::NativeCrypto;
@@ -465,6 +466,74 @@ fn simulation_runs_a_blob_call_with_hashes_and_a_cap() {
         simulated_blob_base_fee(Some(U256::one()), vec![H256(versioned_hash)]),
         U256::one()
     );
+}
+
+/// In a block whose blob base fee does not fit in 256 bits, a simulated call that reads it
+/// fails as an executed transaction does, unless the simulation zeroes the fee: `eth_call`
+/// for a blob call with a zero cap, and `eth_simulateV1` without `validation`.
+#[test]
+fn simulation_fails_a_read_of_a_blob_base_fee_past_256_bits_unless_it_zeroes_the_fee() {
+    let (_, header) = amsterdam_db_and_header(Some(0));
+    let header = BlockHeader {
+        excess_blob_gas: Some(u64::MAX),
+        ..header
+    };
+    let zero = U256::zero().to_big_endian();
+
+    let eth_call = |blob_versioned_hashes: Vec<H256>| {
+        let (mut db, _) = amsterdam_db_and_header(Some(0));
+        let tx = GenericTransaction {
+            from: SENDER,
+            to: TxKind::Call(BLOBBASEFEE_READER),
+            max_fee_per_blob_gas: (!blob_versioned_hashes.is_empty()).then(U256::zero),
+            blob_versioned_hashes,
+            ..Default::default()
+        };
+        LEVM::simulate_tx_from_generic(
+            &tx,
+            &header,
+            &mut db,
+            VMType::L1,
+            &NativeCrypto,
+            None,
+            ExecutionGasCap::Enforced,
+        )
+    };
+    let error = eth_call(vec![]).expect_err("the fee has no word to push");
+    assert!(
+        error.to_string().contains("does not fit in 256 bits"),
+        "{error}"
+    );
+    let mut versioned_hash = [0u8; 32];
+    versioned_hash[0] = 0x01;
+    match eth_call(vec![H256(versioned_hash)]).unwrap() {
+        ExecutionResult::Success { output, .. } => assert_eq!(output.as_ref(), zero),
+        other => panic!("expected the call to succeed, got {other:?}"),
+    }
+
+    let simulate_v1 = |validate: bool| {
+        let (mut db, _) = amsterdam_db_and_header(Some(0));
+        let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+            max_fee_per_gas: 7,
+            gas_limit: 1_000_000,
+            to: TxKind::Call(BLOBBASEFEE_READER),
+            ..Default::default()
+        });
+        LEVM::execute_tx_for_simulation(
+            &tx,
+            SENDER,
+            &header,
+            &mut db,
+            VMType::L1,
+            &NativeCrypto,
+            validate,
+            false,
+        )
+    };
+    let report = simulate_v1(false).unwrap();
+    assert!(report.is_success(), "{:?}", report.result);
+    assert_eq!(report.output.as_ref(), zero);
+    simulate_v1(true).expect_err("the fee has no word to push");
 }
 
 /// Asserts that simulating `tx` on a block built from `chain_config` fails with `want`.

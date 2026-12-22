@@ -1079,14 +1079,11 @@ pub struct OpSelfDestructHandler;
 impl OpcodeHandler for OpSelfDestructHandler {
     #[inline(always)]
     fn eval(vm: &mut VM<'_>) -> Result<OpcodeResult, VMError> {
-        // EIP-8141: in a frame transaction, at any call depth, SELFDESTRUCT reverts
-        // the current call frame with empty return data before it reads the stack,
-        // checks the static context or charges gas. Nothing is accessed,
-        // transferred, deleted or logged, and the caller keeps the unused gas.
-        if vm.frame_tx_context.is_some() {
-            vm.current_call_frame.output = ReturnData::default();
-            return Err(VMError::RevertOpcode);
-        }
+        // From Hegota this is EIP-4758's SENDALL: the whole balance moves to the
+        // beneficiary and the frame halts, and no account is deleted, not even one
+        // created earlier in the same transaction. It runs as in any other
+        // transaction in a frame transaction, whose state gas pool pays a new
+        // beneficiary and refills nothing on the sweep.
         if vm.current_call_frame.is_static {
             return Err(ExceptionalHalt::OpcodeNotAllowedInStaticContext.into());
         }
@@ -1183,8 +1180,10 @@ impl OpcodeHandler for OpSelfDestructHandler {
                 vm.transfer(to, beneficiary, balance)?;
             }
 
-            // Selfdestruct is executed in the same transaction as the contract was created
-            if vm.substate.is_account_created(&to) {
+            // Selfdestruct is executed in the same transaction as the contract was created.
+            // [EIP-4758] (Hegota+): SENDALL marks nothing for deletion, so the account
+            // keeps its nonce, code and storage.
+            if vm.env.config.fork < Fork::Hegota && vm.substate.is_account_created(&to) {
                 // [EIP-8246] (Amsterdam+): balance is NOT burned; nonce/code/storage are cleared
                 // at finalization while balance is preserved. Pre-Amsterdam (EIP-6780): Ether is
                 // burned when to == beneficiary.

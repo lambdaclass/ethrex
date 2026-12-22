@@ -1997,6 +1997,11 @@ extern "rust-preserve-none" fn op_blobbasefee(
     if sp_bytes > -STACK_BYTES {
         let new_sp = sp_bytes - WORD_BYTES;
         unsafe {
+            // The canonical handler fails the transaction for a fee that does not fit in 256
+            // bits.
+            if *addr_of!((*vm).env.base_blob_fee_overflow) {
+                bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
+            }
             (*slot_ptr(stack_end, new_sp).cast::<core::mem::MaybeUninit<AlignedWord>>())
                 .write(AlignedWord(*addr_of!((*vm).env.base_blob_fee_per_gas)));
             dispatch_next!(vm, code_ptr, ip, gas_rem - 2, new_sp, stack_end, table)

@@ -122,7 +122,7 @@ fn hegota_tco_slow_ops_match_canonical() {
         H256::from(FRAME_TX_SECP256K1_VERIFIER).as_bytes(),
     )));
     probe.extend_from_slice(&[0xB4, 0x60, 0x03, 0x55]);
-    // A CALL into SELFDESTRUCT, then EXTENSION, which halts the frame.
+    // A CALL into SENDALL, then EXTENSION, which halts the frame.
     probe.extend_from_slice(&call_code(0xF1, DESTRUCTOR));
     probe.push(0x00);
     let mut destructor = vec![0x73];
@@ -165,7 +165,7 @@ fn hegota_tco_slow_ops_match_canonical() {
     let statuses: Vec<u8> = outcome.receipts.iter().map(|r| r.0).collect();
     assert_eq!(
         statuses,
-        vec![1, 1, 1, 1, 0, 0],
+        vec![1, 1, 1, 1, 1, 0],
         "DSP-001 Hegota instruction semantics under the {} dispatcher",
         dispatcher()
     );
@@ -292,23 +292,19 @@ enum Body {
     Reverts,
     /// Writes slot 2, then halts exceptionally.
     Halts,
-    /// Self-destructs, which reverts in a frame transaction.
-    SelfDestructs,
+    /// Sweeps its balance to the beneficiary with SENDALL, which halts the frame
+    /// successfully.
+    Sweeps,
 }
 
-const BODIES: [Body; 4] = [
-    Body::Writes,
-    Body::Reverts,
-    Body::Halts,
-    Body::SelfDestructs,
-];
+const BODIES: [Body; 4] = [Body::Writes, Body::Reverts, Body::Halts, Body::Sweeps];
 
 fn body_address(body: Body) -> Address {
     match body {
         Body::Writes => Address::repeat_byte(0xA1),
         Body::Reverts => Address::repeat_byte(0xA2),
         Body::Halts => Address::repeat_byte(0xA3),
-        Body::SelfDestructs => Address::repeat_byte(0xA4),
+        Body::Sweeps => Address::repeat_byte(0xA4),
     }
 }
 
@@ -317,7 +313,7 @@ fn body_code(body: Body) -> Vec<u8> {
         Body::Writes => vec![0x60, 0x01, 0x5F, 0x55, 0x5F, 0x5F, 0xA0, 0x00],
         Body::Reverts => vec![0x60, 0x01, 0x60, 0x01, 0x55, 0x5F, 0x5F, 0xFD],
         Body::Halts => vec![0x60, 0x01, 0x60, 0x02, 0x55, 0xFE],
-        Body::SelfDestructs => {
+        Body::Sweeps => {
             let mut code = vec![0x73];
             code.extend_from_slice(BENEFICIARY.as_bytes());
             code.push(0xFF);
@@ -452,20 +448,19 @@ fn check_sequence(sequence: &[Step], late_payment: bool, sponsor_pays: bool) -> 
         6,
         "SM-001 the sender's nonce moved by one"
     );
-    assert_eq!(
-        account(BENEFICIARY).1,
-        U256::zero(),
-        "SM-001 a self-destruct paid out"
-    );
 
-    // Receipts, against a model of the writer's slot 0: a Writes frame succeeds
-    // and is charged a slot's state gas when it finds the slot still zero; every
-    // other body fails and skips the rest of its batch. A batch with a failing
-    // body keeps its frames' status but loses their effects, state gas and logs
-    // included, and leaves the slot as it found it.
+    // Receipts, against a model of the writer's slot 0 and of the sweeper's
+    // balance: a Writes frame succeeds and is charged a slot's state gas when it
+    // finds the slot still zero; a Sweeps frame succeeds and, when it finds its
+    // balance still there, moves it to the beneficiary, which it creates, with
+    // one transfer log; a Reverts or a Halts frame fails and skips the rest of its
+    // batch. A batch with a failing body keeps its frames' status but loses their
+    // effects, state gas and logs included, and leaves the slot and the balance
+    // as it found them.
     let first_body = outcome.receipts.len() - sequence.len() - usize::from(late_payment);
     let receipts = &outcome.receipts[first_body..first_body + sequence.len()];
     let mut slot_set = false;
+    let mut swept = false;
     let mut expected_writes = 0usize;
     let mut index = 0;
     while index < sequence.len() {
@@ -474,8 +469,11 @@ fn check_sequence(sequence: &[Step], late_payment: bool, sponsor_pays: bool) -> 
             end += 1;
         }
         let batch = index..=end;
-        let failed = batch.clone().any(|i| sequence[i].body != Body::Writes);
+        let failed = batch
+            .clone()
+            .any(|i| matches!(sequence[i].body, Body::Reverts | Body::Halts));
         let mut slot_set_in_batch = slot_set;
+        let mut swept_in_batch = swept;
         let mut skipping = false;
         for i in batch {
             let receipt = receipts[i];
@@ -502,7 +500,22 @@ fn check_sequence(sequence: &[Step], late_payment: bool, sponsor_pays: bool) -> 
                         );
                     }
                 }
-                Body::Reverts | Body::SelfDestructs => {
+                Body::Sweeps => {
+                    let moves = !swept_in_batch;
+                    swept_in_batch = true;
+                    let (state_gas, logs) = if moves && !failed {
+                        (NEW_ACCOUNT_STATE_GAS, 1)
+                    } else {
+                        (0, 0)
+                    };
+                    assert_eq!(
+                        (receipt.0, receipt.2, receipt.3),
+                        (1, state_gas, logs),
+                        "SM-001 a sweep's status, state gas or log"
+                    );
+                    assert!(receipt.1 < 100_000, "SM-001 a sweep consumed its frame");
+                }
+                Body::Reverts => {
                     assert_eq!(
                         (receipt.0, receipt.2, receipt.3),
                         (0, 0, 0),
@@ -519,6 +532,7 @@ fn check_sequence(sequence: &[Step], late_payment: bool, sponsor_pays: bool) -> 
         }
         if !failed {
             slot_set = slot_set_in_batch;
+            swept = swept_in_batch;
         }
         index = end + 1;
     }
@@ -528,7 +542,23 @@ fn check_sequence(sequence: &[Step], late_payment: bool, sponsor_pays: bool) -> 
         U256::from(u8::from(expected_writes > 0)),
         "SM-001 the surviving writes"
     );
-    assert_eq!(outcome.logs, expected_writes, "SM-001 the surviving logs");
+    assert_eq!(
+        (
+            account(BENEFICIARY).1,
+            account(body_address(Body::Sweeps)).1
+        ),
+        if swept {
+            (U256::from(RICH), U256::zero())
+        } else {
+            (U256::zero(), U256::from(RICH))
+        },
+        "SM-001 the surviving sweep"
+    );
+    assert_eq!(
+        outcome.logs,
+        expected_writes + usize::from(swept),
+        "SM-001 the surviving logs"
+    );
     for body in [Body::Reverts, Body::Halts] {
         assert!(
             account(body_address(body)).4.iter().all(U256::is_zero),

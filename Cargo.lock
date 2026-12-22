@@ -3783,6 +3783,7 @@ version = "33.0.0"
 dependencies = [
  "arc-swap",
  "bytes",
+ "c-kzg",
  "crossbeam",
  "ethrex-common",
  "ethrex-crypto",

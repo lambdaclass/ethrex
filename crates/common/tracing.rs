@@ -35,6 +35,7 @@
 //! - RPC consumer expects structLogger → use [`StructLoggerStep`]/[`StructLoggerResult`].
 //! - EIP-3155-conformant CLI consumer (goevmlab, fuzzers) → use [`Eip3155Step`].
 
+use crate::types::Fork;
 use bytes::Bytes;
 use ethereum_types::H256;
 use ethereum_types::{Address, U256};
@@ -256,6 +257,8 @@ pub struct MemoryChunk(pub [u8; 32]);
 /// EIP-3155 wrapper newtype for the result.
 #[derive(Debug)]
 pub struct OpcodeTraceResult {
+    /// The fork the transaction ran at, which names its opcodes (see [`opcode_name_at`]).
+    pub fork: Fork,
     pub gas_used: u64,
     /// True iff the transaction completed without error.
     pub pass: bool,
@@ -276,7 +279,8 @@ pub struct OpcodeTraceResult {
 /// validity is enforced at *dispatch* via the VM's per-fork opcode table:
 /// e.g. byte `0x5F` (PUSH0) halts pre-Shanghai with `InvalidOpcode` before
 /// the tracer ever emits a step for it, so the name lookup never fires for
-/// invalid-for-this-fork bytes in practice.
+/// invalid-for-this-fork bytes in practice. The one byte whose name depends on
+/// the fork is `0xFF`, which [`opcode_name_at`] names for a trace.
 pub fn opcode_name(byte: u8) -> Option<&'static str> {
     match byte {
         0x00 => Some("STOP"),
@@ -475,10 +479,19 @@ fn serialize_storage_map<S: serde::Serializer>(
     m.end()
 }
 
-/// Mnemonic string for an opcode byte, falling back to `"opcode 0xNN not defined"`
-/// for bytes outside the assigned table.
-fn opcode_name_or_fallback(byte: u8) -> String {
+/// [`opcode_name`] at `fork`: `0xFF` is SELFDESTRUCT before Hegota and EIP-4758's
+/// SENDALL from Hegota on, which replaces it; every other byte has one name at every fork.
+pub fn opcode_name_at(byte: u8, fork: Fork) -> Option<&'static str> {
+    if byte == 0xFF && fork >= Fork::Hegota {
+        return Some("SENDALL");
+    }
     opcode_name(byte)
+}
+
+/// Mnemonic string for an opcode byte at `fork`, falling back to
+/// `"opcode 0xNN not defined"` for bytes outside the assigned table.
+fn opcode_name_or_fallback(byte: u8, fork: Fork) -> String {
+    opcode_name_at(byte, fork)
         .map(str::to_owned)
         .unwrap_or_else(|| format!("opcode 0x{byte:02x} not defined"))
 }
@@ -535,6 +548,8 @@ pub struct StructLoggerEmit {
 pub struct StructLoggerStep<'a> {
     pub step: &'a OpcodeStep,
     pub emit: StructLoggerEmit,
+    /// The fork the step ran at, which names its opcode.
+    pub fork: Fork,
 }
 
 impl serde::Serialize for StructLoggerStep<'_> {
@@ -542,6 +557,7 @@ impl serde::Serialize for StructLoggerStep<'_> {
         use serde::ser::SerializeMap;
         let step = self.step;
         let emit = self.emit;
+        let fork = self.fork;
 
         // pc, op, gas, gasCost, depth, stack are always emitted (6 base fields).
         let mut field_count = 6;
@@ -568,7 +584,7 @@ impl serde::Serialize for StructLoggerStep<'_> {
 
         map.serialize_entry("pc", &step.pc)?;
         // op: string mnemonic, matching geth's wire output (NOT EIP-3155's numeric form).
-        map.serialize_entry("op", &opcode_name_or_fallback(step.op))?;
+        map.serialize_entry("op", &opcode_name_or_fallback(step.op, fork))?;
         // gas/gasCost/refund: decimal JSON numbers, matching geth's wire output.
         map.serialize_entry("gas", &step.gas)?;
         map.serialize_entry("gasCost", &step.gas_cost)?;
@@ -650,6 +666,7 @@ impl serde::Serialize for StructLoggerResult<'_> {
         struct Steps<'a> {
             steps: &'a [OpcodeStep],
             emit: StructLoggerEmit,
+            fork: Fork,
         }
         impl serde::Serialize for Steps<'_> {
             fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -658,6 +675,7 @@ impl serde::Serialize for StructLoggerResult<'_> {
                     seq.serialize_element(&StructLoggerStep {
                         step: s,
                         emit: self.emit,
+                        fork: self.fork,
                     })?;
                 }
                 seq.end()
@@ -674,6 +692,7 @@ impl serde::Serialize for StructLoggerResult<'_> {
             &Steps {
                 steps: &r.steps,
                 emit,
+                fork: r.fork,
             },
         )?;
         map.end()
@@ -695,14 +714,15 @@ impl serde::Serialize for StructLoggerResult<'_> {
 // EIP-3155-conformant tooling (goevmlab, fuzzers). NOT used by `debug_traceTransaction`,
 // where existing tooling expects the structLogger shape above.
 
-/// Wraps an [`OpcodeStep`] to serialize in strict EIP-3155 shape. See module-level
-/// docs and the comment above this type for the field-shape choices.
-pub struct Eip3155Step<'a>(pub &'a OpcodeStep);
+/// Wraps an [`OpcodeStep`], run at the given fork, which names its opcode, to serialize
+/// in strict EIP-3155 shape. See module-level docs and the comment above this type for
+/// the field-shape choices.
+pub struct Eip3155Step<'a>(pub &'a OpcodeStep, pub Fork);
 
 impl serde::Serialize for Eip3155Step<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap;
-        let step = self.0;
+        let Self(step, fork) = *self;
 
         let mut field_count = 10; // required 9 + always-emitted opName
         if step.error.is_some() {
@@ -748,7 +768,7 @@ impl serde::Serialize for Eip3155Step<'_> {
 
         // Optional fields in spec order: opName, error, memory, storage.
         // opName always emitted (covers both known and unknown opcode bytes).
-        map.serialize_entry("opName", &opcode_name_or_fallback(step.op))?;
+        map.serialize_entry("opName", &opcode_name_or_fallback(step.op, fork))?;
 
         if let Some(err) = &step.error {
             map.serialize_entry("error", err)?;
@@ -807,8 +827,12 @@ mod opcode_step_wire_tests {
         let key = format!("0x{}", "0".repeat(63) + "1");
         let value = format!("0x{}", "0".repeat(63) + "a");
         let emit = StructLoggerEmit::default();
-        let struct_logger =
-            serde_json::to_string(&StructLoggerStep { step: &first, emit }).unwrap();
+        let struct_logger = serde_json::to_string(&StructLoggerStep {
+            step: &first,
+            emit,
+            fork: Fork::Prague,
+        })
+        .unwrap();
         assert_eq!(
             struct_logger,
             format!(
@@ -819,26 +843,69 @@ mod opcode_step_wire_tests {
             struct_logger,
             serde_json::to_string(&StructLoggerStep {
                 step: &second,
-                emit
+                emit,
+                fork: Fork::Prague,
             })
             .unwrap()
         );
-        let eip3155 = serde_json::to_string(&Eip3155Step(&first)).unwrap();
+        let eip3155 = serde_json::to_string(&Eip3155Step(&first, Fork::Prague)).unwrap();
         assert!(
             eip3155.contains(&format!(r#""storage":{{"{key}":"{value}"}}"#)),
             "{eip3155}"
         );
         assert_eq!(
             eip3155,
-            serde_json::to_string(&Eip3155Step(&second)).unwrap()
+            serde_json::to_string(&Eip3155Step(&second, Fork::Prague)).unwrap()
         );
         assert!(
             !serde_json::to_string(&StructLoggerStep {
                 step: &step(0x60, None),
-                emit
+                emit,
+                fork: Fork::Prague,
             })
             .unwrap()
             .contains("storage")
         );
+    }
+
+    /// `0xFF` is SELFDESTRUCT in a trace of a fork before Hegota and EIP-4758's SENDALL in
+    /// one from Hegota on, in the structLogger `op` and the EIP-3155 `opName` alike; the
+    /// raw EIP-3155 `op` stays the byte.
+    #[test]
+    fn opcode_0xff_is_named_for_the_fork_of_the_trace() {
+        let sweep = step(0xFF, None);
+        for (fork, name) in [
+            (Fork::Prague, "SELFDESTRUCT"),
+            (Fork::Amsterdam, "SELFDESTRUCT"),
+            (Fork::Hegota, "SENDALL"),
+        ] {
+            let struct_logger: serde_json::Value = serde_json::to_value(StructLoggerStep {
+                step: &sweep,
+                emit: StructLoggerEmit::default(),
+                fork,
+            })
+            .unwrap();
+            assert_eq!(struct_logger["op"], name, "{fork:?}");
+            let eip3155: serde_json::Value =
+                serde_json::to_value(Eip3155Step(&sweep, fork)).unwrap();
+            assert_eq!(eip3155["opName"], name, "{fork:?}");
+            assert_eq!(eip3155["op"], 0xFF, "{fork:?}");
+            let result: serde_json::Value = serde_json::to_value(StructLoggerResult {
+                result: &OpcodeTraceResult {
+                    fork,
+                    gas_used: 0,
+                    pass: true,
+                    output: Bytes::new(),
+                    steps: vec![step(0xFF, None)],
+                },
+                emit: StructLoggerEmit::default(),
+            })
+            .unwrap();
+            assert_eq!(result["structLogs"][0]["op"], name, "{fork:?}");
+        }
+        // Every other byte keeps its one name.
+        assert_eq!(opcode_name_at(0xF0, Fork::Hegota), Some("CREATE"));
+        assert_eq!(opcode_name_at(0xF0, Fork::Prague), Some("CREATE"));
+        assert_eq!(opcode_name_at(0x0C, Fork::Hegota), None);
     }
 }

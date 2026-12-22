@@ -106,6 +106,7 @@ pub use eth::logs::{
     DEFAULT_MAX_LOGS_PER_RESPONSE, LogQueryLimits,
 };
 pub use eth::{
+    fee_market::{MAX_PERCENTILE_ARRAY_LEN, percentiles_of, sorted_rewards},
     filter::{ActiveFilters, clean_outdated_filters},
     gas_price::GasPrice,
     gas_tip_estimator::GasTipEstimator,

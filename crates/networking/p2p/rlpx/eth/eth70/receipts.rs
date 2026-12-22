@@ -334,8 +334,7 @@ mod tests {
             // makes this false.
             succeeded: false,
             cumulative_gas_used: 123_456,
-            // The frames' logs, in frame order, as execution gives them and as
-            // decoding rebuilds them: the wire form does not repeat them.
+            // Rebuilt on decode from the frames' logs, in frame order.
             logs: frame_receipts
                 .iter()
                 .flat_map(|frame| frame.logs.clone())

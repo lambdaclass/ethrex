@@ -3,7 +3,7 @@ use super::{
     GAS_LIMIT_ADJUSTMENT_FACTOR, GAS_LIMIT_MINIMUM, INITIAL_BASE_FEE,
 };
 use crate::{
-    Address, H256, U256,
+    Address, H256, U256, U512,
     constants::{
         BLOB_BASE_COST, DEFAULT_OMMERS_HASH, EMPTY_WITHDRAWALS_HASH, GAS_PER_BLOB,
         MIN_BASE_FEE_PER_BLOB_GAS,
@@ -1280,18 +1280,24 @@ pub fn calculate_base_fee_per_blob_gas(parent_excess_blob_gas: u64, update_fract
         return U256::zero();
     }
 
+    // A fee past 2**256 is past every transaction's `max_fee_per_blob_gas`, so it saturates
+    // to the largest fee rather than wrapping to a fee every transaction covers.
     fake_exponential(
         U256::from(MIN_BASE_FEE_PER_BLOB_GAS),
         U256::from(parent_excess_blob_gas),
         update_fraction,
     )
-    .unwrap_or_default()
+    .unwrap_or(U256::MAX)
 }
 
 /// Approximates factor * e ** (numerator / denominator) using Taylor expansion
 /// https://eips.ethereum.org/EIPS/eip-4844#helpers
-/// 400_000_000 numerator is the limit for this operation to work with U256,
-/// it will overflow with a larger numerator
+///
+/// The series is summed exactly, in 512 bits: a result that fits in 256 bits can need
+/// intermediates past 256 bits, `factor * denominator` and each term times `numerator`
+/// before its division, and narrowing those would lose the result. Only the result is
+/// narrowed, after the final division, and one that does not fit in 256 bits is
+/// [`FakeExponentialError::ResultOverflow`].
 pub fn fake_exponential(
     factor: U256,
     numerator: U256,
@@ -1305,53 +1311,42 @@ pub fn fake_exponential(
         return Ok(factor);
     }
 
-    let mut output: U256 = U256::zero();
-    let denominator_u256: U256 = denominator.into();
+    let numerator = U512::from(numerator);
+    let denominator = U512::from(denominator);
+    // `output / denominator` fits in 256 bits exactly when `output` is below
+    // 2**256 * denominator, itself under 2**321. The sum only grows, so a sum that
+    // reaches it is an overflow already.
+    let output_limit = (U512::from(U256::MAX) + U512::one()) * denominator;
 
-    // Initial multiplication: factor * denominator
-    let mut numerator_accum = factor
-        .checked_mul(denominator_u256)
-        .ok_or(FakeExponentialError::CheckedMul)?;
-
-    let mut denominator_by_i = denominator_u256;
-
-    #[expect(
-        clippy::arithmetic_side_effects,
-        reason = "division can't overflow since denominator is not 0"
-    )]
-    {
-        while !numerator_accum.is_zero() {
-            // Safe addition to output
-            output = output
-                .checked_add(numerator_accum)
-                .ok_or(FakeExponentialError::CheckedAdd)?;
-
-            // Safe multiplication and division within loop
-            numerator_accum = numerator_accum
-                .checked_mul(numerator)
-                .ok_or(FakeExponentialError::CheckedMul)?
-                / denominator_by_i;
-
-            // denominator comes from a u64 value, will never overflow before other variables.
-            denominator_by_i += denominator_u256;
-        }
-
-        output
-            .checked_div(denominator.into())
-            .ok_or(FakeExponentialError::CheckedDiv)
+    let mut output = U512::zero();
+    // Under 2**320: `factor` has 256 bits and `denominator` 64.
+    let mut numerator_accum = U512::from(factor) * denominator;
+    let mut i = U512::one();
+    while !numerator_accum.is_zero() {
+        // A sum past 512 bits has a term past `output_limit`.
+        output = output
+            .checked_add(numerator_accum)
+            .filter(|output| *output < output_limit)
+            .ok_or(FakeExponentialError::ResultOverflow)?;
+        // `numerator_accum` is at most `output`, under 2**321, so the product leaves 512
+        // bits only for a numerator past 2**191, and then the next term, over 2**512
+        // divided by `denominator * i`, under 2**128, is past `output_limit` anyway.
+        numerator_accum = numerator_accum
+            .checked_mul(numerator)
+            .ok_or(FakeExponentialError::ResultOverflow)?
+            / (denominator * i);
+        i += U512::one();
     }
+
+    U256::try_from(output / denominator).map_err(|_| FakeExponentialError::ResultOverflow)
 }
 
 #[derive(Debug, thiserror::Error, Serialize, Clone, PartialEq, Deserialize, Eq)]
 pub enum FakeExponentialError {
     #[error("FakeExponentialError: Denominator cannot be zero.")]
     DenominatorIsZero,
-    #[error("FakeExponentialError: Checked div failed is None.")]
-    CheckedDiv,
-    #[error("FakeExponentialError: Checked mul failed is None.")]
-    CheckedMul,
-    #[error("FakeExponentialError: Checked add failed is None.")]
-    CheckedAdd,
+    #[error("FakeExponentialError: The result does not fit in 256 bits.")]
+    ResultOverflow,
 }
 
 // Calculates the base fee for the current block based on its gas_limit and parent's gas and fee
@@ -1710,12 +1705,14 @@ fn validate_excess_blob_gas(
     parent_header: &BlockHeader,
     chain_config: &ChainConfig,
 ) -> Result<(), InvalidBlockHeaderError> {
-    let expected_excess_blob_gas = chain_config
-        .get_fork_blob_schedule(header.timestamp)
-        .map(|schedule| {
+    let expected_excess_blob_gas = match chain_config.get_fork_blob_schedule(header.timestamp) {
+        // No excess blob gas is correct after a parent that none follows.
+        Some(schedule) => {
             calc_excess_blob_gas(parent_header, schedule, chain_config.fork(header.timestamp))
-        })
-        .unwrap_or_default();
+                .ok_or(InvalidBlockHeaderError::ExcessBlobGasIncorrect)?
+        }
+        None => 0,
+    };
     if header
         .excess_blob_gas
         .is_none_or(|header_excess_blob_gas| header_excess_blob_gas != expected_excess_blob_gas)
@@ -1725,31 +1722,50 @@ fn validate_excess_blob_gas(
     Ok(())
 }
 
-pub fn calc_excess_blob_gas(parent: &BlockHeader, schedule: ForkBlobSchedule, fork: Fork) -> u64 {
+/// The excess blob gas of the block after `parent` (EIP-4844), with the EIP-7918 reserve
+/// price from Osaka on, or `None` when no block can follow `parent`:
+/// - its excess blob gas and the blob gas it used add up past `u64::MAX`;
+/// - the reserve price applies and the blob gas used times `max - target` passes `u64::MAX`,
+///   also when the quotient by `max` would fit;
+/// - the reserve price applies under a `schedule` that does not define it, whose `max` is zero
+///   or below its `target`.
+///
+/// The execution specs raise in the first two, where their 64-bit arithmetic overflows.
+pub fn calc_excess_blob_gas(
+    parent: &BlockHeader,
+    schedule: ForkBlobSchedule,
+    fork: Fork,
+) -> Option<u64> {
     let parent_blob_gas_used = parent.blob_gas_used.unwrap_or_default();
     let parent_base_fee_per_gas = parent.base_fee_per_gas.unwrap_or_default();
     let parent_excess_blob_gas = parent.excess_blob_gas.unwrap_or_default();
 
-    let excess_blob_gas = parent_excess_blob_gas + parent_blob_gas_used;
-    let target_blob_gas_per_block = (schedule.target * GAS_PER_BLOB) as u64;
+    let excess_blob_gas = parent_excess_blob_gas.checked_add(parent_blob_gas_used)?;
+    let target_blob_gas_per_block =
+        u64::from(schedule.target).checked_mul(u64::from(GAS_PER_BLOB))?;
     if excess_blob_gas < target_blob_gas_per_block {
-        return 0;
+        return Some(0);
     }
 
+    // The blob base fee alone can take 256 bits, so its reserve price is compared in 512. The
+    // left side is under 2**77, so a fee saturated at `U256::MAX` compares as the exact one
+    // would.
     if fork >= Fork::Osaka
-        && U256::from(BLOB_BASE_COST) * U256::from(parent_base_fee_per_gas)
-            > (U256::from(GAS_PER_BLOB))
-                * calculate_base_fee_per_blob_gas(
+        && U512::from(BLOB_BASE_COST) * U512::from(parent_base_fee_per_gas)
+            > U512::from(GAS_PER_BLOB)
+                * U512::from(calculate_base_fee_per_blob_gas(
                     parent_excess_blob_gas,
                     schedule.base_fee_update_fraction,
-                )
+                ))
     {
-        return parent_excess_blob_gas
-            + parent_blob_gas_used * (schedule.max as u64 - schedule.target as u64)
-                / schedule.max as u64;
+        let max_above_target = schedule.max.checked_sub(schedule.target)?;
+        let increase = parent_blob_gas_used
+            .checked_mul(u64::from(max_above_target))?
+            .checked_div(u64::from(schedule.max))?;
+        return parent_excess_blob_gas.checked_add(increase);
     }
 
-    excess_blob_gas - target_blob_gas_per_block
+    excess_blob_gas.checked_sub(target_blob_gas_per_block)
 }
 
 #[cfg(test)]
@@ -2013,7 +2029,7 @@ mod test {
         let fork = Fork::Osaka;
 
         let res = calc_excess_blob_gas(&parent, schedule, fork);
-        assert_eq!(res, 5617366)
+        assert_eq!(res, Some(5617366))
     }
 
     #[test]
@@ -2031,7 +2047,7 @@ mod test {
         };
         let fork = Fork::Osaka;
         let res = calc_excess_blob_gas(&parent, schedule, fork);
-        assert_eq!(res, 20107103)
+        assert_eq!(res, Some(20107103))
     }
 
     #[test]
@@ -2050,7 +2066,7 @@ mod test {
         let fork = Fork::Osaka;
 
         let res = calc_excess_blob_gas(&parent, schedule, fork);
-        assert_eq!(res, 3538944)
+        assert_eq!(res, Some(3538944))
     }
 
     #[test]
@@ -2081,7 +2097,142 @@ mod test {
         assert_eq!(schedule.max, 15);
 
         let res = calc_excess_blob_gas(&parent, schedule, config.fork(100));
-        assert_eq!(res, 4 * GAS_PER_BLOB as u64);
+        assert_eq!(res, Some(4 * GAS_PER_BLOB as u64));
+    }
+
+    /// Every excess blob gas the parent's blobs can be added to gives a next one, whatever
+    /// blob base fee it stands for: at 160 update fractions the fee has 231 bits, at 177 it
+    /// still fits in 256 but its reserve price does not, and at 178 the fee itself does not.
+    /// The reserve price is met at all of them, so the excess drops by the target, also for
+    /// the largest base fee a header can carry. Past the last excess the parent's blobs fit
+    /// in there is no next one, as in the execution specs, whose 64-bit sum raises.
+    #[test]
+    fn excess_blob_gas_follows_any_representable_excess() {
+        let schedule = ForkBlobSchedule {
+            target: 6,
+            max: 9,
+            base_fee_update_fraction: 5_007_716,
+        };
+        let target = u64::from(schedule.target * GAS_PER_BLOB);
+        let used = u64::from(GAS_PER_BLOB);
+        let next = |excess: u64, base_fee: u64, fork: Fork| {
+            let parent = BlockHeader {
+                excess_blob_gas: Some(excess),
+                blob_gas_used: Some(used),
+                base_fee_per_gas: Some(base_fee),
+                ..Default::default()
+            };
+            calc_excess_blob_gas(&parent, schedule, fork)
+        };
+
+        let last_fee = calculate_base_fee_per_blob_gas(
+            177 * schedule.base_fee_update_fraction,
+            schedule.base_fee_update_fraction,
+        );
+        assert!(
+            last_fee < U256::MAX && last_fee.checked_mul(GAS_PER_BLOB.into()).is_none(),
+            "177 fractions must give a fee whose reserve price passes 256 bits"
+        );
+        for fractions in [160, 177, 178] {
+            let excess = fractions * schedule.base_fee_update_fraction;
+            for fork in [Fork::Prague, Fork::Osaka, Fork::Hegota] {
+                for base_fee in [7, u64::MAX] {
+                    assert_eq!(
+                        next(excess, base_fee, fork),
+                        Some(excess + used - target),
+                        "{fractions} fractions, base fee {base_fee}, {fork:?}"
+                    );
+                }
+            }
+        }
+        for fork in [Fork::Prague, Fork::Osaka, Fork::Hegota] {
+            let last = u64::MAX - used;
+            assert_eq!(next(last, u64::MAX, fork), Some(u64::MAX - target));
+            for excess in [last + 1, u64::MAX] {
+                assert_eq!(next(excess, u64::MAX, fork), None, "{excess}, {fork:?}");
+            }
+        }
+    }
+
+    /// The increase the EIP-7918 reserve price gives is exact up to the last blob gas used
+    /// whose product with `max - target` fits in 64 bits. Past it there is none, as in the
+    /// execution specs, whose 64-bit product raises before the division, nor is there one
+    /// under a schedule without blobs or with a target past its maximum. Only that increase
+    /// takes the product and reads the maximum.
+    #[test]
+    fn the_reserve_price_increase_is_exact_or_refused() {
+        let next = |target: u32, max: u32, excess: u64, used: u64, fork: Fork| {
+            let parent = BlockHeader {
+                excess_blob_gas: Some(excess),
+                blob_gas_used: Some(used),
+                // Above the reserve price of a blob base fee of 1.
+                base_fee_per_gas: Some(INITIAL_BASE_FEE),
+                ..Default::default()
+            };
+            let schedule = ForkBlobSchedule {
+                target,
+                max,
+                base_fee_update_fraction: 5_007_716,
+            };
+            calc_excess_blob_gas(&parent, schedule, fork)
+        };
+
+        let blob = u64::from(GAS_PER_BLOB);
+        // Three times this is 2**64 - 1, the largest product.
+        let last_used = 6_148_914_691_236_517_205;
+        assert_eq!(last_used * (9 - 6), u64::MAX);
+        // floor((2**64 - 1) / 9)
+        let increase = 2_049_638_230_412_172_401;
+        assert_eq!(next(6, 9, 0, last_used, Fork::Osaka), Some(increase));
+        assert_eq!(next(6, 9, 5, last_used, Fork::Hegota), Some(increase + 5));
+        for used in [last_used + 1, u64::MAX] {
+            for fork in [Fork::Osaka, Fork::Hegota] {
+                assert_eq!(next(6, 9, 0, used, fork), None, "{used}, {fork:?}");
+            }
+            assert_eq!(
+                next(6, 9, 0, used, Fork::Prague),
+                Some(used - 6 * blob),
+                "{used}"
+            );
+        }
+
+        for (target, max) in [(0, 0), (10, 9), (10, 0)] {
+            let used = 11 * blob;
+            assert_eq!(
+                next(target, max, 0, used, Fork::Osaka),
+                None,
+                "{target}/{max}"
+            );
+            let above_target = used - u64::from(target) * blob;
+            assert_eq!(
+                next(target, max, 0, used, Fork::Prague),
+                Some(above_target),
+                "{target}/{max}"
+            );
+        }
+    }
+
+    /// The target is taken in 64 bits: 2**15 blobs are 2**32 blob gas, which 32 bits would
+    /// wrap to a target of zero.
+    #[test]
+    fn a_blob_gas_target_past_32_bits_does_not_wrap() {
+        let schedule = ForkBlobSchedule {
+            target: 1 << 15,
+            max: 1 << 16,
+            base_fee_update_fraction: 5_007_716,
+        };
+        let target = 1u64 << 32;
+        for (excess, expected) in [(0, 0), (target - 1, 0), (target, 0), (target + 7, 7)] {
+            let parent = BlockHeader {
+                excess_blob_gas: Some(excess),
+                ..Default::default()
+            };
+            assert_eq!(
+                calc_excess_blob_gas(&parent, schedule, Fork::Prague),
+                Some(expected),
+                "{excess}"
+            );
+        }
     }
 
     #[test]
@@ -2092,7 +2243,7 @@ mod test {
 
     #[test]
     fn test_fake_exponential_bounds_overflow() {
-        // Making sure the limit we state in the documentation of 400_000_000 works
+        // A numerator of 400_000_000 at the Cancun update fraction.
         let thing = fake_exponential(
             MIN_BASE_FEE_PER_BLOB_GAS.into(),
             400_000_000.into(),
@@ -2100,6 +2251,75 @@ mod test {
         );
         // With u64 this overflows
         assert!(thing.is_ok());
+    }
+
+    /// Blob base fees at the Prague update fraction, against the EIP-4844 `fake_exponential`
+    /// in unbounded integers. At an excess of 160 update fractions the fee has 231 bits,
+    /// but a term times the excess reaches 278 bits before its division, past 256; 177
+    /// fractions give the last fee that fits in 256 bits and 178 the first that does not.
+    #[test]
+    fn blob_base_fees_that_fit_in_256_bits_are_exact() {
+        const UPDATE_FRACTION: u64 = 5_007_716;
+        let fee = |excess: u64| {
+            fake_exponential(
+                MIN_BASE_FEE_PER_BLOB_GAS.into(),
+                excess.into(),
+                UPDATE_FRACTION,
+            )
+        };
+        for (excess, expected) in [
+            (UPDATE_FRACTION, "2"),
+            (50 * UPDATE_FRACTION, "5184705528553908270369"),
+            (400_000_000, "48980690787953896757236758600209812"),
+            (
+                150 * UPDATE_FRACTION,
+                "139370958066637969731833323857517293852271362714455183216509218962",
+            ),
+            (
+                160 * UPDATE_FRACTION,
+                "3069849640643943129884752814221328988620506035825171386651679075828480",
+            ),
+            (
+                177 * UPDATE_FRACTION,
+                "74152073030341598979570263636852238590292260454013196306507018594683824243821",
+            ),
+        ] {
+            let expected = U256::from_dec_str(expected).unwrap();
+            assert_eq!(fee(excess), Ok(expected), "excess {excess}");
+            assert_eq!(
+                calculate_base_fee_per_blob_gas(excess, UPDATE_FRACTION),
+                expected,
+                "excess {excess}"
+            );
+        }
+        assert_eq!(
+            fee(178 * UPDATE_FRACTION),
+            Err(FakeExponentialError::ResultOverflow)
+        );
+        // A fee past 2**256 is one no transaction covers, never one every transaction does.
+        assert_eq!(
+            calculate_base_fee_per_blob_gas(178 * UPDATE_FRACTION, UPDATE_FRACTION),
+            U256::MAX
+        );
+        assert_eq!(
+            calculate_base_fee_per_blob_gas(u64::MAX, UPDATE_FRACTION),
+            U256::MAX
+        );
+    }
+
+    /// A factor and numerator at the top of their 256 bits and a denominator of one: the
+    /// result, and the first terms, are far past 2**256, and the sum ends in an error.
+    #[test]
+    fn fake_exponential_past_256_bits_is_an_error() {
+        assert_eq!(
+            fake_exponential(U256::MAX, U256::MAX, 1),
+            Err(FakeExponentialError::ResultOverflow)
+        );
+        assert_eq!(
+            fake_exponential(U256::MAX, U256::one(), 1),
+            Err(FakeExponentialError::ResultOverflow)
+        );
+        assert_eq!(fake_exponential(U256::MAX, U256::zero(), 1), Ok(U256::MAX));
     }
 
     #[test]

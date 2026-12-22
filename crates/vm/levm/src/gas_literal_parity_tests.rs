@@ -33,7 +33,7 @@ use crate::{
     Environment,
     basic_block::BasicBlockTable,
     db::{Database, gen_db::GeneralizedDatabase},
-    errors::{ContextResult, DatabaseError, TxResult, VMError},
+    errors::{ContextResult, DatabaseError, InternalError, TxResult, VMError},
     gas_cost,
     opcodes::is_instruction,
     vm::{VM, VMType},
@@ -42,7 +42,8 @@ use bytes::Bytes;
 use ethrex_common::{
     Address, H256, U256,
     types::{
-        AccountState, ChainConfig, Code, CodeMetadata, Fork, LegacyTransaction, Transaction, TxKind,
+        AccountState, ChainConfig, Code, CodeMetadata, FakeExponentialError, Fork,
+        LegacyTransaction, Transaction, TxKind,
     },
 };
 use std::collections::BTreeSet;
@@ -256,6 +257,18 @@ fn run(fork: Fork, bytecode: &[u8], path: Path) -> Run {
 
 /// Runs a call from the sender to the target, whose code `db` provides, through `path`.
 fn run_on(fork: Fork, db: impl Database + 'static, path: Path) -> Run {
+    try_run_on(fork, db, path, Some(U256::zero()))
+        .unwrap_or_else(|e| panic!("{path:?} returned an error on {fork:?}: {e:?}"))
+}
+
+/// [`run_on`] in a block of the given blob base fee, `None` when it does not fit in 256 bits,
+/// with the error of a path that fails the transaction.
+fn try_run_on(
+    fork: Fork,
+    db: impl Database + 'static,
+    path: Path,
+    base_blob_fee_per_gas: Option<U256>,
+) -> Result<Run, VMError> {
     let sender = Address::from_low_u64_be(SENDER);
     let tx = Transaction::LegacyTransaction(LegacyTransaction {
         nonce: 0,
@@ -274,6 +287,8 @@ fn run_on(fork: Fork, db: impl Database + 'static, path: Path) -> Run {
         coinbase: Address::from_low_u64_be(0xC0C0),
         chain_id: U256::from(1),
         gas_price: U256::from(1u64),
+        base_blob_fee_per_gas: base_blob_fee_per_gas.unwrap_or(U256::MAX),
+        base_blob_fee_overflow: base_blob_fee_per_gas.is_none(),
         ..Default::default()
     };
     env.config.fork = fork;
@@ -326,11 +341,10 @@ fn run_on(fork: Fork, db: impl Database + 'static, path: Path) -> Run {
             any(target_arch = "x86_64", target_arch = "aarch64")
         )))]
         Path::Tco => unreachable!("TCO path not compiled in"),
-    }
-    .unwrap_or_else(|e| panic!("{path:?} returned an error on {fork:?}: {e:?}"));
+    }?;
     let gas_after = vm.current_call_frame.gas_remaining;
     assert!(gas_after >= 0 && gas_after <= gas_before);
-    Run {
+    Ok(Run {
         consumed: (gas_before - gas_after) as u64,
         gas_left: gas_after,
         result,
@@ -338,7 +352,7 @@ fn run_on(fork: Fork, db: impl Database + 'static, path: Path) -> Run {
         state_gas_used: vm.state_gas_used,
         had_block_table: vm.current_call_frame.basic_blocks.is_some(),
         slow_ops,
-    }
+    })
 }
 
 /// One stack input. Inputs are listed top of stack first.
@@ -1449,6 +1463,59 @@ fn prevrandao_pushes_prev_randao_on_every_path() {
     if paths_for(Fork::Shanghai).contains(&Path::Tco) {
         let tco_forks = ALL_FORKS.iter().filter(|f| **f >= Fork::Shanghai).count();
         assert_eq!(tco_checked, 2 * tco_forks);
+    }
+}
+
+/// `BLOBBASEFEE` pushes any blob base fee that fits in 256 bits, `U256::MAX` included, on
+/// every path and, for one that does not, fails the transaction on every path rather than
+/// halting its frame or pushing a fee the block does not have. Code that does not ask for it
+/// runs either way.
+#[test]
+fn blobbasefee_fails_the_transaction_past_256_bits_on_every_path() {
+    // BLOBBASEFEE; MSTORE(0); RETURN(0, 32).
+    const READER: [u8; 9] = [0x4A, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xF3];
+    for fork in ALL_FORKS.into_iter().filter(|f| *f >= Fork::Cancun) {
+        for path in paths_for(fork) {
+            let run_at = |code: &[u8], fee: Option<U256>| {
+                let code = code_of(code);
+                try_run_on(fork, OneContractDb { code }, path, fee)
+            };
+
+            for fee in [U256::MAX - 1, U256::MAX] {
+                let read = run_at(&READER, Some(fee)).unwrap();
+                assert_eq!(
+                    outcome_of(&read.result),
+                    Outcome::Success,
+                    "{fork:?} {path:?} {fee}"
+                );
+                assert_eq!(
+                    read.result.output.as_ref(),
+                    &fee.to_big_endian()[..],
+                    "{fork:?} {path:?} {fee}"
+                );
+                if path == Path::Tco {
+                    assert!(
+                        !read.went_slow(0x4A),
+                        "{fork:?} {fee}: handed to the opcode table"
+                    );
+                }
+            }
+            assert_eq!(
+                run_at(&READER, None).err(),
+                Some(
+                    InternalError::FakeExponentialError(FakeExponentialError::ResultOverflow)
+                        .into()
+                ),
+                "{fork:?} {path:?}"
+            );
+            // NUMBER; POP; STOP.
+            let other = run_at(&[0x43, 0x50, 0x00], None).unwrap();
+            assert_eq!(
+                outcome_of(&other.result),
+                Outcome::Success,
+                "{fork:?} {path:?}"
+            );
+        }
     }
 }
 

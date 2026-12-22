@@ -36,12 +36,22 @@ pub struct CallBundleBlockEnv {
     pub gas_limit: u64,
     pub difficulty: Option<U256>,
     pub base_fee: Option<u64>,
+    pub excess_blob_gas: Option<u64>,
+}
+
+impl CallBundleBlockEnv {
+    /// The timestamp of the bundle block on top of `parent`, a slot later unless the bundle
+    /// sets one.
+    pub fn timestamp_after(&self, parent: &BlockHeader) -> u64 {
+        self.timestamp
+            .unwrap_or_else(|| parent.timestamp.saturating_add(BUNDLE_BLOCK_TIME))
+    }
 }
 
 /// The state block's header with the bundle's overrides; the base fee defaults to the
 /// next block's and the slot to the one after the state block's. Without the chain's
-/// configuration the blob fee market cannot roll forward, so `excess_blob_gas` stays the
-/// state block's; [`call_bundle_next_header`] rolls it forward.
+/// configuration the blob fee market cannot roll forward, so `excess_blob_gas` defaults to
+/// the state block's; [`call_bundle_next_header`] rolls it forward.
 pub fn call_bundle_header(parent: &BlockHeader, env: &CallBundleBlockEnv) -> BlockHeader {
     let base_fee_per_gas = env.base_fee.or_else(|| {
         let parent_base_fee = parent.base_fee_per_gas?;
@@ -61,40 +71,44 @@ pub fn call_bundle_header(parent: &BlockHeader, env: &CallBundleBlockEnv) -> Blo
         difficulty: env.difficulty.unwrap_or(parent.difficulty),
         number: env.number,
         gas_limit: env.gas_limit,
-        timestamp: env
-            .timestamp
-            .unwrap_or_else(|| parent.timestamp.saturating_add(BUNDLE_BLOCK_TIME)),
+        timestamp: env.timestamp_after(parent),
         prev_randao: parent.prev_randao,
         base_fee_per_gas,
         blob_gas_used: parent.blob_gas_used.map(|_| 0),
-        excess_blob_gas: parent.excess_blob_gas,
+        excess_blob_gas: env.excess_blob_gas.or(parent.excess_blob_gas),
         parent_beacon_block_root: parent.parent_beacon_block_root,
         slot_number: parent.slot_number.map(|slot| slot.saturating_add(1)),
         ..Default::default()
     }
 }
 
-/// [`call_bundle_header`] for a block built on the state block: `excess_blob_gas` is the
-/// one such a block carries, derived from the state block's blob usage under the fork and
+/// [`call_bundle_header`] for a block built on the state block: `excess_blob_gas` defaults to
+/// the one such a block carries, derived from the state block's blob usage under the fork and
 /// blob schedule active at the bundle block's timestamp, so `BLOBBASEFEE` and blob fees are
-/// the next block's rather than the state block's.
+/// the next block's rather than the state block's. An error when no block can be built on the
+/// state block, see [`calc_excess_blob_gas`], unless the bundle sets its `excess_blob_gas`.
 pub fn call_bundle_next_header(
     parent: &BlockHeader,
     env: &CallBundleBlockEnv,
     chain_config: &ChainConfig,
-) -> BlockHeader {
+) -> Result<BlockHeader, CallBundleError> {
     let mut header = call_bundle_header(parent, env);
-    if parent.excess_blob_gas.is_some() {
-        header.excess_blob_gas = Some(
-            chain_config
-                .get_fork_blob_schedule(header.timestamp)
-                .map(|schedule| {
-                    calc_excess_blob_gas(parent, schedule, chain_config.fork(header.timestamp))
-                })
-                .unwrap_or_default(),
-        );
+    if env.excess_blob_gas.is_none() && parent.excess_blob_gas.is_some() {
+        let excess_blob_gas = match chain_config.get_fork_blob_schedule(header.timestamp) {
+            Some(schedule) => {
+                calc_excess_blob_gas(parent, schedule, chain_config.fork(header.timestamp))
+                    .ok_or_else(|| {
+                        internal(format!(
+                            "no excess blob gas follows the one of block {}",
+                            parent.number
+                        ))
+                    })?
+            }
+            None => 0,
+        };
+        header.excess_blob_gas = Some(excess_blob_gas);
     }
-    header
+    Ok(header)
 }
 
 #[derive(Clone, Debug)]
@@ -491,6 +505,7 @@ mod tests {
                 gas_limit: 1_000_000,
                 difficulty: Some(U256::from(9)),
                 base_fee: Some(3),
+                excess_blob_gas: Some(6),
             },
         );
         assert_eq!(header.number, 42);
@@ -499,6 +514,7 @@ mod tests {
         assert_eq!(header.gas_limit, 1_000_000);
         assert_eq!(header.difficulty, U256::from(9));
         assert_eq!(header.base_fee_per_gas, Some(3));
+        assert_eq!(header.excess_blob_gas, Some(6));
     }
 
     #[test]
@@ -557,12 +573,13 @@ mod tests {
             blob_gas_used: Some(4 * 131_072),
             ..parent()
         };
-        let header = call_bundle_next_header(&parent, &next_env(), &chain_config);
+        let header = call_bundle_next_header(&parent, &next_env(), &chain_config).unwrap();
         let schedule = chain_config
             .get_fork_blob_schedule(header.timestamp)
             .unwrap();
         let expected = calc_excess_blob_gas(&parent, schedule, chain_config.fork(header.timestamp));
-        assert_eq!(header.excess_blob_gas, Some(expected));
+        assert!(expected.is_some());
+        assert_eq!(header.excess_blob_gas, expected);
         assert_ne!(header.excess_blob_gas, parent.excess_blob_gas);
         let pre_cancun = BlockHeader {
             excess_blob_gas: None,
@@ -570,8 +587,39 @@ mod tests {
             ..parent
         };
         assert_eq!(
-            call_bundle_next_header(&pre_cancun, &next_env(), &chain_config).excess_blob_gas,
+            call_bundle_next_header(&pre_cancun, &next_env(), &chain_config)
+                .unwrap()
+                .excess_blob_gas,
             None
+        );
+    }
+
+    /// A state block whose excess blob gas and blob gas used pass 64 bits SHALL have no next
+    /// header, unless the bundle sets the excess blob gas.
+    #[test]
+    fn a_state_block_no_excess_blob_gas_follows_has_no_next_header() {
+        let chain_config = ChainConfig {
+            cancun_time: Some(0),
+            ..Default::default()
+        };
+        let parent = BlockHeader {
+            excess_blob_gas: Some(u64::MAX),
+            blob_gas_used: Some(1),
+            ..parent()
+        };
+        assert!(matches!(
+            call_bundle_next_header(&parent, &next_env(), &chain_config),
+            Err(CallBundleError::Internal(_))
+        ));
+        let env = CallBundleBlockEnv {
+            excess_blob_gas: Some(5),
+            ..next_env()
+        };
+        assert_eq!(
+            call_bundle_next_header(&parent, &env, &chain_config)
+                .unwrap()
+                .excess_blob_gas,
+            Some(5)
         );
     }
 

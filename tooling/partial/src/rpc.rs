@@ -151,13 +151,6 @@ pub async fn dispatch(request: &RpcRequest, node: &Node) -> Result<Value, RpcErr
                 }
                 _ => Vec::new(),
             };
-            if percentiles.windows(2).any(|w| w[0] > w[1])
-                || percentiles.iter().any(|p| !(0.0..=100.0).contains(p))
-            {
-                return Err(RpcErr::BadParams(
-                    "reward percentiles must be ascending within 0..=100".into(),
-                ));
-            }
             let history = node
                 .fee_history(count, newest, &percentiles)
                 .await
@@ -178,7 +171,7 @@ pub async fn dispatch(request: &RpcRequest, node: &Node) -> Result<Value, RpcErr
                         history
                             .reward
                             .iter()
-                            .map(|block| block.iter().map(|r| hex_u64(*r)).collect::<Vec<_>>())
+                            .map(|block| block.iter().map(|r| hex_u256(*r)).collect::<Vec<_>>())
                             .collect::<Vec<_>>()
                     ),
                 );
@@ -247,6 +240,7 @@ fn to_rpc(err: NodeError) -> RpcErr {
         NodeError::Estimate(crate::exec::EstimateError::Refused(reason)) => RpcErr::Vm(reason),
         NodeError::Exec(reason) => RpcErr::Vm(reason),
         NodeError::InvalidTransaction(reason) => RpcErr::BadParams(reason),
+        NodeError::InvalidRewardPercentiles => RpcErr::BadParams(err.to_string()),
         NodeError::Unsupported { what } => RpcErr::MethodNotServedHere {
             method: String::new(),
             reason: what,
@@ -384,6 +378,25 @@ fn transaction(node: &Node, hash: H256) -> Result<Value, RpcErr> {
     serde_json::to_value(rpc).map_err(|e| RpcErr::Internal(e.to_string()))
 }
 
+/// The transaction fields of the receipt of `tx`, at `index` in the block of `header`
+/// and using `gas_used`: its blob gas is priced at that block's own blob base fee, which
+/// also prices a frame transaction's settlement.
+fn receipt_tx_info(
+    tx: ethrex_common::types::Transaction,
+    index: u64,
+    gas_used: u64,
+    header: &ethrex_common::types::BlockHeader,
+    config: &ethrex_common::types::ChainConfig,
+) -> Result<RpcReceiptTxInfo, RpcErr> {
+    RpcReceiptTxInfo::from_transaction(
+        tx,
+        index,
+        gas_used,
+        crate::node::blob_base_fee(header, config),
+        header.base_fee_per_gas,
+    )
+}
+
 fn receipt(node: &Node, hash: H256) -> Result<Value, RpcErr> {
     let Some(receipt) = node.receipt(hash) else {
         return Ok(Value::Null);
@@ -394,14 +407,12 @@ fn receipt(node: &Node, hash: H256) -> Result<Value, RpcErr> {
     let Ok(header) = node.header(BlockSel::Hash(receipt.block().hash)) else {
         return Ok(Value::Null);
     };
-    let base_fee = header.header().base_fee_per_gas;
-    let blob_gas_price = crate::node::next_base_fee(header.header(), &node.chain_config());
-    let tx_info = RpcReceiptTxInfo::from_transaction(
+    let tx_info = receipt_tx_info(
         located.tx.clone(),
         receipt.index(),
         receipt.gas_used(),
-        blob_gas_price,
-        base_fee,
+        header.header(),
+        &node.chain_config(),
     )?;
     let block_info = RpcReceiptBlockInfo::from_block_header(header.header().clone());
     let rpc = RpcReceipt::new(
@@ -448,4 +459,89 @@ fn hex_u256(value: U256) -> String {
 
 fn hex_bytes(bytes: &[u8]) -> String {
     format!("0x{}", hex::encode(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ethrex_common::constants::GAS_PER_BLOB;
+    use ethrex_common::types::{BlockHeader, FrameTransaction, Genesis, Transaction};
+
+    /// The blob base fee projected for the next block is an error, not some fee, after a block
+    /// whose excess blob gas and blob gas used pass 64 bits: no block can follow it.
+    #[test]
+    fn a_block_without_a_next_excess_blob_gas_has_no_next_blob_base_fee() {
+        let genesis: Genesis =
+            serde_json::from_str(include_str!("../../../fixtures/genesis/l1-bal.json")).unwrap();
+        let next = |excess_blob_gas: u64| {
+            let header = BlockHeader {
+                number: 1,
+                timestamp: 12,
+                base_fee_per_gas: Some(7),
+                excess_blob_gas: Some(excess_blob_gas),
+                blob_gas_used: Some(1),
+                ..Default::default()
+            };
+            crate::node::next_blob_base_fee(&header, &genesis.config)
+        };
+        assert_eq!(next(0).unwrap(), U256::one());
+        // The last excess that has a next one, at a fee past 256 bits.
+        assert_eq!(next(u64::MAX - 1).unwrap(), U256::MAX);
+        assert!(matches!(
+            next(u64::MAX),
+            Err(NodeError::NoNextExcessBlobGas { number: 1 })
+        ));
+    }
+
+    /// A receipt prices its blob gas at the blob base fee of the block that includes it, not
+    /// at the next block's execution base fee, and a blob-carrying frame transaction's
+    /// price per gas is the base fee plus the priority fee its settlement paid at that blob
+    /// base fee.
+    #[test]
+    fn a_receipt_prices_blob_gas_at_the_blob_base_fee_of_its_block() {
+        let genesis: Genesis =
+            serde_json::from_str(include_str!("../../../fixtures/genesis/l1-bal.json")).unwrap();
+        let config = genesis.config;
+        let base_fee = 7u64;
+        let header = BlockHeader {
+            number: 1,
+            timestamp: 12,
+            base_fee_per_gas: Some(base_fee),
+            gas_limit: 30_000_000,
+            gas_used: 30_000_000,
+            excess_blob_gas: Some(50_000_000),
+            blob_gas_used: Some(0),
+            ..Default::default()
+        };
+        let blob_base_fee = crate::node::blob_base_fee(&header, &config);
+        assert!(
+            blob_base_fee > U256::one(),
+            "the excess raises the blob base fee"
+        );
+        assert_ne!(
+            blob_base_fee,
+            U256::from(crate::node::next_base_fee(&header, &config))
+        );
+
+        let tip = U256::from(3);
+        let mut tx = FrameTransaction {
+            max_priority_fee_per_gas: tip,
+            blob_versioned_hashes: vec![H256::repeat_byte(1)],
+            ..Default::default()
+        };
+        let max_gas = tx.max_gas();
+        tx.max_fee = U256::from(max_gas) * (U256::from(base_fee) + tip)
+            + U256::from(GAS_PER_BLOB) * blob_base_fee;
+        let info = receipt_tx_info(
+            Transaction::FrameTransaction(tx),
+            0,
+            max_gas,
+            &header,
+            &config,
+        )
+        .unwrap();
+        assert_eq!(info.blob_gas_price, Some(blob_base_fee));
+        assert_eq!(info.blob_gas_used, Some(u64::from(GAS_PER_BLOB)));
+        assert_eq!(info.effective_gas_price, U256::from(base_fee) + tip);
+    }
 }

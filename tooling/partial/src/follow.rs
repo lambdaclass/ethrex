@@ -741,6 +741,72 @@ mod tests {
         assert_eq!(after, before + eth(3));
     }
 
+    /// `eth_feeHistory` weighs each reward by the gas its verified receipt says its
+    /// transaction used, as a full node does, not by its gas limit: of two transfers using
+    /// the same gas, one tipping 1 gwei under a gas limit of 400,000 and one tipping 2 gwei
+    /// under 1,000,000, the 50th percentile is the first one's tip.
+    #[tokio::test]
+    async fn fee_history_rewards_weigh_the_gas_each_receipt_used() {
+        const GWEI: u64 = 1_000_000_000;
+        let bob = World::new().await.signer(2).address;
+        let mut h = harness(vec![], ProofMode::Off).await;
+        h.follower.step().await.unwrap();
+        let txs = {
+            let world = h.world.lock().await;
+            vec![
+                world.transfer_tipping(0, 0, bob, eth(1), 400_000, GWEI),
+                world.transfer_tipping(1, 0, bob, eth(1), 1_000_000, 2 * GWEI),
+            ]
+        };
+        mine(&h, txs).await;
+        advance_heads(&h).await;
+        h.follower.step().await.unwrap();
+
+        let history = h
+            .node
+            .fee_history(1, BlockSel::Latest, &[0.0, 50.0, 100.0])
+            .await
+            .unwrap();
+        assert_eq!(history.oldest_block, 1);
+        assert_eq!(
+            history.reward,
+            vec![[GWEI, GWEI, 2 * GWEI].map(U256::from).to_vec()]
+        );
+    }
+
+    /// `Node::fee_history` refuses percentiles out of order or out of range, which it would
+    /// otherwise answer with wrong rewards: `[100, 0]` with the largest one twice. It also
+    /// refuses more of them than a full node takes.
+    #[tokio::test]
+    async fn fee_history_refuses_percentiles_out_of_order_or_range_or_too_many() {
+        let h = harness(vec![], ProofMode::Off).await;
+        for percentiles in [
+            &[50.0; 129][..],
+            &[100.0, 0.0],
+            &[0.0, 50.0, 49.9],
+            &[-0.1],
+            &[100.1],
+            &[f64::NAN],
+            &[0.0, f64::NAN],
+            &[f64::INFINITY],
+        ] {
+            let refused = h.node.fee_history(1, BlockSel::Latest, percentiles).await;
+            assert!(
+                matches!(
+                    refused,
+                    Err(crate::node::NodeError::InvalidRewardPercentiles)
+                ),
+                "{percentiles:?}: {refused:?}"
+            );
+        }
+        for percentiles in [&[][..], &[0.0, 0.0, 100.0, 100.0], &[50.0; 128]] {
+            h.node
+                .fee_history(1, BlockSel::Latest, percentiles)
+                .await
+                .unwrap_or_else(|e| panic!("{percentiles:?}: {e}"));
+        }
+    }
+
     #[tokio::test]
     async fn a_submitted_transaction_is_located_and_gets_a_verified_receipt() {
         let bob = World::new().await.signer(1).address;

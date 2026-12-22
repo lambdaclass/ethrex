@@ -1187,8 +1187,8 @@ async fn build_payload(
     let payload = match create_payload(&args, &context.storage, context.node_data.extra_data) {
         Ok(payload) => payload,
         Err(ChainError::EvmError(error)) => return Err(error.into()),
-        // Parent block is guaranteed to be present at this point,
-        // so the only errors that may be returned are internal storage errors
+        // The parent block is present at this point, so what is left are internal storage
+        // errors and a parent no block can follow, whose excess blob gas has no next one.
         Err(error) => return Err(RpcErr::Internal(error.to_string())),
     };
     let pending = match context

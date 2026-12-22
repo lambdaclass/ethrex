@@ -305,7 +305,7 @@ impl PeerConnection {
     /// Sends a request while tying an optional caller response-budget permit (`Arc<OwnedSemaphorePermit>`)
     /// into [`AwaitedResponses`] so any frame whose decode starts before caller cancellation/timeout
     /// retains the budget permit through `Message::decode`, mailbox queuing, and `handle_incoming_message`
-    /// drop/handoff (P1-2).
+    /// drop/handoff.
     #[allow(clippy::expect_used)]
     pub(crate) async fn outgoing_request_with_budget(
         &mut self,
@@ -323,7 +323,7 @@ impl PeerConnection {
         impl Drop for CancelGuard {
             fn drop(&mut self) {
                 if self.armed {
-                    // P1-2 + P2-2: Synchronously flag the outbound item as cancelled AND mark `id`
+                    // Synchronously flag the outbound item as cancelled AND mark `id`
                     // cancelled in the shared codec state BEFORE dropping so queued requests are
                     // never encoded/reactivated and late frames are dropped unread!
                     self.cancelled
@@ -374,7 +374,7 @@ impl PeerConnection {
                 Err(PeerConnectionError::RecvError(error.to_string()))
             }
             Err(_timeout) => {
-                // P1-1 + P2-2: Synchronously flag the queued outbound item cancelled AND mark `id`
+                // Synchronously flag the queued outbound item cancelled AND mark `id`
                 // cancelled in the shared codec state BEFORE returning `Timeout`!
                 cancelled.store(true, std::sync::atomic::Ordering::Release);
                 if let Ok(mut awaited) = self.awaited_responses.lock() {
@@ -516,7 +516,7 @@ pub(crate) struct OutboundItem {
     pub(crate) flushed_tx: Option<tokio::sync::oneshot::Sender<()>>,
     /// Set by `PeerConnection::outgoing_request_with_budget` when a caller cancels or times out
     /// before the writer task encodes this item so abandoned requests are never encoded or
-    /// reactivated in `AwaitedResponses` (P2-2).
+    /// reactivated in `AwaitedResponses`.
     pub(crate) cancelled: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
@@ -532,7 +532,7 @@ pub struct Established {
     /// (a wedged peer), so `send` can surface `OutboundSendTimeout` once the bounded queue closes.
     pub(crate) outbound_writer_timed_out: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Shared with `RLPxCodec` and `PeerConnection` so cancelled/timed-out request IDs are
-    /// dropped unread at the codec boundary before decompression (P1-2).
+    /// dropped unread at the codec boundary before decompression.
     pub(crate) awaited_responses: Arc<std::sync::Mutex<AwaitedResponses>>,
     /// Shared node-wide FIFO limiter and shutdown drainer bounding concurrent snap serving
     /// blocking jobs across all inbound and outbound connections.
@@ -2949,13 +2949,6 @@ async fn handle_incoming_message(
             {
                 return Err(disconnect_unhashable_frame_tx(state, error).await);
             }
-            // The fork to check the answer at, for a synced node. Read before the request is
-            // removed too: if it cannot be read, teardown still clears and retries the request.
-            let fork = state
-                .blockchain
-                .is_synced()
-                .then(|| state.blockchain.current_fork())
-                .transpose()?;
             if !msg.pooled_transactions.is_empty() {
                 state.received_txs_from_peer = true;
             }
@@ -2981,10 +2974,24 @@ async fn handle_incoming_message(
                 let requested = removed_request.as_ref().map(|(_, hashes, _)| &hashes[..]);
                 return Err(disconnect_missing_sidecar(state, requested).await);
             }
-            if let Some(fork) = fork {
+            if state.blockchain.is_synced() {
                 let mut delivered = None;
                 let mut checked = None;
                 if let Some((announced, requested_hashes, _)) = &removed_request {
+                    let fork = match state.blockchain.current_fork() {
+                        Ok(fork) => fork,
+                        Err(error) => {
+                            // Nothing of the delivery was checked: the peer is kept and
+                            // its hashes are requested from their other announcers.
+                            retry_on_alternates(
+                                &state.blockchain,
+                                &state.peer_table,
+                                requested_hashes,
+                            )
+                            .await;
+                            return Err(error.into());
+                        }
+                    };
                     // Room for the whole answer comes before hashing any of it, which checking
                     // it against the request does.
                     let reservation =
@@ -3117,12 +3124,6 @@ async fn handle_incoming_message(
             {
                 return Err(disconnect_unhashable_frame_tx(state, error).await);
             }
-            // As for `PooledTransactions`.
-            let fork = state
-                .blockchain
-                .is_synced()
-                .then(|| state.blockchain.current_fork())
-                .transpose()?;
             if !msg.pooled_transactions.is_empty() {
                 state.received_txs_from_peer = true;
             }
@@ -3145,10 +3146,24 @@ async fn handle_incoming_message(
                     .map(|(_, hashes, _, _)| &hashes[..]);
                 return Err(disconnect_missing_sidecar(state, requested).await);
             }
-            if let Some(fork) = fork {
+            if state.blockchain.is_synced() {
                 let mut delivered = None;
                 let mut checked = None;
                 if let Some((announced, requested_hashes, _, _)) = &removed_request {
+                    let fork = match state.blockchain.current_fork() {
+                        Ok(fork) => fork,
+                        Err(error) => {
+                            // Nothing of the delivery was checked: the peer is kept and
+                            // its hashes are requested from their other announcers.
+                            retry_on_alternates(
+                                &state.blockchain,
+                                &state.peer_table,
+                                requested_hashes,
+                            )
+                            .await;
+                            return Err(error.into());
+                        }
+                    };
                     // Room for the whole answer comes before hashing any of it, which checking
                     // it against the request does.
                     let reservation =
@@ -4889,6 +4904,16 @@ mod tx_announcement_tests {
             .collect()
     }
 
+    /// The hash a peer announces `tx` by. A frame transaction without tree hashes has no
+    /// payload hash: a peer can only announce it by another hash, here the Keccak-256 hash
+    /// of its encoding.
+    fn announced_hash(tx: &P2PTransaction) -> H256 {
+        tx.try_payload_hash().unwrap_or_else(|_| {
+            let (tx, _) = tx.clone().into_transaction_and_blobs().unwrap();
+            tx.hash(&NativeCrypto)
+        })
+    }
+
     fn announcement(eth_version: u8, txs: &[P2PTransaction]) -> Message {
         let types: Bytes = txs
             .iter()
@@ -4896,17 +4921,7 @@ mod tx_announcement_tests {
             .collect::<Vec<_>>()
             .into();
         let sizes = txs.iter().map(|tx| tx.encode_canonical_len()).collect();
-        // A frame transaction without tree hashes has no payload hash: a peer can only
-        // announce it by another hash, here the Keccak-256 hash of its encoding.
-        let hashes = txs
-            .iter()
-            .map(|tx| {
-                tx.try_payload_hash().unwrap_or_else(|_| {
-                    let (tx, _) = tx.clone().into_transaction_and_blobs().unwrap();
-                    tx.hash(&NativeCrypto)
-                })
-            })
-            .collect();
+        let hashes = txs.iter().map(announced_hash).collect();
         if eth_version >= 72 {
             Message::NewPooledTransactionHashes72(NewPooledTransactionHashes72::from_raw(
                 types, sizes, hashes, None,
@@ -5356,6 +5371,127 @@ mod tx_announcement_tests {
         }
     }
 
+    /// A read of the node's store that fails before a delivery is checked settles nothing:
+    /// the peer is kept, and the request's hashes are requested from their other
+    /// announcers.
+    #[tokio::test]
+    async fn a_store_failure_before_a_delivery_is_checked_keeps_its_announcers() {
+        for eth_version in [68, 72] {
+            let (mut state, mut outbound) = session(eth_version);
+            let announced = txs(0, 2);
+            let hashes: Vec<H256> = announced.iter().map(announced_hash).collect();
+            handle_incoming_message(&mut state, announcement(eth_version, &announced))
+                .await
+                .unwrap();
+            let other_peer = H256::from_low_u64_be(0xfa11);
+            state
+                .blockchain
+                .mempool
+                .reserve_unknown_hashes(&hashes, &[2, 2], &[100, 100], other_peer)
+                .unwrap();
+            let (id, _) = flush_requests(&mut state, &mut outbound).await[0];
+
+            // The canonical head, and with it the fork, can no longer be read.
+            state.storage.mark_fcu_state_indeterminate();
+            let result =
+                handle_incoming_message(&mut state, answer(eth_version, id, announced)).await;
+            assert!(
+                matches!(result, Err(PeerConnectionError::StoreError(_))),
+                "eth/{eth_version}: got {result:?}"
+            );
+            assert!(
+                outbound.try_recv().is_err(),
+                "eth/{eth_version}: the peer was sent something"
+            );
+            // The other announcer was taken for every hash (it is not connected here, so
+            // nothing is sent to it).
+            for hash in &hashes {
+                assert!(
+                    state
+                        .blockchain
+                        .mempool
+                        .pop_alternate(*hash)
+                        .unwrap()
+                        .is_none(),
+                    "eth/{eth_version}: an announcer was left unrequested"
+                );
+            }
+        }
+    }
+
+    /// The pool refusing a delivered blob-carrying transaction because a read of the
+    /// node's store failed, the fork it reads before verifying the sidecar, is a local
+    /// failure: the payload hash is handed back to be requested from its other
+    /// announcers, and the peer is not at fault.
+    #[tokio::test]
+    async fn a_blob_delivery_refused_for_a_store_failure_is_retried() {
+        let (state, _outbound) = session(68);
+        let delivered = P2PTransaction::EIP4844TransactionWithBlobs(WrappedEIP4844Transaction {
+            tx: EIP4844Transaction::default(),
+            wrapper_version: None,
+            blobs_bundle: BlobsBundle::default(),
+        });
+        let payload_hash = announced_hash(&delivered);
+        state.storage.mark_fcu_state_indeterminate();
+
+        let retried = PooledTransactions::new(1, vec![delivered])
+            .handle(&state.node, &state.blockchain, false)
+            .await
+            .expect("a local failure is not the peer's fault");
+        assert_eq!(retried, vec![payload_hash]);
+    }
+
+    /// The pool refusing a delivered transaction without blobs, a frame transaction whose
+    /// fork the node cannot read here, for a failure of the node is a local failure too:
+    /// plain or bounded, on eth/68 and eth/72, its payload hash is handed back to be
+    /// requested from its other announcers, and the peer is not at fault.
+    #[tokio::test]
+    async fn a_delivery_without_blobs_refused_for_a_local_failure_is_retried() {
+        use crate::rlpx::eth::eth72::transactions::PooledTransactions72;
+        use ethrex_common::types::FrameTransaction;
+
+        for eth_version in [68, 72] {
+            let (state, _outbound) = session(eth_version);
+            let delivered = P2PTransaction::FrameTransaction(FrameTransaction::default());
+            let payload_hash = announced_hash(&delivered);
+            state.storage.mark_fcu_state_indeterminate();
+
+            let retried = if eth_version == 68 {
+                PooledTransactions::new(1, vec![delivered.clone()])
+                    .handle(&state.node, &state.blockchain, false)
+                    .await
+            } else {
+                PooledTransactions72::new(1, vec![delivered.clone()])
+                    .handle(&state.node, &state.blockchain, false)
+                    .await
+            }
+            .expect("a local failure is not the peer's fault");
+            assert_eq!(retried, vec![payload_hash], "eth/{eth_version}");
+
+            let checked = CheckedAnswer {
+                payload_hashes: vec![payload_hash],
+                reservation: reserve_answer(
+                    &state.tx_admission_limiter,
+                    std::slice::from_ref(&delivered),
+                )
+                .expect("room"),
+            };
+            let outcome = PooledTransactions::new(2, vec![delivered])
+                .handle_bounded(
+                    &state.node,
+                    &state.blockchain,
+                    false,
+                    Some(checked),
+                    &state.tx_admission_limiter,
+                    &CancellationToken::new(),
+                )
+                .await
+                .expect("a local failure is not the peer's fault");
+            assert_eq!(outcome.overloaded, vec![payload_hash], "eth/{eth_version}");
+            assert!(outcome.aborted.is_none(), "eth/{eth_version}");
+        }
+    }
+
     #[tokio::test]
     async fn a_delivery_failing_its_sidecar_leaves_its_payload_hash_requestable() {
         use crate::rlpx::eth::transactions::frame_tx_variant;
@@ -5613,22 +5749,39 @@ mod tx_announcement_tests {
         }
     }
 
-    /// A pooled response holding a frame transaction with blob versioned hashes
-    /// outside its network wrapper does not decode (EIP-8141 §Networking), so no
-    /// handler counts it as an answer: the request stays pending with its other
-    /// announcer, and the teardown of the connection, which a decode error closes,
-    /// retries the request on that announcer and leaves the hash requestable.
+    /// A pooled response holding a frame transaction that does not decode, one with
+    /// blob versioned hashes outside its network wrapper (EIP-8141 §Networking) or
+    /// with a fee field of 2**128 or more (§Constraints), is no answer: the request
+    /// stays pending with its other announcer, the decode error closes the
+    /// connection, and its teardown retries the request on that announcer and leaves
+    /// the hash requestable.
     #[tokio::test]
-    async fn a_mispaired_pooled_response_answers_nothing_and_its_request_is_retried() {
+    async fn an_undecodable_pooled_response_answers_nothing_and_its_request_is_retried() {
         use crate::rlpx::{eth::transactions::frame_tx_variant, message::RLPxMessage};
         use ethrex_common::types::FrameTransaction;
-        for (eth_version, cap) in [(68, EthCapVersion::V68), (72, EthCapVersion::V72)] {
-            let (mut state, mut outbound) = session(eth_version);
-            let bare = P2PTransaction::FrameTransaction(FrameTransaction {
+        let valid = || frame_tx_variant(ethrex_common::Address::from_low_u64_be(0x5e), &[1; 65]);
+        let two_to_the_128 = U256::from(u128::MAX) + 1;
+        let undecodable = [
+            FrameTransaction {
                 blob_versioned_hashes: vec![H256::repeat_byte(0x01)],
-                ..frame_tx_variant(ethrex_common::Address::from_low_u64_be(0x5e), &[1; 65])
-            });
-            let payload_hash = bare.try_payload_hash().unwrap();
+                ..valid()
+            },
+            FrameTransaction {
+                max_fee: two_to_the_128,
+                ..valid()
+            },
+            FrameTransaction {
+                max_priority_fee_per_gas: two_to_the_128,
+                ..valid()
+            },
+        ];
+        for ((eth_version, cap), tx) in [(68, EthCapVersion::V68), (72, EthCapVersion::V72)]
+            .into_iter()
+            .flat_map(|version| undecodable.iter().map(move |tx| (version, tx)))
+        {
+            let (mut state, mut outbound) = session(eth_version);
+            let bare = P2PTransaction::FrameTransaction(tx.clone());
+            let payload_hash = announced_hash(&bare);
             let (tx_type, size) = (bare.tx_type() as u8, bare.encode_canonical_len());
             handle_incoming_message(
                 &mut state,
@@ -5653,10 +5806,22 @@ mod tx_announcement_tests {
             }
             .expect("encodes");
             let code = cap.eth_capability_offset() + PooledTransactions::CODE;
-            assert!(
-                Message::decode(code, &data, cap, None).is_err(),
-                "eth/{eth_version}: a mispaired pooled response decoded"
-            );
+            let Err(error) = Message::decode(code, &data, cap, None) else {
+                panic!("eth/{eth_version}: the pooled response decoded: {tx:?}");
+            };
+
+            // The error ends the connection's incoming messages and closes it.
+            let closed = CancellationToken::new();
+            let mut incoming = Box::pin(build_bounded_incoming_stream(
+                futures::stream::iter(vec![Err(error.into())]),
+                None,
+                Arc::new(Semaphore::new(1)),
+                Arc::clone(&state.awaited_responses),
+                closed.clone(),
+                || {},
+            ));
+            assert!(incoming.next().await.is_none(), "eth/{eth_version}");
+            assert!(closed.is_cancelled(), "eth/{eth_version}");
 
             // Nothing answered the request: it is pending and its fallback still holds
             // the hash.
@@ -6285,7 +6450,7 @@ mod tx_announcement_tests {
     async fn outgoing_request_timeout_synchronously_cancels_awaited_and_releases_budget() {
         // On Tokio's single-threaded test runtime, immediately after `outgoing_request_with_budget`
         // returns `Err(Timeout)` the actor has NOT yet been polled to process the queued
-        // `request_timeout` cast — proving P1-1 + P1-2: timeout MUST synchronously mark `id`
+        // `request_timeout` cast — proving that a timeout MUST synchronously mark `id`
         // cancelled in `awaited_responses` and drop its budget hold BEFORE returning!
         let (state, _outbound) = session(68);
         let mut conn = PeerConnection::start_established_for_test(state);
@@ -7908,11 +8073,17 @@ mod tx_announcement_tests {
             assert!(tx.try_payload_hash().is_err(), "no tree hash");
             tx
         };
-        let cases: [(&str, ethrex_common::types::FrameTransaction); 4] = [
+        let cases: [(&str, ethrex_common::types::FrameTransaction); 5] = [
             (
                 "a proof that does not hold",
                 frame_tx_variant(sender, &[1; 65]),
             ),
+            (
+                "a nonce key",
+                signed_frame_tx(&secret, |tx| tx.nonce_keys = vec![U256::zero()]),
+            ),
+            // The encodings of these two do not decode, so no peer can deliver them: they
+            // stand for the check of tree hashes that keeps the bound in the handlers.
             (
                 "a tip of 2**128",
                 without_tree_hash(|tx| tx.max_priority_fee_per_gas = U256::from(u128::MAX) + 1),

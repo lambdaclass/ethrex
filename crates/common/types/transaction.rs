@@ -2404,9 +2404,9 @@ impl Transaction {
                 }
                 // A proof frame without a well-formed claim, or a fee field of
                 // 2**128 or more, gives the transaction no EIP-8141 hash. Decoding
-                // rejects the first and static validation both, so no valid
-                // transaction reaches here. It takes the Keccak-256 hash of its
-                // typed encoding, never a SHAKE256 output like a valid
+                // and static validation both reject either, so only a transaction
+                // built or edited in memory reaches here. It takes the Keccak-256
+                // hash of its typed encoding, never a SHAKE256 output like a valid
                 // transaction hash. `try_hash` reports why there is no EIP-8141
                 // hash instead.
             }
@@ -3988,9 +3988,9 @@ pub struct FrameTransaction {
     pub sender: Address,
     pub frames: Vec<Frame>,
     /// EIP-8141 `fees.max_fee`: one budget, in wei, for all of the transaction's
-    /// execution, state and blob gas. The fee fields decode as 256-bit integers, so
-    /// that a value of 2**128 or more is rejected by the static constraints, which
-    /// bound both below 2**128, rather than by the decoder.
+    /// execution, state and blob gas. Both fee fields are below 2**128: the decoder
+    /// rejects a wider one, and the static constraints reject it in a transaction
+    /// that was not decoded.
     #[rkyv(with=crate::rkyv_utils::U256Wrapper)]
     pub max_fee: U256,
     #[rkyv(with=crate::rkyv_utils::U256Wrapper)]
@@ -3999,10 +3999,8 @@ pub struct FrameTransaction {
     pub blob_versioned_hashes: Vec<H256>,
 }
 
-/// EIP-8141 `FRAME_TX_INTRINSIC_COST`: EIP-2780's `TX_BASE_COST` of 12,000 less the
-/// 3,000 of one ECDSA recovery, which a frame transaction pays in the frames that
-/// verify its signatures instead.
-pub const FRAME_TX_INTRINSIC_COST: u64 = 9000;
+/// EIP-8141 `FRAME_TX_INTRINSIC_COST`: EIP-2780's `TX_BASE_COST` of 12,000.
+pub const FRAME_TX_INTRINSIC_COST: u64 = 12_000;
 /// EIP-2780 `TX_VALUE_COST`: the intrinsic charge for a value-moving frame.
 pub const TX_VALUE_COST: u64 = 6000;
 /// Per-frame cost (EIP-8141): CALL context overhead (100) + G_log (375)
@@ -4335,8 +4333,9 @@ impl FrameTransaction {
     /// Whether the transaction has EIP-8141 tree hashes: every proof frame opens
     /// with a well-formed claim and has a proof shorter than `2**32` bytes, and
     /// both fee fields are below `2**128`, the bound of their SSZ `uint128`. It
-    /// checks without hashing. Decoding rejects a malformed claim and static
-    /// validation both, so no valid transaction lacks the hashes.
+    /// checks without hashing. Decoding and static validation both reject a malformed
+    /// claim and a wider fee, so only a transaction built or edited in memory lacks the
+    /// hashes, and the check keeps it from being hashed, pooled or relayed.
     pub fn check_hashable(&self) -> Result<(), FrameHashError> {
         self.check_claims()?;
         let fee_bound = U256::from(u128::MAX);
@@ -4680,7 +4679,8 @@ impl FrameTransaction {
         if self.nonce == u64::MAX {
             return Err("nonce must be below 2**64 - 1".to_string());
         }
-        // Both fee fields are below 2**128.
+        // Both fee fields are below 2**128. The decoder rejects a wider one, so this
+        // is for a transaction built in memory.
         let fee_bound = U256::from(u128::MAX);
         if self.max_fee > fee_bound {
             return Err("max_fee must be below 2**128".to_string());
@@ -4981,15 +4981,15 @@ impl RLPDecode for FrameTransaction {
         let (sender, decoder) = decoder.decode_field("sender")?;
         let (frames, decoder) = decoder.decode_field("frames")?;
         // Decode the nested `fees` list, `[max_fee, max_priority_fee_per_gas]`,
-        // field by field rather than as one tuple. A fee wider than 256 bits is
-        // rejected here, during decoding, and the field name is the only thing that
-        // says *which* fee was malformed -- decoding the pair as a unit reports
-        // `fees ... InvalidLength`, which cannot distinguish the two.
+        // field by field rather than as one tuple. Each fee is below 2**128, so one
+        // wider than 128 bits is rejected here, during decoding, and the field name is
+        // the only thing that says *which* fee was rejected -- decoding the pair as a
+        // unit reports `fees ...`, which cannot distinguish the two.
         let (fees_encoded, decoder) = decoder.get_encoded_item()?;
         let fees_decoder = Decoder::new(&fees_encoded)?;
-        let (max_fee, fees_decoder): (U256, _) = fees_decoder.decode_field("max_fee")?;
-        let (max_priority_fee_per_gas, fees_decoder): (U256, _) =
-            fees_decoder.decode_field("max_priority_fee_per_gas")?;
+        let (max_fee, fees_decoder) = decode_frame_fee(fees_decoder, "max_fee")?;
+        let (max_priority_fee_per_gas, fees_decoder) =
+            decode_frame_fee(fees_decoder, "max_priority_fee_per_gas")?;
         fees_decoder.finish()?;
         let (blob_versioned_hashes, decoder) = decoder.decode_field("blob_versioned_hashes")?;
         let tx = FrameTransaction {
@@ -4998,12 +4998,37 @@ impl RLPDecode for FrameTransaction {
             nonce,
             sender,
             frames,
-            max_fee,
-            max_priority_fee_per_gas,
+            max_fee: U256::from(max_fee),
+            max_priority_fee_per_gas: U256::from(max_priority_fee_per_gas),
             blob_versioned_hashes,
         };
         Ok((tx, decoder.finish()?))
     }
+}
+
+/// Decodes a fee of a frame transaction as a `u128` field, except that the error of an integer
+/// of 2**128 or more says so. The decoder of integers reports it as `InvalidLength`, which is
+/// also its error for an item that is missing or cut short, and only the first is a fee that
+/// overflows: the others are malformed transactions.
+fn decode_frame_fee<'a>(
+    decoder: Decoder<'a>,
+    field: &str,
+) -> Result<(u128, Decoder<'a>), RLPDecodeError> {
+    let field_error = |reason: &str| {
+        RLPDecodeError::Custom(format!(
+            "Error decoding field '{field}' of type u128: {reason}"
+        ))
+    };
+    let (item, decoder) = decoder
+        .get_encoded_item_ref()
+        .map_err(|err| field_error(&err.to_string()))?;
+    let fee = u128::decode(item).map_err(|err| match err {
+        // The item is there in full, so the length at fault is the integer's. A list and a
+        // leading zero have errors of their own.
+        RLPDecodeError::InvalidLength => field_error("exceeds 128 bits"),
+        err => field_error(&err.to_string()),
+    })?;
+    Ok((fee, decoder))
 }
 
 impl PayloadRLPEncode for FrameTransaction {
@@ -8112,6 +8137,12 @@ mod tests {
         tx.max_fee = U256::from(u128::MAX);
         tx.max_priority_fee_per_gas = U256::from(u128::MAX);
         assert_eq!(tx.validate_static_constraints(), Ok(()));
+        // They decode back in full.
+        let encoded = Transaction::FrameTransaction(tx.clone()).encode_canonical_to_vec();
+        assert_eq!(
+            Transaction::decode_canonical(&encoded),
+            Ok(Transaction::FrameTransaction(tx))
+        );
     }
 
     #[test]
@@ -8133,14 +8164,97 @@ mod tests {
         tx.max_fee = U256::MAX;
         tx.max_priority_fee_per_gas = U256::MAX;
         assert!(tx.validate_static_constraints().is_err());
-        // The fields still decode: the bound is a static constraint, not a width.
-        let encoded = Transaction::FrameTransaction(tx).encode_canonical_to_vec();
-        let Transaction::FrameTransaction(decoded) =
-            Transaction::decode_canonical(&encoded).unwrap()
-        else {
-            panic!("not a frame transaction");
-        };
-        assert_eq!(decoded.max_fee, U256::MAX);
+    }
+
+    /// Decodes a frame transaction with the given RLP list `[max_fee, max_priority_fee_per_gas]`
+    /// among the fields of a valid one.
+    fn decode_with_fees(encoded_fees: &[u8]) -> Result<Transaction, RLPDecodeError> {
+        let tx = make_frame_tx_with_gas_limits(vec![21_000]);
+        let mut encoded = vec![TxType::Frame as u8];
+        Encoder::new(&mut encoded)
+            .encode_field(&tx.chain_id)
+            .encode_field(&tx.nonce_keys)
+            .encode_field(&tx.nonce)
+            .encode_field(&tx.sender)
+            .encode_field(&tx.frames)
+            .encode_raw(encoded_fees)
+            .encode_field(&tx.blob_versioned_hashes)
+            .finish();
+        Transaction::decode_canonical(&encoded)
+    }
+
+    #[test]
+    fn fee_fields_wider_than_128_bits_do_not_decode() {
+        let max = u128::MAX;
+        assert!(decode_with_fees(&(max, max).encode_to_vec()).is_ok());
+
+        // 2**128, the largest 256-bit value and 2**256, which only a byte string holds.
+        let two_to_the_256 = Bytes::from([vec![1], vec![0; 32]].concat());
+        for wide in [
+            (U256::from(max) + 1).encode_to_vec(),
+            U256::MAX.encode_to_vec(),
+            two_to_the_256.encode_to_vec(),
+        ] {
+            for (field, fees) in [
+                ("max_fee", [wide.clone(), 1u64.encode_to_vec()]),
+                (
+                    "max_priority_fee_per_gas",
+                    [max.encode_to_vec(), wide.clone()],
+                ),
+            ] {
+                let mut encoded_fees = Vec::new();
+                Encoder::new(&mut encoded_fees)
+                    .encode_raw(&fees[0])
+                    .encode_raw(&fees[1])
+                    .finish();
+                // The error names the field, which is how a client's rejection is told
+                // to be of the fee cap or of the priority fee.
+                assert_eq!(
+                    decode_with_fees(&encoded_fees),
+                    Err(RLPDecodeError::Custom(format!(
+                        "Error decoding field '{field}' of type u128: exceeds 128 bits"
+                    ))),
+                    "{} bytes of {field}",
+                    wide.len() - 1
+                );
+            }
+        }
+    }
+
+    /// A fee that is missing, cut short, not a canonical integer or a list does not decode
+    /// either, but its error is not the one of a fee wider than 128 bits.
+    #[test]
+    fn a_malformed_fee_field_does_not_exceed_128_bits() {
+        // The 17 bytes of 2**128 with a leading zero, and in the long form of a string, which
+        // is for 56 bytes or more.
+        let zero_and_wide = [vec![0x92, 0, 1], vec![0; 16]].concat();
+        let long_form = [vec![0xb8, 17, 1], vec![0; 16]].concat();
+        let items: [(&[u8], &str); 8] = [
+            (&[], "InvalidLength"),
+            (&[0x91, 1, 0], "InvalidLength"),
+            (&[0xb8], "InvalidLength"),
+            (&[0x00], "MalformedData"),
+            (&[0x81, 0x01], "MalformedData"),
+            (&zero_and_wide, "MalformedData"),
+            (&long_form, "MalformedData"),
+            (&[0xc0], "UnexpectedList"),
+        ];
+        for (item, reason) in items {
+            for (field, fees) in [
+                ("max_fee", item.to_vec()),
+                ("max_priority_fee_per_gas", [&[0x01][..], item].concat()),
+            ] {
+                let mut encoded_fees = Vec::new();
+                Encoder::new(&mut encoded_fees).encode_raw(&fees).finish();
+                assert_eq!(
+                    decode_with_fees(&encoded_fees),
+                    Err(RLPDecodeError::Custom(format!(
+                        "Error decoding field '{field}' of type u128: {reason}"
+                    ))),
+                    "{field} encoded as {item:02x?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -9886,10 +10000,10 @@ mod tests {
         }
     }
 
-    /// A fee field of `2**128` or more does not fit the SSZ `uint128`: the
-    /// transaction still decodes, static validation rejects it, and it has no
-    /// signature hash, transaction hash, payload hash, tree root or trie value, so
-    /// no list holding it has a transactions root. Its stand-in hash is the
+    /// A fee field of `2**128` or more does not fit the SSZ `uint128`: no encoding of
+    /// it decodes, and a transaction built with one in memory fails static validation
+    /// and has no signature hash, transaction hash, payload hash, tree root or trie
+    /// value, so no list holding it has a transactions root. Its stand-in hash is the
     /// Keccak-256 hash of its encoding, never cached, and `2**128 - 1` hashes.
     #[test]
     fn a_fee_of_2_pow_128_has_no_tree_hash() {
@@ -9923,21 +10037,30 @@ mod tests {
             assert_eq!(tx.trie_value(), Err(error));
             assert!(tx.validate_static_constraints().is_err());
 
-            let raw = Transaction::FrameTransaction(tx.clone()).encode_canonical_to_vec();
-            let decoded = Transaction::decode_canonical_seeded(&raw, &NativeCrypto).unwrap();
-            assert_eq!(decoded.try_hash(&NativeCrypto), Err(error));
-            assert_eq!(decoded.try_payload_hash(&NativeCrypto), Err(error));
-            assert_eq!(decoded.hash(&NativeCrypto), keccak(&raw));
-            assert_eq!(decoded.payload_hash(&NativeCrypto), keccak(&raw));
+            let tx = Transaction::FrameTransaction(tx);
+            let raw = tx.encode_canonical_to_vec();
+            assert_eq!(tx.try_hash(&NativeCrypto), Err(error));
+            assert_eq!(tx.try_payload_hash(&NativeCrypto), Err(error));
+            assert_eq!(tx.hash(&NativeCrypto), keccak(&raw));
+            assert_eq!(tx.payload_hash(&NativeCrypto), keccak(&raw));
             let mut buf = vec![0xaa];
-            assert_eq!(decoded.encode_trie_value_into(&mut buf), Err(error));
+            assert_eq!(tx.encode_trie_value_into(&mut buf), Err(error));
             assert_eq!(buf, [0xaa], "a partial trie value was written");
             assert_eq!(
-                compute_transactions_root(std::slice::from_ref(&decoded), &NativeCrypto),
+                compute_transactions_root(std::slice::from_ref(&tx), &NativeCrypto),
                 Err(error)
             );
-            // The payload leaf hasher reports it like an undecodable transaction, on
-            // its batched and its scalar path.
+            // Neither the seeded decoder nor the payload leaf hasher, on its batched
+            // and its scalar path, takes its encoding.
+            let undecodable = Transaction::decode_canonical(&raw);
+            assert!(
+                matches!(&undecodable, Err(err) if err.to_string().ends_with("exceeds 128 bits")),
+                "{undecodable:?}"
+            );
+            assert_eq!(
+                Transaction::decode_canonical_seeded(&raw, &NativeCrypto),
+                undecodable
+            );
             for crypto in [&NativeCrypto as &dyn Crypto, &ScalarOnlyCrypto] {
                 let trie = ethrex_trie::OrderedTrie::new(1);
                 let mut out = Vec::new();
@@ -9951,7 +10074,7 @@ mod tests {
                     &mut out,
                     &mut leaves,
                 );
-                assert!(matches!(out.as_slice(), [Err(_)]), "{crypto:?}: {out:?}");
+                assert_eq!(out, std::slice::from_ref(&undecodable), "{crypto:?}");
             }
         }
     }

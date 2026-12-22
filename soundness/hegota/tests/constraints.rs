@@ -1,10 +1,10 @@
-//! EIP-8141 static constraints on a frame transaction's gas and fees (invariants
-//! `GAS-001`, `FEE-001`).
+//! EIP-8141 constraints on a frame transaction's gas and fees (invariants `GAS-001`,
+//! `FEE-001`, `FEE-002`).
 
 use bytes::Bytes;
 use ethrex_common::{
     Address, U256,
-    types::{FRAME_TX_MAX_TOTAL_GAS_LIMIT, FrameMode, FrameTransaction},
+    types::{FRAME_TX_MAX_TOTAL_GAS_LIMIT, FrameMode, FrameTransaction, Transaction},
 };
 use ethrex_levm::errors::{TxValidationError, VMError};
 use ethrex_soundness_hegota::*;
@@ -116,6 +116,42 @@ fn fee_fields_are_below_two_to_the_128() {
         assert!(
             matches!(&result, Err(VMError::TxValidation(e)) if matches!(e.as_ref(), TxValidationError::InvalidFrameTransactionFormat(_))),
             "FEE-001 {field} at 2**128 was not a format rejection: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn fee_fields_of_two_to_the_128_do_not_decode() {
+    let below = U256::from(u128::MAX);
+    let at_bound = below + U256::one();
+    let decode = |max_fee, max_priority_fee_per_gas| {
+        let mut tx = frame_tx(SENDER, vec![verify(SENDER, 3)]);
+        tx.max_fee = max_fee;
+        tx.max_priority_fee_per_gas = max_priority_fee_per_gas;
+        let encoded = Transaction::FrameTransaction(tx.clone()).encode_canonical_to_vec();
+        (
+            Transaction::FrameTransaction(tx),
+            Transaction::decode_canonical(&encoded),
+        )
+    };
+    let (tx, decoded) = decode(below, below);
+    assert_eq!(
+        decoded,
+        Ok(tx),
+        "FEE-002 fee fields of 2**128 - 1 did not decode to themselves"
+    );
+
+    // The error names the field that is out of bounds, the first of the two if both are.
+    for (field, max_fee, max_priority_fee_per_gas) in [
+        ("max_fee", at_bound, U256::one()),
+        ("max_priority_fee_per_gas", below, at_bound),
+        ("max_fee", U256::MAX, U256::MAX),
+    ] {
+        let (_, decoded) = decode(max_fee, max_priority_fee_per_gas);
+        let error = decoded.map_err(|error| error.to_string());
+        assert!(
+            matches!(&error, Err(error) if error.starts_with(&format!("Error decoding field '{field}' "))),
+            "FEE-002 {field} of 2**128 or more was not rejected by the decoder: {error:?}"
         );
     }
 }

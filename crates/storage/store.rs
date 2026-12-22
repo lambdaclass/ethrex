@@ -625,7 +625,7 @@ const FLAT_KEYS_PER_SHARD: usize = 16;
 /// (foreground lane) and trie-node warming (speculative lane).
 const SHARD_READ_THREADS_MAX: usize = 32;
 
-/// Fast-CPU threshold at or below which hosts (e.g. 6-core SIGMA nodes) use tighter I/O thread
+/// Fast-CPU threshold at or below which hosts (e.g. 6-core nodes) use tighter I/O thread
 /// caps to avoid scheduler/futex oversubscription against execution and merkle workers.
 const CONSTRAINED_CPU_THRESHOLD: usize = 6;
 
@@ -637,7 +637,7 @@ const CONSTRAINED_SHARD_READ_THREADS_MAX: usize = 10;
 ///   of `18`) to curb 6-core context-switch and futex contention while keeping 8 foreground
 ///   workers alongside `speculative_worker_limit(10) = 2` so cold NVMe batches stay saturated.
 /// - On `> 6`-CPU hosts, keeps the `SHARDS_IN_FLIGHT_PER_BATCH` (16)..`32` range so 8–16+ CPU
-///   hosts (e.g. UTILITY) are unchanged.
+///   hosts are unchanged.
 fn shard_read_threads(fast_cpus: usize) -> usize {
     if fast_cpus <= CONSTRAINED_CPU_THRESHOLD {
         fast_cpus
@@ -2103,10 +2103,10 @@ pub fn detected_memory_limit_bytes() -> Option<usize> {
 ///   (8–28 GiB, covering 8, 16, and 24 GiB hosts): 1.5 GiB of slots and 0.5 GiB of
 ///   accounts (2 GiB total).
 /// - [`FLAT_STATE_CACHE_MID_MEMORY_MIN_BYTES`]..=[`CONSTRAINED_MEMORY_MAX_BYTES`]
-///   (28–32 GiB constrained hosts, e.g. 32 GiB SIGMA): 2.25 GiB of slots and 0.75 GiB of
+///   (28–32 GiB constrained hosts): 2.25 GiB of slots and 0.75 GiB of
 ///   accounts (3 GiB total), reclaiming 1 GiB for the Linux OS page cache.
 /// - Strictly above [`CONSTRAINED_MEMORY_MAX_BYTES`] (> 32 GiB unconstrained hosts, e.g.
-///   64+ GiB UTILITY): 3 GiB of slots and 1 GiB of accounts (4 GiB total).
+///   64+ GiB ones): 3 GiB of slots and 1 GiB of accounts (4 GiB total).
 pub fn flat_state_cache_budget_for(memory_limit: Option<usize>) -> FlatStateCacheBudget {
     match memory_limit {
         Some(limit) if limit > CONSTRAINED_MEMORY_MAX_BYTES => FlatStateCacheBudget {
@@ -2162,10 +2162,10 @@ pub enum V2StartupReconcileOutcome {
 /// Flat-state cache budget when running on EthrexDB Format v6:
 /// - `< 28 GiB` ([`FLAT_STATE_CACHE_MID_MEMORY_MIN_BYTES`]) or unknown (`None`): conservative
 ///   `384 MiB` slots + `128 MiB` accounts (`512 MiB` total).
-/// - `28 GiB..=32 GiB` (32 GiB SIGMA): `768 MiB` slots + `256 MiB` accounts (`1 GiB` total),
+/// - `28 GiB..=32 GiB` (32 GiB hosts): `768 MiB` slots + `256 MiB` accounts (`1 GiB` total),
 ///   paired with the 4 GiB EthrexDB page cache, 512 MiB bytecode cache, `.lidx`, and `.sflt`.
 /// - `32 GiB < mem < 48 GiB`: `1.5 GiB` slots + `512 MiB` accounts (`2 GiB` total).
-/// - `>= 48 GiB` (64 GiB UTILITY k3s pods, 96 GiB hosts, and 128+ GiB bare-metal hosts):
+/// - `>= 48 GiB` (64 GiB k3s pods, 96 GiB hosts, and 128+ GiB bare-metal hosts):
 ///   `6 GiB` slots + `2 GiB` accounts (`8 GiB` total), paired with the 16–24 GiB EthrexDB page
 ///   cache (keeping total `ethrex` steady RSS `<= ~32 GiB` on 64 GiB pods with `24+ GiB` headroom
 ///   for Prysm + OS page cache while doubling the 15 ns zero-syscall hot-slot working set!).
@@ -7373,6 +7373,14 @@ impl Store {
         self.fcu_state_indeterminate.load(Ordering::Acquire)
     }
 
+    /// Leaves the canonical forkchoice state indeterminate, as a forkchoice commit whose
+    /// outcome could not be verified does: every read of the canonical head fails from
+    /// then on. Shared by every clone of this store. For tests only.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn mark_fcu_state_indeterminate(&self) {
+        self.fcu_state_indeterminate.store(true, Ordering::SeqCst);
+    }
+
     #[inline]
     fn check_fcu_state_determinate(&self) -> Result<(), StoreError> {
         if self.fcu_state_indeterminate.load(Ordering::Acquire) {
@@ -7703,6 +7711,25 @@ impl Store {
         self.latest_block_header.get()
     }
 
+    /// Keeps the head [`Self::get_latest_block_header`] returns from changing while the
+    /// returned guard lives: publishing a new head waits for the guard, reading the head
+    /// never does. For a caller that checks the head and must finish what it decided on
+    /// before another head is published. Hold it briefly and wait on nothing under it: a
+    /// forkchoice commit publishing a head waits for it while holding its own locks.
+    pub fn hold_latest_block_header(&self) -> MutexGuard<'_, ()> {
+        self.latest_block_header.hold()
+    }
+
+    /// How many publications of a new head wait for a hold on the latest one
+    /// ([`Self::hold_latest_block_header`]) to be released.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn head_publications_waiting(&self) -> usize {
+        self.latest_block_header
+            .current
+            .publications_waiting
+            .load(Ordering::SeqCst)
+    }
+
     /// Fallible variant of [`Self::get_latest_block_header`] that fails closed if a prior
     /// ambiguous forkchoice commit left the durable canonical head indeterminate.
     pub fn try_get_latest_block_header(&self) -> Result<Arc<BlockHeader>, StoreError> {
@@ -7994,10 +8021,11 @@ impl Store {
     }
 
     /// The number of receipts [`Self::get_receipts_for_block_sync`] reads for block
-    /// `block_hash`, and the logs log queries count of them (see
-    /// [`Receipt::queryable_logs`]) that `matches` accepts by address and topics, in order,
-    /// each with its receipt's index and its index among the block's logs that count.
-    /// Read on the calling thread.
+    /// `block_hash`, and the logs that `matches` accepts by address and topics of its
+    /// receipts whose logs count for log queries (see [`Receipt::logs_count_for_queries`]:
+    /// the successful ones and every frame transaction's), in order, each with its
+    /// receipt's index and its index among the logs of those receipts. Read on the calling
+    /// thread.
     ///
     /// No receipt is built: a stored receipt's logs are read in place, and only the
     /// matching ones are copied out, so a block none of whose logs match costs no
@@ -8016,7 +8044,10 @@ impl Store {
         let buffered = self.buffer()?.get_buffered_block(block_hash);
         if let Some(block) = buffered {
             for (tx_index, receipt) in block.receipts.iter().enumerate() {
-                for log in receipt.queryable_logs() {
+                if !receipt.logs_count_for_queries() {
+                    continue;
+                }
+                for log in &receipt.logs {
                     if matches(log.address, &log.topics) {
                         matched.push((tx_index, block_log_index, log.clone()));
                     }
@@ -9394,7 +9425,7 @@ impl Store {
     /// cleanly (valid bytecode + exact JUMPDEST bitmap authentication), satisfies
     /// `keccak256(bytecode) == code_hash`, and that any persisted `ACCOUNT_CODE_METADATA` row
     /// matches the exact bytecode length — without polluting the bytecode LRU cache.
-    /// Used at Snap Sync reconciliation / activation boundaries (P1-1).
+    /// Used at Snap Sync reconciliation / activation boundaries.
     pub fn verify_account_code_integrity(&self, code_hash: H256) -> Result<bool, StoreError> {
         if code_hash == *ethrex_common::constants::EMPTY_KECCAK_HASH {
             return Ok(true);
@@ -10061,7 +10092,7 @@ impl Store {
             } else if is_ethrexdb
                 && memory_limit.is_none_or(|limit| limit <= CONSTRAINED_MEMORY_MAX_BYTES)
             {
-                // On 32 GiB SIGMA with EthrexDB (which uses mmap'd CodeSlab), cap the in-memory
+                // On a 32 GiB host with EthrexDB (which uses mmap'd CodeSlab), cap the in-memory
                 // bytecode cache at 512 MiB so total RSS stays comfortably around 8-10 GiB.
                 512 * 1024 * 1024
             } else {
@@ -11121,18 +11152,15 @@ impl Store {
     }
 
     /// Opens (or creates) a store at `store_path` from genesis, applying the
-    /// supplied [`StoreConfig`].
+    /// supplied [`StoreConfig`]. A genesis file that does not load, or whose chain
+    /// config is invalid, is refused before the store is opened.
     pub async fn new_from_genesis_with_config(
         store_path: &Path,
         engine_type: EngineType,
         genesis_path: &str,
         config: StoreConfig,
     ) -> Result<Self, StoreError> {
-        let file = std::fs::File::open(genesis_path)
-            .map_err(|error| StoreError::Custom(format!("Failed to open genesis file: {error}")))?;
-        let reader = std::io::BufReader::new(file);
-        let genesis: Genesis = serde_json::from_reader(reader)
-            .map_err(|e| StoreError::Custom(format!("Failed to deserialize genesis file: {e}")))?;
+        let genesis = Genesis::try_from(Path::new(genesis_path))?;
         let mut store = Self::new_with_config(store_path, engine_type, config)?;
         store.add_initial_state(genesis).await?;
         Ok(store)
@@ -12176,6 +12204,9 @@ impl Store {
         Ok(out)
     }
 
+    /// Seeds the store with the genesis block, its state and the chain config. A
+    /// genesis whose blob schedule is invalid, or that is not the stored one, is
+    /// refused before anything is written.
     pub async fn add_initial_state(&mut self, genesis: Genesis) -> Result<(), StoreError> {
         self.add_initial_state_inner(genesis, false).await
     }
@@ -12202,6 +12233,10 @@ impl Store {
         genesis: Genesis,
         skip_genesis_validation: bool,
     ) -> Result<(), StoreError> {
+        // Not every caller loads the genesis from a file, whose conversion checks this. The
+        // config is applied to a stored genesis too, so it is checked with or without one.
+        genesis.config.validate_blob_schedules()?;
+
         debug!("Storing initial state from genesis");
 
         // Obtain genesis block
@@ -24887,6 +24922,12 @@ struct LatestBlockHeader {
     head_state_lock: Mutex<()>,
     /// Held by the one caller pinning a recent head's state.
     head_state_refresh: Mutex<()>,
+    /// Held while `header` is replaced, and by a caller that must see no new head
+    /// published until it is done (see [`Store::hold_latest_block_header`]). Reading the
+    /// header never takes it.
+    publication: Mutex<()>,
+    /// How many publications of a head found `publication` held and wait for it.
+    publications_waiting: AtomicUsize,
 }
 
 /// The state roots of the last [`RECENT_PINNED_STATES`] heads and the states pinned for
@@ -24941,11 +24982,35 @@ impl LatestBlockHeaderCache {
         self.current.number.load(Ordering::Acquire)
     }
 
+    /// Keeps [`Self::update`] from replacing the head while the returned guard lives.
+    pub fn hold(&self) -> MutexGuard<'_, ()> {
+        self.current
+            .publication
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     pub fn update(&self, header: BlockHeader) {
         let number = header.number;
         let state_root = header.state_root;
-        self.current.header.store(Arc::new(header));
-        self.current.number.store(number, Ordering::Release);
+        {
+            let _publication = match self.current.publication.try_lock() {
+                Ok(publication) => publication,
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    self.current
+                        .publications_waiting
+                        .fetch_add(1, Ordering::SeqCst);
+                    let publication = self.hold();
+                    self.current
+                        .publications_waiting
+                        .fetch_sub(1, Ordering::SeqCst);
+                    publication
+                }
+            };
+            self.current.header.store(Arc::new(header));
+            self.current.number.store(number, Ordering::Release);
+        }
         // Clear `state_root_on_disk` and bump `state_root_gen` under `head_state_lock` so a
         // concurrent `has_state_root_memoized` check started before the update cannot
         // repopulate a stale entry; also forget any synced answer that depended on the old head.
@@ -27522,12 +27587,12 @@ mod account_code_tests {
         // On a 32 GiB constrained host, the 3 GiB flat state cache plus the constrained
         // 8.5 GiB block cache and 1.25 GiB bytecode cache total 12.75 GiB (leaving >= 19 GiB
         // for Prysm, execution/memtables, and Linux OS page cache).
-        let sigma_total_caches = rocksdb_block_cache_size_beside_flat_state_for(Some(32 * GIB))
-            as u64
-            + code_cache_size_for(Some(32 * GIB))
-            + (mid.slot_bytes + mid.account_bytes) as u64;
-        assert_eq!(sigma_total_caches, (12 * GIB + 3 * GIB / 4) as u64);
-        assert!(sigma_total_caches < (32 * GIB / 2) as u64);
+        let constrained_total_caches =
+            rocksdb_block_cache_size_beside_flat_state_for(Some(32 * GIB)) as u64
+                + code_cache_size_for(Some(32 * GIB))
+                + (mid.slot_bytes + mid.account_bytes) as u64;
+        assert_eq!(constrained_total_caches, (12 * GIB + 3 * GIB / 4) as u64);
+        assert!(constrained_total_caches < (32 * GIB / 2) as u64);
     }
 
     #[test]
@@ -27537,7 +27602,7 @@ mod account_code_tests {
             slot_bytes: 384 * MIB,
             account_bytes: 128 * MIB,
         };
-        let sigma = FlatStateCacheBudget {
+        let constrained = FlatStateCacheBudget {
             slot_bytes: 768 * MIB,
             account_bytes: 256 * MIB,
         };
@@ -27553,8 +27618,8 @@ mod account_code_tests {
             (None, small),
             (Some(16 * GIB), small),
             (Some(28 * GIB - 1), small),
-            (Some(28 * GIB), sigma),
-            (Some(32 * GIB), sigma),
+            (Some(28 * GIB), constrained),
+            (Some(32 * GIB), constrained),
             (Some(32 * GIB + 1), mid),
             (Some(48 * GIB - 1), mid),
             (Some(48 * GIB), full),
@@ -28997,7 +29062,7 @@ mod state_history_tests {
         );
     }
 
-    /// Adversarial regression for the multi-layer reconciliation finding: with an
+    /// Adversarial regression for the multi-layer reconciliation bug: with an
     /// overlay installed, a commit targeting a root SEVERAL layers above the pivot
     /// must commit ONLY the bottom layer (the pivot tip `T`) per pass. Before the
     /// fix this swept every layer at once: the `debug_assert!(len == 1)` panicked in
@@ -31384,7 +31449,7 @@ mod trie_commit_tests {
             Some(trie_db_root)
         );
 
-        // P2 #3: `pin_state_inner` MUST reject cached layers with a missing, corrupt/mismatched,
+        // `pin_state_inner` MUST reject cached layers with a missing, corrupt/mismatched,
         // or oversized root row even though `cache.contains(state_root)` is true.
         let r_missing = H256::repeat_byte(0x91);
         let r_corrupt = H256::repeat_byte(0x92);
@@ -31428,7 +31493,7 @@ mod trie_commit_tests {
             "expected oversized error, got: {oversized_err}"
         );
 
-        // P2 #8: While a direct write (`odd && committing.is_none()`) is active, speculative
+        // While a direct write (`odd && committing.is_none()`) is active, speculative
         // readers immediately return `Contended` with 0 snapshots, and blocking readers sleep on
         // `writer_done` without opening snapshots until the direct write finishes.
         snapshots.store(0, AtomicOrdering::SeqCst);
@@ -31461,7 +31526,7 @@ mod trie_commit_tests {
         assert_eq!(snapshots.load(AtomicOrdering::SeqCst), 1);
     }
 
-    /// P1 #1: Overlapping direct `ACCOUNT_TRIE_NODES` writes and a direct write racing a layer
+    /// Overlapping direct `ACCOUNT_TRIE_NODES` writes and a direct write racing a layer
     /// commit SHALL be strictly serialized by `writer_lock`: generation parity is ALWAYS odd
     /// while any writer is active (never even with two active writers), and a layer commit's
     /// `finish(Some(root_a))` can NEVER overwrite a newer direct writer's disk state `root_b`.
@@ -31558,7 +31623,7 @@ mod trie_commit_tests {
         assert!(!store.can_extend_state_root(base).unwrap());
     }
 
-    /// P2 #4: `Store::from_backend_for_test` disables `disk_state_root` memoization because the
+    /// `Store::from_backend_for_test` disables `disk_state_root` memoization because the
     /// caller retains raw backend access or may wrap the same backend in independent `Store`
     /// handles.
     #[test]
@@ -34354,12 +34419,17 @@ mod sync_read_tests {
     }
 
     /// Scanning a block's logs SHALL count the receipts reading them counts and report, of
-    /// the logs log queries count, those the filter accepts with their receipt and block log
+    /// the ones whose logs count for log queries, the successful ones and a frame
+    /// transaction's, the logs the filter accepts with their receipt and block log
     /// indices, as filtering the receipts read whole does: for a block on disk, one still
     /// buffered, an empty block and a block the store does not hold, with failed receipts
-    /// among them, under filters accepting every log, none, or some.
+    /// among them, a frame one one of whose frames failed too, under filters accepting
+    /// every log, none, or some.
     #[tokio::test]
     async fn scanned_block_logs_match_the_filtered_receipts() {
+        use ethrex_common::types::{
+            FRAME_RECEIPT_STATUS_FAILURE, FRAME_RECEIPT_STATUS_SUCCESS, FrameReceipt,
+        };
         let store = Store::new("", EngineType::InMemory).unwrap();
         let log = |address: u64, topics: &[u64]| Log {
             address: Address::from_low_u64_be(address),
@@ -34382,11 +34452,33 @@ mod sync_read_tests {
                     84_000,
                     vec![log(3, &[]), log(1, &[2, 3, 4, 5, 6]), log(2, &[1])],
                 ),
+                Receipt {
+                    tx_type: TxType::Frame,
+                    succeeded: false,
+                    cumulative_gas_used: 126_000,
+                    logs: vec![log(2, &[1, 3])],
+                    payer: Some(Address::from_low_u64_be(9)),
+                    frame_receipts: Some(vec![
+                        FrameReceipt {
+                            status: FRAME_RECEIPT_STATUS_SUCCESS,
+                            gas_used: 21_000,
+                            state_gas_used: 0,
+                            logs: vec![log(2, &[1, 3])],
+                        },
+                        FrameReceipt {
+                            status: FRAME_RECEIPT_STATUS_FAILURE,
+                            gas_used: 21_000,
+                            state_gas_used: 0,
+                            logs: vec![],
+                        },
+                    ]),
+                },
+                Receipt::new(TxType::Legacy, true, 147_000, vec![log(1, &[1])]),
             ]
         };
-        let on_disk = block(1, H256::repeat_byte(1), 0..4);
+        let on_disk = block(1, H256::repeat_byte(1), 0..6);
         let empty = block(2, on_disk.hash(), 0..0);
-        let buffered = block(3, empty.hash(), 10..14);
+        let buffered = block(3, empty.hash(), 10..16);
         store.add_block(on_disk.clone()).await.unwrap();
         store
             .add_receipts(on_disk.hash(), logged_receipts())
@@ -34413,7 +34505,10 @@ mod sync_read_tests {
                 let mut expected = Vec::new();
                 let mut block_log_index = 0;
                 for (tx_index, receipt) in receipts.iter().enumerate() {
-                    for log in receipt.queryable_logs() {
+                    if !receipt.logs_count_for_queries() {
+                        continue;
+                    }
+                    for log in &receipt.logs {
                         if filter(log.address, &log.topics) {
                             expected.push((tx_index, block_log_index, log.clone()));
                         }
@@ -34429,12 +34524,17 @@ mod sync_read_tests {
         }
         for hash in [on_disk.hash(), buffered.hash()] {
             let (receipt_count, logs) = store.scan_block_logs_sync(&hash, |_, _| true).unwrap();
-            assert_eq!(receipt_count, 4);
+            assert_eq!(receipt_count, 6);
             let positions: Vec<(usize, u64)> = logs
                 .iter()
                 .map(|(tx_index, log_index, _)| (*tx_index, *log_index))
                 .collect();
-            assert_eq!(positions, vec![(0, 0), (0, 1), (3, 2), (3, 3), (3, 4)]);
+            // The failed frame transaction keeps its first frame's log, the logs after it
+            // counting on.
+            assert_eq!(
+                positions,
+                vec![(0, 0), (0, 1), (3, 2), (3, 3), (3, 4), (4, 5), (5, 6)]
+            );
         }
         assert_eq!(
             store
@@ -42128,11 +42228,16 @@ mod durable_head_tests {
         let logs_b = store_b
             .scan_block_logs_sync(&block_hash, |_, _| true)
             .expect("scan_block_logs_sync b");
-        // A frame transaction keeps the logs of its frames that succeeded when a sibling frame
-        // fails (`frame_failed` has `succeeded == false`), and log queries count them, so
-        // `frame_ok` (2 logs) + `frame_failed` (1 log) + `eip1559` (1 log) = 4 matched logs.
+        // `frame_failed` has `succeeded == false`, but a frame transaction keeps the logs of
+        // its frames that did not fail: `frame_ok` (2 logs) + `frame_failed` (1 log) +
+        // `eip1559` (1 log) = 4 matched logs, the last two counting on from the first two.
         assert_eq!(logs_a.0, receipts.len());
-        assert_eq!(logs_a.1.len(), 4);
+        let positions: Vec<(usize, u64)> = logs_a
+            .1
+            .iter()
+            .map(|(tx_index, log_index, _)| (*tx_index, *log_index))
+            .collect();
+        assert_eq!(positions, [(0, 0), (0, 1), (1, 2), (2, 3)]);
         assert_eq!(logs_a, logs_b);
     }
 
@@ -42242,6 +42347,128 @@ mod durable_head_tests {
         assert_eq!(read, complete);
         assert!(read.frame_receipt_root().is_ok());
         assert_eq!(read.frame_receipt_root(), complete.frame_receipt_root());
+    }
+
+    /// A new head is not published while the latest one is held: its publisher waits on
+    /// the hold, which the count of waiting publications shows, and publishes as soon as
+    /// the hold is released.
+    #[test]
+    fn a_head_publication_waits_for_the_hold_and_finishes_once_it_is_released() {
+        let cache = Arc::new(LatestBlockHeaderCache {
+            current: Arc::default(),
+        });
+        let held = cache.hold();
+        let publisher = {
+            let cache = Arc::clone(&cache);
+            std::thread::spawn(move || {
+                cache.update(BlockHeader {
+                    number: 7,
+                    ..Default::default()
+                })
+            })
+        };
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while cache.current.publications_waiting.load(Ordering::SeqCst) == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the publisher never waited on the hold"
+            );
+            std::thread::yield_now();
+        }
+        assert_eq!(cache.get().number, 0, "a head was published past the hold");
+        assert!(!publisher.is_finished());
+
+        drop(held);
+        publisher.join().expect("the publisher");
+        assert_eq!(cache.get().number, 7);
+        assert_eq!(cache.current.publications_waiting.load(Ordering::SeqCst), 0);
+    }
+
+    /// A frame receipt received from a peer was stored without logs at the top level,
+    /// which its consensus encoding does not carry: read back, one at a time, with its
+    /// block or scanned for a log query, it holds its frames' logs, in frame order, and
+    /// the logs after it keep their block-wide indices.
+    #[tokio::test]
+    async fn a_frame_receipt_stored_without_its_logs_reads_back_its_frames_logs() {
+        use ethrex_common::types::{
+            FRAME_RECEIPT_STATUS_SUCCESS, FrameReceipt, Log, Receipt, TxType,
+        };
+
+        let log = |n: u64| Log {
+            address: Address::from_low_u64_be(n),
+            topics: vec![H256::from_low_u64_be(n)],
+            data: Bytes::new(),
+        };
+        let frame = |logs: Vec<Log>| FrameReceipt {
+            status: FRAME_RECEIPT_STATUS_SUCCESS,
+            gas_used: 21_000,
+            state_gas_used: 0,
+            logs,
+        };
+        let executed = Receipt {
+            tx_type: TxType::Frame,
+            succeeded: true,
+            cumulative_gas_used: 63_000,
+            logs: vec![log(1), log(2), log(3)],
+            payer: Some(Address::from_low_u64_be(9)),
+            frame_receipts: Some(vec![
+                frame(vec![log(1)]),
+                frame(vec![]),
+                frame(vec![log(2), log(3)]),
+            ]),
+        };
+        let received = Receipt {
+            logs: Vec::new(),
+            ..executed.clone()
+        };
+        let after = Receipt::new(TxType::EIP1559, true, 84_000, vec![log(4)]);
+
+        let header = BlockHeader {
+            number: 1,
+            parent_hash: H256::zero(),
+            state_root: H256::from_low_u64_be(1),
+            ..Default::default()
+        };
+        let block_hash = header.hash();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::from_backend_for_test(
+            Arc::new(InMemoryBackend::open().expect("open mem")),
+            dir.path(),
+        )
+        .expect("store");
+        store
+            .add_block(Block::new(header, Default::default()))
+            .await
+            .expect("add_block");
+        store
+            .add_receipts(block_hash, vec![received, after.clone()])
+            .await
+            .expect("add_receipts");
+        store
+            .forkchoice_update(vec![(1, block_hash)], 1, block_hash, None, None)
+            .await
+            .expect("fcu");
+
+        assert_eq!(
+            store.get_receipt(1, 0).await.expect("get_receipt"),
+            Some(executed.clone())
+        );
+        assert_eq!(
+            store
+                .get_receipts_for_block(&block_hash)
+                .await
+                .expect("get_receipts_for_block"),
+            vec![executed, after]
+        );
+        let (receipt_count, logs) = store
+            .scan_block_logs_sync(&block_hash, |_, _| true)
+            .expect("scan_block_logs_sync");
+        assert_eq!(receipt_count, 2);
+        let positions: Vec<(usize, u64, u64)> = logs
+            .iter()
+            .map(|(tx_index, log_index, log)| (*tx_index, *log_index, log.address.to_low_u64_be()))
+            .collect();
+        assert_eq!(positions, [(0, 0, 1), (0, 1, 2), (0, 2, 3), (1, 3, 4)]);
     }
 
     #[test]

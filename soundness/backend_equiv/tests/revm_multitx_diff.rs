@@ -4300,7 +4300,7 @@ fn assert_revm_tx_error_matches(
             let max_fee = tx
                 .max_fee_per_gas()
                 .unwrap_or_else(|| panic!("{case_name}: missing max_fee_per_gas"));
-            let expected_fee = U256::from(tx.gas_limit()) * U256::from(max_fee) + tx.value();
+            let expected_fee = U256::from(tx.gas_limit()) * max_fee + tx.value();
             let expected_balance = prefix_out
                 .accounts
                 .get(&keccak(sender.as_bytes()))

@@ -4,13 +4,13 @@ use ethrex_common::{
     Address, Bloom, H160,
     constants::{EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH},
     types::{
-        AccountState, Block, BlockBody, BlockHeader, ChainConfig, Code, Genesis, Receipt,
-        Transaction, TxType,
+        AccountState, Block, BlockBody, BlockHeader, ChainConfig, Code, ForkBlobSchedule, Genesis,
+        GenesisError, Receipt, Transaction, TxType,
     },
     utils::keccak,
 };
 use ethrex_rlp::{decode::RLPDecode, encode::RLPEncode};
-use ethrex_storage::{EngineType, Store, error::StoreError};
+use ethrex_storage::{EngineType, Store, StoreConfig, error::StoreError};
 use std::{fs, str::FromStr};
 
 #[tokio::test]
@@ -54,6 +54,8 @@ async fn test_store_suite(engine_type: EngineType) {
     run_test(test_store_block_tags, engine_type).await;
     run_test(test_chain_config_storage, engine_type).await;
     run_test(test_genesis_block, engine_type).await;
+    run_test(test_genesis_with_an_invalid_blob_schedule, engine_type).await;
+    test_genesis_file_with_an_invalid_blob_schedule(engine_type).await;
     run_test(test_iter_accounts, engine_type).await;
     run_test(test_iter_storage, engine_type).await;
     run_test(test_bad_blocks, engine_type).await;
@@ -198,6 +200,122 @@ async fn test_genesis_block(mut store: Store) {
         "skip-validation on a fresh datadir must build the supplied genesis"
     );
     assert_eq!(fresh.get_chain_config(), hive_config);
+}
+
+/// Blob schedules under which the blob fee market is not defined: no update fraction, no blobs
+/// and a target past the maximum.
+const INVALID_BLOB_SCHEDULES: [ForkBlobSchedule; 3] = [
+    ForkBlobSchedule {
+        target: 6,
+        max: 9,
+        base_fee_update_fraction: 0,
+    },
+    ForkBlobSchedule {
+        target: 0,
+        max: 0,
+        base_fee_update_fraction: 5007716,
+    },
+    ForkBlobSchedule {
+        target: 10,
+        max: 9,
+        base_fee_update_fraction: 5007716,
+    },
+];
+
+/// A genesis in JSON with the given blob schedules. Cancun is active at its genesis block, and
+/// Prague activates later.
+fn genesis_with_blob_schedules(
+    cancun: Option<ForkBlobSchedule>,
+    prague: Option<ForkBlobSchedule>,
+) -> serde_json::Value {
+    let mut genesis: serde_json::Value =
+        serde_json::from_str(include_str!("../../../fixtures/genesis/kurtosis.json"))
+            .expect("deserialize kurtosis.json");
+    for (fork, schedule) in [("cancun", cancun), ("prague", prague)] {
+        if let Some(schedule) = schedule {
+            genesis["config"]["blobSchedule"][fork] = serde_json::to_value(schedule).unwrap();
+        }
+    }
+    genesis
+}
+
+fn refuses_blob_schedule<T>(result: Result<T, StoreError>, schedule: ForkBlobSchedule) -> bool {
+    matches!(
+        result,
+        Err(StoreError::Genesis(GenesisError::InvalidBlobSchedule(refused))) if refused == schedule
+    )
+}
+
+/// A genesis with an invalid blob schedule is refused, for a fork active at the genesis block
+/// or later, and nothing of it is stored.
+async fn test_genesis_with_an_invalid_blob_schedule(mut store: Store) {
+    let genesis = |cancun, prague| -> Genesis {
+        serde_json::from_value(genesis_with_blob_schedules(cancun, prague)).unwrap()
+    };
+    let refused = || {
+        INVALID_BLOB_SCHEDULES.into_iter().flat_map(|schedule| {
+            [
+                (schedule, genesis(Some(schedule), None)),
+                (schedule, genesis(None, Some(schedule))),
+            ]
+        })
+    };
+
+    for (schedule, genesis) in refused() {
+        let genesis_hash = genesis.get_block().hash();
+        let result = store.add_initial_state(genesis.clone()).await;
+        assert!(refuses_blob_schedule(result, schedule), "{schedule:?}");
+        let result = store.add_initial_state_skip_validation(genesis).await;
+        assert!(refuses_blob_schedule(result, schedule), "{schedule:?}");
+        // By hash: a store without blocks answers for block 0 with a default header.
+        assert_eq!(store.get_block_header_by_hash(genesis_hash).unwrap(), None);
+        assert!(store.get_earliest_block_number().await.is_err());
+        assert_eq!(store.get_chain_config(), ChainConfig::default());
+    }
+
+    // A stored chain config refuses the genesis of another chain, so none was stored.
+    let mut other_chain = genesis(None, None);
+    other_chain.config.chain_id += 1;
+    let config = other_chain.config;
+    store.add_initial_state(other_chain).await.unwrap();
+
+    // The chain config is applied to a stored genesis too, and stays as it was.
+    for (schedule, mut genesis) in refused() {
+        genesis.config.chain_id = config.chain_id;
+        let result = store.add_initial_state(genesis.clone()).await;
+        assert!(refuses_blob_schedule(result, schedule), "{schedule:?}");
+        let result = store.add_initial_state_skip_validation(genesis).await;
+        assert!(refuses_blob_schedule(result, schedule), "{schedule:?}");
+        assert_eq!(store.get_chain_config(), config);
+    }
+}
+
+/// A genesis file with an invalid blob schedule is refused before a database is created.
+async fn test_genesis_file_with_an_invalid_blob_schedule(engine_type: EngineType) {
+    let dir = tempfile::tempdir().unwrap();
+    let genesis_path = dir.path().join("genesis.json");
+    let store_path = dir.path().join("store");
+    let open = |genesis: serde_json::Value| {
+        fs::write(&genesis_path, genesis.to_string()).unwrap();
+        Store::new_from_genesis_with_config(
+            &store_path,
+            engine_type,
+            genesis_path.to_str().unwrap(),
+            StoreConfig::default(),
+        )
+    };
+    for schedule in INVALID_BLOB_SCHEDULES {
+        for genesis in [
+            genesis_with_blob_schedules(Some(schedule), None),
+            genesis_with_blob_schedules(None, Some(schedule)),
+        ] {
+            let result = open(genesis).await;
+            assert!(refuses_blob_schedule(result, schedule), "{schedule:?}");
+            assert!(!store_path.exists(), "{schedule:?}");
+        }
+    }
+    let store = open(genesis_with_blob_schedules(None, None)).await.unwrap();
+    assert_eq!(store.get_earliest_block_number().await.unwrap(), 0);
 }
 
 fn remove_test_dbs(path: &str) {

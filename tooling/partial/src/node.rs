@@ -127,6 +127,20 @@ pub enum NodeError {
     /// The raw transaction is not acceptable.
     #[error("invalid transaction: {0}")]
     InvalidTransaction(String),
+    /// The reward percentiles are not in increasing order within 0 and 100, or are more than
+    /// [`ethrex_rpc::MAX_PERCENTILE_ARRAY_LEN`].
+    #[error(
+        "reward percentiles must be ascending within 0..=100, and at most {max}",
+        max = ethrex_rpc::MAX_PERCENTILE_ARRAY_LEN
+    )]
+    InvalidRewardPercentiles,
+    /// No block can follow this one, so it has no next blob base fee: no excess blob gas
+    /// follows its own.
+    #[error("no excess blob gas follows the one of block {number}")]
+    NoNextExcessBlobGas {
+        /// The block's number.
+        number: u64,
+    },
     /// The node is not anchored yet or is stopping.
     #[error("node not ready")]
     NotReady,
@@ -632,7 +646,12 @@ impl Node {
     }
 
     /// `eth_feeHistory` over held headers: base fees, gas-used ratios and, if asked, reward
-    /// percentiles from verified bodies. `newest` is the newest block included.
+    /// percentiles from verified bodies and receipts, each transaction's reward weighted by
+    /// the gas its receipt says it used, as a full node computes them. `newest` is the
+    /// newest block included. The percentiles must be in increasing order, repeats allowed,
+    /// within 0 and 100, and are otherwise refused: they are read off the sorted rewards in
+    /// one pass, which would answer any that goes back with the reward it had reached. More
+    /// of them than a full node takes are refused too, before a body or a receipt is fetched.
     pub async fn fee_history(
         &self,
         block_count: u64,
@@ -641,6 +660,13 @@ impl Node {
     ) -> Result<FeeHistory, NodeError> {
         const MAX_BLOCKS: u64 = 1024;
         const MAX_BLOCKS_WITH_REWARDS: u64 = 16;
+        // A NaN is in no range.
+        if reward_percentiles.len() > ethrex_rpc::MAX_PERCENTILE_ARRAY_LEN
+            || !reward_percentiles.iter().all(|p| (0.0..=100.0).contains(p))
+            || !reward_percentiles.is_sorted()
+        {
+            return Err(NodeError::InvalidRewardPercentiles);
+        }
         let newest = self.header(newest)?;
         let cap = if reward_percentiles.is_empty() {
             MAX_BLOCKS
@@ -676,7 +702,8 @@ impl Node {
             history
                 .base_fee_per_gas
                 .push(h.base_fee_per_gas.unwrap_or_default());
-            history.base_fee_per_blob_gas.push(blob_base_fee(h, config));
+            let base_fee_per_blob_gas = blob_base_fee(h, config);
+            history.base_fee_per_blob_gas.push(base_fee_per_blob_gas);
             history.gas_used_ratio.push(ratio(h.gas_used, h.gas_limit));
             let max_blob_gas = config.get_fork_blob_schedule(h.timestamp).map_or(0, |s| {
                 u64::from(s.max).saturating_mul(u64::from(ethrex_common::constants::GAS_PER_BLOB))
@@ -685,35 +712,20 @@ impl Node {
                 .blob_gas_used_ratio
                 .push(ratio(h.blob_gas_used.unwrap_or_default(), max_blob_gas));
             if !reward_percentiles.is_empty() {
-                let body = fetch::body(self.shared.peers.as_ref(), header.clone()).await?;
-                let mut tips: Vec<(u64, u64)> = body
-                    .body()
-                    .transactions
-                    .iter()
-                    .filter_map(|tx| {
-                        let effective = tx.effective_gas_price(h.base_fee_per_gas)?;
-                        let tip = effective
-                            .saturating_sub(U256::from(h.base_fee_per_gas.unwrap_or_default()));
-                        Some((u64::try_from(tip).ok()?, tx.gas_limit()))
-                    })
-                    .collect();
-                tips.sort_unstable();
-                let total_gas: u64 = tips.iter().map(|(_, gas)| *gas).sum();
-                let rewards = reward_percentiles
-                    .iter()
-                    .map(|p| {
-                        let threshold = (total_gas as f64) * p / 100.0;
-                        let mut acc = 0u64;
-                        for (tip, gas) in &tips {
-                            acc = acc.saturating_add(*gas);
-                            if (acc as f64) >= threshold {
-                                return *tip;
-                            }
-                        }
-                        tips.last().map_or(0, |(tip, _)| *tip)
-                    })
-                    .collect();
-                history.reward.push(rewards);
+                let peers = self.shared.peers.as_ref();
+                let body = fetch::body(peers, header.clone()).await?;
+                let receipts = fetch::receipts(peers, header.clone()).await?;
+                // A frame transaction's reward is the priority fee its settlement paid,
+                // which can pass 2**64.
+                let rewards = ethrex_rpc::sorted_rewards(
+                    &body.body().transactions,
+                    receipts.receipts(),
+                    h.base_fee_per_gas.unwrap_or_default(),
+                    base_fee_per_blob_gas,
+                );
+                history
+                    .reward
+                    .push(ethrex_rpc::percentiles_of(&rewards, reward_percentiles));
             }
         }
         if let Some(last) = headers.last() {
@@ -722,7 +734,7 @@ impl Node {
                 .push(next_base_fee(last.header(), config));
             history
                 .base_fee_per_blob_gas
-                .push(next_blob_base_fee(last.header(), config));
+                .push(next_blob_base_fee(last.header(), config)?);
         }
         Ok(history)
     }
@@ -768,7 +780,7 @@ pub struct FeeHistory {
     /// Blob gas used over the maximum, per block.
     pub blob_gas_used_ratio: Vec<f64>,
     /// Reward percentiles per block, if requested.
-    pub reward: Vec<Vec<u64>>,
+    pub reward: Vec<Vec<U256>>,
 }
 
 fn single(miss: Miss) -> Misses {
@@ -798,7 +810,8 @@ pub fn next_base_fee(header: &BlockHeader, _config: &ChainConfig) -> u64 {
     .unwrap_or(parent_base_fee)
 }
 
-fn blob_base_fee(header: &BlockHeader, config: &ChainConfig) -> U256 {
+/// The blob base fee of the block of `header`, at which its blob gas is priced.
+pub(crate) fn blob_base_fee(header: &BlockHeader, config: &ChainConfig) -> U256 {
     let Some(schedule) = config.get_fork_blob_schedule(header.timestamp) else {
         return U256::zero();
     };
@@ -808,11 +821,22 @@ fn blob_base_fee(header: &BlockHeader, config: &ChainConfig) -> U256 {
     )
 }
 
-fn next_blob_base_fee(header: &BlockHeader, config: &ChainConfig) -> U256 {
+/// The blob base fee of the block after `header`.
+pub(crate) fn next_blob_base_fee(
+    header: &BlockHeader,
+    config: &ChainConfig,
+) -> Result<U256, NodeError> {
     let Some(schedule) = config.get_fork_blob_schedule(header.timestamp) else {
-        return U256::zero();
+        return Ok(U256::zero());
     };
     let fork = config.fork(header.timestamp);
-    let excess = ethrex_common::types::calc_excess_blob_gas(header, schedule, fork);
-    calculate_base_fee_per_blob_gas(excess, schedule.base_fee_update_fraction)
+    let excess = ethrex_common::types::calc_excess_blob_gas(header, schedule, fork).ok_or(
+        NodeError::NoNextExcessBlobGas {
+            number: header.number,
+        },
+    )?;
+    Ok(calculate_base_fee_per_blob_gas(
+        excess,
+        schedule.base_fee_update_fraction,
+    ))
 }

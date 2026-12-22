@@ -170,8 +170,8 @@ fn library_initcode_at(library: Address) -> Vec<u8> {
 /// The contract a plain transaction calls: it creates an account whose
 /// constructor delegates it to `DELEGATE`, then calls it with one byte (the
 /// delegate re-delegates it to `OTHER_DELEGATE`) and with two bytes (the delegate
-/// self-destructs it).
-fn create_then_redelegate_then_destroy() -> (Vec<u8>, Vec<u8>) {
+/// sweeps it with SENDALL).
+fn create_then_redelegate_then_sweep() -> (Vec<u8>, Vec<u8>) {
     let initcode = library_initcode(0xF4);
     let len = u8::try_from(initcode.len()).expect("short");
     let mut code = vec![0x60, len, 0x60, 0x00, 0x5F, 0x39]; // CODECOPY(0, offset, len)
@@ -184,11 +184,11 @@ fn create_then_redelegate_then_destroy() -> (Vec<u8>, Vec<u8>) {
     let offset = u8::try_from(code.len()).expect("short");
     code[3] = offset;
     code.extend_from_slice(&initcode);
-    // The delegate: one byte of data re-delegates, anything else self-destructs.
+    // The delegate: one byte of data re-delegates, anything else sweeps.
     let mut delegate = vec![0x36, 0x60, 0x01, 0x14, 0x15, 0x60, 0x00, 0x57];
     delegate.extend_from_slice(&setselfdelegate_code(OTHER_DELEGATE));
-    let destroy_at = u8::try_from(delegate.len()).expect("short");
-    delegate[6] = destroy_at;
+    let sweep_at = u8::try_from(delegate.len()).expect("short");
+    delegate[6] = sweep_at;
     delegate.push(0x5B);
     delegate.push(0x73);
     delegate.extend_from_slice(BENEFICIARY.as_bytes());
@@ -197,12 +197,13 @@ fn create_then_redelegate_then_destroy() -> (Vec<u8>, Vec<u8>) {
 }
 
 #[test]
-fn ordinary_delegation_commits_before_6780_deletion() {
-    // The created account is re-delegated and then self-destructed in the same
+fn ordinary_delegation_survives_sendall_of_a_created_account() {
+    // The created account is re-delegated and then swept with SENDALL in the same
     // transaction: the pending indicator is written at the end of the top-level
-    // frame, before EIP-6780 deletes the account, so the account is gone.
+    // frame, and SENDALL deletes nothing (EIP-4758), so the account keeps the new
+    // indicator and its nonce.
     const CREATOR: Address = Address::repeat_byte(0xC1);
-    let (creator, delegate) = create_then_redelegate_then_destroy();
+    let (creator, delegate) = create_then_redelegate_then_sweep();
     for fresh in [false, true] {
         let mut db = state(&[
             (ORIGIN, Seed::funded()),
@@ -214,11 +215,11 @@ fn ordinary_delegation_commits_before_6780_deletion() {
             .expect("valid transaction");
         assert!(report.is_success(), "fresh={fresh}: {:?}", report.result);
         let created = create_address(CREATOR, 1);
-        assert!(
-            code(&db, created).is_empty(),
-            "DEL-005 fresh={fresh}: the indicator outlived the EIP-6780 deletion"
+        assert_eq!(
+            (code(&db, created), nonce(&db, created)),
+            (ecdsa_disabled_indicator(OTHER_DELEGATE), 1),
+            "DEL-005 fresh={fresh}: the pending indicator was lost or SENDALL deleted the account"
         );
-        assert_eq!(nonce(&db, created), 0);
     }
 }
 

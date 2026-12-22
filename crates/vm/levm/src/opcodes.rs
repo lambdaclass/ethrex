@@ -734,7 +734,7 @@ impl<'a> VM<'a> {
             (Opcode::SSTORE as u8, Opcode::SSTORE as u8),
             (Opcode::TSTORE as u8, Opcode::TSTORE as u8),
             (Opcode::LOG0 as u8, Opcode::LOG4 as u8),
-            // Creation, return, revert and self-destruct; CREATE and CREATE2 halt
+            // Creation, return, revert and SENDALL; CREATE, CREATE2 and SENDALL halt
             // as state writes in a static call.
             (Opcode::CREATE as u8, Opcode::CREATE as u8),
         ];

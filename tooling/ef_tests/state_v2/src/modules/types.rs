@@ -410,7 +410,6 @@ fn parent_blob_gas(
         [over_target, under_reserve_price]
             .into_iter()
             .flatten()
-            .filter(|parent_excess| parent_excess.checked_add(blob_gas_used).is_some())
             .find(|parent_excess| {
                 let parent = BlockHeader {
                     base_fee_per_gas: Some(base_fee),
@@ -418,7 +417,7 @@ fn parent_blob_gas(
                     blob_gas_used: Some(blob_gas_used),
                     ..Default::default()
                 };
-                calc_excess_blob_gas(&parent, schedule, fork) == excess
+                calc_excess_blob_gas(&parent, schedule, fork) == Some(excess)
             })
             .map(|parent_excess| (parent_excess, blob_gas_used))
     })
@@ -851,7 +850,7 @@ mod tests {
                         Some(base_fee),
                         "{what}"
                     );
-                    assert_eq!(child_excess(&parent, fork), excess, "{what}");
+                    assert_eq!(child_excess(&parent, fork), Some(excess), "{what}");
                 }
             }
         }
@@ -867,13 +866,16 @@ mod tests {
             excess_blob_gas: Some(14 * gas_per_blob),
             ..parent
         };
-        assert_eq!(child_excess(&over_target, Fork::Hegota), 14 * gas_per_blob);
+        assert_eq!(
+            child_excess(&over_target, Fork::Hegota),
+            Some(14 * gas_per_blob)
+        );
 
         // No parent leads to one blob of excess at this base fee. A state test has a genesis
         // all the same, and only its import as a block finds the header invalid.
         test.env.current_excess_blob_gas = Some(gas_per_blob.into());
         let parent = header(&test, Fork::Hegota);
-        assert_ne!(child_excess(&parent, Fork::Hegota), gas_per_blob);
+        assert_ne!(child_excess(&parent, Fork::Hegota), Some(gas_per_blob));
 
         // The largest numbers a header holds overflow nothing.
         test.env.current_excess_blob_gas = Some(u64::MAX.into());

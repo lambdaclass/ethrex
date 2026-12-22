@@ -721,13 +721,14 @@ pub fn validate_block_access_list_size(
 /// Perform validations over the block's blob gas usage.
 /// Must be called only if the block has cancun activated.
 pub fn verify_blob_gas_usage(block: &Block, config: &ChainConfig) -> Result<(), InvalidBlockError> {
-    let mut blob_gas_used = 0_u32;
+    let mut blob_gas_used = 0_u64;
     let mut blobs_in_block = 0_u32;
     let max_blob_number_per_block = config
         .get_fork_blob_schedule(block.header.timestamp)
         .map(|schedule| schedule.max)
         .ok_or(InvalidBlockError::InvalidBlockFork)?;
-    let max_blob_gas_per_block = max_blob_number_per_block * GAS_PER_BLOB;
+    let max_blob_gas_per_block =
+        u64::from(max_blob_number_per_block).saturating_mul(u64::from(GAS_PER_BLOB));
 
     for transaction in block.body.transactions.iter() {
         match transaction {
@@ -736,7 +737,7 @@ pub fn verify_blob_gas_usage(block: &Block, config: &ChainConfig) -> Result<(), 
                 blobs_in_block += tx.blob_versioned_hashes.len() as u32;
             }
             crate::types::Transaction::FrameTransaction(tx) => {
-                blob_gas_used += GAS_PER_BLOB * tx.blob_versioned_hashes.len() as u32;
+                blob_gas_used += tx.blob_gas();
                 blobs_in_block += tx.blob_versioned_hashes.len() as u32;
             }
             _ => {}
@@ -751,7 +752,7 @@ pub fn verify_blob_gas_usage(block: &Block, config: &ChainConfig) -> Result<(), 
     if block
         .header
         .blob_gas_used
-        .is_some_and(|header_blob_gas_used| header_blob_gas_used != blob_gas_used as u64)
+        .is_some_and(|header_blob_gas_used| header_blob_gas_used != blob_gas_used)
     {
         return Err(InvalidBlockError::BlobGasUsedMismatch);
     }
@@ -775,15 +776,15 @@ fn verify_transaction_max_gas_limit(block: &Block) -> Result<(), InvalidBlockErr
 }
 
 /// Calculates the blob gas required by a transaction.
-pub fn get_total_blob_gas(tx: &EIP4844Transaction) -> u32 {
-    GAS_PER_BLOB * tx.blob_versioned_hashes.len() as u32
+pub fn get_total_blob_gas(tx: &EIP4844Transaction) -> u64 {
+    (tx.blob_versioned_hashes.len() as u64).saturating_mul(u64::from(GAS_PER_BLOB))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::H256;
-    use crate::types::{Block, BlockBody, BlockHeader, ChainConfig, Transaction};
+    use crate::types::{Block, BlockBody, BlockHeader, ChainConfig, FrameTransaction, Transaction};
 
     /// Minimal cancun-active ChainConfig: only cancun_time set (= 0), default
     /// blob schedule (max = 6 blobs per block).
@@ -870,6 +871,43 @@ mod tests {
             verify_blob_gas_usage(&block, &config),
             Err(InvalidBlockError::BlobGasUsedMismatch)
         ));
+    }
+
+    /// Blob gas is summed and bounded in 64 bits: the 2**15 blobs the schedule allows here
+    /// are 2**32 blob gas, which 32 bits would wrap to zero, both as the limit and as the gas
+    /// of a full block.
+    #[test]
+    fn blob_gas_past_32_bits_does_not_wrap() {
+        const MAX_BLOBS: usize = 1 << 15;
+        let mut config = cancun_config();
+        config.blob_schedule.cancun.max = MAX_BLOBS as u32;
+        let verify = |transaction: Transaction, blobs: usize| {
+            let blob_gas_used = blobs as u64 * u64::from(GAS_PER_BLOB);
+            verify_blob_gas_usage(&make_block(vec![transaction], blob_gas_used), &config)
+        };
+        let blob_tx = |blobs: usize| {
+            Transaction::EIP4844Transaction(EIP4844Transaction {
+                blob_versioned_hashes: vec![H256::zero(); blobs],
+                ..Default::default()
+            })
+        };
+        let frame_tx = |blobs: usize| {
+            Transaction::FrameTransaction(FrameTransaction {
+                blob_versioned_hashes: vec![H256::zero(); blobs],
+                ..Default::default()
+            })
+        };
+
+        for blobs in [1, MAX_BLOBS] {
+            verify(blob_tx(blobs), blobs).expect("within the limit");
+            verify(frame_tx(blobs), blobs).expect("within the limit");
+        }
+        for transaction in [blob_tx(MAX_BLOBS + 1), frame_tx(MAX_BLOBS + 1)] {
+            assert!(matches!(
+                verify(transaction, MAX_BLOBS + 1),
+                Err(InvalidBlockError::ExceededMaxBlobGasPerBlock)
+            ));
+        }
     }
 
     #[test]
