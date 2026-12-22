@@ -24,9 +24,13 @@
 
 use std::collections::BTreeSet;
 
-use ethrex_common::{Address, H160, types::Fork};
+use ethrex_common::{
+    Address, H160,
+    types::{BlockHeader, ChainConfig, Fork},
+};
 use ethrex_crypto::NativeCrypto;
 use ethrex_levm::{
+    environment::EVMConfig,
     errors::{InternalError, VMError},
     precompiles::{PRECOMPILES, execute_precompile, is_precompile, precompiles_for_fork},
     vm::VMType,
@@ -245,4 +249,71 @@ fn difffuzz_covers_every_precompile() {
         "listed but served at no supported fork: {:?}",
         fmt(&stale)
     );
+}
+
+/// A BPO fork changes only blob parameters (EIP-7892), whatever fork it comes after: the fork
+/// LEVM executes with on a chain that also schedules one must run the same precompiles as
+/// without it, on L1 and on L2. `eth_config` lists the precompiles of that same fork. Every
+/// BPO fork is added alone to a chain on every other fork, so before Osaka too.
+#[test]
+fn difffuzz_bpo_fork_keeps_every_precompile() {
+    let schedules: [fn(&mut ChainConfig); 8] = [
+        |_| {},
+        |config| config.shanghai_time = Some(0),
+        |config| config.cancun_time = Some(0),
+        |config| config.prague_time = Some(0),
+        |config| config.osaka_time = Some(0),
+        |config| config.amsterdam_time = Some(0),
+        |config| config.hegota_time = Some(0),
+        |config| config.lstar_time = Some(0),
+    ];
+    let bpo_schedules: [fn(&mut ChainConfig); 5] = [
+        |config| config.bpo1_time = Some(0),
+        |config| config.bpo2_time = Some(0),
+        |config| config.bpo3_time = Some(0),
+        |config| config.bpo4_time = Some(0),
+        |config| config.bpo5_time = Some(0),
+    ];
+    let bpo_forks = Fork::BPO1..=Fork::BPO5;
+    let registered: Vec<Address> = PRECOMPILES
+        .iter()
+        .map(|p| p.address)
+        .chain([EXECUTE])
+        .collect();
+    let executed_fork = |config: &ChainConfig| {
+        EVMConfig::new_from_chain_config(config, &BlockHeader::default()).fork
+    };
+
+    let mut config = ChainConfig::default();
+    let mut base_forks = Vec::new();
+    for schedule in schedules {
+        schedule(&mut config);
+        let base = executed_fork(&config);
+        base_forks.push(base);
+        for bpo_schedule in bpo_schedules {
+            let mut with_bpo = config;
+            bpo_schedule(&mut with_bpo);
+            let fork = executed_fork(&with_bpo);
+            for vm_type in [VMType::L1, VMType::L2(Default::default())] {
+                let run_at = |fork| -> BTreeSet<Address> {
+                    registered
+                        .iter()
+                        .copied()
+                        .filter(|address| is_precompile(address, fork, vm_type))
+                        .collect()
+                };
+                assert_eq!(
+                    fmt(&run_at(fork)),
+                    fmt(&run_at(base)),
+                    "with a BPO fork, {base:?} runs as {fork:?} on {vm_type:?}"
+                );
+            }
+        }
+    }
+    // Every fork LEVM runs but the BPO ones was a base.
+    let expected: Vec<Fork> = supported_forks()
+        .into_iter()
+        .filter(|fork| !bpo_forks.contains(fork))
+        .collect();
+    assert_eq!(base_forks, expected);
 }

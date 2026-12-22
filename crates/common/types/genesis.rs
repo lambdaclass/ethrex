@@ -346,6 +346,30 @@ pub enum Fork {
     LStar = 27,
 }
 
+/// Every fork scheduled by timestamp, in schedule order.
+///
+/// NOTE: every timestamp-based fork MUST appear here. Omitting a fork makes
+/// `ChainConfig::next_fork` silently skip it. Forks activating at the same timestamp resolve
+/// by position, so the order also encodes the canonical schedule independent of the `Fork`
+/// enum's discriminants.
+///
+/// `ChainConfig::gather_forks`, which the fork id and `eth_config` read, holds all of them
+/// too, and `verkle_time`, which has no `Fork`.
+pub const TIMESTAMP_SCHEDULED_FORKS: [Fork; 12] = [
+    Fork::Shanghai,
+    Fork::Cancun,
+    Fork::Prague,
+    Fork::Osaka,
+    Fork::BPO1,
+    Fork::BPO2,
+    Fork::BPO3,
+    Fork::BPO4,
+    Fork::BPO5,
+    Fork::Amsterdam,
+    Fork::Hegota,
+    Fork::LStar,
+];
+
 impl From<Fork> for &str {
     fn from(fork: Fork) -> Self {
         match fork {
@@ -474,6 +498,13 @@ impl ChainConfig {
         output
     }
 
+    /// The fork whose rules apply at `block_timestamp`.
+    ///
+    /// A BPO fork takes the rules of the fork before it and changes only the blob parameters
+    /// (EIP-7892), which come from [`Self::get_fork_blob_schedule`]. The BPO variants of
+    /// [`Fork`] compare above Osaka, so they are returned only once Osaka is active: on a
+    /// chain that schedules a BPO fork without it, the rules stay those of the fork before
+    /// Osaka.
     pub fn get_fork(&self, block_timestamp: u64) -> Fork {
         if self.is_lstar_activated(block_timestamp) {
             Fork::LStar
@@ -481,18 +512,20 @@ impl ChainConfig {
             Fork::Hegota
         } else if self.is_amsterdam_activated(block_timestamp) {
             Fork::Amsterdam
-        } else if self.is_bpo5_activated(block_timestamp) {
-            Fork::BPO5
-        } else if self.is_bpo4_activated(block_timestamp) {
-            Fork::BPO4
-        } else if self.is_bpo3_activated(block_timestamp) {
-            Fork::BPO3
-        } else if self.is_bpo2_activated(block_timestamp) {
-            Fork::BPO2
-        } else if self.is_bpo1_activated(block_timestamp) {
-            Fork::BPO1
         } else if self.is_osaka_activated(block_timestamp) {
-            Fork::Osaka
+            if self.is_bpo5_activated(block_timestamp) {
+                Fork::BPO5
+            } else if self.is_bpo4_activated(block_timestamp) {
+                Fork::BPO4
+            } else if self.is_bpo3_activated(block_timestamp) {
+                Fork::BPO3
+            } else if self.is_bpo2_activated(block_timestamp) {
+                Fork::BPO2
+            } else if self.is_bpo1_activated(block_timestamp) {
+                Fork::BPO1
+            } else {
+                Fork::Osaka
+            }
         } else if self.is_prague_activated(block_timestamp) {
             Fork::Prague
         } else if self.is_cancun_activated(block_timestamp) {
@@ -548,34 +581,18 @@ impl ChainConfig {
         // Pick the scheduled fork with the smallest activation timestamp strictly
         // greater than `block_timestamp`. Iterating all timestamp-based forks avoids
         // bugs when intermediate forks (e.g. BPOs) are skipped in a network's schedule.
-        //
-        // NOTE: every timestamp-based fork MUST appear here in chronological order.
-        // Omitting a fork will silently cause `next_fork` to skip it; ties are
-        // broken by array position, so the order also encodes the canonical
-        // schedule independent of the `Fork` enum's discriminants.
-        [
-            Fork::Shanghai,
-            Fork::Cancun,
-            Fork::Prague,
-            Fork::Osaka,
-            Fork::BPO1,
-            Fork::BPO2,
-            Fork::BPO3,
-            Fork::BPO4,
-            Fork::BPO5,
-            Fork::Amsterdam,
-            Fork::Hegota,
-            Fork::LStar,
-        ]
-        .into_iter()
-        .enumerate()
-        .filter_map(|(pos, fork)| {
-            self.get_activation_timestamp_for_fork(fork)
-                .filter(|&t| t > block_timestamp)
-                .map(|t| (fork, t, pos))
-        })
-        .min_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2)))
-        .map(|(fork, _, _)| fork)
+        // Forks scheduled at one timestamp activate together, so a tie goes to the later
+        // one in `TIMESTAMP_SCHEDULED_FORKS`, the fork in force from that timestamp on.
+        TIMESTAMP_SCHEDULED_FORKS
+            .into_iter()
+            .enumerate()
+            .filter_map(|(pos, fork)| {
+                self.get_activation_timestamp_for_fork(fork)
+                    .filter(|&t| t > block_timestamp)
+                    .map(|t| (fork, t, pos))
+            })
+            .min_by(|a, b| a.1.cmp(&b.1).then_with(|| b.2.cmp(&a.2)))
+            .map(|(fork, _, _)| fork)
     }
 
     pub fn get_last_scheduled_fork(&self) -> Fork {
@@ -606,8 +623,12 @@ impl ChainConfig {
         }
     }
 
+    /// The activation timestamp of a timestamp-scheduled fork. `None` when the fork is
+    /// not scheduled, or is activated by block number (Paris and earlier), since a block
+    /// number is not a timestamp.
     pub fn get_activation_timestamp_for_fork(&self, fork: Fork) -> Option<u64> {
         match fork {
+            Fork::Shanghai => self.shanghai_time,
             Fork::Cancun => self.cancun_time,
             Fork::Prague => self.prague_time,
             Fork::Osaka => self.osaka_time,
@@ -619,19 +640,6 @@ impl ChainConfig {
             Fork::Amsterdam => self.amsterdam_time,
             Fork::Hegota => self.hegota_time,
             Fork::LStar => self.lstar_time,
-            Fork::Homestead => self.homestead_block,
-            Fork::DaoFork => self.dao_fork_block,
-            Fork::Byzantium => self.byzantium_block,
-            Fork::Constantinople => self.constantinople_block,
-            Fork::Petersburg => self.petersburg_block,
-            Fork::Istanbul => self.istanbul_block,
-            Fork::MuirGlacier => self.muir_glacier_block,
-            Fork::Berlin => self.berlin_block,
-            Fork::London => self.london_block,
-            Fork::ArrowGlacier => self.arrow_glacier_block,
-            Fork::GrayGlacier => self.gray_glacier_block,
-            Fork::Paris => self.merge_netsplit_block,
-            Fork::Shanghai => self.shanghai_time,
             _ => None,
         }
     }
@@ -1555,6 +1563,88 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(config.next_fork(0), None);
+    }
+
+    #[test]
+    fn block_number_forks_have_no_activation_timestamp() {
+        let config = ChainConfig {
+            london_block: Some(5),
+            merge_netsplit_block: Some(7),
+            shanghai_time: Some(100),
+            ..Default::default()
+        };
+        assert_eq!(config.get_activation_timestamp_for_fork(Fork::London), None);
+        assert_eq!(config.get_activation_timestamp_for_fork(Fork::Paris), None);
+        assert_eq!(
+            config.get_activation_timestamp_for_fork(Fork::Shanghai),
+            Some(100)
+        );
+    }
+
+    #[test]
+    fn next_fork_at_a_shared_timestamp_is_the_later_one() {
+        let config = ChainConfig {
+            shanghai_time: Some(0),
+            cancun_time: Some(0),
+            prague_time: Some(200),
+            osaka_time: Some(200),
+            ..Default::default()
+        };
+        assert_eq!(config.next_fork(100), Some(Fork::Osaka));
+    }
+
+    /// The rules at a BPO fork without Osaka are those of the fork before it, with the BPO
+    /// fork's blob parameters.
+    #[test]
+    fn bpo_fork_without_osaka_keeps_the_rules_before_it() {
+        let bpo3 = ForkBlobSchedule {
+            target: 20,
+            max: 30,
+            base_fee_update_fraction: 12_345_678,
+        };
+        let mut config = ChainConfig {
+            shanghai_time: Some(0),
+            cancun_time: Some(0),
+            prague_time: Some(0),
+            bpo3_time: Some(2000),
+            ..Default::default()
+        };
+        config.blob_schedule.bpo3 = Some(bpo3);
+        assert_eq!(config.get_fork(1999), Fork::Prague);
+        assert_eq!(config.get_fork(2000), Fork::Prague);
+        assert_eq!(config.get_fork_blob_schedule(2000), Some(bpo3));
+
+        // Osaka after it brings its own rules, and the BPO fork is then on top of it.
+        config.osaka_time = Some(3000);
+        config.amsterdam_time = Some(4000);
+        assert_eq!(config.get_fork(2999), Fork::Prague);
+        assert_eq!(config.get_fork(3000), Fork::BPO3);
+        assert_eq!(config.get_fork(4000), Fork::Amsterdam);
+    }
+
+    /// The fork id folds in every fork scheduled by timestamp, `verkle_time` included.
+    #[test]
+    fn fork_id_forks_hold_every_timestamp_fork() {
+        let config = ChainConfig {
+            shanghai_time: Some(1),
+            cancun_time: Some(2),
+            prague_time: Some(3),
+            osaka_time: Some(4),
+            bpo1_time: Some(5),
+            bpo2_time: Some(6),
+            bpo3_time: Some(7),
+            bpo4_time: Some(8),
+            bpo5_time: Some(9),
+            amsterdam_time: Some(10),
+            hegota_time: Some(11),
+            lstar_time: Some(12),
+            verkle_time: Some(13),
+            ..Default::default()
+        };
+        let (_, timestamp_forks) = config.gather_forks(BlockHeader::default());
+        let scheduled = TIMESTAMP_SCHEDULED_FORKS
+            .map(|fork| config.get_activation_timestamp_for_fork(fork).unwrap());
+        assert_eq!(timestamp_forks, [&scheduled[..], &[13]].concat());
     }
 
     #[test]

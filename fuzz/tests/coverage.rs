@@ -287,6 +287,7 @@ mod rpc {
     use super::{named_seeds, seeds};
     use std::collections::BTreeSet;
 
+    use ethrex_common::types::ForkId;
     use ethrex_fuzz::rpc::{
         READ_ONLY_METHODS, RPC_METHODS, RPC_NOT_DISPATCHED, RpcHarness, RpcPort, TX_TYPES,
         raw_transaction, reached_a_handler, request_body, rpc_request, tx_type_name,
@@ -390,6 +391,58 @@ mod rpc {
             );
         }
         assert!(answer("eth_notAMethod").iter().all(not_found));
+    }
+
+    /// The `eth_config` seed is answered with the fork hash of the configuration in force: the
+    /// chain's fork schedule at the head's time, every fork by block number folded in, as
+    /// go-ethereum answers it. A node announces that same hash to its peers in a `Status` once
+    /// its head has passed those forks, as the harness chain's has. The system contracts are
+    /// there from Cancun on, since EIP-7910 leaves them out of a configuration before it.
+    #[test]
+    fn eth_config_seed_reports_the_announced_fork_id() {
+        let harness = RpcHarness::new();
+        let context = harness.context();
+        let config = context.storage.get_chain_config();
+        let genesis = context
+            .storage
+            .get_block_header(0)
+            .ok()
+            .flatten()
+            .expect("genesis header");
+        let head = context.storage.get_latest_block_header();
+        let (block_number_forks, _) = config.gather_forks(genesis.clone());
+        assert!(
+            block_number_forks.iter().all(|&fork| fork <= head.number),
+            "the harness head is behind a fork by block number, so its `Status` lacks it"
+        );
+        let announced = ForkId::new(config, genesis.clone(), head.timestamp, head.number);
+        let in_force = ForkId::new(config, genesis, head.timestamp, u64::MAX);
+        assert_eq!(announced, in_force);
+        let mut answered = 0;
+        for seed in seeds("rpc_request") {
+            let Some(outcome) = rpc_request(&harness, &seed) else {
+                continue;
+            };
+            if outcome.method != "eth_config" {
+                harness.fresh();
+                continue;
+            }
+            let current = &outcome.response["result"]["current"];
+            assert_eq!(
+                current["forkId"],
+                serde_json::json!(in_force.fork_hash),
+                "{}",
+                outcome.response
+            );
+            assert_eq!(
+                current.get("systemContracts").is_some(),
+                config.is_cancun_activated(head.timestamp),
+                "{}",
+                outcome.response
+            );
+            answered += 1;
+        }
+        assert!(answered > 0, "no rpc_request seed calls eth_config");
     }
 
     /// Every method of the router is reached by an `rpc_request` seed (a handler answered

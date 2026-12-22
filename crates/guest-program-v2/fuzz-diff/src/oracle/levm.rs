@@ -1018,6 +1018,7 @@ const HEGOTA_FRAMES: &str = "EIP-8141 frame transaction instruction (APPROVE, TX
 mod tests {
     use super::*;
     use crate::generate::{Target, generate_for};
+    use ethrex_common::types::TIMESTAMP_SCHEDULED_FORKS;
 
     #[test]
     fn levm_s_forks_run_from_paris_to_its_latest() {
@@ -1026,6 +1027,9 @@ mod tests {
         assert!(forks.contains(&Fork::BPO2) && forks.contains(&Fork::Amsterdam));
         assert!(forks.windows(2).all(|pair| pair[0] < pair[1]));
         assert_eq!(forks.last(), Some(&Fork::LStar));
+        // `next_fork` walks this schedule: it names every fork after Paris, so none that LEVM
+        // runs is missing from it.
+        assert_eq!(forks[1..], TIMESTAMP_SCHEDULED_FORKS);
     }
 
     /// Every instruction LEVM's table enables under each fork the fuzzer runs is executed, and
