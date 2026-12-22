@@ -2,7 +2,7 @@
 //! Only traverse the ENR subtree. Delegated lists are outside this trust root.
 use crate::{
     peer_table::{PeerTable, PeerTableServerProtocol as _},
-    types::NodeRecord,
+    types::{NodeRecord, VerifiedNodeRecord},
 };
 use data_encoding::{BASE32_NOPAD, BASE64URL_NOPAD};
 use ethrex_blockchain::Blockchain;
@@ -176,7 +176,7 @@ fn matches_label(label: &str, txt: &str) -> bool {
     BASE32_NOPAD.encode(prefix) == label
 }
 
-fn candidate(txt: &str) -> Option<NodeRecord> {
+fn candidate(txt: &str) -> Option<VerifiedNodeRecord> {
     let bytes = BASE64URL_NOPAD
         .decode(txt.strip_prefix("enr:")?.as_bytes())
         .ok()?;
@@ -200,11 +200,10 @@ fn candidate(txt: &str) -> Option<NodeRecord> {
         || pairs.udp_port == Some(0)
         || pairs.id.as_deref() != Some("v4")
         || pairs.eth.is_none()
-        || !record.verify_signature()
     {
         return None;
     }
-    Some(record)
+    VerifiedNodeRecord::verify(record).ok()
 }
 
 async fn lookup_before(resolver: &TokioResolver, name: String, deadline: Instant) -> Vec<String> {
@@ -230,7 +229,7 @@ async fn lookup_before(resolver: &TokioResolver, name: String, deadline: Instant
         .collect()
 }
 
-async fn walk(mut emit: impl FnMut(NodeRecord) -> bool) -> usize {
+async fn walk(mut emit: impl FnMut(VerifiedNodeRecord) -> bool) -> usize {
     let mut state = DnsWalkState::default();
     let now = Instant::now();
     let deadline = now.checked_add(Duration::from_secs(30)).unwrap_or(now);
@@ -245,7 +244,7 @@ async fn walk_domains_bounded(
     max_records: usize,
     deadline: Instant,
     state: &mut DnsWalkState,
-    emit: &mut impl FnMut(NodeRecord) -> bool,
+    emit: &mut impl FnMut(VerifiedNodeRecord) -> bool,
 ) -> WalkResult {
     let mut total = WalkResult {
         completed: true,
@@ -297,7 +296,7 @@ async fn walk_domain_bounded(
     max_records: usize,
     deadline: Instant,
     state: &mut DnsWalkState,
-    emit: &mut impl FnMut(NodeRecord) -> bool,
+    emit: &mut impl FnMut(VerifiedNodeRecord) -> bool,
 ) -> WalkResult {
     // Root TXT lookup consumes 1 query from `max_queries` so total logical lookups never exceed
     // the caller's exact budget.
@@ -368,11 +367,11 @@ async fn walk_domain_bounded(
                 children.shuffle(&mut rand::thread_rng());
                 pending.extend(children);
             } else if let Some(record) = candidate(&txt) {
-                let Some(pk) = record.pairs().secp256k1 else {
+                let Some(pk) = record.record().pairs().secp256k1 else {
                     continue;
                 };
                 let identity = ethrex_common::H256::from_slice(&keccak_hash(pk.as_bytes()));
-                if state.should_emit_record(identity, record.seq) {
+                if state.should_emit_record(identity, record.record().seq) {
                     if !emit(record) {
                         return WalkResult {
                             submitted: count,
@@ -407,8 +406,8 @@ async fn walk_domain_bounded(
 pub(crate) async fn bootstrap(table: PeerTable) {
     let mut submitted: usize = 0;
     let task = walk(|record| {
-        // Normal peer table admission verifies the ENR again and checks the fork.
-        if table.new_contact_records(vec![record]).is_err() {
+        // The peer table takes the ENR as verified and checks the fork.
+        if table.new_verified_contact_records(vec![record]).is_err() {
             return false;
         }
         submitted = submitted.saturating_add(1);
@@ -464,8 +463,8 @@ pub(crate) async fn bootstrap_and_maintain(table: PeerTable, blockchain: Arc<Blo
                 .unwrap_or(0);
             let mut submitted = 0usize;
             let first_res = {
-                let mut emit = |record: NodeRecord| {
-                    if table.new_contact_records(vec![record]).is_err() {
+                let mut emit = |record: VerifiedNodeRecord| {
+                    if table.new_verified_contact_records(vec![record]).is_err() {
                         return false;
                     }
                     submitted = submitted.saturating_add(1);
@@ -500,8 +499,8 @@ pub(crate) async fn bootstrap_and_maintain(table: PeerTable, blockchain: Arc<Blo
                     last_requeue = Some(requeue_now);
                     let _ = table.requeue_snap_candidates();
                 }
-                let mut emit = |record: NodeRecord| {
-                    if table.new_contact_records(vec![record]).is_err() {
+                let mut emit = |record: VerifiedNodeRecord| {
+                    if table.new_verified_contact_records(vec![record]).is_err() {
                         return false;
                     }
                     submitted = submitted.saturating_add(1);
@@ -558,6 +557,14 @@ pub(crate) async fn bootstrap_and_maintain(table: PeerTable, blockchain: Arc<Blo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        peer_table::PeerTableServer,
+        types::{NodeRecordPairs, SIGNATURE_CHECKS},
+    };
+    use bytes::Bytes;
+    use ethrex_common::{H256, H264, H512, types::ForkId};
+    use ethrex_rlp::encode::RLPEncode;
+    use std::net::Ipv4Addr;
 
     #[test]
     fn authenticates_root_and_branch() {
@@ -598,6 +605,65 @@ mod tests {
         st.seen_identities.clear();
         assert!(!st.accept_root_seq(SNAP_DOMAIN, 9));
         assert!(!st.accept_root_seq(ALL_DOMAIN, 4));
+    }
+
+    /// The text of a validly signed record a DNS tree may list, with `quic` as an entry whose
+    /// value is given RLP-encoded.
+    fn listed_record(quic: &'static [u8]) -> String {
+        let signer = secp256k1::SecretKey::from_byte_array(&[42; 32]).unwrap();
+        let public_key = PublicKey::from_secret_key(SECP256K1, &signer).serialize();
+        let pairs = NodeRecordPairs {
+            id: Some("v4".to_string()),
+            ip: Some(Ipv4Addr::new(8, 8, 8, 8)),
+            tcp_port: Some(30303),
+            udp_port: Some(30303),
+            secp256k1: Some(H264(public_key)),
+            eth: Some(ForkId {
+                fork_hash: ethrex_common::H32([0xfc, 0x64, 0xec, 0x04]),
+                fork_next: 0,
+            }),
+            extra_fields: vec![("quic".into(), Bytes::from_static(quic))],
+            ..Default::default()
+        };
+        let mut record = NodeRecord::new_unchecked(H512::zero(), 1, pairs);
+        record.signature = record.sign_record(&signer).unwrap();
+        assert!(record.verify_signature());
+        format!("enr:{}", BASE64URL_NOPAD.encode(&record.encode_to_vec()))
+    }
+
+    #[test]
+    fn a_listed_record_with_a_non_canonical_byte_string_is_no_candidate() {
+        assert!(candidate(&listed_record(&[0x0a])).is_some());
+        // The same byte wrapped in a string, and a one-byte string in the long form.
+        assert!(candidate(&listed_record(&[0x81, 0x0a])).is_none());
+        assert!(candidate(&listed_record(&[0xb8, 0x01, 0xaa])).is_none());
+    }
+
+    /// A listed record is verified when it is read, and the peer table takes it as verified.
+    #[tokio::test]
+    async fn the_signature_of_a_listed_record_is_checked_once() {
+        let table = PeerTableServer::spawn(
+            H256::zero(),
+            10,
+            ethrex_storage::Store::new("", ethrex_storage::EngineType::InMemory).unwrap(),
+        );
+        let text = listed_record(&[0x0a]);
+
+        let before = SIGNATURE_CHECKS.get();
+        let record = candidate(&text).unwrap();
+        let node_id = record.node().node_id();
+        table.new_verified_contact_records(vec![record]).unwrap();
+        // Answered once the table has taken the record.
+        assert!(table.get_contact(node_id).await.unwrap().is_some());
+        assert_eq!(SIGNATURE_CHECKS.get() - before, 1);
+    }
+
+    #[test]
+    fn a_listed_record_with_a_bad_signature_is_no_candidate() {
+        let listed = candidate(&listed_record(&[0x0a])).unwrap();
+        let record = listed.record();
+        let forged = NodeRecord::new(record.signature, 2, record.pairs().clone()).unwrap();
+        assert!(candidate(&forged.enr_url().unwrap()).is_none());
     }
 
     #[test]

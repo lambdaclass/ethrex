@@ -751,7 +751,7 @@ mod tests {
         // The owner's key, under a signature made before `seq` was bumped.
         let signed = record(&owner);
         let stale_signature =
-            NodeRecord::new(signed.signature, signed.seq + 1, signed.pairs().clone());
+            NodeRecord::new(signed.signature, signed.seq + 1, signed.pairs().clone()).unwrap();
 
         let foreign_node = "The discovery signer does not own the local node";
         let foreign_record = "The discovery signer does not own the local node record";

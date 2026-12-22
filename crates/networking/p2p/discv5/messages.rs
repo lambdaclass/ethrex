@@ -3,7 +3,7 @@ use aes_gcm::{Aes128Gcm, KeyInit, aead::AeadMutInPlace};
 use bytes::{BufMut, Bytes};
 use ethrex_common::H256;
 use ethrex_rlp::{
-    decode::RLPDecode,
+    decode::{RLPDecode, decode_rlp_item},
     encode::RLPEncode,
     error::RLPDecodeError,
     structs::{Decoder, Encoder},
@@ -732,7 +732,21 @@ impl RLPDecode for NodesMessage {
         let decoder = Decoder::new(rlp)?;
         let (req_id, decoder) = decoder.decode_field("req_id")?;
         let (total, decoder) = decoder.decode_field("total")?;
-        let (nodes, decoder) = decoder.decode_field("nodes")?;
+        let (encoded_nodes, decoder) = decoder.get_encoded_item_ref()?;
+        let (is_list, mut records, _) = decode_rlp_item(encoded_nodes)?;
+        if !is_list {
+            return Err(RLPDecodeError::UnexpectedString);
+        }
+        // The sender passes on records other nodes signed, so one that does not decode is
+        // skipped: failing the response over it would lose the rest of them.
+        let mut nodes = Vec::new();
+        while !records.is_empty() {
+            let (encoded_record, rest) = split_declared_item(records)?;
+            if let Ok(record) = NodeRecord::decode(encoded_record) {
+                nodes.push(record);
+            }
+            records = rest;
+        }
 
         Ok((
             Self {
@@ -743,6 +757,37 @@ impl RLPDecode for NodesMessage {
             decoder.finish()?,
         ))
     }
+}
+
+/// Splits the first item, header included, off `items`, the payload of an RLP list.
+///
+/// The item is as long as its header declares, even if that is not the canonical header for the
+/// length (it has leading zeros, or the long form for a short item). Refusing such an item is
+/// left to its decoding, so the items after it are still found. This fails only if the item does
+/// not end within `items`.
+fn split_declared_item(items: &[u8]) -> Result<(&[u8], &[u8]), RLPDecodeError> {
+    let prefix = *items.first().ok_or(RLPDecodeError::InvalidLength)?;
+    // The bytes the length takes after the prefix, or the length the prefix holds itself.
+    let (length_size, short_length) = match prefix {
+        0x00..=0x7f => (0, 0),
+        0x80..=0xb7 => (0, prefix.saturating_sub(0x80)),
+        0xb8..=0xbf => (prefix.saturating_sub(0xb7), 0),
+        0xc0..=0xf7 => (0, prefix.saturating_sub(0xc0)),
+        0xf8..=0xff => (prefix.saturating_sub(0xf7), 0),
+    };
+    let header_length = usize::from(length_size).saturating_add(1);
+    items
+        .get(1..header_length)
+        .and_then(|length| {
+            length
+                .iter()
+                .try_fold(usize::from(short_length), |length, byte| {
+                    length.checked_mul(256)?.checked_add(usize::from(*byte))
+                })
+        })
+        .and_then(|length| header_length.checked_add(length))
+        .and_then(|end| items.split_at_checked(end))
+        .ok_or(RLPDecodeError::InvalidLength)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

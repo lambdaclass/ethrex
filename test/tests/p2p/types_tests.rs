@@ -1,11 +1,13 @@
 use bytes::Bytes;
-use ethrex_common::H512;
+use ethrex_common::{H264, H512};
+use ethrex_crypto::keccak::keccak_hash;
 use ethrex_p2p::types::{Node, NodeRecord, NodeRecordPairs};
 use ethrex_p2p::utils::public_key_from_signing_key;
 use ethrex_rlp::decode::RLPDecode;
 use ethrex_rlp::encode::RLPEncode;
+use ethrex_rlp::structs::Encoder;
 use ethrex_storage::{EngineType, Store};
-use secp256k1::SecretKey;
+use secp256k1::{PublicKey, SecretKey};
 use std::{
     net::{Ipv4Addr, SocketAddr},
     str::FromStr,
@@ -314,41 +316,85 @@ fn set_extra_encodes_a_byte_string_not_a_list() {
     assert_eq!(value.as_ref(), [0x82, 0xaa, 0xbb]);
 }
 
+/// The bytes of a record at 127.0.0.1 with the entries `opaque` and `quic`, given RLP-encoded,
+/// signed over exactly those bytes: built without the setters, as another node could send it.
+fn wire_record(opaque: &'static [u8], quic: &'static [u8]) -> Vec<u8> {
+    let signer = test_signer();
+    let public_key = PublicKey::from_secret_key(secp256k1::SECP256K1, &signer).serialize();
+    // Sorted by key.
+    let pairs: Vec<(Bytes, Bytes)> = vec![
+        ("id".into(), "v4".to_string().encode_to_vec().into()),
+        ("ip".into(), Ipv4Addr::LOCALHOST.encode_to_vec().into()),
+        ("opaque".into(), Bytes::from_static(opaque)),
+        ("quic".into(), Bytes::from_static(quic)),
+        ("secp256k1".into(), H264(public_key).encode_to_vec().into()),
+        ("udp".into(), 30303u16.encode_to_vec().into()),
+    ];
+    let mut content = Vec::new();
+    Encoder::new(&mut content)
+        .encode_field(&1u64)
+        .encode_key_value_list::<Bytes>(&pairs)
+        .finish();
+    let message = secp256k1::Message::from_digest(keccak_hash(&content));
+    let signature = secp256k1::SECP256K1
+        .sign_ecdsa(&message, &signer)
+        .serialize_compact();
+    let mut wire = Vec::new();
+    Encoder::new(&mut wire)
+        .encode_field(&H512(signature))
+        .encode_field(&1u64)
+        .encode_key_value_list::<Bytes>(&pairs)
+        .finish();
+    wire
+}
+
 #[test]
-fn a_malformed_extra_entry_reads_as_missing_and_keeps_the_record_usable() {
+fn an_extra_entry_of_an_unexpected_shape_reads_as_missing_and_keeps_the_record_usable() {
     // Why the accessors answer `None` instead of propagating a decode error. A
-    // peer emitting `quic` as a non-minimal integer, or an opaque payload as an
-    // RLP list, must cost us that one entry and nothing more. Failing the whole
-    // decode would cost the record, and because a discv5 NODES response decodes
-    // `nodes` as a single field, every other peer in the batch with it.
-    let mut pairs = NodeRecordPairs {
-        ip: Some(Ipv4Addr::LOCALHOST),
-        udp_port: Some(30303),
-        ..Default::default()
-    };
-    // Pushed rather than set, because no setter will produce these: they are
-    // what arrives from a peer, and this record stands in for that one.
-    // 0x81 0x0a: non-minimal encoding of 10.
-    pairs.extra_fields.push((
-        Bytes::from_static(b"quic"),
-        Bytes::from_static(&[0x81, 0x0a]),
-    ));
+    // peer emitting `quic` with a leading zero, or an opaque payload as an RLP
+    // list, must cost us that one entry and nothing more: both are canonical
+    // RLP, just not of the type the entry is read as.
     // 0xc2 ...: a list where a byte string belongs.
-    pairs.extra_fields.push((
-        Bytes::from_static(b"opaque"),
-        Bytes::from_static(&[0xc2, 0x01, 0x02]),
-    ));
-    let record = NodeRecord::from_pairs(1, &test_signer(), pairs).unwrap();
+    // 0x82 0x00 0x0a: 10 as a two-byte string.
+    let wire = wire_record(&[0xc2, 0x01, 0x02], &[0x82, 0x00, 0x0a]);
 
     // The record survives, byte-exact, signature intact.
-    let decoded = through_enr_url(&record);
+    let decoded = NodeRecord::decode(&wire).unwrap();
     assert!(decoded.verify_signature());
-    assert_eq!(decoded.encode_to_vec(), record.encode_to_vec());
+    assert_eq!(decoded.encode_to_vec(), wire);
     assert_eq!(decoded.pairs().udp_port, Some(30303));
 
     // Only the unreadable entries are unavailable.
     assert_eq!(decoded.pairs().extra_int::<u16>(b"quic"), None);
     assert_eq!(decoded.pairs().extra(b"opaque"), None);
+
+    // Its text form reads back as the same record.
+    assert_eq!(through_enr_url(&decoded), decoded);
+}
+
+#[test]
+fn a_record_with_a_non_canonical_byte_string_is_refused() {
+    // A record has one encoding, so a byte string under a header that is not
+    // canonical RLP fails it on the wire as it does as text, valid signature or
+    // not. The same record in its canonical form decodes.
+    let text = |wire: &[u8]| {
+        let text = String::from_utf8(ethrex_common::base64::encode(wire)).unwrap();
+        format!("enr:{}", text.trim_end_matches('='))
+    };
+    let canonical = wire_record(&[0x82, 0xaa, 0xbb], &[0x0a]);
+    assert!(NodeRecord::decode(&canonical).is_ok());
+    assert!(Node::from_enr_url(&text(&canonical)).is_ok());
+
+    for (opaque, quic) in [
+        // 0x81 0x0a: the single byte 10 wrapped in a string.
+        ([0x82, 0xaa, 0xbb].as_slice(), [0x81, 0x0a].as_slice()),
+        // 0xb8 0x02 ...: a two-byte string in the long form.
+        (&[0xb8, 0x02, 0xaa, 0xbb], &[0x0a]),
+    ] {
+        let wire = wire_record(opaque, quic);
+        assert!(NodeRecord::decode(&wire).is_err(), "{wire:02x?}");
+        assert!(Node::from_enr_url(&text(&wire)).is_err(), "{wire:02x?}");
+    }
 }
 
 #[test]
