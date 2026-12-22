@@ -746,14 +746,22 @@ pub fn reserve_answer(
     if delivered.is_empty() {
         return Ok(None);
     }
-    let bytes = delivered.iter().fold(0usize, |bytes, tx| {
-        bytes.saturating_add(estimated_p2p_tx_bytes(tx))
-    });
-    limiter.try_reserve_pooled(bytes).map(Some)
+    limiter
+        .try_reserve_pooled(estimated_response_bytes(delivered))
+        .map(Some)
 }
 
-/// Abort details when bounded pooled-transaction admission is cut short by cancellation or
-/// a blocking-worker panic before all delivered transactions were processed.
+/// The estimated bytes of a pooled response, every transaction counted, a blob-carrying one
+/// without its sidecar.
+fn estimated_response_bytes(transactions: &[P2PTransaction]) -> usize {
+    transactions.iter().fold(0usize, |bytes, tx| {
+        bytes.saturating_add(estimated_p2p_tx_bytes(tx))
+    })
+}
+
+/// Abort details when bounded pooled-transaction admission is cut short, by cancellation, a
+/// blocking-worker panic or, for an unsolicited response, a lack of room, before all delivered
+/// transactions were processed.
 #[derive(Debug)]
 pub struct PooledHandleAbort {
     pub error: TxAdmissionError,
@@ -769,7 +777,7 @@ pub struct PooledHandleOutcome {
     /// Payload hashes of an answer's transactions skipped for lack of local capacity, the
     /// KZG verification queue's above all (callers keep and retry alternate announcers).
     pub overloaded: Vec<H256>,
-    /// Set if cancellation or a worker panic interrupted admission mid-response.
+    /// Set if admission did not reach the end of the response (see [`PooledHandleAbort`]).
     pub aborted: Option<PooledHandleAbort>,
 }
 
@@ -802,15 +810,17 @@ enum QuantumEnd {
 
 /// Processes a `PooledTransactions` / `PooledTransactions72` list in exact wire order:
 /// - Consecutive regular transactions are batched through `limiter` on Tokio's blocking pool
-///   in bounded quanta, releasing the regular permit and queue reservation BEFORE any blob
-///   transaction enters `add_blob_transaction_to_pool` (keeping KZG verification independent).
+///   in bounded quanta, releasing the regular permit BEFORE any blob transaction enters
+///   `add_blob_transaction_to_pool` (keeping KZG verification independent), and an answer's
+///   queue reservation once no regular transaction is left.
 /// - Exact `TryInto<Transaction>` conversion error position (e.g. `FeeTokenTransaction`) and
 ///   same-nonce / cumulative-balance ordering across categories are preserved.
 ///
 /// An answer to a request comes with the hashes and the room checking it gave (`requested`),
 /// so nothing here computes a payload hash to pool or report a transaction. An unsolicited
-/// response has neither: it competes for room under the stricter detached limits, and nothing
-/// it leaves unprocessed is reported.
+/// response has neither. It competes for room under the stricter detached limits, for all it
+/// holds and before any of it is hashed, its blob commitments included: without room it is
+/// dropped whole. Nothing it leaves unprocessed is reported.
 pub(crate) async fn handle_pooled_transactions_bounded(
     pooled_transactions: Vec<P2PTransaction>,
     node: &Node,
@@ -827,7 +837,7 @@ pub(crate) async fn handle_pooled_transactions_bounded(
     // Mixed blob+regular responses never retain uncharged regular tails in memory while
     // awaiting KZG verification or a regular permit: room for them is held from here on.
     // Active CPU permits are still acquired only during regular quanta (never held during
-    // KZG), and the reservation is dropped as soon as the last regular tx finishes.
+    // KZG), and an answer's reservation is dropped as soon as the last regular tx finishes.
     let is_regular = |tx: &P2PTransaction| tx.blob_parts().is_none();
     let mut remaining_regular_count = pooled_transactions
         .iter()
@@ -836,6 +846,10 @@ pub(crate) async fn handle_pooled_transactions_bounded(
     // Each transaction, with its payload hash when it answers a request.
     let pooled: Vec<(P2PTransaction, Option<H256>)>;
     let mut reservation: Option<TxAdmissionReservation>;
+    // An unsolicited response is hashed as each of its transactions is admitted, so it keeps
+    // its room to the end, KZG verification included. The KZG queue takes fewer jobs than
+    // there are detached batches, so waiting for it cannot leave gossip without room.
+    let keeps_room = requested.is_none();
     match requested {
         Some(answer) => {
             if answer.payload_hashes.len() != pooled_transactions.len() {
@@ -852,31 +866,19 @@ pub(crate) async fn handle_pooled_transactions_bounded(
                 .collect();
         }
         None => {
-            let mut unsolicited = pooled_transactions;
             reservation = None;
-            if remaining_regular_count > 0 {
-                let regular_bytes = unsolicited
-                    .iter()
-                    .filter(|tx| is_regular(tx))
-                    .fold(0usize, |bytes, tx| {
-                        bytes.saturating_add(estimated_p2p_tx_bytes(tx))
-                    });
-                match limiter.try_reserve_detached(node.node_id(), regular_bytes) {
+            if !pooled_transactions.is_empty() {
+                let bytes = estimated_response_bytes(&pooled_transactions);
+                match limiter.try_reserve_detached(node.node_id(), bytes) {
                     Ok(room) => reservation = Some(room),
-                    Err(TxAdmissionError::Overloaded) => {
+                    Err(error) => {
                         debug!(
                             peer=%peer_label,
-                            count=remaining_regular_count,
-                            bytes=regular_bytes,
-                            "Regular P2P tx admission queue overloaded; dropping unsolicited regular txs and continuing blobs"
+                            count=pooled_transactions.len(),
+                            bytes,
+                            reason=?error,
+                            "Dropping an unsolicited pooled transactions response: no admission room"
                         );
-                        // Immediately drop rejected regular payloads BEFORE any blob transaction
-                        // awaits KZG so uncharged regular txs are never retained in memory across
-                        // KZG awaits.
-                        unsolicited.retain(|tx| !is_regular(tx));
-                        remaining_regular_count = 0;
-                    }
-                    Err(error) => {
                         outcome.aborted = Some(PooledHandleAbort {
                             error,
                             unprocessed: Vec::new(),
@@ -885,11 +887,14 @@ pub(crate) async fn handle_pooled_transactions_bounded(
                     }
                 }
             }
-            pooled = unsolicited.into_iter().map(|tx| (tx, None)).collect();
+            pooled = pooled_transactions
+                .into_iter()
+                .map(|tx| (tx, None))
+                .collect();
         }
     }
     // An answer of blob-carrying transactions alone needed its room to be hashed only.
-    if remaining_regular_count == 0 {
+    if remaining_regular_count == 0 && !keeps_room {
         drop(reservation.take());
     }
 
@@ -1019,9 +1024,9 @@ pub(crate) async fn handle_pooled_transactions_bounded(
                 .overloaded
                 .extend(regular_run.into_iter().filter_map(|(_, hash)| hash));
         }
-        // Release the queue reservation immediately once no regular transactions remain in
+        // Release an answer's reservation immediately once no regular transactions remain in
         // `iter` (before any trailing blob transactions enter KZG verification).
-        if remaining_regular_count == 0 {
+        if remaining_regular_count == 0 && !keeps_room {
             drop(reservation.take());
         }
 
@@ -1485,6 +1490,91 @@ mod tests {
         assert!(reserve_answer(&limiter, &[]).expect("no room").is_none());
         drop(room);
         assert_eq!(limiter.pending_bytes(), 0);
+    }
+
+    /// The room of a response to no request is its whole footprint as well, its blob-carrying
+    /// transactions counted. With a byte less it is dropped whole, before their commitments,
+    /// mismatched here, are hashed, and nothing of it is reported. An empty one takes none.
+    #[tokio::test]
+    async fn an_unsolicited_response_needs_room_for_every_transaction_it_holds() {
+        use crate::rlpx::tx_admission::TxAdmissionConfig;
+        use ethrex_common::types::{
+            BYTES_PER_BLOB, BlobsBundle, CELLS_PER_EXT_BLOB, EIP4844Transaction,
+            WrappedEIP4844Transaction,
+        };
+        use ethrex_storage::{EngineType, Store};
+
+        let blockchain = Arc::new(Blockchain::default_with_store(
+            Store::new("memory", EngineType::InMemory).expect("store"),
+        ));
+        let node = Node::from_enode_url(
+            "enode://d860a01f9722d78051619d1e2351aba3f43f943f6f00718d1b9baa4101932a1f5011f16bb2b1bb35db20d6fe28fa0bf09636d26a87d31de9ec6203eeedb1f666@127.0.0.1:30303",
+        )
+        .expect("node");
+        let mismatched = P2PTransaction::EIP4844TransactionWithBlobs(WrappedEIP4844Transaction {
+            tx: EIP4844Transaction {
+                blob_versioned_hashes: vec![H256::repeat_byte(0x01)],
+                ..Default::default()
+            },
+            wrapper_version: Some(1),
+            blobs_bundle: BlobsBundle {
+                blobs: vec![[0; BYTES_PER_BLOB]],
+                commitments: vec![[0; 48]],
+                proofs: vec![[0; 48]; CELLS_PER_EXT_BLOB],
+                version: 1,
+            },
+        });
+        for response in [
+            vec![mismatched.clone()],
+            vec![p2p_tx(0), mismatched.clone()],
+            vec![mismatched, p2p_tx(0)],
+        ] {
+            let bytes: usize = response.iter().map(estimated_p2p_tx_bytes).sum();
+            for room in [bytes - 1, bytes] {
+                let limiter = TxAdmissionLimiter::new(TxAdmissionConfig {
+                    max_detached_bytes_per_peer: room,
+                    ..TxAdmissionConfig::for_cpus(6)
+                });
+                let outcome = PooledTransactions::new(7, response.clone())
+                    .handle_bounded(
+                        &node,
+                        &blockchain,
+                        false,
+                        None,
+                        &limiter,
+                        &CancellationToken::new(),
+                    )
+                    .await;
+                if room == bytes {
+                    assert!(
+                        matches!(outcome, Err(MempoolError::BlobsBundleError(_))),
+                        "{outcome:?}"
+                    );
+                } else {
+                    let outcome = outcome.expect("dropped");
+                    let abort = outcome.aborted.expect("no room");
+                    assert_eq!(abort.error, TxAdmissionError::Overloaded);
+                    assert!(abort.unprocessed.is_empty() && outcome.overloaded.is_empty());
+                    assert_eq!(limiter.quanta_run(), 0);
+                }
+                assert_eq!(limiter.pending_batches(), 0);
+            }
+        }
+
+        let closed = TxAdmissionLimiter::for_cpus(6);
+        closed.close();
+        let outcome = PooledTransactions::new(7, vec![])
+            .handle_bounded(
+                &node,
+                &blockchain,
+                false,
+                None,
+                &closed,
+                &CancellationToken::new(),
+            )
+            .await
+            .expect("nothing to admit");
+        assert!(outcome.aborted.is_none());
     }
 
     #[test]

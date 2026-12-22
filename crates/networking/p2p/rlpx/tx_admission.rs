@@ -340,8 +340,9 @@ impl TxAdmissionLimiter {
         tokio::time::timeout(timeout, wait_zero).await.is_ok()
     }
 
-    /// Synchronously attempts to reserve queue capacity for an unsolicited detached
-    /// `Message::Transactions` batch from `peer_id` BEFORE spawning any async task.
+    /// Synchronously attempts to reserve queue capacity for an unsolicited detached batch from
+    /// `peer_id`: a `Message::Transactions` one BEFORE spawning any async task, or a
+    /// `PooledTransactions{,72}` response to no request BEFORE any of it is hashed.
     #[allow(clippy::arithmetic_side_effects)]
     pub fn try_reserve_detached(
         &self,

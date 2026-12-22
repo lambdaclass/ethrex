@@ -4741,7 +4741,13 @@ async fn retry_on_alternates(
 #[cfg(test)]
 mod tx_announcement_tests {
     use super::*;
-    use crate::{peer_table::PeerTableServer, rlpx::eth::transactions::PooledTransactions};
+    use crate::{
+        peer_table::PeerTableServer,
+        rlpx::{
+            eth::transactions::PooledTransactions,
+            tx_admission::{TxAdmissionConfig, TxAdmissionReservation},
+        },
+    };
     use bytes::Bytes;
     use ethrex_blockchain::{
         BlockchainOptions,
@@ -4749,7 +4755,8 @@ mod tx_announcement_tests {
     };
     use ethrex_common::U256;
     use ethrex_common::types::{
-        BlobsBundle, EIP1559Transaction, EIP4844Transaction, WrappedEIP4844Transaction,
+        BYTES_PER_BLOB, BlobsBundle, CELLS_PER_EXT_BLOB, EIP1559Transaction, EIP4844Transaction,
+        WrappedEIP4844Transaction, kzg_commitment_to_versioned_hash,
     };
     use ethrex_storage::EngineType;
     use std::net::{IpAddr, Ipv4Addr};
@@ -6673,29 +6680,87 @@ mod tx_announcement_tests {
         }
     }
 
-    /// Mismatched commitments in an answer nobody asked for, which is checked against no
-    /// request, disconnect the peer too: admission finds them.
-    #[tokio::test]
-    async fn mismatched_blob_commitments_nobody_asked_for_disconnect_the_peer() {
-        use ethrex_common::types::{
-            BYTES_PER_BLOB, CELLS_PER_EXT_BLOB, kzg_commitment_to_versioned_hash,
-        };
-        let (mut state, _outbound) = hegota_session(68).await;
-        let delivered = P2PTransaction::EIP4844TransactionWithBlobs(WrappedEIP4844Transaction {
-            tx: EIP4844Transaction {
-                blob_versioned_hashes: vec![kzg_commitment_to_versioned_hash(&[0x22; 48])],
-                ..Default::default()
-            },
-            wrapper_version: Some(1),
-            blobs_bundle: BlobsBundle {
-                blobs: vec![[0x11; BYTES_PER_BLOB]],
-                commitments: vec![[0x44; 48]],
-                proofs: vec![[0x33; 48]; CELLS_PER_EXT_BLOB],
-                version: 1,
-            },
+    /// What a node sent an answer is in the middle of.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum NodeState {
+        Room,
+        /// The queue is full.
+        Full,
+        /// The queue has room left only for answers to requests.
+        FullForGossip,
+        Syncing,
+    }
+
+    /// Puts the node of `state` in `node_state`, until the room returned is dropped.
+    fn put_in(state: &mut Established, node_state: NodeState) -> Option<TxAdmissionReservation> {
+        state.tx_admission_limiter = TxAdmissionLimiter::new(TxAdmissionConfig {
+            max_pending_batches: if node_state == NodeState::Full { 1 } else { 2 },
+            max_detached_batches: 1,
+            ..TxAdmissionConfig::for_cpus(6)
         });
-        let result = handle_incoming_message(&mut state, answer(68, 7, vec![delivered])).await;
-        assert!(
+        let limiter = &state.tx_admission_limiter;
+        match node_state {
+            NodeState::Room => None,
+            NodeState::Full => Some(limiter.try_reserve_pooled(128).expect("the only slot")),
+            NodeState::FullForGossip => Some(
+                limiter
+                    .try_reserve_detached(H256::from_low_u64_be(0x99), 128)
+                    .expect("the only detached slot"),
+            ),
+            NodeState::Syncing => {
+                state.blockchain.set_not_synced();
+                None
+            }
+        }
+    }
+
+    /// The commitment that the versioned hash of [`blob_carrying`] names.
+    const COMMITMENT: [u8; 48] = [0x22; 48];
+
+    /// The sidecar of one blob, with proofs that do not verify.
+    fn sidecar(commitment: [u8; 48]) -> BlobsBundle {
+        BlobsBundle {
+            blobs: vec![[0x11; BYTES_PER_BLOB]],
+            commitments: vec![commitment],
+            proofs: vec![[0x33; 48]; CELLS_PER_EXT_BLOB],
+            version: 1,
+        }
+    }
+
+    /// A transaction with one versioned hash and `blobs_bundle` as its sidecar: an EIP-8141
+    /// frame transaction or an EIP-4844 one.
+    fn blob_carrying(is_frame: bool, blobs_bundle: BlobsBundle) -> P2PTransaction {
+        use crate::rlpx::eth::transactions::frame_tx_variant;
+        use ethrex_common::types::{FrameTransaction, Transaction};
+        let blob_versioned_hashes = vec![kzg_commitment_to_versioned_hash(&COMMITMENT)];
+        let tx = if is_frame {
+            Transaction::FrameTransaction(FrameTransaction {
+                blob_versioned_hashes,
+                ..frame_tx_variant(ethrex_common::Address::from_low_u64_be(0x5e), &[1; 65])
+            })
+        } else {
+            Transaction::EIP4844Transaction(EIP4844Transaction {
+                blob_versioned_hashes,
+                ..Default::default()
+            })
+        };
+        P2PTransaction::with_blobs_bundle(tx, blobs_bundle).expect("a blob-carrying transaction")
+    }
+
+    /// Hands `message` to `state` and returns the handler's result and whether it sent a
+    /// `Disconnect`, which it does exactly when the result says so.
+    async fn handle(
+        state: &mut Established,
+        outbound: &mut mpsc::Receiver<OutboundItem>,
+        message: Message,
+    ) -> (Result<(), PeerConnectionError>, bool) {
+        let result = handle_incoming_message(state, message).await;
+        let mut disconnected = false;
+        while let Ok(item) = outbound.try_recv() {
+            disconnected |= matches!(item.message, Message::Disconnect(_));
+        }
+        assert_eq!(
+            disconnected,
             matches!(
                 result,
                 Err(PeerConnectionError::DisconnectSent(
@@ -6704,6 +6769,101 @@ mod tx_announcement_tests {
             ),
             "{result:?}"
         );
+        (result, disconnected)
+    }
+
+    /// The blob commitments of an answer nobody asked for are hashed as it is admitted, so
+    /// only with room for all it holds. Mismatched ones then disconnect its peer. Without room
+    /// it is dropped whole and unhashed, and its peer kept, whether its blob-carrying
+    /// transaction comes alone, after a regular one or before it: with the queue full, with
+    /// room left only for answers to requests, and on a syncing node.
+    #[tokio::test]
+    async fn an_answer_nobody_asked_for_is_hashed_only_with_admission_room() {
+        for eth_version in [68, 72] {
+            for is_frame in [false, true] {
+                let mut blobs_bundle = sidecar([0x44; 48]);
+                if eth_version >= 72 && !is_frame {
+                    blobs_bundle.blobs.clear();
+                }
+                let mismatched = blob_carrying(is_frame, blobs_bundle);
+                for (before, after) in [(0, 0), (1, 0), (0, 1)] {
+                    for node_state in [
+                        NodeState::Room,
+                        NodeState::Full,
+                        NodeState::FullForGossip,
+                        NodeState::Syncing,
+                    ] {
+                        let what = format!(
+                            "eth/{eth_version}, frame {is_frame}, {before} before, {after} after, \
+                             {node_state:?}"
+                        );
+                        let (mut state, mut outbound) = hegota_session(eth_version).await;
+                        let held = put_in(&mut state, node_state);
+                        let mut delivered = txs(0, before);
+                        delivered.push(mismatched.clone());
+                        delivered.extend(txs(1, after));
+
+                        let (result, disconnected) =
+                            handle(&mut state, &mut outbound, answer(eth_version, 7, delivered))
+                                .await;
+                        assert_eq!(disconnected, node_state == NodeState::Room, "{what}");
+                        assert!(disconnected || result.is_ok(), "{what}: {result:?}");
+                        let limiter = &state.tx_admission_limiter;
+                        assert_eq!(
+                            limiter.quanta_run(),
+                            if node_state == NodeState::Room {
+                                before
+                            } else {
+                                0
+                            },
+                            "{what}"
+                        );
+                        assert_eq!(
+                            limiter.pending_batches(),
+                            usize::from(held.is_some()),
+                            "{what}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// An answer nobody asked for holds its room while its blobs are verified, as what
+    /// follows them is hashed after. One that answers a request was hashed before, and holds
+    /// none. Verification waits here for a payload that is being executed.
+    #[cfg(feature = "c-kzg")]
+    #[tokio::test]
+    async fn only_an_answer_nobody_asked_for_holds_room_while_its_blobs_are_verified() {
+        use std::{future::poll_fn, task::Poll};
+        for eth_version in [68, 72] {
+            for requested in [false, true] {
+                let what = format!("eth/{eth_version}, requested {requested}");
+                let (mut state, mut outbound) = hegota_session(eth_version).await;
+                // A frame transaction, whose blobs eth/72 delivers too.
+                let delivered = vec![blob_carrying(true, sidecar(COMMITMENT))];
+                let mut id = 7;
+                if requested {
+                    handle_incoming_message(&mut state, announcement(eth_version, &delivered))
+                        .await
+                        .unwrap();
+                    id = flush_requests(&mut state, &mut outbound).await[0].0;
+                }
+                let limiter = state.tx_admission_limiter.clone();
+
+                let _executing = ethrex_blockchain::enter_new_payload_kzg_fence();
+                let mut handling = Box::pin(handle_incoming_message(
+                    &mut state,
+                    answer(eth_version, id, delivered),
+                ));
+                let waits =
+                    poll_fn(|cx| Poll::Ready(handling.as_mut().poll(cx).is_pending())).await;
+                assert!(waits, "{what}");
+                assert_eq!(limiter.pending_batches(), usize::from(!requested), "{what}");
+                drop(handling);
+                assert_eq!(limiter.pending_batches(), 0, "{what}");
+            }
+        }
     }
 
     #[tokio::test]
