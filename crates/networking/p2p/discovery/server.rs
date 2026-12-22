@@ -1,7 +1,7 @@
 use crate::{
     discovery::ip_predictor::IpPredictor,
     discv4::{
-        messages::Packet as Discv4Packet,
+        messages::{MAX_PACKET_SIZE, Packet as Discv4Packet},
         server::{Discv4Message, Discv4State},
     },
     discv5::{
@@ -394,10 +394,10 @@ impl DiscoveryServer {
     // --- Shared logic ---
 
     async fn route_packet(&mut self, data: &[u8], from: SocketAddr) {
-        if is_discv4_packet(data) {
-            self.route_to_discv4(data, from).await;
-        } else {
-            self.route_to_discv5(data, from).await;
+        match datagram_protocol(data) {
+            Some(DiscoveryProtocol::Discv4) => self.route_to_discv4(data, from).await,
+            Some(DiscoveryProtocol::Discv5) => self.route_to_discv5(data, from).await,
+            None => trace!(len = data.len(), %from, "Dropping an oversized discovery datagram"),
         }
     }
 
@@ -568,6 +568,20 @@ impl DiscoveryServer {
     }
 }
 
+/// The discovery protocol a received datagram is routed to, or `None` for one larger
+/// than the 1280 bytes both discv4 and discv5 allow a packet. The size is checked
+/// first, so an oversized datagram is dropped before [`is_discv4_packet`] hashes it.
+fn datagram_protocol(data: &[u8]) -> Option<DiscoveryProtocol> {
+    if data.len() > MAX_PACKET_SIZE {
+        return None;
+    }
+    Some(if is_discv4_packet(data) {
+        DiscoveryProtocol::Discv4
+    } else {
+        DiscoveryProtocol::Discv5
+    })
+}
+
 /// Check if a packet is a discv4 packet by verifying the hash.
 #[allow(clippy::indexing_slicing)]
 pub fn is_discv4_packet(data: &[u8]) -> bool {
@@ -729,6 +743,37 @@ mod tests {
             guard.node.ip, unspecified,
             "shared Arc must not be updated when locked"
         );
+    }
+
+    /// A datagram of `len` bytes whose first 32 bytes are the keccak of the rest, which
+    /// is what marks a discv4 packet.
+    fn hashed_datagram(len: usize) -> Vec<u8> {
+        let body = vec![0xab; len.saturating_sub(32)];
+        let mut datagram = keccak(&body).as_bytes().to_vec();
+        datagram.extend_from_slice(&body);
+        assert_eq!(datagram.len(), len);
+        datagram
+    }
+
+    /// A datagram of exactly 1280 bytes, the limit of both discovery protocols, is
+    /// routed. One of 1281 bytes is dropped before it is classified, even though its
+    /// hash marks it as discv4.
+    #[test]
+    fn datagrams_over_1280_bytes_are_dropped_before_classification() {
+        let at_limit = hashed_datagram(1280);
+        assert_eq!(
+            datagram_protocol(&at_limit),
+            Some(DiscoveryProtocol::Discv4)
+        );
+        assert_eq!(
+            datagram_protocol(&[0; 1280]),
+            Some(DiscoveryProtocol::Discv5)
+        );
+
+        let over_limit = hashed_datagram(1281);
+        assert!(is_discv4_packet(&over_limit));
+        assert_eq!(datagram_protocol(&over_limit), None);
+        assert_eq!(datagram_protocol(&[0; 1281]), None);
     }
 
     #[test]
