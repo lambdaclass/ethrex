@@ -24384,6 +24384,8 @@ pub fn generic_system_contract_levm(
 ) -> Result<ExecutionReport, EvmError> {
     let chain_config = db.store.get_chain_config()?;
     let config = EVMConfig::new_from_chain_config(&chain_config, block_header);
+    let base_fee_per_gas = U256::from(block_header.base_fee_per_gas.unwrap_or_default());
+    let base_blob_fee_per_gas = get_base_fee_per_blob_gas(block_header.excess_blob_gas, &config)?;
     let env = Environment {
         origin: system_address,
         // EIPs 2935, 4788, 7002 and 7251 dictate that the system calls have a gas
@@ -24401,8 +24403,19 @@ pub fn generic_system_contract_levm(
         coinbase: block_header.coinbase,
         timestamp: block_header.timestamp,
         prev_randao: Some(block_header.prev_randao),
-        base_fee_per_gas: U256::zero(),
-        gas_price: U256::zero(),
+        // EIP-7843: system calls share the block environment, so SLOTNUM reads the
+        // header's slot number here too, defaulted exactly as for the block's transactions.
+        slot_number: block_header
+            .slot_number
+            .map(U256::from)
+            .unwrap_or(U256::zero()),
+        // System contracts read the block's own values through CHAINID, BASEFEE, BLOBBASEFEE
+        // and GASPRICE (EELS sets a system transaction's gas price to the block's base fee).
+        // Nothing is charged at these prices: see `is_system_call` below.
+        chain_id: chain_config.chain_id.into(),
+        base_fee_per_gas,
+        base_blob_fee_per_gas,
+        gas_price: base_fee_per_gas,
         block_excess_blob_gas: block_header.excess_blob_gas,
         block_blob_gas_used: block_header.blob_gas_used,
         // Use the actual block's gas_limit so EIP-8037 cost_per_state_byte is correct.
@@ -24410,20 +24423,13 @@ pub fn generic_system_contract_levm(
         // i64::MAX here would make cpsb astronomically large and OOG any SSTORE
         // that charges state gas (e.g. EIP-2935, EIP-4788 new-slot writes).
         block_gas_limit: block_header.gas_limit,
+        // Makes the default hook skip the sender path and the fee settlement, so whatever
+        // the gas price, a system call leaves no SYSTEM_ADDRESS or fee-recipient state
+        // behind: no nonce bump, no balance change, not even a read.
         is_system_call: true,
         config,
         ..Default::default()
     };
-
-    // Invariant: with a zero gas price (and `is_system_call` making the hook
-    // skip the sender path entirely) a system call leaves no SYSTEM_ADDRESS
-    // state behind — no nonce bump, no balance change, not even a read. If
-    // this ever becomes non-zero, the hook's system-call branches must be
-    // revisited.
-    debug_assert!(
-        env.gas_price.is_zero() && env.base_fee_per_gas.is_zero(),
-        "system calls must run with a zero gas price"
-    );
 
     // This check is not necessary in practice, since contract deployment has succesfully happened in all relevant testnets and mainnet
     // However, it's necessary to pass some of the Hive tests related to system contract deployment, which is why we have it
@@ -25382,6 +25388,185 @@ mod system_call_coinbase_tests {
             VMType::L2(ethrex_common::types::fee_config::FeeConfig::default()),
         );
         assert_eq!(len, 0);
+    }
+}
+
+#[cfg(test)]
+mod system_call_environment_tests {
+    //! System calls run in the block's environment. `execution-specs` (amsterdam `fork.py`)
+    //! builds one `BlockEnvironment` from the header and the chain, passes it to both the
+    //! transactions and the system transactions, and gives a system transaction the block's
+    //! base fee as its gas price, without charging anyone for the call.
+    use super::*;
+    use ethrex_common::types::{AccountState, ChainConfig, Code, CodeMetadata};
+    use ethrex_crypto::NativeCrypto;
+    use ethrex_levm::db::Database;
+    use ethrex_levm::errors::DatabaseError;
+    use std::sync::{Arc, Mutex};
+
+    const CHAIN_ID: u64 = 0xc0de;
+    const BASE_FEE: u64 = 0x3b9a_ca07;
+    const SLOT_NUMBER: u64 = 0x1234_5678;
+    const EXCESS_BLOB_GAS: u64 = 60_000_000;
+    /// `taylor_exponential(1, EXCESS_BLOB_GAS, 5007716)`, 5007716 being the update fraction
+    /// of the Prague and Osaka blob schedules.
+    const BLOB_BASE_FEE: u64 = 159_773;
+
+    /// `SLOTNUM PUSH0 MSTORE PUSH1 0x20 PUSH0 RETURN`: returns the slot number as one word.
+    const RETURN_SLOTNUM_CODE: &[u8] = &[0x4b, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3];
+
+    /// Returns `CHAINID`, `BASEFEE`, `GASPRICE` and `BLOBBASEFEE` as four words.
+    const RETURN_FEE_FIELDS_CODE: &[u8] = &[
+        0x46, 0x5f, 0x52, // CHAINID PUSH0 MSTORE
+        0x48, 0x60, 0x20, 0x52, // BASEFEE PUSH1 0x20 MSTORE
+        0x3a, 0x60, 0x40, 0x52, // GASPRICE PUSH1 0x40 MSTORE
+        0x4a, 0x60, 0x60, 0x52, // BLOBBASEFEE PUSH1 0x60 MSTORE
+        0x60, 0x80, 0x5f, 0xf3, // PUSH1 0x80 PUSH0 RETURN
+    ];
+
+    /// Holds `code` at the EIP-7002 predeploy and nothing else, and remembers which accounts
+    /// were read.
+    struct Store {
+        chain_config: ChainConfig,
+        code: Code,
+        accounts_read: Mutex<Vec<Address>>,
+    }
+
+    impl Database for Store {
+        fn get_account_state(&self, address: Address) -> Result<AccountState, DatabaseError> {
+            self.accounts_read.lock().unwrap().push(address);
+            if address == WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS.address {
+                return Ok(AccountState {
+                    nonce: 1,
+                    code_hash: self.code.hash,
+                    ..Default::default()
+                });
+            }
+            Ok(AccountState::default())
+        }
+        fn get_storage_value(&self, _: Address, _: H256) -> Result<U256, DatabaseError> {
+            Ok(U256::zero())
+        }
+        fn get_block_hash(&self, _: u64) -> Result<H256, DatabaseError> {
+            Ok(H256::zero())
+        }
+        fn get_chain_config(&self) -> Result<ChainConfig, DatabaseError> {
+            Ok(self.chain_config)
+        }
+        fn get_account_code(&self, code_hash: H256) -> Result<Code, DatabaseError> {
+            if code_hash == self.code.hash {
+                return Ok(self.code.clone());
+            }
+            Ok(Code::default())
+        }
+        fn get_code_metadata(&self, code_hash: H256) -> Result<CodeMetadata, DatabaseError> {
+            let length = if code_hash == self.code.hash {
+                self.code.len() as u64
+            } else {
+                0
+            };
+            Ok(CodeMetadata { length })
+        }
+    }
+
+    fn store(code: &'static [u8], amsterdam_time: Option<u64>) -> Arc<Store> {
+        Arc::new(Store {
+            chain_config: ChainConfig {
+                chain_id: CHAIN_ID,
+                shanghai_time: Some(0),
+                cancun_time: Some(0),
+                prague_time: Some(0),
+                osaka_time: Some(0),
+                amsterdam_time,
+                ..Default::default()
+            },
+            code: Code::from_bytecode(Bytes::from_static(code), &NativeCrypto),
+            accounts_read: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn header() -> BlockHeader {
+        BlockHeader {
+            number: 42,
+            timestamp: 1,
+            coinbase: Address::from_low_u64_be(0xccc),
+            gas_limit: 60_000_000,
+            base_fee_per_gas: Some(BASE_FEE),
+            excess_blob_gas: Some(EXCESS_BLOB_GAS),
+            blob_gas_used: Some(0),
+            slot_number: Some(SLOT_NUMBER),
+            ..Default::default()
+        }
+    }
+
+    /// Runs the EIP-7002 system call of [`header`] and returns the words the contract returned.
+    fn system_call_words(db: &mut GeneralizedDatabase) -> Vec<U256> {
+        let report = LEVM::read_withdrawal_requests(&header(), db, VMType::L1, &NativeCrypto)
+            .expect("the system call succeeds");
+        report
+            .output
+            .chunks(32)
+            .map(U256::from_big_endian)
+            .collect()
+    }
+
+    #[test]
+    fn system_call_slotnum_reads_header_slot_number() {
+        let mut db = GeneralizedDatabase::new(store(RETURN_SLOTNUM_CODE, Some(0)));
+        assert_eq!(
+            system_call_words(&mut db),
+            [U256::from(SLOT_NUMBER)],
+            "SLOTNUM in a system call must read the block header's slot number"
+        );
+    }
+
+    #[test]
+    fn system_call_reads_the_chain_id_and_the_fees_of_the_block() {
+        for amsterdam_time in [None, Some(0)] {
+            let mut db = GeneralizedDatabase::new(store(RETURN_FEE_FIELDS_CODE, amsterdam_time));
+            assert_eq!(
+                system_call_words(&mut db),
+                [CHAIN_ID, BASE_FEE, BASE_FEE, BLOB_BASE_FEE].map(U256::from),
+                "CHAINID, BASEFEE, GASPRICE and BLOBBASEFEE in a system call \
+                 (amsterdam_time = {amsterdam_time:?})"
+            );
+        }
+    }
+
+    /// The gas price a system contract can read is not a price anyone pays: the call neither
+    /// changes nor reads the system address or the fee recipient.
+    #[test]
+    fn system_call_charges_no_fee_at_the_gas_price_it_reports() {
+        for amsterdam_time in [None, Some(0)] {
+            let store = store(RETURN_FEE_FIELDS_CODE, amsterdam_time);
+            let mut db = GeneralizedDatabase::new(store.clone());
+            db.enable_bal_recording();
+
+            system_call_words(&mut db);
+
+            assert_eq!(
+                *store.accounts_read.lock().unwrap(),
+                [WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS.address],
+                "a system call must read its target only (amsterdam_time = {amsterdam_time:?})"
+            );
+            let updates =
+                LEVM::get_state_transitions(&mut db).expect("state transitions are generated");
+            assert!(
+                updates.is_empty(),
+                "a system call that writes nothing must leave no state behind: {updates:?}"
+            );
+            let bal = db.take_bal().expect("BAL recording was enabled");
+            let recorded: Vec<_> = bal
+                .accounts()
+                .iter()
+                .map(|account| account.address)
+                .collect();
+            assert_eq!(
+                recorded,
+                [WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS.address],
+                "accounts in the block access list (amsterdam_time = {amsterdam_time:?})"
+            );
+        }
     }
 }
 

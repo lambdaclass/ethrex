@@ -3,8 +3,8 @@ set -euo pipefail
 
 # Planted-bug mutation gate ("tests that test the tests").
 #
-# Runs 6 passing controls in an isolated temporary workspace first (verifying exact
-# executed test names, counts, and anchored TLC state counts!), then injects 23
+# Runs 7 passing controls in an isolated temporary workspace first (verifying exact
+# executed test names, counts, and anchored TLC state counts!), then injects 24
 # controlled regressions inside fresh isolated temporary copies (NEVER modifying
 # the real working tree, symlinking `.git`, or touching an inherited caller
 # `CARGO_TARGET_DIR` root) and asserts that every mutant is KILLED by the exact
@@ -20,8 +20,10 @@ set -euo pipefail
 #                test passed, root workspace)
 #     Control 6: ethrex-blockchain branch-replay finalized-block test (exact 1 named test
 #                passed, root workspace)
+#     Control 7: ethrex-vm system-call SLOTNUM test (exact 1 named test passed, root
+#                workspace)
 #
-#   Mutants (23 total: 20 Rust + 3 TLC):
+#   Mutants (24 total: 21 Rust + 3 TLC):
 #     Mutant 1a (drift_guard ordering): Swap `set_latest_valid_ancestor` /
 #         `add_bad_block` inside `classify_execution`'s `InvalidBlock` arm.
 #     Mutant 1b (drift_guard control-flow): Wrap `pending_trie_roots.clear` inside
@@ -85,6 +87,9 @@ set -euo pipefail
 #         reorg's replay on the replayed chain by its height alone in
 #         `crates/blockchain/fork_choice.rs::check_finality_on_replayed_chain` -> a header
 #         stored meanwhile on another branch is published as finalized (`got: Ok(`).
+#     Mutant 7  (EIP-7843 SLOTNUM in system calls): Set the slot number of the system-call
+#         `Environment` in `crates/vm/backends/levm/mod.rs` to zero -> SLOTNUM inside a
+#         system contract reads 0 (`SLOTNUM in a system call must read the block header's slot number`).
 
 PLANTED_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 SOUNDNESS_DIR="$(cd "$PLANTED_DIR/.." && pwd -P)"
@@ -406,6 +411,22 @@ assert_cargo_passes \
     cargo test --locked --manifest-path "$CTRL6/Cargo.toml" \
         -p ethrex-blockchain --lib \
         -- --exact fork_choice::fork_choice_soundness_tests::branch_replay_rejects_a_finalized_block_stored_on_another_branch_during_the_replay
+
+# ---------------------------------------------------------------------------
+# Control 7: system-call SLOTNUM test (root workspace). mod.rs is copied, not linked,
+# so its fresh mtime forces a rebuild: a persistent target dir must never hand this
+# control the Mutant 7 build of ethrex-vm.
+# ---------------------------------------------------------------------------
+CTRL7="$TMP_ROOT/control7"
+setup_isolated_repo "$CTRL7"
+materialize_crate_file "$CTRL7" "vm/backends/levm/mod.rs"
+
+assert_cargo_passes \
+    "Control 7 (ethrex-vm system-call SLOTNUM test)" 1 \
+    "backends::levm::system_call_environment_tests::system_call_slotnum_reads_header_slot_number" \
+    cargo test --locked --manifest-path "$CTRL7/Cargo.toml" \
+        -p ethrex-vm --lib \
+        -- --exact backends::levm::system_call_environment_tests::system_call_slotnum_reads_header_slot_number
 
 # ---------------------------------------------------------------------------
 # Mutant 1a: Protocol-ordering regression in classify_execution InvalidBlock arm
@@ -1208,8 +1229,41 @@ assert_cargo_killed \
         -p ethrex-blockchain --lib \
         -- --exact fork_choice::fork_choice_soundness_tests::branch_replay_rejects_a_finalized_block_stored_on_another_branch_during_the_replay
 
+# ---------------------------------------------------------------------------
+# Mutant 7: System-call Environment without the header slot number (EIP-7843). Only the
+# slot_number field changes; the other fields of the Environment keep their values.
+# ---------------------------------------------------------------------------
+M7="$TMP_ROOT/m7"
+setup_isolated_repo "$M7"
+materialize_crate_file "$M7" "vm/backends/levm/mod.rs"
+
+python3 - "$M7/crates/vm/backends/levm/mod.rs" <<'PY'
+import re
+import sys
+p = sys.argv[1]
+src = open(p).read()
+start = src.index("pub fn generic_system_contract_levm(")
+end = src.index("\n}\n", start)
+body, count = re.subn(
+    r"slot_number:\s*block_header\s*\.slot_number\s*\.map\(U256::from\)\s*\.unwrap_or\(U256::zero\(\)\),",
+    "slot_number: U256::zero(),",
+    src[start:end],
+)
+assert count == 1, f"expected one system-call slot_number in levm/mod.rs, found {count}"
+open(p, "w").write(src[:start] + body + src[end:])
+PY
+
+assert_cargo_killed \
+    "Mutant 7 (System-call Environment without the header slot number)" \
+    "backends::levm::system_call_environment_tests::system_call_slotnum_reads_header_slot_number" \
+    "SLOTNUM in a system call must read the block header's slot number" \
+    "crates/vm/backends/levm/mod.rs" \
+    cargo test --locked --manifest-path "$M7/Cargo.toml" \
+        -p ethrex-vm --lib \
+        -- --exact backends::levm::system_call_environment_tests::system_call_slotnum_reads_header_slot_number
+
 if [[ "$TLC_MUTANTS_RUN" == "1" ]]; then
-    echo "=== ALL 23 PLANTED MUTANTS KILLED (incl. closure control-flow, precedence, epoch-only + saturation-only fills, split overlays, recovery head + watermark rewrite, real upstream bugs P0.C6/P0.C7/P0.C8/P0.C9/P0.C10, EIP-6110 deposit word bounds, replayed-chain finality, TLC safety & isolated fairness)! Working tree untouched. ==="
+    echo "=== ALL 24 PLANTED MUTANTS KILLED (incl. closure control-flow, precedence, epoch-only + saturation-only fills, split overlays, recovery head + watermark rewrite, real upstream bugs P0.C6/P0.C7/P0.C8/P0.C9/P0.C10, EIP-6110 deposit word bounds, replayed-chain finality, system-call SLOTNUM, TLC safety & isolated fairness)! Working tree untouched. ==="
 else
-    echo "=== 20/20 RUST PLANTED MUTANTS KILLED (3 TLC mutants skipped; set REQUIRE_TLC=1 to require TLC). Working tree untouched. ==="
+    echo "=== 21/21 RUST PLANTED MUTANTS KILLED (3 TLC mutants skipped; set REQUIRE_TLC=1 to require TLC). Working tree untouched. ==="
 fi
