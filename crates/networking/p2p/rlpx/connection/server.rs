@@ -5749,6 +5749,75 @@ mod tx_announcement_tests {
         }
     }
 
+    /// An unsolicited `Transactions` message holding a frame transaction with a fee field of
+    /// 2**128 or more (EIP-8141 §Constraints), after a valid one, does not decode. The error
+    /// names the fee and closes the connection, so no handler gets the message to hash,
+    /// track or admit any of it.
+    #[tokio::test]
+    async fn an_undecodable_transactions_message_closes_its_connection_unhandled() {
+        use crate::rlpx::{
+            eth::transactions::{Transactions, frame_tx_variant},
+            message::RLPxMessage,
+        };
+        use ethrex_common::types::FrameTransaction;
+        let valid = || frame_tx_variant(ethrex_common::Address::from_low_u64_be(0x5e), &[1; 65]);
+        let at_bound = U256::from(u128::MAX);
+        for cap in [EthCapVersion::V68, EthCapVersion::V72] {
+            let decode = |tx: FrameTransaction| {
+                let txs = [valid(), tx].map(ethrex_common::types::Transaction::FrameTransaction);
+                let mut data = Vec::new();
+                Transactions::new(txs.to_vec())
+                    .encode(&mut data)
+                    .expect("encodes");
+                let code = cap.eth_capability_offset() + Transactions::CODE;
+                Message::decode(code, &data, cap, None)
+            };
+            for (field, bounded, wide) in [
+                (
+                    "max_fee",
+                    FrameTransaction {
+                        max_fee: at_bound,
+                        ..valid()
+                    },
+                    FrameTransaction {
+                        max_fee: at_bound + 1,
+                        ..valid()
+                    },
+                ),
+                (
+                    "max_priority_fee_per_gas",
+                    FrameTransaction {
+                        max_priority_fee_per_gas: at_bound,
+                        ..valid()
+                    },
+                    FrameTransaction {
+                        max_priority_fee_per_gas: at_bound + 1,
+                        ..valid()
+                    },
+                ),
+            ] {
+                assert!(decode(bounded).is_ok(), "{cap:?}: {field} of 2**128 - 1");
+                let Err(error) = decode(wide) else {
+                    panic!("{cap:?}: {field} of 2**128 decoded");
+                };
+                let reason = format!("field '{field}' of type u128: exceeds 128 bits");
+                assert!(error.to_string().contains(&reason), "{cap:?}: {error}");
+
+                let closed = CancellationToken::new();
+                let mut incoming = Box::pin(build_bounded_incoming_stream(
+                    futures::stream::iter(vec![Err(error.into())]),
+                    None,
+                    Arc::new(Semaphore::new(1)),
+                    Arc::default(),
+                    closed.clone(),
+                    || {},
+                ));
+                assert!(incoming.next().await.is_none(), "{cap:?}: {field}");
+                assert!(closed.is_cancelled(), "{cap:?}: {field}");
+            }
+        }
+    }
+
     /// A pooled response holding a frame transaction that does not decode, one with
     /// blob versioned hashes outside its network wrapper (EIP-8141 §Networking) or
     /// with a fee field of 2**128 or more (§Constraints), is no answer: the request
