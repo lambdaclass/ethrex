@@ -241,7 +241,8 @@ pub enum BlockBodiesOutcome {
 #[derive(Debug, Clone, thiserror::Error)]
 #[error("block {} ({:#x}) commits to a transaction that does not decode: {error}", .header.number, .header.hash())]
 pub struct InvalidCommittedBody {
-    pub header: BlockHeader,
+    /// Boxed since the outcomes that hold it are small otherwise.
+    pub header: Box<BlockHeader>,
     /// Why the body's first undecodable transaction fails to decode.
     pub error: RLPDecodeError,
 }
@@ -304,7 +305,7 @@ fn check_block_bodies(
             DecodedBlockBody::UndecodableTransactions(body) => {
                 match body.committing_header(remaining) {
                     Some(header) => BodyMismatch::InvalidBlock(InvalidCommittedBody {
-                        header: header.clone(),
+                        header: Box::new(header.clone()),
                         error: body.error().clone(),
                     }),
                     None => BodyMismatch::Fabricated(body.error().to_string()),
@@ -1743,7 +1744,7 @@ mod tests {
                 panic!("{what}: {outcome:?}");
             };
             assert_eq!(valid_prefix.len(), 1, "{what}");
-            assert_eq!(invalid.header, headers[1], "{what}");
+            assert_eq!(*invalid.header, headers[1], "{what}");
             assert_eq!((score, asked), (1, 1), "{what}");
         }
     }
@@ -1764,7 +1765,7 @@ mod tests {
             panic!("{outcome:?}");
         };
         assert_eq!(valid_prefix.len(), 1);
-        assert_eq!(invalid.header, headers[2]);
+        assert_eq!(*invalid.header, headers[2]);
         assert_eq!((score, asked), (1, 1));
     }
 
