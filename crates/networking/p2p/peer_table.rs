@@ -19,7 +19,7 @@ use crate::{
     snap::peer_scheduler::{
         HedgeGuard, PeerRequestTuning, SnapInFlightGuard, SnapPeerScheduler, SnapSlotReservation,
     },
-    types::{Node, NodeRecord},
+    types::{Node, NodeError, NodeRecord, VerifiedNodeRecord},
     utils::distance,
 };
 use bytes::Bytes;
@@ -575,7 +575,13 @@ pub trait PeerTableServerProtocol: Send + Sync {
     // Send (cast) methods
     fn new_contacts(&self, nodes: Vec<Node>, protocol: DiscoveryProtocol)
     -> Result<(), ActorError>;
+    /// Adds or updates the contacts of the records whose signature verifies.
     fn new_contact_records(&self, node_records: Vec<NodeRecord>) -> Result<(), ActorError>;
+    /// [`Self::new_contact_records`] for records verified before they are sent here.
+    fn new_verified_contact_records(
+        &self,
+        node_records: Vec<VerifiedNodeRecord>,
+    ) -> Result<(), ActorError>;
     /// Re-enqueues previously tried, still-disconnected, filter-passing snap-capable contacts
     /// back into the snap priority dial queue so DNS discovery wraparound can retry peers whose
     /// slots opened up without waiting for a full random connection-pool cycle.
@@ -875,6 +881,15 @@ impl PeerTableServer {
         _ctx: &Context<Self>,
     ) {
         self.do_new_contact_records(msg.node_records).await;
+    }
+
+    #[send_handler]
+    async fn handle_new_verified_contact_records(
+        &mut self,
+        msg: peer_table_server_protocol::NewVerifiedContactRecords,
+        _ctx: &Context<Self>,
+    ) {
+        self.do_new_verified_contact_records(msg.node_records).await;
     }
 
     #[send_handler]
@@ -2430,6 +2445,14 @@ impl PeerTableServer {
         if !is_signed_record_of(&record, node_id) {
             return;
         }
+        let parsed_node = match Node::from_verified_enr(&record) {
+            Ok(node) => Some(node),
+            // EIP-778 allows a record that states no endpoint. It is kept, with the ports it has.
+            Err(NodeError::MissingField(_)) => None,
+            // An entry of the record is malformed, such as a `tcp6` or `udp6` that is not a port:
+            // neither the record nor any of its other entries is taken.
+            Err(_) => return,
+        };
         // Guard against stale discv4 ENR responses regressing a newer DNS/discv5 record.
         let enr_seq = record.seq;
         let known_max_seq = self
@@ -2460,7 +2483,6 @@ impl PeerTableServer {
         let has_snap = pairs.snap.is_some();
         let advertised_tcp = pairs.tcp_port;
         let advertised_udp = pairs.udp_port;
-        let parsed_node = Node::from_enr(&record).ok();
         let mut accepted = false;
         let mut is_unwanted = false;
         let mut updated_node: Option<Node> = None;
@@ -2503,101 +2525,104 @@ impl PeerTableServer {
     }
 
     async fn do_new_contact_records(&mut self, node_records: Vec<NodeRecord>) {
-        for node_record in node_records {
-            if !node_record.verify_signature() {
+        let verified = node_records
+            .into_iter()
+            .filter_map(|record| VerifiedNodeRecord::verify(record).ok())
+            .collect();
+        self.do_new_verified_contact_records(verified).await;
+    }
+
+    async fn do_new_verified_contact_records(&mut self, node_records: Vec<VerifiedNodeRecord>) {
+        for verified in node_records {
+            let (node, node_record) = verified.into_parts();
+            let node_id = node.node_id();
+            if node_id == self.local_node_id {
                 continue;
             }
-            if let Ok(node) = Node::from_enr(&node_record) {
-                let node_id = node.node_id();
-                if node_id == self.local_node_id {
-                    continue;
-                }
 
-                let enr_seq = node_record.seq;
-                let has_snap = node_record.pairs().snap.is_some();
+            let enr_seq = node_record.seq;
+            let has_snap = node_record.pairs().snap.is_some();
 
-                // Reject stale ENRs strictly older than the highest sequence already retained in
-                // EITHER `connection_pool_seqs` OR the K-bucket `Contact` so neither pool eviction
-                // nor K-bucket eviction can ever allow an older ENR to regress the dial endpoint.
-                let known_max_seq = self
-                    .connection_pool_seqs
-                    .get(&node_id)
-                    .copied()
-                    .into_iter()
-                    .chain(
-                        self.get_contact_or_replacement(&node_id)
-                            .and_then(|c| c.record.as_ref().map(|r| r.seq)),
-                    )
-                    .max();
-                if known_max_seq.is_some_and(|prev_seq| enr_seq < prev_seq) {
-                    continue;
-                }
+            // Reject stale ENRs strictly older than the highest sequence already retained in
+            // EITHER `connection_pool_seqs` OR the K-bucket `Contact` so neither pool eviction
+            // nor K-bucket eviction can ever allow an older ENR to regress the dial endpoint.
+            let known_max_seq = self
+                .connection_pool_seqs
+                .get(&node_id)
+                .copied()
+                .into_iter()
+                .chain(
+                    self.get_contact_or_replacement(&node_id)
+                        .and_then(|c| c.record.as_ref().map(|r| r.seq)),
+                )
+                .max();
+            if known_max_seq.is_some_and(|prev_seq| enr_seq < prev_seq) {
+                continue;
+            }
 
-                // Sequence-aware upsert into `connection_pool` (updates endpoint only on newer seq).
-                self.upsert_connection_pool_enr(node_id, node.clone(), enr_seq);
+            // Sequence-aware upsert into `connection_pool` (updates endpoint only on newer seq).
+            self.upsert_connection_pool_enr(node_id, node.clone(), enr_seq);
 
-                if self.contact_exists(&node_id) {
-                    // Check if we need to evaluate fork_id before taking
-                    // the mutable borrow.
-                    let should_update = self
-                        .get_contact_or_replacement(&node_id)
-                        .map(|c| match c.record.as_ref() {
-                            None => true,
-                            Some(r) => node_record.seq > r.seq,
-                        })
-                        .unwrap_or(false);
-                    // Filtered here, before the mutable borrow, and only when
-                    // the record is newer than the one we already hold.
-                    let passes_filter = should_update.then(|| self.filter.accepts(&node_record));
-                    if let Some(contact) = self.get_contact_or_replacement_mut(&node_id) {
-                        contact.add_protocol(DiscoveryProtocol::Discv5);
-                        if node.udp_port > 0 {
-                            contact.add_protocol(DiscoveryProtocol::Discv4);
-                        }
-                        if should_update {
-                            if contact.node.ip != node.ip || contact.node.udp_port != node.udp_port
-                            {
-                                contact.clear_validation();
-                            }
-                            contact.node = node;
-                            contact.record = Some(node_record);
-                            contact.passes_filter = passes_filter;
-                        }
-                    }
-                    let (retained_has_snap, effective_passes, is_unwanted) = self
-                        .get_contact_or_replacement(&node_id)
-                        .map(|c| {
-                            (
-                                c.record.as_ref().is_some_and(|r| r.pairs().snap.is_some()),
-                                c.passes_filter,
-                                c.unwanted,
-                            )
-                        })
-                        .unwrap_or((false, None, false));
-                    if retained_has_snap && effective_passes == Some(true) && !is_unwanted {
-                        self.record_known_snap_candidate(node_id);
-                        self.enqueue_snap_priority(node_id);
-                    } else if should_update {
-                        self.demote_snap_candidate(&node_id);
-                    }
-                } else {
-                    let passes_filter = self.filter.accepts(&node_record);
-                    let has_udp = node.udp_port > 0;
-                    let mut contact = Contact::new(node, DiscoveryProtocol::Discv5);
-                    if has_udp {
+            if self.contact_exists(&node_id) {
+                // Check if we need to evaluate fork_id before taking
+                // the mutable borrow.
+                let should_update = self
+                    .get_contact_or_replacement(&node_id)
+                    .map(|c| match c.record.as_ref() {
+                        None => true,
+                        Some(r) => node_record.seq > r.seq,
+                    })
+                    .unwrap_or(false);
+                // Filtered here, before the mutable borrow, and only when
+                // the record is newer than the one we already hold.
+                let passes_filter = should_update.then(|| self.filter.accepts(&node_record));
+                if let Some(contact) = self.get_contact_or_replacement_mut(&node_id) {
+                    contact.add_protocol(DiscoveryProtocol::Discv5);
+                    if node.udp_port > 0 {
                         contact.add_protocol(DiscoveryProtocol::Discv4);
                     }
-                    contact.passes_filter = Some(passes_filter);
-                    contact.record = Some(node_record);
-                    self.insert_contact(node_id, contact);
-                    if has_snap && passes_filter {
-                        self.record_known_snap_candidate(node_id);
-                        self.enqueue_snap_priority(node_id);
-                    } else {
-                        self.demote_snap_candidate(&node_id);
+                    if should_update {
+                        if contact.node.ip != node.ip || contact.node.udp_port != node.udp_port {
+                            contact.clear_validation();
+                        }
+                        contact.node = node;
+                        contact.record = Some(node_record);
+                        contact.passes_filter = passes_filter;
                     }
-                    METRICS.record_new_discovery().await;
                 }
+                let (retained_has_snap, effective_passes, is_unwanted) = self
+                    .get_contact_or_replacement(&node_id)
+                    .map(|c| {
+                        (
+                            c.record.as_ref().is_some_and(|r| r.pairs().snap.is_some()),
+                            c.passes_filter,
+                            c.unwanted,
+                        )
+                    })
+                    .unwrap_or((false, None, false));
+                if retained_has_snap && effective_passes == Some(true) && !is_unwanted {
+                    self.record_known_snap_candidate(node_id);
+                    self.enqueue_snap_priority(node_id);
+                } else if should_update {
+                    self.demote_snap_candidate(&node_id);
+                }
+            } else {
+                let passes_filter = self.filter.accepts(&node_record);
+                let has_udp = node.udp_port > 0;
+                let mut contact = Contact::new(node, DiscoveryProtocol::Discv5);
+                if has_udp {
+                    contact.add_protocol(DiscoveryProtocol::Discv4);
+                }
+                contact.passes_filter = Some(passes_filter);
+                contact.record = Some(node_record);
+                self.insert_contact(node_id, contact);
+                if has_snap && passes_filter {
+                    self.record_known_snap_candidate(node_id);
+                    self.enqueue_snap_priority(node_id);
+                } else {
+                    self.demote_snap_candidate(&node_id);
+                }
+                METRICS.record_new_discovery().await;
             }
         }
     }
@@ -2750,9 +2775,10 @@ fn negotiated_snap2(negotiated: &[Capability]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::NodeRecordPairs;
-    use ethrex_common::H512;
-    use std::net::Ipv4Addr;
+    use crate::types::{NodeRecordPairs, SIGNATURE_CHECKS};
+    use ethrex_common::{H264, H512};
+    use ethrex_rlp::{decode::RLPDecode, encode::RLPEncode};
+    use std::net::{Ipv4Addr, Ipv6Addr};
 
     /// Helper: build a dummy contact with a unique node derived from `seed`.
     fn dummy_contact(seed: u8) -> (H256, Contact) {
@@ -3174,7 +3200,8 @@ mod tests {
         let (node_id, record) = record_for(11, 1);
         let request_hash = H256::repeat_byte(0xef);
         // Same key and pairs, bumped seq, but the signature no longer covers them.
-        let forged = NodeRecord::new(record.signature, record.seq + 1, record.pairs().clone());
+        let forged =
+            NodeRecord::new(record.signature, record.seq + 1, record.pairs().clone()).unwrap();
 
         table
             .do_new_contacts(
@@ -3191,6 +3218,167 @@ mod tests {
             "an unsigned record must not be stored"
         );
         assert_eq!(contact.passes_filter, None);
+    }
+
+    /// A record for `seed`'s node holding `pairs`, as it decodes from its encoding: signed
+    /// without the checks a record of the local node has to pass.
+    fn peer_record(seed: u8, seq: u64, pairs: NodeRecordPairs) -> NodeRecord {
+        let signer = secp256k1::SecretKey::from_slice(&[seed.max(1); 32]).unwrap();
+        let public_key =
+            secp256k1::PublicKey::from_secret_key(secp256k1::SECP256K1, &signer).serialize();
+        let pairs = NodeRecordPairs {
+            id: Some("v4".to_string()),
+            secp256k1: Some(H264(public_key)),
+            ..pairs
+        };
+        let mut record = NodeRecord::new_unchecked(H512::zero(), seq, pairs);
+        record.signature = record.sign_record(&signer).unwrap();
+        let received = NodeRecord::decode(&record.encode_to_vec()).unwrap();
+        assert_eq!(received, record);
+        assert!(received.verify_signature());
+        received
+    }
+
+    /// The addresses a record may have: IPv6 only, both, IPv4 only and none.
+    const RECORD_ADDRESSES: [(Option<Ipv4Addr>, Option<Ipv6Addr>); 4] = [
+        (None, Some(Ipv6Addr::LOCALHOST)),
+        (Some(Ipv4Addr::LOCALHOST), Some(Ipv6Addr::LOCALHOST)),
+        (Some(Ipv4Addr::LOCALHOST), None),
+        (None, None),
+    ];
+
+    /// The entries of a record that moves its node to TCP port 1 and UDP port 2, with `key`
+    /// set to `value`, given RLP-encoded.
+    fn moved_pairs(
+        (ip, ip6): (Option<Ipv4Addr>, Option<Ipv6Addr>),
+        key: &'static [u8],
+        value: &'static [u8],
+    ) -> NodeRecordPairs {
+        NodeRecordPairs {
+            ip,
+            ip6,
+            tcp_port: Some(1),
+            udp_port: Some(2),
+            extra_fields: vec![(Bytes::from_static(key), Bytes::from_static(value))],
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_discv4_enr_response_with_a_malformed_port_changes_nothing() {
+        // The record is the sender's own and validly signed, but its `tcp6` or `udp6` entry
+        // is not a port. It must not pass for a record without an address, whose ports are
+        // taken as they are, nor for one whose IPv4 endpoint can be used all the same.
+        let malformed: &[u8] = &[0x83, 0x01, 0x00, 0x00];
+        for addresses in RECORD_ADDRESSES {
+            for key in [b"tcp6".as_slice(), b"udp6"] {
+                let mut table = table_with(FixedAnswer(true));
+                let (node_id, known) = record_for(12, 1);
+                let known_node = Node::from_enr(&known).unwrap();
+                // Fills in the cached id, which the comparisons of nodes below take in.
+                assert_eq!(known_node.node_id(), node_id);
+                let request_hash = H256::repeat_byte(0x12);
+                table.do_new_contact_records(vec![known.clone()]).await;
+                table.do_record_enr_request_sent(node_id, request_hash);
+
+                let record = peer_record(12, 2, moved_pairs(addresses, key, malformed));
+                table.do_record_enr_response_received(node_id, request_hash, record);
+
+                let contact = table.get_contact(&node_id).unwrap();
+                assert_eq!(contact.record, Some(known), "{addresses:?} {key:?}");
+                assert_eq!(contact.node, known_node, "{addresses:?} {key:?}");
+                assert_eq!(table.connection_pool.get(&node_id), Some(&known_node));
+                assert_eq!(table.connection_pool_seqs.get(&node_id), Some(&1));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_discv4_enr_response_with_well_formed_ports_updates_the_contact() {
+        for addresses in RECORD_ADDRESSES {
+            let mut table = table_with(FixedAnswer(true));
+            let (node_id, known) = record_for(13, 1);
+            let known_node = Node::from_enr(&known).unwrap();
+            let request_hash = H256::repeat_byte(0x13);
+            table.do_new_contact_records(vec![known]).await;
+            table.do_record_enr_request_sent(node_id, request_hash);
+
+            let record = peer_record(13, 2, moved_pairs(addresses, b"udp6", &[5]));
+            table.do_record_enr_response_received(node_id, request_hash, record.clone());
+
+            let contact = table.get_contact(&node_id).unwrap();
+            assert_eq!(contact.record, Some(record), "{addresses:?}");
+            let (ip, udp_port) = match addresses {
+                (Some(ip), _) => (IpAddr::V4(ip), 2),
+                (None, Some(ip6)) => (IpAddr::V6(ip6), 5),
+                // The record states no address: the known one is kept.
+                (None, None) => (known_node.ip, 2),
+            };
+            assert_eq!(
+                (
+                    contact.node.ip,
+                    contact.node.tcp_port,
+                    contact.node.udp_port
+                ),
+                (ip, 1, udp_port)
+            );
+            assert_eq!(table.connection_pool.get(&node_id), Some(&contact.node));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_record_with_a_malformed_port_makes_no_contact() {
+        for addresses in RECORD_ADDRESSES {
+            for key in [b"tcp6".as_slice(), b"udp6"] {
+                let mut table = table_with(FixedAnswer(true));
+                let (node_id, _) = record_for(14, 1);
+                let malformed = moved_pairs(addresses, key, &[0x83, 0x01, 0x00, 0x00]);
+                table
+                    .do_new_contact_records(vec![peer_record(14, 1, malformed)])
+                    .await;
+                assert!(
+                    table.get_contact(&node_id).is_none(),
+                    "{addresses:?} {key:?}"
+                );
+                assert!(!table.connection_pool.contains_key(&node_id));
+            }
+        }
+    }
+
+    /// The `seq` of the record the contact of `node_id` holds.
+    fn stored_seq(table: &PeerTableServer, node_id: &H256) -> Option<u64> {
+        Some(table.get_contact(node_id)?.record.as_ref()?.seq)
+    }
+
+    #[tokio::test]
+    async fn the_signature_of_a_received_record_is_checked_once() {
+        let mut table = table_with(FixedAnswer(true));
+        let (node_id, first) = record_for(15, 1);
+        let (_, second) = record_for(15, 2);
+        let request_hash = H256::repeat_byte(0x15);
+
+        let before = SIGNATURE_CHECKS.get();
+        table.do_new_contact_records(vec![first]).await;
+        assert_eq!(stored_seq(&table, &node_id), Some(1));
+        assert_eq!(SIGNATURE_CHECKS.get() - before, 1);
+
+        table.do_record_enr_request_sent(node_id, request_hash);
+        let before = SIGNATURE_CHECKS.get();
+        table.do_record_enr_response_received(node_id, request_hash, second);
+        assert_eq!(stored_seq(&table, &node_id), Some(2));
+        assert_eq!(SIGNATURE_CHECKS.get() - before, 1);
+    }
+
+    #[tokio::test]
+    async fn a_record_with_a_bad_signature_makes_no_contact() {
+        let mut table = table_with(FixedAnswer(true));
+        let (node_id, record) = record_for(16, 1);
+        let forged = NodeRecord::new(record.signature, 2, record.pairs().clone()).unwrap();
+
+        table.do_new_contact_records(vec![forged]).await;
+
+        assert!(table.get_contact(&node_id).is_none());
+        assert!(!table.connection_pool.contains_key(&node_id));
     }
 
     /// Rejects the first record it is shown and accepts every later one, so a

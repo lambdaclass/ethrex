@@ -18,7 +18,7 @@ use crate::{
     metrics::METRICS,
     peer_table::{ContactValidation, DiscoveryProtocol, PeerTableServerProtocol as _},
     rlpx::utils::compress_pubkey,
-    types::{Node, NodeRecord},
+    types::{Node, NodeRecord, VerifiedNodeRecord},
     utils::distance,
 };
 use bytes::{Bytes, BytesMut};
@@ -212,6 +212,7 @@ impl DiscoveryServer {
             DiscoveryServerError::CryptographyError("Invalid ephemeral pubkey".into())
         })?;
 
+        let mut record_verified = false;
         let src_pubkey = if let Some(contact) = self.peer_table.get_contact(src_id).await? {
             compress_pubkey(contact.node.public_key)
         } else if let Some(record) = &authdata.record {
@@ -219,6 +220,8 @@ impl DiscoveryServer {
                 trace!(from = %src_id, "Handshake ENR is not a valid record of the sender");
                 return Ok(());
             };
+            // `handshake_record_pubkey` answers only for a record whose signature verifies.
+            record_verified = true;
             Some(pubkey)
         } else {
             None
@@ -243,8 +246,12 @@ impl DiscoveryServer {
             return Ok(());
         };
 
-        if let Some(record) = &authdata.record {
-            self.peer_table.new_contact_records(vec![record.clone()])?;
+        if let Some(record) = authdata.record {
+            if !record_verified {
+                self.peer_table.new_contact_records(vec![record])?;
+            } else if let Ok(record) = VerifiedNodeRecord::from_verified(record) {
+                self.peer_table.new_verified_contact_records(vec![record])?;
+            }
         }
 
         self.peer_table.set_session_info(src_id, session.clone())?;
@@ -567,17 +574,22 @@ impl DiscoveryServer {
             return Ok(());
         }
 
-        self.peer_table
-            .new_contact_records(nodes_message.nodes.clone())?;
+        // Verified here, once: the peer table takes these as they are, and the lookups their
+        // nodes.
+        let records: Vec<VerifiedNodeRecord> = nodes_message
+            .nodes
+            .into_iter()
+            .filter_map(|record| VerifiedNodeRecord::verify(record).ok())
+            .collect();
+        let entries: Vec<(H256, Node)> = records
+            .iter()
+            .map(|record| (record.node().node_id(), record.node().clone()))
+            .collect();
+        self.peer_table.new_verified_contact_records(records)?;
 
         // Feed results into ALL active lookups (but don't advance — the timer
         // drives lookup progress so that traffic stays controlled).
         if let Some(discv5) = &mut self.discv5 {
-            let entries: Vec<(H256, Node)> = nodes_message
-                .nodes
-                .iter()
-                .filter_map(|r| Node::from_enr(r).ok().map(|n| (n.node_id(), n)))
-                .collect();
             for lookup in &mut discv5.active_lookups {
                 lookup.feed_results(entries.clone());
                 lookup.record_response_from(&sender_id);
@@ -956,7 +968,10 @@ fn generate_req_id() -> Bytes {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::public_key_from_signing_key;
+    use crate::{
+        peer_table::PeerTableServer, types::SIGNATURE_CHECKS, utils::public_key_from_signing_key,
+    };
+    use std::{net::Ipv4Addr, sync::Arc};
 
     #[test]
     fn handshake_attaches_the_record_a_peer_lacks() {
@@ -978,5 +993,154 @@ mod tests {
         // A peer holding this one, or a newer one, gets none.
         assert_eq!(handshake_record(&at_seq_five, 5), None);
         assert_eq!(handshake_record(&at_seq_five, 6), None);
+    }
+
+    fn node_of(signer: &SecretKey, last_octet: u8) -> Node {
+        let ip = Ipv4Addr::new(10, 0, 0, last_octet);
+        Node::new(ip.into(), 30303, 30303, public_key_from_signing_key(signer))
+    }
+
+    /// A server with an empty peer table, and the static key and node of a peer.
+    async fn server_and_peer() -> (DiscoveryServer, SecretKey, Node) {
+        let signer = SecretKey::new(&mut OsRng);
+        let local_node = node_of(&signer, 1);
+        let peer_table = PeerTableServer::spawn(
+            local_node.node_id(),
+            10,
+            ethrex_storage::Store::new("", ethrex_storage::EngineType::InMemory).unwrap(),
+        );
+        let server = DiscoveryServer::new_for_discv5_test(
+            local_node.clone(),
+            NodeRecord::from_node(&local_node, 1, &signer).unwrap(),
+            signer,
+            Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap()),
+            peer_table,
+        );
+        let peer_signer = SecretKey::new(&mut OsRng);
+        let peer = node_of(&peer_signer, 2);
+        (server, peer_signer, peer)
+    }
+
+    /// `record` under a higher `seq` than the one its signature covers.
+    fn forged(record: &NodeRecord) -> NodeRecord {
+        NodeRecord::new(record.signature, record.seq + 1, record.pairs().clone()).unwrap()
+    }
+
+    /// The `seq` of the record the table holds for `node_id`. Answered once the table has taken
+    /// every record sent to it before.
+    async fn stored_seq(server: &DiscoveryServer, node_id: H256) -> Option<u64> {
+        let contact = server.peer_table.get_contact(node_id).await.unwrap()?;
+        Some(contact.record?.seq)
+    }
+
+    #[tokio::test]
+    async fn the_signature_of_a_record_in_a_nodes_response_is_checked_once() {
+        let (mut server, _, sender) = server_and_peer().await;
+        let signers = [SecretKey::new(&mut OsRng), SecretKey::new(&mut OsRng)];
+        let nodes = [node_of(&signers[0], 3), node_of(&signers[1], 4)];
+        let valid = NodeRecord::from_node(&nodes[0], 1, &signers[0]).unwrap();
+        let unsigned = forged(&NodeRecord::from_node(&nodes[1], 1, &signers[1]).unwrap());
+        let req_id = generate_req_id();
+        let discv5 = server.discv5.as_mut().unwrap();
+        discv5
+            .pending_findnodes
+            .insert((sender.node_id(), req_id.clone()), Instant::now());
+        discv5
+            .active_lookups
+            .push(IterativeLookup::new(H256::zero(), vec![]));
+        discv5
+            .active_lookups
+            .push(IterativeLookup::new(H256::zero(), vec![]));
+
+        let before = SIGNATURE_CHECKS.get();
+        let response = NodesMessage {
+            req_id,
+            total: 1,
+            nodes: vec![valid, unsigned],
+        };
+        server
+            .discv5_handle_nodes_message(response, sender.node_id())
+            .await
+            .unwrap();
+
+        // The record that verifies reaches the table and every lookup, the other one neither.
+        assert_eq!(stored_seq(&server, nodes[0].node_id()).await, Some(1));
+        assert_eq!(stored_seq(&server, nodes[1].node_id()).await, None);
+        for lookup in &mut server.discv5.as_mut().unwrap().active_lookups {
+            assert_eq!(
+                lookup.next_to_query(LOOKUP_BUCKET_SIZE),
+                [(nodes[0].node_id(), nodes[0].clone())]
+            );
+        }
+        assert_eq!(SIGNATURE_CHECKS.get() - before, 2, "one check per record");
+    }
+
+    /// Completes a handshake from the node of `peer_signer` that carries `record`.
+    async fn handshake(server: &mut DiscoveryServer, peer_signer: &SecretKey, record: NodeRecord) {
+        let peer = node_of(peer_signer, 2);
+        let local_node_id = server.local_node_id;
+        let challenge_data = vec![7; 63];
+        server.discv5.as_mut().unwrap().pending_challenges.insert(
+            peer.node_id(),
+            (challenge_data.clone(), Instant::now(), vec![]),
+        );
+        let ephemeral_key = SecretKey::new(&mut OsRng);
+        let eph_pubkey = ephemeral_key.public_key(secp256k1::SECP256K1).serialize();
+        let session = derive_session_keys(
+            &ephemeral_key,
+            &server.signer.public_key(secp256k1::SECP256K1),
+            &peer.node_id(),
+            &local_node_id,
+            &challenge_data,
+            true,
+        );
+        let id_signature =
+            create_id_signature(peer_signer, &challenge_data, &eph_pubkey, &local_node_id);
+        let packet = Handshake {
+            src_id: peer.node_id(),
+            id_signature: id_signature.serialize_compact().to_vec(),
+            eph_pubkey: eph_pubkey.to_vec(),
+            record: Some(record),
+            message: Message::TalkRes(TalkResMessage {
+                req_id: generate_req_id(),
+                response: vec![],
+            }),
+        }
+        .encode(&[1; 12], [2; 16], &session.outbound_key)
+        .unwrap();
+        server
+            .discv5_handle_handshake(packet, peer.udp_addr())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_signature_of_a_handshake_record_is_checked_once() {
+        let (mut server, peer_signer, peer) = server_and_peer().await;
+        let record = |seq| NodeRecord::from_node(&peer, seq, &peer_signer).unwrap();
+
+        // From a node without a contact, whose key is the one its record states.
+        let before = SIGNATURE_CHECKS.get();
+        handshake(&mut server, &peer_signer, record(1)).await;
+        assert_eq!(stored_seq(&server, peer.node_id()).await, Some(1));
+        assert_eq!(SIGNATURE_CHECKS.get() - before, 1);
+
+        // From a node with a contact, whose key is known: only the peer table reads the record.
+        let before = SIGNATURE_CHECKS.get();
+        handshake(&mut server, &peer_signer, record(2)).await;
+        assert_eq!(stored_seq(&server, peer.node_id()).await, Some(2));
+        assert_eq!(SIGNATURE_CHECKS.get() - before, 1);
+
+        // Known or not, a node cannot place a record its key did not sign.
+        handshake(&mut server, &peer_signer, forged(&record(2))).await;
+        assert_eq!(stored_seq(&server, peer.node_id()).await, Some(2));
+    }
+
+    #[tokio::test]
+    async fn a_handshake_with_a_forged_record_from_an_unknown_node_makes_no_contact() {
+        let (mut server, peer_signer, peer) = server_and_peer().await;
+        let record = NodeRecord::from_node(&peer, 1, &peer_signer).unwrap();
+        handshake(&mut server, &peer_signer, forged(&record)).await;
+        assert_eq!(stored_seq(&server, peer.node_id()).await, None);
     }
 }
