@@ -256,6 +256,19 @@ A kill requires a failed-test exit status, exactly the named test failing, and t
 
 `check_hegota.sh --self-test` runs 18 registry and verdict checks on synthetic inputs.
 
+## EF Tests
+
+`tooling/ef_tests/.fixtures_url_hegota` pins [`tests-hegota-devnet@v1.0.0`](https://github.com/ethereum/execution-specs/releases/tag/tests-hegota-devnet%40v1.0.0), the first EELS test release for Devnet-1, filled at `devnets/hegota/1` commit [`370d8cba2b`](https://github.com/ethereum/execution-specs/commit/370d8cba2b). The blockchain and engine Makefiles extract the same six Bogota subtrees as for [Devnet-0](./hegota-devnet-0.md#ef-tests-and-verification). The state Makefile extracts `state_tests/for_bogota`.
+
+| Suite | Command | Result |
+|---|---|---|
+| Blockchain | `make -C tooling/ef_tests/blockchain test-levm` | 3,660/3,660 files passed; 0 skipped |
+| Blockchain, `for_bogota/bogota` in the `flat-partial`, `flat-commit` and `trie` store modes | `make -C tooling/ef_tests/blockchain test-store-modes` | 521/521 files passed in each mode; 0 skipped |
+| Engine, `ETHREX_ENGINE_STRICT_EXCEPTIONS=1` | `make -C tooling/ef_tests/engine test-strict` | 3,663 files / 41,628 cases passed; 0 failed, 0 skipped |
+| State | `make -C tooling/ef_tests/state test-levm` | 31,383/31,383 cases passed |
+
+The results count the Hegota subtrees only; the commands also run the base release. The engine runner also passes the release's 9 `blockchain_tests_sync/for_bogota` cases, which the Makefile does not extract. It does not read the `blockchain_tests_engine_reorg` and `blockchain_tests_engine_x` formats.
+
 ## Known Limitations
 
 - **Guest program:** `crates/guest-program-v2` does not yet include the Hegota fork. Its block access list bound remains `gas_limit / 2,000`; `BAL_SYSTEM_ITEMS` and EIP-4758 `SENDALL` apply when Hegota is added there.
