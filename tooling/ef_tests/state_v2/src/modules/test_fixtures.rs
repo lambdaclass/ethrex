@@ -19,7 +19,7 @@ use ethrex_vm::system_contracts::{
 };
 
 use crate::modules::{
-    runner::{frame_tx_from_txbytes, get_tx_from_test_case, get_vm_env_for_test},
+    runner::{decode_txbytes, get_tx_from_test_case, get_vm_env_for_test},
     types::{Test, Tests},
     utils::load_initial_state,
 };
@@ -131,7 +131,7 @@ pub async fn run_alone(test: &Test) -> (ExecutionReport, H256) {
     let (mut db, _, _, genesis) = load_initial_state(test, &test_case.fork, false)
         .await
         .unwrap();
-    let tx = get_tx_from_test_case(test_case, frame_tx_from_txbytes(test_case))
+    let tx = get_tx_from_test_case(test_case, decode_txbytes(test_case))
         .await
         .unwrap();
     let env = get_vm_env_for_test(test.env, test_case, &tx).unwrap();

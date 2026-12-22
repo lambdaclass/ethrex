@@ -44,7 +44,7 @@ use crate::modules::{
     parser::parse_file,
     result_check::post_state_root,
     runner::{
-        DecodedFrameTx, frame_tx_from_txbytes, get_tx_from_test_case, get_vm_env_for_test,
+        DecodedTx, decode_txbytes, get_tx_from_test_case, get_vm_env_for_test, is_frame_tx,
         tx_from_fields,
     },
     types::{Test, TestCase},
@@ -93,15 +93,15 @@ pub async fn execute_case(
 
     // geth recovers the sender from `txbytes` when present and rejects the
     // transaction if that fails; the VM itself takes the sender pre-resolved.
-    let frame_tx = frame_tx_from_txbytes(test_case);
-    if let Err(reason) = check_tx_bytes(test_case, frame_tx.as_ref()) {
+    let decoded = decode_txbytes(test_case);
+    if let Err(reason) = check_tx_bytes(test_case, decoded.as_ref()) {
         return Ok(rejected(reason, storage));
     }
     // geth builds the message from the `transaction` fields even when `txbytes` are
     // present (they only supply the sender check above), so without a `secretKey` the
     // fields, not the decoded bytes, give the value, data, gas and recipient.
-    let tx = if frame_tx.is_some() || test_case.secret_key.is_some() {
-        get_tx_from_test_case(test_case, frame_tx).await
+    let tx = if is_frame_tx(test_case) || test_case.secret_key.is_some() {
+        get_tx_from_test_case(test_case, decoded).await
     } else {
         tx_from_fields(test_case)
     };
@@ -146,29 +146,23 @@ pub async fn execute_case(
     })
 }
 
-/// Rejects a case whose signed `txbytes` do not decode, whose signature does
-/// not recover a sender, or whose chain id is not 1, as geth's state-test
-/// runner does before executing. A frame transaction, `frame_tx` as
-/// [`frame_tx_from_txbytes`] decoded it, names its sender and has no signature to recover it
-/// from: the claims of its proof frames are checked by executing it.
-fn check_tx_bytes(test_case: &TestCase, frame_tx: Option<&DecodedFrameTx>) -> Result<(), String> {
-    if test_case.tx_bytes.is_empty() {
+/// Rejects a case whose signed `txbytes`, `decoded` as [`decode_txbytes`] left them, do not
+/// decode, whose signature does not recover a sender, or whose chain id is not 1, as geth's
+/// state-test runner does before executing. A frame transaction names its sender and has no
+/// signature to recover it from: the claims of its proof frames are checked by executing it.
+fn check_tx_bytes(test_case: &TestCase, decoded: Option<&DecodedTx>) -> Result<(), String> {
+    let Some(decoded) = decoded else {
         return Ok(());
-    }
-    if let Some(frame_tx) = frame_tx {
-        let frame_tx = frame_tx
-            .as_ref()
-            .map_err(|e| format!("invalid txbytes: {e:?}"))?;
-        if test_case.fork < Fork::Hegota {
-            return Err("transaction type not supported: frame transaction before Hegota".into());
-        }
-        return check_chain_id(frame_tx.chain_id);
-    }
-    let tx = Transaction::decode_canonical(&test_case.tx_bytes)
+    };
+    let tx = decoded
+        .as_ref()
         .map_err(|e| format!("invalid txbytes: {e:?}"))?;
     // geth's signer for the fork accepts only the envelopes the fork has.
     let fork = test_case.fork;
-    match &tx {
+    match tx {
+        Transaction::FrameTransaction(_) if fork < Fork::Hegota => {
+            return Err("transaction type not supported: frame transaction before Hegota".into());
+        }
         Transaction::EIP4844Transaction(_) if fork < Fork::Cancun => {
             return Err("transaction type not supported: blob transaction before Cancun".into());
         }
@@ -184,15 +178,13 @@ fn check_tx_bytes(test_case: &TestCase, frame_tx: Option<&DecodedFrameTx>) -> Re
     }
     tx.sender(&NativeCrypto)
         .map_err(|e| format!("invalid transaction signature: {e:?}"))?;
-    tx.chain_id().map_or(Ok(()), check_chain_id)
-}
-
-/// State tests run on chain 1.
-fn check_chain_id(chain_id: U256) -> Result<(), String> {
-    if chain_id != U256::one() {
-        return Err(format!("invalid chain id: have {chain_id}, want 1"));
+    // State tests run on chain 1.
+    match tx.chain_id() {
+        Some(chain_id) if chain_id != U256::one() => {
+            Err(format!("invalid chain id: have {chain_id}, want 1"))
+        }
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 /// The fork's name as state-test fixtures spell it (`Merge` for Paris).

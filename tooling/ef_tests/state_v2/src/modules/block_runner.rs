@@ -37,8 +37,8 @@ use crate::modules::{
     error::RunnerError,
     result_check::exception_matches_expected,
     runner::{
-        frame_tx_from_txbytes, get_tx_from_test_case, get_vm_env_for_test,
-        needs_txbytes_validation, validate_from_txbytes,
+        decode_txbytes, get_tx_from_test_case, get_vm_env_for_test, needs_txbytes_validation,
+        validate_from_txbytes,
     },
     types::{Test, header_u64},
     utils::{load_initial_state, required},
@@ -168,24 +168,22 @@ fn refuses_the_transaction(error: &ChainError) -> bool {
 /// imported, which must succeed, or fail on that same transaction.
 pub async fn run_test(test: &Test, test_case: &TestCase) -> Result<(), RunnerError> {
     let expected_exceptions = test_case.post.expected_exceptions.as_ref();
-    let frame_tx = frame_tx_from_txbytes(test_case);
+    let decoded = decode_txbytes(test_case);
     // A fault only the signed bytes hold, as `VM::new` takes the sender and chain resolved: the
     // block holds the transaction they encode, never one signed anew from the fixture's
     // fields, which has no fault.
-    let faulty_tx = match expected_exceptions {
-        Some(expected) if needs_txbytes_validation(test_case, frame_tx.as_ref()) => {
-            if !validate_from_txbytes(test_case).passed {
-                return Err(RunnerError::TxBytesWithoutFault {
-                    expected: expected.clone(),
-                });
-            }
-            let Ok(tx) = Transaction::decode_canonical(&test_case.tx_bytes) else {
-                // There is no transaction to build a block of: not decoding is its refusal.
-                return Ok(());
-            };
-            Some(tx)
-        }
-        _ => None,
+    let is_faulty =
+        expected_exceptions.is_some() && needs_txbytes_validation(test_case, decoded.as_ref());
+    if is_faulty && !validate_from_txbytes(test_case, decoded.as_ref()).passed {
+        return Err(RunnerError::TxBytesWithoutFault {
+            expected: expected_exceptions.cloned().unwrap_or_default(),
+        });
+    }
+    let tx = match decoded {
+        // There is no transaction to build a block of: not decoding is its refusal.
+        Some(Err(_)) if is_faulty => return Ok(()),
+        Some(Ok(tx)) if is_faulty => tx,
+        decoded => get_tx_from_test_case(test_case, decoded).await?,
     };
 
     let (mut db, initial_block_hash, store, _genesis) =
@@ -193,15 +191,14 @@ pub async fn run_test(test: &Test, test_case: &TestCase) -> Result<(), RunnerErr
 
     // 1. We need to do a pre-execution with LEVM because we need to know gas used and generate receipts for the block header.
     // A block whose transaction is refused commits to no execution.
-    let (tx, (receipts, gas_used)) = if let Some(tx) = faulty_tx {
-        (tx, (vec![], 0))
+    let (receipts, gas_used) = if is_faulty {
+        (vec![], 0)
     } else {
-        let tx = get_tx_from_test_case(test_case, frame_tx).await?;
         let env = get_vm_env_for_test(test.env, test_case, &tx)?;
         let tracer = LevmCallTracer::disabled();
         let execution_result = VM::new(env, &mut db, &tx, tracer, VMType::L1, &NativeCrypto, None)
             .and_then(|mut vm| vm.execute());
-        let header_fields = match (execution_result, expected_exceptions) {
+        match (execution_result, expected_exceptions) {
             (Ok(report), None) => block_receipts(&tx, &report),
             (Err(error), None) => return Err(RunnerError::VMError(error)),
             (Err(error), Some(expected))
@@ -215,8 +212,7 @@ pub async fn run_test(test: &Test, test_case: &TestCase) -> Result<(), RunnerErr
                     got: result.err(),
                 });
             }
-        };
-        (tx, header_fields)
+        }
     };
 
     // 2. Set up Block Body and Block Header

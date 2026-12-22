@@ -73,9 +73,9 @@ pub async fn run_test(
 ) -> Result<(), RunnerError> {
     let mut failing_test_cases = Vec::new();
     for test_case in &test.test_cases {
-        let frame_tx = frame_tx_from_txbytes(test_case);
-        if needs_txbytes_validation(test_case, frame_tx.as_ref()) {
-            let checks_result = validate_from_txbytes(test_case);
+        let decoded = decode_txbytes(test_case);
+        if needs_txbytes_validation(test_case, decoded.as_ref()) {
+            let checks_result = validate_from_txbytes(test_case, decoded.as_ref());
             if checks_result.passed {
                 *passing_tests += 1;
             } else {
@@ -89,7 +89,7 @@ pub async fn run_test(
         // Setup VM for transaction.
         let (mut db, initial_block_hash, storage, genesis) =
             load_initial_state(test, &test_case.fork, true).await?;
-        let tx = get_tx_from_test_case(test_case, frame_tx).await?;
+        let tx = get_tx_from_test_case(test_case, decoded).await?;
         let env = get_vm_env_for_test(test.env, test_case, &tx)?;
         let tracer = LevmCallTracer::disabled();
         let mut vm = VM::new(env, &mut db, &tx, tracer, VMType::L1, &NativeCrypto, None)
@@ -137,18 +137,16 @@ pub async fn run_test(
 /// a bad one) or a wrong chain id (the `transaction` object has no `chainId`). The VM receives
 /// the sender/chain pre-resolved, so those are validated directly from the signed bytes.
 ///
-/// `frame_tx` is the test case's [`frame_tx_from_txbytes`]. An EIP-8141 frame transaction runs
-/// from its `txbytes`, with or without a `secretKey` beside them, and one that does not decode
-/// has nothing to run.
-pub(crate) fn needs_txbytes_validation(
-    test_case: &TestCase,
-    frame_tx: Option<&DecodedFrameTx>,
-) -> bool {
+/// `decoded` is the test case's [`decode_txbytes`]. An EIP-8141 frame transaction runs from its
+/// `txbytes`, with or without a `secretKey` beside them, and one that does not decode has
+/// nothing to run.
+pub(crate) fn needs_txbytes_validation(test_case: &TestCase, decoded: Option<&DecodedTx>) -> bool {
     // A fixture with neither `secretKey` nor `txbytes` names only its `sender`: it runs
     // unsigned from that sender, as in `get_tx_from_test_case` and geth.
-    let runs = match frame_tx {
-        Some(decoded) => decoded.is_ok(),
-        None => test_case.secret_key.is_some() || test_case.tx_bytes.is_empty(),
+    let runs = if is_frame_tx(test_case) {
+        decoded.is_some_and(|decoded| decoded.is_ok())
+    } else {
+        test_case.secret_key.is_some() || decoded.is_none()
     };
     !runs
         || test_case
@@ -165,48 +163,47 @@ pub(crate) fn needs_txbytes_validation(
             })
 }
 
-/// A test case's EIP-8141 frame transaction, or why its `txbytes` hold none.
-pub(crate) type DecodedFrameTx = Result<FrameTransaction, RLPDecodeError>;
+/// The transaction a test case's signed `post[].txbytes` encode, or why they encode none.
+pub(crate) type DecodedTx = Result<Transaction, RLPDecodeError>;
 
-/// The EIP-8141 frame transaction a test case runs, decoded from its signed
-/// `post[].txbytes`: the fixture's `transaction` fields do not hold what it is made of.
-/// `None` when the `txbytes` are of another type. Each entry point decodes it once and gives
-/// the outcome to [`needs_txbytes_validation`] and [`get_tx_from_test_case`], so every step
-/// treats the case as the same transaction, and one that does not decode as a frame
-/// transaction still.
-pub(crate) fn frame_tx_from_txbytes(test_case: &TestCase) -> Option<DecodedFrameTx> {
-    if test_case.tx_bytes.first() != Some(&(TxType::Frame as u8)) {
-        return None;
-    }
-    match Transaction::decode_canonical(&test_case.tx_bytes) {
-        Ok(Transaction::FrameTransaction(tx)) => Some(Ok(tx)),
-        // The type byte is a frame transaction's, so nothing else decodes from it.
-        Ok(_) => Some(Err(RLPDecodeError::MalformedData)),
-        Err(error) => Some(Err(error)),
-    }
+/// Decodes the `txbytes` of a test case, `None` when its fixture has none. Each entry point
+/// does it once and gives the outcome to [`needs_txbytes_validation`],
+/// [`validate_from_txbytes`] and [`get_tx_from_test_case`], so every step treats the case as
+/// the same transaction.
+pub(crate) fn decode_txbytes(test_case: &TestCase) -> Option<DecodedTx> {
+    (!test_case.tx_bytes.is_empty()).then(|| Transaction::decode_canonical(&test_case.tx_bytes))
 }
 
-/// Validates a transaction whose invalidity lives only in the signed `post[].txbytes` —
-/// a bad signature (`INVALID_SIGNATURE_VRS`) or a wrong chain id (`INVALID_CHAINID`). The tx is
-/// decoded and checked directly: `Transaction::sender` enforces the EIP-2 low-s rule and r/s
+/// Whether the `txbytes` of a test case are an EIP-8141 frame transaction's, whether or not
+/// they decode. Only they hold what it is made of, not the fixture's `transaction` fields.
+pub(crate) fn is_frame_tx(test_case: &TestCase) -> bool {
+    test_case.tx_bytes.first() == Some(&(TxType::Frame as u8))
+}
+
+/// Validates a transaction whose invalidity lives only in the signed `post[].txbytes`, which
+/// `decoded` is the [`decode_txbytes`] of: a bad signature (`INVALID_SIGNATURE_VRS`) or a wrong
+/// chain id (`INVALID_CHAINID`). `Transaction::sender` enforces the EIP-2 low-s rule and r/s
 /// range checks, and `chain_id()` is compared against the network id (1). A detected fault that
 /// matches the fixture's expected exception is a pass.
-pub(crate) fn validate_from_txbytes(test_case: &TestCase) -> PostCheckResult {
+pub(crate) fn validate_from_txbytes(
+    test_case: &TestCase,
+    decoded: Option<&DecodedTx>,
+) -> PostCheckResult {
     let expected = test_case
         .post
         .expected_exceptions
         .clone()
         .unwrap_or_default();
 
-    let decoded = Transaction::decode_canonical(&test_case.tx_bytes);
-    let undecodable = decoded.is_err();
+    // Without signed bytes there is no fault in them.
+    let undecodable = matches!(decoded, Some(Err(_)));
     let (signature_bad, chain_id_bad) = match decoded {
-        Err(_) => (true, false),
-        Ok(tx) => (
+        Some(Ok(tx)) => (
             tx.sender(&NativeCrypto).is_err(),
             tx.chain_id()
                 .is_some_and(|chain_id| chain_id != U256::one()),
         ),
+        _ => (undecodable, false),
     };
 
     let passed = expected.iter().any(|e| match e {
@@ -303,24 +300,21 @@ pub fn get_vm_env_for_test(
 }
 
 /// Constructs the transaction that will be executed in a specific test case, whose
-/// [`frame_tx_from_txbytes`] is `frame_tx`: a frame transaction runs as decoded, whatever the
+/// [`decode_txbytes`] is `decoded`: a frame transaction runs as decoded, whatever the
 /// fixture's `transaction` fields hold.
 pub(crate) async fn get_tx_from_test_case(
     test_case: &TestCase,
-    frame_tx: Option<DecodedFrameTx>,
+    decoded: Option<DecodedTx>,
 ) -> Result<Transaction, RunnerError> {
-    if let Some(frame_tx) = frame_tx {
-        return frame_tx
-            .map(Transaction::FrameTransaction)
-            .map_err(|e| RunnerError::Custom(format!("failed to decode txbytes: {e:?}")));
-    }
     // Transaction-validation tests (no `secretKey`) carry the already-signed transaction —
-    // including its deliberately invalid signature — only in `tx_bytes`. Decode it directly
+    // including its deliberately invalid signature — only in `tx_bytes`. Run it as decoded
     // instead of rebuilding and re-signing from the `transaction` fields. A fixture with
     // neither names only its `sender`; like geth, run it unsigned from that sender (the VM
     // takes the sender from the environment, not from the signature).
-    if test_case.secret_key.is_none() && !test_case.tx_bytes.is_empty() {
-        return Transaction::decode_canonical(&test_case.tx_bytes)
+    if let Some(decoded) = decoded
+        && (is_frame_tx(test_case) || test_case.secret_key.is_none())
+    {
+        return decoded
             .map_err(|e| RunnerError::Custom(format!("failed to decode txbytes: {e:?}")));
     }
 
@@ -466,9 +460,9 @@ mod tests {
             case.sender = Address::repeat_byte(0x99);
             case.gas = 1;
 
-            let frame_tx = frame_tx_from_txbytes(&case);
-            assert!(!needs_txbytes_validation(&case, frame_tx.as_ref()));
-            let tx = get_tx_from_test_case(&case, frame_tx).await.unwrap();
+            let decoded = decode_txbytes(&case);
+            assert!(!needs_txbytes_validation(&case, decoded.as_ref()));
+            let tx = get_tx_from_test_case(&case, decoded).await.unwrap();
             assert_eq!(tx, Transaction::FrameTransaction(encoded.clone()));
             let env = get_vm_env_for_test(test.env, &case, &tx).unwrap();
             assert_eq!(env.origin, SENDER);
@@ -487,17 +481,9 @@ mod tests {
             let mut case = frame_fixture("Hegota").test_cases.remove(0);
             case.secret_key = secret_key;
             case.tx_bytes.truncate(2);
-            let frame_tx = frame_tx_from_txbytes(&case);
-            assert!(matches!(frame_tx, Some(Err(_))), "{frame_tx:?}");
-            assert!(needs_txbytes_validation(&case, frame_tx.as_ref()));
-            let error = get_tx_from_test_case(&case, frame_tx)
-                .await
-                .expect_err("nothing to run");
-            assert!(
-                matches!(&error, RunnerError::Custom(reason) if reason.contains("txbytes")),
-                "{error:?}"
-            );
-
+            let decoded = decode_txbytes(&case);
+            assert!(matches!(decoded, Some(Err(_))), "{decoded:?}");
+            assert!(needs_txbytes_validation(&case, decoded.as_ref()));
             // It has the faults of bytes that hold no transaction, and no other.
             for (expected, passes) in [
                 (TransactionExpectedException::RlpInvalidValue, true),
@@ -507,9 +493,54 @@ mod tests {
             ] {
                 let what = format!("{expected:?}");
                 case.post.expected_exceptions = Some(vec![expected]);
-                assert_eq!(validate_from_txbytes(&case).passed, passes, "{what}");
+                assert_eq!(
+                    validate_from_txbytes(&case, decoded.as_ref()).passed,
+                    passes,
+                    "{what}"
+                );
             }
+            let error = get_tx_from_test_case(&case, decoded)
+                .await
+                .expect_err("nothing to run");
+            assert!(
+                matches!(&error, RunnerError::Custom(reason) if reason.contains("txbytes")),
+                "{error:?}"
+            );
         }
+    }
+
+    /// The steps after decoding judge and run the transaction they are handed, and never
+    /// decode the `txbytes` again: the ones here are cut short once decoded.
+    #[tokio::test]
+    async fn txbytes_are_decoded_once() {
+        let mut case = frame_fixture("Hegota").test_cases.remove(0);
+        case.tx_bytes = txbytes(FrameTransaction {
+            chain_id: U256::from(2),
+            ..frame_tx()
+        });
+        let decoded = decode_txbytes(&case);
+        case.tx_bytes.truncate(2);
+        assert!(!needs_txbytes_validation(&case, decoded.as_ref()));
+        case.post.expected_exceptions = Some(vec![TransactionExpectedException::InvalidChainId]);
+        assert!(needs_txbytes_validation(&case, decoded.as_ref()));
+        assert!(validate_from_txbytes(&case, decoded.as_ref()).passed);
+        let tx = get_tx_from_test_case(&case, decoded).await.unwrap();
+        assert_eq!(tx.chain_id(), Some(U256::from(2)));
+    }
+
+    /// A case without `txbytes` has no fault in them, whichever it expects.
+    #[test]
+    fn a_case_without_txbytes_has_no_fault_in_them() {
+        let mut case = frame_fixture("Hegota").test_cases.remove(0);
+        case.tx_bytes = Bytes::new();
+        let decoded = decode_txbytes(&case);
+        assert!(decoded.is_none());
+        case.post.expected_exceptions = Some(vec![
+            TransactionExpectedException::InvalidSignatureVrs,
+            TransactionExpectedException::InvalidChainId,
+            TransactionExpectedException::RlpInvalidValue,
+        ]);
+        assert!(!validate_from_txbytes(&case, decoded.as_ref()).passed);
     }
 
     /// A fixture without the fees its transaction needs, or with one too wide for it, is in
