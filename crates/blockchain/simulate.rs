@@ -38,7 +38,7 @@ use ethrex_storage::{
 use ethrex_trie::Trie;
 use ethrex_vm::{
     SimTxConfig, SimulationTxError, TRACE_TRANSFER_ADDRESS, TxResult, TxValidationError,
-    backends::levm::get_max_allowed_gas_limit,
+    backends::levm::{get_max_allowed_gas_limit, validate_blob_hash_list},
 };
 use thiserror::Error;
 
@@ -744,6 +744,7 @@ fn build_sim_transaction(
             "both gasPrice and (maxFeePerGas or maxPriorityFeePerGas) specified".to_string(),
         ));
     }
+    validate_blob_hash_list(call, fork).map_err(SimulationError::InvalidTx)?;
     let sender = call.from;
     let nonce = match call.nonce {
         Some(nonce) => nonce,
