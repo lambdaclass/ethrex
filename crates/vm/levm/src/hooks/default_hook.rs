@@ -407,10 +407,10 @@ impl Hook for DefaultHook {
         ctx_result: &mut ContextResult,
     ) -> Result<(), VMError> {
         // System calls (EELS `process_unchecked_system_transaction`) have no
-        // sender or fee semantics: there is nothing to undo, refund, or pay
-        // (the value and gas price are zero), so skip straight to the
-        // self-destruct cleanup. Callers ignore the gas accounting fields for
-        // system calls.
+        // sender or fee semantics: the value is zero and nobody is charged for the
+        // gas, whatever `gas_price` says, so there is nothing to undo, refund, or pay.
+        // Skip straight to the self-destruct cleanup. Callers ignore the gas
+        // accounting fields for system calls.
         if vm.env.is_system_call {
             if vm.substate.has_selfdestruct() {
                 delete_self_destruct_accounts(vm)?;
