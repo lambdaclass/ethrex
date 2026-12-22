@@ -6396,9 +6396,8 @@ mod tests {
             .await
     }
 
-    /// Sends `payload` through `engine_newPayloadWithWitnessV4`. It runs the same
-    /// handler as `engine_newPayloadV4`, but collecting a witness turns off the block
-    /// warmer, so no prefetch thread can read state ahead of execution.
+    /// Sends `payload` through `engine_newPayloadWithWitnessV4`, which runs the same
+    /// handler as `engine_newPayloadV4`.
     async fn try_new_payload_with_witness_v4(
         context: &RpcApiContext,
         payload: &ExecutionPayload,
@@ -6434,18 +6433,15 @@ mod tests {
         let parent_hash = block.header.parent_hash;
         let payload = ExecutionPayload::from_block(block.clone(), None);
 
-        // Exactly one read fails: block execution's load of the EIP-4788 beacon-roots
-        // contract, which the pre-block system call always makes. The fault is armed on
-        // the single-account read execution uses. The faulted call goes through the
-        // witness variant of the same handler, which runs no block warmer: on the plain
-        // path the warmer's batched prefetch of the system contracts can fill the shared
-        // cache first, and execution would then never make the faulted read.
-        ctx.storage.fail_next_account_state_read(
-            ethrex_vm::system_contracts::BEACON_ROOTS_ADDRESS.address,
-        );
+        // Every read of the EIP-4788 beacon-roots contract fails until the failure is cleared.
+        // Block execution always loads that account, for the pre-block system call. The block
+        // warmer prefetches it into the cache execution reads through, and may get there first,
+        // but its reads fail as well and cache nothing, so execution's own read must fail.
+        ctx.storage
+            .fail_account_state_reads(ethrex_vm::system_contracts::BEACON_ROOTS_ADDRESS.address);
         let result = try_new_payload_with_witness_v4(&ctx, &payload).await;
         assert!(
-            !ctx.storage.account_state_read_failure_pending(),
+            ctx.storage.clear_account_state_read_failure() > 0,
             "the injected read failure never fired, so the test proves nothing"
         );
         assert!(

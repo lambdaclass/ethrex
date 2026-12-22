@@ -4931,11 +4931,11 @@ pub struct Store {
 
     background_threads: Arc<ThreadList>,
 
-    /// Test-only fault injection: the account whose next single-account state read by
-    /// state root fails with a [`StoreError`]. See [`Store::fail_next_account_state_read`].
-    /// Not compiled into production builds.
+    /// Test-only fault injection: the account whose state reads by state root fail with a
+    /// [`StoreError`], and how many single-account reads have failed that way. See
+    /// [`Store::fail_account_state_reads`]. Not compiled into production builds.
     #[cfg(any(test, feature = "testing"))]
-    injected_account_read_failure: Arc<Mutex<Option<Address>>>,
+    injected_account_read_failure: Arc<Mutex<Option<(Address, usize)>>>,
 }
 
 #[derive(Debug, Default)]
@@ -14990,50 +14990,85 @@ impl Store {
         self.get_account_state_from_trie(&state_trie, address)
     }
 
-    /// Makes the next read of `address`'s state through
-    /// [`Store::get_account_state_by_root`] or [`StateView::account_state`] fail with a
-    /// [`StoreError`], once, as a transient database fault would. Only those
-    /// single-account reads are armed, the ones block execution makes when it loads an
-    /// account (through the pinned parent view when it has one): the batch reads the best-effort
-    /// prefetchers use never consume it. Shared by every clone of this store. For tests
-    /// only.
+    /// Makes every read of `address`'s state by state root fail with a [`StoreError`], as a
+    /// database fault would, until [`Store::clear_account_state_read_failure`] is called. It
+    /// holds at any state root, on any backend and for every clone of this store:
+    ///
+    /// - single-account reads: [`Store::get_account_state_by_root`],
+    ///   [`StateView::account_state`], [`StateView::account_state_no_cache`] and
+    ///   [`StateView::verified_account_state_no_cache`];
+    /// - batch reads that hold `address`: [`Store::get_account_states_batch_by_root`],
+    ///   [`Store::get_account_states_batch_by_root_counted`],
+    ///   [`StateView::account_states_batch`], [`StateView::mixed_state_batch`] and
+    ///   [`StateView::verified_accounts_batch`] (as an error for each of its items).
+    ///
+    /// Block execution and the prefetchers that run beside it read accounts through these
+    /// methods only, and none of them caches a failed read. However many prefetches come first,
+    /// execution finds nothing cached for `address` and its own read fails. An account cached
+    /// before the failure is armed is not evicted. For tests only.
     #[cfg(any(test, feature = "testing"))]
-    pub fn fail_next_account_state_read(&self, address: Address) {
+    pub fn fail_account_state_reads(&self, address: Address) {
         *self
             .injected_account_read_failure
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(address);
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((address, 0));
     }
 
-    /// Whether the failure armed by [`Store::fail_next_account_state_read`] has not
-    /// fired yet.
+    /// Ends the failure armed by [`Store::fail_account_state_reads`] and returns how many
+    /// single-account reads it failed, a prefetcher's as well as execution's. Batch reads are
+    /// not counted. Zero if no failure is armed.
     #[cfg(any(test, feature = "testing"))]
-    pub fn account_state_read_failure_pending(&self) -> bool {
+    pub fn clear_account_state_read_failure(&self) -> usize {
         self.injected_account_read_failure
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_some()
+            .take()
+            .map_or(0, |(_, hits)| hits)
     }
 
-    /// Fails if a read failure is armed for `address`, consuming it.
+    /// Fails if a read failure is armed for `address`, counting the read and leaving the
+    /// failure armed.
     #[cfg(any(test, feature = "testing"))]
     fn injected_account_read_failure(&self, address: Address) -> Result<(), StoreError> {
         let mut armed = self
             .injected_account_read_failure
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if *armed == Some(address) {
-            *armed = None;
-            return Err(StoreError::Custom(format!(
-                "injected read failure for account {address:#x}"
-            )));
+        match armed.as_mut() {
+            Some((failing, hits)) if *failing == address => {
+                *hits += 1;
+                Err(StoreError::Custom(format!(
+                    "injected read failure for account {address:#x}"
+                )))
+            }
+            _ => Ok(()),
         }
-        Ok(())
     }
 
     #[cfg(not(any(test, feature = "testing")))]
     #[inline(always)]
     fn injected_account_read_failure(&self, _address: Address) -> Result<(), StoreError> {
+        Ok(())
+    }
+
+    /// Fails if a read failure is armed for one of `addresses`, without counting the read.
+    #[cfg(any(test, feature = "testing"))]
+    fn injected_batch_read_failure(&self, addresses: &[Address]) -> Result<(), StoreError> {
+        let armed = *self
+            .injected_account_read_failure
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match armed {
+            Some((address, _)) if addresses.contains(&address) => Err(StoreError::Custom(format!(
+                "injected read failure for a batch with account {address:#x}"
+            ))),
+            _ => Ok(()),
+        }
+    }
+
+    #[cfg(not(any(test, feature = "testing")))]
+    #[inline(always)]
+    fn injected_batch_read_failure(&self, _addresses: &[Address]) -> Result<(), StoreError> {
         Ok(())
     }
 
@@ -15263,6 +15298,7 @@ impl Store {
     > {
         use ethrex_common::utils::backend_read_metrics::BatchReadCounts;
 
+        self.injected_batch_read_failure(addresses)?;
         if addresses.is_empty() || state_root == EMPTY_TRIE_HASH {
             return Ok((vec![None; addresses.len()], BatchReadCounts::ZERO));
         }
@@ -15308,6 +15344,7 @@ impl Store {
     > {
         use ethrex_common::utils::backend_read_metrics::BatchReadCounts;
 
+        self.injected_batch_read_failure(addresses)?;
         if addresses.is_empty() || state_root == EMPTY_TRIE_HASH {
             return Ok((vec![None; addresses.len()], BatchReadCounts::ZERO));
         }
@@ -22830,6 +22867,8 @@ impl StateView {
         StoreError,
     > {
         use ethrex_common::utils::backend_read_metrics::BatchReadCounts;
+
+        self.store.injected_batch_read_failure(addresses)?;
         if !self.supports_ira_read_arena() {
             return Ok(None);
         }
@@ -22885,6 +22924,7 @@ impl StateView {
         &self,
         address: Address,
     ) -> Result<Option<AccountState>, StoreError> {
+        self.store.injected_account_read_failure(address)?;
         let pinned = &self.pinned;
         if pinned.state_root == EMPTY_TRIE_HASH {
             return Ok(None);
@@ -22955,6 +22995,7 @@ impl StateView {
         address: Address,
         should_stop: &dyn Fn() -> bool,
     ) -> Result<VerifiedAccountLookup, StoreError> {
+        self.store.injected_account_read_failure(address)?;
         let pinned = &self.pinned;
         if pinned.state_root == EMPTY_TRIE_HASH {
             return Ok(VerifiedAccountLookup::Absent);
@@ -23272,6 +23313,16 @@ impl StateView {
         if should_stop() {
             return VerifiedBatchOutcome::Cancelled {
                 filled_disk_nodes: 0,
+            };
+        }
+        if let Err(err) = self.store.injected_batch_read_failure(addresses) {
+            return VerifiedBatchOutcome::Completed {
+                items: vec![VerifiedAccountBatchItem::Error(err.to_string()); addresses.len()],
+                disk_nodes_read: 0,
+                filled_disk_nodes: 0,
+                memo_hits: 0,
+                layer_hits: 0,
+                backend_errors: 1,
             };
         }
         let state_root = self.pinned.state_root;
@@ -32906,6 +32957,121 @@ mod state_view_tests {
             .unwrap()
             .expect("the newer view proves its state");
         assert_eq!(newer_proof.storage_proof[0].value, U256::from(6));
+    }
+
+    /// An armed account read failure fails every read of the account, single or batched, as
+    /// often as it is read, until it is cleared: no read made while it is armed can put the
+    /// account in a cache. Reads of other accounts are unaffected.
+    #[test]
+    fn an_armed_account_read_failure_holds_until_cleared() {
+        type SingleRead<'a> = &'a dyn Fn(Address) -> Result<Option<u64>, StoreError>;
+        type BatchRead<'a> = &'a dyn Fn(&[Address]) -> Result<Vec<Option<u64>>, StoreError>;
+
+        const ROUNDS: usize = 3;
+
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        let address = Address::from_low_u64_be(0xabcd);
+        let other = Address::from_low_u64_be(0xef01);
+        let root = write_account_nonce(&store, EMPTY_TRIE_HASH, address, 1);
+        let view = store
+            .state_view(root)
+            .unwrap()
+            .expect("the state was just written");
+        let nonce = |state: Option<AccountState>| state.map(|state| state.nonce);
+        let nonces = |states: Vec<Option<AccountState>>| states.into_iter().map(nonce).collect();
+
+        let single_reads: [SingleRead; 4] = [
+            &|account| view.account_state(account).map(nonce),
+            &|account| store.get_account_state_by_root(root, account).map(nonce),
+            &|account| view.account_state_no_cache(account).map(nonce),
+            &|account| match view.verified_account_state_no_cache(account, &|| false)? {
+                VerifiedAccountLookup::Present(state) => Ok(Some(state.nonce)),
+                VerifiedAccountLookup::Absent => Ok(None),
+                VerifiedAccountLookup::Cancelled => panic!("nothing cancels the read"),
+            },
+        ];
+        let batch_reads: [BatchRead; 3] = [
+            &|addresses| {
+                view.account_states_batch(addresses, false)
+                    .map(|(states, _)| nonces(states))
+            },
+            &|addresses| {
+                store
+                    .get_account_states_batch_by_root(root, addresses)
+                    .map(nonces)
+            },
+            &|addresses| {
+                let mut nodes = VerifiedNodeCache::new(16, 64 * 1024);
+                match view.verified_accounts_batch(addresses, &mut nodes, &|_| false, &|| false) {
+                    VerifiedBatchOutcome::Completed { items, .. } => items
+                        .into_iter()
+                        .map(|item| match item {
+                            VerifiedAccountBatchItem::Present { state, .. } => {
+                                Ok(Some(state.nonce))
+                            }
+                            VerifiedAccountBatchItem::Absent => Ok(None),
+                            VerifiedAccountBatchItem::Error(err) => Err(StoreError::Custom(err)),
+                        })
+                        .collect(),
+                    outcome => panic!("expected Completed, got {outcome:?}"),
+                }
+            },
+        ];
+        // The two reads below answer without looking the account up, "absent" for the empty
+        // state and "unsupported" for a backend with no read arena, so they check separately.
+        let empty_state_batch = |addresses: &[Address]| {
+            store.get_account_states_batch_by_root(EMPTY_TRIE_HASH, addresses)
+        };
+        let mixed_batch =
+            |addresses: &[Address]| view.mixed_state_batch(addresses, &[], false, None);
+
+        // Armed twice: a cleared failure can be armed again, and counts from zero.
+        for _ in 0..2 {
+            store.fail_account_state_reads(address);
+            for _ in 0..ROUNDS {
+                for batch_read in batch_reads {
+                    assert!(batch_read(&[address]).is_err());
+                    assert!(batch_read(&[other, address]).is_err());
+                    assert_eq!(batch_read(&[other]).unwrap(), [None]);
+                }
+                assert!(empty_state_batch(&[other, address]).is_err());
+                assert!(empty_state_batch(&[other]).is_ok());
+                assert!(mixed_batch(&[other, address]).is_err());
+                assert!(mixed_batch(&[other]).is_ok());
+
+                for single_read in single_reads {
+                    assert!(single_read(address).is_err());
+                    assert_eq!(single_read(other).unwrap(), None);
+                }
+                assert!(
+                    store
+                        .get_account_state_by_root(EMPTY_TRIE_HASH, address)
+                        .is_err()
+                );
+            }
+            // Only the single-account reads of `address` count.
+            assert_eq!(
+                store.clear_account_state_read_failure(),
+                ROUNDS * (single_reads.len() + 1)
+            );
+            assert_eq!(store.clear_account_state_read_failure(), 0);
+
+            for single_read in single_reads {
+                assert_eq!(single_read(address).unwrap(), Some(1));
+            }
+            for batch_read in batch_reads {
+                assert_eq!(batch_read(&[other, address]).unwrap(), [None, Some(1)]);
+            }
+            assert!(empty_state_batch(&[other, address]).is_ok());
+            assert!(mixed_batch(&[other, address]).is_ok());
+        }
+
+        // Batch reads alone leave the count at zero.
+        store.fail_account_state_reads(address);
+        for batch_read in batch_reads {
+            assert!(batch_read(&[address]).is_err());
+        }
+        assert_eq!(store.clear_account_state_read_failure(), 0);
     }
 
     #[test]
