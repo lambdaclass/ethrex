@@ -137,9 +137,7 @@ pub async fn run_test(test: &Test, test_case: &TestCase) -> Result<(), RunnerErr
     let (excess_blob_gas, blob_gas_used, parent_beacon_block_root, requests_hash) = match fork {
         Fork::Cancun | Fork::Prague | Fork::Osaka => {
             let blob_gas_used = match tx {
-                Transaction::EIP4844Transaction(blob_tx) => {
-                    Some(get_total_blob_gas(&blob_tx) as u64)
-                }
+                Transaction::EIP4844Transaction(blob_tx) => Some(get_total_blob_gas(&blob_tx)),
                 _ => Some(0),
             };
 

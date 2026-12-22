@@ -1618,14 +1618,14 @@ fn validate_excess_blob_gas(
 }
 
 /// The excess blob gas of the block after `parent` (EIP-4844), with the EIP-7918 reserve
-/// price from Osaka on, or `None` when no block can follow `parent`: its excess blob gas and
-/// the blob gas it used add up past `u64::MAX`, where the execution specs raise, or the
-/// reserve price applies under a `schedule` that does not define it, whose `max` is zero or
-/// below its `target`.
+/// price from Osaka on, or `None` when no block can follow `parent`:
+/// - its excess blob gas and the blob gas it used add up past `u64::MAX`;
+/// - the reserve price applies and the blob gas used times `max - target` passes `u64::MAX`,
+///   also when the quotient by `max` would fit;
+/// - the reserve price applies under a `schedule` that does not define it, whose `max` is zero
+///   or below its `target`.
 ///
-/// The specs also raise when the blob gas used times `max - target` passes `u64::MAX`, a
-/// product that is exact here. Only a genesis header can claim that much blob gas: in any
-/// other block it is the gas of the blobs its transactions carry.
+/// The execution specs raise in the first two, where their 64-bit arithmetic overflows.
 pub fn calc_excess_blob_gas(
     parent: &BlockHeader,
     schedule: ForkBlobSchedule,
@@ -1653,11 +1653,11 @@ pub fn calc_excess_blob_gas(
                     schedule.base_fee_update_fraction,
                 ))
     {
-        // A 64-bit factor times a 32-bit one fits in 128 bits.
         let max_above_target = schedule.max.checked_sub(schedule.target)?;
-        let increase = (u128::from(parent_blob_gas_used) * u128::from(max_above_target))
-            .checked_div(u128::from(schedule.max))?;
-        return parent_excess_blob_gas.checked_add(u64::try_from(increase).ok()?);
+        let increase = parent_blob_gas_used
+            .checked_mul(u64::from(max_above_target))?
+            .checked_div(u64::from(schedule.max))?;
+        return parent_excess_blob_gas.checked_add(increase);
     }
 
     excess_blob_gas.checked_sub(target_blob_gas_per_block)
@@ -2047,9 +2047,11 @@ mod test {
         }
     }
 
-    /// The increase the EIP-7918 reserve price gives is exact for any blob gas used, also
-    /// when the product before its division passes 64 bits, and is undefined under a schedule
-    /// without blobs or with a target past its maximum. Only that increase reads the maximum.
+    /// The increase the EIP-7918 reserve price gives is exact up to the last blob gas used
+    /// whose product with `max - target` fits in 64 bits. Past it there is none, as in the
+    /// execution specs, whose 64-bit product raises before the division, nor is there one
+    /// under a schedule without blobs or with a target past its maximum. Only that increase
+    /// takes the product and reads the maximum.
     #[test]
     fn the_reserve_price_increase_is_exact_or_refused() {
         let next = |target: u32, max: u32, excess: u64, used: u64, fork: Fork| {
@@ -2068,15 +2070,25 @@ mod test {
             calc_excess_blob_gas(&parent, schedule, fork)
         };
 
-        let used = u64::MAX / 2;
-        assert!(used.checked_mul(9 - 6).is_none());
-        // floor((2**63 - 1) * 3 / 9)
-        let increase = 3_074_457_345_618_258_602;
-        assert_eq!(next(6, 9, 0, used, Fork::Osaka), Some(increase));
-        assert_eq!(next(6, 9, 5, used, Fork::Hegota), Some(increase + 5));
-        assert_eq!(next(0, 9, 0, u64::MAX, Fork::Osaka), Some(u64::MAX));
-
         let blob = u64::from(GAS_PER_BLOB);
+        // Three times this is 2**64 - 1, the largest product.
+        let last_used = 6_148_914_691_236_517_205;
+        assert_eq!(last_used * (9 - 6), u64::MAX);
+        // floor((2**64 - 1) / 9)
+        let increase = 2_049_638_230_412_172_401;
+        assert_eq!(next(6, 9, 0, last_used, Fork::Osaka), Some(increase));
+        assert_eq!(next(6, 9, 5, last_used, Fork::Hegota), Some(increase + 5));
+        for used in [last_used + 1, u64::MAX] {
+            for fork in [Fork::Osaka, Fork::Hegota] {
+                assert_eq!(next(6, 9, 0, used, fork), None, "{used}, {fork:?}");
+            }
+            assert_eq!(
+                next(6, 9, 0, used, Fork::Prague),
+                Some(used - 6 * blob),
+                "{used}"
+            );
+        }
+
         for (target, max) in [(0, 0), (10, 9), (10, 0)] {
             let used = 11 * blob;
             assert_eq!(

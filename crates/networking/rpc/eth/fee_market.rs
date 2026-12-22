@@ -345,7 +345,8 @@ fn fee_history_entry(
         return Err(missing_header(block_number));
     };
     let blob_schedule_opt = config.get_fork_blob_schedule(header.timestamp);
-    let max_blob_gas_per_block = blob_schedule_opt.map(|schedule| schedule.max * GAS_PER_BLOB);
+    let max_blob_gas_per_block = blob_schedule_opt
+        .map(|schedule| u64::from(schedule.max).saturating_mul(u64::from(GAS_PER_BLOB)));
     let blob_gas_used_ratio = match (header.blob_gas_used, max_blob_gas_per_block) {
         (Some(blob_gas_used), Some(max_blob_gas)) => blob_gas_used as f64 / max_blob_gas as f64,
         _ => 0.0,
@@ -591,8 +592,8 @@ impl FeeHistoryScan {
                 )))?;
 
             let blob_schedule_opt = config.get_fork_blob_schedule(header.timestamp);
-            let max_blob_gas_per_block =
-                blob_schedule_opt.map(|schedule| schedule.max * GAS_PER_BLOB);
+            let max_blob_gas_per_block = blob_schedule_opt
+                .map(|schedule| u64::from(schedule.max).saturating_mul(u64::from(GAS_PER_BLOB)));
             let blob_gas_used_r = match (header.blob_gas_used, max_blob_gas_per_block) {
                 (Some(blob_gas_used), Some(max_blob_gas)) => {
                     blob_gas_used as f64 / max_blob_gas as f64
@@ -1597,6 +1598,37 @@ mod tests {
             assert_eq!(kept_entries(&context, 1, 3), (3, 0), "from {from}");
         }
         served(&context, 2, 2, &[]).await.unwrap();
+    }
+
+    /// The blob gas used ratio SHALL be over the exact blob gas limit, also when a schedule
+    /// allows so many blobs that their gas passes 32 bits: 2**15 blobs are 2**32 blob gas.
+    #[tokio::test]
+    async fn the_blob_gas_used_ratio_is_over_a_limit_past_32_bits() {
+        let mut storage = setup_store().await;
+        let mut config = storage.get_chain_config();
+        let timestamp = varied_header(1, 0).timestamp;
+        config.blob_schedule.osaka.max = 1 << 15;
+        assert_eq!(
+            config.get_fork_blob_schedule(timestamp).unwrap().max,
+            1 << 15
+        );
+        storage.set_chain_config(&config).await.unwrap();
+        let header = BlockHeader {
+            blob_gas_used: Some(1 << 31),
+            ..varied_header(1, 0)
+        };
+        let hash = header.hash();
+        storage.add_block_headers(vec![header]).await.unwrap();
+        storage
+            .forkchoice_update(vec![(1, hash)], 1, hash, None, None)
+            .await
+            .unwrap();
+        let context = default_context_with_storage(storage).await;
+
+        let raw = served(&context, 1, 1, &[]).await.unwrap();
+        assert_eq!(raw, uncached(&context, 1, 1, &[]).await);
+        let history: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(history["blobGasUsedRatio"], serde_json::json!([0.5]));
     }
 
     /// A body the rewards need and the store does not hold SHALL fail the fee history at
