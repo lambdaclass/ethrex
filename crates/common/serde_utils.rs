@@ -279,6 +279,36 @@ pub mod u64 {
             serializer.serialize_str(&format!("{value:#x}"))
         }
     }
+    /// A `QUANTITY` of the Engine API (execution-apis common.md, encoding): a `0x`-prefixed
+    /// hex string with the fewest digits, so zero is `0x0` and no other value starts with a
+    /// zero digit. Nothing else is read as one, unlike with [`hex_str`].
+    pub mod quantity {
+        use super::*;
+
+        pub fn deserialize<'de, D>(d: D) -> Result<u64, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            let value = String::deserialize(d)?;
+            value
+                .strip_prefix("0x")
+                .filter(|digits| {
+                    // `from_str_radix` takes a sign.
+                    digits.bytes().all(|digit| digit.is_ascii_hexdigit())
+                        && (*digits == "0" || !digits.starts_with('0'))
+                })
+                .and_then(|digits| u64::from_str_radix(digits, 16).ok())
+                .ok_or_else(|| D::Error::custom(format!("{value:?} is not a u64 quantity")))
+        }
+
+        pub fn serialize<S>(value: &u64, serializer: S) -> Result<S::Ok, S::Error>
+        where
+            S: Serializer,
+        {
+            super::hex_str::serialize(value, serializer)
+        }
+    }
+
     /// Reads a `u64` the way geth reads genesis quantities: a JSON number, a
     /// `0x`-prefixed hex string or a decimal string, with an empty string read as 0.
     /// Writes a `0x` hex string.

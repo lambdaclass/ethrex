@@ -4,10 +4,16 @@ use ethrex_common::{
 };
 use ethrex_metrics::metrics;
 use ethrex_storage::{
-    Store, error::StoreError, reorg_marker::DeepReorgMarker, store::InstallOverlayError,
+    Store,
+    error::StoreError,
+    reorg_marker::DeepReorgMarker,
+    store::{ExecutionRecords, InstallOverlayError},
 };
 use ethrex_vm::EvmError;
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::{Arc, OnceLock},
+};
 use tracing::{error, info, warn};
 
 use crate::{
@@ -240,11 +246,7 @@ async fn apply_fork_choice_with_hook(
             // chain (0..=head.number) BEFORE taking the finalized-ancestor shortcut or
             // advancing `fcu_epoch`, so a disconnected safe/finalized block still returns
             // `-38002 InvalidForkChoice::Disconnected`.
-            if !finalized_hash.is_zero() && safe_hash.is_zero() && finalized_res.is_none() {
-                return Err(InvalidForkChoice::ElementNotFound(
-                    ForkChoiceElement::Finalized,
-                ));
-            }
+            check_finalized_block_known(finalized_hash, &finalized_res)?;
             if let Some(ref finalized) = finalized_res
                 && !(is_canonical(store, finalized.number, finalized_hash)?
                     && finalized.number <= head.number)
@@ -316,16 +318,6 @@ async fn apply_fork_choice_with_hook(
                 limit: ceiling,
             });
         }
-    }
-
-    // Without a safe block, an unknown finalized hash is not dropped: it is answered like a
-    // known finalized block off the head's chain, at the same point (`-38002`, paris.md,
-    // engine_forkchoiceUpdatedV1). A head whose ancestry is missing or cannot link has
-    // already been answered above. (With a safe block, `check_order` answered it.)
-    if !finalized_hash.is_zero() && safe_hash.is_zero() && finalized_res.is_none() {
-        return Err(InvalidForkChoice::ElementNotFound(
-            ForkChoiceElement::Finalized,
-        ));
     }
 
     // Check that finalized and safe blocks are part of the new canonical chain.
@@ -418,6 +410,9 @@ async fn apply_fork_choice_with_hook(
             && !store.inline_merkle_v2_can_extend_block(head.number, head_hash, head.state_root)
             && store.is_block_validated(head.number, head_hash, head.state_root)?
         {
+            // This node executed the head, so it is VALID: an unknown finalized block is
+            // rejected before the EthrexDB head moves to a head this update does not publish.
+            check_finalized_block_known(finalized_hash, &finalized_res)?;
             let latest_num = store.get_latest_block_number()?;
             let canon_hdr = match store.get_canonical_block_hash_sync(latest_num)? {
                 Some(h) => store.get_block_header_by_hash(h)?,
@@ -575,6 +570,8 @@ async fn apply_fork_choice_with_hook(
         );
         return Err(InvalidForkChoice::StateNotReachable);
     }
+
+    check_finalized_block_known(finalized_hash, &finalized_res)?;
 
     // Finished all validations. Invalidate any in-flight mempool maintenance for the old
     // canonical head right before committing the new head (never on rejected FCUs), and
@@ -802,6 +799,58 @@ fn check_order(
     }
 }
 
+/// Rejects an unknown finalized block: it cannot belong to the chain of a VALID head
+/// (execution-apis paris.md, engine_forkchoiceUpdatedV1, point 5). Called only once the head
+/// is known to be VALID, so a head that cannot be validated yet answers SYNCING instead
+/// (point 9). With a non-zero safe hash, `check_order` has rejected it already.
+fn check_finalized_block_known(
+    finalized_hash: H256,
+    finalized_res: &Option<BlockHeader>,
+) -> Result<(), InvalidForkChoice> {
+    if !finalized_hash.is_zero() && finalized_res.is_none() {
+        return Err(InvalidForkChoice::ElementNotFound(
+            ForkChoiceElement::Finalized,
+        ));
+    }
+    Ok(())
+}
+
+/// Rejects a finalized or safe block that is not on the chain a reorg's replay makes
+/// canonical: the canonical blocks up to `pivot_number`, then `branch` (the replayed blocks
+/// below the head, as `find_link_with_canonical_chain` returns them) and the head. The
+/// headers are read once the replay is done, and a header of another branch can be stored
+/// while it runs, so a block is on that chain only if its hash is the chain's at its height.
+fn check_finality_on_replayed_chain(
+    store: &Store,
+    pivot_number: BlockNumber,
+    branch: &[(BlockNumber, H256)],
+    head: (BlockNumber, H256),
+    finalized: (H256, Option<&BlockHeader>),
+    safe: (H256, Option<&BlockHeader>),
+) -> Result<(), InvalidForkChoice> {
+    for (element, (hash, header)) in [
+        (ForkChoiceElement::Finalized, finalized),
+        (ForkChoiceElement::Safe, safe),
+    ] {
+        let Some(header) = header else {
+            continue;
+        };
+        let block = (header.number, hash);
+        let on_chain = if header.number <= pivot_number {
+            is_canonical(store, header.number, hash)?
+        } else {
+            block == head || branch.contains(&block)
+        };
+        if !on_chain {
+            return Err(InvalidForkChoice::Disconnected(
+                ForkChoiceElement::Head,
+                element,
+            ));
+        }
+    }
+    Ok(())
+}
+
 // Find branch of the blockchain connecting a block with the canonical chain. Returns the
 // number-hash pairs representing all blocks in that brunch. If genesis is reached and the link
 // hasn't been found, an error is returned. `block_is_canonical` says whether the canonical
@@ -915,11 +964,14 @@ async fn find_link_with_canonical_chain(
 ///    The first new-chain block that triggers a layer commit (via the reconciliation
 ///    path in `commit_to_disk`) writes the overlay entries plus the new layer together
 ///    in a single RocksDB write batch, then clears the overlay.
-/// 7. **`AbortReorgGuard` resets cache on any failure.**
+/// 7. **`AbortReorgGuard` undoes the pass on any failure.**
 ///    An `AbortReorgGuard` is armed immediately after overlay install. On any error
-///    (side-chain execution failure, missing block body, fork-choice update error,
-///    or panic via unwinding) the guard calls `Store::abort_reorg`, discarding the
-///    overlay and any partial new-chain layers so the next FCU starts clean.
+///    (side-chain execution failure, missing block body, a finalized or safe block off
+///    the replayed chain, fork-choice update error, or panic via unwinding) the guard
+///    calls `Store::abort_reorg`, discarding the overlay and any partial new-chain layers
+///    and putting back the layers of the current chain, which goes on from its head. The
+///    replayed blocks lose their state, so they are recorded as they were before the
+///    replay: receipts and `ACCEPTED` markers go back too.
 ///
 /// For shallow reorgs and no-op cases the call falls through to `apply_fork_choice`
 /// and behaves identically.
@@ -977,7 +1029,7 @@ pub async fn apply_fork_choice_with_deep_reorg_given_head(
         Ok(header) => Ok(header),
         Err(InvalidForkChoice::StateNotReachable) => {
             info!(%head_hash, "head state not reachable from disk; attempting deep-reorg apply");
-            reorg_apply_deep(
+            deep_reorg(
                 blockchain,
                 head_hash,
                 safe_hash,
@@ -990,11 +1042,11 @@ pub async fn apply_fork_choice_with_deep_reorg_given_head(
         }
         // A head main would have accepted on its reachable root: execute its branch, and
         // if no state to execute it on can be recovered, answer that, not a reason to sync.
-        // Only the direct replay is tried: the journal overlay path would drop the current
-        // chain's in-memory layers if the branch turns out invalid, which main, never
-        // executing it, did not do. Any outcome that would start a sync is answered as
+        // Only the direct replay is tried: the journal overlay path would take the current
+        // chain's in-memory layers out of use while the branch is replayed, which main,
+        // never executing it, did not do. Any outcome that would start a sync is answered as
         // `UnexecutedHead` instead.
-        Err(InvalidForkChoice::UnexecutedHead) => match reorg_apply_deep(
+        Err(InvalidForkChoice::UnexecutedHead) => match deep_reorg(
             blockchain,
             head_hash,
             safe_hash,
@@ -1120,7 +1172,7 @@ pub async fn apply_fork_choice_with_deep_reorg_given_head_arc_with_deadline(
                 return Ok((Err(busy), rpc_fcu_guard));
             }
             tokio::spawn(async move {
-                let res = reorg_apply_deep(
+                let res = deep_reorg(
                     blockchain.as_ref(),
                     head_hash,
                     safe_hash,
@@ -1153,6 +1205,39 @@ pub async fn apply_fork_choice_with_deep_reorg_given_head_arc_with_deadline(
     }
 }
 
+/// Runs [`reorg_apply_deep`]. A pass that rejects its head after replaying the branch undoes
+/// the replay; if that fails, the store may not be as it was before the update, so the answer
+/// is the storage error, not the reason the head was rejected for.
+async fn deep_reorg(
+    blockchain: &Blockchain,
+    head_hash: H256,
+    safe_hash: H256,
+    finalized_hash: H256,
+    max_reorg_depth: Option<u64>,
+    direct_only: bool,
+    preacquired_fcu_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+) -> Result<BlockHeader, InvalidForkChoice> {
+    let undo_error = OnceLock::new();
+    let result = reorg_apply_deep(
+        blockchain,
+        head_hash,
+        safe_hash,
+        finalized_hash,
+        max_reorg_depth,
+        direct_only,
+        preacquired_fcu_guard,
+        &undo_error,
+    )
+    .await;
+    match undo_error.into_inner() {
+        Some(error) => {
+            error!(%head_hash, ?result, "deep-reorg: the rejected head's replay was not undone");
+            Err(InvalidForkChoice::StoreError(error))
+        }
+        None => result,
+    }
+}
+
 /// Drives the deep-reorg apply pass:
 ///
 /// 1. Walk back through `HEADERS` to find the pivot ; the deepest block on
@@ -1167,6 +1252,10 @@ pub async fn apply_fork_choice_with_deep_reorg_given_head_arc_with_deadline(
 ///    commit triggers the reconciliation that folds overlay +
 ///    layer_T into a single atomic disk write.
 /// 6. Update `CANONICAL_BLOCK_HASHES` via `forkchoice_update`.
+///
+/// `undo_error` is set if the pass fails after the overlay is installed and undoing it fails
+/// too: see [`deep_reorg`], which calls this.
+#[allow(clippy::too_many_arguments)]
 #[tracing::instrument(level = "info", skip_all, fields(namespace = "deep_reorg"))]
 async fn reorg_apply_deep(
     blockchain: &Blockchain,
@@ -1176,6 +1265,7 @@ async fn reorg_apply_deep(
     max_reorg_depth: Option<u64>,
     direct_only: bool,
     preacquired_fcu_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+    undo_error: &OnceLock<StoreError>,
 ) -> Result<BlockHeader, InvalidForkChoice> {
     // Atomically claim the reorg slot. If another FCU is already mid-apply, the
     // test-and-set fails and we short-circuit to SYNCING rather than racing on
@@ -1288,11 +1378,10 @@ async fn reorg_apply_deep(
     };
 
     // Every side-chain body must be held before the branch is replayed, and before a
-    // journal overlay goes in: once it is, a failure aborts the reorg by resetting the
-    // layer cache, dropping the current chain's in-memory state with it. A body this
-    // node lacks is missing data, not a reason to tear that state down: report the
-    // missing bodies (the Engine API answers SYNCING and fetches them) and keep the
-    // cache.
+    // journal overlay goes in: once it is, the state of the current chain's head cannot be
+    // read until the reorg ends. A body this node lacks is missing data, found without
+    // replaying anything: report the missing bodies (the Engine API answers SYNCING and
+    // fetches them) and leave the state as it is.
     let missing = missing_bodies(store, &replay_iter).await?;
     if !missing.is_empty() {
         warn!(
@@ -1543,6 +1632,8 @@ async fn reorg_apply_deep(
                 return Err(InvalidForkChoice::ReorgDeferred);
             }
 
+            #[cfg(any(test, feature = "testing"))]
+            run_after_reorg_replay_hook(store);
             let safe_res = if !safe_hash.is_zero() {
                 match store.get_block_header_by_hash(safe_hash) {
                     Ok(h) => h,
@@ -1565,6 +1656,22 @@ async fn reorg_apply_deep(
             } else {
                 None
             };
+            // The head is VALID now that it has been executed.
+            if let Err(err) =
+                check_finalized_block_known(finalized_hash, &finalized_res).and_then(|()| {
+                    check_finality_on_replayed_chain(
+                        store,
+                        pivot_number,
+                        &new_canonical_blocks,
+                        (head.number, head_hash),
+                        (finalized_hash, finalized_res.as_ref()),
+                        (safe_hash, safe_res.as_ref()),
+                    )
+                })
+            {
+                restore_v2_stashed_branch(v2_stashed_undo);
+                return Err(err);
+            }
             let (saved_gen, saved_pending) =
                 blockchain.invalidate_fcu_pool_maintenance_returning_pending();
             if let Err(err) = store
@@ -1702,6 +1809,12 @@ async fn reorg_apply_deep(
     // `prev_root` second.
     let quiesce_guard = store.quiesce_safe_commits_for_reorg(&fcu_guard).await?;
 
+    // What the replay's blocks had recorded of their execution before it, for a pass that
+    // does not publish them.
+    let replayed: Arc<ExecutionRecords> = store
+        .execution_records(replay_iter.iter().map(|&(_, hash)| hash))?
+        .into();
+
     // Install the overlay while re-verifying under `persist_gate` that `STATE_HISTORY`'s
     // highest edge is still `edge`. On failure the existing cache stays intact; only explicit
     // journal/state unavailability maps to `StateNotReachable`, while storage I/O, lock, and
@@ -1724,11 +1837,12 @@ async fn reorg_apply_deep(
         METRICS_REORG.overlay_bytes.set(ov_bytes as i64);
     );
 
-    // From this point on, any error must reset the layer cache to a fresh
-    // empty state; a half-installed overlay + partial new-chain layers would
-    // leak into subsequent FCU evaluations. The guard fires `abort_reorg`
-    // on drop unless `disarm()` is called below after success.
-    let mut abort_guard = AbortReorgGuard::new(store, blockchain);
+    // From this point on, any error must put back the current chain's layers and the
+    // replayed blocks' records; a half-installed overlay + partial new-chain layers would
+    // leak into subsequent FCU evaluations, and the current head's state would stay
+    // unreadable. The guard calls `abort_deep_reorg` on drop unless `disarm()` is called
+    // below after success.
+    let mut abort_guard = AbortReorgGuard::new(store, blockchain, replayed.clone(), undo_error);
 
     // Run the replay on a dedicated large-stack thread: block execution (EVM +
     // trie merkleization) recurses deeply, and tokio worker threads have small
@@ -1761,6 +1875,8 @@ async fn reorg_apply_deep(
         .wait_for_persistence_idle_since(persist_err_epoch)
         .await?;
 
+    #[cfg(any(test, feature = "testing"))]
+    run_after_reorg_replay_hook(store);
     let safe_res = if !safe_hash.is_zero() {
         store.get_block_header_by_hash(safe_hash)?
     } else {
@@ -1808,6 +1924,18 @@ async fn reorg_apply_deep(
         return Err(InvalidForkChoice::Syncing);
     }
 
+    // The head is VALID now that it has been executed. Rejecting it drops `abort_guard`,
+    // which undoes the replay.
+    check_finalized_block_known(finalized_hash, &finalized_res)?;
+    check_finality_on_replayed_chain(
+        store,
+        pivot_number,
+        &new_canonical_blocks,
+        (head.number, head_hash),
+        (finalized_hash, finalized_res.as_ref()),
+        (safe_hash, safe_res.as_ref()),
+    )?;
+
     // Invalidate any in-flight mempool maintenance right before committing the reorged head,
     // restoring any pending sweep if the DB commit fails.
     let (saved_gen, saved_pending) = blockchain.invalidate_fcu_pool_maintenance_returning_pending();
@@ -1818,17 +1946,13 @@ async fn reorg_apply_deep(
     // release `fcu_lock` before `abort_reorg` finishes on a failed commit.
     abort_guard.disarm();
     let store_for_abort = store.clone();
+    let rollback_error = Arc::new(OnceLock::new());
+    let rollback_error_slot = rollback_error.clone();
     let on_commit_finished: Box<dyn FnOnce(bool) + Send + 'static> = Box::new(move |succeeded| {
-        if !succeeded {
-            metrics!(
-                use ethrex_metrics::reorg::METRICS_REORG;
-                METRICS_REORG.deep_reorg_aborts_total.inc();
-                METRICS_REORG.overlay_entries.set(0);
-                METRICS_REORG.overlay_bytes.set(0);
-            );
-            if let Err(e) = store_for_abort.abort_reorg() {
-                error!(error = %e, "deep-reorg: abort_reorg failed after commit error");
-            }
+        if succeeded {
+            store_for_abort.release_displaced_layers();
+        } else if let Err(error) = abort_deep_reorg(&store_for_abort, &replayed) {
+            let _ = rollback_error_slot.set(error);
         }
     });
 
@@ -1850,6 +1974,14 @@ async fn reorg_apply_deep(
         if let Some(prev_work) = saved_pending {
             blockchain.restore_fcu_pool_maintenance_if_unchanged(saved_gen, prev_work);
         }
+        // If the replay was not undone either, the store is not as it was before the update:
+        // the answer says so.
+        let err = match rollback_error.get() {
+            Some(rollback_err) => StoreError::Custom(format!(
+                "canonical commit failed ({err}); deep-reorg rollback also failed ({rollback_err})"
+            )),
+            None => err,
+        };
         return Err(err.into());
     }
 
@@ -1893,6 +2025,31 @@ const DEEP_REORG_REPLAY_STACK_SIZE: usize = 16 * 1024 * 1024;
 /// How long a deep-reorg pass waits for an execution-witness request that is executing a
 /// block before it answers SYNCING instead.
 const DEEP_REORG_STATE_WRITER_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+
+#[cfg(any(test, feature = "testing"))]
+tokio::task_local! {
+    static AFTER_REORG_REPLAY: Box<dyn Fn(&Store) + Send + Sync>;
+}
+
+/// Runs the forkchoice update `update` with `hook` called on the store once the update has
+/// replayed a reorg's blocks, right before it reads the safe and finalized blocks it
+/// publishes, so a test can write to the store there as a request served during the replay
+/// would. Only an update whose reorg runs on the calling task, as
+/// [`apply_fork_choice_with_deep_reorg`]'s does, calls it. Not compiled into production
+/// builds.
+#[cfg(any(test, feature = "testing"))]
+pub async fn with_after_reorg_replay_hook<T>(
+    hook: impl Fn(&Store) + Send + Sync + 'static,
+    update: impl std::future::Future<Output = T>,
+) -> T {
+    AFTER_REORG_REPLAY.scope(Box::new(hook), update).await
+}
+
+#[cfg(any(test, feature = "testing"))]
+fn run_after_reorg_replay_hook(store: &Store) {
+    // Outside `with_after_reorg_replay_hook` there is no hook to run.
+    let _ = AFTER_REORG_REPLAY.try_with(|hook| hook(store));
+}
 
 /// The blocks of `replay` whose bodies this node does not hold, oldest first. Bodies are
 /// read one at a time and not kept, so a long branch is never held in memory at once.
@@ -1997,26 +2154,55 @@ fn run_reorg_replay(
     Ok(())
 }
 
-/// RAII guard that calls [`Store::abort_reorg`] on drop, resetting the layer
-/// cache to a fresh empty state, unless [`disarm`](Self::disarm) is called
-/// first.
+/// Undoes a deep-reorg pass that does not publish its head: puts back the current chain's
+/// layers ([`Store::abort_reorg`]), then the execution records its blocks had before the
+/// pass replayed them (`replayed`), as the state it gave them is gone. Does both even if the
+/// first fails, and returns the first error.
+fn abort_deep_reorg(store: &Store, replayed: &ExecutionRecords) -> Result<(), StoreError> {
+    metrics!(
+        use ethrex_metrics::reorg::METRICS_REORG;
+        METRICS_REORG.deep_reorg_aborts_total.inc();
+        METRICS_REORG.overlay_entries.set(0);
+        METRICS_REORG.overlay_bytes.set(0);
+    );
+    let layers = store
+        .abort_reorg()
+        .inspect_err(|e| error!(error = %e, "deep-reorg: abort_reorg failed"));
+    let records = store.restore_execution_records(replayed).inspect_err(
+        |e| error!(error = %e, "deep-reorg: restoring the replayed blocks' records failed"),
+    );
+    layers.and(records)
+}
+
+/// RAII guard that calls [`abort_deep_reorg`] on drop, unless [`disarm`](Self::disarm) is
+/// called first.
 ///
 /// Armed by [`reorg_apply_deep`] immediately after `install_overlay_for_reorg`
 /// succeeds, so any subsequent failure (side-chain execution error, missing
 /// block body, fork-choice update error, panic via unwinding) leaves the
-/// store recoverable for the next FCU.
+/// store as it was for the next FCU.
 struct AbortReorgGuard<'a> {
     store: &'a Store,
     /// Its flat state cache followed the replayed branch, which the abort drops.
     blockchain: &'a Blockchain,
+    replayed: Arc<ExecutionRecords>,
+    /// Where the error is left if [`abort_deep_reorg`] fails.
+    undo_error: &'a OnceLock<StoreError>,
     armed: bool,
 }
 
 impl<'a> AbortReorgGuard<'a> {
-    fn new(store: &'a Store, blockchain: &'a Blockchain) -> Self {
+    fn new(
+        store: &'a Store,
+        blockchain: &'a Blockchain,
+        replayed: Arc<ExecutionRecords>,
+        undo_error: &'a OnceLock<StoreError>,
+    ) -> Self {
         Self {
             store,
             blockchain,
+            replayed,
+            undo_error,
             armed: true,
         }
     }
@@ -2035,14 +2221,8 @@ impl Drop for AbortReorgGuard<'_> {
                 );
                 return;
             }
-            metrics!(
-                use ethrex_metrics::reorg::METRICS_REORG;
-                METRICS_REORG.deep_reorg_aborts_total.inc();
-                METRICS_REORG.overlay_entries.set(0);
-                METRICS_REORG.overlay_bytes.set(0);
-            );
-            if let Err(e) = self.store.abort_reorg() {
-                error!(error = %e, "AbortReorgGuard: abort_reorg failed during cleanup");
+            if let Err(error) = abort_deep_reorg(self.store, &self.replayed) {
+                let _ = self.undo_error.set(error);
             }
             self.blockchain.clear_flat_state_cache();
         }

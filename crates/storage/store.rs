@@ -3639,6 +3639,14 @@ impl Drop for PersistBlockGuard<'_> {
 
 pub use crate::layering::OverlayError;
 
+/// What the store records of the execution of some blocks. See [`Store::execution_records`].
+pub struct ExecutionRecords {
+    /// Each block, and whether it is marked as stashed as `ACCEPTED`, not executed.
+    blocks: Vec<(BlockHash, bool)>,
+    /// The database when the records were read, for the receipts the blocks had then.
+    before: Arc<dyn StorageReadView>,
+}
+
 /// Why [`Store::install_overlay_for_reorg`] could not install a deep-reorg overlay.
 #[derive(Debug, thiserror::Error)]
 pub enum InstallOverlayError {
@@ -4698,6 +4706,11 @@ pub struct Store {
     chain_config: Arc<ChainConfig>,
     /// Cache for trie nodes from recent blocks.
     trie_cache: Arc<RwLock<Arc<TrieLayerCache>>>,
+    /// The layer cache that the overlay of the deep reorg in progress replaced, kept until
+    /// the reorg is published or aborted. The state of the canonical head is usually held
+    /// only in its layers, on top of a disk state the reorg does not move until its overlay
+    /// is reconciled, so [`Self::abort_reorg`] puts it back.
+    displaced_trie_cache: Arc<Mutex<Option<Arc<TrieLayerCache>>>>,
     /// Commits of `trie_cache` layers to disk.
     trie_commits: Arc<TrieCommits>,
     /// Serializes every `trie_cache` writer — the persist worker's `Block`/`Commit` RCU
@@ -11210,6 +11223,7 @@ impl Store {
             )),
             deep_reorg_marker_active,
             deep_reorg_marker_lock,
+            displaced_trie_cache: Arc::default(),
             #[cfg(test)]
             overlay_swap_hook: Arc::default(),
             fkv_table_gen,
@@ -11633,6 +11647,11 @@ impl Store {
                     Ok(PersistMessage::FlushAndPing(ack)) => {
                         // Serialized drain + block-data flush on the single persist worker
                         // thread so `flush_block_data` never runs concurrently on two threads.
+                        // Under `persist_gate`, as every flush, so that none writes blocks that
+                        // `restore_execution_records` is taking out of the buffer.
+                        let _persist_guard = persist_gate
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
                         let flush_res = flush_block_data(
                             persist_backend.as_ref(),
                             &persist_buffer,
@@ -11762,6 +11781,9 @@ impl Store {
                         // on-disk trie is a single-version path store, so committing
                         // the non-finalized tail would make a post-restart reorg
                         // unrecoverable. Those layers re-execute on the next start.
+                        let persist_guard = persist_gate
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
                         let result = flush_block_data(
                             persist_backend.as_ref(),
                             &persist_buffer,
@@ -11778,6 +11800,7 @@ impl Store {
                             }
                             Ok(())
                         });
+                        drop(persist_guard);
                         let prior = take_last_flush_error(&persist_last_flush_error);
                         let final_res = prior.and(result);
                         for flush_ack in pending_flush_acks {
@@ -18293,6 +18316,76 @@ impl Store {
         .map_err(|e| StoreError::Custom(format!("Task panicked: {e}")))?
     }
 
+    /// What is recorded of the execution of `blocks`, whose headers and bodies the store
+    /// holds, read before a deep reorg replays them so [`Self::restore_execution_records`]
+    /// can take the replay's records back.
+    ///
+    /// A block still buffered that is not stashed is left out: it was executed before, so the
+    /// replay records nothing new of it, and only the buffer may hold its header and body.
+    pub fn execution_records(
+        &self,
+        blocks: impl IntoIterator<Item = BlockHash>,
+    ) -> Result<ExecutionRecords, StoreError> {
+        let mut recorded = Vec::new();
+        for block_hash in blocks {
+            let stashed_accepted = self.try_is_block_stashed_accepted(block_hash)?;
+            if stashed_accepted || self.buffer()?.get_buffered_block(&block_hash).is_none() {
+                recorded.push((block_hash, stashed_accepted));
+            }
+        }
+        Ok(ExecutionRecords {
+            blocks: recorded,
+            // Opened last: it holds the rows of a block flushed since it was looked up above.
+            before: self.backend.begin_snapshot_read()?,
+        })
+    }
+
+    /// Takes back what executing the blocks of `records` recorded since they were read: puts
+    /// their receipts back as they were, row by row, and marks the ones that were stashed as
+    /// `ACCEPTED` as stashed again, in one write. Call it after [`Self::abort_reorg`], which
+    /// drops the state the replay gave these blocks: with it goes the reason to count them
+    /// as executed.
+    ///
+    /// Whether or not that write succeeds, the blocks leave the buffer, where a failed flush
+    /// left them, so no later flush writes the replay's records again, and the stashed ones
+    /// are not taken for executed while this store is open.
+    pub fn restore_execution_records(&self, records: &ExecutionRecords) -> Result<(), StoreError> {
+        // The persist worker writes these rows as it flushes a block, under this lock.
+        let _persist_guard = self
+            .persist_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let hashes: Vec<BlockHash> = records.blocks.iter().map(|(hash, _)| *hash).collect();
+        mutate_block_buffer(&self.block_data_buffer, |b| b.discard_blocks(&hashes))?;
+        let stashed = || {
+            let stashed_only = records.blocks.iter().filter(|(_, stashed)| *stashed);
+            stashed_only.map(|(hash, _)| *hash)
+        };
+        for hash in stashed() {
+            self.mark_block_stashed_accepted(hash);
+        }
+
+        let read = self.backend.begin_read()?;
+        let mut tx = self.backend.begin_write()?;
+        for hash in &hashes {
+            let mut replayed = receipt_rows(read.as_ref(), hash)?;
+            for (key, receipt) in receipt_rows(records.before.as_ref(), hash)? {
+                if replayed.remove(&key).as_ref() != Some(&receipt) {
+                    tx.put(RECEIPTS_V2, &key, &receipt)?;
+                }
+            }
+            for key in replayed.keys() {
+                tx.delete(RECEIPTS_V2, key)?;
+            }
+        }
+        for hash in stashed() {
+            tx.put(MISC_VALUES, &stashed_accepted_key(hash), &[1])?;
+        }
+        // The in-memory backend copies a table it writes while a view of it is open.
+        drop(read);
+        tx.commit()
+    }
+
     /// Clears any durable and in-memory `ACCEPTED` stash marker for `block_hash` (used when
     /// snap sync installs a validated pivot block whose payload was previously stashed).
     pub fn clear_stashed_accepted_block(&self, block_hash: BlockHash) -> Result<(), StoreError> {
@@ -18593,6 +18686,8 @@ impl Store {
     ///   layer cache -> overlay -> disk.
     /// - The on-disk trie/flat-KV state is unchanged (still at the OLD chain's
     ///   edge `D`).
+    /// - The replaced layer cache is kept, for [`Self::abort_reorg`] to put back, until
+    ///   that or [`Self::release_displaced_layers`].
     ///
     /// Side-chain blocks `[pivot+1 .. new_head]` should now be executed in
     /// chain order through the normal `Blockchain::add_block` path; each
@@ -18728,7 +18823,8 @@ impl Store {
         self.overlay_swap_hook.run();
 
         let mut guard = self.trie_cache.write().map_err(|_| StoreError::LockError)?;
-        *guard = Arc::new(fresh);
+        let displaced = std::mem::replace(&mut *guard, Arc::new(fresh));
+        *self.lock_displaced_trie_cache() = Some(displaced);
         self.trie_commits.bump_epoch();
         // The fresh layers may no longer hold the head's state.
         self.latest_block_header.forget_state_root_on_disk();
@@ -18763,6 +18859,8 @@ impl Store {
             hashes.get(&n).copied()
         })
         .map_err(StoreError::from)?;
+        // The reorg is canonical already, so nothing aborts it.
+        self.release_displaced_layers();
         info!(
             pivot = marker.pivot_number,
             old_tip = marker.old_tip_number,
@@ -18838,11 +18936,14 @@ impl Store {
         Ok(())
     }
 
-    /// Aborts an in-progress deep reorg and resets the layer cache to a fresh
-    /// empty state with the same commit threshold. Both the overlay and any
-    /// partially-built new-chain layers are discarded. On-disk state is
-    /// untouched (still at the OLD chain's `D`), so subsequent FCU evaluations
-    /// start from a clean foundation.
+    /// Aborts an in-progress deep reorg: discards the overlay and any partially-built
+    /// new-chain layers, and puts back the layer cache the overlay replaced. On-disk state
+    /// is untouched (still at the OLD chain's `D`), so the layers put back lead from it to
+    /// the canonical head again, whose state stays readable and extendable.
+    ///
+    /// With no overlay in place (none was installed, or a commit reconciled or dropped it
+    /// and moved the disk away from the replaced layers), the layer cache is reset to a
+    /// fresh empty one with the same commit threshold.
     pub fn abort_reorg(&self) -> Result<(), StoreError> {
         // Rendezvous with the persist worker and acquire `persist_gate` before swapping,
         // matching `install_overlay_for_reorg`, so no mid-flight RCU snapshot from a
@@ -18855,14 +18956,42 @@ impl Store {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut guard = self.trie_cache.write().map_err(|_| StoreError::LockError)?;
-        let threshold = guard.commit_threshold();
-        *guard = Arc::new(TrieLayerCache::new_with_safe_commit(
-            threshold,
-            self.safe_commit_root.clone(),
-        ));
+        let displaced = self.lock_displaced_trie_cache().take();
+        // Every commit that moves the disk state while an overlay is installed clears it.
+        let disk_unmoved = guard.overlay().is_some();
+        *guard = displaced.filter(|_| disk_unmoved).unwrap_or_else(|| {
+            Arc::new(TrieLayerCache::new_with_safe_commit(
+                guard.commit_threshold(),
+                self.safe_commit_root.clone(),
+            ))
+        });
         self.trie_commits.bump_epoch();
         self.latest_block_header.forget_state_root_on_disk();
         drain_result
+    }
+
+    /// Drops the layer cache kept for [`Self::abort_reorg`], once the deep reorg that
+    /// replaced it is published. Its layers can take milliseconds to free, so that is done
+    /// off the calling thread when there is a runtime.
+    pub fn release_displaced_layers(&self) {
+        let displaced = self.lock_displaced_trie_cache().take();
+        if displaced.is_some()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            runtime.spawn_blocking(move || drop(displaced));
+        }
+    }
+
+    /// Whether a layer cache is kept for [`Self::abort_reorg`]. For testing only.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn holds_displaced_layers(&self) -> bool {
+        self.lock_displaced_trie_cache().is_some()
+    }
+
+    fn lock_displaced_trie_cache(&self) -> std::sync::MutexGuard<'_, Option<Arc<TrieLayerCache>>> {
+        self.displaced_trie_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Takes a block hash and returns an iterator to its ancestors. Block headers are returned
@@ -25573,6 +25702,22 @@ pub fn receipt_key(block_hash: &BlockHash, index: u64) -> Vec<u8> {
     key
 }
 
+/// Encoded receipts by their key in [`RECEIPTS_V2`].
+type ReceiptRows = BTreeMap<Box<[u8]>, Box<[u8]>>;
+
+/// The receipts `read` holds of `block_hash`, whichever their indices.
+fn receipt_rows(
+    read: &dyn StorageReadView,
+    block_hash: &BlockHash,
+) -> Result<ReceiptRows, StoreError> {
+    read.prefix_iterator(RECEIPTS_V2, block_hash.as_bytes())?
+        .take_while(|row| {
+            row.as_ref()
+                .map_or(true, |(key, _)| key.starts_with(block_hash.as_bytes()))
+        })
+        .collect()
+}
+
 pub fn encode_code(code: &Code) -> Vec<u8> {
     let jumpdests = code.jumpdests();
     let mut buf = Vec::with_capacity(6 + code.len() + jumpdests.len());
@@ -29240,6 +29385,73 @@ mod state_history_tests {
         }
     }
 
+    /// `abort_reorg` SHALL put back the layers the overlay replaced, so a head whose state
+    /// only they hold can be read and extended again, while the disk is where they left it.
+    /// Once the overlay is gone (a commit that moves the disk clears it) or the reorg is
+    /// published, it SHALL reset the layer cache instead.
+    #[tokio::test]
+    async fn abort_reorg_puts_back_the_replaced_layers_until_the_overlay_goes_or_is_published() {
+        for before_abort in ["nothing", "overlay cleared", "published"] {
+            let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::open().unwrap());
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::from_backend(
+                backend.clone(),
+                dir.path().to_path_buf(),
+                4,
+                DEFAULT_PERSIST_CHANNEL_CAPACITY,
+            )
+            .unwrap();
+            seed_journal_entries(&backend, &[3, 4]);
+            let root = state_held_in_a_layer(&store);
+            assert!(store.can_extend_state_root(root).unwrap());
+
+            store.install_overlay_for_reorg(4, 3, |_| None).unwrap();
+            assert!(!store.can_extend_state_root(root).unwrap());
+            match before_abort {
+                "overlay cleared" => store.clear_reorg_overlay().unwrap(),
+                "published" => store.release_displaced_layers(),
+                _ => {}
+            }
+            store.abort_reorg().unwrap();
+
+            assert!(store.trie_cache.read().unwrap().overlay().is_none());
+            assert!(!store.holds_displaced_layers(), "{before_abort}");
+            assert_eq!(
+                store.can_extend_state_root(root).unwrap(),
+                before_abort == "nothing",
+                "{before_abort}"
+            );
+        }
+    }
+
+    /// A deep reorg published by rewinding to a canonical block leaves that head's state
+    /// readable only through its overlay until a commit reconciles it. Aborting another
+    /// deep reorg started meanwhile SHALL put that overlay back.
+    #[tokio::test]
+    async fn abort_reorg_puts_back_the_overlay_of_a_published_reorg() {
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::open().unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::from_backend(
+            backend.clone(),
+            dir.path().to_path_buf(),
+            4,
+            DEFAULT_PERSIST_CHANNEL_CAPACITY,
+        )
+        .unwrap();
+        seed_journal_entries(&backend, &[3, 4]);
+        let overlay = || store.trie_cache.read().unwrap().overlay().cloned();
+
+        store.install_overlay_for_reorg(4, 4, |_| None).unwrap();
+        store.release_displaced_layers();
+        let published = overlay().unwrap();
+
+        store.install_overlay_for_reorg(4, 3, |_| None).unwrap();
+        assert!(!Arc::ptr_eq(&overlay().unwrap(), &published));
+        store.abort_reorg().unwrap();
+
+        assert!(overlay().is_some_and(|restored| Arc::ptr_eq(&restored, &published)));
+    }
+
     /// Rolling EthrexDB back below the head, to an ancestor or by its head block, SHALL
     /// forget the head's state root found on disk and the synced answer: the rollback drops
     /// the overlay that held the head's state, so the memoized check reads it as not held.
@@ -30327,6 +30539,336 @@ mod state_history_tests {
             );
         }
         assert!(ranges.lock().unwrap().is_empty());
+    }
+}
+
+/// What a deep reorg reads of the blocks it is about to replay, and puts back if it is
+/// aborted.
+#[cfg(test)]
+mod execution_record_tests {
+    use super::*;
+    use crate::api::{StorageLockedView, tables::TABLES};
+    use ethrex_common::{
+        BigEndianHash,
+        types::{LegacyTransaction, TxType},
+    };
+
+    /// An in-memory backend that fails the next write committed once `fail_next` is set, and
+    /// nothing of that write lands.
+    #[derive(Debug)]
+    struct FailingBackend {
+        inner: InMemoryBackend,
+        fail_next: Arc<AtomicBool>,
+    }
+
+    struct FailingBatch {
+        inner: Box<dyn StorageWriteBatch>,
+        fail_next: Arc<AtomicBool>,
+    }
+
+    impl StorageWriteBatch for FailingBatch {
+        fn put_batch(
+            &mut self,
+            table: &'static str,
+            batch: Vec<(Vec<u8>, Vec<u8>)>,
+        ) -> Result<(), StoreError> {
+            self.inner.put_batch(table, batch)
+        }
+
+        fn delete(&mut self, table: &'static str, key: &[u8]) -> Result<(), StoreError> {
+            self.inner.delete(table, key)
+        }
+
+        fn delete_range(
+            &mut self,
+            table: &'static str,
+            start: &[u8],
+            end: &[u8],
+        ) -> Result<(), StoreError> {
+            self.inner.delete_range(table, start, end)
+        }
+
+        fn merge(
+            &mut self,
+            table: &'static str,
+            key: &[u8],
+            operand: &[u8],
+        ) -> Result<(), StoreError> {
+            self.inner.merge(table, key, operand)
+        }
+
+        fn commit(&mut self) -> Result<(), StoreError> {
+            if self.fail_next.swap(false, Ordering::SeqCst) {
+                return Err(StoreError::Custom("simulated write failure".to_string()));
+            }
+            self.inner.commit()
+        }
+    }
+
+    impl StorageBackend for FailingBackend {
+        fn clear_table(&self, table: &'static str) -> Result<(), StoreError> {
+            self.inner.clear_table(table)
+        }
+
+        fn begin_read(&self) -> Result<Arc<dyn StorageReadView>, StoreError> {
+            self.inner.begin_read()
+        }
+
+        fn begin_write(&self) -> Result<Box<dyn StorageWriteBatch + 'static>, StoreError> {
+            Ok(Box::new(FailingBatch {
+                inner: self.inner.begin_write()?,
+                fail_next: self.fail_next.clone(),
+            }))
+        }
+
+        fn begin_locked(
+            &self,
+            table: &'static str,
+        ) -> Result<Box<dyn StorageLockedView + 'static>, StoreError> {
+            self.inner.begin_locked(table)
+        }
+
+        fn create_checkpoint(&self, path: &Path) -> Result<(), StoreError> {
+            self.inner.create_checkpoint(path)
+        }
+    }
+
+    type Rows = BTreeMap<(&'static str, Box<[u8]>), Box<[u8]>>;
+
+    struct Setup {
+        store: Store,
+        fail_next: Arc<AtomicBool>,
+        /// A block with three transactions, not stored yet.
+        block: Block,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Setup {
+        fn new() -> Self {
+            let fail_next = Arc::new(AtomicBool::new(false));
+            let backend = FailingBackend {
+                inner: InMemoryBackend::open().unwrap(),
+                fail_next: fail_next.clone(),
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::from_backend(
+                Arc::new(backend),
+                dir.path().to_path_buf(),
+                4,
+                DEFAULT_PERSIST_CHANNEL_CAPACITY,
+            )
+            .unwrap();
+            let transactions = (0..3)
+                .map(|nonce| {
+                    Transaction::LegacyTransaction(LegacyTransaction {
+                        nonce,
+                        ..Default::default()
+                    })
+                })
+                .collect();
+            let header = BlockHeader {
+                number: 1,
+                ..Default::default()
+            };
+            let body = BlockBody {
+                transactions,
+                ..Default::default()
+            };
+            Self {
+                store,
+                fail_next,
+                block: Block::new(header, body),
+                _dir: dir,
+            }
+        }
+
+        /// Stores the block without executing it, stashed as `ACCEPTED` or not.
+        async fn store_unexecuted(&self, stashed: bool) {
+            let block = self.block.clone();
+            if stashed {
+                self.store.stash_accepted_block(block).await.unwrap();
+            } else {
+                self.store.add_block(block).await.unwrap();
+            }
+        }
+
+        /// Stages the block as executed, as a replay of it does, without flushing it.
+        fn execute(&self) {
+            let receipts = (0..3).map(|index| receipt(100 + index)).collect();
+            mutate_block_buffer(&self.store.block_data_buffer, |b| {
+                b.insert(self.block.clone(), receipts, vec![]);
+            })
+            .unwrap();
+            let mut stashed = self.store.stashed_accepted_blocks.write().unwrap();
+            stashed.0.remove(&self.block.hash());
+        }
+
+        fn records(&self) -> ExecutionRecords {
+            self.store.execution_records([self.block.hash()]).unwrap()
+        }
+
+        /// Every row on disk but the mark of the highest block flushed, which no abort lowers.
+        fn rows(&self) -> Rows {
+            let read = self.store.backend.begin_read().unwrap();
+            let mut rows = Rows::new();
+            for table in TABLES {
+                for row in read.prefix_iterator(table, &[]).unwrap() {
+                    let (key, value) = row.unwrap();
+                    if key.as_ref() != FLUSHED_UPTO_KEY {
+                        rows.insert((table, key), value);
+                    }
+                }
+            }
+            rows
+        }
+    }
+
+    fn receipt(cumulative_gas_used: u64) -> Receipt {
+        Receipt::new(TxType::Legacy, true, cumulative_gas_used, vec![])
+    }
+
+    /// A replayed block whose flush fails stays in the buffer for the next flush. Restoring
+    /// its records SHALL take it out, so that neither the next flush nor the one of a clean
+    /// shutdown writes its receipts or deletes its `ACCEPTED` marker again.
+    #[tokio::test]
+    async fn no_flush_after_a_failed_one_writes_what_a_replay_recorded() {
+        for stashed in [true, false] {
+            let setup = Setup::new();
+            let store = &setup.store;
+            setup.store_unexecuted(stashed).await;
+            let before = setup.rows();
+            let records = setup.records();
+
+            setup.execute();
+            setup.fail_next.store(true, Ordering::SeqCst);
+            store.flush_block_data_for_test().unwrap_err();
+            store.restore_execution_records(&records).unwrap();
+            assert!(store.buffer().unwrap().flushable().is_empty());
+
+            store.flush_block_data_for_test().unwrap();
+            assert_eq!(setup.rows(), before, "stashed: {stashed}");
+            store.shutdown().await.unwrap();
+            assert_eq!(setup.rows(), before, "stashed: {stashed}, shut down");
+            assert_eq!(store.is_block_stashed_accepted(setup.block.hash()), stashed);
+        }
+    }
+
+    /// Restoring SHALL put back the receipts a block had, whichever their indices and
+    /// whatever they held, delete the ones the replay added, and touch no other block's.
+    #[tokio::test]
+    async fn restored_receipts_are_the_ones_the_block_had_index_by_index() {
+        for held in [&[][..], &[0], &[1], &[2], &[0, 2], &[0, 1, 2], &[1, 7]] {
+            let setup = Setup::new();
+            let store = &setup.store;
+            let hash = setup.block.hash();
+            setup.store_unexecuted(true).await;
+            for &index in held {
+                store
+                    .add_receipt(hash, index, receipt(index))
+                    .await
+                    .unwrap();
+            }
+            let mut expected = setup.rows();
+            let records = setup.records();
+
+            setup.execute();
+            store.flush_block_data_for_test().unwrap();
+            assert_ne!(setup.rows(), expected, "{held:?}: the replay is recorded");
+            // Another block's receipt, right after this one's in the table.
+            let next_hash = H256::from_uint(&(hash.into_uint() + 1));
+            store.add_receipt(next_hash, 0, receipt(1)).await.unwrap();
+            expected.insert(
+                (RECEIPTS_V2, receipt_key(&next_hash, 0).into()),
+                receipt(1).encode_storage().into(),
+            );
+            store.restore_execution_records(&records).unwrap();
+
+            assert_eq!(setup.rows(), expected, "{held:?}");
+        }
+    }
+
+    /// A block executed before the replay whose flush is still pending is recorded nowhere but
+    /// in the buffer, and the replay adds nothing to it: restoring SHALL leave it there, or
+    /// its flush on disk.
+    #[tokio::test]
+    async fn a_block_executed_before_the_replay_keeps_its_pending_records() {
+        for replay_flushes in [true, false] {
+            let setup = Setup::new();
+            let store = &setup.store;
+            setup.execute();
+            let records = setup.records();
+
+            setup.execute();
+            setup.fail_next.store(!replay_flushes, Ordering::SeqCst);
+            assert_eq!(store.flush_block_data_for_test().is_ok(), replay_flushes);
+            store.restore_execution_records(&records).unwrap();
+            store.flush_block_data_for_test().unwrap();
+
+            let hash = setup.block.hash();
+            let rows = setup.rows();
+            assert!(rows.contains_key(&(HEADERS, hash.encode_to_vec().into())));
+            assert!(rows.contains_key(&(BODIES, hash.encode_to_vec().into())));
+            for index in 0..3 {
+                assert_eq!(
+                    rows.get(&(RECEIPTS_V2, receipt_key(&hash, index).into())),
+                    Some(&receipt(100 + index).encode_storage().into()),
+                    "{index}, replay flushes: {replay_flushes}"
+                );
+            }
+        }
+    }
+
+    /// A restore that cannot write SHALL fail, and the blocks SHALL still leave the buffer
+    /// and not count as executed.
+    #[tokio::test]
+    async fn a_restore_that_cannot_write_fails_and_leaves_no_block_as_executed() {
+        for replay_flushes in [true, false] {
+            let setup = Setup::new();
+            let store = &setup.store;
+            setup.store_unexecuted(true).await;
+            let records = setup.records();
+
+            setup.execute();
+            setup.fail_next.store(!replay_flushes, Ordering::SeqCst);
+            assert_eq!(store.flush_block_data_for_test().is_ok(), replay_flushes);
+            let replayed = setup.rows();
+            setup.fail_next.store(true, Ordering::SeqCst);
+            let error = store.restore_execution_records(&records).unwrap_err();
+
+            assert!(error.to_string().contains("simulated"), "{error}");
+            assert!(store.is_block_stashed_accepted(setup.block.hash()));
+            store.flush_block_data_for_test().unwrap();
+            assert_eq!(setup.rows(), replayed, "replay flushes: {replay_flushes}");
+        }
+    }
+
+    /// A flush that read the buffer before a restore emptied it would write after it, so every
+    /// flush SHALL wait for the lock a restore holds: on request and at shutdown too.
+    #[test]
+    fn a_requested_flush_and_a_shutdown_wait_for_a_restore() {
+        for shutdown in [false, true] {
+            let setup = Setup::new();
+            setup.execute();
+            let header = (HEADERS, setup.block.hash().encode_to_vec().into());
+
+            let restoring = setup.store.persist_gate.lock().unwrap();
+            let store = setup.store.clone();
+            let flush = std::thread::spawn(move || {
+                if shutdown {
+                    let runtime = tokio::runtime::Runtime::new().unwrap();
+                    runtime.block_on(store.shutdown())
+                } else {
+                    store.drain_persist_worker_sync()
+                }
+            });
+            // Long enough for a flush that does not wait.
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(!setup.rows().contains_key(&header), "shutdown: {shutdown}");
+            drop(restoring);
+
+            flush.join().unwrap().unwrap();
+            assert!(setup.rows().contains_key(&header), "shutdown: {shutdown}");
+        }
     }
 }
 
