@@ -252,8 +252,9 @@ impl BlockOverrideSet {
 ///
 /// Returns 0 both when `desired` is at or below `MIN_BASE_FEE_PER_BLOB_GAS` — the protocol
 /// floor, and so the one case where the derived fee can come out above the request — and
-/// when no excess in range stays at or below it. Returns the search ceiling
-/// (400_000_000, below where `fake_exponential` overflows) when the whole range does.
+/// when no excess in range stays at or below it. An excess whose fee does not fit in 256
+/// bits is above every request, so a request past the largest fee that does resolves to the
+/// excess of that fee.
 ///
 /// `denominator` must be non-zero; [`BlockOverrideSet::apply_to`] rejects the override
 /// rather than calling this with a fork that has no blob schedule.
@@ -269,24 +270,20 @@ fn invert_blob_base_fee(desired: U256, denominator: u64) -> u64 {
     if desired <= factor {
         return 0;
     }
-    let compute = |excess: u64| -> U256 {
-        fake_exponential(factor, U256::from(excess), denominator).unwrap_or(U256::MAX)
+    let at_most_desired = |excess: u64| {
+        fake_exponential(factor, U256::from(excess), denominator).is_ok_and(|fee| fee <= desired)
     };
-    // fake_exponential overflows past ~400_000_000 numerator (per its doc comment).
-    // Cap the search range conservatively below that, then clamp.
-    const CAP: u64 = 400_000_000;
-    if compute(CAP) <= desired {
-        return CAP;
-    }
-    // Invariant: `compute(lo) <= desired < compute(hi + 1)`. The early return above
-    // establishes `compute(0) == factor < desired`, so `lo` starts inside the range and
-    // the loop only ever moves it to another value that satisfies the bound.
+    // The fee is about e ** (excess / denominator), and e ** 178 is past 2 ** 256.
+    const FRACTIONS_PAST_256_BITS: u64 = 178;
+    // Invariant: `at_most_desired(lo)` holds, and fails for every excess past `hi`. The
+    // early return above establishes it for `lo == 0`, whose fee is `factor < desired`, and
+    // the loop only ever moves `lo` to another value that satisfies the bound.
     let mut lo: u64 = 0;
-    let mut hi: u64 = CAP;
+    let mut hi: u64 = denominator.saturating_mul(FRACTIONS_PAST_256_BITS);
     while lo < hi {
         // Round the midpoint up, so `lo` makes progress when the two bounds are adjacent.
         let mid = lo + (hi - lo).div_ceil(2);
-        if compute(mid) <= desired {
+        if at_most_desired(mid) {
             lo = mid;
         } else {
             hi = mid - 1;
@@ -541,10 +538,43 @@ mod tests {
         );
     }
 
-    /// A request the whole search range stays under clamps to the ceiling rather than
-    /// wrapping or erroring.
+    /// Any fee that fits in 256 bits comes back as its exact excess, far past the 64 bits a
+    /// fee takes at 45 update fractions: at the Prague fraction, 160 of them give a 231-bit
+    /// fee and 177 a 256-bit one.
+    #[test]
+    fn invert_blob_fee_is_exact_up_to_256_bits() {
+        let denom = 5_007_716u64;
+        let factor = U256::from(MIN_BASE_FEE_PER_BLOB_GAS);
+        for (fractions, bits) in [(50, 73), (160, 231), (177, 256)] {
+            let excess = fractions * denom;
+            let fee = fake_exponential(factor, U256::from(excess), denom).unwrap();
+            assert_eq!(fee.bits(), bits, "{fractions} fractions");
+            assert_eq!(
+                invert_blob_base_fee(fee, denom),
+                excess,
+                "{fractions} fractions"
+            );
+            // One wei less is the excess before's to answer.
+            assert_eq!(
+                invert_blob_base_fee(fee - 1, denom),
+                excess - 1,
+                "{fractions} fractions"
+            );
+        }
+    }
+
+    /// A request past the largest fee that fits in 256 bits resolves to that fee's excess
+    /// rather than wrapping or erroring.
     #[test]
     fn invert_blob_fee_clamps_an_unreachable_request() {
-        assert_eq!(invert_blob_base_fee(U256::MAX, 3338477), 400_000_000);
+        for denom in [3_338_477u64, 5_007_716, 11_684_671] {
+            let fee = |excess: u64| {
+                let factor = U256::from(MIN_BASE_FEE_PER_BLOB_GAS);
+                fake_exponential(factor, U256::from(excess), denom)
+            };
+            let excess = invert_blob_base_fee(U256::MAX, denom);
+            assert!(fee(excess).is_ok(), "{denom}: {excess}");
+            assert!(fee(excess + 1).is_err(), "{denom}: {excess}");
+        }
     }
 }
