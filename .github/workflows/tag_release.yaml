@@ -756,16 +756,27 @@ jobs:
                      \( -name '*.elf' -o -name '*.vk' \) -print0)
           echo "ok  $count signed artifact(s) verified against .github/minisign.pub"
 
+      # Only `vX.Y.Z` tags are stable releases. Each grep exits 1 when nothing
+      # matches, which is a valid outcome: a repo may have no stable release yet.
       - name: Get previous tag
         run: |
-          last_tag=$(git --no-pager tag --sort=creatordate | grep -v -E '^v[0-9]+\.[0-9]+\.[0-9]+-' | grep -v '${{ github.ref_name }}' | tail -1)
+          set -euo pipefail
+          last_tag=$(git --no-pager tag --sort=creatordate \
+            | { grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true; } \
+            | { grep -Fxv "$GITHUB_REF_NAME" || true; } \
+            | tail -1)
           echo "Last tag: $last_tag"
-          common_parent=$(git merge-base ${{ github.ref_name }} $last_tag)
-          echo "PREVIOUS_TAG: $common_parent"
-          echo "PREVIOUS_TAG=$common_parent" >> $GITHUB_ENV
+          echo "LAST_TAG=$last_tag" >> "$GITHUB_ENV"
+          if [ -n "$last_tag" ]; then
+            common_parent=$(git merge-base "$GITHUB_REF_NAME" "$last_tag")
+            echo "PREVIOUS_TAG: $common_parent"
+            echo "PREVIOUS_TAG=$common_parent" >> "$GITHUB_ENV"
+          fi
 
+      # Without an earlier stable tag there is no range to build a changelog from.
       - name: Update CHANGELOG
         id: changelog
+        if: env.LAST_TAG != ''
         uses: requarks/changelog-action@v1.10.3
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
@@ -774,6 +785,152 @@ jobs:
           writeToFile: false
           restrictToTypes: feat,fix,perf,refactor,revert
           excludeTypes: build,docs,other,style,chore
+
+      # GitHub keeps release assets in one flat list, so files are listed by
+      # basename, the name they are downloaded under. Two files sharing one would
+      # overwrite each other on upload, so that fails the release. The list is
+      # moved into ./bin only once complete, so it never contains itself. It goes
+      # one directory deep, matching every other artifact (and `minisign.pub`), so
+      # the `./bin/**/*` glob of `Finalize Release` covers it.
+      - name: Generate SHA256SUMS
+        run: |
+          set -euo pipefail
+          sums=$(mktemp)
+          find ./bin -type f ! -path ./bin/checksums/SHA256SUMS -print0 \
+            | while IFS= read -r -d '' file; do
+                hash=$(sha256sum < "$file")
+                printf '%s  %s\n' "${hash%% *}" "${file##*/}"
+              done \
+            | LC_ALL=C sort -k 2 > "$sums"
+
+          if [ ! -s "$sums" ]; then
+            echo "::error::no release files found under ./bin"
+            exit 1
+          fi
+
+          # SHA256SUMS is a release asset too, so its own name must stay free.
+          duplicates=$({ cut -d ' ' -f 3- "$sums"; echo SHA256SUMS; } | LC_ALL=C sort | uniq -d)
+          if [ -n "$duplicates" ]; then
+            echo "::error::release files share a basename: ${duplicates//$'\n'/, }"
+            find ./bin -type f | sort
+            exit 1
+          fi
+
+          mkdir -p ./bin/checksums && mv "$sums" ./bin/checksums/SHA256SUMS
+          cat ./bin/checksums/SHA256SUMS
+
+      # Written outside ./bin, because everything under ./bin is uploaded as a
+      # release asset. Backticks in the heredocs are escaped so the shell writes
+      # them literally, and GitHub renders Markdown inside <details> only when
+      # blank lines separate it from the tags. The table lists what the
+      # `build-ethrex` matrix produces: change them together.
+      - name: Write release notes
+        env:
+          TAG: ${{ github.ref_name }}
+          # The tag `publish-docker` pushed, which is not always the git tag
+          # without its leading `v`.
+          IMAGE_TAG: ${{ needs.build-docker.outputs.tag }}
+          LAST_TAG: ${{ env.LAST_TAG }}
+          CHANGELOG: ${{ steps.changelog.outputs.changes }}
+          REGISTRY: ${{ env.REGISTRY }}
+          IMAGE_NAME: ${{ env.IMAGE_NAME }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          VERSION="${TAG#v}"
+          VERSION="${VERSION%%-*}"
+          IMAGE_TAG="${IMAGE_TAG:-${TAG#v}}"
+          IMAGE="${REGISTRY}/${IMAGE_NAME}:${IMAGE_TAG}"
+          REPO_URL="https://github.com/${GITHUB_REPOSITORY}"
+          DOWNLOAD_URL="${REPO_URL}/releases/download/${TAG}"
+
+          # An unsigned release has no signatures or public key to verify with.
+          VERIFY_METHODS="SHA-256"
+          GUEST_SIGNATURES=""
+          if [ "$HAS_MINISIGN_SECRET_KEY" = "true" ]; then
+            VERIFY_METHODS="SHA-256 and minisign"
+            GUEST_SIGNATURES=", with matching \`.minisig\` signatures"
+          fi
+
+          cat > release-notes.md <<EOF
+          > [!NOTE]
+          > This is a Release Candidate for ethrex \`${VERSION}\`. It becomes the final release once promoted; see [release-process.md](${REPO_URL}/blob/main/docs/developers/release-process.md) for the release process and [docs.ethrex.xyz](https://docs.ethrex.xyz/) for installation and running.
+
+          ## Quick Upgrade
+
+          L1:
+
+          \`\`\`bash
+          docker pull ${IMAGE}
+          \`\`\`
+
+          L2:
+
+          \`\`\`bash
+          docker pull ${IMAGE}-l2
+          \`\`\`
+
+          ## Binaries, Images & Verification
+
+          | Artifact | Platform | Download |
+          | --- | --- | --- |
+          | L1 binary | Linux x86_64 | [\`ethrex-linux-x86_64\`](${DOWNLOAD_URL}/ethrex-linux-x86_64) |
+          | L1 binary | Linux aarch64 | [\`ethrex-linux-aarch64\`](${DOWNLOAD_URL}/ethrex-linux-aarch64) |
+          | L1 binary | macOS aarch64 | [\`ethrex-macos-aarch64\`](${DOWNLOAD_URL}/ethrex-macos-aarch64) |
+          | L2 binary | Linux x86_64 | [\`ethrex-l2-linux-x86_64\`](${DOWNLOAD_URL}/ethrex-l2-linux-x86_64) |
+          | L2 binary (GPU) | Linux x86_64 | [\`ethrex-l2-linux-x86_64-gpu\`](${DOWNLOAD_URL}/ethrex-l2-linux-x86_64-gpu) |
+          | L2 binary | Linux aarch64 | [\`ethrex-l2-linux-aarch64\`](${DOWNLOAD_URL}/ethrex-l2-linux-aarch64) |
+          | L2 binary (GPU) | Linux aarch64 | [\`ethrex-l2-linux-aarch64-gpu\`](${DOWNLOAD_URL}/ethrex-l2-linux-aarch64-gpu) |
+          | L2 binary | macOS aarch64 | [\`ethrex-l2-macos-aarch64\`](${DOWNLOAD_URL}/ethrex-l2-macos-aarch64) |
+          | Contracts | Any | [\`ethrex-contracts.tar.gz\`](${DOWNLOAD_URL}/ethrex-contracts.tar.gz) |
+          | Checksums | Any | [\`SHA256SUMS\`](${DOWNLOAD_URL}/SHA256SUMS) |
+          | L1 Docker image | Linux amd64, arm64 | \`${IMAGE}\` |
+          | L2 Docker image | Linux amd64, arm64 | \`${IMAGE}-l2\` |
+
+          The stateless-validator zkVM guest artifacts are attached as \`stateless-validator-ethrex-*.elf\` and \`.vk\`${GUEST_SIGNATURES}.
+
+          <details><summary>Verify downloads (${VERIFY_METHODS})</summary>
+
+          Download \`SHA256SUMS\` into the directory that holds the release files, then run:
+
+          \`\`\`bash
+          sha256sum -c SHA256SUMS
+          \`\`\`
+
+          Add \`--ignore-missing\` if you downloaded only some of the files. On macOS, use \`shasum -a 256\` instead of \`sha256sum\`.
+
+          EOF
+
+          if [ "$HAS_MINISIGN_SECRET_KEY" = "true" ]; then
+            cat >> release-notes.md <<EOF
+          The stateless-validator artifacts are also signed. Verify each one with the attached \`minisign.pub\`, which must match [the key committed in the repository](${REPO_URL}/blob/${TAG}/.github/minisign.pub):
+
+          \`\`\`bash
+          minisign -V -m <file> -p minisign.pub -x <file>.minisig
+          \`\`\`
+
+          EOF
+          fi
+
+          printf '</details>\n\n## Full Changelog\n' >> release-notes.md
+          if [ -n "$CHANGELOG" ]; then
+            cat >> release-notes.md <<EOF
+
+          <details><summary>Categorized changes${LAST_TAG:+ since ${LAST_TAG}}</summary>
+
+          ${CHANGELOG}
+
+          </details>
+          EOF
+          fi
+
+          # Without an earlier stable tag there is nothing to compare with, so
+          # link the commits that lead to this tag.
+          COMMITS_URL="${REPO_URL}/commits/${TAG}"
+          if [ -n "$LAST_TAG" ]; then
+            COMMITS_URL="${REPO_URL}/compare/${LAST_TAG}...${TAG}"
+          fi
+          printf '\n**Full Changelog**: %s\n' "$COMMITS_URL" >> release-notes.md
 
       - name: Finalize Release
         uses: softprops/action-gh-release@v3.0.3
@@ -785,7 +942,4 @@ jobs:
           prerelease: true
           tag_name: ${{ github.ref_name }}
           name: "ethrex: ${{ github.ref_name }}"
-          body: >
-            Installation and running instructions can be found in [our docs](https://docs.ethrex.xyz/)
-
-            ${{ steps.changelog.outputs.changes }}
+          body_path: release-notes.md
