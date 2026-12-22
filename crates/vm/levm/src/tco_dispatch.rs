@@ -1994,14 +1994,17 @@ extern "rust-preserve-none" fn op_blobbasefee(
     stack_end: *mut U256,
     table: *const TcoHandler,
 ) -> TcoExit {
-    // The canonical handler fails the transaction for a fee that does not fit in 256 bits.
-    let in_range =
-        unsafe { *addr_of!((*vm).env.base_blob_fee_per_gas) } != BLOB_BASE_FEE_OUT_OF_RANGE;
-    if sp_bytes > -STACK_BYTES && in_range {
+    if sp_bytes > -STACK_BYTES {
         let new_sp = sp_bytes - WORD_BYTES;
         unsafe {
+            let fee = *addr_of!((*vm).env.base_blob_fee_per_gas);
+            // The canonical handler fails the transaction for a fee that does not fit in 256
+            // bits.
+            if fee == BLOB_BASE_FEE_OUT_OF_RANGE {
+                bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
+            }
             (*slot_ptr(stack_end, new_sp).cast::<core::mem::MaybeUninit<AlignedWord>>())
-                .write(AlignedWord(*addr_of!((*vm).env.base_blob_fee_per_gas)));
+                .write(AlignedWord(fee));
             dispatch_next!(vm, code_ptr, ip, gas_rem - 2, new_sp, stack_end, table)
         }
     } else {
