@@ -28,7 +28,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs::File,
     io::Write as _,
     os::unix::process::ExitStatusExt as _,
@@ -45,14 +45,16 @@ use ethrex::{
 };
 use ethrex_blockchain::{
     Blockchain, BlockchainOptions,
-    fork_choice::apply_fork_choice_with_deep_reorg,
+    error::{ForkChoiceElement, InvalidForkChoice},
+    fork_choice::{apply_fork_choice_with_deep_reorg, with_after_reorg_replay_hook},
     payload::{BuildPayloadArgs, create_payload},
 };
 use ethrex_common::{
     Address, H160, H256, U256,
     types::{
         Block, BlockHeader, BlockNumber, DEFAULT_BUILDER_GAS_CEIL, EIP1559Transaction,
-        ELASTICITY_MULTIPLIER, Genesis, GenesisAccount, Transaction, TxKind, Withdrawal,
+        ELASTICITY_MULTIPLIER, Genesis, GenesisAccount, Receipt, Transaction, TxKind, TxType,
+        Withdrawal,
     },
 };
 use ethrex_crypto::{NativeCrypto, keccak::keccak_hash};
@@ -63,7 +65,7 @@ use ethrex_storage::{
         StorageBackend as _,
         tables::{
             ACCOUNT_FLATKEYVALUE, ACCOUNT_TRIE_NODES, BODIES, CANONICAL_BLOCK_HASHES, CHAIN_DATA,
-            HEADERS, MISC_VALUES, RECEIPTS_V2, STATE_HISTORY, STORAGE_FLATKEYVALUE,
+            HEADERS, MISC_VALUES, RECEIPTS_V2, STATE_HISTORY, STORAGE_FLATKEYVALUE, TABLES,
             TRANSACTION_LOCATIONS,
         },
     },
@@ -734,6 +736,10 @@ async fn run_step(store: &Store, blockchain: &Arc<Blockchain>, chains: &Chains, 
             apply_fork_choice_with_deep_reorg(blockchain, hash, H256::zero(), H256::zero())
                 .await
                 .unwrap_or_else(|e| panic!("deep reorg to side-chain block {to}: {e:?}"));
+            assert!(
+                !store.holds_displaced_layers(),
+                "the layers of the chain left behind outlived the reorg"
+            );
         }
     }
 }
@@ -933,6 +939,19 @@ impl Snapshot {
         hex::encode(self.get(MISC_VALUES, b"last_written").unwrap_or_default())
     }
 
+    /// Every row on disk, by table and key.
+    fn rows(&self) -> BTreeMap<(&'static str, Vec<u8>), Vec<u8>> {
+        let read = self.0.begin_read().unwrap();
+        let mut rows = BTreeMap::new();
+        for table in TABLES {
+            for row in read.prefix_iterator(table, &[]).unwrap() {
+                let (key, value) = row.unwrap();
+                rows.insert((table, key.to_vec()), value.to_vec());
+            }
+        }
+        rows
+    }
+
     fn is_empty(&self, table: &'static str) -> bool {
         self.0
             .begin_read()
@@ -1111,14 +1130,13 @@ fn integrity_report(store: &Store) -> Option<String> {
 
 /// Boots on `dir` and asserts (a) the integrity check right after the open and that
 /// startup recovery succeeds, reporting both when either fails.
-async fn reopen(case: &Case, dir: &Path, when: &str) -> (Store, Arc<Blockchain>) {
+async fn reopen(name: &str, dir: &Path, when: &str) -> (Store, Arc<Blockchain>) {
     let mut problems = None;
     let booted = try_boot_with(dir, |store| problems = integrity_report(store)).await;
     match (booted, problems) {
         (Ok(node), None) => node,
         (booted, problems) => panic!(
-            "{}: reopening {when}:\n- startup: {}\n- integrity check: {}",
-            case.name,
+            "{name}: reopening {when}:\n- startup: {}\n- integrity check: {}",
             booted.as_ref().map_or_else(|e| e.as_str(), |_| "recovered"),
             problems.as_deref().unwrap_or("consistent"),
         ),
@@ -1127,7 +1145,7 @@ async fn reopen(case: &Case, dir: &Path, when: &str) -> (Store, Arc<Blockchain>)
 
 /// Rebuilds the state root at `root` from the account and storage leaves the store
 /// serves for it, checking every storage root on the way.
-fn assert_state_rebuilds_to(case: &Case, store: &Store, root: H256) {
+fn assert_state_rebuilds_to(name: &str, store: &Store, root: H256) {
     let accounts: Vec<_> = store.iter_accounts(root).unwrap().collect();
     for (hashed, account) in &accounts {
         if account.storage_root == EMPTY_TRIE_HASH {
@@ -1141,8 +1159,7 @@ fn assert_state_rebuilds_to(case: &Case, store: &Store, root: H256) {
         let rebuilt = Trie::compute_hash_from_unsorted_iter(slots, &NativeCrypto);
         assert_eq!(
             rebuilt, account.storage_root,
-            "{}: storage of account {hashed:?} rebuilds to another root",
-            case.name
+            "{name}: storage of account {hashed:?} rebuilds to another root"
         );
     }
     let rebuilt = Trie::compute_hash_from_unsorted_iter(
@@ -1153,15 +1170,14 @@ fn assert_state_rebuilds_to(case: &Case, store: &Store, root: H256) {
     );
     assert_eq!(
         rebuilt, root,
-        "{}: the state the store serves at the head rebuilds to another root",
-        case.name
+        "{name}: the state the store serves at the head rebuilds to another root"
     );
 }
 
 /// Asserts the store's head is `number` on `branch`, with its state, receipts and
 /// transaction lookups, and safe and finalized as given.
 async fn assert_head(
-    case: &Case,
+    name: &str,
     store: &Store,
     chains: &Chains,
     branch: Branch,
@@ -1173,8 +1189,7 @@ async fn assert_head(
     assert_eq!(
         (head, store.get_canonical_block_hash(head).await.unwrap()),
         (number, Some(expected.hash())),
-        "{}: recovered to the wrong head (expected {branch:?} block {number})",
-        case.name
+        "{name}: recovered to the wrong head (expected {branch:?} block {number})"
     );
     assert_eq!(
         (
@@ -1182,19 +1197,17 @@ async fn assert_head(
             store.get_finalized_block_number().await.unwrap()
         ),
         safe_finalized,
-        "{}: safe and finalized",
-        case.name
+        "{name}: safe and finalized"
     );
     // The block's own state root is the root a run without a crash reaches.
-    assert_state_rebuilds_to(case, store, expected.header.state_root);
+    assert_state_rebuilds_to(name, store, expected.header.state_root);
     for n in 1..=number {
         let block = chains.block(branch, n);
         let receipts = store.get_receipts_for_block(&block.hash()).await.unwrap();
         assert_eq!(
             receipts.len(),
             block.body.transactions.len(),
-            "{}: receipts of block {n}",
-            case.name
+            "{name}: receipts of block {n}"
         );
         for (index, tx) in block.body.transactions.iter().enumerate() {
             assert_eq!(
@@ -1203,8 +1216,7 @@ async fn assert_head(
                     .await
                     .unwrap(),
                 Some((n, block.hash(), index as u64)),
-                "{}: lookup of transaction {index} of block {n}",
-                case.name
+                "{name}: lookup of transaction {index} of block {n}"
             );
         }
     }
@@ -1258,8 +1270,8 @@ async fn run_case(case: &Case) {
     }
 
     // (a) and (b): reopen as the node does, check the disk, recover.
-    let (store, blockchain) = reopen(case, &dir, "after the crash").await;
-    assert_head(case, &store, &chains, branch, head, safe_finalized).await;
+    let (store, blockchain) = reopen(case.name, &dir, "after the crash").await;
+    assert_head(case.name, &store, &chains, branch, head, safe_finalized).await;
 
     // (c): import the next blocks.
     let next = head + NEXT_BLOCKS;
@@ -1272,14 +1284,14 @@ async fn run_case(case: &Case) {
     )
     .await;
     let safe_finalized = safe_finalized_at(finalize, next, safe_finalized);
-    assert_head(case, &store, &chains, branch, next, safe_finalized).await;
+    assert_head(case.name, &store, &chains, branch, next, safe_finalized).await;
 
     // And once more after a clean shutdown.
     store.shutdown().await.unwrap();
     drop(blockchain);
     drop(store);
-    let (store, _blockchain) = reopen(case, &dir, "after a clean shutdown").await;
-    assert_head(case, &store, &chains, branch, next, safe_finalized).await;
+    let (store, _blockchain) = reopen(case.name, &dir, "after a clean shutdown").await;
+    assert_head(case.name, &store, &chains, branch, next, safe_finalized).await;
 }
 
 /// Runs the rows whose name starts with `prefix`: the known bugs when `known_bugs`, the
@@ -1330,4 +1342,163 @@ async fn crash_matrix_full_sync() {
 #[ignore = "known recovery bugs, see the rows' known_bug"]
 async fn crash_matrix_known_bugs() {
     run_rows("", true).await;
+}
+
+// ---------------------------------------------------------------------------
+// A deep reorg rejected once its replay is done.
+// ---------------------------------------------------------------------------
+
+/// A deep reorg that the forkchoice update rejects only after replaying it, here because
+/// the finalized block it names was stored meanwhile on a third branch, publishes nothing:
+/// the head stays `A`'s in memory and on disk, the overlay the replay ran on is dropped,
+/// and the disk holds the rows it held before, among them the markers of `B`'s blocks as not
+/// executed and the receipts that some of them had. The running node goes on from `A`'s head,
+/// whose state only the layers the overlay replaced hold, and so does a node booted on the
+/// database.
+#[tokio::test(flavor = "multi_thread")]
+async fn deep_reorg_rejected_after_its_replay_keeps_the_durable_head() {
+    const NAME: &str = "reorg/rejected-after-replay";
+    let chains = Chains::load(fixture_dir());
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("datadir");
+    let (store, blockchain) = boot(&dir).await;
+    run_steps(&store, &blockchain, &chains, REORG_SHORT.setup).await;
+    for n in PIVOT + 1..=15 {
+        // As a payload answered ACCEPTED leaves it.
+        store
+            .stash_accepted_block(chains.block(B, n).clone())
+            .await
+            .unwrap();
+    }
+    // Receipts of one of the two transactions of a block, and not the ones it executes to.
+    for (n, index) in [(9, 0), (10, 1)] {
+        let receipt = Receipt::new(TxType::Legacy, false, n, Vec::new());
+        store
+            .add_receipt(chains.block(B, n).hash(), index, receipt)
+            .await
+            .unwrap();
+    }
+    let old_head = chains.block(A, 140).hash();
+    assert_eq!(
+        store.durable_canonical_head_hash().await.unwrap(),
+        Some(old_head)
+    );
+    store.wait_for_persistence_idle().await.unwrap();
+    let rows_before = Snapshot::open(&dir).rows();
+
+    // `B`'s block 10 on a third branch, stored only once the replay onto `B` is done.
+    let third_branch = BlockHeader {
+        // Not the cached hash of `B`'s block.
+        hash: Default::default(),
+        extra_data: Bytes::from_static(b"third branch"),
+        ..chains.block(B, 10).header.clone()
+    };
+    let third_hash = third_branch.hash();
+    assert!(
+        store
+            .get_block_header_by_hash(third_hash)
+            .unwrap()
+            .is_none()
+    );
+    let overlay_after_replay = Arc::new(std::sync::Mutex::new(None));
+    let seen = overlay_after_replay.clone();
+    let result = with_after_reorg_replay_hook(
+        move |store: &Store| {
+            *seen.lock().unwrap() = Some(store.reorg_overlay_size_hint().unwrap());
+            store
+                .add_block_headers_sync(vec![third_branch.clone()])
+                .unwrap();
+        },
+        apply_fork_choice_with_deep_reorg(
+            &blockchain,
+            chains.block(B, 15).hash(),
+            H256::zero(),
+            third_hash,
+        ),
+    )
+    .await;
+    assert!(
+        matches!(
+            result,
+            Err(InvalidForkChoice::Disconnected(
+                ForkChoiceElement::Head,
+                ForkChoiceElement::Finalized
+            ))
+        ),
+        "{NAME}: {result:?}"
+    );
+    let (entries, _) = overlay_after_replay
+        .lock()
+        .unwrap()
+        .expect("the update replayed the reorg");
+    assert!(entries > 0, "{NAME}: the replay ran without an overlay");
+    assert_eq!(
+        store.reorg_overlay_size_hint().unwrap(),
+        (0, 0),
+        "{NAME}: the overlay outlived the rejection"
+    );
+    assert!(!blockchain.is_reorg_in_progress());
+
+    // Nothing published: `A` stays canonical, in memory and on disk.
+    store.wait_for_persistence_idle().await.unwrap();
+    assert_eq!(store.get_latest_block_number().unwrap(), 140);
+    for n in [PIVOT + 1, 10, 15, 140] {
+        assert_eq!(
+            store.get_canonical_block_hash(n).await.unwrap(),
+            Some(chains.block(A, n).hash()),
+            "{NAME}: canonical block {n}"
+        );
+    }
+    assert_eq!(
+        store.durable_canonical_head_hash().await.unwrap(),
+        Some(old_head)
+    );
+    assert_eq!(
+        (
+            store.get_safe_block_number().await.unwrap(),
+            store.get_finalized_block_number().await.unwrap()
+        ),
+        (None, None),
+        "{NAME}: safe and finalized"
+    );
+    assert_eq!(integrity_report(&store), None, "{NAME}: integrity check");
+
+    // Nothing of the replay is left on disk: only the header the hook stored is new.
+    let rows_after = Snapshot::open(&dir).rows();
+    let changed: Vec<String> = rows_before
+        .keys()
+        .chain(rows_after.keys())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .filter(|row| rows_before.get(*row) != rows_after.get(*row))
+        .filter(|(_, key)| *key != third_hash.encode_to_vec())
+        .map(|(table, key)| format!("{table}/{}", hex::encode(key)))
+        .collect();
+    assert!(
+        changed.is_empty(),
+        "{NAME}: the rejected reorg changed {} rows on disk: {:#?}",
+        changed.len(),
+        &changed[..changed.len().min(16)]
+    );
+    for n in PIVOT + 1..=15 {
+        assert!(
+            store.is_block_stashed_accepted(chains.block(B, n).hash()),
+            "{NAME}: block {n} of the rejected branch counts as executed"
+        );
+    }
+
+    // The running node goes on from `A`'s head.
+    assert_head(NAME, &store, &chains, A, 140, (None, None)).await;
+    run_step(&store, &blockchain, &chains, live(A, 141, 141, false)).await;
+    assert_head(NAME, &store, &chains, A, 141, (None, None)).await;
+
+    // The node boots on the database at `A`'s head, and `A` goes on.
+    store.shutdown().await.unwrap();
+    drop(blockchain);
+    drop(store);
+    let (store, blockchain) = reopen(NAME, &dir, "after the rejected reorg").await;
+    assert_head(NAME, &store, &chains, A, 141, (None, None)).await;
+    let next = 141 + NEXT_BLOCKS;
+    run_step(&store, &blockchain, &chains, live(A, 142, next, false)).await;
+    assert_head(NAME, &store, &chains, A, next, (None, None)).await;
 }

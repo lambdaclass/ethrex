@@ -5001,6 +5001,118 @@ async fn speculative_descendant_preserved_during_competing_fork_and_reorg_ceilin
     let _ = b3b_hash;
 }
 
+/// A forkchoice update with a zero safe hash and an unknown finalized block is rejected with
+/// the EthrexDB head still on the canonical chain, whether the head it names was executed
+/// before or is executed by the update. The same update without that block then applies.
+#[tokio::test]
+async fn fcu_with_unknown_finalized_block_leaves_the_ethrexdb_head_in_place() {
+    for executed_before in [true, false] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let genesis = load_l1_genesis_full();
+        let mut store = open_hybrid_store(dir.path());
+        store
+            .add_initial_state(genesis.clone())
+            .await
+            .expect("init genesis");
+        let chain = Blockchain::default_with_store(store.clone());
+        let genesis_header = store.get_block_header(0).unwrap().expect("genesis header");
+
+        // Canonical 1 -> 2a, and 2b, a sibling of 2a built on a store of its own.
+        let b1 = build_valid_block(
+            &chain,
+            &store,
+            &genesis_header,
+            vec![],
+            Address::from_low_u64_be(0xA001),
+        );
+        let b2b = {
+            let mut other_store = Store::new("", EngineType::InMemory).unwrap();
+            other_store.add_initial_state(genesis).await.unwrap();
+            let other_chain = Blockchain::default_with_store(other_store.clone());
+            other_chain.add_block_pipeline(b1.clone(), None).unwrap();
+            build_valid_block(
+                &other_chain,
+                &other_store,
+                &b1.header,
+                vec![],
+                Address::from_low_u64_be(0xB001),
+            )
+        };
+        chain.add_block_pipeline(b1.clone(), None).expect("add 1");
+        store
+            .forkchoice_update(vec![(1, b1.hash())], 1, b1.hash(), None, None)
+            .await
+            .expect("forkchoice to 1");
+        let b2a = build_valid_block(
+            &chain,
+            &store,
+            &b1.header,
+            vec![],
+            Address::from_low_u64_be(0xA001),
+        );
+        chain.add_block_pipeline(b2a.clone(), None).expect("add 2a");
+        store
+            .forkchoice_update(vec![(2, b2a.hash())], 2, b2a.hash(), None, None)
+            .await
+            .expect("forkchoice to 2a");
+        if executed_before {
+            chain
+                .add_block_pipeline(b2b.clone(), None)
+                .expect("execute 2b");
+        } else {
+            store.add_block(b2b.clone()).await.expect("store 2b");
+        }
+        let ethrexdb_head = store.inline_merkle_v2_head_block();
+        assert_eq!(
+            ethrexdb_head.map(|(_, hash, _)| hash),
+            Some(b2a.hash()),
+            "executed before: {executed_before}"
+        );
+
+        let err = ethrex_blockchain::fork_choice::apply_fork_choice_with_deep_reorg(
+            &chain,
+            b2b.hash(),
+            H256::zero(),
+            H256::repeat_byte(0x5a),
+        )
+        .await
+        .expect_err("an unknown finalized block is rejected");
+        assert!(
+            matches!(
+                err,
+                ethrex_blockchain::error::InvalidForkChoice::ElementNotFound(
+                    ethrex_blockchain::error::ForkChoiceElement::Finalized
+                )
+            ),
+            "executed before: {executed_before}, got {err:?}"
+        );
+        assert_eq!(
+            store.inline_merkle_v2_head_block(),
+            ethrexdb_head,
+            "executed before: {executed_before}"
+        );
+        assert_eq!(
+            store.get_canonical_block_hash_sync(2).unwrap(),
+            Some(b2a.hash())
+        );
+        assert!(store.has_block_state(&b2a.header).unwrap());
+
+        ethrex_blockchain::fork_choice::apply_fork_choice_with_deep_reorg(
+            &chain,
+            b2b.hash(),
+            H256::zero(),
+            H256::zero(),
+        )
+        .await
+        .expect("the update applies without the finalized block");
+        assert_eq!(
+            store.inline_merkle_v2_head_block().map(|(_, hash, _)| hash),
+            Some(b2b.hash()),
+            "executed before: {executed_before}"
+        );
+    }
+}
+
 /// Real child-process OS `SIGKILL` + `SIGTERM` crash-recovery integration test on EthrexDB Format v6.
 ///
 /// Exercises two real OS process lifecycles against a persistent hybrid datadir:

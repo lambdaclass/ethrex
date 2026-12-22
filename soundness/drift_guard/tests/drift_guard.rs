@@ -2158,7 +2158,7 @@ fn protocol_ordering_anchors_new_payload_persistence_and_reorg() {
             },
             TopLevelExpectation::Unconditional("blockchain.clear_flat_state_cache();"),
             TopLevelExpectation::Unconditional(
-                "let mut abort_guard = AbortReorgGuard::new(store, blockchain);",
+                "let mut abort_guard = AbortReorgGuard::new(store, blockchain, replayed.clone(), undo_error);",
             ),
             TopLevelExpectation::DirectTryCall("std::thread::scope("),
             TopLevelExpectation::Unconditional("abort_guard.disarm();"),

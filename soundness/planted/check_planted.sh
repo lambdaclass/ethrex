@@ -3,8 +3,8 @@ set -euo pipefail
 
 # Planted-bug mutation gate ("tests that test the tests").
 #
-# Runs 5 passing controls in an isolated temporary workspace first (verifying exact
-# executed test names, counts, and anchored TLC state counts!), then injects 22
+# Runs 6 passing controls in an isolated temporary workspace first (verifying exact
+# executed test names, counts, and anchored TLC state counts!), then injects 23
 # controlled regressions inside fresh isolated temporary copies (NEVER modifying
 # the real working tree, symlinking `.git`, or touching an inherited caller
 # `CARGO_TARGET_DIR` root) and asserts that every mutant is KILLED by the exact
@@ -18,8 +18,10 @@ set -euo pipefail
 #                `356156654 states generated, 52214775 distinct states found, 0 states left on queue.`)
 #     Control 5: ethrex-common EIP-6110 deposit offset/size word test (exact 1 named
 #                test passed, root workspace)
+#     Control 6: ethrex-blockchain branch-replay finalized-block test (exact 1 named test
+#                passed, root workspace)
 #
-#   Mutants (22 total: 19 Rust + 3 TLC):
+#   Mutants (23 total: 20 Rust + 3 TLC):
 #     Mutant 1a (drift_guard ordering): Swap `set_latest_valid_ancestor` /
 #         `add_bad_block` inside `classify_execution`'s `InvalidBlock` arm.
 #     Mutant 1b (drift_guard control-flow): Wrap `pending_trie_roots.clear` inside
@@ -79,6 +81,10 @@ set -euo pipefail
 #     Mutant 5  (EIP-6110 deposit ABI word bounds): Compare only the low 4 bytes of
 #         each deposit offset/size word in `crates/common/types/requests.rs` ->
 #         a set bit in the high 28 bytes is accepted (`field 0: offset word with bit 0 flipped`).
+#     Mutant 6  (replayed-chain finality): Place a finalized or safe block read after a
+#         reorg's replay on the replayed chain by its height alone in
+#         `crates/blockchain/fork_choice.rs::check_finality_on_replayed_chain` -> a header
+#         stored meanwhile on another branch is published as finalized (`got: Ok(`).
 
 PLANTED_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 SOUNDNESS_DIR="$(cd "$PLANTED_DIR/.." && pwd -P)"
@@ -384,6 +390,22 @@ assert_cargo_passes \
     cargo test --locked --manifest-path "$CTRL5/Cargo.toml" \
         -p ethrex-common --lib \
         -- --exact types::requests::tests::deposit_event_with_any_bit_flipped_in_an_offset_or_size_word_is_rejected
+
+# ---------------------------------------------------------------------------
+# Control 6: branch-replay finalized-block test (root workspace). fork_choice.rs is
+# copied, not linked, so its fresh mtime forces a rebuild: a persistent target dir must
+# never hand this control the Mutant 6 build of ethrex-blockchain.
+# ---------------------------------------------------------------------------
+CTRL6="$TMP_ROOT/control6"
+setup_isolated_repo "$CTRL6"
+materialize_crate_file "$CTRL6" "blockchain/fork_choice.rs"
+
+assert_cargo_passes \
+    "Control 6 (ethrex-blockchain branch-replay finalized-block test)" 1 \
+    "fork_choice::fork_choice_soundness_tests::branch_replay_rejects_a_finalized_block_stored_on_another_branch_during_the_replay" \
+    cargo test --locked --manifest-path "$CTRL6/Cargo.toml" \
+        -p ethrex-blockchain --lib \
+        -- --exact fork_choice::fork_choice_soundness_tests::branch_replay_rejects_a_finalized_block_stored_on_another_branch_during_the_replay
 
 # ---------------------------------------------------------------------------
 # Mutant 1a: Protocol-ordering regression in classify_execution InvalidBlock arm
@@ -1156,8 +1178,38 @@ assert_cargo_killed \
         -p ethrex-common --lib \
         -- --exact types::requests::tests::deposit_event_with_any_bit_flipped_in_an_offset_or_size_word_is_rejected
 
+# ---------------------------------------------------------------------------
+# Mutant 6: finality read after a reorg's replay placed on the chain by height alone
+# ---------------------------------------------------------------------------
+M6="$TMP_ROOT/m6"
+setup_isolated_repo "$M6"
+materialize_crate_file "$M6" "blockchain/fork_choice.rs"
+
+python3 - "$M6/crates/blockchain/fork_choice.rs" <<'PY'
+import sys
+p = sys.argv[1]
+src = open(p).read()
+old = """        let on_chain = if header.number <= pivot_number {
+            is_canonical(store, header.number, hash)?
+        } else {
+            block == head || branch.contains(&block)
+        };"""
+new = """        let on_chain = header.number <= head.0;"""
+assert src.count(old) == 1, f"expected unique replayed-chain membership check in fork_choice.rs, found {src.count(old)}"
+open(p, "w").write(src.replace(old, new, 1))
+PY
+
+assert_cargo_killed \
+    "Mutant 6 (finality read after a reorg's replay placed on the chain by height alone)" \
+    "fork_choice::fork_choice_soundness_tests::branch_replay_rejects_a_finalized_block_stored_on_another_branch_during_the_replay" \
+    "got: Ok(" \
+    "fork_choice_soundness_tests.rs" \
+    cargo test --locked --manifest-path "$M6/Cargo.toml" \
+        -p ethrex-blockchain --lib \
+        -- --exact fork_choice::fork_choice_soundness_tests::branch_replay_rejects_a_finalized_block_stored_on_another_branch_during_the_replay
+
 if [[ "$TLC_MUTANTS_RUN" == "1" ]]; then
-    echo "=== ALL 22 PLANTED MUTANTS KILLED (incl. closure control-flow, precedence, epoch-only + saturation-only fills, split overlays, recovery head + watermark rewrite, real upstream bugs P0.C6/P0.C7/P0.C8/P0.C9/P0.C10, EIP-6110 deposit word bounds, TLC safety & isolated fairness)! Working tree untouched. ==="
+    echo "=== ALL 23 PLANTED MUTANTS KILLED (incl. closure control-flow, precedence, epoch-only + saturation-only fills, split overlays, recovery head + watermark rewrite, real upstream bugs P0.C6/P0.C7/P0.C8/P0.C9/P0.C10, EIP-6110 deposit word bounds, replayed-chain finality, TLC safety & isolated fairness)! Working tree untouched. ==="
 else
-    echo "=== 19/19 RUST PLANTED MUTANTS KILLED (3 TLC mutants skipped; set REQUIRE_TLC=1 to require TLC). Working tree untouched. ==="
+    echo "=== 20/20 RUST PLANTED MUTANTS KILLED (3 TLC mutants skipped; set REQUIRE_TLC=1 to require TLC). Working tree untouched. ==="
 fi

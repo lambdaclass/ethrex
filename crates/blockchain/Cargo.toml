@@ -37,6 +37,8 @@ tokio-util.workspace = true
 rustix = { version = "1.1", features = ["fs"] }
 
 [dev-dependencies]
+# `testing` lets the fork choice tests build a store on a backend whose writes fail.
+ethrex-storage = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["full"] }
 # `testing` opens EthrexDB stores with limits small enough for a test to reach.
 ethrex-storage = { workspace = true, features = ["testing"] }
