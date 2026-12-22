@@ -1,3 +1,4 @@
+use arc_swap::{ArcSwap, Guard};
 use bytes::{BufMut, Bytes};
 use ethrex_common::types::ForkId;
 use ethrex_common::{H256, H264, H512};
@@ -15,26 +16,242 @@ use std::{
     fmt::Display,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     str::FromStr,
-    sync::{Arc, OnceLock, RwLock},
+    sync::{Arc, OnceLock},
 };
 use thiserror::Error;
 
 use crate::utils::node_id;
 
-/// Holds the live, mutable copy of the local node identity.
-///
-/// Updated in-place whenever the IP predictor learns the public external IP
-/// (via discv4/discv5 PONG voting). All reads must clone the needed values
-/// out and drop the guard before any `.await`.
+/// One version of the local node identity: the endpoint discovery believes it
+/// is reachable at, and the ENR it serves.
 #[derive(Debug, Clone)]
 pub struct LocalNode {
     pub node: Node,
     pub record: NodeRecord,
 }
 
-/// Shared, live local-node identity. Guards are `!Send`, so callers must
-/// clone out values and drop the guard before crossing any `.await` point.
-pub type SharedLocalNode = Arc<RwLock<LocalNode>>;
+/// The live local node identity, and the only copy of it.
+///
+/// Discovery serves the record from here on every PING, PONG, NODES, ENR
+/// response and handshake, and its consumers (RPC, shutdown, a consensus
+/// client that announces its own entries) read and edit the same slot. There
+/// are no locks: [`Self::load`] takes a snapshot, and every write swaps a whole
+/// new [`LocalNode`] in by compare-and-swap, retrying on top of whatever another
+/// writer got in first. Two edits racing each other, such as a consumer's and
+/// discovery's IP voting, therefore both land, instead of the later one
+/// overwriting the earlier.
+///
+/// [`Self::freeze`] ends the writes, so that shutdown can store the record
+/// knowing that no newer one follows.
+#[derive(Debug, Clone)]
+pub struct SharedLocalNode(Arc<ArcSwap<Slot>>);
+
+/// What a [`SharedLocalNode`] holds. `frozen` is swapped together with the
+/// identity rather than kept beside it: a write that began before the freeze
+/// then fails its compare-and-swap, instead of landing after it.
+#[derive(Debug)]
+struct Slot {
+    identity: Arc<LocalNode>,
+    frozen: bool,
+}
+
+/// What [`SharedLocalNode::update`] did, with the identity the slot held right
+/// afterwards.
+#[derive(Debug)]
+pub(crate) enum Updated {
+    /// This call swapped the identity in.
+    Swapped(Arc<LocalNode>),
+    /// The update changed nothing, or the slot is frozen.
+    Unchanged(Arc<LocalNode>),
+}
+
+impl SharedLocalNode {
+    pub fn new(local_node: LocalNode) -> Self {
+        Self(Arc::new(ArcSwap::from_pointee(Slot {
+            identity: Arc::new(local_node),
+            frozen: false,
+        })))
+    }
+
+    /// The current identity. A snapshot: later edits never show up in it.
+    pub fn load(&self) -> Arc<LocalNode> {
+        Arc::clone(&self.0.load().identity)
+    }
+
+    /// Ends every write to the slot, for good: once this returns, the identity
+    /// it holds is the last one it will ever hold.
+    ///
+    /// A write in progress either landed before the freeze, and is part of
+    /// that identity, or does not land at all. From then on
+    /// [`Self::edit_record`] and discovery's own updates change nothing.
+    pub fn freeze(&self) {
+        self.0.rcu(|slot| Slot {
+            identity: Arc::clone(&slot.identity),
+            frozen: true,
+        });
+    }
+
+    /// Edit the served record's entries, the ones [`LocalRecordEdit`] reaches.
+    ///
+    /// Goes through [`NodeRecord::edit`], so the record is re-signed with
+    /// `seq` bumped once, and discovery advertises the new `seq` on its next
+    /// PING or PONG. `signer` must be the key the record is signed with;
+    /// any other key is refused and the slot is left untouched. An edit that
+    /// [`NodeRecord::edit`] refuses also leaves the slot untouched: one that
+    /// takes the record over the EIP-778 size limit, repeats a key, or would
+    /// bump `seq` past `u64::MAX`.
+    ///
+    /// An edit that leaves the signed entries as they were is no change: the
+    /// record is not re-signed, `seq` stays, and the slot is left untouched.
+    /// That covers an edit whose only setter calls were refused, and one that
+    /// sets an entry to the value it already has. A refused setter is reported
+    /// by its return value only, not as an error here.
+    ///
+    /// Once the slot is frozen (see [`Self::freeze`]), every call is no change
+    /// either, whatever its `signer`, and `edit` does not run.
+    ///
+    /// `edit` runs again on the newer record whenever another writer swaps
+    /// one in first, so it must give the same result every time it runs, and
+    /// it must be free of side effects: anything it does besides editing the
+    /// entries happens once per run. It must never write to this slot, through
+    /// this handle or a clone of it. Such a write lands between this call's
+    /// read and its swap, so the swap fails, `edit` runs again and writes
+    /// again, and the call never returns.
+    ///
+    /// Returns the identity the slot holds afterwards: the edited one, or the
+    /// current one when the edit changed nothing.
+    pub fn edit_record<F>(
+        &self,
+        signer: &SecretKey,
+        mut edit: F,
+    ) -> Result<Arc<LocalNode>, NodeError>
+    where
+        F: FnMut(&mut LocalRecordEdit<'_>),
+    {
+        let signer_key = record_key(signer);
+        let updated = self.update(|current| {
+            // Checked before the edit runs, so a foreign signer is refused
+            // even by an edit that turns out to change nothing.
+            if current.record.pairs().secp256k1 != Some(signer_key) {
+                return Err(NodeError::SignatureError(
+                    "signer does not own the local record".into(),
+                ));
+            }
+            let mut entries = current.record.pairs().clone();
+            edit(&mut LocalRecordEdit::new(&mut entries));
+            // Compared as signed: setting an entry to the value it already has
+            // moves it within `extra_fields`, yet signs the same record.
+            if entries.encode_pairs() == current.record.pairs().encode_pairs() {
+                return Ok(None);
+            }
+            let mut next = current.clone();
+            next.record.edit(signer, |pairs| *pairs = entries)?;
+            Ok(Some(next))
+        })?;
+        match updated {
+            Updated::Swapped(identity) | Updated::Unchanged(identity) => Ok(identity),
+        }
+    }
+
+    /// Swap in what `update` makes of the current identity, retrying on top of
+    /// a newer one when another writer swaps in between the read and the swap.
+    /// `update` returns `None` to leave the identity as it is, without a swap,
+    /// and does not run on a frozen slot.
+    ///
+    /// `update` runs once per attempt, so it must be free of side effects that
+    /// are wrong to repeat: whatever it does besides computing its result, such
+    /// as logging or setting a captured variable, happens again on every retry,
+    /// and captured state has to be reset at the start of each run. A run may
+    /// also be discarded without a retry, when the slot is frozen before its
+    /// swap, so only [`Updated::Swapped`] says that its result landed. It must
+    /// never write to this slot, through this handle or a clone of it. Such a
+    /// write lands between the read and the swap, so the swap fails, `update`
+    /// runs again and writes again, and the loop never ends.
+    pub(crate) fn update<F>(&self, mut update: F) -> Result<Updated, NodeError>
+    where
+        F: FnMut(&LocalNode) -> Result<Option<LocalNode>, NodeError>,
+    {
+        let mut current = self.0.load_full();
+        loop {
+            if current.frozen {
+                return Ok(Updated::Unchanged(Arc::clone(&current.identity)));
+            }
+            let Some(next) = update(&current.identity)? else {
+                return Ok(Updated::Unchanged(Arc::clone(&current.identity)));
+            };
+            let next = Arc::new(next);
+            // Holding `current` keeps its allocation alive, so a pointer match
+            // means no other write, and no freeze, landed in between.
+            let previous = self.0.compare_and_swap(
+                &current,
+                Arc::new(Slot {
+                    identity: Arc::clone(&next),
+                    frozen: false,
+                }),
+            );
+            if Arc::ptr_eq(&previous, &current) {
+                return Ok(Updated::Swapped(next));
+            }
+            current = Guard::into_inner(previous);
+        }
+    }
+}
+
+/// The entries of the local record a consumer may change, through
+/// [`SharedLocalNode::edit_record`]: `eth`, `snap`, and any entry outside the
+/// ENR dictionary except `tcp6` and `udp6`, such as a consensus client's
+/// `eth2`, `attnets` or `quic`.
+///
+/// The rest are out of reach. `id` and `secp256k1` are fixed by the node key.
+/// The endpoint entries (`ip`, `ip6`, `tcp`, `udp`, `tcp6`, `udp6`) belong to
+/// discovery: IP voting rewrites them, and [`LocalNode::node`], which discovery
+/// dials and answers from, would not follow a change made here. The extra
+/// setters refuse every dictionary key and the two IPv6 ports, so they cannot
+/// reach these either. Every entry can still be read, through [`Self::pairs`].
+pub struct LocalRecordEdit<'a>(&'a mut NodeRecordPairs);
+
+impl<'a> LocalRecordEdit<'a> {
+    pub(crate) fn new(pairs: &'a mut NodeRecordPairs) -> Self {
+        Self(pairs)
+    }
+
+    /// The EIP-778 IPv6 endpoint ports. [`NodeRecordPairs`] has no typed field
+    /// for them, so they are not dictionary keys there, and a record received
+    /// from a peer keeps them as extra entries. In the local record they are
+    /// endpoint entries all the same, and the extra setters must not reach them.
+    fn is_ipv6_port_key(key: &[u8]) -> bool {
+        matches!(key, b"tcp6" | b"udp6")
+    }
+
+    /// The record's entries as the edit has left them so far.
+    pub fn pairs(&self) -> &NodeRecordPairs {
+        self.0
+    }
+
+    /// Advertise `fork_id` as the `eth` entry, or drop the entry with `None`.
+    pub fn set_eth(&mut self, fork_id: Option<ForkId>) {
+        self.0.eth = fork_id;
+    }
+
+    /// Advertise the served snap versions as the `snap` entry, or drop the
+    /// entry with `None` (ethereum/devp2p#286).
+    pub fn set_snap(&mut self, versions: Option<Vec<u32>>) {
+        self.0.snap = versions;
+    }
+
+    /// [`NodeRecordPairs::set_extra`]: returns `false`, changing nothing, for
+    /// a dictionary key, `tcp6` or `udp6`, or an entry too large for any record.
+    pub fn set_extra(&mut self, key: &[u8], payload: impl AsRef<[u8]>) -> bool {
+        !Self::is_ipv6_port_key(key) && self.0.set_extra(key, payload)
+    }
+
+    /// [`NodeRecordPairs::set_extra_int`]: returns `false`, changing nothing,
+    /// for a dictionary key, `tcp6` or `udp6`, or an entry too large for any
+    /// record.
+    pub fn set_extra_int(&mut self, key: &[u8], value: u64) -> bool {
+        !Self::is_ipv6_port_key(key) && self.0.set_extra_int(key, value)
+    }
+}
 
 /// Holds the local node's network addressing configuration, separating the
 /// socket bind address from the externally-announced address.
@@ -86,6 +303,11 @@ pub enum NodeError {
 }
 
 const MAX_NODE_RECORD_ENCODED_SIZE: usize = 300;
+
+/// The `secp256k1` entry of a record `signer` signs: its compressed public key.
+pub(crate) fn record_key(signer: &SecretKey) -> H264 {
+    H264(PublicKey::from_secret_key(secp256k1::SECP256K1, signer).serialize())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Endpoint {
@@ -365,7 +587,9 @@ pub struct NodeRecordPairs {
     /// Prefer the setters over pushing tuples: hand-rolling the value encoding
     /// is easy to get wrong (see [`Self::set_extra`]). Pushing directly is for
     /// the values they cannot express, such as the RLP list EIP-7636 `client`
-    /// carries, and then keeping the key unique is the caller's job.
+    /// carries, and then keeping the key unique is the caller's job:
+    /// [`NodeRecord::from_pairs`] and [`NodeRecord::edit`] refuse to sign a
+    /// record that repeats one.
     pub extra_fields: Vec<(Bytes, Bytes)>,
     // TODO implement ipv6 specific ports
 }
@@ -483,48 +707,58 @@ impl NodeRecordPairs {
     }
 
     /// Advertise `payload` under `key`, replacing any existing entry. Returns
-    /// whether it was stored, i.e. whether `key` is outside the dictionary.
+    /// whether it was stored: `false`, leaving any existing entry in place, for
+    /// a dictionary key, or for an entry that alone takes more than the 300
+    /// bytes EIP-778 allows a whole record. The payload is only borrowed, and
+    /// an oversized one is refused before it is encoded, so it is never copied.
     ///
-    /// Encodes through [`Bytes`], whose `RLPEncode` delegates to `[u8]` and so
-    /// emits a byte string. This is the step worth not hand-rolling: passing a
-    /// bare `Vec<u8>` hits the blanket `Vec<T>` impl and emits a *list* of
-    /// per-byte scalars, which is a well-formed ENR entry that no other client
-    /// can read, and nothing local ever complains.
-    pub fn set_extra(&mut self, key: &[u8], payload: impl Into<Bytes>) -> bool {
-        let encoded = Bytes::from(payload.into().encode_to_vec());
-        self.set_extra_encoded(key, encoded)
+    /// Encodes the payload as a `[u8]`, whose `RLPEncode` emits a byte string.
+    /// This is the step worth not hand-rolling: encoding a bare `Vec<u8>` hits
+    /// the blanket `Vec<T>` impl and emits a *list* of per-byte scalars, which
+    /// is a well-formed ENR entry that no other client can read, and nothing
+    /// local ever complains.
+    pub fn set_extra(&mut self, key: &[u8], payload: impl AsRef<[u8]>) -> bool {
+        self.set_extra_value(key, payload.as_ref())
     }
 
     /// Advertise an integer under `key`, replacing any existing entry. Returns
-    /// whether it was stored, i.e. whether `key` is outside the dictionary.
+    /// whether it was stored, under the same rules as [`Self::set_extra`].
     ///
     /// Takes a `u64` rather than any [`RLPEncode`] so this cannot become the
     /// footgun [`Self::set_extra`] exists to close: a `Vec<u8>` passed to a
     /// generic bound would encode as an RLP list, under a method named for
     /// integers. Every ENR integer entry fits, being at most a uint64.
     pub fn set_extra_int(&mut self, key: &[u8], value: u64) -> bool {
-        let encoded = Bytes::from(value.encode_to_vec());
-        self.set_extra_encoded(key, encoded)
+        self.set_extra_value(key, &value)
     }
 
-    /// The write both setters end in, once the value is encoded: the dictionary
-    /// guard and the replace-rather-than-append rule live here so neither can
-    /// be reached without them.
+    /// The write both setters end in: the dictionary guard, the size bound and
+    /// the replace-rather-than-append rule live here so neither can be reached
+    /// without them.
+    ///
+    /// The bound counts the key and the encoded value, the least the entry adds
+    /// to a record. It is measured without encoding, so a refused value
+    /// allocates nothing. An entry that passes may still not fit next to the
+    /// others; [`NodeRecord::from_pairs`] and [`NodeRecord::edit`] check the
+    /// exact size of the whole record.
     ///
     /// Replacing matters because EIP-778 requires keys to be unique, and
     /// appending a second entry for the same key yields a record that verifies
     /// locally (both digests come from the same encoding) yet is rejected by
     /// every remote, with no local symptom.
     ///
-    /// Private: an already-encoded value is exactly the footgun the setters
-    /// above exist to close, so the escape hatch is not offered. A value the
+    /// Private: a value of any [`RLPEncode`] type is exactly the footgun the
+    /// setters above exist to close, so the escape hatch is not offered. A value the
     /// typed setters cannot express, such as the RLP list EIP-7636 `client`
     /// carries, has to go onto [`Self::extra_fields`] directly; `encode_pairs`
     /// still refuses to emit a dictionary key from there.
-    fn set_extra_encoded(&mut self, key: &[u8], encoded: Bytes) -> bool {
-        if Self::is_dictionary_key(key) {
+    fn set_extra_value(&mut self, key: &[u8], value: &(impl RLPEncode + ?Sized)) -> bool {
+        if Self::is_dictionary_key(key)
+            || key.len().saturating_add(value.length()) > MAX_NODE_RECORD_ENCODED_SIZE
+        {
             return false;
         }
+        let encoded = Bytes::from(value.encode_to_vec());
         self.extra_fields.retain(|(k, _)| k.as_ref() != key);
         self.extra_fields
             .push((Bytes::copy_from_slice(key), encoded));
@@ -588,22 +822,23 @@ impl NodeRecord {
     /// identity scheme and the signer, not chosen by the caller. Every other
     /// entry is taken verbatim, so a node with no TCP listener simply leaves
     /// `tcp_port` unset rather than encoding that intent as a port of 0.
+    ///
+    /// Fails, before any signing work, when the record would exceed the
+    /// EIP-778 size limit or repeat a key.
     pub fn from_pairs(
         seq: u64,
         signer: &SecretKey,
         mut pairs: NodeRecordPairs,
     ) -> Result<Self, NodeError> {
         pairs.id = Some("v4".to_string());
-        pairs.secp256k1 = Some(H264::from_slice(
-            &PublicKey::from_secret_key(secp256k1::SECP256K1, signer).serialize(),
-        ));
+        pairs.secp256k1 = Some(record_key(signer));
 
         let mut record = NodeRecord {
             seq,
             pairs,
             ..Default::default()
         };
-        record.signature = record.sign_record(signer)?;
+        record.sign_checked(signer)?;
 
         Ok(record)
     }
@@ -625,21 +860,106 @@ impl NodeRecord {
     /// half-updated record is worse than an unchanged one: it verifies nowhere,
     /// and the next edit bumps past the `seq` peers have already seen.
     ///
+    /// Also fails, leaving the record as it was, when `signer` does not own
+    /// the record, before `apply_edit` runs, or when `apply_edit` replaces the
+    /// record's `secp256k1` entry: either way `signer` would sign a record
+    /// that names another key. It fails as well when `seq` is already
+    /// `u64::MAX`, and, before any signing work, when the edited record
+    /// repeats a key or exceeds the EIP-778 size limit, records that peers
+    /// following the EIP reject.
+    ///
     /// Prefer this over rebuilding a record from a [`Node`]. A rebuild only
     /// carries the entries [`Self::from_node`] knows how to derive, so anything
     /// the caller added separately is silently lost, and stitching the lost
     /// entries back on afterwards bumps `seq` a second time.
-    #[allow(clippy::arithmetic_side_effects)]
     pub fn edit<F>(&mut self, signer: &SecretKey, apply_edit: F) -> Result<(), NodeError>
     where
         F: FnOnce(&mut NodeRecordPairs),
     {
+        let signer_key = record_key(signer);
+        if self.pairs.secp256k1 != Some(signer_key) {
+            return Err(NodeError::SignatureError(
+                "signer does not own the record".into(),
+            ));
+        }
+        let seq = self
+            .seq
+            .checked_add(1)
+            .ok_or_else(|| NodeError::InvalidFormat("ENR sequence number overflow".into()))?;
         let mut edited = self.clone();
         apply_edit(&mut edited.pairs);
-        edited.seq += 1;
-        edited.signature = edited.sign_record(signer)?;
+        if edited.pairs.secp256k1 != Some(signer_key) {
+            return Err(NodeError::SignatureError(
+                "the edit replaced the record's public key".into(),
+            ));
+        }
+        edited.seq = seq;
+        edited.sign_checked(signer)?;
 
         *self = edited;
+        Ok(())
+    }
+
+    /// Signs the record, refusing first, without any signing work, a record
+    /// peers would reject: one that repeats a key, or one over the EIP-778
+    /// size limit.
+    fn sign_checked(&mut self, signer: &SecretKey) -> Result<(), NodeError> {
+        self.check_signable()?;
+        self.signature = self.sign_record(signer)?;
+        // The signed record encodes to the size `check_signable` measured;
+        // checked again on the exact bytes peers receive.
+        self.check_encoded_size()
+    }
+
+    /// The checks [`Self::sign_checked`] runs before signing.
+    fn check_signable(&self) -> Result<(), NodeError> {
+        // Every extra entry the record emits takes at least the bytes of its
+        // key and of its already-encoded value. This bound needs no encoding,
+        // so an entry of any size is refused without being copied, encoded or
+        // hashed.
+        let extra_size = self
+            .pairs
+            .extra_fields
+            .iter()
+            .filter(|(key, _)| !NodeRecordPairs::is_dictionary_key(key))
+            .fold(0usize, |size, (key, value)| {
+                size.saturating_add(key.len()).saturating_add(value.len())
+            });
+        if extra_size > MAX_NODE_RECORD_ENCODED_SIZE {
+            return Err(NodeError::InvalidFormat(format!(
+                "node record extra entries take {extra_size} bytes, over the EIP-778 \
+                 limit of {MAX_NODE_RECORD_ENCODED_SIZE}"
+            )));
+        }
+        // EIP-778 requires unique keys, and decoders reject a repeated one.
+        // The typed fields cannot repeat, so only `extra_fields` can, and
+        // `encode_pairs` sorts the keys, which puts a repeat next to its twin.
+        let pairs = self.pairs.encode_pairs();
+        let repeated_key = pairs.windows(2).find_map(|adjacent| match adjacent {
+            [(left, _), (right, _)] if left == right => Some(left.clone()),
+            _ => None,
+        });
+        if let Some(key) = repeated_key {
+            return Err(NodeError::InvalidFormat(format!(
+                "node record repeats the key {:?}",
+                String::from_utf8_lossy(&key)
+            )));
+        }
+        // A signature always encodes to the same 64-byte string, so the size
+        // with the signature the record holds now is the size once signed.
+        self.check_encoded_size()
+    }
+
+    /// EIP-778 caps a record's complete RLP encoding, signature and outer list
+    /// header included, at [`MAX_NODE_RECORD_ENCODED_SIZE`] bytes.
+    fn check_encoded_size(&self) -> Result<(), NodeError> {
+        let size = self.encode_to_vec().len();
+        if size > MAX_NODE_RECORD_ENCODED_SIZE {
+            return Err(NodeError::InvalidFormat(format!(
+                "encoded node record is {size} bytes, over the EIP-778 limit of \
+                 {MAX_NODE_RECORD_ENCODED_SIZE}"
+            )));
+        }
         Ok(())
     }
 
@@ -916,5 +1236,450 @@ mod tests {
                 "expected ParseError for {enode:?}, got {result:?}"
             );
         }
+    }
+
+    /// A payload the extra setters accept, as the entry alone is under 300
+    /// bytes, but that no signed record has room for next to its signature,
+    /// `id` and `secp256k1`.
+    const OVERFLOWING_PAYLOAD_LEN: usize = 200;
+
+    fn shared_local_node(signer: &SecretKey) -> (SharedLocalNode, Node, NodeRecord) {
+        shared_local_node_at_seq(signer, 1)
+    }
+
+    fn shared_local_node_at_seq(
+        signer: &SecretKey,
+        seq: u64,
+    ) -> (SharedLocalNode, Node, NodeRecord) {
+        let pubkey = crate::utils::public_key_from_signing_key(signer);
+        let node = Node::new("203.0.113.7".parse().unwrap(), 30303, 30301, pubkey);
+        let record = NodeRecord::from_node(&node, seq, signer).unwrap();
+        let local_node = SharedLocalNode::new(LocalNode {
+            node: node.clone(),
+            record: record.clone(),
+        });
+        (local_node, node, record)
+    }
+
+    #[test]
+    fn a_consumer_edit_reaches_its_entries_and_not_the_endpoint() {
+        let signer = test_signer();
+        let (local_node, node, record) = shared_local_node(&signer);
+        let fork_id = ForkId {
+            fork_hash: ethrex_common::H32::from_low_u64_be(0xdead_beef),
+            fork_next: 42,
+        };
+
+        let edited = local_node
+            .edit_record(&signer, |entries| {
+                entries.set_eth(Some(fork_id.clone()));
+                entries.set_snap(Some(vec![1, 2]));
+                assert!(entries.set_extra(b"eth2", vec![0xab; 16]));
+                assert!(entries.set_extra_int(b"quic", 9001));
+                // The endpoint is discovery's: the extra setters cannot reach
+                // it through its dictionary keys, nor through the IPv6 ports,
+                // which are extra entries to `NodeRecordPairs`.
+                let untouched = entries.pairs().clone();
+                assert!(!entries.set_extra(b"ip", vec![10, 0, 0, 1]));
+                assert!(!entries.set_extra_int(b"udp", 1));
+                assert!(!entries.set_extra_int(b"tcp", 1));
+                assert!(!entries.set_extra(b"tcp6", vec![0x76, 0x5f]));
+                assert!(!entries.set_extra_int(b"tcp6", 1));
+                assert!(!entries.set_extra(b"udp6", vec![0x76, 0x5d]));
+                assert!(!entries.set_extra_int(b"udp6", 1));
+                assert_eq!(entries.pairs(), &untouched);
+            })
+            .unwrap();
+
+        let (before, after) = (record.pairs(), edited.record.pairs());
+        assert_eq!(after.eth, Some(fork_id));
+        assert_eq!(after.snap, Some(vec![1, 2]));
+        assert_eq!(after.extra(b"eth2"), Some(vec![0xab; 16].into()));
+        assert_eq!(after.extra_int::<u16>(b"quic"), Some(9001));
+        assert_eq!(
+            (after.id.clone(), after.secp256k1, after.ip, after.ip6),
+            (before.id.clone(), before.secp256k1, before.ip, before.ip6)
+        );
+        assert_eq!(
+            (after.tcp_port, after.udp_port),
+            (before.tcp_port, before.udp_port)
+        );
+        let extra_keys: Vec<&[u8]> = after.extra_fields.iter().map(|(k, _)| k.as_ref()).collect();
+        assert_eq!(extra_keys, [b"eth2".as_slice(), b"quic".as_slice()]);
+        assert_eq!(edited.node, node);
+        assert_eq!(edited.record.seq, record.seq + 1);
+        assert!(edited.record.verify_signature());
+        assert!(
+            Arc::ptr_eq(&local_node.load(), &edited),
+            "the edit must be what the slot serves"
+        );
+    }
+
+    #[test]
+    fn edit_record_rejects_wrong_signer_and_leaves_slot_unchanged() {
+        let signer = test_signer();
+        let (local_node, _, _) = shared_local_node(&signer);
+        let before = local_node.load();
+
+        let mut ran = false;
+        let result = local_node.edit_record(&test_signer(), |entries| {
+            ran = true;
+            entries.set_extra(b"eth2", vec![0xab; 16]);
+        });
+
+        assert!(
+            matches!(result, Err(NodeError::SignatureError(_))),
+            "a key that does not own the record must be refused, got {result:?}"
+        );
+        assert!(!ran, "the edit must not run for a foreign signer");
+        assert!(
+            Arc::ptr_eq(&local_node.load(), &before),
+            "a refused edit must leave the slot exactly as it was"
+        );
+    }
+
+    #[test]
+    fn edit_record_refuses_a_record_over_the_size_limit_and_leaves_slot_unchanged() {
+        let signer = test_signer();
+        let (local_node, _, _) = shared_local_node(&signer);
+        let before = local_node.load();
+
+        let result = local_node.edit_record(&signer, |entries| {
+            assert!(entries.set_extra(b"eth2", vec![0xab; OVERFLOWING_PAYLOAD_LEN]));
+        });
+
+        assert!(
+            matches!(result, Err(NodeError::InvalidFormat(_))),
+            "a record over 300 bytes must not be signed and published, got {result:?}"
+        );
+        assert!(
+            Arc::ptr_eq(&local_node.load(), &before),
+            "a refused edit must leave the slot exactly as it was"
+        );
+    }
+
+    /// The limit covers the complete encoding, signature and outer list header
+    /// included: a record of exactly 300 bytes is accepted, one byte more is not.
+    #[test]
+    fn edit_accepts_a_record_at_the_size_limit_and_refuses_one_byte_more() {
+        let signer = test_signer();
+        let (_, _, record) = shared_local_node(&signer);
+        // The signature is a fixed 64 bytes, so a placeholder encodes to the
+        // same size as the signature `edit` computes.
+        let encoded_size_with_extra = |len: usize| {
+            let mut pairs = record.pairs().clone();
+            assert!(pairs.set_extra(b"eth2", vec![0xab; len]));
+            NodeRecord::new(H512::zero(), record.seq + 1, pairs)
+                .encode_to_vec()
+                .len()
+        };
+        let len_at_limit = (0..OVERFLOWING_PAYLOAD_LEN)
+            .find(|&len| encoded_size_with_extra(len) == MAX_NODE_RECORD_ENCODED_SIZE)
+            .expect("some `eth2` length puts the record exactly at the limit");
+
+        let mut at_limit = record.clone();
+        at_limit
+            .edit(&signer, |pairs| {
+                assert!(pairs.set_extra(b"eth2", vec![0xab; len_at_limit]));
+            })
+            .unwrap();
+        assert_eq!(at_limit.encode_to_vec().len(), MAX_NODE_RECORD_ENCODED_SIZE);
+        assert!(at_limit.verify_signature());
+
+        let mut over_limit = record.clone();
+        let result = over_limit.edit(&signer, |pairs| {
+            assert!(pairs.set_extra(b"eth2", vec![0xab; len_at_limit + 1]));
+        });
+        assert!(
+            matches!(result, Err(NodeError::InvalidFormat(_))),
+            "a 301-byte record must be refused, got {result:?}"
+        );
+        assert_eq!(
+            over_limit, record,
+            "a refused edit leaves the record as it was"
+        );
+    }
+
+    #[test]
+    fn from_pairs_refuses_a_record_over_the_size_limit() {
+        let mut pairs = NodeRecordPairs::default();
+        assert!(pairs.set_extra(b"eth2", vec![0xab; OVERFLOWING_PAYLOAD_LEN]));
+
+        let result = NodeRecord::from_pairs(1, &test_signer(), pairs);
+
+        assert!(
+            matches!(result, Err(NodeError::InvalidFormat(_))),
+            "a record over 300 bytes must not be built, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn edit_record_refuses_to_wrap_seq_and_leaves_slot_unchanged() {
+        let signer = test_signer();
+        let (local_node, _, record) = shared_local_node_at_seq(&signer, u64::MAX);
+        let before = local_node.load();
+
+        let result = local_node.edit_record(&signer, |entries| {
+            entries.set_snap(Some(vec![1, 2]));
+        });
+
+        assert!(
+            matches!(result, Err(NodeError::InvalidFormat(_))),
+            "`seq` must not wrap past u64::MAX, got {result:?}"
+        );
+        assert!(
+            Arc::ptr_eq(&local_node.load(), &before),
+            "a refused edit must leave the slot exactly as it was"
+        );
+        assert_eq!(before.record, record);
+    }
+
+    #[test]
+    fn edit_record_with_only_refused_setters_keeps_seq_and_the_slot() {
+        let signer = test_signer();
+        let (local_node, _, record) = shared_local_node(&signer);
+        let before = local_node.load();
+
+        let after = local_node
+            .edit_record(&signer, |entries| {
+                assert!(!entries.set_extra(b"ip", vec![10, 0, 0, 1]));
+                assert!(!entries.set_extra_int(b"udp6", 1));
+            })
+            .unwrap();
+
+        assert!(
+            Arc::ptr_eq(&after, &before) && Arc::ptr_eq(&local_node.load(), &before),
+            "an edit that changes nothing must leave the slot exactly as it was"
+        );
+        assert_eq!(after.record.seq, record.seq, "nothing changed, so no bump");
+    }
+
+    #[test]
+    fn edit_record_setting_an_entry_to_its_value_keeps_seq_and_the_slot() {
+        let signer = test_signer();
+        let (local_node, _, _) = shared_local_node(&signer);
+        let edited = local_node
+            .edit_record(&signer, |entries| {
+                assert!(entries.set_extra(b"eth2", vec![0xab; 16]));
+                assert!(entries.set_extra_int(b"quic", 9001));
+            })
+            .unwrap();
+
+        // `set_extra` replaces by removing the entry and appending it, so
+        // `eth2` moves behind `quic` in `extra_fields`; the signed record is
+        // the same.
+        let after = local_node
+            .edit_record(&signer, |entries| {
+                assert!(entries.set_extra(b"eth2", vec![0xab; 16]));
+            })
+            .unwrap();
+
+        assert!(
+            Arc::ptr_eq(&after, &edited) && Arc::ptr_eq(&local_node.load(), &edited),
+            "an edit that changes nothing must leave the slot exactly as it was"
+        );
+    }
+
+    #[test]
+    fn edit_record_after_a_freeze_changes_nothing() {
+        let signer = test_signer();
+        let (local_node, _, _) = shared_local_node(&signer);
+        let last = local_node
+            .edit_record(&signer, |entries| {
+                assert!(entries.set_extra(b"eth2", vec![0xab; 16]));
+            })
+            .unwrap();
+
+        local_node.freeze();
+        let after = local_node
+            .edit_record(&signer, |entries| {
+                entries.set_extra(b"eth2", vec![0xcd; 16]);
+            })
+            .unwrap();
+
+        assert_eq!(after.record.seq, last.record.seq, "`seq` must not advance");
+        assert!(
+            Arc::ptr_eq(&after, &last) && Arc::ptr_eq(&local_node.load(), &last),
+            "the frozen slot must keep the identity it held"
+        );
+    }
+
+    /// The freeze lands between the edit's read of the slot and its swap, as it
+    /// does when shutdown overtakes a handler that is still signing.
+    #[test]
+    fn a_freeze_discards_an_edit_already_in_progress() {
+        let signer = test_signer();
+        let (local_node, _, _) = shared_local_node(&signer);
+        let before = local_node.load();
+
+        let mut runs = 0;
+        let after = local_node
+            .edit_record(&signer, |entries| {
+                runs += 1;
+                if runs == 1 {
+                    local_node.freeze();
+                }
+                entries.set_extra(b"eth2", vec![0xab; 16]);
+            })
+            .unwrap();
+
+        assert_eq!(runs, 1, "the edit must not be retried on a frozen slot");
+        assert!(
+            Arc::ptr_eq(&after, &before) && Arc::ptr_eq(&local_node.load(), &before),
+            "an edit that swaps after the freeze must not land"
+        );
+    }
+
+    #[test]
+    fn edit_refuses_a_foreign_signer_and_leaves_the_record_unchanged() {
+        let signer = test_signer();
+        let (_, _, record) = shared_local_node(&signer);
+
+        let mut edited = record.clone();
+        let mut ran = false;
+        let result = edited.edit(&test_signer(), |pairs| {
+            ran = true;
+            pairs.snap = Some(vec![1]);
+        });
+
+        assert!(
+            matches!(result, Err(NodeError::SignatureError(_))),
+            "a key that does not own the record must be refused, got {result:?}"
+        );
+        assert!(!ran, "the edit must not run for a foreign signer");
+        assert_eq!(edited, record, "a refused edit leaves the record as it was");
+    }
+
+    #[test]
+    fn edit_refuses_to_replace_the_record_key() {
+        let signer = test_signer();
+        let (_, _, record) = shared_local_node(&signer);
+        let foreign_key = record_key(&test_signer());
+
+        let mut edited = record.clone();
+        let result = edited.edit(&signer, |pairs| pairs.secp256k1 = Some(foreign_key));
+
+        assert!(
+            matches!(result, Err(NodeError::SignatureError(_))),
+            "a record naming another key must not be signed, got {result:?}"
+        );
+        assert_eq!(edited, record, "a refused edit leaves the record as it was");
+    }
+
+    #[test]
+    fn a_repeated_extra_key_is_refused_instead_of_signed() {
+        let signer = test_signer();
+        let (_, _, record) = shared_local_node(&signer);
+        let eth2 = |byte: u8| {
+            (
+                Bytes::from_static(b"eth2"),
+                Bytes::from(Bytes::from(vec![byte; 4]).encode_to_vec()),
+            )
+        };
+        let mut repeated = record.pairs().clone();
+        repeated.extra_fields.extend([eth2(1), eth2(2)]);
+        // What a peer would make of such a record.
+        let unsigned = NodeRecord::new(H512::zero(), record.seq, repeated.clone());
+        assert!(NodeRecord::decode(&unsigned.encode_to_vec()).is_err());
+
+        let built = NodeRecord::from_pairs(record.seq, &signer, repeated);
+        assert!(
+            matches!(built, Err(NodeError::InvalidFormat(_))),
+            "`from_pairs` must refuse a repeated key, got {built:?}"
+        );
+
+        let mut edited = record.clone();
+        let result = edited.edit(&signer, |pairs| {
+            pairs.extra_fields.extend([eth2(1), eth2(2)]);
+        });
+        assert!(
+            matches!(result, Err(NodeError::InvalidFormat(_))),
+            "`edit` must refuse a repeated key, got {result:?}"
+        );
+        assert_eq!(edited, record, "a refused edit leaves the record as it was");
+
+        // The key once is fine, and peers decode the signed record.
+        let mut single = record;
+        single
+            .edit(&signer, |pairs| pairs.extra_fields.push(eth2(1)))
+            .unwrap();
+        let decoded = NodeRecord::decode(&single.encode_to_vec()).unwrap();
+        assert_eq!(decoded, single);
+        assert!(decoded.verify_signature());
+    }
+
+    /// The setters refuse a 1 MiB payload, but `extra_fields` can be written
+    /// directly, and signing must refuse such an entry too.
+    #[test]
+    fn an_entry_far_over_the_size_limit_is_refused() {
+        let signer = test_signer();
+        let (_, _, record) = shared_local_node(&signer);
+        let huge = (
+            Bytes::from_static(b"eth2"),
+            Bytes::from(Bytes::from(vec![0xab; 1 << 20]).encode_to_vec()),
+        );
+
+        let mut pairs = record.pairs().clone();
+        pairs.extra_fields.push(huge.clone());
+        let built = NodeRecord::from_pairs(record.seq, &signer, pairs);
+        assert!(
+            matches!(built, Err(NodeError::InvalidFormat(_))),
+            "`from_pairs` must refuse a record over 300 bytes, got {built:?}"
+        );
+
+        let mut edited = record.clone();
+        let result = edited.edit(&signer, |pairs| pairs.extra_fields.push(huge));
+        assert!(
+            matches!(result, Err(NodeError::InvalidFormat(_))),
+            "`edit` must refuse a record over 300 bytes, got {result:?}"
+        );
+        assert_eq!(edited, record, "a refused edit leaves the record as it was");
+    }
+
+    /// A value that reports a 1 MiB encoding and fails the test when encoded.
+    struct NeverEncoded;
+
+    impl RLPEncode for NeverEncoded {
+        fn encode(&self, _buf: &mut dyn BufMut) {
+            panic!("a refused value must not be encoded");
+        }
+
+        fn length(&self) -> usize {
+            1 << 20
+        }
+    }
+
+    #[test]
+    fn an_oversized_extra_value_is_refused_before_it_is_encoded() {
+        let mut pairs = NodeRecordPairs::default();
+        assert!(pairs.set_extra(b"eth2", vec![0xab; 16]));
+        let before = pairs.clone();
+
+        assert!(!pairs.set_extra_value(b"eth2", &NeverEncoded));
+        // Passed as a borrow of a local: a setter that needed an owned payload
+        // to measure it would not compile here.
+        let oversized = vec![0xab; 1 << 20];
+        assert!(!pairs.set_extra(b"eth2", oversized.as_slice()));
+        assert!(!pairs.set_extra_int(&[b'k'; 1 << 20], 1));
+        assert!(!LocalRecordEdit::new(&mut pairs).set_extra(b"eth2", oversized.as_slice()));
+        assert_eq!(
+            pairs, before,
+            "a refused value must leave the existing entry in place"
+        );
+    }
+
+    /// The bound counts the key and the value's encoding, header included.
+    #[test]
+    fn an_extra_entry_of_300_bytes_is_stored_and_one_byte_more_is_refused() {
+        // A 4-byte key, and a 3-byte RLP header on a payload over 255 bytes.
+        let payload_at_limit = MAX_NODE_RECORD_ENCODED_SIZE - 4 - 3;
+
+        let mut pairs = NodeRecordPairs::default();
+        assert!(!pairs.set_extra(b"eth2", vec![0xab; payload_at_limit + 1]));
+        assert!(pairs.extra_fields.is_empty());
+
+        assert!(pairs.set_extra(b"eth2", vec![0xab; payload_at_limit]));
+        let (key, value) = &pairs.extra_fields[0];
+        assert_eq!(key.len() + value.len(), MAX_NODE_RECORD_ENCODED_SIZE);
     }
 }

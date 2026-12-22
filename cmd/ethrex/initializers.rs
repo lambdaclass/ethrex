@@ -3,7 +3,7 @@ use crate::{
     utils::{
         display_chain_initialization, get_channel, get_client_version, get_client_version_string,
         init_datadir, is_memory_datadir, parse_socket_addr, read_jwtsecret_file,
-        read_node_config_file,
+        read_node_config_file, read_persisted_enr_seq,
     },
 };
 use ethrex_blockchain::{Blockchain, BlockchainOptions, BlockchainType};
@@ -19,12 +19,12 @@ use ethrex_metrics::rpc::initialize_rpc_metrics;
 use ethrex_p2p::rlpx::initiator::RLPxInitiator;
 use ethrex_p2p::{
     DiscoveryConfig,
-    network::P2PContext,
+    network::{NetworkError, P2PContext},
     peer_handler::PeerHandler,
     peer_table::{PeerTable, PeerTableServer},
     sync::{BackfillConfig, HistoryChain, SyncMode},
     sync_manager::SyncManager,
-    types::{LocalNode, NetworkConfig, Node, NodeRecord, SharedLocalNode},
+    types::{LocalNode, NetworkConfig, Node, NodeError, NodeRecord, SharedLocalNode},
     utils::public_key_from_signing_key,
 };
 use ethrex_storage::{
@@ -41,7 +41,7 @@ use std::{
     io::IsTerminal,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
-    sync::{Arc, RwLock},
+    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
@@ -646,6 +646,10 @@ async fn init_rpc_api_with_prebound(
     Ok((authrpc_shutdown, bound_authrpc_addr))
 }
 
+/// Starts discovery and the P2P listener.
+///
+/// Fails when the network cannot start, such as when the record in
+/// `shared_local_node` has no room for the entries this node adds to it.
 #[allow(clippy::too_many_arguments)]
 pub async fn init_network(
     opts: &Options,
@@ -656,7 +660,7 @@ pub async fn init_network(
     blockchain: Arc<Blockchain>,
     context: P2PContext,
     shared_local_node: SharedLocalNode,
-) {
+) -> Result<(), NetworkError> {
     #[cfg(not(feature = "l2"))]
     if opts.dev {
         error!("Binary wasn't built with The feature flag `dev` enabled.");
@@ -673,14 +677,13 @@ pub async fn init_network(
         nat_extip_set: opts.nat_extip.is_some(),
     };
 
-    ethrex_p2p::start_network(context, bootnodes, discovery_config, shared_local_node)
-        .await
-        .expect("Network starts");
+    ethrex_p2p::start_network(context, bootnodes, discovery_config, shared_local_node).await?;
 
     tracker.spawn(ethrex_p2p::periodically_show_peer_stats(
         blockchain,
         peer_handler.peer_table,
     ));
+    Ok(())
 }
 
 #[cfg(feature = "dev")]
@@ -946,23 +949,51 @@ fn get_local_p2p_node_with_endpoints(
     (node, network_config)
 }
 
+/// The record the local node starts with, signed one `seq` past the record
+/// persisted at the last shutdown, so peers that cached that one take this one.
+///
+/// Without a persisted record, as on the first boot, `seq` starts from the
+/// current time.
+///
+/// Fails when `node_config.json` exists but its `seq` cannot be read. Starting
+/// from the current time then could move `seq` backwards, and peers ignore a
+/// record older than the one they hold.
+///
+/// Fails too when the persisted `seq` leaves no room to continue it: this
+/// record takes the next `seq`, and `start_network` re-signs it once more to
+/// add its own entries. A persisted `seq` of `u64::MAX - 1` or `u64::MAX` stops
+/// the node here with the reason, instead of wrapping `seq` or failing later
+/// when the network starts.
 pub fn get_local_node_record(
     datadir: &Path,
     local_p2p_node: &Node,
     signer: &SecretKey,
-) -> NodeRecord {
-    match read_node_config_file(datadir) {
-        Ok(Some(ref mut config)) => {
-            NodeRecord::from_node(local_p2p_node, config.node_record.seq + 1, signer)
-                .expect("Node record could not be created from local node")
+) -> Result<NodeRecord, NodeError> {
+    let persisted_seq = read_persisted_enr_seq(datadir).map_err(|err| {
+        NodeError::InvalidFormat(format!(
+            "cannot continue the persisted ENR sequence number: {err}. Restore the file, \
+             or delete it to restart the sequence number from the current time"
+        ))
+    })?;
+    match persisted_seq {
+        Some(persisted_seq) => {
+            let seq = persisted_seq
+                .checked_add(1)
+                .filter(|seq| *seq < u64::MAX)
+                .ok_or_else(|| {
+                    NodeError::InvalidFormat(format!(
+                        "the ENR sequence number persisted in node_config.json \
+                         ({persisted_seq}) leaves no room for the next record"
+                    ))
+                })?;
+            NodeRecord::from_node(local_p2p_node, seq, signer)
         }
-        _ => {
+        None => {
             let timestamp = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs();
             NodeRecord::from_node(local_p2p_node, timestamp, signer)
-                .expect("Node record could not be created from local node")
         }
     }
 }
@@ -2371,13 +2402,13 @@ pub async fn init_l1(
     let (local_p2p_node, network_config) =
         get_local_p2p_node_with_endpoints(&opts, &signer, p2p_bind_addr, p2p_external_addr);
 
-    let local_node_record = get_local_node_record(&datadir, &local_p2p_node, &signer);
+    let local_node_record = get_local_node_record(&datadir, &local_p2p_node, &signer)?;
 
     // Build the shared live identity Arc once; threaded into RPC, discovery, and shutdown.
-    let shared_local_node: SharedLocalNode = Arc::new(RwLock::new(LocalNode {
+    let shared_local_node: SharedLocalNode = SharedLocalNode::new(LocalNode {
         node: local_p2p_node.clone(),
         record: local_node_record,
-    }));
+    });
 
     let peer_table =
         PeerTableServer::spawn(local_p2p_node.node_id(), opts.target_peers, store.clone());
@@ -2463,7 +2494,7 @@ pub async fn init_l1(
             p2p_context.clone(),
             shared_local_node.clone(),
         )
-        .await;
+        .await?;
     } else {
         info!("P2P is disabled");
     }
@@ -3668,5 +3699,364 @@ mod tests {
             err.contains("unresolved parent traversal"),
             "expected unresolved parent traversal rejection, got: {err}"
         );
+    }
+
+    fn persisted_node(signer: &secp256k1::SecretKey) -> ethrex_p2p::types::Node {
+        ethrex_p2p::types::Node::new(
+            ip("203.0.113.7"),
+            30303,
+            30303,
+            ethrex_p2p::utils::public_key_from_signing_key(signer),
+        )
+    }
+
+    fn store_record_at_seq(
+        datadir: &std::path::Path,
+        node: &ethrex_p2p::types::Node,
+        signer: &secp256k1::SecretKey,
+        seq: u64,
+    ) {
+        let node_record = ethrex_p2p::types::NodeRecord::from_node(node, seq, signer).unwrap();
+        crate::utils::store_node_config_file(
+            crate::utils::NodeConfigFile {
+                known_peers: vec![],
+                node_record,
+            },
+            datadir.join("node_config.json"),
+        );
+    }
+
+    /// A restart continues the persisted `seq`, leaving room for the edit
+    /// `start_network` makes on top of it.
+    #[test]
+    fn local_record_continues_the_persisted_seq() {
+        let signer = secp256k1::SecretKey::from_slice(&[7; 32]).unwrap();
+        let node = persisted_node(&signer);
+
+        for persisted_seq in [41, u64::MAX - 2] {
+            let dir = tempfile::tempdir().unwrap();
+            store_record_at_seq(dir.path(), &node, &signer, persisted_seq);
+
+            let mut record = super::get_local_node_record(dir.path(), &node, &signer).unwrap();
+            assert_eq!(record.seq, persisted_seq + 1);
+            record
+                .edit(&signer, |pairs| pairs.snap = Some(vec![1, 2]))
+                .unwrap();
+            assert_eq!(record.seq, persisted_seq + 2);
+        }
+    }
+
+    /// A persisted `seq` that cannot be continued stops the node with an
+    /// error, instead of wrapping or failing once the network starts.
+    #[test]
+    fn local_record_refuses_a_persisted_seq_without_room() {
+        let signer = secp256k1::SecretKey::from_slice(&[7; 32]).unwrap();
+        let node = persisted_node(&signer);
+
+        for persisted_seq in [u64::MAX - 1, u64::MAX] {
+            let dir = tempfile::tempdir().unwrap();
+            store_record_at_seq(dir.path(), &node, &signer, persisted_seq);
+
+            let result = super::get_local_node_record(dir.path(), &node, &signer);
+            assert!(
+                matches!(result, Err(ethrex_p2p::types::NodeError::InvalidFormat(_))),
+                "persisted seq {persisted_seq} must be refused, got {result:?}"
+            );
+        }
+    }
+
+    /// Only a missing `node_config.json` is a first boot, whose `seq` starts
+    /// from the current time.
+    #[test]
+    fn local_record_starts_from_the_current_time_without_a_persisted_one() {
+        let signer = secp256k1::SecretKey::from_slice(&[7; 32]).unwrap();
+        let node = persisted_node(&signer);
+        let dir = tempfile::tempdir().unwrap();
+        let now = || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+        };
+
+        let before = now();
+        let record = super::get_local_node_record(dir.path(), &node, &signer).unwrap();
+
+        assert!((before..=now()).contains(&record.seq), "{}", record.seq);
+    }
+
+    /// A `node_config.json` whose `seq` cannot be read stops the node, instead
+    /// of falling back to a `seq` that may be behind the one peers hold.
+    #[test]
+    fn local_record_refuses_a_node_config_it_cannot_read() {
+        let signer = secp256k1::SecretKey::from_slice(&[7; 32]).unwrap();
+        let node = persisted_node(&signer);
+        let corrupt = tempfile::tempdir().unwrap();
+        std::fs::write(corrupt.path().join("node_config.json"), "{\"known_pe").unwrap();
+        let unreadable = tempfile::tempdir().unwrap();
+        std::fs::create_dir(unreadable.path().join("node_config.json")).unwrap();
+        // Damaged only in a peer, a field the parse of the `seq` skips.
+        let not_utf8 = tempfile::tempdir().unwrap();
+        store_record_at_seq(not_utf8.path(), &node, &signer, 41);
+        let path = not_utf8.path().join("node_config.json");
+        let stored = std::fs::read_to_string(&path).unwrap();
+        let (before, after) = stored.split_once("\"known_peers\":[").unwrap();
+        let contents = [
+            before.as_bytes(),
+            b"\"known_peers\":[\"\xff\"",
+            after.as_bytes(),
+        ]
+        .concat();
+        std::fs::write(&path, contents).unwrap();
+
+        for dir in [corrupt, unreadable, not_utf8] {
+            let result = super::get_local_node_record(dir.path(), &node, &signer);
+            assert!(
+                matches!(result, Err(ethrex_p2p::types::NodeError::InvalidFormat(_))),
+                "an unreadable node config must be refused, got {result:?}"
+            );
+        }
+    }
+
+    /// A P2P context for `node` on free localhost ports.
+    async fn localhost_context(
+        node: ethrex_p2p::types::Node,
+        signer: secp256k1::SecretKey,
+    ) -> ethrex_p2p::network::P2PContext {
+        let genesis: ethrex_common::types::Genesis =
+            serde_json::from_slice(include_bytes!("../../fixtures/genesis/l1.json")).unwrap();
+        let mut store =
+            ethrex_storage::Store::new("", ethrex_storage::EngineType::InMemory).unwrap();
+        store.add_initial_state(genesis).await.unwrap();
+        let opts = crate::cli::Options::default();
+        ethrex_p2p::network::P2PContext::new(
+            node.clone(),
+            ethrex_p2p::types::NetworkConfig {
+                bind_addr: ip("127.0.0.1"),
+                tcp_port: 0,
+                udp_port: 0,
+            },
+            tokio_util::task::TaskTracker::new(),
+            signer,
+            ethrex_p2p::peer_table::PeerTableServer::spawn(node.node_id(), 10, store.clone()),
+            store.clone(),
+            std::sync::Arc::new(ethrex_blockchain::Blockchain::default_with_store(store)),
+            "test".to_string(),
+            None,
+            opts.tx_broadcasting_time_interval,
+            opts.lookup_interval,
+        )
+        .unwrap()
+    }
+
+    /// A record seeded at exactly 300 bytes has no room for the entries
+    /// `start_network` adds, which must come back as an error, not a panic.
+    #[tokio::test]
+    async fn init_network_returns_an_error_when_the_seeded_record_is_full() {
+        use ethrex_p2p::{
+            network::NetworkError,
+            peer_handler::PeerHandler,
+            rlpx::initiator::RLPxInitiator,
+            types::{LocalNode, NodeError, NodeRecord, SharedLocalNode},
+        };
+        use ethrex_rlp::encode::RLPEncode;
+
+        let signer = secp256k1::SecretKey::from_slice(&[7; 32]).unwrap();
+        let node = persisted_node(&signer);
+        let seeded = NodeRecord::from_node(&node, 41, &signer).unwrap();
+        let full_record = (0..200)
+            .find_map(|len| {
+                let mut record = seeded.clone();
+                record
+                    .edit(&signer, |pairs| {
+                        assert!(pairs.set_extra(b"eth2", vec![0xab; len]));
+                    })
+                    .ok()?;
+                (record.encode_to_vec().len() == 300).then_some(record)
+            })
+            .expect("some `eth2` length fills the record");
+        let shared_local_node = SharedLocalNode::new(LocalNode {
+            node: node.clone(),
+            record: full_record.clone(),
+        });
+
+        let context = localhost_context(node, signer).await;
+        let opts = crate::cli::Options::default();
+        let peer_handler =
+            PeerHandler::new(context.table.clone(), RLPxInitiator::spawn(context.clone()));
+        let dir = tempfile::tempdir().unwrap();
+
+        let result = super::init_network(
+            &opts,
+            &ethrex_config::networks::Network::LocalDevnet,
+            dir.path(),
+            peer_handler,
+            context.tracker.clone(),
+            context.blockchain.clone(),
+            context,
+            shared_local_node.clone(),
+        )
+        .await;
+
+        assert!(
+            matches!(
+                result,
+                Err(NetworkError::LocalNodeRecordError(
+                    NodeError::InvalidFormat(_)
+                ))
+            ),
+            "a full record must be reported, got {result:?}"
+        );
+        assert_eq!(shared_local_node.load().record, full_record);
+    }
+
+    /// At shutdown the stored record is the last one discovery can have
+    /// served: discovery stops first, and no edit lands after the record is read.
+    #[tokio::test]
+    async fn the_node_config_stored_at_shutdown_holds_the_last_record() {
+        use ethrex_p2p::types::{LocalNode, NodeRecord, SharedLocalNode};
+        use std::{future::Future, task::Poll, time::Duration};
+
+        let signer = secp256k1::SecretKey::from_slice(&[7; 32]).unwrap();
+        let node = persisted_node(&signer);
+        let local_node = SharedLocalNode::new(LocalNode {
+            node: node.clone(),
+            record: NodeRecord::from_node(&node, 41, &signer).unwrap(),
+        });
+        let context = localhost_context(node, signer).await;
+        let config = ethrex_p2p::DiscoveryConfig {
+            discv4_enabled: false,
+            discv5_enabled: true,
+            nat_extip_set: false,
+        };
+        ethrex_p2p::start_network(context.clone(), vec![], config, local_node.clone())
+            .await
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+
+        // An edit lands every time storing the config has to wait for something.
+        let mut edits = 0;
+        {
+            let mut stored = std::pin::pin!(async {
+                crate::utils::stop_discovery_at_shutdown(&context, &local_node).await;
+                let config =
+                    crate::utils::NodeConfigFile::new(context.table.clone(), &local_node).await;
+                crate::utils::store_node_config_file(config, dir.path().join("node_config.json"));
+            });
+            while std::future::poll_fn(|cx| Poll::Ready(stored.as_mut().poll(cx).is_pending()))
+                .await
+            {
+                edits += 1;
+                local_node
+                    .edit_record(&signer, |entries| {
+                        assert!(entries.set_extra_int(b"cgc", edits));
+                    })
+                    .unwrap();
+                tokio::task::yield_now().await;
+            }
+        }
+
+        assert!(edits > 0, "storing the config takes at least one wait");
+        // Polled once, so no other task runs meanwhile: only a server that has
+        // already exited can answer.
+        let mut stopped = std::pin::pin!(context.stop_discovery(Duration::from_secs(5)));
+        let stopped = std::future::poll_fn(|cx| Poll::Ready(stopped.as_mut().poll(cx))).await;
+        assert_eq!(
+            stopped,
+            Poll::Ready(true),
+            "discovery must have stopped already"
+        );
+        local_node
+            .edit_record(&signer, |entries| {
+                assert!(entries.set_extra_int(b"cgc", edits + 1));
+            })
+            .unwrap();
+        let config = crate::utils::read_node_config_file(dir.path())
+            .unwrap()
+            .unwrap();
+        assert_eq!(config.node_record, local_node.load().record);
+    }
+
+    /// Discovery that does not stop in time is still at work when shutdown
+    /// stores the record. It must not get to publish a newer one.
+    #[tokio::test]
+    async fn the_record_is_final_even_when_discovery_does_not_stop_in_time() {
+        use ethrex_p2p::{
+            network::NetworkError,
+            types::{LocalNode, NodeRecord, SharedLocalNode},
+        };
+        use std::{future::Future, task::Poll};
+
+        let signer = secp256k1::SecretKey::from_slice(&[7; 32]).unwrap();
+        let node = persisted_node(&signer);
+        let local_node = SharedLocalNode::new(LocalNode {
+            node: node.clone(),
+            record: NodeRecord::from_node(&node, 41, &signer).unwrap(),
+        });
+        let context = localhost_context(node, signer).await;
+        // The start pings the bootnode, which takes a wait, and is not polled
+        // again until shutdown has given up on it.
+        let bootnode = ethrex_p2p::types::Node::new(
+            ip("127.0.0.1"),
+            9,
+            9,
+            ethrex_p2p::utils::public_key_from_signing_key(
+                &secp256k1::SecretKey::from_slice(&[9; 32]).unwrap(),
+            ),
+        );
+        let config = ethrex_p2p::DiscoveryConfig {
+            discv4_enabled: true,
+            discv5_enabled: true,
+            nat_extip_set: false,
+        };
+        let mut start = std::pin::pin!(ethrex_p2p::start_network(
+            context.clone(),
+            vec![bootnode],
+            config,
+            local_node.clone()
+        ));
+        let waiting =
+            std::future::poll_fn(|cx| Poll::Ready(start.as_mut().poll(cx).is_pending())).await;
+        assert!(waiting, "the start must still be in progress");
+
+        crate::utils::stop_discovery_at_shutdown(&context, &local_node).await;
+
+        let last = local_node.load();
+        local_node
+            .edit_record(&signer, |entries| {
+                assert!(entries.set_extra_int(b"cgc", 1));
+            })
+            .unwrap();
+        let started = start.await;
+        assert!(
+            matches!(started, Err(NetworkError::Shutdown)),
+            "{started:?}"
+        );
+        assert!(
+            std::sync::Arc::ptr_eq(&local_node.load(), &last),
+            "the record changed after shutdown was done with discovery"
+        );
+    }
+
+    /// Storing the node config replaces the file whole and leaves no
+    /// temporary file behind.
+    #[test]
+    fn node_config_file_is_replaced_whole() {
+        let signer = secp256k1::SecretKey::from_slice(&[7; 32]).unwrap();
+        let node = persisted_node(&signer);
+        let dir = tempfile::tempdir().unwrap();
+
+        store_record_at_seq(dir.path(), &node, &signer, 41);
+        store_record_at_seq(dir.path(), &node, &signer, 7);
+
+        let config = crate::utils::read_node_config_file(dir.path())
+            .unwrap()
+            .unwrap();
+        assert_eq!(config.node_record.seq, 7);
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(names, ["node_config.json"]);
     }
 }

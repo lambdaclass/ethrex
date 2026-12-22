@@ -1,7 +1,10 @@
 use ethrex::{
     cli::CLI,
     initializers::{init_l1, init_tracing},
-    utils::{NodeConfigFile, get_client_version, is_memory_datadir, store_node_config_file},
+    utils::{
+        NodeConfigFile, get_client_version, is_memory_datadir, stop_discovery_at_shutdown,
+        store_node_config_file,
+    },
 };
 use ethrex_blockchain::Blockchain;
 use ethrex_p2p::{peer_table::PeerTable, types::SharedLocalNode};
@@ -186,18 +189,12 @@ async fn server_shutdown(
                 .await;
         }
     }
+    stop_discovery_at_shutdown(p2p_context, &shared_local_node).await;
     if !is_memory_datadir(datadir) {
         let node_config_path = datadir.join("node_config.json");
         info!("Storing config at {:?}...", node_config_path);
-        // Clone the current (possibly updated) record out and drop the guard.
-        let record = {
-            let guard = shared_local_node
-                .read()
-                .expect("shared_local_node poisoned");
-            guard.record.clone()
-        };
-        let node_config = NodeConfigFile::new(peer_table, record).await;
-        store_node_config_file(node_config, node_config_path);
+        let config = NodeConfigFile::new(peer_table, &shared_local_node).await;
+        store_node_config_file(config, node_config_path);
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
     info!("Server shutting down!");
@@ -519,6 +516,89 @@ fn should_register_rocksdb_batched_reads(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A node that keeps nothing on disk has no config to store at shutdown,
+    /// but its discovery must stop all the same.
+    #[tokio::test]
+    async fn shutdown_stops_discovery_of_an_in_memory_node() {
+        use clap::Parser as _;
+        use std::{future::Future, task::Poll};
+
+        let dir = tempfile::tempdir().unwrap();
+        let datadir = dir.path().join("memory");
+        let jwt_secret = dir.path().join("jwt.hex");
+        let cli = CLI::parse_from([
+            "ethrex",
+            "--network",
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../fixtures/genesis/l1.json"
+            ),
+            "--datadir",
+            datadir.to_str().unwrap(),
+            "--authrpc.jwtsecret",
+            jwt_secret.to_str().unwrap(),
+            "--http.addr",
+            "127.0.0.1",
+            "--http.port",
+            "0",
+            "--authrpc.addr",
+            "127.0.0.1",
+            "--authrpc.port",
+            "0",
+            "--p2p.addr",
+            "127.0.0.1",
+            "--p2p.port",
+            "0",
+            "--discovery.port",
+            "0",
+        ]);
+        let (
+            datadir,
+            _datadir_lock,
+            cancel_token,
+            authrpc_shutdown,
+            peer_table,
+            shared_local_node,
+            store,
+            blockchain,
+            p2p_context,
+        ) = init_l1(cli.opts, None).await.unwrap();
+        assert!(is_memory_datadir(&datadir));
+
+        server_shutdown(
+            &datadir,
+            &cancel_token,
+            &authrpc_shutdown,
+            peer_table,
+            shared_local_node.clone(),
+            &store,
+            &blockchain,
+            &p2p_context,
+            true,
+        )
+        .await;
+
+        // Polled once: only a server that has already exited can answer.
+        let mut stopped = std::pin::pin!(p2p_context.stop_discovery(Duration::from_secs(5)));
+        let stopped = std::future::poll_fn(|cx| Poll::Ready(stopped.as_mut().poll(cx))).await;
+        assert_eq!(
+            stopped,
+            Poll::Ready(true),
+            "discovery must have stopped already"
+        );
+        let last = shared_local_node.load();
+        shared_local_node
+            .edit_record(&p2p_context.signer, |entries| {
+                assert!(entries.set_extra_int(b"cgc", 1));
+            })
+            .unwrap();
+        assert!(
+            Arc::ptr_eq(&shared_local_node.load(), &last),
+            "the record must be final after shutdown"
+        );
+        assert!(!datadir.exists(), "nothing may be written to disk");
+    }
 
     #[test]
     fn rocksdb_batched_read_registration_skips_ethrexdb_and_preserves_rocksdb() {

@@ -7,7 +7,7 @@ use crate::initializers::{
 use crate::l2::{L2Options, SequencerOptions};
 use crate::utils::{
     NodeConfigFile, get_channel, get_client_version, get_client_version_string, init_datadir,
-    read_jwtsecret_file, store_node_config_file,
+    read_jwtsecret_file, stop_discovery_at_shutdown, store_node_config_file,
 };
 use ethrex_blockchain::{Blockchain, BlockchainType, L2Config};
 use ethrex_common::Address;
@@ -34,12 +34,7 @@ use eyre::OptionExt;
 use secp256k1::SecretKey;
 
 use spawned_concurrency::tasks::ActorRef;
-use std::{
-    fs::read_to_string,
-    path::Path,
-    sync::{Arc, RwLock},
-    time::Duration,
-};
+use std::{fs::read_to_string, path::Path, sync::Arc, time::Duration};
 use tokio::task::JoinSet;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tracing::{info, warn};
@@ -308,13 +303,13 @@ pub async fn init_l2(
 
     let (local_p2p_node, network_config) = get_local_p2p_node(&opts.node_opts, &signer);
 
-    let local_node_record = get_local_node_record(&datadir, &local_p2p_node, &signer);
+    let local_node_record = get_local_node_record(&datadir, &local_p2p_node, &signer)?;
 
     // Build the shared live identity Arc once; threaded into RPC, discovery, and shutdown.
-    let shared_local_node: SharedLocalNode = Arc::new(RwLock::new(LocalNode {
+    let shared_local_node: SharedLocalNode = SharedLocalNode::new(LocalNode {
         node: local_p2p_node.clone(),
         record: local_node_record,
-    }));
+    });
 
     // TODO: Check every module starts properly.
     let tracker = TaskTracker::new();
@@ -393,7 +388,7 @@ pub async fn init_l2(
             p2p_context.clone(),
             shared_local_node.clone(),
         )
-        .await;
+        .await?;
         (
             Some(peer_handler),
             Some(Arc::new(syncer)),
@@ -514,17 +509,11 @@ pub async fn init_l2(
             "Active snap-serving blocking work did not finish within L2 shutdown drain budget"
         );
     }
-    if !opts.node_opts.p2p_disabled {
+    if let Some(ref p2p_ctx) = p2p_context {
         let peer_handler = peer_handler.ok_or_eyre("Peer handler not initialized")?;
-        // Clone the current (possibly updated) record out and drop the guard.
-        let record = {
-            let guard = shared_local_node
-                .read()
-                .expect("shared_local_node poisoned");
-            guard.record.clone()
-        };
-        let node_config = NodeConfigFile::new(peer_handler.peer_table, record).await;
-        store_node_config_file(node_config, node_config_path);
+        stop_discovery_at_shutdown(p2p_ctx, &shared_local_node).await;
+        let config = NodeConfigFile::new(peer_handler.peer_table, &shared_local_node).await;
+        store_node_config_file(config, node_config_path);
     }
     tokio::time::sleep(Duration::from_secs(1)).await;
     info!("Server shutting down!");
@@ -605,13 +594,13 @@ pub async fn init_native_rollup_l2(
 
     let signer = get_signer(&datadir);
     let (local_p2p_node, _network_config) = get_local_p2p_node(&opts.node_opts, &signer);
-    let local_node_record = get_local_node_record(&datadir, &local_p2p_node, &signer);
+    let local_node_record = get_local_node_record(&datadir, &local_p2p_node, &signer)?;
     // No discovery runs on this devnet path, so the shared identity never changes
     // after construction; RPC still reads it through the same Arc as the full node.
-    let shared_local_node: SharedLocalNode = Arc::new(RwLock::new(LocalNode {
+    let shared_local_node: SharedLocalNode = SharedLocalNode::new(LocalNode {
         node: local_p2p_node,
         record: local_node_record,
-    }));
+    });
 
     let tracker = TaskTracker::new();
 
