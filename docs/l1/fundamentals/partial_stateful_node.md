@@ -84,9 +84,10 @@ Two pieces of the design are Glamsterdam features:
   which is what the follower anchors on, and the EIP-8440 proof machinery is defined on Gloas
   payload envelopes.
 
-Sepolia activated Glamsterdam in October 2026 and is where the node is exercised. Mainnet has
-no Amsterdam activation scheduled yet; nothing in the node is network-specific, so
-`--network mainnet` with a mainnet beacon node becomes the target the moment it forks. Pre-Gloas
+Sepolia activated Glamsterdam in October 2026 and is where the node is exercised. Mainnet
+activates Amsterdam on 2027-01-26 14:40:23 UTC (`amsterdamTime` 1800974423); nothing in the
+node is network-specific, so `--network mainnet` with a mainnet beacon node becomes the target
+the moment it forks. Pre-Gloas
 light client headers are handled, so the light client itself bootstraps on any network since
 Altair.
 

@@ -1,6 +1,6 @@
 # Forks Team Roadmap - ethrex
 
-Next fork: **Glamsterdam** (CL Gloas, EL Amsterdam). Mainnet date not yet scheduled.
+Next fork: **Glamsterdam** (CL Gloas, EL Amsterdam). Mainnet activation: 2027-01-26 14:40:23 UTC (epoch 505600, `amsterdamTime` 1800974423).
 
 | Acronym | Meaning |
 |---------|---------|
@@ -106,9 +106,10 @@ activation timestamps are `ChainConfig` fields, with `bpo1_time`..`bpo5_time` al
 defined for the BPOs and Hegotá. Amsterdam is scheduled on Sepolia (`amsterdamTime`
 1791294816, 2026-10-06 13:53:36 UTC, epoch 353024; ethereum/pm#2205, EIP-7773) and Hoodi
 (`amsterdamTime` 1797361944, 2026-12-15 19:12:24 UTC, epoch 143616; ethereum/pm#2305,
-eth-clients/hoodi#35) in their genesis files under `cmd/ethrex/networks/`. Hoodi's earlier
-2026-10-26 activation was unscheduled (eth-clients/hoodi#33) before this date was set. The
-mainnet date is still TBD upstream, so its preset carries no `amsterdamTime` yet.
+eth-clients/hoodi#35) and mainnet (`amsterdamTime` 1800974423, 2027-01-26 14:40:23 UTC,
+epoch 505600; ethereum/pm#2322, ethereum/consensus-specs#6010, eth-clients/mainnet#20) in
+their genesis files under `cmd/ethrex/networks/`. Hoodi's earlier 2026-10-26 activation was
+unscheduled (eth-clients/hoodi#33) before its current date was set.
 
 ---
 
