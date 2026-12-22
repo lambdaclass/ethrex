@@ -1,12 +1,14 @@
 use bytes::Bytes;
 use ethrex_blockchain::Blockchain;
+use ethrex_blockchain::error::ChainError;
 use ethrex_blockchain::get_total_blob_gas;
 use ethrex_common::constants::DEFAULT_REQUESTS_HASH;
 use ethrex_common::types::{
     Block, BlockBody, BlockHeader, Fork, Receipt, Transaction, bloom_from_logs,
     compute_receipts_root, compute_transactions_root,
+    requests::{EncodedRequests, compute_requests_hash},
 };
-use ethrex_common::{H256, U256};
+use ethrex_common::{H256, InvalidBlockError, U256};
 use ethrex_crypto::NativeCrypto;
 use ethrex_levm::{
     errors::ExecutionReport,
@@ -33,16 +35,24 @@ fn merkle_pool() -> Arc<rayon::ThreadPool> {
 use crate::modules::types::TestCase;
 use crate::modules::{
     error::RunnerError,
-    runner::{frame_tx_from_txbytes, get_tx_from_test_case, get_vm_env_for_test},
+    result_check::exception_matches_expected,
+    runner::{
+        frame_tx_from_txbytes, get_tx_from_test_case, get_vm_env_for_test,
+        needs_txbytes_validation, validate_from_txbytes,
+    },
     types::{Test, header_u64},
     utils::{load_initial_state, required},
 };
 
+/// Runs every test case as a block, reporting each that fails. Fails itself, after running
+/// them all, when any did.
 pub async fn run_tests(tests: Vec<Test>) -> Result<(), RunnerError> {
     // Fusaka EIPs that block-mode supports; mirrors the allowlist in runner.rs.
     // TODO: drop once all Fusaka EIPs land.
     let fusaka_eips_to_test: Vec<&str> =
         vec!["eip-7594", "eip-7939", "eip-7918", "eip-7892", "eip-7883"];
+    let mut failed = 0;
+    let mut total = 0;
 
     for test in &tests {
         // Apply the same gating runner.rs uses so we don't unconditionally run
@@ -61,13 +71,21 @@ pub async fn run_tests(tests: Vec<Test>) -> Result<(), RunnerError> {
 
         println!("Running test group: {}", test.name);
         for test_case in &test.test_cases {
-            let res = run_test(test, test_case).await;
-            if let Err(e) = res {
-                println!("Error: {:?}", e);
+            total += 1;
+            if let Err(e) = run_test(test, test_case).await {
+                failed += 1;
+                println!(
+                    "Error: {} ({:?}, {:?}): {e:?}",
+                    test.name, test_case.fork, test_case.vector
+                );
             }
         }
     }
 
+    println!("{} of {total} test cases passed", total - failed);
+    if failed > 0 {
+        return Err(RunnerError::FailedCases { failed, total });
+    }
     Ok(())
 }
 
@@ -89,53 +107,116 @@ fn block_receipts(tx: &Transaction, report: &ExecutionReport) -> (Vec<Receipt>, 
     )
 }
 
-/// The hash of the EIP-7928 access list that executing `block`, whose header does not hold
-/// it yet, on the test's pre-state records, the block's system calls included. A block that
-/// fails to execute records none and gets the zero hash: its import fails as well, on what
-/// the execution failed on.
-async fn block_access_list_hash(
-    test: &Test,
-    fork: &Fork,
-    block: &Block,
-) -> Result<H256, RunnerError> {
-    let (mut db, ..) = load_initial_state(test, fork, false).await?;
-    Ok(
-        match LEVM::execute_block(block, &mut db, VMType::L1, &NativeCrypto, None) {
-            Ok((_, Some(access_list))) => access_list.compute_hash(&NativeCrypto),
-            _ => H256::zero(),
-        },
-    )
+/// What the header of a block commits to of its execution as a whole, system calls included.
+#[derive(Debug)]
+struct BlockCommitments {
+    /// The hash of the EIP-7685 requests it makes, from Prague on.
+    requests_hash: Option<H256>,
+    /// The hash of the EIP-7928 access list it records, from Amsterdam on.
+    block_access_list_hash: Option<H256>,
 }
 
+/// Executes `block`, whose header does not hold its commitments yet, on the test's pre-state
+/// for them. A block that does not execute has none, and is not imported.
+async fn block_commitments(
+    test: &Test,
+    fork: Fork,
+    block: &Block,
+) -> Result<BlockCommitments, RunnerError> {
+    let (mut db, ..) = load_initial_state(test, &fork, false).await?;
+    let (result, access_list) =
+        LEVM::execute_block(block, &mut db, VMType::L1, &NativeCrypto, None)
+            .map_err(RunnerError::BlockExecution)?;
+    let requests: Vec<EncodedRequests> = result.requests.iter().map(|r| r.encode()).collect();
+    let block_access_list_hash = (fork >= Fork::Amsterdam)
+        .then(|| {
+            access_list
+                .map(|list| list.compute_hash(&NativeCrypto))
+                .ok_or_else(|| {
+                    RunnerError::Custom("the block's execution recorded no access list".to_string())
+                })
+        })
+        .transpose()?;
+    Ok(BlockCommitments {
+        requests_hash: (fork >= Fork::Prague).then(|| compute_requests_hash(&requests)),
+        block_access_list_hash,
+    })
+}
+
+/// Whether the import refused a block for its transaction, rather than for its header, for
+/// what its execution commits to or for a failure of the node. The transaction is what a test
+/// expects an exception of, and block validation reaches it once the header is found valid
+/// and before anything the header commits to of the execution is compared.
+fn refuses_the_transaction(error: &ChainError) -> bool {
+    match error {
+        ChainError::InvalidTransaction(_) => true,
+        ChainError::InvalidBlock(error) => matches!(
+            error,
+            InvalidBlockError::InvalidTransaction(_)
+                | InvalidBlockError::InvalidTransactionChainId { .. }
+                | InvalidBlockError::UnsupportedTransactionType(_)
+                | InvalidBlockError::ExceededMaxBlobGasPerBlock
+                | InvalidBlockError::ExceededMaxBlobNumberPerBlock
+        ),
+        _ => false,
+    }
+}
+
+/// Runs a test case as a block holding its transaction alone. The transaction is executed by
+/// itself first: that gives the header its receipts and gas or, when the test expects an
+/// exception, that exception, whose kind only LEVM's own error tells. Then the block is
+/// imported, which must succeed, or fail on that same transaction.
 pub async fn run_test(test: &Test, test_case: &TestCase) -> Result<(), RunnerError> {
-    // 1. We need to do a pre-execution with LEVM because we need to know gas used and generate receipts for the block header.
-    let tx = get_tx_from_test_case(test_case, frame_tx_from_txbytes(test_case)).await?;
-    let env = get_vm_env_for_test(test.env, test_case, &tx)?;
-    let tracer = LevmCallTracer::disabled();
+    let expected_exceptions = test_case.post.expected_exceptions.as_ref();
+    let frame_tx = frame_tx_from_txbytes(test_case);
+    // A fault only the signed bytes hold, as `VM::new` takes the sender and chain resolved: the
+    // block holds the transaction they encode, never one signed anew from the fixture's
+    // fields, which has no fault.
+    let faulty_tx = match expected_exceptions {
+        Some(expected) if needs_txbytes_validation(test_case, frame_tx.as_ref()) => {
+            if !validate_from_txbytes(test_case).passed {
+                return Err(RunnerError::TxBytesWithoutFault {
+                    expected: expected.clone(),
+                });
+            }
+            let Ok(tx) = Transaction::decode_canonical(&test_case.tx_bytes) else {
+                // There is no transaction to build a block of: not decoding is its refusal.
+                return Ok(());
+            };
+            Some(tx)
+        }
+        _ => None,
+    };
 
     let (mut db, initial_block_hash, store, _genesis) =
         load_initial_state(test, &test_case.fork, false).await?;
-    let mut vm = VM::new(
-        env.clone(),
-        &mut db,
-        &tx,
-        tracer,
-        VMType::L1,
-        &NativeCrypto,
-        None,
-    )
-    .map_err(RunnerError::VMError)?;
-    let execution_result = vm.execute();
 
-    let (receipts, gas_used) = match execution_result {
-        Ok(report) => block_receipts(&tx, &report),
-        Err(e) => {
-            if test_case.post.expected_exceptions.is_some() {
+    // 1. We need to do a pre-execution with LEVM because we need to know gas used and generate receipts for the block header.
+    // A block whose transaction is refused commits to no execution.
+    let (tx, (receipts, gas_used)) = if let Some(tx) = faulty_tx {
+        (tx, (vec![], 0))
+    } else {
+        let tx = get_tx_from_test_case(test_case, frame_tx).await?;
+        let env = get_vm_env_for_test(test.env, test_case, &tx)?;
+        let tracer = LevmCallTracer::disabled();
+        let execution_result = VM::new(env, &mut db, &tx, tracer, VMType::L1, &NativeCrypto, None)
+            .and_then(|mut vm| vm.execute());
+        let header_fields = match (execution_result, expected_exceptions) {
+            (Ok(report), None) => block_receipts(&tx, &report),
+            (Err(error), None) => return Err(RunnerError::VMError(error)),
+            (Err(error), Some(expected))
+                if exception_matches_expected(expected.clone(), error.clone()) =>
+            {
                 (vec![], 0)
-            } else {
-                return Err(RunnerError::Custom(format!("Internal error {e}")));
             }
-        }
+            (result, Some(expected)) => {
+                return Err(RunnerError::UnexpectedOutcome {
+                    expected: expected.clone(),
+                    got: result.err(),
+                });
+            }
+        };
+        (tx, header_fields)
     };
 
     // 2. Set up Block Body and Block Header
@@ -165,34 +246,22 @@ pub async fn run_test(test: &Test, test_case: &TestCase) -> Result<(), RunnerErr
     // These variables are Some or None depending on the fork.
     // So they could be specified in the test but if the fork is e.g. Paris we should set them to None despite that.
     // Otherwise it will fail block header validations
-    let (excess_blob_gas, blob_gas_used, parent_beacon_block_root, requests_hash) = if fork
-        >= Fork::Cancun
-    {
+    let (excess_blob_gas, blob_gas_used, parent_beacon_block_root) = if fork >= Fork::Cancun {
         let blob_gas_used = match &tx {
             Transaction::EIP4844Transaction(blob_tx) => Some(get_total_blob_gas(blob_tx) as u64),
             Transaction::FrameTransaction(frame_tx) => Some(frame_tx.blob_gas()),
             _ => Some(0),
         };
-
-        let excess_blob_gas = Some(header_u64(
+        let excess_blob_gas = header_u64(
             "currentExcessBlobGas",
             test.env.current_excess_blob_gas.unwrap_or_default(),
-        )?);
-        let parent_beacon_block_root = Some(H256::zero());
-        // Prague added requests; the forks after it inherit the same mechanism.
-        let requests_hash = (fork >= Fork::Prague).then_some(*DEFAULT_REQUESTS_HASH);
-        (
-            excess_blob_gas,
-            blob_gas_used,
-            parent_beacon_block_root,
-            requests_hash,
-        )
+        )?;
+        (Some(excess_blob_gas), blob_gas_used, Some(H256::zero()))
     } else {
-        (None, None, None, None)
+        (None, None, None)
     };
-    // Amsterdam added the slot number (EIP-7843) and the access list hash (EIP-7928) below.
-    let amsterdam = fork >= Fork::Amsterdam;
-    let slot_number = amsterdam
+    // Amsterdam added the slot number (EIP-7843).
+    let slot_number = (fork >= Fork::Amsterdam)
         .then(|| header_u64("slotNumber", test.env.slot_number.unwrap_or_default()))
         .transpose()?;
 
@@ -225,14 +294,19 @@ pub async fn run_test(test: &Test, test_case: &TestCase) -> Result<(), RunnerErr
         blob_gas_used,
         excess_blob_gas,
         parent_beacon_block_root,
-        requests_hash,
-        block_access_list_hash: None,
+        // Prague added requests (EIP-7685) and Amsterdam the access list (EIP-7928). The
+        // block's execution gives both below; a block refused for its transaction has none,
+        // and is refused before either is compared.
+        requests_hash: (fork >= Fork::Prague).then_some(*DEFAULT_REQUESTS_HASH),
+        block_access_list_hash: (fork >= Fork::Amsterdam).then(H256::zero),
         slot_number,
         burned_fees: None,
     };
-    if amsterdam {
+    if expected_exceptions.is_none() {
         let block = Block::new(header.clone(), body.clone());
-        header.block_access_list_hash = Some(block_access_list_hash(test, &fork, &block).await?);
+        let commitments = block_commitments(test, fork, &block).await?;
+        header.requests_hash = commitments.requests_hash;
+        header.block_access_list_hash = commitments.block_access_list_hash;
     }
     let block = Block::new(header, body);
 
@@ -240,33 +314,36 @@ pub async fn run_test(test: &Test, test_case: &TestCase) -> Result<(), RunnerErr
 
     let blockchain = Blockchain::for_test_harness_with_pool(store, merkle_pool());
 
-    let result = blockchain.add_block_pipeline(block, None);
-
-    if let Err(err) = &result
-        && test_case.post.expected_exceptions.is_none()
-    {
-        return Err(RunnerError::Custom(format!(
-            "Execution failed but test didn't expect any error: {err}"
-        )));
+    match (
+        blockchain.add_block_pipeline(block, None),
+        expected_exceptions,
+    ) {
+        (Ok(()), None) => Ok(()),
+        (Ok(()), Some(expected)) => Err(RunnerError::InvalidBlockImported {
+            expected: expected.clone(),
+        }),
+        (Err(error), Some(_)) if refuses_the_transaction(&error) => Ok(()),
+        (Err(error), _) => Err(RunnerError::BlockImport(error)),
     }
-    if test_case.post.expected_exceptions.is_some() && result.is_ok() {
-        return Err(RunnerError::Custom(
-            "Test expected an error but execution didn't fail.".to_string(),
-        ));
-    }
-
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::modules::test_fixtures::{frame_fixture, frame_tx, run_alone};
-    use ethrex_common::Address;
-    use ethrex_common::types::{
-        FRAME_RECEIPT_STATUS_SUCCESS, FrameReceipt, FrameTransaction, Log, TxType,
+    use crate::modules::{
+        test_fixtures::{SENDER, frame_fixture, frame_tx, run_alone, txbytes},
+        types::{Env, TransactionExpectedException},
     };
-    use ethrex_levm::errors::{TxResult, VMError};
+    use ethrex_common::Address;
+    use ethrex_common::constants::GAS_PER_BLOB;
+    use ethrex_common::types::{
+        EIP1559Transaction, FRAME_RECEIPT_STATUS_SUCCESS, FrameReceipt, FrameTransaction,
+        InvalidBlockHeaderError, Log, TxKind, TxType,
+    };
+    use ethrex_l2_rpc::signer::{LocalSigner, Signable, Signer};
+    use ethrex_levm::errors::{TxResult, TxValidationError, VMError};
+    use ethrex_vm::{EvmError, system_contracts::WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS};
+    use secp256k1::SecretKey;
 
     /// A frame transaction in a state test's block gets the receipt block execution
     /// gives it: its payer, its per-frame receipts in frame order and the post-refund
@@ -355,16 +432,363 @@ mod tests {
             assert_eq!(header_gas, regular_gas.max(state_gas));
             assert!(header_gas < report.gas_used);
 
-            let error = run_test(&test, &test.test_cases[0])
-                .await
-                .expect_err("a zero state root");
-            assert!(format!("{error:?}").contains("State Root"), "{error:?}");
+            let error = run(&test).await.expect_err("a zero state root");
+            assert!(
+                matches!(
+                    error,
+                    RunnerError::BlockImport(ChainError::InvalidBlock(
+                        InvalidBlockError::StateRootMismatch
+                    ))
+                ),
+                "{error:?}"
+            );
             test.test_cases[0].post.hash = root;
-            // The same with a `secretKey` beside its `txbytes`, which signs nothing.
-            for secret_key in [None, Some(H256::repeat_byte(0x46))] {
-                test.test_cases[0].secret_key = secret_key;
-                run_test(&test, &test.test_cases[0]).await.unwrap();
-            }
+            run(&test).await.unwrap();
         }
+    }
+
+    async fn run(test: &Test) -> Result<(), RunnerError> {
+        run_test(test, &test.test_cases[0]).await
+    }
+
+    /// [`frame_fixture`] at Hegota with the post-state root running it leaves.
+    async fn passing_fixture() -> Test {
+        with_post_root(frame_fixture("Hegota")).await
+    }
+
+    async fn with_post_root(mut test: Test) -> Test {
+        test.test_cases[0].post.hash = run_alone(&test).await.1;
+        test
+    }
+
+    /// `test` expecting its transaction to be refused for `exception`.
+    fn expecting(mut test: Test, exception: TransactionExpectedException) -> Test {
+        test.test_cases[0].post.expected_exceptions = Some(vec![exception]);
+        test
+    }
+
+    /// The parent the runner builds leads to the fixture's own base fee and excess blob gas,
+    /// also where EIP-7918's reserve price decides the excess: a parent of base fee 80, which
+    /// a block of base fee 70 follows, prices a blob over a blob base fee of 1, and one with
+    /// the target's excess and no blobs would lead to that excess and not to none.
+    #[tokio::test]
+    async fn a_block_has_the_base_fee_and_excess_blob_gas_of_its_fixture() {
+        let gas_per_blob = u64::from(GAS_PER_BLOB);
+        for (base_fee, excess_blob_gas) in [
+            (70, 0),
+            (70, 10 * gas_per_blob),
+            (1_000_000_000, 0),
+            (7, 0),
+            (7, 3 * gas_per_blob),
+        ] {
+            let mut test = frame_fixture("Hegota");
+            test.env.current_base_fee = Some(base_fee.into());
+            test.env.current_excess_blob_gas = Some(excess_blob_gas.into());
+            let test = with_post_root(test).await;
+            let result = run(&test).await;
+            assert!(
+                result.is_ok(),
+                "base fee {base_fee}, excess blob gas {excess_blob_gas}: {result:?}"
+            );
+        }
+    }
+
+    /// The header commits to the requests the block's execution makes, here one withdrawal
+    /// request its predeploy returns, and not to an empty list of them.
+    #[tokio::test]
+    async fn a_block_that_makes_requests_commits_to_them() {
+        let mut test = frame_fixture("Hegota");
+        let predeploy = test
+            .pre
+            .get_mut(&WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS.address)
+            .expect("the withdrawal request predeploy");
+        // PUSH1 76, PUSH0, RETURN: one request, all zeros.
+        predeploy.code = Bytes::from_static(&[0x60, 0x4c, 0x5f, 0xf3]);
+        let test = with_post_root(test).await;
+        run(&test).await.unwrap();
+
+        let mut request = vec![0x01];
+        request.extend([0; 76]);
+        let hash = compute_requests_hash(&[EncodedRequests(request.into())]);
+        assert_ne!(hash, *DEFAULT_REQUESTS_HASH);
+        let case = &test.test_cases[0];
+        let block = Block::new(
+            BlockHeader {
+                number: 1,
+                timestamp: 1_000,
+                gas_limit: test.env.current_gas_limit,
+                base_fee_per_gas: Some(7),
+                excess_blob_gas: Some(0),
+                blob_gas_used: Some(0),
+                parent_beacon_block_root: Some(H256::zero()),
+                ..Default::default()
+            },
+            BlockBody {
+                transactions: vec![Transaction::FrameTransaction(frame_tx())],
+                withdrawals: Some(vec![]),
+                ..Default::default()
+            },
+        );
+        let commitments = block_commitments(&test, case.fork, &block).await.unwrap();
+        assert_eq!(commitments.requests_hash, Some(hash));
+        assert!(commitments.block_access_list_hash.is_some());
+    }
+
+    /// A block that does not execute, here without code at a request predeploy, has no
+    /// access list: the failure is the test's, whatever else the test expects of its import.
+    #[tokio::test]
+    async fn a_block_that_does_not_execute_fails_with_its_own_error() {
+        let mut test = passing_fixture().await;
+        test.pre
+            .remove(&WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS.address);
+        let error = run(&test).await.expect_err("a block without a predeploy");
+        assert!(
+            matches!(
+                error,
+                RunnerError::BlockExecution(EvmError::SystemContractCallFailed(_))
+            ),
+            "{error:?}"
+        );
+    }
+
+    /// A test expecting an exception passes only when that exception is what refuses its
+    /// transaction, alone and in the block.
+    #[tokio::test]
+    async fn an_expected_exception_passes_only_for_that_exception() {
+        use TransactionExpectedException::*;
+        // The budget of 1 ETH does not pay the transaction's gas at this base fee.
+        let mut unpayable = passing_fixture().await;
+        unpayable.env.current_base_fee = Some(U256::from(10).pow(15.into()));
+        run(&expecting(unpayable.clone(), InsufficientMaxFeePerGas))
+            .await
+            .unwrap();
+        run(&expecting(unpayable.clone(), Other)).await.unwrap();
+
+        // Refused for another reason than the one expected.
+        let error = run(&expecting(unpayable.clone(), NonceIsMax))
+            .await
+            .expect_err("another exception");
+        assert!(
+            matches!(
+                &error,
+                RunnerError::UnexpectedOutcome {
+                    got: Some(VMError::TxValidation(got)),
+                    ..
+                } if matches!(**got, TxValidationError::InsufficientMaxFeePerGas)
+            ),
+            "{error:?}"
+        );
+        // Refused when no exception is expected.
+        let error = run(&unpayable).await.expect_err("an unexpected exception");
+        assert!(matches!(error, RunnerError::VMError(_)), "{error:?}");
+        // Not refused at all.
+        let error = run(&expecting(passing_fixture().await, Other))
+            .await
+            .expect_err("no exception");
+        assert!(
+            matches!(error, RunnerError::UnexpectedOutcome { got: None, .. }),
+            "{error:?}"
+        );
+        // Refused as expected, in a block whose header is invalid: it says nothing of the
+        // transaction. Its timestamp is its parent's.
+        let mut setup = expecting(unpayable, InsufficientMaxFeePerGas);
+        setup.env.current_timestamp = U256::zero();
+        let error = run(&setup).await.expect_err("an invalid header");
+        assert!(
+            matches!(
+                error,
+                RunnerError::BlockImport(ChainError::InvalidBlock(
+                    InvalidBlockError::InvalidHeader(_)
+                ))
+            ),
+            "{error:?}"
+        );
+    }
+
+    /// Only what block validation finds of the transaction itself counts as refusing it.
+    #[test]
+    fn only_a_fault_of_the_transaction_refuses_it() {
+        let block = |error| ChainError::InvalidBlock(error);
+        for refusal in [
+            block(InvalidBlockError::InvalidTransaction("nonce".to_string())),
+            block(InvalidBlockError::InvalidTransactionChainId {
+                have: U256::from(2),
+                want: 1,
+            }),
+            block(InvalidBlockError::ExceededMaxBlobNumberPerBlock),
+            ChainError::InvalidTransaction("nonce".to_string()),
+        ] {
+            assert!(refuses_the_transaction(&refusal), "{refusal:?}");
+        }
+        for unrelated in [
+            block(InvalidBlockHeaderError::ExcessBlobGasIncorrect.into()),
+            block(InvalidBlockError::RequestsHashMismatch),
+            block(InvalidBlockError::BlockAccessListHashMismatch),
+            block(InvalidBlockError::ReceiptsRootMismatch),
+            block(InvalidBlockError::GasUsedMismatch(1, 0)),
+            block(InvalidBlockError::StateRootMismatch),
+            ChainError::EvmError(EvmError::SystemContractCallFailed("empty".to_string())),
+            ChainError::ParentNotFound,
+        ] {
+            assert!(!refuses_the_transaction(&unrelated), "{unrelated:?}");
+        }
+    }
+
+    /// A frame transaction whose fault its signed bytes hold is judged by them and then
+    /// refused in a block, or by them alone when they do not decode: then no transaction can
+    /// be built from the fixture's fields, whose fees a frame fixture lacks, with a
+    /// `secretKey` or without.
+    #[tokio::test]
+    async fn a_fault_of_the_signed_bytes_is_the_expected_exception() {
+        use TransactionExpectedException::*;
+        let with_txbytes = |mut test: Test, bytes: Bytes| {
+            test.test_cases[0].tx_bytes = bytes;
+            test
+        };
+        let valid = passing_fixture().await;
+        let other_chain = with_txbytes(
+            valid.clone(),
+            txbytes(FrameTransaction {
+                chain_id: U256::from(2),
+                ..frame_tx()
+            }),
+        );
+        run(&expecting(other_chain.clone(), InvalidChainId))
+            .await
+            .unwrap();
+        for (test, expected) in [
+            (&valid, InvalidChainId),
+            (&other_chain, InvalidSignatureVrs),
+        ] {
+            let error = run(&expecting(test.clone(), expected))
+                .await
+                .expect_err("no such fault");
+            assert!(
+                matches!(error, RunnerError::TxBytesWithoutFault { .. }),
+                "{error:?}"
+            );
+        }
+
+        for secret_key in [None, Some(H256::repeat_byte(0x46))] {
+            let mut undecodable = with_txbytes(valid.clone(), Bytes::from_static(&[0x06, 0xc0]));
+            undecodable.test_cases[0].secret_key = secret_key;
+            run(&expecting(undecodable.clone(), RlpInvalidValue))
+                .await
+                .unwrap();
+            let error = run(&expecting(undecodable.clone(), NonceIsMax))
+                .await
+                .expect_err("another exception");
+            assert!(
+                matches!(error, RunnerError::TxBytesWithoutFault { .. }),
+                "{error:?}"
+            );
+            let error = run(&undecodable).await.expect_err("nothing to run");
+            assert!(
+                matches!(&error, RunnerError::Custom(reason) if reason.contains("txbytes")),
+                "{error:?}"
+            );
+        }
+    }
+
+    /// The block of a test whose fault its signed bytes hold carries the transaction they
+    /// encode, which it is refused for, and not the one a `secretKey` beside them would sign
+    /// from the fixture's fields, which is valid.
+    #[tokio::test]
+    async fn a_block_holds_the_faulty_transaction_the_signed_bytes_encode() {
+        let signer = LocalSigner::new(SecretKey::from_slice(&[0x46; 32]).unwrap());
+        let mut test = passing_fixture().await;
+        let account = test.pre[&SENDER].clone();
+        test.pre.insert(signer.address, account);
+        let case = &mut test.test_cases[0];
+        case.secret_key = Some(H256::repeat_byte(0x46));
+        case.sender = signer.address;
+        case.to = TxKind::Call(Address::repeat_byte(0xaa));
+        case.gas = 100_000;
+        case.max_fee_per_gas = Some(100.into());
+        case.max_priority_fee_per_gas = Some(1.into());
+        let mut tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+            chain_id: 2,
+            max_priority_fee_per_gas: 1,
+            max_fee_per_gas: 100,
+            gas_limit: 100_000,
+            to: case.to.clone(),
+            ..Default::default()
+        });
+        tx.sign_inplace(&Signer::Local(signer)).await.unwrap();
+        case.tx_bytes = tx.encode_canonical_to_vec().into();
+        run(&expecting(
+            test,
+            TransactionExpectedException::InvalidChainId,
+        ))
+        .await
+        .unwrap();
+    }
+
+    /// A frame transaction runs from its `txbytes` with a `secretKey` beside them as without
+    /// one: its block is the same.
+    #[tokio::test]
+    async fn a_secret_key_beside_a_frame_transaction_changes_nothing() {
+        let mut test = passing_fixture().await;
+        test.test_cases[0].secret_key = Some(H256::repeat_byte(0x46));
+        run(&test).await.unwrap();
+    }
+
+    /// A number wider than the header field it is meant for is an error of the fixture, not a
+    /// panic of the runner.
+    #[tokio::test]
+    async fn a_fixture_number_too_wide_for_the_header_is_an_error() {
+        let wide = U256::from(u64::MAX) + 1;
+        let valid = passing_fixture().await;
+        type Set = fn(&mut Env, U256);
+        let fields: [(&str, Set); 5] = [
+            ("slotNumber", |env, wide| env.slot_number = Some(wide)),
+            ("currentExcessBlobGas", |env, wide| {
+                env.current_excess_blob_gas = Some(wide)
+            }),
+            ("currentBaseFee", |env, wide| {
+                env.current_base_fee = Some(wide)
+            }),
+            ("currentTimestamp", |env, wide| env.current_timestamp = wide),
+            ("currentNumber", |env, wide| env.current_number = wide),
+        ];
+        for (field, set) in fields {
+            let mut test = valid.clone();
+            set(&mut test.env, wide);
+            let error = run(&test).await.expect_err(field);
+            assert!(
+                matches!(&error, RunnerError::Custom(reason) if reason.contains(field)),
+                "{field}: {error:?}"
+            );
+        }
+        // The widest the header holds: a valid slot, and an excess blob gas no parent leads to.
+        let mut test = valid.clone();
+        test.env.slot_number = Some(u64::MAX.into());
+        run(&test).await.unwrap();
+        test.env.current_excess_blob_gas = Some(u64::MAX.into());
+        run(&test).await.expect_err("no block has it");
+    }
+
+    /// A bulk run runs every case and fails when any of them did, so its exit status does.
+    #[tokio::test]
+    async fn a_bulk_run_fails_when_a_case_does() {
+        let passing = passing_fixture().await;
+        let failing = frame_fixture("Hegota");
+        run_tests(vec![]).await.unwrap();
+        run_tests(vec![passing.clone(), passing.clone()])
+            .await
+            .unwrap();
+        let error = run_tests(vec![failing.clone(), passing, failing])
+            .await
+            .expect_err("two cases fail");
+        assert!(
+            matches!(
+                error,
+                RunnerError::FailedCases {
+                    failed: 2,
+                    total: 3
+                }
+            ),
+            "{error:?}"
+        );
     }
 }
