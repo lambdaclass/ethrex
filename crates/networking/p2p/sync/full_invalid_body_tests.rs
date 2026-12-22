@@ -606,31 +606,100 @@ async fn a_made_up_undecodable_body_invalidates_nothing() {
     assert_eq!(chain.latest_valid_ancestor(head).await, None);
 }
 
-/// The consensus client asks about the sync head, so it SHALL be recorded before the batches
-/// in between, which can be many: here the node shuts down before the first of them.
-#[tokio::test]
-async fn the_sync_head_is_recorded_before_the_batches_in_between() {
+/// A chain of `2 * EXECUTE_BATCH_SIZE + 2` blocks above an invalid one, with the headers after
+/// the invalid one stored as a sync leaves them.
+async fn staged_chain() -> (Chain, Vec<H256>, Range<u64>) {
     let mut chain = Chain::new().await;
-    let invalid = chain.push(&unknown_type());
-    let between = chain.push(&[]);
-    let head = chain.push(&[]);
-    let genesis = chain.genesis.hash();
-    let headers = chain.headers.clone();
-    chain.store.add_fullsync_batch(headers).await.unwrap();
-    let shutdown = CancellationToken::new();
-    shutdown.cancel();
+    let count = 2 * *EXECUTE_BATCH_SIZE + 2;
+    let hashes = (0..=count).map(|_| chain.push(&[])).collect();
+    let staged = chain.headers[1..].to_vec();
+    chain.store.add_fullsync_batch(staged).await.unwrap();
+    (chain, hashes, 2..count as u64 + 2)
+}
+
+/// Records the blocks of [`staged_chain`] as invalid.
+async fn record(
+    chain: &Chain,
+    hashes: &[H256],
+    staged: &Range<u64>,
+    shutdown: &CancellationToken,
+) -> Result<InvalidChainRecord, SyncError> {
     record_invalid_chain(
         &chain.store,
-        genesis,
-        vec![invalid],
-        2..4,
+        chain.genesis.hash(),
+        vec![hashes[0]],
+        staged.clone(),
         &[],
-        head,
-        &shutdown,
+        hashes[hashes.len() - 1],
+        shutdown,
     )
     .await
-    .unwrap();
-    assert_eq!(chain.latest_valid_ancestor(invalid).await, Some(genesis));
-    assert_eq!(chain.latest_valid_ancestor(head).await, Some(genesis));
-    assert_eq!(chain.latest_valid_ancestor(between).await, None);
+}
+
+/// The numbers of the headers of [`staged_chain`] still in the store.
+async fn staged_numbers(chain: &Chain, staged: &Range<u64>) -> Vec<u64> {
+    let count = staged.end - staged.start;
+    let headers = chain.store.read_fullsync_batch(staged.start, count).await;
+    let headers = headers.unwrap().into_iter().flatten();
+    headers.map(|header| header.number).collect()
+}
+
+/// The consensus client asks about the sync head, so it SHALL be recorded before the batches
+/// in between, which can be many: here the node shuts down before the first of them. The
+/// headers of those SHALL then stay in the store, and suffice to record the rest later.
+#[tokio::test]
+async fn an_interrupted_record_has_the_sync_head_and_keeps_what_is_left_to_record() {
+    let (chain, hashes, staged) = staged_chain().await;
+    let genesis = chain.genesis.hash();
+    let all: Vec<u64> = staged.clone().collect();
+    let shutdown = CancellationToken::new();
+    shutdown.cancel();
+    let result = record(&chain, &hashes, &staged, &shutdown).await;
+    assert_eq!(result.unwrap(), InvalidChainRecord::Interrupted);
+    let last = hashes.len() - 1;
+    for (position, hash) in hashes.iter().enumerate() {
+        let recorded = (position == 0 || position == last).then_some(genesis);
+        assert_eq!(chain.latest_valid_ancestor(*hash).await, recorded);
+    }
+    assert_eq!(staged_numbers(&chain, &staged).await, all);
+
+    let result = record(&chain, &hashes, &staged, &CancellationToken::new()).await;
+    assert_eq!(result.unwrap(), InvalidChainRecord::Complete);
+    for hash in &hashes {
+        assert_eq!(chain.latest_valid_ancestor(*hash).await, Some(genesis));
+    }
+    assert!(staged_numbers(&chain, &staged).await.is_empty());
+}
+
+/// A stored header that is missing, or that another sync left, hides which blocks are invalid.
+/// That SHALL be an error, with the sync head recorded and the other headers kept, never a
+/// record that passes for complete.
+#[tokio::test]
+async fn a_missing_stored_header_is_an_error() {
+    let size = *EXECUTE_BATCH_SIZE as u64;
+    for foreign in [false, true] {
+        for number in [2, 3, size + 1, size + 2, 2 * size + 3] {
+            let (chain, hashes, staged) = staged_chain().await;
+            chain.store.clear_fullsync_headers().await.unwrap();
+            let mut headers = chain.headers[1..].to_vec();
+            let position = headers.iter().position(|h| h.number == number).unwrap();
+            if foreign {
+                headers[position].parent_hash = H256::repeat_byte(0xfe);
+            } else {
+                headers.remove(position);
+            }
+            let kept: Vec<u64> = headers.iter().map(|header| header.number).collect();
+            chain.store.add_fullsync_batch(headers).await.unwrap();
+
+            let result = record(&chain, &hashes, &staged, &CancellationToken::new()).await;
+            assert!(
+                matches!(result, Err(SyncError::MissingFullsyncBatch)),
+                "header {number}, foreign {foreign}: {result:?}"
+            );
+            let head = hashes[hashes.len() - 1];
+            let genesis = chain.genesis.hash();
+            assert_eq!(chain.latest_valid_ancestor(head).await, Some(genesis));
+            assert_eq!(staged_numbers(&chain, &staged).await, kept);
+        }
+    }
 }

@@ -316,14 +316,27 @@ async fn download_batch(
     }))
 }
 
+/// How far [`record_invalid_chain`] got.
+#[must_use]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InvalidChainRecord {
+    /// Every block is recorded.
+    Complete,
+    /// The node shut down before the blocks of some later batch were recorded.
+    Interrupted,
+}
+
 /// Records the blocks from an invalid one up to the sync head as invalid, so the Engine API
 /// answers `INVALID` with `last_valid_hash` for any of them.
 ///
-/// `batch` holds the blocks of the invalid one's batch not recorded yet, `later_batches` the
-/// numbers of the later downloaded headers, which the store holds, and `pending_blocks` the
+/// `batch` holds the last blocks of the invalid one's batch, up to its newest, `later_batches`
+/// the numbers of the later downloaded headers, which the store holds, and `pending_blocks` the
 /// blocks after those, received from the consensus client. The sync head goes first: it is
 /// the block the consensus client asks about.
-#[allow(clippy::arithmetic_side_effects, clippy::as_conversions)]
+///
+/// The stored headers are all that tells which blocks the later batches hold, so they are
+/// removed only once every block is recorded. A header missing among them is an error: the
+/// blocks from it on would pass for unknown ones.
 async fn record_invalid_chain(
     store: &Store,
     last_valid_hash: H256,
@@ -332,7 +345,8 @@ async fn record_invalid_chain(
     pending_blocks: &[Block],
     sync_head: H256,
     cancel_token: &CancellationToken,
-) -> Result<(), SyncError> {
+) -> Result<InvalidChainRecord, SyncError> {
+    let mut parent_hash = batch.last().copied().ok_or(SyncError::NoBlocks)?;
     let hashes = std::iter::once(sync_head)
         .chain(batch)
         .chain(pending_blocks.iter().map(Block::hash));
@@ -341,19 +355,18 @@ async fn record_invalid_chain(
             .set_latest_valid_ancestor(hash, last_valid_hash)
             .await?;
     }
-    for start in later_batches.clone().step_by(*EXECUTE_BATCH_SIZE) {
+    for numbers in batches(later_batches) {
         if cancel_token.is_cancelled() {
-            break;
+            return Ok(InvalidChainRecord::Interrupted);
         }
-        let batch_size = (later_batches.end - start).min(*EXECUTE_BATCH_SIZE as u64);
-        let headers = store.read_fullsync_batch(start, batch_size).await?;
-        for header in headers.iter().flatten() {
+        for hash in staged_hashes(store, numbers, &mut parent_hash).await? {
             store
-                .set_latest_valid_ancestor(header.hash(), last_valid_hash)
+                .set_latest_valid_ancestor(hash, last_valid_hash)
                 .await?;
         }
     }
-    Ok(())
+    store.clear_fullsync_headers().await?;
+    Ok(InvalidChainRecord::Complete)
 }
 
 /// A block is a valid full-sync resume point only if it is canonical AND its post-state is
@@ -1544,7 +1557,7 @@ pub(crate) async fn sync_cycle_full_with_target(
         if next_block_number(parent.number)? != first_pending.header.number {
             let suffix =
                 suffix_above_gap(&store, sync_head, &[], 0..0, pending_blocks, None).await?;
-            record_invalid_chain(
+            let _ = record_invalid_chain(
                 &store,
                 sync_head,
                 suffix.hashes,
@@ -2199,7 +2212,7 @@ pub(crate) async fn sync_cycle_full_with_target(
         if blocks.is_empty() && invalid.is_none() {
             continue;
         }
-        let (invalid, invalid_hashes) = match invalid {
+        let (invalid, mut invalid_hashes) = match invalid {
             Some(InvalidSuffix {
                 error,
                 parent_hash,
@@ -2235,7 +2248,10 @@ pub(crate) async fn sync_cycle_full_with_target(
                 // A block that fails validation is recorded as invalid together with the rest
                 // of `blocks`. The ones after them build on it too.
                 Err(error) => match store.get_latest_valid_ancestor(last_hash).await? {
-                    Some(last_valid_hash) => verdict = Some((last_valid_hash, error)),
+                    Some(last_valid_hash) => {
+                        verdict = Some((last_valid_hash, error));
+                        invalid_hashes.insert(0, last_hash);
+                    }
                     None => return Err(error),
                 },
             }
@@ -2251,7 +2267,7 @@ pub(crate) async fn sync_cycle_full_with_target(
             verdict = Some((parent_hash, error));
         }
         if let Some((last_valid_hash, error)) = verdict {
-            record_invalid_chain(
+            let record = record_invalid_chain(
                 &store,
                 last_valid_hash,
                 invalid_hashes,
@@ -2261,6 +2277,11 @@ pub(crate) async fn sync_cycle_full_with_target(
                 &cancel_token,
             )
             .await?;
+            if record == InvalidChainRecord::Interrupted {
+                warn!(
+                    "Shut down while recording the blocks after an invalid one; keeping their headers"
+                );
+            }
             failure = Some(error);
             break;
         }
@@ -2281,7 +2302,6 @@ pub(crate) async fn sync_cycle_full_with_target(
     download_task.await?;
 
     if let Some(error) = failure {
-        store.clear_fullsync_headers().await?;
         return Err(error);
     }
 
