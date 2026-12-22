@@ -157,6 +157,7 @@ requires = [
     "rpc_method_table_covers_every_namespace",
     "rpc_method_table_is_the_routers",
     "rpc_seeds_reach_every_method",
+    "eth_config_seed_reports_the_announced_fork_id",
     "read_only_methods_leave_the_state_unchanged",
     "raw_transaction_seeds_cover_every_type",
 ]
@@ -250,12 +251,14 @@ must_fail = ".github/workflows/pr-weekly_difffuzz_planted.yaml"
 
 [[harness.precompile-difffuzz.exhaustiveness]]
 # Every precompile LEVM serves (but EXECUTE) is registered and dispatched at every fork
-# that has it and is mapped to a differential fuzzer, and every mapped quick fuzzer runs
-# and passes: an ignored or renamed one fails `requires`.
+# that has it and is mapped to a differential fuzzer, every mapped quick fuzzer runs and
+# passes (an ignored or renamed one fails `requires`), and a BPO fork runs the same
+# precompiles as the fork it comes after.
 name = "precompile difffuzz coverage"
 run = "cargo test -p ethrex-test --test ethrex_tests difffuzz_"
 requires = [
     "difffuzz_covers_every_precompile",
+    "difffuzz_bpo_fork_keeps_every_precompile",
     "difffuzz_precompiles_quick",
     "difffuzz_bls_quick",
     "difffuzz_bls_ops_quick",

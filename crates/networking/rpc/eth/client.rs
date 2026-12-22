@@ -4,12 +4,19 @@ use ethrex_blockchain::Blockchain;
 use ethrex_common::H32;
 use ethrex_common::H160;
 use ethrex_common::serde_utils;
+use ethrex_common::types::BlockHeader;
+use ethrex_common::types::ChainConfig;
 use ethrex_common::types::Fork;
 use ethrex_common::types::ForkBlobSchedule;
 use ethrex_common::types::ForkId;
 use ethrex_p2p::sync_manager::SyncManager;
 use ethrex_storage::Store;
-use ethrex_vm::{precompiles_for_fork, system_contracts::system_contracts_for_fork};
+use ethrex_vm::{
+    EXECUTE, PRECOMPILES,
+    backends::VMType,
+    is_precompile,
+    system_contracts::{DEPOSIT_CONTRACT_ADDRESS, system_contracts_for_fork},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, value::RawValue};
 use tracing::debug;
@@ -299,7 +306,9 @@ struct EthConfigObject {
     chain_id: u64,
     fork_id: H32,
     precompiles: BTreeMap<String, H160>,
-    system_contracts: BTreeMap<String, H160>,
+    /// Omitted for forks before Cancun, which have no system contract (EIP-7910).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    system_contracts: Option<BTreeMap<String, H160>>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -311,21 +320,28 @@ pub struct EthConfigResponse {
 }
 
 impl RpcHandler for Config {
-    fn parse(_params: &Option<Vec<Box<RawValue>>>) -> Result<Self, RpcErr> {
-        Ok(Self {})
+    /// `eth_config` takes no parameters (EIP-7910).
+    fn parse(params: &Option<Vec<Box<RawValue>>>) -> Result<Self, RpcErr> {
+        match params.as_deref() {
+            None | Some([]) => Ok(Self {}),
+            Some(params) => Err(RpcErr::BadParams(format!(
+                "Expected no params and {} were provided",
+                params.len()
+            ))),
+        }
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
         let chain_config = context.storage.get_chain_config();
-        let Some(latest_block) = context
-            .storage
-            .get_block_by_number(context.storage.get_latest_block_number()?)
-            .await?
-        else {
-            return Err(RpcErr::Internal("Failed to fetch latest block".to_string()));
+        // Only headers are read: the configuration of a block whose body is not kept, the
+        // genesis included, is known all the same.
+        let latest_block_timestamp = context.storage.get_latest_block_header().timestamp;
+        let Some(genesis_header) = context.storage.get_block_header(0)? else {
+            return Err(RpcErr::Internal(
+                "Failed to fetch genesis block header".to_string(),
+            ));
         };
 
-        let latest_block_timestamp = latest_block.header.timestamp;
         let current_fork = chain_config.get_fork(latest_block_timestamp);
 
         if current_fork < Fork::Paris {
@@ -334,65 +350,84 @@ impl RpcHandler for Config {
             ));
         }
 
-        let current = get_config_for_fork(current_fork, &context).await?;
-        let next = if let Some(next_fork) = chain_config.next_fork(latest_block_timestamp) {
-            Some(get_config_for_fork(next_fork, &context).await?)
-        } else {
-            None
-        };
-        let last_fork = chain_config.get_last_scheduled_fork();
-        let last = if last_fork > current_fork {
-            Some(get_config_for_fork(last_fork, &context).await?)
-        } else {
-            None
-        };
+        // Each configuration is the one in force from a fork activation timestamp on. The
+        // activations are those the fork id that peers compare is built from, `verkleTime`
+        // among them though no rule here changes with it, so a fork that changes the fork id
+        // is always reported. `current` starts at the latest activation at or before the
+        // head, or at genesis when none is after the genesis timestamp.
+        let (_, activations) = chain_config.gather_forks(genesis_header.clone());
+        let (activated, scheduled) = activations
+            .split_at(activations.partition_point(|&time| time <= latest_block_timestamp));
+        let current_time = activated
+            .last()
+            .copied()
+            .unwrap_or(genesis_header.timestamp);
+
+        let vm_type = context.blockchain.vm_type()?;
+        let config_at = |time| config_at_timestamp(&chain_config, &genesis_header, vm_type, time);
         let response = EthConfigResponse {
-            current,
-            next,
-            last,
+            current: config_at(current_time),
+            next: scheduled.first().copied().map(config_at),
+            last: scheduled.last().copied().map(config_at),
         };
 
         serde_json::to_value(response).map_err(|error| RpcErr::Internal(error.to_string()))
     }
 }
 
-async fn get_config_for_fork(
-    fork: Fork,
-    context: &RpcApiContext,
-) -> Result<EthConfigObject, RpcErr> {
-    let chain_config = context.storage.get_chain_config();
-    let activation_time = chain_config.get_activation_timestamp_for_fork(fork);
-    let genesis_header = context
-        .storage
-        .get_block_by_number(0)
-        .await?
-        .expect("Failed to get genesis block. This should not happen.")
-        .header;
-    let block_number = context.storage.get_latest_block_number()?;
-    let fork_id = if let Some(timestamp) = activation_time {
-        ForkId::new(chain_config, genesis_header, timestamp, block_number).fork_hash
+/// The configuration in force from `timestamp` on: the genesis timestamp, or that of a fork
+/// activated after it. A fork activated at or before genesis reports an activation time of 0
+/// (EIP-7910).
+fn config_at_timestamp(
+    chain_config: &ChainConfig,
+    genesis_header: &BlockHeader,
+    vm_type: VMType,
+    timestamp: u64,
+) -> EthConfigObject {
+    let activation_time = if timestamp == genesis_header.timestamp {
+        0
     } else {
-        H32::zero()
+        timestamp
     };
-    let mut system_contracts = BTreeMap::new();
-    for contract in system_contracts_for_fork(fork) {
-        system_contracts.insert(contract.name.to_string(), contract.address);
-    }
+    // The fork the VM runs blocks with from `timestamp` on. A BPO fork only changes blob
+    // parameters, so the precompiles and system contracts there are those of the fork before it.
+    let fork = chain_config.get_fork(timestamp);
+    // The fork hash is the configuration's, not the head's: every block-number fork comes
+    // before a timestamp-scheduled configuration, so it folds all of them in, whatever block
+    // the head is at. A head behind one of them (Sepolia's merge netsplit block) announces a
+    // fork id without it to its peers until it gets there.
+    let fork_id = ForkId::new(*chain_config, genesis_header.clone(), timestamp, u64::MAX).fork_hash;
 
-    let mut precompiles = BTreeMap::new();
+    let system_contracts = (fork >= Fork::Cancun).then(|| {
+        system_contracts_for_fork(fork)
+            .map(|contract| {
+                // The deposit contract address is chosen by each chain (EIP-6110).
+                let address = if contract.name == DEPOSIT_CONTRACT_ADDRESS.name {
+                    chain_config.deposit_contract_address
+                } else {
+                    contract.address
+                };
+                (contract.name.to_string(), address)
+            })
+            .collect()
+    });
+    // Each precompile is listed when the VM's own dispatch check takes it at this fork and on
+    // this chain: P256VERIFY also runs on an L2 before Osaka, and EXECUTE on L1 from LStar.
+    let precompiles = PRECOMPILES
+        .into_iter()
+        .chain([EXECUTE])
+        .filter(|precompile| is_precompile(&precompile.address, fork, vm_type))
+        .map(|precompile| (precompile.name.to_string(), precompile.address))
+        .collect();
 
-    for precompile in precompiles_for_fork(fork) {
-        precompiles.insert(precompile.name.to_string(), precompile.address);
-    }
-
-    Ok(EthConfigObject {
-        activation_time,
-        blob_schedule: chain_config.get_blob_schedule_for_fork(fork),
+    EthConfigObject {
+        activation_time: Some(activation_time),
+        blob_schedule: chain_config.get_fork_blob_schedule(timestamp),
         chain_id: chain_config.chain_id,
         fork_id,
         precompiles,
         system_contracts,
-    })
+    }
 }
 
 #[cfg(test)]
