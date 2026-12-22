@@ -3944,9 +3944,9 @@ pub struct FrameTransaction {
     pub sender: Address,
     pub frames: Vec<Frame>,
     /// EIP-8141 `fees.max_fee`: one budget, in wei, for all of the transaction's
-    /// execution, state and blob gas. The fee fields decode as 256-bit integers, so
-    /// that a value of 2**128 or more is rejected by the static constraints, which
-    /// bound both below 2**128, rather than by the decoder.
+    /// execution, state and blob gas. Both fee fields are below 2**128: the decoder
+    /// rejects a wider one, and the static constraints reject it in a transaction
+    /// that was not decoded.
     #[rkyv(with=crate::rkyv_utils::U256Wrapper)]
     pub max_fee: U256,
     #[rkyv(with=crate::rkyv_utils::U256Wrapper)]
@@ -4617,7 +4617,8 @@ impl FrameTransaction {
         if self.nonce == u64::MAX {
             return Err("nonce must be below 2**64 - 1".to_string());
         }
-        // Both fee fields are below 2**128.
+        // Both fee fields are below 2**128. The decoder rejects a wider one, so this
+        // is for a transaction built in memory.
         let fee_bound = U256::from(u128::MAX);
         if self.max_fee > fee_bound {
             return Err("max_fee must be below 2**128".to_string());
@@ -4921,15 +4922,15 @@ impl RLPDecode for FrameTransaction {
         let (sender, decoder) = decoder.decode_field("sender")?;
         let (frames, decoder) = decoder.decode_field("frames")?;
         // Decode the nested `fees` list, `[max_fee, max_priority_fee_per_gas]`,
-        // field by field rather than as one tuple. A fee wider than 256 bits is
-        // rejected here, during decoding, and the field name is the only thing that
-        // says *which* fee was malformed -- decoding the pair as a unit reports
-        // `fees ... InvalidLength`, which cannot distinguish the two.
+        // field by field rather than as one tuple. Each fee is below 2**128, so one
+        // wider than 128 bits is rejected here, during decoding, and the field name is
+        // the only thing that says *which* fee was malformed -- decoding the pair as a
+        // unit reports `fees ... InvalidLength`, which cannot distinguish the two.
         let (fees_encoded, decoder) = decoder.get_encoded_item()?;
         let fees_decoder = Decoder::new(&fees_encoded)?;
-        let (max_fee, fees_decoder): (U256, _) = fees_decoder.decode_field("max_fee")?;
-        let (max_priority_fee_per_gas, fees_decoder): (U256, _) =
-            fees_decoder.decode_field("max_priority_fee_per_gas")?;
+        let (max_fee, fees_decoder) = fees_decoder.decode_field::<u128>("max_fee")?;
+        let (max_priority_fee_per_gas, fees_decoder) =
+            fees_decoder.decode_field::<u128>("max_priority_fee_per_gas")?;
         fees_decoder.finish()?;
         let (blob_versioned_hashes, decoder) = decoder.decode_field("blob_versioned_hashes")?;
         let tx = FrameTransaction {
@@ -4938,8 +4939,8 @@ impl RLPDecode for FrameTransaction {
             nonce,
             sender,
             frames,
-            max_fee,
-            max_priority_fee_per_gas,
+            max_fee: U256::from(max_fee),
+            max_priority_fee_per_gas: U256::from(max_priority_fee_per_gas),
             blob_versioned_hashes,
             inner_hash: OnceCell::new(),
             cached_canonical: OnceCell::new(),
@@ -7887,6 +7888,12 @@ mod tests {
         tx.max_fee = U256::from(u128::MAX);
         tx.max_priority_fee_per_gas = U256::from(u128::MAX);
         assert_eq!(tx.validate_static_constraints(), Ok(()));
+        // They decode back in full.
+        let encoded = Transaction::FrameTransaction(tx.clone()).encode_canonical_to_vec();
+        assert_eq!(
+            Transaction::decode_canonical(&encoded),
+            Ok(Transaction::FrameTransaction(tx))
+        );
     }
 
     #[test]
@@ -7908,14 +7915,60 @@ mod tests {
         tx.max_fee = U256::MAX;
         tx.max_priority_fee_per_gas = U256::MAX;
         assert!(tx.validate_static_constraints().is_err());
-        // The fields still decode: the bound is a static constraint, not a width.
-        let encoded = Transaction::FrameTransaction(tx).encode_canonical_to_vec();
-        let Transaction::FrameTransaction(decoded) =
-            Transaction::decode_canonical(&encoded).unwrap()
-        else {
-            panic!("not a frame transaction");
+    }
+
+    #[test]
+    fn fee_fields_wider_than_128_bits_do_not_decode() {
+        // `encoded_fees` is the RLP list `[max_fee, max_priority_fee_per_gas]`, and the
+        // fields around it are those of a valid transaction.
+        let decode = |encoded_fees: &[u8]| {
+            let tx = make_frame_tx_with_gas_limits(vec![21_000]);
+            let mut encoded = vec![TxType::Frame as u8];
+            Encoder::new(&mut encoded)
+                .encode_field(&tx.chain_id)
+                .encode_field(&tx.nonce_keys)
+                .encode_field(&tx.nonce)
+                .encode_field(&tx.sender)
+                .encode_field(&tx.frames)
+                .encode_raw(encoded_fees)
+                .encode_field(&tx.blob_versioned_hashes)
+                .finish();
+            Transaction::decode_canonical(&encoded)
         };
-        assert_eq!(decoded.max_fee, U256::MAX);
+        let max = u128::MAX;
+        assert!(decode(&(max, max).encode_to_vec()).is_ok());
+
+        // 2**128, the largest 256-bit value and 2**256, which only a byte string holds.
+        let two_to_the_256 = Bytes::from([vec![1], vec![0; 32]].concat());
+        for wide in [
+            (U256::from(max) + 1).encode_to_vec(),
+            U256::MAX.encode_to_vec(),
+            two_to_the_256.encode_to_vec(),
+        ] {
+            for (field, fees) in [
+                ("max_fee", [wide.clone(), 1u64.encode_to_vec()]),
+                (
+                    "max_priority_fee_per_gas",
+                    [max.encode_to_vec(), wide.clone()],
+                ),
+            ] {
+                let mut encoded_fees = Vec::new();
+                Encoder::new(&mut encoded_fees)
+                    .encode_raw(&fees[0])
+                    .encode_raw(&fees[1])
+                    .finish();
+                // The error names the field, which is how a client's rejection is told
+                // to be of the fee cap or of the priority fee.
+                assert_eq!(
+                    decode(&encoded_fees),
+                    Err(RLPDecodeError::Custom(format!(
+                        "Error decoding field '{field}' of type u128: InvalidLength"
+                    ))),
+                    "{} bytes of {field}",
+                    wide.len() - 1
+                );
+            }
+        }
     }
 
     #[test]

@@ -129,7 +129,9 @@ where
                 // ethrex's `u64` fee/gas fields. The EIP bounds these at 2**256, so
                 // such a transaction is structurally valid but can never be paid
                 // for; ethrex rejects it while decoding, which is a legitimate way
-                // to reject it and the same shape as `NONCE_IS_MAX` below.
+                // to reject it and the same shape as `NONCE_IS_MAX` below. A frame
+                // transaction's fee fields are `u128`s: EIP-8141 bounds both below
+                // 2**128, so one that does not fit is invalid.
                 "TransactionException.GASPRICE_OVERFLOW"
                 | "TransactionException.PRIORITY_OVERFLOW" => {
                     BlockChainExpectedException::FeeOverflow

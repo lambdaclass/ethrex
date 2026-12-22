@@ -1128,8 +1128,9 @@ fn exception_in_rlp_decoding(block_fixture: &BlockWithRLP) -> bool {
         .iter()
         .any(|case| matches!(case, BlockChainExpectedException::InvalidFrameFormat));
 
-    // A fee field or `gas_limit * price` beyond `u64` does not fit the transaction
-    // types, so these fixtures also fail at decoding rather than at validation.
+    // A fee field or `gas_limit * price` beyond `u64`, or a fee field of a frame
+    // transaction beyond `u128`, does not fit the transaction types, so these fixtures
+    // also fail at decoding rather than at validation.
     let expects_fee_overflow = block_fixture
         .expect_exception
         .as_ref()

@@ -292,7 +292,7 @@ fn ensure_frame_decode_failure_expected(
 /// Whether a frame transaction's decoding failure is the exception a fixture expects. The
 /// decoder names the field it rejected (`Error decoding field '<name>' of type ...`), and the
 /// field tells the exceptions apart: a frame or a reserved nonce key too wide for its type
-/// breaks the frame format, and a fee past 2**256 overflows the fee it names. Any other
+/// breaks the frame format, and a fee of 2**128 or more overflows the fee it names. Any other
 /// decoding failure matches no exception.
 fn frame_decode_error_is_expected(
     exception: &TransactionExpectedException,
@@ -880,8 +880,9 @@ mod tests {
         let frames = frames_with_gas_limit(0u64);
         let wide_gas_frames = frames_with_gas_limit(wide_integer(9));
         let fees = (U256::zero(), U256::zero()).encode_to_vec();
-        let wide_max_fee = (wide_integer(33), U256::zero()).encode_to_vec();
-        let wide_priority_fee = (U256::zero(), wide_integer(33)).encode_to_vec();
+        // The fees are below 2**128, so 17 bytes are one too many.
+        let wide_max_fee = (wide_integer(17), U256::zero()).encode_to_vec();
+        let wide_priority_fee = (U256::zero(), wide_integer(17)).encode_to_vec();
 
         // The well-formed payload decodes, so each failure below comes from the field it widens.
         assert!(Transaction::decode_canonical(&frame_tx_payload(&no_keys, &frames, &fees)).is_ok());

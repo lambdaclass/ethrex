@@ -5568,21 +5568,38 @@ mod tx_announcement_tests {
         }
     }
 
-    /// A pooled response holding a frame transaction with blob versioned hashes
-    /// outside its network wrapper does not decode (EIP-8141 §Networking), so no
-    /// handler counts it as an answer: the request stays pending with its other
-    /// announcer, and the teardown of the connection, which a decode error closes,
-    /// retries the request on that announcer and leaves the hash requestable.
+    /// A pooled response holding a frame transaction that does not decode, one with
+    /// blob versioned hashes outside its network wrapper (EIP-8141 §Networking) or
+    /// with a fee field of 2**128 or more (§Constraints), is no answer: the request
+    /// stays pending with its other announcer, the decode error closes the
+    /// connection, and its teardown retries the request on that announcer and leaves
+    /// the hash requestable.
     #[tokio::test]
-    async fn a_mispaired_pooled_response_answers_nothing_and_its_request_is_retried() {
+    async fn an_undecodable_pooled_response_answers_nothing_and_its_request_is_retried() {
         use crate::rlpx::{eth::transactions::frame_tx_variant, message::RLPxMessage};
         use ethrex_common::types::FrameTransaction;
-        for (eth_version, cap) in [(68, EthCapVersion::V68), (72, EthCapVersion::V72)] {
-            let (mut state, mut outbound) = session(eth_version);
-            let bare = P2PTransaction::FrameTransaction(FrameTransaction {
+        let valid = || frame_tx_variant(ethrex_common::Address::from_low_u64_be(0x5e), &[1; 65]);
+        let two_to_the_128 = U256::from(u128::MAX) + 1;
+        let undecodable = [
+            FrameTransaction {
                 blob_versioned_hashes: vec![H256::repeat_byte(0x01)],
-                ..frame_tx_variant(ethrex_common::Address::from_low_u64_be(0x5e), &[1; 65])
-            });
+                ..valid()
+            },
+            FrameTransaction {
+                max_fee: two_to_the_128,
+                ..valid()
+            },
+            FrameTransaction {
+                max_priority_fee_per_gas: two_to_the_128,
+                ..valid()
+            },
+        ];
+        for ((eth_version, cap), tx) in [(68, EthCapVersion::V68), (72, EthCapVersion::V72)]
+            .into_iter()
+            .flat_map(|version| undecodable.iter().map(move |tx| (version, tx)))
+        {
+            let (mut state, mut outbound) = session(eth_version);
+            let bare = P2PTransaction::FrameTransaction(tx.clone());
             let payload_hash = bare.payload_hash();
             let (tx_type, size) = (bare.tx_type() as u8, bare.encode_canonical_len());
             handle_incoming_message(
@@ -5608,10 +5625,22 @@ mod tx_announcement_tests {
             }
             .expect("encodes");
             let code = cap.eth_capability_offset() + PooledTransactions::CODE;
-            assert!(
-                Message::decode(code, &data, cap, None).is_err(),
-                "eth/{eth_version}: a mispaired pooled response decoded"
-            );
+            let Err(error) = Message::decode(code, &data, cap, None) else {
+                panic!("eth/{eth_version}: the pooled response decoded: {tx:?}");
+            };
+
+            // The error ends the connection's incoming messages and closes it.
+            let closed = CancellationToken::new();
+            let mut incoming = Box::pin(build_bounded_incoming_stream(
+                futures::stream::iter(vec![Err(error.into())]),
+                None,
+                Arc::new(Semaphore::new(1)),
+                Arc::clone(&state.awaited_responses),
+                closed.clone(),
+                || {},
+            ));
+            assert!(incoming.next().await.is_none(), "eth/{eth_version}");
+            assert!(closed.is_cancelled(), "eth/{eth_version}");
 
             // Nothing answered the request: it is pending and its fallback still holds
             // the hash.
@@ -7208,11 +7237,17 @@ mod tx_announcement_tests {
         use crate::rlpx::eth::transactions::frame_tx_variant;
         let secret = SecretKey::from_slice(&[0x31; 32]).expect("a key");
         let sender = account_of(&secret);
-        let cases: [(&str, ethrex_common::types::FrameTransaction); 3] = [
+        let cases: [(&str, ethrex_common::types::FrameTransaction); 4] = [
             (
                 "a proof that does not hold",
                 frame_tx_variant(sender, &[1; 65]),
             ),
+            (
+                "a nonce key",
+                signed_frame_tx(&secret, |tx| tx.nonce_keys = vec![U256::zero()]),
+            ),
+            // Its encoding does not decode, so no peer can deliver it: it stands for
+            // the static constraint that keeps the bound in the handler.
             (
                 "a tip of 2**128",
                 signed_frame_tx(&secret, |tx| {

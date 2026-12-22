@@ -90,7 +90,7 @@ max_gas <= TX_MAX_TOTAL_GAS_LIMIT = 4,294,967,295 = u32::MAX
 
 The sums use `u128` without overflow. The total cap includes intrinsic gas and the calldata floor and replaces the `total_frame_gas < 2^64` bound.
 
-Both `max_fee` and `max_priority_fee_per_gas` must be below `2^128`. They decode as `U256`; values at or above the bound fail static validation. RPC receipts retain `RpcReceiptTxInfo.effective_gas_price` as `U256`, and `eth_feeHistory` retains rewards as `U256`, preserving valid frame gas prices of `2^64` or more.
+Both `max_fee` and `max_priority_fee_per_gas` must be below `2^128`. The RLP decoder reads them as `u128`, so a wider value does not decode and the error names the field. The fields are held as `U256`, and static validation rejects a value at or above the bound in a transaction that was not decoded. RPC receipts retain `RpcReceiptTxInfo.effective_gas_price` as `U256`, and `eth_feeHistory` retains rewards as `U256`, preserving valid frame gas prices of `2^64` or more.
 
 Receipts keep the block's `blob_base_fee` as `U256`. A frame transaction's receipt `effectiveGasPrice` is `base_fee + priority_fee_paid / gas_used`, with a zero priority-fee component when `gas_used == 0`. This excludes the blob gas burn, reported separately as `blobGasPrice * blobGasUsed`. Frame rewards use the block's actual blob base fee. `eth_feeHistory` weights reward percentiles by each transaction's gas used from its receipt, handles the 100th percentile and empty blocks, and skips a receiptless snap-pivot block when a requested range with rewards reaches it.
 
