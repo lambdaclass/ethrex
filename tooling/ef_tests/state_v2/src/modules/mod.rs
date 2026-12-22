@@ -6,5 +6,7 @@ pub mod report;
 pub mod result_check;
 pub mod runner;
 pub mod statetest;
+#[cfg(test)]
+pub(crate) mod test_fixtures;
 pub mod types;
 pub mod utils;

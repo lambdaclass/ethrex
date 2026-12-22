@@ -80,12 +80,12 @@ pub async fn check_test_case_results(
         check_root(vm, initial_block_hash, store, test_case, &mut checks_result).await?;
         // We only compare the other fields if there is a root mismatch, otherwise, test has passed.
         if !checks_result.passed {
-            // Verify hashed logs.
-            check_logs(
-                test_case,
-                &execution_result.clone().unwrap(),
-                &mut checks_result,
-            );
+            // Verify hashed logs. A transaction refused although none was expected to be left
+            // none, and the reason it was refused for is what tells the mismatch.
+            match execution_result {
+                Ok(report) => check_logs(test_case, &report, &mut checks_result),
+                Err(error) => checks_result.exception_diff = Some((Vec::new(), Some(error))),
+            }
 
             // Verify accounts' post state.
             check_accounts_state(&mut vm.db.clone(), test_case, &mut checks_result, genesis);
@@ -149,7 +149,7 @@ pub fn check_exception(
 
 /// Verifies whether a transaction execution error is contained in a vector of
 /// expected exceptions.
-fn exception_matches_expected(
+pub(crate) fn exception_matches_expected(
     expected_exceptions: Vec<TransactionExpectedException>,
     returned_error: VMError,
 ) -> bool {

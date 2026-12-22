@@ -33,7 +33,7 @@ fn merkle_pool() -> Arc<rayon::ThreadPool> {
 use crate::modules::types::TestCase;
 use crate::modules::{
     error::RunnerError,
-    runner::{get_tx_from_test_case, get_vm_env_for_test},
+    runner::{frame_tx_from_txbytes, get_tx_from_test_case, get_vm_env_for_test},
     types::{Test, header_u64},
     utils::{load_initial_state, required},
 };
@@ -109,8 +109,8 @@ async fn block_access_list_hash(
 
 pub async fn run_test(test: &Test, test_case: &TestCase) -> Result<(), RunnerError> {
     // 1. We need to do a pre-execution with LEVM because we need to know gas used and generate receipts for the block header.
-    let env = get_vm_env_for_test(test.env, test_case)?;
-    let tx = get_tx_from_test_case(test_case).await?;
+    let tx = get_tx_from_test_case(test_case, frame_tx_from_txbytes(test_case)).await?;
+    let env = get_vm_env_for_test(test.env, test_case, &tx)?;
     let tracer = LevmCallTracer::disabled();
 
     let (mut db, initial_block_hash, store, _genesis) =
@@ -261,16 +261,12 @@ pub async fn run_test(test: &Test, test_case: &TestCase) -> Result<(), RunnerErr
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::modules::{runner::needs_txbytes_validation, types::Tests};
+    use crate::modules::test_fixtures::{frame_fixture, frame_tx, run_alone};
     use ethrex_common::Address;
     use ethrex_common::types::{
-        APPROVE_EXECUTION_AND_PAYMENT, FRAME_RECEIPT_STATUS_SUCCESS, Frame, FrameMode,
-        FrameReceipt, FrameTransaction, GenesisAccount, Log, TxType,
+        FRAME_RECEIPT_STATUS_SUCCESS, FrameReceipt, FrameTransaction, Log, TxType,
     };
     use ethrex_levm::errors::{TxResult, VMError};
-    use ethrex_vm::system_contracts::{
-        AMSTERDAM_REQUEST_PREDEPLOYS, HEGOTA_REQUEST_PREDEPLOYS, PRAGUE_SYSTEM_CONTRACTS,
-    };
 
     /// A frame transaction in a state test's block gets the receipt block execution
     /// gives it: its payer, its per-frame receipts in frame order and the post-refund
@@ -332,90 +328,6 @@ mod tests {
         assert_eq!(block_receipts(&tx, &report).1, 60_000);
     }
 
-    const SENDER: Address = Address::repeat_byte(0x51);
-    const STORER: Address = Address::repeat_byte(0x52);
-
-    /// A Hegota state test of one frame transaction: a VERIFY frame whose sender approves
-    /// execution and payment, then a SENDER frame that calls `STORER`, which writes a new
-    /// storage slot, charged both execution and state gas. The post-state root is left zero.
-    fn frame_fixture(fork: &str) -> Test {
-        let tx = Transaction::FrameTransaction(FrameTransaction {
-            chain_id: U256::one(),
-            sender: SENDER,
-            frames: vec![
-                Frame {
-                    mode: u8::from(FrameMode::Verify),
-                    flags: APPROVE_EXECUTION_AND_PAYMENT,
-                    target: SENDER,
-                    gas_limit: 50_000,
-                    ..Default::default()
-                },
-                Frame {
-                    mode: u8::from(FrameMode::Sender),
-                    target: STORER,
-                    gas_limit: 100_000,
-                    state_gas_limit: 1_000_000,
-                    ..Default::default()
-                },
-            ],
-            max_fee: U256::from(10).pow(18.into()),
-            max_priority_fee_per_gas: U256::one(),
-            ..Default::default()
-        });
-        let account = |balance: &str, code: &str| {
-            serde_json::json!({
-                "balance": balance, "code": code, "nonce": "0x0", "storage": {},
-            })
-        };
-        let mut pre = serde_json::Map::new();
-        // APPROVE of the scope 3, both.
-        pre.insert(
-            format!("{SENDER:#x}"),
-            account("0x56bc75e2d63100000", "0x600360006000aa00"),
-        );
-        // SSTORE(0, 1).
-        pre.insert(format!("{STORER:#x}"), account("0x0", "0x60015f5500"));
-        // A block is invalid without code at the request predeploys: here it makes none.
-        for predeploy in PRAGUE_SYSTEM_CONTRACTS
-            .iter()
-            .chain(&AMSTERDAM_REQUEST_PREDEPLOYS)
-            .chain(&HEGOTA_REQUEST_PREDEPLOYS)
-        {
-            pre.insert(format!("{:#x}", predeploy.address), account("0x0", "0x00"));
-        }
-        let fixture = serde_json::json!({"frames": {
-            "env": {
-                "currentCoinbase": "0x2adc25665018aa1fe0e6bc666dac8fc2697ff9ba",
-                "currentDifficulty": "0x0",
-                "currentRandom": H256::zero(),
-                "currentGasLimit": "0x1c9c380",
-                "currentNumber": "0x1",
-                "currentTimestamp": "0x3e8",
-                "currentBaseFee": "0x7",
-                "currentExcessBlobGas": "0x0",
-            },
-            "pre": pre,
-            "transaction": {
-                "nonce": "0x0",
-                "gasLimit": [format!("{:#x}", tx.gas_limit())],
-                "to": STORER,
-                "value": ["0x0"],
-                "data": ["0x"],
-                "sender": SENDER,
-                "maxPriorityFeePerGas": "0x1",
-                "frames": [],
-            },
-            "post": {fork: [{
-                "hash": H256::zero(),
-                "logs": H256::zero(),
-                "indexes": {"data": 0, "gas": 0, "value": 0},
-                "txbytes": format!("0x{}", hex::encode(tx.encode_canonical_to_vec())),
-            }]},
-        }});
-        let mut tests: Tests = serde_json::from_value(fixture).expect("the fixture parses");
-        tests.0.remove(0)
-    }
-
     /// A frame transaction using both execution and state gas runs in a block at Hegota:
     /// the header the runner builds, its gas the larger of the two and not their sum, its
     /// receipts root over the frame receipt's SSZ root and its access list hash, is the one
@@ -423,34 +335,10 @@ mod tests {
     #[tokio::test]
     async fn a_frame_transaction_with_execution_and_state_gas_runs_in_a_block() {
         for fork in ["Hegota", "Bogota"] {
-            let test = frame_fixture(fork);
-            let [test_case] = test.test_cases.as_slice() else {
-                panic!("{fork}: {} test cases", test.test_cases.len());
-            };
-            assert_eq!(test_case.fork, Fork::Hegota);
-            // It is executed, and judged by its `txbytes` alone only when they do not decode.
-            assert!(!needs_txbytes_validation(test_case));
-            let mut undecodable = test_case.clone();
-            undecodable.tx_bytes.truncate(2);
-            assert!(needs_txbytes_validation(&undecodable));
+            let mut test = frame_fixture(fork);
+            assert_eq!(test.test_cases[0].fork, Fork::Hegota);
 
-            let (mut db, _, _, genesis) = load_initial_state(&test, &test_case.fork, false)
-                .await
-                .unwrap();
-            let env = get_vm_env_for_test(test.env, test_case).unwrap();
-            let tx = get_tx_from_test_case(test_case).await.unwrap();
-            let report = VM::new(
-                env,
-                &mut db,
-                &tx,
-                LevmCallTracer::disabled(),
-                VMType::L1,
-                &NativeCrypto,
-                None,
-            )
-            .unwrap()
-            .execute()
-            .unwrap();
+            let (report, root) = run_alone(&test).await;
             let frames = report.frame_results.clone().expect("per-frame results");
             assert_eq!(frames.len(), 2);
             assert!(
@@ -462,33 +350,21 @@ mod tests {
             let state_gas = report.state_gas_used;
             let regular_gas = report.gas_used - state_gas;
             assert!(state_gas > 0 && regular_gas > 0, "{report:?}");
+            let tx = Transaction::FrameTransaction(frame_tx());
             let (_, header_gas) = block_receipts(&tx, &report);
             assert_eq!(header_gas, regular_gas.max(state_gas));
             assert!(header_gas < report.gas_used);
 
-            // The state after the block, built as a genesis: the slot written, and the gas
-            // spent paid by the sender, 7 wei a unit burned and 1 to the coinbase.
-            let mut post = genesis;
-            let sender = post.alloc.get_mut(&SENDER).unwrap();
-            sender.nonce = 1;
-            sender.balance -= U256::from(8 * report.gas_spent);
-            let storer = post.alloc.get_mut(&STORER).unwrap();
-            storer.storage.insert(U256::zero(), U256::one());
-            post.alloc.insert(
-                test.env.current_coinbase,
-                GenesisAccount {
-                    balance: report.gas_spent.into(),
-                    code: Bytes::new(),
-                    storage: Default::default(),
-                    nonce: 0,
-                },
-            );
-
-            let mut case = test_case.clone();
-            let error = run_test(&test, &case).await.expect_err("a zero state root");
+            let error = run_test(&test, &test.test_cases[0])
+                .await
+                .expect_err("a zero state root");
             assert!(format!("{error:?}").contains("State Root"), "{error:?}");
-            case.post.hash = post.compute_state_root();
-            run_test(&test, &case).await.unwrap();
+            test.test_cases[0].post.hash = root;
+            // The same with a `secretKey` beside its `txbytes`, which signs nothing.
+            for secret_key in [None, Some(H256::repeat_byte(0x46))] {
+                test.test_cases[0].secret_key = secret_key;
+                run_test(&test, &test.test_cases[0]).await.unwrap();
+            }
         }
     }
 }
