@@ -6,7 +6,7 @@
 
 The EIP baseline is `ethereum/EIPs@master` at [`19ca3abf6c`](https://github.com/ethereum/EIPs/commit/19ca3abf6c), including [EIPs#13001](https://github.com/ethereum/EIPs/pull/13001), which reverts [EIPs#12946](https://github.com/ethereum/EIPs/pull/12946)'s `SELFDESTRUCT` ban in frame transactions in favor of EIP-4758.
 
-The EELS baseline is `ethereum/execution-specs@devnets/hegota/1` at [`d5e051240f`](https://github.com/ethereum/execution-specs/commit/d5e051240f). EELS [#4209](https://github.com/ethereum/execution-specs/pull/4209) and [#4224](https://github.com/ethereum/execution-specs/pull/4224) are merged; [#4199](https://github.com/ethereum/execution-specs/pull/4199) and [#4200](https://github.com/ethereum/execution-specs/pull/4200) are closed.
+The EELS baseline is `ethereum/execution-specs@devnets/hegota/1` at [`370d8cba2b`](https://github.com/ethereum/execution-specs/commit/370d8cba2b), the commit used to fill `tests-hegota-devnet@v1.0.0`. EELS [#4209](https://github.com/ethereum/execution-specs/pull/4209) and [#4224](https://github.com/ethereum/execution-specs/pull/4224) are merged; [#4199](https://github.com/ethereum/execution-specs/pull/4199) and [#4200](https://github.com/ethereum/execution-specs/pull/4200) are closed.
 
 | EIP | Specification changes followed | ethrex behavior |
 |---|---|---|
@@ -90,7 +90,7 @@ max_gas <= TX_MAX_TOTAL_GAS_LIMIT = 4,294,967,295 = u32::MAX
 
 The sums use `u128` without overflow. The total cap includes intrinsic gas and the calldata floor and replaces the `total_frame_gas < 2^64` bound.
 
-Both `max_fee` and `max_priority_fee_per_gas` must be below `2^128`. The RLP decoder reads them as `u128`, so a wider value does not decode and the error names the field. The fields are held as `U256`, and static validation rejects a value at or above the bound in a transaction that was not decoded. RPC receipts retain `RpcReceiptTxInfo.effective_gas_price` as `U256`, and `eth_feeHistory` retains rewards as `U256`, preserving valid frame gas prices of `2^64` or more.
+The RLP decoder reads `max_fee` and `max_priority_fee_per_gas` as `u128` via `decode_frame_fee`. Complete canonical integers of `2^128` or more fail with `Error decoding field '<name>' of type u128: exceeds 128 bits`; missing, truncated, non-canonical or list items retain their distinct decoding errors. The fields are stored as `U256`, and in-memory static validation enforces the same `< 2^128` bound. RPC receipts retain `RpcReceiptTxInfo.effective_gas_price` as `U256`, and `eth_feeHistory` retains rewards as `U256`, preserving valid frame gas prices of `2^64` or more.
 
 Receipts keep the block's `blob_base_fee` as `U256`. A frame transaction's receipt `effectiveGasPrice` is `base_fee + priority_fee_paid / gas_used`, with a zero priority-fee component when `gas_used == 0`. This excludes the blob gas burn, reported separately as `blobGasPrice * blobGasUsed`. Frame rewards use the block's actual blob base fee. `eth_feeHistory` weights reward percentiles by each transaction's gas used from its receipt, handles the 100th percentile and empty blocks, and skips a receiptless snap-pivot block when a requested range with rewards reaches it.
 
@@ -187,6 +187,8 @@ Sweeping to self (`to == beneficiary`) moves no ETH, burns nothing and emits no 
 
 Pre-Hegota forks retain their existing `SELFDESTRUCT` behavior unchanged: Amsterdam's EIP-8246, Cancun's EIP-6780 and the rules of earlier forks.
 
+Opcode traces use `opcode_name_at` to format `0xFF` as `SENDALL` from `Fork::Hegota` and `SELFDESTRUCT` before it in both `structLogger`'s `op` and EIP-3155's `opName`.
+
 ## EIP-7851: Construction
 
 `SETSELFDELEGATE` also succeeds while the executing account is being created by a creation transaction, `CREATE` or `CREATE2`, including from `DELEGATECALL` or `CALLCODE` frames executing as that account. In these contexts, it costs only the 100-gas access.
@@ -266,17 +268,18 @@ A kill requires a failed-test exit status, exactly the named test failing, and t
 | Blockchain, `for_bogota/bogota` in the `flat-partial`, `flat-commit` and `trie` store modes | `make -C tooling/ef_tests/blockchain test-store-modes` | 521/521 files passed in each mode; 0 skipped |
 | Engine, `ETHREX_ENGINE_STRICT_EXCEPTIONS=1` | `make -C tooling/ef_tests/engine test-strict` | 3,663 files / 41,628 cases passed; 0 failed, 0 skipped |
 | State | `make -C tooling/ef_tests/state test-levm` | 31,383/31,383 cases passed |
-| Transaction | `make -C tooling/ef_tests/state test-transactions` | 116/116 cases passed |
+| Transaction | `make -C tooling/ef_tests/state test-transactions` | 116/116 cases passed: 34 valid, 82 invalid |
 
-The results count the Hegota subtrees only; the first four commands also run the base release. The engine runner also passes the release's 9 `blockchain_tests_sync/for_bogota` cases, which the Makefile does not extract. It does not read the `blockchain_tests_engine_reorg` and `blockchain_tests_engine_x` formats.
+The transaction suite pins the inventory of 34 valid and 82 invalid cases in `tooling/ef_tests/state/tests/transaction.rs` and runs in `.github/workflows/pr-main_levm.yaml`.
+
+The results count the Hegota subtrees only; the first four commands also run the base release. The engine runner also passes 9/9 cases from the release's `blockchain_tests_sync/for_bogota`, which the Makefile does not extract. It does not read the `blockchain_tests_engine_reorg` and `blockchain_tests_engine_x` formats.
 
 ## Known Limitations
 
-- **Guest program:** `crates/guest-program-v2` does not yet include the Hegota fork. Its block access list bound remains `gas_limit / 2,000`; `BAL_SYSTEM_ITEMS` and EIP-4758 `SENDALL` apply when Hegota is added there.
+- **Guest program:** `crates/guest-program-v2` does not include the Hegota fork. Its block access list bound remains `gas_limit / 2,000`; `BAL_SYSTEM_ITEMS` and EIP-4758 `SENDALL` apply when Hegota is added there.
 - **leanSPHINCS in zkVM guests:** the guest programs build `ethrex-vm` without default features, so they do not link the leanSPHINCS verifier. They fail with an internal error on a block containing a leanSPHINCS proof frame instead of evaluating it.
 - **SHAKE256 implementation:** the signature hash uses the FIPS 202 SHAKE256 implementation from `tiny-keccak`, an existing dependency, rather than the `sha3` crate.
 - **Peer rate limiting:** per-peer rate limiting of repeated state-dependent failures, a `SHOULD` in EIP-8141 §Peer Handling, is not implemented.
-- **Opcode traces:** traces still format `0xFF` as `SELFDESTRUCT`; this is non-consensus.
 
 ## File Reference
 
