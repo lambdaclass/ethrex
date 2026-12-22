@@ -293,9 +293,9 @@ fn ensure_frame_decode_failure_expected(
 /// Whether a frame transaction's decoding failure is the exception a fixture expects. The
 /// decoder names the field it rejected (`Error decoding field '<name>' of type ...`), and the
 /// field tells the exceptions apart: a frame or a reserved nonce key too wide for its type
-/// breaks the frame format, and a fee of 2**128 or more overflows the fee it names. A fee
-/// with a leading zero or a list in place of a fee overflows nothing: it, like any other
-/// decoding failure, matches no exception.
+/// breaks the frame format, and a fee of 2**128 or more, which the decoder says exceeds 128
+/// bits, overflows the fee it names. A fee that is missing, cut short, not a canonical integer
+/// or a list overflows nothing: it, like any other decoding failure, matches no exception.
 pub(super) fn frame_decode_error_is_expected(
     exception: &TransactionExpectedException,
     error: &RLPDecodeError,
@@ -304,15 +304,13 @@ pub(super) fn frame_decode_error_is_expected(
         return false;
     };
     let rejected = |field: &str| message.starts_with(&format!("Error decoding field '{field}' "));
-    // The error of an integer with more bytes than its type. The decoder gives it for an
-    // item that is missing or cut short as well.
-    let too_wide = |field: &str| rejected(field) && message.ends_with(": InvalidLength");
+    let overflows = |field: &str| rejected(field) && message.ends_with(": exceeds 128 bits");
     match exception {
         TransactionExpectedException::Type6InvalidFrameFormat => {
             rejected("frames") || rejected("nonce_keys")
         }
-        TransactionExpectedException::GasPriceOverflow => too_wide("max_fee"),
-        TransactionExpectedException::PriorityOverflow => too_wide("max_priority_fee_per_gas"),
+        TransactionExpectedException::GasPriceOverflow => overflows("max_fee"),
+        TransactionExpectedException::PriorityOverflow => overflows("max_priority_fee_per_gas"),
         _ => false,
     }
 }
@@ -886,9 +884,11 @@ mod tests {
         let frames = frames_with_gas_limit(0u64);
         let wide_gas_frames = frames_with_gas_limit(wide_integer(9));
         let fees = (U256::zero(), U256::zero()).encode_to_vec();
-        // The fees are below 2**128, so 17 bytes are one too many.
-        let wide_max_fee = (wide_integer(17), U256::zero()).encode_to_vec();
-        let wide_priority_fee = (U256::zero(), wide_integer(17)).encode_to_vec();
+        // The fees are below 2**128, so 2**128 is the first to overflow. 2**256 overflows a
+        // 256-bit integer as well.
+        let two_to_the = |bits: usize| Bytes::from([vec![1], vec![0; bits / 8]].concat());
+        let wide_max_fee = |bits| (two_to_the(bits), U256::zero()).encode_to_vec();
+        let wide_priority_fee = |bits| (U256::zero(), two_to_the(bits)).encode_to_vec();
 
         // The well-formed payload decodes, so each failure below comes from the field it widens.
         assert!(Transaction::decode_canonical(&frame_tx_payload(&no_keys, &frames, &fees)).is_ok());
@@ -903,11 +903,19 @@ mod tests {
                 Type6InvalidFrameFormat,
             ),
             (
-                frame_tx_payload(&no_keys, &frames, &wide_max_fee),
+                frame_tx_payload(&no_keys, &frames, &wide_max_fee(128)),
                 GasPriceOverflow,
             ),
             (
-                frame_tx_payload(&no_keys, &frames, &wide_priority_fee),
+                frame_tx_payload(&no_keys, &frames, &wide_max_fee(256)),
+                GasPriceOverflow,
+            ),
+            (
+                frame_tx_payload(&no_keys, &frames, &wide_priority_fee(128)),
+                PriorityOverflow,
+            ),
+            (
+                frame_tx_payload(&no_keys, &frames, &wide_priority_fee(256)),
                 PriorityOverflow,
             ),
         ];
@@ -934,8 +942,9 @@ mod tests {
         }
     }
 
-    /// A fee that fails to decode for anything but its width, one with a leading zero or a
-    /// list in its place, is no fee overflow, although the error names the same field.
+    /// A fee that fails to decode for anything but its width, one that is missing, cut short or
+    /// a list, or that has a leading zero, is no fee overflow, although the error names the
+    /// same field.
     #[test]
     fn a_malformed_fee_is_no_fee_overflow() {
         let no_keys = Vec::<U256>::new().encode_to_vec();
@@ -945,6 +954,15 @@ mod tests {
         let list = Vec::<U256>::new;
         let zero = U256::zero();
         for (fees, field, reason) in [
+            // `[]`, `[1]`, and a fee of 17 bytes of which the list has two.
+            (vec![0xc0], "max_fee", "InvalidLength"),
+            (vec![0xc1, 1], "max_priority_fee_per_gas", "InvalidLength"),
+            (vec![0xc3, 0x91, 1, 0], "max_fee", "InvalidLength"),
+            (
+                vec![0xc4, 1, 0x91, 1, 0],
+                "max_priority_fee_per_gas",
+                "InvalidLength",
+            ),
             (
                 (leading_zero(), zero).encode_to_vec(),
                 "max_fee",

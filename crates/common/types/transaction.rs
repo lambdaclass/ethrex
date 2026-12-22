@@ -4924,13 +4924,13 @@ impl RLPDecode for FrameTransaction {
         // Decode the nested `fees` list, `[max_fee, max_priority_fee_per_gas]`,
         // field by field rather than as one tuple. Each fee is below 2**128, so one
         // wider than 128 bits is rejected here, during decoding, and the field name is
-        // the only thing that says *which* fee was malformed -- decoding the pair as a
-        // unit reports `fees ... InvalidLength`, which cannot distinguish the two.
+        // the only thing that says *which* fee was rejected -- decoding the pair as a
+        // unit reports `fees ...`, which cannot distinguish the two.
         let (fees_encoded, decoder) = decoder.get_encoded_item()?;
         let fees_decoder = Decoder::new(&fees_encoded)?;
-        let (max_fee, fees_decoder) = fees_decoder.decode_field::<u128>("max_fee")?;
+        let (max_fee, fees_decoder) = decode_frame_fee(fees_decoder, "max_fee")?;
         let (max_priority_fee_per_gas, fees_decoder) =
-            fees_decoder.decode_field::<u128>("max_priority_fee_per_gas")?;
+            decode_frame_fee(fees_decoder, "max_priority_fee_per_gas")?;
         fees_decoder.finish()?;
         let (blob_versioned_hashes, decoder) = decoder.decode_field("blob_versioned_hashes")?;
         let tx = FrameTransaction {
@@ -4947,6 +4947,31 @@ impl RLPDecode for FrameTransaction {
         };
         Ok((tx, decoder.finish()?))
     }
+}
+
+/// Decodes a fee of a frame transaction as a `u128` field, except that the error of an integer
+/// of 2**128 or more says so. The decoder of integers reports it as `InvalidLength`, which is
+/// also its error for an item that is missing or cut short, and only the first is a fee that
+/// overflows: the others are malformed transactions.
+fn decode_frame_fee<'a>(
+    decoder: Decoder<'a>,
+    field: &str,
+) -> Result<(u128, Decoder<'a>), RLPDecodeError> {
+    let field_error = |reason: &str| {
+        RLPDecodeError::Custom(format!(
+            "Error decoding field '{field}' of type u128: {reason}"
+        ))
+    };
+    let (item, decoder) = decoder
+        .get_encoded_item_ref()
+        .map_err(|err| field_error(&err.to_string()))?;
+    let fee = u128::decode(item).map_err(|err| match err {
+        // The item is there in full, so the length at fault is the integer's. A list and a
+        // leading zero have errors of their own.
+        RLPDecodeError::InvalidLength => field_error("exceeds 128 bits"),
+        err => field_error(&err.to_string()),
+    })?;
+    Ok((fee, decoder))
 }
 
 impl PayloadRLPEncode for FrameTransaction {
@@ -7917,26 +7942,27 @@ mod tests {
         assert!(tx.validate_static_constraints().is_err());
     }
 
+    /// Decodes a frame transaction with the given RLP list `[max_fee, max_priority_fee_per_gas]`
+    /// among the fields of a valid one.
+    fn decode_with_fees(encoded_fees: &[u8]) -> Result<Transaction, RLPDecodeError> {
+        let tx = make_frame_tx_with_gas_limits(vec![21_000]);
+        let mut encoded = vec![TxType::Frame as u8];
+        Encoder::new(&mut encoded)
+            .encode_field(&tx.chain_id)
+            .encode_field(&tx.nonce_keys)
+            .encode_field(&tx.nonce)
+            .encode_field(&tx.sender)
+            .encode_field(&tx.frames)
+            .encode_raw(encoded_fees)
+            .encode_field(&tx.blob_versioned_hashes)
+            .finish();
+        Transaction::decode_canonical(&encoded)
+    }
+
     #[test]
     fn fee_fields_wider_than_128_bits_do_not_decode() {
-        // `encoded_fees` is the RLP list `[max_fee, max_priority_fee_per_gas]`, and the
-        // fields around it are those of a valid transaction.
-        let decode = |encoded_fees: &[u8]| {
-            let tx = make_frame_tx_with_gas_limits(vec![21_000]);
-            let mut encoded = vec![TxType::Frame as u8];
-            Encoder::new(&mut encoded)
-                .encode_field(&tx.chain_id)
-                .encode_field(&tx.nonce_keys)
-                .encode_field(&tx.nonce)
-                .encode_field(&tx.sender)
-                .encode_field(&tx.frames)
-                .encode_raw(encoded_fees)
-                .encode_field(&tx.blob_versioned_hashes)
-                .finish();
-            Transaction::decode_canonical(&encoded)
-        };
         let max = u128::MAX;
-        assert!(decode(&(max, max).encode_to_vec()).is_ok());
+        assert!(decode_with_fees(&(max, max).encode_to_vec()).is_ok());
 
         // 2**128, the largest 256-bit value and 2**256, which only a byte string holds.
         let two_to_the_256 = Bytes::from([vec![1], vec![0; 32]].concat());
@@ -7960,12 +7986,48 @@ mod tests {
                 // The error names the field, which is how a client's rejection is told
                 // to be of the fee cap or of the priority fee.
                 assert_eq!(
-                    decode(&encoded_fees),
+                    decode_with_fees(&encoded_fees),
                     Err(RLPDecodeError::Custom(format!(
-                        "Error decoding field '{field}' of type u128: InvalidLength"
+                        "Error decoding field '{field}' of type u128: exceeds 128 bits"
                     ))),
                     "{} bytes of {field}",
                     wide.len() - 1
+                );
+            }
+        }
+    }
+
+    /// A fee that is missing, cut short, not a canonical integer or a list does not decode
+    /// either, but its error is not the one of a fee wider than 128 bits.
+    #[test]
+    fn a_malformed_fee_field_does_not_exceed_128_bits() {
+        // The 17 bytes of 2**128 with a leading zero, and in the long form of a string, which
+        // is for 56 bytes or more.
+        let zero_and_wide = [vec![0x92, 0, 1], vec![0; 16]].concat();
+        let long_form = [vec![0xb8, 17, 1], vec![0; 16]].concat();
+        let items: [(&[u8], &str); 8] = [
+            (&[], "InvalidLength"),
+            (&[0x91, 1, 0], "InvalidLength"),
+            (&[0xb8], "InvalidLength"),
+            (&[0x00], "MalformedData"),
+            (&[0x81, 0x01], "MalformedData"),
+            (&zero_and_wide, "MalformedData"),
+            (&long_form, "MalformedData"),
+            (&[0xc0], "UnexpectedList"),
+        ];
+        for (item, reason) in items {
+            for (field, fees) in [
+                ("max_fee", item.to_vec()),
+                ("max_priority_fee_per_gas", [&[0x01][..], item].concat()),
+            ] {
+                let mut encoded_fees = Vec::new();
+                Encoder::new(&mut encoded_fees).encode_raw(&fees).finish();
+                assert_eq!(
+                    decode_with_fees(&encoded_fees),
+                    Err(RLPDecodeError::Custom(format!(
+                        "Error decoding field '{field}' of type u128: {reason}"
+                    ))),
+                    "{field} encoded as {item:02x?}"
                 );
             }
         }

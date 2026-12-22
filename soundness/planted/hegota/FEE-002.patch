@@ -9,9 +9,9 @@ diff --git a/crates/common/types/transaction.rs b/crates/common/types/transactio
 +++ b/crates/common/types/transaction.rs
 @@ -4930,7 +4930,7 @@ impl RLPDecode for FrameTransaction {
          let fees_decoder = Decoder::new(&fees_encoded)?;
-         let (max_fee, fees_decoder) = fees_decoder.decode_field::<u128>("max_fee")?;
+         let (max_fee, fees_decoder) = decode_frame_fee(fees_decoder, "max_fee")?;
          let (max_priority_fee_per_gas, fees_decoder) =
--            fees_decoder.decode_field::<u128>("max_priority_fee_per_gas")?;
+-            decode_frame_fee(fees_decoder, "max_priority_fee_per_gas")?;
 +            fees_decoder.decode_field::<U256>("max_priority_fee_per_gas")?;
          fees_decoder.finish()?;
          let (blob_versioned_hashes, decoder) = decoder.decode_field("blob_versioned_hashes")?;

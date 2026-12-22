@@ -209,6 +209,10 @@ pub fn matches(expected: &str, actual: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ethrex_common::{
+        U256,
+        types::{FrameTransaction, Transaction},
+    };
 
     #[test]
     fn substring_match_bal_hash() {
@@ -252,6 +256,44 @@ mod tests {
             "TransactionException.INVALID_SIGNATURE_VRS",
             "Invalid transaction: Couldn't recover addresses with error: invalid signature",
         ));
+    }
+
+    /// The decoder's errors for a frame transaction's fees of 2**128 or more match the
+    /// exception of the fee they name, here and by the patterns of the Python mapper, and not
+    /// the other fee's.
+    #[test]
+    fn a_frame_fee_overflow_matches_the_exception_of_its_fee() {
+        let gas_price = (
+            "TransactionException.GASPRICE_OVERFLOW",
+            Regex::new(r"Error decoding field 'max_fee(_per_gas)?'").unwrap(),
+        );
+        let priority = (
+            "TransactionException.PRIORITY_OVERFLOW",
+            Regex::new(r"Error decoding field 'max_priority_fee_per_gas'").unwrap(),
+        );
+        let decode_error = |max_fee, max_priority_fee_per_gas| {
+            let encoded = Transaction::FrameTransaction(FrameTransaction {
+                max_fee,
+                max_priority_fee_per_gas,
+                ..Default::default()
+            })
+            .encode_canonical_to_vec();
+            Transaction::decode_canonical(&encoded)
+                .unwrap_err()
+                .to_string()
+        };
+        for wide in [U256::from(u128::MAX) + 1, U256::MAX] {
+            for (error, expected, other) in [
+                (decode_error(wide, U256::zero()), &gas_price, &priority),
+                (decode_error(U256::zero(), wide), &priority, &gas_price),
+            ] {
+                assert!(error.ends_with(": exceeds 128 bits"), "{error}");
+                assert!(matches_canonical(expected.0, &error), "{error}");
+                assert!(expected.1.is_match(&error), "{error}");
+                assert!(!matches_canonical(other.0, &error), "{error}");
+                assert!(!other.1.is_match(&error), "{error}");
+            }
+        }
     }
 
     #[test]
