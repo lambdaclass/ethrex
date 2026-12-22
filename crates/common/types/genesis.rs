@@ -63,6 +63,10 @@ pub enum GenesisError {
     Decode(#[from] serde_json::Error),
     #[error("Fork not supported. Only post-merge networks are supported.")]
     InvalidFork(),
+    #[error(
+        "Invalid blob schedule in the genesis file: {0:?}. `max` and `baseFeeUpdateFraction` must be positive, and `target` at most `max`."
+    )]
+    InvalidBlobSchedule(ForkBlobSchedule),
     #[error("Failed to open genesis file: {0}")]
     File(#[from] Error),
 }
@@ -85,6 +89,10 @@ impl TryFrom<&Path> for Genesis {
             || genesis.config.bpo5_time.is_some() && genesis.config.blob_schedule.bpo5.is_none()
         {
             warn!("BPO time set but no BPO BlobSchedule found in ChainConfig")
+        }
+
+        if let Some(schedule) = genesis.config.invalid_blob_schedule() {
+            return Err(GenesisError::InvalidBlobSchedule(schedule));
         }
 
         Ok(genesis)
@@ -128,6 +136,15 @@ pub struct ForkBlobSchedule {
     pub base_fee_update_fraction: u64,
     pub max: u32,
     pub target: u32,
+}
+
+impl ForkBlobSchedule {
+    /// Whether the blob fee market is defined under the schedule: the blob base fee
+    /// (EIP-4844) divides by the update fraction, and the reserve price (EIP-7918) shares the
+    /// blobs from `target` to `max` over `max`.
+    pub fn is_valid(&self) -> bool {
+        self.max > 0 && self.target <= self.max && self.base_fee_update_fraction > 0
+    }
 }
 
 #[allow(unused)]
@@ -504,17 +521,14 @@ impl ChainConfig {
         }
     }
 
-    pub fn get_fork_blob_schedule(&self, block_timestamp: u64) -> Option<ForkBlobSchedule> {
+    /// The entries of the blob schedule that have an activation time, each with it. Entries
+    /// that activate at the same timestamp resolve to the last of them.
+    fn scheduled_blob_entries(&self) -> impl Iterator<Item = (u64, ForkBlobSchedule)> {
         // EIP-7892: from Prague onward the blob schedule only changes at BPO forks.
         // Named forks (Osaka, Amsterdam, Hegotá, LStar) carry no blob params of their own
         // and inherit the latest activated BPO entry. A genesis that pins an entry for
         // Amsterdam anyway applies from the first of Amsterdam, Hegotá and LStar to
         // activate.
-        //
-        // The entry in force is the one activated last. BPO3 and later may come after
-        // Amsterdam, as they do on the test forks since tests@v21.0.2, so a fixed
-        // precedence between the two cannot work. Entries that activate at the same
-        // timestamp resolve in the order below, where BPO3 and later follow Amsterdam.
         let amsterdam_time = [self.amsterdam_time, self.hegota_time, self.lstar_time]
             .into_iter()
             .flatten()
@@ -531,13 +545,27 @@ impl ChainConfig {
             (self.bpo5_time, self.blob_schedule.bpo5),
         ]
         .into_iter()
-        .enumerate()
-        .filter_map(|(pos, (time, schedule))| {
-            let time = time.filter(|&time| time <= block_timestamp)?;
-            Some((time, pos, schedule?))
-        })
-        .max_by_key(|&(time, pos, _)| (time, pos))
-        .map(|(_, _, schedule)| schedule)
+        .filter_map(|(time, schedule)| Some((time?, schedule?)))
+    }
+
+    pub fn get_fork_blob_schedule(&self, block_timestamp: u64) -> Option<ForkBlobSchedule> {
+        // The entry in force is the one activated last. BPO3 and later may come after
+        // Amsterdam, as they do on the test forks since tests@v21.0.2, so a fixed
+        // precedence between the two cannot work. `max_by_key` gives the last of the entries
+        // that activate at the same timestamp, where BPO3 and later follow Amsterdam.
+        self.scheduled_blob_entries()
+            .filter(|&(time, _)| time <= block_timestamp)
+            .max_by_key(|&(time, _)| time)
+            .map(|(_, schedule)| schedule)
+    }
+
+    /// The first scheduled entry of the blob schedule that does not define the blob fee
+    /// market, see [`ForkBlobSchedule::is_valid`]. An entry of a fork without an activation
+    /// time is never in force, so it is not checked.
+    fn invalid_blob_schedule(&self) -> Option<ForkBlobSchedule> {
+        self.scheduled_blob_entries()
+            .map(|(_, schedule)| schedule)
+            .find(|schedule| !schedule.is_valid())
     }
 
     pub fn fork(&self, block_timestamp: u64) -> Fork {
@@ -1660,5 +1688,49 @@ mod tests {
 
         config.bpo3_time = Some(0);
         assert_eq!(config.get_fork_blob_schedule(0), Some(bpo3));
+    }
+
+    /// A genesis file with a blob schedule that divides the blob fee market by zero, or whose
+    /// target is past its maximum, does not load, provided the schedule's fork has an
+    /// activation time.
+    #[test]
+    fn a_genesis_file_with_an_undefined_blob_schedule_is_refused() {
+        let path = std::env::temp_dir().join(format!("ethrex-genesis-{}.json", std::process::id()));
+        let load = |schedule: ForkBlobSchedule, bpo1_time: Option<u64>| {
+            let mut genesis = Genesis {
+                config: ChainConfig {
+                    cancun_time: Some(0),
+                    prague_time: Some(0),
+                    osaka_time: Some(0),
+                    bpo1_time,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            genesis.config.blob_schedule.bpo1 = schedule;
+            std::fs::write(&path, serde_json::to_vec(&genesis).unwrap()).unwrap();
+            let loaded = Genesis::try_from(path.as_path());
+            std::fs::remove_file(&path).unwrap();
+            loaded
+        };
+        let schedule = |target, max, base_fee_update_fraction| ForkBlobSchedule {
+            target,
+            max,
+            base_fee_update_fraction,
+        };
+
+        for valid in [schedule(0, 1, 1), schedule(9, 9, 8_832_827)] {
+            load(valid, Some(100)).unwrap();
+        }
+        for invalid in [schedule(0, 0, 1), schedule(10, 9, 1), schedule(6, 9, 0)] {
+            assert!(
+                matches!(
+                    load(invalid, Some(100)),
+                    Err(GenesisError::InvalidBlobSchedule(refused)) if refused == invalid
+                ),
+                "{invalid:?}"
+            );
+            load(invalid, None).unwrap();
+        }
     }
 }
