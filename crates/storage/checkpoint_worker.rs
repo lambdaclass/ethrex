@@ -830,6 +830,20 @@ mod tests {
         }
     }
 
+    /// A worker of its own on the database of `chain`, for a canonical head at its last block.
+    /// The forkchoice updates that built `chain` ask the store's worker for a pass that seals
+    /// any progress; keep that one paused, so that only the returned worker checkpoints.
+    fn worker_beside_the_stores(chain: &Chain) -> Arc<CheckpointWorker> {
+        let head = chain.head().number;
+        Arc::new(CheckpointWorker::new(
+            chain.backend.clone(),
+            Box::new(|| Ok(())),
+            Box::new(|| Ok(())),
+            Box::new(move || head),
+            false,
+        ))
+    }
+
     impl Drop for Chain {
         fn drop(&mut self) {
             // A failed assertion must not leave a checkpoint held: dropping the store joins it.
@@ -2061,6 +2075,86 @@ mod tests {
             "half of the 60 unsealed canonical blocks"
         );
         assert!(!under_capacity_pressure(chain.backend.as_ref()));
+    }
+
+    /// A pass asked to seal at least so many blocks at once SHALL seal nothing while fewer can
+    /// be sealed, and a notification that wants fewer SHALL bring the same pass forward.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_paced_checkpoint_waits_for_the_blocks_it_was_asked_to_seal() {
+        let mut chain = Chain::open(None).await;
+        let _paused = chain.worker().pause_thread_and_quiesce();
+        chain.extend_canonical(128 + 8).await;
+        let worker = worker_beside_the_stores(&chain);
+
+        worker.notify_once_sealing(9);
+        assert_eq!(worker.wait_until_idle(), None);
+        assert_eq!(
+            chain.durable(),
+            0,
+            "8 blocks can be sealed, 9 were asked for"
+        );
+
+        worker.notify_once_sealing(8);
+        assert_eq!(worker.wait_until_idle(), None);
+        assert_eq!(chain.durable(), 8);
+        worker.shutdown_and_join();
+
+        let mut state = WorkerState::default();
+        state.ask_for_pass(9);
+        state.ask_for_pass(3);
+        state.ask_for_pass(5);
+        assert_eq!(state.min_progress, 3, "the most urgent of the pending ones");
+        state.pending = false;
+        state.ask_for_pass(5);
+        assert_eq!(state.min_progress, 5, "a pass that ran no longer counts");
+    }
+
+    /// The first pass after a failed one SHALL seal what it can, however many blocks it was
+    /// asked to seal at once: a bulk sync must not run on for hundreds of blocks with a
+    /// checkpoint that keeps failing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_failed_checkpoint_is_retried_without_waiting_for_more_blocks() {
+        let mut chain = Chain::open(None).await;
+        let _paused = chain.worker().pause_thread_and_quiesce();
+        chain.extend_canonical(128 + 8).await;
+        let worker = worker_beside_the_stores(&chain);
+
+        chain.backend.fail_next_checkpoint_for_test(false);
+        worker.notify_once_sealing(8);
+        assert!(worker.wait_until_idle().is_some());
+        assert_eq!(chain.durable(), 0);
+
+        worker.notify_once_sealing(1_000);
+        assert_eq!(worker.wait_until_idle(), None);
+        assert_eq!(chain.durable(), 8);
+        worker.shutdown_and_join();
+    }
+
+    /// A paced checkpoint SHALL not wait for its blocks once the overlays have used most of
+    /// their memory budget, which heavy blocks do long before the unsealed window is full.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_paced_checkpoint_runs_early_when_the_overlay_budget_is_mostly_used() {
+        let used_by_the_chain = {
+            let mut chain = Chain::open(None).await;
+            let _paused = chain.worker().pause_thread_and_quiesce();
+            chain.extend_canonical(128 + 8).await;
+            assert!(!overlay_budget_mostly_used(chain.backend.as_ref()));
+            let pressure = chain.backend.inline_merkle_v2_overlay_pressure().unwrap();
+            pressure.active_bytes
+        };
+
+        let budget = used_by_the_chain / 5 * 6;
+        let mut chain = Chain::open(Some((512, budget))).await;
+        let _paused = chain.worker().pause_thread_and_quiesce();
+        chain.extend_canonical(128 + 8).await;
+        assert!(overlay_budget_mostly_used(chain.backend.as_ref()));
+        assert!(!under_capacity_pressure(chain.backend.as_ref()));
+
+        let worker = worker_beside_the_stores(&chain);
+        worker.notify_once_sealing(1_000);
+        assert_eq!(worker.wait_until_idle(), None);
+        assert_eq!(chain.durable(), 8);
+        worker.shutdown_and_join();
     }
 
     /// Dropping the last store handle while a pause guard is still held SHALL complete: the

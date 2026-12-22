@@ -4,7 +4,7 @@ set -euo pipefail
 # Planted-bug mutation gate ("tests that test the tests").
 #
 # Runs 9 passing controls in an isolated temporary workspace first (verifying exact
-# executed test names, counts, and anchored TLC state counts!), then injects 44
+# executed test names, counts, and anchored TLC state counts!), then injects 45
 # controlled regressions inside fresh isolated temporary copies (NEVER modifying
 # the real working tree, symlinking `.git`, or touching an inherited caller
 # `CARGO_TARGET_DIR` root) and asserts that every mutant is KILLED by the exact
@@ -28,7 +28,7 @@ set -euo pipefail
 #     Control 9: guest_stateless_and_consensus_math arithmetic oracle + witness attacks +
 #                blob base fee past 256 bits (exact 3 named tests passed)
 #
-#   Mutants (44 total: 41 Rust + 3 TLC):
+#   Mutants (45 total: 42 Rust + 3 TLC):
 #     Mutant 1a (drift_guard ordering): Swap `set_latest_valid_ancestor` /
 #         `add_bad_block` inside `classify_execution`'s `InvalidBlock` arm.
 #     Mutant 1b (drift_guard control-flow): Wrap `pending_trie_roots.clear` inside
@@ -92,6 +92,23 @@ set -euo pipefail
 #         reorg's replay on the replayed chain by its height alone in
 #         `crates/blockchain/fork_choice.rs::check_finality_on_replayed_chain` -> a header
 #         stored meanwhile on another branch is published as finalized (`got: Ok(`).
+#     Mutant 5a (archive ordering): Seal the EthrexDB superblock without calling
+#         `before_superblock_seal` in `ethrexdb_hybrid.rs::seal_durable_head`.
+#     Mutant 5b (packed history): Drop the prefix bound in `delete_legacy_receipts_v2`.
+#     Mutant 5c (RLPx receipts): Drop the pruned-block stop in `fetch_receipts_bounded_sync`.
+#     Mutant 5d (snapshot sync): Publish a chunk without its SHA-256 check.
+#     Mutant 5e (HyperSync witness): Accept bytecode without its Keccak check.
+#     Mutant 5f (HyperSync locator): Accept a locator hit without comparing the whole tx hash.
+#     Mutant 5g (HistoryFileV1): Skip the frame SHA-256 check.
+#     Mutant 5h (CompactTxLocatorV2): Skip the page CRC32 check.
+#     Mutant 5i (HistorySegmentRouter): Skip the parent-hash check between segments.
+#     Mutant 5j (HistorySegmentRouter): Prune the genesis block with the rest.
+#     Mutant 5k (erae): Skip the receipts-root check of an imported block.
+#     Mutant 5l (history pruning): Prune below the consensus window without the opt-in.
+#     Mutant 5m (snapshot sync): Read an HTTP range body without a size cap.
+#     Mutant 5n (archive commit failure): Ignore an archive commit error in
+#         `v6_archive.rs::before_superblock_seal`, so a background checkpoint seals blocks
+#         the archive does not hold.
 #     Mutant 7  (EIP-7843 SLOTNUM in system calls): Set the slot number of the system-call
 #         `Environment` in `crates/vm/backends/levm/mod.rs` to zero -> SLOTNUM inside a
 #         system contract reads 0 (`SLOTNUM in a system call must read the block header's slot number`).
@@ -1725,6 +1742,53 @@ assert_cargo_killed \
         -- --exact snapshot_sync::tests::read_bounded_body_aborts_oversized_chunked_response
 
 # ---------------------------------------------------------------------------
+# Mutant 5n: Seal although the archive could not commit (crates/storage/v6_archive.rs)
+# ---------------------------------------------------------------------------
+M5N="$TMP_ROOT/m5n"
+setup_isolated_repo "$M5N"
+rm -rf \
+    "$PLANTED_TARGET_DIR/debug/.fingerprint/ethrex-storage-"* \
+    "$PLANTED_TARGET_DIR/debug/.fingerprint/ethrex-archive-"* \
+    "$PLANTED_TARGET_DIR/debug/build/ethrex-storage"* \
+    "$PLANTED_TARGET_DIR/debug/build/ethrex-archive"* \
+    "$PLANTED_TARGET_DIR/debug/deps/libethrex_storage"* \
+    "$PLANTED_TARGET_DIR/debug/deps/libethrex_archive"*
+materialize_crate_file "$M5N" "storage/v6_archive.rs"
+
+python3 - "$M5N/crates/storage/v6_archive.rs" <<'PY'
+import sys
+p = sys.argv[1]
+src = open(p).read()
+old = """        self.archive.on_before_commit_with_native_merkle(
+            None,
+            &layers,
+            Some(durable_number),
+            Some(target_number),
+            native_merkle.as_ref(),
+        )?;"""
+new = """        // planted bug: seal although the archive could not commit
+        let _ = self.archive.on_before_commit_with_native_merkle(
+            None,
+            &layers,
+            Some(durable_number),
+            Some(target_number),
+            native_merkle.as_ref(),
+        );"""
+assert src.count(old) == 1, f"expected unique archive commit in v6_archive.rs, found {src.count(old)}"
+open(p, "w").write(src.replace(old, new, 1))
+PY
+
+touch "$PLANTED_TARGET_DIR/.mutated-ethrex-storage"
+assert_cargo_killed \
+    "Mutant 5n (EthrexDB checkpoint sealed although the archive could not commit)" \
+    "a_failed_archive_commit_never_advances_the_durable_head" \
+    "the checkpoint thread sealed ahead of the archive" \
+    "" \
+    cargo test --locked --manifest-path "$M5N/Cargo.toml" \
+        -p ethrex-archive --test async_checkpoint \
+        -- --exact a_failed_archive_commit_never_advances_the_durable_head
+
+# ---------------------------------------------------------------------------
 # Mutant 7: System-call Environment without the header slot number (EIP-7843). Only the
 # slot_number field changes; the other fields of the Environment keep their values.
 # ---------------------------------------------------------------------------
@@ -1941,7 +2005,7 @@ assert_cargo_killed \
         -- --exact "$BLOB_BASE_FEE_TEST"
 
 if [[ "$TLC_MUTANTS_RUN" == "1" ]]; then
-    echo "=== ALL 44 PLANTED MUTANTS KILLED (incl. EIP-6110 deposit word bounds, replayed-chain finality, system-call SLOTNUM, gas limit bounds, access list item count, guest witness headers, EIP-7918 reserve price, blob base fee past 256 bits, Chain History HistoryFileV1/TxLocatorV2/Router/Genesis/ReceiptsRoot/CL-Window, Snapshot Sync SHA-256 & HTTP Range OOM gates, HyperSync witness & tx-locator collision defense, archive 3-DB ordering, packed-history prefix isolation, RLPx pruned stop, closure control-flow, precedence, epoch/saturation fills, split overlays, recovery head + watermark rewrite, real upstream bugs, TLC safety & isolated fairness)! Working tree untouched. ==="
+    echo "=== ALL 45 PLANTED MUTANTS KILLED (incl. EIP-6110 deposit word bounds, replayed-chain finality, system-call SLOTNUM, gas limit bounds, access list item count, guest witness headers, EIP-7918 reserve price, blob base fee past 256 bits, Chain History HistoryFileV1/TxLocatorV2/Router/Genesis/ReceiptsRoot/CL-Window, Snapshot Sync SHA-256 & HTTP Range OOM gates, HyperSync witness & tx-locator collision defense, archive 3-DB ordering & commit-failure fencing, packed-history prefix isolation, RLPx pruned stop, closure control-flow, precedence, epoch/saturation fills, split overlays, recovery head + watermark rewrite, real upstream bugs, TLC safety & isolated fairness)! Working tree untouched. ==="
 else
-    echo "=== 41/41 RUST PLANTED MUTANTS KILLED (3 TLC mutants skipped; set REQUIRE_TLC=1 to require TLC). Working tree untouched. ==="
+    echo "=== 42/42 RUST PLANTED MUTANTS KILLED (3 TLC mutants skipped; set REQUIRE_TLC=1 to require TLC). Working tree untouched. ==="
 fi
