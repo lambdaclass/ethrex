@@ -220,14 +220,17 @@ impl MempoolError {
     /// Whether a delivered transaction was refused for a failure of this node that
     /// says nothing about it: a local KZG failure ([`Self::is_local_kzg_failure`]), a
     /// failed read of the node's own store, the fork read before the sidecar is
-    /// verified among them, or a frame transaction's validation prefix that could not
-    /// be simulated here. The peer that delivered it is not at fault, and the delivery
-    /// does not complete the request, which is retried.
+    /// verified among them, the header of its own head missing from its store, or a
+    /// frame transaction's validation prefix that could not be simulated here. The peer
+    /// that delivered it is not at fault, and the delivery does not complete the
+    /// request, which is retried.
     pub fn is_local_failure(&self) -> bool {
         self.is_local_kzg_failure()
             || matches!(
                 self,
-                MempoolError::StoreError(_) | MempoolError::FrameTxValidationUnavailable(_)
+                MempoolError::StoreError(_)
+                    | MempoolError::NoBlockHeaderError
+                    | MempoolError::FrameTxValidationUnavailable(_)
             )
     }
 
@@ -316,6 +319,15 @@ pub enum InvalidForkChoice {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A transaction refused because the node's store does not hold the header of its own
+    /// head is refused for a failure of the node: a local failure, proving nothing about
+    /// the transaction.
+    #[test]
+    fn a_missing_head_header_is_a_local_failure() {
+        assert!(MempoolError::NoBlockHeaderError.is_local_failure());
+        assert!(!MempoolError::NoBlockHeaderError.proves_frame_tx_invalid());
+    }
 
     #[test]
     fn only_protocol_violations_prove_a_block_invalid() {
