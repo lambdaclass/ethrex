@@ -22,6 +22,7 @@ tooling/reorgs/data
 
 tooling/sync/logs/
 tooling/sync/multisync_logs/
+tooling/sync/archive_publish_work/
 
 # Repos checked out by make target
 /hive/

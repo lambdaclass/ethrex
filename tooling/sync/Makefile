@@ -6,7 +6,8 @@ start-metrics-docker tail-syncing-logs tail-metrics-logs copy_flamegraph import-
 multisync-up multisync-down multisync-clean multisync-logs multisync-status \
 multisync-restart multisync-monitor multisync-run multisync-loop multisync-loop-auto \
 archive-multisync-run archive-multisync-loop archive-multisync-validate \
-archive-multisync-history archive-multisync-selftest
+archive-multisync-history archive-multisync-selftest \
+archive-snapshot-publish-dry-run archive-snapshot-publish-self-test
 
 ETHREX_DIR ?= "../.."
 
@@ -416,3 +417,30 @@ archive-multisync-history: ## View archive snapshot multisync run history.
 	else \
 		echo "No archive multisync run history found yet."; \
 	fi
+
+# ==============================================================================
+# Archive Snapshot Publisher
+# ==============================================================================
+# Usage examples:
+#   make archive-snapshot-publish-self-test
+#   make archive-snapshot-publish-dry-run ARCHIVE_PUBLISH_MODE=history-only TARGET_BLOCK=26700000
+#   make archive-snapshot-publish-dry-run ETHREX_BIN=/path/to/ethrex ARCHIVE_DATADIR=... R2_ENV=... GC=1
+
+ARCHIVE_PUBLISH_MODE ?= full
+TARGET_BLOCK ?=
+R2_ENV ?=
+GC ?=
+
+archive-snapshot-publish-self-test: ## Run the snapshot publisher's offline self-tests.
+	python3 publish_archive_snapshot.py --self-test
+
+archive-snapshot-publish-dry-run: ## Show what an incremental snapshot publish would do. Exports, uploads and deletes nothing.
+	python3 publish_archive_snapshot.py --dry-run \
+		--mode "$(ARCHIVE_PUBLISH_MODE)" \
+		--ethrex-bin "$(ETHREX_BIN)" \
+		--network "$(ARCHIVE_NETWORK)" \
+		--datadir "$(ARCHIVE_DATADIR)" \
+		$(if $(TARGET_BLOCK),--target-block "$(TARGET_BLOCK)") \
+		$(if $(ARCHIVE_REFERENCE_RPC),--rpc-url "$(ARCHIVE_REFERENCE_RPC)") \
+		$(if $(R2_ENV),--r2-env "$(R2_ENV)") \
+		$(if $(GC),--gc)

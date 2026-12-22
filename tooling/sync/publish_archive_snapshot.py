@@ -1,0 +1,2691 @@
+#!/usr/bin/env python3
+"""Incremental publisher for the archive snapshot catalog (``<network>/v1/manifest.json``).
+
+Extends an already published catalog to a newer block ``D_new`` without touching any object
+it already lists:
+
+  1. Read the live manifest from object storage and validate it as strictly as
+     ``ethrex archive snapshot-sync`` does. Any gap, overlap, broken seam or malformed entry
+     stops the run.
+  2. Export the missing chain history ``(H_prev + 1)..=D_new`` and, in ``full`` mode, the live
+     state, the bytecode, the bootstrap sidecar and the archive segment that starts at the
+     last published one.
+  3. Check every export locally: ranges, seams, sizes, SHA-256 digests, ``zstd -t``.
+  4. Upload the new immutable objects, then check each one through the public URL.
+  5. Store a rollback copy of the live manifest, replace ``manifest.json`` with one PUT, and
+     read it back through the public URL.
+  6. With ``--gc``, delete the objects that neither the live manifest nor any manifest
+     replaced within the grace period lists.
+
+The manifest is the only mutable object, and it changes only after everything it lists is
+readable by clients. A run that stops at any earlier point leaves the catalog as it was.
+
+The node that owns ``--datadir`` must be stopped: exports take its exclusive datadir lock.
+
+Uses the Python standard library plus the ``rclone``, ``zstd`` and ``ethrex`` binaries.
+``--self-test`` needs none of them and no network.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import copy
+import fcntl
+import hashlib
+import http.client
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import unittest
+import unittest.mock
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Callable, Iterable, Iterator, Optional
+
+SCHEMA_VERSION = 1
+HISTORY_FORMAT = "ethrex-history-v1"
+DEFAULT_HISTORY_SEGMENT_BLOCKS = 32_768
+
+# Limits of the snapshot-sync client. A catalog beyond them cannot be restored.
+MAX_MANIFEST_BYTES = 64 * 1024 * 1024
+MAX_ARCHIVE_SEGMENTS = 64
+MAX_HISTORY_CHUNK_BLOCKS = 256
+DEFAULT_ARCHIVE_MODE = "sparse"
+DEFAULT_TRIE_STRIDE = 4096
+
+# A full snapshot-sync takes up to about five hours and downloads by the manifest it read at
+# the start, so an object must outlive the manifest that listed it by more than that.
+MIN_GC_GRACE_HOURS = 6.0
+
+IMMUTABLE_CACHE = "public, max-age=31536000, immutable"
+MANIFEST_CACHE = "public, max-age=60"
+ARTIFACT_SUFFIXES = (".bodies", ".receipts", ".bals", ".zst")
+SIDECAR_SUFFIX = ".sha256"
+
+R2_VARIABLES = ("R2_ENDPOINT_URL", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_BUCKET")
+SLACK_VARIABLE = "SLACK_WEBHOOK_URL"
+
+# What `urllib` raises when a request fails or its response is cut short.
+HTTP_FAILURES = (OSError, http.client.HTTPException)
+
+Manifest = dict[str, Any]
+Log = Callable[[str], None]
+
+
+class PublishError(Exception):
+    """A check failed. The live manifest is unchanged unless the message says otherwise."""
+
+
+def require(condition: bool, message: str) -> None:
+    if not condition:
+        raise PublishError(message)
+
+
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def iso_seconds(moment: datetime) -> str:
+    return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def log_line(message: str) -> None:
+    print(f"[{iso_seconds(utc_now())}] {message}", flush=True)
+
+
+def human_bytes(count: int) -> str:
+    size = float(count)
+    for unit in ("B", "KiB", "MiB", "GiB"):
+        if size < 1024:
+            return f"{size:.0f} {unit}" if unit == "B" else f"{size:.1f} {unit}"
+        size /= 1024
+    return f"{size:.1f} TiB"
+
+
+# ---------------------------------------------------------------------------
+# Secrets
+# ---------------------------------------------------------------------------
+
+_ENV_LINE = re.compile(r"(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)")
+
+
+def parse_env_text(text: str) -> dict[str, str]:
+    """Parse ``KEY=VALUE`` lines with optional ``export``, quotes and ``#`` comments.
+
+    Errors give the line number only: a malformed line may hold part of a secret.
+    """
+    values: dict[str, str] = {}
+    for number, raw in enumerate(text.splitlines(), start=1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        match = _ENV_LINE.fullmatch(line)
+        if match is None:
+            raise PublishError(f"env file line {number} is not KEY=VALUE")
+        name, value = match.groups()
+        if value[:1] in ("'", '"'):
+            end = value.find(value[0], 1)
+            require(end > 0, f"env file line {number} has an unterminated quote")
+            rest = value[end + 1 :].strip()
+            require(
+                not rest or rest.startswith("#"),
+                f"env file line {number} has text after the closing quote",
+            )
+            value = value[1:end]
+        elif value.startswith("#"):
+            value = ""
+        else:
+            value = re.split(r"\s+#", value, maxsplit=1)[0].rstrip()
+        values[name] = value
+    return values
+
+
+class R2Settings:
+    """Object storage settings. Never printable: neither ``repr`` nor errors show a value."""
+
+    def __init__(self, values: dict[str, str]) -> None:
+        self._values = values
+        try:
+            host = urllib.parse.urlsplit(values["R2_ENDPOINT_URL"]).hostname or ""
+        except ValueError:
+            host = ""
+        require(bool(host), "R2_ENDPOINT_URL is not a URL")
+        hidden = {*values.values(), host, host.split(".")[0]}
+        hidden |= {urllib.parse.quote(value, safe="") for value in hidden}
+        self._hidden = sorted(filter(None, hidden), key=len, reverse=True)
+
+    def __repr__(self) -> str:
+        return "R2Settings(<redacted>)"
+
+    @property
+    def bucket(self) -> str:
+        return self._values["R2_BUCKET"]
+
+    def redact(self, text: str) -> str:
+        for value in self._hidden:
+            text = text.replace(value, "<redacted>")
+        return text
+
+    def rclone_environ(self) -> dict[str, str]:
+        """Environment for ``rclone``: a remote named ``r2`` that exists only in this process.
+
+        Ambient ``RCLONE_*`` variables are dropped so they cannot redirect or alter transfers.
+        """
+        environ = {k: v for k, v in scrubbed_environ().items() if not k.startswith("RCLONE_")}
+        environ.update(
+            RCLONE_CONFIG=os.devnull,
+            RCLONE_CONFIG_R2_TYPE="s3",
+            RCLONE_CONFIG_R2_PROVIDER="Cloudflare",
+            RCLONE_CONFIG_R2_REGION="auto",
+            RCLONE_CONFIG_R2_NO_CHECK_BUCKET="true",
+            RCLONE_CONFIG_R2_ENDPOINT=self._values["R2_ENDPOINT_URL"],
+            RCLONE_CONFIG_R2_ACCESS_KEY_ID=self._values["R2_ACCESS_KEY_ID"],
+            RCLONE_CONFIG_R2_SECRET_ACCESS_KEY=self._values["R2_SECRET_ACCESS_KEY"],
+        )
+        return environ
+
+
+def load_r2_env(path: Optional[Path], environ: dict[str, str]) -> R2Settings:
+    """Load the ``R2_*`` settings from ``path``, falling back to ``environ`` per variable."""
+    values = {name: environ[name] for name in R2_VARIABLES if environ.get(name)}
+    if path is not None:
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise PublishError(f"cannot read --r2-env file: {type(exc).__name__}") from None
+        parsed = parse_env_text(text)
+        values.update({name: parsed[name] for name in R2_VARIABLES if parsed.get(name)})
+    missing = [name for name in R2_VARIABLES if name not in values]
+    require(not missing, f"missing R2 settings: {', '.join(missing)}")
+    return R2Settings(values)
+
+
+def scrubbed_environ() -> dict[str, str]:
+    """This process's environment without the secrets child processes have no use for."""
+    return {k: v for k, v in os.environ.items() if k not in (*R2_VARIABLES, SLACK_VARIABLE)}
+
+
+# ---------------------------------------------------------------------------
+# Manifest validation
+# ---------------------------------------------------------------------------
+
+_HASH = re.compile(r"0x[0-9a-fA-F]{64}")
+_SHA256 = re.compile(r"[0-9a-fA-F]{64}")
+
+
+def _unique_members(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    members = dict(pairs)
+    require(len(members) == len(pairs), "manifest JSON repeats an object member")
+    return members
+
+
+def parse_manifest(raw: bytes) -> Manifest:
+    require(len(raw) <= MAX_MANIFEST_BYTES, "manifest exceeds the client's 64 MiB limit")
+    try:
+        manifest = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_members)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise PublishError(f"manifest is not valid JSON: {exc}") from None
+    require(isinstance(manifest, dict), "manifest is not a JSON object")
+    return manifest
+
+
+def _uint(entry: dict[str, Any], name: str, label: str) -> int:
+    value = entry.get(name)
+    if type(value) is not int or not 0 <= value < 2**64:
+        raise PublishError(f"{label}: {name} is not an unsigned integer: {value!r}")
+    return value
+
+
+def _hash(entry: dict[str, Any], name: str, label: str) -> str:
+    value = entry.get(name)
+    if not isinstance(value, str) or _HASH.fullmatch(value) is None:
+        raise PublishError(f"{label}: {name} is not a 32-byte hash: {value!r}")
+    return value.lower()
+
+
+def _entries(manifest: Manifest, name: str) -> list[dict[str, Any]]:
+    entries = manifest.get(name, [])
+    require(
+        isinstance(entries, list) and all(isinstance(entry, dict) for entry in entries),
+        f"manifest {name} is not a list of objects",
+    )
+    return entries
+
+
+def _check_object(entry: Any, label: str, seen: set[str]) -> None:
+    """Check one downloadable object: a safe unique key, a SHA-256 digest and a size."""
+    require(isinstance(entry, dict), f"{label}: not an object")
+    key = entry.get("key")
+    require(
+        isinstance(key, str)
+        and bool(key)
+        and ".." not in key
+        and "\\" not in key
+        and all(ch.isprintable() and not ch.isspace() for ch in key),
+        f"{label}: unsafe object key {key!r}",
+    )
+    require(key not in seen, f"{label}: duplicate object key {key!r}")
+    seen.add(key)
+    digest = entry.get("sha256")
+    require(
+        isinstance(digest, str) and _SHA256.fullmatch(digest) is not None,
+        f"{label}: invalid SHA-256 digest {digest!r}",
+    )
+    require(_uint(entry, "size_bytes", label) > 0, f"{label}: zero-byte object {key!r}")
+
+
+def _identity(entry: dict[str, Any], label: str) -> tuple[str, str]:
+    return _hash(entry, "block_hash", label), _hash(entry, "state_root", label)
+
+
+def check_history_segment(segment: dict[str, Any], seen: set[str]) -> None:
+    label = f"history segment {segment.get('id')!r}"
+    for name in ("id", "fork"):
+        require(
+            isinstance(segment.get(name), str) and bool(segment[name]), f"{label}: missing {name}"
+        )
+    start, end = _uint(segment, "from_block", label), _uint(segment, "to_block", label)
+    require(start <= end, f"{label}: invalid range {start}..={end}")
+    require(
+        _uint(segment, "block_count", label) == end - start + 1,
+        f"{label}: block_count {segment['block_count']} does not match {start}..={end}",
+    )
+    _uint(segment, "transaction_count", label)
+    for name in ("parent_hash", "first_hash", "block_hash"):
+        _hash(segment, name, label)
+    require(
+        segment.get("format") == HISTORY_FORMAT,
+        f"{label}: unsupported format {segment.get('format')!r}",
+    )
+    require(
+        1 <= _uint(segment, "chunk_blocks", label) <= MAX_HISTORY_CHUNK_BLOCKS,
+        f"{label}: chunk_blocks out of range",
+    )
+    objects = ["bodies", "receipts"] + (["bals"] if segment.get("bals") is not None else [])
+    for name in objects:
+        _check_object(segment.get(name), f"{label} {name}", seen)
+        require(isinstance(segment[name].get("codec"), str), f"{label} {name}: missing codec")
+
+
+def check_history_chain(segments: list[dict[str, Any]], genesis_hash: str) -> None:
+    """Check that ``segments`` cover one unbroken chain from the genesis block on."""
+    if not segments:
+        return
+    first = segments[0]
+    require(first["from_block"] == 0, f"history starts at block {first['from_block']}, not 0")
+    require(
+        first["first_hash"].lower() == genesis_hash, "history does not start at the genesis block"
+    )
+    check_history_seams(segments)
+
+
+def check_history_seams(segments: list[dict[str, Any]]) -> None:
+    """Check that each segment starts at the block after the previous one ends."""
+    for older, newer in zip(segments, segments[1:]):
+        require(
+            newer["from_block"] == older["to_block"] + 1,
+            f"history segment {newer['id']!r} starts at block {newer['from_block']}, "
+            f"but {older['id']!r} ends at {older['to_block']}",
+        )
+        require(
+            newer["parent_hash"].lower() == older["block_hash"].lower(),
+            f"history segment {newer['id']!r} parent_hash is not the last block of {older['id']!r}",
+        )
+
+
+def _check_archive_chain(segments: list[dict[str, Any]], seen: set[str]) -> None:
+    """Check that archive segments are contiguous.
+
+    Unlike history, neighbours share their boundary block: a segment's database is anchored
+    at the last block of the one before it.
+    """
+    require(bool(segments), "manifest has no archive_segments")
+    require(
+        len(segments) <= MAX_ARCHIVE_SEGMENTS,
+        f"{len(segments)} archive segments exceed the {MAX_ARCHIVE_SEGMENTS} a client can mount; "
+        "merge older segments first",
+    )
+    for segment in segments:
+        label = f"archive segment {segment.get('key')!r}"
+        _check_object(segment, label, seen)
+        start, end = _uint(segment, "from_block", label), _uint(segment, "to_block", label)
+        require(start < end, f"{label}: invalid range {start}..={end}")
+        _identity(segment, label)
+        for name in ("start_hash", "start_state_root"):
+            if segment.get(name) is not None:
+                _hash(segment, name, label)
+        require(
+            archive_layout(segment) == archive_layout(segments[0]),
+            f"{label}: mode or trie_stride differs from the other segments",
+        )
+    for older, newer in zip(segments, segments[1:]):
+        label = f"archive segment {newer['key']!r}"
+        require(
+            newer["from_block"] == older["to_block"],
+            f"{label} starts at block {newer['from_block']}, "
+            f"but {older['key']!r} ends at {older['to_block']}",
+        )
+        for name, end_name in (("start_hash", "block_hash"), ("start_state_root", "state_root")):
+            if newer.get(name) is not None:
+                require(
+                    newer[name].lower() == older[end_name].lower(),
+                    f"{label}: {name} does not match the end of {older['key']!r}",
+                )
+
+
+def archive_layout(segment: dict[str, Any]) -> tuple[Any, Any]:
+    return (
+        segment.get("mode", DEFAULT_ARCHIVE_MODE),
+        segment.get("trie_stride", DEFAULT_TRIE_STRIDE),
+    )
+
+
+@dataclass(frozen=True)
+class Catalog:
+    """A manifest that passed every check, and the entries the next publish extends."""
+
+    manifest: Manifest
+    state: dict[str, Any]
+    archive_tip: dict[str, Any]
+    history_tip: Optional[dict[str, Any]]
+
+    @property
+    def state_block(self) -> int:
+        return self.state["to_block"]
+
+    @property
+    def history_block(self) -> int:
+        """Last block with published history, or -1 when there is none."""
+        return self.history_tip["to_block"] if self.history_tip else -1
+
+
+def validate_manifest(manifest: Manifest, network: str) -> Catalog:
+    """Validate a whole manifest, or raise :class:`PublishError` at the first problem."""
+    version = manifest.get("schema_version")
+    require(
+        type(version) is int and version == SCHEMA_VERSION,
+        f"unsupported manifest schema_version {version!r} (expected {SCHEMA_VERSION})",
+    )
+    require(
+        manifest.get("network") == network,
+        f"manifest is for network {manifest.get('network')!r}, not {network!r}",
+    )
+    require(_uint(manifest, "chain_id", "manifest") > 0, "manifest chain_id is zero")
+    genesis_hash = _hash(manifest, "genesis_hash", "manifest")
+    forks = manifest.get("forks", {})
+    require(isinstance(forks, dict), "manifest forks is not an object")
+    for name in forks:
+        _uint(forks, name, "manifest forks")
+
+    seen: set[str] = set()
+    archive = sorted(
+        _entries(manifest, "archive_segments"),
+        key=lambda entry: _uint(entry, "from_block", "archive segment"),
+    )
+    _check_archive_chain(archive, seen)
+
+    files = {}
+    for name in ("state_snapshots", "bootstraps", "checkpoints"):
+        files[name] = _entries(manifest, name)
+        for entry in files[name]:
+            label = f"{name} entry {entry.get('key')!r}"
+            _check_object(entry, label, seen)
+            _uint(entry, "to_block", label)
+            _identity(entry, label)
+    for entry in files["bootstraps"]:
+        _uint(entry, "from_block", f"bootstraps entry {entry['key']!r}")
+
+    require(bool(files["state_snapshots"]), "manifest has no state_snapshots")
+    durable = max(entry["to_block"] for entry in files["state_snapshots"])
+
+    def only(name: str, marker: str) -> dict[str, Any]:
+        found = [e for e in files[name] if e["to_block"] == durable and marker in e["key"]]
+        require(
+            len(found) == 1,
+            f"expected one {marker or 'bootstrap'} entry in {name} at block {durable}, "
+            f"found {len(found)}",
+        )
+        return found[0]
+
+    state = only("state_snapshots", "ethrexdb.dat")
+    tip = archive[-1]
+    require(
+        tip["to_block"] == durable,
+        f"archive segments end at block {tip['to_block']}, but the state is at {durable}",
+    )
+    for entry in (only("state_snapshots", "ethrexdb-code"), only("bootstraps", ""), tip):
+        require(
+            _identity(entry, entry["key"]) == _identity(state, state["key"]),
+            f"{entry['key']!r} and {state['key']!r} are not for the same block",
+        )
+
+    history = sorted(
+        _entries(manifest, "chain_history_segments"),
+        key=lambda entry: _uint(entry, "from_block", "history segment"),
+    )
+    for segment in history:
+        check_history_segment(segment, seen)
+    ids = [segment["id"] for segment in history]
+    require(len(set(ids)) == len(ids), "manifest repeats a history segment id")
+    check_history_chain(history, genesis_hash)
+    if history and history[-1]["to_block"] >= durable:
+        # A client restores history up to the block of the state it downloads, so a segment has
+        # to end exactly there.
+        at_state = [segment for segment in history if segment["to_block"] == durable]
+        require(bool(at_state), f"no history segment ends at the state's block {durable}")
+        require(
+            at_state[0]["block_hash"].lower() == state["block_hash"].lower(),
+            f"history and state disagree on the hash of block {durable}",
+        )
+    return Catalog(manifest, state, tip, history[-1] if history else None)
+
+
+# ---------------------------------------------------------------------------
+# Building the next manifest
+# ---------------------------------------------------------------------------
+
+
+def partition_history(
+    first: int, last: int, segment_blocks: int, cuts: Iterable[int]
+) -> list[tuple[int, int]]:
+    """Split ``first..=last`` into inclusive ranges of at most ``segment_blocks`` blocks.
+
+    A range also ends at every block of ``cuts`` inside the interval.
+    """
+    require(segment_blocks > 0, "--history-segment-blocks must be positive")
+    ends = sorted({cut for cut in cuts if first <= cut < last} | {last})
+    ranges = []
+    start = first
+    for end in ends:
+        while start <= end:
+            stop = min(start + segment_blocks - 1, end)
+            ranges.append((start, stop))
+            start = stop + 1
+    return ranges
+
+
+def fork_at(catalog: Catalog, block: int) -> str:
+    """Name of the newest fork active at ``block``, as a label for a history segment.
+
+    Several names can share an activation block; the previous segment's name wins if it is
+    one of them.
+    """
+    active = {n: b for n, b in catalog.manifest.get("forks", {}).items() if b <= block}
+    previous = catalog.history_tip["fork"] if catalog.history_tip else None
+    if not active:
+        return previous or catalog.manifest["network"]
+    newest = max(active.values())
+    names = sorted(name for name, start in active.items() if start == newest)
+    return previous if previous in names else names[0]
+
+
+@dataclass
+class StateEntries:
+    """Manifest entries of one full publish."""
+
+    dat: dict[str, Any]
+    code: dict[str, Any]
+    bootstrap: dict[str, Any]
+    archive: dict[str, Any]
+
+
+def build_next_manifest(
+    base: Catalog,
+    history: list[dict[str, Any]],
+    state: Optional[StateEntries],
+    now: datetime,
+) -> Catalog:
+    """Append to ``base`` and validate the result as a whole."""
+    manifest = copy.deepcopy(base.manifest)
+    if history:
+        manifest.setdefault("chain_history_segments", []).extend(copy.deepcopy(history))
+    if state is not None:
+        manifest["archive_segments"].append(state.archive)
+        manifest["state_snapshots"] = [state.dat, state.code]
+        manifest["bootstraps"] = [state.bootstrap]
+    manifest["updated_at"] = iso_seconds(now)
+    following = validate_manifest(manifest, base.manifest["network"])
+    check_only_appended(base.manifest, manifest, replaces_state=state is not None)
+    return following
+
+
+def check_only_appended(old: Manifest, new: Manifest, replaces_state: bool) -> None:
+    """Check that ``new`` keeps everything ``old`` published, in the same order."""
+    refreshed = {"updated_at"}
+    if replaces_state:
+        refreshed |= {"state_snapshots", "bootstraps"}
+    for name, value in old.items():
+        if name in refreshed:
+            continue
+        kept = new.get(name)
+        if name in ("archive_segments", "chain_history_segments"):
+            kept = kept[: len(value)] if isinstance(kept, list) else None
+        require(kept == value, f"refusing to publish: existing {name} would change")
+
+
+# ---------------------------------------------------------------------------
+# Object storage and the public endpoint
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class RemoteObject:
+    size: int
+    uploaded_at: datetime
+
+
+def parse_rfc3339(text: str) -> datetime:
+    moment = datetime.fromisoformat(re.sub(r"\.\d+", "", text).replace("Z", "+00:00"))
+    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+
+
+class RcloneStore:
+    """Bucket access through ``rclone``, which gets its credentials from its environment."""
+
+    def __init__(self, settings: R2Settings, binary: str) -> None:
+        self._settings = settings
+        self._binary = binary
+        self._environ = settings.rclone_environ()
+
+    def _run(self, action: str, *args: str) -> bytes:
+        try:
+            done = subprocess.run(
+                [self._binary, *args], env=self._environ, capture_output=True, check=False
+            )
+        except OSError as exc:
+            raise PublishError(f"cannot run rclone: {exc.strerror}") from None
+        if done.returncode != 0:
+            detail = self._settings.redact(done.stderr.decode("utf-8", "replace")).strip()
+            raise PublishError(f"rclone failed to {action} (rc={done.returncode}): {detail[-600:]}")
+        return done.stdout
+
+    def _path(self, key: str) -> str:
+        return f"r2:{self._settings.bucket}/{key}"
+
+    def get(self, key: str) -> bytes:
+        data = self._run(f"read {key}", "cat", self._path(key))
+        # rclone lists a missing object as an empty directory and exits with success.
+        require(bool(data), f"object {key} is missing or empty")
+        return data
+
+    def put(self, source: Path, key: str, cache_control: str, content_type: str) -> None:
+        self._run(
+            f"upload {key}",
+            "copyto",
+            str(source),
+            self._path(key),
+            "--ignore-times",
+            "--s3-chunk-size=64M",
+            "--s3-upload-concurrency=8",
+            f"--header-upload=Cache-Control: {cache_control}",
+            f"--header-upload=Content-Type: {content_type}",
+        )
+
+    def list(self, prefix: str) -> dict[str, RemoteObject]:
+        # The server's time is when the object was uploaded. By default rclone reports the
+        # source file's own modification time, which can be much older.
+        raw = self._run(
+            f"list {prefix}",
+            "lsjson",
+            self._path(prefix),
+            "--recursive",
+            "--files-only",
+            "--no-mimetype",
+            "--fast-list",
+            "--use-server-modtime",
+        )
+        return {
+            f"{prefix}/{item['Path']}": RemoteObject(item["Size"], parse_rfc3339(item["ModTime"]))
+            for item in json.loads(raw)
+        }
+
+    def delete(self, key: str) -> None:
+        self._run(f"delete {key}", "deletefile", self._path(key))
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *_args: Any, **_kwargs: Any) -> None:
+        return None
+
+
+class PublicEndpoint:
+    """The URL clients download from. Redirects count as failures."""
+
+    def __init__(self, base_url: str, timeout: float) -> None:
+        self._base = check_public_base_url(base_url)
+        self._timeout = timeout
+        self._opener = urllib.request.build_opener(_NoRedirect)
+
+    def _open(self, method: str, key: str) -> Any:
+        request = urllib.request.Request(
+            f"{self._base}/{urllib.parse.quote(key, safe='/')}",
+            method=method,
+            headers={
+                "User-Agent": "ethrex-snapshot-publisher/1.0",
+                "Accept-Encoding": "identity",
+            },
+        )
+        return self._opener.open(request, timeout=self._timeout)
+
+    def head(self, key: str) -> tuple[int, Optional[int]]:
+        """HTTP status and ``Content-Length`` of ``key``. Status 0 means no response."""
+        try:
+            with self._open("HEAD", key) as response:
+                length = response.headers.get("Content-Length")
+                return response.status, int(length) if length and length.isdigit() else None
+        except urllib.error.HTTPError as exc:
+            return exc.code, None
+        except HTTP_FAILURES:
+            return 0, None
+
+    def get(self, key: str) -> bytes:
+        try:
+            with self._open("GET", key) as response:
+                return response.read(MAX_MANIFEST_BYTES + 1)
+        except HTTP_FAILURES as exc:
+            raise PublishError(f"cannot download {key}: {exc}") from None
+
+
+def check_public_base_url(url: str) -> str:
+    """Return ``url`` without a trailing slash if clients can resolve bucket keys against it."""
+    parts = urllib.parse.urlsplit(url)
+    local = parts.hostname in ("localhost", "127.0.0.1", "::1")
+    require(
+        parts.scheme == "https" or (parts.scheme == "http" and local),
+        "--public-base-url must be an https:// URL",
+    )
+    # The client joins keys that start with the network name to the URL's origin.
+    require(
+        bool(parts.hostname) and parts.path in ("", "/") and not parts.query and not parts.fragment,
+        "--public-base-url must be an origin without a path",
+    )
+    return url.rstrip("/")
+
+
+# ---------------------------------------------------------------------------
+# Local artifacts
+# ---------------------------------------------------------------------------
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while chunk := handle.read(8 * 1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _fingerprint(path: Path) -> tuple[int, int, int]:
+    info = path.stat()
+    return info.st_ino, info.st_size, info.st_mtime_ns
+
+
+@contextlib.contextmanager
+def unchanged(files: Iterable[Path]) -> Iterator[None]:
+    """Fail if any of ``files`` is modified while the body reads them."""
+    watched = {path: _fingerprint(path) for path in files}
+    yield
+    for path, before in watched.items():
+        require(
+            path.exists() and _fingerprint(path) == before, f"{path} changed while it was packed"
+        )
+
+
+def compress_file(source: Path, target: Path, level: int) -> None:
+    with unchanged([source]):
+        command = ["zstd", "-T0", f"-{level}", "-q", "-f", "-o", str(target), str(source)]
+        done = subprocess.run(command, env=scrubbed_environ(), capture_output=True, check=False)
+    detail = done.stderr.decode(errors="replace").strip()
+    require(done.returncode == 0, f"zstd failed on {source}: {detail}")
+
+
+def compress_tar(members: list[Path], target: Path, level: int) -> None:
+    """Pack ``members`` flat into a ``.tar.zst``.
+
+    Every member becomes a plain file entry, since the client's extractor refuses links and
+    sparse entries. Owners, modes and times are fixed so equal inputs give equal archives.
+    """
+    command = ["zstd", "-T0", f"-{level}", "-q", "-f", "-o", str(target)]
+    with unchanged(members), tempfile.TemporaryFile() as errors:
+        packer = subprocess.Popen(
+            command, env=scrubbed_environ(), stdin=subprocess.PIPE, stderr=errors
+        )
+        failure: Optional[OSError] = None
+        try:
+            with tarfile.open(
+                fileobj=packer.stdin, mode="w|", format=tarfile.PAX_FORMAT, bufsize=1 << 20
+            ) as tar:
+                for path in members:
+                    entry = tarfile.TarInfo(path.name)
+                    entry.size = path.stat().st_size
+                    entry.mode = 0o644
+                    with path.open("rb") as handle:
+                        tar.addfile(entry, handle)
+        except OSError as exc:
+            failure = exc
+        with contextlib.suppress(OSError):
+            packer.stdin.close()
+        code = packer.wait()
+        errors.seek(0)
+        detail = errors.read().decode(errors="replace").strip()
+    require(code == 0, f"zstd failed on {target.name}: {detail}")
+    require(failure is None, f"cannot pack {target.name}: {failure}")
+
+
+def check_zstd(path: Path) -> None:
+    done = subprocess.run(
+        ["zstd", "-t", "-q", str(path)], env=scrubbed_environ(), capture_output=True, check=False
+    )
+    require(done.returncode == 0, f"zstd -t rejected {path.name}")
+
+
+_ROCKSDB_FILE = re.compile(r"CURRENT|IDENTITY|MANIFEST-\d+|OPTIONS-\d+|\d+\.(?:sst|log|blob)")
+_ROCKSDB_SKIPPED = re.compile(r"LOCK|LOG|LOG\.old\.\d+|\d+\.dbtmp|OPTIONS-\d+\.dbtmp")
+# Entries of a writable archive that a mounted segment never reads: older mounted segments,
+# bulk-ingest scratch, and the records that undo a commit the main database did not finish.
+_ARCHIVE_SKIPPED = re.compile(r"segments|segments\.json|\.ingest_tmp|pending_rollback\..+")
+
+
+def rocksdb_members(
+    directory: Path, extra: tuple[str, ...] = (), skipped: re.Pattern[str] = _ROCKSDB_SKIPPED
+) -> list[Path]:
+    """Files of a closed RocksDB directory plus those named in ``extra``, minus ``skipped``.
+
+    An unknown name is an error: leaving it out could publish an incomplete database.
+    """
+    members = []
+    for path in sorted(directory.iterdir()):
+        if skipped.fullmatch(path.name) or _ROCKSDB_SKIPPED.fullmatch(path.name):
+            continue
+        known = path.name in extra or _ROCKSDB_FILE.fullmatch(path.name)
+        require(
+            bool(known) and path.is_file() and not path.is_symlink(),
+            f"unexpected entry {path.name!r} in {directory}",
+        )
+        members.append(path)
+    names = {path.name for path in members}
+    missing = {"CURRENT", *extra} - names
+    require(not missing, f"{directory} is missing {', '.join(sorted(missing))}")
+    return members
+
+
+@dataclass(frozen=True)
+class Artifact:
+    """A verified local file waiting to be uploaded under ``key``.
+
+    ``has_sidecar`` is false for history objects, whose name already is their digest.
+    """
+
+    key: str
+    path: Path
+    size: int
+    sha256: str
+    has_sidecar: bool
+
+    def sidecar_bytes(self) -> bytes:
+        return f"{self.sha256}  {self.key.rsplit('/', 1)[-1]}\n".encode()
+
+
+class Staging:
+    """Directory holding the artifacts of one target block.
+
+    An artifact gets its final name and its digest file only once it is complete, so a run that
+    resumes after a crash can reuse it. Rebuilding would give different bytes for the same
+    immutable key.
+    """
+
+    def __init__(self, directory: Path, log: Log) -> None:
+        self.directory = directory
+        self._log = log
+        directory.mkdir(parents=True, exist_ok=True)
+
+    def build(self, key: str, make: Callable[[Path], None]) -> Artifact:
+        name = key.rsplit("/", 1)[-1]
+        final = self.directory / name
+        digest_file = self.directory / (name + SIDECAR_SUFFIX)
+        if final.is_file() and digest_file.is_file():
+            digest = sha256_file(final)
+            if digest_file.read_text(encoding="utf-8").split()[:1] == [digest]:
+                self._log(f"reusing {name}")
+                return Artifact(key, final, final.stat().st_size, digest, True)
+        digest_file.unlink(missing_ok=True)
+        partial = self.directory / f".partial-{name}"
+        make(partial)
+        digest = sha256_file(partial)
+        os.replace(partial, final)
+        artifact = Artifact(key, final, final.stat().st_size, digest, True)
+        digest_file.write_bytes(artifact.sidecar_bytes())
+        self._log(f"built {name} ({human_bytes(artifact.size)})")
+        return artifact
+
+
+# ---------------------------------------------------------------------------
+# Exports from a stopped node
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ArchiveStats:
+    """What ``ethrex archive stats`` reports about a data directory."""
+
+    mode: str
+    trie_stride: Optional[int]
+    lowest: Optional[int]
+    highest: Optional[int]
+    pivot_block: Optional[int]
+    pivot_hash: Optional[str]
+    pivot_root: Optional[str]
+    has_mounted_segments: bool
+    durable_block: Optional[int]
+
+
+def parse_stats(text: str) -> ArchiveStats:
+    def find(pattern: str) -> Optional[re.Match[str]]:
+        return re.search(pattern, text, re.MULTILINE)
+
+    mode = find(r"^mode +(\S+)$")
+    require(mode is not None, "cannot read the archive mode from `ethrex archive stats`")
+    stride = find(r"^trie stride +(\d+) blocks$")
+    blocks = find(r"^archived blocks +(\d+)\.\.=(\d+)$")
+    pivot = find(r"^pivot base +(\d+) \((0x[0-9a-f]{64}), state (0x[0-9a-f]{64})\)$")
+    durable = find(r"^disk edge block +(\d+)$")
+    return ArchiveStats(
+        mode=mode.group(1),
+        trie_stride=int(stride.group(1)) if stride else None,
+        lowest=int(blocks.group(1)) if blocks else None,
+        highest=int(blocks.group(2)) if blocks else None,
+        pivot_block=int(pivot.group(1)) if pivot else None,
+        pivot_hash=pivot.group(2) if pivot else None,
+        pivot_root=pivot.group(3) if pivot else None,
+        has_mounted_segments=find(r"^mounted segments \d+$") is not None,
+        durable_block=int(durable.group(1)) if durable else None,
+    )
+
+
+def check_archive_delta(stats: ArchiveStats, tip: dict[str, Any], target: int) -> None:
+    """Check that the archive covers exactly ``tip['to_block']..=target``.
+
+    A client mounts the segment only if the database itself starts at the block the previous
+    segment ends at, with the same hash and state root, and ends at the target.
+    """
+    mode, stride = archive_layout(tip)
+    require(stats.mode == mode, f"archive mode is {stats.mode!r}, the catalog's is {mode!r}")
+    if mode == "sparse":
+        require(
+            stats.trie_stride == stride,
+            f"archive trie stride is {stats.trie_stride}, the catalog's is {stride}",
+        )
+    # With mounted segments, the lowest archived block is the oldest segment's.
+    start = stats.pivot_block if stats.has_mounted_segments else stats.lowest
+    require(
+        start == stats.pivot_block == tip["to_block"],
+        f"the archive starts at block {start} (pivot {stats.pivot_block}), but the published "
+        f"segments end at {tip['to_block']}. Anchor a new archive with `ethrex archive "
+        "anchor-pivot` after each full publish, or pass one with --archive-delta-dir",
+    )
+    require(
+        (stats.pivot_hash, stats.pivot_root)
+        == (tip["block_hash"].lower(), tip["state_root"].lower()),
+        f"the archive is anchored to a different block {tip['to_block']} than the catalog's",
+    )
+    require(stats.highest == target, f"the archive ends at block {stats.highest}, not {target}")
+
+
+@contextlib.contextmanager
+def datadir_lock(datadir: Path) -> Iterator[None]:
+    """Hold the lock a running ethrex node holds on its data directory."""
+    handle = os.open(datadir / ".ethrex_datadir.lock", os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise PublishError(f"{datadir} is in use by an ethrex process; stop it") from None
+        yield
+    finally:
+        os.close(handle)
+
+
+def check_state_files(datadir: Path) -> None:
+    """Check that the state and the bytecode are complete in the files a client restores."""
+    require((datadir / "ethrexdb.dat").is_file(), f"{datadir} has no ethrexdb.dat")
+    # Without this file the bytecode may be in a slab outside the datadir, which only the
+    # database's own metadata names. Publishing would then lose contract code.
+    require(
+        (datadir / "ethrexdb.code").is_file(),
+        f"{datadir} has no ethrexdb.code; publishing state needs a node that runs with "
+        "`code_slab = true` under [storage.ethrexdb] and the default slab path",
+    )
+    pending = sorted(
+        path.name
+        for path in datadir.iterdir()
+        if path.name.startswith("ethrexdb.dat.drun.") or path.name == "ethrexdb.pivot_manifest"
+    )
+    require(
+        not pending,
+        f"part of the durable state is outside ethrexdb.dat ({', '.join(pending[:3])}); "
+        "restart the node with ETHREXDB_MAX_DELTA_RUNS=0 until those files are gone",
+    )
+
+
+class EthrexNode:
+    """Exports from the data directory of a stopped node, through the ``ethrex`` binary."""
+
+    def __init__(self, args: argparse.Namespace, log: Log) -> None:
+        self._binary = args.ethrex_bin
+        self._network = args.network
+        self._base = args.datadir
+        self._datadir = args.datadir / args.network
+        self._archive = args.archive_delta_dir or self._datadir / "archive"
+        self._level = args.zstd_level
+        self._log = log
+
+    def _run(self, command: str, *args: str) -> str:
+        argv = [str(self._binary), "archive", command, "--network", self._network]
+        argv += ["--datadir", str(self._base), "--storage-backend", "ethrexdb", *args]
+        try:
+            done = subprocess.run(
+                argv,
+                env=scrubbed_environ(),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                check=False,
+            )
+        except OSError as exc:
+            raise PublishError(f"cannot run {self._binary}: {exc.strerror}") from None
+        output = done.stdout.decode("utf-8", "replace")
+        if done.returncode != 0:
+            tail = "\n".join(output.strip().splitlines()[-8:])
+            raise PublishError(f"`ethrex archive {command}` failed (rc={done.returncode}):\n{tail}")
+        return output
+
+    def stats(self) -> ArchiveStats:
+        # An existing archive keeps the mode and stride it was created with.
+        return parse_stats(
+            self._run("stats", "--archive", "--archive.datadir", str(self._archive))
+        )
+
+    def export_history(
+        self, start: int, end: int, output: Path, manifest_out: Path, prefix: str, fork: str
+    ) -> None:
+        self._run(
+            "export-history",
+            "--from-block",
+            str(start),
+            "--to-block",
+            str(end),
+            "--output",
+            str(output),
+            "--manifest-out",
+            str(manifest_out),
+            "--key-prefix",
+            prefix,
+            "--fork-label",
+            fork,
+        )
+
+    def pack_bootstrap(self, block: int, block_hash: str, target: Path) -> None:
+        directory = target.parent / "bootstrap"
+        shutil.rmtree(directory, ignore_errors=True)
+        self._run(
+            "export-bootstrap",
+            "--block",
+            str(block),
+            "--expected-hash",
+            block_hash,
+            "--output",
+            str(directory),
+        )
+        extra = ("bootstrap_meta.json", "metadata.json")
+        compress_tar(rocksdb_members(directory, extra), target, self._level)
+        check_zstd(target)
+        shutil.copyfile(directory / "bootstrap_meta.json", target.parent / "bootstrap_meta.json")
+        shutil.rmtree(directory)
+
+    def locked(self) -> contextlib.AbstractContextManager[None]:
+        return datadir_lock(self._datadir)
+
+    def pack_state(self, target: Path) -> None:
+        check_state_files(self._datadir)
+        compress_file(self._datadir / "ethrexdb.dat", target, self._level)
+        check_zstd(target)
+
+    def pack_code(self, target: Path) -> None:
+        check_state_files(self._datadir)
+        names = ("ethrexdb.code", "ethrexdb.code.cidx")
+        files = [self._datadir / name for name in names if (self._datadir / name).is_file()]
+        compress_tar(files, target, self._level)
+        check_zstd(target)
+
+    def pack_archive(self, target: Path) -> None:
+        members = rocksdb_members(self._archive, skipped=_ARCHIVE_SKIPPED)
+        compress_tar(members, target, self._level)
+        check_zstd(target)
+
+
+# ---------------------------------------------------------------------------
+# Reference RPC
+# ---------------------------------------------------------------------------
+
+
+def rpc_block(url: str, tag: str) -> tuple[int, str]:
+    """Number and hash of a block. Errors never show ``url``, which can hold an API key."""
+    payload = {"jsonrpc": "2.0", "id": 1, "method": "eth_getBlockByNumber", "params": [tag, False]}
+    request = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode(),
+        headers={
+            "Content-Type": "application/json",
+            "User-Agent": "ethrex-snapshot-publisher/1.0",
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response:
+            block = json.loads(response.read()).get("result")
+        return int(block["number"], 16), _hash(block, "hash", f"RPC block {tag}")
+    except (*HTTP_FAILURES, ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise PublishError(f"--rpc-url returned no block {tag}: {type(exc).__name__}") from None
+
+
+# ---------------------------------------------------------------------------
+# Publishing
+# ---------------------------------------------------------------------------
+
+
+def resolve_object_key(key: str, prefix: str) -> Optional[str]:
+    """Bucket key a manifest key refers to, by the client's rules. ``None`` for a full URL."""
+    if "://" in key:
+        return None
+    trimmed = key.lstrip("/")
+    root = prefix.split("/", 1)[0]
+    if trimmed.startswith(prefix) or trimmed.startswith(root + "/"):
+        return trimmed
+    return f"{prefix}/{trimmed}"
+
+
+def listed_objects(node: Any) -> Iterator[dict[str, Any]]:
+    """Every JSON object with a ``key`` member anywhere in a manifest.
+
+    Reading keys by shape instead of by section also covers sections added later.
+    """
+    if isinstance(node, dict):
+        if isinstance(node.get("key"), str):
+            yield node
+        for value in node.values():
+            yield from listed_objects(value)
+    elif isinstance(node, list):
+        for value in node:
+            yield from listed_objects(value)
+
+
+class Publisher:
+    """Moves verified artifacts and the manifest to the bucket, in crash-safe order."""
+
+    def __init__(
+        self,
+        store: Any,
+        public: Any,
+        prefix: str,
+        network: str,
+        log: Log,
+        sleep: Callable[[float], None],
+    ) -> None:
+        self.store = store
+        self.public = public
+        self.prefix = prefix
+        self.network = network
+        self.manifest_key = f"{prefix}/manifest.json"
+        self._log = log
+        self._sleep = sleep
+
+    def list_network(self) -> dict[str, RemoteObject]:
+        return self.store.list(self.prefix.split("/", 1)[0])
+
+    def _is_stored(self, artifact: Artifact, listing: dict[str, RemoteObject]) -> bool:
+        remote = listing.get(artifact.key)
+        if remote is None:
+            return False
+        same = remote.size == artifact.size
+        if artifact.has_sidecar:
+            sidecar = artifact.key + SIDECAR_SUFFIX
+            if sidecar not in listing:
+                # An earlier run stopped between the two uploads, so nothing lists the object.
+                return False
+            same = same and self.store.get(sidecar) == artifact.sidecar_bytes()
+        require(
+            same,
+            f"{artifact.key} already exists with different content; immutable objects are never "
+            "overwritten. Publish a later block, or delete the object if no manifest lists it",
+        )
+        return True
+
+    def upload(self, artifacts: list[Artifact], workdir: Path) -> int:
+        """Upload what the bucket does not have yet and return how many objects that was."""
+        listing = self.list_network()
+        uploaded = 0
+        for artifact in artifacts:
+            if self._is_stored(artifact, listing):
+                self._log(f"already uploaded: {artifact.key}")
+                continue
+            self._log(f"uploading {artifact.key} ({human_bytes(artifact.size)})")
+            self.store.put(
+                artifact.path, artifact.key, IMMUTABLE_CACHE, "application/octet-stream"
+            )
+            uploaded += 1
+            if artifact.has_sidecar:
+                sidecar = workdir / "sidecar.tmp"
+                sidecar.write_bytes(artifact.sidecar_bytes())
+                key = artifact.key + SIDECAR_SUFFIX
+                self.store.put(sidecar, key, IMMUTABLE_CACHE, "text/plain; charset=utf-8")
+                uploaded += 1
+        return uploaded
+
+    def verify_objects(self, artifacts: list[Artifact], attempts: int = 6) -> None:
+        """Check through the public URL that every object answers 200 with its exact size."""
+        expected = {artifact.key: artifact.size for artifact in artifacts}
+        for artifact in artifacts:
+            if artifact.has_sidecar:
+                expected[artifact.key + SIDECAR_SUFFIX] = len(artifact.sidecar_bytes())
+        for key, size in expected.items():
+            for attempt in range(1, attempts + 1):
+                status, length = self.public.head(key)
+                if (status, length) == (200, size):
+                    break
+                require(
+                    attempt < attempts,
+                    f"public check failed for {key}: HTTP {status}, Content-Length {length}, "
+                    f"expected 200 and {size}",
+                )
+                self._sleep(2.0**attempt)
+        self._log(f"verified {len(expected)} objects through the public URL")
+
+    def verify_references(self, manifest: Manifest) -> None:
+        """Check that every object ``manifest`` lists is in the bucket with its listed size."""
+        listing = self.list_network()
+        for entry in listed_objects(manifest):
+            key = resolve_object_key(entry["key"], self.prefix)
+            if key is None:
+                continue
+            remote = listing.get(key)
+            require(remote is not None, f"the manifest lists {key}, which is not in the bucket")
+            require(
+                remote.size == entry["size_bytes"],
+                f"{key} has {remote.size} bytes, the manifest lists {entry['size_bytes']}",
+            )
+
+    def swap_manifest(
+        self, base_raw: bytes, base: Catalog, following: Catalog, now: datetime, workdir: Path
+    ) -> str:
+        """Replace the live manifest and return the key of the rollback copy."""
+        body = (json.dumps(following.manifest, indent=2) + "\n").encode()
+        validate_manifest(parse_manifest(body), self.network)
+
+        stamp = now.strftime("%Y%m%dT%H%M%SZ")
+        backup_key = f"{self.prefix}/manifests/manifest-{base.state_block}-{stamp}.json"
+        backup = workdir / "previous-manifest.json"
+        backup.write_bytes(base_raw)
+        self.store.put(backup, backup_key, IMMUTABLE_CACHE, "application/json")
+        require(self.store.get(backup_key) == base_raw, "the rollback copy did not read back")
+
+        replacement = workdir / "manifest.json"
+        replacement.write_bytes(body)
+        require(
+            self.store.get(self.manifest_key) == base_raw,
+            "the live manifest changed during this run; another publisher is active",
+        )
+        self.store.put(replacement, self.manifest_key, MANIFEST_CACHE, "application/json")
+        self._log(f"replaced {self.manifest_key}; rollback copy: {backup_key}")
+        try:
+            self.verify_manifest(body)
+        except PublishError as exc:
+            raise PublishError(
+                f"manifest.json WAS replaced, but its public check failed: {exc}. "
+                f"The previous manifest is {backup_key}"
+            ) from None
+        return backup_key
+
+    def verify_manifest(self, body: bytes, attempts: int = 31, delay: float = 10.0) -> Catalog:
+        """Wait until the public URL serves exactly ``body``, then validate what it serves.
+
+        Caches keep the previous manifest for up to a minute.
+        """
+        problem = ""
+        for attempt in range(attempts):
+            if attempt:
+                self._sleep(delay)
+            try:
+                served = self.public.get(self.manifest_key)
+            except PublishError as exc:
+                problem = str(exc)
+                continue
+            if served == body:
+                return validate_manifest(parse_manifest(served), self.network)
+            problem = "the public URL still serves a different manifest"
+        raise PublishError(problem)
+
+
+# ---------------------------------------------------------------------------
+# Garbage collection
+# ---------------------------------------------------------------------------
+
+_BACKUP_NAME = re.compile(r"manifest-\d+-(\d{8}T\d{6}Z)\.json")
+
+
+def protected_keys(manifest: Manifest, prefix: str) -> set[str]:
+    """Bucket keys a manifest may refer to, under every way a client could resolve them."""
+    keys = set()
+    for entry in listed_objects(manifest):
+        key = entry["key"]
+        path = urllib.parse.urlsplit(key).path if "://" in key else key
+        trimmed = path.lstrip("/")
+        keys |= {trimmed, f"{prefix}/{trimmed}"}
+    return keys
+
+
+def plan_gc(
+    publisher: Publisher, active: Manifest, now: datetime, grace: timedelta
+) -> tuple[list[str], int]:
+    """Return the keys safe to delete and their total size.
+
+    An object is deleted only if all of these hold:
+      - it is an artifact, or an artifact's digest file, under this catalog's prefix;
+      - the live manifest does not list it;
+      - no manifest replaced within ``grace`` lists it, so running downloads finish;
+      - no other catalog of the same network lists it;
+      - it was uploaded more than ``grace`` ago, so a publish in progress is left alone.
+    A manifest that has to be read but cannot be parsed stops the collection.
+    """
+    prefix = publisher.prefix
+    listing = publisher.list_network()
+    protected = protected_keys(active, prefix)
+    for key, remote in listing.items():
+        directory, _, name = key.rpartition("/")
+        if directory.endswith("/manifests"):
+            owner = directory[: -len("/manifests")]
+            replaced_at = remote.uploaded_at
+            named = _BACKUP_NAME.fullmatch(name)
+            if named:
+                stamp = datetime.strptime(named.group(1), "%Y%m%dT%H%M%SZ")
+                replaced_at = max(replaced_at, stamp.replace(tzinfo=timezone.utc))
+            if now - replaced_at <= grace:
+                protected |= protected_keys(parse_manifest(publisher.store.get(key)), owner)
+        elif name == "manifest.json":
+            protected |= protected_keys(parse_manifest(publisher.store.get(key)), directory)
+
+    doomed = []
+    for key, remote in sorted(listing.items()):
+        artifact = key[: -len(SIDECAR_SUFFIX)] if key.endswith(SIDECAR_SUFFIX) else key
+        if (
+            key.startswith(f"{prefix}/")
+            and not key.startswith(f"{prefix}/manifests/")
+            and artifact.endswith(ARTIFACT_SUFFIXES)
+            and artifact not in protected
+            and now - remote.uploaded_at > grace
+        ):
+            doomed.append(key)
+    return doomed, sum(listing[key].size for key in doomed)
+
+
+def collect_garbage(
+    publisher: Publisher, now: datetime, grace: timedelta, dry_run: bool, log: Log
+) -> list[str]:
+    """Delete unreferenced objects and return their keys. A dry run only reports them."""
+    live = publisher.store.get(publisher.manifest_key)
+    active = validate_manifest(parse_manifest(live), publisher.network).manifest
+    doomed, size = plan_gc(publisher, active, now, grace)
+    verb = "would delete" if dry_run else "deleting"
+    log(f"gc: {verb} {len(doomed)} unreferenced objects ({human_bytes(size)})")
+    for key in doomed:
+        log(f"gc: {verb} {key}")
+    if dry_run or not doomed:
+        return doomed
+    require(
+        publisher.store.get(publisher.manifest_key) == live,
+        "gc: the live manifest changed; nothing was deleted",
+    )
+    for key in doomed:
+        publisher.store.delete(key)
+    return doomed
+
+
+# ---------------------------------------------------------------------------
+# A whole run
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class Outcome:
+    target: int = 0
+    history_segments: int = 0
+    uploaded: int = 0
+    backup_key: Optional[str] = None
+    deleted: list[str] = field(default_factory=list)
+
+
+def resolve_target(
+    args: argparse.Namespace, base: Catalog, node: Any, log: Log
+) -> tuple[int, Optional[str], Optional[ArchiveStats]]:
+    """Choose the target block: its number, its hash per ``--rpc-url``, and the node's stats.
+
+    A full publish can only target the node's durable block, which is the one its state files
+    hold.
+    """
+    stats = None
+    target = args.target_block
+    if args.mode == "full" and (target is None or not args.dry_run):
+        stats = node.stats()
+        require(stats.durable_block is not None, "the node has no durable state")
+        require(
+            target in (None, stats.durable_block),
+            f"--target-block is {target}, but the node's state is at block {stats.durable_block}",
+        )
+        target = stats.durable_block
+
+    expected_hash = None
+    if args.rpc_url:
+        finalized, _ = rpc_block(args.rpc_url, "finalized")
+        target = finalized if target is None else target
+        require(target <= finalized, f"block {target} is not finalized yet (latest: {finalized})")
+        number, expected_hash = rpc_block(args.rpc_url, hex(target))
+        require(number == target, f"--rpc-url returned block {number} instead of {target}")
+    else:
+        log("WARNING: without --rpc-url, nothing checks that the target block is finalized")
+        if target is None:
+            target = node.stats().durable_block
+            require(target is not None, "the node has no durable state")
+
+    if args.mode == "full":
+        require(
+            target > base.state_block,
+            f"target block {target} does not advance the published state ({base.state_block})",
+        )
+        require(
+            target >= base.history_block,
+            f"target block {target} is below the published history ({base.history_block}), so no "
+            "history segment would end at it",
+        )
+    else:
+        require(
+            target > base.history_block,
+            f"target block {target} does not advance the published history ({base.history_block})",
+        )
+    return target, expected_hash, stats
+
+
+def read_history_export(
+    manifest_out: Path, output: Path, start: int, end: int, prefix: str
+) -> tuple[dict[str, Any], list[Artifact]]:
+    """Check one exported history segment against its files on disk."""
+    try:
+        segments = json.loads(manifest_out.read_bytes())
+    except (OSError, ValueError) as exc:
+        raise PublishError(f"cannot read {manifest_out.name}: {type(exc).__name__}") from None
+    require(
+        isinstance(segments, list) and len(segments) == 1 and isinstance(segments[0], dict),
+        f"{manifest_out.name} does not hold exactly one segment",
+    )
+    segment = segments[0]
+    check_history_segment(segment, set())
+    require(
+        (segment["from_block"], segment["to_block"]) == (start, end),
+        f"exported blocks {segment['from_block']}..={segment['to_block']}, asked for "
+        f"{start}..={end}",
+    )
+    artifacts = []
+    for name in ("bodies", "receipts", "bals"):
+        entry = segment.get(name)
+        if entry is None:
+            continue
+        digest = entry["sha256"].lower()
+        require(
+            entry["key"] == f"{prefix}/{digest}.{name}",
+            f"unexpected key {entry['key']!r} for the {name} of blocks {start}..={end}",
+        )
+        path = output / f"{digest}.{name}"
+        require(path.is_file(), f"export did not write {path.name}")
+        size = path.stat().st_size
+        require(
+            size == entry["size_bytes"],
+            f"{path.name} has {size} bytes, its metadata says {entry['size_bytes']}",
+        )
+        require(sha256_file(path) == digest, f"{path.name} does not match its SHA-256 digest")
+        artifacts.append(Artifact(entry["key"], path, size, digest, False))
+    return segment, artifacts
+
+
+def export_history(
+    base: Catalog,
+    node: Any,
+    ranges: list[tuple[int, int]],
+    prefix: str,
+    fork_label: Optional[str],
+    directory: Path,
+    log: Log,
+) -> tuple[list[dict[str, Any]], list[Artifact]]:
+    segments, artifacts = [], []
+    output = directory / "history"
+    for start, end in ranges:
+        manifest_out = directory / f"seg_{start}_{end}.json"
+
+        def read() -> tuple[dict[str, Any], list[Artifact]]:
+            return read_history_export(manifest_out, output, start, end, prefix)
+
+        found = None
+        if manifest_out.exists():
+            with contextlib.suppress(PublishError):
+                found = read()
+        if found is None:
+            log(f"exporting history {start}..={end}")
+            fork = fork_label or fork_at(base, start)
+            node.export_history(start, end, output, manifest_out, prefix, fork)
+            found = read()
+        else:
+            log(f"reusing history {start}..={end}")
+        segments.append(found[0])
+        artifacts += found[1]
+    check_history_seams([*filter(None, [base.history_tip]), *segments])
+    return segments, artifacts
+
+
+def canonical_hash(node: Any, block: int, directory: Path) -> str:
+    """Hash of a block of the node's canonical chain, read by exporting only that block."""
+    with tempfile.TemporaryDirectory(dir=directory) as scratch:
+        manifest_out = Path(scratch) / "block.json"
+        node.export_history(block, block, Path(scratch) / "block", manifest_out, "probe", "probe")
+        segment, _ = read_history_export(
+            manifest_out, Path(scratch) / "block", block, block, "probe"
+        )
+    return segment["block_hash"].lower()
+
+
+def export_state(
+    base: Catalog, node: Any, target: int, block_hash: str, prefix: str, staging: Staging
+) -> tuple[StateEntries, list[Artifact]]:
+    """Pack the bootstrap sidecar, the live state, the bytecode and the archive delta."""
+    network = base.manifest["network"]
+    tip = base.archive_tip
+    mode, stride = archive_layout(tip)
+
+    bootstrap = staging.build(
+        f"{prefix}/bootstraps/bootstrap-{network}-00000000-{target}.tar.zst",
+        lambda path: node.pack_bootstrap(target, block_hash, path),
+    )
+    meta = json.loads((staging.directory / "bootstrap_meta.json").read_bytes())
+    state_root = _hash(meta, "state_root", "bootstrap metadata")
+    expected = {
+        "network": network,
+        "chain_id": base.manifest["chain_id"],
+        "genesis_hash": base.manifest["genesis_hash"].lower(),
+        "from_block": 0,
+        "to_block": target,
+        "block_hash": block_hash,
+        "headers_exported": target + 1,
+    }
+    for name, value in expected.items():
+        require(
+            meta.get(name) == value, f"bootstrap {name} is {meta.get(name)!r}, expected {value!r}"
+        )
+
+    with node.locked():
+        dat = staging.build(f"{prefix}/state/state-v6-{target}-ethrexdb.dat.zst", node.pack_state)
+        # The client finds this entry by `ethrexdb-code` in its key and extracts it as a tar.
+        code = staging.build(
+            f"{prefix}/state/state-v6-{target}-ethrexdb-code.tar.zst", node.pack_code
+        )
+        archive = staging.build(
+            f"{prefix}/archive/archive-{mode}-{stride}-{tip['to_block']}-{target}.tar.zst",
+            node.pack_archive,
+        )
+
+    published_at = iso_seconds(utc_now())
+
+    def entry(artifact: Artifact, **extra: Any) -> dict[str, Any]:
+        return {
+            "key": artifact.key,
+            "sha256": artifact.sha256,
+            "size_bytes": artifact.size,
+            **extra,
+            "to_block": target,
+            "block_hash": block_hash,
+            "state_root": state_root,
+            "compression": "zstd",
+            "published_at": published_at,
+        }
+
+    entries = StateEntries(
+        dat=entry(dat),
+        code=entry(code),
+        bootstrap=entry(bootstrap, from_block=0),
+        archive=entry(
+            archive,
+            from_block=tip["to_block"],
+            start_hash=tip["block_hash"],
+            start_state_root=tip["state_root"],
+            mode=mode,
+            trie_stride=stride,
+        ),
+    )
+    return entries, [bootstrap, dat, code, archive]
+
+
+@contextlib.contextmanager
+def work_dir_lock(directory: Path) -> Iterator[None]:
+    directory.mkdir(parents=True, exist_ok=True)
+    with (directory / ".publish.lock").open("w") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise PublishError(f"another publisher is using {directory}") from None
+        yield
+
+
+def run_publish(
+    args: argparse.Namespace,
+    node: Any,
+    store: Any,
+    public: Any,
+    log: Log = log_line,
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], datetime] = utc_now,
+) -> Outcome:
+    """Run one publish. ``store`` may be ``None`` in a dry run without credentials."""
+    prefix = args.r2_prefix
+    publisher = Publisher(store, public, prefix, args.network, log, sleep)
+    source = public if store is None else store
+    base_raw = source.get(publisher.manifest_key)
+    base = validate_manifest(parse_manifest(base_raw), args.network)
+    log(f"live catalog: state at {base.state_block}, history to {base.history_block}")
+
+    target, rpc_hash, stats = resolve_target(args, base, node, log)
+    if stats is not None:
+        check_archive_delta(stats, base.archive_tip, target)
+    ranges = []
+    if target > base.history_block:
+        ranges = partition_history(
+            base.history_block + 1, target, args.history_segment_blocks, [base.state_block]
+        )
+    outcome = Outcome(target=target, history_segments=len(ranges))
+    log(f"plan: {args.mode} publish at block {target}")
+    if ranges:
+        log(f"plan: history {ranges[0][0]}..={target} in {len(ranges)} segments")
+    if args.mode == "full":
+        log(f"plan: archive segment {base.archive_tip['to_block']}..={target}, state, bootstrap")
+    grace = timedelta(hours=args.gc_grace_hours)
+    if args.dry_run:
+        if args.gc and store is None:
+            log("gc: skipped, listing the bucket needs R2 credentials")
+        elif args.gc:
+            collect_garbage(publisher, clock(), grace, True, log)
+        log("dry run: nothing was exported, uploaded or deleted")
+        return outcome
+
+    block_hash = canonical_hash(node, target, args.work_dir)
+    require(
+        rpc_hash in (None, block_hash),
+        f"the node's block {target} is {block_hash}, but --rpc-url has {rpc_hash}",
+    )
+    # Keyed by hash, so files left by an earlier run are never reused for another chain.
+    staging = Staging(args.work_dir / f"{args.network}-{target}-{block_hash[2:14]}", log)
+
+    segments, artifacts = export_history(
+        base,
+        node,
+        ranges,
+        f"{prefix}/history/objects",
+        args.fork_label,
+        staging.directory,
+        log,
+    )
+    last = segments[-1] if segments else base.history_tip
+    if last is not None:
+        require(
+            last["to_block"] == target and last["block_hash"].lower() == block_hash,
+            f"history does not end at block {target} ({block_hash})",
+        )
+
+    state = None
+    if args.mode == "full":
+        state, state_artifacts = export_state(base, node, target, block_hash, prefix, staging)
+        artifacts += state_artifacts
+        # The durable block only moves forward. Finding it unchanged now means that it was the
+        # target the whole time the state was being packed.
+        after = node.stats()
+        require(after == stats, "the node's database changed while it was being exported")
+        require(
+            canonical_hash(node, target, staging.directory) == block_hash,
+            f"block {target} was reorganized during the export",
+        )
+
+    following = build_next_manifest(base, segments, state, clock())
+    outcome.uploaded = publisher.upload(artifacts, staging.directory)
+    publisher.verify_objects(artifacts)
+    publisher.verify_references(following.manifest)
+    outcome.backup_key = publisher.swap_manifest(
+        base_raw, base, following, clock(), staging.directory
+    )
+    log(
+        f"published: state at {following.state_block}, history to {following.history_block}, "
+        f"{len(following.manifest['archive_segments'])} archive segments"
+    )
+    if not args.keep_work:
+        shutil.rmtree(staging.directory)
+    if args.gc:
+        try:
+            outcome.deleted = collect_garbage(publisher, clock(), grace, False, log)
+        except PublishError as exc:
+            raise PublishError(f"block {target} was published, but gc failed: {exc}") from None
+    return outcome
+
+
+def notify_slack(title: str, lines: list[str], log: Log) -> None:
+    """Send a short summary to ``SLACK_WEBHOOK_URL``. A failure to do so is only logged."""
+    url = os.environ.get(SLACK_VARIABLE)
+    if not url:
+        return
+    blocks = [
+        {"type": "header", "text": {"type": "plain_text", "text": title[:150]}},
+        {"type": "section", "text": {"type": "mrkdwn", "text": "\n".join(lines)[:2900]}},
+    ]
+    try:
+        request = urllib.request.Request(
+            url,
+            data=json.dumps({"blocks": blocks}).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(request, timeout=10):
+            pass
+    except (*HTTP_FAILURES, ValueError) as exc:
+        log(f"Slack notification failed: {type(exc).__name__}")
+
+
+# ---------------------------------------------------------------------------
+# Self-tests: offline, on temporary directories and in-memory stand-ins
+# ---------------------------------------------------------------------------
+
+_TEST_NOW = datetime(2030, 1, 10, 12, 0, tzinfo=timezone.utc)
+_TEST_PREFIX = "mainnet/v1"
+
+
+def _test_hash(label: Any) -> str:
+    return "0x" + hashlib.sha256(f"test {label}".encode()).hexdigest()
+
+
+def _test_segment(start: int, end: int, prefix: str = f"{_TEST_PREFIX}/history/objects") -> Any:
+    """History segment entry and object contents of a chain whose hashes follow block numbers."""
+    contents = {name: f"{name} {start} {end}".encode() for name in ("bodies", "receipts")}
+    segment = {
+        "id": f"osaka-{start:08}-{end:08}",
+        "fork": "osaka",
+        "from_block": start,
+        "to_block": end,
+        "parent_hash": _test_hash(start - 1),
+        "first_hash": _test_hash(start),
+        "block_hash": _test_hash(end),
+        "block_count": end - start + 1,
+        "transaction_count": 7,
+        "format": HISTORY_FORMAT,
+        "chunk_blocks": 64,
+    }
+    for name, data in contents.items():
+        digest = hashlib.sha256(data).hexdigest()
+        segment[name] = {
+            "key": f"{prefix}/{digest}.{name}",
+            "sha256": digest,
+            "size_bytes": len(data),
+            "codec": f"{name}-zstd",
+        }
+    return segment, contents
+
+
+def _test_file(key: str, block: int, **extra: Any) -> dict[str, Any]:
+    data = key.encode()
+    return {
+        "key": f"{_TEST_PREFIX}/{key}",
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "size_bytes": len(data),
+        "to_block": block,
+        "block_hash": _test_hash(block),
+        "state_root": _test_hash(f"root {block}"),
+        "compression": "zstd",
+        **extra,
+    }
+
+
+def _test_manifest() -> Manifest:
+    """Catalog with state at block 200, two archive segments and two history segments."""
+    return {
+        "schema_version": 1,
+        "network": "mainnet",
+        "chain_id": 1,
+        "genesis_hash": _test_hash(0),
+        "updated_at": "2030-01-01T00:00:00Z",
+        "forks": {"genesis": 0, "osaka": 90, "fusaka": 90},
+        "archive_segments": [
+            _test_file("archive/archive-sparse-4096-0-120.tar.zst", 120, from_block=0),
+            _test_file(
+                "archive/archive-sparse-4096-120-200.tar.zst",
+                200,
+                from_block=120,
+                start_hash=_test_hash(120),
+                start_state_root=_test_hash("root 120"),
+            ),
+        ],
+        "state_snapshots": [
+            _test_file("state/state-v6-200-ethrexdb.dat.zst", 200),
+            _test_file("state/state-v6-200-ethrexdb-code.tar.zst", 200),
+        ],
+        "bootstraps": [
+            _test_file("bootstraps/bootstrap-mainnet-00000000-200.tar.zst", 200, from_block=0)
+        ],
+        "checkpoints": [],
+        "chain_history_segments": [_test_segment(0, 99)[0], _test_segment(100, 200)[0]],
+        "tx_locator": {"version": 2, "strategy": "local-build"},
+        "vendor_extension": {"kept": True},
+    }
+
+
+class _TestStore:
+    """Bucket in a directory. ``events`` records every write and every public check in order."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.events: list[tuple[str, str]] = []
+        self.headers: dict[str, str] = {}
+        self.uploaded_at: dict[str, datetime] = {}
+        self.fail_put: Optional[str] = None
+
+    def seed(self, key: str, data: bytes, age_hours: float = 1000) -> None:
+        path = self.root / key
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        self.uploaded_at[key] = _TEST_NOW - timedelta(hours=age_hours)
+
+    def get(self, key: str) -> bytes:
+        path = self.root / key
+        require(path.is_file(), f"object {key} is missing or empty")
+        return path.read_bytes()
+
+    def put(self, source: Path, key: str, cache_control: str, _content_type: str) -> None:
+        if self.fail_put and self.fail_put in key:
+            raise PublishError(f"injected failure on {key}")
+        self.seed(key, source.read_bytes(), age_hours=0)
+        self.headers[key] = cache_control
+        self.events.append(("put", key))
+
+    def list(self, prefix: str) -> dict[str, RemoteObject]:
+        found = {}
+        for path in sorted((self.root / prefix).rglob("*")):
+            if path.is_file():
+                key = path.relative_to(self.root).as_posix()
+                found[key] = RemoteObject(path.stat().st_size, self.uploaded_at[key])
+        return found
+
+    def delete(self, key: str) -> None:
+        (self.root / key).unlink()
+        self.events.append(("delete", key))
+
+    def writes(self) -> list[str]:
+        return [key for action, key in self.events if action == "put"]
+
+
+class _TestPublic:
+    """Public view of a :class:`_TestStore`."""
+
+    def __init__(self, store: _TestStore) -> None:
+        self.store = store
+        self.wrong_length: Optional[str] = None
+        self.stale_reads: list[bytes] = []
+
+    def head(self, key: str) -> tuple[int, Optional[int]]:
+        self.store.events.append(("head", key))
+        path = self.store.root / key
+        if not path.is_file():
+            return 404, None
+        off = 1 if self.wrong_length and self.wrong_length in key else 0
+        return 200, path.stat().st_size + off
+
+    def get(self, key: str) -> bytes:
+        self.store.events.append(("get", key))
+        return self.stale_reads.pop(0) if self.stale_reads else self.store.get(key)
+
+
+class _TestNode:
+    """Stopped node whose durable block is ``durable``."""
+
+    def __init__(self, durable: int, archive_start: int = 200) -> None:
+        self.durable = durable
+        self.archive_start = archive_start
+        self.exports: list[str] = []
+        self.corrupt_history = False
+        self.advance_while_packing = False
+        self.is_locked = False
+        self.chain_id = 1
+        # Reads of the target's hash, by position, that see another chain.
+        self.reorged_reads: set[int] = set()
+        self.hash_reads = 0
+
+    def stats(self) -> ArchiveStats:
+        start = self.archive_start
+        return ArchiveStats(
+            mode="sparse",
+            trie_stride=4096,
+            lowest=start,
+            highest=self.durable,
+            pivot_block=start,
+            pivot_hash=_test_hash(start),
+            pivot_root=_test_hash(f"root {start}"),
+            has_mounted_segments=False,
+            durable_block=self.durable,
+        )
+
+    def export_history(
+        self, start: int, end: int, output: Path, manifest_out: Path, prefix: str, _fork: str
+    ) -> None:
+        segment, contents = _test_segment(start, end, prefix)
+        if prefix == "probe":
+            self.hash_reads += 1
+            if self.hash_reads in self.reorged_reads:
+                segment["block_hash"] = _test_hash(f"{end} on another chain")
+        output.mkdir(parents=True, exist_ok=True)
+        for name, data in contents.items():
+            if self.corrupt_history and prefix != "probe":
+                data = data[::-1]
+            (output / f"{segment[name]['sha256']}.{name}").write_bytes(data)
+        manifest_out.write_text(json.dumps([segment]))
+        if prefix != "probe":
+            self.exports.append(f"history {start} {end}")
+
+    @contextlib.contextmanager
+    def locked(self) -> Iterator[None]:
+        self.is_locked = True
+        yield
+        self.is_locked = False
+
+    def pack_bootstrap(self, block: int, block_hash: str, target: Path) -> None:
+        self._pack("bootstrap", target)
+        meta = {
+            "network": "mainnet",
+            "chain_id": self.chain_id,
+            "genesis_hash": _test_hash(0),
+            "from_block": 0,
+            "to_block": block,
+            "block_hash": block_hash,
+            "state_root": _test_hash(f"root {block}"),
+            "headers_exported": block + 1,
+        }
+        (target.parent / "bootstrap_meta.json").write_text(json.dumps(meta))
+
+    def _pack(self, name: str, target: Path) -> None:
+        # Bytes differ on every call, as they do for a real database.
+        self.exports.append(name)
+        target.write_bytes(f"{name} build {len(self.exports)}".encode())
+
+    def _pack_locked(self, name: str, target: Path) -> None:
+        require(self.is_locked, f"{name} was packed without the datadir lock")
+        self._pack(name, target)
+
+    def pack_state(self, target: Path) -> None:
+        self._pack_locked("state", target)
+
+    def pack_code(self, target: Path) -> None:
+        self._pack_locked("code", target)
+
+    def pack_archive(self, target: Path) -> None:
+        self._pack_locked("archive", target)
+        if self.advance_while_packing:
+            self.durable += 1
+
+
+class ManifestTest(unittest.TestCase):
+    def rejects(self, manifest: Manifest, message: str) -> None:
+        with self.assertRaisesRegex(PublishError, message):
+            validate_manifest(manifest, "mainnet")
+
+    def test_appending_history_keeps_every_published_entry(self) -> None:
+        base = validate_manifest(_test_manifest(), "mainnet")
+        new = [_test_segment(201, 264)[0], _test_segment(265, 300)[0]]
+        following = build_next_manifest(base, new, None, _TEST_NOW)
+
+        history = following.manifest["chain_history_segments"]
+        self.assertEqual(history[0]["from_block"], 0)
+        self.assertEqual(history[-1]["to_block"], 300)
+        self.assertEqual(len(history), 4)
+        for older, newer in zip(history, history[1:]):
+            self.assertEqual(newer["from_block"], older["to_block"] + 1)
+            self.assertEqual(newer["parent_hash"], older["block_hash"])
+        for name, value in _test_manifest().items():
+            if name == "chain_history_segments":
+                self.assertEqual(history[: len(value)], value)
+            elif name != "updated_at":
+                self.assertEqual(following.manifest[name], value, name)
+        self.assertEqual(base.manifest, _test_manifest(), "the base manifest was modified")
+
+    def test_malformed_manifests_are_rejected(self) -> None:
+        def change(*path: Any, to: Any) -> Callable[[Manifest], None]:
+            def apply(manifest: Manifest) -> None:
+                node: Any = manifest
+                for step in path[:-1]:
+                    node = node[step]
+                node[path[-1]] = to
+
+            return apply
+
+        history, archive = "chain_history_segments", "archive_segments"
+        body_key = _test_segment(0, 99)[0]["bodies"]["key"]
+        cases = [
+            (change("schema_version", to=2), "schema_version 2"),
+            (change("schema_version", to=True), "schema_version True"),
+            (change("schema_version", to="1"), "schema_version '1'"),
+            (change("network", to="sepolia"), "for network 'sepolia'"),
+            (lambda m: m.pop("chain_id"), "chain_id"),
+            (lambda m: m.pop("genesis_hash"), "genesis_hash"),
+            (change("forks", "osaka", to=-1), "osaka"),
+            (lambda m: m[history].pop(0), "starts at block 100, not 0"),
+            (change(history, 0, "first_hash", to=_test_hash("x")), "genesis block"),
+            (lambda m: m[history][1].update(from_block=101, block_count=100), "ends at 99"),
+            (lambda m: m[history][1].update(from_block=99, block_count=102), "ends at 99"),
+            (change(history, 1, "parent_hash", to=_test_hash("x")), "parent_hash is not"),
+            (change(history, 1, "parent_hash", to="0x12"), "not a 32-byte hash"),
+            (change(history, 1, "block_count", to=100), "block_count 100"),
+            (change(history, 1, "format", to="v0"), "unsupported format"),
+            (change(history, 1, "id", to="osaka-00000000-00000099"), "repeats a history"),
+            (change(history, 1, "bodies", "key", to=body_key), "duplicate object key"),
+            (change(history, 1, "bodies", "key", to="../x"), "unsafe object key"),
+            (change(history, 1, "bodies", "sha256", to="zz" * 32), "invalid SHA-256"),
+            (change(history, 1, "receipts", "sha256", to="ab" * 31), "invalid SHA-256"),
+            (change(history, 1, "receipts", "size_bytes", to=0), "zero-byte object"),
+            (change(history, 1, "block_hash", to=_test_hash("x")), "disagree on the hash"),
+            (change(archive, to=[]), "no archive_segments"),
+            (change(archive, 1, "from_block", to=121), "ends at 120"),
+            (change(archive, 1, "from_block", to=119), "ends at 120"),
+            (change(archive, 1, "start_hash", to=_test_hash("x")), "start_hash does not"),
+            (change(archive, 1, "start_state_root", to=_test_hash("x")), "start_state_root"),
+            (change(archive, 1, "trie_stride", to=8192), "trie_stride differs"),
+            (change(archive, 1, "state_root", to=_test_hash("x")), "not for the same block"),
+            (lambda m: m[archive].pop(), "segments end at block 120"),
+            (lambda m: m["state_snapshots"].pop(), "ethrexdb-code"),
+            (lambda m: m["state_snapshots"].pop(0), r"ethrexdb\.dat"),
+            (lambda m: m["bootstraps"].clear(), "bootstrap entry"),
+            (change("bootstraps", 0, "size_bytes", to=0), "zero-byte object"),
+        ]
+        validate_manifest(_test_manifest(), "mainnet")
+        for index, (mutate, message) in enumerate(cases):
+            manifest = _test_manifest()
+            mutate(manifest)
+            with self.subTest(case=index, message=message):
+                self.rejects(manifest, message)
+
+    def test_a_catalog_never_exceeds_the_segments_a_client_can_mount(self) -> None:
+        manifest = _test_manifest()
+        manifest["archive_segments"] = [
+            _test_file(f"archive/{end}.tar.zst", end, from_block=end - 1)
+            for end in range(200 - MAX_ARCHIVE_SEGMENTS, 201)
+        ]
+        self.rejects(manifest, "65 archive segments exceed the 64")
+        manifest["archive_segments"].pop(0)
+        validate_manifest(manifest, "mainnet")
+
+    def test_history_past_the_state_needs_a_segment_ending_at_it(self) -> None:
+        manifest = _test_manifest()
+        manifest["chain_history_segments"] = [_test_segment(0, 99)[0], _test_segment(100, 250)[0]]
+        self.rejects(manifest, "no history segment ends at the state's block 200")
+
+    def test_repeated_json_members_are_rejected(self) -> None:
+        with self.assertRaisesRegex(PublishError, "repeats an object member"):
+            parse_manifest(b'{"schema_version": 1, "schema_version": 1}')
+
+    def test_replacing_a_published_entry_is_refused(self) -> None:
+        for name in ("archive_segments", "chain_history_segments", "forks", "tx_locator"):
+            new = _test_manifest()
+            new[name] = new[name][1:] if isinstance(new[name], list) else {}
+            with self.subTest(name=name), self.assertRaisesRegex(PublishError, f"existing {name}"):
+                check_only_appended(_test_manifest(), new, replaces_state=True)
+        new = _test_manifest()
+        new["state_snapshots"].pop()
+        check_only_appended(_test_manifest(), new, replaces_state=True)
+        with self.assertRaisesRegex(PublishError, "existing state_snapshots"):
+            check_only_appended(_test_manifest(), new, replaces_state=False)
+
+    def test_history_ranges_are_contiguous_and_end_at_cuts(self) -> None:
+        self.assertEqual(partition_history(201, 201, 64, []), [(201, 201)])
+        self.assertEqual(partition_history(0, 127, 64, []), [(0, 63), (64, 127)])
+        self.assertEqual(
+            partition_history(101, 300, 64, [50, 200, 300]),
+            [(101, 164), (165, 200), (201, 264), (265, 300)],
+        )
+
+    def test_fork_label_follows_the_newest_active_fork(self) -> None:
+        manifest = _test_manifest()
+        base = validate_manifest(manifest, "mainnet")
+        self.assertEqual(fork_at(base, 201), "osaka")
+        manifest["forks"]["amsterdam"] = 250
+        self.assertEqual(fork_at(base, 249), "osaka")
+        self.assertEqual(fork_at(base, 250), "amsterdam")
+
+
+class SecretsTest(unittest.TestCase):
+    VALUES = {
+        "R2_ENDPOINT_URL": "https://acct0123.r2.example.com",
+        "R2_ACCESS_KEY_ID": "AKIDEXAMPLE",
+        "R2_SECRET_ACCESS_KEY": "s3cr3t/with+chars=",
+        "R2_BUCKET": "bucket-name",
+    }
+
+    def test_env_file_syntax(self) -> None:
+        text = (
+            "# comment\n\n"
+            "export R2_ENDPOINT_URL=https://acct0123.r2.example.com  # trailing comment\n"
+            "R2_ACCESS_KEY_ID='AKIDEXAMPLE' # quoted\n"
+            '  export   R2_SECRET_ACCESS_KEY="s3cr3t/with+chars="\n'
+            "R2_BUCKET = bucket-name\n"
+            "HASH_INSIDE=a#b\nQUOTED_HASH='a # b'\nEMPTY=\nONLY_COMMENT= # nothing\n"
+        )
+        parsed = parse_env_text(text)
+        self.assertEqual({name: parsed[name] for name in R2_VARIABLES}, self.VALUES)
+        self.assertEqual(parsed["HASH_INSIDE"], "a#b")
+        self.assertEqual(parsed["QUOTED_HASH"], "a # b")
+        self.assertEqual((parsed["EMPTY"], parsed["ONLY_COMMENT"]), ("", ""))
+
+    def test_errors_never_show_values(self) -> None:
+        secret = self.VALUES["R2_SECRET_ACCESS_KEY"]
+        for text in (f"R2_SECRET_ACCESS_KEY {secret}", f"K='{secret}", f"K='a' {secret}"):
+            with self.assertRaises(PublishError) as caught:
+                parse_env_text(f"# first line\n{text}\n")
+            self.assertIn("line 2", str(caught.exception))
+            self.assertNotIn(secret, str(caught.exception))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "r2.env"
+            path.write_text(f"R2_SECRET_ACCESS_KEY={secret}\n")
+            with self.assertRaises(PublishError) as caught:
+                load_r2_env(path, {"R2_ACCESS_KEY_ID": "AKIDEXAMPLE"})
+        self.assertEqual(
+            str(caught.exception), "missing R2 settings: R2_ENDPOINT_URL, R2_BUCKET"
+        )
+
+    def test_rpc_errors_do_not_show_the_url(self) -> None:
+        with self.assertRaises(PublishError) as caught:
+            rpc_block("unsupported://rpc.example/v3/api-key-value", "finalized")
+        self.assertEqual(str(caught.exception), "--rpc-url returned no block finalized: URLError")
+
+    def test_rclone_failures_are_redacted(self) -> None:
+        settings = load_r2_env(None, self.VALUES)
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = Path(tmp) / "rclone"
+            fake.write_text(
+                "#!/bin/sh\n"
+                'echo "$RCLONE_CONFIG_R2_ENDPOINT $RCLONE_CONFIG_R2_ACCESS_KEY_ID" >&2\n'
+                'echo "$RCLONE_CONFIG_R2_SECRET_ACCESS_KEY acct0123 $2" >&2\nexit 3\n'
+            )
+            fake.chmod(0o755)
+            with self.assertRaises(PublishError) as caught:
+                RcloneStore(settings, str(fake)).get("mainnet/v1/manifest.json")
+        message = str(caught.exception)
+        self.assertIn("mainnet/v1/manifest.json", message)
+        self.assertIn("<redacted>", message)
+        for value in (*self.VALUES.values(), "acct0123"):
+            self.assertNotIn(value, message)
+            self.assertNotIn(value, repr(settings))
+
+
+class GarbageCollectionTest(unittest.TestCase):
+    def setUp(self) -> None:
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.store = _TestStore(Path(scratch.name))
+        self.publisher = Publisher(
+            self.store, None, _TEST_PREFIX, "mainnet", lambda _line: None, lambda _seconds: None
+        )
+        self.store.seed(f"{_TEST_PREFIX}/manifest.json", json.dumps(_test_manifest()).encode())
+        for entry in listed_objects(_test_manifest()):
+            self.store.seed(entry["key"], b"live")
+
+    def seed_backup(self, name: str, keys: list[str], age_hours: float, stamp_age: float) -> None:
+        stamp = (_TEST_NOW - timedelta(hours=stamp_age)).strftime("%Y%m%dT%H%M%SZ")
+        body = json.dumps({"state_snapshots": [{"key": key} for key in keys]})
+        key = f"{_TEST_PREFIX}/manifests/manifest-{name}-{stamp}.json"
+        self.store.seed(key, body.encode(), age_hours)
+
+    def collect(self, dry_run: bool) -> list[str]:
+        grace = timedelta(hours=24)
+        return collect_garbage(self.publisher, _TEST_NOW, grace, dry_run, lambda _line: None)
+
+    def test_only_unreferenced_objects_past_the_grace_period_are_deleted(self) -> None:
+        state = f"{_TEST_PREFIX}/state"
+        self.seed_backup("150", [f"{state}/recent.dat.zst"], age_hours=23, stamp_age=23)
+        self.seed_backup("140", ["state/relative.dat.zst"], age_hours=24, stamp_age=24)
+        self.seed_backup("130", [f"{state}/copied.dat.zst"], age_hours=2, stamp_age=300)
+        self.seed_backup("120", [f"{state}/expired.dat.zst"], age_hours=25, stamp_age=25)
+        sibling = {"later_section": {"nested": [{"key": f"{state}/sibling.dat.zst"}]}}
+        self.store.seed("mainnet/v2/manifest.json", json.dumps(sibling).encode())
+        kept = ["recent", "relative", "copied", "sibling"]
+        for name in (*kept, "expired", "orphan"):
+            self.store.seed(f"{state}/{name}.dat.zst", b"x")
+            self.store.seed(f"{state}/{name}.dat.zst.sha256", b"x")
+        self.store.seed(f"{state}/uploading.dat.zst", b"x", age_hours=3)
+        self.store.seed(f"{_TEST_PREFIX}/README.md", b"x")
+        self.store.seed("mainnet/other/unlisted.dat.zst", b"x")
+
+        expected = sorted(
+            f"{state}/{name}.dat.zst{suffix}"
+            for name in ("expired", "orphan")
+            for suffix in ("", SIDECAR_SUFFIX)
+        )
+        before = self.store.list("mainnet")
+        self.assertEqual(self.collect(dry_run=True), expected)
+        self.assertEqual(self.store.events, [], "a dry run must not change the bucket")
+        self.assertEqual(self.store.list("mainnet"), before)
+
+        self.assertEqual(self.collect(dry_run=False), expected)
+        self.assertEqual(set(before) - set(self.store.list("mainnet")), set(expected))
+        self.assertEqual(self.collect(dry_run=False), [])
+
+    def test_an_unreadable_recent_manifest_stops_the_collection(self) -> None:
+        self.store.seed(f"{_TEST_PREFIX}/state/orphan.dat.zst", b"x")
+        self.store.seed(f"{_TEST_PREFIX}/manifests/manifest-1-broken.json", b"{", age_hours=1)
+        with self.assertRaisesRegex(PublishError, "not valid JSON"):
+            self.collect(dry_run=False)
+        self.assertEqual(self.store.events, [])
+
+
+class PublishTest(unittest.TestCase):
+    def setUp(self) -> None:
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+        self.store = _TestStore(self.root / "bucket")
+        self.public = _TestPublic(self.store)
+        self.manifest_key = f"{_TEST_PREFIX}/manifest.json"
+        self.base = json.dumps(_test_manifest()).encode()
+        self.store.seed(self.manifest_key, self.base)
+        for start, end in ((0, 99), (100, 200)):
+            segment, contents = _test_segment(start, end)
+            for name, data in contents.items():
+                self.store.seed(segment[name]["key"], data)
+        for name in ("archive_segments", "state_snapshots", "bootstraps"):
+            for entry in _test_manifest()[name]:
+                self.store.seed(entry["key"], entry["key"][len(_TEST_PREFIX) + 1 :].encode())
+
+    def publish(self, node: _TestNode, *flags: str) -> Outcome:
+        (self.root / "work").mkdir(exist_ok=True)
+        args = parse_args(
+            ["--work-dir", str(self.root / "work"), "--history-segment-blocks", "64", *flags]
+        )
+        return run_publish(
+            args,
+            node,
+            self.store,
+            self.public,
+            log=lambda _line: None,
+            sleep=lambda _seconds: None,
+            clock=lambda: _TEST_NOW,
+        )
+
+    def live(self) -> Manifest:
+        return validate_manifest(
+            parse_manifest(self.store.get(self.manifest_key)), "mainnet"
+        ).manifest
+
+    def assert_not_published(self, message: str, node: _TestNode, *flags: str) -> None:
+        with self.assertRaisesRegex(PublishError, message):
+            self.publish(node, *flags)
+        self.assertEqual(self.store.get(self.manifest_key), self.base)
+        self.assertNotIn(self.manifest_key, self.store.writes())
+
+    def test_full_publish_uploads_and_checks_objects_before_the_manifest(self) -> None:
+        outcome = self.publish(_TestNode(300), "--mode", "full")
+
+        live = self.live()
+        self.assertEqual({e["to_block"] for e in live["state_snapshots"]}, {300})
+        self.assertEqual([e["to_block"] for e in live["bootstraps"]], [300])
+        self.assertEqual(live["archive_segments"][:2], _test_manifest()["archive_segments"])
+        delta = live["archive_segments"][2]
+        self.assertEqual((delta["from_block"], delta["to_block"]), (200, 300))
+        self.assertEqual(delta["start_hash"], _test_hash(200))
+        self.assertTrue(delta["key"].endswith("/archive-sparse-4096-200-300.tar.zst"))
+        self.assertEqual(
+            [(s["from_block"], s["to_block"]) for s in live["chain_history_segments"]],
+            [(0, 99), (100, 200), (201, 264), (265, 300)],
+        )
+
+        backup = f"{_TEST_PREFIX}/manifests/manifest-200-20300110T120000Z.json"
+        self.assertEqual(outcome.backup_key, backup)
+        self.assertEqual(self.store.get(backup), self.base)
+        # Two objects for each of two history segments, four artifacts and four digest files.
+        objects = self.store.writes()[:-2]
+        self.assertEqual((len(objects), outcome.uploaded), (12, 12))
+        self.assertEqual(self.store.writes()[-2:], [backup, self.manifest_key])
+        swap = self.store.events.index(("put", self.manifest_key))
+        first_check = self.store.events.index(("head", objects[0]))
+        for key in objects:
+            self.assertLess(self.store.events.index(("put", key)), first_check)
+            self.assertLess(first_check - 1, self.store.events.index(("head", key)))
+            self.assertLess(self.store.events.index(("head", key)), swap)
+            self.assertEqual(self.store.headers[key], IMMUTABLE_CACHE)
+        self.assertEqual(self.store.headers[self.manifest_key], MANIFEST_CACHE)
+        self.assertGreater(self.store.events.index(("get", self.manifest_key)), swap)
+        self.assertEqual(os.listdir(self.root / "work"), [])
+
+        # Checking the published manifest again changes nothing.
+        writes = self.store.writes()
+        publisher = Publisher(
+            self.store, self.public, _TEST_PREFIX, "mainnet", lambda _l: None, lambda _s: None
+        )
+        for _ in range(2):
+            publisher.verify_manifest(self.store.get(self.manifest_key))
+            publisher.verify_references(live)
+        self.assertEqual(self.store.writes(), writes)
+
+    def test_history_only_publish_leaves_the_state_alone(self) -> None:
+        node = _TestNode(300)
+        self.publish(node, "--mode", "history-only", "--target-block", "250")
+        live = self.live()
+        for name in ("archive_segments", "state_snapshots", "bootstraps", "forks", "tx_locator"):
+            self.assertEqual(live[name], _test_manifest()[name], name)
+        self.assertEqual(live["chain_history_segments"][-1]["to_block"], 250)
+        self.assertEqual(node.exports, ["history 201 250"])
+
+        # A later full publish continues from the history, not from the older state.
+        self.publish(_TestNode(300), "--mode", "full")
+        self.assertEqual(
+            [s["from_block"] for s in self.live()["chain_history_segments"]], [0, 100, 201, 251]
+        )
+
+    def test_targets_that_do_not_advance_are_refused(self) -> None:
+        full, history = ("--mode", "full"), ("--mode", "history-only", "--target-block")
+        self.assert_not_published("does not advance the published state", _TestNode(200), *full)
+        self.assert_not_published("does not advance the published state", _TestNode(199), *full)
+        self.assert_not_published(
+            "does not advance the published history", _TestNode(300), *history, "200"
+        )
+        self.assert_not_published(
+            "node's state is at block 300", _TestNode(300), *full, "--target-block", "250"
+        )
+        self.assertEqual(self.store.writes(), [])
+
+    def test_the_reference_rpc_decides_finality_and_the_canonical_hash(self) -> None:
+        def rpc(finalized: int, fork: str = "") -> Any:
+            def block(_url: str, tag: str) -> tuple[int, str]:
+                number = finalized if tag == "finalized" else int(tag, 16)
+                return number, _test_hash(f"{number}{fork}")
+
+            return unittest.mock.patch.object(sys.modules[__name__], "rpc_block", block)
+
+        flags = ("--rpc-url", "https://rpc.example")
+        with rpc(finalized=299):
+            self.assert_not_published("block 300 is not finalized", _TestNode(300), *flags)
+        with rpc(finalized=300, fork=" on another chain"):
+            self.assert_not_published("but --rpc-url has", _TestNode(300), *flags)
+        self.assertEqual(self.store.writes(), [])
+        with rpc(finalized=280):
+            outcome = self.publish(_TestNode(300), "--mode", "history-only", *flags)
+        self.assertEqual(outcome.target, 280)
+
+    def test_an_archive_that_does_not_continue_the_catalog_is_refused(self) -> None:
+        self.assert_not_published(
+            "archive starts at block 150", _TestNode(300, archive_start=150), "--mode", "full"
+        )
+        self.assertEqual(self.store.writes(), [])
+
+    def test_corrupt_exports_are_never_uploaded(self) -> None:
+        node = _TestNode(300)
+        node.corrupt_history = True
+        self.assert_not_published("does not match its SHA-256", node, "--mode", "full")
+        node = _TestNode(300)
+        node.advance_while_packing = True
+        self.assert_not_published("changed while it was being exported", node, "--mode", "full")
+        self.assertEqual(self.store.writes(), [])
+
+    def test_exports_from_another_chain_are_refused(self) -> None:
+        for reorged, message in (
+            ({1}, "history does not end at block 300"),
+            ({2}, "block 300 was reorganized during the export"),
+        ):
+            node = _TestNode(300)
+            node.reorged_reads = reorged
+            with self.subTest(message=message):
+                self.assert_not_published(message, node, "--mode", "full")
+        node = _TestNode(301)
+        node.chain_id = 5
+        self.assert_not_published("bootstrap chain_id is 5, expected 1", node, "--mode", "full")
+        self.assertEqual(self.store.writes(), [])
+
+    def test_an_object_that_fails_its_public_check_blocks_the_swap(self) -> None:
+        self.public.wrong_length = "ethrexdb-code.tar.zst"
+        self.assert_not_published("public check failed for .*code", _TestNode(300))
+
+    def test_a_missing_published_object_blocks_the_swap(self) -> None:
+        missing = _test_manifest()["archive_segments"][0]["key"]
+        (self.store.root / missing).unlink()
+        self.assert_not_published("is not in the bucket", _TestNode(300), "--mode", "full")
+
+    def test_an_interrupted_run_resumes_with_the_same_objects(self) -> None:
+        node = _TestNode(300)
+        self.store.fail_put = "ethrexdb-code.tar.zst"
+        self.assert_not_published("injected failure", node, "--mode", "full")
+        exports, uploaded = list(node.exports), self.store.writes()
+        self.store.fail_put = None
+        outcome = self.publish(node, "--mode", "full")
+        self.assertEqual(node.exports, exports, "finished exports must be reused")
+        self.assertEqual(len(uploaded) + outcome.uploaded, 12)
+        self.assertEqual(len(set(self.store.writes())), len(self.store.writes()))
+
+    def test_published_objects_are_never_overwritten(self) -> None:
+        key = f"{_TEST_PREFIX}/state/state-v6-300-ethrexdb.dat.zst"
+        self.store.seed(key, b"other")
+        self.store.seed(key + SIDECAR_SUFFIX, b"other digest")
+        self.assert_not_published("never overwritten", _TestNode(300), "--mode", "full")
+        self.assertEqual(self.store.get(key), b"other")
+
+    def test_a_concurrent_publish_is_detected(self) -> None:
+        other = json.dumps({**_test_manifest(), "updated_at": "2030-01-09T00:00:00Z"}).encode()
+        original = self.store.put
+
+        def put(source: Path, key: str, *headers: str) -> None:
+            original(source, key, *headers)
+            if "/manifests/" in key:
+                self.store.seed(self.manifest_key, other)
+
+        self.store.put = put
+        with self.assertRaisesRegex(PublishError, "another publisher is active"):
+            self.publish(_TestNode(300), "--mode", "full")
+        self.assertEqual(self.store.get(self.manifest_key), other)
+
+    def test_a_stale_public_manifest_is_retried_then_reported(self) -> None:
+        self.public.stale_reads = [self.base] * 30
+        self.publish(_TestNode(300), "--mode", "history-only")
+        self.public.stale_reads = [self.base] * 31
+        with self.assertRaisesRegex(PublishError, "WAS replaced.*manifests/manifest-200-"):
+            self.publish(_TestNode(400), "--mode", "history-only")
+
+    def test_dry_run_changes_nothing(self) -> None:
+        orphan = f"{_TEST_PREFIX}/state/orphan.dat.zst"
+        self.store.seed(orphan, b"x")
+        node = _TestNode(300)
+        outcome = self.publish(node, "--mode", "full", "--dry-run", "--gc")
+        self.assertEqual((outcome.target, outcome.history_segments), (300, 2))
+        self.assertEqual((node.exports, self.store.events), ([], []))
+        self.assertTrue((self.store.root / orphan).is_file())
+
+    def test_gc_after_a_publish_keeps_the_replaced_state(self) -> None:
+        orphan = f"{_TEST_PREFIX}/state/orphan.dat.zst"
+        self.store.seed(orphan, b"x")
+        outcome = self.publish(_TestNode(300), "--mode", "full", "--gc")
+        self.assertEqual(outcome.deleted, [orphan])
+        for entry in listed_objects(_test_manifest()):
+            self.assertTrue((self.store.root / entry["key"]).is_file(), entry["key"])
+
+
+class LocalFilesTest(unittest.TestCase):
+    STATS = (
+        "archive          /data/mainnet/archive\n"
+        "mode             sparse\n"
+        "layout version   3\n"
+        "trie stride      4096 blocks\n"
+        "archived blocks  0..=300\n"
+        f"pivot base       200 ({_test_hash(200)}, state {_test_hash('root 200')})\n"
+        "mounted segments 2\n"
+        f"  seg-00000000-00000120    blocks 0..=120 (end {_test_hash(120)})\n"
+        "disk edge block  300\n"
+        "head block       310 (blocks above the disk edge are re-executed)\n"
+    )
+
+    def setUp(self) -> None:
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+
+    def test_archive_stats_decide_whether_the_delta_fits(self) -> None:
+        stats = parse_stats(self.STATS)
+        self.assertEqual((stats.durable_block, stats.highest), (300, 300))
+        tip = _test_manifest()["archive_segments"][1]
+        check_archive_delta(stats, tip, 300)
+        for old, new, message in (
+            ("mode             sparse", "mode             plain", "archive mode"),
+            ("4096 blocks", "8192 blocks", "trie stride"),
+            ("base       200", "base       150", "starts at block 150"),
+            ("mounted segments 2\n", "", "starts at block 0"),
+            (_test_hash("root 200"), _test_hash("x"), "different block 200"),
+            ("0..=300", "0..=299", "ends at block 299"),
+        ):
+            self.assertIn(old, self.STATS)
+            with self.subTest(message=message), self.assertRaisesRegex(PublishError, message):
+                check_archive_delta(parse_stats(self.STATS.replace(old, new)), tip, 300)
+
+    def test_state_outside_the_published_files_is_refused(self) -> None:
+        for name in ("ethrexdb.dat", "ethrexdb.code", "ethrexdb.code.cidx", "ethrexdb.dat.prev"):
+            (self.root / name).write_bytes(b"x")
+        check_state_files(self.root)
+        (self.root / "ethrexdb.code").rename(self.root / "moved")
+        with self.assertRaisesRegex(PublishError, "has no ethrexdb.code"):
+            check_state_files(self.root)
+        (self.root / "moved").rename(self.root / "ethrexdb.code")
+        for name in ("ethrexdb.dat.drun.manifest", "ethrexdb.pivot_manifest"):
+            (self.root / name).write_bytes(b"x")
+            with self.assertRaisesRegex(PublishError, "outside ethrexdb.dat"):
+                check_state_files(self.root)
+            (self.root / name).unlink()
+
+    def test_rocksdb_directories_are_packed_completely_or_not_at_all(self) -> None:
+        for name in ("CURRENT", "MANIFEST-000005", "000012.sst", "000013.log", "LOCK", "LOG"):
+            (self.root / name).write_bytes(b"x")
+        (self.root / "segments").mkdir()
+        (self.root / "pending_rollback.1_2_ab.bin").write_bytes(b"x")
+        skipped = _ARCHIVE_SKIPPED
+        names = [path.name for path in rocksdb_members(self.root, skipped=skipped)]
+        self.assertEqual(names, ["000012.sst", "000013.log", "CURRENT", "MANIFEST-000005"])
+        with self.assertRaisesRegex(PublishError, "unexpected entry 'pending_rollback"):
+            rocksdb_members(self.root)
+        (self.root / "000014.sst").symlink_to(self.root / "000012.sst")
+        with self.assertRaisesRegex(PublishError, "unexpected entry '000014.sst'"):
+            rocksdb_members(self.root, skipped=skipped)
+
+    def test_a_locked_datadir_is_refused(self) -> None:
+        with datadir_lock(self.root):
+            with self.assertRaisesRegex(PublishError, "in use by an ethrex process"):
+                with datadir_lock(self.root):
+                    self.fail("the lock was taken twice")
+        with datadir_lock(self.root):
+            pass
+
+    def test_client_key_resolution(self) -> None:
+        for key, expected in (
+            ("mainnet/v1/state/a", "mainnet/v1/state/a"),
+            ("mainnet/v2/state/a", "mainnet/v2/state/a"),
+            ("/state/a", "mainnet/v1/state/a"),
+            ("https://elsewhere.example/a", None),
+        ):
+            self.assertEqual(resolve_object_key(key, _TEST_PREFIX), expected)
+
+    def test_public_url_must_be_an_https_origin(self) -> None:
+        self.assertEqual(check_public_base_url("https://cdn.example/"), "https://cdn.example")
+        for url in ("http://cdn.example", "https://cdn.example/x", "ftp://cdn.example", "cdn"):
+            with self.subTest(url=url), self.assertRaises(PublishError):
+                check_public_base_url(url)
+
+    @unittest.skipUnless(shutil.which("zstd"), "needs the zstd binary")
+    def test_packed_archives_are_plain_and_reproducible(self) -> None:
+        files = [self.root / "a.sst", self.root / "b.sst"]
+        files[0].write_bytes(os.urandom(3_000_000))
+        os.link(files[0], files[1])
+        packs = [self.root / "one.tar.zst", self.root / "two.tar.zst"]
+        for pack in packs:
+            compress_tar(files, pack, 1)
+            check_zstd(pack)
+            os.utime(files[0], (1, 1))
+        self.assertEqual(sha256_file(packs[0]), sha256_file(packs[1]))
+        raw = subprocess.run(["zstd", "-dcq", str(packs[0])], capture_output=True, check=True)
+        with tempfile.TemporaryFile() as handle:
+            handle.write(raw.stdout)
+            handle.seek(0)
+            with tarfile.open(fileobj=handle) as tar:
+                members = tar.getmembers()
+                self.assertEqual([m.name for m in members], ["a.sst", "b.sst"])
+                self.assertTrue(all(m.type == tarfile.REGTYPE for m in members))
+                self.assertEqual(tar.extractfile("b.sst").read(), files[0].read_bytes())
+
+        packs[0].write_bytes(packs[0].read_bytes()[:-100])
+        with self.assertRaisesRegex(PublishError, "zstd -t rejected"):
+            check_zstd(packs[0])
+
+    def test_files_modified_while_packing_are_detected(self) -> None:
+        path = self.root / "CURRENT"
+        path.write_bytes(b"MANIFEST-1")
+        with self.assertRaisesRegex(PublishError, "changed while it was packed"):
+            with unchanged([path]):
+                path.write_bytes(b"MANIFEST-22")
+
+
+def run_self_test() -> int:
+    suite = unittest.TestSuite()
+    for case in (ManifestTest, SecretsTest, GarbageCollectionTest, PublishTest, LocalFilesTest):
+        suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(case))
+    result = unittest.TextTestRunner(verbosity=1).run(suite)
+    for test, reason in result.skipped:
+        print(f"SKIPPED {test.id()}: {reason}", file=sys.stderr)
+    print(f"SELF-TEST {'PASS' if result.wasSuccessful() else 'FAIL'}: {result.testsRun} tests")
+    return 0 if result.wasSuccessful() else 1
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+
+def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Extend a published archive snapshot catalog to a newer block"
+    )
+    add = parser.add_argument
+    add("--self-test", action="store_true", help="run the offline self-tests and exit")
+    add("--dry-run", action="store_true", help="show the plan; export, upload and delete nothing")
+    add(
+        "--mode",
+        choices=("full", "history-only"),
+        default="full",
+        help="full: history, state, bootstrap and archive delta; history-only: chain history",
+    )
+
+    source = parser.add_argument_group("stopped node")
+    add = source.add_argument
+    add("--ethrex-bin", default="ethrex", help="ethrex binary built with the archive feature")
+    add("--network", default="mainnet", help="mainnet, sepolia, hoodi, ...")
+    add(
+        "--datadir",
+        type=Path,
+        default=Path("./archive_multisync_data/el"),
+        help="the --datadir the node runs with (its database is in <datadir>/<network>)",
+    )
+    add(
+        "--archive-delta-dir",
+        type=Path,
+        help="archive database covering the last published segment's end up to the target block "
+        "(default: <datadir>/<network>/archive)",
+    )
+    add(
+        "--target-block",
+        type=int,
+        help="block to publish (default: the finalized block of --rpc-url in history-only mode, "
+        "else the node's durable block)",
+    )
+    add("--rpc-url", help="independent RPC to check finality and the target's hash against")
+    add("--history-segment-blocks", type=int, default=DEFAULT_HISTORY_SEGMENT_BLOCKS)
+    add("--fork-label", help="label of new history segments (default: newest active fork)")
+    add("--zstd-level", type=int, default=3, choices=range(1, 20), metavar="1..19")
+    add(
+        "--work-dir",
+        type=Path,
+        default=Path("./archive_publish_work"),
+        help="scratch space for the compressed exports; an interrupted run resumes from it",
+    )
+    add("--keep-work", action="store_true", help="keep the exports after a successful publish")
+
+    target = parser.add_argument_group("destination")
+    add = target.add_argument
+    add("--r2-env", type=Path, help=f"file with {', '.join(R2_VARIABLES)} (default: environment)")
+    add("--r2-prefix", help="catalog location in the bucket (default: <network>/v1)")
+    add("--public-base-url", default="https://snapshots.ethrex.io")
+    add("--rclone-bin", default="rclone")
+    add("--gc", action="store_true", help="after publishing, delete unreferenced old objects")
+    add(
+        "--gc-grace-hours",
+        type=float,
+        default=24.0,
+        help="keep the objects of manifests replaced less than this long ago (default: 24, "
+        f"minimum: {MIN_GC_GRACE_HOURS:g})",
+    )
+    args = parser.parse_args(argv)
+
+    if args.r2_prefix is None:
+        args.r2_prefix = f"{args.network}/v1"
+    args.r2_prefix = args.r2_prefix.strip("/")
+    if re.fullmatch(r"[a-z0-9-]+", args.network) is None:
+        parser.error("--network must be a network name")
+    if re.fullmatch(r"[\w-][\w.-]*(/[\w-][\w.-]*)*", args.r2_prefix, re.ASCII) is None:
+        parser.error("--r2-prefix must be a plain path such as mainnet/v1")
+    if args.history_segment_blocks < 1:
+        parser.error("--history-segment-blocks must be positive")
+    if not args.gc_grace_hours >= MIN_GC_GRACE_HOURS:
+        parser.error(f"--gc-grace-hours must be at least {MIN_GC_GRACE_HOURS:g}")
+    return args
+
+
+def open_store(args: argparse.Namespace) -> Optional[RcloneStore]:
+    """Connect to the bucket. A dry run may go without credentials."""
+    if args.dry_run and args.r2_env is None and not all(map(os.environ.get, R2_VARIABLES)):
+        return None
+    settings = load_r2_env(args.r2_env, dict(os.environ))
+    require(shutil.which(args.rclone_bin) is not None, f"{args.rclone_bin} not found")
+    return RcloneStore(settings, args.rclone_bin)
+
+
+def main() -> int:
+    args = parse_args()
+    if args.self_test:
+        return run_self_test()
+    label = f"{args.network} archive snapshot ({args.mode})"
+    try:
+        store = open_store(args)
+        public = PublicEndpoint(args.public_base_url, timeout=60)
+        node = EthrexNode(args, log_line)
+        if args.dry_run:
+            run_publish(args, node, store, public)
+            return 0
+        for tool in ("zstd", args.ethrex_bin):
+            require(shutil.which(tool) is not None, f"{tool} not found")
+        with work_dir_lock(args.work_dir):
+            outcome = run_publish(args, node, store, public)
+    except PublishError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        if not args.dry_run:
+            notify_slack(f"❌ {label} failed", [f"```{str(exc)[:1500]}```"], log_line)
+        return 1
+    except KeyboardInterrupt:
+        print("interrupted", file=sys.stderr)
+        return 130
+    notify_slack(
+        f"✅ {label} published",
+        [
+            f"*Block:* `{outcome.target}`",
+            f"*New history segments:* `{outcome.history_segments}`",
+            f"*Uploaded objects:* `{outcome.uploaded}`",
+            f"*Deleted objects:* `{len(outcome.deleted)}`",
+            f"*Rollback copy:* `{outcome.backup_key}`",
+        ],
+        log_line,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

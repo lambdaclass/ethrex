@@ -254,3 +254,69 @@ Notifications include:
 - Host, branch, and commit info
 - Per-network status with sync time and blocks processed
 - Link to the commit on GitHub
+
+## Archive Snapshot Publisher
+
+`publish_archive_snapshot.py` extends the catalog that `ethrex archive snapshot-sync` restores from (`<network>/v1/manifest.json`) to a newer block. It exports only what is missing, and it never changes an object that is already published.
+
+| Mode | Publishes | Refuses when |
+|------|-----------|--------------|
+| `full` (default) | Chain history up to the target, state, bytecode, bootstrap sidecar, and the archive segment that follows the last published one | The target is not past the published state |
+| `history-only` | Chain history up to the target | The target is not past the published history |
+
+### Requirements
+
+- `rclone`, `zstd` and Python 3.9 or newer.
+- An `ethrex` binary built with `--features archive,ethrexdb`.
+- For `full` mode, a node that runs with `code_slab = true` under `[storage.ethrexdb]` in `ethrex.toml`, and an archive that starts at the block where the last published segment ends (see step 5).
+- `R2_ENDPOINT_URL`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` and `R2_BUCKET`, in the environment or in a file passed with `--r2-env`.
+- Free space in `--work-dir` for the compressed exports.
+
+### Publishing
+
+1. Stop the node. The publisher takes its datadir lock and refuses to run while the node holds it.
+2. Check the plan:
+
+   ```bash
+   make archive-snapshot-publish-dry-run ETHREX_BIN=/path/to/ethrex ARCHIVE_DATADIR=/data \
+       ARCHIVE_REFERENCE_RPC=https://... R2_ENV=/path/to/r2.env
+   ```
+
+   ```text
+   live catalog: state at 26675588, history to 26675588
+   plan: full publish at block 26703112
+   plan: history 26675589..=26703112 in 1 segments
+   plan: archive segment 26675588..=26703112, state, bootstrap
+   dry run: nothing was exported, uploaded or deleted
+   ```
+
+3. Publish:
+
+   ```bash
+   python3 publish_archive_snapshot.py --ethrex-bin /path/to/ethrex --datadir /data \
+       --rpc-url https://... --r2-env /path/to/r2.env --gc
+   ```
+
+4. If a run fails, run the same command again. It reuses the exports in `--work-dir` that were already complete.
+5. After a `full` publish, start the next archive segment before restarting the node. Move `<datadir>/<network>/archive` away and run `ethrex archive anchor-pivot`, which anchors a new archive at the block just published.
+
+Pass `--rpc-url` whenever possible. It is the only check that the target block is finalized, and published history cannot be changed later.
+
+### Publish order
+
+| Step | Effect if the run stops here |
+|------|------------------------------|
+| Validate the live manifest, export, check ranges, seams, sizes and digests | Nothing was uploaded |
+| Upload the new objects, then check each one through `--public-base-url` | Unreferenced objects stay in the bucket; the next run reuses them |
+| Copy the live manifest to `<network>/v1/manifests/` | The catalog is unchanged |
+| Replace `manifest.json` with a single PUT and read it back | The new catalog is live |
+
+To roll back, copy the manifest from `<network>/v1/manifests/` over `manifest.json`. This works while the objects it lists still exist.
+
+### Garbage collection
+
+`--gc` runs after a successful publish. It deletes an object only if it was uploaded more than `--gc-grace-hours` ago (default 24, minimum 6) and none of these list it: the live manifest, a manifest replaced within that period, or another catalog of the same network. The grace period keeps running downloads alive, because a client uses the manifest it read when it started.
+
+### Tests
+
+`make archive-snapshot-publish-self-test` runs offline and needs no credentials.
