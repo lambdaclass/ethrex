@@ -1,4 +1,4 @@
-//! Uniswap V3 exact-input quotes in O(log ticks), and swaps that need no rebuild.
+//! Uniswap V3 and V4 exact-input quotes in O(log ticks), and swaps that need no rebuild.
 //!
 //! A swap is a run of steps, each ending at a tick. The input needed to go from one tick to the
 //! next (amount in plus fee) and its output are fixed until someone adds or removes liquidity.
@@ -11,6 +11,8 @@
 //!
 //! Pools also stop at the edge of each 256-tick bitmap word, even with no liquidity change
 //! there. Amounts are rounded at every stop, so those stops are kept to stay exact.
+//!
+//! V4 without hooks swaps the same way. Only the fee differs, see [`v4_fees`].
 
 use crate::{
     math::{div_up, mul_div, mul_div_up, sqrt_price_at_tick},
@@ -36,9 +38,21 @@ struct Table {
 
 #[derive(Debug)]
 struct Tables {
-    fee: u32,
+    fees: Fees,
     down: Table,
     up: Table,
+}
+
+/// Fee in millionths for selling token0 and for selling token1. V3 charges the same both ways.
+pub type Fees = [u32; 2];
+
+/// What a V4 pool charges in all. `protocol` is the pool's packed protocol fee: 12 bits for
+/// selling token0, then 12 for token1. It is taken first, and the pool's own fee from the rest.
+pub fn v4_fees(pool: u32, protocol: u32) -> Fees {
+    [protocol & 0xfff, protocol >> 12 & 0xfff].map(|protocol| {
+        let both = u64::from(protocol) * u64::from(pool) / u64::from(FEE_UNIT);
+        protocol + pool - both as u32
+    })
 }
 
 /// Input and output to reach the next stop from the current price. `None` when they exceed 128
@@ -75,7 +89,7 @@ pub struct V3State {
     pub sqrt_price: U256,
     pub tick: i32,
     pub liquidity: u128,
-    pub fee: u32,
+    pub fees: Fees,
     pub spacing: i32,
     pub tick_lo: i32,
     pub tick_hi: i32,
@@ -92,7 +106,7 @@ struct Landing {
 impl V3Pool {
     /// `None` if the state is inconsistent.
     pub fn new(s: &V3State) -> Option<Self> {
-        if s.spacing <= 0 || s.fee >= FEE_UNIT || s.sqrt_price.is_zero() {
+        if s.spacing <= 0 || s.fees.iter().any(|fee| *fee >= FEE_UNIT) || s.sqrt_price.is_zero() {
             return None;
         }
         if s.tick < s.tick_lo || s.tick > s.tick_hi {
@@ -102,7 +116,7 @@ impl V3Pool {
         let (up, up_index) = Table::build(s, false)?;
         let pool = Self {
             tables: Arc::new(Tables {
-                fee: s.fee,
+                fees: s.fees,
                 down,
                 up,
             }),
@@ -153,7 +167,7 @@ impl V3Pool {
                 self.sqrt_price,
                 *end,
                 *liquidity,
-                self.tables.fee,
+                self.fee(zero_for_one),
                 zero_for_one,
             )
         });
@@ -241,7 +255,7 @@ impl V3Pool {
             price,
             *t.liquidity.get(l.done)?,
             l.left,
-            self.tables.fee,
+            self.fee(zero_for_one),
             zero_for_one,
         )?;
         Some((l.out.checked_add(out)?, price))
@@ -279,21 +293,29 @@ impl V3Pool {
         Some((out, pool))
     }
 
-    fn keep(&self) -> f64 {
-        1.0 - f64::from(self.tables.fee) / f64::from(FEE_UNIT)
+    pub fn fees(&self) -> Fees {
+        self.tables.fees
+    }
+
+    fn fee(&self, zero_for_one: bool) -> u32 {
+        self.tables.fees[usize::from(!zero_for_one)]
+    }
+
+    fn keep(&self, zero_for_one: bool) -> f64 {
+        1.0 - f64::from(self.fee(zero_for_one)) / f64::from(FEE_UNIT)
     }
 
     /// Approximate output per unit of input for the first unit, after the fee.
     pub(crate) fn rate(&self, zero_for_one: bool) -> f64 {
         let price = root(self.sqrt_price).powi(2);
-        self.keep() * if zero_for_one { price } else { 1.0 / price }
+        self.keep(zero_for_one) * if zero_for_one { price } else { 1.0 / price }
     }
 
     /// Approximate trade that brings that rate down to `rate`, which must not be above it, or
     /// to the end of the loaded ticks.
     pub(crate) fn trade_to(&self, rate: f64, zero_for_one: bool) -> Trade {
         let (t, index, step) = self.side(zero_for_one);
-        let keep = self.keep();
+        let keep = self.keep(zero_for_one);
         let target = if zero_for_one {
             (rate / keep).sqrt()
         } else {
@@ -344,7 +366,7 @@ impl V3Pool {
     /// benchmarks.
     pub fn quote_by_walking(&self, amount_in: u128, zero_for_one: bool) -> Option<u128> {
         let (t, index, _) = self.side(zero_for_one);
-        let fee = self.tables.fee;
+        let fee = self.fee(zero_for_one);
         let (mut price, mut left, mut out) = (self.sqrt_price, amount_in, 0u128);
         for (end, liquidity) in t.end.iter().zip(&t.liquidity).skip(index) {
             let (cost, step_out) = full_step(price, *end, *liquidity, fee, zero_for_one)?;
@@ -412,7 +434,9 @@ impl Table {
             let end = sqrt_price_at_tick(tick)?;
             // The first stop has no step before it.
             let sums = price
-                .map_or(Some((0, 0)), |p| full_step(p, end, liquidity, s.fee, down))
+                .map_or(Some((0, 0)), |p| {
+                    full_step(p, end, liquidity, s.fees[usize::from(!down)], down)
+                })
                 .and_then(|(c, o)| {
                     Some((
                         t.cost.last()?.checked_add(c)?,
@@ -536,7 +560,7 @@ mod tests {
             sqrt_price: sqrt_price_at_tick(tick).unwrap(),
             tick,
             liquidity,
-            fee: 500,
+            fees: [500; 2],
             spacing: 10,
             tick_lo: -2560,
             tick_hi: 2550,

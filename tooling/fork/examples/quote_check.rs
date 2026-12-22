@@ -236,7 +236,7 @@ fn main() {
             sqrt_price: ruint::aliases::U256::from_be_bytes(price),
             tick: int("tick"),
             liquidity: slot(addr, U256::from(4)).low_u128(),
-            fee,
+            fees: [fee; 2],
             spacing: int("spacing"),
             tick_lo: int("tick_lo"),
             tick_hi: int("tick_hi"),

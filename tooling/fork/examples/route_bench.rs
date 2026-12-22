@@ -4,7 +4,10 @@
 //!
 //! `cargo run --release -p ethrex-fork --example route_bench`
 
-use ethrex_quote::{AnyPool, Edge, V2Pool, V3Pool, route, v3::V3State};
+use ethrex_quote::{
+    AnyPool, Edge, V2Pool, V3Pool, route,
+    v3::{V3State, v4_fees},
+};
 use serde_json::{Value, json};
 use std::{hint::black_box, time::Instant};
 
@@ -32,7 +35,10 @@ fn pool(p: &Value) -> Pool {
         sqrt_price: number(&p["sqrt_price"]),
         tick: number(&p["tick"]),
         liquidity: number(&p["liquidity"]),
-        fee: number(&p["fee"]),
+        fees: match p.get("protocol_fee") {
+            Some(protocol) => v4_fees(number(&p["fee"]), number(protocol)),
+            None => [number(&p["fee"]); 2],
+        },
         spacing: number(&p["spacing"]),
         tick_lo: number(&p["tick_lo"]),
         tick_hi: number(&p["tick_hi"]),
@@ -186,6 +192,27 @@ fn main() {
         }
     }
     if let Some(path) = std::env::args().nth(1) {
+        // And every pool on its own, both ways, from tiny to nearly all it can take.
+        for (pool, p) in pools.iter().zip(listed) {
+            for zero_for_one in [true, false] {
+                let (most, any) = match pool {
+                    Pool::V2(v2) if zero_for_one => (v2.reserve0, AnyPool::V2(v2)),
+                    Pool::V2(v2) => (v2.reserve1, AnyPool::V2(v2)),
+                    Pool::V3(v3) => (v3.max_in(zero_for_one), AnyPool::V3(v3)),
+                };
+                for i in 4..=12 {
+                    let amount = ((most as f64).powf(f64::from(i) / 12.0) as u128).min(most);
+                    if let Some(out) = any.quote(amount, zero_for_one) {
+                        legs.push(json!({
+                            "pool": p,
+                            "zero_for_one": zero_for_one,
+                            "amount_in": amount.to_string(),
+                            "amount_out": out.to_string(),
+                        }));
+                    }
+                }
+            }
+        }
         for leg in &mut legs {
             leg["pool"].as_object_mut().expect("pool").remove("ticks");
         }

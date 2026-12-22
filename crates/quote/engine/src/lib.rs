@@ -6,15 +6,23 @@
 //!
 //! A new block only touches the pools its logs bloom names. A swap costs two storage reads,
 //! because the pool keeps its tables. Only a pool whose liquidity changed is loaded again.
+//!
+//! V2 and V3 pools are found in their factories. V4 has none, and a pool's id is a hash of its
+//! settings. So the engine tries the usual settings, and then learns ids from the events of
+//! recent and new blocks. The V4 position manager remembers the settings behind an id.
 
 mod load;
+mod v4;
 
 use arc_swap::ArcSwapOption;
-use ethrex_common::{Address, Bloom, BloomInput, H256, types::BlockHeader};
+use ethrex_common::{
+    Address, Bloom, BloomInput, H256,
+    types::{BlockHeader, Log},
+};
 use ethrex_quote::{AnyPool, Edge, Route, V2Pool, V3Pool, route};
 use ethrex_storage::{StateView, Store, error::StoreError};
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     sync::{Arc, Mutex},
 };
 use tokio_util::sync::CancellationToken;
@@ -22,6 +30,8 @@ use tracing::{debug, warn};
 
 /// Blocks walked back to reach the last snapshot before giving up and reloading everything.
 const MAX_CATCH_UP: usize = 32;
+/// Blocks searched for V4 pools at the start. Pools that trade less often turn up when they do.
+const FIRST_SEARCH: usize = 300;
 
 /// `keccak("Mint(address,address,int24,int24,uint128,uint256,uint256)")`
 const MINT: H256 = H256(hex(
@@ -32,8 +42,13 @@ const BURN: H256 = H256(hex(
     b"0c396cd989a39f4459b5fa1aed6a9a8dcdbc45908acfd67e028cd568da98982c",
 ));
 
+/// V4 uses address zero for ETH itself. Quotes count it as WETH, one for one.
+pub const WETH: Address = ethrex_common::H160(hex(b"c02aaa39b223fe8d0a0e5c4f27ead9083c756cc2"));
+
 const V2_FACTORY: Address = ethrex_common::H160(hex(b"5c69bee701ef814a2b6a3edd4b1652cb9cc5aa6f"));
 const V3_FACTORY: Address = ethrex_common::H160(hex(b"1f98431c8ad98523631ae4a59f267346ea31f984"));
+/// The contract that holds every V4 pool.
+const V4_MANAGER: Address = ethrex_common::H160(hex(b"000000000004444c5dc75cb358380d2e3de08a90"));
 /// `getPair` in the V2 factory and `getPool` in the V3 factory.
 const GET_PAIR: u64 = 2;
 const GET_POOL: u64 = 5;
@@ -67,17 +82,29 @@ pub enum QuoteError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     V2,
-    V3 { fee: u32, spacing: i32 },
+    V3 {
+        fee: u32,
+        spacing: i32,
+    },
+    /// `fee` is the pool's own, without the protocol's.
+    V4 {
+        id: H256,
+        fee: u32,
+        spacing: i32,
+        hooks: Address,
+    },
 }
 
 #[derive(Clone, Debug)]
 pub enum State {
     V2(V2Pool),
+    /// V3 or V4: without hooks they swap the same way.
     V3(V3Pool),
 }
 
 #[derive(Clone, Debug)]
 pub struct Pool {
+    /// For V4 this is the pool manager, which all its pools share.
     pub address: Address,
     pub token0: Address,
     pub token1: Address,
@@ -86,6 +113,23 @@ pub struct Pool {
 }
 
 impl Pool {
+    /// Whether the logs in a bloom may be about this pool.
+    fn named_in(&self, bloom: &Bloom) -> bool {
+        match self.kind {
+            Kind::V4 { id, .. } => names(bloom, &id.0),
+            _ => names(bloom, self.address.as_bytes()),
+        }
+    }
+
+    /// Whether a log is about this pool.
+    fn wrote(&self, log: &Log) -> bool {
+        log.address == self.address
+            && match self.kind {
+                Kind::V4 { id, .. } => log.topics.get(1) == Some(&id),
+                _ => true,
+            }
+    }
+
     /// Output for an exact input. `None` if the pool cannot fill it from the loaded ticks.
     pub fn quote(&self, amount_in: u128, zero_for_one: bool) -> Option<u128> {
         match &self.state {
@@ -135,9 +179,10 @@ impl Snapshot {
         self.pools
             .iter()
             .filter_map(|pool| {
-                let zero_for_one = match (token_in, token_out) {
-                    (a, b) if a == pool.token0 && b == pool.token1 => true,
-                    (a, b) if a == pool.token1 && b == pool.token0 => false,
+                let pair = (as_erc20(pool.token0), as_erc20(pool.token1));
+                let zero_for_one = match (as_erc20(token_in), as_erc20(token_out)) {
+                    sides if sides == pair => true,
+                    (a, b) if (b, a) == pair => false,
                     _ => return None,
                 };
                 Some((pool, pool.quote(amount_in, zero_for_one)?))
@@ -154,8 +199,10 @@ impl Snapshot {
         amount_in: u128,
         leg_cost: u128,
     ) -> Option<Route> {
+        let (token_in, token_out) = (as_erc20(token_in), as_erc20(token_out));
         let mut tokens = vec![token_in, token_out];
         let mut number = |token: Address| {
+            let token = as_erc20(token);
             let known = tokens.iter().position(|t| *t == token);
             known.unwrap_or_else(|| {
                 tokens.push(token);
@@ -188,28 +235,33 @@ pub struct Update {
     pub moved: usize,
     /// Pools loaded from scratch.
     pub loaded: usize,
+    /// V4 pools seen for the first time.
+    pub found: usize,
 }
 
 pub struct QuoteEngine {
     store: Store,
     pairs: Vec<(Address, Address)>,
     current: ArcSwapOption<Snapshot>,
-    /// Held while updating, so two updates cannot publish out of order.
-    updating: Mutex<()>,
+    /// V4 pools seen so far. Held while updating, so two updates cannot publish out of order.
+    known: Mutex<v4::Known>,
 }
 
 impl QuoteEngine {
-    /// An engine for the Uniswap V2 and V3 pools of each token pair, found in the factories'
-    /// storage. It has no snapshot until the first successful [`Self::update`].
+    /// An engine for the Uniswap V2, V3 and V4 pools of each token pair. It has no snapshot until the first successful [`Self::update`].
     pub fn new(store: Store, pairs: &[(Address, Address)]) -> Self {
-        let mut pairs: Vec<_> = pairs.iter().map(|(a, b)| (*a.min(b), *a.max(b))).collect();
+        let mut pairs: Vec<_> = pairs
+            .iter()
+            .map(|(a, b)| (as_erc20(*a), as_erc20(*b)))
+            .map(|(a, b)| (a.min(b), a.max(b)))
+            .collect();
         pairs.sort_unstable();
         pairs.dedup();
         Self {
             store,
             pairs,
             current: ArcSwapOption::empty(),
-            updating: Mutex::new(()),
+            known: Mutex::default(),
         }
     }
 
@@ -222,7 +274,7 @@ impl QuoteEngine {
     /// Brings the snapshot to the canonical head. On error the old snapshot stays; it still
     /// names the block it belongs to.
     pub fn update(&self) -> Result<Update, QuoteError> {
-        let _guard = self.updating.lock().unwrap_or_else(|e| e.into_inner());
+        let mut known = self.known.lock().unwrap_or_else(|e| e.into_inner());
         let old = self.current.load_full();
         let (_, head) = self.store.canonical_head_snapshot();
         let hash = head.hash();
@@ -230,28 +282,39 @@ impl QuoteEngine {
             return Ok(Update::default());
         }
         let recent = match old {
-            Some(old) => self.blocks_since(&old, &head)?.map(|blocks| (old, blocks)),
+            Some(ref old) => self.blocks_since(old, &head)?.map(|blocks| (old, blocks)),
             None => None,
         };
         let Some((old, blocks)) = recent else {
-            let snapshot = load_all(&self.store, &self.pairs, &head)?;
+            let snapshot = load_all(&self.store, &self.pairs, &head, &mut known)?;
             let loaded = snapshot.pools.len();
-            self.current.store(Some(Arc::new(snapshot)));
-            return Ok(Update { moved: 0, loaded });
+            let snapshot = Arc::new(snapshot);
+            self.current.store(Some(Arc::clone(&snapshot)));
+            let depth = if old.is_none() {
+                FIRST_SEARCH
+            } else {
+                MAX_CATCH_UP
+            };
+            let found = self.discover(&snapshot, &self.last_blocks(&head, depth)?, &mut known)?;
+            return Ok(Update {
+                loaded,
+                found,
+                ..Update::default()
+            });
         };
         let view = view_at(&self.store, &head)?;
         let mut done = Update::default();
         let mut pools = old.pools.clone();
         let resized = self.resized(&blocks, &pools)?;
-        for pool in &mut pools {
-            let touched = |block: &Block| names(&block.bloom, pool.address.as_bytes());
-            if !blocks.iter().any(touched) {
+        for (i, pool) in pools.iter_mut().enumerate() {
+            if !blocks.iter().any(|block| pool.named_in(&block.bloom)) {
                 continue;
             }
-            pool.state = match (&pool.state, pool.kind) {
-                (State::V3(v3), Kind::V3 { fee, spacing }) => {
-                    let now = load::price(&view, pool.address)?;
-                    let moved = (!resized.contains(&pool.address))
+            pool.state = match &pool.state {
+                State::V3(v3) => {
+                    let place = load::Place::new(pool.address, pool.kind);
+                    let now = load::price(&view, &place)?;
+                    let moved = (!resized.contains(&i) && now.fees == v3.fees())
                         .then(|| v3.moved_to(now.sqrt_price, now.tick, now.liquidity))
                         .flatten();
                     if moved.is_some() {
@@ -261,20 +324,23 @@ impl QuoteEngine {
                     }
                     State::V3(match moved {
                         Some(v3) => v3,
-                        None => load::v3(&view, pool.address, fee, spacing)?,
+                        None => load::v3(&view, &place)?,
                     })
                 }
-                _ => {
+                State::V2(_) => {
                     done.moved += 1;
                     State::V2(load::v2(&view, pool.address)?)
                 }
             };
         }
-        self.current.store(Some(Arc::new(Snapshot {
+        let snapshot = Arc::new(Snapshot {
             number: head.number,
             hash,
             pools,
-        })));
+        });
+        self.current.store(Some(Arc::clone(&snapshot)));
+        // Only now, so that looking for new pools never holds back the known ones.
+        done.found = self.discover(&snapshot, &blocks, &mut known)?;
         Ok(done)
     }
 
@@ -285,11 +351,7 @@ impl QuoteEngine {
         old: &Snapshot,
         head: &BlockHeader,
     ) -> Result<Option<Vec<Block>>, QuoteError> {
-        let block = |header: &BlockHeader| Block {
-            hash: header.hash(),
-            bloom: header.logs_bloom,
-        };
-        let mut blocks = vec![block(head)];
+        let mut blocks = vec![Block::from(head)];
         let mut parent = head.parent_hash;
         while parent != old.hash {
             if blocks.len() == MAX_CATCH_UP {
@@ -297,7 +359,7 @@ impl QuoteEngine {
             }
             match self.store.get_block_header_by_hash(parent)? {
                 Some(header) if header.number > old.number => {
-                    blocks.push(block(&header));
+                    blocks.push(Block::from(&header));
                     parent = header.parent_hash;
                 }
                 _ => return Ok(None),
@@ -308,27 +370,90 @@ impl QuoteEngine {
 
     /// Pools whose liquidity changed in `blocks`. The bloom rules most blocks out; receipts
     /// settle the rest. Without receipts, every pool the block touched counts.
-    fn resized(&self, blocks: &[Block], pools: &[Pool]) -> Result<HashSet<Address>, QuoteError> {
+    fn resized(&self, blocks: &[Block], pools: &[Pool]) -> Result<HashSet<usize>, QuoteError> {
         let mut resized = HashSet::new();
         for block in blocks {
-            let touched = |pool: &&Pool| names(&block.bloom, pool.address.as_bytes());
-            let liquidity = names(&block.bloom, &MINT.0) || names(&block.bloom, &BURN.0);
-            if !liquidity || !pools.iter().any(|pool| touched(&pool)) {
+            let kinds = [MINT, BURN, v4::MODIFY_LIQUIDITY];
+            let touched: Vec<usize> = (0..pools.len())
+                .filter(|i| pools[*i].named_in(&block.bloom))
+                .collect();
+            if touched.is_empty() || !kinds.iter().any(|kind| names(&block.bloom, &kind.0)) {
                 continue;
             }
             let receipts = self.store.get_receipts_for_block_sync(&block.hash)?;
-            if receipts.is_empty() {
-                resized.extend(pools.iter().filter(touched).map(|pool| pool.address));
-            }
-            let logs = receipts.iter().flat_map(|receipt| &receipt.logs);
+            let changes: Vec<&Log> = receipts
+                .iter()
+                .flat_map(|receipt| &receipt.logs)
+                .filter(|log| log.topics.first().is_some_and(|t| kinds.contains(t)))
+                .collect();
             resized.extend(
-                logs.filter(
-                    |log| matches!(log.topics.first(), Some(t) if *t == MINT || *t == BURN),
-                )
-                .map(|log| log.address),
+                touched.into_iter().filter(|i| {
+                    receipts.is_empty() || changes.iter().any(|log| pools[*i].wrote(log))
+                }),
             );
         }
         Ok(resized)
+    }
+
+    /// Up to `depth` blocks ending at `head`.
+    fn last_blocks(&self, head: &BlockHeader, depth: usize) -> Result<Vec<Block>, QuoteError> {
+        let mut blocks = vec![Block::from(head)];
+        let mut parent = head.parent_hash;
+        while blocks.len() < depth
+            && let Some(header) = self.store.get_block_header_by_hash(parent)?
+        {
+            blocks.push(Block::from(&header));
+            parent = header.parent_hash;
+        }
+        Ok(blocks)
+    }
+
+    /// Looks in `blocks` for V4 pools not seen before, and adds those of our pairs to the
+    /// snapshot. Returns how many.
+    fn discover(
+        &self,
+        snapshot: &Snapshot,
+        blocks: &[Block],
+        known: &mut v4::Known,
+    ) -> Result<usize, QuoteError> {
+        let mut found = Vec::new();
+        let mut view = None;
+        for block in blocks {
+            if !names(&block.bloom, V4_MANAGER.as_bytes()) {
+                continue;
+            }
+            let receipts = self.store.get_receipts_for_block_sync(&block.hash)?;
+            for log in receipts.iter().flat_map(|receipt| &receipt.logs) {
+                let Some(id) = known.new_id(log) else {
+                    continue;
+                };
+                let view = match &view {
+                    Some(view) => view,
+                    None => {
+                        let header = self.store.get_block_header_by_hash(snapshot.hash)?;
+                        let header = header.ok_or(QuoteError::StateUnavailable(snapshot.number))?;
+                        view.insert(view_at(&self.store, &header)?)
+                    }
+                };
+                let key = match v4::Key::from_initialize(log) {
+                    Some(key) => Some(key),
+                    None => v4::Key::from_position_manager(view, id)?,
+                };
+                if let Some(key) = key.filter(|key| key.wanted(&self.pairs) && key.id() == id)
+                    && let Some(pool) = key.load(view)?
+                {
+                    known.pools.insert(id, key);
+                    found.push(pool);
+                }
+            }
+        }
+        let count = found.len();
+        if count > 0 {
+            let mut snapshot = snapshot.clone();
+            snapshot.pools.extend(found);
+            self.current.store(Some(Arc::new(snapshot)));
+        }
+        Ok(count)
     }
 
     /// Follows the canonical head until cancelled.
@@ -359,6 +484,20 @@ struct Block {
     bloom: Bloom,
 }
 
+impl From<&BlockHeader> for Block {
+    fn from(header: &BlockHeader) -> Self {
+        Self {
+            hash: header.hash(),
+            bloom: header.logs_bloom,
+        }
+    }
+}
+
+/// WETH for ETH, any other token as it is.
+fn as_erc20(token: Address) -> Address {
+    if token.is_zero() { WETH } else { token }
+}
+
 /// Whether a logs bloom may contain an address or topic.
 fn names(bloom: &Bloom, item: &[u8]) -> bool {
     bloom.contains_input(BloomInput::Raw(item))
@@ -374,6 +513,7 @@ fn load_all(
     store: &Store,
     pairs: &[(Address, Address)],
     head: &BlockHeader,
+    known: &mut v4::Known,
 ) -> Result<Snapshot, QuoteError> {
     let view = view_at(store, head)?;
     let mut pools = Vec::new();
@@ -402,12 +542,23 @@ fn load_all(
         }
         for (fee, spacing) in TIERS {
             let address = entry(V3_FACTORY, GET_POOL, Some(fee))?;
+            let kind = Kind::V3 { fee, spacing };
+            let place = load::Place::new(address, kind);
             // A pool can exist without a price.
-            if address.is_zero() || load::price(&view, address)?.sqrt_price.is_zero() {
+            if address.is_zero() || load::price(&view, &place)?.sqrt_price.is_zero() {
                 continue;
             }
-            let state = State::V3(load::v3(&view, address, fee, spacing)?);
-            add(address, Kind::V3 { fee, spacing }, state);
+            add(address, kind, State::V3(load::v3(&view, &place)?));
+        }
+    }
+    let usual = pairs.iter().flat_map(v4::Key::usual);
+    let mut keys: BTreeMap<H256, v4::Key> = usual.map(|key| (key.id(), key)).collect();
+    keys.extend(known.pools.iter().map(|(id, key)| (*id, *key)));
+    for (id, key) in keys {
+        if let Some(pool) = key.load(&view)? {
+            pools.push(pool);
+            known.seen.insert(id);
+            known.pools.insert(id, key);
         }
     }
     Ok(Snapshot {

@@ -1,8 +1,11 @@
 //! Reads Uniswap pool state straight from contract storage.
 
-use crate::QuoteError;
+use crate::{Kind, QuoteError};
 use ethrex_common::{Address, H256, U256, utils::keccak};
-use ethrex_quote::{V2Pool, V3Pool, v3::V3State};
+use ethrex_quote::{
+    V2Pool, V3Pool,
+    v3::{Fees, V3State, v4_fees},
+};
 use ethrex_storage::StateView;
 
 const MAX_TICK: i32 = 887_272;
@@ -17,6 +20,8 @@ const TICKS: u64 = 5;
 const TICK_BITMAP: u64 = 6;
 /// Storage slot of the V2 pair holding both reserves.
 const RESERVES: u64 = 8;
+/// Storage slot of the V4 pool manager's mapping of pools.
+const V4_POOLS: u64 = 6;
 
 /// Slot of `mapping[key]` for the mapping declared at `slot`.
 pub(crate) fn mapping(key: H256, slot: H256) -> H256 {
@@ -38,7 +43,7 @@ pub(crate) fn read(view: &StateView, address: Address, slot: H256) -> Result<U25
     Ok(view.storage_at(address, slot)?.unwrap_or_default())
 }
 
-fn low(value: U256, bits: usize) -> U256 {
+pub(crate) fn low(value: U256, bits: usize) -> U256 {
     value & ((U256::one() << bits) - 1)
 }
 
@@ -50,47 +55,94 @@ pub(crate) fn v2(view: &StateView, address: Address) -> Result<V2Pool, QuoteErro
     })
 }
 
-/// Price, tick and liquidity: everything a swap changes.
+/// Where a V3 or V4 pool keeps its state.
+pub(crate) struct Place {
+    address: Address,
+    slot0: H256,
+    liquidity: H256,
+    ticks: H256,
+    bitmap: H256,
+    kind: Kind,
+}
+
+impl Place {
+    pub(crate) fn new(address: Address, kind: Kind) -> Self {
+        let (slot0, [liquidity, ticks, bitmap]) = match kind {
+            // One contract holds every V4 pool, in a mapping from id to a struct.
+            Kind::V4 { id, .. } => {
+                let base = mapping(id, index(V4_POOLS));
+                (base, [3, 4, 5].map(|n| after(base, n)))
+            }
+            _ => (index(SLOT0), [LIQUIDITY, TICKS, TICK_BITMAP].map(index)),
+        };
+        Self {
+            address,
+            slot0,
+            liquidity,
+            ticks,
+            bitmap,
+            kind,
+        }
+    }
+}
+
+/// The slot `n` after another.
+pub(crate) fn after(slot: H256, n: u64) -> H256 {
+    let (next, _) = U256::from_big_endian(&slot.0).overflowing_add(n.into());
+    H256(next.to_big_endian())
+}
+
+/// Price, tick, liquidity and fees: everything but the ticks.
 pub(crate) struct Price {
     pub sqrt_price: ruint::aliases::U256,
     pub tick: i32,
     pub liquidity: u128,
+    pub fees: Fees,
 }
 
-pub(crate) fn price(view: &StateView, address: Address) -> Result<Price, QuoteError> {
-    let slot0 = read(view, address, index(SLOT0))?;
+pub(crate) fn price(view: &StateView, at: &Place) -> Result<Price, QuoteError> {
+    let slot0 = read(view, at.address, at.slot0)?;
     // An `int24`: move its sign bit to the top, then shift back.
     let tick = ((low(slot0 >> 160, 24).low_u32() << 8) as i32) >> 8;
+    let fees = match at.kind {
+        Kind::V2 => [3_000; 2],
+        Kind::V3 { fee, .. } => [fee; 2],
+        Kind::V4 { .. } => v4_fees(
+            low(slot0 >> 208, 24).low_u32(),
+            low(slot0 >> 184, 24).low_u32(),
+        ),
+    };
     Ok(Price {
         sqrt_price: ruint::aliases::U256::from_be_bytes(low(slot0, 160).to_big_endian()),
         tick,
-        liquidity: low(read(view, address, index(LIQUIDITY))?, 128).low_u128(),
+        liquidity: low(read(view, at.address, at.liquidity)?, 128).low_u128(),
+        fees,
     })
 }
 
-pub(crate) fn v3(
-    view: &StateView,
-    address: Address,
-    fee: u32,
-    spacing: i32,
-) -> Result<V3Pool, QuoteError> {
+/// A V3 or V4 pool. Both swap by the same rules.
+pub(crate) fn v3(view: &StateView, at: &Place) -> Result<V3Pool, QuoteError> {
+    let (Kind::V3 { spacing, .. } | Kind::V4 { spacing, .. }) = at.kind else {
+        return Err(QuoteError::Inconsistent(at.address));
+    };
     let Price {
         sqrt_price,
         tick,
         liquidity,
-    } = price(view, address)?;
+        fees,
+    } = price(view, at)?;
     let word_of = |tick: i32| tick.div_euclid(spacing).div_euclid(256);
     let first = word_of((tick - REACH).max(-MAX_TICK));
     let last = word_of((tick + REACH).min(MAX_TICK));
     let mut ticks = Vec::new();
     for word in first..=last {
-        let bits = read(view, address, mapping(signed(word), index(TICK_BITMAP)))?;
+        let bits = read(view, at.address, mapping(signed(word), at.bitmap))?;
         for bit in (0..256).filter(|bit| bits.bit(*bit as usize)) {
             let tick = (word * 256 + bit) * spacing;
-            let info = read(view, address, mapping(signed(tick), index(TICKS)))?;
+            let info = read(view, at.address, mapping(signed(tick), at.ticks))?;
             // The bitmap marks only ticks that hold liquidity.
             if low(info, 128).is_zero() {
-                return Err(QuoteError::Inconsistent(address));
+                return Err(QuoteError::Inconsistent(at.address));
             }
             ticks.push((tick, (info >> 128).low_u128() as i128));
         }
@@ -99,11 +151,11 @@ pub(crate) fn v3(
         sqrt_price,
         tick,
         liquidity,
-        fee,
+        fees,
         spacing,
         tick_lo: (first * 256 * spacing).max(-MAX_TICK),
         tick_hi: ((last * 256 + 255) * spacing).min(MAX_TICK),
         ticks,
     })
-    .ok_or(QuoteError::Inconsistent(address))
+    .ok_or(QuoteError::Inconsistent(at.address))
 }

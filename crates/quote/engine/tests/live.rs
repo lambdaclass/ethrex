@@ -46,6 +46,18 @@ const V3_QUOTER: &str = "61ffe014ba17989e743c5f6cb21bf9697530b21e";
 /// mint callbacks ask for.
 const EXECUTOR: &str = "2222222222222222222222222222222222222222";
 const EXECUTOR_CODE: &str = include_str!("executor.hex");
+/// The V4 pool manager, the quoter, and the storage of the position manager.
+const V4_MANAGER: &str = "000000000004444c5dc75cb358380d2e3de08a90";
+const V4_QUOTER: &str = "52f0e24d1c21c8a0cb1e5a5dd6198556bd9e1203";
+const V4_POSITIONS: &str = "bd216513d74c8cf14cf4747e6aaa6420ff64ee9e";
+/// Test contract. It passes its calldata on to the V4 manager. When the manager calls back, it
+/// makes the calls listed there: target, value, length and data of each.
+const V4_EXECUTOR: &str = "3333333333333333333333333333333333333333";
+const V4_EXECUTOR_CODE: &str = include_str!("executor-v4.hex");
+const ETH: &str = "0000000000000000000000000000000000000000";
+/// V4 pools on the local chain, as fee and spacing. The last has unusual settings, so only its
+/// events give it away.
+const V4_POOLS: [(u32, i32); 3] = [(500, 10), (3_000, 60), (1_005, 20)];
 const E18: u128 = 10u128.pow(18);
 
 fn address(s: &str) -> Address {
@@ -139,6 +151,17 @@ fn genesis() -> Genesis {
             .or_default()
             .insert(slot_of(address(PAIR).into(), balances), held);
     }
+    // The V4 manager holds every pool, and ETH itself.
+    let market = json("uniswap-market.json");
+    let manager = v4_storage(&market, &mut storage);
+    storage.insert(address(V4_MANAGER), manager);
+    for (token, balances) in [(WETH, 3), (USDC, 9)] {
+        let slots = storage.entry(address(token)).or_default();
+        for holder in [V4_MANAGER, V4_EXECUTOR] {
+            slots.insert(slot_of(address(holder).into(), balances), funds);
+        }
+    }
+    let v4_code = json("uniswap-v4-code.json");
     let mut add = |at: Address, code: &str, balance: U256, nonce: u64| {
         let account = GenesisAccount {
             code: Bytes::from(hex::decode(code).unwrap()),
@@ -164,9 +187,77 @@ fn genesis() -> Genesis {
         }
     }
     add(address(EXECUTOR), EXECUTOR_CODE.trim(), U256::zero(), 1);
+    for (at, code) in v4_code.as_object().unwrap() {
+        let at = at.trim_start_matches("0x");
+        add(address(at), unhex(code), U256::from(1_000_000 * E18), 1);
+    }
+    add(address(V4_POSITIONS), "00", U256::zero(), 1);
+    let ether = U256::from(1_000_000 * E18);
+    add(address(V4_EXECUTOR), V4_EXECUTOR_CODE.trim(), ether, 1);
     add(sender(), "", U256::from(10).pow(24.into()), 0);
     assert!(storage.is_empty(), "storage without an account");
     genesis
+}
+
+/// Storage of the V4 manager, and of the position manager for the pool with unusual settings.
+fn v4_storage(
+    market: &Value,
+    storage: &mut BTreeMap<Address, BTreeMap<U256, U256>>,
+) -> BTreeMap<U256, U256> {
+    let decimal = |v: &Value| U256::from_dec_str(v.as_str().unwrap()).unwrap();
+    let mut slots = BTreeMap::new();
+    // Who may set protocol fees.
+    slots.insert(U256::from(2), U256::from_big_endian(&address(EXECUTOR).0));
+    for (fee, spacing) in V4_POOLS {
+        let id = keccak(hex::decode(v4_key(fee, spacing)).unwrap());
+        let pool = market["pools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"].as_str().is_some_and(|s| s == format!("{id:#x}")))
+            .unwrap();
+        let base = slot_of(id, 6);
+        let tick = pool["tick"].as_i64().unwrap() as i32;
+        let slot0 = decimal(&pool["sqrt_price"])
+            | U256::from(tick as u32 & 0xff_ffff) << 160
+            | U256::from(pool["protocol_fee"].as_u64().unwrap()) << 184
+            | U256::from(fee) << 208;
+        slots.insert(base, slot0);
+        slots.insert(base + 3, decimal(&pool["liquidity"]));
+        let entry = |key: i32, field: u64| {
+            let slot = (base + field).to_big_endian();
+            U256::from_big_endian(&keccak([signed(key).0, slot].concat()).0)
+        };
+        for t in pool["ticks"].as_array().unwrap() {
+            let tick = t[0].as_i64().unwrap() as i32;
+            let net: i128 = t[1].as_str().unwrap().parse().unwrap();
+            let gross = net.unsigned_abs().max(1);
+            slots.insert(
+                entry(tick, 4),
+                U256::from(net as u128) << 128 | U256::from(gross),
+            );
+            let n = tick / spacing;
+            *slots.entry(entry(n.div_euclid(256), 5)).or_default() |=
+                U256::one() << n.rem_euclid(256);
+        }
+        if (fee, spacing) == V4_POOLS[2] {
+            let mut short = [0; 32];
+            short[..25].copy_from_slice(&id.0[..25]);
+            let base = slot_of(H256(short), 10);
+            let usdc = U256::from_big_endian(&address(USDC).0);
+            let middle = usdc | U256::from(fee) << 160 | U256::from(spacing) << 184;
+            storage
+                .entry(address(V4_POSITIONS))
+                .or_default()
+                .insert(base + 1, middle);
+        }
+    }
+    slots
+}
+
+/// The settings of an ETH/USDC pool, as calldata.
+fn v4_key(fee: u32, spacing: i32) -> String {
+    format!("{ETH:0>64}{USDC:0>64}{fee:064x}{spacing:064x}{:064x}", 0)
 }
 
 struct Chain {
@@ -231,14 +322,20 @@ impl Chain {
     }
 
     fn sign(&self, nonce: u64, target: &str, data: &str) -> Transaction {
+        let v4 = target == V4_EXECUTOR;
+        let data = if v4 {
+            data.to_owned()
+        } else {
+            format!("{target:0>64}{data}")
+        };
         let mut tx = EIP1559Transaction {
             chain_id: self.store.get_chain_config().chain_id,
             nonce,
             max_priority_fee_per_gas: 1,
             max_fee_per_gas: 100_000_000_000,
             gas_limit: 5_000_000,
-            to: TxKind::Call(address(EXECUTOR)),
-            data: hex::decode(format!("{target:0>64}{data}")).unwrap().into(),
+            to: TxKind::Call(address(if v4 { V4_EXECUTOR } else { EXECUTOR })),
+            data: hex::decode(data).unwrap().into(),
             ..Default::default()
         };
         let (payload, _) = Transaction::EIP1559Transaction(tx.clone())
@@ -279,6 +376,18 @@ impl Chain {
                 format!("c6a5026a{a:0>64}{b:0>64}{amount:064x}{fee:064x}{:064x}", 0),
                 0,
             ),
+            Kind::V4 { fee, spacing, .. } => (
+                V4_QUOTER,
+                format!(
+                    "aa9d21cb{:064x}{}{:064x}{amount:064x}{:064x}{:064x}",
+                    32,
+                    v4_key(fee, spacing),
+                    u8::from(zero_for_one),
+                    256,
+                    0
+                ),
+                0,
+            ),
         };
         let tx = GenericTransaction {
             from: Address::repeat_byte(0x11),
@@ -301,13 +410,13 @@ impl Chain {
     }
 
     /// Compares every pool, both ways, small to huge. Returns how many quotes were compared.
-    fn check(&self, engine: &QuoteEngine, header: &BlockHeader) -> usize {
+    fn check(&self, engine: &QuoteEngine, header: &BlockHeader, pools: usize) -> usize {
         let snapshot = engine.snapshot().unwrap();
         assert_eq!(
             (snapshot.number, snapshot.hash),
             (header.number, header.hash())
         );
-        assert_eq!(snapshot.pools.len(), 3);
+        assert_eq!(snapshot.pools.len(), pools);
         let mut compared = 0;
         for pool in &snapshot.pools {
             for zero_for_one in [true, false] {
@@ -394,6 +503,77 @@ fn v2_sale(weth: u128, usdc_out: u128) -> [(&'static str, String); 2] {
     ]
 }
 
+/// One call for the V4 executor to make.
+fn call(target: &str, value: u128, data: &str) -> String {
+    format!("{target:0>64}{value:064x}{:064x}{data}", data.len() / 2)
+}
+/// Has the V4 executor make these calls while it holds the manager's lock.
+fn unlock(calls: &[String]) -> String {
+    let list = calls.concat();
+    // Zeros end the list and fill the last word.
+    let words = list.len().div_ceil(64) + 1;
+    format!(
+        "48c89491{:064x}{:064x}{list:0<2$}",
+        32,
+        words * 32,
+        words * 64
+    )
+}
+/// Sells ETH for USDC on a V4 pool. The manager reverts unless what is paid and taken is exactly
+/// what the swap came to, so `usdc_out` has to be right.
+fn v4_sale((fee, spacing): (u32, i32), eth: u128, usdc_out: u128) -> String {
+    let key = v4_key(fee, spacing);
+    let sold = U256::zero().overflowing_sub(eth.into()).0;
+    let limit = 4_295_128_740u64;
+    unlock(&[
+        call(
+            V4_MANAGER,
+            0,
+            &format!(
+                "f3cd914c{key}{:064x}{sold:064x}{limit:064x}{:064x}{:064x}",
+                1, 288, 0
+            ),
+        ),
+        call(V4_MANAGER, eth, "11da60b4"),
+        take(USDC, usdc_out),
+    ])
+}
+fn take(token: &str, amount: u128) -> String {
+    let data = format!("0b0d9c09{token:0>64}{V4_EXECUTOR:0>64}{amount:064x}");
+    call(V4_MANAGER, 0, &data)
+}
+/// Adds liquidity to a V4 pool around its price, paying exactly what that takes.
+fn v4_mint(
+    (fee, spacing): (u32, i32),
+    price: ruint::aliases::U256,
+    (lower, upper): (i32, i32),
+    liquidity: u128,
+) -> String {
+    use ethrex_quote::math::{div_up, mul_div_up, sqrt_price_at_tick};
+    use ruint::aliases::U256 as Word;
+    let [low, high] = [lower, upper].map(|tick| sqrt_price_at_tick(tick).unwrap());
+    let liquid = Word::from(liquidity);
+    let eth = mul_div_up(liquid << 96, high - price, high).and_then(|x| div_up(x, price));
+    let usdc = mul_div_up(liquid, price - low, Word::ONE << 96);
+    let [eth, usdc] = [eth, usdc].map(|x| x.unwrap().to::<u128>());
+    let key = v4_key(fee, spacing);
+    let [lower, upper] = [lower, upper].map(signed);
+    unlock(&[
+        call(
+            V4_MANAGER,
+            0,
+            &format!(
+                "5a6bcfda{key}{lower:064x}{upper:064x}{liquidity:064x}{:064x}{:064x}{:064x}",
+                0, 320, 0
+            ),
+        ),
+        call(V4_MANAGER, eth, "11da60b4"),
+        call(V4_MANAGER, 0, &format!("a5841194{USDC:0>64}")),
+        call(USDC, 0, &format!("a9059cbb{V4_MANAGER:0>64}{usdc:064x}")),
+        call(V4_MANAGER, 0, "11da60b4"),
+    ])
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn quotes_follow_the_chain() {
     let dir = tempfile::tempdir().unwrap();
@@ -413,7 +593,8 @@ async fn quotes_follow_the_chain() {
     assert!(engine.snapshot().is_none());
     engine.update().unwrap();
     println!("first load: {:?}", t.elapsed());
-    let mut compared = chain.check(&engine, &head);
+    // The V4 pool with unusual settings has not been heard of yet.
+    let mut compared = chain.check(&engine, &head, 5);
 
     let sale = engine
         .snapshot()
@@ -447,8 +628,8 @@ async fn quotes_follow_the_chain() {
             "mint in range",
             vec![(V3_LOW, mint(203_000, 203_800, 3 * E18))],
             Update {
-                moved: 0,
                 loaded: 1,
+                ..nothing
             },
         ),
         (
@@ -466,6 +647,7 @@ async fn quotes_follow_the_chain() {
             Update {
                 moved: 1,
                 loaded: 1,
+                ..nothing
             },
         ),
     ];
@@ -476,8 +658,10 @@ async fn quotes_follow_the_chain() {
         let update = engine.update().unwrap();
         println!("{name}: {update:?} in {:?}", t.elapsed());
         assert_eq!(update, expected, "{name}");
-        compared += chain.check(&engine, &head);
+        compared += chain.check(&engine, &head, 5);
     }
+
+    compared += v4_steps(&chain, &engine, &mut head).await;
 
     println!("two blocks, one update");
     // Two blocks before one update.
@@ -486,7 +670,7 @@ async fn quotes_follow_the_chain() {
         chain.commit(&head).await;
     }
     assert_eq!(engine.update().unwrap(), moved(1));
-    compared += chain.check(&engine, &head);
+    compared += chain.check(&engine, &head, 6);
 
     println!("reorg");
     // A reorg: a different block replaces the head, and nothing may be left of the old one.
@@ -501,11 +685,11 @@ async fn quotes_follow_the_chain() {
     assert_eq!(
         engine.update().unwrap(),
         Update {
-            moved: 0,
-            loaded: 3
+            loaded: 6,
+            ..nothing
         }
     );
-    compared += chain.check(&engine, &side);
+    compared += chain.check(&engine, &side, 6);
     head = side;
 
     // On its own: from the committed head to the published snapshot.
@@ -541,7 +725,7 @@ async fn quotes_follow_the_chain() {
         }
         waits.push(t.elapsed());
         if i % 10 == 0 {
-            compared += chain.check(&engine, &head);
+            compared += chain.check(&engine, &head, 6);
         }
     }
     waits.sort_unstable();
@@ -553,4 +737,120 @@ async fn quotes_follow_the_chain() {
     println!("quotes compared with the contracts: {compared}, all equal");
     cancel.cancel();
     task.await.unwrap();
+}
+
+/// Swaps, a new pool, a mint and a fee change on V4.
+async fn v4_steps(chain: &Chain, engine: &QuoteEngine, head: &mut BlockHeader) -> usize {
+    let pool = |settings: (u32, i32)| {
+        let snapshot = engine.snapshot().unwrap();
+        let this = |p: &&ethrex_quote_engine::Pool| matches!(p.kind, Kind::V4 { fee, spacing, .. } if (fee, spacing) == settings);
+        snapshot.pools.iter().find(this).cloned()
+    };
+    let sale = |settings, eth| {
+        let out = pool(settings).unwrap().quote(eth, true).unwrap();
+        (V4_EXECUTOR, v4_sale(settings, eth, out))
+    };
+    let [usual, other, unusual] = V4_POOLS;
+    let nothing = Update::default();
+    let mut compared = 0;
+    for step in 0..6 {
+        let (name, calls, expected, pools) = match step {
+            0 => (
+                "V4 swaps on two pools",
+                vec![sale(usual, 30 * E18), sale(other, 20 * E18)],
+                Update {
+                    moved: 2,
+                    ..nothing
+                },
+                5,
+            ),
+            1 => {
+                assert!(pool(unusual).is_none());
+                // Its price is not known here, so ask the contract what it gives.
+                let kind = Kind::V4 {
+                    id: H256::zero(),
+                    fee: unusual.0,
+                    spacing: unusual.1,
+                    hooks: Address::zero(),
+                };
+                let out = chain.contract_quote(head, kind, E18 / 1_000, true);
+                (
+                    "V4 swap on a pool not seen before",
+                    vec![(V4_EXECUTOR, v4_sale(unusual, E18 / 1_000, out))],
+                    Update {
+                        found: 1,
+                        ..nothing
+                    },
+                    6,
+                )
+            }
+            2 => {
+                let State::V3(state) = pool(usual).unwrap().state else {
+                    unreachable!()
+                };
+                let tick = tick_near(state.sqrt_price()) / usual.1 * usual.1;
+                let range = (tick - 200, tick + 200);
+                (
+                    "V4 mint in range",
+                    vec![(
+                        V4_EXECUTOR,
+                        v4_mint(usual, state.sqrt_price(), range, 2 * E18),
+                    )],
+                    Update {
+                        loaded: 1,
+                        ..nothing
+                    },
+                    6,
+                )
+            }
+            3 => (
+                "V4 swap over the new ticks",
+                vec![sale(usual, 200 * E18)],
+                Update {
+                    moved: 1,
+                    ..nothing
+                },
+                6,
+            ),
+            4 => (
+                "V4 protocol fees change, not the same both ways",
+                vec![(
+                    V4_MANAGER,
+                    format!(
+                        "7e87ce7d{}{:064x}",
+                        v4_key(usual.0, usual.1),
+                        700 << 12 | 300
+                    ),
+                )],
+                Update {
+                    loaded: 1,
+                    ..nothing
+                },
+                6,
+            ),
+            _ => (
+                "V4 swap with the new fees",
+                vec![sale(usual, 10 * E18)],
+                Update {
+                    moved: 1,
+                    ..nothing
+                },
+                6,
+            ),
+        };
+        *head = chain.block(head, &calls).await;
+        chain.commit(head).await;
+        let t = Instant::now();
+        let update = engine.update().unwrap();
+        println!("{name}: {update:?} in {:?}", t.elapsed());
+        assert_eq!(update, expected, "{name}");
+        compared += chain.check(engine, head, pools);
+    }
+    compared
+}
+
+/// The tick of a price, near enough to place a position around it.
+fn tick_near(sqrt_price: ruint::aliases::U256) -> i32 {
+    let root = f64::from(sqrt_price) / 2f64.powi(96);
+    (2.0 * root.ln() / 1.0001f64.ln()) as i32
 }

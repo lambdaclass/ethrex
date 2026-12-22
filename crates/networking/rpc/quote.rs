@@ -32,14 +32,25 @@ fn describe(pool: &Pool) -> Value {
     let (protocol, fee) = match pool.kind {
         Kind::V2 => ("uniswap_v2", 3_000),
         Kind::V3 { fee, .. } => ("uniswap_v3", fee),
+        Kind::V4 { fee, .. } => ("uniswap_v4", fee),
     };
-    json!({
+    let mut described = json!({
         "address": pool.address,
         "protocol": protocol,
         "feePpm": fee,
         "token0": pool.token0,
         "token1": pool.token1,
-    })
+    });
+    if let Kind::V4 {
+        id, spacing, hooks, ..
+    } = pool.kind
+    {
+        // What it takes to call the pool, which is not a contract of its own.
+        described["id"] = json!(id);
+        described["tickSpacing"] = json!(spacing);
+        described["hooks"] = json!(hooks);
+    }
+    described
 }
 
 /// `quote_exactInput`: the pool giving the most for an exact input, as of the block in the
@@ -75,6 +86,7 @@ impl RpcHandler for ExactInputRequest {
 /// `quote_route`: the best way to spend an exact input over all the pools, split between them
 /// and through other tokens where that pays. Legs come in an order that can be executed. A
 /// `borrowed` leg spends a token before it is in hand, so it takes a flash loan or flash swap.
+/// ETH (address zero, in V4 pools) and WETH count as one token, so a leg may need wrapping first.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RouteRequest {

@@ -119,24 +119,34 @@ pub fn route(
     };
     let cost = leg_cost as f64;
     let net = |r: &Route| r.amount_out as f64 - cost * r.legs.len() as f64;
+    // Drop the pools that add least, as long as that helps: a quarter of the weak ones at
+    // once while there are many, then one by one. Doing without a pool loses at least its surplus, and saves at most every
+    // leg but one.
+    let mut group = usize::MAX;
     loop {
-        // Drop the pool that adds least, as long as that helps. Doing without a pool loses at
-        // least its surplus, and saves at most every leg but one.
         surplus.sort_unstable_by(|(_, a), (_, b)| a.total_cmp(b));
-        let most = cost * best.legs.len().saturating_sub(1) as f64;
         search.open.retain(|p| surplus.iter().any(|(q, _)| q == p));
         let before = (search.open.clone(), search.price.clone());
-        let better = surplus
-            .iter()
-            .take_while(|(_, gain)| *gain < most || amount_in == 0)
-            .find_map(|(drop, _)| {
-                search.open.clone_from(&before.0);
-                search.price.clone_from(&before.1);
-                search.open.retain(|p| p != drop);
-                search.run().filter(|(r, _)| net(r) > net(&best))
-            });
+        let mut without = |drop: &[(usize, f64)]| {
+            search.open.clone_from(&before.0);
+            search.price.clone_from(&before.1);
+            search.open.retain(|p| drop.iter().all(|(q, _)| q != p));
+            search.run().filter(|(r, _)| net(r) > net(&best))
+        };
+        let weak = surplus.partition_point(|(_, gain)| *gain < cost);
+        group = group.min(weak / 4);
+        let better = if group > 1 {
+            without(&surplus[..group])
+        } else {
+            let most = cost * best.legs.len().saturating_sub(1) as f64;
+            surplus
+                .chunks(1)
+                .take_while(|one| one[0].1 < most || amount_in == 0)
+                .find_map(without)
+        };
         match better {
             Some(found) => (best, surplus) = found,
+            None if group > 1 => group /= 2,
             None => break,
         }
     }
@@ -183,7 +193,8 @@ fn best_path(
                     None => (from == token_in).then_some(amount_in),
                     Some(last) => last[from].map(|(amount, _)| amount),
                 };
-                let Some(have) = have.filter(|_| from != token_out && to != token_in) else {
+                let apart = from != to && from != token_out && to != token_in;
+                let Some(have) = have.filter(|_| apart) else {
                     continue;
                 };
                 let Some(out) = edge.pool.quote(have, zero_for_one) else {
@@ -302,9 +313,11 @@ impl<'a> Search<'a> {
         if token_in == token_out || (price[token_in] == 0.0 && amount_in > 0) {
             return None;
         }
-        // Tokens with no way to the output token have no price and play no part.
+        // Tokens with no way to the output token have no price and play no part. Nor does a
+        // pool of one token with itself, such as ETH and WETH counted as one.
         let open = (0..sides.len())
             .filter(|i| sides[*i].tokens.iter().all(|t| price[*t] > 0.0))
+            .filter(|i| sides[*i].tokens[0] != sides[*i].tokens[1])
             .collect();
         Some(Self {
             sides,
