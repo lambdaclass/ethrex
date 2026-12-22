@@ -61,6 +61,10 @@ pub struct ShardSweepReport {
     pub shard_commitment_digest: H256,
 }
 
+/// A key's value at the start block, then each later value with the block that set it. `None` is
+/// an absent key.
+type ForwardTimeline = (Option<Vec<u8>>, Vec<(BlockNumber, Option<Vec<u8>>)>);
+
 /// Validates reverse-diff key invariants and converts a reverse-diff history into forward
 /// chronological transitions `BTreeMap<BlockNumber, Option<Vec<u8>>>` (exact state at `start_block`
 /// plus every block `b in (start_block, end_block]` where the key changed).
@@ -72,7 +76,7 @@ fn reverse_diffs_to_forward_timeline(
     hist: &ReverseDiffKeyHistory,
     start_block: BlockNumber,
     end_block: BlockNumber,
-) -> Result<(Option<Vec<u8>>, Vec<(BlockNumber, Option<Vec<u8>>)>), StoreError> {
+) -> Result<ForwardTimeline, StoreError> {
     let mut prev_blk: Option<BlockNumber> = None;
     for &(blk, _) in &hist.changes {
         if blk <= start_block || blk > end_block {
@@ -261,7 +265,8 @@ pub fn verify_shard_temporal_sweep(
 
     // 1. Convert account & storage reverse diffs into initial states + per-block forward delta queues.
     let mut cur_accounts: BTreeMap<H256, Vec<u8>> = BTreeMap::new();
-    let mut acct_events: BTreeMap<BlockNumber, Vec<(H256, Option<Vec<u8>>)>> = BTreeMap::new();
+    type AccountEvent = (H256, Option<Vec<u8>>);
+    let mut acct_events: BTreeMap<BlockNumber, Vec<AccountEvent>> = BTreeMap::new();
     let mut seen_accts: BTreeSet<H256> = BTreeSet::new();
 
     for acct_hist in &history.accounts {
@@ -290,8 +295,8 @@ pub fn verify_shard_temporal_sweep(
     }
 
     let mut cur_storages: BTreeMap<H256, BTreeMap<H256, Vec<u8>>> = BTreeMap::new();
-    let mut storage_events: BTreeMap<BlockNumber, Vec<(H256, H256, Option<Vec<u8>>)>> =
-        BTreeMap::new();
+    type StorageEvent = (H256, H256, Option<Vec<u8>>);
+    let mut storage_events: BTreeMap<BlockNumber, Vec<StorageEvent>> = BTreeMap::new();
     let mut total_slots_checked = 0u64;
 
     for (&acct_hash, slot_hists) in &history.storages {

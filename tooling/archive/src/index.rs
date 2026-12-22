@@ -1065,7 +1065,7 @@ mod tests {
             },
         ] {
             let encoded = encode_flat_changes(&changes);
-            assert_eq!(decode_flat_changes(&encoded).ok(), Some(changes.clone()));
+            assert_eq!(decode_flat_changes(&encoded).ok(), Some(changes));
             let mut trailing = encoded.clone();
             trailing.push(0);
             assert!(decode_flat_changes(&trailing).is_err());
@@ -1080,13 +1080,13 @@ mod tests {
     fn spread_hash(seed: u64) -> H256 {
         let mut state = seed;
         let mut bytes = [0u8; 32];
-        for chunk in bytes.chunks_exact_mut(8) {
+        for chunk in bytes.as_chunks_mut::<8>().0 {
             state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
             let mut mixed = state;
             mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
             mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
             mixed ^= mixed >> 31;
-            chunk.copy_from_slice(&mixed.to_be_bytes());
+            *chunk = mixed.to_be_bytes();
         }
         H256(bytes)
     }
@@ -1422,7 +1422,7 @@ mod tests {
                 "cut to {length} bytes"
             );
         }
-        let mut trailing = valid.clone();
+        let mut trailing = valid;
         trailing.push(0x00);
 
         let [low, high] = [spread_hash(5), spread_hash(6)];

@@ -344,16 +344,16 @@ impl HistorySegmentRouter {
                 validate_safe_filename(rel_dir, "locator_dir")?;
                 let loc =
                     CompactTxLocatorV2::open(&gen_dir.join(rel_dir), verify_full_locator_sha256)?;
-                if let Some(floor) = manifest.tx_index_floor {
-                    if loc.first_block() > floor || loc.last_block() < manifest.verified_through {
-                        return Err(StoreError::Custom(format!(
-                            "mounted CompactTxLocatorV2 range {}..={} does not cover advertised tx_index_floor..=verified_through {}..={}",
-                            loc.first_block(),
-                            loc.last_block(),
-                            floor,
-                            manifest.verified_through
-                        )));
-                    }
+                if let Some(floor) = manifest.tx_index_floor
+                    && (loc.first_block() > floor || loc.last_block() < manifest.verified_through)
+                {
+                    return Err(StoreError::Custom(format!(
+                        "mounted CompactTxLocatorV2 range {}..={} does not cover advertised tx_index_floor..=verified_through {}..={}",
+                        loc.first_block(),
+                        loc.last_block(),
+                        floor,
+                        manifest.verified_through
+                    )));
                 }
                 Some(loc)
             }
@@ -887,7 +887,7 @@ mod tests {
             receipt_floor: 0,
             tx_index_floor: None,
             verified_through: 29,
-            segments: vec![seg0.clone(), seg1.clone(), seg2.clone()],
+            segments: vec![seg0, seg1.clone(), seg2],
             locator_dir: None,
         };
         let router = publish_history_generation(dir.path(), &manifest, false).expect("publish");

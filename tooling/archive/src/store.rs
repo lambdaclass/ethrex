@@ -530,6 +530,9 @@ fn push_flat_changes(
     ));
 }
 
+/// A flat-changes index record: its key and its value.
+type FlatChangesRecord = ([u8; 9], Vec<u8>);
+
 /// A sparse archive's flat-changes index records for `layers`, in block order: one per block,
 /// except that the blocks at or below `chunk_upto` share one record per aligned chunk of
 /// `chunk_size` blocks (see [`flat_changes_chunk_size`]), keyed at the last of them (see
@@ -539,7 +542,7 @@ fn sparse_flat_changes_records(
     layers: &[ArchiveCommitLayerRef<'_>],
     chunk_upto: Option<BlockNumber>,
     chunk_size: u64,
-) -> Result<Vec<([u8; 9], Vec<u8>)>, StoreError> {
+) -> Result<Vec<FlatChangesRecord>, StoreError> {
     let chunk_size = chunk_size.max(1);
     let mut records = Vec::new();
     // The flat changes being merged, and the chunk and last block they belong to.
@@ -945,7 +948,7 @@ fn run_history_jobs(
         for index in 1..count {
             if let Err(error) = std::thread::Builder::new()
                 .name(format!("archive-stage-{index}"))
-                .spawn_scoped(scope, &work)
+                .spawn_scoped(scope, work)
             {
                 warn!(
                     %error,
@@ -2540,7 +2543,7 @@ impl RocksDbArchiveStore {
                 .then(|| {
                     std::thread::Builder::new()
                         .name("archive-rollback-file".to_string())
-                        .spawn_scoped(scope, &write_rollback_file)
+                        .spawn_scoped(scope, write_rollback_file)
                         .inspect_err(|error| {
                             warn!(
                                 %error,
@@ -2563,7 +2566,7 @@ impl RocksDbArchiveStore {
                     ))
                 })
             });
-            (files, rolled.or_else(&write_rollback_file))
+            (files, rolled.or_else(write_rollback_file))
         });
         let rolled_meta: Result<Option<RollbackFileMeta>, StoreError> = match rolled {
             Some((meta_res, elapsed)) => {
@@ -2806,8 +2809,8 @@ pub struct HistorySample {
 fn hash_of_nibbles(nibbles: &[u8]) -> Option<H256> {
     let nibbles = nibbles.get(..64)?;
     let mut bytes = [0u8; 32];
-    for (byte, pair) in bytes.iter_mut().zip(nibbles.chunks_exact(2)) {
-        let [high, low] = <[u8; 2]>::try_from(pair).ok()?;
+    for (byte, pair) in bytes.iter_mut().zip(nibbles.as_chunks::<2>().0) {
+        let [high, low] = *pair;
         if high > 0x0f || low > 0x0f {
             return None;
         }
@@ -2990,9 +2993,9 @@ impl RocksDbArchiveStore {
             let mut dirty = Vec::with_capacity(layer.account_flat_diff.len());
             for (on_disk_key, _) in layer.account_flat_diff {
                 if on_disk_key.len() == 65 && on_disk_key[64] == 16 {
-                    let b3 = ((u16::from(on_disk_key[0]) << 8)
+                    let b3 = (u16::from(on_disk_key[0]) << 8)
                         | (u16::from(on_disk_key[1]) << 4)
-                        | u16::from(on_disk_key[2])) as u16;
+                        | u16::from(on_disk_key[2]);
                     dirty.push(b3);
                 } else {
                     return Err(StoreError::Custom(format!(
@@ -4215,6 +4218,7 @@ impl RocksDbArchiveStore {
     /// - Every executed transition block in `(start_block..=end_block]` must have a decodable
     ///   `MERKLE_DIRTY_PREFIXES` row, and `start_block` itself must NOT carry a dirty-prefix row
     ///   (neither genesis nor a checkpoint pivot executes a transition into `start_block`).
+    ///
     /// Verifies complete native sparse Merkle coverage across `[start_block..=end_block]` and
     /// cryptographically authenticates checkpoint shard commitments against `MERKLE_BLOCK_ROOT`.
     pub fn verify_native_sparse_coverage(
@@ -4296,9 +4300,7 @@ impl RocksDbArchiveStore {
             }
         } else {
             expected_ckpts.push(start_block);
-            let next_mult = start_block
-                .checked_add(stride - (start_block % stride))
-                .unwrap_or(u64::MAX);
+            let next_mult = start_block.saturating_add(stride - (start_block % stride));
             let mut b = next_mult;
             while b <= end_block {
                 expected_ckpts.push(b);
@@ -8236,7 +8238,7 @@ mod tests {
                 (hash(0x11), vec![hash(0x01), hash(0x04)]),
                 (hash(0x33), vec![hash(0x03)]),
             ],
-            ..set.clone()
+            ..set
         });
         let schema = HistorySchema::V2;
         let record_key = index_key(2, FLAT_CHANGES_TAG);

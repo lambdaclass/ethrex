@@ -39,6 +39,9 @@ use crate::era1::{
     check_file_identity, discover_era1_files,
 };
 
+/// Consecutive headers, in ascending order, and the bodies of the last of them, by block hash.
+pub type Ancestors = (Vec<BlockHeader>, Vec<(H256, BlockBody)>);
+
 /// Blocks for an era, read in order.
 pub trait BlockSource: Send {
     /// The headers of blocks `first_header..=last_header`, in ascending order, and the bodies,
@@ -49,7 +52,7 @@ pub trait BlockSource: Send {
         first_header: BlockNumber,
         last_header: BlockNumber,
         first_body: BlockNumber,
-    ) -> Result<(Vec<BlockHeader>, Vec<(H256, BlockBody)>), StoreError>;
+    ) -> Result<Ancestors, StoreError>;
 
     /// Up to `max_blocks` consecutive blocks from `next_block` on, none past `last_block`;
     /// none when `next_block` is past `last_block`. Fewer than asked for only where the

@@ -191,7 +191,7 @@ fn sign_legacy_tx(nonce: u64, to: Address, value: U256, data: Bytes, seed: u8) -
         data,
         ..Default::default()
     };
-    let hash = keccak(&tx.encode_payload_to_vec());
+    let hash = keccak(tx.encode_payload_to_vec());
     let msg = secp256k1::Message::from_digest(hash.0);
     let (recovery_id, sig) = secp256k1::SECP256K1
         .sign_ecdsa_recoverable(&msg, &key)
@@ -318,7 +318,7 @@ async fn build_ethrexdb_v6_chain(
         .expect("open sparse archive"),
     );
     let mut store = Store::new_with_config(
-        &dir.join("db"),
+        dir.join("db"),
         EngineType::EthrexDbHybrid,
         StoreConfig {
             archive: Some(archive.clone()),
@@ -548,7 +548,7 @@ fn hypersync_pillar2_sixteen_shard_temporal_merkle_sweep_and_adversarial_matrix(
     block_stors.push(st2.clone());
 
     // Block 3: s0_a deletes slot_y (zeroed) and updates balance; s0_b deleted!
-    let mut st3 = st2.clone();
+    let mut st3 = st2;
     st3.get_mut(&k_s0_a).expect("s0_a").remove(&slot_y);
     let mut ac3 = ac2.clone();
     ac3.insert(k_s0_a, make_account_rlp(3, 300, &st3[&k_s0_a]));
@@ -832,7 +832,7 @@ fn hypersync_pillar3a_columnar_wire_codec_roundtrip_and_tamper_resistance() {
 
         assert!(decode_shard_columnar(&wire[..wire.len() - 5]).is_err());
 
-        let mut trailing = wire.clone();
+        let mut trailing = wire;
         trailing.push(0x00);
         assert!(decode_shard_columnar(&trailing).is_err());
     }

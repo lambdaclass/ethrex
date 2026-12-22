@@ -316,7 +316,9 @@ impl<'a> PackedChunk<'a> {
             return Err(corrupt("entries cut short"));
         };
         let total = entries
-            .chunks_exact(PACKED_CHUNK_ENTRY_LEN)
+            .as_chunks::<PACKED_CHUNK_ENTRY_LEN>()
+            .0
+            .iter()
             .try_fold(0usize, |total, entry| {
                 total.checked_add(Self::entry_len(entry))
             });
@@ -340,7 +342,9 @@ impl<'a> PackedChunk<'a> {
         let payloads: &'a [u8] = self.payloads;
         let mut start = 0usize;
         entries
-            .chunks_exact(PACKED_CHUNK_ENTRY_LEN)
+            .as_chunks::<PACKED_CHUNK_ENTRY_LEN>()
+            .0
+            .iter()
             .map(move |entry| {
                 let len = Self::entry_len(entry);
                 let payload = &payloads[start..start + len];

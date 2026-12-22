@@ -53,6 +53,9 @@ impl Drop for LookaheadPermit {
 }
 
 /// Type alias for the result of a prefix iterator.
+/// Called with the hash and the raw bytecode of each code visited.
+pub type CodeVisitor<'a> = &'a mut dyn FnMut(ethrex_common::H256, &[u8]) -> Result<(), StoreError>;
+
 pub type PrefixResult = Result<(Box<[u8]>, Box<[u8]>), StoreError>;
 
 /// Per-column-family on-disk statistics, for DB observability.
@@ -1876,10 +1879,7 @@ pub trait StorageReadView: Send + Sync {
     /// Sequentially visits all verified `(code_hash, raw_bytecode)` entries held in an
     /// out-of-band bytecode slab (such as EthrexDB's `CodeSlab`). Returns `Ok(true)` if a slab
     /// was scanned or `Ok(false)` if no bytecode slab is attached.
-    fn visit_code_slab_codes(
-        &self,
-        _visitor: &mut dyn FnMut(ethrex_common::H256, &[u8]) -> Result<(), StoreError>,
-    ) -> Result<bool, StoreError> {
+    fn visit_code_slab_codes(&self, _visitor: CodeVisitor<'_>) -> Result<bool, StoreError> {
         Ok(false)
     }
 

@@ -277,7 +277,7 @@ impl SnapshotIterator {
 
     /// Runs `read` with the iterator. It cannot escape `read`, so it never outlives this value.
     pub(crate) fn read<R>(&mut self, read: impl FnOnce(&mut DBRawIterator<'_>) -> R) -> R {
-        read(&mut *self.iterator)
+        read(&mut self.iterator)
     }
 }
 

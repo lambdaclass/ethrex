@@ -386,7 +386,7 @@ impl CompactTxLocator {
         if check_sorted {
             let payload = &body[TX_LOCATOR_HEADER_BYTES..];
             let mut prev: Option<CompactEntry> = None;
-            for chunk in payload.chunks_exact(TX_LOCATOR_ENTRY_BYTES) {
+            for chunk in payload.as_chunks::<TX_LOCATOR_ENTRY_BYTES>().0 {
                 let cur = CompactEntry::decode(chunk)?;
                 if let Some(p) = prev
                     && cur <= p
@@ -436,7 +436,7 @@ impl CompactTxLocator {
         let mut idx = lo;
         while idx < count {
             let off = idx * TX_LOCATOR_ENTRY_BYTES;
-            if &payload[off..off + 8] != &target_prefix[..] {
+            if payload[off..off + 8] != target_prefix[..] {
                 break;
             }
             let entry = CompactEntry::decode(&payload[off..off + TX_LOCATOR_ENTRY_BYTES])?;

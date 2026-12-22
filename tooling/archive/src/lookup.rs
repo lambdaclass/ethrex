@@ -95,6 +95,9 @@ impl HistoryCursors {
     }
 }
 
+/// The position of a key among those asked for, and its value, `None` when it holds none.
+pub type ChangedKey = (usize, Option<Vec<u8>>);
+
 /// Everything a read of one archived block needs: a pinned version of the archive, the
 /// block, and a snapshot of the main database with the disk edge read through it.
 #[derive(Clone)]
@@ -185,7 +188,7 @@ impl HistoryReader {
         checkpoint: BlockNumber,
         keys: &[K],
         encode_key: F,
-    ) -> Result<Vec<(usize, Option<Vec<u8>>)>, StoreError>
+    ) -> Result<Vec<ChangedKey>, StoreError>
     where
         F: Fn(&K) -> Vec<u8>,
     {
@@ -469,7 +472,7 @@ impl HistoryReader {
         checkpoint: BlockNumber,
         keys: &[K],
         encode_key: impl Fn(&K) -> Vec<u8>,
-    ) -> Result<Vec<(usize, Option<Vec<u8>>)>, StoreError> {
+    ) -> Result<Vec<ChangedKey>, StoreError> {
         let block = self.target_block;
         let low = block.min(checkpoint);
         // No read sees a change above the disk edge, and a layout keys none past its highest
@@ -490,7 +493,9 @@ impl HistoryReader {
 
         // Find all keys that changed in `(low, high]` across all chronologically ordered segments.
         let mut remaining_check = encoded;
-        let mut changed: Vec<(usize, Vec<u8>, Option<Option<Vec<u8>>>)> = Vec::new();
+        // Each with its on-disk key and, reading backward, the value its first change holds.
+        type FoundChange = (usize, Vec<u8>, Option<Option<Vec<u8>>>);
+        let mut changed: Vec<FoundChange> = Vec::new();
         self.archive.for_each_db_after(low, high, |db| {
             if remaining_check.is_empty() {
                 return Ok(false);

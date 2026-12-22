@@ -101,6 +101,14 @@ const NODE_OVERHEAD: usize = 64;
 /// node.
 type Nodes = SeededHashMap<Nibbles, Vec<u8>>;
 
+/// The root of a rebuilt trie and the nodes its changes produced.
+type RebuiltTrie = (H256, Vec<(Nibbles, Vec<u8>)>);
+
+/// A key and its value, `None` when it holds none.
+type KeyAndValue<K> = (K, Option<Vec<u8>>);
+/// [`KeyAndValue`]s as one list of keys and one of values.
+type KeysAndValues<K> = (Vec<K>, Vec<Option<Vec<u8>>>);
+
 /// The checkpoint the interval of block `block_number` starts after: the highest multiple of
 /// `stride` below it.
 pub(crate) fn checkpoint_before(block_number: BlockNumber, stride: u64) -> BlockNumber {
@@ -141,10 +149,8 @@ fn pack_nibbles(nibbles: &[u8]) -> Option<H256> {
         return None;
     }
     let mut bytes = [0u8; 32];
-    for (byte, pair) in bytes.iter_mut().zip(nibbles.chunks_exact(2)) {
-        let &[high, low] = pair else {
-            return None;
-        };
+    for (byte, pair) in bytes.iter_mut().zip(nibbles.as_chunks::<2>().0) {
+        let [high, low] = *pair;
         if high > 0x0f || low > 0x0f {
             return None;
         }
@@ -520,25 +526,23 @@ fn read_changed<K: Copy + Send + Sync>(
     checkpoint: BlockNumber,
     keys: &[K],
     flat_key: impl Fn(&K) -> Vec<u8> + Sync,
-) -> Result<(Vec<K>, Vec<Option<Vec<u8>>>), StoreError> {
-    let read = |chunk: &[K]| -> Result<Vec<(K, Option<Vec<u8>>)>, StoreError> {
+) -> Result<KeysAndValues<K>, StoreError> {
+    let read = |chunk: &[K]| -> Result<Vec<KeyAndValue<K>>, StoreError> {
         reader
             .lookup_changed_between(cf, checkpoint, chunk, &flat_key)?
             .into_iter()
-            .map(
-                |(position, value)| -> Result<(K, Option<Vec<u8>>), StoreError> {
-                    let key = chunk.get(position).ok_or_else(|| {
-                        StoreError::Custom(format!(
-                            "a read of {} keys of {cf:?} named key {position}",
-                            chunk.len()
-                        ))
-                    })?;
-                    Ok((*key, value))
-                },
-            )
+            .map(|(position, value)| -> Result<KeyAndValue<K>, StoreError> {
+                let key = chunk.get(position).ok_or_else(|| {
+                    StoreError::Custom(format!(
+                        "a read of {} keys of {cf:?} named key {position}",
+                        chunk.len()
+                    ))
+                })?;
+                Ok((*key, value))
+            })
             .collect()
     };
-    let changed: Vec<(K, Option<Vec<u8>>)> =
+    let changed: Vec<KeyAndValue<K>> =
         match io_fan_out_pool(keys.len(), KEYS_PER_READ_TASK.saturating_mul(2)) {
             Some(pool) => pool
                 .install(|| {
@@ -561,7 +565,7 @@ fn read_changed_accounts(
     reader: &HistoryReader,
     checkpoint: BlockNumber,
     accounts: &[H256],
-) -> Result<(Vec<H256>, Vec<Option<Vec<u8>>>), StoreError> {
+) -> Result<KeysAndValues<H256>, StoreError> {
     read_changed(
         reader,
         HistoryCf::AccountFlat,
@@ -579,7 +583,7 @@ fn read_changed_slots(
     checkpoint: BlockNumber,
     hashed_address: H256,
     slots: &[H256],
-) -> Result<(Vec<H256>, Vec<Option<Vec<u8>>>), StoreError> {
+) -> Result<KeysAndValues<H256>, StoreError> {
     read_changed(reader, HistoryCf::StorageFlat, checkpoint, slots, |slot| {
         hashed_storage_leaf_key(hashed_address, *slot)
     })
@@ -620,7 +624,7 @@ fn replay(
     mut trie: Trie,
     keys: &[H256],
     values: &[Option<Vec<u8>>],
-) -> Result<(H256, Vec<(Nibbles, Vec<u8>)>), StoreError> {
+) -> Result<RebuiltTrie, StoreError> {
     prefetch(&mut trie, keys)?;
     apply_changes(&mut trie, keys, values)?;
     Ok(trie.collect_changes_since_last_hash(&NativeCrypto))
@@ -682,7 +686,7 @@ fn rebuild_accounts_parallel(
     checkpoint_root: H256,
     keys: &[H256],
     values: &[Option<Vec<u8>>],
-) -> Result<Option<(H256, Vec<(Nibbles, Vec<u8>)>)>, StoreError> {
+) -> Result<Option<RebuiltTrie>, StoreError> {
     if keys.len() != values.len() {
         return Ok(None);
     }
@@ -695,7 +699,8 @@ fn rebuild_accounts_parallel(
         return Ok(None);
     };
     // Sorted keys: the accounts of one nibble are one run.
-    let mut shards: Vec<(u8, &[H256], &[Option<Vec<u8>>])> = Vec::with_capacity(16);
+    type AccountRun<'a> = (u8, &'a [H256], &'a [Option<Vec<u8>>]);
+    let mut shards: Vec<AccountRun<'_>> = Vec::with_capacity(16);
     let mut start = 0;
     while let Some(first) = keys.get(start) {
         let nibble = first_nibble(first);
@@ -1025,7 +1030,7 @@ impl SparseTries {
         &self,
         hashed_address: H256,
         slots: &[H256],
-    ) -> Result<(H256, Vec<(Nibbles, Vec<u8>)>), StoreError> {
+    ) -> Result<RebuiltTrie, StoreError> {
         let root_at_checkpoint = storage_root_of(&self.at_checkpoint, hashed_address)?;
         self.rebuild_storage_from(hashed_address, root_at_checkpoint, slots)
     }
@@ -1040,7 +1045,7 @@ impl SparseTries {
         hashed_address: H256,
         root_at_checkpoint: H256,
         slots: &[H256],
-    ) -> Result<(H256, Vec<(Nibbles, Vec<u8>)>), StoreError> {
+    ) -> Result<RebuiltTrie, StoreError> {
         if root_at_checkpoint == UNCOMPUTED_STORAGE_ROOT {
             return Err(StoreError::Custom(format!(
                 "the account {hashed_address:?} has no computed storage root at checkpoint {}",
@@ -1142,8 +1147,7 @@ impl SparseTries {
                 .unwrap_or_default();
             self.rebuild_storage(*account, slots)
         };
-        let rebuilt: Vec<(H256, Vec<(Nibbles, Vec<u8>)>)> = match fan_out_pool(uncomputed.len(), 2)
-        {
+        let rebuilt: Vec<RebuiltTrie> = match fan_out_pool(uncomputed.len(), 2) {
             Some(pool) => pool.install(|| {
                 uncomputed
                     .par_iter()

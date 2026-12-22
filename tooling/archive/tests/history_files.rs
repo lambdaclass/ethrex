@@ -213,7 +213,7 @@ async fn damaged_or_untrusted_era1_files_are_refused() {
     assert!(matches!(error, HistoryError::Source(_)), "{error}");
 
     // A well-formed file, its accumulator right, where block 30 has a body that is not its own.
-    let mut swapped = chain.clone();
+    let mut swapped = chain;
     swapped[30].body.withdrawals = Some(vec![Withdrawal {
         index: 1,
         validator_index: 1,

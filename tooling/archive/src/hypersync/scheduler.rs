@@ -302,7 +302,7 @@ pub fn plan_reverse_time_materialization(
 
     // 3. Immutable archive segments sorted STRICTLY REVERSE-TIME (newest fork/segment first!).
     let mut segs = manifest.archive_segments.clone();
-    segs.sort_by(|a, b| b.to_block.cmp(&a.to_block));
+    segs.sort_by_key(|seg| std::cmp::Reverse(seg.to_block));
     let merge_cutoff = manifest.forks.get("merge").copied().unwrap_or(15_537_394);
     for seg in &segs {
         let fork_label = infer_fork_label(seg.to_block, &manifest.forks);

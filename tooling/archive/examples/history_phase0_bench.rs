@@ -27,12 +27,14 @@ struct VerifiedEpoch {
     filename: String,
     ere_bytes: u64,
     first_block: u64,
-    last_block: u64,
     tx_count: u64,
     verify_secs: f64,
     /// `(number, hash, body_rlp, storage_receipts_bytes)`
     blocks: Vec<(u64, BlockHash, Vec<u8>, Vec<u8>)>,
 }
+
+/// Number, hash, parent hash, encoded body, encoded receipts and transaction count of a block.
+type EncodedBlock = (u64, BlockHash, H256, Vec<u8>, Vec<u8>, u64);
 
 fn load_and_verify_epoch(path: &Path) -> Result<VerifiedEpoch, String> {
     let filename = path
@@ -55,7 +57,7 @@ fn load_and_verify_epoch(path: &Path) -> Result<VerifiedEpoch, String> {
         );
     }
 
-    let decoded: Vec<(u64, BlockHash, H256, Vec<u8>, Vec<u8>, u64)> = raw_records
+    let decoded: Vec<EncodedBlock> = raw_records
         .par_iter()
         .map(|raw| {
             let (block, receipts) = raw
@@ -100,19 +102,22 @@ fn load_and_verify_epoch(path: &Path) -> Result<VerifiedEpoch, String> {
         filename,
         ere_bytes,
         first_block: first,
-        last_block: last,
         tx_count,
         verify_secs,
         blocks,
     })
 }
 
+/// Raw body and receipt bytes, body and receipt file bytes, seconds to pack and to verify, and
+/// the p99 lookup in microseconds.
+type RepackStats = (u64, u64, u64, u64, f64, f64, f64);
+
 fn bench_repack_config(
     epoch: &VerifiedEpoch,
     chunk_blocks: u32,
     zstd_level: i32,
     tmp_dir: &Path,
-) -> Result<(u64, u64, u64, u64, f64, f64, f64), String> {
+) -> Result<RepackStats, String> {
     let t0 = Instant::now();
     let cb = chunk_blocks as usize;
 

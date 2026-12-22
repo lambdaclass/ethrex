@@ -115,13 +115,13 @@ async fn mounted_history_serves_bodies_receipts_txs_bals_and_survives_restart() 
             .add_block(Block::new(headers[0].clone(), bodies[0].clone()))
             .await
             .expect("add genesis");
-        for n in 1..=9usize {
+        for header in &headers[1..=9] {
             store
-                .add_block_header(headers[n].hash(), headers[n].clone())
+                .add_block_header(header.hash(), header.clone())
                 .await
                 .expect("add header");
             store
-                .add_block_number(headers[n].hash(), n as u64)
+                .add_block_number(header.hash(), header.number)
                 .await
                 .expect("add block number");
         }
@@ -149,67 +149,66 @@ async fn mounted_history_serves_bodies_receipts_txs_bals_and_survives_restart() 
         let objs = objects_dir(db_dir);
         std::fs::create_dir_all(&objs).expect("mkdir objs");
 
-        let mut build_seg =
-            |id: &str, first: usize, last: usize| -> MountedHistorySegmentDescriptor {
-                let b_name = format!("{id}.bodies");
-                let r_name = format!("{id}.receipts");
-                let bal_name = format!("{id}.bals");
-                let mut bw = HistoryFileWriter::create(
-                    &objs.join(&b_name),
-                    HistoryComponent::Bodies,
-                    1,
-                    genesis_hash,
-                    4,
-                    3,
-                )
-                .expect("bw");
-                let mut rw = HistoryFileWriter::create(
-                    &objs.join(&r_name),
-                    HistoryComponent::Receipts,
-                    1,
-                    genesis_hash,
-                    4,
-                    3,
-                )
-                .expect("rw");
-                let mut balw = HistoryFileWriter::create(
-                    &objs.join(&bal_name),
-                    HistoryComponent::BlockAccessLists,
-                    1,
-                    genesis_hash,
-                    4,
-                    3,
-                )
-                .expect("balw");
-                for blk in first..=last {
-                    let h = headers[blk].hash();
-                    bw.push_block(blk as u64, h, bodies[blk].encode_to_vec())
-                        .expect("push b");
-                    let r_bytes = encode_block_receipts(&receipts_per_block[blk])
-                        .expect("enc r")
-                        .unwrap_or_default();
-                    rw.push_block(blk as u64, h, r_bytes).expect("push r");
-                    balw.push_block(blk as u64, h, bals_per_block[blk].encode_to_vec())
-                        .expect("push bal");
-                }
-                let bs = bw.finish().expect("fin b");
-                let rs = rw.finish().expect("fin r");
-                let bals = balw.finish().expect("fin bal");
-                MountedHistorySegmentDescriptor {
-                    id: id.to_string(),
-                    first_block: first as u64,
-                    last_block: last as u64,
-                    parent_hash: headers[first - 1].hash(),
-                    first_hash: headers[first].hash(),
-                    last_hash: headers[last].hash(),
-                    bodies_object: b_name,
-                    bodies_sha256: hex::encode(bs.file_sha256),
-                    receipts_object: r_name,
-                    receipts_sha256: hex::encode(rs.file_sha256),
-                    bals_object: Some(bal_name),
-                    bals_sha256: Some(hex::encode(bals.file_sha256)),
-                }
-            };
+        let build_seg = |id: &str, first: usize, last: usize| -> MountedHistorySegmentDescriptor {
+            let b_name = format!("{id}.bodies");
+            let r_name = format!("{id}.receipts");
+            let bal_name = format!("{id}.bals");
+            let mut bw = HistoryFileWriter::create(
+                &objs.join(&b_name),
+                HistoryComponent::Bodies,
+                1,
+                genesis_hash,
+                4,
+                3,
+            )
+            .expect("bw");
+            let mut rw = HistoryFileWriter::create(
+                &objs.join(&r_name),
+                HistoryComponent::Receipts,
+                1,
+                genesis_hash,
+                4,
+                3,
+            )
+            .expect("rw");
+            let mut balw = HistoryFileWriter::create(
+                &objs.join(&bal_name),
+                HistoryComponent::BlockAccessLists,
+                1,
+                genesis_hash,
+                4,
+                3,
+            )
+            .expect("balw");
+            for blk in first..=last {
+                let h = headers[blk].hash();
+                bw.push_block(blk as u64, h, bodies[blk].encode_to_vec())
+                    .expect("push b");
+                let r_bytes = encode_block_receipts(&receipts_per_block[blk])
+                    .expect("enc r")
+                    .unwrap_or_default();
+                rw.push_block(blk as u64, h, r_bytes).expect("push r");
+                balw.push_block(blk as u64, h, bals_per_block[blk].encode_to_vec())
+                    .expect("push bal");
+            }
+            let bs = bw.finish().expect("fin b");
+            let rs = rw.finish().expect("fin r");
+            let bals = balw.finish().expect("fin bal");
+            MountedHistorySegmentDescriptor {
+                id: id.to_string(),
+                first_block: first as u64,
+                last_block: last as u64,
+                parent_hash: headers[first - 1].hash(),
+                first_hash: headers[first].hash(),
+                last_hash: headers[last].hash(),
+                bodies_object: b_name,
+                bodies_sha256: hex::encode(bs.file_sha256),
+                receipts_object: r_name,
+                receipts_sha256: hex::encode(rs.file_sha256),
+                bals_object: Some(bal_name),
+                bals_sha256: Some(hex::encode(bals.file_sha256)),
+            }
+        };
 
         let seg1 = build_seg("seg-1-5", 1, 5);
         let seg2 = build_seg("seg-6-9", 6, 9);
@@ -218,9 +217,8 @@ async fn mounted_history_serves_bodies_receipts_txs_bals_and_survives_restart() 
         let locator_dir = gen1_dir.join("locator");
         let spill_dir = dir.path().join("locator_spill");
         let mut lb = CompactTxLocatorV2Builder::new(&spill_dir).expect("lb");
-        for blk in 1..=9usize {
-            lb.push_block(blk as u64, &tx_hashes_per_block[blk])
-                .expect("push tx");
+        for (blk, tx_hashes) in (1u64..).zip(&tx_hashes_per_block[1..=9]) {
+            lb.push_block(blk, tx_hashes).expect("push tx");
         }
         lb.finish(&locator_dir).expect("finish locator");
 

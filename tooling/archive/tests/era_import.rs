@@ -1425,8 +1425,10 @@ async fn ethrexdb_v6_era_import_and_run_blocks_cross_255_ring_window_boundary() 
         )
         .expect("open v6 archive A"),
     );
-    let mut config_a = StoreConfig::default();
-    config_a.archive = Some(archive_a.clone());
+    let config_a = StoreConfig {
+        archive: Some(archive_a.clone()),
+        ..Default::default()
+    };
     let mut store_a =
         Store::new_with_config(v6_dir_a.join("db"), EngineType::EthrexDbHybrid, config_a)
             .expect("open v6 store A");
@@ -1461,8 +1463,10 @@ async fn ethrexdb_v6_era_import_and_run_blocks_cross_255_ring_window_boundary() 
         )
         .expect("open v6 archive B"),
     );
-    let mut config_b = StoreConfig::default();
-    config_b.archive = Some(archive_b.clone());
+    let config_b = StoreConfig {
+        archive: Some(archive_b.clone()),
+        ..Default::default()
+    };
     let mut store_b =
         Store::new_with_config(v6_dir_b.join("db"), EngineType::EthrexDbHybrid, config_b)
             .expect("open v6 store B");

@@ -84,7 +84,7 @@ fn sign_legacy_tx(nonce: u64, to: Address, value: U256, data: Bytes, seed: u8) -
         data,
         ..Default::default()
     };
-    let hash = keccak(&tx.encode_payload_to_vec());
+    let hash = keccak(tx.encode_payload_to_vec());
     let msg = Message::from_digest(hash.0);
     let (recovery_id, sig) = SECP256K1
         .sign_ecdsa_recoverable(&msg, &key)
@@ -222,7 +222,7 @@ async fn bench_pillar1_witnesses() {
         .expect("open sparse archive"),
     );
     let mut store = Store::new_with_config(
-        &tmp.path().join("db"),
+        tmp.path().join("db"),
         EngineType::EthrexDbHybrid,
         StoreConfig {
             archive: Some(archive),
@@ -353,11 +353,14 @@ fn synthetic_shard_key(shard: u8, id: u32) -> H256 {
     let mut raw = [0u8; 32];
     raw[0..4].copy_from_slice(&id.to_be_bytes());
     raw[4] = shard;
-    let h = keccak(&raw);
+    let h = keccak(raw);
     let mut b = h.to_fixed_bytes();
     b[0] = (shard << 4) | (b[0] & 0x0f);
     H256::from(b)
 }
+
+/// Each block that changed a key, with the value the key held before it.
+type KeyChanges = Vec<(u64, Option<Vec<u8>>)>;
 
 fn build_16_shard_synthetic_history(
     accts_per_shard: usize,
@@ -371,9 +374,9 @@ fn build_16_shard_synthetic_history(
         (0..16).map(|_| BTreeMap::new()).collect();
     let mut shard_storages_state: Vec<BTreeMap<H256, BTreeMap<H256, Vec<u8>>>> =
         (0..16).map(|_| BTreeMap::new()).collect();
-    let mut acct_changes: Vec<BTreeMap<H256, Vec<(u64, Option<Vec<u8>>)>>> =
+    let mut acct_changes: Vec<BTreeMap<H256, KeyChanges>> =
         (0..16).map(|_| BTreeMap::new()).collect();
-    let mut slot_changes: Vec<BTreeMap<H256, BTreeMap<H256, Vec<(u64, Option<Vec<u8>>)>>>> =
+    let mut slot_changes: Vec<BTreeMap<H256, BTreeMap<H256, KeyChanges>>> =
         (0..16).map(|_| BTreeMap::new()).collect();
 
     let mut shard_keys: Vec<Vec<H256>> = Vec::with_capacity(16);
@@ -384,7 +387,7 @@ fn build_16_shard_synthetic_history(
             keys.push(k);
             let mut sroot = EMPTY_TRIE_HASH;
             if i < 4 {
-                let slot_k = keccak(&(i as u64).to_be_bytes());
+                let slot_k = keccak((i as u64).to_be_bytes());
                 let val_rlp = U256::from(i as u64 + 1).encode_to_vec();
                 let mut smap = BTreeMap::new();
                 smap.insert(slot_k, val_rlp);
@@ -436,7 +439,7 @@ fn build_16_shard_synthetic_history(
             for j in 0..4usize {
                 let idx = ((blk as usize * 7) + j) % accts_per_shard;
                 let k = shard_keys[shard][idx];
-                let prev = shard_accounts_state[shard].get(&k).expect("exists").clone();
+                let prev = *shard_accounts_state[shard].get(&k).expect("exists");
                 acct_changes[shard]
                     .entry(k)
                     .or_default()
@@ -445,7 +448,7 @@ fn build_16_shard_synthetic_history(
                 next.nonce += 1;
                 next.balance += U256::from(100u64);
                 if j == 0 && idx < 4 {
-                    let slot_k = keccak(&(idx as u64).to_be_bytes());
+                    let slot_k = keccak((idx as u64).to_be_bytes());
                     let smap = shard_storages_state[shard].entry(k).or_default();
                     let prev_slot = smap.get(&slot_k).cloned();
                     slot_changes[shard]
@@ -646,7 +649,7 @@ fn bench_pillar3a_columnar() {
         assert_eq!(decoded.accounts.len(), num_accts);
         assert_eq!(dec_stats.diff_entries, stats.diff_entries);
 
-        let mut bad = wire.clone();
+        let mut bad = wire;
         let mid = bad.len() / 2;
         bad[mid] ^= 0x01;
         assert!(decode_shard_columnar(&bad).is_err(), "tamper must fail");
@@ -689,7 +692,7 @@ fn bench_pillar3b_tx_locator(real_dir: Option<&Path>) {
         let t_q = Instant::now();
         let mut hits = 0usize;
         for i in 0..probes {
-            let h = keccak(&i.to_be_bytes());
+            let h = keccak(i.to_be_bytes());
             hits += loc.lookup_candidates(h).expect("locate").len();
         }
         let us_per_q = t_q.elapsed().as_secs_f64() * 1e6 / f64::from(probes);
@@ -703,7 +706,7 @@ fn bench_pillar3b_tx_locator(real_dir: Option<&Path>) {
     let n_txs = 1_000_000u64;
     let mut hashes = Vec::with_capacity(n_txs as usize);
     for i in 0..n_txs {
-        hashes.push(keccak(&i.to_be_bytes()));
+        hashes.push(keccak(i.to_be_bytes()));
     }
     let t_build = Instant::now();
     let mut builder = CompactTxLocatorBuilder::new();

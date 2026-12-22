@@ -55,6 +55,9 @@ pub const HISTORY_SEGMENT_FORMAT_V1: &str = "ethrex-history-v1";
 /// vs `.ere` Snappy, multi-GiB/s client verification).
 pub const DEFAULT_HISTORY_ZSTD_LEVEL: i32 = 9;
 
+/// Number, hash, parent hash, encoded body, encoded receipts and transaction count of a block.
+type EncodedBlock = (BlockNumber, H256, H256, Vec<u8>, Vec<u8>, u64);
+
 /// Chain history retention / download profile (EIP-4444 compatible).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HistoryRetentionProfile {
@@ -655,7 +658,7 @@ pub fn export_history_segment_from_store(
     let mut cursor = from_block;
     while cursor <= to_block {
         let batch_end = (cursor + batch_blocks - 1).min(to_block);
-        let decoded: Vec<(BlockNumber, H256, H256, Vec<u8>, Vec<u8>, u64)> = (cursor..=batch_end)
+        let decoded: Vec<EncodedBlock> = (cursor..=batch_end)
             .into_par_iter()
             .map(|blk| -> Result<_, StoreError> {
                 let canon_hash = store
@@ -861,7 +864,7 @@ pub fn export_history_segments_from_ere_dir(
             for blk in first..=last {
                 raws.push(file.read_raw_block_records(blk)?);
             }
-            let verified: Vec<(BlockNumber, H256, H256, Vec<u8>, Vec<u8>, u64)> = raws
+            let verified: Vec<EncodedBlock> = raws
                 .par_iter()
                 .map(|raw| -> Result<_, StoreError> {
                     let (block, receipts) = raw.decode_and_verify()?;
@@ -1134,7 +1137,7 @@ mod tests {
                 bals: None,
             };
 
-        let mut unified_v1 = v1_manifest.clone();
+        let mut unified_v1 = v1_manifest;
         unified_v1.schema_version = 1;
         unified_v1.chain_history_segments = vec![
             make_seg("s0", 0, 49, H256::zero(), 1),

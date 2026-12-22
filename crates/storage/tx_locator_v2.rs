@@ -389,7 +389,7 @@ fn finalize_single_bucket(
         )));
     }
     let mut entries = Vec::with_capacity(expected_count as usize);
-    for chunk in raw_bytes.chunks_exact(TX_LOCATOR_V2_ENTRY_BYTES) {
+    for chunk in raw_bytes.as_chunks::<TX_LOCATOR_V2_ENTRY_BYTES>().0 {
         entries.push(CompactEntry::decode(chunk)?);
     }
     drop(raw_bytes);
@@ -855,7 +855,7 @@ fn open_single_bucket(
     }
     let mut fences = Vec::with_capacity(page_count as usize);
     let mut prev_prefix: Option<[u8; 8]> = None;
-    for chunk in fence_bytes.chunks_exact(TX_LOCATOR_V2_FENCE_BYTES) {
+    for chunk in fence_bytes.as_chunks::<TX_LOCATOR_V2_FENCE_BYTES>().0 {
         let fence = PageFence::decode(chunk)?;
         if let Some(prev) = prev_prefix
             && fence.first_prefix < prev
@@ -902,7 +902,12 @@ fn open_single_bucket(
         let mut prev_entry: Option<CompactEntry> = None;
         for page_idx in 0..opened.fences.len() {
             let page = read_and_verify_page(&opened, page_idx)?;
-            for (i, raw) in page.chunks_exact(TX_LOCATOR_V2_ENTRY_BYTES).enumerate() {
+            for (i, raw) in page
+                .as_chunks::<TX_LOCATOR_V2_ENTRY_BYTES>()
+                .0
+                .iter()
+                .enumerate()
+            {
                 let entry = CompactEntry::decode(raw)?;
                 if i == 0 && entry.prefix != opened.fences[page_idx].first_prefix {
                     return Err(StoreError::Custom(format!(

@@ -625,9 +625,7 @@ pub(crate) fn extract_slot_hash_from_flat_key(
     }
     let nibbles = &on_disk_key[66..130];
     let mut bytes = [0u8; 32];
-    for (i, pair) in nibbles.chunks_exact(2).enumerate() {
-        let hi = pair[0];
-        let lo = pair[1];
+    for (i, &[hi, lo]) in nibbles.as_chunks::<2>().0.iter().enumerate() {
         if hi >= 16 || lo >= 16 {
             return None;
         }

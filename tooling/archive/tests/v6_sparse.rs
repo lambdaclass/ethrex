@@ -86,7 +86,7 @@ fn sign_legacy_tx(
         data,
         ..Default::default()
     };
-    let hash = keccak(&tx.encode_payload_to_vec());
+    let hash = keccak(tx.encode_payload_to_vec());
     let msg = secp256k1::Message::from_digest(hash.0);
     let (recovery_id, sig) = secp256k1::SECP256K1
         .sign_ecdsa_recoverable(&msg, &key)
@@ -227,7 +227,7 @@ async fn new_v6_sparse_node(
     );
     archive.set_bulk_ingest(bulk_ingest);
     let mut store = Store::new_with_config(
-        &dir.join("db"),
+        dir.join("db"),
         EngineType::EthrexDbHybrid,
         StoreConfig {
             archive: Some(archive.clone()),
@@ -502,7 +502,7 @@ async fn v6_sparse_full_lifecycle_historical_proofs_across_strides_and_reopen() 
         RocksDbArchiveStore::open_existing(dir.path().join("archive")).expect("reopen archive"),
     );
     let store2 = Store::new_with_config(
-        &dir.path().join("db"),
+        dir.path().join("db"),
         EngineType::EthrexDbHybrid,
         StoreConfig {
             archive: Some(archive2.clone()),
@@ -825,18 +825,18 @@ async fn v6_sparse_checkpoint_skip_rolls_back_native_merkle_and_retries() {
         .expect("retry checkpoint 4");
     assert_eq!(archive.highest_archived_block().expect("hi"), Some(4));
 
-    for n in 0..=4usize {
+    for (n, header) in headers[..=4].iter().enumerate() {
         let proof = store
-            .get_account_proof_at_sync(n as u64, headers[n].state_root, recv, &[])
+            .get_account_proof_at_sync(n as u64, header.state_root, recv, &[])
             .expect("proof ok")
             .expect("proof present");
         let view = store
-            .state_view_at(n as u64, headers[n].state_root)
+            .state_view_at(n as u64, header.state_root)
             .expect("view")
             .expect("present");
         let want = view.account_state(recv).expect("acct");
         assert_account_proof_valid(
-            headers[n].state_root,
+            header.state_root,
             recv,
             &proof,
             want.as_ref(),
@@ -944,7 +944,7 @@ async fn v6_sparse_planted_corruption_fails_closed() {
             RocksDbArchiveStore::open_existing(dir.path().join("archive")).expect("reopen archive"),
         );
         let store2 = Store::new_with_config(
-            &dir.path().join("db"),
+            dir.path().join("db"),
             EngineType::EthrexDbHybrid,
             StoreConfig {
                 archive: Some(archive2),
@@ -1097,7 +1097,7 @@ async fn v6_sparse_bulk_ingest_verify_archive_and_storage_kill_test() {
         RocksDbArchiveStore::open_existing(dir.path().join("archive")).expect("reopen archive"),
     );
     let store2 = Store::new_with_config(
-        &dir.path().join("db"),
+        dir.path().join("db"),
         EngineType::EthrexDbHybrid,
         StoreConfig {
             archive: Some(archive2),
@@ -1186,7 +1186,7 @@ async fn v6_sparse_indeterminate_checkpoint_both_reopen_outcomes() {
             RocksDbArchiveStore::open_existing(dir.path().join("archive")).expect("reopen archive"),
         );
         let mut store2 = Store::new_with_config(
-            &dir.path().join("db"),
+            dir.path().join("db"),
             EngineType::EthrexDbHybrid,
             StoreConfig {
                 archive: Some(archive2.clone()),
@@ -1221,18 +1221,18 @@ async fn v6_sparse_indeterminate_checkpoint_both_reopen_outcomes() {
                 .expect("re-checkpoint 4");
         }
 
-        for n in 0..=4usize {
+        for (n, header) in headers[..=4].iter().enumerate() {
             let proof = store2
-                .get_account_proof_at_sync(n as u64, headers[n].state_root, recv, &[])
+                .get_account_proof_at_sync(n as u64, header.state_root, recv, &[])
                 .expect("proof ok")
                 .expect("proof present");
             let view = store2
-                .state_view_at(n as u64, headers[n].state_root)
+                .state_view_at(n as u64, header.state_root)
                 .expect("view")
                 .expect("present");
             let want = view.account_state(recv).expect("acct");
             assert_account_proof_valid(
-                headers[n].state_root,
+                header.state_root,
                 recv,
                 &proof,
                 want.as_ref(),
@@ -1834,8 +1834,7 @@ async fn v6_sparse_snapsync_crash_before_complete_pivot_recovers_on_reopen() {
         parent = blk.header;
     }
     live_store.commit_through_head().await.expect("seal 6");
-    for n in 4..=6usize {
-        let hdr = &headers[n];
+    for (n, hdr) in (4usize..).zip(&headers[4..=6]) {
         let view = live_store
             .state_view_at(n as u64, hdr.state_root)
             .expect("view")
@@ -2101,10 +2100,10 @@ async fn v6_sparse_merge_two_native_eras_and_shared_cache_hits() {
     // Create a checkpoint of Era 2's main DB, import Era 1's history (`0..=4`), and attach the
     // merged sparse archive!
     era2_store
-        .create_checkpoint(&merged_dir.path().join("db"))
+        .create_checkpoint(merged_dir.path().join("db"))
         .expect("checkpoint era2 db");
     let mut merged_store = Store::new_with_config(
-        &merged_dir.path().join("db"),
+        merged_dir.path().join("db"),
         EngineType::EthrexDbHybrid,
         StoreConfig {
             archive: Some(merged_archive.clone()),
@@ -2311,7 +2310,7 @@ async fn v6_sparse_tampered_account_and_storage_flat_fails_closed() {
                 nonce: 1,
                 balance: U256::from(100u64),
                 storage_root: forged_storage_root,
-                code_hash: keccak(&[0x60, 0x20, 0x35, 0x60, 0x00, 0x35, 0x55, 0x00]),
+                code_hash: keccak([0x60, 0x20, 0x35, 0x60, 0x00, 0x35, 0x55, 0x00]),
             },
             tag => panic!("unexpected account history value tag {tag}"),
         };
@@ -2521,7 +2520,7 @@ async fn v6_sparse_pivot_rejects_nonempty_archive_and_backfill_rejects_stray_pos
         stray_key.extend_from_slice(keccak(contract.as_bytes()).as_bytes());
         stray_key.extend_from_slice(&5u32.to_be_bytes());
         raw_db
-            .put_cf(acct_cf, &stray_key, &[0u8])
+            .put_cf(acct_cf, &stray_key, [0u8])
             .expect("inject stray key");
     }
 
@@ -2805,8 +2804,7 @@ async fn v6_sparse_graceful_shutdown_preserves_reorg_lag_and_reorgs_head() {
     let fork = tip - 2;
 
     let mut headers = vec![store.get_block_header(0).unwrap().expect("genesis header")];
-    let mut nonce = 0u64;
-    for _ in 1..=tip {
+    for nonce in 0..tip {
         let tx = sign_legacy_tx(
             nonce,
             TxKind::Call(recipient_a),
@@ -2815,7 +2813,6 @@ async fn v6_sparse_graceful_shutdown_preserves_reorg_lag_and_reorgs_head() {
             21_000,
             0x31,
         );
-        nonce += 1;
         let blk = build_executed_block(&store, headers.last().unwrap(), vec![tx], coinbase_a);
         let h = blk.hash();
         let n = blk.header.number;
@@ -2873,9 +2870,8 @@ async fn v6_sparse_graceful_shutdown_preserves_reorg_lag_and_reorgs_head() {
 
     let mut fork_parent = headers[fork as usize].clone();
     let mut fork_updates = Vec::new();
-    let mut fork_nonce = fork;
     let mut fork_headers = Vec::new();
-    for _ in 0..3 {
+    for fork_nonce in fork..fork + 3 {
         let tx = sign_legacy_tx(
             fork_nonce,
             TxKind::Call(recipient_b),
@@ -2884,7 +2880,6 @@ async fn v6_sparse_graceful_shutdown_preserves_reorg_lag_and_reorgs_head() {
             21_000,
             0x31,
         );
-        fork_nonce += 1;
         let blk = build_executed_block(&reopened, &fork_parent, vec![tx], coinbase_b);
         let h = blk.hash();
         let n = blk.header.number;

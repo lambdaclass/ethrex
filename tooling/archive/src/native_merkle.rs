@@ -452,8 +452,8 @@ impl DirtyBucketSet {
                 }
             }
             Self::Dense(bits) => {
-                for (word_idx, chunk) in bits.chunks_exact(8).enumerate() {
-                    acc[word_idx] |= u64::from_le_bytes(chunk.try_into().expect("8 bytes"));
+                for (word_idx, chunk) in bits.as_chunks::<8>().0.iter().enumerate() {
+                    acc[word_idx] |= u64::from_le_bytes(*chunk);
                 }
             }
         }
@@ -828,12 +828,11 @@ pub fn combine_shard_level3(
         )));
     }
     let mut level2: [HistoricalSubtree; 16] = std::array::from_fn(|_| HistoricalSubtree::Empty);
-    for n1 in 0..16usize {
+    for (n1, subtree) in level2.iter_mut().enumerate() {
         let base = n1 * 16;
         let children: [HistoricalSubtree; 16] =
             std::array::from_fn(|n2| shard_l3[base + n2].clone());
-        level2[n1] =
-            combine_16_subtrees(&[shard, n1 as u8], &children, lookup_singleton, out_nodes)?;
+        *subtree = combine_16_subtrees(&[shard, n1 as u8], &children, lookup_singleton, out_nodes)?;
     }
     combine_16_subtrees(&[shard], &level2, lookup_singleton, out_nodes)
 }
@@ -1007,9 +1006,10 @@ fn next_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
-fn merge_segment_overrides(
-    mut layers: Vec<Vec<(H256, Option<Vec<u8>>)>>,
-) -> Vec<(H256, Option<Vec<u8>>)> {
+/// A hashed key and the value history gives it, `None` when it did not exist.
+type KeyOverride = (H256, Option<Vec<u8>>);
+
+fn merge_segment_overrides(mut layers: Vec<Vec<KeyOverride>>) -> Vec<KeyOverride> {
     if layers.is_empty() {
         return Vec::new();
     }
@@ -1029,7 +1029,7 @@ fn merge_segment_overrides(
 fn scan_account_history_prefix(
     reader: &HistoryReader,
     prefix_nibbles: &[u8],
-) -> Result<Vec<(H256, Option<Vec<u8>>)>, StoreError> {
+) -> Result<Vec<KeyOverride>, StoreError> {
     let cf = HistoryCf::AccountFlat;
     let cf_name = history_cf_name(cf);
     let target = reader.target_block;
@@ -1083,7 +1083,7 @@ fn scan_account_history_prefix(
                             {
                                 seek_buf[..32].copy_from_slice(acct.as_bytes());
                                 seek_buf[32..36].copy_from_slice(&next_blk.to_be_bytes());
-                                it.seek(&seek_buf);
+                                it.seek(seek_buf);
                                 continue;
                             }
                         } else if block <= disk_edge {
@@ -1097,7 +1097,7 @@ fn scan_account_history_prefix(
                         };
                         seek_buf[..32].copy_from_slice(&next_acct);
                         seek_buf[32..36].copy_from_slice(&0u32.to_be_bytes());
-                        it.seek(&seek_buf);
+                        it.seek(seek_buf);
                     }
                     Ok(())
                 })?;
@@ -1161,7 +1161,7 @@ fn scan_storage_history_prefix(
     reader: &HistoryReader,
     hashed_address: H256,
     prefix_nibbles: &[u8],
-) -> Result<Vec<(H256, Option<Vec<u8>>)>, StoreError> {
+) -> Result<Vec<KeyOverride>, StoreError> {
     let cf = HistoryCf::StorageFlat;
     let cf_name = history_cf_name(cf);
     let target = reader.target_block;
@@ -1222,7 +1222,7 @@ fn scan_storage_history_prefix(
                             {
                                 seek_buf[32..64].copy_from_slice(slot.as_bytes());
                                 seek_buf[64..68].copy_from_slice(&next_blk.to_be_bytes());
-                                it.seek(&seek_buf);
+                                it.seek(seek_buf);
                                 continue;
                             }
                         } else if block <= disk_edge {
@@ -1234,7 +1234,7 @@ fn scan_storage_history_prefix(
                         };
                         seek_buf[32..64].copy_from_slice(&next_slot);
                         seek_buf[64..68].copy_from_slice(&0u32.to_be_bytes());
-                        it.seek(&seek_buf);
+                        it.seek(seek_buf);
                     }
                     Ok(())
                 })?;
@@ -1311,7 +1311,7 @@ fn decode_unpacked_leaf_hash(on_disk_key: &[u8]) -> Result<H256, StoreError> {
         )));
     }
     let mut bytes = [0u8; 32];
-    for (i, pair) in on_disk_key[..64].chunks_exact(2).enumerate() {
+    for (i, pair) in on_disk_key[..64].as_chunks::<2>().0.iter().enumerate() {
         if pair[0] > 0x0f || pair[1] > 0x0f {
             return Err(StoreError::Custom("invalid nibble in flat key".into()));
         }
@@ -1742,6 +1742,9 @@ impl<K: Eq + Hash + Clone, V: Clone> BoundedCache<K, V> {
     }
 }
 
+/// Cache epoch, block, authenticated root and the shard, bucket or account read under it.
+type ReadCacheKey<T> = (u64, BlockNumber, H256, T);
+
 /// Shared, byte-bounded cross-request read cache for cryptographically verified native sparse
 /// Merkle shards, depth-3 account buckets, and historical storage tries.
 ///
@@ -1750,9 +1753,9 @@ impl<K: Eq + Hash + Clone, V: Clone> BoundedCache<K, V> {
 /// invalidated whenever the archive truncates, rolls back, or prepends backfill history.
 pub struct NativeMerkleReadCache {
     epoch: AtomicU64,
-    resolved_shards: Mutex<BoundedCache<(u64, BlockNumber, H256, u8), Arc<ResolvedShard>>>,
-    buckets: Mutex<BoundedCache<(u64, BlockNumber, H256, u16), Arc<NodeMap>>>,
-    storage_tries: Mutex<BoundedCache<(u64, BlockNumber, H256, H256), ResolvedStorageTrie>>,
+    resolved_shards: Mutex<BoundedCache<ReadCacheKey<u8>, Arc<ResolvedShard>>>,
+    buckets: Mutex<BoundedCache<ReadCacheKey<u16>, Arc<NodeMap>>>,
+    storage_tries: Mutex<BoundedCache<ReadCacheKey<H256>, ResolvedStorageTrie>>,
     proof_build_gate: ProofBuildGate,
     shard_hits: AtomicU64,
     bucket_hits: AtomicU64,
@@ -2400,11 +2403,11 @@ impl NativeSparseTries {
             })
         };
         let mut level1: [HistoricalSubtree; 16] = std::array::from_fn(|_| HistoricalSubtree::Empty);
-        for n0 in 0..16usize {
+        for (n0, subtree) in level1.iter_mut().enumerate() {
             let base = n0 * 16;
             let children: [HistoricalSubtree; 16] =
                 std::array::from_fn(|n1| level2_summaries[base + n1].clone());
-            level1[n0] = combine_16_subtrees(
+            *subtree = combine_16_subtrees(
                 &[n0 as u8],
                 &children,
                 &mut lookup_singleton,
@@ -2433,11 +2436,11 @@ impl NativeSparseTries {
                 let mut re_upper = Vec::new();
                 let mut l1: [HistoricalSubtree; 16] =
                     std::array::from_fn(|_| HistoricalSubtree::Empty);
-                for n0 in 0..16usize {
+                for (n0, subtree) in l1.iter_mut().enumerate() {
                     let base = n0 * 16;
                     let children: [HistoricalSubtree; 16] =
                         std::array::from_fn(|n1| level2_summaries[base + n1].clone());
-                    l1[n0] = combine_16_subtrees(
+                    *subtree = combine_16_subtrees(
                         &[n0 as u8],
                         &children,
                         &mut lookup_singleton,

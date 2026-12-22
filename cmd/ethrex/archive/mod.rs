@@ -1164,7 +1164,7 @@ impl ImportParallelCommand {
         let worker_threads = self
             .cpu_workers
             .unwrap_or_else(|| (avail_cpus / concurrency).clamp(2, 4));
-        let worker_ethrexdb_cache = self.ethrexdb_cache_bytes.unwrap_or_else(|| {
+        let worker_ethrexdb_cache = self.ethrexdb_cache_bytes.unwrap_or({
             if concurrency >= 2 {
                 4 * 1024 * 1024 * 1024
             } else {

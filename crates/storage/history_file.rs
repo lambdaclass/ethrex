@@ -420,7 +420,9 @@ impl<'a> HistoryPackedFrame<'a> {
             return Err(corrupt("entries table truncated"));
         };
         let total = entries
-            .chunks_exact(PACKED_FRAME_ENTRY_LEN)
+            .as_chunks::<PACKED_FRAME_ENTRY_LEN>()
+            .0
+            .iter()
             .try_fold(0usize, |acc, entry| {
                 let len = u32::from_be_bytes([entry[32], entry[33], entry[34], entry[35]]) as usize;
                 acc.checked_add(len)
@@ -446,7 +448,9 @@ impl<'a> HistoryPackedFrame<'a> {
         let mut payload_start = 0usize;
         for (i, entry) in self
             .entries
-            .chunks_exact(PACKED_FRAME_ENTRY_LEN)
+            .as_chunks::<PACKED_FRAME_ENTRY_LEN>()
+            .0
+            .iter()
             .enumerate()
         {
             let len = u32::from_be_bytes([entry[32], entry[33], entry[34], entry[35]]) as usize;
@@ -464,7 +468,9 @@ impl<'a> HistoryPackedFrame<'a> {
         let payloads = self.payloads;
         let mut start = 0usize;
         entries
-            .chunks_exact(PACKED_FRAME_ENTRY_LEN)
+            .as_chunks::<PACKED_FRAME_ENTRY_LEN>()
+            .0
+            .iter()
             .map(move |entry| {
                 let len = u32::from_be_bytes([entry[32], entry[33], entry[34], entry[35]]) as usize;
                 let payload = &payloads[start..start + len];
@@ -1013,7 +1019,7 @@ impl HistoryFileReader {
         let mut directory = Vec::with_capacity(header.chunk_count as usize);
         let mut expected_block = header.first_block;
         let mut min_offset = HISTORY_FILE_HEADER_LEN as u64;
-        for chunk in dir_bytes.chunks_exact(HISTORY_FILE_DIR_ENTRY_LEN) {
+        for chunk in dir_bytes.as_chunks::<HISTORY_FILE_DIR_ENTRY_LEN>().0 {
             let entry = HistoryChunkDirEntry::decode(chunk)?;
             if entry.block_count == 0 || entry.block_count > header.chunk_blocks {
                 return Err(StoreError::Custom(format!(

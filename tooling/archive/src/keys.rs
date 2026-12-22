@@ -916,7 +916,7 @@ mod tests {
             prop_assume!(a != b);
             let key_a = encode_history_key(&a, block_a);
             let key_b = encode_history_key(&b, block_b);
-            let mut range_a = a.clone();
+            let mut range_a = a;
             range_a.push(HISTORY_KEY_SEPARATOR);
             // `b`'s entry is never inside the range of `a`'s entries.
             prop_assert!(!key_b.starts_with(&range_a));
@@ -1577,7 +1577,7 @@ mod tests {
             assert_eq!(value, encode_history_value(Some(&raw)), "{raw:?}");
             assert_eq!(
                 decode_history_value_for(HistoryCf::AccountFlat, &value).ok(),
-                Some(Some(raw.clone()))
+                Some(Some(raw))
             );
         }
     }
@@ -1610,7 +1610,7 @@ mod tests {
                 "cut to {length} bytes"
             );
         }
-        let mut trailing = valid.clone();
+        let mut trailing = valid;
         trailing.push(0x00);
         let flagged = |flags: u8, rest: &[u8]| {
             let mut value = vec![0x02, flags];

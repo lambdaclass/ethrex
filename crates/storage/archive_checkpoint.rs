@@ -243,7 +243,7 @@ pub(crate) fn import_history(
         }
     }
     let copied = run_import_tasks(tasks.len(), |task| match tasks.get(task) {
-        Some(ImportTask::Codes(table)) => copy_code_table(target, source, *table),
+        Some(ImportTask::Codes(table)) => copy_code_table(target, source, table),
         Some(ImportTask::Blocks(start, end)) => copy_block_run(target, source, *start, *end),
         Some(ImportTask::Locations(shard)) => {
             let Some((start, end)) = location_shards.get(*shard) else {
@@ -863,6 +863,16 @@ fn copy_block_run(
     Ok(u64::try_from(numbers.len()).unwrap_or(u64::MAX))
 }
 
+/// A database row: its key and its value.
+pub(crate) type Row = (Vec<u8>, Vec<u8>);
+/// Rows for one table, by the table's name.
+pub(crate) type TableRows = (&'static str, Vec<Row>);
+/// A storage queued to be built: its account's hashed address, and its hashed slots with their
+/// encoded values.
+type QueuedStorage = (H256, Vec<(H256, Vec<u8>)>);
+/// Checks the payload of a block, given by number and hash.
+type PackedRowCheck<'a> = &'a dyn Fn(BlockNumber, BlockHash, &[u8]) -> Result<(), StoreError>;
+
 /// The raw `(index, key, encoded_receipt)` rows of block `hash` in [`RECEIPTS_V2`], in index order.
 type IndexedReceiptV2Row = (u64, Vec<u8>, Vec<u8>);
 
@@ -959,7 +969,7 @@ fn copy_packed_chunks(
     last: BlockNumber,
     hashes: &[BlockHash],
     tx: &mut dyn StorageWriteBatch,
-    check: &dyn Fn(BlockNumber, BlockHash, &[u8]) -> Result<(), StoreError>,
+    check: PackedRowCheck<'_>,
 ) -> Result<rustc_hash::FxHashSet<u64>, StoreError> {
     let mut copied = rustc_hash::FxHashSet::default();
     let first_chunk = first.div_ceil(PACKED_CHUNK_BLOCKS);
@@ -1126,7 +1136,7 @@ where
     let mut chunk: Vec<(H256, AccountState, Option<usize>)> = Vec::new();
     // The small storages queued and not built yet, in account order, and the roots of those
     // built, by position.
-    let mut small: Vec<(H256, Vec<(H256, Vec<u8>)>)> = Vec::new();
+    let mut small: Vec<QueuedStorage> = Vec::new();
     let mut small_roots: Vec<H256> = Vec::new();
     let mut small_slots = 0usize;
     while chunk.len() < CHECKPOINT_CHUNK_ACCOUNTS && small_slots < CHECKPOINT_CHUNK_SLOTS {
@@ -1230,7 +1240,7 @@ where
 /// roots are appended to `roots`, in that order.
 fn build_small_checkpoint_storages(
     out: &dyn CheckpointRows,
-    pending: &mut Vec<(H256, Vec<(H256, Vec<u8>)>)>,
+    pending: &mut Vec<QueuedStorage>,
     roots: &mut Vec<H256>,
 ) -> Result<(), StoreError> {
     if pending.is_empty() {
@@ -1614,7 +1624,7 @@ pub(crate) struct CodeShard {
     /// How many codes the shard holds.
     pub(crate) count: u64,
     /// The rows it kept where the database takes no sorted files.
-    pub(crate) rows: Vec<(&'static str, Vec<(Vec<u8>, Vec<u8>)>)>,
+    pub(crate) rows: Vec<TableRows>,
 }
 
 /// Checks and writes, with their lengths, the codes of one shard of a sharded checkpoint
@@ -1932,9 +1942,8 @@ impl SortedRows {
             })
             .collect::<Result<Vec<_>, StoreError>>()?;
         // The smallest key first, and of one key the copy of the latest run.
-        let mut heap: std::collections::BinaryHeap<
-            std::cmp::Reverse<(Vec<u8>, std::cmp::Reverse<usize>, Vec<u8>)>,
-        > = std::collections::BinaryHeap::new();
+        type RunRow = std::cmp::Reverse<(Vec<u8>, std::cmp::Reverse<usize>, Vec<u8>)>;
+        let mut heap: std::collections::BinaryHeap<RunRow> = std::collections::BinaryHeap::new();
         for (run, reader) in readers.iter_mut().enumerate() {
             if let Some((key, value)) = read_sorted_row(reader)? {
                 heap.push(std::cmp::Reverse((key, std::cmp::Reverse(run), value)));
@@ -1966,7 +1975,7 @@ impl SortedRows {
 /// The next row of a sorted run (see [`SortedRows::spill`]), `None` at its end.
 fn read_sorted_row(
     reader: &mut std::io::BufReader<std::fs::File>,
-) -> Result<Option<(Vec<u8>, Vec<u8>)>, StoreError> {
+) -> Result<Option<Row>, StoreError> {
     use std::io::{BufRead, Read};
     let io = |error: std::io::Error| StoreError::Custom(format!("checkpoint run: {error}"));
     if reader.fill_buf().map_err(io)?.is_empty() {
@@ -1989,6 +1998,8 @@ fn read_sorted_row(
 /// every shard holds, the flat key-values and the storage trie nodes as they come, in order,
 /// and the state trie nodes, which a trie built from sorted values gives children first,
 /// sorted at the end; or, where the database takes no such files, rows kept until then.
+// A shard holds one of these at a time, moved a few times: boxing the files would save nothing.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum ShardRows<'a> {
     Files {
         account_flat: Mutex<SortedFile<'a>>,
@@ -2004,7 +2015,7 @@ pub(crate) enum ShardRows<'a> {
         failure: Mutex<Option<String>>,
         files: &'a InstallFiles,
     },
-    Rows(Mutex<Vec<(&'static str, Vec<(Vec<u8>, Vec<u8>)>)>>),
+    Rows(Mutex<Vec<TableRows>>),
 }
 
 impl<'a> ShardRows<'a> {
@@ -2030,7 +2041,7 @@ impl<'a> ShardRows<'a> {
     }
 
     /// Finishes the shard's files, keeping them to be taken in, or returns the rows it kept.
-    pub(crate) fn finish(self) -> Result<Vec<(&'static str, Vec<(Vec<u8>, Vec<u8>)>)>, StoreError> {
+    pub(crate) fn finish(self) -> Result<Vec<TableRows>, StoreError> {
         match self {
             Self::Files {
                 account_flat,
@@ -2292,7 +2303,7 @@ where
 ///   shorter than one.
 pub(crate) fn stitch_checkpoint_state_root(
     tops: Vec<(u8, Node)>,
-) -> Result<(H256, Vec<(Vec<u8>, Vec<u8>)>), StoreError> {
+) -> Result<(H256, Vec<Row>), StoreError> {
     if tops.len() < 2 {
         return Ok(match tops.into_iter().next() {
             None => (*EMPTY_TRIE_HASH, Vec::new()),

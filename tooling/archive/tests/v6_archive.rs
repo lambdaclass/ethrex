@@ -126,7 +126,7 @@ fn sign_legacy_tx(
         data,
         ..Default::default()
     };
-    let hash = keccak(&tx.encode_payload_to_vec());
+    let hash = keccak(tx.encode_payload_to_vec());
     let msg = secp256k1::Message::from_digest(hash.0);
     let (recovery_id, sig) = secp256k1::SECP256K1
         .sign_ecdsa_recoverable(&msg, &key)
@@ -1109,11 +1109,10 @@ async fn v6_archive_startup_rejects_foreign_fork_without_mutation() {
 
     // Attempt to open Store A (at height 2, hash b2_a) paired with foreign Archive B (at height 3, hash b2_b).
     let foreign_archive = Arc::new(
-        RocksDbArchiveStore::open_existing(&dir_b.path().join("archive"))
-            .expect("reopen archive b"),
+        RocksDbArchiveStore::open_existing(dir_b.path().join("archive")).expect("reopen archive b"),
     );
     let res = Store::new_with_config(
-        &dir_a.path().join("db"),
+        dir_a.path().join("db"),
         EngineType::EthrexDbHybrid,
         StoreConfig {
             archive: Some(foreign_archive.clone()),
@@ -1242,10 +1241,10 @@ async fn v6_archive_disk_snapshot_bare_reopen_genesis_wipe_and_batch_reads() {
     // Bare reopen with `load_initial_state()` (WITHOUT `add_initial_state(genesis)`!):
     // persisted `genesis_storage_slots` must still protect untouched genesis slot `s0` on SELFDESTRUCT!
     let archive2 = Arc::new(
-        RocksDbArchiveStore::open_existing(&dir.path().join("archive")).expect("reopen archive"),
+        RocksDbArchiveStore::open_existing(dir.path().join("archive")).expect("reopen archive"),
     );
     let mut store2 = Store::new_with_config(
-        &dir.path().join("db"),
+        dir.path().join("db"),
         EngineType::EthrexDbHybrid,
         StoreConfig {
             archive: Some(archive2.clone()),
@@ -1832,7 +1831,7 @@ async fn v6_archive_live_get_proof_and_plain_archived_fallback() {
     // Witness generation for block 2 (whose parent is archived block 1) reports a clear
     // archived-without-trie-nodes error instead of ParentStateNotFound.
     let witness_err = match blockchain
-        .generate_witness_and_bal_for_blocks_with_fee_configs(&[b2.clone()], None)
+        .generate_witness_and_bal_for_blocks_with_fee_configs(std::slice::from_ref(&b2), None)
         .await
     {
         Ok(_) => panic!("plain archived parent must reject witness generation"),

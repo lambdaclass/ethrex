@@ -923,12 +923,16 @@ mod tests {
         let mut parent_hash = H256::zero();
         for n in 0..5u64 {
             let body = BlockBody::default();
-            let mut h = BlockHeader::default();
-            h.number = n;
-            h.parent_hash = parent_hash;
-            h.transactions_root =
-                ethrex_common::types::compute_transactions_root(&body.transactions, &NativeCrypto);
-            h.ommers_hash = ethrex_common::utils::keccak(body.ommers.encode_to_vec());
+            let h = BlockHeader {
+                number: n,
+                parent_hash,
+                transactions_root: ethrex_common::types::compute_transactions_root(
+                    &body.transactions,
+                    &NativeCrypto,
+                ),
+                ommers_hash: ethrex_common::utils::keccak(body.ommers.encode_to_vec()),
+                ..Default::default()
+            };
             let blk = Block::new(h, body);
             parent_hash = blk.hash();
             blocks.push(blk);
@@ -991,7 +995,7 @@ mod tests {
             amount: 100,
         };
         let body = BlockBody {
-            transactions: vec![tx.clone()],
+            transactions: vec![tx],
             ommers: vec![],
             withdrawals: Some(vec![withdrawal]),
         };
@@ -1037,17 +1041,17 @@ mod tests {
         };
         verify_block_and_receipts(&pb_header, &body, std::slice::from_ref(&pre_byz))
             .expect("valid pre-Byzantium post_state_root must pass");
-        let mut bad_pb = pre_byz.clone();
+        let mut bad_pb = pre_byz;
         bad_pb.post_state_root = Some(H256::repeat_byte(0x78));
         assert!(verify_block_and_receipts(&pb_header, &body, &[bad_pb]).is_err());
 
         // 4. Omitted Shanghai withdrawal -> MUST fail!
         let mut no_w = body.clone();
         no_w.withdrawals = Some(vec![]);
-        assert!(verify_block_and_receipts(&header, &no_w, &[receipt.clone()]).is_err());
+        assert!(verify_block_and_receipts(&header, &no_w, std::slice::from_ref(&receipt)).is_err());
 
         // 5. Corrupted ommers_hash -> MUST fail!
-        let mut bad_ommer_hdr = header.clone();
+        let mut bad_ommer_hdr = header;
         bad_ommer_hdr.ommers_hash = H256::repeat_byte(0xee);
         assert!(verify_block_and_receipts(&bad_ommer_hdr, &body, &[receipt]).is_err());
     }

@@ -72,7 +72,7 @@ use tracing::info;
 
 use crate::{
     ArchiveMode, RocksDbArchiveStore,
-    block_source::{BlockSource, Era1BlockSource},
+    block_source::{Ancestors, BlockSource, Era1BlockSource},
     era1::{Era1Error, Era1ImportOptions, Era1ImportSummary, Import, import_batch_size},
     index::HistoryCf,
     keys::{HistorySchema, decode_history_value_for},
@@ -835,8 +835,8 @@ fn decode_account_leaf_key(key: &[u8]) -> Option<H256> {
         return None;
     }
     let mut hash = [0u8; 32];
-    for (byte, pair) in hash.iter_mut().zip(nibbles.chunks_exact(2)) {
-        let (high, low) = (pair[0], pair[1]);
+    for (byte, pair) in hash.iter_mut().zip(nibbles.as_chunks::<2>().0) {
+        let [high, low] = *pair;
         if high > 0x0f || low > 0x0f {
             return None;
         }
@@ -953,6 +953,11 @@ struct FlatHistory<'history, 'db> {
     target: BlockNumber,
 }
 
+/// A flat key and its value, as the main database's iterators give them.
+type LiveEntry = (Box<[u8]>, Box<[u8]>);
+/// A flat key and the value it held at the target block.
+type FlatEntry = (Vec<u8>, Vec<u8>);
+
 /// The entries of one flat key-value table as of a target block, in key order: the main
 /// database's, the state at the disk edge, each replaced, when a history is given, by what
 /// the history says the key held at the target block (see [`HistoryGroup::at_target`]), as
@@ -968,7 +973,7 @@ struct FlatAtBlock<'live, 'history, 'db> {
     layout: Option<(HistoryCf, HistorySchema)>,
     target: BlockNumber,
     disk_edge: BlockNumber,
-    next_live: Option<(Box<[u8]>, Box<[u8]>)>,
+    next_live: Option<LiveEntry>,
     next_history: Option<HistoryGroup>,
     /// The last key taken from either source, to check each comes after it.
     last: Option<Vec<u8>>,
@@ -1042,7 +1047,7 @@ impl<'live, 'history, 'db> FlatAtBlock<'live, 'history, 'db> {
     }
 
     /// The next key holding a value at the target block, and that value.
-    fn next_entry(&mut self) -> Result<Option<(Vec<u8>, Vec<u8>)>, StoreError> {
+    fn next_entry(&mut self) -> Result<Option<FlatEntry>, StoreError> {
         loop {
             if self.next_live.is_none() {
                 self.next_live = self.live.next().transpose()?;
@@ -1976,7 +1981,7 @@ fn acquire_bootstrap_lock() -> Result<Option<File>, StoreError> {
 fn read_start_ancestors(
     source: &mut dyn BlockSource,
     from: BlockNumber,
-) -> Result<(Vec<BlockHeader>, Vec<(H256, BlockBody)>), StoreError> {
+) -> Result<Ancestors, StoreError> {
     source.read_ancestors(
         from.saturating_sub(ERA_ANCESTOR_HEADERS.saturating_sub(1)),
         from,
@@ -3032,13 +3037,11 @@ fn remove_verified_consumed_era_dir(
     let owns_this_retire = owned_retire.filter(|rec| rec.path == retired_str);
 
     match (retired_meta, era_meta) {
-        (Some(_), Some(_)) => {
-            return Err(StoreError::Custom(format!(
-                "refusing to delete retirement path {}: source era {} still exists (ambiguous ownership)",
-                retired.display(),
-                era.db.display()
-            )));
-        }
+        (Some(_), Some(_)) => Err(StoreError::Custom(format!(
+            "refusing to delete retirement path {}: source era {} still exists (ambiguous ownership)",
+            retired.display(),
+            era.db.display()
+        ))),
         (Some(meta), None) => {
             let Some(rec) = owns_this_retire else {
                 return Err(StoreError::Custom(format!(
@@ -4404,10 +4407,7 @@ impl CheckpointReader {
         name: &'static str,
         lower: Option<Vec<u8>>,
         upper: Option<Vec<u8>>,
-    ) -> Result<
-        impl Iterator<Item = Result<(Box<[u8]>, Box<[u8]>), StoreError>> + Send + '_,
-        StoreError,
-    > {
+    ) -> Result<impl Iterator<Item = PrefixResult> + Send + '_, StoreError> {
         let db = self
             .db
             .as_ref()
@@ -4565,26 +4565,20 @@ fn nibble_bounds(nibble: u8) -> Result<(Vec<u8>, Option<Vec<u8>>), StoreError> {
 }
 
 /// A checkpoint account entry as its hashed address and state.
-fn decode_account(
-    entry: Result<(Box<[u8]>, Box<[u8]>), StoreError>,
-) -> Result<(H256, AccountState), StoreError> {
+fn decode_account(entry: PrefixResult) -> Result<(H256, AccountState), StoreError> {
     let (key, value) = entry?;
     let hashed_address = hash_key(&key)?;
     Ok((hashed_address, AccountState::decode(&value)?))
 }
 
 /// A checkpoint code entry as its hash and bytecode.
-fn decode_code(
-    entry: Result<(Box<[u8]>, Box<[u8]>), StoreError>,
-) -> Result<(H256, Bytes), StoreError> {
+fn decode_code(entry: PrefixResult) -> Result<(H256, Bytes), StoreError> {
     let (key, value) = entry?;
     Ok((hash_key(&key)?, Bytes::from(value.into_vec())))
 }
 
 /// A checkpoint slot entry as its hashed address, hashed slot and value.
-fn decode_slot(
-    entry: Result<(Box<[u8]>, Box<[u8]>), StoreError>,
-) -> Result<(H256, H256, U256), StoreError> {
+fn decode_slot(entry: PrefixResult) -> Result<(H256, H256, U256), StoreError> {
     let (key, value) = entry?;
     let (Some(address), Some(slot)) = (key.get(..32), key.get(32..)) else {
         return Err(StoreError::Custom(format!(
@@ -4652,7 +4646,7 @@ mod tests {
         let mut flag = key.clone();
         flag[64] = 0;
         assert_eq!(decode_account_leaf_key(&flag), None);
-        let mut nibble = key.clone();
+        let mut nibble = key;
         nibble[3] = 0x10;
         assert_eq!(decode_account_leaf_key(&nibble), None);
         assert_eq!(
@@ -4689,7 +4683,7 @@ mod tests {
         let mut separator = key.clone();
         separator[ACCOUNT_LEAF_KEY_LEN] = LEAF_FLAG;
         assert_eq!(decode_storage_leaf_key(&separator), None);
-        let mut nibble = key.clone();
+        let mut nibble = key;
         nibble[100] = PREFIX_SEPARATOR;
         assert_eq!(decode_storage_leaf_key(&nibble), None);
         assert_eq!(decode_storage_leaf_key(&account_leaf_key(hashes[0])), None);
@@ -5001,8 +4995,8 @@ mod tests {
         });
         recorded.clear();
         reclaim_verified_consumed_eras(
-            &[era.clone(), era1],
-            &[manifest.clone(), manifest1],
+            &[era, era1],
+            &[manifest, manifest1],
             0..2,
             &mut owned_state,
             &mut |next| {

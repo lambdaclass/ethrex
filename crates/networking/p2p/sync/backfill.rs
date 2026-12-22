@@ -789,7 +789,7 @@ async fn backfill_step(
                     return (chunk_headers, Vec::new());
                 };
                 let filled = bodies.len().min(receipts.len()).min(chunk_headers.len());
-                let remaining = chunk_headers[filled..].to_vec();
+                let remaining = chunk_headers.get(filled..).unwrap_or_default().to_vec();
                 let items: Vec<BackfilledBlock> = chunk_headers
                     .into_iter()
                     .zip(bodies)

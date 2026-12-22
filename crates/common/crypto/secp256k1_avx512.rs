@@ -267,16 +267,16 @@ fn reduce_below_n(a: U256) -> U256 {
 /// The big-endian bytes `bytes` (32 of them) as a number.
 fn u256_from_be(bytes: &[u8]) -> U256 {
     let mut out = ZERO;
-    for (limb, chunk) in out.iter_mut().rev().zip(bytes.chunks_exact(8)) {
-        *limb = u64::from_be_bytes(<[u8; 8]>::try_from(chunk).unwrap_or_default());
+    for (limb, chunk) in out.iter_mut().rev().zip(bytes.as_chunks::<8>().0) {
+        *limb = u64::from_be_bytes(*chunk);
     }
     out
 }
 
 fn u256_to_be(a: &U256) -> [u8; 32] {
     let mut out = [0u8; 32];
-    for (chunk, limb) in out.chunks_exact_mut(8).zip(a.iter().rev()) {
-        chunk.copy_from_slice(&limb.to_be_bytes());
+    for (chunk, limb) in out.as_chunks_mut::<8>().0.iter_mut().zip(a.iter().rev()) {
+        *chunk = limb.to_be_bytes();
     }
     out
 }
@@ -1888,7 +1888,7 @@ mod tests {
             acc[2][lane] = from_big(&z);
             // Lanes 0..3 add the point, 3..6 its negation, 6..8 another point.
             let (other_x, other_y) = if lane < 6 {
-                (x.clone(), if lane < 3 { y.clone() } else { &p - &y })
+                (x, if lane < 3 { y } else { &p - &y })
             } else {
                 let other = (ProjectivePoint::GENERATOR * Scalar::from(rng.next_u64() | 1))
                     .to_affine()

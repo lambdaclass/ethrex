@@ -642,13 +642,16 @@ pub fn decode_shard_columnar(
     ))
 }
 
+/// `(key, value)` pairs in strictly ascending key order.
+pub type SortedKvEntries = Vec<(Vec<u8>, Vec<u8>)>;
+
 /// Converts a verified [`ShardReverseHistory`] into strictly sorted `(key, value)` pairs matching
 /// `ethrex-archive`'s compact Layout-2 `account_history` (`36 B` key) and `storage_history`
 /// (`68 B` key) layout (ready for direct `SstFileWriter` bulk ingestion without intermediate
 /// memtable writes).
 pub fn emit_sorted_archive_kv_entries(
     history: &ShardReverseHistory,
-) -> Result<(Vec<(Vec<u8>, Vec<u8>)>, Vec<(Vec<u8>, Vec<u8>)>), StoreError> {
+) -> Result<(SortedKvEntries, SortedKvEntries), StoreError> {
     let mut acct_kv = Vec::new();
     for acct in &history.accounts {
         for &(blk, ref pre_val) in &acct.changes {

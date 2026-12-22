@@ -10000,11 +10000,11 @@ impl Store {
                 .enumerate()
                 .map(|(orig_idx, key)| (key.to_le_bytes(), orig_idx))
                 .collect();
-            sorted.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            sorted.sort_unstable_by_key(|(key, _)| *key);
 
+            type IndexedHeaders = Vec<(usize, Option<BlockHeader>)>;
             const PAR_CHUNK_KEYS: usize = 2_048;
-            let decoded_chunks: Result<Vec<Vec<(usize, Option<BlockHeader>)>>, StoreError> = if n
-                >= PAR_CHUNK_KEYS * 2
+            let decoded_chunks: Result<Vec<IndexedHeaders>, StoreError> = if n >= PAR_CHUNK_KEYS * 2
             {
                 sorted
                     .par_chunks(PAR_CHUNK_KEYS)
@@ -12155,7 +12155,7 @@ impl Store {
         }
         let files = InstallFiles::new(&self.backend)?;
         let mut counts = crate::CheckpointCounts::default();
-        let mut kept: Vec<(&'static str, Vec<(Vec<u8>, Vec<u8>)>)> = Vec::new();
+        let mut kept: Vec<crate::archive_checkpoint::TableRows> = Vec::new();
 
         let code_shards = run_checkpoint_shards(|nibble, failed| {
             let codes = open_codes(nibble)?.map(|entry| {
@@ -12487,7 +12487,7 @@ impl Store {
                             });
                         }
                         Some(Ok((acct, slot, _val))) => {
-                            if (*acct).0[0] >> 4 != self.nibble {
+                            if acct.0[0] >> 4 != self.nibble {
                                 let acct = *acct;
                                 self.done = true;
                                 return Some(Err(StoreError::Custom(format!(
@@ -12576,6 +12576,7 @@ impl Store {
             }
         }
 
+        type ShardIterators<A, S, RS> = std::marker::PhantomData<fn() -> (A, S, RS)>;
         struct CheckpointV2ShardedSource<'s, F, H, A, S, RS> {
             ranges: [(u8, u8); 16],
             open_shard: &'s F,
@@ -12584,7 +12585,7 @@ impl Store {
             account_count: AtomicU64,
             storage_count: AtomicU64,
             trailing_error: std::sync::Mutex<Option<StoreError>>,
-            _marker: std::marker::PhantomData<fn() -> (A, S, RS)>,
+            _marker: ShardIterators<A, S, RS>,
         }
 
         impl<'s, F, H, A, S, RS> ShardedFlatStateSource for CheckpointV2ShardedSource<'s, F, H, A, S, RS>
@@ -12865,16 +12866,15 @@ impl Store {
         let target = self.backend.as_ref();
         let source = source.backend.as_ref();
         let shards = first_byte_shards(&NIBBLE_KEY_SHARD_BOUNDARIES);
-        let tasks: Vec<(&'static str, &(Vec<u8>, Option<u8>))> =
-            [ACCOUNT_TRIE_NODES, STORAGE_TRIE_NODES]
-                .into_iter()
-                .flat_map(|table| shards.iter().map(move |shard| (table, shard)))
-                .collect();
+        let tasks: Vec<_> = [ACCOUNT_TRIE_NODES, STORAGE_TRIE_NODES]
+            .into_iter()
+            .flat_map(|table| shards.iter().map(move |shard| (table, shard)))
+            .collect();
         let copied = run_import_tasks(tasks.len(), |task| {
             let Some((table, (start, end))) = tasks.get(task) else {
                 return Ok(0);
             };
-            copy_missing_trie_nodes(target, source, *table, start, *end)
+            copy_missing_trie_nodes(target, source, table, start, *end)
         })?;
         Ok(copied.into_iter().sum())
     }

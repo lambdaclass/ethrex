@@ -1297,16 +1297,13 @@ pub fn extract_tar_stream_safe<R: Read>(
     let mut copy_buf = vec![0u8; 256 * 1024];
 
     loop {
-        match read_exact_or_eof(&mut reader, &mut header)? {
-            false => {
-                if zero_blocks == 0 {
-                    return Err(StoreError::Custom(
-                        "truncated tar stream (missing EOF zero blocks)".into(),
-                    ));
-                }
-                break;
+        if !read_exact_or_eof(&mut reader, &mut header)? {
+            if zero_blocks == 0 {
+                return Err(StoreError::Custom(
+                    "truncated tar stream (missing EOF zero blocks)".into(),
+                ));
             }
-            true => {}
+            break;
         }
         if header.iter().all(|&b| b == 0) {
             zero_blocks += 1;

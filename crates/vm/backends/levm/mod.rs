@@ -2724,14 +2724,13 @@ impl WarmedTx {
         if self.env_reads.used_gaslimit && header.gas_limit != env.gas_limit {
             return false;
         }
-        if self.env_reads.used_prevrandao {
-            if env.fork < Fork::Paris {
-                if header.difficulty != env.difficulty {
-                    return false;
-                }
-            } else if header.prev_randao != env.prev_randao {
-                return false;
-            }
+        let prevrandao_changed = if env.fork < Fork::Paris {
+            header.difficulty != env.difficulty
+        } else {
+            header.prev_randao != env.prev_randao
+        };
+        if self.env_reads.used_prevrandao && prevrandao_changed {
+            return false;
         }
         if header.coinbase != env.coinbase
             && (self.env_reads.used_coinbase
