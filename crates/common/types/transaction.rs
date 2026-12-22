@@ -366,7 +366,7 @@ use ethrex_rlp::{
 use super::unsync_cell::OnceCell;
 use crate::types::{
     AccessList, AuthorizationList, BlobsBundle,
-    constants::VERSIONED_HASH_VERSION_KZG,
+    constants::{CELLS_PER_EXT_BLOB, VERSIONED_HASH_VERSION_KZG},
     frame_ssz::{self, FrameHashError, SIGNING_PREIMAGE_LENGTH, SSZ_BYTES_PER_CHUNK, SszRoot},
 };
 #[cfg(not(all(feature = "zisk", target_os = "zkvm", target_vendor = "zisk")))]
@@ -478,6 +478,31 @@ impl P2PTransaction {
             }
             _ => None,
         }
+    }
+
+    /// Whether a network-wrapped blob-carrying transaction came without its whole sidecar: a
+    /// blob, its commitment and its proofs for each of its versioned hashes, of which there is
+    /// at least one. An EIP-4844 transaction may leave its blobs out, all of them, where
+    /// `elides_blobs` is set, as in eth/72 (EIP-8070); an EIP-8141 frame transaction never
+    /// does. Only lengths are compared: whether the commitments are those the versioned hashes
+    /// name takes hashing them (see `BlobsBundle::validate_cheap_for_hashes`).
+    pub fn lacks_sidecar(&self, elides_blobs: bool) -> bool {
+        let Some((blob_versioned_hashes, bundle)) = self.blob_parts() else {
+            return false;
+        };
+        let blob_count = blob_versioned_hashes.len();
+        let proofs_per_blob = if bundle.version == 0 {
+            1
+        } else {
+            CELLS_PER_EXT_BLOB
+        };
+        let blobs_elided = elides_blobs
+            && bundle.blobs.is_empty()
+            && matches!(self, Self::EIP4844TransactionWithBlobs(_));
+        blob_count == 0
+            || bundle.commitments.len() != blob_count
+            || bundle.proofs.len() != blob_count.saturating_mul(proofs_per_blob)
+            || (!blobs_elided && bundle.blobs.len() != blob_count)
     }
 }
 
@@ -8589,6 +8614,79 @@ mod tests {
             P2PTransaction::decode(&blobless.encode_to_vec()).unwrap(),
             blobless
         );
+    }
+
+    /// A blob-carrying transaction lacks its sidecar unless it holds a blob, a commitment and
+    /// the proofs of its wrapper version for each versioned hash. Where blobs are elided, an
+    /// EIP-4844 transaction may leave all of them out, and a frame transaction none.
+    #[test]
+    fn a_blob_carrying_transaction_lacks_a_sidecar_that_is_not_whole() {
+        let bundle = |blobs: usize, commitments: usize, proofs: usize, version: u8| BlobsBundle {
+            blobs: vec![[0; crate::types::BYTES_PER_BLOB]; blobs],
+            commitments: vec![[0; 48]; commitments],
+            proofs: vec![[0; 48]; proofs],
+            version,
+        };
+        const CELLS: usize = CELLS_PER_EXT_BLOB;
+        // The versioned hashes, the sidecar, and whether it is missing something, first with
+        // its blobs required and then where they are elided.
+        for (hashes, sidecar, missing) in [
+            (2, bundle(2, 2, 2, 0), [false, false]),
+            (2, bundle(2, 2, 2 * CELLS, 1), [false, false]),
+            (2, bundle(0, 2, 2, 0), [true, false]),
+            (2, bundle(0, 2, 2 * CELLS, 1), [true, false]),
+            (2, bundle(0, 0, 0, 0), [true, true]),
+            (2, bundle(1, 2, 2 * CELLS, 1), [true, true]),
+            (2, bundle(3, 2, 2 * CELLS, 1), [true, true]),
+            (2, bundle(2, 1, 2 * CELLS, 1), [true, true]),
+            (2, bundle(2, 3, 2 * CELLS, 1), [true, true]),
+            (2, bundle(2, 2, 2 * CELLS, 0), [true, true]),
+            (2, bundle(2, 2, 2, 1), [true, true]),
+            (1, bundle(2, 2, 2, 0), [true, true]),
+            (0, bundle(0, 0, 0, 0), [true, true]),
+        ] {
+            let blob_versioned_hashes = vec![H256::repeat_byte(0x01); hashes];
+            let blob_tx = P2PTransaction::EIP4844TransactionWithBlobs(WrappedEIP4844Transaction {
+                tx: EIP4844Transaction {
+                    blob_versioned_hashes: blob_versioned_hashes.clone(),
+                    ..Default::default()
+                },
+                wrapper_version: None,
+                blobs_bundle: sidecar.clone(),
+            });
+            let frame_tx = P2PTransaction::FrameTransactionWithBlobs(WrappedFrameTransaction {
+                tx: FrameTransaction {
+                    blob_versioned_hashes,
+                    ..make_test_frame_tx_with_proof()
+                },
+                wrapper_version: None,
+                blobs_bundle: sidecar.clone(),
+            });
+            let what = format!(
+                "{hashes} hashes, {} blobs, {} commitments, {} proofs of version {}",
+                sidecar.blobs.len(),
+                sidecar.commitments.len(),
+                sidecar.proofs.len(),
+                sidecar.version
+            );
+            assert_eq!(
+                [false, true].map(|elides_blobs| blob_tx.lacks_sidecar(elides_blobs)),
+                missing,
+                "{what}"
+            );
+            assert_eq!(
+                [false, true].map(|elides_blobs| frame_tx.lacks_sidecar(elides_blobs)),
+                [missing[0]; 2],
+                "{what}"
+            );
+        }
+        // Without blobs there is nothing to lack.
+        for blobless in [
+            P2PTransaction::FrameTransaction(make_test_frame_tx_with_proof()),
+            P2PTransaction::EIP1559Transaction(EIP1559Transaction::default()),
+        ] {
+            assert!(!blobless.lacks_sidecar(false) && !blobless.lacks_sidecar(true));
+        }
     }
 
     #[test]

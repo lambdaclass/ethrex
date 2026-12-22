@@ -2183,6 +2183,24 @@ async fn disconnect_unhashable_frame_tx(
     PeerConnectionError::DisconnectSent(DisconnectReason::SubprotocolError)
 }
 
+/// Disconnects a peer that sent a blob-carrying transaction without its whole sidecar (see
+/// [`P2PTransaction::lacks_sidecar`]), and returns the error its message ends with. The hashes
+/// of the request it answers, `None` for one nobody asked for, are left to other announcers.
+async fn disconnect_missing_sidecar(
+    state: &mut Established,
+    requested_hashes: Option<&[H256]>,
+) -> PeerConnectionError {
+    debug!(
+        peer=%state.node,
+        "Disconnecting peer: missing blobs",
+    );
+    if let Some(requested_hashes) = requested_hashes {
+        retry_on_alternates(&state.blockchain, &state.peer_table, requested_hashes).await;
+    }
+    send_disconnect_message(state, Some(DisconnectReason::SubprotocolError)).await;
+    PeerConnectionError::DisconnectSent(DisconnectReason::SubprotocolError)
+}
+
 /// Drops an answer to one of our requests that the admission queue has no room for, or that
 /// arrives as admission shuts down. It was not hashed (see `reserve_answer`), so which of
 /// `requested_hashes` it delivers is unknown: every one is requested from its next alternate
@@ -2950,28 +2968,18 @@ async fn handle_incoming_message(
                     .mempool
                     .clear_in_flight_txs(requested_hashes)?;
             }
-            // A blob transaction without its sidecar disconnects the peer whatever this node's
-            // state is, as telling it takes no hashing. One whose commitments do not match its
-            // versioned hashes disconnects it too, but telling it hashes them, so that is left
-            // to `validate_requested`, once the answer has admission room, and to admission for
-            // an answer nobody asked for.
-            let lacks_sidecar = msg.pooled_transactions.iter().any(|tx| {
-                matches!(tx, P2PTransaction::EIP4844TransactionWithBlobs(itx)
-                    if itx.blobs_bundle.is_empty())
-            });
-            if lacks_sidecar {
-                debug!(
-                    peer=%state.node,
-                    "Disconnecting peer: missing blobs",
-                );
-                if let Some((_announced, requested_hashes, _)) = &removed_request {
-                    retry_on_alternates(&state.blockchain, &state.peer_table, requested_hashes)
-                        .await;
-                }
-                send_disconnect_message(state, Some(DisconnectReason::SubprotocolError)).await;
-                return Err(PeerConnectionError::DisconnectSent(
-                    DisconnectReason::SubprotocolError,
-                ));
+            // A blob-carrying transaction without its whole sidecar disconnects the peer
+            // whatever this node's state is, as telling it takes no hashing. One whose
+            // commitments do not match its versioned hashes disconnects it too, but telling it
+            // hashes them, so that is left to `validate_requested` and, for an answer nobody
+            // asked for, to admission, each once the answer has admission room.
+            if msg
+                .pooled_transactions
+                .iter()
+                .any(|tx| tx.lacks_sidecar(false))
+            {
+                let requested = removed_request.as_ref().map(|(_, hashes, _)| &hashes[..]);
+                return Err(disconnect_missing_sidecar(state, requested).await);
             }
             if let Some(fork) = fork {
                 let mut delivered = None;
@@ -3100,7 +3108,6 @@ async fn handle_incoming_message(
             }
         }
         // eth/72 (EIP-8070): PooledTransactions72 handler.
-        // Blob txs arrive with elided blobs — do NOT trigger the missing-blob disconnect.
         Message::PooledTransactions72(msg) if peer_supports_eth => {
             // Before the request this answers is removed: teardown clears and retries it.
             if let Err(error) = msg
@@ -3125,6 +3132,18 @@ async fn handle_incoming_message(
                     .blockchain
                     .mempool
                     .clear_in_flight_txs(requested_hashes)?;
+            }
+            // As for `PooledTransactions`, but an EIP-4844 transaction arrives with its blobs
+            // elided, which is not missing them.
+            if msg
+                .pooled_transactions
+                .iter()
+                .any(|tx| tx.lacks_sidecar(true))
+            {
+                let requested = removed_request
+                    .as_ref()
+                    .map(|(_, hashes, _, _)| &hashes[..]);
+                return Err(disconnect_missing_sidecar(state, requested).await);
             }
             if let Some(fork) = fork {
                 let mut delivered = None;
@@ -5846,11 +5865,13 @@ mod tx_announcement_tests {
         let (mut state, mut outbound) = session(72);
         // Seven filler hashes and one blob tx announced at a full-blob size; nothing checks
         // that size against an elided delivery, so it must not count towards the answer.
-        let blob_tx = P2PTransaction::EIP4844TransactionWithBlobs(WrappedEIP4844Transaction {
-            tx: EIP4844Transaction::default(),
-            wrapper_version: None,
-            blobs_bundle: BlobsBundle::default(),
-        });
+        let blob_tx = blob_carrying(
+            false,
+            BlobsBundle {
+                blobs: vec![],
+                ..sidecar(COMMITMENT)
+            },
+        );
         let fillers = txs(0, 7);
         let mut types: Vec<u8> = fillers.iter().map(|tx| tx.tx_type() as u8).collect();
         let mut sizes: Vec<usize> = fillers.iter().map(|tx| tx.encode_canonical_len()).collect();
@@ -6862,6 +6883,114 @@ mod tx_announcement_tests {
                 assert_eq!(limiter.pending_batches(), usize::from(!requested), "{what}");
                 drop(handling);
                 assert_eq!(limiter.pending_batches(), 0, "{what}");
+            }
+        }
+    }
+
+    /// A blob-carrying transaction, an EIP-4844 or a frame one, without its whole sidecar
+    /// disconnects its peer whatever the node's state, as telling it takes no hashing: with
+    /// admission room, with the queue full and on a syncing node, whether it answers a request,
+    /// which goes to another announcer, or none. The blobs eth/72 leaves out of an EIP-4844
+    /// transaction are not missing.
+    #[tokio::test]
+    async fn a_transaction_without_its_sidecar_disconnects_its_peer_whatever_the_node_does() {
+        let whole = sidecar(COMMITMENT);
+        let defects = [
+            ("nothing", BlobsBundle::default()),
+            (
+                "no blobs",
+                BlobsBundle {
+                    blobs: vec![],
+                    ..whole.clone()
+                },
+            ),
+            (
+                "a blob too many",
+                BlobsBundle {
+                    blobs: vec![[0x11; BYTES_PER_BLOB]; 2],
+                    ..whole.clone()
+                },
+            ),
+            (
+                "no commitments",
+                BlobsBundle {
+                    commitments: vec![],
+                    ..whole.clone()
+                },
+            ),
+            (
+                "a proof too few",
+                BlobsBundle {
+                    proofs: vec![[0x33; 48]; CELLS_PER_EXT_BLOB - 1],
+                    ..whole
+                },
+            ),
+        ];
+        for eth_version in [68, 72] {
+            for is_frame in [false, true] {
+                for (defect, blobs_bundle) in &defects {
+                    let delivered = blob_carrying(is_frame, blobs_bundle.clone());
+                    let hash = delivered.try_payload_hash().unwrap();
+                    let elided = eth_version >= 72 && !is_frame && *defect == "no blobs";
+                    for node_state in [NodeState::Room, NodeState::Full, NodeState::Syncing] {
+                        for requested in [false, true] {
+                            let what = format!(
+                                "eth/{eth_version}, frame {is_frame}, {defect}, {node_state:?}, \
+                                 requested {requested}"
+                            );
+                            let (mut state, mut outbound) = hegota_session(eth_version).await;
+                            let fallback = H256::from_low_u64_be(0xfa7c);
+                            let mut id = 7;
+                            if requested {
+                                handle_incoming_message(
+                                    &mut state,
+                                    announcement(eth_version, std::slice::from_ref(&delivered)),
+                                )
+                                .await
+                                .unwrap();
+                                state
+                                    .blockchain
+                                    .mempool
+                                    .reserve_unknown_hashes(
+                                        &[hash],
+                                        &[delivered.tx_type() as u8],
+                                        &[delivered.encode_canonical_len()],
+                                        fallback,
+                                    )
+                                    .unwrap();
+                                id = flush_requests(&mut state, &mut outbound).await[0].0;
+                            }
+                            let held = put_in(&mut state, node_state);
+
+                            let (result, disconnected) = handle(
+                                &mut state,
+                                &mut outbound,
+                                answer(eth_version, id, vec![delivered.clone()]),
+                            )
+                            .await;
+                            assert_eq!(disconnected, !elided, "{what}: {result:?}");
+                            assert!(disconnected || result.is_ok(), "{what}: {result:?}");
+                            assert!(state.requested_pooled_txs.is_empty(), "{what}");
+                            assert!(state.requested_pooled_txs_72.is_empty(), "{what}");
+                            if disconnected {
+                                assert_eq!(
+                                    state
+                                        .blockchain
+                                        .mempool
+                                        .announced_hashes_tracked_for(fallback)
+                                        .unwrap(),
+                                    0,
+                                    "{what}"
+                                );
+                            }
+                            assert_eq!(
+                                state.tx_admission_limiter.pending_batches(),
+                                usize::from(held.is_some()),
+                                "{what}"
+                            );
+                        }
+                    }
+                }
             }
         }
     }
