@@ -704,27 +704,88 @@ class ValidationReport:
     timings_sec: dict[str, float] = field(default_factory=dict)
 
 
+def resolve_expected_history_segments(
+    manifest: dict[str, Any],
+    durable_block: int,
+    history_profile: str,
+) -> list[dict[str, Any]]:
+    """Mirror Rust `resolve_history_plan`: filter `chain_history_segments` to the
+    contiguous tail covering the requested `history_profile`."""
+    segs = sorted(
+        manifest.get("chain_history_segments", []),
+        key=lambda s: (int(s["from_block"]), int(s["to_block"])),
+    )
+    prof = history_profile.strip().lower()
+    if not segs or prof in ("", "none", "off"):
+        return []
+    if prof == "all":
+        floor = 0
+    elif prof in ("cl-window", "cl_window", "default"):
+        floor = max(0, durable_block - (33024 * 32 + 7200))
+    elif prof.endswith("epochs") and prof[:-6].isdigit():
+        floor = max(0, durable_block - (int(prof[:-6]) * 32 + 7200))
+    elif prof.startswith("from-fork:"):
+        fork_name = prof.split(":", 1)[1].strip()
+        forks = {k.lower(): int(v) for k, v in manifest.get("forks", {}).items()}
+        if fork_name not in forks:
+            raise RuntimeError(f"unknown history fork {fork_name!r} in manifest")
+        floor = forks[fork_name]
+    else:
+        floor = 0
+    return [s for s in segs if int(s["to_block"]) >= floor and int(s["from_block"]) <= durable_block]
+
+
 def verify_chain_history_heights(
     rpc_url: str,
     heights: list[int],
     timeout: int,
+    expected_oldest: Optional[int] = None,
 ) -> tuple[int, list[str]]:
     """Independently verify block bodies, receipts MPT roots, logs blooms, tx lookups,
-    eth_getLogs parity, and debug_traceBlockByNumber across `heights`."""
+    eth_getLogs parity, debug_traceBlockByNumber, eth_capabilities, and EIP-4444
+    boundary refusal (`4444`) below `expected_oldest`."""
     checks = 0
     failures: list[str] = []
     traced_one = False
 
-    # Verify eth_capabilities reports active history.
+    # Verify eth_capabilities reports active history matching expected_oldest.
     try:
         caps = rpc_call(rpc_url, "eth_capabilities", [], timeout=timeout)
         for field_name in ("blocks", "receipts", "logs", "tx"):
             entry = caps.get(field_name, {})
             if entry.get("disabled") is True:
                 failures.append(f"eth_capabilities.{field_name} is disabled when history was requested")
+            elif expected_oldest is not None:
+                got_oldest = hex_to_int(entry.get("oldestBlock", "0x0"))
+                if got_oldest != expected_oldest:
+                    failures.append(
+                        f"eth_capabilities.{field_name}.oldestBlock={got_oldest} != expected {expected_oldest}"
+                    )
         checks += 1
     except Exception as exc:
         failures.append(f"eth_capabilities check failed: {exc}")
+
+    # Verify EIP-4444 fail-closed refusal (`4444`) strictly below `expected_oldest` (when > 1).
+    if expected_oldest is not None and expected_oldest > 1:
+        pruned_blk = expected_oldest - 1
+        phex = hex(pruned_blk)
+        for method, params in (
+            ("eth_getBlockByNumber", [phex, True]),
+            ("eth_getBlockReceipts", [phex]),
+            ("eth_getLogs", [{"fromBlock": phex, "toBlock": phex}]),
+        ):
+            try:
+                rpc_call(rpc_url, method, params, timeout=timeout)
+                failures.append(
+                    f"EIP-4444 boundary violation: {method}({pruned_blk}) succeeded below oldestBlock={expected_oldest}"
+                )
+            except RuntimeError as exc:
+                if "'code': 4444" not in str(exc) and '"code": 4444' not in str(exc):
+                    failures.append(
+                        f"EIP-4444 boundary error mismatch for {method}({pruned_blk}): {exc}"
+                    )
+                else:
+                    checks += 1
 
     for blk in heights:
         bhex = hex(blk)
@@ -1095,21 +1156,28 @@ def run_live_validation_gate(
         rep.temporal_isolation_passed = True
     rep.timings_sec["temporal_isolation"] = round(time.monotonic() - t3, 3)
 
-    # 5. Chain History cryptographic validation (when v2 history was requested/mounted)
-    history_segs = manifest.get("chain_history_segments", [])
-    if history_segs and history_profile.lower() not in ("none", "off", ""):
-        # Collect boundary heights across every mounted history segment + durable cut + live tip.
+    # 5. Chain History cryptographic validation (when history was requested/mounted)
+    selected_history_segs = resolve_expected_history_segments(manifest, durable_block, history_profile)
+    if selected_history_segs:
+        expected_oldest = int(selected_history_segs[0]["from_block"])
+        # Collect boundary heights across mounted history segments (first 2, mid, last 2) + durable cut + live tip.
+        sample_segs = selected_history_segs[:2] + [selected_history_segs[len(selected_history_segs) // 2]] + selected_history_segs[-2:]
         hist_heights_set: set[int] = {durable_block, live_tip}
-        for hseg in history_segs[:2] + history_segs[-2:]:
+        for hseg in sample_segs:
             fb = int(hseg["from_block"])
             tb = int(hseg["to_block"])
-            if fb >= from_block:
+            if fb >= expected_oldest:
                 hist_heights_set.add(fb)
             if tb <= live_tip:
                 hist_heights_set.add(tb)
-        hist_heights = sorted(b for b in hist_heights_set if from_block <= b <= live_tip)
+        hist_heights = sorted(b for b in hist_heights_set if expected_oldest <= b <= live_tip)
         t4 = time.monotonic()
-        hc, hfail = verify_chain_history_heights(rpc_url, hist_heights, timeout=rpc_timeout)
+        hc, hfail = verify_chain_history_heights(
+            rpc_url,
+            hist_heights,
+            timeout=rpc_timeout,
+            expected_oldest=expected_oldest,
+        )
         rep.history_checks += hc
         rep.failures.extend(hfail)
         rep.timings_sec["chain_history"] = round(time.monotonic() - t4, 3)
