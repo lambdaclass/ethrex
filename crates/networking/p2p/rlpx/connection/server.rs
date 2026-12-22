@@ -32,7 +32,8 @@ use crate::{
             },
             status::{StatusMessage68, StatusMessage69, StatusMessage70, StatusMessage71},
             transactions::{
-                GetPooledTransactions, MAX_POOLED_RESPONSE_BYTES, NewPooledTransactionHashes,
+                CheckedAnswer, GetPooledTransactions, MAX_POOLED_RESPONSE_BYTES,
+                NewPooledTransactionHashes, reserve_answer,
             },
             update::BlockRangeUpdate,
         },
@@ -2182,6 +2183,30 @@ async fn disconnect_unhashable_frame_tx(
     PeerConnectionError::DisconnectSent(DisconnectReason::SubprotocolError)
 }
 
+/// Drops an answer to one of our requests that the admission queue has no room for, or that
+/// arrives as admission shuts down. It was not hashed (see `reserve_answer`), so which of
+/// `requested_hashes` it delivers is unknown: every one is requested from its next alternate
+/// announcer, and the peer is neither credited with the answer nor faulted for what it left
+/// out. The request is over, its hashes no longer in flight, as after any other answer.
+async fn drop_answer_without_room(
+    state: &Established,
+    requested_hashes: &[H256],
+    error: TxAdmissionError,
+) -> Result<(), PeerConnectionError> {
+    debug!(
+        peer=%state.node,
+        requested=requested_hashes.len(),
+        reason=?error,
+        "Dropping a pooled transactions answer: no admission room",
+    );
+    retry_on_alternates(&state.blockchain, &state.peer_table, requested_hashes).await;
+    match error {
+        TxAdmissionError::Overloaded => Ok(()),
+        TxAdmissionError::Cancelled => Err(PeerConnectionError::Disconnected),
+        TxAdmissionError::TaskPanic(msg) => Err(PeerConnectionError::InternalError(msg)),
+    }
+}
+
 /// The payload hashes of `received`, transactions a peer sent unsolicited, that the pool did
 /// not admit: the broadcaster forgets them for that peer. A pooled EIP-8141 frame transaction
 /// admits only its own payload hash, never that of another variant sharing its transaction
@@ -2892,6 +2917,13 @@ async fn handle_incoming_message(
             {
                 return Err(disconnect_unhashable_frame_tx(state, error).await);
             }
+            // The fork to check the answer at, for a synced node. Read before the request is
+            // removed too: if it cannot be read, teardown still clears and retries the request.
+            let fork = state
+                .blockchain
+                .is_synced()
+                .then(|| state.blockchain.current_fork())
+                .transpose()?;
             if !msg.pooled_transactions.is_empty() {
                 state.received_txs_from_peer = true;
             }
@@ -2927,12 +2959,23 @@ async fn handle_incoming_message(
                     ));
                 }
             }
-            if state.blockchain.is_synced() {
+            if let Some(fork) = fork {
                 let mut delivered = None;
+                let mut checked = None;
                 if let Some((announced, requested_hashes, _)) = &removed_request {
-                    let fork = state.blockchain.current_fork()?;
-                    let sizes = match msg.validate_requested(announced, fork) {
-                        Ok(sizes) => sizes,
+                    // Room for the whole answer comes before hashing any of it, which checking
+                    // it against the request does.
+                    let reservation =
+                        match reserve_answer(&state.tx_admission_limiter, &msg.pooled_transactions)
+                        {
+                            Ok(reservation) => reservation,
+                            Err(error) => {
+                                return drop_answer_without_room(state, requested_hashes, error)
+                                    .await;
+                            }
+                        };
+                    let answered = match msg.validate_requested(announced, fork) {
+                        Ok(answered) => answered,
                         Err(error) => {
                             debug!(
                                 peer=%state.node,
@@ -2955,7 +2998,12 @@ async fn handle_incoming_message(
                             ));
                         }
                     };
+                    let sizes: HashMap<H256, usize> = answered.iter().copied().collect();
                     account_tx_answer(state, &announced.transaction_hashes, &sizes).await?;
+                    checked = Some(CheckedAnswer {
+                        payload_hashes: answered.into_iter().map(|(hash, _)| hash).collect(),
+                        reservation,
+                    });
                     delivered = Some(sizes);
                 }
                 #[cfg(feature = "l2")]
@@ -2968,7 +3016,7 @@ async fn handle_incoming_message(
                         &state.node,
                         &state.blockchain,
                         is_l2_mode,
-                        removed_request.is_some(),
+                        checked,
                         &state.tx_admission_limiter,
                         &state.connection_closed,
                     )
@@ -3048,6 +3096,12 @@ async fn handle_incoming_message(
             {
                 return Err(disconnect_unhashable_frame_tx(state, error).await);
             }
+            // As for `PooledTransactions`.
+            let fork = state
+                .blockchain
+                .is_synced()
+                .then(|| state.blockchain.current_fork())
+                .transpose()?;
             if !msg.pooled_transactions.is_empty() {
                 state.received_txs_from_peer = true;
             }
@@ -3058,12 +3112,23 @@ async fn handle_incoming_message(
                     .mempool
                     .clear_in_flight_txs(requested_hashes)?;
             }
-            if state.blockchain.is_synced() {
+            if let Some(fork) = fork {
                 let mut delivered = None;
+                let mut checked = None;
                 if let Some((announced, requested_hashes, _, _)) = &removed_request {
-                    let fork = state.blockchain.current_fork()?;
-                    let sizes = match msg.validate_requested(announced, fork) {
-                        Ok(sizes) => sizes,
+                    // Room for the whole answer comes before hashing any of it, which checking
+                    // it against the request does.
+                    let reservation =
+                        match reserve_answer(&state.tx_admission_limiter, &msg.pooled_transactions)
+                        {
+                            Ok(reservation) => reservation,
+                            Err(error) => {
+                                return drop_answer_without_room(state, requested_hashes, error)
+                                    .await;
+                            }
+                        };
+                    let answered = match msg.validate_requested(announced, fork) {
+                        Ok(answered) => answered,
                         Err(error) => {
                             warn!(
                                 peer=%state.node,
@@ -3086,7 +3151,12 @@ async fn handle_incoming_message(
                             ));
                         }
                     };
+                    let sizes: HashMap<H256, usize> = answered.iter().copied().collect();
                     account_tx_answer(state, &announced.transaction_hashes, &sizes).await?;
+                    checked = Some(CheckedAnswer {
+                        payload_hashes: answered.into_iter().map(|(hash, _)| hash).collect(),
+                        reservation,
+                    });
                     delivered = Some(sizes);
                 }
                 #[cfg(feature = "l2")]
@@ -3098,7 +3168,7 @@ async fn handle_incoming_message(
                         &state.node,
                         &state.blockchain,
                         is_l2_mode,
-                        removed_request.is_some(),
+                        checked,
                         &state.tx_admission_limiter,
                         &state.connection_closed,
                     )
@@ -6313,8 +6383,8 @@ mod tx_announcement_tests {
             .expect("overloaded gossip batch drops cleanly");
             assert_eq!(state.tx_admission_limiter.pending_batches(), 1);
 
-            // Requested PooledTransactions{,72} under saturation returns regular txs as
-            // overloaded -> alternates are retried rather than forgotten.
+            // Requested PooledTransactions{,72} under saturation is dropped, and alternates
+            // are retried rather than forgotten.
             let announced = txs(10, 2);
             let hashes: Vec<H256> = announced
                 .iter()
@@ -6345,6 +6415,124 @@ mod tx_announcement_tests {
                         .is_none(),
                     "eth/{eth_version}: overloaded regular tx must trigger alternate retry"
                 );
+            }
+        }
+    }
+
+    /// An answer is given admission room before any of it is hashed. Without room it is
+    /// dropped as delivered: one holding a transaction nobody asked for, which hashing
+    /// finds and disconnects the peer for when there is room, keeps its peer. No strike is
+    /// added or taken off, and every hash it was asked for is free again and requested from
+    /// its other announcer, whichever of them it delivered. Admission shutting down ends the
+    /// connection, with the same accounting.
+    #[tokio::test]
+    async fn an_answer_without_admission_room_is_dropped_unhashed_and_its_request_retried() {
+        use crate::rlpx::tx_admission::TxAdmissionConfig;
+
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Admission {
+            Room,
+            Full,
+            Closed,
+        }
+
+        for eth_version in [68, 72] {
+            for admission in [Admission::Room, Admission::Full, Admission::Closed] {
+                for unrequested in [false, true] {
+                    let what = format!("eth/{eth_version}, {admission:?}, {unrequested}");
+                    let (mut state, mut outbound) = session(eth_version);
+                    let announced = txs(0, 2);
+                    let hashes: Vec<H256> = announced
+                        .iter()
+                        .map(|tx| tx.try_payload_hash().unwrap())
+                        .collect();
+                    handle_incoming_message(&mut state, announcement(eth_version, &announced))
+                        .await
+                        .unwrap();
+                    let fallback = H256::from_low_u64_be(0xfa78);
+                    let blockchain = Arc::clone(&state.blockchain);
+                    let mempool = &blockchain.mempool;
+                    let announce = |peer: H256| {
+                        mempool
+                            .reserve_unknown_hashes(&hashes, &[2, 2], &[100, 100], peer)
+                            .unwrap()
+                    };
+                    assert!(announce(fallback).is_empty(), "{what}: in flight");
+                    let (id, _) = flush_requests(&mut state, &mut outbound).await[0];
+
+                    state.tx_admission_limiter = TxAdmissionLimiter::new(TxAdmissionConfig {
+                        max_pending_batches: 1,
+                        ..TxAdmissionConfig::for_cpus(6)
+                    });
+                    let held = (admission == Admission::Full).then(|| {
+                        state
+                            .tx_admission_limiter
+                            .try_reserve_pooled(128)
+                            .expect("the only slot")
+                    });
+                    if admission == Admission::Closed {
+                        state.tx_admission_limiter.close();
+                    }
+                    state.short_tx_answer_strikes = 2;
+
+                    let mut delivered = announced;
+                    if unrequested {
+                        delivered[1] = txs(7, 1).remove(0);
+                    }
+                    let result =
+                        handle_incoming_message(&mut state, answer(eth_version, id, delivered))
+                            .await;
+                    let mut disconnected = false;
+                    while let Ok(item) = outbound.try_recv() {
+                        disconnected |= matches!(item.message, Message::Disconnect(_));
+                    }
+
+                    match admission {
+                        Admission::Room if unrequested => assert!(
+                            matches!(
+                                result,
+                                Err(PeerConnectionError::DisconnectSent(
+                                    DisconnectReason::SubprotocolError
+                                ))
+                            ),
+                            "{what}: {result:?}"
+                        ),
+                        Admission::Room | Admission::Full => {
+                            assert!(result.is_ok(), "{what}: {result:?}")
+                        }
+                        Admission::Closed => assert!(
+                            matches!(result, Err(PeerConnectionError::Disconnected)),
+                            "{what}: {result:?}"
+                        ),
+                    }
+                    let answered = admission == Admission::Room && !unrequested;
+                    assert_eq!(
+                        disconnected,
+                        admission == Admission::Room && unrequested,
+                        "{what}"
+                    );
+                    assert_eq!(
+                        state.short_tx_answer_strikes,
+                        if answered { 1 } else { 2 },
+                        "{what}"
+                    );
+                    assert!(state.requested_pooled_txs.is_empty(), "{what}");
+                    assert!(state.requested_pooled_txs_72.is_empty(), "{what}");
+                    // The fallback was turned to, or forgotten once both were delivered. It is
+                    // not connected here, so the hashes are free for the next announcer.
+                    assert_eq!(
+                        mempool.announced_hashes_tracked_for(fallback).unwrap(),
+                        0,
+                        "{what}"
+                    );
+                    assert_eq!(announce(H256::from_low_u64_be(0xfa79)), hashes, "{what}");
+                    // Whatever room the answer was given is released.
+                    assert_eq!(
+                        state.tx_admission_limiter.pending_batches(),
+                        usize::from(held.is_some()),
+                        "{what}"
+                    );
+                }
             }
         }
     }

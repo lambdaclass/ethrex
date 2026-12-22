@@ -1,11 +1,12 @@
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::rlpx::{
     eth::transactions::{
-        BlobRejection, BroadcastTxView, MAX_POOLED_TRANSACTIONS_BYTES, POOLED_TX_SIZE_TOLERANCE,
-        PooledHandleOutcome, blob_rejection, check_tree_hashes, decode_announced_txs,
-        filter_announced, handle_pooled_transactions_bounded, invalid_frame_tx,
+        BlobRejection, BroadcastTxView, CheckedAnswer, MAX_POOLED_TRANSACTIONS_BYTES,
+        POOLED_TX_SIZE_TOLERANCE, PooledHandleOutcome, blob_rejection, check_tree_hashes,
+        decode_announced_txs, filter_announced, handle_pooled_transactions_bounded,
+        invalid_frame_tx,
     },
     message::RLPxMessage,
     tx_admission::TxAdmissionLimiter,
@@ -383,23 +384,27 @@ impl PooledTransactions72 {
     /// Size check is skipped for blob txs since announced size reflects full blobs
     /// while eth/72 uses elided encoding.
     /// Validates that the received TXs match the request, returning each one's payload hash
-    /// with its size as delivered (blob transactions without their blobs). A delivered
-    /// transaction answers a request only if its payload hash (see
+    /// with its size as delivered (blob transactions without their blobs), in wire order. A
+    /// delivered transaction answers a request only if its payload hash (see
     /// [`P2PTransaction::try_payload_hash`]) is the requested hash, and a frame transaction
     /// without tree hashes, which has no payload hash, proves the peer invalid.
+    ///
+    /// It hashes every transaction it reaches, so the answer's room is reserved first (see
+    /// `reserve_answer`), and admission takes the hashes from here (see [`CheckedAnswer`]).
     #[allow(clippy::as_conversions, clippy::indexing_slicing)]
     pub fn validate_requested(
         &self,
         requested: &NewPooledTransactionHashes72,
         _fork: Fork,
-    ) -> Result<HashMap<H256, usize>, MempoolError> {
+    ) -> Result<Vec<(H256, usize)>, MempoolError> {
         // A well-formed response contains each requested tx at most once; reject duplicates
         // before any per-tx work so a peer echoing one tx N times can't balloon the response
         // (mirrors the eth/71 path in `PooledTransactions::validate_requested`).
-        let mut delivered = HashMap::with_capacity(self.pooled_transactions.len());
+        let mut seen = HashSet::with_capacity(self.pooled_transactions.len());
+        let mut delivered = Vec::with_capacity(self.pooled_transactions.len());
         for tx in &self.pooled_transactions {
             let payload_hash = tx.try_payload_hash().map_err(invalid_frame_tx)?;
-            if delivered.contains_key(&payload_hash) {
+            if !seen.insert(payload_hash) {
                 return Err(MempoolError::DuplicatePooledTx);
             }
             let Some(pos) = requested
@@ -426,7 +431,7 @@ impl PooledTransactions72 {
                     return Err(MempoolError::InvalidPooledTxSize);
                 }
             }
-            delivered.insert(payload_hash, tx_size);
+            delivered.push((payload_hash, tx_size));
         }
         Ok(delivered)
     }
@@ -494,13 +499,14 @@ impl PooledTransactions72 {
     }
 
     /// Bounded counterpart of [`Self::handle`] routing consecutive regular-transaction runs
-    /// through the shared node-wide [`TxAdmissionLimiter`] in exact wire order.
+    /// through the shared node-wide [`TxAdmissionLimiter`] in exact wire order. `requested` is
+    /// what checking the response against its request gave, `None` for an unsolicited one.
     pub async fn handle_bounded(
         self,
         node: &Node,
         blockchain: &Arc<Blockchain>,
         is_l2_mode: bool,
-        is_requested: bool,
+        requested: Option<CheckedAnswer>,
         limiter: &TxAdmissionLimiter,
         cancel: &CancellationToken,
     ) -> Result<PooledHandleOutcome, MempoolError> {
@@ -509,7 +515,7 @@ impl PooledTransactions72 {
             node,
             blockchain,
             is_l2_mode,
-            is_requested,
+            requested,
             limiter,
             cancel,
         )

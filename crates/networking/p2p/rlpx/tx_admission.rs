@@ -95,7 +95,7 @@ pub fn estimated_tx_bytes(tx: &Transaction) -> usize {
 }
 
 /// Fast, non-allocating estimate of a `P2PTransaction`'s non-sidecar memory footprint for
-/// upfront byte accounting on unsolicited pooled responses.
+/// upfront byte accounting on pooled responses.
 pub fn estimated_p2p_tx_bytes(tx: &P2PTransaction) -> usize {
     match tx {
         P2PTransaction::LegacyTransaction(t) => BASE_TX_OVERHEAD.saturating_add(t.data.len()),
@@ -389,8 +389,9 @@ impl TxAdmissionLimiter {
     }
 
     /// Synchronously attempts to reserve queue capacity for a requested
-    /// `PooledTransactions{,72}` regular-tx run. Uses the full queue budget (including the
-    /// headroom reserved away from unsolicited detached broadcasts).
+    /// `PooledTransactions{,72}` response, BEFORE any of it is hashed (see `reserve_answer`).
+    /// Uses the full queue budget (including the headroom reserved away from unsolicited
+    /// detached broadcasts).
     #[allow(clippy::arithmetic_side_effects)]
     pub fn try_reserve_pooled(
         &self,
