@@ -10,6 +10,7 @@ use ethrex_blockchain::{Blockchain, BlockchainOptions, BlockchainType};
 use ethrex_common::fd_limit::raise_fd_limit;
 use ethrex_common::types::{BlockNumber, Genesis};
 use ethrex_config::networks::Network;
+use ethrex_quote_engine::QuoteEngine;
 use ethrex_rpc::WebSocketConfig;
 
 use ethrex_metrics::profiling::{
@@ -566,6 +567,12 @@ async fn init_rpc_api_with_prebound(
     )
     .await;
 
+    let quotes = (!opts.quote_pairs.is_empty()).then(|| {
+        let engine = Arc::new(QuoteEngine::new(store.clone(), &opts.quote_pairs));
+        tracker.spawn(Arc::clone(&engine).run(cancel_token.clone()));
+        engine
+    });
+
     let (http_addr, authrpc_addr, ws_addr) = match prebound.as_ref() {
         Some(p) => (p.http_addr, p.authrpc_addr, p.ws_addr),
         None => (
@@ -612,6 +619,7 @@ async fn init_rpc_api_with_prebound(
                 get_log_query_limits(opts),
                 // Saturating: the budget is clamped to what the semaphore can count anyway.
                 usize::try_from(opts.authrpc_max_inflight_body_size).unwrap_or(usize::MAX),
+                quotes,
                 prebound,
             )
             .await?
@@ -642,6 +650,7 @@ async fn init_rpc_api_with_prebound(
                 get_log_query_limits(opts),
                 // Saturating: the budget is clamped to what the semaphore can count anyway.
                 usize::try_from(opts.authrpc_max_inflight_body_size).unwrap_or(usize::MAX),
+                quotes,
                 ipc,
             )
             .await?

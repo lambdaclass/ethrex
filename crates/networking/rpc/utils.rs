@@ -342,6 +342,8 @@ pub enum RpcNamespace {
     /// Testing-only methods for fixture generation (exposed as `testing_*`).
     /// Disabled by default; must never be exposed on public-facing RPC APIs.
     Testing,
+    /// Swap quotes from the node's own pool engine. Disabled by default.
+    Quote,
 }
 
 impl RpcNamespace {
@@ -359,6 +361,7 @@ impl RpcNamespace {
             RpcNamespace::Net => "net",
             RpcNamespace::Mempool => "txpool",
             RpcNamespace::Testing => "testing",
+            RpcNamespace::Quote => "quote",
         }
     }
 
@@ -373,6 +376,7 @@ impl RpcNamespace {
             "net" => Some(RpcNamespace::Net),
             "txpool" => Some(RpcNamespace::Mempool),
             "testing" => Some(RpcNamespace::Testing),
+            "quote" => Some(RpcNamespace::Quote),
             _ => None,
         }
     }
@@ -755,6 +759,7 @@ mod tests {
             RpcNamespace::Net,
             RpcNamespace::Mempool,
             RpcNamespace::Testing,
+            RpcNamespace::Quote,
         ] {
             let prefix = namespace.as_prefix();
             assert_eq!(

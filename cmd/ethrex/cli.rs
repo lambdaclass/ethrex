@@ -19,6 +19,7 @@ use ethrex_blockchain::{
     DEFAULT_PRICE_BUMP_PERCENT, L2Config,
     error::{ChainError, InvalidBlockError},
 };
+use ethrex_common::Address;
 use ethrex_common::types::{Block, DEFAULT_BUILDER_GAS_CEIL, Genesis, validate_block_body};
 use ethrex_p2p::{
     discovery::INITIAL_LOOKUP_INTERVAL_MS,
@@ -801,11 +802,22 @@ pub struct Options {
         value_delimiter = ',',
         value_parser = utils::parse_http_namespace,
         help = "Comma-separated JSON-RPC namespaces enabled over HTTP/WS.",
-        long_help = "Comma-separated list of JSON-RPC namespaces exposed on the public HTTP and WebSocket endpoints. Defaults to `eth,net,web3`. Enable `admin`, `debug`, `txpool` or `testing` only when needed; the `engine` namespace is served on the authenticated RPC port and cannot be toggled here.",
+        long_help = "Comma-separated list of JSON-RPC namespaces exposed on the public HTTP and WebSocket endpoints. Defaults to `eth,net,web3`. Enable `admin`, `debug`, `txpool`, `testing` or `quote` only when needed; the `engine` namespace is served on the authenticated RPC port and cannot be toggled here.",
         help_heading = "RPC options",
         env = "ETHREX_HTTP_API"
     )]
     pub http_api: Vec<ethrex_rpc::RpcNamespace>,
+    #[arg(
+        long = "quote.pairs",
+        value_name = "PAIRS",
+        value_delimiter = ',',
+        value_parser = utils::parse_token_pair,
+        help = "Token pairs to quote swaps for, as TOKEN/TOKEN addresses separated by commas. Off unless set.",
+        long_help = "Token pairs to keep exact swap quotes for, as TOKEN/TOKEN addresses separated by commas. The node follows the mainnet Uniswap V2 and V3 pools of each pair and answers `quote_exactInput` and `quote_pools`; add `quote` to `--http.api` to serve them. Off unless set.",
+        help_heading = "RPC options",
+        env = "ETHREX_QUOTE_PAIRS"
+    )]
+    pub quote_pairs: Vec<(Address, Address)>,
     #[arg(
         long = "rpc.gascap",
         default_value_t = ethrex_rpc::DEFAULT_RPC_GAS_CAP,
@@ -1133,6 +1145,7 @@ impl Default for Options {
             http_addr: Default::default(),
             http_port: Default::default(),
             http_api: ethrex_rpc::DEFAULT_HTTP_API.to_vec(),
+            quote_pairs: vec![],
             rpc_gas_cap: ethrex_rpc::DEFAULT_RPC_GAS_CAP,
             ws_enabled: false,
             ws_addr: Default::default(),
@@ -4319,6 +4332,22 @@ mod tests {
             cli.opts.http_api,
             vec![RpcNamespace::Eth, RpcNamespace::Debug, RpcNamespace::Admin]
         );
+    }
+
+    #[test]
+    fn quote_pairs_parse_and_reject_bad_input() {
+        let (a, b) = (Address::repeat_byte(0x11), Address::repeat_byte(0x22));
+        assert!(CLI::parse_from(["ethrex"]).opts.quote_pairs.is_empty());
+        let pairs = format!("{a:#x}/{b:#x},{b:#x}/{a:#x}");
+        let cli = CLI::parse_from(["ethrex", "--quote.pairs", &pairs]);
+        assert_eq!(cli.opts.quote_pairs, vec![(a, b), (b, a)]);
+        for bad in [
+            format!("{a:#x}"),
+            format!("{a:#x}/{a:#x}"),
+            "x/y".to_string(),
+        ] {
+            assert!(CLI::try_parse_from(["ethrex", "--quote.pairs", &bad]).is_err());
+        }
     }
 
     #[test]

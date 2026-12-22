@@ -601,6 +601,7 @@ fn context_with(
         log_query_limits: Default::default(),
         allowed_namespaces: Arc::new(all_namespaces_for_tests()),
         result_cache: Default::default(),
+        quotes: None,
     };
     TestContext {
         context: Some(context),

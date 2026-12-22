@@ -1,6 +1,7 @@
 use crate::decode;
 use bytes::Bytes;
 use directories::ProjectDirs;
+use ethrex_common::Address;
 use ethrex_common::types::{Block, Genesis};
 use ethrex_p2p::{
     network::P2PContext,
@@ -11,6 +12,7 @@ use ethrex_p2p::{
 use hex::FromHexError;
 use secp256k1::{PublicKey, SecretKey};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::str::FromStr;
 use std::{
     fs::File,
     io,
@@ -103,9 +105,22 @@ pub fn parse_http_namespace(s: &str) -> eyre::Result<ethrex_rpc::RpcNamespace> {
     }
     ethrex_rpc::RpcNamespace::from_prefix(&trimmed.to_ascii_lowercase()).ok_or_else(|| {
         eyre::eyre!(
-            "unknown RPC namespace {trimmed:?}; expected one of eth, net, web3, debug, admin, txpool, testing"
+            "unknown RPC namespace {trimmed:?}; expected one of eth, net, web3, debug, admin, txpool, testing, quote"
         )
     })
+}
+
+/// Parses a `--quote.pairs` entry: two token addresses separated by a slash.
+pub fn parse_token_pair(s: &str) -> eyre::Result<(Address, Address)> {
+    let (a, b) = s
+        .trim()
+        .split_once('/')
+        .ok_or_else(|| eyre::eyre!("expected TOKEN/TOKEN, got {s:?}"))?;
+    let (a, b) = (Address::from_str(a.trim())?, Address::from_str(b.trim())?);
+    if a == b {
+        return Err(eyre::eyre!("a pair needs two different tokens, got {s:?}"));
+    }
+    Ok((a, b))
 }
 
 pub fn parse_sync_mode(s: &str) -> eyre::Result<SyncMode> {

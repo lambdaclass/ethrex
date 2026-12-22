@@ -60,6 +60,7 @@ use crate::eth::{
     },
 };
 use crate::ipc::IpcListener;
+use crate::quote::{ExactInputRequest, PoolsRequest};
 use crate::response::{
     ResponseBytes, RpcOutput, json_http_response, json_http_response_bytes, null_id_error_bytes,
     response_parts, write_batch, write_batch_vectored, write_response,
@@ -97,6 +98,7 @@ use ethrex_metrics::rpc::{RpcOutcome, record_async_duration, record_rpc_outcome}
 use ethrex_p2p::peer_handler::PeerHandler;
 use ethrex_p2p::sync_manager::SyncManager;
 use ethrex_p2p::types::SharedLocalNode;
+use ethrex_quote_engine::QuoteEngine;
 use ethrex_storage::Store;
 use futures::StreamExt;
 use serde::{
@@ -983,6 +985,8 @@ pub struct RpcApiContext {
     pub log_query_limits: LogQueryLimits,
     /// Block and receipt results kept serialized for the requests that ask for them again.
     pub result_cache: Arc<crate::RpcResultCache>,
+    /// Pool engine behind `quote_*` (`None` unless `--quote.pairs` is set).
+    pub quotes: Option<Arc<QuoteEngine>>,
 }
 
 /// Configuration for the WebSocket RPC server.
@@ -1663,6 +1667,7 @@ pub async fn bind_api(
     allowed_namespaces: HashSet<RpcNamespace>,
     log_query_limits: LogQueryLimits,
     authrpc_max_inflight_body_size: usize,
+    quotes: Option<Arc<QuoteEngine>>,
     ipc: Option<IpcListener>,
 ) -> Result<BoundRpc, RpcStartupError> {
     bind_api_inner(
@@ -1684,6 +1689,7 @@ pub async fn bind_api(
         allowed_namespaces,
         log_query_limits,
         authrpc_max_inflight_body_size,
+        quotes,
         ipc,
         None,
     )
@@ -1712,6 +1718,7 @@ pub async fn bind_api_with_listeners(
     allowed_namespaces: HashSet<RpcNamespace>,
     log_query_limits: LogQueryLimits,
     authrpc_max_inflight_body_size: usize,
+    quotes: Option<Arc<QuoteEngine>>,
     prebound: PreboundRpcListeners,
 ) -> Result<BoundRpc, RpcStartupError> {
     let ipc = prebound.ipc;
@@ -1734,6 +1741,7 @@ pub async fn bind_api_with_listeners(
         allowed_namespaces,
         log_query_limits,
         authrpc_max_inflight_body_size,
+        quotes,
         ipc,
         Some((prebound.http, prebound.authrpc, prebound.ws)),
     )
@@ -1760,6 +1768,7 @@ async fn bind_api_inner(
     allowed_namespaces: HashSet<RpcNamespace>,
     log_query_limits: LogQueryLimits,
     authrpc_max_inflight_body_size: usize,
+    quotes: Option<Arc<QuoteEngine>>,
     ipc: Option<IpcListener>,
     prebound_tcp: Option<(TcpListener, TcpListener, Option<TcpListener>)>,
 ) -> Result<BoundRpc, RpcStartupError> {
@@ -1803,6 +1812,7 @@ async fn bind_api_inner(
         allowed_namespaces: Arc::new(allowed_namespaces),
         log_query_limits,
         result_cache: Default::default(),
+        quotes,
     };
 
     // Periodically clean up the active filters for the filters endpoints.
@@ -2973,6 +2983,7 @@ pub async fn start_api(
         allowed_namespaces,
         LogQueryLimits::default(),
         authrpc_max_inflight_body_size,
+        None,
         None,
     )
     .await?
@@ -4813,6 +4824,7 @@ async fn map_public_namespace(
         RpcNamespace::Net => map_net_requests(req, context).await,
         RpcNamespace::Mempool => map_mempool_requests(req, context),
         RpcNamespace::Testing => map_testing_requests(req, context).await,
+        RpcNamespace::Quote => map_quote_requests(req, context).await,
         // Unreachable: the guard above already returned. Kept so the match stays
         // exhaustive without a catch-all arm that would silently route a
         // namespace added later.
@@ -5002,6 +5014,15 @@ pub async fn map_testing_requests(
     match req.method.as_str() {
         "testing_buildBlockV1" => BuildBlockV1Request::call(req, context).await,
         unknown_testing_method => Err(RpcErr::MethodNotFound(unknown_testing_method.to_owned())),
+    }
+}
+
+/// Routes `quote_*` namespace requests to their handlers.
+pub async fn map_quote_requests(req: &RpcRequest, context: RpcApiContext) -> Result<Value, RpcErr> {
+    match req.method.as_str() {
+        "quote_exactInput" => ExactInputRequest::call(req, context).await,
+        "quote_pools" => PoolsRequest::call(req, context).await,
+        unknown_quote_method => Err(RpcErr::MethodNotFound(unknown_quote_method.to_owned())),
     }
 }
 
@@ -7943,6 +7964,7 @@ mod tests {
             crate::test_utils::all_namespaces_for_tests(),
             LogQueryLimits::default(),
             DEFAULT_AUTHRPC_MAX_INFLIGHT_BODY_SIZE,
+            None,
             Some(IpcListener::bind(&socket_path).unwrap()),
         )
         .await
