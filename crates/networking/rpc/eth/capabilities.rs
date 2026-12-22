@@ -93,7 +93,10 @@ fn available_from(oldest_block: u64, head: u64) -> Value {
 
 /// A snap pivot's body is stored but its receipts only arrive with history backfill.
 /// Every other block from `earliest` up was executed or backfilled, which stores receipts.
-async fn oldest_block_with_receipts(storage: &Store, earliest: u64) -> Result<u64, RpcErr> {
+pub(crate) async fn oldest_block_with_receipts(
+    storage: &Store,
+    earliest: u64,
+) -> Result<u64, RpcErr> {
     if storage.get_receipt(earliest, 0).await?.is_some() {
         return Ok(earliest);
     }

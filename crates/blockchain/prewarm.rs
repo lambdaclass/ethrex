@@ -2101,8 +2101,8 @@ mod tests {
         let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
             nonce,
             gas_limit,
-            max_fee_per_gas: max_fee,
-            max_priority_fee_per_gas: tip,
+            max_fee_per_gas: U256::from(max_fee),
+            max_priority_fee_per_gas: U256::from(tip),
             ..Default::default()
         });
         (sender, MempoolTransaction::new(tx, sender))
@@ -3007,8 +3007,8 @@ mod tests {
             let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
                 nonce,
                 gas_limit: 21_000,
-                max_fee_per_gas: 100,
-                max_priority_fee_per_gas: 50,
+                max_fee_per_gas: U256::from(100u64),
+                max_priority_fee_per_gas: U256::from(50u64),
                 ..Default::default()
             });
             MempoolTransaction::new(tx, sender)
@@ -3257,8 +3257,8 @@ mod tests {
             let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
                 nonce: 0,
                 gas_limit: 21_000,
-                max_fee_per_gas: 100,
-                max_priority_fee_per_gas: 50,
+                max_fee_per_gas: U256::from(100u64),
+                max_priority_fee_per_gas: U256::from(50u64),
                 ..Default::default()
             });
             txs.insert(sender, vec![MempoolTransaction::new(tx, sender)]);

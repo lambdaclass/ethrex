@@ -7,6 +7,7 @@ use crate::eth::gas_tip_estimator::estimate_gas_tip;
 use crate::rpc::{RpcApiContext, RpcHandler, TypedRpcHandler};
 use crate::utils::RpcErr;
 use ethrex_blockchain::BlockchainType;
+use ethrex_common::U256;
 use serde_json::{Value, value::RawValue};
 
 /// Handler for the `eth_gasPrice` RPC method.
@@ -56,7 +57,7 @@ impl TypedRpcHandler for GasPrice {
         )
         .await?;
         // To complete the gas price, we need to add the base fee to the estimated gas tip.
-        let mut gas_price = base_fee + estimated_gas_tip;
+        let mut gas_price = estimated_gas_tip.saturating_add(U256::from(base_fee));
 
         // Add the operator fee to the gas price if configured
         if let BlockchainType::L2(l2_config) = &context.blockchain.options.r#type {
@@ -65,7 +66,8 @@ impl TypedRpcHandler for GasPrice {
                 .read()
                 .map_err(|_| RpcErr::Internal("Fee config lock was poisoned".to_string()))?;
             if let Some(operator_fee_config) = &fee_config.operator_fee_config {
-                gas_price += operator_fee_config.operator_fee_per_gas;
+                gas_price =
+                    gas_price.saturating_add(U256::from(operator_fee_config.operator_fee_per_gas));
             }
         }
 
@@ -77,16 +79,23 @@ impl TypedRpcHandler for GasPrice {
 mod tests {
     use super::GasPrice;
     use crate::test_utils::{
-        BASE_PRICE_IN_WEI, add_eip1559_tx_blocks, add_legacy_tx_blocks, add_mixed_tx_blocks,
-        setup_store,
+        BASE_PRICE_IN_WEI, add_blocks_with_transactions, add_eip1559_tx_blocks,
+        add_legacy_tx_blocks, add_mixed_tx_blocks, setup_store, tx_with_tip,
     };
 
     use crate::test_utils::default_context_with_storage;
     use crate::{
-        rpc::{RpcHandler, map_http_requests},
+        rpc::{RpcApiContext, RpcHandler, map_http_requests},
         utils::{RpcRequest, parse_json_hex, value_to_raw},
     };
-    use ethrex_common::types::MIN_GAS_TIP;
+    use ethrex_blockchain::{Blockchain, BlockchainOptions, BlockchainType, L2Config};
+    use ethrex_common::{
+        U256,
+        types::{
+            MIN_GAS_TIP,
+            fee_config::{FeeConfig, OperatorFeeConfig},
+        },
+    };
     use serde_json::json;
 
     #[tokio::test]
@@ -151,6 +160,37 @@ mod tests {
         let response = gas_price.handle(context.clone()).await.unwrap();
         let parsed_result = parse_json_hex(&value_to_raw(&response)).unwrap();
         assert_eq!(parsed_result, expected_gas_price);
+    }
+
+    #[tokio::test]
+    async fn a_price_above_u64_is_returned_in_full() {
+        let context = default_context_with_storage(setup_store().await).await;
+        // The base fee is 10^9 wei, so tip plus base fee is 2^64 + 10^9 - 1: a sum of u64s wraps.
+        let tip = U256::from(u64::MAX);
+        add_blocks_with_transactions(&context.storage, 1, vec![tx_with_tip(tip)]).await;
+        let response = GasPrice {}.handle(context.clone()).await.unwrap();
+        assert_eq!(response, json!("0x1000000003b9ac9ff"));
+
+        // On an L2 the operator fee is added too.
+        let fee_config = FeeConfig {
+            operator_fee_config: Some(OperatorFeeConfig {
+                operator_fee_vault: Default::default(),
+                operator_fee_per_gas: u64::MAX,
+            }),
+            ..Default::default()
+        };
+        let mut l2_context = RpcApiContext::clone(&context);
+        l2_context.blockchain = std::sync::Arc::new(Blockchain::new(
+            context.storage.clone(),
+            BlockchainOptions {
+                r#type: BlockchainType::L2(L2Config {
+                    fee_config: std::sync::Arc::new(std::sync::RwLock::new(fee_config)),
+                }),
+                ..Default::default()
+            },
+        ));
+        let response = GasPrice {}.handle(l2_context).await.unwrap();
+        assert_eq!(response, json!("0x2000000003b9ac9fe"));
     }
 
     #[tokio::test]

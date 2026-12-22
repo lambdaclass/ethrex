@@ -266,8 +266,8 @@ mod tests {
             Transaction::EIP1559Transaction(EIP1559Transaction {
                 chain_id: 17_000,
                 nonce: 3,
-                max_priority_fee_per_gas: 2,
-                max_fee_per_gas: 100,
+                max_priority_fee_per_gas: U256::from(2u64),
+                max_fee_per_gas: U256::from(100u64),
                 gas_limit: 40_000,
                 to: TxKind::Create,
                 value: U256::zero(),
@@ -278,8 +278,8 @@ mod tests {
             Transaction::EIP4844Transaction(EIP4844Transaction {
                 chain_id: 1,
                 nonce: 4,
-                max_priority_fee_per_gas: 1,
-                max_fee_per_gas: 50,
+                max_priority_fee_per_gas: U256::from(1u64),
+                max_fee_per_gas: U256::from(50u64),
                 gas: 21_000,
                 to: Address::repeat_byte(0x0d),
                 max_fee_per_blob_gas: U256::from(9),
@@ -290,8 +290,8 @@ mod tests {
             Transaction::EIP7702Transaction(EIP7702Transaction {
                 chain_id: 1,
                 nonce: 5,
-                max_priority_fee_per_gas: 1,
-                max_fee_per_gas: 50,
+                max_priority_fee_per_gas: U256::from(1u64),
+                max_fee_per_gas: U256::from(50u64),
                 gas_limit: 60_000,
                 to: Address::repeat_byte(0x0e),
                 authorization_list: vec![AuthorizationTuple {

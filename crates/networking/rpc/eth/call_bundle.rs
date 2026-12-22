@@ -1130,8 +1130,8 @@ mod tests {
                 Transaction::EIP1559Transaction(EIP1559Transaction {
                     chain_id: self.chain_id,
                     nonce: self.nonce,
-                    max_priority_fee_per_gas: self.priority_fee,
-                    max_fee_per_gas: self.max_fee,
+                    max_priority_fee_per_gas: U256::from(self.priority_fee),
+                    max_fee_per_gas: U256::from(self.max_fee),
                     gas_limit: self.gas,
                     to: self.to,
                     value: U256::from(self.value),

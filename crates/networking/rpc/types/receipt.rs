@@ -1,5 +1,5 @@
 use ethrex_common::{
-    Address, Bloom, Bytes, H256,
+    Address, Bloom, Bytes, H256, U256,
     constants::GAS_PER_BLOB,
     evm::calculate_create_address,
     serde_utils,
@@ -280,8 +280,7 @@ pub struct RpcReceiptTxInfo {
     pub contract_address: Option<Address>,
     #[serde(with = "ethrex_common::serde_utils::u64::hex_str")]
     pub gas_used: u64,
-    #[serde(with = "ethrex_common::serde_utils::u64::hex_str")]
-    pub effective_gas_price: u64,
+    pub effective_gas_price: U256,
     #[serde(
         skip_serializing_if = "Option::is_none",
         with = "serde_utils::u64::hex_str_opt",
@@ -328,10 +327,11 @@ impl RpcReceiptTxInfo {
         let nonce = transaction.nonce();
         let from = transaction.sender(&NativeCrypto)?;
         let effective_gas_price =
-            u64::try_from(transaction.effective_gas_price(base_fee_per_gas).ok_or(
-                RpcErr::Internal("Could not get effective gas price from tx".into()),
-            )?)
-            .map_err(|_| RpcErr::Internal("effective gas price overflows u64".into()))?;
+            transaction
+                .effective_gas_price(base_fee_per_gas)
+                .ok_or(RpcErr::Internal(
+                    "Could not get effective gas price from tx".into(),
+                ))?;
         let transaction_index = index;
         let (blob_gas_price, blob_gas_used) = match &transaction {
             Transaction::EIP4844Transaction(tx) => (
@@ -391,7 +391,7 @@ mod tests {
                 ))),
                 contract_address: None,
                 gas_used: 147,
-                effective_gas_price: 157,
+                effective_gas_price: U256::from(157u64),
                 blob_gas_price: None,
                 blob_gas_used: None,
             },
@@ -434,7 +434,7 @@ mod tests {
                 to: None,
                 contract_address: None,
                 gas_used: 21_000,
-                effective_gas_price: 1,
+                effective_gas_price: U256::one(),
                 blob_gas_price: None,
                 blob_gas_used: None,
             },
@@ -588,7 +588,7 @@ mod tests {
                             to: (!creates).then(|| Address::repeat_byte(0x33)),
                             contract_address: creates.then(|| Address::repeat_byte(0x44)),
                             gas_used: 21_000,
-                            effective_gas_price: 1_000_000_007,
+                            effective_gas_price: U256::from(1_000_000_007u64),
                             blob_gas_price: is_blob.then_some(3),
                             blob_gas_used: is_blob.then_some(131_072),
                         },
@@ -640,5 +640,22 @@ mod tests {
                 assert_eq!(serde_json::to_vec(&read).unwrap(), written);
             }
         }
+    }
+
+    #[test]
+    fn receipt_effective_gas_price_of_2_pow_64_is_exact() {
+        // Fixture state: a type-2 tx with tip = cap = 2^64, signed with eth-account, at base fee 1.
+        let encoded = hex::decode(
+            "02f874018089010000000000000000890100000000000000008252089411111111111111111111111111111111111111118080c001a006ccf7febd7372e3ad70bad765ee94af39a86b05bf4a412db1e7f51308d6b2b8a0672ff95d0feda38697cbfe2869b390bfbdfd8ebc1b7f7f60af608286f6bcadd6",
+        )
+        .unwrap();
+        let tx = Transaction::decode_canonical(&encoded).unwrap();
+        let info = RpcReceiptTxInfo::from_transaction(tx, 0, 21_000, 0, Some(1)).unwrap();
+        // Expected outcome: the price is min(2^64, 1 + 2^64) = 2^64, in full.
+        assert_eq!(info.effective_gas_price, U256::from(u64::MAX) + 1);
+        assert_eq!(
+            serde_json::to_value(&info).unwrap()["effectiveGasPrice"],
+            "0x10000000000000000"
+        );
     }
 }

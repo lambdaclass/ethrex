@@ -87,8 +87,8 @@ async fn first_transaction(
     let mut tx = Transaction::EIP1559Transaction(EIP1559Transaction {
         chain_id,
         nonce: 0,
-        max_priority_fee_per_gas: tip,
-        max_fee_per_gas: MAX_FEE_PER_GAS,
+        max_priority_fee_per_gas: U256::from(tip),
+        max_fee_per_gas: U256::from(MAX_FEE_PER_GAS),
         gas_limit,
         to: TxKind::Call(to),
         value: U256::zero(),

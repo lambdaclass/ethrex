@@ -456,6 +456,17 @@ impl Store {
             .await
     }
 
+    /// Whether an input for `batch_number` was stored by `prover_version`, without decoding it.
+    pub async fn contains_prover_input_by_batch_and_version(
+        &self,
+        batch_number: u64,
+        prover_version: &str,
+    ) -> Result<bool, RollupStoreError> {
+        self.engine
+            .contains_prover_input_by_batch_and_version(batch_number, prover_version)
+            .await
+    }
+
     pub async fn get_prover_input_by_batch_and_version(
         &self,
         batch_number: u64,

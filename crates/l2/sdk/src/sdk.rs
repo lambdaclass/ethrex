@@ -155,13 +155,7 @@ pub async fn transfer(
     client: &EthClient,
 ) -> Result<H256, EthClientError> {
     println!("Transferring {amount} from {from:#x} to {to:#x}");
-    let gas_price = client
-        .get_gas_price_with_extra(20)
-        .await?
-        .try_into()
-        .map_err(|_| {
-            EthClientError::InternalError("Failed to convert gas_price to a u64".to_owned())
-        })?;
+    let gas_price = client.get_gas_price_with_extra(20).await?;
 
     let tx = build_generic_tx(
         client,
@@ -683,13 +677,7 @@ async fn build_create2_deploy_tx(
     overrides: Overrides,
 ) -> Result<GenericTransaction, EthClientError> {
     let calldata = [salt, init_code].concat();
-    let gas_price = eth_client
-        .get_gas_price_with_extra(20)
-        .await?
-        .try_into()
-        .map_err(|_| {
-            EthClientError::InternalError("Failed to convert gas_price to a u64".to_owned())
-        })?;
+    let gas_price = eth_client.get_gas_price_with_extra(20).await?;
 
     build_generic_tx(
         eth_client,
@@ -890,7 +878,7 @@ pub async fn send_tx_bump_gas_exponential_backoff(
     let mut last_accepted_hash: Option<H256> = None;
 
     'outer: while number_of_retries < client.max_number_of_retries {
-        if let Some(max_fee_per_gas) = client.maximum_allowed_max_fee_per_gas {
+        if let Some(max_fee_per_gas) = client.maximum_allowed_max_fee_per_gas.map(U256::from) {
             let (Some(tx_max_fee), Some(tx_max_priority_fee)) =
                 (&mut tx.max_fee_per_gas, &mut tx.max_priority_fee_per_gas)
             else {
@@ -1044,8 +1032,8 @@ fn bump_gas_generic_tx(tx: &mut GenericTransaction) {
     if let (Some(max_fee_per_gas), Some(max_priority_fee_per_gas)) =
         (&mut tx.max_fee_per_gas, &mut tx.max_priority_fee_per_gas)
     {
-        *max_fee_per_gas = bump_u64(*max_fee_per_gas, bump_percentage);
-        *max_priority_fee_per_gas = bump_u64(*max_priority_fee_per_gas, bump_percentage);
+        *max_fee_per_gas = bump_u256(*max_fee_per_gas, bump_percentage);
+        *max_priority_fee_per_gas = bump_u256(*max_priority_fee_per_gas, bump_percentage);
     }
     if let Some(max_fee_per_blob_gas) = &mut tx.max_fee_per_blob_gas {
         *max_fee_per_blob_gas = bump_u256(*max_fee_per_blob_gas, bump_percentage);
@@ -1057,16 +1045,10 @@ fn bump_gas_generic_tx(tx: &mut GenericTransaction) {
 /// Adds the increment to `value` instead of scaling `value` by
 /// `100 + bump_percent`: the latter saturates the *product*, and dividing a
 /// saturated product by 100 lands below where it started, so a fee near
-/// `u64::MAX` would be bumped downwards. Adding keeps the result monotonic, and
+/// `U256::MAX` would be bumped downwards. Adding keeps the result monotonic, and
 /// the `+ 1` guarantees a strict increase where the percentage rounds to zero
 /// (a fee under `100 / bump_percent` wei), which a mempool comparing
 /// `new > pooled` would otherwise reject as an underpriced replacement.
-fn bump_u64(value: u64, bump_percent: u64) -> u64 {
-    value.saturating_add((value.saturating_mul(bump_percent) / 100).max(1))
-}
-
-/// `value` raised by `bump_percent`. See [`bump_u64`] for why this adds the
-/// increment rather than scaling the value.
 fn bump_u256(value: U256, bump_percent: u64) -> U256 {
     let increment = value
         .saturating_mul(U256::from(bump_percent))
@@ -1076,7 +1058,7 @@ fn bump_u256(value: U256, bump_percent: u64) -> U256 {
 
 /// The fee dimensions a mempool compares when deciding whether a resend
 /// replaces the transaction pooled at the same `(sender, nonce)`.
-type FeeBid = (Option<u64>, Option<u64>, Option<U256>);
+type FeeBid = (Option<U256>, Option<U256>, Option<U256>);
 
 fn fee_bid(tx: &GenericTransaction) -> FeeBid {
     (
@@ -1147,7 +1129,7 @@ pub async fn build_generic_tx(
         authorization_list: overrides.authorization_list,
         ..Default::default()
     };
-    tx.gas_price = U256::from(tx.max_fee_per_gas.unwrap_or_default());
+    tx.gas_price = tx.max_fee_per_gas.unwrap_or_default();
     if let Some(blobs_bundle) = &overrides.blobs_bundle {
         tx.blob_versioned_hashes = blobs_bundle.generate_versioned_hashes();
         add_blobs_to_generic_tx(&mut tx, blobs_bundle);
@@ -1208,30 +1190,24 @@ async fn get_nonce_from_overrides_or_rpc(
 
 async fn get_fee_from_override_or_get_gas_price(
     client: &EthClient,
-    maybe_gas_fee: Option<u64>,
-) -> Result<u64, EthClientError> {
+    maybe_gas_fee: Option<U256>,
+) -> Result<U256, EthClientError> {
     if let Some(gas_fee) = maybe_gas_fee {
         return Ok(gas_fee);
     }
-    client
-        .get_gas_price()
-        .await?
-        .try_into()
-        .map_err(|_| EthClientError::Custom("Failed to get gas for fee".to_owned()))
+    client.get_gas_price().await
 }
 
 async fn priority_fee_from_override_or_rpc(
     client: &EthClient,
-    maybe_priority_fee: Option<u64>,
-) -> Result<u64, EthClientError> {
+    maybe_priority_fee: Option<U256>,
+) -> Result<U256, EthClientError> {
     if let Some(priority_fee) = maybe_priority_fee {
         return Ok(priority_fee);
     }
 
-    if let Ok(priority_fee) = client.get_max_priority_fee().await
-        && let Ok(priority_fee_u64) = priority_fee.try_into()
-    {
-        return Ok(priority_fee_u64);
+    if let Ok(priority_fee) = client.get_max_priority_fee().await {
+        return Ok(priority_fee);
     }
 
     get_fee_from_override_or_get_gas_price(client, None).await
@@ -1632,6 +1608,10 @@ pub async fn wait_for_l2_deposit_receipt(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ethrex_common::types::{
+        EIP4844Transaction, GenericTransactionError, PrivilegedL2Transaction,
+    };
+    use ethrex_rpc::test_utils::spawn_fixed_result_server;
 
     /// Mempool replacement thresholds these bumps have to clear, read from the
     /// mempool's own defaults so a change on either side is caught here.
@@ -1646,16 +1626,16 @@ mod tests {
 
     fn regular_tx() -> GenericTransaction {
         GenericTransaction {
-            max_fee_per_gas: Some(1_000_000_000),
-            max_priority_fee_per_gas: Some(1_000_000_000),
+            max_fee_per_gas: Some(U256::from(1_000_000_000u64)),
+            max_priority_fee_per_gas: Some(U256::from(1_000_000_000u64)),
             ..Default::default()
         }
     }
 
     fn blob_tx() -> GenericTransaction {
         GenericTransaction {
-            max_fee_per_gas: Some(1_000_000_000),
-            max_priority_fee_per_gas: Some(1_000_000_000),
+            max_fee_per_gas: Some(U256::from(1_000_000_000u64)),
+            max_priority_fee_per_gas: Some(U256::from(1_000_000_000u64)),
             max_fee_per_blob_gas: Some(U256::from(1_000_000_000u64)),
             ..Default::default()
         }
@@ -1675,8 +1655,8 @@ mod tests {
             ),
         ] {
             assert!(clears_threshold(
-                U256::from(pooled_fee.unwrap()),
-                U256::from(new_fee.unwrap()),
+                pooled_fee.unwrap(),
+                new_fee.unwrap(),
                 MEMPOOL_PRICE_BUMP_PERCENT,
             ));
         }
@@ -1701,13 +1681,13 @@ mod tests {
         // A blob replacement must clear the same threshold on the fee cap and
         // the tip, not only on the blob fee.
         assert!(clears_threshold(
-            U256::from(pooled.max_fee_per_gas.unwrap()),
-            U256::from(resend.max_fee_per_gas.unwrap()),
+            pooled.max_fee_per_gas.unwrap(),
+            resend.max_fee_per_gas.unwrap(),
             MEMPOOL_BLOB_PRICE_BUMP_PERCENT,
         ));
         assert!(clears_threshold(
-            U256::from(pooled.max_priority_fee_per_gas.unwrap()),
-            U256::from(resend.max_priority_fee_per_gas.unwrap()),
+            pooled.max_priority_fee_per_gas.unwrap(),
+            resend.max_priority_fee_per_gas.unwrap(),
             MEMPOOL_BLOB_PRICE_BUMP_PERCENT,
         ));
     }
@@ -1734,25 +1714,25 @@ mod tests {
         // that by 100 lands two orders of magnitude below the input, which is a
         // fee cut dressed up as a bump.
         let mut tx = GenericTransaction {
-            max_fee_per_gas: Some(u64::MAX),
-            max_priority_fee_per_gas: Some(u64::MAX),
+            max_fee_per_gas: Some(U256::MAX),
+            max_priority_fee_per_gas: Some(U256::MAX),
             max_fee_per_blob_gas: Some(U256::MAX),
             ..Default::default()
         };
         bump_gas_generic_tx(&mut tx);
-        assert_eq!(tx.max_fee_per_gas, Some(u64::MAX));
-        assert_eq!(tx.max_priority_fee_per_gas, Some(u64::MAX));
+        assert_eq!(tx.max_fee_per_gas, Some(U256::MAX));
+        assert_eq!(tx.max_priority_fee_per_gas, Some(U256::MAX));
         assert_eq!(tx.max_fee_per_blob_gas, Some(U256::MAX));
 
         // Just below saturation the bump still has to move upwards.
         let mut tx = GenericTransaction {
-            max_fee_per_gas: Some(u64::MAX / 2),
-            max_priority_fee_per_gas: Some(u64::MAX / 2),
+            max_fee_per_gas: Some(U256::MAX / U256::from(2)),
+            max_priority_fee_per_gas: Some(U256::MAX / U256::from(2)),
             max_fee_per_blob_gas: Some(U256::MAX / U256::from(2)),
             ..Default::default()
         };
         bump_gas_generic_tx(&mut tx);
-        assert!(tx.max_fee_per_gas.unwrap() > u64::MAX / 2);
+        assert!(tx.max_fee_per_gas.unwrap() > U256::MAX / U256::from(2));
         assert!(tx.max_fee_per_blob_gas.unwrap() > U256::MAX / U256::from(2));
     }
 
@@ -1764,18 +1744,18 @@ mod tests {
         // replacement. Every dimension must move by at least one wei.
         for fee in [1u64, 2, 9, 99] {
             let mut tx = GenericTransaction {
-                max_fee_per_gas: Some(fee),
-                max_priority_fee_per_gas: Some(fee),
+                max_fee_per_gas: Some(U256::from(fee)),
+                max_priority_fee_per_gas: Some(U256::from(fee)),
                 max_fee_per_blob_gas: Some(U256::from(fee)),
                 ..Default::default()
             };
             bump_gas_generic_tx(&mut tx);
             assert!(
-                tx.max_fee_per_gas.unwrap() > fee,
+                tx.max_fee_per_gas.unwrap() > U256::from(fee),
                 "fee cap did not move for {fee} wei"
             );
             assert!(
-                tx.max_priority_fee_per_gas.unwrap() > fee,
+                tx.max_priority_fee_per_gas.unwrap() > U256::from(fee),
                 "tip did not move for {fee} wei"
             );
             assert!(
@@ -1822,5 +1802,113 @@ mod tests {
             old_result,
             MEMPOOL_PRICE_BUMP_PERCENT,
         ));
+    }
+
+    /// Builds a transaction of type `tx_type` for a node whose gas price and priority fee are
+    /// `node_gas_price` and `node_priority_fee`, with the fees of `overrides`.
+    async fn build_tx(
+        tx_type: TxType,
+        node_gas_price: U256,
+        node_priority_fee: U256,
+        overrides: Overrides,
+    ) -> GenericTransaction {
+        let url = spawn_fixed_result_server(&[
+            ("eth_gasPrice", format!("{node_gas_price:#x}").into()),
+            (
+                "eth_maxPriorityFeePerGas",
+                format!("{node_priority_fee:#x}").into(),
+            ),
+            ("eth_estimateGas", "0x5208".into()),
+        ])
+        .await;
+        build_generic_tx(
+            &EthClient::new(url).unwrap(),
+            tx_type,
+            Address::repeat_byte(0x11),
+            Address::repeat_byte(0x22),
+            Bytes::new(),
+            Overrides {
+                chain_id: Some(1),
+                nonce: Some(0),
+                fee_token: (tx_type == TxType::FeeToken).then_some(Address::repeat_byte(0x33)),
+                authorization_list: (tx_type == TxType::EIP7702).then(Vec::new),
+                ..overrides
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    /// The fee cap and the tip of `tx` once converted to its own transaction type.
+    fn typed_fees(tx: GenericTransaction) -> Result<(U256, U256), GenericTransactionError> {
+        Ok(match tx.r#type {
+            TxType::EIP1559 => {
+                let tx = EIP1559Transaction::try_from(tx)?;
+                (tx.max_fee_per_gas, tx.max_priority_fee_per_gas)
+            }
+            TxType::EIP4844 => {
+                let tx = EIP4844Transaction::try_from(tx)?;
+                (tx.max_fee_per_gas, tx.max_priority_fee_per_gas)
+            }
+            TxType::EIP7702 => {
+                let tx = EIP7702Transaction::try_from(tx)?;
+                (tx.max_fee_per_gas, tx.max_priority_fee_per_gas)
+            }
+            TxType::FeeToken => {
+                let tx = FeeTokenTransaction::try_from(tx)?;
+                (
+                    tx.max_fee_per_gas.into(),
+                    tx.max_priority_fee_per_gas.into(),
+                )
+            }
+            TxType::Privileged => {
+                let tx = PrivilegedL2Transaction::try_from(tx)?;
+                (
+                    tx.max_fee_per_gas.into(),
+                    tx.max_priority_fee_per_gas.into(),
+                )
+            }
+            other => return Err(GenericTransactionError::InvalidTxType(other)),
+        })
+    }
+
+    /// Fees above `u64::MAX` reach EIP-1559, EIP-4844 and EIP-7702 transactions whole, both
+    /// the ones the node suggests and the ones a caller sets.
+    #[tokio::test]
+    async fn fees_above_u64_reach_the_transaction() {
+        let gas_price = U256::from(u64::MAX) + 5;
+        let priority_fee = U256::from(u64::MAX) + 1;
+        for tx_type in [TxType::EIP1559, TxType::EIP4844, TxType::EIP7702] {
+            let suggested = build_tx(tx_type, gas_price, priority_fee, Overrides::default()).await;
+            assert_eq!(suggested.gas_price, gas_price);
+            assert_eq!(typed_fees(suggested).unwrap(), (gas_price, priority_fee));
+
+            let overrides = Overrides {
+                max_fee_per_gas: Some(gas_price * 2),
+                max_priority_fee_per_gas: Some(priority_fee * 2),
+                ..Default::default()
+            };
+            let set = build_tx(tx_type, gas_price, priority_fee, overrides).await;
+            assert_eq!(typed_fees(set).unwrap(), (gas_price * 2, priority_fee * 2));
+        }
+    }
+
+    /// The L2 transaction types hold their fees in 64 bits, so converting to them fails when
+    /// a fee takes more, instead of cutting it.
+    #[tokio::test]
+    async fn fees_above_u64_do_not_fit_the_l2_transaction_types() {
+        let highest = U256::from(u64::MAX);
+        for tx_type in [TxType::FeeToken, TxType::Privileged] {
+            let fits = build_tx(tx_type, highest, highest, Overrides::default()).await;
+            assert_eq!(typed_fees(fits).unwrap(), (highest, highest));
+
+            for (gas_price, priority_fee) in [(highest + 1, highest), (highest, highest + 1)] {
+                let wide = build_tx(tx_type, gas_price, priority_fee, Overrides::default()).await;
+                assert!(matches!(
+                    typed_fees(wide),
+                    Err(GenericTransactionError::InvalidField(_))
+                ));
+            }
+        }
     }
 }

@@ -1176,10 +1176,7 @@ impl GasEstimate {
         // rule: `tx_max_fee_per_gas * gas_limit`, falling back to `gas_price` only when the
         // former is absent. A 1559 request leaves the legacy field at zero, so capping by
         // `gas_price` alone would leave it uncapped and fail the balance check.
-        let fee_cap = transaction
-            .max_fee_per_gas
-            .map(U256::from)
-            .unwrap_or(transaction.gas_price);
+        let fee_cap = transaction.max_fee_per_gas.unwrap_or(transaction.gas_price);
         let real_balance = || {
             account(transaction.from)
                 .map(|state| state.map(|state| state.balance).unwrap_or_default())

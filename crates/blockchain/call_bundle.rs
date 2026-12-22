@@ -693,8 +693,8 @@ mod tests {
     fn looping_tx(chain_id: u64) -> Transaction {
         Transaction::EIP1559Transaction(ethrex_common::types::EIP1559Transaction {
             chain_id,
-            max_fee_per_gas: 10_000_000_000,
-            max_priority_fee_per_gas: 1,
+            max_fee_per_gas: U256::from(10_000_000_000u64),
+            max_priority_fee_per_gas: U256::from(1u64),
             gas_limit: 1_000_000,
             to: TxKind::Call(LOOPER),
             ..Default::default()
@@ -797,8 +797,8 @@ mod tests {
         let state_block = headers[1].clone();
         let transfer = Transaction::EIP1559Transaction(ethrex_common::types::EIP1559Transaction {
             chain_id,
-            max_fee_per_gas: 10_000_000_000,
-            max_priority_fee_per_gas: 1,
+            max_fee_per_gas: U256::from(10_000_000_000u64),
+            max_priority_fee_per_gas: U256::from(1u64),
             gas_limit: 21_000,
             to: TxKind::Call(Address::repeat_byte(0x77)),
             value: U256::one(),

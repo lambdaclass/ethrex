@@ -1,7 +1,7 @@
 use std::{fmt::Debug, path::Path, sync::Arc, time::Duration};
 use tokio::sync::Mutex;
 
-use crate::{RollupStoreError, api::StoreEngineRollup};
+use crate::{RollupStoreError, api::StoreEngineRollup, prover_input};
 use ethereum_types::U256;
 use ethrex_common::{
     H256,
@@ -378,11 +378,9 @@ impl SQLStore {
         prover_input: ProverInputData,
         db_tx: Option<&Transaction>,
     ) -> Result<(), RollupStoreError> {
-        let prover_input_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&prover_input)
-            .map_err(|e| {
-                RollupStoreError::Custom(format!("Failed to serialize prover input: {e}"))
-            })?
-            .to_vec();
+        let prover_input_bytes = prover_input::encode(&prover_input).map_err(|e| {
+            RollupStoreError::Custom(format!("Failed to serialize prover input: {e}"))
+        })?;
 
         let queries = vec![(
             "INSERT OR REPLACE INTO batch_prover_input VALUES (?1, ?2, ?3)",
@@ -1075,6 +1073,20 @@ impl StoreEngineRollup for SQLStore {
         .await
     }
 
+    async fn contains_prover_input_by_batch_and_version(
+        &self,
+        batch_number: u64,
+        prover_version: &str,
+    ) -> Result<bool, RollupStoreError> {
+        let mut rows = self
+            .query(
+                "SELECT 1 FROM batch_prover_input WHERE batch = ?1 AND prover_version = ?2",
+                (batch_number, prover_version),
+            )
+            .await?;
+        Ok(rows.next().await?.is_some())
+    }
+
     async fn get_prover_input_by_batch_and_version(
         &self,
         batch_number: u64,
@@ -1089,12 +1101,11 @@ impl StoreEngineRollup for SQLStore {
         if let Some(row) = rows.next().await? {
             let vec = read_from_row_blob(&row, 0)?;
 
-            let prover_input = rkyv::from_bytes::<ProverInputData, rkyv::rancor::Error>(&vec)
-                .map_err(|e| {
-                    RollupStoreError::Custom(format!(
-                        "Failed to deserialize prover input for batch {batch_number} and version {prover_version}: {e}",
-                    ))
-                })?;
+            let prover_input = prover_input::decode(&vec).map_err(|e| {
+                RollupStoreError::Custom(format!(
+                    "Failed to deserialize prover input for batch {batch_number} and version {prover_version}: {e}",
+                ))
+            })?;
 
             return Ok(Some(prover_input));
         }

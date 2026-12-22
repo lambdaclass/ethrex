@@ -746,13 +746,7 @@ async fn deploy_contracts(
 ) -> Result<(ContractAddresses, Vec<H256>), DeployerError> {
     trace!("Deploying contracts");
 
-    let gas_price = eth_client
-        .get_gas_price_with_extra(20)
-        .await?
-        .try_into()
-        .map_err(|_| {
-            EthClientError::InternalError("Failed to convert gas_price to a u64".to_owned())
-        })?;
+    let gas_price = eth_client.get_gas_price_with_extra(20).await?;
 
     let mut nonce = eth_client
         .get_nonce(deployer.address(), BlockIdentifier::Tag(BlockTag::Latest))
@@ -1201,13 +1195,7 @@ async fn initialize_contracts(
         .ok_or(DeployerError::ConfigValueNotSet("bridge-owner".to_owned()))?;
 
     let mut tx_hashes = vec![];
-    let gas_price = eth_client
-        .get_gas_price_with_extra(20)
-        .await?
-        .try_into()
-        .map_err(|_| {
-            EthClientError::InternalError("Failed to convert gas_price to a u64".to_owned())
-        })?;
+    let gas_price = eth_client.get_gas_price_with_extra(20).await?;
 
     trace!(committer_l1_address = %opts.committer_l1_address, "Using committer L1 address for OnChainProposer initialization");
 
@@ -1898,13 +1886,7 @@ pub async fn deploy_native_rollup_contracts(
     let mut deploy_bytecode = NATIVE_ROLLUP_BYTECODE.to_vec();
     deploy_bytecode.extend_from_slice(&constructor_args_bytes);
 
-    let gas_price: u64 = eth_client
-        .get_gas_price_with_extra(20)
-        .await?
-        .try_into()
-        .map_err(|_| {
-            EthClientError::InternalError("Failed to convert gas_price to a u64".to_owned())
-        })?;
+    let gas_price = eth_client.get_gas_price_with_extra(20).await?;
 
     info!("Deploying NativeRollup.sol...");
     // Salt must be exactly 32 bytes for the deterministic deployment proxy.

@@ -1442,14 +1442,7 @@ impl L1Committer {
 
         let calldata = encode_calldata(commit_function_signature, &values)?;
 
-        let gas_price = self
-            .eth_client
-            .get_gas_price_with_extra(20)
-            .await?
-            .try_into()
-            .map_err(|_| {
-                CommitterError::ConversionError("Failed to convert gas_price to a u64".to_owned())
-            })?;
+        let gas_price = self.eth_client.get_gas_price_with_extra(20).await?;
 
         let target_address = if !self.based {
             self.timelock_address

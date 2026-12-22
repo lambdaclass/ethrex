@@ -14,6 +14,7 @@ use ethrex_common::types::{
 };
 use ethrex_common::{Address, H256, U256};
 use ethrex_crypto::NativeCrypto;
+use ethrex_rpc::{rewards_at_percentiles, sorted_priority_fees};
 use ethrex_vm::ExecutionResult;
 use tokio::sync::Notify;
 use tracing::debug;
@@ -610,7 +611,8 @@ impl Node {
                 .filter_map(|tx| {
                     let effective = tx.effective_gas_price(base_fee)?;
                     let tip = effective.saturating_sub(U256::from(base_fee.unwrap_or_default()));
-                    u64::try_from(tip).ok()
+                    // Saturating keeps the order, and `CAP` bounds the suggestion anyway.
+                    Some(u64::try_from(tip).unwrap_or(u64::MAX))
                 })
                 .collect();
             block_tips.sort_unstable();
@@ -632,7 +634,7 @@ impl Node {
     }
 
     /// `eth_feeHistory` over held headers: base fees, gas-used ratios and, if asked, reward
-    /// percentiles from verified bodies. `newest` is the newest block included.
+    /// percentiles from verified bodies and receipts. `newest` is the newest block included.
     pub async fn fee_history(
         &self,
         block_count: u64,
@@ -685,35 +687,23 @@ impl Node {
                 .blob_gas_used_ratio
                 .push(ratio(h.blob_gas_used.unwrap_or_default(), max_blob_gas));
             if !reward_percentiles.is_empty() {
-                let body = fetch::body(self.shared.peers.as_ref(), header.clone()).await?;
-                let mut tips: Vec<(u64, u64)> = body
-                    .body()
-                    .transactions
-                    .iter()
-                    .filter_map(|tx| {
-                        let effective = tx.effective_gas_price(h.base_fee_per_gas)?;
-                        let tip = effective
-                            .saturating_sub(U256::from(h.base_fee_per_gas.unwrap_or_default()));
-                        Some((u64::try_from(tip).ok()?, tx.gas_limit()))
-                    })
-                    .collect();
-                tips.sort_unstable();
-                let total_gas: u64 = tips.iter().map(|(_, gas)| *gas).sum();
-                let rewards = reward_percentiles
-                    .iter()
-                    .map(|p| {
-                        let threshold = (total_gas as f64) * p / 100.0;
-                        let mut acc = 0u64;
-                        for (tip, gas) in &tips {
-                            acc = acc.saturating_add(*gas);
-                            if (acc as f64) >= threshold {
-                                return *tip;
-                            }
-                        }
-                        tips.last().map_or(0, |(tip, _)| *tip)
-                    })
-                    .collect();
-                history.reward.push(rewards);
+                let peers = self.shared.peers.as_ref();
+                let body = fetch::body(peers, header.clone()).await?;
+                let transactions = &body.body().transactions;
+                let fees = if transactions.is_empty() {
+                    Vec::new()
+                } else {
+                    let receipts = fetch::receipts(peers, header.clone()).await?;
+                    sorted_priority_fees(
+                        transactions,
+                        receipts.receipts(),
+                        h.base_fee_per_gas.unwrap_or_default(),
+                        0,
+                    )
+                };
+                history
+                    .reward
+                    .push(rewards_at_percentiles(&fees, reward_percentiles));
             }
         }
         if let Some(last) = headers.last() {
@@ -768,7 +758,7 @@ pub struct FeeHistory {
     /// Blob gas used over the maximum, per block.
     pub blob_gas_used_ratio: Vec<f64>,
     /// Reward percentiles per block, if requested.
-    pub reward: Vec<Vec<u64>>,
+    pub reward: Vec<Vec<U256>>,
 }
 
 fn single(miss: Miss) -> Misses {

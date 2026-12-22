@@ -278,12 +278,8 @@ pub fn tx_from_fields(test_case: &TestCase) -> Result<Transaction, RunnerError> 
                 .collect(),
             chain_id,
             nonce,
-            max_priority_fee_per_gas: test_case
-                .max_priority_fee_per_gas
-                .unwrap()
-                .try_into()
-                .unwrap(),
-            max_fee_per_gas: test_case.max_fee_per_gas.unwrap().try_into().unwrap(),
+            max_priority_fee_per_gas: test_case.max_priority_fee_per_gas.unwrap(),
+            max_fee_per_gas: test_case.max_fee_per_gas.unwrap(),
             gas_limit: test_case.gas,
             ..Default::default()
         })
@@ -291,12 +287,8 @@ pub fn tx_from_fields(test_case: &TestCase) -> Result<Transaction, RunnerError> 
         Transaction::EIP4844Transaction(EIP4844Transaction {
             chain_id,
             nonce,
-            max_priority_fee_per_gas: test_case
-                .max_priority_fee_per_gas
-                .unwrap()
-                .try_into()
-                .unwrap(),
-            max_fee_per_gas: test_case.max_fee_per_gas.unwrap().try_into().unwrap(),
+            max_priority_fee_per_gas: test_case.max_priority_fee_per_gas.unwrap(),
+            max_fee_per_gas: test_case.max_fee_per_gas.unwrap(),
             gas: test_case.gas,
             to: match to {
                 TxKind::Call(to) => to,
@@ -316,8 +308,8 @@ pub fn tx_from_fields(test_case: &TestCase) -> Result<Transaction, RunnerError> 
         Transaction::EIP1559Transaction(EIP1559Transaction {
             chain_id,
             nonce,
-            max_priority_fee_per_gas: max_priority_fee_per_gas.try_into().unwrap(),
-            max_fee_per_gas: max_fee_per_gas.try_into().unwrap(),
+            max_priority_fee_per_gas,
+            max_fee_per_gas,
             gas_limit: test_case.gas,
             to,
             value,

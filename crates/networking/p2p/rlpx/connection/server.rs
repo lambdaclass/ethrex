@@ -6056,7 +6056,7 @@ pub(crate) mod tx_announcement_tests {
         let large_blob_tx = EIP4844Transaction {
             nonce: 0,
             gas: 10_000_000,
-            max_fee_per_gas: 10,
+            max_fee_per_gas: 10u64.into(),
             data: Bytes::from(vec![0xaa; 300 * 1024]),
             blob_versioned_hashes: vec![H256::from_low_u64_be(1), H256::from_low_u64_be(2)],
             ..Default::default()
@@ -6105,7 +6105,7 @@ pub(crate) mod tx_announcement_tests {
                 ethrex_common::types::EIP1559Transaction {
                     nonce: i,
                     gas_limit: 5_000_000,
-                    max_fee_per_gas: 10,
+                    max_fee_per_gas: 10u64.into(),
                     data: Bytes::from(vec![0xbb; 100 * 1024]),
                     ..Default::default()
                 },

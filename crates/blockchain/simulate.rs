@@ -1988,8 +1988,8 @@ mod inline_merkle_simulation_tests {
             to: TxKind::Call(to),
             gas: Some(200_000),
             input: Bytes::from(input),
-            max_fee_per_gas: validation.then_some(100_000_000_000),
-            max_priority_fee_per_gas: validation.then_some(1),
+            max_fee_per_gas: validation.then_some(U256::from(100_000_000_000u64)),
+            max_priority_fee_per_gas: validation.then_some(U256::from(1u64)),
             ..Default::default()
         }
     }
@@ -2001,8 +2001,8 @@ mod inline_merkle_simulation_tests {
             gas: Some(200_000),
             value: word(value),
             input,
-            max_fee_per_gas: validation.then_some(100_000_000_000),
-            max_priority_fee_per_gas: validation.then_some(1),
+            max_fee_per_gas: validation.then_some(U256::from(100_000_000_000u64)),
+            max_priority_fee_per_gas: validation.then_some(U256::from(1u64)),
             ..Default::default()
         }
     }

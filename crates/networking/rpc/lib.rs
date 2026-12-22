@@ -106,6 +106,9 @@ pub use eth::logs::{
     DEFAULT_MAX_LOGS_PER_RESPONSE, LogQueryLimits,
 };
 pub use eth::{
+    fee_market::{
+        FeeHistoryRequest, OperatorFeeLookup, rewards_at_percentiles, sorted_priority_fees,
+    },
     filter::{ActiveFilters, clean_outdated_filters},
     gas_price::GasPrice,
     gas_tip_estimator::GasTipEstimator,

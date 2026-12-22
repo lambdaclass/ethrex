@@ -3193,8 +3193,8 @@ mod tests {
     fn dummy_mempool_tx(sender: Address, nonce: u64) -> MempoolTransaction {
         let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
             nonce,
-            max_priority_fee_per_gas: 0,
-            max_fee_per_gas: 0,
+            max_priority_fee_per_gas: U256::from(0u64),
+            max_fee_per_gas: U256::from(0u64),
             gas_limit: 21_000,
             to: TxKind::Call(Address::from_low_u64_be(1)),
             value: U256::zero(),
@@ -3555,7 +3555,7 @@ mod tests {
     fn build_tx_cost(nonce: u64, cost: u64) -> Transaction {
         Transaction::EIP1559Transaction(EIP1559Transaction {
             nonce,
-            max_fee_per_gas: 1,
+            max_fee_per_gas: U256::from(1u64),
             gas_limit: cost,
             ..Default::default()
         })
@@ -3701,8 +3701,8 @@ mod tests {
         // A properly fee-bumped tx at the same nonce is a replacement and must be admitted.
         let replacement = Transaction::EIP1559Transaction(EIP1559Transaction {
             nonce: 5,
-            max_fee_per_gas: 2,
-            max_priority_fee_per_gas: 1,
+            max_fee_per_gas: U256::from(2u64),
+            max_priority_fee_per_gas: U256::from(1u64),
             gas_limit: 1,
             ..Default::default()
         });
@@ -3744,8 +3744,8 @@ mod tests {
         // excluded-sum is 100 (nonce 6), 100 + 100 = 200 > 150 → rejected under the write lock.
         let replacement = Transaction::EIP1559Transaction(EIP1559Transaction {
             nonce: 5,
-            max_fee_per_gas: 2,
-            max_priority_fee_per_gas: 1,
+            max_fee_per_gas: U256::from(2u64),
+            max_priority_fee_per_gas: U256::from(1u64),
             gas_limit: 50,
             ..Default::default()
         });
@@ -4022,8 +4022,8 @@ mod tests {
     fn eip1559(nonce: u64, max_fee: u64, max_priority: u64) -> Transaction {
         Transaction::EIP1559Transaction(EIP1559Transaction {
             nonce,
-            max_fee_per_gas: max_fee,
-            max_priority_fee_per_gas: max_priority,
+            max_fee_per_gas: U256::from(max_fee),
+            max_priority_fee_per_gas: U256::from(max_priority),
             ..Default::default()
         })
     }
@@ -4031,8 +4031,8 @@ mod tests {
     fn eip4844(nonce: u64, max_fee: u64, max_priority: u64, blob_fee: u64) -> Transaction {
         Transaction::EIP4844Transaction(EIP4844Transaction {
             nonce,
-            max_fee_per_gas: max_fee,
-            max_priority_fee_per_gas: max_priority,
+            max_fee_per_gas: U256::from(max_fee),
+            max_priority_fee_per_gas: U256::from(max_priority),
             max_fee_per_blob_gas: U256::from(blob_fee),
             ..Default::default()
         })
@@ -4141,8 +4141,8 @@ mod tests {
         let same_fees_other_tx = |gas: u64| {
             Transaction::EIP1559Transaction(EIP1559Transaction {
                 nonce: 0,
-                max_fee_per_gas: 1,
-                max_priority_fee_per_gas: 1,
+                max_fee_per_gas: U256::from(1u64),
+                max_priority_fee_per_gas: U256::from(1u64),
                 gas_limit: gas,
                 ..Default::default()
             })
@@ -4194,6 +4194,56 @@ mod tests {
             .unwrap()
             .expect("replacement should be admitted");
         assert_eq!(found, old_hash);
+    }
+
+    /// Two caps with the same low 64 bits, or both above `u64::MAX`, are told apart: the
+    /// bump is measured on all 256 bits of the fee cap and the tip.
+    #[test]
+    fn replacement_of_fees_above_u64_needs_the_full_bump_on_both_axes() {
+        let pool = Mempool::new(64);
+        let sender = Address::from_low_u64_be(8);
+        let two_pow_64 = U256::from(u64::MAX) + 1;
+        let wide = |cap: U256, tip: U256| {
+            Transaction::EIP1559Transaction(EIP1559Transaction {
+                nonce: 0,
+                max_fee_per_gas: cap,
+                max_priority_fee_per_gas: tip,
+                ..Default::default()
+            })
+        };
+        let submit = |tx: Transaction| {
+            let tx = MempoolTransaction::new(tx, sender);
+            let hash = tx.hash(&NativeCrypto);
+            let admission = SenderAdmission {
+                account_nonce: 0,
+                queued_max: usize::MAX,
+                gap_threshold: 100,
+                balance_check: None,
+            };
+            pool.add_transaction(hash, sender, tx, None, Some(admission))
+                .map(|()| hash)
+        };
+        let original = submit(wide(two_pow_64 * 200, two_pow_64 * 100)).unwrap();
+
+        let underpriced = [
+            // One wei below +10% on the cap, then on the tip.
+            wide(two_pow_64 * 220 - 1, two_pow_64 * 110),
+            wide(two_pow_64 * 220, two_pow_64 * 110 - 1),
+            // Above the pooled fees only in the low 64 bits.
+            wide(two_pow_64 + u64::MAX, two_pow_64 + u64::MAX),
+        ];
+        for tx in underpriced {
+            assert!(matches!(
+                submit(tx),
+                Err(MempoolError::UnderpricedReplacement)
+            ));
+        }
+        assert!(pool.contains_tx(original).unwrap());
+
+        // Exactly +10% on both: it replaces the original.
+        let replacement = submit(wide(two_pow_64 * 220, two_pow_64 * 110)).unwrap();
+        assert!(pool.contains_tx(replacement).unwrap());
+        assert!(!pool.contains_tx(original).unwrap());
     }
 
     #[test]
@@ -4405,8 +4455,8 @@ mod tests {
         let versioned_hash = kzg_commitment_to_versioned_hash(&commitment);
         let blob_tx = Transaction::EIP4844Transaction(ethrex_common::types::EIP4844Transaction {
             nonce: 0,
-            max_fee_per_gas: 1_000,
-            max_priority_fee_per_gas: 100,
+            max_fee_per_gas: U256::from(1_000u64),
+            max_priority_fee_per_gas: U256::from(100u64),
             max_fee_per_blob_gas: U256::from(100u64),
             gas: 21_000,
             blob_versioned_hashes: vec![versioned_hash],
