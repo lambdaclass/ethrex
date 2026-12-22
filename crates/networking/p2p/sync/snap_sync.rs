@@ -23,7 +23,7 @@ use rayon::iter::{IntoParallelIterator, ParallelBridge, ParallelIterator};
 use tracing::{debug, error, info, warn};
 
 use crate::metrics::{CurrentStepValue, METRICS};
-use crate::peer_handler::{BlockRequestOrder, HeaderFetchOutcome, PeerHandler};
+use crate::peer_handler::{BlockBodiesOutcome, BlockRequestOrder, HeaderFetchOutcome, PeerHandler};
 use crate::peer_table::PeerTableServerProtocol as _;
 use crate::rlpx::p2p::{Capability, SUPPORTED_ETH_CAPABILITIES};
 use crate::snap::{
@@ -8377,10 +8377,15 @@ async fn fetch_single_block_body(
             return Err(SyncError::TargetSuperseded);
         }
         debug!("Requesting pivot block body");
-        if let Some(mut block_bodies) = peers.request_block_bodies(&headers).await?
-            && let Some(body) = block_bodies.drain(..).next()
-        {
-            return Ok(body);
+        match peers.request_block_bodies(&headers).await? {
+            Some(BlockBodiesOutcome::Bodies(bodies)) => {
+                if let Some(body) = bodies.into_iter().next() {
+                    return Ok(body);
+                }
+            }
+            // The pivot's block is invalid, whichever peer is asked.
+            Some(BlockBodiesOutcome::InvalidBlock { invalid, .. }) => return Err(invalid.into()),
+            None => {}
         }
         empty_attempts += 1;
         if empty_attempts >= MAX_EMPTY_ATTEMPTS {

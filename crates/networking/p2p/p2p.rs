@@ -84,6 +84,8 @@ pub mod peer_filter;
 pub mod peer_handler;
 pub mod peer_table;
 pub mod rlpx;
+#[cfg(test)]
+pub(crate) mod scripted_peer;
 pub mod snap;
 pub mod sync;
 pub mod sync_manager;

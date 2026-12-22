@@ -272,3 +272,30 @@ fn a_full_sync_never_needs_trie_nodes() {
         1_000
     ));
 }
+
+/// A side chain with a block whose header commits to an undecodable body cannot be replayed:
+/// fetching its bodies SHALL fail, and store none of them.
+#[tokio::test]
+async fn side_chain_bodies_are_not_stored_when_one_is_undecodable() {
+    use crate::scripted_peer::{connect, encoded_body, handler, headers_committing_to};
+    use ethrex_storage::EngineType;
+
+    let store = Store::new("", EngineType::InMemory).expect("in-memory store");
+    let blocks = [vec![], vec![vec![0x05, 0xc0]], vec![]];
+    let headers = headers_committing_to(&blocks);
+    let hashes: Vec<H256> = headers.iter().map(|header| header.hash()).collect();
+    store.add_block_headers(headers).await.expect("headers");
+    let peers = handler(&store);
+    connect(&peers, &store, 1, vec![], move |_| {
+        blocks.iter().map(|block| encoded_body(block)).collect()
+    })
+    .await;
+
+    let error = super::fetch_and_store_bodies(&peers, &store, &hashes)
+        .await
+        .expect_err("the side chain is invalid");
+    assert!(error.to_string().contains("does not decode"), "{error}");
+    for hash in hashes {
+        assert_eq!(store.get_block_body_by_hash(hash).await.unwrap(), None);
+    }
+}

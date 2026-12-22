@@ -2636,7 +2636,7 @@ async fn handle_incoming_message(
             }
             send(
                 state,
-                Message::BlockBodies(BlockBodies { id, block_bodies }),
+                Message::BlockBodies(BlockBodies::new(id, block_bodies)),
             )
             .await?;
         }
@@ -4623,7 +4623,7 @@ async fn retry_on_alternates(
 }
 
 #[cfg(test)]
-mod tx_announcement_tests {
+pub(crate) mod tx_announcement_tests {
     use super::*;
     use crate::{peer_table::PeerTableServer, rlpx::eth::transactions::PooledTransactions};
     use bytes::Bytes;
@@ -4669,7 +4669,10 @@ mod tx_announcement_tests {
         session_on(eth_version, store)
     }
 
-    fn session_on(eth_version: u8, store: Store) -> (Established, mpsc::Receiver<OutboundItem>) {
+    pub(crate) fn session_on(
+        eth_version: u8,
+        store: Store,
+    ) -> (Established, mpsc::Receiver<OutboundItem>) {
         let blockchain = Arc::new(Blockchain::default_with_store(store.clone()));
         blockchain.set_synced();
         let peer_table = PeerTableServer::spawn(H256::zero(), 10, store.clone());

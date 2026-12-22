@@ -12,8 +12,8 @@ use crate::{
         eth::{
             block_access_lists::{BlockAccessLists, GetBlockAccessLists},
             blocks::{
-                BLOCK_HEADER_LIMIT, BlockBodies, BlockHeaders, GetBlockBodies, GetBlockHeaders,
-                HashOrNumber,
+                BLOCK_HEADER_LIMIT, BlockBodies, BlockHeaders, DecodedBlockBody, GetBlockBodies,
+                GetBlockHeaders, HashOrNumber,
             },
             receipts::{GetReceipts, GetReceipts70},
         },
@@ -50,7 +50,7 @@ pub use crate::snap::constants::{
 use crate::snap::peer_scheduler::{SnapPeerScheduler, SnapSlotReservation};
 use crate::snap::telemetry::SNAP_TELEMETRY;
 pub use crate::snap::{DumpError, RequestMetadata, RequestStorageTrieNodesError, SnapError};
-use ethrex_rlp::encode::RLPEncode as _;
+use ethrex_rlp::{encode::RLPEncode as _, error::RLPDecodeError};
 
 /// An abstraction over the [Kademlia] containing logic to make requests to peers
 #[derive(Debug, Clone)]
@@ -217,6 +217,108 @@ async fn ask_peer_head_number(
             Err(PeerHandlerError::ReceiveMessageFromPeerTimeout(peer_id))
         }
         Err(_other_err) => Err(PeerHandlerError::ReceiveMessageFromPeer(peer_id)),
+    }
+}
+
+/// What peers answered to a request for block bodies.
+#[derive(Debug)]
+pub enum BlockBodiesOutcome {
+    /// The bodies of the leading requested headers, each validated against its header. At
+    /// least one.
+    Bodies(Vec<BlockBody>),
+    /// A requested header commits to a body that proves its block invalid. No other peer can
+    /// serve a better one, so asking again is pointless.
+    InvalidBlock {
+        /// The bodies of the leading requested headers, each validated against its header.
+        /// They stop short of the invalid block's when the peer skipped blocks it does not
+        /// have.
+        valid_prefix: Vec<BlockBody>,
+        invalid: InvalidCommittedBody,
+    },
+}
+
+/// A block proven invalid by the body its header commits to.
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("block {} ({:#x}) commits to a transaction that does not decode: {error}", .header.number, .header.hash())]
+pub struct InvalidCommittedBody {
+    pub header: BlockHeader,
+    /// Why the body's first undecodable transaction fails to decode.
+    pub error: RLPDecodeError,
+}
+
+/// A peer's response to a request for block bodies, checked against the requested headers.
+#[derive(Debug)]
+struct CheckedBlockBodies {
+    /// The bodies of the leading requested headers, each validated against its header.
+    bodies: Vec<BlockBody>,
+    /// What the body after them is, if there is one.
+    stopped_by: Option<BodyMismatch>,
+}
+
+/// A body that is not a valid body of the next requested header.
+#[derive(Debug)]
+enum BodyMismatch {
+    /// It is the body of a later requested header: the peer skipped blocks it does not have.
+    Skipped,
+    /// A requested header commits to it, and it proves that header's block invalid.
+    InvalidBlock(InvalidCommittedBody),
+    /// No requested header commits to it: the peer made it up. Holds why.
+    Fabricated(String),
+}
+
+/// Keeps the longest leading run of `response` that validates against `headers`, and says
+/// what the first body after it is.
+///
+/// A response is not necessarily aligned with the request: a peer holding only part of the
+/// range omits the blocks it lacks rather than truncating (geth's
+/// `ServiceGetBlockBodiesQuery` appends only what it finds), so the list can be compacted
+/// rather than a prefix. That is expected from peers with partially expired history. Serving
+/// the undecodable body of an invalid block is honest too. A body that matches *no* requested
+/// header is a different thing entirely.
+fn check_block_bodies(
+    headers: &[BlockHeader],
+    response: Vec<DecodedBlockBody>,
+) -> CheckedBlockBodies {
+    let mut bodies = Vec::with_capacity(response.len());
+    let mut remaining = headers;
+    for body in response {
+        let mismatch = match body {
+            DecodedBlockBody::Valid(body) => {
+                let validate =
+                    |header: &BlockHeader| validate_block_body(header, &body, &NativeCrypto);
+                match remaining.split_first() {
+                    Some((header, later)) => match validate(header) {
+                        Ok(()) => {
+                            bodies.push(body);
+                            remaining = later;
+                            continue;
+                        }
+                        Err(_) if later.iter().any(|header| validate(header).is_ok()) => {
+                            BodyMismatch::Skipped
+                        }
+                        Err(error) => BodyMismatch::Fabricated(error.to_string()),
+                    },
+                    None => BodyMismatch::Fabricated("more bodies than headers".to_string()),
+                }
+            }
+            DecodedBlockBody::UndecodableTransactions(body) => {
+                match body.committing_header(remaining) {
+                    Some(header) => BodyMismatch::InvalidBlock(InvalidCommittedBody {
+                        header: header.clone(),
+                        error: body.error().clone(),
+                    }),
+                    None => BodyMismatch::Fabricated(body.error().to_string()),
+                }
+            }
+        };
+        return CheckedBlockBodies {
+            bodies,
+            stopped_by: Some(mismatch),
+        };
+    }
+    CheckedBlockBodies {
+        bodies,
+        stopped_by: None,
     }
 }
 
@@ -860,7 +962,7 @@ impl PeerHandler {
     async fn request_block_bodies_inner(
         &mut self,
         block_hashes: &[H256],
-    ) -> Result<Option<(Vec<BlockBody>, H256)>, PeerHandlerError> {
+    ) -> Result<Option<(Vec<DecodedBlockBody>, H256)>, PeerHandlerError> {
         let block_hashes_len = block_hashes.len();
         let request_id = rand::random();
         let request = RLPxMessage::GetBlockBodies(GetBlockBodies {
@@ -910,79 +1012,56 @@ impl PeerHandler {
     }
 
     /// Requests block bodies from any suitable peer given their block headers and validates them
-    /// Returns the requested block bodies or None if:
+    /// Returns the requested block bodies, or the requested header whose committed body proves
+    /// its block invalid, or None if:
     /// - There are no available peers (the node just started up or was rejected by all other nodes)
     /// - No peer returned a valid response in the given time and retry limits
     /// - The block bodies are invalid given the block headers
-    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub async fn request_block_bodies(
         &mut self,
         block_headers: &[BlockHeader],
-    ) -> Result<Option<Vec<BlockBody>>, PeerHandlerError> {
+    ) -> Result<Option<BlockBodiesOutcome>, PeerHandlerError> {
         let block_hashes: Vec<H256> = block_headers.iter().map(|h| h.hash()).collect();
 
         for _ in 0..REQUEST_RETRY_ATTEMPTS {
-            let Some((block_bodies, peer_id)) =
-                self.request_block_bodies_inner(&block_hashes).await?
+            let Some((response, peer_id)) = self.request_block_bodies_inner(&block_hashes).await?
             else {
                 continue; // Retry on empty response
             };
-            // Keep the longest leading run of bodies that validates against its
-            // header, and stop at the first that doesn't.
-            //
-            // A response is not necessarily aligned with the request: a peer holding
-            // only part of the range omits the hashes it lacks rather than truncating
-            // (geth's `ServiceGetBlockBodiesQuery` appends only what it finds), so the
-            // list can be compacted rather than a prefix. That is expected from peers
-            // with partially expired history and must not be punished. A body that
-            // matches *no* requested header is a different thing entirely: the peer
-            // made it up, and that still earns a critical failure.
-            let mut valid_upto = 0usize;
-            let mut mismatch = None;
-            for (idx, body) in block_bodies.iter().enumerate() {
-                if let Err(err) = validate_block_body(&block_headers[idx], body, &NativeCrypto) {
-                    mismatch = Some((idx, err));
-                    break;
+            let CheckedBlockBodies { bodies, stopped_by } =
+                check_block_bodies(block_headers, response);
+            match stopped_by {
+                None => {}
+                Some(BodyMismatch::Skipped) => debug!(
+                    %peer_id,
+                    bodies_kept = bodies.len(),
+                    "Peer skipped requested blocks it does not have; keeping the bodies verified so far"
+                ),
+                Some(BodyMismatch::InvalidBlock(invalid)) => {
+                    // The peer served what the header commits to: the block is at fault.
+                    self.peer_table.record_success(peer_id)?;
+                    return Ok(Some(BlockBodiesOutcome::InvalidBlock {
+                        valid_prefix: bodies,
+                        invalid,
+                    }));
                 }
-                valid_upto = idx + 1;
-            }
-
-            if let Some((idx, err)) = &mismatch {
-                // Does this body belong to some later header we asked for? If so the
-                // response is compacted, not fabricated.
-                let compacted = block_headers[idx + 1..].iter().any(|header| {
-                    validate_block_body(header, &block_bodies[*idx], &NativeCrypto).is_ok()
-                });
-                if compacted {
+                Some(BodyMismatch::Fabricated(error)) => {
                     debug!(
                         %peer_id,
-                        block_number = block_headers[*idx].number,
-                        bodies_kept = valid_upto,
-                        "Peer skipped requested blocks it does not have; keeping the bodies verified so far"
-                    );
-                } else {
-                    debug!(
-                        %peer_id,
-                        err = %err,
-                        block_number = block_headers[*idx].number,
-                        bodies_kept = valid_upto,
+                        %error,
+                        bodies_kept = bodies.len(),
                         "Block body matches no requested header, discarding peer"
                     );
                     self.peer_table.record_critical_failure(peer_id)?;
                 }
             }
 
-            if valid_upto > 0 {
-                let mut res = block_bodies;
-                res.truncate(valid_upto);
+            // With nothing usable, re-roll onto another peer. A fabricated body was already
+            // charged above, and a peer whose whole response was for later blocks did nothing
+            // wrong.
+            if !bodies.is_empty() {
                 self.peer_table.record_success(peer_id)?;
-                return Ok(Some(res));
-            }
-            // Nothing usable. A fabricated body was already charged above; anything
-            // else (e.g. a peer whose whole response was for other blocks) gets a
-            // soft penalty before re-rolling onto another peer.
-            if mismatch.is_none() {
-                self.peer_table.record_failure(peer_id)?;
+                return Ok(Some(BlockBodiesOutcome::Bodies(bodies)));
             }
         }
         Ok(None)
@@ -1488,6 +1567,13 @@ impl PeerHandlerError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        rlpx::message::RLPxMessage as _,
+        scripted_peer::{
+            block_bodies_payload, connect, decodable, encoded_body, handler, headers_committing_to,
+            undecodable,
+        },
+    };
 
     fn chain(parent: H256, first_number: u64, len: usize, extra_data: u8) -> Vec<BlockHeader> {
         let mut parent_hash = parent;
@@ -1617,6 +1703,116 @@ mod tests {
             assert!(drop_mismatched_block_access_lists(&mut response, &headers));
             assert_eq!(response, vec![None]);
         }
+    }
+
+    /// Asks a peer that answers every request with `bodies` for the bodies of `headers`.
+    /// Returns the outcome, the peer's score and how many times it was asked.
+    async fn request_from_peer_serving(
+        headers: &[BlockHeader],
+        bodies: Vec<Vec<u8>>,
+    ) -> (Option<BlockBodiesOutcome>, i64, usize) {
+        let store = ethrex_storage::Store::new("", ethrex_storage::EngineType::InMemory)
+            .expect("in-memory store");
+        let mut peers = handler(&store);
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&asked);
+        let peer = connect(&peers, &store, 1, vec![], move |_| {
+            counter.fetch_add(1, Ordering::Relaxed);
+            bodies.clone()
+        })
+        .await;
+        let outcome = peers.request_block_bodies(headers).await.expect("a table");
+        let score = peers.peer_table.get_score(peer).await.expect("a table");
+        (outcome, score, asked.load(Ordering::Relaxed))
+    }
+
+    /// A peer that serves the undecodable body a requested header commits to is honest: it
+    /// SHALL be credited, asked once, and the header reported with the bodies before it.
+    #[tokio::test]
+    async fn a_committed_undecodable_body_proves_its_block_invalid() {
+        for (what, tx) in undecodable() {
+            let blocks = [vec![decodable()], vec![tx], vec![]];
+            let headers = headers_committing_to(&blocks);
+            let bodies = blocks.iter().map(|block| encoded_body(block)).collect();
+            let (outcome, score, asked) = request_from_peer_serving(&headers, bodies).await;
+            let Some(BlockBodiesOutcome::InvalidBlock {
+                valid_prefix,
+                invalid,
+            }) = outcome
+            else {
+                panic!("{what}: {outcome:?}");
+            };
+            assert_eq!(valid_prefix.len(), 1, "{what}");
+            assert_eq!(invalid.header, headers[1], "{what}");
+            assert_eq!((score, asked), (1, 1), "{what}");
+        }
+    }
+
+    /// The same holds when the peer skipped blocks it does not have. The bodies kept SHALL
+    /// stop at the first one it skipped.
+    #[tokio::test]
+    async fn a_committed_undecodable_body_after_a_skipped_block_proves_its_block_invalid() {
+        let blocks = [vec![decodable()], vec![], vec![vec![0x05, 0xc0]]];
+        let headers = headers_committing_to(&blocks);
+        let bodies = vec![encoded_body(&blocks[0]), encoded_body(&blocks[2])];
+        let (outcome, score, asked) = request_from_peer_serving(&headers, bodies).await;
+        let Some(BlockBodiesOutcome::InvalidBlock {
+            valid_prefix,
+            invalid,
+        }) = outcome
+        else {
+            panic!("{outcome:?}");
+        };
+        assert_eq!(valid_prefix.len(), 1);
+        assert_eq!(invalid.header, headers[2]);
+        assert_eq!((score, asked), (1, 1));
+    }
+
+    /// An undecodable body no requested header commits to was made up: the peer SHALL be
+    /// charged a critical failure, and no header reported.
+    #[tokio::test]
+    async fn an_undecodable_body_no_header_commits_to_is_a_critical_failure() {
+        let headers = headers_committing_to(&[vec![decodable()], vec![]]);
+        let made_up = encoded_body(&[vec![0x05, 0xc0]]);
+        let (outcome, score, _) = request_from_peer_serving(&headers, vec![made_up.clone()]).await;
+        assert!(outcome.is_none(), "{outcome:?}");
+        assert_eq!(score, crate::peer_table::MIN_SCORE_CRITICAL);
+
+        // The valid body before it is kept.
+        let bodies = vec![encoded_body(&[decodable()]), made_up];
+        let (outcome, score, _) = request_from_peer_serving(&headers, bodies).await;
+        let Some(BlockBodiesOutcome::Bodies(bodies)) = outcome else {
+            panic!("{outcome:?}");
+        };
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(score, crate::peer_table::MIN_SCORE_CRITICAL + 1);
+    }
+
+    /// Bodies that decode are checked as before: a skipped block costs the peer nothing, and a
+    /// body no header commits to is a critical failure.
+    #[test]
+    fn decoded_bodies_are_checked_against_their_headers() {
+        let blocks = [vec![decodable()], vec![], vec![decodable(), decodable()]];
+        let headers = headers_committing_to(&blocks);
+        let check = |served: &[&[Vec<u8>]]| {
+            let bodies: Vec<Vec<u8>> = served.iter().map(|block| encoded_body(block)).collect();
+            let message = BlockBodies::decode(&block_bodies_payload(1, &bodies)).expect("decodes");
+            let checked = check_block_bodies(&headers, message.block_bodies);
+            (checked.bodies.len(), checked.stopped_by)
+        };
+        assert!(matches!(
+            check(&[&blocks[0], &blocks[1], &blocks[2]]),
+            (3, None)
+        ));
+        assert!(matches!(check(&[&blocks[0]]), (1, None)));
+        assert!(matches!(
+            check(&[&blocks[0], &blocks[2]]),
+            (1, Some(BodyMismatch::Skipped))
+        ));
+        assert!(matches!(
+            check(&[&blocks[0], &blocks[0]]),
+            (1, Some(BodyMismatch::Fabricated(_)))
+        ));
     }
 
     #[test]

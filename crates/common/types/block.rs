@@ -440,6 +440,24 @@ pub fn compute_transactions_root(transactions: &[Transaction], crypto: &dyn Cryp
     trie.root(&leaf_hashes, crypto)
 }
 
+/// The transactions root of a list of transactions given as the trie holds them: each
+/// one's EIP-2718 encoding, the RLP list of a legacy transaction or `type || payload`.
+/// Equals [`compute_transactions_root`] for transactions that decode, and is defined for
+/// ones that do not, which a header can commit to as well.
+pub fn compute_encoded_transactions_root(transactions: &[&[u8]], crypto: &dyn Crypto) -> H256 {
+    if transactions.is_empty() {
+        return *crate::constants::EMPTY_TRIE_HASH;
+    }
+    let trie = ethrex_trie::OrderedTrie::new(transactions.len());
+    let mut leaf_buf = Vec::with_capacity(512);
+    let leaf_hashes: Vec<ethrex_trie::NodeHash> = transactions
+        .iter()
+        .enumerate()
+        .map(|(idx, encoded)| trie.leaf_hash_into(idx, encoded, &mut leaf_buf, crypto))
+        .collect();
+    trie.root(&leaf_hashes, crypto)
+}
+
 pub fn compute_receipts_root(receipts: &[Receipt], crypto: &dyn Crypto) -> H256 {
     if receipts.is_empty() {
         return *crate::constants::EMPTY_TRIE_HASH;
@@ -1814,6 +1832,41 @@ mod test {
                 .unwrap(),
         );
         assert_eq!(transactions_root, expected_root);
+    }
+
+    /// The root over encoded transactions SHALL be the root over the transactions, for every
+    /// type and past the trie's one-byte keys.
+    #[test]
+    fn encoded_transactions_root_matches_the_decoded_one() {
+        use crate::types::{
+            EIP1559Transaction, EIP2930Transaction, EIP4844Transaction, EIP7702Transaction,
+            FrameTransaction, LegacyTransaction,
+        };
+        let crypto = ethrex_crypto::NativeCrypto;
+        let types = [
+            Transaction::LegacyTransaction(LegacyTransaction::default()),
+            Transaction::EIP2930Transaction(EIP2930Transaction::default()),
+            Transaction::EIP1559Transaction(EIP1559Transaction::default()),
+            Transaction::EIP4844Transaction(EIP4844Transaction::default()),
+            Transaction::EIP7702Transaction(EIP7702Transaction::default()),
+            Transaction::FrameTransaction(FrameTransaction::default()),
+        ];
+        let blocks = types.iter().map(|tx| vec![tx.clone()]).chain(
+            [0, 6, 15, 16, 130].map(|len| types.iter().cycle().take(len).cloned().collect()),
+        );
+        for transactions in blocks {
+            let encoded: Vec<Vec<u8>> = transactions
+                .iter()
+                .map(Transaction::encode_canonical_to_vec)
+                .collect();
+            let encoded: Vec<&[u8]> = encoded.iter().map(Vec::as_slice).collect();
+            assert_eq!(
+                compute_encoded_transactions_root(&encoded, &crypto),
+                compute_transactions_root(&transactions, &crypto),
+                "{} transactions",
+                transactions.len()
+            );
+        }
     }
 
     #[test]

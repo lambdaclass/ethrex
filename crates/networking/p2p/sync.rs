@@ -35,12 +35,14 @@ pub use full::sync_head_executed;
 pub(crate) use full::sync_head_executed_verified;
 
 use crate::metrics::METRICS;
-use crate::peer_handler::{BlockRequestOrder, HeaderFetchOutcome, PeerHandler, PeerHandlerError};
+use crate::peer_handler::{
+    BlockRequestOrder, HeaderFetchOutcome, InvalidCommittedBody, PeerHandler, PeerHandlerError,
+};
 use crate::snap::constants::{EXECUTE_BATCH_SIZE_DEFAULT, MIN_FULL_BLOCKS};
 use crate::utils::delete_leaves_folder_cancellable;
 use ethrex_blockchain::{Blockchain, error::ChainError};
 use ethrex_common::{
-    H256,
+    H256, InvalidBlockError,
     types::{BlockHeader, BlockNumber},
 };
 use ethrex_rlp::error::RLPDecodeError;
@@ -2047,6 +2049,14 @@ impl SyncError {
             // PeerHandler handled above by delegation
             SyncError::PeerHandler(_) => unreachable!(),
         }
+    }
+}
+
+impl From<InvalidCommittedBody> for SyncError {
+    fn from(invalid: InvalidCommittedBody) -> Self {
+        Self::Chain(ChainError::InvalidBlock(
+            InvalidBlockError::InvalidTransaction(invalid.to_string()),
+        ))
     }
 }
 

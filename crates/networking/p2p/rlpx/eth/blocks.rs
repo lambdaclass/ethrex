@@ -3,9 +3,16 @@ use crate::rlpx::{
     utils::{snappy_compress, snappy_decompress},
 };
 use bytes::BufMut;
-use ethrex_common::types::{BlockBody, BlockHash, BlockHeader, BlockNumber};
+use ethrex_common::{
+    H256,
+    types::{
+        BlockBody, BlockHash, BlockHeader, BlockNumber, Transaction, Withdrawal,
+        compute_encoded_transactions_root, compute_withdrawals_root,
+    },
+};
+use ethrex_crypto::{Crypto, NativeCrypto};
 use ethrex_rlp::{
-    decode::RLPDecode,
+    decode::{RLPDecode, decode_rlp_item, get_item_with_prefix},
     encode::{RLPEncode, list_length},
     error::{RLPDecodeError, RLPEncodeError},
     structs::{Decoder, Encoder},
@@ -453,28 +460,160 @@ impl RLPxMessage for GetBlockBodies {
     }
 }
 
+/// The most transactions a beacon block's execution payload can hold
+/// (`MAX_TRANSACTIONS_PER_PAYLOAD`), so no block after the merge commits to more. Bounds the
+/// work of a transactions root over raw items, which can be a byte each.
+const MAX_TRANSACTIONS_PER_PAYLOAD: usize = 1 << 20;
+
+/// One body of a [`BlockBodies`] message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DecodedBlockBody {
+    /// Every transaction decodes. Whether a header commits to the body is not checked yet.
+    Valid(BlockBody),
+    /// The body is well formed, but holds a transaction that does not decode.
+    UndecodableTransactions(UndecodableBlockBody),
+}
+
+impl RLPDecode for DecodedBlockBody {
+    fn decode_unfinished(rlp: &[u8]) -> Result<(Self, &[u8]), RLPDecodeError> {
+        match BlockBody::decode_unfinished(rlp) {
+            Ok((body, rest)) => Ok((Self::Valid(body), rest)),
+            Err(error) => UndecodableBlockBody::decode_unfinished(rlp)
+                .map(|(body, rest)| (Self::UndecodableTransactions(body), rest))
+                .map_err(|_| error),
+        }
+    }
+}
+
+/// A well-formed block body holding a transaction that does not decode.
+///
+/// A block whose header commits to it is invalid, whoever served it, since the header binds
+/// the transactions' bytes. Without such a header it proves nothing, and its sender made it up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UndecodableBlockBody {
+    /// The payload of the RLP list of transactions, as received. Kept whole rather than as
+    /// one buffer per item, which would multiply the size of a message of tiny items.
+    transactions: Vec<u8>,
+    ommers: Vec<BlockHeader>,
+    withdrawals: Option<Vec<Withdrawal>>,
+    /// Why the first transaction that does not decode fails to.
+    error: RLPDecodeError,
+}
+
+impl UndecodableBlockBody {
+    /// Why the body's first undecodable transaction fails to decode.
+    pub fn error(&self) -> &RLPDecodeError {
+        &self.error
+    }
+
+    /// The first of `headers` that commits to this body, which proves its block invalid.
+    pub fn committing_header<'a>(&self, headers: &'a [BlockHeader]) -> Option<&'a BlockHeader> {
+        let transactions = trie_values(&self.transactions).ok()?;
+        let transactions_root = compute_encoded_transactions_root(&transactions, &NativeCrypto);
+        let ommers_hash = H256(NativeCrypto.keccak256(&self.ommers.encode_to_vec()));
+        // Present exactly when the header has a withdrawals root, as `validate_block_body` asks.
+        let withdrawals_root = self
+            .withdrawals
+            .as_ref()
+            .map(|withdrawals| compute_withdrawals_root(withdrawals, &NativeCrypto));
+        headers.iter().find(|header| {
+            header.transactions_root == transactions_root
+                && header.ommers_hash == ommers_hash
+                && header.withdrawals_root == withdrawals_root
+        })
+    }
+}
+
+impl RLPDecode for UndecodableBlockBody {
+    /// Fails unless the body is well formed and one of its transactions does not decode.
+    ///
+    /// The transactions are decoded from the bytes a header commits to, not from the items of
+    /// the message. The two can disagree: a legacy transaction wrapped in a byte string is not
+    /// a valid item, but it has the same trie value as the unwrapped one. Judging the item
+    /// would let a peer pass off a valid block as invalid by re-wrapping its transactions.
+    fn decode_unfinished(rlp: &[u8]) -> Result<(Self, &[u8]), RLPDecodeError> {
+        let decoder = Decoder::new(rlp)?;
+        let (transactions, decoder) = decoder.get_encoded_item_ref()?;
+        let (true, transactions, _) = decode_rlp_item(transactions)? else {
+            return Err(RLPDecodeError::UnexpectedString);
+        };
+        let Some(error) = trie_values(transactions)?
+            .into_iter()
+            .find_map(|value| Transaction::decode_canonical(value).err())
+        else {
+            return Err(RLPDecodeError::MalformedData);
+        };
+        let (ommers, decoder) = decoder.decode_field("ommers")?;
+        let (withdrawals, decoder) = decoder.decode_optional_field();
+        let rest = decoder.finish()?;
+        let body = Self {
+            transactions: transactions.to_vec(),
+            ommers,
+            withdrawals,
+            error,
+        };
+        Ok((body, rest))
+    }
+}
+
+/// The items of `transactions`, the payload of a body's list of transactions, as the
+/// transactions trie holds them: a legacy transaction is an RLP list and stays whole, a typed
+/// one (EIP-2718) is a byte string and loses its prefix.
+fn trie_values(mut transactions: &[u8]) -> Result<Vec<&[u8]>, RLPDecodeError> {
+    let mut values = Vec::new();
+    while !transactions.is_empty() {
+        if values.len() == MAX_TRANSACTIONS_PER_PAYLOAD {
+            return Err(RLPDecodeError::InvalidLength);
+        }
+        let (item, rest) = get_item_with_prefix(transactions)?;
+        let (is_list, payload, _) = decode_rlp_item(item)?;
+        values.push(if is_list { item } else { payload });
+        transactions = rest;
+    }
+    Ok(values)
+}
+
 // https://github.com/ethereum/devp2p/blob/master/caps/eth.md#blockbodies-0x06
 #[derive(Debug, Clone)]
 pub struct BlockBodies {
     // id is a u64 chosen by the requesting peer, the responding peer must mirror the value for the response
     // https://github.com/ethereum/devp2p/blob/master/caps/eth.md#protocol-messages
     pub id: u64,
-    pub block_bodies: Vec<BlockBody>,
+    pub block_bodies: Vec<DecodedBlockBody>,
 }
 
 impl BlockBodies {
     pub fn new(id: u64, block_bodies: Vec<BlockBody>) -> Self {
-        Self { block_bodies, id }
+        Self {
+            block_bodies: block_bodies
+                .into_iter()
+                .map(DecodedBlockBody::Valid)
+                .collect(),
+            id,
+        }
     }
 }
 
 impl RLPxMessage for BlockBodies {
     const CODE: u8 = 0x06;
+    /// Fails if a body holds an undecodable transaction: this node has no such block to serve.
     fn encode(&self, buf: &mut dyn BufMut) -> Result<(), RLPEncodeError> {
+        let mut block_bodies = vec![];
+        let mut encoder = Encoder::new(&mut block_bodies);
+        for body in &self.block_bodies {
+            let DecodedBlockBody::Valid(body) = body else {
+                return Err(RLPEncodeError::Custom(
+                    "a block body with an undecodable transaction is never served".to_string(),
+                ));
+            };
+            encoder = encoder.encode_field(body);
+        }
+        encoder.finish();
+
         let mut encoded_data = vec![];
         Encoder::new(&mut encoded_data)
             .encode_field(&self.id)
-            .encode_field(&self.block_bodies)
+            .encode_raw(&block_bodies)
             .finish();
 
         let msg_data = snappy_compress(encoded_data)?;
@@ -486,9 +625,12 @@ impl RLPxMessage for BlockBodies {
         let decompressed_data = snappy_decompress(msg_data)?;
         let decoder = Decoder::new(&decompressed_data)?;
         let (id, decoder): (u64, _) = decoder.decode_field("request-id")?;
-        let (block_bodies, _): (Vec<BlockBody>, _) = decoder.decode_field("blockBodies")?;
+        let (block_bodies, decoder) = decoder.decode_field("blockBodies")?;
+        if !decoder.finish()?.is_empty() {
+            return Err(RLPDecodeError::InvalidLength);
+        }
 
-        Ok(Self::new(id, block_bodies))
+        Ok(Self { id, block_bodies })
     }
 }
 
@@ -553,5 +695,312 @@ mod fetch_headers_tests {
         assert_eq!(served(1, 5, 0, true).await, [1, 0]);
         assert_eq!(served(6, 5, 0, false).await, [6, 7]);
         assert!(served(u64::MAX, 5, 0, false).await.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod block_bodies_tests {
+    use super::*;
+    use crate::scripted_peer::{
+        block_bodies_payload, decodable, encoded_body, list, transaction_item, transactions_root,
+        undecodable,
+    };
+    use ethrex_common::types::{
+        EIP1559Transaction, EIP2930Transaction, EIP4844Transaction, EIP7702Transaction,
+        FrameTransaction, LegacyTransaction, compute_transactions_root,
+    };
+
+    /// A header after Shanghai that commits to the given transactions, each as the trie holds
+    /// it, with no ommers and no withdrawals.
+    fn header(transactions: &[Vec<u8>]) -> BlockHeader {
+        let body = BlockBody::empty();
+        BlockHeader {
+            transactions_root: transactions_root(transactions),
+            ommers_hash: *ethrex_common::constants::DEFAULT_OMMERS_HASH,
+            withdrawals_root: body
+                .withdrawals
+                .map(|withdrawals| compute_withdrawals_root(&withdrawals, &NativeCrypto)),
+            ..Default::default()
+        }
+    }
+
+    fn decode(body: Vec<u8>) -> Result<DecodedBlockBody, RLPDecodeError> {
+        let mut message = BlockBodies::decode(&block_bodies_payload(7, &[body]))?;
+        assert_eq!(message.id, 7);
+        assert_eq!(message.block_bodies.len(), 1);
+        Ok(message.block_bodies.remove(0))
+    }
+
+    /// The items of a body's list of transactions SHALL give the values the header's
+    /// transactions root is computed from, for every transaction type and past the trie's
+    /// one-byte keys.
+    #[test]
+    fn raw_transactions_have_the_root_of_the_decoded_ones() {
+        let types = [
+            Transaction::LegacyTransaction(LegacyTransaction::default()),
+            Transaction::EIP2930Transaction(EIP2930Transaction::default()),
+            Transaction::EIP1559Transaction(EIP1559Transaction::default()),
+            Transaction::EIP4844Transaction(EIP4844Transaction::default()),
+            Transaction::EIP7702Transaction(EIP7702Transaction::default()),
+            Transaction::FrameTransaction(FrameTransaction::default()),
+        ];
+        let blocks = types.iter().map(|tx| vec![tx.clone()]).chain(
+            [0, 6, 15, 16, 17, 130].map(|len| types.iter().cycle().take(len).cloned().collect()),
+        );
+        for transactions in blocks {
+            let encoded = transactions.encode_to_vec();
+            let (_, items, _) = decode_rlp_item(&encoded).unwrap();
+            let values = trie_values(items).unwrap();
+            for (value, tx) in values.iter().zip(&transactions) {
+                assert_eq!(*value, tx.encode_canonical_to_vec(), "{:?}", tx.tx_type());
+            }
+            assert_eq!(
+                compute_encoded_transactions_root(&values, &NativeCrypto),
+                compute_transactions_root(&transactions, &NativeCrypto),
+                "{} transactions",
+                transactions.len()
+            );
+        }
+    }
+
+    #[test]
+    fn a_body_whose_transactions_decode_is_valid() {
+        let transactions = [decodable(), decodable()];
+        let DecodedBlockBody::Valid(body) = decode(encoded_body(&transactions)).unwrap() else {
+            panic!("the transactions decode");
+        };
+        assert_eq!(body.transactions.len(), 2);
+        assert_eq!(body.withdrawals, Some(vec![]));
+    }
+
+    /// A body with a transaction that does not decode SHALL be kept, whatever is wrong with
+    /// the transaction and wherever it is, and match the header committing to it alone.
+    #[test]
+    fn an_undecodable_transaction_keeps_its_body() {
+        for (what, tx) in undecodable() {
+            for transactions in [
+                vec![tx.clone()],
+                vec![decodable(), tx.clone()],
+                vec![tx.clone(), decodable()],
+            ] {
+                let DecodedBlockBody::UndecodableTransactions(body) =
+                    decode(encoded_body(&transactions)).expect(what)
+                else {
+                    panic!("{what}: the body decoded");
+                };
+                assert_eq!(
+                    Some(body.error()),
+                    Transaction::decode_canonical(&tx).err().as_ref(),
+                    "{what}"
+                );
+                let committing = header(&transactions);
+                let other = header(&[decodable()]);
+                assert_eq!(
+                    body.committing_header(&[other.clone(), committing.clone()]),
+                    Some(&committing),
+                    "{what}"
+                );
+                assert_eq!(body.committing_header(&[other]), None, "{what}");
+            }
+        }
+    }
+
+    /// Every part of the body SHALL match the header, withdrawals present exactly when the
+    /// header has their root.
+    #[test]
+    fn an_undecodable_body_matches_a_header_only_as_a_whole() {
+        let transactions = [vec![0x05, 0xc0]];
+        let committing = header(&transactions);
+        let decode_undecodable = |body| match decode(body) {
+            Ok(DecodedBlockBody::UndecodableTransactions(body)) => body,
+            other => panic!("not an undecodable body: {other:?}"),
+        };
+
+        let body = decode_undecodable(encoded_body(&transactions));
+        let ommer = BlockHeader::default();
+        for header in [
+            BlockHeader {
+                withdrawals_root: None,
+                ..committing.clone()
+            },
+            BlockHeader {
+                withdrawals_root: Some(H256::repeat_byte(1)),
+                ..committing.clone()
+            },
+            BlockHeader {
+                ommers_hash: H256(NativeCrypto.keccak256(&vec![ommer.clone()].encode_to_vec())),
+                ..committing.clone()
+            },
+            BlockHeader {
+                transactions_root: H256::repeat_byte(1),
+                ..committing.clone()
+            },
+        ] {
+            assert_eq!(body.committing_header(&[header]), None);
+        }
+
+        let items = list(&[transaction_item(&transactions[0])]);
+        let no_ommers = Vec::<BlockHeader>::new().encode_to_vec();
+        let without_withdrawals = decode_undecodable(list(&[items.clone(), no_ommers]));
+        assert_eq!(
+            without_withdrawals.committing_header(std::slice::from_ref(&committing)),
+            None
+        );
+        let with_ommer = decode_undecodable(list(&[
+            items,
+            vec![ommer].encode_to_vec(),
+            Vec::<Withdrawal>::new().encode_to_vec(),
+        ]));
+        assert_eq!(with_ommer.committing_header(&[committing]), None);
+    }
+
+    /// A legacy transaction wrapped in a byte string does not decode as an item, yet has the
+    /// trie value of the unwrapped one. A peer SHALL NOT be able to use that to turn a valid
+    /// block's body into one that proves the block invalid.
+    #[test]
+    fn a_rewrapped_legacy_transaction_proves_nothing() {
+        let legacy = Transaction::LegacyTransaction(LegacyTransaction::default());
+        let wrapped = <[u8] as RLPEncode>::encode_to_vec(&legacy.encode_canonical_to_vec());
+        assert!(Transaction::decode(&wrapped).is_err());
+        let body = |items: &[Vec<u8>]| {
+            list(&[
+                list(items),
+                Vec::<BlockHeader>::new().encode_to_vec(),
+                Vec::<Withdrawal>::new().encode_to_vec(),
+            ])
+        };
+        assert!(decode(body(&[legacy.encode_to_vec()])).is_ok());
+        assert!(decode(body(std::slice::from_ref(&wrapped))).is_err());
+        assert!(decode(body(&[transaction_item(&decodable()), wrapped])).is_err());
+    }
+
+    /// Only the transactions may fail to decode: anything else wrong with the message SHALL
+    /// make it undecodable, whether or not a transaction is too.
+    #[test]
+    fn a_malformed_message_does_not_decode() {
+        let no_ommers = || Vec::<BlockHeader>::new().encode_to_vec();
+        let no_withdrawals = || Vec::<Withdrawal>::new().encode_to_vec();
+        let string = || <[u8] as RLPEncode>::encode_to_vec(b"not a list");
+        for tx in [decodable(), vec![0x05, 0xc0]] {
+            let item = transaction_item(&tx);
+            let items = || list(std::slice::from_ref(&item));
+            for (what, body) in [
+                ("no ommers", list(&[items()])),
+                (
+                    "ommers that are no list",
+                    list(&[items(), string(), no_withdrawals()]),
+                ),
+                (
+                    "a malformed ommer",
+                    list(&[items(), list(&[string()]), no_withdrawals()]),
+                ),
+                (
+                    "withdrawals that are no list",
+                    list(&[items(), no_ommers(), string()]),
+                ),
+                (
+                    "a malformed withdrawal",
+                    list(&[items(), no_ommers(), list(&[string()])]),
+                ),
+                (
+                    "a fourth field",
+                    list(&[items(), no_ommers(), no_withdrawals(), no_withdrawals()]),
+                ),
+                (
+                    "transactions that are no list",
+                    list(&[string(), no_ommers(), no_withdrawals()]),
+                ),
+                (
+                    // A string of 10 bytes that holds one.
+                    "a truncated item",
+                    list(&[
+                        list(&[item.clone(), vec![0x8a, 1]]),
+                        no_ommers(),
+                        no_withdrawals(),
+                    ]),
+                ),
+                (
+                    // The one-byte string 0x01, which is its own encoding.
+                    "an item that is not canonical RLP",
+                    list(&[
+                        list(&[item.clone(), vec![0x81, 1]]),
+                        no_ommers(),
+                        no_withdrawals(),
+                    ]),
+                ),
+                ("a body that is no list", string()),
+            ] {
+                assert!(decode(body).is_err(), "{what}");
+            }
+
+            let body = encoded_body(std::slice::from_ref(&tx));
+            let bodies = list(std::slice::from_ref(&body));
+            let id = 7u64.encode_to_vec();
+            let decode = |message: Vec<u8>| {
+                BlockBodies::decode(&snappy_compress(message).expect("compresses"))
+            };
+            assert!(decode(list(&[id.clone(), bodies.clone()])).is_ok());
+            assert!(decode(list(&[id.clone(), bodies.clone(), vec![0x01]])).is_err());
+            assert!(decode([list(&[id.clone(), bodies]), vec![0x01]].concat()).is_err());
+            assert!(decode(list(std::slice::from_ref(&id))).is_err());
+        }
+    }
+
+    /// No block holds more transactions than a beacon block's payload can, so a body that
+    /// does SHALL be refused before any work on its transactions root.
+    #[test]
+    fn a_body_with_too_many_transactions_does_not_decode() {
+        let at_the_limit = vec![0x05; MAX_TRANSACTIONS_PER_PAYLOAD];
+        assert_eq!(
+            trie_values(&at_the_limit).map(|values| values.len()),
+            Ok(MAX_TRANSACTIONS_PER_PAYLOAD)
+        );
+        let over_the_limit = [at_the_limit, vec![0x05]].concat();
+        assert_eq!(
+            trie_values(&over_the_limit),
+            Err(RLPDecodeError::InvalidLength)
+        );
+    }
+
+    /// The node SHALL serve its blocks as before, and fail rather than serve an undecodable
+    /// body.
+    #[test]
+    fn only_valid_bodies_are_encoded() {
+        let body = BlockBody {
+            transactions: vec![
+                Transaction::LegacyTransaction(LegacyTransaction::default()),
+                Transaction::decode_canonical(&decodable()).unwrap(),
+            ],
+            ommers: vec![],
+            withdrawals: Some(vec![]),
+        };
+        let bodies = vec![body.clone(), BlockBody::empty()];
+        let mut encoded = Vec::new();
+        BlockBodies::new(7, bodies.clone())
+            .encode(&mut encoded)
+            .unwrap();
+        assert_eq!(
+            encoded,
+            block_bodies_payload(
+                7,
+                &[body.encode_to_vec(), BlockBody::empty().encode_to_vec()]
+            )
+        );
+        assert_eq!(
+            BlockBodies::decode(&encoded).unwrap().block_bodies,
+            bodies
+                .into_iter()
+                .map(DecodedBlockBody::Valid)
+                .collect::<Vec<_>>()
+        );
+
+        let undecodable = decode(encoded_body(&[vec![0x05, 0xc0]])).unwrap();
+        let message = BlockBodies {
+            id: 7,
+            block_bodies: vec![DecodedBlockBody::Valid(body), undecodable],
+        };
+        let mut encoded = Vec::new();
+        assert!(message.encode(&mut encoded).is_err());
+        assert!(encoded.is_empty());
     }
 }

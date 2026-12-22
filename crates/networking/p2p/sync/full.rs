@@ -4,13 +4,14 @@
 //! are fetched via p2p eth requests and executed to rebuild the state.
 
 use std::cmp::min;
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ethrex_blockchain::{BatchBlockProcessingFailure, Blockchain, error::ChainError};
 use ethrex_common::{
     H256,
-    types::{Block, BlockBody, BlockHeader, block_access_list::BlockAccessList},
+    types::{Block, BlockHeader, block_access_list::BlockAccessList},
 };
 use ethrex_storage::{DB_COMMIT_THRESHOLD, Store};
 use tokio::sync::RwLock;
@@ -18,7 +19,9 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
-use crate::peer_handler::{BlockRequestOrder, HeaderFetchOutcome, PeerHandler};
+use crate::peer_handler::{
+    BlockBodiesOutcome, BlockRequestOrder, HeaderFetchOutcome, InvalidCommittedBody, PeerHandler,
+};
 use crate::snap::constants::{
     MAX_BLOCK_BODIES_TO_REQUEST, MAX_BODY_FETCH_ATTEMPTS, MAX_HEADER_FETCH_ATTEMPTS,
 };
@@ -75,22 +78,24 @@ fn humanize_secs(secs: u64) -> String {
 /// the caller to stop the cycle gracefully and wait for a fresh sync head rather than
 /// aborting the whole cycle with an error (which would discard the downloaded headers and
 /// re-walk them from scratch on every retry).
+///
+/// A header proven invalid by its body is an answer, not a failure: it is returned at once.
 async fn request_bodies_with_retry(
     peers: &mut PeerHandler,
     headers: &[BlockHeader],
     cancel_token: &CancellationToken,
-) -> Result<Option<Vec<BlockBody>>, SyncError> {
+) -> Result<Option<BlockBodiesOutcome>, SyncError> {
     for attempt in 1..=MAX_BODY_FETCH_ATTEMPTS {
         if cancel_token.is_cancelled() {
             return Ok(None);
         }
-        let bodies = tokio::select! {
+        let outcome = tokio::select! {
             biased;
             _ = cancel_token.cancelled() => return Ok(None),
             res = peers.request_block_bodies(headers) => res?,
         };
-        if let Some(bodies) = bodies {
-            return Ok(Some(bodies));
+        if outcome.is_some() {
+            return Ok(outcome);
         }
         // On the final attempt don't log "retrying" or sleep: the loop is about to give up.
         // The caller emits the "bodies unavailable after retries" message. Mirrors the
@@ -114,6 +119,130 @@ async fn request_bodies_with_retry(
         }
     }
     Ok(None)
+}
+
+/// The blocks downloaded for one batch of headers, in chain order.
+struct DownloadedBatch {
+    /// The batch's blocks, up to the invalid one if there is one.
+    blocks: Vec<Block>,
+    /// Whether `blocks` reaches the newest downloaded header.
+    final_batch: bool,
+    invalid: Option<InvalidSuffix>,
+}
+
+/// The rest of a batch from a block whose body proves it invalid.
+struct InvalidSuffix {
+    body: InvalidCommittedBody,
+    /// The hashes of that block and of the batch's later blocks, which build on it.
+    hashes: Vec<H256>,
+}
+
+/// Downloads the bodies of `headers`, a run of the chain in ascending order.
+///
+/// Once a header is proven invalid the later ones are not worth a body, but the earlier ones
+/// still are, even those the answering peer skipped: a block can only be reported invalid
+/// together with its latest valid ancestor, which takes executing every block before it.
+///
+/// `Ok(None)` when cancelled, or when no peer served some body after all retries.
+#[allow(clippy::indexing_slicing)]
+async fn download_batch(
+    peers: &mut PeerHandler,
+    mut headers: Vec<BlockHeader>,
+    final_batch: bool,
+    cancel_token: &CancellationToken,
+) -> Result<Option<DownloadedBatch>, SyncError> {
+    let mut blocks = Vec::with_capacity(headers.len());
+    let mut invalid: Option<InvalidSuffix> = None;
+    while !headers.is_empty() {
+        let end = min(MAX_BLOCK_BODIES_TO_REQUEST, headers.len());
+        let bodies = match request_bodies_with_retry(peers, &headers[..end], cancel_token).await? {
+            Some(BlockBodiesOutcome::Bodies(bodies)) => bodies,
+            Some(BlockBodiesOutcome::InvalidBlock {
+                valid_prefix,
+                invalid: body,
+            }) => {
+                let invalid_hash = body.header.hash();
+                let position = headers
+                    .iter()
+                    .position(|header| header.hash() == invalid_hash)
+                    .ok_or(SyncError::InvalidRangeReceived)?;
+                let mut hashes: Vec<H256> = headers
+                    .drain(position..)
+                    .map(|header| header.hash())
+                    .collect();
+                if let Some(later) = invalid.take() {
+                    hashes.extend(later.hashes);
+                }
+                invalid = Some(InvalidSuffix { body, hashes });
+                valid_prefix
+            }
+            None => {
+                if !cancel_token.is_cancelled() {
+                    // Bodies unavailable after retries: stop gracefully so the executor
+                    // finishes what it has and the cycle ends without an error. The next
+                    // forkchoice head will trigger a fresh attempt.
+                    let eth_capable_peers = peers.eth_capable_peer_count().await;
+                    warn!(
+                        eth_capable_peers,
+                        "Block bodies unavailable from peers after retries; pausing full sync until a new forkchoice head arrives"
+                    );
+                }
+                return Ok(None);
+            }
+        };
+        debug!("Obtained: {} block bodies", bodies.len());
+        blocks.extend(
+            headers
+                .drain(..bodies.len())
+                .zip(bodies)
+                .map(|(header, body)| Block { header, body }),
+        );
+    }
+    Ok(Some(DownloadedBatch {
+        blocks,
+        final_batch: final_batch && invalid.is_none(),
+        invalid,
+    }))
+}
+
+/// Records the blocks from an invalid one up to the sync head as invalid, so the Engine API
+/// answers `INVALID` with `last_valid_hash` for any of them.
+///
+/// `batch` holds the blocks of the invalid one's batch not recorded yet, `later_batches` the
+/// numbers of the later downloaded headers, which the store holds, and `pending_blocks` the
+/// blocks after those, received from the consensus client. The sync head goes first: it is
+/// the block the consensus client asks about.
+#[allow(clippy::arithmetic_side_effects, clippy::as_conversions)]
+async fn record_invalid_chain(
+    store: &Store,
+    last_valid_hash: H256,
+    batch: Vec<H256>,
+    later_batches: Range<u64>,
+    pending_blocks: &[Block],
+    sync_head: H256,
+    cancel_token: &CancellationToken,
+) -> Result<(), SyncError> {
+    let hashes = std::iter::once(sync_head)
+        .chain(batch)
+        .chain(pending_blocks.iter().map(Block::hash));
+    for hash in hashes {
+        store
+            .set_latest_valid_ancestor(hash, last_valid_hash)
+            .await?;
+    }
+    for start in later_batches.clone().step_by(*EXECUTE_BATCH_SIZE) {
+        if cancel_token.is_cancelled() {
+            break;
+        }
+        let batch_size = (later_batches.end - start).min(*EXECUTE_BATCH_SIZE as u64);
+        let headers = store.read_fullsync_batch(start, batch_size).await?;
+        for header in headers.iter().flatten() {
+            store
+                .set_latest_valid_ancestor(header.hash(), last_valid_hash)
+                .await?;
+        }
+    }
+    Ok(())
 }
 
 /// A block is a valid full-sync resume point only if it is canonical AND its post-state is
@@ -1772,7 +1901,7 @@ pub(crate) async fn sync_cycle_full_with_target(
     // Pipeline: download block bodies in a background task while the main loop executes.
     // This overlaps network I/O with block execution for better throughput.
     let (body_tx, mut body_rx) =
-        tokio::sync::mpsc::channel::<Result<(Vec<Block>, bool), SyncError>>(2);
+        tokio::sync::mpsc::channel::<Result<DownloadedBatch, SyncError>>(2);
 
     // Dedicated child cancellation token for `download_task` so an early exit (stale FCU or
     // batch execution error) cancels in-flight body retries immediately instead of stalling
@@ -1794,45 +1923,11 @@ pub(crate) async fn sync_cycle_full_with_target(
     let download_task = tokio::spawn(async move {
         // If single_batch, we already have headers in memory — send them as the one and only batch.
         if single_batch {
-            let final_batch = true;
-            let mut batch_headers = headers;
-            let mut blocks = Vec::new();
-            while !batch_headers.is_empty() {
-                let end = min(MAX_BLOCK_BODIES_TO_REQUEST, batch_headers.len());
-                let header_batch = &batch_headers[..end];
-                match request_bodies_with_retry(&mut download_peers, header_batch, &task_cancel)
-                    .await
-                {
-                    Ok(Some(bodies)) => {
-                        debug!("Obtained: {} block bodies", bodies.len());
-                        let block_batch = batch_headers
-                            .drain(..bodies.len())
-                            .zip(bodies)
-                            .map(|(header, body)| Block { header, body });
-                        blocks.extend(block_batch);
-                    }
-                    Ok(None) => {
-                        if task_cancel.is_cancelled() {
-                            return;
-                        }
-                        // Bodies unavailable after retries: stop gracefully (drop the sender)
-                        // so the executor finishes what it has and the cycle ends without an
-                        // error. The next forkchoice head will trigger a fresh attempt.
-                        let eth_capable_peers = download_peers.eth_capable_peer_count().await;
-                        warn!(
-                            eth_capable_peers,
-                            "Block bodies unavailable from peers after retries; pausing full sync until a new forkchoice head arrives"
-                        );
-                        return;
-                    }
-                    Err(e) => {
-                        let _ = body_tx.send(Err(e)).await;
-                        return;
-                    }
-                }
-            }
-            if !blocks.is_empty() {
-                let _ = body_tx.send(Ok((blocks, final_batch))).await;
+            if let Some(batch) = download_batch(&mut download_peers, headers, true, &task_cancel)
+                .await
+                .transpose()
+            {
+                let _ = body_tx.send(batch).await;
             }
             return;
         }
@@ -1855,7 +1950,7 @@ pub(crate) async fn sync_cycle_full_with_target(
                     return;
                 }
             };
-            let mut batch_headers: Vec<_> = match batch_headers
+            let batch_headers: Vec<_> = match batch_headers
                 .into_iter()
                 .map(|opt| opt.ok_or(SyncError::MissingFullsyncBatch))
                 .collect()
@@ -1867,42 +1962,24 @@ pub(crate) async fn sync_cycle_full_with_target(
                 }
             };
 
-            let mut blocks = Vec::new();
-            while !batch_headers.is_empty() {
-                let end = min(MAX_BLOCK_BODIES_TO_REQUEST, batch_headers.len());
-                let header_batch = &batch_headers[..end];
-                match request_bodies_with_retry(&mut download_peers, header_batch, &task_cancel)
-                    .await
-                {
-                    Ok(Some(bodies)) => {
-                        debug!("Obtained: {} block bodies", bodies.len());
-                        let block_batch = batch_headers
-                            .drain(..bodies.len())
-                            .zip(bodies)
-                            .map(|(header, body)| Block { header, body });
-                        blocks.extend(block_batch);
-                    }
-                    Ok(None) => {
-                        if task_cancel.is_cancelled() {
-                            return;
-                        }
-                        // Bodies unavailable after retries: stop gracefully (drop the sender)
-                        // so the executor finishes what it has and the cycle ends without an
-                        // error. The next forkchoice head will trigger a fresh attempt.
-                        let eth_capable_peers = download_peers.eth_capable_peer_count().await;
-                        warn!(
-                            eth_capable_peers,
-                            "Block bodies unavailable from peers after retries; pausing full sync until a new forkchoice head arrives"
-                        );
-                        return;
-                    }
-                    Err(e) => {
-                        let _ = body_tx.send(Err(e)).await;
-                        return;
-                    }
+            let batch = match download_batch(
+                &mut download_peers,
+                batch_headers,
+                final_batch,
+                &task_cancel,
+            )
+            .await
+            {
+                Ok(Some(batch)) => batch,
+                Ok(None) => return,
+                Err(e) => {
+                    let _ = body_tx.send(Err(e)).await;
+                    return;
                 }
-            }
-            if !blocks.is_empty() && body_tx.send(Ok((blocks, final_batch))).await.is_err() {
+            };
+            // Nothing after an invalid block is worth downloading.
+            let chain_ends = batch.invalid.is_some();
+            if body_tx.send(Ok(batch)).await.is_err() || chain_ends {
                 // Receiver dropped (execution loop stopped), stop downloading
                 return;
             }
@@ -1913,6 +1990,7 @@ pub(crate) async fn sync_cycle_full_with_target(
     // whether we executed through to the cycle's full target (including any pending suffix).
     let mut reached_target = false;
     let mut superseded_by_fcu = false;
+    let mut failure = None;
     loop {
         if store.fcu_epoch() != expected_fcu_epoch {
             superseded_by_fcu = true;
@@ -1932,23 +2010,78 @@ pub(crate) async fn sync_cycle_full_with_target(
         let Some(result) = next_batch else {
             break;
         };
-        let (blocks, final_batch) = result?;
-        debug!(
-            "Executing {} blocks for full sync. First block hash: {:#?} Last block hash: {:#?}",
-            blocks.len(),
-            blocks.first().ok_or(SyncError::NoBlocks)?.hash(),
-            blocks.last().ok_or(SyncError::NoBlocks)?.hash()
-        );
-        let outcome = add_blocks_in_batch(
-            blockchain.clone(),
-            cancel_token.clone(),
+        let DownloadedBatch {
             blocks,
             final_batch,
-            store.clone(),
-            peers,
-            &target,
-        )
-        .await?;
+            invalid,
+        } = result?;
+        let (invalid, invalid_hashes) = match invalid {
+            Some(InvalidSuffix { body, hashes }) => (Some(body), hashes),
+            None => (None, vec![]),
+        };
+        let blocks_end = match (blocks.last(), &invalid) {
+            (Some(last), _) => last.header.number + 1,
+            (None, Some(invalid)) => invalid.header.number,
+            (None, None) => continue,
+        };
+
+        // The latest valid ancestor of a block of the batch proven invalid, and the error.
+        let mut verdict: Option<(H256, SyncError)> = None;
+        let mut outcome = BatchPublishOutcome::Published;
+        // A batch that opens with an invalid block has nothing to execute.
+        if let (Some(first), Some(last)) = (blocks.first(), blocks.last()) {
+            let last_hash = last.hash();
+            debug!(
+                "Executing {} blocks for full sync. First block hash: {:#?} Last block hash: {:#?}",
+                blocks.len(),
+                first.hash(),
+                last_hash
+            );
+            match add_blocks_in_batch(
+                blockchain.clone(),
+                cancel_token.clone(),
+                blocks,
+                final_batch,
+                store.clone(),
+                peers,
+                &target,
+            )
+            .await
+            {
+                Ok(published) => outcome = published,
+                // A block that fails validation is recorded as invalid together with the rest
+                // of `blocks`. The ones after them build on it too.
+                Err(error) => match store.get_latest_valid_ancestor(last_hash).await? {
+                    Some(last_valid_hash) => verdict = Some((last_valid_hash, error)),
+                    None => return Err(error),
+                },
+            }
+        }
+        // The parent of a block with an invalid body is its latest valid ancestor only once
+        // executed. Execution can have stopped short of it, when a forkchoice update superseded
+        // this cycle: a later cycle then reports the block.
+        if verdict.is_none()
+            && let Some(invalid) = invalid
+            && sync_head_executed_verified(&store, invalid.header.parent_hash)?
+        {
+            warn!("Full sync found an invalid block: {invalid}");
+            verdict = Some((invalid.header.parent_hash, invalid.into()));
+        }
+        if let Some((last_valid_hash, error)) = verdict {
+            let later_batches = blocks_end + invalid_hashes.len() as u64..end_block_number;
+            record_invalid_chain(
+                &store,
+                last_valid_hash,
+                invalid_hashes,
+                later_batches,
+                &pending_blocks,
+                fcu_head_hash,
+                &cancel_token,
+            )
+            .await?;
+            failure = Some(error);
+            break;
+        }
         if outcome == BatchPublishOutcome::Stale {
             superseded_by_fcu = true;
             break;
@@ -1964,6 +2097,11 @@ pub(crate) async fn sync_cycle_full_with_target(
 
     // Ensure the download task completes and propagate any panics
     download_task.await?;
+
+    if let Some(error) = failure {
+        store.clear_fullsync_headers().await?;
+        return Err(error);
+    }
 
     if superseded_by_fcu || store.fcu_epoch() != expected_fcu_epoch {
         store.clear_fullsync_headers().await?;
@@ -3133,3 +3271,7 @@ async fn run_blocks_pipeline(
 #[cfg(test)]
 #[path = "full_soundness_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "full_invalid_body_tests.rs"]
+mod invalid_body_tests;

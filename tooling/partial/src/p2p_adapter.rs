@@ -14,7 +14,7 @@ use bytes::Bytes;
 use ethrex_common::H256;
 use ethrex_common::types::block_access_list::BlockAccessList;
 use ethrex_common::types::{BlockBody, BlockHeader, Receipt, Transaction};
-use ethrex_p2p::peer_handler::PeerHandler;
+use ethrex_p2p::peer_handler::{BlockBodiesOutcome, PeerHandler};
 use ethrex_p2p::peer_table::{PeerTable, PeerTableServerProtocol};
 use ethrex_p2p::rlpx::Message;
 use ethrex_p2p::rlpx::connection::server::PeerConnection;
@@ -272,10 +272,13 @@ impl Peers for P2pPeers {
     async fn bodies(&self, headers: Vec<BlockHeader>) -> Result<Reply<Vec<BlockBody>>, NetError> {
         let mut handler = self.peer_handler.clone();
         match handler.request_block_bodies(&headers).await {
-            Ok(Some(bodies)) => Ok(Reply {
+            Ok(Some(BlockBodiesOutcome::Bodies(bodies))) => Ok(Reply {
                 peer: H256::zero(),
                 value: bodies,
             }),
+            Ok(Some(BlockBodiesOutcome::InvalidBlock { invalid, .. })) => {
+                Err(NetError::Rejected(invalid.to_string()))
+            }
             Ok(None) => Err(NetError::NoPeer),
             Err(err) => Err(NetError::Rejected(err.to_string())),
         }

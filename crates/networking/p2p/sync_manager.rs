@@ -20,10 +20,10 @@ use tracing::{error, info, warn};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::{
-    peer_handler::{MAX_BLOCK_BODIES_TO_REQUEST, PeerHandler},
+    peer_handler::{BlockBodiesOutcome, MAX_BLOCK_BODIES_TO_REQUEST, PeerHandler},
     peer_table::{PeerTableServerProtocol, SnapSlotReserveCheck},
     sync::{
-        BackfillConfig, HistoryChain, SnapVersion, SyncDiagnostics, SyncMode, Syncer,
+        BackfillConfig, HistoryChain, SnapVersion, SyncDiagnostics, SyncError, SyncMode, Syncer,
         reconcile_history_bounds_when_synced, run_history_backfill, sync_head_executed_verified,
     },
     utils::current_unix_time,
@@ -1258,7 +1258,7 @@ pub(crate) fn state_sync_needs_trie_nodes(
 
 /// Fetches the bodies of `hashes` from peers, each checked against its stored header,
 /// and stores them. `Ok(false)` when a header is not stored or peers did not serve
-/// every body.
+/// every body. Fails when a header commits to a body that proves its block invalid.
 #[allow(clippy::indexing_slicing)]
 async fn fetch_and_store_bodies(
     peers: &PeerHandler,
@@ -1277,8 +1277,14 @@ async fn fetch_and_store_bodies(
     while !remaining.is_empty() {
         let chunk = &remaining[..remaining.len().min(MAX_BLOCK_BODIES_TO_REQUEST)];
         // Bodies come back validated against their headers, as a leading run.
-        let Some(bodies) = peers.request_block_bodies(chunk).await? else {
-            return Ok(false);
+        let bodies = match peers.request_block_bodies(chunk).await? {
+            Some(BlockBodiesOutcome::Bodies(bodies)) => bodies,
+            // The branch cannot be replayed past an invalid block. It is not recorded as one
+            // here: that takes the last valid block before it, and the replay has not run.
+            Some(BlockBodiesOutcome::InvalidBlock { invalid, .. }) => {
+                return Err(SyncError::from(invalid).into());
+            }
+            None => return Ok(false),
         };
         if bodies.is_empty() {
             return Ok(false);

@@ -14,9 +14,11 @@ use ethrex_crypto::NativeCrypto;
 use ethrex_storage::{BackfilledBlock, Store};
 use tokio::time::{Duration, sleep};
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
-use crate::peer_handler::{MAX_BLOCK_BODIES_TO_REQUEST, PeerHandler};
+use crate::peer_handler::{
+    BlockBodiesOutcome, InvalidCommittedBody, MAX_BLOCK_BODIES_TO_REQUEST, PeerHandler,
+};
 
 use super::{HistoryChain, SyncDiagnostics, SyncError};
 
@@ -375,6 +377,9 @@ enum BackfillProgress {
     /// is running, no peer answered, or `postmerge` was requested on a chain that
     /// has not merged yet.
     Waiting,
+    /// The next block to fill is invalid: its header commits to a body that does not decode.
+    /// No peer can serve a better one, so the task cannot go below it.
+    InvalidHistory(InvalidCommittedBody),
 }
 
 /// Values resolved once per run, after initial sync has finished, rather than on
@@ -461,6 +466,11 @@ pub async fn run_history_backfill(
             // Nothing left to fill, ever: stop instead of waking every 10s to
             // re-check a frontier and floor that cannot change.
             Ok(BackfillProgress::Complete) => return,
+            Ok(BackfillProgress::InvalidHistory(invalid)) => {
+                error!("History backfill stopped: {invalid}");
+                diagnostics.write().await.backfill_stalled = true;
+                return;
+            }
             Ok(BackfillProgress::Waiting) => {
                 idle_steps = idle_steps.saturating_add(1);
                 if idle_steps == BACKFILL_STALL_STEPS {
@@ -593,8 +603,22 @@ async fn backfill_step(
     let Some(receipts) = peers.request_receipts(&headers).await? else {
         return Ok(BackfillProgress::Waiting);
     };
-    let Some(bodies) = peers.request_block_bodies(&headers).await? else {
-        return Ok(BackfillProgress::Waiting);
+    let bodies = match peers.request_block_bodies(&headers).await? {
+        Some(BlockBodiesOutcome::Bodies(bodies)) => bodies,
+        Some(BlockBodiesOutcome::InvalidBlock {
+            valid_prefix,
+            invalid,
+        }) => {
+            if headers
+                .first()
+                .is_some_and(|next| next.hash() == invalid.header.hash())
+            {
+                return Ok(BackfillProgress::InvalidHistory(invalid));
+            }
+            // Fill the blocks above the invalid one first.
+            valid_prefix
+        }
+        None => return Ok(BackfillProgress::Waiting),
     };
 
     // Only take blocks that have BOTH a body and receipts; because both responses
@@ -1147,5 +1171,66 @@ mod tests {
                 .unwrap(),
             None
         );
+    }
+
+    /// History with a block whose header commits to an undecodable body cannot be filled below
+    /// it: the task SHALL fill the blocks above it, report the stall and end.
+    #[tokio::test]
+    async fn backfill_stops_at_a_block_with_an_undecodable_body() {
+        use crate::scripted_peer::{connect, encoded_body, handler, headers_committing_to};
+        use std::collections::HashMap;
+
+        let blocks = [vec![], vec![vec![0x05, 0xc0]], vec![], vec![]];
+        let headers = headers_committing_to(&blocks);
+        let hashes: Vec<_> = headers.iter().map(|header| header.hash()).collect();
+        let store = Store::new("", EngineType::InMemory).expect("in-memory store");
+        store.add_block_headers(headers.clone()).await.unwrap();
+        let canonical = headers.iter().map(|h| (h.number, h.hash())).collect();
+        store
+            .forkchoice_update(canonical, 4, hashes[3], None, None)
+            .await
+            .unwrap();
+        store
+            .add_block_body(hashes[3], BlockBody::empty())
+            .await
+            .unwrap();
+        // As snap sync leaves them once the pivot, block 4, is stored.
+        store.update_earliest_block_number(4).await.unwrap();
+        store.mark_history_bounds_reconciled(None).await.unwrap();
+        let blockchain = Arc::new(Blockchain::default_with_store(store.clone()));
+        blockchain.set_synced();
+
+        let peers = handler(&store);
+        let bodies: HashMap<_, _> = hashes
+            .iter()
+            .copied()
+            .zip(blocks.iter().map(|block| encoded_body(block)))
+            .collect();
+        connect(&peers, &store, 1, vec![], move |hashes| {
+            hashes.iter().map(|hash| bodies[hash].clone()).collect()
+        })
+        .await;
+
+        let diagnostics = Arc::<tokio::sync::RwLock<SyncDiagnostics>>::default();
+        let backfill = run_history_backfill(
+            peers,
+            store.clone(),
+            blockchain,
+            BackfillConfig {
+                mode: HistoryChain::Block(1),
+                tx_index_horizon: 0,
+            },
+            CancellationToken::new(),
+            diagnostics.clone(),
+        );
+        tokio::time::timeout(Duration::from_secs(5), backfill)
+            .await
+            .expect("the task ends");
+        assert!(diagnostics.read().await.backfill_stalled);
+        assert_eq!(store.get_earliest_block_number().await.unwrap(), 3);
+        for (hash, filled) in hashes.iter().zip([false, false, true, true]) {
+            let body = store.get_block_body_by_hash(*hash).await.unwrap();
+            assert_eq!(body.is_some(), filled);
+        }
     }
 }

@@ -1,5 +1,8 @@
 use super::*;
-use ethrex_common::{Bytes, types::Genesis};
+use ethrex_common::{
+    Bytes,
+    types::{BlockBody, Genesis},
+};
 use ethrex_storage::EngineType;
 
 async fn setup_store_with_genesis() -> (Store, BlockHeader) {
