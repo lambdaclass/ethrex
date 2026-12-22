@@ -1,8 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
-};
+use std::sync::{Arc, Mutex};
 
 use crate::rlpx::{
     eth::eth72::transactions::elided_canonical_len,
@@ -754,14 +751,55 @@ enum QuantumEnd {
     Invalid(MempoolError),
 }
 
+/// What a quantum has done with its transactions so far. Its worker updates it after each
+/// one, so it holds whatever ends the quantum: a cancelled or panicked one returns nothing.
+#[derive(Default)]
+struct QuantumProgress {
+    /// How many of its transactions, in order, were processed.
+    processed: usize,
+    /// The positions, among those, of the transactions refused for a failure of this node.
+    local_failures: Vec<usize>,
+}
+
+/// Adds a regular transaction to the pool.
+type AdmitTransaction = Arc<dyn Fn(Transaction) -> Result<H256, MempoolError> + Send + Sync>;
+
 /// Processes a `PooledTransactions` / `PooledTransactions72` list in exact wire order:
 /// - Consecutive regular transactions are batched through `limiter` on Tokio's blocking pool
 ///   in bounded quanta, releasing the regular permit and queue reservation BEFORE any blob
 ///   transaction enters `add_blob_transaction_to_pool` (keeping KZG verification independent).
 /// - Exact `TryInto<Transaction>` conversion error position (e.g. `FeeTokenTransaction`) and
 ///   same-nonce / cumulative-balance ordering across categories are preserved.
-#[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub(crate) async fn handle_pooled_transactions_bounded(
+    pooled_transactions: Vec<P2PTransaction>,
+    node: &Node,
+    blockchain: &Arc<Blockchain>,
+    is_l2_mode: bool,
+    is_requested: bool,
+    limiter: &TxAdmissionLimiter,
+    cancel: &CancellationToken,
+) -> Result<PooledHandleOutcome, MempoolError> {
+    let pool = Arc::clone(blockchain);
+    handle_pooled_transactions_with(
+        pooled_transactions,
+        node,
+        blockchain,
+        is_l2_mode,
+        is_requested,
+        limiter,
+        cancel,
+        Arc::new(move |tx| pool.add_transaction_to_pool_sync(tx)),
+    )
+    .await
+}
+
+/// [`handle_pooled_transactions_bounded`], adding the regular transactions with `admit`.
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::indexing_slicing,
+    clippy::too_many_arguments
+)]
+async fn handle_pooled_transactions_with(
     mut pooled_transactions: Vec<P2PTransaction>,
     node: &Node,
     blockchain: &Arc<Blockchain>,
@@ -769,6 +807,7 @@ pub(crate) async fn handle_pooled_transactions_bounded(
     is_requested: bool,
     limiter: &TxAdmissionLimiter,
     cancel: &CancellationToken,
+    admit: AdmitTransaction,
 ) -> Result<PooledHandleOutcome, MempoolError> {
     let mut outcome = PooledHandleOutcome::default();
     let peer_label = node.to_string();
@@ -930,59 +969,61 @@ pub(crate) async fn handle_pooled_transactions_bounded(
                 } else {
                     Vec::new()
                 };
-                let processed = Arc::new(AtomicUsize::new(0));
-                let processed_in_worker = Arc::clone(&processed);
-                let bc = Arc::clone(blockchain);
+                let progress = Arc::new(Mutex::new(QuantumProgress::default()));
+                let progress_in_worker = Arc::clone(&progress);
+                let admit = Arc::clone(&admit);
                 let peer_for_worker = peer_label.clone();
 
                 let quantum = limiter
                     .run_quantum(reservation, cancel, move |cancel| {
-                        // The positions in the chunk of the transactions refused for a
-                        // failure of this node.
-                        let mut local_failures = Vec::new();
                         for (index, tx) in chunk.into_iter().enumerate() {
                             if cancel.is_cancelled() {
-                                return (QuantumEnd::Cancelled, local_failures);
+                                return QuantumEnd::Cancelled;
                             }
                             let is_frame = matches!(tx, Transaction::FrameTransaction(_));
-                            if let Err(e) = bc.add_transaction_to_pool_sync(tx) {
+                            let mut local_failure = false;
+                            if let Err(e) = admit(tx) {
                                 // EIP-8141 §Peer Handling: a provably invalid frame
                                 // transaction payload disconnects the peer.
                                 if is_frame && e.proves_frame_tx_invalid() {
-                                    return (QuantumEnd::Invalid(e), local_failures);
+                                    return QuantumEnd::Invalid(e);
                                 }
-                                if e.is_local_failure() {
-                                    local_failures.push(index);
-                                }
+                                local_failure = e.is_local_failure();
                                 debug!(
                                     peer=%peer_for_worker,
                                     error=%e,
                                     "Error adding transaction"
                                 );
                             }
-                            processed_in_worker.fetch_add(1, Ordering::Release);
+                            let mut progress =
+                                progress_in_worker.lock().unwrap_or_else(|e| e.into_inner());
+                            progress.processed += 1;
+                            if local_failure {
+                                progress.local_failures.push(index);
+                            }
                         }
-                        (QuantumEnd::Done, local_failures)
+                        QuantumEnd::Done
                     })
-                    .await
-                    .map(|(end, local_failures)| {
-                        // A transaction refused for a failure of this node, which says
-                        // nothing about it, does not complete the request: it is asked
-                        // for again from its other announcers.
-                        outcome.overloaded.extend(
-                            local_failures
-                                .into_iter()
-                                .filter_map(|index| chunk_hashes.get(index).copied()),
-                        );
-                        end
-                    });
+                    .await;
+                // `run_quantum` returns once its worker has exited, so this is final.
+                let QuantumProgress {
+                    processed,
+                    local_failures,
+                } = std::mem::take(&mut *progress.lock().unwrap_or_else(|e| e.into_inner()));
+                // A transaction refused for a failure of this node, which says nothing about
+                // it, does not complete the request, however the quantum ended: it is asked
+                // for again from its other announcers.
+                outcome.overloaded.extend(
+                    local_failures
+                        .into_iter()
+                        .filter_map(|index| chunk_hashes.get(index).copied()),
+                );
                 match quantum {
                     Ok(QuantumEnd::Done) => {}
                     Ok(QuantumEnd::Invalid(invalid)) => return Err(invalid),
                     Ok(QuantumEnd::Cancelled) => {
                         let unprocessed = if is_requested {
-                            let done = processed.load(Ordering::Acquire);
-                            let mut rest = chunk_hashes[done..].to_vec();
+                            let mut rest = chunk_hashes[processed..].to_vec();
                             rest.extend(remaining.map(|tx| tx.payload_hash(&NativeCrypto)));
                             rest.extend(iter.map(|tx| tx.payload_hash()));
                             rest
@@ -997,8 +1038,7 @@ pub(crate) async fn handle_pooled_transactions_bounded(
                     }
                     Err(error) => {
                         let unprocessed = if is_requested {
-                            let done = processed.load(Ordering::Acquire);
-                            let mut rest = chunk_hashes[done..].to_vec();
+                            let mut rest = chunk_hashes[processed..].to_vec();
                             rest.extend(remaining.map(|tx| tx.payload_hash(&NativeCrypto)));
                             rest.extend(iter.map(|tx| tx.payload_hash()));
                             rest
@@ -1734,6 +1774,92 @@ mod tests {
             .get_p2p_transaction_by_hash(&payload_hashes[1])
             .expect("served with its bundle");
         assert_eq!(eth68.transaction_sizes[1], wrapped.encode_canonical_len());
+    }
+
+    /// A transaction refused for a failure of this node is asked for again from its other
+    /// announcers also when its quantum then panics or is cancelled: it was processed, so it
+    /// is not among those the interruption left unprocessed.
+    #[tokio::test]
+    async fn a_local_failure_is_retried_when_its_quantum_is_cut_short() {
+        use ethrex_storage::{EngineType, Store};
+        use std::net::{IpAddr, Ipv4Addr};
+
+        #[derive(Clone, Copy, Debug)]
+        enum Interruption {
+            PanicAt(u64),
+            CancelAt(u64),
+        }
+        let blockchain = Arc::new(Blockchain::default_with_store(
+            Store::new("memory", EngineType::InMemory).expect("store"),
+        ));
+        let peer_key = secp256k1::SecretKey::from_slice(&[9; 32]).expect("peer key");
+        let node = Node::new(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            30303,
+            30303,
+            crate::utils::public_key_from_signing_key(&peer_key),
+        );
+        // Told apart by their nonces. The first fails for the node, the others are admitted.
+        let delivered: Vec<P2PTransaction> = (0..3)
+            .map(|nonce| {
+                P2PTransaction::EIP1559Transaction(EIP1559Transaction {
+                    nonce,
+                    ..Default::default()
+                })
+            })
+            .collect();
+        let hashes: Vec<H256> = delivered.iter().map(P2PTransaction::payload_hash).collect();
+
+        for (interruption, unprocessed) in [
+            // The transaction it panics on is not processed.
+            (Interruption::PanicAt(1), &hashes[1..]),
+            (Interruption::PanicAt(2), &hashes[2..]),
+            // The one it is cancelled during is, and the worker stops before the next, or
+            // has none left and returns after the cancellation.
+            (Interruption::CancelAt(1), &hashes[2..]),
+            (Interruption::CancelAt(2), &[]),
+        ] {
+            let cancel = CancellationToken::new();
+            let cancel_in_worker = cancel.clone();
+            let admit = move |tx: Transaction| {
+                match interruption {
+                    Interruption::PanicAt(nonce) if tx.nonce() == nonce => panic!("interrupted"),
+                    Interruption::CancelAt(nonce) if tx.nonce() == nonce => {
+                        cancel_in_worker.cancel()
+                    }
+                    _ => {}
+                }
+                if tx.nonce() == 0 {
+                    return Err(MempoolError::StoreError(StoreError::Custom(
+                        "read failed".to_string(),
+                    )));
+                }
+                Ok(tx.hash(&NativeCrypto))
+            };
+            let outcome = handle_pooled_transactions_with(
+                delivered.clone(),
+                &node,
+                &blockchain,
+                false,
+                true,
+                &TxAdmissionLimiter::for_cpus(6),
+                &cancel,
+                Arc::new(admit),
+            )
+            .await
+            .expect("handled");
+            assert_eq!(outcome.overloaded, hashes[..1], "{interruption:?}");
+            let abort = outcome.aborted.expect("aborted");
+            assert_eq!(abort.unprocessed, unprocessed, "{interruption:?}");
+            match interruption {
+                Interruption::PanicAt(_) => {
+                    assert!(matches!(abort.error, TxAdmissionError::TaskPanic(_)))
+                }
+                Interruption::CancelAt(_) => {
+                    assert!(matches!(abort.error, TxAdmissionError::Cancelled))
+                }
+            }
+        }
     }
 
     #[tokio::test]
