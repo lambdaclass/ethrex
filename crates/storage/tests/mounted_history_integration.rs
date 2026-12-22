@@ -1,3 +1,4 @@
+#![cfg(feature = "rocksdb")]
 #![forbid(unsafe_code)]
 
 //! End-to-end integration tests for `HistoryFileV1` + `HistorySegmentRouter` +
