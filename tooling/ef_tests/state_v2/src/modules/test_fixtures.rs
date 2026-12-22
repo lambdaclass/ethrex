@@ -5,7 +5,7 @@ use ethrex_common::{
     Address, Bytes, H256, U256,
     types::{
         APPROVE_EXECUTION_AND_PAYMENT, Frame, FrameMode, FrameTransaction, GenesisAccount,
-        Transaction,
+        Transaction, TxType,
     },
 };
 use ethrex_crypto::NativeCrypto;
@@ -14,6 +14,7 @@ use ethrex_levm::{
     tracing::LevmCallTracer,
     vm::{VM, VMType},
 };
+use ethrex_rlp::{encode::RLPEncode, structs::Encoder};
 use ethrex_vm::system_contracts::{
     AMSTERDAM_REQUEST_PREDEPLOYS, HEGOTA_REQUEST_PREDEPLOYS, PRAGUE_SYSTEM_CONTRACTS,
 };
@@ -61,6 +62,234 @@ pub fn txbytes(tx: FrameTransaction) -> Bytes {
     Transaction::FrameTransaction(tx)
         .encode_canonical_to_vec()
         .into()
+}
+
+/// The RLP list of these encoded items.
+pub fn rlp_list(items: &[Vec<u8>]) -> Vec<u8> {
+    let mut list = Vec::new();
+    Encoder::new(&mut list).encode_raw(&items.concat()).finish();
+    list
+}
+
+/// The `txbytes` of [`frame_tx`] with a fault that keeps them from decoding, for each such
+/// fault: what it is, and whether it is an integer wider than its type.
+pub fn undecodable_frame_txs() -> Vec<(&'static str, Bytes, bool)> {
+    // An RLP string of `len` bytes, and one whose first is zero.
+    let wide = |len: usize| Bytes::from(vec![0xff; len]).encode_to_vec();
+    let leading_zero = |len: usize| {
+        let mut bytes = vec![0xff; len];
+        bytes[0] = 0;
+        Bytes::from(bytes).encode_to_vec()
+    };
+    let cut_short = |mut rlp: Vec<u8>| {
+        rlp.pop();
+        rlp
+    };
+    let string = |rlp: Vec<u8>| Bytes::from(rlp).encode_to_vec();
+    // `items` with `rlp` in place of the one at `position`.
+    let replaced = |items: &[Vec<u8>], position: usize, rlp: Vec<u8>| {
+        let mut items = items.to_vec();
+        items[position] = rlp;
+        items
+    };
+    let encoded = |fields: &[Vec<u8>]| -> Bytes {
+        [vec![TxType::Frame as u8], rlp_list(fields)]
+            .concat()
+            .into()
+    };
+
+    let tx = frame_tx();
+    let fields = [
+        tx.chain_id.encode_to_vec(),
+        tx.nonce_keys.encode_to_vec(),
+        tx.nonce.encode_to_vec(),
+        tx.sender.encode_to_vec(),
+        tx.frames.encode_to_vec(),
+        (tx.max_fee, tx.max_priority_fee_per_gas).encode_to_vec(),
+        tx.blob_versioned_hashes.encode_to_vec(),
+    ];
+    let first_frame = tx.frames[0].encode_to_vec();
+    let frame = &tx.frames[1];
+    let frame_fields = [
+        u64::from(frame.mode).encode_to_vec(),
+        u64::from(frame.flags).encode_to_vec(),
+        frame.target.encode_to_vec(),
+        (frame.gas_limit, frame.state_gas_limit).encode_to_vec(),
+        frame.value.encode_to_vec(),
+        frame.data.encode_to_vec(),
+    ];
+    let with_field = |position: usize, rlp: Vec<u8>| encoded(&replaced(&fields, position, rlp));
+    let with_keys = |keys: &[Vec<u8>]| with_field(1, rlp_list(keys));
+    // With `rlp` for the second frame, after one that decodes.
+    let with_frame = |rlp: Vec<u8>| with_field(4, rlp_list(&[first_frame.clone(), rlp]));
+    let frame_with =
+        |position: usize, rlp: Vec<u8>| rlp_list(&replaced(&frame_fields, position, rlp));
+    let with_frame_field = |position: usize, rlp: Vec<u8>| with_frame(frame_with(position, rlp));
+    let with_limits = |limits: &[Vec<u8>]| with_frame_field(3, rlp_list(limits));
+    let zero = 0u64.encode_to_vec();
+    // Without a fault these are the bytes of a transaction that decodes.
+    assert_eq!(encoded(&fields), txbytes(tx.clone()));
+    assert_eq!(rlp_list(&frame_fields), frame.encode_to_vec());
+
+    let too_wide = [
+        ("a chain id of 33 bytes", with_field(0, wide(33))),
+        ("a nonce key of 33 bytes", with_keys(&[wide(33)])),
+        (
+            "a nonce key of 64 bytes after one of 32",
+            with_keys(&[wide(32), wide(64)]),
+        ),
+        ("a nonce of 9 bytes", with_field(2, wide(9))),
+        ("a frame mode of 9 bytes", with_frame_field(0, wide(9))),
+        ("frame flags of 9 bytes", with_frame_field(1, wide(9))),
+        (
+            "an execution gas limit of 9 bytes",
+            with_limits(&[wide(9), zero.clone()]),
+        ),
+        (
+            "a state gas limit of 9 bytes",
+            with_limits(&[zero.clone(), wide(9)]),
+        ),
+        ("a frame value of 33 bytes", with_frame_field(4, wide(33))),
+        (
+            "a value of 33 bytes in the first frame",
+            with_field(4, rlp_list(&[frame_with(4, wide(33)), first_frame.clone()])),
+        ),
+        (
+            "a maximum fee of 33 bytes",
+            with_field(5, rlp_list(&[wide(33), zero.clone()])),
+        ),
+        (
+            "a priority fee of 33 bytes",
+            with_field(5, rlp_list(&[zero.clone(), wide(33)])),
+        ),
+    ];
+    let otherwise_wrong = [
+        ("nothing after the chain id", encoded(&fields[..1])),
+        ("nothing after the nonce keys", encoded(&fields[..2])),
+        ("no frames", encoded(&fields[..4])),
+        (
+            "a chain id of 33 bytes with a leading zero",
+            with_field(0, leading_zero(33)),
+        ),
+        (
+            "a string for the nonce keys",
+            with_field(1, string(rlp_list(&[wide(33)]))),
+        ),
+        ("a nonce key cut short", with_keys(&[cut_short(wide(33))])),
+        (
+            "a nonce key of 32 bytes with a leading zero",
+            with_keys(&[leading_zero(32)]),
+        ),
+        (
+            "a nonce key of 33 bytes with a leading zero",
+            with_keys(&[leading_zero(33)]),
+        ),
+        (
+            "a nonce key of 33 bytes in no minimal form",
+            with_keys(&[[vec![0xb8, 33], vec![0xff; 33]].concat()]),
+        ),
+        (
+            "a list for a nonce key",
+            with_keys(&[rlp_list(&[wide(33)])]),
+        ),
+        (
+            "a nonce of 9 bytes with a leading zero",
+            with_field(2, leading_zero(9)),
+        ),
+        ("a sender of 21 bytes", with_field(3, wide(21))),
+        (
+            "a string for the frames",
+            with_field(4, string(rlp_list(&[frame_with(4, wide(33))]))),
+        ),
+        (
+            "a string for a frame",
+            with_frame(string(frame_with(4, wide(33)))),
+        ),
+        (
+            "a frame cut short",
+            with_frame(cut_short(first_frame.clone())),
+        ),
+        (
+            "a frame value cut short",
+            with_frame(rlp_list(
+                &[&frame_fields[..4], &[cut_short(wide(33))]].concat(),
+            )),
+        ),
+        ("a frame without fields", with_frame(rlp_list(&[]))),
+        (
+            "a frame without limits",
+            with_frame(rlp_list(&frame_fields[..3])),
+        ),
+        (
+            "a frame without a value",
+            with_frame(rlp_list(&frame_fields[..4])),
+        ),
+        (
+            "a frame without data",
+            with_frame(rlp_list(&frame_fields[..5])),
+        ),
+        ("an empty target", with_frame_field(2, wide(0))),
+        ("a target of 19 bytes", with_frame_field(2, wide(19))),
+        ("a target of 33 bytes", with_frame_field(2, wide(33))),
+        (
+            "a target of 19 bytes before a value of 33",
+            with_frame(rlp_list(&replaced(
+                &replaced(&frame_fields, 2, wide(19)),
+                4,
+                wide(33),
+            ))),
+        ),
+        (
+            "a target of 19 bytes in the frame before a value of 33",
+            with_field(
+                4,
+                rlp_list(&[frame_with(2, wide(19)), frame_with(4, wide(33))]),
+            ),
+        ),
+        ("a string for the limits", with_frame_field(3, wide(9))),
+        ("no gas limits", with_limits(&[])),
+        (
+            "no state gas limit",
+            with_limits(std::slice::from_ref(&zero)),
+        ),
+        (
+            "a third gas limit, of 9 bytes",
+            with_limits(&[zero.clone(), zero.clone(), wide(9)]),
+        ),
+        (
+            "a list for the execution gas limit",
+            with_limits(&[rlp_list(&[wide(9)]), zero.clone()]),
+        ),
+        (
+            "a frame mode of 9 bytes with a leading zero",
+            with_frame_field(0, leading_zero(9)),
+        ),
+        (
+            "frame flags of 9 bytes with a leading zero",
+            with_frame_field(1, leading_zero(9)),
+        ),
+        (
+            "an execution gas limit of 9 bytes with a leading zero",
+            with_limits(&[leading_zero(9), zero.clone()]),
+        ),
+        (
+            "a state gas limit of 9 bytes with a leading zero",
+            with_limits(&[zero.clone(), leading_zero(9)]),
+        ),
+        (
+            "a frame value of 33 bytes with a leading zero",
+            with_frame_field(4, leading_zero(33)),
+        ),
+        (
+            "a versioned hash of 33 bytes",
+            with_field(6, rlp_list(&[wide(33)])),
+        ),
+    ];
+    too_wide
+        .map(|(fault, bytes)| (fault, bytes, true))
+        .into_iter()
+        .chain(otherwise_wrong.map(|(fault, bytes)| (fault, bytes, false)))
+        .collect()
 }
 
 /// A state test, at `fork`, of [`frame_tx`]. The post-state root is left zero.

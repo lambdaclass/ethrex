@@ -5,7 +5,7 @@ use secp256k1::SecretKey;
 use ethrex_common::{
     U256,
     types::{
-        EIP1559Transaction, EIP2930Transaction, EIP4844Transaction, EIP7702Transaction,
+        EIP1559Transaction, EIP2930Transaction, EIP4844Transaction, EIP7702Transaction, Frame,
         LegacyTransaction, Transaction, TxKind, TxType,
     },
 };
@@ -15,7 +15,7 @@ use ethrex_levm::{
     vm::VMType,
 };
 use ethrex_rlp::{
-    decode::{decode_bytes, decode_rlp_item, get_item_with_prefix},
+    decode::{RLPDecode, decode_bytes, decode_rlp_item, get_item_with_prefix},
     error::RLPDecodeError,
 };
 
@@ -224,11 +224,11 @@ pub(crate) fn validate_from_txbytes(
 /// Whether `error`, which a test case's `tx_bytes` fail to decode with, is the `exception` its
 /// fixture expects.
 ///
-/// Any such failure is an invalid RLP value. Otherwise the field the decoder rejected, which it
-/// names (`Error decoding field '<name>' of type ...`), tells the exceptions apart. A signature
-/// is at fault only when it is that field: a frame transaction has none, so failing to decode
-/// is never an invalid signature of it. A fee overflows only when it is too wide for its type,
-/// not when it is malformed, cut short or missing.
+/// Any such failure is an invalid RLP value. Otherwise the field the decoder rejected tells the
+/// exceptions apart (see [`rejected_field`]). A signature is at fault only when it is that
+/// field: a frame transaction has none, so failing to decode is never an invalid signature of
+/// it. A fee overflows, and a field of a frame transaction exceeds its width, only by an integer
+/// too wide for its type, not by one that is malformed, cut short or missing.
 fn decode_error_is_expected(
     exception: &TransactionExpectedException,
     error: &RLPDecodeError,
@@ -237,82 +237,133 @@ fn decode_error_is_expected(
     if *exception == TransactionExpectedException::RlpInvalidValue {
         return true;
     }
-    let RLPDecodeError::Custom(message) = error else {
+    let Some(field) = rejected_field(error) else {
         return false;
     };
-    let rejected = |fields: &[&str]| {
-        fields
-            .iter()
-            .any(|field| message.starts_with(&format!("Error decoding field '{field}' ")))
-    };
-    // The decoder says so of a field too wide for its type, and of one cut short or missing.
-    let has_invalid_length = message.ends_with(&RLPDecodeError::InvalidLength.to_string());
-    let too_wide = |field: &str| {
-        has_invalid_length
-            && rejected(&[field])
-            && integer_bytes(tx_bytes, field)
-                .is_some_and(|bytes| bytes.first().is_some_and(|first| *first != 0))
-    };
+    // The decoder has the same error for an integer too wide for its type and for a field cut
+    // short, missing or of a wrong fixed length: the bytes tell which it is.
+    let too_wide = error
+        .to_string()
+        .ends_with(&RLPDecodeError::InvalidLength.to_string())
+        && rejected_integer(tx_bytes, field)
+            .is_some_and(|(integer, width)| is_wider_than(integer, width));
     let is_frame = tx_bytes.first() == Some(&(TxType::Frame as u8));
     match exception {
-        TransactionExpectedException::InvalidSignatureVrs => rejected(&[
+        TransactionExpectedException::InvalidSignatureVrs => [
             "signature_y_parity",
             "signature_r",
             "signature_s",
             "v",
             "r",
             "s",
-        ]),
+        ]
+        .contains(&field),
         TransactionExpectedException::GasPriceOverflow => {
-            too_wide("max_fee") || too_wide("max_fee_per_gas") || too_wide("gas_price")
+            too_wide && ["max_fee", "max_fee_per_gas", "gas_price"].contains(&field)
         }
-        TransactionExpectedException::PriorityOverflow => too_wide("max_priority_fee_per_gas"),
+        TransactionExpectedException::PriorityOverflow => {
+            too_wide && field == "max_priority_fee_per_gas"
+        }
         TransactionExpectedException::Type6InvalidFrameFormat => {
-            is_frame && rejected(&["frames", "nonce_keys", "nonce"])
+            is_frame && ["frames", "nonce_keys", "nonce"].contains(&field)
         }
-        // A field wider than its type, whichever it is.
-        TransactionExpectedException::Type6FieldWidthExceeded => {
-            is_frame
-                && (too_wide("nonce")
-                    || too_wide("max_fee")
-                    || too_wide("max_priority_fee_per_gas")
-                    || (has_invalid_length && rejected(&["frames", "nonce_keys"])))
-        }
+        // Whichever integer it is, the ones in its lists included.
+        TransactionExpectedException::Type6FieldWidthExceeded => is_frame && too_wide,
         _ => false,
     }
 }
 
-/// The bytes of `field`, a fee or a frame transaction's nonce, in the `tx_bytes` of a
-/// transaction, `None` when it is cut short, missing or not an RLP string.
-fn integer_bytes<'a>(tx_bytes: &'a [u8], field: &str) -> Option<&'a [u8]> {
-    // The RLP of the item at `position` of an RLP list.
-    fn item(list: &[u8], position: usize) -> Option<&[u8]> {
-        let (_, mut items, _) = decode_rlp_item(list).ok()?;
-        for _ in 0..position {
-            (_, items) = get_item_with_prefix(items).ok()?;
-        }
-        let (item, _) = get_item_with_prefix(items).ok()?;
-        Some(item)
-    }
+/// The field a decoder rejected, which its `error` names: `Error decoding field '<name>' of
+/// type ...`. In a list of structs that is the list, and the rest of the error names the field
+/// of the struct.
+fn rejected_field(error: &RLPDecodeError) -> Option<&str> {
+    let RLPDecodeError::Custom(message) = error else {
+        return None;
+    };
+    let (field, _) = message
+        .strip_prefix("Error decoding field '")?
+        .split_once('\'')?;
+    Some(field)
+}
+
+/// The RLP of the integer that keeps `field` of the transaction in `tx_bytes` from decoding,
+/// the field itself or the first in it that does not decode, and the width of its type in
+/// bytes. `None` when that is no integer, or when it, or a list it is in, is cut short or
+/// missing.
+///
+/// The types are the protocol's: every fee is a `uint256`, also one ethrex reads as 64 bits.
+fn rejected_integer<'a>(tx_bytes: &'a [u8], field: &str) -> Option<(&'a [u8], usize)> {
     let (tx_type, typed) = tx_bytes.split_first()?;
     let integer = match (TxType::from_u8(*tx_type), field) {
         // A legacy transaction has no type: its bytes are the list itself.
-        (None, "gas_price") => item(tx_bytes, 1)?,
-        (Some(TxType::EIP2930), "gas_price") => item(typed, 2)?,
-        (Some(TxType::Frame), "nonce") => item(typed, 2)?,
-        // The two fees of a frame transaction are a list of their own.
-        (Some(TxType::Frame), "max_fee") => item(item(typed, 5)?, 0)?,
-        (Some(TxType::Frame), "max_priority_fee_per_gas") => item(item(typed, 5)?, 1)?,
+        (None, "gas_price") => (item(tx_bytes, 1)?, 32),
+        (Some(TxType::EIP2930), "gas_price") => (item(typed, 2)?, 32),
         (Some(TxType::EIP1559 | TxType::EIP4844 | TxType::EIP7702), "max_priority_fee_per_gas") => {
-            item(typed, 2)?
+            (item(typed, 2)?, 32)
         }
         (Some(TxType::EIP1559 | TxType::EIP4844 | TxType::EIP7702), "max_fee_per_gas") => {
-            item(typed, 3)?
+            (item(typed, 3)?, 32)
         }
+        (Some(TxType::Frame), "chain_id") => (item(typed, 0)?, 32),
+        (Some(TxType::Frame), "nonce_keys") => {
+            let (key, _) = first_undecodable::<U256>(item(typed, 1)?)?;
+            (key, 32)
+        }
+        (Some(TxType::Frame), "nonce") => (item(typed, 2)?, 8),
+        (Some(TxType::Frame), "frames") => {
+            let (frame, error) = first_undecodable::<Frame>(item(typed, 4)?)?;
+            match rejected_field(&error)? {
+                "mode" => (item(frame, 0)?, 8),
+                "flags" => (item(frame, 1)?, 8),
+                // The execution gas limit, then the state gas limit.
+                "limits" => {
+                    let (limit, _) = first_undecodable::<u64>(item(frame, 3)?)?;
+                    (limit, 8)
+                }
+                "value" => (item(frame, 4)?, 32),
+                _ => return None,
+            }
+        }
+        // The two fees of a frame transaction are a list of their own.
+        (Some(TxType::Frame), "max_fee") => (item(item(typed, 5)?, 0)?, 32),
+        (Some(TxType::Frame), "max_priority_fee_per_gas") => (item(item(typed, 5)?, 1)?, 32),
         _ => return None,
     };
-    let (bytes, _) = decode_bytes(integer).ok()?;
-    Some(bytes)
+    Some(integer)
+}
+
+/// Whether `rlp` is an integer of more than `width` bytes, whole and in its canonical form,
+/// without a leading zero.
+fn is_wider_than(rlp: &[u8], width: usize) -> bool {
+    decode_bytes(rlp).is_ok_and(|(bytes, _)| bytes.len() > width && bytes.first() != Some(&0))
+}
+
+/// The items of an RLP list, `None` when it is cut short or an RLP string.
+fn items(list: &[u8]) -> Option<&[u8]> {
+    let (is_list, items, _) = decode_rlp_item(list).ok()?;
+    is_list.then_some(items)
+}
+
+/// The RLP of the item at `position` of an RLP list.
+fn item(list: &[u8], position: usize) -> Option<&[u8]> {
+    let mut items = items(list)?;
+    for _ in 0..position {
+        (_, items) = get_item_with_prefix(items).ok()?;
+    }
+    let (item, _) = get_item_with_prefix(items).ok()?;
+    Some(item)
+}
+
+/// The RLP of the first item of an RLP list that does not decode as a `T`, and why it does not.
+fn first_undecodable<T: RLPDecode>(list: &[u8]) -> Option<(&[u8], RLPDecodeError)> {
+    let mut items = items(list)?;
+    loop {
+        let (item, rest) = get_item_with_prefix(items).ok()?;
+        if let Err(error) = T::decode(item) {
+            return Some((item, error));
+        }
+        items = rest;
+    }
 }
 
 /// Gets the enviroment needed to prepare the VM for `tx`, the transaction of `test_case` (see
@@ -531,7 +582,9 @@ pub fn tx_from_fields(test_case: &TestCase) -> Result<Transaction, RunnerError> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::modules::test_fixtures::{SENDER, frame_fixture, frame_tx, txbytes};
+    use crate::modules::test_fixtures::{
+        SENDER, frame_fixture, frame_tx, rlp_list, txbytes, undecodable_frame_txs,
+    };
     use ethrex_common::{Address, Bytes, H256, types::FrameTransaction};
     use ethrex_rlp::{encode::RLPEncode, structs::Encoder};
 
@@ -757,20 +810,40 @@ mod tests {
         }
     }
 
-    /// A fee overflows only as an integer too wide for its type, in every type of transaction:
-    /// one with a leading zero, whether it fits the type or not, one in no minimal form, a list,
-    /// one cut short and one missing do not decode either, and are invalid values alone.
+    /// A frame transaction exceeds the width of a field only by an integer too wide for its
+    /// type, in one of its lists or outside them. A field missing, cut short, malformed or of a
+    /// wrong fixed length keeps it from decoding too, and is an invalid value alone.
+    #[test]
+    fn only_an_integer_too_wide_for_its_type_exceeds_a_field_width() {
+        use TransactionExpectedException::*;
+        for (fault, tx_bytes, is_wide) in undecodable_frame_txs() {
+            let mut case = frame_fixture("Hegota").test_cases.remove(0);
+            case.tx_bytes = tx_bytes;
+            let decoded = decode_txbytes(&case);
+            assert!(matches!(decoded, Some(Err(_))), "{fault}: {decoded:?}");
+            assert!(needs_txbytes_validation(&case, decoded.as_ref()), "{fault}");
+            for (exception, passes) in [(Type6FieldWidthExceeded, is_wide), (RlpInvalidValue, true)]
+            {
+                let what = format!("{exception:?} of {fault}: {decoded:?}");
+                case.post.expected_exceptions = Some(vec![exception]);
+                assert_eq!(
+                    validate_from_txbytes(&case, decoded.as_ref()).passed,
+                    passes,
+                    "{what}"
+                );
+            }
+        }
+    }
+
+    /// A fee overflows only as an integer past the 32 bytes of its type, in every type of
+    /// transaction: one with a leading zero, whether it fits the type or not, one in no minimal
+    /// form, a list, one cut short and one missing do not decode either, and are invalid values
+    /// alone. So is one that fits the type and not the 64 bits ethrex reads some fees as.
     #[test]
     fn only_a_fee_too_wide_for_its_type_overflows() {
         use TransactionExpectedException::*;
-        // The RLP list of these encoded items.
-        let list = |items: &[Vec<u8>]| {
-            let mut list = Vec::new();
-            Encoder::new(&mut list).encode_raw(&items.concat()).finish();
-            list
-        };
         let zero = 0u64.encode_to_vec();
-        let no_items = list(&[]);
+        let no_items = rlp_list(&[]);
         let frames = frames_with_gas_limit(0u64);
         let frame_fields = [
             &zero,
@@ -783,15 +856,15 @@ mod tests {
         // The `txbytes` of a transaction of `tx_type` whose items are `fields`, or, for a frame
         // transaction, whose fees are.
         let encoded = |tx_type: TxType, fields: &[Vec<u8>]| match tx_type {
-            TxType::Legacy => list(fields),
+            TxType::Legacy => rlp_list(fields),
             TxType::Frame => {
-                let fields = [&frame_fields[..], &[list(fields)]].concat();
-                [vec![tx_type as u8], list(&fields)].concat()
+                let fields = [&frame_fields[..], &[rlp_list(fields)]].concat();
+                [vec![tx_type as u8], rlp_list(&fields)].concat()
             }
-            _ => [vec![tx_type as u8], list(fields)].concat(),
+            _ => [vec![tx_type as u8], rlp_list(fields)].concat(),
         };
-        // Each type's fees, by how many items come before them, with the width of their type.
-        for (tx_type, before, width, overflow) in [
+        // Each type's fees, by how many items come before them, with the bytes ethrex reads.
+        for (tx_type, before, read, overflow) in [
             (TxType::Legacy, 1, 32, GasPriceOverflow),
             (TxType::EIP2930, 2, 32, GasPriceOverflow),
             (TxType::EIP1559, 2, 8, PriorityOverflow),
@@ -809,20 +882,24 @@ mod tests {
                 Bytes::from(bytes).encode_to_vec()
             };
             // One byte short of what its prefix announces.
-            let mut cut_short = wide_integer(width + 1).encode_to_vec();
+            let mut cut_short = wide_integer(33).encode_to_vec();
             cut_short.pop();
+            let unread = (read < 32).then(|| wide_integer(read + 1).encode_to_vec());
             for (fee, is_wide) in [
-                (wide_integer(width + 1).encode_to_vec(), true),
-                (wide_integer(width + 30).encode_to_vec(), true),
+                (wide_integer(33).encode_to_vec(), true),
+                (wide_integer(62).encode_to_vec(), true),
                 (leading_zero(2), false),
-                (leading_zero(width), false),
-                (leading_zero(width + 1), false),
+                (leading_zero(32), false),
+                (leading_zero(33), false),
                 (vec![0x81, 0x01], false),
-                (list(&[]), false),
-                (list(&[wide_integer(width + 1).encode_to_vec()]), false),
+                (rlp_list(&[]), false),
+                (rlp_list(&[wide_integer(33).encode_to_vec()]), false),
                 (cut_short, false),
                 (vec![], false),
-            ] {
+            ]
+            .into_iter()
+            .chain(unread.map(|fee| (fee, false)))
+            {
                 let mut fields = vec![zero.clone(); before];
                 fields.push(fee);
                 let tx_bytes = encoded(tx_type, &fields);

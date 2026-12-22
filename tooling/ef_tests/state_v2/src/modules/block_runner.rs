@@ -333,7 +333,9 @@ pub async fn run_test(test: &Test, test_case: &TestCase) -> Result<(), RunnerErr
 mod tests {
     use super::*;
     use crate::modules::{
-        test_fixtures::{SENDER, STORER, frame_fixture, frame_tx, run_alone, txbytes},
+        test_fixtures::{
+            SENDER, STORER, frame_fixture, frame_tx, run_alone, txbytes, undecodable_frame_txs,
+        },
         types::{Env, TransactionExpectedException},
     };
     use ethrex_common::Address;
@@ -709,6 +711,29 @@ mod tests {
                         "{exception:?} against {faults:?}: {result:?}"
                     );
                 }
+            }
+        }
+    }
+
+    /// A frame transaction that does not decode, and so is in no block, passes a test of a field
+    /// too wide only for an integer wider than its type, as it does outside a block.
+    #[tokio::test]
+    async fn an_undecodable_frame_transaction_exceeds_a_field_width_only_by_a_wide_integer() {
+        let valid = passing_fixture().await;
+        for (fault, tx_bytes, is_wide) in undecodable_frame_txs() {
+            let mut test = expecting(
+                valid.clone(),
+                TransactionExpectedException::Type6FieldWidthExceeded,
+            );
+            test.test_cases[0].tx_bytes = tx_bytes;
+            let result = run(&test).await;
+            if is_wide {
+                assert!(result.is_ok(), "{fault}: {result:?}");
+            } else {
+                assert!(
+                    matches!(result, Err(RunnerError::TxBytesWithoutFault { .. })),
+                    "{fault}: {result:?}"
+                );
             }
         }
     }
