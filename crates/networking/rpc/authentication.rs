@@ -10,7 +10,7 @@ use axum_extra::{
     typed_header::TypedHeaderRejection,
 };
 use bytes::Bytes;
-use jsonwebtoken::{Algorithm, DecodingKey, TokenData, Validation, decode};
+use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode};
 use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::{debug, warn};
@@ -53,16 +53,19 @@ impl JwtVerifier {
     }
 
     fn validate(&self, token: &str) -> Result<(), AuthenticationError> {
-        match decode::<Claims>(token, &self.decoding_key, &self.validation) {
-            Ok(token_data) => {
-                if invalid_issued_at_claim(token_data)? {
-                    Err(AuthenticationError::InvalidIssuedAtClaim)
-                } else {
-                    Ok(())
-                }
-            }
-            Err(_) => Err(AuthenticationError::TokenDecodingError),
-        }
+        let issued_at = self.issued_at(token)?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| AuthenticationError::InvalidIssuedAtClaim)?
+            .as_secs();
+        check_issued_at(issued_at, now)
+    }
+
+    /// The `iat` claim of `token`, once its signature and claims are verified.
+    fn issued_at(&self, token: &str) -> Result<u64, AuthenticationError> {
+        decode::<Claims>(token, &self.decoding_key, &self.validation)
+            .map(|token_data| token_data.claims.iat)
+            .map_err(|_| AuthenticationError::TokenDecodingError)
     }
 }
 
@@ -103,18 +106,20 @@ pub(crate) async fn require_jwt(
 // JWT claims struct
 #[derive(Debug, Serialize, Deserialize)]
 struct Claims {
-    iat: usize,
+    iat: u64,
     id: Option<String>,
     clv: Option<String>,
 }
 
-/// Checks that the "iat" timestamp in the claim is less than 60 seconds from now
-fn invalid_issued_at_claim(token_data: TokenData<Claims>) -> Result<bool, AuthenticationError> {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| AuthenticationError::InvalidIssuedAtClaim)?
-        .as_secs();
-    Ok((now as i64 - token_data.claims.iat as i64).abs() > 60)
+/// Checks that a token issued at `issued_at` is at most 60 seconds from `now`, either way,
+/// both in seconds since the Unix epoch.
+fn check_issued_at(issued_at: u64, now: u64) -> Result<(), AuthenticationError> {
+    // Unsigned distance: any `iat` a token carries, up to u64::MAX, compares without
+    // overflowing or wrapping.
+    if now.abs_diff(issued_at) > 60 {
+        return Err(AuthenticationError::InvalidIssuedAtClaim);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -149,113 +154,96 @@ mod tests {
         assert_eq!(res.unwrap_err(), AuthenticationError::TokenDecodingError);
     }
 
+    /// The clock reading the tests below validate at, so no answer depends on when they run.
+    const NOW: u64 = 1_750_000_000;
+
+    /// A token signed with `secret` whose `iat` claim is `iat`. The claim is a `u64` here,
+    /// so the token carries this exact `iat` on any target.
+    fn token_issued_at(secret: &Bytes, iat: u64) -> String {
+        #[derive(Serialize)]
+        struct TestClaims {
+            iat: u64,
+        }
+        encode(
+            &Header::default(),
+            &TestClaims { iat },
+            &EncodingKey::from_secret(secret),
+        )
+        .unwrap()
+    }
+
+    /// [`JwtVerifier::validate`] with the clock reading `now`.
+    fn validate_at(secret: &Bytes, token: &str, now: u64) -> Result<(), AuthenticationError> {
+        JwtVerifier::new(secret)
+            .issued_at(token)
+            .and_then(|issued_at| check_issued_at(issued_at, now))
+    }
+
     #[test]
     fn test_iat_zero_fails() {
         let secret = Bytes::from("my_secret_key");
-        let faulty_claims = Claims {
-            iat: 0,
-            id: None,
-            clv: None,
-        };
-        let token = encode(
-            &Header::default(),
-            &faulty_claims,
-            &EncodingKey::from_secret(&secret),
-        )
-        .unwrap();
-        let res = JwtVerifier::new(&secret).validate(&token);
-        assert_eq!(res.unwrap_err(), AuthenticationError::InvalidIssuedAtClaim);
+        let token = token_issued_at(&secret, 0);
+        assert_eq!(
+            validate_at(&secret, &token, NOW).unwrap_err(),
+            AuthenticationError::InvalidIssuedAtClaim
+        );
     }
 
     #[test]
     fn test_iat_too_old_fails() {
         let secret = Bytes::from("my_secret_key");
-        let old_iat = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs()
-            - 120;
-        let faulty_claims = Claims {
-            iat: old_iat as usize,
-            id: None,
-            clv: None,
-        };
-        let token = encode(
-            &Header::default(),
-            &faulty_claims,
-            &EncodingKey::from_secret(&secret),
-        )
-        .unwrap();
-        let res = JwtVerifier::new(&secret).validate(&token);
-        assert_eq!(res.unwrap_err(), AuthenticationError::InvalidIssuedAtClaim);
+        for iat in [NOW - 120, NOW - 61] {
+            let token = token_issued_at(&secret, iat);
+            assert_eq!(
+                validate_at(&secret, &token, NOW).unwrap_err(),
+                AuthenticationError::InvalidIssuedAtClaim,
+                "iat {iat}"
+            );
+        }
     }
 
     #[test]
     fn test_iat_future_fails() {
         let secret = Bytes::from("my_secret_key");
-        let future_iat = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs()
-            + 120;
-        let faulty_claims = Claims {
-            iat: future_iat as usize,
-            id: None,
-            clv: None,
-        };
-        let token = encode(
-            &Header::default(),
-            &faulty_claims,
-            &EncodingKey::from_secret(&secret),
-        )
-        .unwrap();
-        let res = JwtVerifier::new(&secret).validate(&token);
-        assert_eq!(res.unwrap_err(), AuthenticationError::InvalidIssuedAtClaim);
+        for iat in [NOW + 120, NOW + 61] {
+            let token = token_issued_at(&secret, iat);
+            assert_eq!(
+                validate_at(&secret, &token, NOW).unwrap_err(),
+                AuthenticationError::InvalidIssuedAtClaim,
+                "iat {iat}"
+            );
+        }
     }
 
     #[test]
     fn test_iat_within_range_passes() {
         let secret = Bytes::from("my_secret_key");
+        for iat in [NOW - 60, NOW - 59, NOW, NOW + 59, NOW + 60] {
+            let token = token_issued_at(&secret, iat);
+            assert!(validate_at(&secret, &token, NOW).is_ok(), "iat {iat}");
+        }
+    }
 
-        // Test with iat 59 seconds in the past
-        let valid_iat = SystemTime::now()
+    #[test]
+    fn test_iat_two_to_the_63_seconds_ahead_fails() {
+        // `iat - now` is 2^63, one past i64::MAX. Signed arithmetic on it overflows, or
+        // wraps to i64::MIN, whose `abs()` is still negative and fits the 60-second window.
+        let secret = Bytes::from("my_secret_key");
+        let iat = NOW + (1 << 63);
+        let token = token_issued_at(&secret, iat);
+        let res = validate_at(&secret, &token, NOW);
+        assert_eq!(res.unwrap_err(), AuthenticationError::InvalidIssuedAtClaim);
+    }
+
+    #[test]
+    fn test_current_iat_passes_with_the_clock() {
+        // The production path reads the clock itself.
+        let secret = Bytes::from("my_secret_key");
+        let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
-            .as_secs()
-            - 59;
-
-        let valid_claims = Claims {
-            iat: valid_iat as usize,
-            id: None,
-            clv: None,
-        };
-        let token = encode(
-            &Header::default(),
-            &valid_claims,
-            &EncodingKey::from_secret(&secret),
-        )
-        .unwrap();
-        let res = JwtVerifier::new(&secret).validate(&token);
-        assert!(res.is_ok());
-
-        // Test with iat 59 seconds in the future
-        let valid_iat_future = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs()
-            + 59;
-        let valid_claims_future = Claims {
-            iat: valid_iat_future as usize,
-            id: None,
-            clv: None,
-        };
-        let token_future = encode(
-            &Header::default(),
-            &valid_claims_future,
-            &EncodingKey::from_secret(&secret),
-        )
-        .unwrap();
-        let res_future = JwtVerifier::new(&secret).validate(&token_future);
-        assert!(res_future.is_ok());
+            .as_secs();
+        let token = token_issued_at(&secret, now);
+        assert!(JwtVerifier::new(&secret).validate(&token).is_ok());
     }
 }

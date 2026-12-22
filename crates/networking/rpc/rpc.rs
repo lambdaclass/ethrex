@@ -72,6 +72,7 @@ use crate::testing::BuildBlockV1Request;
 use crate::tracing::{
     TraceBlockByHashRequest, TraceBlockByNumberRequest, TraceCallRequest, TraceTransactionRequest,
 };
+use crate::types::payload::{ExpectedBlobVersionedHashes, ParentBeaconBlockRoot};
 use crate::types::transaction::SendRawTransactionRequest;
 use crate::utils::{
     BorrowedRpcRequest, CappedSeqVisitor, RpcErr, RpcErrorMetadata, RpcErrorResponse, RpcNamespace,
@@ -391,12 +392,12 @@ impl<'de> DeserializeSeed<'de> for PreparsedNewPayloadParamsSeed<'_> {
                         > = seq
                             .next_element()?
                             .ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
-                        let expected_blob_versioned_hashes: Vec<ethrex_common::H256> = seq
+                        let ExpectedBlobVersionedHashes(expected_blob_versioned_hashes) = seq
                             .next_element()?
                             .ok_or_else(|| serde::de::Error::invalid_length(1, &self))?;
-                        let parent_beacon_block_root: ethrex_common::H256 = seq
-                            .next_element()?
-                            .ok_or_else(|| serde::de::Error::invalid_length(2, &self))?;
+                        let ParentBeaconBlockRoot(parent_beacon_block_root) =
+                            seq.next_element()?
+                                .ok_or_else(|| serde::de::Error::invalid_length(2, &self))?;
                         let execution_requests = if self.is_v4 {
                             let reqs: Vec<ethrex_common::types::requests::EncodedRequests> = seq
                                 .next_element()?
