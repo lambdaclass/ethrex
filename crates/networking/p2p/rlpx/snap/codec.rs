@@ -9,9 +9,11 @@ use super::messages::{
     TrieNodes,
 };
 use crate::rlpx::{
+    eth::block_access_lists::decode_optional_bals,
     message::RLPxMessage,
-    utils::{snappy_compress, snappy_decompress, snappy_decompress_bounded},
+    utils::{decode_leading_hashes, snappy_compress, snappy_decompress, snappy_decompress_bounded},
 };
+use crate::snap::constants::BAL_MAX_REQUEST_HASHES;
 
 /// Upper bounds on decompressed `AccountRange` (1.5 MiB, 1.5× the 1 MiB request cap) and
 /// `StorageRanges` (1.5 MiB decompressed / 1.78 MiB compressed, aligned with the 1 MiB outgoing
@@ -45,7 +47,7 @@ pub(crate) const CODEC_MAX_PROOF_BYTES: usize = 1024 * 1024;
 pub(crate) const CODEC_MAX_STORAGE_PROOF_BYTES: usize = 256 * 1024;
 
 /// Zero-allocation pre-scan counting RLP list elements up to `max_items`.
-fn count_bounded_rlp_items(
+pub(crate) fn count_bounded_rlp_items(
     list_rlp: &[u8],
     field_name: &str,
     max_items: usize,
@@ -530,9 +532,14 @@ impl RLPxMessage for Snap2GetBlockAccessLists {
         let decompressed_data = snappy_decompress(msg_data)?;
         let decoder = Decoder::new(&decompressed_data)?;
         let (id, decoder) = decoder.decode_field("request-id")?;
-        let (block_hashes, decoder) = decoder.decode_field("blockHashes")?;
+        // A request may name more hashes than one answer serves; the rest go unanswered.
+        let (block_hashes, decoder) =
+            decode_leading_hashes(decoder, "blockHashes", BAL_MAX_REQUEST_HASHES)?;
         let (response_bytes, decoder) = decoder.decode_field("responseBytes")?;
-        decoder.finish()?;
+        // Nothing follows the request.
+        if !decoder.finish()?.is_empty() {
+            return Err(RLPDecodeError::MalformedData);
+        }
         Ok(Self {
             id,
             block_hashes,
@@ -541,48 +548,12 @@ impl RLPxMessage for Snap2GetBlockAccessLists {
     }
 }
 
-/// Per-slot wrapper for `Option<BlockAccessList>` in snap/2 responses.
+/// Per-slot wrapper for `Option<&BlockAccessList>` in snap/2 responses. Borrows, so the server
+/// serializes each (kilobyte-scale) BAL without deep-cloning it purely to encode it.
 ///
-/// Wire format per EIP-8189 §50, §58:
+/// Wire format per EIP-8189 §50, §58, which [`decode_optional_bals`] decodes:
 ///   `None` → RLP empty string (0x80)
 ///   `Some(bal)` → RLP-encoded `BlockAccessList`
-#[derive(Debug, Clone)]
-struct Snap2OptionalBal(Option<BlockAccessList>);
-
-impl RLPEncode for Snap2OptionalBal {
-    fn encode(&self, buf: &mut dyn BufMut) {
-        match &self.0 {
-            None => buf.put_u8(0x80), // RLP empty string per EIP-8189 §50,§58
-            Some(bal) => bal.encode(buf),
-        }
-    }
-
-    fn length(&self) -> usize {
-        match &self.0 {
-            None => 1,
-            Some(bal) => bal.length(),
-        }
-    }
-}
-
-impl RLPDecode for Snap2OptionalBal {
-    #[allow(clippy::indexing_slicing)]
-    fn decode_unfinished(rlp: &[u8]) -> Result<(Self, &[u8]), RLPDecodeError> {
-        // INVARIANT: a `BlockAccessList` always encodes as an RLP list (first byte >= 0xc0),
-        // so the short-string byte 0x80 is unambiguously the `None` sentinel (§50/§58). If
-        // `BlockAccessList` is ever refactored into a type whose RLP could collapse into a
-        // short string, this peek would mis-decode and must be revisited.
-        if rlp.first() == Some(&0x80) {
-            return Ok((Snap2OptionalBal(None), &rlp[1..]));
-        }
-        let (bal, rest) = BlockAccessList::decode_unfinished(rlp)?;
-        Ok((Snap2OptionalBal(Some(bal)), rest))
-    }
-}
-
-/// Borrowing counterpart of [`Snap2OptionalBal`] for the encode path. Lets the server
-/// serialize `Option<&BlockAccessList>` without deep-cloning each (kilobyte-scale) BAL into
-/// an owned wrapper purely to encode it. Same wire format as [`Snap2OptionalBal`].
 struct Snap2OptionalBalRef<'a>(Option<&'a BlockAccessList>);
 
 impl RLPEncode for Snap2OptionalBalRef<'_> {
@@ -624,12 +595,14 @@ impl RLPxMessage for Snap2BlockAccessLists {
         let decompressed_data = snappy_decompress(msg_data)?;
         let decoder = Decoder::new(&decompressed_data)?;
         let (id, decoder): (u64, _) = decoder.decode_field("request-id")?;
-        let (bals, decoder): (Vec<Snap2OptionalBal>, _) = decoder.decode_field("bals")?;
-        decoder.finish()?;
-        Ok(Self {
-            id,
-            bals: bals.into_iter().map(|b| b.0).collect(),
-        })
+        // One entry per requested hash, counted before any is decoded: a one-byte `0x80`
+        // entry would otherwise cost a full `Option<BlockAccessList>` each.
+        let (bals, decoder) = decode_optional_bals(decoder, "bals", BAL_MAX_REQUEST_HASHES)?;
+        // Nothing follows the response.
+        if !decoder.finish()?.is_empty() {
+            return Err(RLPDecodeError::MalformedData);
+        }
+        Ok(Self { id, bals })
     }
 }
 
@@ -822,5 +795,157 @@ mod decode_tests {
             AccountRange::decode(&snappy_compress(exact_ar_proof).expect("compress"))
                 .expect("4,096 account proof elements must decode cleanly");
         assert_eq!(decoded_ar_proof.proof.len(), CODEC_MAX_PROOF_ELEMENTS);
+    }
+
+    /// The RLP list `encode` writes, compressed as a frame body is.
+    fn frame(encode: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
+        let mut rlp = Vec::new();
+        encode(&mut rlp);
+        snappy_compress(rlp).expect("compress")
+    }
+
+    /// `count` hashes, all different.
+    fn hashes(count: usize) -> Vec<H256> {
+        (0..u64::try_from(count).expect("count fits u64"))
+            .map(H256::from_low_u64_be)
+            .collect()
+    }
+
+    #[test]
+    fn snap2_block_access_list_messages_refuse_a_trailing_field() {
+        let request = |trailing: Option<u8>| {
+            frame(|buf| {
+                let mut encoder = Encoder::new(buf)
+                    .encode_field(&1u64)
+                    .encode_field(&hashes(2))
+                    .encode_field(&1024u64);
+                if let Some(field) = trailing {
+                    encoder = encoder.encode_field(&field);
+                }
+                encoder.finish();
+            })
+        };
+        assert!(Snap2GetBlockAccessLists::decode(&request(None)).is_ok());
+        assert!(Snap2GetBlockAccessLists::decode(&request(Some(0))).is_err());
+
+        let bal = BlockAccessList::default();
+        let bals = vec![Snap2OptionalBalRef(Some(&bal)), Snap2OptionalBalRef(None)];
+        let response = |trailing: Option<u8>| {
+            frame(|buf| {
+                let mut encoder = Encoder::new(buf).encode_field(&1u64).encode_field(&bals);
+                if let Some(field) = trailing {
+                    encoder = encoder.encode_field(&field);
+                }
+                encoder.finish();
+            })
+        };
+        assert!(Snap2BlockAccessLists::decode(&response(None)).is_ok());
+        assert!(Snap2BlockAccessLists::decode(&response(Some(0))).is_err());
+    }
+
+    /// The frame body of `message` with `byte` appended after its RLP list.
+    fn with_trailing_byte(message: &impl RLPxMessage, byte: u8) -> Vec<u8> {
+        let mut body = Vec::new();
+        message.encode(&mut body).expect("encode");
+        let mut rlp = snappy_decompress(&body).expect("decompress");
+        rlp.push(byte);
+        snappy_compress(rlp).expect("compress")
+    }
+
+    #[test]
+    fn snap2_block_access_list_messages_refuse_bytes_after_the_message() {
+        let request = Snap2GetBlockAccessLists {
+            id: 1,
+            block_hashes: hashes(2),
+            response_bytes: 1024,
+        };
+        let response = Snap2BlockAccessLists {
+            id: 1,
+            bals: vec![Some(BlockAccessList::default()), None],
+        };
+        for byte in [0x00, 0x80, 0xc0] {
+            assert_eq!(
+                Snap2GetBlockAccessLists::decode(&with_trailing_byte(&request, byte))
+                    .expect_err("bytes after the request"),
+                RLPDecodeError::MalformedData,
+                "{byte:#x}"
+            );
+            assert_eq!(
+                Snap2BlockAccessLists::decode(&with_trailing_byte(&response, byte))
+                    .expect_err("bytes after the response"),
+                RLPDecodeError::MalformedData,
+                "{byte:#x}"
+            );
+        }
+    }
+
+    /// A request for more hashes than one answer serves is answered in part, so it decodes to
+    /// the hashes that the answer covers, in order, without holding the rest.
+    #[test]
+    fn snap2_request_past_the_limit_keeps_the_hashes_served() {
+        let limit = BAL_MAX_REQUEST_HASHES;
+        // The last count is close to what a 16 MiB message holds.
+        for (count, served) in [
+            (limit.saturating_sub(1), limit.saturating_sub(1)),
+            (limit, limit),
+            (limit.saturating_add(1), limit),
+            (500_000, limit),
+        ] {
+            let mut buf = Vec::new();
+            Snap2GetBlockAccessLists {
+                id: 7,
+                block_hashes: hashes(count),
+                response_bytes: 1024,
+            }
+            .encode(&mut buf)
+            .expect("encode");
+            let request = Snap2GetBlockAccessLists::decode(&buf).expect("decode");
+            assert_eq!((request.id, request.response_bytes), (7, 1024));
+            assert_eq!(request.block_hashes, hashes(served), "{count} hashes");
+        }
+    }
+
+    #[test]
+    fn snap2_response_with_more_entries_than_any_request_is_refused() {
+        let encoded = |count| {
+            let mut buf = Vec::new();
+            Snap2BlockAccessLists {
+                id: 1,
+                bals: vec![None; count],
+            }
+            .encode(&mut buf)
+            .expect("encode");
+            buf
+        };
+        assert!(Snap2BlockAccessLists::decode(&encoded(BAL_MAX_REQUEST_HASHES)).is_ok());
+        assert!(
+            Snap2BlockAccessLists::decode(&encoded(BAL_MAX_REQUEST_HASHES.saturating_add(1)))
+                .is_err()
+        );
+    }
+
+    /// A frame of under 1 MiB that decompresses to almost 16 MiB of `0x80` entries, each an
+    /// unavailable BAL, is refused at the limit instead of being decoded into millions of
+    /// entries (over 380 MiB).
+    #[test]
+    fn snap2_flood_of_unavailable_entries_is_refused_before_it_is_decoded() {
+        let entries = 16_000_000;
+        let flood = frame(|buf| {
+            let sentinels = vec![0x80u8; entries];
+            let mut list = Vec::new();
+            ethrex_rlp::encode::encode_length(sentinels.len(), &mut list);
+            list.extend_from_slice(&sentinels);
+            Encoder::new(buf)
+                .encode_field(&1u64)
+                .encode_raw(&list)
+                .finish();
+        });
+        assert!(flood.len() < 1 << 20, "{} bytes", flood.len());
+        let err = Snap2BlockAccessLists::decode(&flood).expect_err("the flood is refused");
+        assert!(
+            err.to_string()
+                .contains(&format!("exceeded maximum {BAL_MAX_REQUEST_HASHES}")),
+            "{err}"
+        );
     }
 }

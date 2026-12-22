@@ -2,8 +2,9 @@ use crate::seeded_hash::SeededHashMap;
 use bytes::{BufMut, Bytes};
 use ethereum_types::{Address, BigEndianHash, H256, U256};
 use ethrex_rlp::{
-    decode::RLPDecode,
+    decode::{RLPDecode, decode_rlp_item, get_item_with_prefix},
     encode::{RLPEncode, encode_length, list_length},
+    error::RLPDecodeError,
     structs,
 };
 use indexmap::{IndexMap, IndexSet};
@@ -43,6 +44,106 @@ fn sorted_list_length<T: RLPEncode>(items: &[T]) -> usize {
     }
     let payload_len: usize = items.iter().map(|item| item.length()).sum();
     list_length(payload_len)
+}
+
+/// Memory left for the block access lists being decoded.
+///
+/// An item can take far more memory than it takes encoded: a storage read of a low slot is one
+/// byte in RLP and a 32-byte `U256` once decoded. Under a budget, the items of a list are
+/// counted and paid for before the list is allocated, and it is allocated at its exact size, so
+/// a list that does not fit is refused at the first item over, however many follow.
+#[derive(Debug)]
+pub struct BalDecodeBudget {
+    /// `None` for no limit.
+    bytes_left: Option<usize>,
+}
+
+impl BalDecodeBudget {
+    /// A budget of `bytes`, for lists that a peer sends. Every list decoded with it counts.
+    pub const fn new(bytes: usize) -> Self {
+        Self {
+            bytes_left: Some(bytes),
+        }
+    }
+
+    const fn unlimited() -> Self {
+        Self { bytes_left: None }
+    }
+
+    /// Pays for `bytes` that decoding is about to allocate.
+    fn pay(&mut self, bytes: usize) -> Result<(), RLPDecodeError> {
+        if let Some(bytes_left) = &mut self.bytes_left {
+            *bytes_left = bytes_left
+                .checked_sub(bytes)
+                .ok_or_else(over_decode_budget)?;
+        }
+        Ok(())
+    }
+
+    /// Pays for the items of the RLP list `payload`, and returns an empty `Vec` for them.
+    fn vec_for<T>(&mut self, payload: &[u8]) -> Result<Vec<T>, RLPDecodeError> {
+        let Some(bytes_left) = self.bytes_left else {
+            return Ok(Vec::new());
+        };
+        let room = bytes_left / size_of::<T>();
+        let mut count = 0;
+        let mut rest = payload;
+        while !rest.is_empty() {
+            if count == room {
+                return Err(over_decode_budget());
+            }
+            (_, rest) = get_item_with_prefix(rest)?;
+            count += 1;
+        }
+        self.vec_with_room_for(count)
+    }
+
+    /// Pays for `count` items, and returns an empty `Vec` with room for exactly as many.
+    pub fn vec_with_room_for<T>(&mut self, count: usize) -> Result<Vec<T>, RLPDecodeError> {
+        let bytes = count
+            .checked_mul(size_of::<T>())
+            .ok_or_else(over_decode_budget)?;
+        self.pay(bytes)?;
+        Ok(Vec::with_capacity(count))
+    }
+}
+
+fn over_decode_budget() -> RLPDecodeError {
+    RLPDecodeError::Custom("block access list over the memory allowed to decode it".to_string())
+}
+
+/// Decodes the RLP list at the head of `rlp`, whose items `decode_item` decodes, within `budget`.
+/// Returns the bytes after the list too.
+fn decode_list_within<'a, T>(
+    rlp: &'a [u8],
+    budget: &mut BalDecodeBudget,
+    decode_item: impl Fn(&'a [u8], &mut BalDecodeBudget) -> Result<(T, &'a [u8]), RLPDecodeError>,
+) -> Result<(Vec<T>, &'a [u8]), RLPDecodeError> {
+    let (is_list, mut payload, rest) = decode_rlp_item(rlp)?;
+    if !is_list {
+        return Err(RLPDecodeError::MalformedData);
+    }
+    let mut items = budget.vec_for(payload)?;
+    while !payload.is_empty() {
+        let (item, next) = decode_item(payload, budget)?;
+        items.push(item);
+        payload = next;
+    }
+    Ok((items, rest))
+}
+
+/// [`decode_list_within`] on the next field of `decoder`.
+fn decode_list_field_within<'a, T>(
+    decoder: structs::Decoder<'a>,
+    name: &str,
+    budget: &mut BalDecodeBudget,
+    decode_item: impl Fn(&'a [u8], &mut BalDecodeBudget) -> Result<(T, &'a [u8]), RLPDecodeError>,
+) -> Result<(Vec<T>, structs::Decoder<'a>), RLPDecodeError> {
+    let (field, decoder) = decoder.get_encoded_item_ref()?;
+    let (items, _) = decode_list_within(field, budget, decode_item).map_err(|error| {
+        RLPDecodeError::Custom(format!("Error decoding field '{name}': {error}"))
+    })?;
+    Ok((items, decoder))
 }
 
 #[derive(Default, Debug, Serialize, Deserialize, Clone, PartialEq)]
@@ -125,13 +226,25 @@ impl RLPEncode for SlotChange {
     }
 }
 
-impl RLPDecode for SlotChange {
-    fn decode_unfinished(rlp: &[u8]) -> Result<(Self, &[u8]), ethrex_rlp::error::RLPDecodeError> {
+impl SlotChange {
+    fn decode_within<'a>(
+        rlp: &'a [u8],
+        budget: &mut BalDecodeBudget,
+    ) -> Result<(Self, &'a [u8]), RLPDecodeError> {
         let decoder = structs::Decoder::new(rlp)?;
         let (slot, decoder) = decoder.decode_field("slot")?;
-        let (slot_changes, decoder) = decoder.decode_field("slot_changes")?;
+        let (slot_changes, decoder) =
+            decode_list_field_within(decoder, "slot_changes", budget, |rlp, _| {
+                StorageChange::decode_unfinished(rlp)
+            })?;
         let remaining = decoder.finish()?;
         Ok((Self { slot, slot_changes }, remaining))
+    }
+}
+
+impl RLPDecode for SlotChange {
+    fn decode_unfinished(rlp: &[u8]) -> Result<(Self, &[u8]), ethrex_rlp::error::RLPDecodeError> {
+        Self::decode_within(rlp, &mut BalDecodeBudget::unlimited())
     }
 }
 
@@ -245,10 +358,15 @@ impl RLPEncode for CodeChange {
     }
 }
 
-impl RLPDecode for CodeChange {
-    fn decode_unfinished(rlp: &[u8]) -> Result<(Self, &[u8]), ethrex_rlp::error::RLPDecodeError> {
+impl CodeChange {
+    fn decode_within<'a>(
+        rlp: &'a [u8],
+        budget: &mut BalDecodeBudget,
+    ) -> Result<(Self, &'a [u8]), RLPDecodeError> {
         let decoder = structs::Decoder::new(rlp)?;
         let (block_access_index, decoder) = decoder.decode_field("block_access_index")?;
+        // What is left is the code, which decoding copies.
+        budget.pay(decoder.get_payload_len())?;
         let (new_code, decoder) = decoder.decode_field("new_code")?;
         let remaining = decoder.finish()?;
         Ok((
@@ -258,6 +376,12 @@ impl RLPDecode for CodeChange {
             },
             remaining,
         ))
+    }
+}
+
+impl RLPDecode for CodeChange {
+    fn decode_unfinished(rlp: &[u8]) -> Result<(Self, &[u8]), ethrex_rlp::error::RLPDecodeError> {
+        Self::decode_within(rlp, &mut BalDecodeBudget::unlimited())
     }
 }
 
@@ -372,15 +496,33 @@ impl RLPEncode for AccountChanges {
     }
 }
 
-impl RLPDecode for AccountChanges {
-    fn decode_unfinished(rlp: &[u8]) -> Result<(Self, &[u8]), ethrex_rlp::error::RLPDecodeError> {
+impl AccountChanges {
+    fn decode_within<'a>(
+        rlp: &'a [u8],
+        budget: &mut BalDecodeBudget,
+    ) -> Result<(Self, &'a [u8]), RLPDecodeError> {
         let decoder = structs::Decoder::new(rlp)?;
         let (address, decoder) = decoder.decode_field("address")?;
-        let (storage_changes, decoder) = decoder.decode_field("storage_changes")?;
-        let (storage_reads, decoder) = decoder.decode_field("storage_reads")?;
-        let (balance_changes, decoder) = decoder.decode_field("balance_changes")?;
-        let (nonce_changes, decoder) = decoder.decode_field("nonce_changes")?;
-        let (code_changes, decoder) = decoder.decode_field("code_changes")?;
+        let (storage_changes, decoder) = decode_list_field_within(
+            decoder,
+            "storage_changes",
+            budget,
+            SlotChange::decode_within,
+        )?;
+        let (storage_reads, decoder) =
+            decode_list_field_within(decoder, "storage_reads", budget, |rlp, _| {
+                U256::decode_unfinished(rlp)
+            })?;
+        let (balance_changes, decoder) =
+            decode_list_field_within(decoder, "balance_changes", budget, |rlp, _| {
+                BalanceChange::decode_unfinished(rlp)
+            })?;
+        let (nonce_changes, decoder) =
+            decode_list_field_within(decoder, "nonce_changes", budget, |rlp, _| {
+                NonceChange::decode_unfinished(rlp)
+            })?;
+        let (code_changes, decoder) =
+            decode_list_field_within(decoder, "code_changes", budget, CodeChange::decode_within)?;
         let remaining = decoder.finish()?;
         Ok((
             Self {
@@ -393,6 +535,12 @@ impl RLPDecode for AccountChanges {
             },
             remaining,
         ))
+    }
+}
+
+impl RLPDecode for AccountChanges {
+    fn decode_unfinished(rlp: &[u8]) -> Result<(Self, &[u8]), ethrex_rlp::error::RLPDecodeError> {
+        Self::decode_within(rlp, &mut BalDecodeBudget::unlimited())
     }
 }
 
@@ -752,10 +900,22 @@ impl RLPEncode for BlockAccessList {
     }
 }
 
+impl BlockAccessList {
+    /// Decodes the list at the head of `rlp`, with everything in it, within `budget`, and returns
+    /// the bytes after it too. Lists that come from a peer are decoded this way; the
+    /// [`RLPDecode`] implementation has no limit.
+    pub fn decode_within<'a>(
+        rlp: &'a [u8],
+        budget: &mut BalDecodeBudget,
+    ) -> Result<(Self, &'a [u8]), RLPDecodeError> {
+        let (inner, remaining) = decode_list_within(rlp, budget, AccountChanges::decode_within)?;
+        Ok((Self { inner }, remaining))
+    }
+}
+
 impl RLPDecode for BlockAccessList {
     fn decode_unfinished(rlp: &[u8]) -> Result<(Self, &[u8]), ethrex_rlp::error::RLPDecodeError> {
-        let (inner, remaining) = RLPDecode::decode_unfinished(rlp)?;
-        Ok((Self { inner }, remaining))
+        Self::decode_within(rlp, &mut BalDecodeBudget::unlimited())
     }
 }
 
@@ -2166,6 +2326,166 @@ mod decode_tests {
             "RLP decoder produced wrong post_balance: got {}, expected {}",
             change.post_balance, expected,
         );
+    }
+}
+
+#[cfg(test)]
+mod decode_budget_tests {
+    use super::*;
+
+    const KIB: usize = 1024;
+
+    /// One account that has every kind of change, several of some.
+    fn account(address: u8) -> AccountChanges {
+        AccountChanges::new(Address::repeat_byte(address))
+            .with_storage_changes(vec![
+                SlotChange::with_changes(
+                    1.into(),
+                    vec![
+                        StorageChange::new(1, 7.into()),
+                        StorageChange::new(2, 8.into()),
+                    ],
+                ),
+                SlotChange::with_changes(2.into(), vec![StorageChange::new(1, 9.into())]),
+            ])
+            .with_storage_reads(vec![3.into(), 4.into(), U256::MAX])
+            .with_balance_changes(vec![BalanceChange::new(1, 5.into())])
+            .with_nonce_changes(vec![NonceChange::new(1, 6)])
+            .with_code_changes(vec![CodeChange::new(1, vec![0x5b; 100].into())])
+    }
+
+    /// Decoding takes the size of every item, and the encoding of the code, out of the budget. It
+    /// fits in a budget of exactly that, and not in one a byte short.
+    #[test]
+    fn a_list_fits_in_exactly_the_memory_it_takes() {
+        let bal = BlockAccessList::from_accounts(vec![account(1), account(2)]);
+        let encoded = bal.encode_to_vec();
+        let memory = 2
+            * (size_of::<AccountChanges>()
+                + 2 * size_of::<SlotChange>()
+                + 3 * size_of::<StorageChange>()
+                + 3 * size_of::<U256>()
+                + size_of::<BalanceChange>()
+                + size_of::<NonceChange>()
+                + size_of::<CodeChange>()
+                + Bytes::from(vec![0x5b; 100]).length());
+
+        let mut budget = BalDecodeBudget::new(memory);
+        let (decoded, rest) = BlockAccessList::decode_within(&encoded, &mut budget).unwrap();
+        assert_eq!((decoded, rest), (bal.clone(), &[][..]));
+        assert_eq!(budget.bytes_left, Some(0));
+
+        for short in [memory - 1, memory / 2, size_of::<AccountChanges>(), 0] {
+            let result = BlockAccessList::decode_within(&encoded, &mut BalDecodeBudget::new(short));
+            assert!(result.is_err(), "{short} of {memory} bytes");
+        }
+        // The next list is charged to what this one left.
+        let mut budget = BalDecodeBudget::new(2 * memory - 1);
+        assert!(BlockAccessList::decode_within(&encoded, &mut budget).is_ok());
+        assert!(BlockAccessList::decode_within(&encoded, &mut budget).is_err());
+
+        assert_eq!(BlockAccessList::decode(&encoded).unwrap(), bal);
+    }
+
+    /// The RLP list whose payload is `item`, `count` times.
+    fn repeated(item: &[u8], count: usize) -> Vec<u8> {
+        let mut list = Vec::new();
+        encode_length(item.len() * count, &mut list);
+        list.extend(item.repeat(count));
+        list
+    }
+
+    /// An access list of one account, with `list` as the field at `position` after the address and
+    /// the others empty.
+    fn with_field(position: usize, list: &[u8]) -> Vec<u8> {
+        let mut account = Address::zero().encode_to_vec();
+        for field in 0..5 {
+            account.extend_from_slice(if field == position { list } else { &[0xc0] });
+        }
+        repeated(&repeated(&account, 1), 1)
+    }
+
+    /// A list of the shortest items of any kind is refused before anything is allocated for them,
+    /// and so is one whose items are spread over many lists. Without a budget it decodes, to far
+    /// more memory than it takes encoded.
+    #[test]
+    fn floods_of_short_items_are_refused_before_they_are_allocated() {
+        const BUDGET: usize = 256 * KIB;
+        let left_after_the_account = Some(BUDGET - size_of::<AccountChanges>());
+        for (kind, position, item, size) in [
+            (
+                "written slots",
+                0,
+                &[0xc2, 0x01, 0xc0][..],
+                size_of::<SlotChange>(),
+            ),
+            ("slot reads", 1, &[0x01], size_of::<U256>()),
+            (
+                "balances",
+                2,
+                &[0xc2, 0x01, 0x01],
+                size_of::<BalanceChange>(),
+            ),
+            ("nonces", 3, &[0xc2, 0x01, 0x01], size_of::<NonceChange>()),
+            ("codes", 4, &[0xc2, 0x01, 0x80], size_of::<CodeChange>()),
+        ] {
+            let count = BUDGET / size + 1;
+            let flood = with_field(position, &repeated(item, count));
+            assert!(BlockAccessList::decode(&flood).is_ok(), "{kind}");
+            assert!(flood.len() * 4 < count * size, "{kind}");
+
+            let mut budget = BalDecodeBudget::new(BUDGET);
+            let error = BlockAccessList::decode_within(&flood, &mut budget).unwrap_err();
+            assert!(
+                error.to_string().contains("memory allowed"),
+                "{kind}: {error}"
+            );
+            assert_eq!(budget.bytes_left, left_after_the_account, "{kind}");
+        }
+
+        // Changes nested in a written slot, spread over many slots of many accounts.
+        let slot = [&[0xc8, 0x01][..], &repeated(&[0xc2, 0x01, 0x01], 2)].concat();
+        let mut account = Address::zero().encode_to_vec();
+        account.extend(repeated(&slot, 10));
+        account.extend([0xc0; 4]);
+        let account_memory = size_of::<AccountChanges>()
+            + 10 * (size_of::<SlotChange>() + 2 * size_of::<StorageChange>());
+        for (accounts, fits) in [
+            (BUDGET / account_memory, true),
+            (BUDGET / account_memory + 1, false),
+        ] {
+            let bal = repeated(&repeated(&account, 1), accounts);
+            assert!(BlockAccessList::decode(&bal).is_ok());
+            let result = BlockAccessList::decode_within(&bal, &mut BalDecodeBudget::new(BUDGET));
+            assert_eq!(result.is_ok(), fits, "{accounts} accounts");
+        }
+
+        // The accounts themselves.
+        let accounts = repeated(
+            &repeated(
+                &[&Address::zero().encode_to_vec()[..], &[0xc0; 5]].concat(),
+                1,
+            ),
+            BUDGET / size_of::<AccountChanges>() + 1,
+        );
+        assert!(BlockAccessList::decode(&accounts).is_ok());
+        let mut budget = BalDecodeBudget::new(BUDGET);
+        assert!(BlockAccessList::decode_within(&accounts, &mut budget).is_err());
+        assert_eq!(budget.bytes_left, Some(BUDGET));
+    }
+
+    /// The code of a change is copied out of the message, so it counts too.
+    #[test]
+    fn code_counts_against_the_budget() {
+        let bal = BlockAccessList::from_accounts(vec![
+            AccountChanges::new(Address::zero())
+                .with_code_changes(vec![CodeChange::new(1, vec![0x5b; 64 * KIB].into())]),
+        ]);
+        let encoded = bal.encode_to_vec();
+        let decodes =
+            |bytes| BlockAccessList::decode_within(&encoded, &mut BalDecodeBudget::new(bytes));
+        assert!(decodes(64 * KIB).is_err());
+        assert_eq!(decodes(65 * KIB).unwrap().0, bal);
     }
 }
 
