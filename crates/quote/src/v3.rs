@@ -24,6 +24,8 @@ const WORD: i32 = 256;
 #[derive(Debug, Default)]
 struct Table {
     end: Vec<U256>,
+    /// `end` as a square-root price in floating point, for the split search.
+    root: Vec<f64>,
     liquidity: Vec<u128>,
     cost: Vec<u128>,
     out: Vec<u128>,
@@ -274,6 +276,64 @@ impl V3Pool {
         Some((out, pool))
     }
 
+    fn keep(&self) -> f64 {
+        1.0 - f64::from(self.tables.fee) / f64::from(FEE_UNIT)
+    }
+
+    /// Approximate output per unit of input for the first unit, after the fee.
+    pub(crate) fn rate(&self, zero_for_one: bool) -> f64 {
+        let price = root(self.sqrt_price).powi(2);
+        self.keep() * if zero_for_one { price } else { 1.0 / price }
+    }
+
+    /// Approximate `(input, output)` that brings that rate down to `rate`, or to the end of the
+    /// loaded ticks.
+    pub(crate) fn trade_to(&self, rate: f64, zero_for_one: bool) -> (f64, f64) {
+        if self.rate(zero_for_one) <= rate {
+            return (0.0, 0.0);
+        }
+        let (t, index, step) = self.side(zero_for_one);
+        let keep = self.keep();
+        let target = if zero_for_one {
+            (rate / keep).sqrt()
+        } else {
+            (keep / rate).sqrt()
+        };
+        // Stops passed on the way.
+        let passed = if zero_for_one {
+            t.root.partition_point(|r| *r >= target)
+        } else {
+            t.root.partition_point(|r| *r <= target)
+        };
+        let (from, mut input, mut output) = if passed <= index {
+            (root(self.sqrt_price), 0.0, 0.0)
+        } else {
+            let Some((cost, out)) = step else {
+                return (0.0, 0.0);
+            };
+            (
+                t.root[passed - 1],
+                cost as f64 + (t.cost[passed] - t.cost[index + 1]) as f64,
+                out as f64 + (t.out[passed] - t.out[index + 1]) as f64,
+            )
+        };
+        if let Some(liquidity) = t.liquidity.get(passed.max(index)) {
+            let l = *liquidity as f64;
+            let (zero, one) = (
+                l * (1.0 / target - 1.0 / from).abs(),
+                l * (target - from).abs(),
+            );
+            let (i, o) = if zero_for_one {
+                (zero, one)
+            } else {
+                (one, zero)
+            };
+            input += i / keep;
+            output += o;
+        }
+        (input.min(self.max_in(zero_for_one) as f64), output)
+    }
+
     /// The same quote by walking every step, as the contract does. Reference for tests and
     /// benchmarks.
     pub fn quote_by_walking(&self, amount_in: u128, zero_for_one: bool) -> Option<u128> {
@@ -368,6 +428,7 @@ impl Table {
                 (None, Some(_)) => break,
             };
             t.end.push(end);
+            t.root.push(root(end));
             t.liquidity.push(liquidity);
             t.cost.push(sums.0);
             t.out.push(sums.1);
@@ -378,6 +439,10 @@ impl Table {
         let index = index.unwrap_or(t.end.len());
         Some((t, index))
     }
+}
+
+fn root(sqrt_price: U256) -> f64 {
+    f64::from(sqrt_price) / 2f64.powi(96)
 }
 
 /// Token0 between two prices, `lo <= hi`.

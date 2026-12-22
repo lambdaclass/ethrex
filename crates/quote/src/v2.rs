@@ -1,5 +1,8 @@
 use ruint::aliases::U256;
 
+/// Share of the input left after the fee.
+const KEEP: f64 = 0.997;
+
 /// Constant-product pool with the 0.3% Uniswap V2 fee.
 #[derive(Clone, Copy, Debug)]
 pub struct V2Pool {
@@ -29,6 +32,30 @@ impl V2Pool {
         let num = with_fee.checked_mul(U256::from(rout))?;
         let den = U256::from(rin) * U256::from(1000u32) + with_fee;
         u128::try_from(num / den).ok()
+    }
+
+    fn sides(&self, zero_for_one: bool) -> (f64, f64) {
+        if zero_for_one {
+            (self.reserve0 as f64, self.reserve1 as f64)
+        } else {
+            (self.reserve1 as f64, self.reserve0 as f64)
+        }
+    }
+
+    /// Approximate output per unit of input for the first unit, after the fee.
+    pub(crate) fn rate(&self, zero_for_one: bool) -> f64 {
+        let (rin, rout) = self.sides(zero_for_one);
+        if rin > 0.0 { KEEP * rout / rin } else { 0.0 }
+    }
+
+    /// Approximate `(input, output)` that brings that rate down to `rate`.
+    pub(crate) fn trade_to(&self, rate: f64, zero_for_one: bool) -> (f64, f64) {
+        if self.rate(zero_for_one) <= rate {
+            return (0.0, 0.0);
+        }
+        let (rin, rout) = self.sides(zero_for_one);
+        let kept = (KEEP * rin * rout / rate).sqrt() - rin;
+        (kept / KEEP, kept * rout / (rin + kept))
     }
 
     /// Output for an exact input, and the pool after that swap.

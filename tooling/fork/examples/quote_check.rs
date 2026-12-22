@@ -10,7 +10,7 @@ use ethrex_common::{
 };
 use ethrex_crypto::{Crypto, NativeCrypto, keccak::keccak_hash};
 use ethrex_fork::predeploys::chain_config_for_hardfork;
-use ethrex_quote::{V2Pool, V3Pool, v3::V3State};
+use ethrex_quote::{AnyPool, V2Pool, V3Pool, split, v3::V3State};
 use ethrex_vm::{Evm, EvmError, ExecutionResult, VmDatabase, backends::ExecutionGasCap};
 use serde_json::Value;
 use std::{collections::HashMap, hint::black_box, str::FromStr, sync::Arc, time::Instant};
@@ -602,6 +602,20 @@ fn main() {
         for _ in 0..500 {
             black_box(solve());
         }
+        let pools = [AnyPool::V2(&v2), AnyPool::V3(&v3[0]), AnyPool::V3(&v3[1])];
+        let found = split(&pools, total, false, 0).expect("split");
+        let t2 = Instant::now();
+        for _ in 0..2000 {
+            black_box(split(black_box(&pools), total, false, 0));
+        }
+        println!(
+            "{eth:>5} WETH: rate search {:.2} USDC (+{:.2} bps), {:.2} us, {} legs",
+            found.amount_out as f64 / 1e6,
+            (found.amount_out as f64 / single as f64 - 1.0) * 1e4,
+            t2.elapsed().as_secs_f64() * 1e6 / 2000.0,
+            found.legs.len()
+        );
+        assert!(found.amount_out + 3 >= out, "worse than 100 parts");
         println!(
             "{eth:>5} WETH: best single {:.2}, split {:.2} USDC (+{:.2} bps) as {:?}%, {:.1} us",
             single as f64 / 1e6,
