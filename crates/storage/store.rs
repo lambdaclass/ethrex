@@ -11927,6 +11927,14 @@ impl Store {
         }
     }
 
+    /// Whether a commit of block `number` leaves no `STATE_HISTORY` entry now (see
+    /// [`Self::skip_state_history_upto`]).
+    #[doc(hidden)]
+    pub fn is_skipping_state_history_for(&self, number: BlockNumber) -> bool {
+        let cutoff = self.state_history_skip_upto.load(Ordering::Acquire);
+        cutoff != 0 && number <= cutoff
+    }
+
     /// Commits the state of every block up to the canonical head to disk (and archive), leaving
     /// none speculative in memory.
     pub async fn commit_through_head(&self) -> Result<(), StoreError> {

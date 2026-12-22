@@ -1635,8 +1635,8 @@ pub(crate) async fn sync_cycle_full_with_target(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn sync_cycle_full_with_target_and_history(
-    peers: &mut PeerHandler,
+pub(crate) async fn sync_cycle_full_with_target_and_history<P: SyncPeers>(
+    peers: &mut P,
     blockchain: Arc<Blockchain>,
     cancel_token: CancellationToken,
     mut sync_head: H256,
@@ -1658,7 +1658,7 @@ pub(crate) async fn sync_cycle_full_with_target_and_history(
         return Ok(());
     }
     let local_head = store.get_latest_block_number()?;
-    let eth_capable_peers = peers.eth_capable_peer_count().await;
+    let eth_capable_peers = peers.eth_peer_count().await;
     info!(
         local_head,
         eth_capable_peers,
@@ -1917,7 +1917,7 @@ pub(crate) async fn sync_cycle_full_with_target_and_history(
                     }
                     continue;
                 }
-                res = peers.request_block_headers_from_hash(sync_head, BlockRequestOrder::NewToOld) => res?,
+                res = peers.request_headers_down_from(sync_head) => res?,
             };
             let mut block_headers = match outcome {
                 HeaderFetchOutcome::Headers(headers) => headers,
@@ -1926,7 +1926,7 @@ pub(crate) async fn sync_cycle_full_with_target_and_history(
                 // operators can tell connectivity apart from peers withholding data.
                 other => {
                     let reason = other.failure_reason();
-                    let eth_capable_peers = peers.eth_capable_peer_count().await;
+                    let eth_capable_peers = peers.eth_peer_count().await;
                     if attempts >= MAX_HEADER_FETCH_ATTEMPTS {
                         warn!(
                             eth_capable_peers,
@@ -2097,7 +2097,7 @@ pub(crate) async fn sync_cycle_full_with_target_and_history(
                     let (superseded, still_missing_state, approved_rev) = match target
                         .acquire_fcu_if_extending_with_rev(
                             &store,
-                            Some(peers),
+                            peers.handler(),
                             fcu_head_hash,
                             fcu_head_number,
                         )
@@ -3028,13 +3028,13 @@ async fn publish_synced_batch_with_ckpt_interval(
 }
 
 #[allow(clippy::as_conversions, clippy::indexing_slicing)]
-async fn add_blocks_in_batch(
+async fn add_blocks_in_batch<P: SyncPeers>(
     blockchain: Arc<Blockchain>,
     cancel_token: CancellationToken,
     blocks: Vec<Block>,
     final_batch: bool,
     store: Store,
-    peers: &mut PeerHandler,
+    peers: &mut P,
     target: &SyncTargetGuard,
 ) -> Result<BatchPublishOutcome, SyncError> {
     let execution_start = Instant::now();
@@ -3116,14 +3116,14 @@ async fn add_blocks_in_batch(
                     }
                     return Err(ChainError::Custom(String::from("shutdown signal")).into());
                 }
-                res = peers.request_block_access_lists(&headers) => res,
+                res = peers.request_access_lists(headers) => res,
             };
             match bal_res {
                 // Every list returned matches its block's header commitment. That matters
                 // for the final batch: `run_blocks_pipeline` executes with it as given.
                 // Servers stop a response at a byte budget and keep request order, so a
                 // shorter answer covers the first blocks; the rest run without a BAL.
-                Ok(Some(mut bals)) if !bals.is_empty() && bals.len() <= blocks.len() => {
+                Some(mut bals) if !bals.is_empty() && bals.len() <= blocks.len() => {
                     bals.resize(blocks.len(), None);
                     bals
                 }
@@ -3199,7 +3199,7 @@ async fn add_blocks_in_batch(
                         BatchEligibility::Publish | BatchEligibility::AlreadyCanonical,
                     )) = acquire_fcu_and_check_eligibility(
                         &store,
-                        Some(peers),
+                        peers.handler(),
                         &batch_target,
                         first_block.header.number,
                         first_block.header.parent_hash,
@@ -3284,7 +3284,7 @@ async fn add_blocks_in_batch(
         if !matches!(
             acquire_fcu_and_check_eligibility(
                 &store,
-                Some(peers),
+                peers.handler(),
                 &batch_target,
                 chunk_first_number,
                 chunk_first_parent_hash,
@@ -3519,7 +3519,7 @@ async fn add_blocks_in_batch(
             };
         let publish_res = publish_synced_batch_with_ckpt_interval(
             &store,
-            Some(peers),
+            peers.handler(),
             &batch_target,
             chunk_first_number,
             chunk_first_parent_hash,
@@ -3897,8 +3897,9 @@ async fn add_blocks(
         .await
 }
 
+/// Called with the chain of the worker, as every test of the process shares the hooks.
 #[cfg(test)]
-type PipelineWorkerHook = Arc<dyn Fn() + Send + Sync>;
+type PipelineWorkerHook = Arc<dyn Fn(&Arc<Blockchain>) + Send + Sync>;
 
 #[cfg(test)]
 static PIPELINE_WORKER_ENTER_HOOK: std::sync::Mutex<Option<PipelineWorkerHook>> =
@@ -3921,7 +3922,7 @@ async fn run_blocks_pipeline(
         // Hold `suppression_guard` inside the blocking worker so dropping the outer async
         // future never releases depth-commit suppression while a block is still executing.
         #[cfg(test)]
-        struct ExitHookGuard;
+        struct ExitHookGuard(Arc<Blockchain>);
         #[cfg(test)]
         impl Drop for ExitHookGuard {
             fn drop(&mut self) {
@@ -3930,7 +3931,7 @@ async fn run_blocks_pipeline(
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .clone();
                 if let Some(hook) = exit_hook {
-                    hook();
+                    hook(&self.0);
                 }
             }
         }
@@ -3938,7 +3939,7 @@ async fn run_blocks_pipeline(
         // (Rust drops locals in reverse declaration order), allowing tests waiting on exit to
         // observe the released suppression state immediately.
         #[cfg(test)]
-        let _exit_hook = ExitHookGuard;
+        let _exit_hook = ExitHookGuard(blockchain.clone());
         let _suppression_guard = suppression_guard;
         #[cfg(test)]
         {
@@ -3947,7 +3948,7 @@ async fn run_blocks_pipeline(
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone();
             if let Some(hook) = enter_hook {
-                hook();
+                hook(&blockchain);
             }
         }
         let mut last_valid_hash = blocks

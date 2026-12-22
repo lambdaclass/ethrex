@@ -53,7 +53,7 @@ use super::{
     pending_chain, record_first_pos_block, recover_senders_ahead, skip_journal_far_below_target,
     sync_head_executed_verified,
 };
-use crate::peer_handler::{HeaderFetchOutcome, PeerHandler};
+use crate::peer_handler::HeaderFetchOutcome;
 use crate::snap::constants::MAX_HEADER_FETCH_ATTEMPTS;
 use crate::sync::{EXECUTE_BATCH_SIZE, SyncDiagnostics, SyncError};
 
@@ -415,8 +415,8 @@ pub(super) enum HistoryPhase {
 /// Executes the blocks `history` holds from the executed head on, up to the last one it holds
 /// without a gap or to the sync head, whichever is lower.
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn sync_from_history(
-    peers: &mut PeerHandler,
+pub(super) async fn sync_from_history<P: SyncPeers>(
+    peers: &mut P,
     blockchain: &Arc<Blockchain>,
     cancel: &CancellationToken,
     sync_head: H256,
@@ -480,9 +480,9 @@ pub(super) async fn sync_from_history(
 }
 
 /// The body of [`sync_from_history`], for the files, executed head and sync head of `link`.
-async fn run_history(
-    link: ChainLink<PeerHandler>,
-    peers: &mut PeerHandler,
+async fn run_history<P: SyncPeers>(
+    link: ChainLink<P>,
+    peers: &mut P,
     blockchain: &Arc<Blockchain>,
     cancel: &CancellationToken,
     diagnostics: &RwLock<SyncDiagnostics>,
@@ -1152,5 +1152,896 @@ fn unserved_if_recoverable(located: Result<Located, SyncError>) -> Result<Locate
             Ok(Located::Unserved)
         }
         located => located,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rlpx::eth::blocks::HashOrNumber;
+    use crate::sync::full::{
+        sync_cycle_full_with_target_and_history,
+        test_chain::{ExecutableChain, HistoryFault, genesis_before_prague, new_node},
+        test_peers::{TestPeerSpec, TestPeers},
+    };
+    use ethrex_storage::FullSyncHeadersCheckpoint;
+
+    /// Peers that serve `chain`, few headers per reply, so a long stretch takes many.
+    fn peers_of(chain: &ExecutableChain) -> TestPeers {
+        let chain = chain.served();
+        TestPeers::new(
+            (1..=3)
+                .map(|index| TestPeerSpec {
+                    max_headers: 4,
+                    ..TestPeerSpec::honest(index, chain.clone())
+                })
+                .collect(),
+        )
+    }
+
+    fn nobody() -> TestPeers {
+        TestPeers::new(Vec::new())
+    }
+
+    /// Asserts `error` says the files hold another block than the sync head's chain at block
+    /// `at`, the node being of no use until the files are replaced.
+    fn assert_mismatch(error: &SyncError, at: BlockNumber, files: H256, chain: H256) {
+        assert!(
+            matches!(
+                error,
+                SyncError::HistoryMismatch { number, in_files, in_chain }
+                    if *number == at && *in_files == files && *in_chain == chain
+            ),
+            "{error}"
+        );
+        assert!(!error.is_recoverable());
+    }
+
+    struct Node {
+        store: Store,
+        blockchain: Arc<Blockchain>,
+        diagnostics: Arc<RwLock<SyncDiagnostics>>,
+        cancel: CancellationToken,
+    }
+
+    impl Node {
+        async fn new() -> Self {
+            Self::of(new_node().await)
+        }
+
+        fn of((store, blockchain): (Store, Arc<Blockchain>)) -> Self {
+            Self {
+                store,
+                blockchain,
+                diagnostics: Default::default(),
+                cancel: CancellationToken::new(),
+            }
+        }
+
+        /// A node that executed `chain` up to block `last` from trusted files.
+        async fn executed(chain: &ExecutableChain, last: BlockNumber) -> Self {
+            let node = Self::new().await;
+            let (files, _) = chain.trusted_history(last, 8);
+            let phase = node
+                .history_phase(&nobody(), chain.hash(last), &files)
+                .await;
+            assert_eq!(
+                phase.unwrap(),
+                HistoryPhase::ExecutedThrough(last, chain.hash(last))
+            );
+            node
+        }
+
+        /// Puts the blocks `numbers` of `chain` where the consensus client's are kept.
+        fn deliver(&self, chain: &ExecutableChain, numbers: std::ops::RangeInclusive<BlockNumber>) {
+            for number in numbers {
+                self.store
+                    .add_pending_block(chain.block(number).clone())
+                    .unwrap();
+            }
+        }
+
+        /// Leaves the node the headers `numbers` of `chain`, as a header download interrupted
+        /// below the first of them does. Returns their checkpoint.
+        async fn store_headers(
+            &self,
+            chain: &ExecutableChain,
+            numbers: std::ops::RangeInclusive<BlockNumber>,
+        ) -> FullSyncHeadersCheckpoint {
+            let (low, high) = (*numbers.start(), *numbers.end());
+            let checkpoint = FullSyncHeadersCheckpoint {
+                low_number: low,
+                low_hash: chain.hash(low),
+                low_parent_hash: chain.hash(low - 1),
+                high_number: high,
+                high_hash: chain.hash(high),
+            };
+            let headers = numbers
+                .map(|number| chain.block(number).header.clone())
+                .collect();
+            self.store
+                .add_fullsync_batch_with_checkpoint(headers, Some(checkpoint))
+                .await
+                .unwrap();
+            checkpoint
+        }
+
+        fn head(&self) -> BlockNumber {
+            self.store.get_latest_block_number().unwrap()
+        }
+
+        /// `sync_head` as the target of a forkchoice update nothing has superseded.
+        fn target(&self, sync_head: H256) -> SyncTargetGuard {
+            SyncTargetGuard::from_epoch(self.store.fcu_epoch(), sync_head)
+        }
+
+        async fn cycle(
+            &self,
+            peers: &TestPeers,
+            sync_head: H256,
+            history: &HistoryFiles,
+        ) -> Result<(), SyncError> {
+            sync_cycle_full_with_target_and_history(
+                &mut peers.clone(),
+                self.blockchain.clone(),
+                self.cancel.clone(),
+                sync_head,
+                self.store.clone(),
+                &self.diagnostics,
+                self.target(sync_head),
+                false,
+                Some(history),
+            )
+            .await
+        }
+
+        async fn history_phase(
+            &self,
+            peers: &TestPeers,
+            sync_head: H256,
+            history: &HistoryFiles,
+        ) -> Result<HistoryPhase, SyncError> {
+            sync_from_history(
+                &mut peers.clone(),
+                &self.blockchain,
+                &self.cancel,
+                sync_head,
+                &self.store,
+                &self.diagnostics,
+                history,
+                &self.target(sync_head),
+            )
+            .await
+        }
+    }
+
+    /// A cycle with history files SHALL execute every block they hold from them, each read
+    /// once, and the blocks after them from peers, joined at the files' last block.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn blocks_past_the_history_files_come_from_peers() {
+        let chain = ExecutableChain::new(60).await;
+        let (history, record) = chain.history(40, 16);
+        let peers = peers_of(&chain);
+        let node = Node::new().await;
+        node.cycle(&peers, chain.hash(60), &history).await.unwrap();
+
+        chain.assert_canonical_through(&node.store, 60);
+        assert_eq!(record.reads(), [(1, 16), (17, 32), (33, 40)]);
+        let mut from_peers: Vec<BlockNumber> = peers
+            .body_requests()
+            .into_iter()
+            .flat_map(|(_, numbers)| numbers)
+            .collect();
+        from_peers.sort_unstable();
+        assert_eq!(from_peers, (41..=60).collect::<Vec<_>>());
+        assert_eq!(node.diagnostics.read().await.executed_head, 60);
+
+        // The executed head is past the files: a later cycle reads none of them.
+        node.cycle(&peers, chain.hash(60), &history).await.unwrap();
+        assert_eq!(record.reads().len(), 3);
+    }
+
+    /// Files checked against trusted roots SHALL execute to their end with no peer to ask for
+    /// the headers above, the consensus client's block telling the sync head is above them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn trusted_files_execute_without_peers() {
+        let chain = ExecutableChain::new(24).await;
+        let (history, _) = chain.trusted_history(20, 8);
+        let node = Node::new().await;
+        node.deliver(&chain, 24..=24);
+        let phase = node
+            .history_phase(&nobody(), chain.hash(24), &history)
+            .await
+            .unwrap();
+        assert_eq!(phase, HistoryPhase::ExecutedThrough(20, chain.hash(20)));
+        chain.assert_canonical_through(&node.store, 20);
+    }
+
+    /// Files nothing ties to the sync head's chain SHALL not execute, however well they check
+    /// out on their own, and the cycle SHALL end with an error a later one may not meet. They
+    /// SHALL execute once peers serve the headers that lead to them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn files_nothing_vouches_for_are_not_executed() {
+        let chain = ExecutableChain::new(24).await;
+        let (history, record) = chain.history(20, 8);
+        let node = Node::new().await;
+        let error = node
+            .cycle(&nobody(), chain.hash(24), &history)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                SyncError::HistoryUnauthenticated { first: 1, last: 20 }
+            ),
+            "{error}"
+        );
+        assert!(error.is_recoverable());
+        chain.assert_canonical_through(&node.store, 0);
+        assert!(record.reads().is_empty(), "{:?}", record.reads());
+
+        node.cycle(&peers_of(&chain), chain.hash(24), &history)
+            .await
+            .unwrap();
+        chain.assert_canonical_through(&node.store, 24);
+    }
+
+    /// Files that are the sync head's chain at their last block only, the ones before it being
+    /// of another chain, SHALL be refused before any of their blocks executes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn files_whose_blocks_do_not_lead_to_the_seam_are_refused() {
+        let chain = ExecutableChain::new(30).await;
+        let other = chain.fork_at(2, 30).await;
+        let (history, record) = other.spliced(10, &chain).history(20, 4);
+        let node = Node::new().await;
+        let error = node
+            .cycle(&peers_of(&chain), chain.hash(30), &history)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                SyncError::History(HistoryError::NotAChain { number: 11 })
+            ),
+            "{error}"
+        );
+        chain.assert_canonical_through(&node.store, 0);
+        assert!(record.reads().is_empty(), "{:?}", record.reads());
+    }
+
+    /// A batch that is not the one whose headers were checked, the files having changed since,
+    /// SHALL not execute even when it continues the blocks before it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn files_that_change_after_their_headers_were_checked_are_refused() {
+        let chain = ExecutableChain::new(30).await;
+        let other = chain.fork_at(10, 30).await;
+        let replaced = HistoryFault::Replaced(12, other.blocks.clone());
+        let (history, _) = chain.history_with(30, 8, replaced);
+        let node = Node::new().await;
+        let error = node
+            .cycle(&peers_of(&chain), chain.hash(30), &history)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, SyncError::History(error) if error.to_string().contains("changed")),
+            "{error}"
+        );
+        chain.assert_canonical_through(&node.store, 8);
+    }
+
+    /// When one reply leads from the sync head to the files' last block, its headers SHALL be
+    /// the ones the cycle goes on with: no header is asked for twice.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn one_reply_down_to_the_files_is_the_only_header_request() {
+        let chain = ExecutableChain::new(60).await;
+        let sync_head = chain.hash(60);
+        for trusted in [false, true] {
+            let peers = TestPeers::honest(2, &chain.served());
+            let (history, _) = if trusted {
+                chain.trusted_history(40, 16)
+            } else {
+                chain.history(40, 16)
+            };
+            let node = Node::new().await;
+            node.cycle(&peers, sync_head, &history).await.unwrap();
+            chain.assert_canonical_through(&node.store, 60);
+            let requests = peers.header_requests();
+            assert_eq!(requests.len(), 1, "{requests:?}");
+            assert_eq!(requests[0].start, HashOrNumber::Hash(sync_head));
+        }
+    }
+
+    /// Files that hold blocks past the sync head SHALL execute up to it and no further,
+    /// however its height comes to be known, and go on from there with a later sync head.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn files_end_at_a_sync_head_below_their_last_block() {
+        let chain = ExecutableChain::new(40).await;
+        let reached = HistoryPhase::ExecutedThrough(26, chain.hash(26));
+        let peers = peers_of(&chain);
+        for (peers, delivered, trusted) in [
+            (&peers, false, false),
+            (&nobody(), true, false),
+            (&peers, false, true),
+            // Nothing tells the sync head's height: the files hold it.
+            (&nobody(), false, true),
+        ] {
+            let (history, record) = if trusted {
+                chain.trusted_history(40, 8)
+            } else {
+                chain.history(40, 8)
+            };
+            let node = Node::new().await;
+            if delivered {
+                node.deliver(&chain, 26..=26);
+            }
+            let phase = node.history_phase(peers, chain.hash(26), &history).await;
+            assert_eq!(phase.unwrap(), reached);
+            chain.assert_canonical_through(&node.store, 26);
+
+            node.cycle(&peers_of(&chain), chain.hash(40), &history)
+                .await
+                .unwrap();
+            chain.assert_canonical_through(&node.store, 40);
+            assert!(record.reads().contains(&(27, 34)), "{:?}", record.reads());
+        }
+    }
+
+    /// Trusted files SHALL not execute while nothing tells the sync head's height and they do
+    /// not hold it, as they would then become canonical past it: here a sync head on another
+    /// branch below their last block, and one of their chain above it. Nothing is read, and a
+    /// later cycle tries again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn trusted_files_do_not_run_past_a_sync_head_of_unknown_height() {
+        let chain = ExecutableChain::new(40).await;
+        let lower = chain.fork_at(10, 15).await;
+        for sync_head in [lower.hash(15), chain.hash(40)] {
+            let (history, record) = chain.trusted_history(30, 8);
+            let node = Node::new().await;
+            let error = node
+                .history_phase(&nobody(), sync_head, &history)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, SyncError::HistoryUnbounded { first: 1, last: 30 }),
+                "{error}"
+            );
+            assert!(error.is_recoverable());
+            chain.assert_canonical_through(&node.store, 0);
+            assert!(record.reads().is_empty(), "{:?}", record.reads());
+        }
+    }
+
+    /// The headers an interrupted download from the sync head down left SHALL tell its height,
+    /// with no peer and no block of the consensus client: trusted files below it execute to
+    /// their end, the headers kept for a later cycle to go on from, and files that hold it
+    /// execute up to it, trusted or not.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn headers_of_an_interrupted_download_tell_the_sync_heads_height() {
+        let chain = ExecutableChain::new(60).await;
+        let (files, _) = chain.trusted_history(40, 8);
+        let node = Node::new().await;
+        let checkpoint = node.store_headers(&chain, 50..=60).await;
+        let phase = node.history_phase(&nobody(), chain.hash(60), &files).await;
+        assert_eq!(
+            phase.unwrap(),
+            HistoryPhase::ExecutedThrough(40, chain.hash(40))
+        );
+        chain.assert_canonical_through(&node.store, 40);
+        assert_eq!(
+            node.store.get_fullsync_headers_checkpoint().unwrap(),
+            Some(checkpoint)
+        );
+
+        for files in [chain.history(40, 8).0, chain.trusted_history(40, 8).0] {
+            let node = Node::new().await;
+            node.store_headers(&chain, 20..=26).await;
+            let phase = node.history_phase(&nobody(), chain.hash(26), &files).await;
+            assert_eq!(
+                phase.unwrap(),
+                HistoryPhase::ExecutedThrough(26, chain.hash(26))
+            );
+            chain.assert_canonical_through(&node.store, 26);
+        }
+
+        // Headers from another block down tell nothing of the sync head.
+        let node = Node::new().await;
+        node.store_headers(&chain, 50..=59).await;
+        let error = node
+            .history_phase(&nobody(), chain.hash(60), &files)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, SyncError::HistoryUnbounded { first: 1, last: 40 }),
+            "{error}"
+        );
+        chain.assert_canonical_through(&node.store, 0);
+    }
+
+    /// No block above the sync head SHALL be read: a damaged one right above it SHALL not keep
+    /// the files from executing up to it, however its height comes to be known.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_damaged_block_above_the_sync_head_is_never_read() {
+        let chain = ExecutableChain::new(40).await;
+        let peers = peers_of(&chain);
+        for (peers, delivered, trusted) in [
+            (&peers, false, false),
+            (&nobody(), true, false),
+            // Nothing tells the sync head's height: the files hold it.
+            (&nobody(), false, true),
+        ] {
+            let damaged = HistoryFault::Unreadable(4);
+            let (history, record) = if trusted {
+                chain.trusted_history_with(40, 8, damaged)
+            } else {
+                chain.history_with(40, 8, damaged)
+            };
+            let node = Node::new().await;
+            if delivered {
+                node.deliver(&chain, 3..=3);
+            }
+            let phase = node.history_phase(peers, chain.hash(3), &history).await;
+            assert_eq!(
+                phase.unwrap(),
+                HistoryPhase::ExecutedThrough(3, chain.hash(3))
+            );
+            chain.assert_canonical_through(&node.store, 3);
+            assert_eq!(record.reads(), [(1, 3)]);
+        }
+    }
+
+    /// A sync head below the files' last block that is not the block they hold there SHALL be
+    /// refused before anything executes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sync_head_the_files_contradict_is_refused() {
+        let chain = ExecutableChain::new(40).await;
+        let fork = chain.fork_at(10, 25).await;
+        for history in [chain.history(40, 8).0, chain.trusted_history(40, 8).0] {
+            let node = Node::new().await;
+            let error = node
+                .cycle(&peers_of(&fork), fork.hash(25), &history)
+                .await
+                .unwrap_err();
+            assert_mismatch(&error, 25, chain.hash(25), fork.hash(25));
+            chain.assert_canonical_through(&node.store, 0);
+        }
+    }
+
+    /// A sync head not above the executed blocks SHALL leave the files alone, and one they
+    /// contradict there SHALL not replace what was executed from them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sync_head_below_the_executed_blocks_runs_nothing() {
+        let chain = ExecutableChain::new(40).await;
+        let fork = chain.fork_at(10, 15).await;
+        let node = Node::executed(&chain, 20).await;
+        let (history, record) = chain.history(40, 8);
+        let phase = node
+            .history_phase(&peers_of(&fork), fork.hash(15), &history)
+            .await
+            .unwrap();
+        assert_eq!(phase, HistoryPhase::NotNeeded);
+        assert!(record.reads().is_empty(), "{:?}", record.reads());
+        let error = node
+            .cycle(&peers_of(&fork), fork.hash(15), &history)
+            .await
+            .unwrap_err();
+        assert_mismatch(&error, 15, chain.hash(15), fork.hash(15));
+        chain.assert_canonical_through(&node.store, 20);
+
+        // Its height known, no file past it is opened, to look for blocks to execute or to
+        // compare the two chains.
+        node.deliver(&fork, 15..=15);
+        let (damaged, _) = chain.history_with(40, 8, HistoryFault::UnreadableFileFrom(21));
+        let phase = node.history_phase(&nobody(), fork.hash(15), &damaged).await;
+        assert_eq!(phase.unwrap(), HistoryPhase::NotNeeded);
+        let error = node
+            .cycle(&nobody(), fork.hash(15), &damaged)
+            .await
+            .unwrap_err();
+        assert_mismatch(&error, 15, chain.hash(15), fork.hash(15));
+    }
+
+    /// Blocks from the consensus client that branch off below the files' last block SHALL be
+    /// refused where the two overlap, before the files execute, after they did, and whether
+    /// those blocks end above the files or among them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn delivered_blocks_that_contradict_the_files_are_refused() {
+        let chain = ExecutableChain::new(30).await;
+        let fork = chain.fork_at(10, 30).await;
+        for (last, overlap) in [(30, 20), (15, 15)] {
+            for history in [chain.history(20, 8).0, chain.trusted_history(20, 8).0] {
+                let node = Node::new().await;
+                node.deliver(&fork, 11..=last);
+                let error = node
+                    .cycle(&nobody(), fork.hash(last), &history)
+                    .await
+                    .unwrap_err();
+                assert_mismatch(&error, overlap, chain.hash(overlap), fork.hash(overlap));
+                chain.assert_canonical_through(&node.store, 0);
+            }
+
+            let node = Node::executed(&chain, 20).await;
+            node.deliver(&fork, 11..=last);
+            let (history, _) = chain.history(20, 8);
+            let error = node
+                .cycle(&nobody(), fork.hash(last), &history)
+                .await
+                .unwrap_err();
+            assert_mismatch(&error, overlap, chain.hash(overlap), fork.hash(overlap));
+            chain.assert_canonical_through(&node.store, 20);
+        }
+
+        // Blocks that branch off above the files are a reorg like any other.
+        let above = chain.fork_at(24, 30).await;
+        let node = Node::executed(&chain, 20).await;
+        let (history, _) = chain.history(20, 8);
+        node.deliver(&chain, 21..=28);
+        node.cycle(&nobody(), chain.hash(28), &history)
+            .await
+            .unwrap();
+        node.deliver(&above, 25..=30);
+        node.cycle(&nobody(), above.hash(30), &history)
+            .await
+            .unwrap();
+        above.assert_canonical_through(&node.store, 30);
+    }
+
+    /// Blocks of the seeded journal of [`with_journal`].
+    const JOURNALED: BlockNumber = 8;
+
+    /// A node that executed `chain` up to block [`JOURNALED`], with a journal entry for each
+    /// block.
+    async fn with_journal(chain: &ExecutableChain) -> Node {
+        let node = Node::executed(chain, JOURNALED).await;
+        for number in 1..=JOURNALED {
+            node.store
+                .put_state_history_entry_for_test(number, &[])
+                .unwrap();
+        }
+        node
+    }
+
+    fn lowest_journal_entry(node: &Node) -> Option<BlockNumber> {
+        node.store.lowest_state_history_block_number().unwrap()
+    }
+
+    /// Journal entries SHALL only go for files that continue the executed blocks and that the
+    /// sync head's chain runs through, and none within the margin of where that chain is known
+    /// to be: files refused, files past the sync head and files only their roots vouch for
+    /// leave the journal whole.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_journal_goes_only_once_the_files_are_tied_to_the_sync_head() {
+        let chain = ExecutableChain::new(1_100).await;
+        let fork = chain.fork_at(JOURNALED, 30).await;
+
+        let other_files = chain.fork_at(4, 20).await;
+        let node = with_journal(&chain).await;
+        // As many blocks as `chain`'s files, not building on the executed ones.
+        let (files, _) = other_files.spliced(20, &chain).history(1_100, 8);
+        let error = node
+            .cycle(&peers_of(&chain), chain.hash(1_100), &files)
+            .await
+            .unwrap_err();
+        assert_mismatch(&error, JOURNALED, other_files.hash(8), chain.hash(8));
+        assert_eq!(lowest_journal_entry(&node), Some(1));
+
+        for files in [
+            chain.history(1_100, 64).0,
+            chain.trusted_history(1_100, 64).0,
+        ] {
+            let node = with_journal(&chain).await;
+            let error = node
+                .cycle(&peers_of(&fork), fork.hash(30), &files)
+                .await
+                .unwrap_err();
+            assert_mismatch(&error, 30, chain.hash(30), fork.hash(30));
+            assert_eq!(lowest_journal_entry(&node), Some(1), "another chain");
+
+            let phase = node
+                .history_phase(&peers_of(&chain), chain.hash(50), &files)
+                .await;
+            assert_eq!(
+                phase.unwrap(),
+                HistoryPhase::ExecutedThrough(50, chain.hash(50))
+            );
+            assert_eq!(lowest_journal_entry(&node), Some(1), "a sync head nearby");
+        }
+
+        let node = with_journal(&chain).await;
+        let (files, _) = chain.history(1_100, 64);
+        node.cycle(&nobody(), H256::repeat_byte(9), &files)
+            .await
+            .unwrap_err();
+        assert_eq!(lowest_journal_entry(&node), Some(1), "nothing vouches");
+        let (files, _) = chain.trusted_history(1_100, 64);
+        node.history_phase(&nobody(), H256::repeat_byte(9), &files)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            lowest_journal_entry(&node),
+            Some(1),
+            "no height bounds them"
+        );
+        // The consensus client's block tells the sync head is above the files, which nothing
+        // ties to it but their roots.
+        node.deliver(&chain, 1_100..=1_100);
+        let (files, _) = chain.trusted_history(1_090, 64);
+        node.history_phase(&nobody(), chain.hash(1_100), &files)
+            .await
+            .unwrap();
+        chain.assert_canonical_through(&node.store, 1_090);
+        assert_eq!(lowest_journal_entry(&node), Some(1), "only the roots vouch");
+
+        // So do the headers of an interrupted download, which tie the files to it only once
+        // they lead down to them.
+        for (lowest_header, kept) in [(1_095, true), (1_091, false)] {
+            let node = with_journal(&chain).await;
+            node.store_headers(&chain, lowest_header..=1_100).await;
+            let (files, _) = chain.trusted_history(1_090, 64);
+            node.history_phase(&nobody(), chain.hash(1_100), &files)
+                .await
+                .unwrap();
+            chain.assert_canonical_through(&node.store, 1_090);
+            assert_eq!(
+                lowest_journal_entry(&node) == Some(1),
+                kept,
+                "headers from block {lowest_header} on"
+            );
+        }
+
+        let node = with_journal(&chain).await;
+        let (files, _) = chain.history(1_100, 64);
+        node.cycle(&peers_of(&chain), chain.hash(1_100), &files)
+            .await
+            .unwrap();
+        chain.assert_canonical_through(&node.store, 1_100);
+        let lowest = lowest_journal_entry(&node);
+        assert!(
+            lowest.is_none_or(|lowest| lowest > 1_100 - 1_024),
+            "{lowest:?}"
+        );
+    }
+
+    /// While only their roots vouch for the files, every block SHALL have its state root
+    /// checked: a wrong one in the middle of a batch is refused with the blocks before it
+    /// canonical, and neither it nor any block after it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_wrong_state_root_among_unlinked_blocks_is_refused() {
+        // Enough blocks for those far below the end to be merkleized several at a time, were
+        // the files tied to the sync head's chain.
+        let last = 1_100;
+        let good = ExecutableChain::on_genesis(genesis_before_prague(), last + 2).await;
+        let wrong = good.with_state_root(20, H256::repeat_byte(0xbb));
+        let (files, _) = wrong.trusted_history(last, 64);
+        let node = Node::of(good.new_node().await);
+        // A block of the consensus client tells the sync head is above the files, without
+        // leading down to them.
+        node.deliver(&wrong, last + 2..=last + 2);
+        let error = node
+            .history_phase(&nobody(), wrong.hash(last + 2), &files)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, SyncError::Chain(_)), "{error}");
+        let head = node.head();
+        assert!(head < 20, "{head}");
+        good.assert_canonical_through(&node.store, head);
+        for number in head + 1..=last {
+            let canonical = node.store.get_canonical_block_hash_sync(number).unwrap();
+            assert_eq!(canonical, None, "block {number}");
+        }
+    }
+
+    /// A batch that cannot be read SHALL end the cycle with its error, the blocks before it
+    /// canonical, and a later cycle SHALL carry on from the block after them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_damaged_file_stops_the_cycle_after_the_blocks_before_it() {
+        let chain = ExecutableChain::new(40).await;
+        let peers = peers_of(&chain);
+        let node = Node::new().await;
+        let (damaged, _) = chain.history_with(40, 8, HistoryFault::Unreadable(20));
+        let error = node
+            .cycle(&peers, chain.hash(40), &damaged)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, SyncError::History(_)), "{error}");
+        assert!(!error.is_recoverable());
+        chain.assert_canonical_through(&node.store, 16);
+
+        let (repaired, record) = chain.history(40, 8);
+        node.cycle(&peers, chain.hash(40), &repaired).await.unwrap();
+        chain.assert_canonical_through(&node.store, 40);
+        assert_eq!(record.reads(), [(17, 24), (25, 32), (33, 40)]);
+    }
+
+    /// A cancelled cycle SHALL stop the files without an error, leaving a canonical chain a
+    /// later cycle carries on from.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cancelled_cycle_resumes_after_the_last_block_stored() {
+        let chain = ExecutableChain::new(40).await;
+        let peers = peers_of(&chain);
+        let mut node = Node::new().await;
+        let (history, _) =
+            chain.history_with(40, 4, HistoryFault::Cancels(30, node.cancel.clone()));
+        let phase = node
+            .history_phase(&peers, chain.hash(40), &history)
+            .await
+            .unwrap();
+        assert_eq!(phase, HistoryPhase::Stopped);
+        let head = node.store.get_latest_block_number().unwrap();
+        assert!(head < 40, "{head}");
+        chain.assert_canonical_through(&node.store, head);
+
+        node.cancel = CancellationToken::new();
+        let (history, record) = chain.history(40, 4);
+        node.cycle(&peers, chain.hash(40), &history).await.unwrap();
+        chain.assert_canonical_through(&node.store, 40);
+        assert_eq!(record.reads()[0].0, head + 1);
+    }
+
+    /// Files whose last block is not on the sync head's chain SHALL be refused before any of
+    /// their blocks executes, whether the headers above reach it in one reply or in many.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn files_the_sync_heads_chain_leaves_are_refused() {
+        let chain = ExecutableChain::new(20).await;
+        for fork_last in [22, 60] {
+            let fork = chain.fork_at(10, fork_last).await;
+            let (history, _) = chain.history(20, 4);
+            let node = Node::new().await;
+            let error = node
+                .cycle(&peers_of(&fork), fork.hash(fork_last), &history)
+                .await
+                .unwrap_err();
+            assert_mismatch(&error, 20, chain.hash(20), fork.hash(20));
+            chain.assert_canonical_through(&node.store, 0);
+        }
+    }
+
+    /// A seam no peer served headers for while trusted files executed SHALL still be checked
+    /// by the walk that follows.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_seam_is_checked_after_the_files_executed() {
+        let chain = ExecutableChain::new(20).await;
+        for fork_last in [22, 60] {
+            let fork = chain.fork_at(10, fork_last).await;
+            let (history, _) = chain.trusted_history(20, 8);
+            let node = Node::new().await;
+            node.deliver(&fork, fork_last..=fork_last);
+            node.history_phase(&nobody(), fork.hash(fork_last), &history)
+                .await
+                .unwrap();
+            chain.assert_canonical_through(&node.store, 20);
+            let error = node
+                .cycle(&peers_of(&fork), fork.hash(fork_last), &history)
+                .await
+                .unwrap_err();
+            assert_mismatch(&error, 20, chain.hash(20), fork.hash(20));
+            chain.assert_canonical_through(&node.store, 20);
+        }
+    }
+
+    /// Files that do not continue the executed head SHALL be refused before any of their
+    /// blocks runs.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn files_of_another_chain_than_the_database_are_refused() {
+        let chain = ExecutableChain::new(12).await;
+        let other = chain.fork_at(4, 12).await;
+        let node = Node::executed(&chain, 8).await;
+        for files in [other.history(12, 8).0, other.trusted_history(12, 8).0] {
+            let error = node
+                .history_phase(&nobody(), chain.hash(12), &files)
+                .await
+                .unwrap_err();
+            assert_mismatch(&error, 8, other.hash(8), chain.hash(8));
+            chain.assert_canonical_through(&node.store, 8);
+        }
+    }
+
+    /// The link of files holding `chain` up to block `seam` to `sync_head`, on a fresh node.
+    async fn link_of(
+        chain: &ExecutableChain,
+        seam: BlockNumber,
+        peers: TestPeers,
+        sync_head: H256,
+    ) -> ChainLink<TestPeers> {
+        let (store, _) = new_node().await;
+        ChainLink {
+            peers,
+            store,
+            history: chain.trusted_history(seam, 8).0,
+            cancel: CancellationToken::new(),
+            sync_head,
+            executed: (0, chain.hash(0)),
+            seam: (seam, chain.hash(seam)),
+        }
+    }
+
+    /// A chain that does not run through the files' last block SHALL stop the execution of
+    /// trusted files as soon as the headers show it, and so SHALL one that ends below the
+    /// executed blocks; peers that serve no header SHALL not.
+    #[tokio::test]
+    async fn a_chain_the_files_do_not_lead_to_stops_them() {
+        let chain = ExecutableChain::new(20).await;
+        let look = async |link: ChainLink<TestPeers>| {
+            let execution = CancellationToken::new();
+            let result = link
+                .look_while_files_run(Located::Unserved, execution.clone())
+                .await;
+            (result, execution.is_cancelled())
+        };
+        for fork_last in [15, 22, 60] {
+            let fork = chain.fork_at(10, fork_last).await;
+            let link = link_of(&chain, 20, peers_of(&fork), fork.hash(fork_last)).await;
+            let (result, stopped) = look(link).await;
+            let at = fork_last.min(20);
+            assert_mismatch(&result.unwrap_err(), at, chain.hash(at), fork.hash(at));
+            assert!(stopped);
+        }
+
+        let fork = chain.fork_at(2, 5).await;
+        let mut link = link_of(&chain, 20, peers_of(&fork), fork.hash(5)).await;
+        link.executed = (8, chain.hash(8));
+        let (result, stopped) = look(link).await;
+        assert!(result.unwrap().is_none() && stopped);
+
+        let link = link_of(&chain, 20, nobody(), H256::repeat_byte(9)).await;
+        let files_run_out = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            link.cancel.cancel();
+        };
+        let ((result, stopped), ()) = tokio::join!(look(link.clone()), files_run_out);
+        assert!(result.unwrap().is_none() && !stopped);
+    }
+
+    /// Trusted files SHALL go without journal entries for the blocks far below their end from
+    /// the moment the sync head's chain is seen to run through them, not before.
+    #[tokio::test]
+    async fn the_journal_is_skipped_once_the_link_is_found() {
+        let chain = ExecutableChain::new(1_100).await;
+        let peers = peers_of(&chain);
+        let mut link = link_of(&chain, 1_090, peers, chain.hash(1_100)).await;
+        link.cancel.cancel();
+        let execution = CancellationToken::new();
+        let skip = link
+            .clone()
+            .look_while_files_run(Located::Unserved, execution.clone())
+            .await;
+        assert!(skip.unwrap().is_none());
+        assert!(!link.store.is_skipping_state_history_for(1));
+
+        link.cancel = CancellationToken::new();
+        let store = link.store.clone();
+        let skip = link
+            .look_while_files_run(Located::Unserved, execution.clone())
+            .await
+            .unwrap();
+        assert!(skip.is_some() && !execution.is_cancelled());
+        assert!(store.is_skipping_state_history_for(1_090 - 1_024));
+        assert!(!store.is_skipping_state_history_for(1_090 - 1_023));
+        drop(skip);
+        assert!(!store.is_skipping_state_history_for(1));
+    }
+
+    /// The headers above the files SHALL be stored down to their last block while they
+    /// execute, so the cycle has none left to download.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn headers_above_the_files_are_ready_when_they_run_out() {
+        let chain = ExecutableChain::new(60).await;
+        let link = link_of(&chain, 20, peers_of(&chain), chain.hash(60)).await;
+        let found = link.look_until_found(Located::Unserved, Some(1)).await;
+        let linked = LinkedChain {
+            last: (20, chain.hash(20)),
+            stored_top: (60, chain.hash(60)),
+            delivered: Vec::new(),
+        };
+        assert_eq!(found.unwrap(), Some(Found::RunsThrough(linked)));
+        let store = link.store;
+        let reached = headers::cached_chain_reaches(&store, chain.hash(60), link.seam)
+            .await
+            .unwrap();
+        assert_eq!(reached, Some(60));
+        for number in 21..=60 {
+            let header = store.get_fullsync_header(number).unwrap().unwrap();
+            assert_eq!(header.hash(), chain.hash(number));
+        }
+        assert!(store.get_fullsync_header(20).unwrap().is_none());
     }
 }

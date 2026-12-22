@@ -63,7 +63,6 @@ pub(crate) trait SyncPeers: Clone + Send + Sync + 'static {
 
     /// Asks a peer for the headers from the one with `hash` down, newest first: as many as one
     /// reply holds, checked to be one chain starting at `hash`.
-    #[allow(dead_code)]
     fn request_headers_down_from(
         &self,
         hash: H256,
@@ -71,7 +70,6 @@ pub(crate) trait SyncPeers: Clone + Send + Sync + 'static {
 
     /// Asks a peer for the access lists of `headers`' blocks, in order and possibly fewer, each
     /// one matching its header. `None` when no peer answers.
-    #[allow(dead_code)]
     fn request_access_lists(
         &self,
         headers: Vec<BlockHeader>,
@@ -88,6 +86,11 @@ pub(crate) trait SyncPeers: Clone + Send + Sync + 'static {
 
     /// Charges `peer` for data no honest peer sends.
     fn record_critical_failure(&self, peer: H256) -> Result<(), PeerHandlerError>;
+
+    /// The network's peer handler, which [`SyncTargetGuard`](super::SyncTargetGuard) asks for
+    /// the headers between a newer sync target and the one the cycle follows. Without one, only
+    /// the headers the node holds can tie the two.
+    fn handler(&mut self) -> Option<&mut PeerHandler>;
 }
 
 impl SyncPeers for PeerHandler {
@@ -223,5 +226,9 @@ impl SyncPeers for PeerHandler {
 
     fn record_critical_failure(&self, peer: H256) -> Result<(), PeerHandlerError> {
         Ok(self.peer_table.record_critical_failure(peer)?)
+    }
+
+    fn handler(&mut self) -> Option<&mut PeerHandler> {
+        Some(self)
     }
 }

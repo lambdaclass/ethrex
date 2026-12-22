@@ -19,7 +19,7 @@ use ethrex_common::{
 use ethrex_crypto::NativeCrypto;
 
 use super::peers::SyncPeers;
-use crate::peer_handler::{HeaderFetchOutcome, PeerHandlerError};
+use crate::peer_handler::{HeaderFetchOutcome, PeerHandler, PeerHandlerError};
 use crate::rlpx::eth::blocks::{BLOCK_HEADER_LIMIT, HashOrNumber};
 
 /// Headers and bodies of blocks `0..=last`.
@@ -534,5 +534,9 @@ impl SyncPeers for TestPeers {
     fn record_critical_failure(&self, peer: H256) -> Result<(), PeerHandlerError> {
         *self.state().critical_failures.entry(peer).or_default() += 1;
         Ok(())
+    }
+
+    fn handler(&mut self) -> Option<&mut PeerHandler> {
+        None
     }
 }

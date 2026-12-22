@@ -493,7 +493,13 @@ async fn depth_commit_suppression_guard_survives_async_cancellation_with_detache
         cancel_token: cancel_token.clone(),
         release_tx: Some(release_tx),
     };
-    *PIPELINE_WORKER_ENTER_HOOK.lock().unwrap() = Some(Arc::new(move || {
+    // Other tests of the process run workers too, which must neither signal nor wait here.
+    let blockchain = Arc::new(Blockchain::default_with_store(store.clone()));
+    let own = blockchain.clone();
+    *PIPELINE_WORKER_ENTER_HOOK.lock().unwrap() = Some(Arc::new(move |chain| {
+        if !Arc::ptr_eq(chain, &own) {
+            return;
+        }
         if let Some(tx) = entered_tx.lock().unwrap().take() {
             let _ = tx.send(());
         }
@@ -502,13 +508,16 @@ async fn depth_commit_suppression_guard_survives_async_cancellation_with_detache
             .unwrap()
             .recv_timeout(std::time::Duration::from_secs(5));
     }));
-    *PIPELINE_WORKER_EXIT_HOOK.lock().unwrap() = Some(Arc::new(move || {
+    let own = blockchain.clone();
+    *PIPELINE_WORKER_EXIT_HOOK.lock().unwrap() = Some(Arc::new(move |chain| {
+        if !Arc::ptr_eq(chain, &own) {
+            return;
+        }
         if let Some(tx) = exited_tx.lock().unwrap().take() {
             let _ = tx.send(());
         }
     }));
 
-    let blockchain = Arc::new(Blockchain::default_with_store(store.clone()));
     let auth_epoch = store.fcu_epoch();
     let outer_guard = DepthCommitSuppressionGuard::acquire(store.clone());
     let dummy_block = Block::new(
