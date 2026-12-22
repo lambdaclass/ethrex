@@ -1,4 +1,4 @@
-use ethrex_common::H256;
+use ethrex_common::{H256, types::FrameHashError};
 use ethrex_rlp::error::RLPDecodeError;
 use ethrex_trie::TrieError;
 use thiserror::Error;
@@ -24,6 +24,8 @@ pub enum StoreError {
     StateUnavailable(Box<StateUnavailableError>),
     #[error(transparent)]
     RLPDecode(#[from] RLPDecodeError),
+    #[error("receipt without a storage encoding: {0}")]
+    IncompleteReceipt(#[from] FrameHashError),
     #[error(transparent)]
     Trie(#[from] TrieError),
     #[error("missing store: is an execution DB being used instead?")]

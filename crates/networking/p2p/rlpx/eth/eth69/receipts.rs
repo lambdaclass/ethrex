@@ -1,4 +1,5 @@
 use crate::rlpx::{
+    eth::receipts::check_receipts_complete,
     message::RLPxMessage,
     utils::{snappy_compress, snappy_decompress},
 };
@@ -31,6 +32,7 @@ impl RLPxMessage for Receipts69 {
     const CODE: u8 = 0x10;
 
     fn encode(&self, buf: &mut dyn BufMut) -> Result<(), RLPEncodeError> {
+        check_receipts_complete(&self.receipts)?;
         let mut encoded_data = vec![];
         Encoder::new(&mut encoded_data)
             .encode_field(&self.id)

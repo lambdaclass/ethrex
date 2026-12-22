@@ -5510,7 +5510,7 @@ impl Store {
                     txn.put(
                         RECEIPTS_V2,
                         &receipt_key(&hash, index as u64),
-                        &receipt.encode_storage(),
+                        &receipt.encode_storage()?,
                     )?;
                 }
                 if block.index_transactions {
@@ -6032,8 +6032,8 @@ impl Store {
         let key = receipt_key(&block_hash, index);
         // Storage codec (NOT wire/consensus): preserves frame-receipt
         // `succeeded` + aggregated logs; identical to encode_to_vec for
-        // non-frame receipts.
-        let value = receipt.encode_storage();
+        // non-frame receipts. An incomplete frame receipt has none.
+        let value = receipt.encode_storage()?;
         self.write_async(RECEIPTS_V2, key, value).await
     }
 
@@ -6043,15 +6043,15 @@ impl Store {
         block_hash: BlockHash,
         receipts: Vec<Receipt>,
     ) -> Result<(), StoreError> {
-        let batch_items: Vec<_> = receipts
+        let batch_items = receipts
             .into_iter()
             .enumerate()
             .map(|(index, receipt)| {
                 let key = receipt_key(&block_hash, index as u64);
-                let value = receipt.encode_storage();
-                (key, value)
+                let value = receipt.encode_storage()?;
+                Ok((key, value))
             })
-            .collect();
+            .collect::<Result<Vec<_>, StoreError>>()?;
         self.write_batch_async(RECEIPTS_V2, batch_items).await
     }
 
@@ -9843,6 +9843,11 @@ impl Store {
         commit_depth: Option<usize>,
         wait_for_flush: bool,
     ) -> Result<(), StoreError> {
+        // An incomplete frame receipt has no storage encoding. It is refused before its
+        // block is staged: from the buffer it would fail every flush after it.
+        for (_, receipts) in &blocks_with_receipts {
+            receipts.iter().try_for_each(Receipt::check_complete)?;
+        }
         self.trie_commits.check_determinate()?;
         if !wait_for_flush {
             // Surface any deferred failure from the prior async flush before staging new data.
@@ -19454,7 +19459,7 @@ fn flush_block_data(
             tx.put(
                 RECEIPTS_V2,
                 &receipt_key(&hash, index as u64),
-                &receipt.encode_storage(),
+                &receipt.encode_storage()?,
             )?;
         }
         max_number = max_number.max(b.number);
@@ -42009,8 +42014,12 @@ mod durable_head_tests {
 
         // Sanity check: for EIP-8141 frame receipts, `encode_storage` strictly differs from
         // `encode_to_vec` (which omits top-level `succeeded` and aggregated `logs`).
-        assert_ne!(receipts[0].encode_storage(), receipts[0].encode_to_vec());
-        assert_ne!(receipts[1].encode_storage(), receipts[1].encode_to_vec());
+        for frame_receipt in &receipts[..2] {
+            assert_ne!(
+                frame_receipt.encode_storage().unwrap(),
+                frame_receipt.encode_to_vec()
+            );
+        }
 
         let header = BlockHeader {
             number: 1,
@@ -42081,7 +42090,7 @@ mod durable_head_tests {
                 .get(RECEIPTS_V2, &key)
                 .expect("get raw b")
                 .expect("receipt present in store b");
-            assert_eq!(raw_a, expected_receipt.encode_storage());
+            assert_eq!(raw_a, expected_receipt.encode_storage().unwrap());
             assert_eq!(raw_a, raw_b);
         }
 
@@ -42125,6 +42134,114 @@ mod durable_head_tests {
         assert_eq!(logs_a.0, receipts.len());
         assert_eq!(logs_a.1.len(), 4);
         assert_eq!(logs_a, logs_b);
+    }
+
+    /// A frame transaction's receipt without its payer or its per-frame receipts has no
+    /// SSZ root, and storing it with the zero address or no frames in their place would
+    /// give it one when read back. Every way to store a receipt refuses it, the block or
+    /// batch holding it whole, and a block is refused before it is buffered, where it
+    /// would fail every later flush. A receipt whose payer is the zero address is stored
+    /// and keeps its root.
+    #[tokio::test]
+    async fn an_incomplete_frame_receipt_is_not_stored() {
+        use ethrex_common::types::{
+            FRAME_RECEIPT_STATUS_SUCCESS, FrameHashError, FrameReceipt, Receipt, TxType,
+        };
+        let complete = Receipt {
+            tx_type: TxType::Frame,
+            succeeded: true,
+            cumulative_gas_used: 42_000,
+            logs: vec![],
+            payer: Some(Address::zero()),
+            frame_receipts: Some(vec![FrameReceipt {
+                status: FRAME_RECEIPT_STATUS_SUCCESS,
+                gas_used: 21_000,
+                state_gas_used: 0,
+                logs: vec![],
+            }]),
+        };
+        let header = BlockHeader {
+            number: 1,
+            state_root: H256::from_low_u64_be(1),
+            ..Default::default()
+        };
+        let hash = header.hash();
+        let refused = |result: Result<(), StoreError>| {
+            matches!(
+                result,
+                Err(StoreError::IncompleteReceipt(
+                    FrameHashError::IncompleteReceipt
+                ))
+            )
+        };
+        let store = Store::new("", EngineType::InMemory).expect("in-memory store");
+        for incomplete in [
+            Receipt {
+                payer: None,
+                ..complete.clone()
+            },
+            Receipt {
+                frame_receipts: None,
+                ..complete.clone()
+            },
+        ] {
+            let receipts = vec![complete.clone(), incomplete.clone()];
+            assert!(refused(store.add_receipt(hash, 1, incomplete).await));
+            assert!(refused(store.add_receipts(hash, receipts.clone()).await));
+            let backfilled = BackfilledBlock {
+                header: header.clone(),
+                body: Default::default(),
+                receipts: receipts.clone(),
+                index_transactions: false,
+            };
+            assert!(refused(
+                store.add_backfilled_blocks(vec![backfilled], 1).await
+            ));
+            for wait_for_flush in [false, true] {
+                assert!(refused(store.store_block_updates(UpdateBatch {
+                    account_updates: vec![],
+                    storage_updates: vec![],
+                    wiped_storages: vec![],
+                    blocks: vec![Block::new(header.clone(), Default::default())],
+                    receipts: vec![(hash, receipts.clone())],
+                    code_updates: vec![],
+                    commit_depth: None,
+                    wait_for_flush,
+                })));
+            }
+            for index in [0, 1] {
+                assert_eq!(
+                    store
+                        .get_receipt_by_hash_for_test(hash, index)
+                        .await
+                        .unwrap(),
+                    None,
+                    "receipt {index} was stored"
+                );
+            }
+            assert!(
+                store
+                    .block_data_buffer
+                    .read()
+                    .expect("read buffer")
+                    .get_receipts(&hash)
+                    .is_none(),
+                "the block was buffered"
+            );
+        }
+
+        store
+            .add_receipts(hash, vec![complete.clone()])
+            .await
+            .unwrap();
+        let read = store
+            .get_receipt_by_hash_for_test(hash, 0)
+            .await
+            .unwrap()
+            .expect("the complete receipt");
+        assert_eq!(read, complete);
+        assert!(read.frame_receipt_root().is_ok());
+        assert_eq!(read.frame_receipt_root(), complete.frame_receipt_root());
     }
 
     #[test]

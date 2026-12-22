@@ -115,27 +115,58 @@ impl Receipt {
         }
     }
 
+    /// The payer and the per-frame receipts of an EIP-8141 frame transaction's
+    /// receipt, which execution always gives it. Fails for a receipt without either,
+    /// rather than taking the zero address or an empty list for them.
+    fn frame_fields(&self) -> Result<(&Address, &Vec<FrameReceipt>), FrameHashError> {
+        match (&self.payer, &self.frame_receipts) {
+            (Some(payer), Some(frame_receipts)) => Ok((payer, frame_receipts)),
+            _ => Err(FrameHashError::IncompleteReceipt),
+        }
+    }
+
+    /// Whether the receipt holds everything its type's does: a frame transaction's
+    /// needs its payer, which may be the zero address, and its per-frame receipts,
+    /// which may be none. Without them it has no SSZ root (see
+    /// [`Self::frame_receipt_root`]), and it is neither stored nor sent to a peer.
+    pub fn check_complete(&self) -> Result<(), FrameHashError> {
+        if self.tx_type == TxType::Frame {
+            self.frame_fields()?;
+        }
+        Ok(())
+    }
+
+    /// Appends the last two fields of every encoding of a frame transaction's receipt,
+    /// `payer, [frame_receipt, ...]`. One the receipt lacks is left out, not stood in
+    /// for: every decoder requires both, so none reads an incomplete receipt back as a
+    /// complete one, which would give it a root.
+    fn encode_frame_fields(&self, buf: &mut Vec<u8>) {
+        if let Some(payer) = &self.payer {
+            payer.encode(buf);
+        }
+        if let Some(frame_receipts) = &self.frame_receipts {
+            frame_receipts.encode(buf);
+        }
+    }
+
+    /// How many bytes [`Self::encode_frame_fields`] appends.
+    fn frame_fields_length(&self) -> usize {
+        self.payer.as_ref().map_or(0, RLPEncode::length)
+            + self.frame_receipts.as_ref().map_or(0, RLPEncode::length)
+    }
+
     pub fn encode_inner(&self) -> Vec<u8> {
         let tx_type: u8 = self.tx_type as u8;
         if self.tx_type == TxType::Frame {
             // EIP-8141 receipt: [tx_type, cumulative_gas_used, payer, [frame_receipt, ...]]
             // No top-level succeeded or logs fields.
-            let empty_frame_receipts = Vec::new();
-            let frame_receipts = self
-                .frame_receipts
-                .as_ref()
-                .unwrap_or(&empty_frame_receipts);
-            let payer = self.payer.unwrap_or_default();
-            let payload_len = tx_type.length()
-                + self.cumulative_gas_used.length()
-                + payer.length()
-                + frame_receipts.length();
+            let payload_len =
+                tx_type.length() + self.cumulative_gas_used.length() + self.frame_fields_length();
             let mut encoded_data = Vec::with_capacity(ethrex_rlp::encode::list_length(payload_len));
             ethrex_rlp::encode::encode_length(payload_len, &mut encoded_data);
             tx_type.encode(&mut encoded_data);
             self.cumulative_gas_used.encode(&mut encoded_data);
-            payer.encode(&mut encoded_data);
-            frame_receipts.encode(&mut encoded_data);
+            self.encode_frame_fields(&mut encoded_data);
             encoded_data
         } else {
             let payload_len = tx_type.length()
@@ -158,33 +189,27 @@ impl Receipt {
     /// persists `succeeded` and the aggregated top-level `logs` (needed by
     /// eth_getLogs / eth_getTransactionReceipt), which the consensus layout
     /// intentionally omits. Non-frame receipts reuse the existing layout so
-    /// databases written before this change stay readable.
-    pub fn encode_storage(&self) -> Vec<u8> {
+    /// databases written before this change stay readable. Fails for an incomplete
+    /// frame receipt (see [`Self::check_complete`]), which is not stored.
+    pub fn encode_storage(&self) -> Result<Vec<u8>, FrameHashError> {
+        self.check_complete()?;
         if self.tx_type == TxType::Frame {
             let tx_type: u8 = self.tx_type as u8;
-            let empty_frame_receipts = Vec::new();
-            let frame_receipts = self
-                .frame_receipts
-                .as_ref()
-                .unwrap_or(&empty_frame_receipts);
-            let payer = self.payer.unwrap_or_default();
             let payload_len = tx_type.length()
                 + self.succeeded.length()
                 + self.cumulative_gas_used.length()
                 + self.logs.length()
-                + payer.length()
-                + frame_receipts.length();
+                + self.frame_fields_length();
             let mut buf = Vec::with_capacity(ethrex_rlp::encode::list_length(payload_len));
             ethrex_rlp::encode::encode_length(payload_len, &mut buf);
             tx_type.encode(&mut buf);
             self.succeeded.encode(&mut buf);
             self.cumulative_gas_used.encode(&mut buf);
             self.logs.encode(&mut buf);
-            payer.encode(&mut buf);
-            frame_receipts.encode(&mut buf);
-            buf
+            self.encode_frame_fields(&mut buf);
+            Ok(buf)
         } else {
-            self.encode_inner()
+            Ok(self.encode_inner())
         }
     }
 
@@ -323,21 +348,13 @@ impl Receipt {
             // EIP-8141 ReceiptPayload:
             // [cumulative_gas_used, payer, [frame_receipt, ...]]
             // No succeeded, no bloom, no top-level logs.
-            let empty_frame_receipts = Vec::new();
-            let frame_receipts = self
-                .frame_receipts
-                .as_ref()
-                .unwrap_or(&empty_frame_receipts);
-            let payer = self.payer.unwrap_or_default();
-            let payload_len =
-                self.cumulative_gas_used.length() + payer.length() + frame_receipts.length();
+            let payload_len = self.cumulative_gas_used.length() + self.frame_fields_length();
             let list_len = ethrex_rlp::encode::list_length(payload_len);
             encode_buf.reserve(1 + list_len);
             encode_buf.push(self.tx_type as u8);
             ethrex_rlp::encode::encode_length(payload_len, encode_buf);
             self.cumulative_gas_used.encode(encode_buf);
-            payer.encode(encode_buf);
-            frame_receipts.encode(encode_buf);
+            self.encode_frame_fields(encode_buf);
         } else {
             let payload_len = self.succeeded.length()
                 + self.cumulative_gas_used.length()
@@ -386,9 +403,7 @@ impl Receipt {
     /// address or an empty list for them, and when a log of a frame receipt has more
     /// than `MAX_TOPICS_PER_LOG` topics, which no execution emits.
     pub fn frame_receipt_root(&self) -> Result<SszRoot, FrameHashError> {
-        let (Some(payer), Some(frame_receipts)) = (&self.payer, &self.frame_receipts) else {
-            return Err(FrameHashError::IncompleteReceipt);
-        };
+        let (payer, frame_receipts) = self.frame_fields()?;
         frame_ssz::frame_tx_receipt_root(self.cumulative_gas_used, payer, frame_receipts)
     }
 
@@ -1272,7 +1287,7 @@ mod test {
         };
         // succeeded=true coexists with a FAILURE frame -> the old derive-rule would
         // have flipped it to false; storage must keep it verbatim.
-        let decoded = Receipt::decode_storage(&receipt.encode_storage()).unwrap();
+        let decoded = Receipt::decode_storage(&receipt.encode_storage().unwrap()).unwrap();
         assert_eq!(decoded, receipt);
     }
 
@@ -1358,9 +1373,10 @@ mod test {
             logs: vec![],
             ..receipt.clone()
         }
-        .encode_storage();
+        .encode_storage()
+        .unwrap();
         assert_eq!(Receipt::decode_storage(&stored).unwrap(), receipt);
-        for stored in [stored, receipt.encode_storage()] {
+        for stored in [stored, receipt.encode_storage().unwrap()] {
             let mut scanned = Vec::new();
             let count = Receipt::scan_storage_logs(&stored, |index, address, topics, data| {
                 scanned.push((
@@ -1417,6 +1433,64 @@ mod test {
         }
     }
 
+    /// A frame transaction's receipt without its payer or its per-frame receipts, which
+    /// has no SSZ root, does not get one by being stored or sent: it has no storage
+    /// encoding, and what its wire encodings hold is read back as no receipt. A receipt
+    /// paid by the zero address or of no frames is complete, and both ways keep it and
+    /// its root.
+    #[test]
+    fn an_incomplete_frame_receipt_gets_no_root_by_a_round_trip() {
+        let crypto = ethrex_crypto::NativeCrypto;
+        let complete = frame_receipt_with_logs(Address::zero(), [FRAME_RECEIPT_STATUS_SUCCESS; 3]);
+        let without_frames = Receipt {
+            logs: vec![],
+            frame_receipts: Some(vec![]),
+            ..complete
+        };
+        for receipt in [&complete, &without_frames] {
+            assert_eq!(receipt.check_complete(), Ok(()));
+            let stored = receipt.encode_storage().unwrap();
+            let wire = receipt.encode_inner_with_bloom(&crypto);
+            for read in [
+                Receipt::decode_storage(&stored).unwrap(),
+                Receipt::decode(&receipt.encode_to_vec()).unwrap(),
+                Receipt::decode_inner_with_bloom(&wire).unwrap().0,
+            ] {
+                assert_eq!(read, *receipt);
+                assert_eq!(read.frame_receipt_root(), receipt.frame_receipt_root());
+                assert!(read.frame_receipt_root().is_ok());
+            }
+
+            for (payer, frame_receipts) in [
+                (None, receipt.frame_receipts.clone()),
+                (receipt.payer, None),
+                (None, None),
+            ] {
+                let incomplete = Receipt {
+                    payer,
+                    frame_receipts,
+                    ..receipt.clone()
+                };
+                let error = Err(FrameHashError::IncompleteReceipt);
+                assert_eq!(incomplete.check_complete(), error);
+                assert_eq!(
+                    incomplete.encode_storage(),
+                    Err(FrameHashError::IncompleteReceipt)
+                );
+                let listed = incomplete.encode_to_vec();
+                assert!(Receipt::decode(&listed).is_err(), "{incomplete:?}");
+                let wire = incomplete.encode_inner_with_bloom(&crypto);
+                assert!(
+                    Receipt::decode_inner_with_bloom(&wire).is_err(),
+                    "{incomplete:?}"
+                );
+            }
+        }
+        // The other types need neither field.
+        let legacy = Receipt::new(TxType::Legacy, true, 21_000, vec![]);
+        assert_eq!(legacy.check_complete(), Ok(()));
+    }
+
     /// A frame transaction whose frame failed keeps the logs of the frames before it,
     /// and so is not `succeeded`: log queries still count those logs, decoded or scanned
     /// from storage, while a failed transaction of another type has none that count.
@@ -1438,7 +1512,7 @@ mod test {
         let scan = |receipt: &Receipt| {
             let mut scanned = Vec::new();
             let count = Receipt::scan_storage_logs(
-                &receipt.encode_storage(),
+                &receipt.encode_storage().unwrap(),
                 |index, address, topics, data| {
                     scanned.push((
                         index,
@@ -1461,9 +1535,12 @@ mod test {
     #[test]
     fn nonframe_receipt_storage_roundtrip_unchanged() {
         let r = Receipt::new(TxType::EIP1559, true, 21000, vec![]);
-        assert_eq!(Receipt::decode_storage(&r.encode_storage()).unwrap(), r);
+        assert_eq!(
+            Receipt::decode_storage(&r.encode_storage().unwrap()).unwrap(),
+            r
+        );
         // and that encode_storage matches the legacy encode_inner for non-frame:
-        assert_eq!(r.encode_storage(), r.encode_inner());
+        assert_eq!(r.encode_storage().unwrap(), r.encode_inner());
     }
 
     /// A frame transaction's receipt goes over the wire as the EIP-8141
@@ -1729,7 +1806,7 @@ mod test {
             for succeeded in [true, false] {
                 for logs in &log_sets {
                     let receipt = storage_receipt(tx_type, succeeded, logs.clone());
-                    let rlp = receipt.encode_storage();
+                    let rlp = receipt.encode_storage().unwrap();
                     let decoded = Receipt::decode_storage(&rlp).unwrap();
                     let scanned = scan_logs(&rlp).unwrap();
                     let what = format!("{tx_type:?} {succeeded} {} logs", logs.len());
@@ -1752,7 +1829,9 @@ mod test {
         };
         let logs = vec![log_with(2, 3, 1), log_with(5, 60, 2), log_with(0, 0, 3)];
         for tx_type in [TxType::Legacy, TxType::EIP1559, TxType::Frame] {
-            let rlp = storage_receipt(tx_type, true, logs.clone()).encode_storage();
+            let rlp = storage_receipt(tx_type, true, logs.clone())
+                .encode_storage()
+                .unwrap();
             for len in 0..rlp.len() {
                 assert!(
                     scan_logs(&rlp[..len]).is_err(),
@@ -2169,7 +2248,7 @@ mod test {
                 assert_eq!(decoded_inner, *receipt);
             }
 
-            let stored = receipt.encode_storage();
+            let stored = receipt.encode_storage().unwrap();
             assert_eq!(stored, expected_storage);
             let decoded_storage = Receipt::decode_storage(&stored).expect("decode_storage");
             assert_eq!(decoded_storage, *receipt);
