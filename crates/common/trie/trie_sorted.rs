@@ -541,6 +541,10 @@ mod test {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "builds two tries of 20001 items: over 10 minutes under Miri, and trie_sorted.rs is all safe code"
+    )]
     fn failed_writes_cannot_report_a_completed_root() {
         struct FailingDb {
             fail_large_batch: bool,

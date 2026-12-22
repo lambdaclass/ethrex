@@ -57,7 +57,7 @@ jobs:
     # Borrows. See .github/scripts/miri.sh for what runs and why.
     name: Miri (${{ matrix.group }})
     runs-on: ubuntu-26.04
-    timeout-minutes: 30
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
