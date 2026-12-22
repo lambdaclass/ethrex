@@ -1004,6 +1004,24 @@ async fn block_receipts_of(
     Ok(Some((receipts, blob_base_fee)))
 }
 
+/// The gas `receipt`'s transaction used: its cumulative gas used less that of the receipts
+/// before it, `cumulative_gas_used`, which is moved up to it. No block has a receipt with less
+/// cumulative gas than the one before it, so a stored one is corrupt: an error, as missing
+/// receipts are, rather than a gas used that wraps.
+fn receipt_gas_used(receipt: &Receipt, cumulative_gas_used: &mut u64) -> Result<u64, RpcErr> {
+    let gas_used = receipt
+        .cumulative_gas_used
+        .checked_sub(*cumulative_gas_used)
+        .ok_or_else(|| {
+            RpcErr::Internal(format!(
+                "Corrupt receipts: cumulative gas used falls from {cumulative_gas_used} to {}",
+                receipt.cumulative_gas_used
+            ))
+        })?;
+    *cumulative_gas_used = receipt.cumulative_gas_used;
+    Ok(gas_used)
+}
+
 /// Builds the RPC receipts of a block from its transactions and their receipts, consuming
 /// both, and hands each to `finish`, which gives what is returned for it. `in_parallel`
 /// recovers a large block's senders and runs `finish` in parallel, and must only be set in
@@ -1020,19 +1038,18 @@ fn build_block_rpc_receipts<T: Send>(
     let block_timestamp = header.timestamp;
     let block_info = RpcReceiptBlockInfo::from_block_header(header);
     // A receipt's own gas and first log index follow from the receipts before it.
-    let mut last_cumulative_gas_used = 0;
+    let mut cumulative_gas_used = 0;
     let mut current_log_index = 0;
     let parts: Vec<_> = transactions
         .into_iter()
         .zip(receipts)
         .map(|(tx, receipt)| {
-            let gas_used = receipt.cumulative_gas_used - last_cumulative_gas_used;
-            last_cumulative_gas_used += gas_used;
+            let gas_used = receipt_gas_used(&receipt, &mut cumulative_gas_used)?;
             let first_log_index = current_log_index;
             current_log_index += receipt.logs.len() as u64;
-            (tx, receipt, gas_used, first_log_index)
+            Ok((tx, receipt, gas_used, first_log_index))
         })
-        .collect();
+        .collect::<Result<_, RpcErr>>()?;
     let build = |index: usize, (tx, receipt, gas_used, first_log_index)| {
         let tx_info = RpcReceiptTxInfo::from_transaction(
             tx,
@@ -1143,14 +1160,15 @@ async fn rpc_receipt_of(
     let Some(receipt) = receipts.pop() else {
         return Ok(None);
     };
-    let previous_cumulative_gas_used = receipts
-        .last()
-        .map_or(0, |previous| previous.cumulative_gas_used);
+    let mut cumulative_gas_used = 0;
+    for previous in &receipts {
+        receipt_gas_used(previous, &mut cumulative_gas_used)?;
+    }
+    let gas_used = receipt_gas_used(&receipt, &mut cumulative_gas_used)?;
     let first_log_index = receipts
         .iter()
         .map(|previous| previous.logs.len() as u64)
         .sum();
-    let gas_used = receipt.cumulative_gas_used - previous_cumulative_gas_used;
     let tx_hash = tx_hash.unwrap_or_else(|| tx.hash(&NativeCrypto));
     let tx_info = RpcReceiptTxInfo::from_transaction_with_hash(
         tx,
@@ -1313,6 +1331,55 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    /// Stored receipts whose cumulative gas used falls from one to the next are corrupt, as
+    /// missing ones are: what depends on them, the block's receipts and each transaction's
+    /// from the fall on, is an internal error and never a gas used that wrapped. One that
+    /// stays the same is a transaction that used no gas.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn receipts_whose_cumulative_gas_falls_are_an_internal_error() {
+        use serde_json::json;
+        let store = setup_store().await;
+        let block = canonical_block(&store, 4).await;
+        let hash = block.hash();
+        let context = crate::test_utils::context_without_p2p(store.clone());
+        let corrupt = |result: Result<Value, RpcErr>, what: &str| {
+            assert!(
+                matches!(&result, Err(RpcErr::Internal(reason))
+                    if reason.contains("cumulative gas used falls from 21000 to 20999")),
+                "{what} gave {result:?}"
+            );
+        };
+
+        let mut receipts = store.get_receipts_for_block(&hash).await.unwrap();
+        for (receipt, cumulative_gas_used) in
+            receipts.iter_mut().zip([21_000, 21_000, 20_999, 50_000])
+        {
+            receipt.cumulative_gas_used = cumulative_gas_used;
+        }
+        store.add_receipts(hash, receipts).await.unwrap();
+
+        for params in [json!(["0x1"]), json!([format!("{hash:#x}")])] {
+            corrupt(
+                dispatch(&context, "eth_getBlockReceipts", params).await,
+                "eth_getBlockReceipts",
+            );
+        }
+        let built =
+            get_all_block_rpc_receipts(block.header.clone(), block.body.clone(), &store).await;
+        assert!(matches!(built, Err(RpcErr::Internal(_))));
+        for (index, tx) in block.body.transactions.iter().enumerate() {
+            let params = json!([format!("{:#x}", tx.hash(&NativeCrypto))]);
+            let receipt = dispatch(&context, "eth_getTransactionReceipt", params).await;
+            // The last one's own gas is that of no fall, but of a sequence with one.
+            if index >= 2 {
+                corrupt(receipt, &format!("eth_getTransactionReceipt {index}"));
+                continue;
+            }
+            let gas_used = ["0x5208", "0x0"][index];
+            assert_eq!(receipt.unwrap()["gasUsed"], json!(gas_used), "{index}");
+        }
     }
 
     async fn dispatch(
