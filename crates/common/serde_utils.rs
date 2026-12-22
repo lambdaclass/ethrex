@@ -272,11 +272,31 @@ pub mod u64 {
                 .collect()
         }
 
+        /// Writes `value` as a `0x`-prefixed lowercase hex quantity with no leading
+        /// zeroes (`"0x0"` for zero), the text of `format!("{value:#x}")`, built in a
+        /// stack buffer so no `String` is allocated per value.
         pub fn serialize<S>(value: &u64, serializer: S) -> Result<S::Ok, S::Error>
         where
             S: Serializer,
         {
-            serializer.serialize_str(&format!("{value:#x}"))
+            const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+            // `0x` and at most 16 digits, written from the right.
+            let mut buf = [0u8; 18];
+            let mut start = buf.len();
+            let mut rest = *value;
+            loop {
+                start -= 1;
+                buf[start] = HEX_DIGITS[(rest & 0xf) as usize];
+                rest >>= 4;
+                if rest == 0 {
+                    break;
+                }
+            }
+            start -= 2;
+            buf[start..start + 2].copy_from_slice(b"0x");
+            let text = std::str::from_utf8(&buf[start..])
+                .map_err(<S::Error as serde::ser::Error>::custom)?;
+            serializer.serialize_str(text)
         }
     }
     /// Reads a `u64` the way geth reads genesis quantities: a JSON number, a
@@ -1091,5 +1111,24 @@ mod tests {
         // Odd-length and non-hex strings must fail cleanly.
         assert!(decode_hex_into("0xabc", &mut buf).is_err());
         assert!(decode_hex_into("0xzzzz", &mut buf).is_err());
+    }
+
+    /// `u64::hex_str` writes exactly the text of `format!("{value:#x}")`: lowercase,
+    /// `"0x0"` for zero, no leading zeroes, and all 18 bytes for the largest value.
+    #[test]
+    fn u64_hex_str_serializes_canonical_quantities() {
+        let largest = 0xffff_ffff_ffff_ffff;
+        for value in [0, 0x1, 0xa, 0xf, 0x10, 0xff, 0x100, 0xdead_beef, largest] {
+            let json = super::u64::hex_str::serialize(&value, serde_json::value::Serializer)
+                .expect("a u64 always serializes");
+            assert_eq!(json, serde_json::Value::String(format!("{value:#x}")));
+        }
+        let text = |value| {
+            super::u64::hex_str::serialize(&value, serde_json::value::Serializer)
+                .expect("a u64 always serializes")
+        };
+        assert_eq!(text(0), "0x0");
+        assert_eq!(text(0xa), "0xa");
+        assert_eq!(text(largest), "0xffffffffffffffff");
     }
 }
