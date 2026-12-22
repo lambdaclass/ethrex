@@ -77,19 +77,33 @@ pub struct BlockStateCall {
 
 /// A block's call objects. One with `frames` describes an EIP-8141 frame transaction,
 /// which cannot be simulated: its [`GenericTransaction`] would drop the frames and
-/// describe another transaction, so it is refused instead of read.
+/// describe another transaction, so it is refused instead of read. Each call is read
+/// from its own JSON text, never from a map of its fields, which would keep the last of
+/// two fields of one name where [`GenericTransaction`] refuses them.
 fn deserialize_calls<'de, D>(deserializer: D) -> Result<Vec<GenericTransaction>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    use serde::de::Error;
-    Vec::<serde_json::Map<String, Value>>::deserialize(deserializer)?
+    use serde::de::{Error, IgnoredAny};
+
+    #[derive(Deserialize)]
+    struct Frames {
+        /// Whether the call has `frames`, whatever they hold.
+        #[serde(default, deserialize_with = "present")]
+        frames: bool,
+    }
+    fn present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+        IgnoredAny::deserialize(deserializer).map(|_| true)
+    }
+
+    Vec::<Box<RawValue>>::deserialize(deserializer)?
         .into_iter()
         .map(|call| {
-            if call.contains_key("frames") {
+            let Frames { frames } = serde_json::from_str(call.get()).map_err(D::Error::custom)?;
+            if frames {
                 return Err(D::Error::custom(FRAME_CALL_UNSUPPORTED));
             }
-            GenericTransaction::deserialize(Value::Object(call)).map_err(D::Error::custom)
+            serde_json::from_str(call.get()).map_err(D::Error::custom)
         })
         .collect()
 }
@@ -1279,6 +1293,47 @@ mod integration_tests {
                 metadata.message
             );
         }
+    }
+
+    /// A call object naming a field twice is refused, as `eth_call` refuses it, rather than
+    /// simulated by the last of the two: a frame transaction cannot pass for another type
+    /// by naming a second one.
+    #[test]
+    fn a_call_naming_a_field_twice_is_refused() {
+        use crate::rpc::RpcHandler as _;
+        use ethrex_common::types::GenericTransaction;
+        // The error of a request with one call, of `fields` besides its accounts, if any.
+        let refusal = |fields: &str| {
+            let call = format!(r#"{{"from": "{FRESH_A}", "to": "{FRESH_B}", {fields}}}"#);
+            let request: RpcRequest = serde_json::from_str(&format!(
+                r#"{{"jsonrpc": "2.0", "id": 1, "method": "eth_simulateV1",
+                    "params": [{{"blockStateCalls": [{{"calls": [{call}]}}]}}, "latest"]}}"#
+            ))
+            .unwrap();
+            let refused = super::EthSimulateRequest::parse(&request.params)
+                .err()
+                .map(RpcErrorMetadata::from);
+            (refused, serde_json::from_str::<GenericTransaction>(&call))
+        };
+        for (field, fields) in [
+            ("type", r#""type": "0x6", "type": "0x2""#),
+            ("type", r#""type": "0x2", "type": "0x6""#),
+            ("gas", r#""gas": "0x5208", "gas": "0x5209""#),
+            ("frames", r#""frames": [], "frames": null"#),
+        ] {
+            let duplicate = format!("duplicate field `{field}`");
+            let (refused, call) = refusal(fields);
+            let refused = refused.unwrap_or_else(|| panic!("{fields} was accepted"));
+            assert_eq!(refused.code, -32602, "{fields}");
+            assert!(refused.message.contains(&duplicate), "{}", refused.message);
+            // `frames` is no field of the call object `eth_call` takes, which ignores it.
+            if field != "frames" {
+                let error = call.unwrap_err().to_string();
+                assert!(error.contains(&duplicate), "{error}");
+            }
+        }
+        let (refused, call) = refusal(r#""type": "0x2", "gas": "0x5208""#);
+        assert!(refused.is_none() && call.is_ok(), "each field named once");
     }
 
     #[tokio::test]
