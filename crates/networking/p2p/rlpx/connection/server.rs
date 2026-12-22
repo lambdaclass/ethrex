@@ -2936,28 +2936,28 @@ async fn handle_incoming_message(
                     .mempool
                     .clear_in_flight_txs(requested_hashes)?;
             }
-            // If we receive a blob transaction without blobs or with blobs that don't match the versioned hashes we must disconnect from the peer
-            for tx in &msg.pooled_transactions {
-                if let P2PTransaction::EIP4844TransactionWithBlobs(itx) = tx
-                    && (itx.blobs_bundle.is_empty()
-                        || itx
-                            .blobs_bundle
-                            .validate_blob_commitment_hashes(&itx.tx.blob_versioned_hashes)
-                            .is_err())
-                {
-                    debug!(
-                        peer=%state.node,
-                        "Disconnecting peer: invalid or missing blobs",
-                    );
-                    if let Some((_announced, requested_hashes, _)) = &removed_request {
-                        retry_on_alternates(&state.blockchain, &state.peer_table, requested_hashes)
-                            .await;
-                    }
-                    send_disconnect_message(state, Some(DisconnectReason::SubprotocolError)).await;
-                    return Err(PeerConnectionError::DisconnectSent(
-                        DisconnectReason::SubprotocolError,
-                    ));
+            // A blob transaction without its sidecar disconnects the peer whatever this node's
+            // state is, as telling it takes no hashing. One whose commitments do not match its
+            // versioned hashes disconnects it too, but telling it hashes them, so that is left
+            // to `validate_requested`, once the answer has admission room, and to admission for
+            // an answer nobody asked for.
+            let lacks_sidecar = msg.pooled_transactions.iter().any(|tx| {
+                matches!(tx, P2PTransaction::EIP4844TransactionWithBlobs(itx)
+                    if itx.blobs_bundle.is_empty())
+            });
+            if lacks_sidecar {
+                debug!(
+                    peer=%state.node,
+                    "Disconnecting peer: missing blobs",
+                );
+                if let Some((_announced, requested_hashes, _)) = &removed_request {
+                    retry_on_alternates(&state.blockchain, &state.peer_table, requested_hashes)
+                        .await;
                 }
+                send_disconnect_message(state, Some(DisconnectReason::SubprotocolError)).await;
+                return Err(PeerConnectionError::DisconnectSent(
+                    DisconnectReason::SubprotocolError,
+                ));
             }
             if let Some(fork) = fork {
                 let mut delivered = None;
@@ -6535,6 +6535,161 @@ mod tx_announcement_tests {
                 }
             }
         }
+    }
+
+    /// Telling that a blob transaction's commitments do not match its versioned hashes takes
+    /// hashing them, so it waits for admission room as computing its payload hash does. With
+    /// room such an answer disconnects its peer. Without room it is dropped unhashed, its
+    /// peer kept and its request turned to another announcer, and a syncing node, which
+    /// admits nothing, does not hash it either. A blob transaction without any sidecar takes
+    /// no hashing to tell, and disconnects its peer in all three.
+    #[tokio::test]
+    async fn mismatched_blob_commitments_disconnect_a_peer_only_with_admission_room() {
+        use crate::rlpx::tx_admission::TxAdmissionConfig;
+        use ethrex_common::types::{
+            BYTES_PER_BLOB, BlobsBundleError, CELLS_PER_EXT_BLOB, Fork,
+            kzg_commitment_to_versioned_hash,
+        };
+
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Node {
+            Room,
+            Full,
+            Syncing,
+        }
+
+        let versioned_hashes = vec![kzg_commitment_to_versioned_hash(&[0x22; 48])];
+        let mismatched = BlobsBundle {
+            blobs: vec![[0x11; BYTES_PER_BLOB]],
+            commitments: vec![[0x44; 48]],
+            proofs: vec![[0x33; 48]; CELLS_PER_EXT_BLOB],
+            version: 1,
+        };
+        // The commitments are all that is wrong with it before its proofs are verified.
+        assert!(matches!(
+            mismatched.validate_cheap_for_hashes(&versioned_hashes, Fork::Hegota),
+            Err(BlobsBundleError::BlobVersionedHashesError)
+        ));
+
+        for node in [Node::Room, Node::Full, Node::Syncing] {
+            for blobs_bundle in [mismatched.clone(), BlobsBundle::default()] {
+                let lacks_sidecar = blobs_bundle.is_empty();
+                let what = format!("{node:?}, lacks its sidecar: {lacks_sidecar}");
+                let (mut state, mut outbound) = hegota_session(68).await;
+                let delivered =
+                    P2PTransaction::EIP4844TransactionWithBlobs(WrappedEIP4844Transaction {
+                        tx: EIP4844Transaction {
+                            blob_versioned_hashes: versioned_hashes.clone(),
+                            ..Default::default()
+                        },
+                        wrapper_version: (!lacks_sidecar).then_some(1),
+                        blobs_bundle,
+                    });
+                let hash = delivered.try_payload_hash().unwrap();
+                handle_incoming_message(
+                    &mut state,
+                    announcement(68, std::slice::from_ref(&delivered)),
+                )
+                .await
+                .unwrap();
+                let blockchain = Arc::clone(&state.blockchain);
+                let mempool = &blockchain.mempool;
+                let announce = |peer: u64| {
+                    mempool
+                        .reserve_unknown_hashes(&[hash], &[3], &[100], H256::from_low_u64_be(peer))
+                        .unwrap()
+                };
+                assert!(announce(0xfa7a).is_empty(), "{what}: in flight");
+                let (id, requested) = flush_requests(&mut state, &mut outbound).await[0].clone();
+                assert_eq!(requested, [hash], "{what}");
+
+                state.tx_admission_limiter = TxAdmissionLimiter::new(TxAdmissionConfig {
+                    max_pending_batches: 1,
+                    ..TxAdmissionConfig::for_cpus(6)
+                });
+                let held = (node == Node::Full).then(|| {
+                    state
+                        .tx_admission_limiter
+                        .try_reserve_pooled(128)
+                        .expect("the only slot")
+                });
+                if node == Node::Syncing {
+                    state.blockchain.set_not_synced();
+                }
+                let result =
+                    handle_incoming_message(&mut state, answer(68, id, vec![delivered])).await;
+                let mut disconnected = false;
+                while let Ok(item) = outbound.try_recv() {
+                    disconnected |= matches!(item.message, Message::Disconnect(_));
+                }
+
+                let refused = lacks_sidecar || node == Node::Room;
+                assert_eq!(disconnected, refused, "{what}: {result:?}");
+                if refused {
+                    assert!(
+                        matches!(
+                            result,
+                            Err(PeerConnectionError::DisconnectSent(
+                                DisconnectReason::SubprotocolError
+                            ))
+                        ),
+                        "{what}: {result:?}"
+                    );
+                } else {
+                    assert!(result.is_ok(), "{what}: {result:?}");
+                }
+                assert!(state.requested_pooled_txs.is_empty(), "{what}");
+                // The other announcer was turned to, but for a syncing node, which requests
+                // nothing. It is not connected here, so the hash is free for the next one.
+                assert_eq!(
+                    mempool
+                        .announced_hashes_tracked_for(H256::from_low_u64_be(0xfa7a))
+                        .unwrap(),
+                    usize::from(!refused && node == Node::Syncing),
+                    "{what}"
+                );
+                assert_eq!(announce(0xfa7b), [hash], "{what}");
+                assert_eq!(mempool.status().unwrap(), 0, "{what}");
+                assert_eq!(
+                    state.tx_admission_limiter.pending_batches(),
+                    usize::from(held.is_some()),
+                    "{what}"
+                );
+            }
+        }
+    }
+
+    /// Mismatched commitments in an answer nobody asked for, which is checked against no
+    /// request, disconnect the peer too: admission finds them.
+    #[tokio::test]
+    async fn mismatched_blob_commitments_nobody_asked_for_disconnect_the_peer() {
+        use ethrex_common::types::{
+            BYTES_PER_BLOB, CELLS_PER_EXT_BLOB, kzg_commitment_to_versioned_hash,
+        };
+        let (mut state, _outbound) = hegota_session(68).await;
+        let delivered = P2PTransaction::EIP4844TransactionWithBlobs(WrappedEIP4844Transaction {
+            tx: EIP4844Transaction {
+                blob_versioned_hashes: vec![kzg_commitment_to_versioned_hash(&[0x22; 48])],
+                ..Default::default()
+            },
+            wrapper_version: Some(1),
+            blobs_bundle: BlobsBundle {
+                blobs: vec![[0x11; BYTES_PER_BLOB]],
+                commitments: vec![[0x44; 48]],
+                proofs: vec![[0x33; 48]; CELLS_PER_EXT_BLOB],
+                version: 1,
+            },
+        });
+        let result = handle_incoming_message(&mut state, answer(68, 7, vec![delivered])).await;
+        assert!(
+            matches!(
+                result,
+                Err(PeerConnectionError::DisconnectSent(
+                    DisconnectReason::SubprotocolError
+                ))
+            ),
+            "{result:?}"
+        );
     }
 
     #[tokio::test]
