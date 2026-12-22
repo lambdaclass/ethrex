@@ -151,13 +151,6 @@ pub async fn dispatch(request: &RpcRequest, node: &Node) -> Result<Value, RpcErr
                 }
                 _ => Vec::new(),
             };
-            if percentiles.windows(2).any(|w| w[0] > w[1])
-                || percentiles.iter().any(|p| !(0.0..=100.0).contains(p))
-            {
-                return Err(RpcErr::BadParams(
-                    "reward percentiles must be ascending within 0..=100".into(),
-                ));
-            }
             let history = node
                 .fee_history(count, newest, &percentiles)
                 .await
@@ -247,6 +240,7 @@ fn to_rpc(err: NodeError) -> RpcErr {
         NodeError::Estimate(crate::exec::EstimateError::Refused(reason)) => RpcErr::Vm(reason),
         NodeError::Exec(reason) => RpcErr::Vm(reason),
         NodeError::InvalidTransaction(reason) => RpcErr::BadParams(reason),
+        NodeError::InvalidRewardPercentiles => RpcErr::BadParams(err.to_string()),
         NodeError::Unsupported { what } => RpcErr::MethodNotServedHere {
             method: String::new(),
             reason: what,

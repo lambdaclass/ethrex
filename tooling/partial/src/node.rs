@@ -127,6 +127,9 @@ pub enum NodeError {
     /// The raw transaction is not acceptable.
     #[error("invalid transaction: {0}")]
     InvalidTransaction(String),
+    /// The reward percentiles are not in increasing order within 0 and 100.
+    #[error("reward percentiles must be ascending within 0..=100")]
+    InvalidRewardPercentiles,
     /// The node is not anchored yet or is stopping.
     #[error("node not ready")]
     NotReady,
@@ -634,7 +637,9 @@ impl Node {
     /// `eth_feeHistory` over held headers: base fees, gas-used ratios and, if asked, reward
     /// percentiles from verified bodies and receipts, each transaction's reward weighted by
     /// the gas its receipt says it used, as a full node computes them. `newest` is the
-    /// newest block included.
+    /// newest block included. The percentiles must be in increasing order, repeats allowed,
+    /// within 0 and 100, and are otherwise refused: they are read off the sorted rewards in
+    /// one pass, which would answer any that goes back with the reward it had reached.
     pub async fn fee_history(
         &self,
         block_count: u64,
@@ -643,6 +648,12 @@ impl Node {
     ) -> Result<FeeHistory, NodeError> {
         const MAX_BLOCKS: u64 = 1024;
         const MAX_BLOCKS_WITH_REWARDS: u64 = 16;
+        // A NaN is in no range.
+        if !reward_percentiles.iter().all(|p| (0.0..=100.0).contains(p))
+            || !reward_percentiles.is_sorted()
+        {
+            return Err(NodeError::InvalidRewardPercentiles);
+        }
         let newest = self.header(newest)?;
         let cap = if reward_percentiles.is_empty() {
             MAX_BLOCKS
