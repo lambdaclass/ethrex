@@ -62,9 +62,13 @@ fn access_list_bytes(access_list: &AccessList) -> usize {
 fn frame_tx_extra_bytes(frame_tx: &FrameTransaction) -> usize {
     // A devnet frame transaction has no outer signature list: signatures and
     // PROOF-frame witnesses travel inside frame data.
-    frame_tx.frames.iter().fold(0usize, |acc, f| {
+    let frames_bytes = frame_tx.frames.iter().fold(0usize, |acc, f| {
         acc.saturating_add(64usize.saturating_add(f.data.len()))
-    })
+    });
+    // The reserved `nonce_keys` decode at any length, a byte on the wire becoming a
+    // 32-byte key, and the payload hash merkleizes each. Static validation refuses the
+    // transaction only at its admission, which this estimate is charged for.
+    frames_bytes.saturating_add(frame_tx.nonce_keys.len().saturating_mul(32))
 }
 
 /// Fast, non-allocating estimate of a transaction's wire/memory footprint for admission
@@ -724,6 +728,54 @@ mod tests {
         assert!(
             est >= 192 * 1024,
             "frame data bytes must be accounted for (got {est})"
+        );
+    }
+
+    /// Each reserved nonce key of a frame transaction is charged the 32 bytes it holds in
+    /// memory, however few it took on the wire, in every form the transaction is
+    /// delivered in, so a transaction of keys alone runs out of room like any other.
+    #[test]
+    fn nonce_keys_are_charged_in_proportion_to_their_number() {
+        use ethrex_common::{
+            U256,
+            types::{BlobsBundle, FrameTransaction, WrappedFrameTransaction},
+        };
+
+        let keyed = |keys: usize| FrameTransaction {
+            nonce_keys: vec![U256::one(); keys],
+            ..Default::default()
+        };
+        let estimates = |keys: usize| {
+            [
+                estimated_tx_bytes(&Transaction::FrameTransaction(keyed(keys))),
+                estimated_p2p_tx_bytes(&P2PTransaction::FrameTransaction(keyed(keys))),
+                estimated_p2p_tx_bytes(&P2PTransaction::FrameTransactionWithBlobs(
+                    WrappedFrameTransaction {
+                        tx: keyed(keys),
+                        wrapper_version: None,
+                        blobs_bundle: BlobsBundle::default(),
+                    },
+                )),
+                estimated_batch_bytes(&[Transaction::FrameTransaction(keyed(keys))]),
+            ]
+        };
+        let unkeyed = estimates(0);
+        for keys in [1usize, 2, 1_000] {
+            assert_eq!(
+                estimates(keys),
+                unkeyed.map(|bytes| bytes + 32 * keys),
+                "{keys} keys"
+            );
+        }
+
+        // 32 KiB of one-byte keys on the wire are over a peer's 512 KiB share once decoded.
+        let limiter = TxAdmissionLimiter::for_cpus(6);
+        let batch = [Transaction::FrameTransaction(keyed(32 * 1024))];
+        assert_eq!(
+            limiter
+                .try_reserve_detached(H256::from_low_u64_be(1), estimated_batch_bytes(&batch))
+                .unwrap_err(),
+            TxAdmissionError::Overloaded
         );
     }
 
