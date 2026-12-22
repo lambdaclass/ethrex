@@ -12,8 +12,9 @@ use ethrex_common::{
     Address, Bytes, H160, H256, U256,
     constants::GAS_PER_BLOB,
     types::{
-        AuthorizationTuple, BASE_FEE_MAX_CHANGE_DENOMINATOR, BlockHeader, Fork, ForkBlobSchedule,
-        Genesis, GenesisAccount, TxKind, calc_excess_blob_gas,
+        AuthorizationTuple, BASE_FEE_MAX_CHANGE_DENOMINATOR, BlockHeader, ELASTICITY_MULTIPLIER,
+        Fork, ForkBlobSchedule, GAS_LIMIT_MINIMUM, Genesis, GenesisAccount, TxKind,
+        calc_excess_blob_gas, calculate_base_fee_per_gas,
     },
 };
 use ethrex_common::{
@@ -344,12 +345,28 @@ pub fn header_u64(field: &str, value: U256) -> Result<u64, RunnerError> {
 /// The base fee of a parent that used no gas and whose child's is `child`, in which
 /// `calculate_base_fee_per_gas` lowers it by an eighth, rounded down: `parent - parent / 8`
 /// is `child` for `parent = child * 8 / 7`, whatever the remainders.
+///
+/// A `child` that is a multiple of 7 has a second parent, one below that. It is the only one
+/// of the highest base fee a child can have, `2**64 - 2**61`, whose other parent would be
+/// `2**64`: so a parent past what a header holds gives way to the highest it does, and the
+/// node's own function says whether that one leads to `child`.
 fn parent_base_fee(child: u64) -> Result<u64, RunnerError> {
-    u64::try_from(u128::from(child) * BASE_FEE_MAX_CHANGE_DENOMINATOR / 7).map_err(|_| {
-        RunnerError::Custom(format!(
+    let parent =
+        u64::try_from(u128::from(child) * BASE_FEE_MAX_CHANGE_DENOMINATOR / 7).unwrap_or(u64::MAX);
+    // Any gas limit does, as the parent used no gas.
+    let leads_to = calculate_base_fee_per_gas(
+        GAS_LIMIT_MINIMUM,
+        GAS_LIMIT_MINIMUM,
+        0,
+        parent,
+        ELASTICITY_MULTIPLIER,
+    );
+    if leads_to != Some(child) {
+        return Err(RunnerError::Custom(format!(
             "no parent has the base fee that leads to currentBaseFee {child}"
-        ))
-    })
+        )));
+    }
+    Ok(parent)
 }
 
 /// The excess blob gas and blob gas used of a parent of base fee `base_fee` whose child's
@@ -721,7 +738,6 @@ pub struct RawTransaction {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ethrex_common::types::{ELASTICITY_MULTIPLIER, calculate_base_fee_per_gas};
 
     /// Each test fork runs with the blob schedule EEST and geth give it:
     /// Prague's for Prague and Osaka, BPO2's for Amsterdam and Hegota (EIP-7892: a
@@ -735,6 +751,29 @@ mod tests {
         assert_eq!(at(Fork::Osaka), Some(schedule.osaka));
         assert_eq!(at(Fork::Amsterdam), Some(schedule.bpo2));
         assert_eq!(at(Fork::Hegota), Some(schedule.bpo2));
+    }
+
+    /// The highest base fee a block can have after a parent that used no gas, whose own is
+    /// then the highest a header holds.
+    const HIGHEST_BASE_FEE: u64 = 16_140_901_064_495_857_664;
+
+    /// The parent of the highest base fee a child can have is the highest a header holds, and
+    /// one above it has no parent. Every other base fee keeps the parent `child * 8 / 7`.
+    #[test]
+    fn the_highest_base_fee_has_a_parent() {
+        assert_eq!(HIGHEST_BASE_FEE, u64::MAX - u64::MAX / 8);
+        assert_eq!(parent_base_fee(HIGHEST_BASE_FEE).unwrap(), u64::MAX);
+        assert_eq!(parent_base_fee(HIGHEST_BASE_FEE - 1).unwrap(), u64::MAX - 1);
+        for unreachable in [HIGHEST_BASE_FEE + 1, u64::MAX] {
+            let error = parent_base_fee(unreachable).expect_err("no parent");
+            assert!(
+                matches!(&error, RunnerError::Custom(reason) if reason.contains("currentBaseFee")),
+                "{error:?}"
+            );
+        }
+        for (child, parent) in [(0, 0), (1, 1), (7, 8), (14, 16), (70, 80)] {
+            assert_eq!(parent_base_fee(child).unwrap(), parent);
+        }
     }
 
     /// The genesis of a test is a parent whose child, by the rules header validation applies,
@@ -777,6 +816,7 @@ mod tests {
                 70,
                 1_000_000_007,
                 u64::MAX / 8 * 7,
+                HIGHEST_BASE_FEE,
             ] {
                 for excess in [
                     0,
