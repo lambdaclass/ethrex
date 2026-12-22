@@ -137,8 +137,6 @@ fn frame_tx_with_frames(frames: Vec<Frame>) -> FrameTransaction {
         max_fee: U256::from(1_000_000_000_000_000_000u64),
         max_priority_fee_per_gas: U256::from(1u64),
         blob_versioned_hashes: Vec::new(),
-        inner_hash: Default::default(),
-        cached_canonical: Default::default(),
     }
 }
 
@@ -3110,8 +3108,6 @@ mod proof_frame_tests {
         data.push(recovery_id.to_byte());
         data.extend_from_slice(&signature.to_bytes());
         tx.frames[index].data = Bytes::from(data);
-        tx.inner_hash = Default::default();
-        tx.cached_canonical = Default::default();
     }
 
     /// A DEFAULT frame running the code at `READER`.
@@ -3818,8 +3814,6 @@ mod default_code_claim_tests {
         data.push(recovery_id.to_byte());
         data.extend_from_slice(&signature.to_bytes());
         tx.frames[index].data = Bytes::from(data);
-        tx.inner_hash = Default::default();
-        tx.cached_canonical = Default::default();
     }
 
     /// `[PROOF, VERIFY]` from an account without code controlled by a secp256k1

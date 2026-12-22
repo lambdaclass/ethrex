@@ -248,8 +248,6 @@ pub fn frame_tx(sender: Address, frames: Vec<Frame>) -> FrameTransaction {
         max_fee: U256::from(RICH),
         max_priority_fee_per_gas: U256::one(),
         blob_versioned_hashes: Vec::new(),
-        inner_hash: Default::default(),
-        cached_canonical: Default::default(),
     }
 }
 
@@ -420,8 +418,6 @@ pub fn sign(tx: &mut FrameTransaction, signers: &Signers) {
         data.extend_from_slice(&proof);
         frame.data = Bytes::from(data);
     }
-    tx.inner_hash = Default::default();
-    tx.cached_canonical = Default::default();
 }
 
 /// Code writing `bytes` to memory from offset 0, one 32-byte word at a time.

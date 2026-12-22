@@ -194,8 +194,6 @@ impl Run {
             max_fee: U256::from(10u64).pow(18.into()),
             max_priority_fee_per_gas: U256::one(),
             blob_versioned_hashes: Vec::new(),
-            inner_hash: Default::default(),
-            cached_canonical: Default::default(),
         };
         let mut environment = env(Fork::Hegota, sender, tx.max_gas());
         environment.tx_nonce = tx.nonce;

@@ -7548,8 +7548,6 @@ mod set_delegate_tests {
             max_fee: U256::from(10u64).pow(U256::from(18)),
             max_priority_fee_per_gas: U256::one(),
             blob_versioned_hashes: Vec::new(),
-            inner_hash: Default::default(),
-            cached_canonical: Default::default(),
         };
         let mut accounts = FxHashMap::default();
         accounts.insert(
@@ -7723,8 +7721,6 @@ mod approve_nonce_ceiling_tests {
             max_fee: U256::from(RICH),
             max_priority_fee_per_gas: U256::one(),
             blob_versioned_hashes: Vec::new(),
-            inner_hash: Default::default(),
-            cached_canonical: Default::default(),
         };
         let mut cache = FxHashMap::default();
         for (address, code, nonce, balance) in accounts {

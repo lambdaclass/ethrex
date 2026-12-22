@@ -596,8 +596,6 @@ fn a_vouch_lasts_across_the_frames_of_a_frame_transaction() {
         max_fee: U256::from(10u64).pow(18.into()),
         max_priority_fee_per_gas: U256::zero(),
         blob_versioned_hashes: Vec::new(),
-        inner_hash: Default::default(),
-        cached_canonical: Default::default(),
     };
     let mut environment = env(FRAME_SENDER, tx.max_gas());
     environment.tx_nonce = tx.nonce;

@@ -1162,24 +1162,18 @@ impl Transaction {
         }
     }
 
-    /// Returns a reference to the `cached_canonical` cell for non-legacy
-    /// transaction types, or `None` for legacy transactions and for a frame
-    /// transaction without EIP-8141 tree hashes: one with a malformed proof claim or
-    /// a fee field of 2**128 or more (see [`FrameTransaction::check_hashable`]), as
-    /// [`Transaction::hash`] caches no hash for it. Such a transaction's encoding is
-    /// never cached, so no bytes encoded before its repair outlive it.
+    /// Returns a reference to the `cached_canonical` cell for the transaction types
+    /// that have one, or `None` for legacy and for frame transactions, which cache no
+    /// encoding.
     fn cached_canonical_cell(&self) -> Option<&OnceCell<Vec<u8>>> {
         match self {
-            Transaction::LegacyTransaction(_) => None,
+            Transaction::LegacyTransaction(_) | Transaction::FrameTransaction(_) => None,
             Transaction::EIP2930Transaction(t) => Some(&t.cached_canonical),
             Transaction::EIP1559Transaction(t) => Some(&t.cached_canonical),
             Transaction::EIP4844Transaction(t) => Some(&t.cached_canonical),
             Transaction::EIP7702Transaction(t) => Some(&t.cached_canonical),
             Transaction::PrivilegedL2Transaction(t) => Some(&t.cached_canonical),
             Transaction::FeeTokenTransaction(t) => Some(&t.cached_canonical),
-            Transaction::FrameTransaction(t) => {
-                t.check_hashable().is_ok().then_some(&t.cached_canonical)
-            }
         }
     }
 }
@@ -2385,8 +2379,8 @@ impl Transaction {
                 // rejects the first and static validation both, so no valid
                 // transaction reaches here. It takes the Keccak-256 hash of its
                 // typed encoding, never a SHAKE256 output like a valid
-                // transaction hash. That hash is not cached (see `hash`), and
-                // `try_hash` reports why there is no EIP-8141 hash instead.
+                // transaction hash. `try_hash` reports why there is no EIP-8141
+                // hash instead.
             }
             _ => {}
         }
@@ -2776,15 +2770,6 @@ impl Transaction {
         if !Self::crypto_allows_tx_cache(crypto) {
             return self.compute_hash(crypto);
         }
-        // A frame transaction without an EIP-8141 hash gets the hash of its encoding,
-        // which is not cached: it is no identity, and must not outlive a repaired claim
-        // or fee. Hashability is checked even when a hash is cached, so a transaction
-        // made unhashable after hashing never answers the identity it had before.
-        if let Transaction::FrameTransaction(tx) = self
-            && tx.check_hashable().is_err()
-        {
-            return self.compute_hash(crypto);
-        }
         let inner_hash = match self {
             Transaction::LegacyTransaction(tx) => &tx.inner_hash,
             Transaction::EIP2930Transaction(tx) => &tx.inner_hash,
@@ -2793,7 +2778,9 @@ impl Transaction {
             Transaction::EIP7702Transaction(tx) => &tx.inner_hash,
             Transaction::PrivilegedL2Transaction(tx) => &tx.inner_hash,
             Transaction::FeeTokenTransaction(tx) => &tx.inner_hash,
-            Transaction::FrameTransaction(tx) => &tx.inner_hash,
+            // A frame transaction caches no hash: its fields change in place, and a
+            // hash cached before an edit would name another transaction.
+            Transaction::FrameTransaction(_) => return self.compute_hash(crypto),
         };
 
         #[cfg(target_os = "zkvm")]
@@ -2813,12 +2800,20 @@ impl Transaction {
 
     /// The transaction hash, or why a frame transaction has none (see
     /// [`FrameTransaction::check_hashable`]). No valid transaction lacks it;
-    /// [`Transaction::hash`] answers the hash of the encoding instead, uncached.
+    /// [`Transaction::hash`] answers the hash of the encoding instead.
     pub fn try_hash(&self, crypto: &dyn Crypto) -> Result<H256, FrameHashError> {
-        if let Transaction::FrameTransaction(tx) = self {
-            tx.check_hashable()?;
-        }
+        self.check_hashable()?;
         Ok(self.hash(crypto))
+    }
+
+    /// Whether the transaction has the hashes it is identified and tracked by: every
+    /// type does but a frame transaction without tree hashes (see
+    /// [`FrameTransaction::check_hashable`]). It checks without hashing.
+    pub fn check_hashable(&self) -> Result<(), FrameHashError> {
+        match self {
+            Transaction::FrameTransaction(tx) => tx.check_hashable(),
+            _ => Ok(()),
+        }
     }
 
     /// The hash peers track the transaction by. For an EIP-8141 frame transaction
@@ -2829,11 +2824,11 @@ impl Transaction {
     ///
     /// A frame transaction without EIP-8141 hashes, which static validation rejects,
     /// gets the Keccak-256 hash of its typed encoding, which is also what
-    /// [`Transaction::hash`] answers for it and is never cached. It is no SHAKE256
-    /// tree-hash prefix, so it names no valid transaction. Nothing on the network
-    /// path tracks it: a peer that sends one is disconnected before any of it is
-    /// tracked (see [`P2PTransaction::try_payload_hash`]), and it is never pooled
-    /// (see [`MempoolTransaction::new`]). [`Transaction::try_payload_hash`] reports
+    /// [`Transaction::hash`] answers for it. It is no SHAKE256 tree-hash prefix, so it
+    /// names no valid transaction. Nothing on the network path tracks it: a peer that
+    /// sends one is disconnected before any of it is tracked (see
+    /// [`P2PTransaction::try_payload_hash`]), and it is never pooled (see
+    /// [`MempoolTransaction::new`]). [`Transaction::try_payload_hash`] reports
     /// why there is no payload hash.
     pub fn payload_hash(&self, crypto: &dyn Crypto) -> H256 {
         match self {
@@ -2934,16 +2929,8 @@ impl Transaction {
                     tx.seed_verified_digest(tx_hash);
                 }
             }
-            // A frame transaction without EIP-8141 hashes, which static validation
-            // rejects, seeds nothing: its stand-in hash is never cached.
-            Transaction::FrameTransaction(inner) => {
-                if inner.check_hashable().is_ok() {
-                    let _ = inner
-                        .inner_hash
-                        .get_or_init(|| tx.compute_verified_hash(crypto));
-                }
-            }
-            Transaction::PrivilegedL2Transaction(_) => {}
+            // A frame transaction caches no hash (see `hash`).
+            Transaction::FrameTransaction(_) | Transaction::PrivilegedL2Transaction(_) => {}
         }
         Ok(tx)
     }
@@ -3144,11 +3131,6 @@ impl Transaction {
                                         {
                                             tx.seed_verified_digest(tx_hash);
                                         }
-                                    }
-                                    Transaction::FrameTransaction(inner) => {
-                                        let _ = inner
-                                            .inner_hash
-                                            .get_or_init(|| tx.compute_verified_hash(crypto));
                                     }
                                     Transaction::PrivilegedL2Transaction(_) => {}
                                     _ => {}
@@ -3958,7 +3940,11 @@ impl SigHash40 {
 /// EIP-8141 Frame Transaction
 /// A transaction whose validity and gas payment are defined abstractly via frames.
 /// No ECDSA signature — sender is explicit. Authentication happens via APPROVE opcode.
-#[derive(Clone, Debug, Eq, Default, RSerialize, RDeserialize, Archive)]
+///
+/// Its fields are public and change in place, so it holds no cache of its hash or
+/// encoding: both are computed from the fields on every call, and none computed before
+/// an edit outlives it.
+#[derive(Clone, Debug, PartialEq, Eq, Default, RSerialize, RDeserialize, Archive)]
 pub struct FrameTransaction {
     /// EIP-8141 `chain_id`, a `uint256`.
     #[rkyv(with=crate::rkyv_utils::U256Wrapper)]
@@ -3983,23 +3969,6 @@ pub struct FrameTransaction {
     pub max_priority_fee_per_gas: U256,
     #[rkyv(with=rkyv::with::Map<crate::rkyv_utils::H256Wrapper>)]
     pub blob_versioned_hashes: Vec<H256>,
-    #[rkyv(with=rkyv::with::Skip)]
-    pub inner_hash: OnceCell<H256>,
-    #[rkyv(with=rkyv::with::Skip)]
-    pub cached_canonical: OnceCell<Vec<u8>>,
-}
-
-impl PartialEq for FrameTransaction {
-    fn eq(&self, other: &Self) -> bool {
-        self.chain_id == other.chain_id
-            && self.nonce_keys == other.nonce_keys
-            && self.nonce == other.nonce
-            && self.sender == other.sender
-            && self.frames == other.frames
-            && self.max_fee == other.max_fee
-            && self.max_priority_fee_per_gas == other.max_priority_fee_per_gas
-            && self.blob_versioned_hashes == other.blob_versioned_hashes
-    }
 }
 
 /// EIP-8141 `FRAME_TX_INTRINSIC_COST`: EIP-2780's `TX_BASE_COST` of 12,000 less the
@@ -4365,8 +4334,7 @@ impl FrameTransaction {
     /// Replace the proof of the proof frame at `frame_index`, keeping its claim.
     /// A proof of the same length keeps the signature hash and the transaction
     /// hash and changes the payload hash; one of another length changes all
-    /// three. The cached hash and canonical encoding are dropped either way.
-    /// Fails, changing nothing, unless that frame is a proof frame with a
+    /// three. Fails, changing nothing, unless that frame is a proof frame with a
     /// well-formed claim and the new proof is shorter than `2**32` bytes.
     pub fn replace_proof(
         &mut self,
@@ -4381,8 +4349,6 @@ impl FrameTransaction {
         committed_proof_length(proof.len())?;
         let data = [frame.proof_parts()?.claim, proof].concat();
         frame.data = Bytes::from(data);
-        self.inner_hash = OnceCell::new();
-        self.cached_canonical = OnceCell::new();
         Ok(())
     }
 
@@ -5007,8 +4973,6 @@ impl RLPDecode for FrameTransaction {
             max_fee,
             max_priority_fee_per_gas,
             blob_versioned_hashes,
-            inner_hash: OnceCell::new(),
-            cached_canonical: OnceCell::new(),
         };
         Ok((tx, decoder.finish()?))
     }
@@ -5940,7 +5904,6 @@ mod serde_impl {
                     &mut map,
                     "blobVersionedHashes",
                 )?,
-                ..Default::default()
             })
         }
     }
@@ -7627,8 +7590,6 @@ mod tests {
             max_fee: U256::from(10_000_000_000_000_000u64),
             max_priority_fee_per_gas: U256::from(1_000_000_000u64),
             blob_versioned_hashes: vec![],
-            inner_hash: OnceCell::new(),
-            cached_canonical: OnceCell::new(),
         }
     }
 
@@ -7946,8 +7907,6 @@ mod tests {
             max_fee: U256::from(10_000_000_000_000_000u64),
             max_priority_fee_per_gas: U256::from(1_000_000_000u64),
             blob_versioned_hashes: vec![],
-            inner_hash: OnceCell::new(),
-            cached_canonical: OnceCell::new(),
         }
     }
 
@@ -8164,8 +8123,6 @@ mod tests {
             max_fee: U256::from(10_000_000_000_000_000u64),
             max_priority_fee_per_gas: U256::from(1_000_000_000u64),
             blob_versioned_hashes: vec![],
-            inner_hash: OnceCell::new(),
-            cached_canonical: OnceCell::new(),
         }
     }
 
@@ -8244,8 +8201,6 @@ mod tests {
             max_fee: U256::from(10_000_000_000_000_000u64),
             max_priority_fee_per_gas: U256::from(1_000_000_000u64),
             blob_versioned_hashes: vec![],
-            inner_hash: OnceCell::new(),
-            cached_canonical: OnceCell::new(),
         };
         let err = verify_tx.validate_static_constraints().unwrap_err();
         assert!(
@@ -8664,7 +8619,7 @@ mod tests {
         assert!(FrameTransaction::decode(&buf).is_ok());
         // Nothing fabricates an identity for the malformed claim: every hash
         // fails with the claim's error, and `hash` answers the Keccak-256 hash of
-        // the encoding, never the SHAKE256 output a transaction hash is, uncached.
+        // the encoding, never the SHAKE256 output a transaction hash is.
         let mut in_memory = tx.clone();
         in_memory.frames[0].data = Bytes::from(vec![32u8, 32]);
         let error = ProofClaimError::Truncated {
@@ -8679,29 +8634,19 @@ mod tests {
         let fallback = as_tx.hash(&NativeCrypto);
         assert_eq!(fallback, keccak(as_tx.encode_canonical_to_vec()));
         assert_ne!(fallback, tx.compute_tx_hash().unwrap());
-        let Transaction::FrameTransaction(in_memory) = &as_tx else {
-            unreachable!("a frame transaction")
-        };
-        assert!(
-            in_memory.inner_hash.get().is_none(),
-            "the hash of the encoding was cached"
-        );
     }
 
     #[test]
-    fn replacing_a_proof_drops_the_cached_hash_and_encoding() {
+    fn replacing_a_proof_changes_the_payload_hash_and_the_encoding() {
         let mut as_tx = Transaction::FrameTransaction(make_test_frame_tx_with_proof());
         let hash = as_tx.hash(&NativeCrypto);
         let encoding = as_tx.encode_canonical_to_vec();
         let Transaction::FrameTransaction(tx) = &mut as_tx else {
             unreachable!("a frame transaction")
         };
-        assert_eq!(tx.inner_hash.get(), Some(&hash));
         let sig_hash = tx.compute_sig_hash().unwrap();
         let payload_hash = tx.payload_hash(&NativeCrypto);
         tx.replace_proof(0, &[0x02u8; 65]).unwrap();
-        assert!(tx.inner_hash.get().is_none(), "the hash cache was kept");
-        assert!(tx.cached_canonical.get().is_none(), "the encoding was kept");
         // The claim and the proof length are kept, so the signature hash and the
         // transaction hash are too; the payload hash is not.
         assert_eq!(tx.compute_sig_hash().unwrap(), sig_hash);
@@ -8757,115 +8702,88 @@ mod tests {
         assert_eq!(tx.frames[0].data, Bytes::from(vec![32u8, 32]));
     }
 
+    /// A frame transaction's fields are public and change in place, so nothing it answered
+    /// before an edit may outlive the edit. Whatever was asked of it before, its encoding,
+    /// transaction hash, payload hash and trie value are those of the same transaction
+    /// built afresh: across an edit from one valid value to another, to one that leaves it
+    /// without tree hashes (a fee field of 2**128 or more, a malformed proof claim), and
+    /// from there to a valid value other than the first.
     #[test]
-    fn a_malformed_claim_caches_no_hash_or_encoding_and_hides_a_cached_hash() {
-        let malformed_claim = Bytes::from(vec![32u8, 32]);
-        let error = ProofClaimError::Truncated {
-            claim_length: 66,
-            data_length: 2,
+    fn an_edited_frame_transaction_answers_as_one_built_afresh() {
+        type Edit = fn(&mut FrameTransaction, U256);
+        let max_fee: Edit = |tx, fee| tx.max_fee = fee;
+        let priority_fee: Edit = |tx, fee| tx.max_priority_fee_per_gas = fee;
+        // Value 0 leaves the claim malformed; any other is the last byte of its key.
+        let claim: Edit = |tx, value| {
+            let mut data = make_test_frame_tx_with_proof().frames[0].data.to_vec();
+            if value.is_zero() {
+                data = vec![32, 32];
+            } else {
+                data[33] = value.low_u32() as u8;
+            }
+            tx.frames[0].data = Bytes::from(data);
         };
-        let fresh_encoding = |tx: &Transaction| {
-            let mut buf = Vec::new();
-            tx.encode_canonical(&mut buf);
-            buf
-        };
-
-        // Nothing cached: hashing, encoding and borrowing the encoding of a
-        // transaction with a malformed claim leave both cells empty.
-        let mut tx = make_test_frame_tx_with_proof();
-        tx.frames[0].data = malformed_claim.clone();
-        let as_tx = Transaction::FrameTransaction(tx);
-        let encoding = fresh_encoding(&as_tx);
-        assert_eq!(as_tx.hash(&NativeCrypto), keccak(&encoding));
-        assert_eq!(as_tx.try_hash(&NativeCrypto), Err(error.into()));
-        assert_eq!(as_tx.encode_canonical_to_vec(), encoding);
-        assert!(as_tx.with_canonical_bytes(|bytes| bytes == encoding.as_slice()));
-        let Transaction::FrameTransaction(tx) = &as_tx else {
-            unreachable!("a frame transaction")
-        };
-        assert!(
-            tx.inner_hash.get().is_none(),
-            "the fallback hash was cached"
-        );
-        assert!(
-            tx.cached_canonical.get().is_none(),
-            "the malformed encoding was cached"
-        );
-
-        // Cached while valid: a claim made malformed afterwards answers neither
-        // the cached identity nor the cached encoding.
-        let mut as_tx = Transaction::FrameTransaction(make_test_frame_tx_with_proof());
-        let hash = as_tx.hash(&NativeCrypto);
-        let valid_encoding = as_tx.encode_canonical_to_vec();
-        let Transaction::FrameTransaction(tx) = &mut as_tx else {
-            unreachable!("a frame transaction")
-        };
-        assert_eq!(tx.inner_hash.get(), Some(&hash));
-        assert_eq!(tx.cached_canonical.get(), Some(&valid_encoding));
-        tx.frames[0].data = malformed_claim;
-        let encoding = fresh_encoding(&as_tx);
-        assert_ne!(encoding, valid_encoding);
-        assert_eq!(as_tx.try_hash(&NativeCrypto), Err(error.into()));
-        assert_eq!(as_tx.hash(&NativeCrypto), keccak(&encoding));
-        assert_ne!(as_tx.hash(&NativeCrypto), hash);
-        assert_eq!(as_tx.encode_canonical_to_vec(), encoding);
-    }
-
-    /// A fee field of 2**128 or more leaves a frame transaction without tree hashes,
-    /// so nothing it is hashed or encoded with is cached: once the fee is repaired, its
-    /// encoding, transaction hash, payload hash and trie value are those of the repaired
-    /// transaction built afresh.
-    #[test]
-    fn an_oversized_fee_caches_nothing_its_repair_would_contradict() {
-        type FeeField = fn(&mut FrameTransaction) -> &mut U256;
-        let fields: [(&str, FeeField); 2] = [
-            ("max_fee", |tx| &mut tx.max_fee),
-            ("max_priority_fee_per_gas", |tx| {
-                &mut tx.max_priority_fee_per_gas
-            }),
+        let oversized = U256::from(u128::MAX) + 1;
+        let fee = make_test_frame_tx_with_proof().max_fee;
+        let cases = [
+            ("max_fee", max_fee, [fee, oversized, fee + 1, fee + 2]),
+            (
+                "max_priority_fee_per_gas",
+                priority_fee,
+                [U256::from(7), oversized, U256::from(8), U256::from(9)],
+            ),
+            (
+                "a proof claim",
+                claim,
+                [U256::from(7), U256::zero(), U256::from(8), U256::from(9)],
+            ),
         ];
-        let trie_value = |tx: &Transaction| {
-            let mut buf = Vec::new();
-            tx.encode_trie_value_into(&mut buf).unwrap();
-            buf
+        // Everything a frame transaction is served, relayed, pooled and committed by.
+        let answers = |tx: &Transaction| {
+            let mut trie_value = Vec::new();
+            let trie_value = tx
+                .encode_trie_value_into(&mut trie_value)
+                .map(|()| trie_value);
+            (
+                (
+                    tx.encode_canonical_to_vec(),
+                    tx.with_canonical_bytes(<[u8]>::to_vec),
+                    tx.encode_to_vec(),
+                ),
+                (tx.hash(&NativeCrypto), tx.try_hash(&NativeCrypto)),
+                (
+                    tx.payload_hash(&NativeCrypto),
+                    tx.try_payload_hash(&NativeCrypto),
+                ),
+                trie_value,
+            )
         };
-        let fresh = Transaction::FrameTransaction(make_test_frame_tx_with_proof());
-        for (name, field) in fields {
-            let mut as_tx = Transaction::FrameTransaction(make_test_frame_tx_with_proof());
-            let Transaction::FrameTransaction(tx) = &mut as_tx else {
-                unreachable!("a frame transaction")
-            };
-            let fee = *field(tx);
-            *field(tx) = U256::from(u128::MAX) + 1;
-            let _ = as_tx.hash(&NativeCrypto);
-            let oversized = as_tx.encode_canonical_to_vec();
-            assert!(as_tx.with_canonical_bytes(|bytes| bytes == oversized.as_slice()));
-            let Transaction::FrameTransaction(tx) = &mut as_tx else {
-                unreachable!("a frame transaction")
-            };
-            assert!(
-                tx.cached_canonical.get().is_none(),
-                "{name}: the encoding of a fee of 2**128 was cached"
-            );
-
-            *field(tx) = fee;
-            assert_ne!(as_tx.encode_canonical_to_vec(), oversized, "{name}");
-            assert_eq!(
-                as_tx.encode_canonical_to_vec(),
-                fresh.encode_canonical_to_vec(),
-                "{name}: wire bytes"
-            );
-            assert_eq!(
-                as_tx.hash(&NativeCrypto),
-                fresh.hash(&NativeCrypto),
-                "{name}: transaction hash"
-            );
-            assert_eq!(
-                as_tx.try_payload_hash(&NativeCrypto),
-                fresh.try_payload_hash(&NativeCrypto),
-                "{name}: payload hash"
-            );
-            assert_eq!(trie_value(&as_tx), trie_value(&fresh), "{name}: trie value");
+        for (name, edit, [first, without_hashes, second, third]) in cases {
+            let mut edited = Transaction::FrameTransaction(make_test_frame_tx_with_proof());
+            let mut seen = Vec::new();
+            for value in [first, without_hashes, second, third] {
+                let Transaction::FrameTransaction(tx) = &mut edited else {
+                    unreachable!("a frame transaction")
+                };
+                edit(tx, value);
+                let mut fresh = make_test_frame_tx_with_proof();
+                edit(&mut fresh, value);
+                let fresh = answers(&Transaction::FrameTransaction(fresh));
+                // Asked twice: neither the first answer nor the one before the edit is
+                // what the second is taken from.
+                assert_eq!(answers(&edited), fresh, "{name} set to {value}");
+                assert_eq!(answers(&edited), fresh, "{name} set to {value}, again");
+                assert_eq!(
+                    edited.check_hashable().is_err(),
+                    value == without_hashes,
+                    "{name} set to {value}"
+                );
+                assert!(
+                    !seen.contains(&fresh),
+                    "{name} set to {value} names another transaction"
+                );
+                seen.push(fresh);
+            }
         }
     }
 
@@ -9826,21 +9744,10 @@ mod tests {
 
             let raw = Transaction::FrameTransaction(tx.clone()).encode_canonical_to_vec();
             let decoded = Transaction::decode_canonical_seeded(&raw, &NativeCrypto).unwrap();
-            let Transaction::FrameTransaction(inner) = &decoded else {
-                unreachable!("a frame transaction")
-            };
-            assert!(
-                inner.inner_hash.get().is_none(),
-                "a stand-in hash was seeded"
-            );
             assert_eq!(decoded.try_hash(&NativeCrypto), Err(error));
             assert_eq!(decoded.try_payload_hash(&NativeCrypto), Err(error));
             assert_eq!(decoded.hash(&NativeCrypto), keccak(&raw));
             assert_eq!(decoded.payload_hash(&NativeCrypto), keccak(&raw));
-            assert!(
-                inner.inner_hash.get().is_none(),
-                "the stand-in hash was cached"
-            );
             let mut buf = vec![0xaa];
             assert_eq!(decoded.encode_trie_value_into(&mut buf), Err(error));
             assert_eq!(buf, [0xaa], "a partial trie value was written");

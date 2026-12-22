@@ -769,7 +769,6 @@ impl From<Transaction> for FrameTransaction {
             max_fee: val.max_fee.unwrap_or_default(),
             max_priority_fee_per_gas: val.max_priority_fee_per_gas.unwrap_or_default(),
             blob_versioned_hashes: val.blob_versioned_hashes.unwrap_or_default(),
-            ..Default::default()
         }
     }
 }

@@ -691,7 +691,6 @@ fn minimal_valid_frame_tx() -> FrameTransaction {
         max_fee: U256::zero(),
         max_priority_fee_per_gas: U256::zero(),
         blob_versioned_hashes: vec![],
-        ..Default::default()
     }
 }
 
@@ -1363,7 +1362,6 @@ fn frame_tx_with_expiry(deadline: u64) -> FrameTransaction {
         max_fee: U256::zero(),
         max_priority_fee_per_gas: U256::zero(),
         blob_versioned_hashes: vec![],
-        ..Default::default()
     }
 }
 
@@ -2328,7 +2326,6 @@ async fn mempool_rejects_second_frame_tx_same_sender_new_nonce() {
         max_fee: U256::zero(),
         max_priority_fee_per_gas: U256::zero(),
         blob_versioned_hashes: vec![],
-        ..Default::default()
     };
     let nonce1_tx = Transaction::FrameTransaction(nonce1_frame_tx);
     let nonce1_hash = nonce1_tx.hash(&NativeCrypto);
@@ -3520,7 +3517,6 @@ mod p2p_serve_tests {
             max_fee: U256::from(10_000_000_000_000_000u64),
             max_priority_fee_per_gas: U256::from(1_000_000_000u64),
             blob_versioned_hashes: vec![],
-            ..Default::default()
         }
     }
 

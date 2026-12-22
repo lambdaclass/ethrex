@@ -117,7 +117,6 @@ async fn send_a_frame_tx_in_its_blob_network_wrapper() {
         max_fee: U256::from(10_000_000 * GWEI),
         max_priority_fee_per_gas: U256::from(GWEI),
         blob_versioned_hashes: vec![versioned_hash],
-        ..Default::default()
     };
 
     let mut wrapper_payload = Vec::new();

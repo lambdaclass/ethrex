@@ -19466,7 +19466,10 @@ impl LEVM {
                                 *rebase_through_tx = (*rebase_through_tx).max(position + 1);
                                 continue;
                             }
-                            let _ = tx.hash(crypto);
+                            // A frame transaction caches no hash to populate.
+                            if !matches!(tx, Transaction::FrameTransaction(_)) {
+                                let _ = tx.hash(crypto);
+                            }
                             let shadow_published = unit
                                 .shadow_prewarm
                                 .then(|| results.slots.get(position).map(|e| &e.published))
@@ -21695,8 +21698,9 @@ impl LEVM {
                         break;
                     }
                     // Pre-populate `tx.hash`'s OnceLock on parallel warmer threads so execution
-                    // does not pay serial Keccak hashing for every transaction's breakdown.
-                    if publish {
+                    // does not pay serial Keccak hashing for every transaction's breakdown. A
+                    // frame transaction caches no hash to populate.
+                    if publish && !matches!(tx, Transaction::FrameTransaction(_)) {
                         let _ = tx.hash(crypto);
                     }
                     let shadow_published = unit

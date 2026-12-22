@@ -53,7 +53,6 @@ fn frame_tx_with_blobs(n_blobs: usize) -> FrameTransaction {
         max_fee: U256::zero(),
         max_priority_fee_per_gas: U256::zero(),
         blob_versioned_hashes: (0..n_blobs).map(|_| H256::zero()).collect(),
-        ..Default::default()
     }
 }
 
@@ -430,7 +429,6 @@ fn make_test_frame_tx() -> FrameTransaction {
         max_fee: U256::from(10_000_000_000_000_000u64),
         max_priority_fee_per_gas: U256::from(1_000_000_000u64),
         blob_versioned_hashes: vec![],
-        ..Default::default()
     }
 }
 

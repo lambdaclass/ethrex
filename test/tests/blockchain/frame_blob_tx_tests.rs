@@ -101,7 +101,6 @@ fn frame_tx_with_one_blob(chain_id: u64) -> (FrameTransaction, BlobsBundle) {
         max_fee: U256::from(10_000_000 * GWEI),
         max_priority_fee_per_gas: U256::from(GWEI),
         blob_versioned_hashes: vec![kzg_commitment_to_versioned_hash(&bundle.commitments[0])],
-        ..Default::default()
     };
     (tx, bundle)
 }

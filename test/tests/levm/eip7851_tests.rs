@@ -788,8 +788,6 @@ fn run_frames(frames: Vec<Frame>) -> GeneralizedDatabase {
         max_fee: U256::from(10u64).pow(18.into()),
         max_priority_fee_per_gas: U256::one(),
         blob_versioned_hashes: Vec::new(),
-        inner_hash: Default::default(),
-        cached_canonical: Default::default(),
     };
     let accounts = vec![
         (ACCOUNT, 0, indicator(ECDSA_ENABLED, WALLET)),
@@ -919,8 +917,6 @@ fn sign_proofs(tx: &mut FrameTransaction, keys: &[SecretKey]) {
         data.extend_from_slice(&signature);
         frame.data = data.into();
     }
-    tx.inner_hash = Default::default();
-    tx.cached_canonical = Default::default();
 }
 
 /// Runs a frame transaction of the account of `owner_key()`, an account without
@@ -942,8 +938,6 @@ fn run_owner_frames(
         max_fee: U256::from(10u64).pow(17.into()),
         max_priority_fee_per_gas: U256::one(),
         blob_versioned_hashes: Vec::new(),
-        inner_hash: Default::default(),
-        cached_canonical: Default::default(),
     };
     sign_proofs(&mut tx, &[owner_key(), sponsor_key()]);
     let mut accounts = vec![

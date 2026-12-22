@@ -1984,7 +1984,7 @@ mod test {
                 let scalar_tx = Transaction::decode_canonical_seeded(raw, crypto).unwrap();
                 assert_eq!(got, &scalar_tx, "tx mismatch count={count} i={i}");
                 // Directly assert inner_hash was eagerly seeded (not lazily computed) on every
-                // cached transaction variant.
+                // cached transaction variant. A frame transaction caches no hash.
                 let seeded_hash = match got {
                     Transaction::LegacyTransaction(t) => t.inner_hash.get().copied(),
                     Transaction::EIP2930Transaction(t) => t.inner_hash.get().copied(),
@@ -1992,10 +1992,14 @@ mod test {
                     Transaction::EIP4844Transaction(t) => t.inner_hash.get().copied(),
                     Transaction::EIP7702Transaction(t) => t.inner_hash.get().copied(),
                     Transaction::FeeTokenTransaction(t) => t.inner_hash.get().copied(),
-                    Transaction::FrameTransaction(t) => t.inner_hash.get().copied(),
-                    Transaction::PrivilegedL2Transaction(_) => None,
+                    Transaction::FrameTransaction(_) | Transaction::PrivilegedL2Transaction(_) => {
+                        None
+                    }
                 };
-                if !matches!(got, Transaction::PrivilegedL2Transaction(_)) {
+                if !matches!(
+                    got,
+                    Transaction::FrameTransaction(_) | Transaction::PrivilegedL2Transaction(_)
+                ) {
                     assert_eq!(
                         seeded_hash,
                         Some(scalar_tx.hash(crypto)),
