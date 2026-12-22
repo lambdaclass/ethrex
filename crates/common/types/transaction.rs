@@ -6742,7 +6742,8 @@ mod mempool {
             Self {
                 timestamp: SystemTime::now()
                     .duration_since(UNIX_EPOCH)
-                    .expect("Invalid system time")
+                    // Zero for a clock set before the epoch.
+                    .unwrap_or_default()
                     .as_micros(),
                 sender,
                 payload_hash,
