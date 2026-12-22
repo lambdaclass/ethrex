@@ -21,6 +21,7 @@ use ethrex_common::{
 };
 use ethrex_crypto::keccak::{Keccak256, keccak_hash};
 use ethrex_rlp::{decode::RLPDecode, encode::RLPEncode as _};
+use hmac::digest::{CtOutput, OutputSizeUser, consts::U16};
 use rustc_hash::{FxHashMap, FxHashSet};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::codec::{Decoder, Encoder, Framed};
@@ -37,7 +38,23 @@ const MAX_DECODE_RESERVE_STEP: usize = 64 * 1024;
 /// this threshold so a single large frame does not permanently pin megabytes on an idle peer.
 const MAX_IDLE_BUFFER_CAPACITY: usize = 256 * 1024;
 
-type Aes256Ctr64BE = ctr::Ctr64BE<aes::Aes256>;
+/// AES-256 in CTR mode, the whole IV being the counter (NIST SP 800-38A).
+type Aes256Ctr128BE = ctr::Ctr128BE<aes::Aes256>;
+
+/// The output size of a frame's header and body MACs, for [`CtOutput`].
+struct FrameMac;
+
+impl OutputSizeUser for FrameMac {
+    type OutputSize = U16;
+}
+
+/// Compares MACs in constant time, so the time a frame takes to be rejected does not tell a
+/// peer how much of a forged MAC is right.
+fn macs_match(received: &[u8], expected: [u8; 16]) -> bool {
+    <[u8; 16]>::try_from(received).is_ok_and(|received| {
+        CtOutput::<FrameMac>::new(received.into()) == CtOutput::new(expected.into())
+    })
+}
 
 /// A request id is forgotten once this many newer requests were sent: requests are answered
 /// or time out long before that many more go out on one connection.
@@ -197,8 +214,8 @@ pub struct RLPxCodec {
     pub(crate) mac_key: H256,
     pub(crate) ingress_mac: Keccak256,
     pub(crate) egress_mac: Keccak256,
-    pub(crate) ingress_aes: Aes256Ctr64BE,
-    pub(crate) egress_aes: Aes256Ctr64BE,
+    pub(crate) ingress_aes: Aes256Ctr128BE,
+    pub(crate) egress_aes: Aes256Ctr128BE,
     pub(crate) eth_version: Arc<RwLock<EthCapVersion>>,
     pub(crate) snap_version: Arc<RwLock<Option<SnapCapVersion>>>,
     awaited_responses: Arc<std::sync::Mutex<AwaitedResponses>>,
@@ -238,7 +255,7 @@ impl RLPxCodec {
             .update(mac_key ^ local_state.nonce)
             .update(&remote_state.init_message);
 
-        let ingress_aes = <Aes256Ctr64BE as KeyIvInit>::new(&aes_key.0.into(), &[0; 16].into());
+        let ingress_aes = <Aes256Ctr128BE as KeyIvInit>::new(&aes_key.0.into(), &[0; 16].into());
         let egress_aes = ingress_aes.clone();
         Ok(Self {
             mac_key,
@@ -261,15 +278,15 @@ impl RLPxCodec {
     }
 }
 
-// Manual implementation as Aes256Ctr64BE does not implement Debug traits
+// Manual implementation as Aes256Ctr128BE does not implement Debug traits
 impl std::fmt::Debug for RLPxCodec {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RLPxCodec")
             .field("mac_key", &self.mac_key)
             .field("ingress_mac", &"ingress_mac")
             .field("egress_mac", &"egress_mac")
-            .field("ingress_aes", &"Aes256Ctr64BE")
-            .field("egress_aes", &"Aes256Ctr64BE")
+            .field("ingress_aes", &"Aes256Ctr128BE")
+            .field("egress_aes", &"Aes256Ctr128BE")
             .field("eth_version", &self.eth_version)
             .field("snap_version", &self.snap_version)
             .finish()
@@ -327,7 +344,7 @@ impl Decoder for RLPxCodec {
             // header-mac = keccak256.digest(egress-mac)[:16]
             let expected_header_mac = H128(truncate_array(temp_ingress_mac.clone().finalize()));
 
-            if header_mac != expected_header_mac.0 {
+            if !macs_match(header_mac, expected_header_mac.0) {
                 return Err(PeerConnectionError::InvalidMessageFrame(
                     "Mismatched header mac".to_string(),
                 ));
@@ -347,13 +364,13 @@ impl Decoder for RLPxCodec {
             let frame_size =
                 u32::from_be_bytes([0, header_text[0], header_text[1], header_text[2]]);
 
-            let padded_size = frame_size.next_multiple_of(16);
-
             // Check that the size is not too large to avoid a denial of
-            // service attack where the server runs out of memory.
-            if padded_size > MAX_MESSAGE_SIZE {
+            // service attack where the server runs out of memory. The limit is on the frame
+            // before its padding, which takes the largest frames past it.
+            if frame_size > MAX_MESSAGE_SIZE {
                 return Err(PeerConnectionError::InvalidMessageLength);
             }
+            let padded_size = frame_size.next_multiple_of(16);
 
             let total_message_size = (32 + padded_size + 16) as usize;
 
@@ -402,7 +419,7 @@ impl Decoder for RLPxCodec {
             self.ingress_mac.update(frame_mac_seed);
             let expected_frame_mac: [u8; 16] = truncate_array(self.ingress_mac.clone().finalize());
 
-            if frame_mac != expected_frame_mac {
+            if !macs_match(frame_mac, expected_frame_mac) {
                 return Err(PeerConnectionError::InvalidMessageFrame(
                     "Mismatched frame mac".to_string(),
                 ));
@@ -622,6 +639,7 @@ mod tests {
             receipts::{GetReceipts70, Receipts70},
         },
         message::{Message, RLPxMessage as _},
+        p2p::PingMessage,
         snap::{Snap2BlockAccessLists, Snap2GetBlockAccessLists},
         utils::snappy_compress,
     };
@@ -632,7 +650,7 @@ mod tests {
             block_access_list::{AccountChanges, BlockAccessList},
         },
     };
-    use ethrex_rlp::structs::Encoder as RlpEncoder;
+    use ethrex_rlp::{error::RLPDecodeError, structs::Encoder as RlpEncoder};
     use secp256k1::SecretKey;
 
     /// Both ends of one connection, speaking eth/71 and snap/2.
@@ -680,6 +698,83 @@ mod tests {
         let mut wire = BytesMut::new();
         from.encode(message, &mut wire).unwrap();
         to.decode(&mut wire)
+    }
+
+    /// The counter of the frame cipher is its whole 16-byte IV, as for the handshake: a carry
+    /// out of the low 8 bytes goes into the high 8. Frames start from a zero IV, so this
+    /// checks the cipher itself.
+    #[test]
+    fn frame_cipher_carries_the_counter_into_the_high_half_of_the_iv() {
+        use aes::cipher::{BlockEncrypt as _, KeyInit as _, StreamCipher as _};
+
+        let key = [9; 32];
+        let mut iv = [0xff; 16];
+        iv[..8].copy_from_slice(&[0, 0, 0, 0, 0, 0, 0, 7]);
+        let mut keystream = [0; 64];
+        Aes256Ctr128BE::new(&key.into(), &iv.into()).apply_keystream(&mut keystream);
+
+        let block_cipher = aes::Aes256::new(&key.into());
+        for (i, block) in keystream.chunks(16).enumerate() {
+            let counter = u128::from_be_bytes(iv).wrapping_add(i as u128);
+            let mut expected = counter.to_be_bytes().into();
+            block_cipher.encrypt_block(&mut expected);
+            assert_eq!(block, expected.as_slice(), "block {i}");
+        }
+    }
+
+    /// The frame size field has 3 bytes, and the encoder sends frames of every size it holds.
+    /// The padding of the largest ones takes them past [`MAX_MESSAGE_SIZE`], which bounds the
+    /// frame alone.
+    #[test]
+    fn the_largest_frames_are_decoded() {
+        for size in [0xFF_FFF0_u32, 0xFF_FFF1, MAX_MESSAGE_SIZE] {
+            let (mut a, mut b) = codec_pair();
+            // Message id 0x0e is unused, so decoding gets past the frame and stops there.
+            let mut frame = vec![0; size as usize];
+            frame[0] = 0x0e;
+            let mut wire = BytesMut::new();
+            a.seal_frame(size.to_be_bytes()[1..].to_vec(), frame, &mut wire)
+                .unwrap();
+            assert!(
+                matches!(
+                    b.decode(&mut wire),
+                    Err(PeerConnectionError::RLPDecodeError(
+                        RLPDecodeError::MalformedData
+                    ))
+                ),
+                "size {size:#x}"
+            );
+            assert!(wire.is_empty(), "size {size:#x}");
+        }
+    }
+
+    /// A frame with any bit of its header MAC or body MAC flipped is rejected.
+    #[test]
+    fn a_frame_with_a_wrong_mac_is_rejected() {
+        let (mut a, _) = codec_pair();
+        let mut wire = BytesMut::new();
+        a.encode(Message::Ping(PingMessage {}), &mut wire).unwrap();
+        let wire = wire.to_vec();
+        assert_eq!(wire.len(), 64);
+        for start in [16, 48] {
+            for bit in 0..16 * 8 {
+                let mut forged = wire.clone();
+                forged[start + bit / 8] ^= 0x80 >> (bit % 8);
+                let (_, mut b) = codec_pair();
+                assert!(
+                    matches!(
+                        b.decode(&mut BytesMut::from(forged.as_slice())),
+                        Err(PeerConnectionError::InvalidMessageFrame(_))
+                    ),
+                    "MAC at {start}, bit {bit}"
+                );
+            }
+        }
+        let (_, mut b) = codec_pair();
+        assert!(matches!(
+            b.decode(&mut BytesMut::from(wire.as_slice())),
+            Ok(Some(Message::Ping(_)))
+        ));
     }
 
     fn bals() -> Vec<Option<BlockAccessList>> {

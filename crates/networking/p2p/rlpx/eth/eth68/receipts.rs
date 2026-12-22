@@ -1,6 +1,8 @@
 use crate::rlpx::{
+    eth::receipts::MAX_RECEIPTS_BLOCK_LISTS,
     message::RLPxMessage,
-    utils::{snappy_compress, snappy_decompress},
+    snap::decode_bounded_list,
+    utils::{finish_exact, snappy_compress, snappy_decompress},
 };
 use bytes::{BufMut, Bytes};
 use ethrex_common::types::{Receipt, TxType};
@@ -73,6 +75,13 @@ impl RLPDecode for ReceiptItem68 {
                     "trailing bytes in eth/68 receipt item".to_string(),
                 ));
             }
+            // A byte string holds an EIP-2718 typed receipt. A legacy receipt in one would
+            // be a second encoding of the plain list it is sent as.
+            if receipt.tx_type == TxType::Legacy {
+                return Err(RLPDecodeError::Custom(
+                    "legacy eth/68 receipt inside a byte string".to_string(),
+                ));
+            }
             Ok((ReceiptItem68(receipt), item_rest))
         }
     }
@@ -116,7 +125,12 @@ impl RLPxMessage for Receipts68 {
         let decompressed_data = snappy_decompress(msg_data)?;
         let decoder = Decoder::new(&decompressed_data)?;
         let (id, decoder): (u64, _) = decoder.decode_field("request-id")?;
-        let (wire_receipts, _): (Vec<Vec<ReceiptItem68>>, _) = decoder.decode_field("receipts")?;
+        let (wire_receipts, decoder) = decode_bounded_list::<Vec<ReceiptItem68>>(
+            decoder,
+            "receipts",
+            MAX_RECEIPTS_BLOCK_LISTS,
+        )?;
+        finish_exact(decoder)?;
         let receipts = wire_receipts
             .into_iter()
             .map(|block| block.into_iter().map(|item| item.0).collect())
@@ -328,5 +342,64 @@ mod tests {
         assert_eq!(block[0], nonframe);
         assert_eq!(block[1], frame);
         assert_eq!(block[2], legacy);
+    }
+
+    /// A legacy receipt is sent as a plain list, and only a typed one inside a byte string.
+    #[test]
+    fn a_legacy_receipt_inside_a_byte_string_is_rejected() {
+        let decode = |item: &[u8]| {
+            let mut block = Vec::new();
+            Encoder::new(&mut block).encode_raw(item).finish();
+            let mut receipts = Vec::new();
+            Encoder::new(&mut receipts).encode_raw(&block).finish();
+            let mut message = Vec::new();
+            Encoder::new(&mut message)
+                .encode_field(&7u64)
+                .encode_raw(&receipts)
+                .finish();
+            Receipts68::decode(&snappy_compress(message).unwrap())
+        };
+        for tx_type in [
+            TxType::Legacy,
+            TxType::EIP2930,
+            TxType::EIP1559,
+            TxType::EIP4844,
+            TxType::EIP7702,
+        ] {
+            let receipt = Receipt::new(tx_type, true, 21_000, vec![]);
+            let plain = receipt.encode_inner_with_bloom(&ethrex_crypto::NativeCrypto);
+            let mut in_byte_string = Vec::new();
+            Bytes::from(plain.clone()).encode(&mut in_byte_string);
+
+            let (sent, other) = match tx_type {
+                TxType::Legacy => (plain, in_byte_string),
+                _ => (in_byte_string, plain),
+            };
+            assert_eq!(decode(&sent).unwrap().receipts, vec![vec![receipt]]);
+            assert!(decode(&other).is_err(), "{tx_type:?}");
+        }
+    }
+
+    /// An empty receipt list takes one byte: a message is refused for holding one more of them
+    /// than a request is answered with, and for holding as many as fit in it.
+    #[test]
+    fn a_message_with_too_many_block_lists_is_rejected() {
+        let decode = |count: usize| {
+            let mut receipts = Vec::new();
+            ethrex_rlp::encode::encode_length(count, &mut receipts);
+            receipts.resize(receipts.len() + count, 0xc0);
+            let mut message = Vec::new();
+            Encoder::new(&mut message)
+                .encode_field(&7u64)
+                .encode_raw(&receipts)
+                .finish();
+            Receipts68::decode(&snappy_compress(message).unwrap())
+        };
+        let accepted = decode(MAX_RECEIPTS_BLOCK_LISTS).unwrap();
+        assert_eq!(accepted.receipts, vec![vec![]; MAX_RECEIPTS_BLOCK_LISTS]);
+        for count in [MAX_RECEIPTS_BLOCK_LISTS + 1, 16_000_000] {
+            let error = decode(count).unwrap_err().to_string();
+            assert!(error.contains("exceeded maximum 256"), "{count}: {error}");
+        }
     }
 }
