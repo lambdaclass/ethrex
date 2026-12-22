@@ -1,9 +1,9 @@
 //! Comprehensive adversarial & end-to-end test suite for **Ethrex HyperSync**:
-//! - Pillar 1: Instant Virtual Archive (authenticated remote witnesses, failover, hybrid routing)
-//! - Pillar 2: 16-Shard Progressive Verified History (Bottom-Up Temporal Merkle Sweep + atomic promotion)
-//! - Pillar 3a: Key-Grouped Joint Live + Historical Columnar Wire Codec
-//! - Pillar 3b: Zero-Wire Compact Local Transaction Locator (14 B/tx + 72-bit collision defense)
-//! - Pillar 4: Reverse-Time Priority Materializer + 5-Level QoS Scheduler + Adaptive Mirror Pool
+//! - Instant Virtual Archive (authenticated remote witnesses, failover, hybrid routing)
+//! - 16-Shard Progressive Verified History (Bottom-Up Temporal Merkle Sweep + atomic promotion)
+//! - Key-Grouped Joint Live + Historical Columnar Wire Codec
+//! - Zero-Wire Compact Local Transaction Locator (14 B/tx + 72-bit collision defense)
+//! - Reverse-Time Priority Materializer + 5-Level QoS Scheduler + Adaptive Mirror Pool
 
 mod common;
 
@@ -134,7 +134,7 @@ fn rlp_u256(v: u64) -> Vec<u8> {
 }
 
 // ---------------------------------------------------------------------------
-// Pillar 1: Instant Virtual Archive — real EthrexDB v6 + Byzantine failover + Hybrid view
+// Instant Virtual Archive — real EthrexDB v6 + Byzantine failover + Hybrid view
 // ---------------------------------------------------------------------------
 
 struct MaliciousWitnessProvider {
@@ -380,7 +380,7 @@ async fn build_ethrexdb_v6_chain(
 }
 
 #[tokio::test]
-async fn hypersync_pillar1_verified_remote_witness_failover_and_hybrid_view() {
+async fn hypersync_verified_remote_witness_failover_and_hybrid_view() {
     let tmp = TempDir::new().expect("tempdir");
     let (store, _archive, roots, sender, contract, slot0, bytecode) =
         build_ethrexdb_v6_chain(tmp.path()).await;
@@ -506,11 +506,11 @@ async fn hypersync_pillar1_verified_remote_witness_failover_and_hybrid_view() {
 }
 
 // ---------------------------------------------------------------------------
-// Pillar 2: 16-Shard Bottom-Up Temporal Merkle Sweep + Atomic Promotion + Adversarial Matrix
+// 16-Shard Bottom-Up Temporal Merkle Sweep + Atomic Promotion + Adversarial Matrix
 // ---------------------------------------------------------------------------
 
 #[test]
-fn hypersync_pillar2_sixteen_shard_temporal_merkle_sweep_and_adversarial_matrix() {
+fn hypersync_sixteen_shard_temporal_merkle_sweep_and_adversarial_matrix() {
     let k_s0_a = key_in_shard(0x0, 1);
     let k_s0_b = key_in_shard(0x0, 2);
     let k_s5_c = key_in_shard(0x5, 3);
@@ -758,11 +758,11 @@ fn hypersync_pillar2_sixteen_shard_temporal_merkle_sweep_and_adversarial_matrix(
 }
 
 // ---------------------------------------------------------------------------
-// Pillar 3a: Key-Grouped Columnar Wire Codec Round-Trip + Tamper Rejection
+// Key-Grouped Columnar Wire Codec Round-Trip + Tamper Rejection
 // ---------------------------------------------------------------------------
 
 #[test]
-fn hypersync_pillar3a_columnar_wire_codec_roundtrip_and_tamper_resistance() {
+fn hypersync_columnar_wire_codec_roundtrip_and_tamper_resistance() {
     let k1 = key_in_shard(0x3, 1);
     let k2 = key_in_shard(0x3, 2);
     let s1 = H256::from_low_u64_be(10);
@@ -839,11 +839,11 @@ fn hypersync_pillar3a_columnar_wire_codec_roundtrip_and_tamper_resistance() {
 }
 
 // ---------------------------------------------------------------------------
-// Pillar 3b: Zero-Wire Compact Local Transaction Locator (14 B/tx + 72-bit Collision Defense)
+// Zero-Wire Compact Local Transaction Locator (14 B/tx + 72-bit Collision Defense)
 // ---------------------------------------------------------------------------
 
 #[test]
-fn hypersync_pillar3b_compact_tx_locator_and_72bit_collision_defense() {
+fn hypersync_compact_tx_locator_and_72bit_collision_defense() {
     let tmp = TempDir::new().expect("tempdir");
     let mut builder = CompactTxLocatorBuilder::new();
     let mut truth: HashMap<(BlockNumber, u16), H256> = HashMap::new();
@@ -911,11 +911,11 @@ fn hypersync_pillar3b_compact_tx_locator_and_72bit_collision_defense() {
 }
 
 // ---------------------------------------------------------------------------
-// Pillar 4: Reverse-Time Materializer + 5-Level QoS Scheduler + Byzantine Mirror Quarantine
+// Reverse-Time Materializer + 5-Level QoS Scheduler + Byzantine Mirror Quarantine
 // ---------------------------------------------------------------------------
 
 #[test]
-fn hypersync_pillar4_reverse_time_qos_scheduler_and_byzantine_mirror_pool() {
+fn hypersync_reverse_time_qos_scheduler_and_byzantine_mirror_pool() {
     let mut forks = BTreeMap::new();
     forks.insert("genesis".into(), 0);
     forks.insert("homestead".into(), 1_150_000);

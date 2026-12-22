@@ -1484,12 +1484,12 @@ PY
 touch "$PLANTED_TARGET_DIR/.mutated-ethrex-archive"
 assert_cargo_killed \
     "Mutant 5e (Missing bytecode Keccak check in HyperSync witness.rs)" \
-    "hypersync_pillar1_verified_remote_witness_failover_and_hybrid_view" \
+    "hypersync_verified_remote_witness_failover_and_hybrid_view" \
     "corrupt_code MUST be rejected fail-closed" \
     "" \
     cargo test --locked --manifest-path "$M5E/Cargo.toml" \
         -p ethrex-archive --test hypersync \
-        -- --exact hypersync_pillar1_verified_remote_witness_failover_and_hybrid_view
+        -- --exact hypersync_verified_remote_witness_failover_and_hybrid_view
 
 # ---------------------------------------------------------------------------
 # Mutant 5f: Skip full 32-byte tx_hash verification in CompactTxLocator::locate_verified
@@ -1517,12 +1517,12 @@ PY
 touch "$PLANTED_TARGET_DIR/.mutated-ethrex-archive"
 assert_cargo_killed \
     "Mutant 5f (Missing full 32-byte hash verification in CompactTxLocator::locate_verified)" \
-    "hypersync_pillar3b_compact_tx_locator_and_72bit_collision_defense" \
+    "hypersync_compact_tx_locator_and_72bit_collision_defense" \
     "assertion" \
     "" \
     cargo test --locked --manifest-path "$M5F/Cargo.toml" \
         -p ethrex-archive --test hypersync \
-        -- --exact hypersync_pillar3b_compact_tx_locator_and_72bit_collision_defense
+        -- --exact hypersync_compact_tx_locator_and_72bit_collision_defense
 
 # ---------------------------------------------------------------------------
 # Mutant 5g: Skip frame SHA-256 check in HistoryFileReader (crates/storage/history_file.rs)

@@ -1,4 +1,4 @@
-//! Pillar 2: 16-Shard Progressive Verified History via Bottom-Up Temporal Merkle Sweep.
+//! 16-Shard Progressive Verified History via Bottom-Up Temporal Merkle Sweep.
 //!
 //! Instead of re-executing EVM opcodes or re-walking the entire state trie independently at every
 //! block `0..=D`, this engine partitions account + storage reverse-diff histories by the first

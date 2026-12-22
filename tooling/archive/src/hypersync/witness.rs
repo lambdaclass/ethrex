@@ -1,4 +1,4 @@
-//! Pillar 1: Instant Virtual Archive — cryptographically verified remote historical state view
+//! Instant Virtual Archive — cryptographically verified remote historical state view
 //! and authenticated witness protocol.
 //!
 //! Every account, storage slot, absence proof, and bytecode fetched from a remote witness provider

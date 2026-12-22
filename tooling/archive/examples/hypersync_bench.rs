@@ -1,4 +1,4 @@
-//! End-to-end release benchmark suite covering all four Ethrex HyperSync pillars:
+//! End-to-end release benchmark suite covering the Ethrex HyperSync components:
 //!   1. Verified Remote Historical Witness (`verify_historical_witness`, cache, Byzantine failover)
 //!   2. 16-Shard Bottom-Up Temporal Merkle Sweep (1T / 4T / 8T / 16T parallel scaling + promotion)
 //!   3. `ETHXCOL1` Columnar Wire Codec (None vs Snappy vs Layout-2 KV) & `CompactTxLocator`
@@ -175,10 +175,8 @@ impl WitnessProvider for ByzantineTamperProvider {
     }
 }
 
-async fn bench_pillar1_witnesses() {
-    println!(
-        "=== PILLAR 1: Instant Virtual Archive (Verified Witness + Cache + Byzantine Failover) ==="
-    );
+async fn bench_witnesses() {
+    println!("=== Instant Virtual Archive (Verified Witness + Cache + Byzantine Failover) ===");
     let tmp = TempDir::new().expect("tempdir");
     let sender = sender_address(&key_for(1));
     let contract = Address::from_low_u64_be(0x2002);
@@ -505,8 +503,8 @@ fn build_16_shard_synthetic_history(
     (histories, expected_roots, summaries)
 }
 
-fn bench_pillar2_temporal_sweep() {
-    println!("\n=== PILLAR 2: 16-Shard Bottom-Up Temporal Merkle Sweep (Parallel Scaling) ===");
+fn bench_temporal_sweep() {
+    println!("\n=== 16-Shard Bottom-Up Temporal Merkle Sweep (Parallel Scaling) ===");
     let accts_per_shard = 64usize;
     let blocks = 128u64;
     let t_gen = Instant::now();
@@ -580,8 +578,8 @@ fn bench_pillar2_temporal_sweep() {
     );
 }
 
-fn bench_pillar3a_columnar() {
-    println!("\n=== PILLAR 3A: ETHXCOL1 Columnar Wire Codec (None vs Snappy vs Layout-2 KV) ===");
+fn bench_columnar() {
+    println!("\n=== ETHXCOL1 Columnar Wire Codec (None vs Snappy vs Layout-2 KV) ===");
     let num_accts = 25_000usize;
     let diffs_per_acct = 10u64;
     let mut accounts = Vec::with_capacity(num_accts);
@@ -670,8 +668,8 @@ fn bench_pillar3a_columnar() {
     }
 }
 
-fn bench_pillar3b_tx_locator(real_dir: Option<&Path>) {
-    println!("\n=== PILLAR 3B: Zero-Wire Compact TX Locator (14 B/tx, 256-Bucket SHA-256) ===");
+fn bench_tx_locator(real_dir: Option<&Path>) {
+    println!("\n=== Zero-Wire Compact TX Locator (14 B/tx, 256-Bucket SHA-256) ===");
     if let Some(dir) = real_dir
         && dir.join("tx_locator_manifest.json").is_file()
     {
@@ -761,8 +759,8 @@ fn bench_pillar3b_tx_locator(real_dir: Option<&Path>) {
     );
 }
 
-fn bench_pillar4_scheduler_and_mirrors() {
-    println!("\n=== PILLAR 4: 5-Level QosScheduler Preemption & AdaptiveMirrorPool ===");
+fn bench_scheduler_and_mirrors() {
+    println!("\n=== 5-Level QosScheduler Preemption & AdaptiveMirrorPool ===");
     let mut sched = QosScheduler::new(QosConfig {
         max_total_inflight: 4,
         per_class_limit: [4, 4, 4, 4, 2],
@@ -865,10 +863,10 @@ fn bench_pillar4_scheduler_and_mirrors() {
 #[tokio::main]
 async fn main() {
     let real_tx_dir = std::env::args().nth(1);
-    bench_pillar1_witnesses().await;
-    bench_pillar2_temporal_sweep();
-    bench_pillar3a_columnar();
-    bench_pillar3b_tx_locator(real_tx_dir.as_deref().map(Path::new));
-    bench_pillar4_scheduler_and_mirrors();
-    println!("\nALL 4 HYPERSYNC PILLARS BENCHMARKED — 100% PASS");
+    bench_witnesses().await;
+    bench_temporal_sweep();
+    bench_columnar();
+    bench_tx_locator(real_tx_dir.as_deref().map(Path::new));
+    bench_scheduler_and_mirrors();
+    println!("\nALL HYPERSYNC COMPONENTS BENCHMARKED");
 }

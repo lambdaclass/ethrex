@@ -1,4 +1,4 @@
-//! Pillar 3a: Key-Grouped Joint Live + Historical Columnar Wire Codec.
+//! Key-Grouped Joint Live + Historical Columnar Wire Codec.
 //!
 //! Encodes a first-nibble shard's complete live + reverse-diff history (`ShardReverseHistory`)
 //! grouped by `hashed_address` / `hashed_slot` with:

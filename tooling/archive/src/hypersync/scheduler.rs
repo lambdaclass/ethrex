@@ -1,4 +1,4 @@
-//! Pillar 4: Reverse-Time Priority Materializer, 5-Level QoS Scheduler, and Multi-Transport
+//! Reverse-Time Priority Materializer, 5-Level QoS Scheduler, and Multi-Transport
 //! Adaptive Mirror Pool.
 //!
 //! Ensures live consensus (`LiveConsensus`) and interactive historical RPC witness lookups

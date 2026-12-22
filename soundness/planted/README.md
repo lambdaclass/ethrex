@@ -33,8 +33,8 @@
 | **Mutant 5b** | Drop the prefix bound in `crates/storage/packed_history.rs::delete_legacy_receipts_v2` | `archive_packed_history_vs_legacy_and_mutations_equiv` FAILED (`adjacent higher-hash legacy RECEIPTS_V2 sibling MUST NOT be deleted`) |
 | **Mutant 5c** | Drop the pruned-block stop in the RLPx `fetch_receipts_bounded_sync` | `archive_post_merge_retention_and_rlpx_pruned_boundary_equiv` FAILED (`eth/68 receipts must stop before pruned block 2`) |
 | **Mutant 5d** | Publish a snapshot chunk without its SHA-256 check in `tooling/archive/src/snapshot_sync.rs` | `archive_protocol_ordering_and_safety_anchors` FAILED (`DRIFT DETECTED (MISSING ANCHOR)` + `actual_sha != expected_sha_for_thread`) |
-| **Mutant 5e** | Accept bytecode without its Keccak check in `tooling/archive/src/hypersync/witness.rs` | `hypersync_pillar1_verified_remote_witness_failover_and_hybrid_view` FAILED (`corrupt_code MUST be rejected fail-closed`) |
-| **Mutant 5f** | Accept a hit of `CompactTxLocator::locate_verified` without comparing the 32-byte transaction hash | `hypersync_pillar3b_compact_tx_locator_and_72bit_collision_defense` FAILED |
+| **Mutant 5e** | Accept bytecode without its Keccak check in `tooling/archive/src/hypersync/witness.rs` | `hypersync_verified_remote_witness_failover_and_hybrid_view` FAILED (`corrupt_code MUST be rejected fail-closed`) |
+| **Mutant 5f** | Accept a hit of `CompactTxLocator::locate_verified` without comparing the 32-byte transaction hash | `hypersync_compact_tx_locator_and_72bit_collision_defense` FAILED |
 | **Mutant 5g** | Skip the frame SHA-256 check in `crates/storage/history_file.rs` | `history_file::tests::history_file_v1_rejects_bitflip_and_truncation_fail_closed` FAILED (`expected frame SHA-256 mismatch`) |
 | **Mutant 5h** | Skip the page CRC32 check in `crates/storage/tx_locator_v2.rs` | `tx_locator_v2::tests::locator_v2_rejects_missing_block_and_page_bitflip_fail_closed` FAILED |
 | **Mutant 5i** | Skip the parent-hash check between mounted segments in `crates/storage/history_router.rs` | `history_router::tests::router_rejects_swapped_or_gapped_segments_fail_closed` FAILED |

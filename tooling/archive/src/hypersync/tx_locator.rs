@@ -1,4 +1,4 @@
-//! Pillar 3b: Zero-Wire Compact Local Transaction Locator (`CompactTxLocator`).
+//! Zero-Wire Compact Local Transaction Locator (`CompactTxLocator`).
 //!
 //! Eliminates downloading the ~152 GiB `transaction_locations` RocksDB column family over the
 //! network during Snapshot Sync / HyperSync. Instead, the node builds a compact 256-bucket

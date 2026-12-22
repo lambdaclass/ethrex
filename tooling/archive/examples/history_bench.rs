@@ -1,4 +1,4 @@
-//! Phase 0 Real-Mainnet Chain History Feasibility Benchmark.
+//! Real-Mainnet Chain History Benchmark.
 //!
 //! Reads real Mainnet `.ere` / `.erae` epoch files across forks, cryptographically verifies
 //! EVERY block body and receipt (`transactions_root`, `ommers_hash`, `withdrawals_root`,
@@ -242,7 +242,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ere_dir = args
         .get(1)
         .map(PathBuf::from)
-        .ok_or("usage: history_phase0_bench <directory of .ere files>")?;
+        .ok_or("usage: history_bench <directory of .ere files>")?;
 
     let mut files: Vec<PathBuf> = fs::read_dir(&ere_dir)?
         .filter_map(|e| e.ok().map(|e| e.path()))
@@ -255,7 +255,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     println!(
-        "=== Phase 0 Real-Mainnet Chain History Feasibility Benchmark ({} epochs, {} Rayon threads) ===",
+        "=== Real-Mainnet Chain History Benchmark ({} epochs, {} Rayon threads) ===",
         files.len(),
         rayon::current_num_threads()
     );
