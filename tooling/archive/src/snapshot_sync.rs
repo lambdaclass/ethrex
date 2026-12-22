@@ -26,7 +26,7 @@ use ethrex_storage::{
     error::StoreError,
     utils::ChainDataIndex,
 };
-use reqwest::header::{CONTENT_LENGTH, RANGE};
+use reqwest::header::{CONTENT_LENGTH, CONTENT_RANGE, RANGE};
 use rocksdb::{ColumnFamilyDescriptor, DB, Options, ReadOptions, WriteBatch, WriteOptions};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -42,8 +42,10 @@ use crate::{
 pub const DEFAULT_RANGE_CHUNK_BYTES: u64 = 16 * 1024 * 1024;
 /// Default concurrent HTTP Range workers.
 pub const DEFAULT_DOWNLOAD_CONCURRENCY: usize = 8;
-/// Maximum HTTP Range retry attempts per chunk on transient errors.
-const MAX_CHUNK_RETRIES: usize = 5;
+/// Maximum HTTP Range retry attempts per chunk on transient errors (e.g., CDN cache-fill 200 OK).
+const MAX_CHUNK_RETRIES: usize = 8;
+/// Hard cap on remote manifest JSON size (64 MiB) to prevent unbounded allocation.
+const MAX_MANIFEST_BYTES: usize = 64 * 1024 * 1024;
 /// Tail window of full block bodies retained in the minimal bootstrap sidecar.
 pub const BOOTSTRAP_BODY_TAIL_BLOCKS: u64 = 256;
 /// Tail window of block receipts retained in the minimal bootstrap sidecar.
@@ -593,10 +595,7 @@ pub async fn fetch_manifest(
                 resp.status()
             )));
         }
-        resp.bytes()
-            .await
-            .map_err(|e| StoreError::Custom(format!("failed to read manifest body: {e}")))?
-            .to_vec()
+        read_bounded_body(resp, MAX_MANIFEST_BYTES, manifest_url).await?
     };
     if let Some(expected) = expected_sha256 {
         let actual = hex::encode(Sha256::digest(&bytes));
@@ -1092,17 +1091,27 @@ async fn produce_http_range_chunks(
     let chunk_size = cfg.chunk_bytes.max(1024 * 1024);
     let total_chunks = expected_size.div_ceil(chunk_size);
     let concurrency = cfg.concurrency.clamp(1, 32);
+    // Hard cap on chunks simultaneously in-flight + buffered in `reorder` so a lagging
+    // `next_idx` (e.g. retrying a transient CDN response) can never grow RAM unboundedly.
+    let max_window_chunks = (concurrency * 4).max(concurrency + 2);
 
-    // Bounded window of concurrent Range fetches delivering into an ordered reorder buffer.
-    let (done_tx, mut done_rx) =
-        mpsc::channel::<Result<(u64, Vec<u8>), StoreError>>(concurrency * 2);
-    let sem = Arc::new(tokio::sync::Semaphore::new(concurrency));
+    let (done_tx, mut done_rx) = mpsc::channel::<
+        Result<(u64, Vec<u8>, tokio::sync::OwnedSemaphorePermit), StoreError>,
+    >(concurrency * 2);
+    let net_sem = Arc::new(tokio::sync::Semaphore::new(concurrency));
+    let window_sem = Arc::new(tokio::sync::Semaphore::new(max_window_chunks));
     let client_arc = Arc::new(client.clone());
     let url_arc = Arc::new(url.to_string());
 
     let scheduler = tokio::spawn(async move {
         for idx in 0..total_chunks {
-            let Ok(permit) = sem.clone().acquire_owned().await else {
+            // Acquire window permit in strict ascending `idx` order BEFORE acquiring a network
+            // permit so `next_idx` always holds a window slot (deadlock-free) while bounding
+            // total buffered chunks to `<= max_window_chunks`.
+            let Ok(window_permit) = window_sem.clone().acquire_owned().await else {
+                break;
+            };
+            let Ok(net_permit) = net_sem.clone().acquire_owned().await else {
                 break;
             };
             let start = idx * chunk_size;
@@ -1112,15 +1121,18 @@ async fn produce_http_range_chunks(
             let u = Arc::clone(&url_arc);
             let dtx = done_tx.clone();
             tokio::spawn(async move {
-                let _permit = permit;
-                let res = fetch_range_with_retry(&c, &u, start, end, expected_len).await;
-                let _ = dtx.send(res.map(|b| (idx, b))).await;
+                let res =
+                    fetch_range_with_retry(&c, &u, start, end, expected_len, expected_size).await;
+                // Release network slot immediately after HTTP completes; keep `window_permit`
+                // alive until `next_idx` drains this chunk from `reorder` into `tx`.
+                drop(net_permit);
+                let _ = dtx.send(res.map(|b| (idx, b, window_permit))).await;
             });
         }
     });
 
     let mut next_idx: u64 = 0;
-    let mut reorder: HashMap<u64, Vec<u8>> = HashMap::new();
+    let mut reorder: HashMap<u64, (Vec<u8>, tokio::sync::OwnedSemaphorePermit)> = HashMap::new();
     while next_idx < total_chunks {
         let Some(item) = done_rx.recv().await else {
             scheduler.abort();
@@ -1128,26 +1140,65 @@ async fn produce_http_range_chunks(
                 "download of {url} terminated early at chunk {next_idx}/{total_chunks}"
             )));
         };
-        let (idx, bytes) = match item {
-            Ok(pair) => pair,
+        let (idx, bytes, window_permit) = match item {
+            Ok(triple) => triple,
             Err(err) => {
                 scheduler.abort();
                 return Err(err);
             }
         };
-        reorder.insert(idx, bytes);
-        while let Some(ready) = reorder.remove(&next_idx) {
+        reorder.insert(idx, (bytes, window_permit));
+        while let Some((ready, permit)) = reorder.remove(&next_idx) {
             if tx.send(ready).await.is_err() {
+                drop(permit);
                 scheduler.abort();
                 return Err(StoreError::Custom(
                     "snapshot consumer stopped before stream finished".into(),
                 ));
             }
+            drop(permit);
             next_idx += 1;
         }
     }
     let _ = scheduler.await;
     Ok(())
+}
+
+/// Streams an HTTP response body into a `Vec<u8>` with a strict `max_bytes` ceiling.
+///
+/// Rejects before allocating if `Content-Length > max_bytes`, and aborts streaming immediately
+/// if the server delivers more than `max_bytes` bytes (preventing OOM on misbehaving servers
+/// or CDNs ignoring `Range` headers).
+async fn read_bounded_body(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Vec<u8>, StoreError> {
+    if let Some(cl) = resp.content_length()
+        && cl > max_bytes as u64
+    {
+        return Err(StoreError::Custom(format!(
+            "{label}: Content-Length {cl} exceeds hard cap {max_bytes}"
+        )));
+    }
+    let initial_cap = resp
+        .content_length()
+        .map(|cl| (cl as usize).min(max_bytes))
+        .unwrap_or_else(|| max_bytes.min(64 * 1024));
+    let mut buf = Vec::with_capacity(initial_cap);
+    while let Some(part) = resp
+        .chunk()
+        .await
+        .map_err(|e| StoreError::Custom(format!("{label}: body read error: {e}")))?
+    {
+        if buf.len().saturating_add(part.len()) > max_bytes {
+            return Err(StoreError::Custom(format!(
+                "{label}: response body exceeded hard cap {max_bytes} bytes"
+            )));
+        }
+        buf.extend_from_slice(&part);
+    }
+    Ok(buf)
 }
 
 async fn fetch_range_with_retry(
@@ -1156,34 +1207,67 @@ async fn fetch_range_with_retry(
     start: u64,
     end: u64,
     expected_len: usize,
+    total_size: u64,
 ) -> Result<Vec<u8>, StoreError> {
     let range_val = format!("bytes={start}-{end}");
+    let expected_cr_prefix = format!("bytes {start}-{end}/");
+    let single_chunk_object = start == 0 && (expected_len as u64) == total_size;
     let mut last_err = String::new();
     for attempt in 1..=MAX_CHUNK_RETRIES {
         match client.get(url).header(RANGE, &range_val).send().await {
             Ok(resp) => {
                 let status = resp.status();
-                if status == reqwest::StatusCode::PARTIAL_CONTENT
-                    || (status == reqwest::StatusCode::OK && start == 0)
-                {
-                    match resp.bytes().await {
-                        Ok(bytes) if bytes.len() == expected_len => return Ok(bytes.to_vec()),
-                        Ok(bytes) => {
-                            last_err = format!(
-                                "range {range_val} returned {} bytes (expected {expected_len})",
-                                bytes.len()
-                            );
+                let status_ok = if status == reqwest::StatusCode::PARTIAL_CONTENT {
+                    // Fail-closed if a proxy sends a mismatched Content-Range slice.
+                    if let Some(cr) = resp.headers().get(CONTENT_RANGE) {
+                        match cr.to_str() {
+                            Ok(s) if s.starts_with(&expected_cr_prefix) => true,
+                            Ok(s) => {
+                                last_err =
+                                    format!("Content-Range mismatch for {range_val}: got {s:?}");
+                                false
+                            }
+                            Err(_) => {
+                                last_err = format!("non-ASCII Content-Range for {range_val}");
+                                false
+                            }
                         }
-                        Err(e) => last_err = format!("body read error on {range_val}: {e}"),
+                    } else {
+                        true
                     }
+                } else if status == reqwest::StatusCode::OK && single_chunk_object {
+                    true
                 } else {
                     last_err = format!("HTTP {status} for {range_val}");
+                    false
+                };
+                if status_ok {
+                    // Pre-check Content-Length before streaming any bytes.
+                    if let Some(cl) = resp.content_length()
+                        && cl != expected_len as u64
+                    {
+                        last_err = format!(
+                            "range {range_val} Content-Length {cl} != expected {expected_len}"
+                        );
+                    } else {
+                        match read_bounded_body(resp, expected_len, &range_val).await {
+                            Ok(bytes) if bytes.len() == expected_len => return Ok(bytes),
+                            Ok(bytes) => {
+                                last_err = format!(
+                                    "range {range_val} returned {} bytes (expected {expected_len})",
+                                    bytes.len()
+                                );
+                            }
+                            Err(e) => last_err = format!("{e}"),
+                        }
+                    }
                 }
             }
             Err(e) => last_err = format!("request error on {range_val}: {e}"),
         }
         warn!(attempt, url, range = %range_val, err = %last_err, "retrying HTTP Range chunk");
-        tokio::time::sleep(Duration::from_millis(250 * attempt as u64)).await;
+        let backoff_ms = (250u64.saturating_mul(1u64 << (attempt - 1).min(4))).min(3_000);
+        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
     }
     Err(StoreError::Custom(format!(
         "exhausted retries fetching {url} ({range_val}): {last_err}"
@@ -2066,5 +2150,86 @@ mod tests {
             23_920_000
         );
         assert!(resolve_from_fork("nonexistent", &cfg, &forks).is_err());
+    }
+
+    #[tokio::test]
+    async fn fetch_range_rejects_multi_chunk_http_200_on_chunk_zero_without_buffering() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_srv = Arc::clone(&attempts);
+        let expected_payload = vec![0xABu8; 64];
+        let payload_srv = expected_payload.clone();
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.expect("accept");
+                let mut req_buf = [0u8; 1024];
+                let _ = sock.read(&mut req_buf).await;
+                let n = attempts_srv.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    // Simulate CDN cache-miss returning full-object HTTP 200 OK (100 GiB) for chunk 0.
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Length: 107374182400\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                } else {
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-63/1024\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload_srv.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(&payload_srv).await;
+                    let _ = sock.shutdown().await;
+                }
+            }
+        });
+
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}/state.zst");
+        let got = fetch_range_with_retry(&client, &url, 0, 63, 64, 1024)
+            .await
+            .expect("retry after multi-chunk 200 OK must succeed on 206");
+        assert_eq!(got, expected_payload);
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        srv.await.expect("server join");
+    }
+
+    #[tokio::test]
+    async fn read_bounded_body_aborts_oversized_chunked_response() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let mut req_buf = [0u8; 1024];
+            let _ = sock.read(&mut req_buf).await;
+            // Chunked 206 delivering 128 bytes when cap is 64 bytes (no Content-Length).
+            let mut resp = b"HTTP/1.1 206 Partial Content\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n80\r\n".to_vec();
+            resp.extend_from_slice(&[0x55u8; 128]);
+            resp.extend_from_slice(b"\r\n0\r\n\r\n");
+            let _ = sock.write_all(&resp).await;
+            let _ = sock.shutdown().await;
+        });
+
+        let client = reqwest::Client::new();
+        let resp = client
+            .get(format!("http://{addr}/chunk"))
+            .send()
+            .await
+            .expect("send");
+        let err = read_bounded_body(resp, 64, "test-chunk")
+            .await
+            .expect_err("oversized chunked body must fail closed");
+        assert!(
+            err.to_string().contains("exceeded hard cap 64"),
+            "unexpected error: {err}"
+        );
+        srv.await.expect("server join");
     }
 }
