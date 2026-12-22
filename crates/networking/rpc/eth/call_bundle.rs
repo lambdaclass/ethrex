@@ -464,7 +464,7 @@ impl CallBundleRequest {
         };
 
         let chain_config = context.storage.get_chain_config();
-        let env = CallBundleBlockEnv {
+        let mut env = CallBundleBlockEnv {
             number: fields.number,
             coinbase: fields.coinbase,
             timestamp: fields.timestamp,
@@ -473,11 +473,17 @@ impl CallBundleRequest {
                 .unwrap_or_else(|| default_gas_limit(&parent, gas_cap)),
             difficulty: fields.difficulty,
             base_fee: fields.base_fee,
+            excess_blob_gas: None,
         };
+        // `blobBaseFee`, as the excess blob gas that yields it, goes in before the header is
+        // derived: the state block may have no next excess blob gas to default to.
+        env.excess_blob_gas = self.block_overrides.as_ref().and_then(|overrides| {
+            overrides.resolved_excess_blob_gas(&chain_config, env.timestamp_after(&parent))
+        });
         let mut header = call_bundle_next_header(&parent, &env, &chain_config)
             .map_err(call_bundle_error_to_rpc)?;
         if let Some(overrides) = &self.block_overrides {
-            apply_header_overrides(overrides, &mut header, &chain_config);
+            apply_header_overrides(overrides, &mut header);
         }
         // The execution slot comes before the replayed block is read and the raw bundle
         // transactions are cloned, so requests waiting for one hold neither in memory.
@@ -634,21 +640,12 @@ fn merge_block_field<T: PartialEq>(
     }
 }
 
-/// The overrides with no top-level counterpart: `prevRandao`, `blobBaseFee` (as the
-/// `excess_blob_gas` that yields it) and `beaconRoot`, which reaches the EIP-4788 contract
-/// through the bundle block's system call.
-fn apply_header_overrides(
-    overrides: &BlockOverrideSet,
-    header: &mut BlockHeader,
-    chain_config: &ChainConfig,
-) {
+/// The overrides with no top-level counterpart that replace a field of the derived header:
+/// `prevRandao` and `beaconRoot`, which reaches the EIP-4788 contract through the bundle
+/// block's system call.
+fn apply_header_overrides(overrides: &BlockOverrideSet, header: &mut BlockHeader) {
     if let Some(random) = overrides.random {
         header.prev_randao = random;
-    }
-    if let Some(excess_blob_gas) =
-        overrides.resolved_excess_blob_gas(chain_config, header.timestamp)
-    {
-        header.excess_blob_gas = Some(excess_blob_gas);
     }
     if let Some(beacon_root) = overrides.beacon_root {
         header.parent_beacon_block_root = Some(beacon_root);
@@ -2343,6 +2340,70 @@ mod tests {
         ))
         .await
         .unwrap();
+    }
+
+    /// A state block whose excess blob gas and blob gas used pass 64 bits has no next excess
+    /// blob gas: a bundle on it SHALL fail, unless `blockOverrides` sets the blob base fee,
+    /// which `BLOBBASEFEE` SHALL then read.
+    #[tokio::test]
+    async fn a_blob_base_fee_override_needs_no_next_excess_blob_gas() {
+        // Returns BLOBBASEFEE.
+        const BLOB_FEE_CODE: &str = "0x4a60005260206000f3";
+        let store = store().await;
+        let genesis = store.get_block_header(0).unwrap().unwrap();
+        let block = Block::new(
+            BlockHeader {
+                parent_hash: genesis.hash(),
+                number: 1,
+                timestamp: genesis.timestamp + 12,
+                excess_blob_gas: Some(u64::MAX),
+                blob_gas_used: Some(1),
+                hash: Default::default(),
+                ..genesis
+            },
+            BlockBody::default(),
+        );
+        let hash = block.hash();
+        store.add_block(block).await.unwrap();
+        store
+            .forkchoice_update(vec![], 1, hash, None, None)
+            .await
+            .unwrap();
+
+        let tx = Tx {
+            gas: 100_000,
+            ..Default::default()
+        }
+        .signed(&rich());
+        let bundle = |block_overrides: Value| {
+            json!({
+                "txs": [raw(&tx)], "blockNumber": "0x2", "stateBlockNumber": "0x1",
+                "stateOverrides": {format!("{FRESH:#x}"): {"code": BLOB_FEE_CODE}},
+                "blockOverrides": block_overrides,
+            })
+        };
+        // Other overrides do not stand in for the excess blob gas.
+        for block_overrides in [json!({}), json!({"baseFee": "0x7"})] {
+            let (_, message) = error(
+                call_bundle_on(store.clone(), bundle(block_overrides))
+                    .await
+                    .unwrap_err(),
+            );
+            assert!(
+                message.contains("no excess blob gas follows the one of block 1"),
+                "{message}"
+            );
+        }
+        for blob_base_fee in [1u64, 7] {
+            let response = call_bundle_on(
+                store.clone(),
+                bundle(json!({"blobBaseFee": format!("{blob_base_fee:#x}")})),
+            )
+            .await
+            .unwrap();
+            let value = response["results"][0]["value"].as_str().unwrap();
+            assert_eq!(word(value, 0), U256::from(blob_base_fee));
+        }
     }
 
     /// A base fee past 64 bits SHALL be rejected with -32602 rather than cut down.
