@@ -284,8 +284,10 @@ pub struct ChainConfig {
     pub lstar_time: Option<u64>,
 
     /// Amount of total difficulty reached by the network that triggers the consensus upgrade.
-    #[serde(default, with = "crate::serde_utils::u128::hex_str_opt")]
-    pub terminal_total_difficulty: Option<u128>,
+    /// A 256-bit quantity, like the total difficulty it is compared with.
+    #[serde(default, with = "crate::serde_utils::u256::hex_str_or_number_opt")]
+    #[rkyv(with = rkyv_utils::OptionU256Wrapper)]
+    pub terminal_total_difficulty: Option<U256>,
     /// Network has already passed the terminal total difficult
     #[serde(default)]
     pub terminal_total_difficulty_passed: bool,
@@ -839,11 +841,10 @@ mod tests {
             r#"{{"chainId":1,"terminalTotalDifficulty":58750000000000000000000,{dca}}}"#
         ))
         .expect("number-encoded TTD should parse");
-        // f64 cast is lossy above u64::MAX; assert the known, stable
-        // approximation so a regression to Some(0) can't silently pass.
+        // Every digit counts: through an f64 this would be 58749999999999996329984.
         assert_eq!(
             from_number.terminal_total_difficulty,
-            Some(58749999999999996329984u128)
+            Some(U256::from(58750000000000000000000u128))
         );
 
         let from_hex: ChainConfig = serde_json::from_str(&format!(
@@ -852,24 +853,241 @@ mod tests {
         .expect("hex-string TTD should parse");
         assert_eq!(
             from_hex.terminal_total_difficulty,
-            Some(58750000000000000000000u128)
+            Some(U256::from(58750000000000000000000u128))
         );
 
         let small: ChainConfig = serde_json::from_str(&format!(
             r#"{{"chainId":1,"terminalTotalDifficulty":17000000000000000,{dca}}}"#
         ))
         .expect("small number TTD should parse");
-        assert_eq!(small.terminal_total_difficulty, Some(17000000000000000u128));
-
-        // A negative bare number must error, not silently saturate to Some(0).
-        let negative = serde_json::from_str::<ChainConfig>(&format!(
-            r#"{{"chainId":1,"terminalTotalDifficulty":-1,{dca}}}"#
-        ));
-        let err = negative.expect_err("negative TTD must be rejected");
-        assert!(
-            err.to_string().contains("finite, non-negative"),
-            "error should name the sign/finiteness cause, got: {err}"
+        assert_eq!(
+            small.terminal_total_difficulty,
+            Some(U256::from(17000000000000000u128))
         );
+    }
+
+    #[test]
+    fn terminal_total_difficulty_is_absent_only_when_null_or_omitted() {
+        let dca = r#""depositContractAddress":"0x00000000219ab540356cbb839cbe05303d7705fa""#;
+        let omitted: ChainConfig =
+            serde_json::from_str(&format!(r#"{{"chainId":1,{dca}}}"#)).unwrap();
+        assert_eq!(omitted.terminal_total_difficulty, None);
+
+        let read = |ttd: &str| {
+            serde_json::from_str::<ChainConfig>(&format!(
+                r#"{{"chainId":1,"terminalTotalDifficulty":{ttd},{dca}}}"#
+            ))
+            .map(|config| config.terminal_total_difficulty)
+        };
+        assert_eq!(read("null").unwrap(), None);
+
+        let above_max =
+            "115792089237316195423570985008687907853269984665640564039457584007913129639936";
+        let above_max_hex = format!(r#""0x1{}""#, "0".repeat(64));
+        for malformed in [
+            // Numbers that are not whole decimal digits.
+            "-1",
+            "-0",
+            "1.5",
+            "17.0",
+            "58750000000000000000000.5",
+            "5.875e22",
+            "1e78",
+            // 2^256.
+            above_max,
+            &above_max_hex,
+            // Strings that are not one optional 0x and hex digits.
+            r#""""#,
+            r#""0x""#,
+            r#""0x0x1""#,
+            r#""0X1""#,
+            r#""0xg""#,
+            r#""-0x1""#,
+            r#""+1""#,
+            r#""0x1_0""#,
+            r#"" 0x1""#,
+            r#""0x1 ""#,
+            r#""1.5""#,
+            // Other JSON types.
+            "true",
+            "false",
+            "[]",
+            "[1]",
+            "{}",
+            r#"{"value":1}"#,
+        ] {
+            let error = read(malformed)
+                .expect_err(&format!("{malformed} is not a terminal total difficulty"));
+            assert!(
+                error.to_string().contains("a u256 value must be"),
+                "{malformed}: {error}"
+            );
+        }
+    }
+
+    /// A `ChainConfig` with a different value in each field, so that a field read at the
+    /// wrong offset shows.
+    fn config_with_distinct_fields() -> ChainConfig {
+        ChainConfig {
+            chain_id: 0x0101,
+            homestead_block: Some(0x0201),
+            dao_fork_block: Some(0x0202),
+            dao_fork_support: true,
+            eip150_block: Some(0x0203),
+            eip155_block: Some(0x0204),
+            eip158_block: Some(0x0205),
+            byzantium_block: Some(0x0206),
+            constantinople_block: Some(0x0207),
+            petersburg_block: Some(0x0208),
+            istanbul_block: Some(0x0209),
+            muir_glacier_block: Some(0x020a),
+            berlin_block: Some(0x020b),
+            london_block: Some(0x020c),
+            arrow_glacier_block: Some(0x020d),
+            gray_glacier_block: Some(0x020e),
+            merge_netsplit_block: Some(0x020f),
+            shanghai_time: Some(0x0301),
+            cancun_time: Some(0x0302),
+            prague_time: Some(0x0303),
+            verkle_time: None,
+            osaka_time: Some(0x0304),
+            bpo1_time: Some(0x0305),
+            bpo2_time: Some(0x0306),
+            amsterdam_time: Some(0x0307),
+            terminal_total_difficulty: Some(U256::from(58_750_000_000_000_000_000_000u128)),
+            terminal_total_difficulty_passed: true,
+            blob_schedule: BlobSchedule {
+                bpo3: Some(ForkBlobSchedule {
+                    target: 0x0401,
+                    max: 0x0402,
+                    base_fee_update_fraction: 0x0403,
+                }),
+                ..Default::default()
+            },
+            deposit_contract_address: H160::repeat_byte(0xdc),
+            enable_verkle_at_genesis: true,
+            ..Default::default()
+        }
+    }
+
+    /// The rkyv archive of [`config_with_distinct_fields`] written when
+    /// `terminal_total_difficulty` was an `Option<u128>`. The L2 rollup store keeps such
+    /// archives, inside prover inputs, and reads them back after an upgrade.
+    const ARCHIVE_WITH_U128_TERMINAL_TOTAL_DIFFICULTY: &[u8] = &hex_literal::hex!(
+        "01010000000000000101020000000000000102020000000000000101030200000000000001040200"
+        "00000000000105020000000000000106020000000000000107020000000000000108020000000000"
+        "00010902000000000000010a02000000000000010b02000000000000010c02000000000000010d02"
+        "000000000000010e02000000000000010f0200000000000001010300000000000001020300000000"
+        "00000103030000000000000000000000000000000104030000000000000105030000000000000106"
+        "03000000000000000000000000000000000000000000000000000000000000000000010703000000"
+        "00000000000000000000000000000000000000000001000038d728a108d8700c00000000000001ed"
+        "f0320000000000060000000300000064694c0000000000090000000600000064694c000000000009"
+        "00000006000000515a7f00000000000f0000000a0000003f4bb20000000000150000000e00000001"
+        "03040000000000000204000001040000000000000000000000000000000000000000000000000000"
+        "000000000000000000000000000000000000000000000000000000dcdcdcdcdcdcdcdcdcdcdcdcdc"
+        "dcdcdcdcdcdcdc01"
+    );
+
+    #[test]
+    fn chain_config_archived_with_a_u128_terminal_total_difficulty_still_reads() {
+        let archive = ARCHIVE_WITH_U128_TERMINAL_TOTAL_DIFFICULTY;
+        let config = config_with_distinct_fields();
+        assert_eq!(
+            rkyv::from_bytes::<ChainConfig, rkyv::rancor::Error>(archive).unwrap(),
+            config
+        );
+        // The bytes are the same in the other direction, so a node still on the previous
+        // version reads what this one writes.
+        assert_eq!(
+            rkyv::to_bytes::<rkyv::rancor::Error>(&config)
+                .unwrap()
+                .as_slice(),
+            archive
+        );
+    }
+
+    #[test]
+    fn chain_config_archive_keeps_a_terminal_total_difficulty_above_u128_max() {
+        for ttd in [U256::from(u128::MAX) + 1, U256::MAX] {
+            let config = ChainConfig {
+                terminal_total_difficulty: Some(ttd),
+                ..config_with_distinct_fields()
+            };
+            let archive = rkyv::to_bytes::<rkyv::rancor::Error>(&config).unwrap();
+            assert_eq!(
+                rkyv::from_bytes::<ChainConfig, rkyv::rancor::Error>(&archive).unwrap(),
+                config
+            );
+        }
+    }
+
+    #[test]
+    fn terminal_total_difficulty_holds_256_bit_values_and_keeps_its_hex_form() {
+        let dca = r#""depositContractAddress":"0x00000000219ab540356cbb839cbe05303d7705fa""#;
+        let read = |ttd: &str| {
+            serde_json::from_str::<ChainConfig>(&format!(
+                r#"{{"chainId":1,"terminalTotalDifficulty":{ttd},{dca}}}"#
+            ))
+            .map(|config| config.terminal_total_difficulty)
+        };
+        let two_to_the = |bits: usize| U256::one() << bits;
+
+        // Hex strings are read exactly, above u128::MAX too, with or without `0x`.
+        let undecided = U256::MAX - U256::from(1023);
+        assert_eq!(
+            read(&format!(r#""{undecided:#x}""#)).unwrap(),
+            Some(undecided)
+        );
+        assert_eq!(
+            read(&format!(r#""{:#x}""#, two_to_the(128))).unwrap(),
+            Some(two_to_the(128))
+        );
+        assert_eq!(read(r#""1f""#).unwrap(), Some(U256::from(0x1f)));
+        // So are bare numbers, whether the reader is given the file's text or a parsed
+        // `Value`, which can only hold a number exactly up to u64::MAX.
+        for value in [
+            U256::from(u64::MAX) + 1,
+            two_to_the(128) + 1,
+            two_to_the(200) + 1,
+            undecided,
+            U256::MAX,
+        ] {
+            assert_eq!(read(&value.to_string()).unwrap(), Some(value));
+        }
+        let parsed = serde_json::json!({
+            "chainId": 1,
+            "terminalTotalDifficulty": u64::MAX,
+            "depositContractAddress": Address::zero(),
+        });
+        assert_eq!(
+            serde_json::from_value::<ChainConfig>(parsed)
+                .unwrap()
+                .terminal_total_difficulty,
+            Some(U256::from(u64::MAX))
+        );
+
+        // Written as a 0x-hex string, the form it had as a u128, so a stored
+        // configuration reads back the same.
+        let mut config = ChainConfig {
+            terminal_total_difficulty: Some(U256::zero()),
+            ..Default::default()
+        };
+        let written = |config: &ChainConfig| {
+            serde_json::to_value(config).unwrap()["terminalTotalDifficulty"].clone()
+        };
+        assert_eq!(written(&config), serde_json::json!("0x0"));
+        config.terminal_total_difficulty = Some(U256::from(58750000000000000000000u128));
+        assert_eq!(written(&config), serde_json::json!("0xc70d808a128d7380000"));
+        config.terminal_total_difficulty = Some(undecided);
+        assert_eq!(
+            written(&config),
+            serde_json::json!("0xfffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffc00")
+        );
+        let round_trip: ChainConfig =
+            serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
+        assert_eq!(round_trip, config);
+        config.terminal_total_difficulty = None;
+        assert_eq!(written(&config), serde_json::Value::Null);
     }
 
     #[test]
@@ -974,7 +1192,7 @@ mod tests {
         assert!(is_unsupported_pow_genesis(&g));
 
         // Mainnet-style: non-zero difficulty but TTD configured -> supported.
-        g.config.terminal_total_difficulty = Some(58750000000000000000000);
+        g.config.terminal_total_difficulty = Some(U256::from(58750000000000000000000u128));
         assert!(!is_unsupported_pow_genesis(&g));
 
         // Merge-netsplit block configured (no TTD) -> supported.
@@ -984,7 +1202,7 @@ mod tests {
 
         // TTD = Some(0) sentinel (PoS from genesis), non-zero difficulty -> supported.
         g.config.merge_netsplit_block = None;
-        g.config.terminal_total_difficulty = Some(0);
+        g.config.terminal_total_difficulty = Some(U256::zero());
         assert!(!is_unsupported_pow_genesis(&g));
 
         // terminal_total_difficulty_passed with no TTD value (post-merge snapshot
@@ -1020,7 +1238,7 @@ mod tests {
             shanghai_time: Some(0),
             cancun_time: Some(0),
             prague_time: Some(1718232101),
-            terminal_total_difficulty: Some(0),
+            terminal_total_difficulty: Some(U256::zero()),
             terminal_total_difficulty_passed: true,
             deposit_contract_address: H160::from_str("0x4242424242424242424242424242424242424242")
                 .unwrap(),

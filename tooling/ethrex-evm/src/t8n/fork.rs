@@ -2,6 +2,7 @@
 //! and synthesize a [`ChainConfig`] with every fork up to and including it
 //! activated at genesis.
 
+use ethrex_common::U256;
 use ethrex_common::constants::MAINNET_DEPOSIT_CONTRACT_ADDRESS;
 use ethrex_common::types::{BlobSchedule, ChainConfig, Fork};
 
@@ -69,7 +70,7 @@ pub fn chain_config_for(fork: Fork, chain_id: u64) -> ChainConfig {
         arrow_glacier_block: Some(0),
         gray_glacier_block: Some(0),
         merge_netsplit_block: Some(0),
-        terminal_total_difficulty: Some(0),
+        terminal_total_difficulty: Some(U256::zero()),
         terminal_total_difficulty_passed: true,
         blob_schedule: BlobSchedule::default(),
         // EIP-6110 deposit request extraction filters receipt logs by this

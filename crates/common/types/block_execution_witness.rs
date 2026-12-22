@@ -1444,7 +1444,7 @@ pub fn amsterdam_chain_config(chain_id: u64) -> ChainConfig {
         istanbul_block: Some(0),
         berlin_block: Some(0),
         london_block: Some(0),
-        terminal_total_difficulty: Some(0),
+        terminal_total_difficulty: Some(U256::zero()),
         terminal_total_difficulty_passed: true,
         shanghai_time: Some(0),
         cancun_time: Some(0),

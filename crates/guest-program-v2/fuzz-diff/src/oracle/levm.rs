@@ -174,7 +174,7 @@ fn chain_config(fork: CaseFork) -> ChainConfig {
         bpo1_time: Some(0),
         bpo2_time: Some(0),
         amsterdam_time: (fork == CaseFork::Amsterdam).then_some(0),
-        terminal_total_difficulty: Some(0),
+        terminal_total_difficulty: Some(NU256::zero()),
         terminal_total_difficulty_passed: true,
         blob_schedule: BlobSchedule {
             bpo1: BLOBS,

@@ -1,6 +1,7 @@
 //! The rollup store persists `ProverInputData` as rkyv bytes in the
 //! `batch_prover_input` table and reads them back after a restart, so an rkyv
-//! bump in `Cargo.lock` must keep old rows readable.
+//! bump in `Cargo.lock`, or a change to a type the archive holds, must keep old
+//! rows readable.
 //!
 //! `fixtures/rollup_store/prover_inputs_rkyv_0_8_15.sqlite` is a rollup store
 //! written by rkyv 0.8.15 (the version before the cargo-deny bump to 0.8.18)
@@ -343,6 +344,17 @@ fn assert_hoodi(input: &ProverInputData) {
     let witness = &input.execution_witness;
     assert_eq!(witness.first_block_number, HOODI_BLOCK_NUMBER);
     assert_eq!(witness.chain_config.chain_id, HOODI_CHAIN_ID);
+    // Written as an `Option<u128>`, so a change to the field's archived size would misread
+    // it and the fields after it.
+    assert_eq!(
+        witness.chain_config.terminal_total_difficulty,
+        Some(U256::zero())
+    );
+    assert!(witness.chain_config.terminal_total_difficulty_passed);
+    assert_eq!(
+        witness.chain_config.deposit_contract_address,
+        Address::from_str("0x00000000219ab540356cbb839cbe05303d7705fa").unwrap()
+    );
     let headers = decode_witness_headers(&witness.block_headers_bytes).unwrap();
     let parent = headers
         .iter()
