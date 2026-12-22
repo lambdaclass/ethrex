@@ -173,6 +173,10 @@ ARG IO_URING_FLAGS="--features rocksdb-io-uring"
 # back to POSIX I/O when a container's seccomp profile blocks `io_uring_setup`.
 # Pass `--build-arg ETHREXDB_FLAGS=""` to opt out at build time.
 ARG ETHREXDB_FLAGS="--features ethrexdb"
+# Compile archive support into Linux Docker builds. It stays inactive unless the node runs with
+# `--archive` or an `ethrex archive` command is used. The flags of every `*_FLAGS` argument add
+# up, so L2 builds, which set `BUILD_FLAGS`, leave it out with `--build-arg ARCHIVE_FLAGS=""`.
+ARG ARCHIVE_FLAGS="--features archive"
 
 # vergen-git2 reads .git unless these env vars are set. Pass via build args
 # so we don't ship the 1 GB .git directory into the build context.
@@ -193,7 +197,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
 set -eu
 case "$PGO" in
     0)
-        cargo chef cook --profile "$PROFILE" --recipe-path recipe.json ${IO_URING_FLAGS:-} ${ETHREXDB_FLAGS:-} ${BUILD_FLAGS:-}
+        cargo chef cook --profile "$PROFILE" --recipe-path recipe.json ${IO_URING_FLAGS:-} ${ETHREXDB_FLAGS:-} ${ARCHIVE_FLAGS:-} ${BUILD_FLAGS:-}
         ;;
     1)
         ;;
@@ -244,7 +248,7 @@ mkdir -p /ethrex/bin
 
 case "$PGO" in
     0)
-        cargo build --profile "$PROFILE" ${IO_URING_FLAGS:-} ${ETHREXDB_FLAGS:-} ${BUILD_FLAGS:-}
+        cargo build --profile "$PROFILE" ${IO_URING_FLAGS:-} ${ETHREXDB_FLAGS:-} ${ARCHIVE_FLAGS:-} ${BUILD_FLAGS:-}
         cp "/ethrex/target/${PROFILE_DIR}/ethrex" /ethrex/bin/ethrex
         ;;
     1)
@@ -290,7 +294,7 @@ case "$PGO" in
                 --target "$HOST_TRIPLE" \
                 --profile "$PROFILE" \
                 --config "target.${HOST_TRIPLE}.rustflags=[\"-Cprofile-generate=/tmp/pgo-raw\"]" \
-                ${IO_URING_FLAGS:-} ${ETHREXDB_FLAGS:-} ${BUILD_FLAGS:-}
+                ${IO_URING_FLAGS:-} ${ETHREXDB_FLAGS:-} ${ARCHIVE_FLAGS:-} ${BUILD_FLAGS:-}
 
         # Belt-and-suspenders: clear /tmp/pgo-raw before training so only the
         # steady-state training run's profiles can be merged.
@@ -360,7 +364,7 @@ case "$PGO" in
                     --target "$HOST_TRIPLE" \
                     --profile "$PROFILE" \
                     --config "target.${HOST_TRIPLE}.rustflags=[\"-Cprofile-use=/tmp/pgo.profdata\", \"-Clink-arg=-Wl,--emit-relocs\"]" \
-                    ${IO_URING_FLAGS:-} ${ETHREXDB_FLAGS:-} ${BUILD_FLAGS:-}
+                    ${IO_URING_FLAGS:-} ${ETHREXDB_FLAGS:-} ${ARCHIVE_FLAGS:-} ${BUILD_FLAGS:-}
 
             PASS2_BIN="/tmp/pgo-target/${HOST_TRIPLE}/${PROFILE_DIR}/ethrex"
             if ! LC_ALL=C readelf -S "$PASS2_BIN" | grep -q '\.rela\.text'; then
@@ -499,7 +503,7 @@ case "$PGO" in
                     --target "$HOST_TRIPLE" \
                     --profile "$PROFILE" \
                     --config "target.${HOST_TRIPLE}.rustflags=[\"-Cprofile-use=/tmp/pgo.profdata\"]" \
-                    ${IO_URING_FLAGS:-} ${ETHREXDB_FLAGS:-} ${BUILD_FLAGS:-}
+                    ${IO_URING_FLAGS:-} ${ETHREXDB_FLAGS:-} ${ARCHIVE_FLAGS:-} ${BUILD_FLAGS:-}
 
             cp "/tmp/pgo-target/${HOST_TRIPLE}/${PROFILE_DIR}/ethrex" /ethrex/bin/ethrex
         fi

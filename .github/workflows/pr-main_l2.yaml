@@ -286,7 +286,9 @@ jobs:
           dockerhub_password: ${{ secrets.DOCKERHUB_TOKEN }}
           tags: ethrex:main-l2
           artifact_path: ethrex_image_l2.tar
-          build_args: BUILD_FLAGS=--features l2,l2-sql
+          build_args: |
+            BUILD_FLAGS=--features l2,l2-sql
+            ARCHIVE_FLAGS=
           variant: l2
           cache_write: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork != true }}
 

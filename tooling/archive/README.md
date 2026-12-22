@@ -108,7 +108,8 @@ Non-genesis sparse eras must start at a multiple of `--archive.trie-stride`.
 
 ## What changes when you turn it on
 
-Build with `--features archive`; add `ethrexdb` when using that main backend.
+The standard L1 release binaries and Docker images include archive support. From source, build
+with `--features archive`; add `ethrexdb` when using that main backend.
 Start with a fresh datadir: an existing non-archive database cannot be converted in place.
 
 | Option | Default | Effect |

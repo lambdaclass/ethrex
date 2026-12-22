@@ -4,11 +4,22 @@
 
 An `ethrex` archive node retains historical Ethereum state for reads, calls, and traces. Choose an archive mode according to whether your applications also need historical Merkle proofs and execution witnesses.
 
-Archive support requires the `archive` Cargo feature. The recommended EthrexDB Format v6 backend also requires `ethrexdb`:
+The standard L1 binaries and Docker images include archive support. It stays inactive until you start the node with `--archive` or run an `ethrex archive` command, so there is no separate archive build to install:
+
+| Distribution | Archive support | EthrexDB Format v6 backend (recommended) |
+|---|---|---|
+| L1 Docker image (Linux x86_64 and aarch64) | Yes | Yes |
+| L1 release binary, Linux x86_64 and aarch64 | Yes | Yes |
+| L1 release binary, macOS aarch64 | Yes | No, archives use RocksDB |
+| L2 images and binaries | No | Not supported on L2 |
+
+Archive support is not a default Cargo feature. To build from source, enable `archive`, and `ethrexdb` for the EthrexDB backend:
 
 ```sh
 cargo build --release --bin ethrex --features archive,ethrexdb
 ```
+
+Local Docker builds include both. Pass `--build-arg ARCHIVE_FLAGS=""` to leave archive support out.
 
 For live syncing, connect a consensus client for the same network over the Engine API. Configure both clients with the same JWT secret:
 
@@ -485,6 +496,6 @@ sudo sysctl -w vm.swappiness=1
 
 These device and sysctl changes are runtime settings; persist them through your system configuration if appropriate.
 
-Do not enable the `rocksdb-io-uring` Cargo feature for this deployment. Keep archive compression enabled: the implementation uses LZ4 for upper levels and bulk history SSTs, with Zstd for bottommost compaction.
+Archives work with or without the `rocksdb-io-uring` Cargo feature, which the Docker images enable. Keep archive compression enabled: the implementation uses LZ4 for upper levels and bulk history SSTs, with Zstd for bottommost compaction.
 
 Monitor free disk space and growth throughout ingestion and operation. Reserve capacity for ongoing writes and compaction as well as future archive growth.

@@ -66,13 +66,17 @@ jobs:
           - platform: macos-latest
             os: macos
             arch: aarch64
-          # Same storage features as the L1 Docker image: new snap-sync datadirs use EthrexDB.
+          # The L1 binaries carry archive support, inactive without `--archive`. On Linux they have
+          # the same storage features as the L1 Docker image: new snap-sync datadirs use EthrexDB.
           - platform: ubuntu-22.04
             stack: l1
-            features: ethrexdb,rocksdb-io-uring
+            features: archive,ethrexdb,rocksdb-io-uring
           - platform: ubuntu-22.04-arm
             stack: l1
-            features: ethrexdb,rocksdb-io-uring
+            features: archive,ethrexdb,rocksdb-io-uring
+          - platform: macos-latest
+            stack: l1
+            features: archive
           - platform: macos-latest
             os: macos
             stack: l2
@@ -190,6 +194,12 @@ jobs:
           if ! grep -qF 'storage.backend (effective): ethrexdb' <<< "$report"; then
             printf '%s\n' "$report"
             echo "::error::a new snap-sync datadir would not use EthrexDB"
+            exit 1
+          fi
+          # The whole help first: `grep -q` closes the pipe at the first match.
+          help="$("$bin" --help)"
+          if ! grep -qE '^ +--archive$' <<< "$help"; then
+            echo "::error::$bin has no archive support"
             exit 1
           fi
 
@@ -571,7 +581,9 @@ jobs:
           # See the L1 image above: a manual dispatch must not write GHCR cache.
           cache_write: ${{ github.event_name != 'workflow_dispatch' }}
           tags: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ env.TAG_VERSION }}-l2-${{ matrix.arch }}
-          build_args: BUILD_FLAGS=--features l2,l2-sql
+          build_args: |
+            BUILD_FLAGS=--features l2,l2-sql
+            ARCHIVE_FLAGS=
           platforms: linux/${{ matrix.arch }}
           variant: l2
 

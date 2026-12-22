@@ -44,6 +44,11 @@ curl -L https://github.com/lambdaclass/ethrex/releases/latest/download/ethrex-l2
 curl -L https://github.com/lambdaclass/ethrex/releases/latest/download/ethrex-macos-aarch64 -o ethrex
 ```
 
+## What the L1 binaries include
+
+- **Archive support**, on every platform. It is inactive unless you start the node with `--archive` or run an `ethrex archive` command. See [Running an L1 Archive Node](../../l1/running/archive_node.md).
+- **The EthrexDB storage backend**, on Linux. A snap-sync node uses it by default, as in the L1 Docker image. If its data directory holds a RocksDB database from an earlier release, the node replaces that database and syncs again. Pass `--storage-backend rocksdb` to keep RocksDB.
+
 ## Set execution permissions
 
 Make the binary executable:
