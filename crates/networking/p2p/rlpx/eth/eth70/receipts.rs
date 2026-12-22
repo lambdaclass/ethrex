@@ -1,6 +1,8 @@
 use crate::rlpx::{
+    eth::receipts::MAX_RECEIPTS_BLOCK_LISTS,
     message::RLPxMessage,
-    utils::{snappy_compress, snappy_decompress},
+    snap::decode_bounded_list,
+    utils::{finish_exact, snappy_compress, snappy_decompress},
 };
 use bytes::BufMut;
 use ethrex_common::types::{BlockHash, Receipt};
@@ -55,7 +57,8 @@ impl RLPxMessage for GetReceipts70 {
         let (id, decoder): (u64, _) = decoder.decode_field("request-id")?;
         let (first_block_receipt_index, decoder): (u64, _) =
             decoder.decode_field("firstBlockReceiptIndex")?;
-        let (block_hashes, _): (Vec<BlockHash>, _) = decoder.decode_field("blockHashes")?;
+        let (block_hashes, decoder): (Vec<BlockHash>, _) = decoder.decode_field("blockHashes")?;
+        finish_exact(decoder)?;
 
         Ok(Self::new(id, first_block_receipt_index, block_hashes))
     }
@@ -77,6 +80,24 @@ impl Receipts70 {
             receipts,
         }
     }
+
+    /// Decodes the answer to a request that names `max_lists` blocks. A message with more block
+    /// lists is refused when they are counted, before any receipt in them is decoded.
+    pub fn decode_with_max_lists(
+        msg_data: &[u8],
+        max_lists: usize,
+    ) -> Result<Self, RLPDecodeError> {
+        let decompressed_data = snappy_decompress(msg_data)?;
+        let decoder = Decoder::new(&decompressed_data)?;
+        let (id, decoder): (u64, _) = decoder.decode_field("request-id")?;
+        let (last_block_incomplete, decoder): (bool, _) =
+            decoder.decode_field("lastBlockIncomplete")?;
+        let (receipts, decoder) =
+            decode_bounded_list::<Vec<Receipt>>(decoder, "receipts", max_lists)?;
+        finish_exact(decoder)?;
+
+        Ok(Self::new(id, last_block_incomplete, receipts))
+    }
 }
 
 impl RLPxMessage for Receipts70 {
@@ -96,14 +117,7 @@ impl RLPxMessage for Receipts70 {
     }
 
     fn decode(msg_data: &[u8]) -> Result<Self, RLPDecodeError> {
-        let decompressed_data = snappy_decompress(msg_data)?;
-        let decoder = Decoder::new(&decompressed_data)?;
-        let (id, decoder): (u64, _) = decoder.decode_field("request-id")?;
-        let (last_block_incomplete, decoder): (bool, _) =
-            decoder.decode_field("lastBlockIncomplete")?;
-        let (receipts, _): (Vec<Vec<Receipt>>, _) = decoder.decode_field("receipts")?;
-
-        Ok(Self::new(id, last_block_incomplete, receipts))
+        Self::decode_with_max_lists(msg_data, MAX_RECEIPTS_BLOCK_LISTS)
     }
 }
 
@@ -112,6 +126,7 @@ mod tests {
     use bytes::Bytes;
     use ethereum_types::{Address, H256};
     use ethrex_common::types::{Log, TxType};
+    use ethrex_rlp::encode::RLPEncode as _;
 
     use super::*;
 
@@ -357,6 +372,103 @@ mod tests {
         msg.encode(&mut buf).unwrap();
         let decoded = Receipts70::decode(&buf).unwrap();
         assert_eq!(decoded.receipts, vec![vec![receipt]]);
+    }
+
+    // ── Malformed messages ──
+
+    /// An empty receipt list takes one byte: a message is refused for holding one more of them
+    /// than a request is answered with, and for holding as many as fit in it.
+    #[test]
+    fn receipts70_with_too_many_block_lists_is_rejected() {
+        let decode = |count: usize| {
+            let mut receipts = Vec::new();
+            ethrex_rlp::encode::encode_length(count, &mut receipts);
+            receipts.resize(receipts.len() + count, 0xc0);
+            let mut message = Vec::new();
+            Encoder::new(&mut message)
+                .encode_field(&7u64)
+                .encode_field(&true)
+                .encode_raw(&receipts)
+                .finish();
+            Receipts70::decode(&snappy_compress(message).unwrap())
+        };
+        let accepted = decode(MAX_RECEIPTS_BLOCK_LISTS).unwrap();
+        assert_eq!(accepted.receipts, vec![vec![]; MAX_RECEIPTS_BLOCK_LISTS]);
+        for count in [MAX_RECEIPTS_BLOCK_LISTS + 1, 16_000_000] {
+            let error = decode(count).unwrap_err().to_string();
+            assert!(error.contains("exceeded maximum 256"), "{count}: {error}");
+        }
+    }
+
+    /// The rest of a split block is one list. A second one is refused before either is decoded:
+    /// lists that hold no receipts at all are refused for their number, not for what is in them.
+    #[test]
+    fn receipts70_with_a_list_past_the_blocks_requested_is_rejected_before_decoding() {
+        let message = |lists: &[&[u8]]| {
+            let mut receipts = Vec::new();
+            Encoder::new(&mut receipts)
+                .encode_raw(&lists.concat())
+                .finish();
+            let mut message = Vec::new();
+            Encoder::new(&mut message)
+                .encode_field(&7u64)
+                .encode_field(&true)
+                .encode_raw(&receipts)
+                .finish();
+            snappy_compress(message).unwrap()
+        };
+        let part = vec![make_receipt(21_000, 1), make_receipt(42_000, 2)];
+        let list = part.encode_to_vec();
+        let not_receipts = [0xc3, 0x01, 0x02, 0x03];
+
+        let rest = Receipts70::decode_with_max_lists(&message(&[&list]), 1).unwrap();
+        assert_eq!(rest.receipts, vec![part.clone()]);
+        assert!(rest.last_block_incomplete);
+        let error = Receipts70::decode_with_max_lists(&message(&[&not_receipts]), 1).unwrap_err();
+        assert!(!error.to_string().contains("exceeded maximum"), "{error}");
+
+        for lists in [
+            [&list[..], &list],
+            [&list, &not_receipts],
+            [&not_receipts, &not_receipts],
+        ] {
+            let error = Receipts70::decode_with_max_lists(&message(&lists), 1).unwrap_err();
+            assert!(error.to_string().contains("exceeded maximum 1 "), "{error}");
+        }
+        // Two blocks requested take two lists.
+        let whole = Receipts70::decode_with_max_lists(&message(&[&list, &list]), 2).unwrap();
+        assert_eq!(whole.receipts, vec![part; 2]);
+    }
+
+    /// Checks that `message` decodes, and that it does not with one more field in its list or
+    /// with a byte after it.
+    fn rejects_trailing_data<M: RLPxMessage>(message: M) {
+        let mut body = Vec::new();
+        message.encode(&mut body).unwrap();
+        assert!(M::decode(&body).is_ok());
+
+        let list = snappy_decompress(&body).unwrap();
+        let (_, fields, _) = ethrex_rlp::decode::decode_rlp_item(&list).unwrap();
+        for byte in [0x00, 0x80, 0xc0] {
+            let mut extra_field = Vec::new();
+            Encoder::new(&mut extra_field)
+                .encode_raw(fields)
+                .encode_raw(&[byte])
+                .finish();
+            assert!(M::decode(&snappy_compress(extra_field).unwrap()).is_err());
+            let byte_after = [list.as_slice(), &[byte]].concat();
+            assert!(M::decode(&snappy_compress(byte_after).unwrap()).is_err());
+        }
+    }
+
+    #[test]
+    fn eth70_receipt_messages_with_trailing_data_are_rejected() {
+        rejects_trailing_data(GetReceipts70::new(7, 1, vec![BlockHash::from([1; 32])]));
+        rejects_trailing_data(Receipts70::new(
+            7,
+            true,
+            vec![vec![make_receipt(21_000, 1)]],
+        ));
     }
 
     // ── Cross-type code consistency ──

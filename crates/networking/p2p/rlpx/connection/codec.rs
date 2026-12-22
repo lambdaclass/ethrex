@@ -50,12 +50,20 @@ struct BudgetRegistration {
     expected_kind: Option<crate::rlpx::message::ExpectedResponseKind>,
 }
 
+/// A request whose response has not arrived yet.
+#[derive(Debug)]
+struct AwaitedRequest {
+    budget: Option<BudgetRegistration>,
+    /// See [`rlpx::Message::max_receipts_lists`].
+    max_receipts_lists: usize,
+}
+
 #[derive(Debug)]
 enum AwaitedStatus {
     /// Request is still live and awaited by a caller holding an optional shared response-budget
     /// registration (including expected response variant) transferred into the decoder +
     /// `IncomingMessage` (P1-2).
-    Active(Option<BudgetRegistration>),
+    Active(AwaitedRequest),
     /// Request timed out or was cancelled (e.g. hedge winner); drop response unread without
     /// decompressing, decoding, or disconnecting the peer (P1-2).
     Cancelled,
@@ -73,7 +81,7 @@ enum AwaitedStatus {
 ///    consumed or dropped (P1-2).
 #[derive(Debug, Default)]
 pub(crate) struct AwaitedResponses {
-    ids: FxHashMap<u64, Option<BudgetRegistration>>,
+    ids: FxHashMap<u64, AwaitedRequest>,
     order: VecDeque<u64>,
     cancelled_ids: FxHashSet<u64>,
     cancelled_order: VecDeque<u64>,
@@ -95,10 +103,14 @@ impl AwaitedResponses {
         let is_new = !self.ids.contains_key(&id);
         self.ids.insert(
             id,
-            Some(BudgetRegistration {
-                permit,
-                expected_kind,
-            }),
+            AwaitedRequest {
+                budget: Some(BudgetRegistration {
+                    permit,
+                    expected_kind,
+                }),
+                // Set by `insert` when the request is sent.
+                max_receipts_lists: 0,
+            },
         );
         if is_new {
             self.order.push_back(id);
@@ -110,20 +122,28 @@ impl AwaitedResponses {
         }
     }
 
-    pub(crate) fn insert(&mut self, id: u64) {
+    pub(crate) fn insert(&mut self, id: u64, max_receipts_lists: usize) {
         // If the caller already cancelled/timed out before the outbound writer encoded this
         // request, keep it in `cancelled_ids` so the late reply is still dropped unread.
         if self.cancelled_ids.contains(&id) {
             return;
         }
-        if let std::collections::hash_map::Entry::Vacant(entry) = self.ids.entry(id) {
-            entry.insert(None);
-            self.order.push_back(id);
-            if self.order.len() > MAX_AWAITED_RESPONSES
-                && let Some(oldest) = self.order.pop_front()
-            {
-                self.ids.remove(&oldest);
-            }
+        if let Some(request) = self.ids.get_mut(&id) {
+            request.max_receipts_lists = max_receipts_lists;
+            return;
+        }
+        self.ids.insert(
+            id,
+            AwaitedRequest {
+                budget: None,
+                max_receipts_lists,
+            },
+        );
+        self.order.push_back(id);
+        if self.order.len() > MAX_AWAITED_RESPONSES
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.ids.remove(&oldest);
         }
     }
 
@@ -143,8 +163,8 @@ impl AwaitedResponses {
 
     /// Consumes `id`, returning its shared budget reservation if active, or Cancelled/Unknown.
     fn take(&mut self, id: u64) -> AwaitedStatus {
-        if let Some(budget) = self.ids.remove(&id) {
-            AwaitedStatus::Active(budget)
+        if let Some(request) = self.ids.remove(&id) {
+            AwaitedStatus::Active(request)
         } else if self.cancelled_ids.remove(&id) {
             AwaitedStatus::Cancelled
         } else {
@@ -167,8 +187,8 @@ impl AwaitedResponses {
     /// `PeerConnection` handle can never strand permits even if it outlives the socket.
     pub(crate) fn clear_budgets(&mut self) {
         self.decoded_budgets.clear();
-        for budget in self.ids.values_mut() {
-            *budget = None;
+        for request in self.ids.values_mut() {
+            request.budget = None;
         }
     }
 }
@@ -413,6 +433,7 @@ impl Decoder for RLPxCodec {
             // decompression/decoding so they never escape caller response budgets (P1-2).
             let mut active_budget_hold: Option<(u64, Arc<tokio::sync::OwnedSemaphorePermit>)> =
                 None;
+            let mut max_receipts_lists = 0;
             if let Some((id, resp_kind)) =
                 rlpx::Message::routed_response_info(msg_id, msg_data, eth_ver, snap_ver)?
             {
@@ -422,8 +443,9 @@ impl Decoder for RLPxCodec {
                     .map_err(|err| PeerConnectionError::InternalError(err.to_string()))?
                     .take(id);
                 match status {
-                    AwaitedStatus::Active(reg_opt) => {
-                        if let Some(reg) = reg_opt {
+                    AwaitedStatus::Active(request) => {
+                        max_receipts_lists = request.max_receipts_lists;
+                        if let Some(reg) = request.budget {
                             if reg.expected_kind.is_some() && reg.expected_kind != resp_kind {
                                 return Err(PeerConnectionError::InvalidMessageFrame(format!(
                                     "unexpected response message id {msg_id} for budgeted request id {id}"
@@ -443,7 +465,13 @@ impl Decoder for RLPxCodec {
             // Hold `active_budget_hold` on the stack across `Message::decode` so concurrent
             // caller cancellation cannot release the semaphore permits while decoding is live,
             // then transfer ownership to `IncomingMessage` via `push_decoded_budget` (P1-2)!
-            let decoded = rlpx::Message::decode(msg_id, msg_data, eth_ver, snap_ver)?;
+            let decoded = rlpx::Message::decode_with_max_receipts_lists(
+                msg_id,
+                msg_data,
+                eth_ver,
+                snap_ver,
+                max_receipts_lists,
+            )?;
             if let Some((id, budget)) = active_budget_hold
                 && decoded.request_id() == Some(id)
             {
@@ -473,7 +501,7 @@ impl Encoder<rlpx::Message> for RLPxCodec {
             self.awaited_responses
                 .lock()
                 .map_err(|err| PeerConnectionError::InternalError(err.to_string()))?
-                .insert(id);
+                .insert(id, message.max_receipts_lists());
         }
         let mut frame_data = vec![];
         message.encode(
@@ -512,7 +540,7 @@ impl RLPxCodec {
     #[cfg(feature = "fuzzing")]
     pub(crate) fn expect_response(&mut self, id: u64) {
         if let Ok(mut awaited) = self.awaited_responses.lock() {
-            awaited.insert(id);
+            awaited.insert(id, crate::rlpx::eth::receipts::MAX_RECEIPTS_BLOCK_LISTS);
         }
     }
 
@@ -590,7 +618,8 @@ mod tests {
     use crate::rlpx::{
         eth::{
             block_access_lists::{BlockAccessLists, GetBlockAccessLists},
-            blocks::BlockHeaders,
+            blocks::{BlockHeaders, GetBlockBodies},
+            receipts::{GetReceipts70, Receipts70},
         },
         message::{Message, RLPxMessage as _},
         snap::{Snap2BlockAccessLists, Snap2GetBlockAccessLists},
@@ -598,7 +627,10 @@ mod tests {
     };
     use ethrex_common::{
         H512,
-        types::block_access_list::{AccountChanges, BlockAccessList},
+        types::{
+            Receipt, TxType,
+            block_access_list::{AccountChanges, BlockAccessList},
+        },
     };
     use ethrex_rlp::structs::Encoder as RlpEncoder;
     use secp256k1::SecretKey;
@@ -715,6 +747,56 @@ mod tests {
         ));
     }
 
+    /// An eth/70 `Receipts` response SHALL have at most one block list for each block that its
+    /// request names, so the one that continues a split block has one. A longer response SHALL be
+    /// refused before its lists are decoded, and so SHALL one to a request for something else.
+    #[test]
+    fn receipts_are_decoded_only_for_the_blocks_requested() {
+        let get_receipts = |first_index: u64, blocks: usize| {
+            let hashes = vec![H256::zero(); blocks];
+            Message::GetReceipts70(GetReceipts70::new(5, first_index, hashes))
+        };
+        let get_bodies = Message::GetBlockBodies(GetBlockBodies {
+            id: 5,
+            block_hashes: vec![H256::zero()],
+        });
+        let list = vec![Receipt::new(TxType::EIP1559, true, 21_000, Vec::new())];
+        for (request, max_lists) in [
+            (get_receipts(1, 1), 1),
+            (get_receipts(0, 3), 3),
+            (get_bodies, 0),
+        ] {
+            for (lists, budgeted) in [
+                (max_lists, false),
+                (max_lists, true),
+                (max_lists + 1, false),
+                (max_lists + 1, true),
+            ] {
+                let (mut local, mut peer) = codec_pair();
+                if budgeted {
+                    let budget = Arc::new(tokio::sync::Semaphore::new(1));
+                    let permit = Arc::new(budget.try_acquire_owned().unwrap());
+                    let mut awaited = local.awaited_responses.lock().unwrap();
+                    awaited.register_budget(5, None, permit);
+                }
+                deliver(&mut local, &mut peer, request.clone()).unwrap();
+                let receipts = Receipts70::new(5, true, vec![list.clone(); lists]);
+                match deliver(&mut peer, &mut local, Message::Receipts70(receipts)) {
+                    Ok(Some(Message::Receipts70(response))) => {
+                        assert!(lists <= max_lists, "{lists} lists for {request}");
+                        assert_eq!(response.receipts, vec![list.clone(); lists]);
+                    }
+                    Err(PeerConnectionError::RLPDecodeError(error)) => {
+                        assert!(lists > max_lists, "{lists} lists for {request}: {error}");
+                        let reason = format!("exceeded maximum {max_lists} ");
+                        assert!(error.to_string().contains(&reason), "{error}");
+                    }
+                    other => panic!("{lists} lists for {request}: {other:?}"),
+                }
+            }
+        }
+    }
+
     /// Reading a response's id SHALL NOT decode its body: a body that does not decode still
     /// yields the id.
     #[test]
@@ -774,14 +856,14 @@ mod tests {
     fn the_oldest_awaited_id_is_forgotten_past_the_limit() {
         let mut awaited = AwaitedResponses::default();
         for id in 0..=MAX_AWAITED_RESPONSES as u64 {
-            awaited.insert(id);
+            awaited.insert(id, 0);
         }
         assert!(matches!(awaited.take(0), AwaitedStatus::Unknown));
         assert!(matches!(
             awaited.take(MAX_AWAITED_RESPONSES as u64),
-            AwaitedStatus::Active(None)
+            AwaitedStatus::Active(_)
         ));
-        assert!(matches!(awaited.take(1), AwaitedStatus::Active(None)));
+        assert!(matches!(awaited.take(1), AwaitedStatus::Active(_)));
     }
 
     #[test]

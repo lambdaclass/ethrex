@@ -339,7 +339,7 @@ impl RLPDecode for BlockHeader {
 )]
 pub struct BlockBody {
     pub transactions: Vec<Transaction>,
-    // TODO: ommers list is always empty, so we can remove it
+    /// Always empty since the Merge.
     #[serde(rename = "uncles")]
     pub ommers: Vec<BlockHeader>,
     pub withdrawals: Option<Vec<Withdrawal>>,
@@ -1408,6 +1408,8 @@ pub enum InvalidBlockBodyError {
     TransactionsRootNotMatch,
     #[error("Ommers is not empty")]
     OmmersIsNotEmpty,
+    #[error("Ommers hash does not match")]
+    OmmersHashNotMatch,
 }
 
 /// Validates that the header fields are correct in reference to the parent_header
@@ -1476,16 +1478,54 @@ pub fn validate_block_body(
     // Validates that:
     //  - Transactions root and withdrawals root matches with the header
     //  - Ommers is empty -> https://eips.ethereum.org/EIPS/eip-3675
+    validate_body_transactions(block_header, block_body, crypto)?;
+
+    if !block_body.ommers.is_empty() {
+        return Err(InvalidBlockBodyError::OmmersIsNotEmpty);
+    }
+
+    validate_body_withdrawals(block_header, block_body, crypto)
+}
+
+/// Validates that the body matches with the header of a block of any fork
+///
+/// A block from before the Merge has the ommers that its header commits to, which
+/// [`validate_block_body`] never accepts. A header since the Merge commits to an empty list, so
+/// for it both accept the same bodies.
+pub fn validate_historical_block_body(
+    block_header: &BlockHeader,
+    block_body: &BlockBody,
+    crypto: &dyn Crypto,
+) -> Result<(), InvalidBlockBodyError> {
+    validate_body_transactions(block_header, block_body, crypto)?;
+
+    let computed_ommers_hash = H256(crypto.keccak256(&block_body.ommers.encode_to_vec()));
+    if block_header.ommers_hash != computed_ommers_hash {
+        return Err(InvalidBlockBodyError::OmmersHashNotMatch);
+    }
+
+    validate_body_withdrawals(block_header, block_body, crypto)
+}
+
+fn validate_body_transactions(
+    block_header: &BlockHeader,
+    block_body: &BlockBody,
+    crypto: &dyn Crypto,
+) -> Result<(), InvalidBlockBodyError> {
     let computed_tx_root = compute_transactions_root(&block_body.transactions, crypto);
 
     if block_header.transactions_root != computed_tx_root {
         return Err(InvalidBlockBodyError::TransactionsRootNotMatch);
     }
 
-    if !block_body.ommers.is_empty() {
-        return Err(InvalidBlockBodyError::OmmersIsNotEmpty);
-    }
+    Ok(())
+}
 
+fn validate_body_withdrawals(
+    block_header: &BlockHeader,
+    block_body: &BlockBody,
+    crypto: &dyn Crypto,
+) -> Result<(), InvalidBlockBodyError> {
     match (block_header.withdrawals_root, &block_body.withdrawals) {
         (Some(withdrawals_root), Some(withdrawals)) => {
             let computed_withdrawals_root = compute_withdrawals_root(withdrawals, crypto);
@@ -2256,6 +2296,90 @@ mod test {
             ..BlockBody::empty()
         };
         assert!(validate_block_body(&pre_shanghai_header, &body_no_withdrawals, &crypto).is_ok());
+    }
+
+    /// The header of a block with no transactions, `difficulty`, and the ommers hash of `ommers`.
+    fn header_with_ommers(difficulty: u64, ommers: &[BlockHeader]) -> BlockHeader {
+        BlockHeader {
+            number: 1,
+            difficulty: difficulty.into(),
+            transactions_root: compute_transactions_root(&[], &NativeCrypto),
+            ommers_hash: crate::utils::keccak(ommers.to_vec().encode_to_vec()),
+            ..Default::default()
+        }
+    }
+
+    fn body_with_ommers(ommers: &[BlockHeader]) -> BlockBody {
+        BlockBody {
+            ommers: ommers.to_vec(),
+            ..Default::default()
+        }
+    }
+
+    /// The body of a block from before the Merge has exactly the ommers that its header commits
+    /// to: not fewer, others, more, or the same in another order.
+    #[test]
+    fn historical_block_body_has_the_ommers_of_its_header() {
+        let ommer = |number: u64| BlockHeader {
+            number,
+            difficulty: 131_072.into(),
+            nonce: number,
+            extra_data: Bytes::from_static(b"ommer"),
+            ..Default::default()
+        };
+        let ommers = [ommer(5), ommer(6)];
+        let header = header_with_ommers(131_072, &ommers);
+        let validate = |ommers: &[BlockHeader]| {
+            validate_historical_block_body(&header, &body_with_ommers(ommers), &NativeCrypto)
+        };
+        assert!(validate(&ommers).is_ok());
+        for others in [
+            &[][..],
+            &ommers[..1],
+            &[ommer(6), ommer(5)],
+            &[ommer(5), ommer(7)],
+            &[ommer(5), ommer(6), ommer(7)],
+        ] {
+            assert!(matches!(
+                validate(others),
+                Err(InvalidBlockBodyError::OmmersHashNotMatch)
+            ));
+        }
+        // The body of a block to execute has none, whatever its header says.
+        assert!(matches!(
+            validate_block_body(&header, &body_with_ommers(&ommers), &NativeCrypto),
+            Err(InvalidBlockBodyError::OmmersIsNotEmpty)
+        ));
+    }
+
+    /// A header that commits to no ommers, as every one since the Merge does, takes no others,
+    /// and the transactions and the withdrawals are checked as for any block.
+    #[test]
+    fn historical_block_body_without_ommers_is_checked_like_any_other() {
+        let header = header_with_ommers(0, &[]);
+        assert_eq!(header.ommers_hash, *DEFAULT_OMMERS_HASH);
+        let validate = |header: &BlockHeader, body: &BlockBody| {
+            validate_historical_block_body(header, body, &NativeCrypto)
+        };
+        assert!(validate(&header, &body_with_ommers(&[])).is_ok());
+        assert!(matches!(
+            validate(&header, &body_with_ommers(&[BlockHeader::default()])),
+            Err(InvalidBlockBodyError::OmmersHashNotMatch)
+        ));
+
+        // A withdrawals list that the header has no root for.
+        assert!(matches!(
+            validate(&header, &BlockBody::empty()),
+            Err(InvalidBlockBodyError::WithdrawalsRootNotMatch)
+        ));
+        let other_transactions = BlockHeader {
+            transactions_root: H256::repeat_byte(1),
+            ..header
+        };
+        assert!(matches!(
+            validate(&other_transactions, &body_with_ommers(&[])),
+            Err(InvalidBlockBodyError::TransactionsRootNotMatch)
+        ));
     }
 
     #[test]

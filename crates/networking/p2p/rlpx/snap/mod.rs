@@ -28,3 +28,5 @@ pub use messages::{
 
 // Re-export message codes for protocol handling
 pub use codec::codes;
+
+pub(crate) use codec::decode_bounded_list;
