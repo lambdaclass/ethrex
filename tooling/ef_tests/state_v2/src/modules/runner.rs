@@ -6,7 +6,7 @@ use ethrex_common::{
     U256,
     types::{
         EIP1559Transaction, EIP2930Transaction, EIP4844Transaction, EIP7702Transaction,
-        FrameTransaction, LegacyTransaction, Transaction, TxKind, TxType,
+        LegacyTransaction, Transaction, TxKind, TxType,
     },
 };
 use ethrex_crypto::NativeCrypto;
@@ -490,7 +490,7 @@ pub fn tx_from_fields(test_case: &TestCase) -> Result<Transaction, RunnerError> 
 mod tests {
     use super::*;
     use crate::modules::test_fixtures::{SENDER, frame_fixture, frame_tx, txbytes};
-    use ethrex_common::{Address, Bytes, H256};
+    use ethrex_common::{Address, Bytes, H256, types::FrameTransaction};
     use ethrex_rlp::{encode::RLPEncode, structs::Encoder};
 
     /// A frame transaction and the environment it runs in are both those its `txbytes` encode,
