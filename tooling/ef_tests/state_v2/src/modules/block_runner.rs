@@ -622,7 +622,8 @@ mod tests {
     /// The exceptions of a frame transaction, and the fee overflows, are those that refuse it,
     /// alone and in the block, whether it decodes or not: a static rule it breaks, a VERIFY
     /// frame that approves nothing, and a fee of 2**128, which decodes, or of 2**256, which
-    /// does not.
+    /// does not. A fee with a leading zero or none at all does not decode either, and is no
+    /// overflow.
     #[tokio::test]
     async fn a_frame_transaction_is_refused_for_the_exception_that_names_its_fault() {
         use TransactionExpectedException::*;
@@ -632,13 +633,13 @@ mod tests {
             shape(&mut tx);
             txbytes(tx)
         };
-        // With a priority fee of 33 bytes, which no `FrameTransaction` holds.
-        let too_wide = {
+        // With fees that no `FrameTransaction` holds.
+        let with_fees = |max_fee: &[u8], priority_fee: Option<&[u8]>| {
             let tx = frame_tx();
             let mut fees = Vec::new();
             Encoder::new(&mut fees)
-                .encode_field(&tx.max_fee)
-                .encode_field(&Bytes::from_static(&[1; 33]))
+                .encode_bytes(max_fee)
+                .encode_optional_field(&priority_fee.map(Bytes::copy_from_slice))
                 .finish();
             let mut bytes = vec![TxType::Frame as u8];
             Encoder::new(&mut bytes)
@@ -652,7 +653,7 @@ mod tests {
                 .finish();
             Bytes::from(bytes)
         };
-        let cases: [(Bytes, &[TransactionExpectedException]); 5] = [
+        let cases: [(Bytes, &[TransactionExpectedException]); 9] = [
             (
                 encoded(|tx| tx.frames[0].flags |= 0x80),
                 &[Type6InvalidFrameFormat],
@@ -672,7 +673,17 @@ mod tests {
                 encoded(|tx| tx.max_fee = U256::from(u128::MAX) + 1),
                 &[Type6InvalidFrameFormat, GasPriceOverflow],
             ),
-            (too_wide, &[PriorityOverflow, Type6FieldWidthExceeded]),
+            (
+                with_fees(&[1], Some(&[1; 33])),
+                &[PriorityOverflow, Type6FieldWidthExceeded],
+            ),
+            (
+                with_fees(&[1; 33], Some(&[1])),
+                &[GasPriceOverflow, Type6FieldWidthExceeded],
+            ),
+            (with_fees(&[0, 1], Some(&[1])), &[]),
+            (with_fees(&[1], Some(&[0, 1])), &[]),
+            (with_fees(&[1], None), &[]),
         ];
         for (bytes, faults) in cases {
             for exception in [
